@@ -72,6 +72,22 @@ To stop it, read its `metadata.etag`, then send a `PATCH`:
 - While the instance waits for its disks to be ready on its node, it stays `starting`, and `status.message` says which.
   A start that fails is tried again every 10 seconds.
 
+### SSH keys and user data
+
+```
+{"spec": {"vcpus": 2, "memory_mib": 2048, ...,
+          "ssh_keys": ["ssh-ed25519 AAAA... me@laptop"],
+          "user_data": "#cloud-config\npackages: [nginx]\n"}}
+```
+
+- What cloud-init in the guest gets at its first boot: `ssh_keys` (up to 32 OpenSSH public keys, one `authorized_keys`
+  line each, without options; cloud images give them to their default user, e.g. `debian`), and `user_data` (up to
+  64 KiB of text: cloud-config, a script, ...).
+- Both can be changed at any time, running or stopped, but cloud-init reads them once, at the instance's first boot:
+  after that, changing them does not change the guest.
+- `user_data` is part of the instance: whoever can read the instance can read it. Do not put secrets in it.
+- Pre-alpha: nodes do not serve them to guests yet (the metadata service comes next).
+
 ## Volumes
 
 ```

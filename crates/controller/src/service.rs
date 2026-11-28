@@ -514,7 +514,21 @@ async fn assigned_to(store: &torngat_store::Store, node: &Name) -> Result<Vec<Ve
         .into_iter()
         .filter_map(|(_, v)| {
             let i: Instance = serde_json::from_slice(&v.value).ok()?;
-            (i.status.node.as_ref() == Some(node)).then_some(v.value)
+            (i.status.node.as_ref() == Some(node)).then(|| for_node(&v.value))
         })
         .collect())
+}
+
+/// An instance as its node gets it, without what only its guest needs (SSH keys, user data: up
+/// to hundreds of KiB each, which would push a node's whole assignment past gRPC's message
+/// limit). The node is to fetch those per instance, for its metadata service (M1.5b).
+fn for_node(stored: &[u8]) -> Vec<u8> {
+    let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(stored) else {
+        return stored.to_vec();
+    };
+    if let Some(spec) = v.get_mut("spec").and_then(serde_json::Value::as_object_mut) {
+        spec.remove("ssh_keys");
+        spec.remove("user_data");
+    }
+    serde_json::to_vec(&v).unwrap_or_else(|_| stored.to_vec())
 }

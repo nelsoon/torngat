@@ -218,7 +218,9 @@ async fn nodes_get_their_networks() {
         "a",
         &p,
         json!({"vcpus": 1, "memory_mib": 64, "power_state": "stopped",
-               "interfaces": [{"network": "lan"}, {"network": "wan"}]}),
+               "interfaces": [{"network": "lan"}, {"network": "wan"}],
+               "ssh_keys": ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINQ9QFLifAUDeIhOKWd3Wirj6tesOrGlrJtQ4rm3nxA4"],
+               "user_data": "#cloud-config\n"}),
     );
     vm["status"] = json!({"node": "n1"});
     put(&e, keys::instance(&p, &n("a")).unwrap(), &vm).await;
@@ -233,6 +235,11 @@ async fn nodes_get_their_networks() {
         .into_inner();
     let set = stream.message().await.unwrap().unwrap();
     assert!(!set.networks_unavailable);
+    // Its instance, without what only its guest needs.
+    assert_eq!(set.instances_json.len(), 1);
+    let inst: serde_json::Value = serde_json::from_slice(&set.instances_json[0]).unwrap();
+    assert_eq!(inst["spec"]["vcpus"], 1);
+    assert!(inst["spec"].get("ssh_keys").is_none() && inst["spec"].get("user_data").is_none());
     let got: NodeNetworks = serde_json::from_slice(&set.networks_json).unwrap();
     let names = |v: Vec<String>| {
         let mut v = v;
