@@ -58,13 +58,16 @@ Each node runs Open vSwitch with one bridge, `br-int`, that only the agent's flo
 
 - Provider networks: the uplink of the node's host network for their physnet is a trunk port of the bridge, for their
   VLANs (an untagged provider network is its native VLAN). A provider network's VLAN is its tag on the bridge, so VLAN
-  numbers must be unique across the physnets of one node. **An uplink that has an IPv4 address of the host is never
-  taken** (it may be how the node reaches the controller): give provider networks their own NIC or bond.
+  numbers must be unique across the physnets of one node: a provider network whose VLAN another one has on the node
+  (or a second untagged one on an uplink) is left out, and the agent logs it. Frames from outside with the MAC of one
+  of the node's guests are dropped. **An uplink that the host has an address on (IPv4 or IPv6,
+  or on a VLAN or bond over it) is never taken** (it may be how the node reaches the controller): give provider networks their own NIC or bond.
 - Private networks: each has a router on every node it has instances on, a network namespace `tgr-…` holding its first
   address. Routers go out through one egress namespace per node, `tg-egress`, which has the node's address on the egress
   provider network (given by the controller, in that network's `status.allocations` under the node's uid) and NATs
-  everything to it. The egress never forwards to the host's own addresses and networks, to loopback or to link-local
-  addresses. Without an egress provider network, private networks have no way out.
+  everything to it. The egress never forwards to the host's own addresses and networks (read again on each pass), to
+  loopback or to link-local addresses. If the egress network is one the host is on too, only its gateway and the
+  name servers are reachable in it: the other nodes may be there. IPv6 is dropped. Without an egress provider network, private networks have no way out.
 - `ip netns`, `ip netns exec tg-egress nft list ruleset` show routers and NAT.
 
 Private networks stay on their node until the tenant overlay: instances on one private network but on different nodes do

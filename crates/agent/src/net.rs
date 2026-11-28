@@ -93,7 +93,7 @@ fn mac_str(m: [u8; 6]) -> String {
 }
 
 /// All of the bridge's flows, for `ovs-ofctl replace-flows`.
-pub fn flows(ports: &[Port], uplinks: &[String]) -> String {
+pub fn flows(ports: &[Port], uplinks: &[String], local_macs: &[[u8; 6]]) -> String {
     let mut f = Vec::new();
     for p in ports {
         let Role::Instance { mac, ip, .. } = &p.role else {
@@ -126,11 +126,18 @@ pub fn flows(ports: &[Port], uplinks: &[String]) -> String {
         ));
     }
     for u in uplinks {
+        // Our guests' and the egress's MACs never come from outside: the switch would learn them
+        // there and lose them here.
+        for m in local_macs {
+            f.push(format!(
+                "priority=60,in_port={u},dl_src={},actions=drop",
+                mac_str(*m)
+            ));
+        }
         f.push(format!("priority=50,in_port={u},actions=NORMAL"));
     }
     f.push(format!("priority=100,in_port={DHCP_PORT},actions=drop"));
-    // Anything else, such as a port added before its flows: dropped. Routers and uplinks (later)
-    // get their own NORMAL flows.
+    // Anything else, such as a port added before its flows: dropped.
     f.push("priority=0,actions=drop".into());
     let mut out = f.join("\n");
     out.push('\n');
@@ -593,11 +600,7 @@ impl<H: Host> Ovs<H> {
         }
         let mut uplinks: BTreeMap<String, (String, Vec<&ProviderNetwork>)> = BTreeMap::new();
         for (physnet, provs) in physnets {
-            let Some(h) = nets.host_networks.iter().find(|h| {
-                h.metadata.delete_time.is_none()
-                    && h.spec.roles.contains(&TrafficRole::Provider)
-                    && h.spec.physnet.as_ref().map(|p| p.as_str()) == Some(physnet.as_str())
-            }) else {
+            let Some(h) = host_network_for(nets, &physnet) else {
                 tracing::warn!(%physnet, "no host network of this node reaches the physnet");
                 continue;
             };
@@ -606,14 +609,35 @@ impl<H: Host> Ovs<H> {
                 tracing::warn!(%uplink, "the uplink is not there");
                 continue;
             }
+            // An address of the host on it, or on a link over it (a VLAN, a bond member's
+            // master): it may carry the node's own traffic.
             let addrs = self
                 .host
-                .run(IP, &["-j", "-4", "addr", "show", "dev", &uplink], None)
+                .run(IP, &["-j", "addr", "show", "scope", "global"], None)
                 .await?;
-            if addrs.contains("\"local\"") {
-                tracing::error!(%uplink, "the uplink has an address of the host: not taken");
+            if host_uses(&addrs, &uplink) {
+                tracing::error!(%uplink, "the host uses the uplink: not taken");
                 continue;
             }
+            // One VLAN, one segment, one untagged network per uplink: a provider network that
+            // would share another's is left out.
+            let mut seen: BTreeSet<Option<u16>> = BTreeSet::new();
+            let mut provs = provs;
+            provs.sort_by(|a, b| a.metadata.name.cmp(&b.metadata.name));
+            provs.retain(|p| {
+                let vlan = p.spec.vlan;
+                let clash = !seen.insert(vlan)
+                    || vlan.is_some_and(|v| {
+                        uplinks
+                            .values()
+                            .any(|(_, o)| o.iter().any(|q| q.spec.vlan == Some(v)))
+                    });
+                if clash {
+                    tracing::error!(network = %p.metadata.name, ?vlan,
+                        "another provider network on this node has its VLAN: left out");
+                }
+                !clash
+            });
             uplinks.insert(physnet, (uplink, provs));
         }
         let usable = |p: &ProviderNetwork| {
@@ -664,13 +688,21 @@ impl<H: Host> Ovs<H> {
             ip: e.ip,
             cidr: p.spec.pool.cidr,
             gateway: p.spec.pool.gateway,
-            mtu: nets
-                .host_networks
+            // What DHCP tells private networks: any egress network's name servers.
+            dns: nets
+                .provider_networks
                 .iter()
-                .find(|h| h.spec.physnet.as_ref() == Some(&p.spec.physnet))
-                .map_or(1500, |h| h.spec.mtu),
+                .filter(live)
+                .filter(|q| q.spec.egress)
+                .flat_map(|q| q.spec.dns.iter().copied())
+                .collect(),
+            mtu: host_network_for(nets, p.spec.physnet.as_str()).map_or(1500, |h| h.spec.mtu),
         });
-        router::reconcile(&self.host, &routers, egress.as_ref()).await?;
+        // A router that cannot be set up leaves its network without a way out, not the others:
+        // their ports and flows are set anyway.
+        if let Err(e) = router::reconcile(&self.host, &routers, egress.as_ref()).await {
+            tracing::warn!(error = %e, "routers not set up");
+        }
 
         let mut ports: Vec<Port> = wanted_instances
             .into_iter()
@@ -691,8 +723,11 @@ impl<H: Host> Ovs<H> {
                 role: Role::Infra,
             });
         }
+        // Legs that exist: a router that failed has none yet.
+        ports.retain(|p| p.role != Role::Infra || self.host.has_link(&p.name));
         if let Some((_, p)) = egress_net
             && let Some(t) = seg_tags.get(&p.metadata.uid)
+            && self.host.has_link(router::EGRESS_PORT)
         {
             ports.push(Port {
                 name: router::EGRESS_PORT.into(),
@@ -702,6 +737,16 @@ impl<H: Host> Ovs<H> {
             });
         }
         let uplink_names: Vec<String> = uplinks.values().map(|(u, _)| u.clone()).collect();
+        let mut local_macs: Vec<[u8; 6]> = ports
+            .iter()
+            .filter_map(|p| match p.role {
+                Role::Instance { mac, .. } => Some(mac),
+                Role::Infra => None,
+            })
+            .collect();
+        if let Some(e) = &egress {
+            local_macs.push(router::egress_mac(e.ip));
+        }
 
         // First the flows of the ports that stay as they are, so that nothing of a port that goes
         // or changes is left for a port that gets its number. Then ports go and come (dropped by
@@ -716,7 +761,8 @@ impl<H: Host> Ovs<H> {
             .filter(|u| had.iter().any(|h| &h.name == *u && h.uplink.is_some()))
             .cloned()
             .collect();
-        self.replace_flows(&unchanged, &kept_uplinks).await?;
+        self.replace_flows(&unchanged, &kept_uplinks, &local_macs)
+            .await?;
         for p in had.iter().filter(ours) {
             let wanted = ports.iter().any(|w| w.name == p.name) || uplink_names.contains(&p.name);
             if !wanted {
@@ -805,7 +851,8 @@ impl<H: Host> Ovs<H> {
                 .map_err(|e| format!("DHCP leases: {e}"))?;
             self.leases = Some(leases);
         }
-        self.replace_flows(&ports, &uplink_names).await?;
+        self.replace_flows(&ports, &uplink_names, &local_macs)
+            .await?;
         // Out of flooding: it gets only what the flows send it. Every pass: it is the switch's
         // state, not its database's, and a restarted switch forgets it.
         self.host
@@ -814,16 +861,58 @@ impl<H: Host> Ovs<H> {
         self.dhcp_process().await
     }
 
-    async fn replace_flows(&self, ports: &[Port], uplinks: &[String]) -> Result<(), String> {
+    async fn replace_flows(
+        &self,
+        ports: &[Port],
+        uplinks: &[String],
+        local_macs: &[[u8; 6]],
+    ) -> Result<(), String> {
         self.host
             .run(
                 OFCTL,
                 &["--bundle", "replace-flows", BRIDGE, "-"],
-                Some(flows(ports, uplinks).as_bytes()),
+                Some(flows(ports, uplinks, local_macs).as_bytes()),
             )
             .await
             .map(|_| ())
     }
+}
+
+/// The host network of this node that reaches `physnet`.
+fn host_network_for<'a>(
+    nets: &'a NodeNetworks,
+    physnet: &str,
+) -> Option<&'a torngat_api::network::HostNetwork> {
+    nets.host_networks.iter().find(|h| {
+        h.metadata.delete_time.is_none()
+            && h.spec.roles.contains(&TrafficRole::Provider)
+            && h.spec.physnet.as_ref().map(|p| p.as_str()) == Some(physnet)
+    })
+}
+
+/// Whether the host has an address (`ip -j addr show scope global`) on `uplink`, or on a link
+/// over it (a VLAN of it, or the bond or bridge it is in).
+pub fn host_uses(addrs_json: &str, uplink: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(addrs_json) else {
+        // Unknown: not taken.
+        return true;
+    };
+    let master_of_uplink = v
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|l| l["ifname"].as_str() == Some(uplink))
+        .and_then(|l| l["master"].as_str().map(str::to_owned));
+    v.as_array().into_iter().flatten().any(|l| {
+        let name = l["ifname"].as_str();
+        let related = name == Some(uplink)
+            || l["link"].as_str() == Some(uplink)
+            || name.is_some() && name == master_of_uplink.as_deref();
+        related
+            && l["addr_info"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|x| x["local"].is_string()))
+    })
 }
 
 /// The DHCP process's sandbox: the VM units' one, but in the host's network namespace (it
@@ -903,7 +992,7 @@ mod tests {
             tag: 5,
             role: Role::Infra,
         };
-        let f = flows(&[p, router], &["eth1".into()]);
+        let f = flows(&[p, router], &["eth1".into()], &[[2, 1, 2, 3, 4, 5]]);
         for want in [
             "in_port=tgi0102030405,vlan_tci=0x0000/0x1fff,dl_src=02:01:02:03:04:05,udp,tp_src=68,tp_dst=67,actions=mod_vlan_vid:5,output:tg-dhcp",
             "in_port=tgi0102030405,udp,tp_src=67,actions=drop",
@@ -916,9 +1005,27 @@ mod tests {
             "priority=0,actions=drop",
             "priority=50,in_port=tgr0102030405,actions=NORMAL",
             "priority=50,in_port=eth1,actions=NORMAL",
+            "priority=60,in_port=eth1,dl_src=02:01:02:03:04:05,actions=drop",
         ] {
             assert!(f.contains(want), "{want}\n{f}");
         }
+    }
+
+    #[test]
+    fn uplinks_the_host_uses() {
+        let addrs = r#"[
+          {"ifname":"eth0","addr_info":[{"local":"10.0.2.51"}]},
+          {"ifname":"eth1","addr_info":[]},
+          {"ifname":"eth2","addr_info":[]},
+          {"ifname":"eth2.100","link":"eth2","addr_info":[{"local":"10.1.0.5"}]},
+          {"ifname":"eth3","master":"bond0","addr_info":[]},
+          {"ifname":"bond0","addr_info":[{"local":"fd00::5"}]}
+        ]"#;
+        assert!(host_uses(addrs, "eth0"));
+        assert!(!host_uses(addrs, "eth1"));
+        assert!(host_uses(addrs, "eth2"), "a VLAN over it has an address");
+        assert!(host_uses(addrs, "eth3"), "its bond has an (IPv6) address");
+        assert!(host_uses("not json", "eth1"));
     }
 
     #[test]
