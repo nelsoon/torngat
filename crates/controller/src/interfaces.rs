@@ -11,9 +11,10 @@ use std::net::Ipv4Addr;
 
 use torngat_api::compute::Instance;
 use torngat_api::network::{
-    HostNetwork, InterfaceStatus, Network, NetworkSpec, NetworkStatus, NodeNetworks,
-    ProviderNetwork, mac_of,
+    HostNetwork, InterfaceStatus, Network, NetworkSpec, NetworkStatus, NodeEgress, NodeNetworks,
+    ProviderNetwork, egress_network, mac_of,
 };
+use torngat_api::node::Node;
 use torngat_api::{Name, Object, Scope};
 use torngat_store::{Key, Store};
 use uuid::Uuid;
@@ -99,6 +100,10 @@ pub async fn interfaces_once(ctl: &Controller) -> Result<usize, ScheduleError> {
         .await?
         .ok_or_else(unreadable)?;
     let instances = all::<Instance>(store, &keys::all_instances()?)
+        .await?
+        .ok_or_else(unreadable)?;
+    // After the networks too: a node made since has no address in them.
+    let nodes = all::<Node>(store, &keys::nodes()?)
         .await?
         .ok_or_else(unreadable)?;
     let nets: BTreeMap<(&Scope, &Name), &Network> = networks
@@ -214,8 +219,45 @@ pub async fn interfaces_once(ctl: &Controller) -> Result<usize, ScheduleError> {
         }
     }
 
-    // Addresses no instance wants any more.
+    // Each node with an instance on a private network gets an address on the egress provider
+    // network, for its NAT.
+    let egress = egress_network(providers.iter().map(|(p, _)| p));
+    let mut node_wanted: BTreeSet<(Key, Uuid)> = BTreeSet::new();
+    if let Some(e) = egress {
+        let key = keys::provider_network(&e.metadata.name)?;
+        let src = Source {
+            key: key.clone(),
+            uid: e.metadata.uid,
+            first: e.spec.pool.first,
+            last: e.spec.pool.last,
+        };
+        for (node, _) in &nodes {
+            let private = instances.iter().any(|(i, _)| {
+                i.status.node.as_ref() == Some(&node.metadata.name)
+                    && i.spec.interfaces.iter().any(|f| {
+                        matches!(
+                            nets.get(&(&i.metadata.scope, &f.network)).map(|n| &n.spec),
+                            Some(NetworkSpec::Private { .. })
+                        )
+                    })
+            });
+            if !private {
+                continue;
+            }
+            node_wanted.insert((key.clone(), node.metadata.uid));
+            match allocate(store, &src, node.metadata.uid).await {
+                Ok(Some(_)) => {}
+                Ok(None) => tracing::warn!(node = %node.metadata.name, network = %e.metadata.name,
+                    "no free address for the node's NAT"),
+                Err(e) => tracing::warn!(node = %node.metadata.name, error = %e,
+                    "cannot give the node its NAT address"),
+            }
+        }
+    }
+
+    // Addresses no instance or node wants any more.
     let lists: BTreeSet<Uuid> = instances.iter().map(|(i, _)| i.metadata.uid).collect();
+    let node_uids: BTreeSet<Uuid> = nodes.iter().map(|(n, _)| n.metadata.uid).collect();
     let held = networks
         .iter()
         .map(|(n, _)| {
@@ -232,13 +274,15 @@ pub async fn interfaces_once(ctl: &Controller) -> Result<usize, ScheduleError> {
     for (key, status) in held {
         let key = key?;
         for (ip, u) in &status.allocations {
-            // Kept: a listed instance's address on a network it lists, and nodes' addresses. An
-            // owner not in the list is gone: the list was read after the network, so an instance
-            // made since has no address in it.
+            // Kept: a listed instance's address on a network it lists, a listed node's NAT address
+            // while it needs one. An owner in neither list is gone: the lists were read after the
+            // network, so one made since has no address in it.
             let unwanted = if lists.contains(u) {
                 !wanted.contains(&(key.clone(), *u))
+            } else if node_uids.contains(u) {
+                !node_wanted.contains(&(key.clone(), *u))
             } else {
-                !is_node_address(*u)
+                true
             };
             if unwanted {
                 count += release(store, &key, *ip, *u).await?;
@@ -246,12 +290,6 @@ pub async fn interfaces_once(ctl: &Controller) -> Result<usize, ScheduleError> {
         }
     }
     Ok(count)
-}
-
-/// Addresses that nodes hold for their NAT (M1.4b) are recorded under the node's uid: never
-/// released here. None yet.
-fn is_node_address(_owner: Uuid) -> bool {
-    false
 }
 
 /// What `node` is told of networks (JSON of [`NodeNetworks`]): deleted ones too, so it can take
@@ -287,13 +325,14 @@ pub(crate) async fn assigned_networks(
             NetworkSpec::Private { .. } => None,
         })
         .collect();
-    let provider_networks = all::<ProviderNetwork>(store, &keys::provider_networks()?)
-        .await?
-        .ok_or_else(unreadable)?
-        .into_iter()
-        .map(|(p, _)| p)
-        .filter(|p| p.spec.egress || providers_named.contains(&p.metadata.name))
-        .collect();
+    let provider_networks: Vec<ProviderNetwork> =
+        all::<ProviderNetwork>(store, &keys::provider_networks()?)
+            .await?
+            .ok_or_else(unreadable)?
+            .into_iter()
+            .map(|(p, _)| p)
+            .filter(|p| p.spec.egress || providers_named.contains(&p.metadata.name))
+            .collect();
     let host_networks = all::<HostNetwork>(store, &keys::host_networks()?)
         .await?
         .ok_or_else(unreadable)?
@@ -301,9 +340,29 @@ pub(crate) async fn assigned_networks(
         .map(|(h, _)| h)
         .filter(|h| &h.spec.node == node)
         .collect();
+    // Its own NAT address, before the allocations go.
+    let me = all::<Node>(store, &keys::nodes()?)
+        .await?
+        .ok_or_else(unreadable)?
+        .into_iter()
+        .find(|(n, _)| &n.metadata.name == node)
+        .map(|(n, _)| n.metadata.uid);
+    let egress = egress_network(&provider_networks).and_then(|e| {
+        let ip = e
+            .status
+            .allocations
+            .iter()
+            .find(|(_, u)| Some(**u) == me)?
+            .0;
+        Some(NodeEgress {
+            network: e.metadata.name.clone(),
+            ip: *ip,
+        })
+    });
     // Specs only: allocations name other instances (and other tenants' on provider networks).
     let mut out = NodeNetworks {
         host_networks,
+        egress,
         provider_networks,
         networks,
     };

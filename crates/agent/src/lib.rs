@@ -14,6 +14,7 @@ pub mod join;
 pub mod net;
 pub mod qemu;
 pub mod qmp;
+pub mod router;
 pub mod runtime;
 pub mod storage;
 #[cfg(feature = "tpm")]

@@ -11,6 +11,13 @@
 //!   the leases this writes for it. It is a trunk, out of flooding: it gets only what the flows
 //!   send it, and only its replies to an instance's MAC on that instance's tag go back.
 //!
+//! - A network's tag is its segment's: a private network's own, or its provider network's (two
+//!   project networks on one provider network are one segment). A provider network keeps its
+//!   VLAN as its tag; its host network's uplink is a trunk port for those VLANs (the native VLAN
+//!   for an untagged one). An uplink with an IPv4 address of the host is never taken: it may be
+//!   how the node reaches the controller.
+//! - Routers and the egress ([`crate::router`]) have legs on the bridge, switched normally.
+//!
 //! Instance interfaces are made elsewhere (QEMU's taps); this puts those that exist on the bridge.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -18,10 +25,13 @@ use std::net::Ipv4Addr;
 use std::path::PathBuf;
 
 use torngat_api::compute::Instance;
-use torngat_api::network::{NodeNetworks, parse_mac};
+use torngat_api::network::{
+    Cidr, NetworkSpec, NodeNetworks, ProviderNetwork, TrafficRole, parse_mac,
+};
 use uuid::Uuid;
 
 use crate::dhcp::{self, PortLease};
+use crate::router::{self, Egress, Router};
 
 pub const BRIDGE: &str = "br-int";
 pub const DHCP_PORT: &str = "tg-dhcp";
@@ -29,6 +39,7 @@ pub const DHCP_PORT: &str = "tg-dhcp";
 pub const DHCP_USER: &str = "torngat-dhcp";
 pub const DHCP_UNIT: &str = "torngat-dhcp.service";
 const NETWORK_KEY: &str = "torngat-network";
+const UPLINK_KEY: &str = "torngat-uplink";
 const VSCTL: &str = "/usr/bin/ovs-vsctl";
 const OFCTL: &str = "/usr/bin/ovs-ofctl";
 const IP: &str = "/usr/sbin/ip";
@@ -51,14 +62,27 @@ pub fn port_name(instance: Uuid, i: usize) -> String {
     )
 }
 
-/// An instance interface on the bridge.
+/// What a port of ours is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Role {
+    /// An instance's interface: its project network (for its lease), MAC and address.
+    Instance {
+        network: Uuid,
+        mac: [u8; 6],
+        ip: Ipv4Addr,
+    },
+    /// A router's or the egress's leg: switched normally.
+    Infra,
+}
+
+/// A port of ours on the bridge.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Port {
     pub name: String,
-    pub network: Uuid,
+    /// Its segment: a private network, or a provider network.
+    pub segment: Uuid,
     pub tag: u16,
-    pub mac: [u8; 6],
-    pub ip: Ipv4Addr,
+    pub role: Role,
 }
 
 fn mac_str(m: [u8; 6]) -> String {
@@ -69,10 +93,14 @@ fn mac_str(m: [u8; 6]) -> String {
 }
 
 /// All of the bridge's flows, for `ovs-ofctl replace-flows`.
-pub fn flows(ports: &[Port]) -> String {
+pub fn flows(ports: &[Port], uplinks: &[String]) -> String {
     let mut f = Vec::new();
     for p in ports {
-        let (n, mac, ip, tag) = (&p.name, mac_str(p.mac), p.ip, p.tag);
+        let Role::Instance { mac, ip, .. } = &p.role else {
+            f.push(format!("priority=50,in_port={},actions=NORMAL", p.name));
+            continue;
+        };
+        let (n, mac, ip, tag) = (&p.name, mac_str(*mac), *ip, p.tag);
         // Untagged frames only: a tag from the guest never counts.
         let own = format!("in_port={n},vlan_tci=0x0000/0x1fff,dl_src={mac}");
         // Its DHCP requests: to the DHCP port, tagged, wherever they were sent.
@@ -96,6 +124,9 @@ pub fn flows(ports: &[Port]) -> String {
         f.push(format!(
             "priority=300,in_port={DHCP_PORT},dl_vlan={tag},dl_dst={mac},udp,tp_src=67,tp_dst=68,actions=strip_vlan,output:{n}"
         ));
+    }
+    for u in uplinks {
+        f.push(format!("priority=50,in_port={u},actions=NORMAL"));
     }
     f.push(format!("priority=100,in_port={DHCP_PORT},actions=drop"));
     // Anything else, such as a port added before its flows: dropped. Routers and uplinks (later)
@@ -142,8 +173,10 @@ pub fn tags(
 pub struct OvsPort {
     pub name: String,
     pub tag: Option<u16>,
-    /// The network it was put on by us; `None` for ports that are not ours.
+    /// The segment it was put on by us; `None` for ports that are not ours.
     pub network: Option<Uuid>,
+    /// Ours as the uplink of this physnet.
+    pub uplink: Option<String>,
 }
 
 /// Parses `ovs-vsctl --format=json --columns=name,tag,external_ids list Port`.
@@ -155,15 +188,22 @@ pub fn parse_ports(json: &str) -> Result<Vec<OvsPort>, String> {
         let name = r[0].as_str().ok_or("no name")?.to_owned();
         // An empty optional column is ["set", []].
         let tag = r[1].as_u64().and_then(|t| u16::try_from(t).ok());
-        let mut network = None;
+        let (mut network, mut uplink) = (None, None);
         if let Some(pairs) = r[2][1].as_array() {
             for kv in pairs {
-                if kv[0].as_str() == Some(NETWORK_KEY) {
-                    network = kv[1].as_str().and_then(|s| s.parse().ok());
+                match kv[0].as_str() {
+                    Some(NETWORK_KEY) => network = kv[1].as_str().and_then(|s| s.parse().ok()),
+                    Some(UPLINK_KEY) => uplink = kv[1].as_str().map(str::to_owned),
+                    _ => {}
                 }
             }
         }
-        out.push(OvsPort { name, tag, network });
+        out.push(OvsPort {
+            name,
+            tag,
+            network,
+            uplink,
+        });
     }
     Ok(out)
 }
@@ -458,18 +498,47 @@ impl<H: Host> Ovs<H> {
                 ])
                 .await?,
         )?;
+        let ours = |p: &&OvsPort| p.network.is_some() || p.uplink.is_some();
         let had_tags: BTreeMap<Uuid, u16> = had
             .iter()
             .filter_map(|p| Some((p.network?, p.tag?)))
             .collect();
-        let reserved: BTreeSet<u16> = had
+        let live = |p: &&ProviderNetwork| p.metadata.delete_time.is_none();
+
+        // Segments: a project network's own (private), or its provider network's.
+        let mut segment_of: BTreeMap<Uuid, (Uuid, Option<&ProviderNetwork>)> = BTreeMap::new();
+        for n in nets
+            .networks
             .iter()
-            .filter(|p| p.network.is_none())
-            .filter_map(|p| p.tag)
+            .filter(|n| n.metadata.delete_time.is_none())
+        {
+            let seg = match &n.spec {
+                NetworkSpec::Private { .. } => (n.metadata.uid, None),
+                NetworkSpec::Provider { network } => {
+                    let Some(p) = nets
+                        .provider_networks
+                        .iter()
+                        .filter(live)
+                        .find(|p| &p.metadata.name == network)
+                    else {
+                        continue;
+                    };
+                    (p.metadata.uid, Some(p))
+                }
+            };
+            segment_of.insert(n.metadata.uid, seg);
+        }
+        let cidr_of: BTreeMap<Uuid, Cidr> = nets
+            .networks
+            .iter()
+            .filter_map(|n| match &n.spec {
+                NetworkSpec::Private { cidr } => Some((n.metadata.uid, *cidr)),
+                NetworkSpec::Provider { .. } => None,
+            })
             .collect();
 
         // Interfaces whose host interface exists, with an address on a network the node has.
-        let mut ports = Vec::new();
+        let mut wanted_instances = Vec::new();
         for inst in instances
             .iter()
             .filter(|i| i.metadata.delete_time.is_none())
@@ -484,54 +553,180 @@ impl<H: Host> Ovs<H> {
                 {
                     continue;
                 }
+                let Some((seg, provider)) = segment_of.get(&f.network_uid) else {
+                    continue;
+                };
                 let name = port_name(inst.metadata.uid, i);
                 if self.host.has_link(&name) {
-                    ports.push((name, f.network_uid, mac, ip));
+                    wanted_instances.push((name, *seg, *provider, f.network_uid, mac, ip));
                 }
             }
         }
-        let networks: BTreeSet<Uuid> = ports.iter().map(|p| p.1).collect();
-        let tags = tags(&networks, &had_tags, &reserved);
-        let ports: Vec<Port> = ports
-            .into_iter()
-            .filter_map(|(name, network, mac, ip)| {
-                Some(Port {
-                    tag: *tags.get(&network)?,
-                    name,
-                    network,
-                    mac,
-                    ip,
+
+        // Routers for the private networks with instances here; the egress if there is one.
+        let private: BTreeSet<Uuid> = wanted_instances
+            .iter()
+            .filter(|w| w.2.is_none())
+            .map(|w| w.1)
+            .collect();
+        let egress_net = nets.egress.as_ref().and_then(|e| {
+            let p = nets
+                .provider_networks
+                .iter()
+                .filter(live)
+                .find(|p| p.metadata.name == e.network)?;
+            Some((e, p))
+        });
+        let egress_net = egress_net.filter(|_| !private.is_empty());
+
+        // Uplinks of the physnets in use; one that the host has an address on is refused.
+        let mut physnets: BTreeMap<String, Vec<&ProviderNetwork>> = BTreeMap::new();
+        for p in wanted_instances
+            .iter()
+            .filter_map(|w| w.2)
+            .chain(egress_net.map(|e| e.1))
+        {
+            let v = physnets.entry(p.spec.physnet.to_string()).or_default();
+            if !v.iter().any(|q| q.metadata.uid == p.metadata.uid) {
+                v.push(p);
+            }
+        }
+        let mut uplinks: BTreeMap<String, (String, Vec<&ProviderNetwork>)> = BTreeMap::new();
+        for (physnet, provs) in physnets {
+            let Some(h) = nets.host_networks.iter().find(|h| {
+                h.metadata.delete_time.is_none()
+                    && h.spec.roles.contains(&TrafficRole::Provider)
+                    && h.spec.physnet.as_ref().map(|p| p.as_str()) == Some(physnet.as_str())
+            }) else {
+                tracing::warn!(%physnet, "no host network of this node reaches the physnet");
+                continue;
+            };
+            let uplink = h.spec.uplink.clone();
+            if !self.host.has_link(&uplink) {
+                tracing::warn!(%uplink, "the uplink is not there");
+                continue;
+            }
+            let addrs = self
+                .host
+                .run(IP, &["-j", "-4", "addr", "show", "dev", &uplink], None)
+                .await?;
+            if addrs.contains("\"local\"") {
+                tracing::error!(%uplink, "the uplink has an address of the host: not taken");
+                continue;
+            }
+            uplinks.insert(physnet, (uplink, provs));
+        }
+        let usable = |p: &ProviderNetwork| {
+            uplinks
+                .get(p.spec.physnet.as_str())
+                .is_some_and(|(_, v)| v.iter().any(|q| q.metadata.uid == p.metadata.uid))
+        };
+        wanted_instances.retain(|w| w.2.is_none_or(usable));
+        let egress_net = egress_net.filter(|e| usable(e.1));
+
+        // Tags: a provider network's VLAN; the others' chosen, never one in use otherwise.
+        let mut fixed: BTreeMap<Uuid, u16> = BTreeMap::new();
+        let mut segments: BTreeSet<Uuid> = BTreeSet::new();
+        for (_, provs) in uplinks.values() {
+            for p in provs {
+                match p.spec.vlan {
+                    Some(v) => {
+                        fixed.insert(p.metadata.uid, v);
+                    }
+                    None => {
+                        segments.insert(p.metadata.uid);
+                    }
+                }
+            }
+        }
+        segments.extend(&private);
+        let reserved: BTreeSet<u16> = had
+            .iter()
+            .filter(|p| !ours(p))
+            .filter_map(|p| p.tag)
+            .chain(fixed.values().copied())
+            .collect();
+        let mut seg_tags = tags(&segments, &had_tags, &reserved);
+        seg_tags.extend(fixed);
+
+        // Routers and the egress first: their legs must exist to be ports.
+        let routers: Vec<Router> = private
+            .iter()
+            .filter_map(|n| {
+                Some(Router {
+                    network: *n,
+                    cidr: *cidr_of.get(n)?,
+                    tag: *seg_tags.get(n)?,
                 })
             })
             .collect();
+        let egress = egress_net.map(|(e, p)| Egress {
+            ip: e.ip,
+            cidr: p.spec.pool.cidr,
+            gateway: p.spec.pool.gateway,
+            mtu: nets
+                .host_networks
+                .iter()
+                .find(|h| h.spec.physnet.as_ref() == Some(&p.spec.physnet))
+                .map_or(1500, |h| h.spec.mtu),
+        });
+        router::reconcile(&self.host, &routers, egress.as_ref()).await?;
+
+        let mut ports: Vec<Port> = wanted_instances
+            .into_iter()
+            .filter_map(|(name, seg, _, network, mac, ip)| {
+                Some(Port {
+                    tag: *seg_tags.get(&seg)?,
+                    name,
+                    segment: seg,
+                    role: Role::Instance { network, mac, ip },
+                })
+            })
+            .collect();
+        for r in &routers {
+            ports.push(Port {
+                name: router::router_port(r.network),
+                segment: r.network,
+                tag: r.tag,
+                role: Role::Infra,
+            });
+        }
+        if let Some((_, p)) = egress_net
+            && let Some(t) = seg_tags.get(&p.metadata.uid)
+        {
+            ports.push(Port {
+                name: router::EGRESS_PORT.into(),
+                segment: p.metadata.uid,
+                tag: *t,
+                role: Role::Infra,
+            });
+        }
+        let uplink_names: Vec<String> = uplinks.values().map(|(u, _)| u.clone()).collect();
 
         // First the flows of the ports that stay as they are, so that nothing of a port that goes
         // or changes is left for a port that gets its number. Then ports go and come (dropped by
         // default until their flows), then all flows.
-        let unchanged: Vec<Port> = ports
+        let same = |p: &Port| {
+            had.iter()
+                .any(|h| h.name == p.name && h.tag == Some(p.tag) && h.network == Some(p.segment))
+        };
+        let unchanged: Vec<Port> = ports.iter().filter(|p| same(p)).cloned().collect();
+        let kept_uplinks: Vec<String> = uplink_names
             .iter()
-            .filter(|p| {
-                had.iter().any(|h| {
-                    h.name == p.name && h.tag == Some(p.tag) && h.network == Some(p.network)
-                })
-            })
+            .filter(|u| had.iter().any(|h| &h.name == *u && h.uplink.is_some()))
             .cloned()
             .collect();
-        self.replace_flows(&unchanged).await?;
-        let wanted: BTreeMap<&str, &Port> = ports.iter().map(|p| (p.name.as_str(), p)).collect();
-        for p in had.iter().filter(|p| p.network.is_some()) {
-            if !wanted.contains_key(p.name.as_str()) {
+        self.replace_flows(&unchanged, &kept_uplinks).await?;
+        for p in had.iter().filter(ours) {
+            let wanted = ports.iter().any(|w| w.name == p.name) || uplink_names.contains(&p.name);
+            if !wanted {
                 self.vsctl(&["--if-exists", "del-port", BRIDGE, &p.name])
                     .await?;
             }
         }
-        for p in &ports {
-            let current = had.iter().find(|h| h.name == p.name);
-            if current.is_some_and(|c| c.tag == Some(p.tag) && c.network == Some(p.network)) {
-                continue;
-            }
+        for p in ports.iter().filter(|p| !same(p)) {
             let tag = format!("tag={}", p.tag);
-            let ext = format!("external_ids:{NETWORK_KEY}={}", p.network);
+            let ext = format!("external_ids:{NETWORK_KEY}={}", p.segment);
             self.vsctl(&[
                 "--may-exist",
                 "add-port",
@@ -546,14 +741,59 @@ impl<H: Host> Ovs<H> {
             ])
             .await?;
         }
+        for (physnet, (uplink, provs)) in &uplinks {
+            let mut vlans: Vec<u16> = provs
+                .iter()
+                .filter_map(|p| seg_tags.get(&p.metadata.uid).copied())
+                .collect();
+            vlans.sort_unstable();
+            let native = provs
+                .iter()
+                .find(|p| p.spec.vlan.is_none())
+                .and_then(|p| seg_tags.get(&p.metadata.uid));
+            let trunks = format!(
+                "trunks=[{}]",
+                vlans
+                    .iter()
+                    .map(u16::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            );
+            let (mode, tag) = match native {
+                Some(t) => ("vlan_mode=native-untagged".to_owned(), format!("tag={t}")),
+                None => ("vlan_mode=trunk".to_owned(), "tag=[]".to_owned()),
+            };
+            let ext = format!("external_ids:{UPLINK_KEY}={physnet}");
+            self.vsctl(&[
+                "--may-exist",
+                "add-port",
+                BRIDGE,
+                uplink,
+                "--",
+                "set",
+                "Port",
+                uplink,
+                &mode,
+                &tag,
+                &trunks,
+                &ext,
+            ])
+            .await?;
+            self.host
+                .run(IP, &["link", "set", uplink, "up"], None)
+                .await?;
+        }
 
         // Leases first, then flows: an instance gets DHCP once it can be answered.
         let mut entries = Vec::new();
         for p in &ports {
-            if let Some(l) = table.get(&p.network).and_then(|l| l.get(&p.mac)) {
+            let Role::Instance { network, mac, .. } = &p.role else {
+                continue;
+            };
+            if let Some(l) = table.get(network).and_then(|l| l.get(mac)) {
                 entries.push(PortLease {
                     tag: p.tag,
-                    mac: mac_str(p.mac),
+                    mac: mac_str(*mac),
                     lease: l.clone(),
                 });
             }
@@ -565,7 +805,7 @@ impl<H: Host> Ovs<H> {
                 .map_err(|e| format!("DHCP leases: {e}"))?;
             self.leases = Some(leases);
         }
-        self.replace_flows(&ports).await?;
+        self.replace_flows(&ports, &uplink_names).await?;
         // Out of flooding: it gets only what the flows send it. Every pass: it is the switch's
         // state, not its database's, and a restarted switch forgets it.
         self.host
@@ -574,12 +814,12 @@ impl<H: Host> Ovs<H> {
         self.dhcp_process().await
     }
 
-    async fn replace_flows(&self, ports: &[Port]) -> Result<(), String> {
+    async fn replace_flows(&self, ports: &[Port], uplinks: &[String]) -> Result<(), String> {
         self.host
             .run(
                 OFCTL,
                 &["--bundle", "replace-flows", BRIDGE, "-"],
-                Some(flows(ports).as_bytes()),
+                Some(flows(ports, uplinks).as_bytes()),
             )
             .await
             .map(|_| ())
@@ -649,12 +889,21 @@ mod tests {
     fn flow_rules() {
         let p = Port {
             name: "tgi0102030405".into(),
-            network: Uuid::now_v7(),
+            segment: Uuid::now_v7(),
             tag: 5,
-            mac: [2, 1, 2, 3, 4, 5],
-            ip: Ipv4Addr::new(10, 9, 0, 2),
+            role: Role::Instance {
+                network: Uuid::now_v7(),
+                mac: [2, 1, 2, 3, 4, 5],
+                ip: Ipv4Addr::new(10, 9, 0, 2),
+            },
         };
-        let f = flows(&[p]);
+        let router = Port {
+            name: "tgr0102030405".into(),
+            segment: Uuid::now_v7(),
+            tag: 5,
+            role: Role::Infra,
+        };
+        let f = flows(&[p, router], &["eth1".into()]);
         for want in [
             "in_port=tgi0102030405,vlan_tci=0x0000/0x1fff,dl_src=02:01:02:03:04:05,udp,tp_src=68,tp_dst=67,actions=mod_vlan_vid:5,output:tg-dhcp",
             "in_port=tgi0102030405,udp,tp_src=67,actions=drop",
@@ -665,6 +914,8 @@ mod tests {
             "in_port=tg-dhcp,dl_vlan=5,dl_dst=02:01:02:03:04:05,udp,tp_src=67,tp_dst=68,actions=strip_vlan,output:tgi0102030405",
             "priority=100,in_port=tg-dhcp,actions=drop",
             "priority=0,actions=drop",
+            "priority=50,in_port=tgr0102030405,actions=NORMAL",
+            "priority=50,in_port=eth1,actions=NORMAL",
         ] {
             assert!(f.contains(want), "{want}\n{f}");
         }
@@ -674,19 +925,24 @@ mod tests {
     fn ports_from_ovs() {
         let u = Uuid::now_v7();
         let json = format!(
-            r#"{{"data":[["br-int",["set",[]],["map",[]]],["tgi0102030405",5,["map",[["{NETWORK_KEY}","{u}"]]]],["eth1",["set",[]],["map",[["other","x"]]]]],"headings":["name","tag","external_ids"]}}"#
+            r#"{{"data":[["br-int",["set",[]],["map",[]]],["tgi0102030405",5,["map",[["{NETWORK_KEY}","{u}"]]]],["eth1",["set",[]],["map",[["{UPLINK_KEY}","physnet1"]]]],["eth2",["set",[]],["map",[["other","x"]]]]],"headings":["name","tag","external_ids"]}}"#
         );
         let p = parse_ports(&json).unwrap();
-        assert_eq!(p.len(), 3);
+        assert_eq!(p.len(), 4);
         assert_eq!(p[0].tag, None);
         assert_eq!(
             p[1],
             OvsPort {
                 name: "tgi0102030405".into(),
                 tag: Some(5),
-                network: Some(u)
+                network: Some(u),
+                uplink: None,
             }
         );
-        assert_eq!(p[2].network, None);
+        assert_eq!(p[2].uplink.as_deref(), Some("physnet1"));
+        assert_eq!(
+            (p[3].network.is_none(), p[3].uplink.is_none()),
+            (true, true)
+        );
     }
 }
