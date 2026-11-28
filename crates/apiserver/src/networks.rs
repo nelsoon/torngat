@@ -268,13 +268,28 @@ pub async fn create_network(
     let n = name("network", &query(q)?.network_id)?;
     let input = body(b)?;
     input.spec.validate()?;
-    if let NetworkSpec::Provider { network } = &input.spec {
-        let pn: Option<ProviderNetwork> =
-            exists(&st, &PROVIDER_NETWORKS, &Scope::Platform, network).await?;
-        if !pn.is_some_and(|p| p.spec.tenants) {
-            return Err(invalid(format!(
-                "there is no provider network {network} open to projects"
-            )));
+    match &input.spec {
+        NetworkSpec::Provider { network } => {
+            let pn: Option<ProviderNetwork> =
+                exists(&st, &PROVIDER_NETWORKS, &Scope::Platform, network).await?;
+            if !pn.is_some_and(|p| p.spec.tenants) {
+                return Err(invalid(format!(
+                    "there is no provider network {network} open to projects"
+                )));
+            }
+        }
+        // It goes out by an egress network: its own range would hide those addresses (the name
+        // servers among them). Checked when it is made, as a router checks its subnets; an egress
+        // network added later is not refused for networks that already exist.
+        NetworkSpec::Private { cidr } => {
+            let hides = |p: &ProviderNetwork| {
+                p.spec.egress && p.metadata.delete_time.is_none() && p.spec.pool.cidr.overlaps(cidr)
+            };
+            if any(&st, &PROVIDER_NETWORKS.prefix(&Scope::Platform)?, hides).await? {
+                return Err(invalid(
+                    "the addresses overlap those of a provider network private networks go out by",
+                ));
+            }
         }
     }
     NETWORKS.create(&st, scope, n, Uuid::now_v7(), input).await

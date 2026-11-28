@@ -35,6 +35,9 @@ POST /v1/platform/providerNetworks?provider_network_id=public
 - `tenants`: projects may put instances on it (with a network of theirs naming it). **There is no inbound firewall yet**:
   instances on it are reachable, and filter themselves.
 - `egress`: the nodes' NAT for private networks goes out by it.
+  A project cannot make a private network overlapping an egress provider network's range (those addresses, its name
+  servers among them, would be out of reach). Networks that exist when you mark a provider network `egress` are not
+  checked: pick a range projects do not use.
 - `dns`: up to 3 name servers, given by DHCP to instances on it, and to instances on private networks that go out by it
   (the first egress provider network by name). Can change.
 - Two provider networks on the same physnet and VLAN cannot have overlapping addresses. Networks cannot be in 0/8, loopback, link-local, multicast or 240/4.

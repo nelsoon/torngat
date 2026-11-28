@@ -135,7 +135,8 @@ POST /v1/orgs/acme/projects/web/networks?network_id=wan
 ```
 
 - A **private** network is the project's own: its addresses, out to the internet through the node's NAT, and nothing
-  comes in. Its first address is its router's. From /29 to /20, IPv4.
+  comes in. Its first address is its router's. From /29 to /20, IPv4. It cannot overlap the addresses of a provider
+  network the NAT may go out by (they would be out of reach).
 - A **provider** network gives the instance an address of a network outside the platform, chosen by the operator
   (`GET /v1/platform/providerNetworks` lists them). **Nothing filters what comes in**: the guest's own firewall must.
 - An instance's `spec.interfaces: [{"network": "lan"}, ...]` (at most 8, each on a different network) gives it an
