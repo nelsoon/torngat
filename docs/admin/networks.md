@@ -70,5 +70,12 @@ Each node runs Open vSwitch with one bridge, `br-int`, that only the agent's flo
   servers is let through in it (the gateway is a next hop, not a destination): the other nodes may be there. IPv6 is dropped. Without an egress provider network, private networks have no way out.
 - `ip netns`, `ip netns exec tg-egress nft list ruleset` show routers and NAT.
 
+**Keep tenants out of your internal networks by network design.** The egress namespace only has a leg on the egress
+provider network: private networks reach what its gateway routes to, and nothing else. So the provider network's
+gateway must not route to your management, platform or storage networks. Give provider networks their own VLAN and
+range, and filter them upstream as you would any outside network. The blocking of the host's own networks above is a
+safety net for a provider network set up on one of them, not a firewall. Services tenants should reach on internal
+networks go through a proxy.
+
 Private networks stay on their node until the tenant overlay: instances on one private network but on different nodes do
 not reach each other.
