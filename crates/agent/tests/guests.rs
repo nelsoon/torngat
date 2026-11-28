@@ -104,7 +104,7 @@ runcmd:
       p=fail; ping -c 1 -W 3 "$g" >/dev/null 2>&1 && p=ok
       h=$(curl -sS -m 20 -o /dev/null -w '%{http_code}' http://deb.debian.org/debian/ 2>/dev/null || echo fail)
       k=$(grep -c '^ssh-ed25519 ' /home/debian/.ssh/authorized_keys 2>/dev/null || echo 0)
-      x=$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H 'X-Forwarded-For: 192.0.2.9' http://169.254.169.254/nocloud/meta-data)
+      x=$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H 'X-Forwarded-For: 192.0.2.9' http://169.254.169.254/openstack/latest/meta_data.json)
       echo "TGNET addr=$a gw=$g ping=$p http=$h keys=$k host=$(hostname) proxied=$x" >/dev/ttyS0
 "#;
 

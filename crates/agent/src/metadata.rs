@@ -1,7 +1,11 @@
-//! The node's metadata service (DESIGN §29.19, M1.5b): what a guest gets at its first boot, by
-//! cloud-init's NoCloud network source. The same service is to give workload identity later.
+//! The node's metadata service (DESIGN §29.19, M1.5b): what a guest gets at its first boot. The
+//! same service is to give workload identity later.
 //!
-//! - Guests ask `169.254.169.254:80` (SMBIOS tells cloud-init where: [`SMBIOS`]). The flows of each
+//! - It speaks the OpenStack metadata format, for compatibility only: it is the one open format
+//!   that guest agents read from a plain HTTP service without a vendor's own identifiers: cloud-init
+//!   (Linux, BSD), cloudbase-init (Windows), Ignition and others. Other clouds that are not
+//!   OpenStack do the same. cloud-init uses it only when SMBIOS says so ([`SMBIOS`]).
+//! - Guests ask `169.254.169.254:80`. The flows of each
 //!   instance port send that traffic to the namespace `tg-meta`, with the port's own source
 //!   address in 169.254.192.0/18 instead of the guest's ([`client`]); the reverse flow puts the
 //!   guest's back. The server knows the caller by that address only: the port's flows let out
@@ -9,9 +13,9 @@
 //!   guest addresses never meet.
 //! - One process per node, `torngat-meta.service`, user `torngat-meta`, in that namespace and
 //!   sandboxed ([`confinement`]). It reads the table the agent writes ([`Table`]: an entry per
-//!   client address) and answers `GET /nocloud/{meta-data,user-data,vendor-data}`. User data is
-//!   served as the tenant gave it; meta-data is made by a serializer (JSON, which cloud-init reads
-//!   as YAML). Requests that came through a proxy (`X-Forwarded-For`) are refused, as GCP does.
+//!   client address) and answers `GET /openstack/{VERSION}/{meta_data.json,user_data,...}`. User
+//!   data is served as the tenant gave it; the rest is made by a serializer. Requests that came
+//!   through a proxy (`X-Forwarded-For`) are refused, as GCP does.
 //! - The namespace only takes TCP to port 80 from client addresses, and sends only replies.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -50,9 +54,18 @@ const NEXT_HOP_MAC: [u8; 6] = [0x02, 0x74, 0x6d, 0x65, 0x74, 0x62];
 const CLIENTS: &str = "169.254.192.0/18";
 /// Client addresses a node has: one per instance port.
 pub const MAX_CLIENTS: u16 = 16382;
-/// What QEMU puts in the guest's SMBIOS system serial number: where cloud-init's NoCloud source
-/// reads.
-pub const SMBIOS: &str = "type=1,serial=ds=nocloud;s=http://169.254.169.254/nocloud/";
+/// What QEMU puts in the guest's SMBIOS: our own names, and the chassis asset tag that has
+/// cloud-init read the OpenStack metadata format (it does not on plain x86 QEMU otherwise). That
+/// tag is a compatibility marker only, as on other clouds speaking this format; the product stays
+/// ours.
+pub const SMBIOS: &[&str] = &[
+    "type=1,manufacturer=Torngat,product=Torngat Compute",
+    "type=3,manufacturer=Torngat,asset=OpenStack Nova",
+];
+
+/// The metadata format versions served (all the same), newest first: guests take the newest
+/// they know, or `latest`.
+const VERSIONS: &[&str] = &["2018-08-27", "latest"];
 
 /// The source address the service sees for client `i` (0 ≤ i < [`MAX_CLIENTS`]).
 pub fn client(i: u16) -> Ipv4Addr {
@@ -382,6 +395,15 @@ fn text(status: StatusCode, body: impl Into<Bytes>) -> Response<Full<Bytes>> {
     r
 }
 
+fn json(v: serde_json::Value) -> Response<Full<Bytes>> {
+    let mut r = text(StatusCode::OK, v.to_string());
+    r.headers_mut().insert(
+        hyper::header::CONTENT_TYPE,
+        hyper::header::HeaderValue::from_static("application/json"),
+    );
+    r
+}
+
 /// The answer to `req` from client address `peer`.
 pub fn answer<B>(table: &Table, peer: Ipv4Addr, req: &Request<B>) -> Response<Full<Bytes>> {
     if req.method() != Method::GET {
@@ -394,17 +416,42 @@ pub fn answer<B>(table: &Table, peer: Ipv4Addr, req: &Request<B>) -> Response<Fu
     let Some(e) = table.get(&peer) else {
         return text(StatusCode::NOT_FOUND, "");
     };
-    match req.uri().path() {
-        "/nocloud/meta-data" => {
+    let path = req.uri().path();
+    if path == "/openstack" || path == "/openstack/" {
+        return text(StatusCode::OK, VERSIONS.join("\n"));
+    }
+    let Some((version, file)) = path
+        .strip_prefix("/openstack/")
+        .and_then(|p| p.split_once('/'))
+    else {
+        return text(StatusCode::NOT_FOUND, "");
+    };
+    if !VERSIONS.contains(&version) {
+        return text(StatusCode::NOT_FOUND, "");
+    }
+    match file {
+        "meta_data.json" => {
+            let keys: serde_json::Map<String, serde_json::Value> = e
+                .public_keys
+                .iter()
+                .enumerate()
+                .map(|(i, k)| (format!("key{i}"), k.clone().into()))
+                .collect();
             let m = serde_json::json!({
-                "instance-id": e.instance_id.to_string(),
-                "local-hostname": e.hostname,
-                "public-keys": e.public_keys,
+                "uuid": e.instance_id.to_string(),
+                "name": e.hostname,
+                "hostname": e.hostname,
+                "launch_index": 0,
+                "public_keys": keys,
             });
-            text(StatusCode::OK, m.to_string())
+            json(m)
         }
-        "/nocloud/user-data" => text(StatusCode::OK, e.user_data.clone().unwrap_or_default()),
-        "/nocloud/vendor-data" => text(StatusCode::OK, ""),
+        // None: not found, as cloud-init and cloudbase-init expect.
+        "user_data" => match &e.user_data {
+            Some(u) => text(StatusCode::OK, u.clone()),
+            None => text(StatusCode::NOT_FOUND, ""),
+        },
+        "vendor_data.json" | "vendor_data2.json" => json(serde_json::json!({})),
         _ => text(StatusCode::NOT_FOUND, ""),
     }
 }
@@ -541,25 +588,47 @@ mod tests {
             let b = futures_executor(r.into_body().collect());
             String::from_utf8(b.unwrap().to_bytes().to_vec()).unwrap()
         };
-        let r = answer(&table, peer, &get("/nocloud/meta-data"));
-        assert_eq!(r.status(), StatusCode::OK);
-        let m: serde_json::Value = serde_json::from_str(&body(r)).unwrap();
-        assert_eq!(m["local-hostname"], "vm-1");
-        assert_eq!(m["public-keys"][0], "ssh-ed25519 AAAA x: y #z");
         assert_eq!(
-            body(answer(&table, peer, &get("/nocloud/user-data"))),
+            body(answer(&table, peer, &get("/openstack/"))),
+            "2018-08-27\nlatest"
+        );
+        for v in ["latest", "2018-08-27"] {
+            let r = answer(&table, peer, &get(&format!("/openstack/{v}/meta_data.json")));
+            assert_eq!(r.status(), StatusCode::OK);
+            let m: serde_json::Value = serde_json::from_str(&body(r)).unwrap();
+            assert_eq!(m["uuid"], Uuid::nil().to_string());
+            assert_eq!(m["hostname"], "vm-1");
+            assert_eq!(m["public_keys"]["key0"], "ssh-ed25519 AAAA x: y #z");
+        }
+        assert_eq!(
+            body(answer(&table, peer, &get("/openstack/latest/user_data"))),
             "#cloud-config\n"
         );
-        // Another address, another path, a proxied request, another method: nothing.
         assert_eq!(
-            answer(&table, client(5), &get("/nocloud/meta-data")).status(),
+            body(answer(&table, peer, &get("/openstack/latest/vendor_data2.json"))),
+            "{}"
+        );
+        // No user data: not found.
+        let mut none = table.clone();
+        none.get_mut(&peer).unwrap().user_data = None;
+        assert_eq!(
+            answer(&none, peer, &get("/openstack/latest/user_data")).status(),
             StatusCode::NOT_FOUND
         );
-        assert_eq!(
-            answer(&table, peer, &get("/latest/meta-data")).status(),
-            StatusCode::NOT_FOUND
-        );
-        let mut proxied = get("/nocloud/user-data");
+        // Another address, version or path, a proxied request, another method: nothing.
+        for (who, path) in [
+            (client(5), "/openstack/latest/meta_data.json"),
+            (peer, "/openstack/2012-08-10/meta_data.json"),
+            (peer, "/openstack/latest/../latest/meta_data.json"),
+            (peer, "/latest/meta-data"),
+        ] {
+            assert_eq!(
+                answer(&table, who, &get(path)).status(),
+                StatusCode::NOT_FOUND,
+                "{path}"
+            );
+        }
+        let mut proxied = get("/openstack/latest/user_data");
         proxied
             .headers_mut()
             .insert("x-forwarded-for", "10.0.0.1".parse().unwrap());
@@ -567,7 +636,7 @@ mod tests {
             answer(&table, peer, &proxied).status(),
             StatusCode::FORBIDDEN
         );
-        let put = Request::put("/nocloud/user-data").body(()).unwrap();
+        let put = Request::put("/openstack/latest/user_data").body(()).unwrap();
         assert_eq!(
             answer(&table, peer, &put).status(),
             StatusCode::METHOD_NOT_ALLOWED
