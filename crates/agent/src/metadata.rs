@@ -25,6 +25,8 @@ use hyper::body::Bytes;
 use hyper::{Method, Request, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use tonic::transport::Channel;
+
+use crate::net::mac_str;
 use torngat_api::compute::Instance;
 use torngat_proto::v1::GuestConfig;
 use torngat_proto::v1::control_client::ControlClient;
@@ -81,18 +83,8 @@ pub fn clients(had: &BTreeMap<String, u16>, ports: &[String]) -> BTreeMap<String
     out
 }
 
-pub(crate) fn mac_str(m: [u8; 6]) -> String {
-    m.iter()
-        .map(|b| format!("{b:02x}"))
-        .collect::<Vec<_>>()
-        .join(":")
-}
-
 fn mac_hex(m: [u8; 6]) -> String {
-    format!(
-        "0x{}",
-        m.iter().map(|b| format!("{b:02x}")).collect::<String>()
-    )
+    format!("0x{}", mac_str(m).replace(':', ""))
 }
 
 /// The flows of instance port `port` (the guest's `mac` and `ip`) for the service, as client
@@ -287,7 +279,7 @@ impl Guests {
             if self
                 .0
                 .get(&i.metadata.uid)
-                .is_some_and(|(g, _)| *g == generation)
+                .is_some_and(|(g, _)| *g >= generation)
             {
                 continue;
             }
@@ -301,8 +293,10 @@ impl Guests {
                 uid: i.metadata.uid.to_string(),
             };
             match client.get_guest_config(req).await {
+                // Under the generation it was read at, which may be newer than the list's.
                 Ok(r) => {
-                    self.0.insert(i.metadata.uid, (generation, r.into_inner()));
+                    let r = r.into_inner();
+                    self.0.insert(i.metadata.uid, (r.generation, r));
                 }
                 Err(e) => {
                     tracing::warn!(instance = %i.metadata.uid, error = %e.message(),
@@ -353,19 +347,24 @@ pub fn confinement() -> Vec<String> {
     p
 }
 
-/// Connections served at once, and how long one may take.
+/// Connections served at once, from one guest at once, and how long one may take.
 const MAX_CONNECTIONS: usize = 256;
+const MAX_PER_CLIENT: usize = 8;
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The table as last read, and the file's modification time then.
-type Loaded = Arc<Mutex<(Option<SystemTime>, Table)>>;
+/// The table as last read, and the file's inode and modification time then (each write is a new
+/// file, renamed over the old one).
+type Loaded = Arc<Mutex<(Option<(u64, SystemTime)>, Arc<Table>)>>;
 
-fn load(path: &Path, loaded: &Loaded) -> Table {
-    let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+fn load(path: &Path, loaded: &Loaded) -> Arc<Table> {
+    use std::os::unix::fs::MetadataExt;
+    let modified = std::fs::metadata(path)
+        .and_then(|m| Ok((m.ino(), m.modified()?)))
+        .ok();
     let mut l = loaded.lock().unwrap_or_else(PoisonError::into_inner);
     if modified.is_some() && l.0 != modified {
         match std::fs::read(path).map(|b| serde_json::from_slice::<Table>(&b)) {
-            Ok(Ok(t)) => *l = (modified, t),
+            Ok(Ok(t)) => *l = (modified, Arc::new(t)),
             Ok(Err(e)) => tracing::warn!(error = %e, "unreadable metadata table"),
             Err(e) => tracing::warn!(error = %e, "cannot read the metadata table"),
         }
@@ -410,18 +409,61 @@ pub fn answer<B>(table: &Table, peer: Ipv4Addr, req: &Request<B>) -> Response<Fu
     }
 }
 
-/// Serves the table at `table` on `listen` until it fails.
+/// Connections open per client address.
+type Open = Arc<Mutex<BTreeMap<Ipv4Addr, usize>>>;
+
+/// One open connection of a client, counted until dropped.
+struct Counted(Open, Ipv4Addr);
+
+impl Counted {
+    /// None if the client has its share open already.
+    fn new(open: &Open, peer: Ipv4Addr) -> Option<Self> {
+        let mut o = open.lock().unwrap_or_else(PoisonError::into_inner);
+        let n = o.entry(peer).or_default();
+        if *n >= MAX_PER_CLIENT {
+            return None;
+        }
+        *n += 1;
+        Some(Self(open.clone(), peer))
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        let mut o = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(n) = o.get_mut(&self.1) {
+            *n -= 1;
+            if *n == 0 {
+                o.remove(&self.1);
+            }
+        }
+    }
+}
+
+/// Serves the table at `table` on `listen` until it cannot listen.
 pub async fn serve(listen: SocketAddr, table: &Path) -> std::io::Result<()> {
     let listener = tokio::net::TcpListener::bind(listen).await?;
     let loaded: Loaded = Arc::default();
     let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
+    let open = Open::default();
     let path = Arc::new(table.to_owned());
     loop {
-        let (stream, peer) = listener.accept().await?;
+        let (stream, peer) = match listener.accept().await {
+            Ok(a) => a,
+            // Out of descriptors, a connection reset before it was taken: go on.
+            Err(e) => {
+                tracing::warn!(error = %e, "cannot accept a connection");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
         let std::net::IpAddr::V4(peer) = peer.ip() else {
             continue;
         };
-        // Busy: the guest asks again.
+        // Busy, or this guest has its share: it asks again. One guest cannot hold them all.
+        let Some(counted) = Counted::new(&open, peer) else {
+            continue;
+        };
         let Ok(slot) = slots.clone().try_acquire_owned() else {
             continue;
         };
@@ -437,7 +479,7 @@ pub async fn serve(listen: SocketAddr, table: &Path) -> std::io::Result<()> {
                 .max_buf_size(16 * 1024)
                 .serve_connection(hyper_util::rt::TokioIo::new(stream), service);
             let _ = tokio::time::timeout(CONNECTION_TIMEOUT, conn).await;
-            drop(slot);
+            drop((slot, counted));
         });
     }
 }
@@ -446,6 +488,20 @@ pub async fn serve(listen: SocketAddr, table: &Path) -> std::io::Result<()> {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn connections_per_client() {
+        let open = Open::default();
+        let (a, b) = (client(0), client(1));
+        let held: Vec<_> = (0..MAX_PER_CLIENT)
+            .map(|_| Counted::new(&open, a).unwrap())
+            .collect();
+        assert!(Counted::new(&open, a).is_none());
+        assert!(Counted::new(&open, b).is_some());
+        drop(held);
+        assert!(Counted::new(&open, a).is_some());
+        assert!(open.lock().unwrap().is_empty());
+    }
 
     #[test]
     fn client_addresses() {

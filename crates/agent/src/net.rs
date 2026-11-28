@@ -90,7 +90,7 @@ pub struct Port {
     pub role: Role,
 }
 
-fn mac_str(m: [u8; 6]) -> String {
+pub(crate) fn mac_str(m: [u8; 6]) -> String {
     m.iter()
         .map(|b| format!("{b:02x}"))
         .collect::<Vec<_>>()
@@ -290,6 +290,47 @@ fn group_id(name: &str) -> std::io::Result<u32> {
         .ok_or_else(|| std::io::Error::other(format!("no group {name}")))
 }
 
+/// Writes `bytes` to `path` atomically, in its own directory (one level, made with `dir_mode`),
+/// as a file with `file_mode`; both owned by root and group `gid` when given. The file is made
+/// private before anything is in it.
+fn write_atomic(
+    path: &std::path::Path,
+    bytes: &[u8],
+    dir_mode: u32,
+    file_mode: u32,
+    gid: Option<u32>,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let dir = path.parent().unwrap_or(std::path::Path::new("/"));
+    // One level: everything above it must already let the reader through.
+    if let Err(e) = std::fs::create_dir(dir)
+        && e.kind() != std::io::ErrorKind::AlreadyExists
+    {
+        return Err(e);
+    }
+    if gid.is_some() {
+        std::os::unix::fs::chown(dir, Some(0), gid)?;
+    }
+    // Whatever the agent's umask.
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(dir_mode))?;
+    let tmp = path.with_extension("tmp");
+    let _ = std::fs::remove_file(&tmp);
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        if gid.is_some() {
+            std::os::unix::fs::fchown(&f, Some(0), gid)?;
+        }
+        f.set_permissions(std::fs::Permissions::from_mode(file_mode))?;
+        f.write_all(bytes)?;
+    }
+    std::fs::rename(tmp, path)
+}
+
 impl Host for System {
     async fn run(&self, prog: &str, args: &[&str], stdin: Option<&[u8]>) -> Result<String, String> {
         use tokio::io::AsyncWriteExt;
@@ -335,21 +376,8 @@ impl Host for System {
     }
 
     fn write_leases(&self, leases: &[u8]) -> std::io::Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = self.leases.parent().unwrap_or(std::path::Path::new("/"));
-        // One level: everything above it must already let the DHCP user through.
-        if let Err(e) = std::fs::create_dir(dir)
-            && e.kind() != std::io::ErrorKind::AlreadyExists
-        {
-            return Err(e);
-        }
-        // Whatever the agent's umask: the DHCP process's user must get in.
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755))?;
-        let tmp = self.leases.with_extension("tmp");
-        std::fs::write(&tmp, leases)?;
         // Read by the DHCP process's user: addresses and MACs, nothing secret to the node.
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644))?;
-        std::fs::rename(tmp, &self.leases)
+        write_atomic(&self.leases, leases, 0o755, 0o644, None)
     }
 
     fn leases_path(&self) -> &std::path::Path {
@@ -357,33 +385,9 @@ impl Host for System {
     }
 
     fn write_metadata(&self, table: &[u8]) -> std::io::Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-        let gid = group_id(metadata::META_USER)?;
-        let dir = self.metadata.parent().unwrap_or(std::path::Path::new("/"));
-        if let Err(e) = std::fs::create_dir(dir)
-            && e.kind() != std::io::ErrorKind::AlreadyExists
-        {
-            return Err(e);
-        }
         // User data may be sensitive: root and the metadata process's group only.
-        std::os::unix::fs::chown(dir, Some(0), Some(gid))?;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o750))?;
-        let tmp = self.metadata.with_extension("tmp");
-        // Made private before anything is in it.
-        let _ = std::fs::remove_file(&tmp);
-        {
-            use std::io::Write;
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&tmp)?;
-            std::os::unix::fs::fchown(&f, Some(0), Some(gid))?;
-            f.set_permissions(std::fs::Permissions::from_mode(0o640))?;
-            f.write_all(table)?;
-        }
-        std::fs::rename(tmp, &self.metadata)
+        let gid = group_id(metadata::META_USER)?;
+        write_atomic(&self.metadata, table, 0o750, 0o640, Some(gid))
     }
 
     fn metadata_path(&self) -> &std::path::Path {
@@ -426,6 +430,8 @@ pub struct Ovs<H> {
     /// The last metadata table written, and whether this agent started the metadata process.
     meta: Option<Vec<u8>>,
     meta_started: bool,
+    /// The metadata namespace and port are set up (again after an error).
+    meta_ready: bool,
 }
 
 impl<H: Host> Ovs<H> {
@@ -438,6 +444,7 @@ impl<H: Host> Ovs<H> {
             dhcp_started: false,
             meta: None,
             meta_started: false,
+            meta_ready: false,
         }
     }
 
@@ -816,19 +823,31 @@ impl<H: Host> Ovs<H> {
             tracing::warn!(error = %e, "routers not set up");
         }
 
-        // The metadata service: its namespace, then its port. Without it guests get no metadata,
-        // and the rest is set anyway.
-        let meta = match metadata::reconcile_ns(&self.host).await {
-            Ok(()) => {
-                self.vsctl(&["--may-exist", "add-port", BRIDGE, metadata::META_PORT])
-                    .await?;
-                true
+        // The metadata service: its namespace, then its port; again if the port is gone. Without
+        // it guests get no metadata, and the rest is set anyway.
+        if !had.iter().any(|p| p.name == metadata::META_PORT)
+            || !self.host.has_link(metadata::META_PORT)
+        {
+            self.meta_ready = false;
+        }
+        if !self.meta_ready {
+            let set = match metadata::reconcile_ns(&self.host).await {
+                Ok(()) => self
+                    .vsctl(&["--may-exist", "add-port", BRIDGE, metadata::META_PORT])
+                    .await
+                    .map(drop),
+                Err(e) => Err(e),
+            };
+            match set {
+                Ok(()) => self.meta_ready = true,
+                Err(e) => tracing::warn!(error = %e, "metadata service not set up"),
             }
-            Err(e) => {
-                tracing::warn!(error = %e, "metadata service not set up");
-                false
-            }
-        };
+        }
+        let meta = self.meta_ready;
+        if !meta {
+            // Not written this pass: what is on disk then is not known to match the ports.
+            self.meta = None;
+        }
         let had_clients: BTreeMap<String, u16> = had
             .iter()
             .filter_map(|p| Some((p.name.clone(), p.meta?)))
@@ -911,8 +930,15 @@ impl<H: Host> Ovs<H> {
             .filter(|u| had.iter().any(|h| &h.name == *u && h.uplink.is_some()))
             .cloned()
             .collect();
-        self.replace_flows(&unchanged, &kept_uplinks, &local_macs, meta)
-            .await?;
+        // Their metadata flows only with the table on disk known to be the last one written: a port
+        // added in a pass whose table was not written is "unchanged" now.
+        self.replace_flows(
+            &unchanged,
+            &kept_uplinks,
+            &local_macs,
+            meta && self.meta.is_some(),
+        )
+        .await?;
         for p in had.iter().filter(ours) {
             let wanted = ports.iter().any(|w| w.name == p.name) || uplink_names.contains(&p.name);
             if !wanted {
@@ -1013,32 +1039,63 @@ impl<H: Host> Ovs<H> {
                 .map_err(|e| format!("DHCP leases: {e}"))?;
             self.leases = Some(leases);
         }
+        // The table before the flows of new or renumbered ports: a client number freed by a removed
+        // instance must not reach that instance's entry. Unchanged ports kept their numbers.
+        // Not written: no metadata flows at all (the old table must not answer new ports), and
+        // the rest is set anyway.
+        let written = if meta {
+            self.write_table(&meta_table)
+        } else {
+            Ok(())
+        };
+        let meta = meta && written.is_ok();
         self.replace_flows(&ports, &uplink_names, &local_macs, meta)
             .await?;
         // Out of flooding: it gets only what the flows send it. Every pass: it is the switch's
-        // state, not its database's, and a restarted switch forgets it.
-        self.host
-            .run(OFCTL, &["mod-port", BRIDGE, DHCP_PORT, "no-flood"], None)
-            .await?;
-        self.dhcp_process().await?;
-        if !meta {
-            return Ok(());
+        // state, not its database's, and a restarted switch forgets it. Each service whatever
+        // happens to the other.
+        let dhcp = match self.no_flood(DHCP_PORT).await {
+            Ok(()) => self.dhcp_process().await,
+            Err(e) => Err(e),
+        };
+        let meta = if meta {
+            match self.no_flood(metadata::META_PORT).await {
+                Ok(()) => self.meta_process().await,
+                Err(e) => Err(e),
+            }
+        } else {
+            Ok(())
+        };
+        let errors: Vec<String> = [written, dhcp, meta]
+            .into_iter()
+            .filter_map(Result::err)
+            .collect();
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
         }
-        self.host
-            .run(
-                OFCTL,
-                &["mod-port", BRIDGE, metadata::META_PORT, "no-flood"],
-                None,
-            )
-            .await?;
-        let table = serde_json::to_vec(&meta_table).map_err(|e| e.to_string())?;
+    }
+
+    /// Writes the metadata table if it changed.
+    fn write_table(&mut self, table: &metadata::Table) -> Result<(), String> {
+        let table = serde_json::to_vec(table).map_err(|e| e.to_string())?;
         if self.meta.as_ref() != Some(&table) {
+            // Failed: what is on disk is not known any more.
+            self.meta = None;
             self.host
                 .write_metadata(&table)
                 .map_err(|e| format!("metadata table: {e}"))?;
             self.meta = Some(table);
         }
-        self.meta_process().await
+        Ok(())
+    }
+
+    async fn no_flood(&self, port: &str) -> Result<(), String> {
+        self.host
+            .run(OFCTL, &["mod-port", BRIDGE, port, "no-flood"], None)
+            .await
+            .map(drop)
     }
 
     async fn replace_flows(
@@ -1136,6 +1193,7 @@ impl<H: Host> Network for Ovs<H> {
             tracing::warn!(error = %e, "networks not set up");
             // Set again on the next pass.
             self.based = false;
+            self.meta_ready = false;
             self.leases = None;
             self.meta = None;
         }

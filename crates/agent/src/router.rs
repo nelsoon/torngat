@@ -352,11 +352,7 @@ pub async fn reconcile(
         host.run(IP, &["link", "set", EGRESS_PORT, "mtu", &mtu, "up"], None)
             .await?;
         let addr = format!("{}/{}", e.ip, e.cidr.prefix);
-        let mac = egress_mac(e.ip)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<Vec<_>>()
-            .join(":");
+        let mac = crate::net::mac_str(egress_mac(e.ip));
         let gw = e.gateway.to_string();
         host.run(
             IP,

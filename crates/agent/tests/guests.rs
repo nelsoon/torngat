@@ -334,8 +334,9 @@ async fn guests_reach_the_internet() {
         !Path::new("/sys/class/net").join(&kept).exists(),
         "persistent tap {kept} left"
     );
-    let _ = sh(&format!("systemctl stop {units}"));
     ovs.reconcile(&[], &nets, &Guests::default()).await.unwrap();
+    // After the reconcile, which keeps the node's services running.
+    let _ = sh(&format!("systemctl stop {units}"));
     for i in [&a, &d] {
         let port = net::port_name(i.metadata.uid, 0);
         assert!(
