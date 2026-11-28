@@ -146,4 +146,4 @@ POST /v1/orgs/acme/projects/web/networks?network_id=wan
 - The guest gets its address by DHCP: the address in `status.interfaces`, the gateway, the name servers and the MTU.
   Only that address works on the interface.
 - In this version a private network stays on its node: instances on it but on different nodes do not reach each other.
-- Pre-alpha: nodes do not connect interfaces yet.
+- Interfaces are virtio network cards (`virtio-net` drivers, in every common Linux distribution).

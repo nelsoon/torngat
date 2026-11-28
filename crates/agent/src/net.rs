@@ -42,7 +42,7 @@ const NETWORK_KEY: &str = "torngat-network";
 const UPLINK_KEY: &str = "torngat-uplink";
 const VSCTL: &str = "/usr/bin/ovs-vsctl";
 const OFCTL: &str = "/usr/bin/ovs-ofctl";
-const IP: &str = "/usr/sbin/ip";
+pub(crate) const IP: &str = "/usr/sbin/ip";
 const SYSCTL: &str = "/usr/sbin/sysctl";
 /// How long a command may take.
 const COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
