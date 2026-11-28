@@ -127,6 +127,14 @@ enum Cmd {
         #[arg(long)]
         leases: PathBuf,
     },
+    /// Internal: the node's metadata service for guests, run by the agent in its sandbox.
+    MetadataServer {
+        #[arg(long)]
+        listen: SocketAddr,
+        /// The table the agent writes.
+        #[arg(long)]
+        table: PathBuf,
+    },
     /// Print this machine's TPM endorsement key pin (for `ek_sha256` on a join token).
     TpmPin {
         #[arg(long, default_value = DEFAULT_TCTI)]
@@ -787,6 +795,9 @@ async fn main_async() -> Res<()> {
             backup::restore(data, backup, tpm_device).await
         }
         Cmd::DhcpServer { tap, leases } => Ok(torngat_agent::dhcp::serve(&tap, &leases).await?),
+        Cmd::MetadataServer { listen, table } => {
+            Ok(torngat_agent::metadata::serve(listen, &table).await?)
+        }
         Cmd::TpmPin { tpm_device } => {
             println!("{}", node_key::ek_pin(&tpm_device)?);
             Ok(())

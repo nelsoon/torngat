@@ -590,6 +590,11 @@ pub fn args(inst: &Instance, cfg: &QemuConfig) -> Vec<String> {
             i + 1
         ));
     }
+    // Where cloud-init finds its configuration: the node's metadata service.
+    if !inst.spec.interfaces.is_empty() {
+        args.push("-smbios".into());
+        args.push(crate::metadata::SMBIOS.into());
+    }
     for i in 0..inst.spec.interfaces.len() {
         args.push("-device".into());
         args.push(format!(

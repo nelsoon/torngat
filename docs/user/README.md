@@ -86,7 +86,9 @@ To stop it, read its `metadata.etag`, then send a `PATCH`:
 - Both can be changed at any time, running or stopped, but cloud-init reads them once, at the instance's first boot:
   after that, changing them does not change the guest.
 - `user_data` is part of the instance: whoever can read the instance can read it. Do not put secrets in it.
-- Pre-alpha: nodes do not serve them to guests yet (the metadata service comes next).
+- The guest gets them from its node's metadata service, at `http://169.254.169.254/nocloud/` (cloud-init's NoCloud
+  source; QEMU tells it where through SMBIOS). It also gets its instance's `uid` as instance-id and its name as
+  hostname. Each instance gets only its own; a request that came through a proxy (`X-Forwarded-For`) is refused.
 
 ## Volumes
 

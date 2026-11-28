@@ -1,14 +1,18 @@
 //! Real guests on real networks: Debian cloud images booted by the QEMU runtime, with their
 //! interfaces on the Open vSwitch datapath. One guest is on a private network and goes out by the
-//! node's NAT, the other is on the provider network directly. Each gets its address by DHCP,
-//! reaches its gateway and fetches a page from the internet by name.
+//! node's NAT, the other is on the provider network directly. Each gets its address by DHCP and
+//! its SSH key, hostname and user data from the node's metadata service (cloud-init, no seed
+//! disk), reaches its gateway and fetches a page from the internet by name; the private one is
+//! logged into with its key.
 //!
-//! Needs root, systemd, QEMU, OVMF, /dev/kvm, Open vSwitch, nftables, iproute2, qemu-img and
-//! cloud-localds, and a provider network that reaches the internet: a NIC of the host with no
-//! address of the host on it (the uplink), on which the provider VLAN has a gateway.
+//! Needs root, systemd, QEMU, OVMF, /dev/kvm, Open vSwitch, nftables, iproute2, qemu-img,
+//! ssh-keygen and ssh, `torngatd` (its DHCP and metadata processes run as the agent runs them),
+//! and a provider network that reaches the internet: a NIC of the host with no address of the
+//! host on it (the uplink), on which the provider VLAN has a gateway.
 //!
 //! ```sh
-//! sudo env PATH=/usr/sbin:/usr/bin:/sbin:/bin GUEST_IMAGE=debian-13-genericcloud-amd64.qcow2 \
+//! sudo env PATH=/usr/sbin:/usr/bin:/sbin:/bin TORNGATD=/path/to/torngatd \
+//!   GUEST_IMAGE=debian-13-genericcloud-amd64.qcow2 \
 //!   UPLINK=eth1 PROVIDER_VLAN=50 PROVIDER_CIDR=192.0.2.0/24 PROVIDER_GATEWAY=192.0.2.1 \
 //!   PROVIDER_FIRST=192.0.2.10 [PROVIDER_DNS=9.9.9.9] <test binary> --ignored --test-threads=1
 //! ```
@@ -23,6 +27,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use serde_json::json;
+use torngat_agent::metadata::{self, Guests};
 use torngat_agent::net::{self, Ovs, System};
 use torngat_agent::qemu::{QemuConfig, QemuRuntime, console_log};
 use torngat_agent::{Disk, Runtime};
@@ -86,7 +91,8 @@ impl Drop for Loop {
     }
 }
 
-/// What a guest reports on its console once it is up, by cloud-init.
+/// What a guest reports on its console once it is up: its user data, from the node's metadata
+/// service, which also gave it its SSH key and hostname.
 const REPORT: &str = r#"#cloud-config
 runcmd:
   - - sh
@@ -97,45 +103,20 @@ runcmd:
       g=$(ip -4 route show default | awk '{print $3}' | head -n 1)
       p=fail; ping -c 1 -W 3 "$g" >/dev/null 2>&1 && p=ok
       h=$(curl -sS -m 20 -o /dev/null -w '%{http_code}' http://deb.debian.org/debian/ 2>/dev/null || echo fail)
-      echo "TGNET addr=$a gw=$g ping=$p http=$h" >/dev/ttyS0
+      k=$(grep -c '^ssh-ed25519 ' /home/debian/.ssh/authorized_keys 2>/dev/null || echo 0)
+      x=$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H 'X-Forwarded-For: 192.0.2.9' http://169.254.169.254/nocloud/meta-data)
+      echo "TGNET addr=$a gw=$g ping=$p http=$h keys=$k host=$(hostname) proxied=$x" >/dev/ttyS0
 "#;
 
-const NETWORK: &str = "version: 2
-ethernets:
-  all:
-    match: {name: \"en*\"}
-    dhcp4: true
-";
-
-/// A guest's disks: its own copy of the image, and its cloud-init seed.
-fn guest_disks(dir: &Path, raw: &Path, name: &str) -> (Loop, Loop) {
+/// A guest's boot disk: its own copy of the image.
+fn guest_disk(dir: &Path, raw: &Path, name: &str) -> Loop {
     let disk = dir.join(format!("{name}.raw"));
     ok(&format!(
         "cp --sparse=always {} {}",
         raw.display(),
         disk.display()
     ));
-    let (user, meta, netcfg, seed) = (
-        dir.join(format!("{name}.user")),
-        dir.join(format!("{name}.meta")),
-        dir.join(format!("{name}.net")),
-        dir.join(format!("{name}.seed")),
-    );
-    std::fs::write(&user, REPORT).unwrap();
-    std::fs::write(
-        &meta,
-        format!("instance-id: {}\nlocal-hostname: {name}\n", Uuid::now_v7()),
-    )
-    .unwrap();
-    std::fs::write(&netcfg, NETWORK).unwrap();
-    ok(&format!(
-        "cloud-localds -N {} {} {} {}",
-        netcfg.display(),
-        seed.display(),
-        user.display(),
-        meta.display()
-    ));
-    (Loop::new(&disk), Loop::new(&seed))
+    Loop::new(&disk)
 }
 
 /// The guest's report line, once it is on its console.
@@ -166,26 +147,45 @@ async fn guests_reach_the_internet() {
     let direct = Ipv4Addr::from(u32::from(first) + 1);
     let last = Ipv4Addr::from(u32::from(first) + 9);
 
-    if sh(&format!("id -u {}", net::DHCP_USER)).is_err() {
-        ok(&format!(
-            "useradd --system --no-create-home --shell /usr/sbin/nologin {}",
-            net::DHCP_USER
-        ));
+    let exe = PathBuf::from(env("TORNGATD"));
+    for user in [net::DHCP_USER, metadata::META_USER] {
+        if sh(&format!("id -u {user}")).is_err() {
+            ok(&format!(
+                "useradd --system --no-create-home --shell /usr/sbin/nologin {user}"
+            ));
+        }
     }
-    let _ = sh(&format!("systemctl stop {}", net::DHCP_UNIT));
+    // Ones left by an earlier run would serve other tables.
+    let units = format!("{} {}", net::DHCP_UNIT, metadata::META_UNIT);
+    let _ = sh(&format!("systemctl stop {units}"));
     let dir = tempfile::Builder::new()
         .prefix("torngat-guests")
         .tempdir_in("/var/tmp")
         .unwrap();
+    // Not under /tmp: the units have their own. Their users must get through.
     let run = tempfile::TempDir::new_in("/run").unwrap();
+    std::fs::set_permissions(
+        run.path(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
     let leases = run.path().join("leases.json");
+    let table = run.path().join("meta/table.json");
+    let key = dir.path().join("key");
+    ok(&format!(
+        "ssh-keygen -q -t ed25519 -N '' -C test -f {}",
+        key.display()
+    ));
+    let public = std::fs::read_to_string(dir.path().join("key.pub")).unwrap();
     let raw = dir.path().join("image.raw");
     ok(&format!(
         "qemu-img convert -O raw {image} {}",
         raw.display()
     ));
-    let (a_disk, a_seed) = guest_disks(dir.path(), &raw, "a");
-    let (d_disk, d_seed) = guest_disks(dir.path(), &raw, "d");
+    let (a_disk, d_disk) = (
+        guest_disk(dir.path(), &raw, "a"),
+        guest_disk(dir.path(), &raw, "d"),
+    );
 
     let p = Scope::Project {
         org: Name::new("acme").unwrap(),
@@ -237,24 +237,33 @@ async fn guests_reach_the_internet() {
             name,
             &p,
             uid,
-            json!({"vcpus": 1, "memory_mib": 768, "interfaces": [{"network": network}]}),
+            json!({"vcpus": 1, "memory_mib": 768, "interfaces": [{"network": network}],
+                   "ssh_keys": [public.trim()], "user_data": REPORT}),
             json!({"interfaces": [{"network": network, "network_uid": net, "mac": mac_of(uid, 0), "ip": ip}]}),
         )
     };
     let a = inst("a", "lan", lan, Ipv4Addr::new(10, 9, 0, 2));
     let d = inst("d", "wan", wan, direct);
     let instances = vec![a.clone(), d.clone()];
+    // As the agent fetches them from the controller.
+    let mut guests = Guests::default();
+    for i in &instances {
+        guests.insert(
+            i,
+            torngat_proto::v1::GuestConfig {
+                ssh_keys: i.spec.ssh_keys.clone(),
+                user_data: i.spec.user_data.clone(),
+                generation: i.metadata.generation,
+            },
+        );
+    }
 
     let rt = QemuRuntime::new(QemuConfig {
         stop_timeout: Duration::from_secs(20),
         ..Default::default()
     });
-    rt.start(&a, &[a_disk.disk(true), a_seed.disk(false)])
-        .await
-        .unwrap();
-    rt.start(&d, &[d_disk.disk(true), d_seed.disk(false)])
-        .await
-        .unwrap();
+    rt.start(&a, &[a_disk.disk(true)]).await.unwrap();
+    rt.start(&d, &[d_disk.disk(true)]).await.unwrap();
     // Their taps are there as long as QEMU runs.
     for i in [&a, &d] {
         let port = net::port_name(i.metadata.uid, 0);
@@ -266,15 +275,15 @@ async fn guests_reach_the_internet() {
 
     let mut ovs = Ovs::new(
         System {
-            leases: leases.clone(),
+            leases,
+            metadata: table.clone(),
         },
-        None,
+        Some(exe),
     );
-    ovs.reconcile(&instances, &nets).await.unwrap();
-    let server = {
-        let leases = leases.clone();
-        tokio::spawn(async move { torngat_agent::dhcp::serve(net::DHCP_PORT, &leases).await })
-    };
+    ovs.reconcile(&instances, &nets, &guests).await.unwrap();
+    // Root and the metadata process only.
+    let mode = ok(&format!("stat -c '%a %G' {}", table.display()));
+    assert_eq!(mode.trim(), format!("640 {}", metadata::META_USER));
 
     let (ra, rd) = (report(a.metadata.uid).await, report(d.metadata.uid).await);
     let stop = || async {
@@ -288,16 +297,32 @@ async fn guests_reach_the_internet() {
     };
     println!("a: {ra}");
     println!("d: {rd}");
-    let a_ok = ra.starts_with("TGNET addr=10.9.0.2/24 gw=10.9.0.1 ping=ok http=200");
-    let d_ok = rd.starts_with(&format!(
-        "TGNET addr={direct}/{} gw={gateway} ping=ok http=200",
-        cidr.split('/').nth(1).unwrap()
-    ));
+    let a_ok =
+        ra == "TGNET addr=10.9.0.2/24 gw=10.9.0.1 ping=ok http=200 keys=1 host=a proxied=403";
+    let d_ok = rd
+        == format!(
+            "TGNET addr={direct}/{} gw={gateway} ping=ok http=200 keys=1 host=d proxied=403",
+            cidr.split('/').nth(1).unwrap()
+        );
     if a_ok {
-        println!("ok: a guest on a private network gets its address and goes out by NAT");
+        println!(
+            "ok: a guest on a private network gets its address, key, hostname and user data, and goes out by NAT"
+        );
     }
     if d_ok {
-        println!("ok: a guest on the provider network gets its address there and goes out");
+        println!(
+            "ok: a guest on the provider network gets its address there, its key, hostname and user data, and goes out"
+        );
+    }
+    // Logged into with its key, from its router.
+    let login = sh(&format!(
+        "ip netns exec {} ssh -i {} -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR debian@10.9.0.2 hostname",
+        torngat_agent::router::router_ns(lan),
+        key.display()
+    ));
+    let login_ok = login.as_deref().map(str::trim) == Ok("a");
+    if login_ok {
+        println!("ok: logged into with its SSH key");
     }
 
     // Stopped: their taps go with QEMU (also one made persistent, as a QEMU taken over by its
@@ -309,8 +334,8 @@ async fn guests_reach_the_internet() {
         !Path::new("/sys/class/net").join(&kept).exists(),
         "persistent tap {kept} left"
     );
-    server.abort();
-    ovs.reconcile(&[], &nets).await.unwrap();
+    let _ = sh(&format!("systemctl stop {units}"));
+    ovs.reconcile(&[], &nets, &Guests::default()).await.unwrap();
     for i in [&a, &d] {
         let port = net::port_name(i.metadata.uid, 0);
         assert!(
@@ -324,7 +349,10 @@ async fn guests_reach_the_internet() {
         !left.contains("tgr-") && !left.contains("tg-egress") && !ports.contains(&uplink),
         "{left} {ports}"
     );
-    assert!(a_ok && d_ok, "a: {ra}; d: {rd}");
+    assert!(
+        a_ok && d_ok && login_ok,
+        "a: {ra}; d: {rd}; login: {login:?}"
+    );
     println!("ok: taps, routers, egress and uplink gone");
     println!("PASS");
 }

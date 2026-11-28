@@ -1,0 +1,537 @@
+//! The node's metadata service (DESIGN §29.19, M1.5b): what a guest gets at its first boot, by
+//! cloud-init's NoCloud network source. The same service is to give workload identity later.
+//!
+//! - Guests ask `169.254.169.254:80` (SMBIOS tells cloud-init where: [`SMBIOS`]). The flows of each
+//!   instance port send that traffic to the namespace `tg-meta`, with the port's own source
+//!   address in 169.254.192.0/18 instead of the guest's ([`client`]); the reverse flow puts the
+//!   guest's back. The server knows the caller by that address only: the port's flows let out
+//!   only the guest's own MAC and address, so a guest cannot pass for another, and overlapping
+//!   guest addresses never meet.
+//! - One process per node, `torngat-meta.service`, user `torngat-meta`, in that namespace and
+//!   sandboxed ([`confinement`]). It reads the table the agent writes ([`Table`]: an entry per
+//!   client address) and answers `GET /nocloud/{meta-data,user-data,vendor-data}`. User data is
+//!   served as the tenant gave it; meta-data is made by a serializer (JSON, which cloud-init reads
+//!   as YAML). Requests that came through a proxy (`X-Forwarded-For`) are refused, as GCP does.
+//! - The namespace only takes TCP to port 80 from client addresses, and sends only replies.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::Path;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, SystemTime};
+
+use http_body_util::Full;
+use hyper::body::Bytes;
+use hyper::{Method, Request, Response, StatusCode};
+use serde::{Deserialize, Serialize};
+use tonic::transport::Channel;
+use torngat_api::compute::Instance;
+use torngat_proto::v1::GuestConfig;
+use torngat_proto::v1::control_client::ControlClient;
+use uuid::Uuid;
+
+use crate::net::{Host, IP};
+
+pub const META_NS: &str = "tg-meta";
+/// The namespace's leg on the bridge (host side), and inside.
+pub const META_PORT: &str = "tgmeta";
+const META_DEV: &str = "meta0";
+pub const META_USER: &str = "torngat-meta";
+pub const META_UNIT: &str = "torngat-meta.service";
+/// Where guests ask.
+pub const ADDRESS: Ipv4Addr = Ipv4Addr::new(169, 254, 169, 254);
+/// The service's MAC on the bridge.
+pub const META_MAC: [u8; 6] = [0x02, 0x74, 0x6d, 0x65, 0x74, 0x61];
+/// The client addresses' next hop in the namespace: only a name for the reverse flows' MAC.
+const NEXT_HOP: Ipv4Addr = Ipv4Addr::new(169, 254, 191, 254);
+const NEXT_HOP_MAC: [u8; 6] = [0x02, 0x74, 0x6d, 0x65, 0x74, 0x62];
+const CLIENTS: &str = "169.254.192.0/18";
+/// Client addresses a node has: one per instance port.
+pub const MAX_CLIENTS: u16 = 16382;
+/// What QEMU puts in the guest's SMBIOS system serial number: where cloud-init's NoCloud source
+/// reads.
+pub const SMBIOS: &str = "type=1,serial=ds=nocloud;s=http://169.254.169.254/nocloud/";
+
+/// The source address the service sees for client `i` (0 ≤ i < [`MAX_CLIENTS`]).
+pub fn client(i: u16) -> Ipv4Addr {
+    Ipv4Addr::from(u32::from(Ipv4Addr::new(169, 254, 192, 0)) + 1 + u32::from(i))
+}
+
+/// Client numbers for `ports`: the one each has, the lowest free for the others. A port without
+/// one when all are taken is left out.
+pub fn clients(had: &BTreeMap<String, u16>, ports: &[String]) -> BTreeMap<String, u16> {
+    let mut out = BTreeMap::new();
+    let mut used = BTreeSet::new();
+    for p in ports {
+        if let Some(&i) = had.get(p)
+            && i < MAX_CLIENTS
+            && used.insert(i)
+        {
+            out.insert(p.clone(), i);
+        }
+    }
+    let mut free = (0..MAX_CLIENTS).filter(|i| !used.contains(i));
+    for p in ports {
+        if !out.contains_key(p)
+            && let Some(i) = free.next()
+        {
+            out.insert(p.clone(), i);
+        }
+    }
+    out
+}
+
+pub(crate) fn mac_str(m: [u8; 6]) -> String {
+    m.iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+fn mac_hex(m: [u8; 6]) -> String {
+    format!(
+        "0x{}",
+        m.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    )
+}
+
+/// The flows of instance port `port` (the guest's `mac` and `ip`) for the service, as client
+/// number `i`: its requests to the service, ARP for the service's address answered on the spot
+/// (a guest may see 169.254/16 as on its link), and the service's replies back.
+pub fn flows(port: &str, mac: &str, ip: Ipv4Addr, i: u16) -> Vec<String> {
+    let c = client(i);
+    let own = format!("in_port={port},vlan_tci=0x0000/0x1fff,dl_src={mac}");
+    let svc = mac_str(META_MAC);
+    vec![
+        format!(
+            "priority=310,{own},tcp,nw_src={ip},nw_dst={ADDRESS},tp_dst=80,actions=mod_dl_src:{},mod_dl_dst:{svc},mod_nw_src:{c},output:{META_PORT}",
+            mac_str(NEXT_HOP_MAC)
+        ),
+        format!(
+            "priority=310,{own},arp,arp_op=1,arp_spa={ip},arp_tpa={ADDRESS},actions=move:NXM_OF_ETH_SRC[]->NXM_OF_ETH_DST[],mod_dl_src:{svc},load:0x2->NXM_OF_ARP_OP[],move:NXM_NX_ARP_SHA[]->NXM_NX_ARP_THA[],move:NXM_OF_ARP_SPA[]->NXM_OF_ARP_TPA[],load:{}->NXM_NX_ARP_SHA[],load:0x{:08x}->NXM_OF_ARP_SPA[],in_port",
+            mac_hex(META_MAC),
+            u32::from(ADDRESS)
+        ),
+        format!(
+            "priority=310,in_port={META_PORT},tcp,nw_src={ADDRESS},nw_dst={c},tp_src=80,actions=mod_dl_src:{svc},mod_dl_dst:{mac},mod_nw_dst:{ip},output:{port}"
+        ),
+    ]
+}
+
+/// The namespace's rules: TCP to the service from client addresses in, replies out, nothing else
+/// (IPv6 neither).
+pub fn rules() -> String {
+    format!(
+        "flush ruleset
+table inet tg {{
+  chain input {{
+    type filter hook input priority 0; policy drop;
+    iif lo accept
+    ct state established,related accept
+    iifname {META_DEV} ip saddr {CLIENTS} ip daddr {ADDRESS} tcp dport 80 ct state new accept
+  }}
+  chain forward {{
+    type filter hook forward priority 0; policy drop;
+  }}
+  chain output {{
+    type filter hook output priority 0; policy drop;
+    oif lo accept
+    ct state established,related accept
+  }}
+}}
+"
+    )
+}
+
+/// Sets up the namespace: its leg (the bridge port is the caller's), the service's address, the
+/// way back to client addresses, its rules.
+pub async fn reconcile_ns(host: &impl Host) -> Result<(), String> {
+    let have = crate::router::namespaces(host).await?;
+    crate::router::ensure_ns(host, &have, META_NS).await?;
+    if !host.has_link(META_PORT) {
+        host.run(
+            IP,
+            &[
+                "link", "add", META_PORT, "type", "veth", "peer", "name", META_DEV, "netns",
+                META_NS,
+            ],
+            None,
+        )
+        .await?;
+    }
+    host.run(IP, &["link", "set", META_PORT, "up"], None)
+        .await?;
+    let mac = mac_str(META_MAC);
+    host.run(
+        IP,
+        &[
+            "-n", META_NS, "link", "set", META_DEV, "address", &mac, "up",
+        ],
+        None,
+    )
+    .await?;
+    let _ = host
+        .run(
+            IP,
+            &[
+                "netns",
+                "exec",
+                META_NS,
+                "sysctl",
+                "-q",
+                "-w",
+                "net.ipv6.conf.all.disable_ipv6=1",
+                "net.ipv6.conf.default.disable_ipv6=1",
+            ],
+            None,
+        )
+        .await;
+    // The service listens on port 80 without a capability: in its namespace only.
+    host.run(
+        IP,
+        &[
+            "netns",
+            "exec",
+            META_NS,
+            "sysctl",
+            "-q",
+            "-w",
+            "net.ipv4.ip_unprivileged_port_start=80",
+            "net.ipv4.ip_forward=0",
+        ],
+        None,
+    )
+    .await?;
+    crate::router::only_addr(host, META_NS, META_DEV, &format!("{ADDRESS}/32")).await?;
+    let hop = NEXT_HOP.to_string();
+    host.run(
+        IP,
+        &[
+            "-n",
+            META_NS,
+            "neigh",
+            "replace",
+            &hop,
+            "lladdr",
+            &mac_str(NEXT_HOP_MAC),
+            "dev",
+            META_DEV,
+            "nud",
+            "permanent",
+        ],
+        None,
+    )
+    .await?;
+    host.run(
+        IP,
+        &[
+            "-n", META_NS, "route", "replace", CLIENTS, "via", &hop, "dev", META_DEV, "onlink",
+        ],
+        None,
+    )
+    .await?;
+    crate::router::nft(host, META_NS, &rules()).await
+}
+
+/// What one instance's guest gets.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Entry {
+    pub instance_id: Uuid,
+    pub hostname: String,
+    #[serde(default)]
+    pub public_keys: Vec<String>,
+    #[serde(default)]
+    pub user_data: Option<String>,
+}
+
+impl std::fmt::Debug for Entry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Entry")
+            .field("instance_id", &self.instance_id)
+            .field("hostname", &self.hostname)
+            .field("public_keys", &self.public_keys.len())
+            .field("user_data", &self.user_data.as_ref().map(String::len))
+            .finish()
+    }
+}
+
+/// What the service answers, by client address.
+pub type Table = BTreeMap<Ipv4Addr, Entry>;
+
+/// The SSH keys and user data of the node's instances, fetched from the controller once per
+/// generation of each instance.
+#[derive(Default)]
+pub struct Guests(BTreeMap<Uuid, (u64, GuestConfig)>);
+
+impl std::fmt::Debug for Guests {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Guests({} instances)", self.0.len())
+    }
+}
+
+impl Guests {
+    /// Fetches what instances with interfaces lack (or have from an older generation), forgets the
+    /// others. One that cannot be fetched now is tried again on the next pass.
+    pub async fn refresh(&mut self, client: &mut ControlClient<Channel>, instances: &[Instance]) {
+        let wanted: BTreeSet<Uuid> = instances
+            .iter()
+            .filter(|i| !i.spec.interfaces.is_empty() && i.metadata.delete_time.is_none())
+            .map(|i| i.metadata.uid)
+            .collect();
+        self.0.retain(|u, _| wanted.contains(u));
+        for i in instances
+            .iter()
+            .filter(|i| wanted.contains(&i.metadata.uid))
+        {
+            let generation = i.metadata.generation;
+            if self
+                .0
+                .get(&i.metadata.uid)
+                .is_some_and(|(g, _)| *g == generation)
+            {
+                continue;
+            }
+            let torngat_api::Scope::Project { org, project } = &i.metadata.scope else {
+                continue;
+            };
+            let req = torngat_proto::v1::GuestConfigRequest {
+                org: org.to_string(),
+                project: project.to_string(),
+                name: i.metadata.name.to_string(),
+                uid: i.metadata.uid.to_string(),
+            };
+            match client.get_guest_config(req).await {
+                Ok(r) => {
+                    self.0.insert(i.metadata.uid, (generation, r.into_inner()));
+                }
+                Err(e) => {
+                    tracing::warn!(instance = %i.metadata.uid, error = %e.message(),
+                        "cannot get the guest's SSH keys and user data");
+                }
+            }
+        }
+    }
+
+    /// Sets what the guest of `inst` gets, as fetched from the controller.
+    pub fn insert(&mut self, inst: &Instance, config: GuestConfig) {
+        self.0
+            .insert(inst.metadata.uid, (inst.metadata.generation, config));
+    }
+
+    /// What the guest of `inst` gets, once it is known.
+    pub fn entry(&self, inst: &Instance) -> Option<Entry> {
+        let (_, g) = self.0.get(&inst.metadata.uid)?;
+        Some(Entry {
+            instance_id: inst.metadata.uid,
+            hostname: inst.metadata.name.to_string(),
+            public_keys: g.ssh_keys.clone(),
+            user_data: g.user_data.clone(),
+        })
+    }
+}
+
+/// The metadata process's sandbox: the VM units' one, in the metadata namespace, IPv4 only and
+/// only link-local addresses.
+pub fn confinement() -> Vec<String> {
+    let mut p = crate::qemu::sandbox();
+    p.extend([
+        format!("NetworkNamespacePath=/run/netns/{META_NS}"),
+        "IPAddressAllow=169.254.0.0/16".into(),
+        "IPAddressDeny=any".into(),
+        "RestrictAddressFamilies=AF_INET".into(),
+        "RestrictSUIDSGID=yes".into(),
+        "PrivateDevices=yes".into(),
+        "DevicePolicy=closed".into(),
+        "LimitCORE=0".into(),
+        "UMask=0077".into(),
+        "CPUQuota=50%".into(),
+        "MemoryMax=128M".into(),
+        "TasksMax=32".into(),
+        "SystemCallFilter=@system-service".into(),
+        "SystemCallErrorNumber=EPERM".into(),
+    ]);
+    p
+}
+
+/// Connections served at once, and how long one may take.
+const MAX_CONNECTIONS: usize = 256;
+const CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The table as last read, and the file's modification time then.
+type Loaded = Arc<Mutex<(Option<SystemTime>, Table)>>;
+
+fn load(path: &Path, loaded: &Loaded) -> Table {
+    let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    let mut l = loaded.lock().unwrap_or_else(PoisonError::into_inner);
+    if modified.is_some() && l.0 != modified {
+        match std::fs::read(path).map(|b| serde_json::from_slice::<Table>(&b)) {
+            Ok(Ok(t)) => *l = (modified, t),
+            Ok(Err(e)) => tracing::warn!(error = %e, "unreadable metadata table"),
+            Err(e) => tracing::warn!(error = %e, "cannot read the metadata table"),
+        }
+    }
+    l.1.clone()
+}
+
+fn text(status: StatusCode, body: impl Into<Bytes>) -> Response<Full<Bytes>> {
+    let mut r = Response::new(Full::new(body.into()));
+    *r.status_mut() = status;
+    r.headers_mut().insert(
+        hyper::header::CONTENT_TYPE,
+        hyper::header::HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    r
+}
+
+/// The answer to `req` from client address `peer`.
+pub fn answer<B>(table: &Table, peer: Ipv4Addr, req: &Request<B>) -> Response<Full<Bytes>> {
+    if req.method() != Method::GET {
+        return text(StatusCode::METHOD_NOT_ALLOWED, "");
+    }
+    // Through a proxy in the guest (or a request it was made to send): not the guest's own.
+    if req.headers().contains_key("x-forwarded-for") {
+        return text(StatusCode::FORBIDDEN, "");
+    }
+    let Some(e) = table.get(&peer) else {
+        return text(StatusCode::NOT_FOUND, "");
+    };
+    match req.uri().path() {
+        "/nocloud/meta-data" => {
+            let m = serde_json::json!({
+                "instance-id": e.instance_id.to_string(),
+                "local-hostname": e.hostname,
+                "public-keys": e.public_keys,
+            });
+            text(StatusCode::OK, m.to_string())
+        }
+        "/nocloud/user-data" => text(StatusCode::OK, e.user_data.clone().unwrap_or_default()),
+        "/nocloud/vendor-data" => text(StatusCode::OK, ""),
+        _ => text(StatusCode::NOT_FOUND, ""),
+    }
+}
+
+/// Serves the table at `table` on `listen` until it fails.
+pub async fn serve(listen: SocketAddr, table: &Path) -> std::io::Result<()> {
+    let listener = tokio::net::TcpListener::bind(listen).await?;
+    let loaded: Loaded = Arc::default();
+    let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
+    let path = Arc::new(table.to_owned());
+    loop {
+        let (stream, peer) = listener.accept().await?;
+        let std::net::IpAddr::V4(peer) = peer.ip() else {
+            continue;
+        };
+        // Busy: the guest asks again.
+        let Ok(slot) = slots.clone().try_acquire_owned() else {
+            continue;
+        };
+        let (loaded, path) = (loaded.clone(), path.clone());
+        tokio::spawn(async move {
+            let service = hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| {
+                let table = load(&path, &loaded);
+                async move { Ok::<_, std::convert::Infallible>(answer(&table, peer, &req)) }
+            });
+            let conn = hyper::server::conn::http1::Builder::new()
+                .timer(hyper_util::rt::TokioTimer::new())
+                .header_read_timeout(Duration::from_secs(5))
+                .max_buf_size(16 * 1024)
+                .serve_connection(hyper_util::rt::TokioIo::new(stream), service);
+            let _ = tokio::time::timeout(CONNECTION_TIMEOUT, conn).await;
+            drop(slot);
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn client_addresses() {
+        assert_eq!(client(0), Ipv4Addr::new(169, 254, 192, 1));
+        assert_eq!(client(MAX_CLIENTS - 1), Ipv4Addr::new(169, 254, 255, 254));
+        // Apart from the service, the next hop and the transit links (169.254.0.0/18).
+        for i in [0, 1000, MAX_CLIENTS - 1] {
+            let c = client(i);
+            assert!(c != ADDRESS && c != NEXT_HOP && c.octets()[2] >= 192);
+        }
+        let had = BTreeMap::from([
+            ("a".to_owned(), 3),
+            ("b".to_owned(), 3),
+            ("x".to_owned(), 0),
+        ]);
+        let got = clients(&had, &["a".into(), "b".into(), "c".into()]);
+        assert_eq!(got["a"], 3);
+        assert_eq!(got["b"], 0);
+        assert_eq!(got["c"], 1);
+    }
+
+    #[test]
+    fn answers() {
+        let peer = client(4);
+        let table = Table::from([(
+            peer,
+            Entry {
+                instance_id: Uuid::nil(),
+                hostname: "vm-1".into(),
+                public_keys: vec!["ssh-ed25519 AAAA x: y #z".into()],
+                user_data: Some("#cloud-config\n".into()),
+            },
+        )]);
+        let get = |path: &str| Request::get(path).body(()).unwrap();
+        let body = |r: Response<Full<Bytes>>| {
+            use http_body_util::BodyExt;
+            let b = futures_executor(r.into_body().collect());
+            String::from_utf8(b.unwrap().to_bytes().to_vec()).unwrap()
+        };
+        let r = answer(&table, peer, &get("/nocloud/meta-data"));
+        assert_eq!(r.status(), StatusCode::OK);
+        let m: serde_json::Value = serde_json::from_str(&body(r)).unwrap();
+        assert_eq!(m["local-hostname"], "vm-1");
+        assert_eq!(m["public-keys"][0], "ssh-ed25519 AAAA x: y #z");
+        assert_eq!(
+            body(answer(&table, peer, &get("/nocloud/user-data"))),
+            "#cloud-config\n"
+        );
+        // Another address, another path, a proxied request, another method: nothing.
+        assert_eq!(
+            answer(&table, client(5), &get("/nocloud/meta-data")).status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            answer(&table, peer, &get("/latest/meta-data")).status(),
+            StatusCode::NOT_FOUND
+        );
+        let mut proxied = get("/nocloud/user-data");
+        proxied
+            .headers_mut()
+            .insert("x-forwarded-for", "10.0.0.1".parse().unwrap());
+        assert_eq!(
+            answer(&table, peer, &proxied).status(),
+            StatusCode::FORBIDDEN
+        );
+        let put = Request::put("/nocloud/user-data").body(()).unwrap();
+        assert_eq!(
+            answer(&table, peer, &put).status(),
+            StatusCode::METHOD_NOT_ALLOWED
+        );
+    }
+
+    fn futures_executor<F: std::future::Future>(f: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(f)
+    }
+
+    #[test]
+    fn flows_rewrite_both_ways() {
+        let f = flows("tgi01", "02:00:00:00:00:01", Ipv4Addr::new(10, 0, 0, 2), 7);
+        assert!(f[0].contains("nw_src=10.0.0.2,nw_dst=169.254.169.254"));
+        assert!(f[0].contains("mod_nw_src:169.254.192.8,output:tgmeta"));
+        assert!(f[1].contains("arp_tpa=169.254.169.254") && f[1].ends_with("in_port"));
+        assert!(f[2].contains("in_port=tgmeta,tcp,nw_src=169.254.169.254,nw_dst=169.254.192.8"));
+        assert!(f[2].contains("mod_nw_dst:10.0.0.2,output:tgi01"));
+    }
+}

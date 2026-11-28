@@ -74,6 +74,12 @@ Each node runs Open vSwitch with one bridge, `br-int`, that only the agent's flo
   loopback or to link-local addresses. If the egress network is one the host is on too, only DNS to the name
   servers is let through in it (the gateway is a next hop, not a destination): the other nodes may be there. IPv6 is dropped. Without an egress provider network, private networks have no way out.
 - `ip netns`, `ip netns exec tg-egress nft list ruleset` show routers and NAT.
+- Metadata: one process per node, `torngat-meta.service`, user `torngat-meta`, sandboxed, in the namespace `tg-meta`
+  (address 169.254.169.254, leg `tgmeta` on the bridge). The flows of each instance port send its requests to
+  169.254.169.254:80 there, with the port's own address in 169.254.192.0/18 (`external_ids:torngat-meta` on the
+  port), and bring the replies back: the process knows each guest by its port. It serves what the agent fetched from
+  the controller for the node's instances (SSH keys, user data), from `/run/torngat-meta/table.json` (root and
+  `torngat-meta` only). `ip netns exec tg-meta nft list ruleset` shows that only port 80 is open there.
 
 **Keep tenants out of your internal networks by network design.** The egress namespace only has a leg on the egress
 provider network: private networks reach what its gateway routes to, and nothing else. So the provider network's

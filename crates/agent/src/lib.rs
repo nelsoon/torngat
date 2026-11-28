@@ -11,6 +11,7 @@ pub mod fetch;
 pub mod import;
 pub mod inventory;
 pub mod join;
+pub mod metadata;
 pub mod net;
 pub mod qemu;
 pub mod qmp;
@@ -369,6 +370,8 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
     let mut networks: Option<torngat_api::network::NodeNetworks> = None;
     // Some instance waits for its disks or failed to start: tried again.
     let mut waiting = false;
+    // What their guests get from the metadata service.
+    let mut guests = metadata::Guests::default();
     let result = async {
         loop {
             let mut changed = false;
@@ -428,7 +431,8 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
             }
             // After the instances: their interfaces exist once they run.
             if let Some(n) = &networks {
-                network.apply(&instances, n).await;
+                guests.refresh(&mut client, &instances).await;
+                network.apply(&instances, n, &guests).await;
             }
             // The next retry comes a full interval after this pass, however long it took.
             retry.reset();
