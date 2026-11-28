@@ -83,8 +83,9 @@ table inet tg {{
 }
 
 /// The egress namespace's rules: routers out by the provider network, SNATed, never to
-/// `blocked` unless `allowed` (the gateway, name servers); replies back; nothing in.
-pub fn egress_rules(blocked: &[Cidr], allowed: &[Ipv4Addr]) -> String {
+/// `blocked` except DNS to `dns` (name servers, which may be in a blocked network); replies back;
+/// nothing in. The gateway is a next hop, never a destination.
+pub fn egress_rules(blocked: &[Cidr], dns: &[Ipv4Addr]) -> String {
     let elements = |list: Vec<String>| {
         if list.is_empty() {
             String::new()
@@ -93,16 +94,16 @@ pub fn egress_rules(blocked: &[Cidr], allowed: &[Ipv4Addr]) -> String {
         }
     };
     let blocked_e = elements(blocked.iter().map(ToString::to_string).collect());
-    let allowed_e = elements(allowed.iter().map(ToString::to_string).collect());
+    let dns_e = elements(dns.iter().map(ToString::to_string).collect());
     format!(
         "flush ruleset
 table inet tg {{
   set blocked {{
     type ipv4_addr; flags interval;
 {blocked_e}  }}
-  set allowed {{
+  set dns {{
     type ipv4_addr;
-{allowed_e}  }}
+{dns_e}  }}
   chain input {{
     type filter hook input priority 0; policy drop;
     meta nfproto ipv6 drop
@@ -112,7 +113,8 @@ table inet tg {{
     type filter hook forward priority 0; policy drop;
     meta nfproto ipv6 drop
     ct state established,related accept
-    iifname \"tgt*\" oifname \"{EXT}\" ip daddr @allowed accept
+    iifname \"tgt*\" oifname \"{EXT}\" ip daddr @dns udp dport 53 accept
+    iifname \"tgt*\" oifname \"{EXT}\" ip daddr @dns tcp dport 53 accept
     ip daddr @blocked drop
     iifname \"tgt*\" oifname \"{EXT}\" accept
   }}
@@ -128,7 +130,7 @@ table inet tg {{
 /// What tenants must never reach through the egress: the host's own networks and addresses
 /// (from `ip -j -4 addr` in the host's namespace), loopback and link-local; a host network that
 /// overlaps the egress network too (the other nodes may be on it): there [`egress_rules`] lets
-/// only the gateway and name servers through. Networks the host reaches only through a router are
+/// only DNS to the name servers through. Networks the host reaches only through a router are
 /// that router's to protect.
 pub fn blocked(host_addrs_json: &str) -> Result<Vec<Cidr>, String> {
     let v: serde_json::Value = serde_json::from_str(host_addrs_json).map_err(|e| e.to_string())?;
@@ -257,7 +259,7 @@ pub struct Egress {
     pub ip: Ipv4Addr,
     pub cidr: Cidr,
     pub gateway: Ipv4Addr,
-    /// Name servers private networks are told of: reachable even in a blocked network.
+    /// Name servers private networks are told of: reachable (DNS only) even in a blocked network.
     pub dns: Vec<Ipv4Addr>,
     pub mtu: u32,
 }
@@ -272,8 +274,7 @@ pub fn egress_mac(ip: Ipv4Addr) -> [u8; 6] {
 /// Sets `addr` on `dev` in `ns`, and removes any other IPv4 address there (left from a tag or an
 /// address that changed).
 async fn only_addr(host: &impl Host, ns: &str, dev: &str, addr: &str) -> Result<(), String> {
-    host.run(IP, &["-n", ns, "addr", "replace", addr, "dev", dev], None)
-        .await?;
+    // The others first: one in the same subnet would make the new one a secondary, gone with it.
     let shown = host
         .run(
             IP,
@@ -291,7 +292,9 @@ async fn only_addr(host: &impl Host, ns: &str, dev: &str, addr: &str) -> Result<
             }
         }
     }
-    Ok(())
+    host.run(IP, &["-n", ns, "addr", "replace", addr, "dev", dev], None)
+        .await
+        .map(|_| ())
 }
 
 /// Brings the router and egress namespaces in line: `routers` and `egress` exist and are set,
@@ -373,16 +376,10 @@ pub async fn reconcile(
         .await?;
         forwarding(host, EGRESS_NS).await?;
         let host_addrs = host.run(IP, &["-j", "-4", "addr", "show"], None).await?;
-        let mut allowed = vec![e.gateway];
-        allowed.extend(&e.dns);
-        allowed.sort_unstable();
-        allowed.dedup();
-        nft(
-            host,
-            EGRESS_NS,
-            &egress_rules(&blocked(&host_addrs)?, &allowed),
-        )
-        .await?;
+        let mut dns = e.dns.clone();
+        dns.sort_unstable();
+        dns.dedup();
+        nft(host, EGRESS_NS, &egress_rules(&blocked(&host_addrs)?, &dns)).await?;
     }
     for r in routers {
         let ns = router_ns(r.network);
@@ -491,18 +488,18 @@ mod tests {
                 "203.0.113.0/24"
             ]
         );
-        let gw = Ipv4Addr::new(203, 0, 113, 1);
-        let rules = egress_rules(&blocked(json).unwrap(), &[gw]);
+        let ns = Ipv4Addr::new(203, 0, 113, 53);
+        let rules = egress_rules(&blocked(json).unwrap(), &[ns]);
         assert!(
             rules.contains(
                 "elements = { 10.0.2.0/24, 127.0.0.0/8, 169.254.0.0/16, 203.0.113.0/24 }"
             )
         );
-        assert!(rules.contains("elements = { 203.0.113.1 }"));
-        assert!(rules.contains("ip daddr @allowed accept"));
+        assert!(rules.contains("elements = { 203.0.113.53 }"));
+        assert!(rules.contains("ip daddr @dns udp dport 53 accept"));
         assert!(rules.contains("ip daddr @blocked drop"));
         assert!(rules.contains("meta nfproto ipv6 drop"));
         assert!(router_rules().contains("oifname \"up0\" masquerade"));
-        assert_eq!(egress_mac(gw), [2, 0x74, 203, 0, 113, 1]);
+        assert_eq!(egress_mac(ns), [2, 0x74, 203, 0, 113, 53]);
     }
 }

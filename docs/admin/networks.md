@@ -66,8 +66,8 @@ Each node runs Open vSwitch with one bridge, `br-int`, that only the agent's flo
   address. Routers go out through one egress namespace per node, `tg-egress`, which has the node's address on the egress
   provider network (given by the controller, in that network's `status.allocations` under the node's uid) and NATs
   everything to it. The egress never forwards to the host's own addresses and networks (read again on each pass), to
-  loopback or to link-local addresses. If the egress network is one the host is on too, only its gateway and the
-  name servers are reachable in it: the other nodes may be there. IPv6 is dropped. Without an egress provider network, private networks have no way out.
+  loopback or to link-local addresses. If the egress network is one the host is on too, only DNS to the name
+  servers is let through in it (the gateway is a next hop, not a destination): the other nodes may be there. IPv6 is dropped. Without an egress provider network, private networks have no way out.
 - `ip netns`, `ip netns exec tg-egress nft list ruleset` show routers and NAT.
 
 Private networks stay on their node until the tenant overlay: instances on one private network but on different nodes do

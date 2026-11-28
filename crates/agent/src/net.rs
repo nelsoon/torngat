@@ -611,10 +611,7 @@ impl<H: Host> Ovs<H> {
             }
             // An address of the host on it, or on a link over it (a VLAN, a bond member's
             // master): it may carry the node's own traffic.
-            let addrs = self
-                .host
-                .run(IP, &["-j", "addr", "show", "scope", "global"], None)
-                .await?;
+            let addrs = self.host.run(IP, &["-j", "addr", "show"], None).await?;
             if host_uses(&addrs, &uplink) {
                 tracing::error!(%uplink, "the host uses the uplink: not taken");
                 continue;
@@ -890,28 +887,40 @@ fn host_network_for<'a>(
     })
 }
 
-/// Whether the host has an address (`ip -j addr show scope global`) on `uplink`, or on a link
-/// over it (a VLAN of it, or the bond or bridge it is in).
+/// Whether the host has a global address (`ip -j addr show`) on `uplink`, or on a link over it:
+/// the bonds or bridges it is in (all the way up), and VLANs over any of those.
 pub fn host_uses(addrs_json: &str, uplink: &str) -> bool {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(addrs_json) else {
         // Unknown: not taken.
         return true;
     };
-    let master_of_uplink = v
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|l| l["ifname"].as_str() == Some(uplink))
-        .and_then(|l| l["master"].as_str().map(str::to_owned));
-    v.as_array().into_iter().flatten().any(|l| {
-        let name = l["ifname"].as_str();
-        let related = name == Some(uplink)
-            || l["link"].as_str() == Some(uplink)
-            || name.is_some() && name == master_of_uplink.as_deref();
-        related
-            && l["addr_info"]
-                .as_array()
-                .is_some_and(|a| a.iter().any(|x| x["local"].is_string()))
+    let links: Vec<&serde_json::Value> = v.as_array().into_iter().flatten().collect();
+    let name = |l: &serde_json::Value| l["ifname"].as_str().map(str::to_owned);
+    let mut related: BTreeSet<String> = [uplink.to_owned()].into();
+    loop {
+        let before = related.len();
+        for l in &links {
+            let Some(n) = name(l) else { continue };
+            // Its master, if it is related; a link over a related one.
+            if related.contains(&n)
+                && let Some(m) = l["master"].as_str()
+            {
+                related.insert(m.to_owned());
+            }
+            if l["link"].as_str().is_some_and(|k| related.contains(k)) {
+                related.insert(n);
+            }
+        }
+        if related.len() == before {
+            break;
+        }
+    }
+    links.iter().any(|l| {
+        name(l).is_some_and(|n| related.contains(&n))
+            && l["addr_info"].as_array().is_some_and(|a| {
+                a.iter()
+                    .any(|x| x["local"].is_string() && x["scope"].as_str() == Some("global"))
+            })
     })
 }
 
@@ -1014,17 +1023,21 @@ mod tests {
     #[test]
     fn uplinks_the_host_uses() {
         let addrs = r#"[
-          {"ifname":"eth0","addr_info":[{"local":"10.0.2.51"}]},
-          {"ifname":"eth1","addr_info":[]},
+          {"ifname":"eth0","addr_info":[{"local":"10.0.2.51","scope":"global"}]},
+          {"ifname":"eth1","addr_info":[{"local":"fe80::1","scope":"link"}]},
           {"ifname":"eth2","addr_info":[]},
-          {"ifname":"eth2.100","link":"eth2","addr_info":[{"local":"10.1.0.5"}]},
+          {"ifname":"eth2.100","link":"eth2","addr_info":[{"local":"10.1.0.5","scope":"global"}]},
           {"ifname":"eth3","master":"bond0","addr_info":[]},
-          {"ifname":"bond0","addr_info":[{"local":"fd00::5"}]}
+          {"ifname":"bond0","master":"br0","addr_info":[]},
+          {"ifname":"br0.7","link":"br0","addr_info":[{"local":"fd00::5","scope":"global"}]}
         ]"#;
         assert!(host_uses(addrs, "eth0"));
-        assert!(!host_uses(addrs, "eth1"));
+        assert!(!host_uses(addrs, "eth1"), "a link-local address only");
         assert!(host_uses(addrs, "eth2"), "a VLAN over it has an address");
-        assert!(host_uses(addrs, "eth3"), "its bond has an (IPv6) address");
+        assert!(
+            host_uses(addrs, "eth3"),
+            "a VLAN over the bridge over its bond has an (IPv6) address"
+        );
         assert!(host_uses("not json", "eth1"));
     }
 
