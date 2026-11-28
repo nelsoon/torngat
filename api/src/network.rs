@@ -333,6 +333,24 @@ pub struct ProviderNetworkSpec {
     pub dns: Vec<Ipv4Addr>,
 }
 
+/// A node's address on the egress provider network: private networks' traffic leaves from it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeEgress {
+    pub network: crate::Name,
+    pub ip: Ipv4Addr,
+}
+
+/// The provider network that private networks go out by: the first by name of those marked
+/// `egress`, so every node and the controller agree.
+pub fn egress_network<'a>(
+    providers: impl IntoIterator<Item = &'a ProviderNetwork>,
+) -> Option<&'a ProviderNetwork> {
+    providers
+        .into_iter()
+        .filter(|p| p.spec.egress && p.metadata.delete_time.is_none())
+        .min_by(|a, b| a.metadata.name.cmp(&b.metadata.name))
+}
+
 /// Name servers a provider network gives at most.
 pub const MAX_DNS: usize = 3;
 
@@ -352,6 +370,9 @@ impl ProviderNetworkSpec {
 pub struct NodeNetworks {
     #[serde(default)]
     pub host_networks: Vec<HostNetwork>,
+    /// The node's own address for the NAT of private networks, once it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress: Option<NodeEgress>,
     #[serde(default)]
     pub provider_networks: Vec<ProviderNetwork>,
     #[serde(default)]

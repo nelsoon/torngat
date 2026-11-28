@@ -266,4 +266,49 @@ async fn nodes_get_their_networks() {
         ),
         ["n1-eno2"]
     );
+    // No allocations: they name other instances.
+    assert!(got.networks.iter().all(|x| x.status.allocations.is_empty()));
+    assert!(
+        got.provider_networks
+            .iter()
+            .all(|x| x.status.allocations.is_empty())
+    );
+
+    // Its instance is on a private network: the node gets an address on the egress network.
+    // By then its interfaces have addresses: none of the allocations reach the node.
+    let egress = loop {
+        let set = stream.message().await.unwrap().unwrap();
+        let got: NodeNetworks = serde_json::from_slice(&set.networks_json).unwrap();
+        assert!(got.networks.iter().all(|x| x.status.allocations.is_empty()));
+        assert!(
+            got.provider_networks
+                .iter()
+                .all(|x| x.status.allocations.is_empty())
+        );
+        if let Some(e) = got.egress {
+            break e;
+        }
+    };
+    let lan: Network = read(&e, keys::network(&p, &n("lan")).unwrap())
+        .await
+        .unwrap();
+    assert!(
+        !lan.status.allocations.is_empty(),
+        "the check above saw some"
+    );
+    assert_eq!(egress.network.as_str(), "out");
+    assert_eq!(egress.ip, ip("198.51.100.10"));
+
+    // No instance on a private network any more: the address goes back.
+    let key = keys::instance(&p, &n("a")).unwrap();
+    let mut vm: Instance = read(&e, key.clone()).await.unwrap();
+    vm.spec.interfaces.retain(|f| f.network.as_str() == "wan");
+    put(&e, key, &vm).await;
+    until("the node's address released", || async {
+        let out: ProviderNetwork = read(&e, keys::provider_network(&n("out")).unwrap())
+            .await
+            .unwrap();
+        out.status.allocations.is_empty()
+    })
+    .await;
 }

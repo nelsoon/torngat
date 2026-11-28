@@ -35,6 +35,9 @@ POST /v1/platform/providerNetworks?provider_network_id=public
 - `tenants`: projects may put instances on it (with a network of theirs naming it). **There is no inbound firewall yet**:
   instances on it are reachable, and filter themselves.
 - `egress`: the nodes' NAT for private networks goes out by it.
+  A project cannot make a private network overlapping an egress provider network's range (those addresses, its name
+  servers among them, would be out of reach). Networks that exist when you mark a provider network `egress` are not
+  checked: pick a range projects do not use.
 - `dns`: up to 3 name servers, given by DHCP to instances on it, and to instances on private networks that go out by it
   (the first egress provider network by name). Can change.
 - Two provider networks on the same physnet and VLAN cannot have overlapping addresses. Networks cannot be in 0/8, loopback, link-local, multicast or 240/4.
@@ -56,5 +59,26 @@ Each node runs Open vSwitch with one bridge, `br-int`, that only the agent's flo
 - `ovs-vsctl show` and `ovs-ofctl dump-flows br-int` show it all. The agent sets it again on each pass; changes made by
   hand are undone.
 
-Not yet: the router and NAT of private networks, and provider networks' uplinks (next version). Private networks stay on
-their node until the tenant overlay: instances on one private network but on different nodes do not reach each other.
+- Provider networks: the uplink of the node's host network for their physnet is a trunk port of the bridge, for their
+  VLANs (an untagged provider network is its native VLAN). A provider network's VLAN is its tag on the bridge, so VLAN
+  numbers must be unique across the physnets of one node: a provider network whose VLAN another one has on the node
+  (or a second untagged one on an uplink) is left out, and the agent logs it. Frames from outside with the MAC of one
+  of the node's guests are dropped. **An uplink that the host has an address on (IPv4 or IPv6,
+  or on a VLAN or bond over it) is never taken** (it may be how the node reaches the controller): give provider networks their own NIC or bond.
+- Private networks: each has a router on every node it has instances on, a network namespace `tgr-…` holding its first
+  address. Routers go out through one egress namespace per node, `tg-egress`, which has the node's address on the egress
+  provider network (given by the controller, in that network's `status.allocations` under the node's uid) and NATs
+  everything to it. The egress never forwards to the host's own addresses and networks (read again on each pass), to
+  loopback or to link-local addresses. If the egress network is one the host is on too, only DNS to the name
+  servers is let through in it (the gateway is a next hop, not a destination): the other nodes may be there. IPv6 is dropped. Without an egress provider network, private networks have no way out.
+- `ip netns`, `ip netns exec tg-egress nft list ruleset` show routers and NAT.
+
+**Keep tenants out of your internal networks by network design.** The egress namespace only has a leg on the egress
+provider network: private networks reach what its gateway routes to, and nothing else. So the provider network's
+gateway must not route to your management, platform or storage networks. Give provider networks their own VLAN and
+range, and filter them upstream as you would any outside network. The blocking of the host's own networks above is a
+safety net for a provider network set up on one of them, not a firewall. Services tenants should reach on internal
+networks go through a proxy.
+
+Private networks stay on their node until the tenant overlay: instances on one private network but on different nodes do
+not reach each other.

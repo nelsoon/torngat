@@ -534,6 +534,7 @@ mod tests {
         let pool = json!({"scope": "external", "cidr": "203.0.113.0/24", "gateway": "203.0.113.1",
                           "first": "203.0.113.10", "last": "203.0.113.20"});
         let nets = NodeNetworks {
+            egress: None,
             host_networks: vec![object(
                 "n1-eno2",
                 &Scope::Platform,

@@ -1329,6 +1329,7 @@ async fn networks() {
     let (_, cur) = call(&e.app, "GET", one, None, true).await;
     let mut spec = cur["spec"].clone();
     spec["tenants"] = json!(true);
+    spec["egress"] = json!(true);
     assert_eq!(
         call(&e.app, "PATCH", one, Some(json!({"spec": spec})), true)
             .await
@@ -1355,6 +1356,8 @@ async fn networks() {
     for bad in [
         json!({"private": {"cidr": "10.0.0.1/24"}}),
         json!({"private": {"cidr": "10.0.0.0/8"}}),
+        // Private networks go out by public: its addresses would be out of reach.
+        json!({"private": {"cidr": "203.0.113.0/25"}}),
     ] {
         assert_eq!(
             post(format!("{nets}?network_id=bad"), bad).await.0,
