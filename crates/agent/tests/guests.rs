@@ -12,7 +12,7 @@
 //!
 //! ```sh
 //! sudo env PATH=/usr/sbin:/usr/bin:/sbin:/bin TORNGATD=/path/to/torngatd \
-//!   GUEST_IMAGE=debian-13-genericcloud-amd64.qcow2 \
+//!   GUEST_IMAGE=debian-13-genericcloud-amd64.qcow2 [GUEST_USER=debian] \
 //!   UPLINK=eth1 PROVIDER_VLAN=50 PROVIDER_CIDR=192.0.2.0/24 PROVIDER_GATEWAY=192.0.2.1 \
 //!   PROVIDER_FIRST=192.0.2.10 [PROVIDER_DNS=9.9.9.9] <test binary> --ignored --test-threads=1
 //! ```
@@ -103,7 +103,7 @@ runcmd:
       g=$(ip -4 route show default | awk '{print $3}' | head -n 1)
       p=fail; ping -c 1 -W 3 "$g" >/dev/null 2>&1 && p=ok
       h=$(curl -sS -m 20 -o /dev/null -w '%{http_code}' http://deb.debian.org/debian/ 2>/dev/null || echo fail)
-      k=$(grep -c '^ssh-ed25519 ' /home/debian/.ssh/authorized_keys 2>/dev/null || echo 0)
+      k=$(cat /home/*/.ssh/authorized_keys 2>/dev/null | grep -c '^ssh-ed25519 ')
       x=$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H 'X-Forwarded-For: 192.0.2.9' http://169.254.169.254/openstack/latest/meta_data.json)
       echo "TGNET addr=$a gw=$g ping=$p http=$h keys=$k host=$(hostname) proxied=$x" >/dev/ttyS0
 "#;
@@ -314,9 +314,10 @@ async fn guests_reach_the_internet() {
             "ok: a guest on the provider network gets its address there, its key, hostname and user data, and goes out"
         );
     }
-    // Logged into with its key, from its router.
+    // Logged into with its key, from its router, as the image's default user.
+    let user = std::env::var("GUEST_USER").unwrap_or_else(|_| "debian".into());
     let login = sh(&format!(
-        "ip netns exec {} ssh -i {} -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR debian@10.9.0.2 hostname",
+        "ip netns exec {} ssh -i {} -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR {user}@10.9.0.2 hostname",
         torngat_agent::router::router_ns(lan),
         key.display()
     ));

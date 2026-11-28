@@ -94,6 +94,9 @@ To stop it, read its `metadata.etag`, then send a `PATCH`:
   images), cloudbase-init (Windows) and Ignition or Talos images made for OpenStack. Torngat is not OpenStack. The
   guest's SMBIOS chassis asset tag reads `OpenStack Nova`: that is what has cloud-init use this format (cloud-init
   20.4 or later, 2020; Debian 11, Ubuntu 20.04 and RHEL 8 or later).
+- Use a distribution's generic cloud image (e.g. Debian `genericcloud`, Ubuntu's cloud image, Rocky or Alma
+  `GenericCloud`) or one made for OpenStack; images made for one cloud (`ec2`, `azure`, `gce`) may look only for
+  that cloud. Tested: Debian 13, Ubuntu 24.04, Rocky 9. Windows is not supported yet.
 
 ## Volumes
 

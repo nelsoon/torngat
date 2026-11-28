@@ -593,7 +593,11 @@ mod tests {
             "2018-08-27\nlatest"
         );
         for v in ["latest", "2018-08-27"] {
-            let r = answer(&table, peer, &get(&format!("/openstack/{v}/meta_data.json")));
+            let r = answer(
+                &table,
+                peer,
+                &get(&format!("/openstack/{v}/meta_data.json")),
+            );
             assert_eq!(r.status(), StatusCode::OK);
             let m: serde_json::Value = serde_json::from_str(&body(r)).unwrap();
             assert_eq!(m["uuid"], Uuid::nil().to_string());
@@ -605,7 +609,11 @@ mod tests {
             "#cloud-config\n"
         );
         assert_eq!(
-            body(answer(&table, peer, &get("/openstack/latest/vendor_data2.json"))),
+            body(answer(
+                &table,
+                peer,
+                &get("/openstack/latest/vendor_data2.json")
+            )),
             "{}"
         );
         // No user data: not found.
@@ -636,7 +644,9 @@ mod tests {
             answer(&table, peer, &proxied).status(),
             StatusCode::FORBIDDEN
         );
-        let put = Request::put("/openstack/latest/user_data").body(()).unwrap();
+        let put = Request::put("/openstack/latest/user_data")
+            .body(())
+            .unwrap();
         assert_eq!(
             answer(&table, peer, &put).status(),
             StatusCode::METHOD_NOT_ALLOWED
