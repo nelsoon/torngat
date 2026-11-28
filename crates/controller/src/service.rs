@@ -333,16 +333,7 @@ impl Control for ControlService {
         let key = keys::instance(&scope, &name).map_err(internal)?;
 
         for _ in 0..CAS_RETRIES {
-            // Same answer for "missing" and "not yours": no existence oracle for other nodes.
-            let denied = || Status::permission_denied("instance is not assigned to this node");
-            let Some(v) = self.ctl.store.get(&key).await.map_err(store_err)? else {
-                return Err(denied());
-            };
-            let mut inst: Instance = serde_json::from_slice(&v.value).map_err(internal)?;
-            // An agent may only report on what is assigned to it, and only for this incarnation.
-            if inst.metadata.uid != uid || inst.status.node.as_ref() != Some(&me) {
-                return Err(denied());
-            }
+            let (mut inst, revision) = assigned_instance(&self.ctl.store, &key, &me, uid).await?;
             inst.status.phase = phase;
             inst.status.runtime = runtime;
             inst.status.observed_generation = r.observed_generation.min(inst.metadata.generation);
@@ -354,7 +345,7 @@ impl Control for ControlService {
                 .put(
                     key.clone(),
                     serde_json::to_vec(&inst).map_err(internal)?,
-                    Precondition::Revision(v.revision),
+                    Precondition::Revision(revision),
                 )
                 .await
             {
@@ -491,6 +482,23 @@ impl Control for ControlService {
         )))
     }
 
+    async fn get_guest_config(
+        &self,
+        req: Request<GuestConfigRequest>,
+    ) -> Result<Response<GuestConfig>, Status> {
+        let me = identity::authenticate(&self.ctl.store, &req).await?;
+        let r = req.into_inner();
+        let (scope, name, uid) = project_object(r.org, r.project, r.name, &r.uid)?;
+        let g = guest_config(&self.ctl.store, &me, &scope, &name, uid).await;
+        match &g {
+            Ok(_) => tracing::info!(node = %me, instance = %uid, "guest configuration given"),
+            Err(e) => {
+                tracing::warn!(node = %me, instance = %uid, error = %e.message(), "guest configuration refused")
+            }
+        }
+        Ok(Response::new(g?))
+    }
+
     async fn get_volume_key(
         &self,
         req: Request<VolumeKeyRequest>,
@@ -503,6 +511,43 @@ impl Control for ControlService {
             key: key.expose().to_vec(),
         }))
     }
+}
+
+/// The instance at `key`, and its revision, if it is this incarnation (`uid`) and assigned to
+/// `me`: a node may only see and report on what is assigned to it. Same answer for "missing" and
+/// "not yours": no existence oracle for other nodes.
+async fn assigned_instance(
+    store: &torngat_store::Store,
+    key: &torngat_store::Key,
+    me: &Name,
+    uid: Uuid,
+) -> Result<(Instance, u64), Status> {
+    let denied = || Status::permission_denied("instance is not assigned to this node");
+    let Some(v) = store.get(key).await.map_err(store_err)? else {
+        return Err(denied());
+    };
+    let inst: Instance = serde_json::from_slice(&v.value).map_err(internal)?;
+    if inst.metadata.uid != uid || inst.status.node.as_ref() != Some(me) {
+        return Err(denied());
+    }
+    Ok((inst, v.revision))
+}
+
+/// What the guest of an instance assigned to `me` gets at its first boot.
+async fn guest_config(
+    store: &torngat_store::Store,
+    me: &Name,
+    scope: &Scope,
+    name: &Name,
+    uid: Uuid,
+) -> Result<GuestConfig, Status> {
+    let key = keys::instance(scope, name).map_err(internal)?;
+    let (inst, _) = assigned_instance(store, &key, me, uid).await?;
+    Ok(GuestConfig {
+        ssh_keys: inst.spec.ssh_keys,
+        user_data: inst.spec.user_data,
+        generation: inst.metadata.generation,
+    })
 }
 
 /// Serialized instances currently assigned to `node`, in key order.
@@ -520,7 +565,7 @@ async fn assigned_to(store: &torngat_store::Store, node: &Name) -> Result<Vec<Ve
 }
 
 /// An instance as its node gets it, without what only its guest needs (SSH keys, user data: up
-/// to hundreds of KiB each, which would push a node's whole assignment past gRPC's message
+/// to about 320 KiB per instance, which would push a node's whole assignment past gRPC's message
 /// limit). The node is to fetch those per instance, for its metadata service (M1.5b).
 fn for_node(stored: &[u8]) -> Vec<u8> {
     let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(stored) else {

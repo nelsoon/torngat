@@ -18,6 +18,16 @@ pub mod v1 {
             f.write_str("VolumeKeyResponse(<redacted>)")
         }
     }
+
+    impl std::fmt::Debug for GuestConfig {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("GuestConfig")
+                .field("ssh_keys", &self.ssh_keys.len())
+                .field("user_data", &self.user_data.as_ref().map(|u| u.len()))
+                .field("generation", &self.generation)
+                .finish()
+        }
+    }
 }
 
 /// Contract with storage drivers (`proto/storage.proto`).

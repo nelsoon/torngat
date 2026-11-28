@@ -240,6 +240,36 @@ async fn nodes_get_their_networks() {
     let inst: serde_json::Value = serde_json::from_slice(&set.instances_json[0]).unwrap();
     assert_eq!(inst["spec"]["vcpus"], 1);
     assert!(inst["spec"].get("ssh_keys").is_none() && inst["spec"].get("user_data").is_none());
+    // Those it asks for, for this instance; another node is refused.
+    let req = || torngat_proto::v1::GuestConfigRequest {
+        org: "acme".into(),
+        project: "web".into(),
+        name: "a".into(),
+        uid: inst["metadata"]["uid"].as_str().unwrap().into(),
+    };
+    let g = c.get_guest_config(req()).await.unwrap().into_inner();
+    assert_eq!(
+        g.ssh_keys,
+        vm["spec"]["ssh_keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|k| k.as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(g.user_data.as_deref(), Some("#cloud-config\n"));
+    assert_eq!(g.generation, 1);
+    let mut other = torngat_agent::connect(&node_cfg(&e, "n2", "active").await)
+        .await
+        .unwrap();
+    let denied = other.get_guest_config(req()).await.unwrap_err();
+    assert_eq!(denied.code(), tonic::Code::PermissionDenied);
+    let mut wrong = req();
+    wrong.uid = Uuid::now_v7().to_string();
+    assert_eq!(
+        c.get_guest_config(wrong).await.unwrap_err().code(),
+        tonic::Code::PermissionDenied
+    );
     let got: NodeNetworks = serde_json::from_slice(&set.networks_json).unwrap();
     let names = |v: Vec<String>| {
         let mut v = v;
