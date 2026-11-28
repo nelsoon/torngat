@@ -53,6 +53,8 @@ Each node runs Open vSwitch with one bridge, `br-int`, that only the agent's flo
   network's tag. Networks with the same addresses (two projects can have them) stay apart.
 - Every instance port lets out only the instance's own MAC, its own address and ARP for it. IPv6, DHCP server replies
   and anything else from the guest are dropped.
+- Instance interfaces: a tap per interface, `tgi…` (from the instance's uid), made by the agent and handed to QEMU as
+  an open file. It goes when QEMU stops. Interfaces change only while an instance is stopped.
 - DHCP: one process per node, `torngat-dhcp.service`, user `torngat-dhcp`, sandboxed, on a tap port of the bridge. It
   gets only the instances' DHCP requests, and answers each with the address the controller gave it (no pool, no
   leases). Its leases are in `/run/torngat-dhcp/leases.json`.

@@ -17,10 +17,19 @@
 //!   virtio disks (the boot disk first in the boot order), then lets the guest run. An instance
 //!   whose start was interrupted (still paused, e.g. the agent restarted) is stopped and started
 //!   again: the agent asks each instance it finds once whether its guest ran.
+//! - Network: QEMU has no network of its own. Before it starts, the agent makes a tap for each of
+//!   the instance's interfaces (named for the bridge, [`crate::net::port_name`]) and hands QEMU
+//!   the open file over QMP (`getfd`), as a virtio card with the interface's MAC. A tap is not
+//!   persistent: QEMU holds its only open file, and it goes when QEMU exits. A QEMU taken over by
+//!   its guest can make it persistent (the kernel does not check that on an open tap), so the
+//!   agent also removes an instance's taps once it stopped it, and before it starts it. A guest
+//!   that stops by itself and is then deleted can still leave its taps. Interfaces change only
+//!   while the instance is stopped, so they are given at start only. [`crate::net`] puts the taps
+//!   on the bridge.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{Seek, SeekFrom};
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,6 +40,7 @@ use tokio::net::UnixStream;
 
 use serde_json::json;
 use torngat_api::compute::{Capability, Instance, MAX_DISKS, Runtime as RuntimeKind};
+use torngat_api::network::{MAX_INTERFACES, mac_of};
 use uuid::Uuid;
 
 use crate::qmp::Qmp;
@@ -190,14 +200,90 @@ fn add_disk(q: &mut Qmp, port: usize, d: &Disk, file: &std::fs::File) -> std::io
     r.map(|_| ())
 }
 
-/// Hands `disks` to the paused QEMU behind `q`, then lets the guest run. Returns the size QEMU
-/// has for each.
-fn attach_and_run(q: &mut Qmp, disks: &[Disk]) -> std::io::Result<BTreeMap<Uuid, u64>> {
+/// Makes a tap for each of the instance's interfaces, without IPv6, up, and returns their open
+/// files. Each goes when its last open file is closed.
+async fn open_taps(inst: &Instance) -> Result<Vec<OwnedFd>, String> {
+    let uid = inst.metadata.uid;
+    let mut taps = Vec::new();
+    for i in 0..inst.spec.interfaces.len() {
+        let name = crate::net::port_name(uid, i);
+        let tun = tokio_tun::Tun::builder()
+            .name(&name)
+            .tap()
+            .build_one()
+            .map_err(|e| format!("tap {name}: {e}"))?;
+        let tap = tun
+            .as_fd()
+            .try_clone_to_owned()
+            .map_err(|e| format!("tap {name}: {e}"))?;
+        drop(tun);
+        // The host has no business on it: no link-local address, no router solicitations. Best
+        // effort: a host without IPv6 has no such setting.
+        let _ = std::fs::write(format!("/proc/sys/net/ipv6/conf/{name}/disable_ipv6"), "1");
+        output(crate::net::IP, &["link", "set", "dev", &name, "up"])
+            .await
+            .map_err(|e| format!("tap {name}: {e}"))?;
+        taps.push(tap);
+    }
+    Ok(taps)
+}
+
+/// Removes whatever taps of the instance are there (QEMU, once taken over, can make them outlive
+/// it). Only while it does not run.
+async fn remove_taps(uid: Uuid) -> Result<(), String> {
+    for i in 0..MAX_INTERFACES {
+        let name = crate::net::port_name(uid, i);
+        if Path::new("/sys/class/net").join(&name).exists() {
+            output(crate::net::IP, &["link", "del", "dev", &name])
+                .await
+                .map_err(|e| format!("tap {name}: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// Adds the instance's `i`th interface, on `tap`, as a virtio card with its MAC on its PCIe port,
+/// without a boot ROM.
+fn add_nic(q: &mut Qmp, uid: Uuid, i: usize, tap: &OwnedFd) -> std::io::Result<()> {
+    let (fd, netdev) = (format!("tap{i}"), format!("net{i}"));
+    q.execute_with_fd("getfd", Some(json!({ "fdname": fd })), tap.as_fd())?;
+    q.execute(
+        "netdev_add",
+        Some(json!({ "type": "tap", "id": netdev, "fd": fd })),
+    )?;
+    q.execute(
+        "device_add",
+        Some(json!({
+            "driver": "virtio-net-pci",
+            "bus": nic_port(i),
+            "netdev": netdev,
+            "id": format!("nic-{i}"),
+            "mac": mac_of(uid, i),
+            "romfile": "",
+        })),
+    )?;
+    Ok(())
+}
+
+/// Hands `disks` and the taps of its interfaces to the paused QEMU of instance `uid` behind `q`,
+/// then lets the guest run. Returns the size QEMU has for each disk.
+fn attach_and_run(
+    q: &mut Qmp,
+    uid: Uuid,
+    disks: &[Disk],
+    taps: &[OwnedFd],
+) -> std::io::Result<BTreeMap<Uuid, u64>> {
     if disks.len() > DISK_PORTS {
         return Err(other("too many disks"));
     }
+    if taps.len() > MAX_INTERFACES {
+        return Err(other("too many interfaces"));
+    }
     for (i, d) in disks.iter().enumerate() {
         add_disk(q, i, d, &open_disk(d)?)?;
+    }
+    for (i, t) in taps.iter().enumerate() {
+        add_nic(q, uid, i, t)?;
     }
     let sizes = disk_sizes(q, disks)?;
     q.execute("cont", None)?;
@@ -449,6 +535,11 @@ fn disk_port(i: usize) -> String {
     format!("disk{i}")
 }
 
+/// The PCIe port of the `i`th interface.
+fn nic_port(i: usize) -> String {
+    format!("nic{i}")
+}
+
 /// QEMU command line for an instance. Pure function of validated fields and the configuration,
 /// for testing.
 pub fn args(inst: &Instance, cfg: &QemuConfig) -> Vec<String> {
@@ -499,7 +590,33 @@ pub fn args(inst: &Instance, cfg: &QemuConfig) -> Vec<String> {
             i + 1
         ));
     }
+    for i in 0..inst.spec.interfaces.len() {
+        args.push("-device".into());
+        args.push(format!(
+            "pcie-root-port,id={},chassis={}",
+            nic_port(i),
+            DISK_PORTS + i + 1
+        ));
+    }
     args
+}
+
+/// Runs `cmd`; its output, or why it failed.
+async fn output(cmd: &str, args: &[&str]) -> Result<String, String> {
+    let out = tokio::process::Command::new(cmd)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await
+        .map_err(|e| format!("{cmd}: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "{cmd} {}: {}",
+            args.first().copied().unwrap_or_default(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 /// Effective uid of this process, from /proc (no unsafe code).
@@ -528,28 +645,9 @@ impl QemuRuntime {
         }
     }
 
-    async fn output(&self, cmd: &str, args: &[&str]) -> Result<String, String> {
-        let out = tokio::process::Command::new(cmd)
-            .args(args)
-            .stdin(std::process::Stdio::null())
-            .output()
-            .await
-            .map_err(|e| format!("{cmd}: {e}"))?;
-        if !out.status.success() {
-            return Err(format!(
-                "{cmd} {}: {}",
-                args.first().copied().unwrap_or_default(),
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
-        }
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-    }
-
     async fn show(&self, uid: Uuid, property: &str) -> Result<String, String> {
         let p = format!("--property={property}");
-        let out = self
-            .output(SYSTEMCTL, &["show", &p, "--value", &unit(uid)])
-            .await?;
+        let out = output(SYSTEMCTL, &["show", &p, "--value", &unit(uid)]).await?;
         Ok(out.trim().to_owned())
     }
 
@@ -648,27 +746,43 @@ impl QemuRuntime {
 
     /// The last lines QEMU wrote, from the journal.
     async fn log_tail(&self, uid: Uuid) -> String {
-        let out = self
-            .output(
-                JOURNALCTL,
-                &[
-                    "--unit",
-                    &unit(uid),
-                    "--lines=5",
-                    "--output=cat",
-                    "--no-pager",
-                ],
-            )
-            .await
-            .unwrap_or_default();
+        let out = output(
+            JOURNALCTL,
+            &[
+                "--unit",
+                &unit(uid),
+                "--lines=5",
+                "--output=cat",
+                "--no-pager",
+            ],
+        )
+        .await
+        .unwrap_or_default();
         out.lines().collect::<Vec<_>>().join(" | ")
+    }
+
+    /// Stops the instance's guest: asked first, then QEMU stopped.
+    async fn halt(&self, uid: Uuid) -> Result<(), String> {
+        if !self.is_running(uid).await? {
+            return Ok(());
+        }
+        // Ask the guest, then systemd (which waits until it is stopped).
+        let _ = self
+            .qmp(uid, QMP_TIMEOUT, |q| q.execute("system_powerdown", None))
+            .await;
+        if self.wait_gone(uid, self.cfg.stop_timeout).await? {
+            return Ok(());
+        }
+        match self.stop_unit(uid).await {
+            // It may have gone meanwhile.
+            Err(e) if self.is_running(uid).await? => Err(e),
+            _ => Ok(()),
+        }
     }
 
     /// Stops the unit: systemd sends SIGTERM, then SIGKILL after [`KILL_AFTER`].
     async fn stop_unit(&self, uid: Uuid) -> Result<(), String> {
-        self.output(SYSTEMCTL, &["stop", &unit(uid)])
-            .await
-            .map(|_| ())
+        output(SYSTEMCTL, &["stop", &unit(uid)]).await.map(|_| ())
     }
 }
 
@@ -702,7 +816,10 @@ impl Runtime for QemuRuntime {
             }
         }
         // A unit that failed before is kept until this.
-        let _ = self.output(SYSTEMCTL, &["reset-failed", &unit(uid)]).await;
+        let _ = output(SYSTEMCTL, &["reset-failed", &unit(uid)]).await;
+        // Closed (and gone) if the start fails before QEMU has them.
+        remove_taps(uid).await?;
+        let mut taps = open_taps(inst).await?;
         self.started_set().remove(&uid);
         self.given_map().remove(&uid);
         self.failing_map().remove(&uid);
@@ -722,7 +839,7 @@ impl Runtime for QemuRuntime {
         run.push(self.cfg.qemu.clone());
         run.extend(args(inst, &self.cfg));
         let run: Vec<&str> = run.iter().map(String::as_str).collect();
-        self.output(SYSTEMD_RUN, &run).await?;
+        output(SYSTEMD_RUN, &run).await?;
 
         // QEMU answers on QMP (it can still exit after starting, e.g. when memory or KVM
         // initialisation fails), then gets its disks and runs the guest.
@@ -731,8 +848,11 @@ impl Runtime for QemuRuntime {
         while tokio::time::Instant::now() < deadline {
             if self.status(uid).await.is_ok() {
                 let disks = disks.to_vec();
+                let taps = std::mem::take(&mut taps);
                 match self
-                    .qmp(uid, START_TIMEOUT, move |q| attach_and_run(q, &disks))
+                    .qmp(uid, START_TIMEOUT, move |q| {
+                        attach_and_run(q, uid, &disks, &taps)
+                    })
                     .await
                 {
                     Ok(sizes) => {
@@ -755,7 +875,7 @@ impl Runtime for QemuRuntime {
         // Do not leave a half-started VM behind.
         let _ = self.stop_unit(uid).await;
         Err(match failure {
-            Some(e) => format!("cannot give the instance its disks: {e}"),
+            Some(e) => format!("cannot give the instance its disks and interfaces: {e}"),
             None => format!("qemu failed to start: {}", self.log_tail(uid).await),
         })
     }
@@ -795,39 +915,25 @@ impl Runtime for QemuRuntime {
     }
 
     async fn stop(&self, uid: Uuid) -> Result<(), String> {
-        if !self.is_running(uid).await? {
-            return Ok(());
-        }
-        // Ask the guest, then systemd (which waits until it is stopped).
-        let _ = self
-            .qmp(uid, QMP_TIMEOUT, |q| q.execute("system_powerdown", None))
-            .await;
-        if self.wait_gone(uid, self.cfg.stop_timeout).await? {
-            return Ok(());
-        }
-        match self.stop_unit(uid).await {
-            // It may have gone meanwhile.
-            Err(e) if self.is_running(uid).await? => Err(e),
-            _ => Ok(()),
-        }
+        self.halt(uid).await?;
+        remove_taps(uid).await
     }
 
     async fn running(&self) -> Vec<Uuid> {
         let pattern = format!("{UNIT_PREFIX}*.service");
-        let out = self
-            .output(
-                SYSTEMCTL,
-                &[
-                    "list-units",
-                    "--all",
-                    "--type=service",
-                    "--plain",
-                    "--no-legend",
-                    "--no-pager",
-                    &pattern,
-                ],
-            )
-            .await;
+        let out = output(
+            SYSTEMCTL,
+            &[
+                "list-units",
+                "--all",
+                "--type=service",
+                "--plain",
+                "--no-legend",
+                "--no-pager",
+                &pattern,
+            ],
+        )
+        .await;
         let out = match out {
             Ok(o) => o,
             Err(e) => {
@@ -961,6 +1067,34 @@ mod tests {
                 .iter()
                 .any(|x| x.contains("vm-1"))
         );
+    }
+
+    #[test]
+    fn a_port_for_each_interface() {
+        let mut i = inst("vm-1", 1, 256, &[]);
+        i.spec.interfaces = ["lan", "wan"]
+            .iter()
+            .map(|n| torngat_api::network::InterfaceRef {
+                network: Name::new(*n).unwrap(),
+            })
+            .collect();
+        let a = args(&i, &QemuConfig::default());
+        let ports: Vec<&String> = a
+            .iter()
+            .filter(|x| x.starts_with("pcie-root-port"))
+            .collect();
+        assert_eq!(ports.len(), DISK_PORTS + 2);
+        assert!(
+            ports
+                .iter()
+                .any(|p| p.starts_with("pcie-root-port,id=nic1,"))
+        );
+        // Each port its own chassis.
+        let chassis: BTreeSet<&str> = ports
+            .iter()
+            .filter_map(|p| p.split("chassis=").nth(1))
+            .collect();
+        assert_eq!(chassis.len(), ports.len());
     }
 
     #[test]
