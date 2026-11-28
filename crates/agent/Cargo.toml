@@ -18,8 +18,8 @@ pem = "4"
 sha2 = "0.11"
 tss-esapi = { version = "7.7", optional = true }
 http-body-util = "0.1"
-hyper = { version = "1", features = ["client", "http1"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
+hyper = { version = "1", features = ["client", "server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "server"] }
 tower = { version = "0.5", features = ["util"] }
 rcgen = "0.14"
 rustix = { version = "1.1", features = ["fs", "net", "std"] }

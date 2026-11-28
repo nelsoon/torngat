@@ -26,6 +26,9 @@ service Control {
   rpc ReportImage(ImageReport) returns (ReportResponse);
   // The uploaded file of an image that the caller imports, from an offset.
   rpc ReadUpload(ReadUploadRequest) returns (stream UploadChunk);
+  // What the guest of an instance assigned to the caller gets at its first boot (SSH keys, user
+  // data), for the node's metadata service. Not in Assignments: it can be large.
+  rpc GetGuestConfig(GuestConfigRequest) returns (GuestConfig);
 }
 
 message RegisterRequest {
@@ -154,6 +157,20 @@ message UploadChunk {
   bytes data = 1;
 }
 
+message GuestConfigRequest {
+  string org = 1;
+  string project = 2;
+  string name = 3;
+  // The instance's metadata.uid.
+  string uid = 4;
+}
+message GuestConfig {
+  repeated string ssh_keys = 1;
+  // Never logged.
+  optional string user_data = 2;
+  // The instance's metadata.generation these come from.
+  uint64 generation = 3;
+}
 message VolumeKeyResponse {
   // 32 bytes. Never logged: has no Debug that shows it.
   bytes key = 1;

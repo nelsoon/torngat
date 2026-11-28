@@ -16,6 +16,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use serde_json::json;
+use torngat_agent::metadata::{self, Guests};
 use torngat_agent::net::{self, Ovs, System};
 use torngat_api::compute::Instance;
 use torngat_api::network::{NodeEgress, NodeNetworks, mac_of};
@@ -124,11 +125,12 @@ impl Drop for Guest {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs root, Open vSwitch, iproute2 and dhcpcd"]
 async fn guests_get_their_address_and_only_it() {
-    if sh(&format!("id -u {}", net::DHCP_USER)).is_err() {
-        ok(&format!(
-            "useradd --system --no-create-home --shell /usr/sbin/nologin {}",
-            net::DHCP_USER
-        ));
+    for user in [net::DHCP_USER, metadata::META_USER] {
+        if sh(&format!("id -u {user}")).is_err() {
+            ok(&format!(
+                "useradd --system --no-create-home --shell /usr/sbin/nologin {user}"
+            ));
+        }
     }
     // One left by an earlier run would serve other leases.
     let _ = sh(&format!("systemctl stop {}", net::DHCP_UNIT));
@@ -145,6 +147,7 @@ async fn guests_get_their_address_and_only_it() {
     let mut ovs = Ovs::new(
         System {
             leases: leases.clone(),
+            metadata: dir.path().join("meta/table.json"),
         },
         exe,
     );
@@ -191,7 +194,9 @@ async fn guests_get_their_address_and_only_it() {
         inst(&b, "b", lan, "10.9.0.3"),
         inst(&c, "c", other, "10.9.0.4"),
     ];
-    ovs.reconcile(&instances, &nets).await.unwrap();
+    ovs.reconcile(&instances, &nets, &Guests::default())
+        .await
+        .unwrap();
     let server = in_test.then(|| {
         let leases = leases.clone();
         tokio::spawn(async move { torngat_agent::dhcp::serve(net::DHCP_PORT, &leases).await })
@@ -238,7 +243,9 @@ async fn guests_get_their_address_and_only_it() {
 
     // b goes: its port leaves the bridge, a no longer gets answers meant for it.
     drop(b);
-    ovs.reconcile(&instances[..1], &nets).await.unwrap();
+    ovs.reconcile(&instances[..1], &nets, &Guests::default())
+        .await
+        .unwrap();
     let ports = ok("ovs-vsctl list-ports br-int");
     assert!(
         !ports.contains(&net::port_name(instances[1].metadata.uid, 0)),
@@ -286,11 +293,12 @@ impl Drop for Outside {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs root, Open vSwitch, nftables, iproute2, dhcpcd and python3"]
 async fn private_networks_go_out_by_nat_and_provider_networks_directly() {
-    if sh(&format!("id -u {}", net::DHCP_USER)).is_err() {
-        ok(&format!(
-            "useradd --system --no-create-home --shell /usr/sbin/nologin {}",
-            net::DHCP_USER
-        ));
+    for user in [net::DHCP_USER, metadata::META_USER] {
+        if sh(&format!("id -u {user}")).is_err() {
+            ok(&format!(
+                "useradd --system --no-create-home --shell /usr/sbin/nologin {user}"
+            ));
+        }
     }
     let _ = sh(&format!("systemctl stop {}", net::DHCP_UNIT));
     let dir = tempfile::TempDir::new_in("/run").unwrap();
@@ -303,6 +311,7 @@ async fn private_networks_go_out_by_nat_and_provider_networks_directly() {
     let mut ovs = Ovs::new(
         System {
             leases: leases.clone(),
+            metadata: dir.path().join("meta/table.json"),
         },
         None,
     );
@@ -365,7 +374,9 @@ async fn private_networks_go_out_by_nat_and_provider_networks_directly() {
         inst(&a, "a", "lan", lan, "10.9.0.2"),
         inst(&d, "d", "wan", wan, "203.0.113.11"),
     ];
-    ovs.reconcile(&instances, &nets).await.unwrap();
+    ovs.reconcile(&instances, &nets, &Guests::default())
+        .await
+        .unwrap();
     let server = {
         let leases = leases.clone();
         tokio::spawn(async move { torngat_agent::dhcp::serve(net::DHCP_PORT, &leases).await })
@@ -416,7 +427,7 @@ async fn private_networks_go_out_by_nat_and_provider_networks_directly() {
 
     // Nothing left: routers, egress and uplink go.
     drop((a, d));
-    ovs.reconcile(&[], &nets).await.unwrap();
+    ovs.reconcile(&[], &nets, &Guests::default()).await.unwrap();
     let left = ok("ip netns list");
     assert!(
         !left.contains("tgr-") && !left.contains("tg-egress"),

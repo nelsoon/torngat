@@ -171,7 +171,7 @@ pub fn blocked(host_addrs_json: &str) -> Result<Vec<Cidr>, String> {
 }
 
 /// The namespaces there are.
-async fn namespaces(host: &impl Host) -> Result<Vec<String>, String> {
+pub(crate) async fn namespaces(host: &impl Host) -> Result<Vec<String>, String> {
     let out = host.run(IP, &["-j", "netns", "list"], None).await?;
     if out.trim().is_empty() {
         return Ok(vec![]);
@@ -184,7 +184,7 @@ async fn namespaces(host: &impl Host) -> Result<Vec<String>, String> {
         .collect())
 }
 
-async fn ensure_ns(host: &impl Host, have: &[String], ns: &str) -> Result<(), String> {
+pub(crate) async fn ensure_ns(host: &impl Host, have: &[String], ns: &str) -> Result<(), String> {
     if !have.iter().any(|n| n == ns) {
         host.run(IP, &["netns", "add", ns], None).await?;
     }
@@ -200,7 +200,7 @@ async fn has_link_in(host: &impl Host, ns: &str, link: &str) -> bool {
         .is_ok()
 }
 
-async fn nft(host: &impl Host, ns: &str, rules: &str) -> Result<(), String> {
+pub(crate) async fn nft(host: &impl Host, ns: &str, rules: &str) -> Result<(), String> {
     host.run(
         IP,
         &["netns", "exec", ns, "nft", "-f", "-"],
@@ -273,7 +273,12 @@ pub fn egress_mac(ip: Ipv4Addr) -> [u8; 6] {
 
 /// Sets `addr` on `dev` in `ns`, and removes any other IPv4 address there (left from a tag or an
 /// address that changed).
-async fn only_addr(host: &impl Host, ns: &str, dev: &str, addr: &str) -> Result<(), String> {
+pub(crate) async fn only_addr(
+    host: &impl Host,
+    ns: &str,
+    dev: &str,
+    addr: &str,
+) -> Result<(), String> {
     // The others first: one in the same subnet would make the new one a secondary, gone with it.
     let shown = host
         .run(
@@ -347,11 +352,7 @@ pub async fn reconcile(
         host.run(IP, &["link", "set", EGRESS_PORT, "mtu", &mtu, "up"], None)
             .await?;
         let addr = format!("{}/{}", e.ip, e.cidr.prefix);
-        let mac = egress_mac(e.ip)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<Vec<_>>()
-            .join(":");
+        let mac = crate::net::mac_str(egress_mac(e.ip));
         let gw = e.gateway.to_string();
         host.run(
             IP,

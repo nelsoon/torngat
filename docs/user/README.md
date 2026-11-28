@@ -86,7 +86,17 @@ To stop it, read its `metadata.etag`, then send a `PATCH`:
 - Both can be changed at any time, running or stopped, but cloud-init reads them once, at the instance's first boot:
   after that, changing them does not change the guest.
 - `user_data` is part of the instance: whoever can read the instance can read it. Do not put secrets in it.
-- Pre-alpha: nodes do not serve them to guests yet (the metadata service comes next).
+- The guest gets them from its node's metadata service, at `http://169.254.169.254/openstack/`. It also gets its
+  instance's `uid` as its id and its name as hostname. Each instance gets only its own; a request that came through
+  a proxy (`X-Forwarded-For`) is refused.
+- The service speaks the OpenStack metadata format, for compatibility: it is the open format that guest agents read
+  without a cloud vendor's own identifiers, so stock images work as they are: cloud-init (most Linux and BSD cloud
+  images), cloudbase-init (Windows) and Ignition or Talos images made for OpenStack. Torngat is not OpenStack. The
+  guest's SMBIOS chassis asset tag reads `OpenStack Nova`: that is what has cloud-init use this format (cloud-init
+  20.4 or later, 2020; Debian 11, Ubuntu 20.04 and RHEL 8 or later).
+- Use a distribution's generic cloud image (e.g. Debian `genericcloud`, Ubuntu's cloud image, Rocky or Alma
+  `GenericCloud`) or one made for OpenStack; images made for one cloud (`ec2`, `azure`, `gce`) may look only for
+  that cloud. Tested: Debian 13, Ubuntu 24.04, Rocky 9. Windows is not supported yet.
 
 ## Volumes
 

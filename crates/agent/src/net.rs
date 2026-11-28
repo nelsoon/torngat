@@ -31,6 +31,7 @@ use torngat_api::network::{
 use uuid::Uuid;
 
 use crate::dhcp::{self, PortLease};
+use crate::metadata::{self, Guests};
 use crate::router::{self, Egress, Router};
 
 pub const BRIDGE: &str = "br-int";
@@ -40,6 +41,8 @@ pub const DHCP_USER: &str = "torngat-dhcp";
 pub const DHCP_UNIT: &str = "torngat-dhcp.service";
 const NETWORK_KEY: &str = "torngat-network";
 const UPLINK_KEY: &str = "torngat-uplink";
+/// An instance port's client number for the metadata service ([`metadata::client`]).
+const META_KEY: &str = "torngat-meta";
 const VSCTL: &str = "/usr/bin/ovs-vsctl";
 const OFCTL: &str = "/usr/bin/ovs-ofctl";
 pub(crate) const IP: &str = "/usr/sbin/ip";
@@ -70,6 +73,8 @@ pub enum Role {
         network: Uuid,
         mac: [u8; 6],
         ip: Ipv4Addr,
+        /// Its client number for the metadata service, if it has one.
+        client: Option<u16>,
     },
     /// A router's or the egress's leg: switched normally.
     Infra,
@@ -85,7 +90,7 @@ pub struct Port {
     pub role: Role,
 }
 
-fn mac_str(m: [u8; 6]) -> String {
+pub(crate) fn mac_str(m: [u8; 6]) -> String {
     m.iter()
         .map(|b| format!("{b:02x}"))
         .collect::<Vec<_>>()
@@ -93,10 +98,15 @@ fn mac_str(m: [u8; 6]) -> String {
 }
 
 /// All of the bridge's flows, for `ovs-ofctl replace-flows`.
-pub fn flows(ports: &[Port], uplinks: &[String], local_macs: &[[u8; 6]]) -> String {
+/// With `meta`, the metadata port is on the bridge and instance ports with a client number reach
+/// it.
+pub fn flows(ports: &[Port], uplinks: &[String], local_macs: &[[u8; 6]], meta: bool) -> String {
     let mut f = Vec::new();
     for p in ports {
-        let Role::Instance { mac, ip, .. } = &p.role else {
+        let Role::Instance {
+            mac, ip, client, ..
+        } = &p.role
+        else {
             f.push(format!("priority=50,in_port={},actions=NORMAL", p.name));
             continue;
         };
@@ -123,6 +133,15 @@ pub fn flows(ports: &[Port], uplinks: &[String], local_macs: &[[u8; 6]]) -> Stri
         // DHCP replies for it, from the DHCP port, on its tag.
         f.push(format!(
             "priority=300,in_port={DHCP_PORT},dl_vlan={tag},dl_dst={mac},udp,tp_src=67,tp_dst=68,actions=strip_vlan,output:{n}"
+        ));
+        if let (true, Some(c)) = (meta, client) {
+            f.extend(metadata::flows(n, &mac, ip, *c));
+        }
+    }
+    if meta {
+        f.push(format!(
+            "priority=100,in_port={},actions=drop",
+            metadata::META_PORT
         ));
     }
     for u in uplinks {
@@ -184,6 +203,8 @@ pub struct OvsPort {
     pub network: Option<Uuid>,
     /// Ours as the uplink of this physnet.
     pub uplink: Option<String>,
+    /// An instance port's client number for the metadata service.
+    pub meta: Option<u16>,
 }
 
 /// Parses `ovs-vsctl --format=json --columns=name,tag,external_ids list Port`.
@@ -195,12 +216,13 @@ pub fn parse_ports(json: &str) -> Result<Vec<OvsPort>, String> {
         let name = r[0].as_str().ok_or("no name")?.to_owned();
         // An empty optional column is ["set", []].
         let tag = r[1].as_u64().and_then(|t| u16::try_from(t).ok());
-        let (mut network, mut uplink) = (None, None);
+        let (mut network, mut uplink, mut meta) = (None, None, None);
         if let Some(pairs) = r[2][1].as_array() {
             for kv in pairs {
                 match kv[0].as_str() {
                     Some(NETWORK_KEY) => network = kv[1].as_str().and_then(|s| s.parse().ok()),
                     Some(UPLINK_KEY) => uplink = kv[1].as_str().map(str::to_owned),
+                    Some(META_KEY) => meta = kv[1].as_str().and_then(|s| s.parse().ok()),
                     _ => {}
                 }
             }
@@ -210,6 +232,7 @@ pub fn parse_ports(json: &str) -> Result<Vec<OvsPort>, String> {
             tag,
             network,
             uplink,
+            meta,
         });
     }
     Ok(out)
@@ -230,6 +253,10 @@ pub trait Host: Send + Sync {
     fn write_leases(&self, leases: &[u8]) -> std::io::Result<()>;
     /// Where the DHCP process reads them.
     fn leases_path(&self) -> &std::path::Path;
+    /// Writes the metadata service's table (atomically), for its user only.
+    fn write_metadata(&self, table: &[u8]) -> std::io::Result<()>;
+    /// Where the metadata process reads it.
+    fn metadata_path(&self) -> &std::path::Path;
 }
 
 /// The real host.
@@ -237,6 +264,8 @@ pub trait Host: Send + Sync {
 pub struct System {
     /// Where the DHCP process reads its leases.
     pub leases: PathBuf,
+    /// Where the metadata process reads its table.
+    pub metadata: PathBuf,
 }
 
 impl Default for System {
@@ -244,8 +273,62 @@ impl Default for System {
         Self {
             // Its own directory right under /run: the DHCP user must get to it.
             leases: PathBuf::from("/run/torngat-dhcp/leases.json"),
+            metadata: PathBuf::from("/run/torngat-meta/table.json"),
         }
     }
+}
+
+/// The group id of `name`, from /etc/group.
+fn group_id(name: &str) -> std::io::Result<u32> {
+    std::fs::read_to_string("/etc/group")?
+        .lines()
+        .find_map(|l| {
+            let mut f = l.split(':');
+            (f.next()? == name).then_some(())?;
+            f.nth(1)?.parse().ok()
+        })
+        .ok_or_else(|| std::io::Error::other(format!("no group {name}")))
+}
+
+/// Writes `bytes` to `path` atomically, in its own directory (one level, made with `dir_mode`),
+/// as a file with `file_mode`; both owned by root and group `gid` when given. The file is made
+/// private before anything is in it.
+fn write_atomic(
+    path: &std::path::Path,
+    bytes: &[u8],
+    dir_mode: u32,
+    file_mode: u32,
+    gid: Option<u32>,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let dir = path.parent().unwrap_or(std::path::Path::new("/"));
+    // One level: everything above it must already let the reader through.
+    if let Err(e) = std::fs::create_dir(dir)
+        && e.kind() != std::io::ErrorKind::AlreadyExists
+    {
+        return Err(e);
+    }
+    if gid.is_some() {
+        std::os::unix::fs::chown(dir, Some(0), gid)?;
+    }
+    // Whatever the agent's umask.
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(dir_mode))?;
+    let tmp = path.with_extension("tmp");
+    let _ = std::fs::remove_file(&tmp);
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        if gid.is_some() {
+            std::os::unix::fs::fchown(&f, Some(0), gid)?;
+        }
+        f.set_permissions(std::fs::Permissions::from_mode(file_mode))?;
+        f.write_all(bytes)?;
+    }
+    std::fs::rename(tmp, path)
 }
 
 impl Host for System {
@@ -293,25 +376,22 @@ impl Host for System {
     }
 
     fn write_leases(&self, leases: &[u8]) -> std::io::Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = self.leases.parent().unwrap_or(std::path::Path::new("/"));
-        // One level: everything above it must already let the DHCP user through.
-        if let Err(e) = std::fs::create_dir(dir)
-            && e.kind() != std::io::ErrorKind::AlreadyExists
-        {
-            return Err(e);
-        }
-        // Whatever the agent's umask: the DHCP process's user must get in.
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755))?;
-        let tmp = self.leases.with_extension("tmp");
-        std::fs::write(&tmp, leases)?;
         // Read by the DHCP process's user: addresses and MACs, nothing secret to the node.
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644))?;
-        std::fs::rename(tmp, &self.leases)
+        write_atomic(&self.leases, leases, 0o755, 0o644, None)
     }
 
     fn leases_path(&self) -> &std::path::Path {
         &self.leases
+    }
+
+    fn write_metadata(&self, table: &[u8]) -> std::io::Result<()> {
+        // User data may be sensitive: root and the metadata process's group only.
+        let gid = group_id(metadata::META_USER)?;
+        write_atomic(&self.metadata, table, 0o750, 0o640, Some(gid))
+    }
+
+    fn metadata_path(&self) -> &std::path::Path {
+        &self.metadata
     }
 }
 
@@ -321,6 +401,7 @@ pub trait Network: Send {
         &mut self,
         instances: &[Instance],
         nets: &NodeNetworks,
+        guests: &Guests,
     ) -> impl Future<Output = ()> + Send;
 }
 
@@ -329,7 +410,7 @@ pub trait Network: Send {
 pub struct Off;
 
 impl Network for Off {
-    async fn apply(&mut self, _: &[Instance], _: &NodeNetworks) {}
+    async fn apply(&mut self, _: &[Instance], _: &NodeNetworks, _: &Guests) {}
 }
 
 /// The Open vSwitch datapath.
@@ -346,6 +427,11 @@ pub struct Ovs<H> {
     /// The DHCP process was started by this agent: one left from before (an older binary, other
     /// arguments) is replaced once.
     dhcp_started: bool,
+    /// The last metadata table written, and whether this agent started the metadata process.
+    meta: Option<Vec<u8>>,
+    meta_started: bool,
+    /// The metadata namespace and port are set up (again after an error).
+    meta_ready: bool,
 }
 
 impl<H: Host> Ovs<H> {
@@ -356,6 +442,9 @@ impl<H: Host> Ovs<H> {
             based: false,
             leases: None,
             dhcp_started: false,
+            meta: None,
+            meta_started: false,
+            meta_ready: false,
         }
     }
 
@@ -423,62 +512,94 @@ impl<H: Host> Ovs<H> {
         Ok(())
     }
 
-    /// The DHCP process, started if it is not running.
-    async fn dhcp_process(&mut self) -> Result<(), String> {
+    /// Starts this program as `unit`, run by `user` with `confinement` and `args`, if it is not
+    /// running. One left from before this agent (`started` false: an older binary, other
+    /// arguments) is replaced once. Returns whether it was started, or was by this agent.
+    async fn process(
+        &self,
+        unit: &str,
+        started: bool,
+        user: &str,
+        confinement: Vec<String>,
+        args: &[&str],
+    ) -> Result<bool, String> {
         let Some(exe) = &self.exe else {
-            return Ok(());
+            return Ok(false);
         };
         // Restarting after a crash counts as running: starting another would clash.
         let state = self
             .host
             .run(
                 crate::qemu::SYSTEMCTL,
-                &["show", "-p", "ActiveState", "--value", DHCP_UNIT],
+                &["show", "-p", "ActiveState", "--value", unit],
                 None,
             )
             .await
             .unwrap_or_default();
         let active = matches!(state.trim(), "active" | "activating" | "reloading");
-        if active && self.dhcp_started {
-            return Ok(());
+        if active && started {
+            return Ok(true);
         }
         if active {
             self.host
-                .run(crate::qemu::SYSTEMCTL, &["stop", DHCP_UNIT], None)
+                .run(crate::qemu::SYSTEMCTL, &["stop", unit], None)
                 .await?;
         }
         // A failed unit of the same name would block the new one.
         let _ = self
             .host
-            .run(crate::qemu::SYSTEMCTL, &["reset-failed", DHCP_UNIT], None)
+            .run(crate::qemu::SYSTEMCTL, &["reset-failed", unit], None)
             .await;
         // After an upgrade the running binary's path ends in " (deleted)": the new one is there.
         let exe = exe.to_string_lossy();
         let exe = exe.strip_suffix(" (deleted)").unwrap_or(&exe).to_owned();
-        let leases = self.host.leases_path().to_owned();
-        let mut args: Vec<String> = vec![
-            format!("--unit={DHCP_UNIT}"),
+        let mut run: Vec<String> = vec![
+            format!("--unit={unit}"),
             "--collect".into(),
             "--quiet".into(),
-            format!("--property=User={DHCP_USER}"),
+            format!("--property=User={user}"),
             "--property=Restart=always".into(),
             "--property=RestartSec=1".into(),
         ];
-        for p in dhcp_confinement() {
-            args.push(format!("--property={p}"));
+        for p in confinement {
+            run.push(format!("--property={p}"));
         }
-        args.extend([
-            "--".into(),
-            exe,
-            "dhcp-server".into(),
-            "--tap".into(),
-            DHCP_PORT.into(),
-            "--leases".into(),
-            leases.to_string_lossy().into_owned(),
-        ]);
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        self.host.run(crate::qemu::SYSTEMD_RUN, &args, None).await?;
-        self.dhcp_started = true;
+        run.push("--".into());
+        run.push(exe);
+        run.extend(args.iter().map(|a| (*a).to_owned()));
+        let run: Vec<&str> = run.iter().map(String::as_str).collect();
+        self.host.run(crate::qemu::SYSTEMD_RUN, &run, None).await?;
+        Ok(true)
+    }
+
+    /// The DHCP process, started if it is not running.
+    async fn dhcp_process(&mut self) -> Result<(), String> {
+        let leases = self.host.leases_path().to_string_lossy().into_owned();
+        self.dhcp_started = self
+            .process(
+                DHCP_UNIT,
+                self.dhcp_started,
+                DHCP_USER,
+                dhcp_confinement(),
+                &["dhcp-server", "--tap", DHCP_PORT, "--leases", &leases],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// The metadata process, started if it is not running.
+    async fn meta_process(&mut self) -> Result<(), String> {
+        let table = self.host.metadata_path().to_string_lossy().into_owned();
+        let listen = format!("{}:80", metadata::ADDRESS);
+        self.meta_started = self
+            .process(
+                metadata::META_UNIT,
+                self.meta_started,
+                metadata::META_USER,
+                metadata::confinement(),
+                &["metadata-server", "--listen", &listen, "--table", &table],
+            )
+            .await?;
         Ok(())
     }
 
@@ -487,6 +608,7 @@ impl<H: Host> Ovs<H> {
         &mut self,
         instances: &[Instance],
         nets: &NodeNetworks,
+        guests: &Guests,
     ) -> Result<(), String> {
         let any = instances.iter().any(|i| !i.status.interfaces.is_empty());
         // A node that never had an instance network sets nothing up.
@@ -565,7 +687,7 @@ impl<H: Host> Ovs<H> {
                 };
                 let name = port_name(inst.metadata.uid, i);
                 if self.host.has_link(&name) {
-                    wanted_instances.push((name, *seg, *provider, f.network_uid, mac, ip));
+                    wanted_instances.push((name, *seg, *provider, f.network_uid, mac, ip, inst));
                 }
             }
         }
@@ -701,17 +823,59 @@ impl<H: Host> Ovs<H> {
             tracing::warn!(error = %e, "routers not set up");
         }
 
-        let mut ports: Vec<Port> = wanted_instances
-            .into_iter()
-            .filter_map(|(name, seg, _, network, mac, ip)| {
-                Some(Port {
-                    tag: *seg_tags.get(&seg)?,
-                    name,
-                    segment: seg,
-                    role: Role::Instance { network, mac, ip },
-                })
-            })
+        // The metadata service: its namespace, then its port; again if the port is gone. Without
+        // it guests get no metadata, and the rest is set anyway.
+        if !had.iter().any(|p| p.name == metadata::META_PORT)
+            || !self.host.has_link(metadata::META_PORT)
+        {
+            self.meta_ready = false;
+        }
+        if !self.meta_ready {
+            let set = match metadata::reconcile_ns(&self.host).await {
+                Ok(()) => self
+                    .vsctl(&["--may-exist", "add-port", BRIDGE, metadata::META_PORT])
+                    .await
+                    .map(drop),
+                Err(e) => Err(e),
+            };
+            match set {
+                Ok(()) => self.meta_ready = true,
+                Err(e) => tracing::warn!(error = %e, "metadata service not set up"),
+            }
+        }
+        let meta = self.meta_ready;
+        if !meta {
+            // Not written this pass: what is on disk then is not known to match the ports.
+            self.meta = None;
+        }
+        let had_clients: BTreeMap<String, u16> = had
+            .iter()
+            .filter_map(|p| Some((p.name.clone(), p.meta?)))
             .collect();
+        let names: Vec<String> = wanted_instances.iter().map(|w| w.0.clone()).collect();
+        let client_of = metadata::clients(&had_clients, &names);
+        let mut meta_table = metadata::Table::new();
+        let mut ports: Vec<Port> = Vec::new();
+        for (name, seg, _, network, mac, ip, inst) in wanted_instances {
+            let Some(tag) = seg_tags.get(&seg) else {
+                continue;
+            };
+            let client = client_of.get(&name).copied();
+            if let (Some(c), Some(e)) = (client, guests.entry(inst)) {
+                meta_table.insert(metadata::client(c), e);
+            }
+            ports.push(Port {
+                tag: *tag,
+                name,
+                segment: seg,
+                role: Role::Instance {
+                    network,
+                    mac,
+                    ip,
+                    client,
+                },
+            });
+        }
         for r in &routers {
             ports.push(Port {
                 name: router::router_port(r.network),
@@ -748,9 +912,17 @@ impl<H: Host> Ovs<H> {
         // First the flows of the ports that stay as they are, so that nothing of a port that goes
         // or changes is left for a port that gets its number. Then ports go and come (dropped by
         // default until their flows), then all flows.
+        let client = |p: &Port| match p.role {
+            Role::Instance { client, .. } => client,
+            Role::Infra => None,
+        };
         let same = |p: &Port| {
-            had.iter()
-                .any(|h| h.name == p.name && h.tag == Some(p.tag) && h.network == Some(p.segment))
+            had.iter().any(|h| {
+                h.name == p.name
+                    && h.tag == Some(p.tag)
+                    && h.network == Some(p.segment)
+                    && h.meta == client(p)
+            })
         };
         let unchanged: Vec<Port> = ports.iter().filter(|p| same(p)).cloned().collect();
         let kept_uplinks: Vec<String> = uplink_names
@@ -758,8 +930,15 @@ impl<H: Host> Ovs<H> {
             .filter(|u| had.iter().any(|h| &h.name == *u && h.uplink.is_some()))
             .cloned()
             .collect();
-        self.replace_flows(&unchanged, &kept_uplinks, &local_macs)
-            .await?;
+        // Their metadata flows only with the table on disk known to be the last one written: a port
+        // added in a pass whose table was not written is "unchanged" now.
+        self.replace_flows(
+            &unchanged,
+            &kept_uplinks,
+            &local_macs,
+            meta && self.meta.is_some(),
+        )
+        .await?;
         for p in had.iter().filter(ours) {
             let wanted = ports.iter().any(|w| w.name == p.name) || uplink_names.contains(&p.name);
             if !wanted {
@@ -770,19 +949,31 @@ impl<H: Host> Ovs<H> {
         for p in ports.iter().filter(|p| !same(p)) {
             let tag = format!("tag={}", p.tag);
             let ext = format!("external_ids:{NETWORK_KEY}={}", p.segment);
-            self.vsctl(&[
-                "--may-exist",
-                "add-port",
-                BRIDGE,
-                &p.name,
-                "--",
-                "set",
-                "Port",
-                &p.name,
-                &tag,
-                &ext,
-            ])
-            .await?;
+            let mut args = vec![
+                "--may-exist".to_owned(),
+                "add-port".into(),
+                BRIDGE.into(),
+                p.name.clone(),
+                "--".into(),
+                "set".into(),
+                "Port".into(),
+                p.name.clone(),
+                tag,
+                ext,
+            ];
+            match client(p) {
+                Some(c) => args.push(format!("external_ids:{META_KEY}={c}")),
+                None => args.extend([
+                    "--".into(),
+                    "remove".into(),
+                    "Port".into(),
+                    p.name.clone(),
+                    "external_ids".into(),
+                    META_KEY.into(),
+                ]),
+            }
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            self.vsctl(&args).await?;
         }
         for (physnet, (uplink, provs)) in &uplinks {
             let mut vlans: Vec<u16> = provs
@@ -848,14 +1039,63 @@ impl<H: Host> Ovs<H> {
                 .map_err(|e| format!("DHCP leases: {e}"))?;
             self.leases = Some(leases);
         }
-        self.replace_flows(&ports, &uplink_names, &local_macs)
+        // The table before the flows of new or renumbered ports: a client number freed by a removed
+        // instance must not reach that instance's entry. Unchanged ports kept their numbers.
+        // Not written: no metadata flows at all (the old table must not answer new ports), and
+        // the rest is set anyway.
+        let written = if meta {
+            self.write_table(&meta_table)
+        } else {
+            Ok(())
+        };
+        let meta = meta && written.is_ok();
+        self.replace_flows(&ports, &uplink_names, &local_macs, meta)
             .await?;
         // Out of flooding: it gets only what the flows send it. Every pass: it is the switch's
-        // state, not its database's, and a restarted switch forgets it.
+        // state, not its database's, and a restarted switch forgets it. Each service whatever
+        // happens to the other.
+        let dhcp = match self.no_flood(DHCP_PORT).await {
+            Ok(()) => self.dhcp_process().await,
+            Err(e) => Err(e),
+        };
+        let meta = if meta {
+            match self.no_flood(metadata::META_PORT).await {
+                Ok(()) => self.meta_process().await,
+                Err(e) => Err(e),
+            }
+        } else {
+            Ok(())
+        };
+        let errors: Vec<String> = [written, dhcp, meta]
+            .into_iter()
+            .filter_map(Result::err)
+            .collect();
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
+    }
+
+    /// Writes the metadata table if it changed.
+    fn write_table(&mut self, table: &metadata::Table) -> Result<(), String> {
+        let table = serde_json::to_vec(table).map_err(|e| e.to_string())?;
+        if self.meta.as_ref() != Some(&table) {
+            // Failed: what is on disk is not known any more.
+            self.meta = None;
+            self.host
+                .write_metadata(&table)
+                .map_err(|e| format!("metadata table: {e}"))?;
+            self.meta = Some(table);
+        }
+        Ok(())
+    }
+
+    async fn no_flood(&self, port: &str) -> Result<(), String> {
         self.host
-            .run(OFCTL, &["mod-port", BRIDGE, DHCP_PORT, "no-flood"], None)
-            .await?;
-        self.dhcp_process().await
+            .run(OFCTL, &["mod-port", BRIDGE, port, "no-flood"], None)
+            .await
+            .map(drop)
     }
 
     async fn replace_flows(
@@ -863,12 +1103,13 @@ impl<H: Host> Ovs<H> {
         ports: &[Port],
         uplinks: &[String],
         local_macs: &[[u8; 6]],
+        meta: bool,
     ) -> Result<(), String> {
         self.host
             .run(
                 OFCTL,
                 &["--bundle", "replace-flows", BRIDGE, "-"],
-                Some(flows(ports, uplinks, local_macs).as_bytes()),
+                Some(flows(ports, uplinks, local_macs, meta).as_bytes()),
             )
             .await
             .map(|_| ())
@@ -947,12 +1188,14 @@ pub fn dhcp_confinement() -> Vec<String> {
 }
 
 impl<H: Host> Network for Ovs<H> {
-    async fn apply(&mut self, instances: &[Instance], nets: &NodeNetworks) {
-        if let Err(e) = self.reconcile(instances, nets).await {
+    async fn apply(&mut self, instances: &[Instance], nets: &NodeNetworks, guests: &Guests) {
+        if let Err(e) = self.reconcile(instances, nets, guests).await {
             tracing::warn!(error = %e, "networks not set up");
             // Set again on the next pass.
             self.based = false;
+            self.meta_ready = false;
             self.leases = None;
+            self.meta = None;
         }
     }
 }
@@ -993,6 +1236,7 @@ mod tests {
                 network: Uuid::now_v7(),
                 mac: [2, 1, 2, 3, 4, 5],
                 ip: Ipv4Addr::new(10, 9, 0, 2),
+                client: Some(3),
             },
         };
         let router = Port {
@@ -1001,7 +1245,7 @@ mod tests {
             tag: 5,
             role: Role::Infra,
         };
-        let f = flows(&[p, router], &["eth1".into()], &[[2, 1, 2, 3, 4, 5]]);
+        let f = flows(&[p, router], &["eth1".into()], &[[2, 1, 2, 3, 4, 5]], true);
         for want in [
             "in_port=tgi0102030405,vlan_tci=0x0000/0x1fff,dl_src=02:01:02:03:04:05,udp,tp_src=68,tp_dst=67,actions=mod_vlan_vid:5,output:tg-dhcp",
             "in_port=tgi0102030405,udp,tp_src=67,actions=drop",
@@ -1015,6 +1259,8 @@ mod tests {
             "priority=50,in_port=tgr0102030405,actions=NORMAL",
             "priority=50,in_port=eth1,actions=NORMAL",
             "priority=60,in_port=eth1,dl_src=02:01:02:03:04:05,actions=drop",
+            "mod_nw_src:169.254.192.4,output:tgmeta",
+            "priority=100,in_port=tgmeta,actions=drop",
         ] {
             assert!(f.contains(want), "{want}\n{f}");
         }
@@ -1045,7 +1291,7 @@ mod tests {
     fn ports_from_ovs() {
         let u = Uuid::now_v7();
         let json = format!(
-            r#"{{"data":[["br-int",["set",[]],["map",[]]],["tgi0102030405",5,["map",[["{NETWORK_KEY}","{u}"]]]],["eth1",["set",[]],["map",[["{UPLINK_KEY}","physnet1"]]]],["eth2",["set",[]],["map",[["other","x"]]]]],"headings":["name","tag","external_ids"]}}"#
+            r#"{{"data":[["br-int",["set",[]],["map",[]]],["tgi0102030405",5,["map",[["{NETWORK_KEY}","{u}"],["{META_KEY}","12"]]]],["eth1",["set",[]],["map",[["{UPLINK_KEY}","physnet1"]]]],["eth2",["set",[]],["map",[["other","x"]]]]],"headings":["name","tag","external_ids"]}}"#
         );
         let p = parse_ports(&json).unwrap();
         assert_eq!(p.len(), 4);
@@ -1057,6 +1303,7 @@ mod tests {
                 tag: Some(5),
                 network: Some(u),
                 uplink: None,
+                meta: Some(12),
             }
         );
         assert_eq!(p[2].uplink.as_deref(), Some("physnet1"));
