@@ -1047,6 +1047,8 @@ mod tests {
                 boot_disk: None,
                 disks: vec![],
                 interfaces: vec![],
+                ssh_keys: vec![],
+                user_data: None,
             },
             status: Default::default(),
         }

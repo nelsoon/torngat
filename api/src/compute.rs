@@ -96,6 +96,13 @@ pub struct InstanceSpec {
     /// Networks of the project, one interface each, in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub interfaces: Vec<crate::network::InterfaceRef>,
+    /// SSH public keys (`authorized_keys` lines without options) the guest gets at its first boot.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ssh_keys: Vec<String>,
+    /// What cloud-init runs at the guest's first boot (cloud-config, a script, ...). Readable by
+    /// whoever can read the instance: not for secrets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_data: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -126,6 +133,14 @@ pub enum InstanceError {
     DisksWhileRunning,
     #[error("the boot disk cannot be added, removed, change type or image; its size can only grow")]
     BootDiskChange,
+    #[error("at most {} ssh_keys", crate::guest::MAX_SSH_KEYS)]
+    SshKeys,
+    #[error(
+        "ssh_keys[{0}] is not an OpenSSH public key (\"ssh-ed25519 AAAA... comment\", no options)"
+    )]
+    SshKey(usize),
+    #[error("user_data is at most {} bytes", crate::guest::MAX_USER_DATA)]
+    UserData,
 }
 
 /// Suffix of a boot disk's volume name.
@@ -157,6 +172,23 @@ impl InstanceSpec {
             && !(1..=crate::storage::MAX_VOLUME_GIB).contains(&b.size_gib)
         {
             return Err(InstanceError::BootDiskSize);
+        }
+        if self.ssh_keys.len() > crate::guest::MAX_SSH_KEYS {
+            return Err(InstanceError::SshKeys);
+        }
+        if let Some(i) = self
+            .ssh_keys
+            .iter()
+            .position(|k| !crate::guest::is_ssh_key(k))
+        {
+            return Err(InstanceError::SshKey(i));
+        }
+        if self
+            .user_data
+            .as_ref()
+            .is_some_and(|u| u.len() > crate::guest::MAX_USER_DATA)
+        {
+            return Err(InstanceError::UserData);
         }
         Ok(())
     }
@@ -271,6 +303,8 @@ mod tests {
             boot_disk: None,
             disks: vec![],
             interfaces: vec![],
+            ssh_keys: vec![],
+            user_data: None,
         };
         assert_eq!(ok.validate(), Ok(()));
         assert_eq!(
@@ -312,6 +346,8 @@ mod tests {
             boot_disk: Some(boot.clone()),
             disks: vec![DiskRef { volume: n("data") }],
             interfaces: vec![],
+            ssh_keys: vec![],
+            user_data: None,
         };
         assert_eq!(spec.validate(), Ok(()));
         assert_eq!(

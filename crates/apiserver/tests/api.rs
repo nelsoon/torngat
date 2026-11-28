@@ -290,6 +290,57 @@ async fn rejects_invalid_input() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ssh_keys_and_user_data() {
+    let e = env().await;
+    let key =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINQ9QFLifAUDeIhOKWd3Wirj6tesOrGlrJtQ4rm3nxA4 me@host";
+    let mut good = spec();
+    good["ssh_keys"] = json!([key]);
+    good["user_data"] = json!("#cloud-config\npackages: [nginx]\n");
+    let (s, v) = call(
+        &e.app,
+        "POST",
+        &format!("{BASE}?instance_id=vm-k"),
+        Some(json!({"spec": good})),
+        true,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (_, v) = call(&e.app, "GET", &format!("{BASE}/vm-k"), None, true).await;
+    assert_eq!(v["spec"]["ssh_keys"], json!([key]));
+    assert_eq!(v["spec"]["user_data"], good["user_data"]);
+    for (bad, want) in [
+        (json!({"ssh_keys": [key, "ssh-rsa nope"]}), "ssh_keys[1]"),
+        (
+            json!({"ssh_keys": [format!("command=\"/bin/sh\" {key}")]}),
+            "ssh_keys[0]",
+        ),
+        (json!({"ssh_keys": vec![key; 33]}), "at most 32 ssh_keys"),
+        (
+            json!({"user_data": "x".repeat(64 * 1024 + 1)}),
+            "user_data is at most",
+        ),
+    ] {
+        let mut sp = spec();
+        for (k, v) in bad.as_object().unwrap() {
+            sp[k] = v.clone();
+        }
+        let (s, v) = call(
+            &e.app,
+            "POST",
+            &format!("{BASE}?instance_id=vm-bad"),
+            Some(json!({"spec": sp})),
+            true,
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{want}: {v}");
+        let msg = v["error"]["message"].as_str().unwrap();
+        assert!(msg.contains(want), "{msg}");
+    }
+    e.store.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn list_paginates_and_isolates_projects() {
     let e = env().await;
     for i in 0..5 {
