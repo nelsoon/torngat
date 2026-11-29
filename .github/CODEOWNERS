@@ -1,0 +1,16 @@
+# Required review from the owner (enforced by the main ruleset: "Require review from Code Owners").
+*                       @nelsoon
+# Harness and CI: these change how agents and checks behave.
+/CLAUDE.md              @nelsoon
+/.claude/               @nelsoon
+/.github/               @nelsoon
+/scripts/               @nelsoon
+/deny.toml              @nelsoon
+/rust-toolchain.toml    @nelsoon
+# Security-sensitive code and its tests.
+/crates/keys/           @nelsoon
+/crates/pki/            @nelsoon
+/crates/attest/         @nelsoon
+/crates/*/tests/        @nelsoon
+/docs/SECURITY-NOTES.md @nelsoon
+/api/                   @nelsoon

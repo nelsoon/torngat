@@ -1,0 +1,24 @@
+name: test-integrity
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+permissions:
+  contents: read
+jobs:
+  test-integrity:
+    if: ${{ !contains(github.event.pull_request.labels.*.name, 'tests-change-approved') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: scripts/test-integrity.sh "origin/${{ github.base_ref }}"
+  risk-gate:
+    # Fails while the PR is labelled risk:high, until the owner adds risk-high-approved.
+    runs-on: ubuntu-latest
+    steps:
+      - if: ${{ contains(github.event.pull_request.labels.*.name, 'risk:high') && !contains(github.event.pull_request.labels.*.name, 'risk-high-approved') }}
+        run: |
+          echo "risk:high — the owner must review and add the risk-high-approved label." >&2
+          exit 1

@@ -1,0 +1,31 @@
+# Weekly mutation testing of the security-sensitive crates: finds tests that pass whatever the
+# code does. Report only; open an issue from the artifact for surviving mutants.
+name: mutants
+on:
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  mutants:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        crate: [torngat-keys, torngat-pki, torngat-attest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.98"
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libtss2-dev
+      - run: cargo install cargo-mutants --locked
+      - run: cargo mutants -p ${{ matrix.crate }} --all-features --no-shuffle || true
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: mutants-${{ matrix.crate }}
+          path: mutants.out/
