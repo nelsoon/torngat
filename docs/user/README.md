@@ -99,6 +99,8 @@ stty raw -echo; websocat -b -H "Authorization: Bearer $TOKEN" \
 - `boot_disk` makes the volume `<instance>-boot`, which is deleted with the instance. With `"keep": true` it stays
   and becomes a volume like any other (another instance can use it in `disks`). The instance's name must then be at most
   58 characters, and no other volume may have that name.
+- A disk's speed (IOPS, bytes per second) may be limited by its volume type, by the volume's size for some types: ask
+  your operator what each type gives.
 - `disks` are volumes of the same project, made before. They are never deleted with the instance. At most 16, each used by
   one instance at a time.
 - An instance goes to the node where its volumes are, or where they fit. While it cannot run, `status.message` says why

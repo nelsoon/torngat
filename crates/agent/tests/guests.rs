@@ -81,6 +81,7 @@ impl Loop {
             path: self.0.clone().into(),
             boot,
             size: std::fs::metadata(&self.1).unwrap().len(),
+            throttle: Default::default(),
         }
     }
 }

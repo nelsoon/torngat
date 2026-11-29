@@ -77,6 +77,34 @@ POST /v1/platform/volumeTypes?volume_type_id=fast
 - `status.open`: the node has it open for an instance. A volume is released from its instance only once closed, so
   that two instances never have it at once. If its node is lost, it stays with its instance.
 
+### Disk limits
+
+A volume type can limit what each of its disks does, in IOPS and bytes per second:
+
+```
+PATCH /v1/platform/volumeTypes/fast
+{"spec": {"pools": ["n1-data"], "limits": {
+  "iops": {"per_gib": 3, "min": 300, "max": 16000},
+  "write_bytes_per_sec": {"value": 262144000},
+  "burst": {"factor": 3, "seconds": 60}}}}
+```
+
+- The limits are `iops`, `read_iops`, `write_iops`, `bytes_per_sec`, `read_bytes_per_sec` and `write_bytes_per_sec`.
+  A kind is limited in total (`iops`) or for reads and writes apart (`read_iops`, `write_iops`), not both.
+- Each is `{"value": N}`, the same for every disk, or `{"per_gib": N}`, by the volume's size, with an optional `min`
+  and `max`. Every number is 1 to 10^10.
+- With `burst`, a disk may go `factor` (2 to 10) times faster than each of its limits for `seconds` (1 to 3600), after
+  it was below them for a while. A disk whose limits were just set (at start, after a change, or when the node's agent
+  restarted) may burst at once.
+- Changes apply to running instances at once, without a restart; growing a volume raises its `per_gib` limits too.
+  No `limits`: no limit.
+- The node applies them in QEMU (`block_set_io_throttle`), per disk: an instance with 4 disks gets 4 times a disk's
+  limits. At start they are set before the guest runs (the start fails otherwise); a disk added while it runs gets them
+  right after it is plugged in, and if QEMU refuses, the node tries again (the instance's `status.message` says so).
+- A disk whose type the node does not know waits (`waiting for the limits of volume ...`). Nodes are sent a type's name
+  and limits, not its pools. Upgrade the controllers before the nodes: a node newer than its controller is sent no
+  types, and its instances wait.
+
 What a pool's `status` says:
 
 | Field | Meaning |

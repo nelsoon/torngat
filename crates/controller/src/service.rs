@@ -334,8 +334,8 @@ impl Control for ControlService {
                 // Instances keep flowing when storage objects cannot be read: then the node is
                 // told to ignore the storage lists, never given a partial one.
                 let storage = match storage::assigned_storage(&store, &me).await {
-                    Ok((pools, volumes)) => match images::assigned_images(&store, &me).await {
-                        Ok((images, settings)) => Some((pools, volumes, images, settings)),
+                    Ok(st) => match images::assigned_images(&store, &me).await {
+                        Ok((images, settings)) => Some((st, images, settings)),
                         Err(e) => {
                             tracing::error!(node = %me, error = %e, "image assignments unavailable");
                             None
@@ -355,13 +355,26 @@ impl Control for ControlService {
                     let msg = AssignmentSet {
                         api_version: API_VERSION.into(),
                         instances_json: set.0.clone(),
-                        pools_json: set.1.as_ref().map(|s| s.0.clone()).unwrap_or_default(),
-                        volumes_json: set.1.as_ref().map(|s| s.1.clone()).unwrap_or_default(),
-                        images_json: set.1.as_ref().map(|s| s.2.clone()).unwrap_or_default(),
+                        pools_json: set
+                            .1
+                            .as_ref()
+                            .map(|s| s.0.pools.clone())
+                            .unwrap_or_default(),
+                        volumes_json: set
+                            .1
+                            .as_ref()
+                            .map(|s| s.0.volumes.clone())
+                            .unwrap_or_default(),
+                        images_json: set.1.as_ref().map(|s| s.1.clone()).unwrap_or_default(),
                         image_settings_json: set
                             .1
                             .as_ref()
-                            .map(|s| s.3.clone())
+                            .map(|s| s.2.clone())
+                            .unwrap_or_default(),
+                        volume_types_json: set
+                            .1
+                            .as_ref()
+                            .map(|s| s.0.volume_types.clone())
                             .unwrap_or_default(),
                         storage_unavailable: set.1.is_none(),
                         networks_json: set.2.clone().unwrap_or_default(),

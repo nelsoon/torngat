@@ -42,6 +42,7 @@ use tokio::net::UnixStream;
 use serde_json::json;
 use torngat_api::compute::{Capability, Instance, MAX_DISKS, Runtime as RuntimeKind};
 use torngat_api::network::{MAX_INTERFACES, mac_of};
+use torngat_api::storage::Throttle;
 use uuid::Uuid;
 
 use crate::qmp::Qmp;
@@ -105,6 +106,8 @@ pub struct QemuRuntime {
     unsettled: Arc<AtomicBool>,
     /// The disks each running instance has, with the size QEMU has for them.
     given: Arc<Mutex<HashMap<Uuid, BTreeMap<Uuid, u64>>>>,
+    /// The limits QEMU applies to each running instance's disks, as this agent set them.
+    limited: Arc<Mutex<HashMap<Uuid, Limited>>>,
     /// Instances whose QEMU failed to answer: when to ask again, the wait, the failure. A QEMU may
     /// be its guest's; one that fails or stalls must not hold back the other instances.
     failing: Arc<Mutex<HashMap<Uuid, Failing>>>,
@@ -219,6 +222,47 @@ fn add_disk(q: &mut Qmp, port: usize, d: &Disk, file: &std::fs::File) -> std::io
     r.map(|_| ())
 }
 
+/// The limits QEMU applies to an instance's disks, by volume.
+type Limited = BTreeMap<Uuid, Throttle>;
+
+/// Sets `d`'s limits in QEMU (zeros lift them). With a burst, each limit set may be exceeded
+/// `factor` times for `seconds`.
+fn set_throttle(q: &mut Qmp, d: &Disk) -> std::io::Result<()> {
+    let t = d.throttle;
+    let (_, id, _) = disk_names(d.volume);
+    // The PCI function has no block backend: its virtio device has.
+    let mut args = json!({ "id": format!("/machine/peripheral/{id}/virtio-backend") });
+    for (k, v) in t.fields() {
+        args[k] = json!(v);
+        if let Some(b) = t.burst.filter(|_| v > 0) {
+            args[format!("{k}_max")] = json!(v.saturating_mul(u64::from(b.factor)));
+            args[format!("{k}_max_length")] = json!(b.seconds);
+        }
+    }
+    q.execute("block_set_io_throttle", Some(args)).map(|_| ())
+}
+
+/// Gives each of `disks` its limits where `applied` (what QEMU has: none for a disk just added)
+/// differs. Returns what QEMU has now; failures go to `fail`.
+fn throttle_disks(
+    q: &mut Qmp,
+    disks: &[&Disk],
+    applied: &Limited,
+    fail: &mut dyn FnMut(std::io::Error),
+) -> Limited {
+    let mut now = Limited::new();
+    for d in disks {
+        if applied.get(&d.volume) != Some(&d.throttle)
+            && let Err(e) = set_throttle(q, d)
+        {
+            fail(e);
+            continue;
+        }
+        now.insert(d.volume, d.throttle);
+    }
+    now
+}
+
 /// Makes a tap for each of the instance's interfaces, without IPv6, up, and returns their open
 /// files. Each goes when its last open file is closed.
 async fn open_taps(inst: &Instance) -> Result<Vec<OwnedFd>, String> {
@@ -285,13 +329,13 @@ fn add_nic(q: &mut Qmp, uid: Uuid, i: usize, tap: &OwnedFd) -> std::io::Result<(
 }
 
 /// Hands `disks` and the taps of its interfaces to the paused QEMU of instance `uid` behind `q`,
-/// then lets the guest run. Returns the size QEMU has for each disk.
+/// then lets the guest run. Returns the size QEMU has for each disk, and their limits.
 fn attach_and_run(
     q: &mut Qmp,
     uid: Uuid,
     disks: &[Disk],
     taps: &[OwnedFd],
-) -> std::io::Result<BTreeMap<Uuid, u64>> {
+) -> std::io::Result<(BTreeMap<Uuid, u64>, Limited)> {
     if disks.len() > DISK_PORTS {
         return Err(other("too many disks"));
     }
@@ -301,12 +345,17 @@ fn attach_and_run(
     for (i, d) in disks.iter().enumerate() {
         add_disk(q, i, d, &open_disk(d)?)?;
     }
+    // Before the guest runs: never without its limits.
+    for d in disks.iter().filter(|d| d.throttle != Throttle::default()) {
+        set_throttle(q, d)?;
+    }
+    let limited = disks.iter().map(|d| (d.volume, d.throttle)).collect();
     for (i, t) in taps.iter().enumerate() {
         add_nic(q, uid, i, t)?;
     }
     let sizes = disk_sizes(q, disks)?;
     q.execute("cont", None)?;
-    Ok(sizes)
+    Ok((sizes, limited))
 }
 
 /// The size QEMU has for each of `disks` it has.
@@ -379,13 +428,15 @@ struct Failure {
 }
 
 /// Gives the running guest behind `q` those of `disks` it does not have, on free ports, then
-/// grows those whose device grew. One disk that fails does not hold back the others. Returns, for
-/// each disk, the size it is known to have (QEMU's, or the node's when the device is no larger
-/// than what QEMU has), and the first failure.
+/// grows those whose device grew, and sets the limits of those whose limits are not `applied`. One
+/// disk that fails does not hold back the others. Returns, for each disk, the size it is known to
+/// have (QEMU's, or the node's when the device is no larger than what QEMU has), the limits QEMU
+/// has, and the first failure.
 fn update_disks(
     q: &mut Qmp,
     disks: &[Disk],
-) -> std::io::Result<(BTreeMap<Uuid, u64>, Option<Failure>)> {
+    mut applied: Limited,
+) -> std::io::Result<(BTreeMap<Uuid, u64>, Limited, Option<Failure>)> {
     let (mut used, have) = plugged(q)?;
     let sizes = sizes(q)?;
     let mut known = BTreeMap::new();
@@ -395,6 +446,7 @@ fn update_disks(
         Some(f) => f.qemu |= qemu,
         None => failure = Some(Failure { error, qemu }),
     };
+    let mut present: Vec<&Disk> = disks.iter().filter(|d| have.contains(&d.volume)).collect();
     for d in disks.iter().filter(|d| !have.contains(&d.volume)) {
         // The ports in use are what QEMU says.
         let Some(port) = (0..DISK_PORTS).find(|p| !used.contains(p)) else {
@@ -411,10 +463,13 @@ fn update_disks(
         match add_disk(q, port, d, &file) {
             Ok(()) => {
                 used.insert(port);
+                applied.insert(d.volume, Throttle::default());
+                present.push(d);
             }
             Err(e) => fail(e, true),
         }
     }
+    let limited = throttle_disks(q, &present, &applied, &mut |e| fail(e, true));
     for d in disks.iter().filter(|d| have.contains(&d.volume)) {
         let (node, _, _) = disk_names(d.volume);
         let Some(&had) = sizes.get(&node) else {
@@ -452,7 +507,7 @@ fn update_disks(
         }
         Err(e) => fail(e, true),
     }
-    Ok((known, failure))
+    Ok((known, limited, failure))
 }
 
 /// The unit's settings. Pure function of validated fields and the configuration, for testing.
@@ -677,6 +732,7 @@ impl QemuRuntime {
             started: Arc::default(),
             unsettled: Arc::default(),
             given: Arc::default(),
+            limited: Arc::default(),
             failing: Arc::default(),
         }
     }
@@ -718,6 +774,10 @@ impl QemuRuntime {
 
     fn given_map(&self) -> std::sync::MutexGuard<'_, HashMap<Uuid, BTreeMap<Uuid, u64>>> {
         self.given.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn limited_map(&self) -> std::sync::MutexGuard<'_, HashMap<Uuid, Limited>> {
+        self.limited.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     async fn is_running(&self, uid: Uuid) -> Result<bool, String> {
@@ -893,6 +953,7 @@ impl Runtime for QemuRuntime {
         let mut taps = open_taps(inst).await?;
         self.started_set().remove(&uid);
         self.given_map().remove(&uid);
+        self.limited_map().remove(&uid);
         self.failing_map().remove(&uid);
         let mut run: Vec<String> = vec![
             format!("--unit={}", unit(uid)),
@@ -926,9 +987,10 @@ impl Runtime for QemuRuntime {
                     })
                     .await
                 {
-                    Ok(sizes) => {
+                    Ok((sizes, limited)) => {
                         self.started_set().insert(uid);
                         self.given_map().insert(uid, sizes);
+                        self.limited_map().insert(uid, limited);
                         return Ok(());
                     }
                     Err(e) => {
@@ -953,23 +1015,30 @@ impl Runtime for QemuRuntime {
 
     async fn attach(&self, uid: Uuid, disks: &[Disk]) -> Result<(), String> {
         // Nothing new since they were given (unknown after the agent restarted: QEMU is asked).
-        let known = self.given_map().get(&uid).is_some_and(|had| {
-            disks
-                .iter()
-                .all(|d| had.get(&d.volume).is_some_and(|s| *s >= d.size))
-        });
+        let known = {
+            let limited = self.limited_map();
+            let applied = limited.get(&uid);
+            self.given_map().get(&uid).is_some_and(|had| {
+                disks.iter().all(|d| {
+                    had.get(&d.volume).is_some_and(|s| *s >= d.size)
+                        && applied.and_then(|a| a.get(&d.volume)) == Some(&d.throttle)
+                })
+            })
+        };
         if known {
             self.failing_map().remove(&uid);
             return Ok(());
         }
         self.held_off(uid)?;
         let list = disks.to_vec();
+        let applied = self.limited_map().get(&uid).cloned().unwrap_or_default();
         let r = self
-            .qmp(uid, QMP_SESSION, move |q| update_disks(q, &list))
+            .qmp(uid, QMP_SESSION, move |q| update_disks(q, &list, applied))
             .await;
         let failure = match r {
-            Ok((sizes, failure)) => {
+            Ok((sizes, limited, failure)) => {
                 self.given_map().entry(uid).or_default().extend(sizes);
+                self.limited_map().entry(uid).or_default().extend(limited);
                 failure
             }
             Err(error) => Some(Failure { error, qemu: true }),
@@ -1015,6 +1084,7 @@ impl Runtime for QemuRuntime {
         let units = parse_units(&out);
         self.started_set().retain(|u| units.contains(u));
         self.given_map().retain(|u, _| units.contains(u));
+        self.limited_map().retain(|u, _| units.contains(u));
         self.failing_map().retain(|u, _| units.contains(u));
         let mut running = Vec::with_capacity(units.len());
         let mut unsettled = false;

@@ -20,6 +20,8 @@ pub struct Disk {
     pub boot: bool,
     /// Its size in bytes, as the node last saw it.
     pub size: u64,
+    /// Its limits (IOPS, bytes per second), from its volume type.
+    pub throttle: torngat_api::storage::Throttle,
 }
 
 /// Runs instances on this node. Instances are identified by `metadata.uid`.
