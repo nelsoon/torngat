@@ -113,9 +113,11 @@ pub enum AnyDriver {
     None(NoDriver),
     Files(Arc<super::files::FileDriver>),
     Lvm(super::lvm::LvmDriver),
+    Zfs(super::zfs::ZfsDriver),
 }
 
-/// The drivers built in: LVM; ZFS later. With `fake`, every pool uses it instead (tests only).
+/// The drivers built in: LVM, and ZFS where its tools are (images are built with it by choice).
+/// With `fake`, every pool uses it instead (tests only).
 #[derive(Debug)]
 pub struct Builtin {
     lvm: AnyDriver,
@@ -134,7 +136,11 @@ impl Builtin {
             }
             None => Self {
                 lvm: AnyDriver::Lvm(super::lvm::LvmDriver),
-                zfs: AnyDriver::None(NoDriver),
+                zfs: if super::zfs::available() {
+                    AnyDriver::Zfs(super::zfs::ZfsDriver::default())
+                } else {
+                    AnyDriver::None(NoDriver)
+                },
             },
         }
     }
@@ -158,6 +164,7 @@ macro_rules! delegate {
                     AnyDriver::None(d) => d.$f(r).await,
                     AnyDriver::Files(d) => d.$f(r).await,
                     AnyDriver::Lvm(d) => d.$f(r).await,
+                    AnyDriver::Zfs(d) => d.$f(r).await,
                 }
             })*
         }
@@ -191,6 +198,65 @@ pub(crate) fn pool_of(pool: &Option<Pool>) -> Result<&Pool, Status> {
         return Err(Status::invalid_argument("invalid pool source"));
     }
     Ok(p)
+}
+
+/// The request pool's source and ids: `(source, cluster uid, pool uid)`.
+pub(crate) fn pool_ids(pool: &Option<Pool>) -> Result<(String, uuid::Uuid, uuid::Uuid), Status> {
+    let p = pool_of(pool)?;
+    let ids =
+        uuid::Uuid::parse_str(&p.cluster_uid).and_then(|c| Ok((c, uuid::Uuid::parse_str(&p.uid)?)));
+    let Ok((cluster, uid)) = ids else {
+        return Err(Status::invalid_argument("invalid pool uid"));
+    };
+    Ok((p.source.clone(), cluster, uid))
+}
+
+/// How storage is marked.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Marked {
+    Ours,
+    Not,
+    Other,
+}
+
+/// A storage tool's call that takes longer is stuck (LVM waits for locks and udev).
+const TOOL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Runs a storage tool, `tool ARGS`, in the C locale (its errors are told apart by their English
+/// text), with no input and `envs`: what it printed, or why it could not run. The caller reads its
+/// exit status.
+pub(crate) async fn run_tool(
+    tool: &str,
+    args: &[&str],
+    envs: &[(&str, &str)],
+) -> Result<std::process::Output, Status> {
+    let call = tokio::process::Command::new(tool)
+        .args(args)
+        .env("LC_ALL", "C")
+        .envs(envs.iter().copied())
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    tokio::time::timeout(TOOL_TIMEOUT, call)
+        .await
+        .map_err(|_| Status::unavailable(format!("{}: timed out", what(tool, args))))?
+        .map_err(|e| Status::internal(format!("{}: {e}", what(tool, args))))
+}
+
+/// `tool subcommand`, to name a call in errors.
+pub(crate) fn what(tool: &str, args: &[&str]) -> String {
+    let name = std::path::Path::new(tool)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(tool);
+    format!("{name} {}", args.first().copied().unwrap_or_default())
+}
+
+/// A number that a storage tool printed.
+pub(crate) fn number(s: &str) -> Result<u64, Status> {
+    s.trim()
+        .parse()
+        .map_err(|_| Status::internal(format!("unexpected size {s:?}")))
 }
 
 pub(crate) fn volume_uid(uid: &str) -> Result<uuid::Uuid, Status> {

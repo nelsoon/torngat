@@ -11,7 +11,6 @@
 //! - Attached = active. Volumes are activated one by one; nothing is activated at boot.
 
 use std::collections::BTreeMap;
-use std::time::Duration;
 
 use serde::Deserialize;
 use tonic::Status;
@@ -20,15 +19,13 @@ use torngat_proto::storage::v1::attach_volume_response::Device;
 use torngat_proto::storage::v1::*;
 use uuid::Uuid;
 
-use super::driver::{Driver, pool_of, volume_uid, write_zeros};
+use super::driver::{Driver, Marked, number, pool_ids, run_tool, volume_uid, what, write_zeros};
 
 const LVM: &str = "/usr/sbin/lvm";
 const BLKDISCARD: &str = "/usr/sbin/blkdiscard";
 const PREFIX: &str = "torngat-";
 const ZEROING: &str = "torngat-zeroing";
 const MARKS: &str = "torngat:";
-/// LVM waits for locks and udev; a call that takes longer is stuck.
-const TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone, Default)]
 pub struct LvmDriver;
@@ -78,20 +75,6 @@ impl Lv {
     }
 }
 
-fn number(s: &str) -> Result<u64, Status> {
-    s.trim()
-        .parse()
-        .map_err(|_| Status::internal(format!("lvm: unexpected size {s:?}")))
-}
-
-/// How a group is marked.
-#[derive(Debug, PartialEq, Eq)]
-enum Marked {
-    Ours,
-    Not,
-    Other,
-}
-
 fn marked(v: &Vg, mark: &str) -> Marked {
     let mut marks = v.vg_tags.split(',').filter(|t| t.starts_with(MARKS));
     match marks.next() {
@@ -103,12 +86,8 @@ fn marked(v: &Vg, mark: &str) -> Marked {
 
 /// The group's name and this pool's mark.
 fn target(pool: &Option<Pool>) -> Result<(String, String), Status> {
-    let p = pool_of(pool)?;
-    let ids = Uuid::parse_str(&p.cluster_uid).and_then(|c| Ok((c, Uuid::parse_str(&p.uid)?)));
-    let Ok((cluster, uid)) = ids else {
-        return Err(Status::invalid_argument("invalid pool uid"));
-    };
-    Ok((p.source.clone(), format!("{MARKS}{cluster}:{uid}")))
+    let (source, cluster, uid) = pool_ids(pool)?;
+    Ok((source, format!("{MARKS}{cluster}:{uid}")))
 }
 
 fn lv_name(uid: &str) -> Result<String, Status> {
@@ -117,20 +96,9 @@ fn lv_name(uid: &str) -> Result<String, Status> {
 
 /// Runs `lvm ARGS`: stdout, or the error from stderr or the report's log.
 async fn lvm(args: &[&str]) -> Result<String, Status> {
-    let run = tokio::process::Command::new(LVM)
-        .args(args)
-        // The errors are told apart by their English text.
-        .env("LC_ALL", "C")
-        // The TPM's descriptor is inherited (docs/SECURITY-NOTES.md); LVM would warn about it.
-        .env("LVM_SUPPRESS_FD_WARNINGS", "1")
-        .stdin(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .output();
-    let what = format!("lvm {}", args.first().copied().unwrap_or_default());
-    let out = tokio::time::timeout(TIMEOUT, run)
-        .await
-        .map_err(|_| Status::unavailable(format!("{what}: timed out")))?
-        .map_err(|e| Status::internal(format!("{what}: {e}")))?;
+    // The TPM's descriptor is inherited (docs/SECURITY-NOTES.md); LVM would warn about it.
+    let out = run_tool(LVM, args, &[("LVM_SUPPRESS_FD_WARNINGS", "1")]).await?;
+    let what = what(LVM, args);
     if out.status.success() {
         return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
     }
@@ -432,13 +400,9 @@ impl Driver for LvmDriver {
         // The header first: what is left cannot be opened.
         zero(&dev, &[(0, lv.size()?.min(LUKS_HEADER_BYTES))]).await?;
         // Not every disk can discard.
-        let discard = tokio::process::Command::new(BLKDISCARD)
-            .arg(&dev)
-            .kill_on_drop(true)
-            .output();
-        if !tokio::time::timeout(TIMEOUT, discard)
+        if !run_tool(BLKDISCARD, &[&dev], &[])
             .await
-            .is_ok_and(|o| o.is_ok_and(|o| o.status.success()))
+            .is_ok_and(|o| o.status.success())
         {
             tracing::info!(device = %dev, "blocks not discarded");
         }

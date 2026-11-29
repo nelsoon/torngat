@@ -12,6 +12,7 @@ pub mod crypt;
 pub mod driver;
 pub mod files;
 pub mod lvm;
+pub mod zfs;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
@@ -35,6 +36,7 @@ pub use crypt::{Crypt, Cryptsetup, FakeCrypt, device, mapping};
 pub use driver::{AnyDriver, Builtin, Driver, Drivers, NoDriver};
 pub use files::FileDriver;
 pub use lvm::LvmDriver;
+pub use zfs::ZfsDriver;
 
 use crate::runtime::Disk;
 use crate::{AgentError, sanitize};
