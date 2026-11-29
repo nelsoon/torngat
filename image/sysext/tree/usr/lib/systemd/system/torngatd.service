@@ -22,6 +22,8 @@ ProtectSystem=full
 ExecStartPre=+/usr/bin/install -d -m 0700 /etc/lvm/backup /etc/lvm/archive
 # "-": they may not exist yet when the line above runs.
 ReadWritePaths=-/etc/lvm/backup -/etc/lvm/archive
+# ZFS, if the image has it: the sandbox below cannot load modules. Nothing is imported by this.
+ExecStartPre=+-/usr/sbin/modprobe -q zfs
 ProtectHome=yes
 PrivateTmp=yes
 ProtectKernelTunables=yes

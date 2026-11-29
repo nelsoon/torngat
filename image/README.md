@@ -133,8 +133,10 @@ signatures, pools of other machines, and LUKS2 on a zvol.
 
 `image/test/images.sh IMAGE`, same environment, with internet access: imports the Debian 13 cloud image (checksum from
 Debian's `SHA512SUMS`) through the API, and checks that a wrong checksum fails, a private address is never fetched, and
-deleting the image deletes its volume. `crates/agent/tests/image_tool.rs` (as root, on a VM) checks `qemu-img` in its
-sandbox on loop devices.
+deleting the image deletes its volume; an instance boots from a boot disk made from it. With `DRIVER=zfs` (an image built
+with `--zfs`) the pool is a ZFS pool, exported first so that `torngatd` imports it. `crates/agent/tests/image_tool.rs`
+(as root, on a VM) checks `qemu-img` in its sandbox on loop devices; `crates/agent/tests/lvm.rs` and
+`crates/agent/tests/zfs.rs` check the storage drivers.
 
 ## Hardware test
 

@@ -1,14 +1,15 @@
 # Storage for instances
 
 The image contains the tools. Pools, volume types and volumes are described in the API, and nodes look
-after them ([on the node](#on-the-node)). LVM pools work; **ZFS pools have no driver yet** and show `no storage
-driver on this node`. Instances cannot use volumes yet.
+after them ([on the node](#on-the-node)). LVM and ZFS pools work; on a node whose image was built without ZFS,
+ZFS pools show `no storage driver on this node`.
 
 | | LVM | ZFS |
 |---|---|---|
 | In the image | always | only when built with `build.sh --zfs` |
 | Detects corrupted data | no | yes |
 | Repairs it | no | with a mirror or RAID-Z |
+| Volume sizes | multiples of the group's extent size (4 MiB by default) | multiples of 16 KiB |
 
 Use disks of their own: the system disk is all used by the image.
 
@@ -21,9 +22,11 @@ A disk is not used just because it is attached:
   be taken for the original. A volume group made elsewhere is invisible until you run `lvmdevices --adddev <disk>`.
   The list is on the root file system: after the root is made anew, add the disks again.
 - **LVM volumes** are not activated at boot: `vgchange -ay <group>`.
-- **ZFS pools** are not imported or mounted at boot: `zpool import -N <pool>`. `-f` is needed for a pool that was not exported
-  and that another machine had, or that this one had before its root was made anew. Check first that no other machine
-  uses it: two at once destroy it.
+- **ZFS pools** are not imported or mounted at boot. `torngatd` imports a pool that the API names when it needs it
+  (`zpool import -N -d /dev/disk/by-id`, no cache file, never `-f`): make pools on disks that have a link there. A pool
+  that was not exported and that another machine had, or that this one had before its root was made anew, is not
+  imported: check first that no other machine uses it (two at once destroy it), then `zpool import -N -f <pool>` once by
+  hand. A pool on the platform's own volumes (a guest can write one inside its disk) is never used.
 
 ## Build an image with ZFS
 
@@ -131,8 +134,20 @@ PUT /v1/platform/settings/images
 
 ## On the node
 
-- The node marks the volume group or ZFS pool as this pool of this cluster. Storage that carries another
-  mark is refused. Deleting the pool removes the mark once its volumes are gone.
+- The node marks the volume group (a tag) or ZFS pool (the property `torngat:pool` on its root dataset) as this pool of
+  this cluster. Storage that carries another mark is refused. Deleting the pool removes the mark once its volumes are
+  gone.
+- LVM volumes are logical volumes `torngat-<uid>`; ZFS volumes are zvols `<pool>/torngat-<uid>`, each with the pool's
+  mark set on it. Nothing else in the group or pool is touched: other volumes, datasets and their space are yours (and
+  not counted as the pool's capacity).
+- ZFS volumes are thick (their space is reserved, like LVM's), with `sync=standard`, no compression (they hold encrypted
+  data), only metadata cached (the guest caches its data), 16 KiB blocks and `volmode=dev` (the host does not look for
+  partitions in them). Do not change these. Snapshots are not supported yet: a volume with snapshots (yours, or a tool's
+  such as `zfs-auto-snapshot`) is not deleted until they are removed, since they would keep its encryption header.
+- Deleting a volume overwrites its encryption header first. On ZFS the old header stays on the disks until its space is
+  reused (copy on write), and is no use without the volume's key, which is destroyed with the volume.
+- A ZFS pool's capacity leaves out what ZFS needs on top of each volume (metadata; parity padding on RAID-Z), estimated
+  from the volumes already there.
 - A volume is made on the node once it has space, and grown when its size grows. It is encrypted (LUKS2) when an
   instance first uses it, and only if the start of the device is blank: something else there is never
   formatted over, and a volume formatted once is never formatted again (its `message` says so).

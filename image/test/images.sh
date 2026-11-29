@@ -7,7 +7,8 @@
 #
 #   SSH_KEY=KEY image/test/images.sh IMAGE
 #
-# Same host and environment as instances.sh, with internet access.
+# Same host and environment as instances.sh, with internet access. With DRIVER=zfs (an image built
+# with --zfs), the pool is a ZFS pool instead of an LVM volume group.
 set -euo pipefail
 
 img=$(realpath "${1:?usage: images.sh IMAGE}")
@@ -24,10 +25,16 @@ truncate -s 10G "$work/data.raw"
 qemu_args+=(-drive "file=$work/data.raw,if=none,id=data,format=raw" -device "virtio-blk-pci,drive=data,serial=data")
 boot_node
 
-echo "== pool"
-guest vgcreate --yes data /dev/disk/by-id/virtio-data >/dev/null
+driver=${DRIVER:-lvm}
+echo "== pool ($driver)"
+case $driver in
+  lvm) guest vgcreate --yes data /dev/disk/by-id/virtio-data >/dev/null ;;
+  # Exported: torngatd imports it itself, as after a reboot.
+  zfs) guest "zpool create -o cachefile=none -O mountpoint=none data /dev/disk/by-id/virtio-data && zpool export data" ;;
+  *) fail "DRIVER: lvm or zfs" ;;
+esac
 call POST "/v1/platform/storagePools?storage_pool_id=n1-data" \
-  '{"spec": {"node": "n1", "driver": "lvm", "source": "data"}}' >/dev/null
+  "{\"spec\": {\"node\": \"n1\", \"driver\": \"$driver\", \"source\": \"data\"}}" >/dev/null
 ready() { [ "$(call GET /v1/platform/storagePools/n1-data | jq -r .status.ready)" = true ]; }
 until_true "pool ready" 60 ready
 call POST "/v1/platform/volumeTypes?volume_type_id=fast" '{"spec": {"pools": ["n1-data"]}}' >/dev/null
@@ -71,7 +78,12 @@ msg=$(call GET "$project/bad" | jq -r .status.message)
 echo "ok: a wrong checksum fails"
 
 echo "== volume"
-lvs_count() { guest lvs --noheadings -o lv_name data | tr -d ' ' | grep -c '^torngat-' || true; }
+lvs_count() {
+  case $driver in
+    lvm) guest lvs --noheadings -o lv_name data | tr -d ' ' | grep -c '^torngat-' || true ;;
+    zfs) guest zfs list -H -o name -t volume -r data | grep -c '^data/torngat-' || true ;;
+  esac
+}
 one_left() { [ "$(lvs_count)" = 1 ]; }
 until_true "the staging volumes deleted" 120 one_left
 closed() { [ "$(guest sh -c 'ls /dev/mapper/ | grep -c torngat-vol- || true')" = 0 ]; }
