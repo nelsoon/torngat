@@ -64,31 +64,41 @@ struct Zpool {
     name: String,
     search: tempfile::TempDir,
     disk: Loop,
+    /// The other half of a mirror.
+    mirror: Option<Loop>,
     decoy: Option<(String, Loop)>,
 }
 
 impl Zpool {
     fn new() -> Self {
+        Self::with(false)
+    }
+    /// On one disk, or on a mirror of two.
+    fn with(mirror: bool) -> Self {
         run("modprobe", &["zfs"]);
         let disk = Loop::new(1024);
+        let mirror = mirror.then(|| Loop::new(1024));
         let name = format!("tgtest{}", &Uuid::now_v7().simple().to_string()[24..]);
-        run(
-            "zpool",
-            &[
-                "create",
-                "-o",
-                "cachefile=none",
-                "-O",
-                "mountpoint=none",
-                &name,
-                &disk.dev,
-            ],
-        );
+        let mut args = vec![
+            "create",
+            "-o",
+            "cachefile=none",
+            "-O",
+            "mountpoint=none",
+            &name,
+        ];
+        if let Some(m) = &mirror {
+            args.extend(["mirror", &disk.dev, &m.dev]);
+        } else {
+            args.push(&disk.dev);
+        }
+        run("zpool", &args);
         let search = tempfile::tempdir().unwrap();
         let z = Self {
             name,
             search,
             disk,
+            mirror,
             decoy: None,
         };
         z.link(true);
@@ -417,4 +427,83 @@ async fn volumes_in_a_zfs_pool() {
         .await
         .unwrap();
     assert_eq!(z.get("torngat:pool", &z.name), "-");
+}
+
+/// Until the pool's health satisfies `f` (scans run in the background).
+async fn health_until(
+    d: &ZfsDriver,
+    p: &Option<Pool>,
+    what: &str,
+    f: impl Fn(&PoolHealth) -> bool,
+) -> PoolHealth {
+    for _ in 0..300 {
+        let h = d
+            .get_pool(GetPoolRequest { pool: p.clone() })
+            .await
+            .unwrap()
+            .health
+            .unwrap();
+        if f(&h) {
+            return h;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("never: {what}");
+}
+
+#[tokio::test]
+#[ignore = "needs root and ZFS"]
+async fn health_and_scrubs_of_a_mirror() {
+    use pool_health::State;
+    let z = Zpool::with(true);
+    let d = ZfsDriver::new(z.search.path());
+    let p = pool(&z.name, Uuid::now_v7(), Uuid::now_v7());
+    // Only on a pool marked as this one.
+    let err = d.scrub_pool(ScrubPoolRequest { pool: p.clone() }).await;
+    assert_eq!(err.unwrap_err().code(), Code::FailedPrecondition);
+    d.claim_pool(ClaimPoolRequest { pool: p.clone() })
+        .await
+        .unwrap();
+    let info = d
+        .get_pool(GetPoolRequest { pool: p.clone() })
+        .await
+        .unwrap();
+    assert!(info.capabilities.unwrap().scrubs);
+    let h = info.health.unwrap();
+    assert_eq!(h.state(), State::Healthy, "{h:?}");
+    assert_eq!((h.last_scrub_end, h.scan), (0, None));
+
+    // Asked twice: the second finds it running, or done.
+    let before = time::OffsetDateTime::now_utc().unix_timestamp();
+    d.scrub_pool(ScrubPoolRequest { pool: p.clone() })
+        .await
+        .unwrap();
+    d.scrub_pool(ScrubPoolRequest { pool: p.clone() })
+        .await
+        .unwrap();
+    let h = health_until(&d, &p, "scrubbed", |h| h.last_scrub_end != 0).await;
+    assert!(h.last_scrub_end >= before - 1, "{h:?}");
+    assert_eq!((h.last_scrub_errors, h.state()), (0, State::Healthy));
+    println!("ok: scrubbed, healthy");
+
+    // Half of the mirror gone: degraded, still scrubbed.
+    let half = &z.mirror.as_ref().unwrap().dev;
+    run("zpool", &["offline", &z.name, half]);
+    let h = health_until(&d, &p, "degraded", |h| h.state() == State::Degraded).await;
+    assert_eq!(h.message, "1 device(s) not online", "{h:?}");
+    d.scrub_pool(ScrubPoolRequest { pool: p.clone() })
+        .await
+        .unwrap();
+    run("zpool", &["online", &z.name, half]);
+    let h = health_until(&d, &p, "healthy again", |h| {
+        h.state() == State::Healthy && h.scan.is_none()
+    })
+    .await;
+    assert_eq!(h.message, "");
+    println!("ok: degraded with half of its mirror offline, healthy once it is back");
+    settle();
+    d.release_pool(ReleasePoolRequest { pool: p })
+        .await
+        .unwrap();
+    println!("PASS");
 }

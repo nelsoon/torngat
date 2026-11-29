@@ -14,6 +14,7 @@ use torngat_api::{Name, Scope};
 use torngat_controller::storage::{PlaceError, place_volume};
 use torngat_controller::volume_keys::{self, PlatformKeyError, VolumeKeyRecord};
 use torngat_controller::{Controller, destroy_volume_keys_once, keys};
+use torngat_proto::storage::v1::{PoolHealth, Scan, pool_health, scan};
 use torngat_proto::v1::control_client::ControlClient;
 use torngat_proto::v1::{AssignmentsRequest, PoolReport, VolumeKeyRequest, VolumeReport};
 use torngat_store::{Key, Precondition, Store};
@@ -394,6 +395,7 @@ fn report(name: &str, uid: Uuid, capacity: u64) -> PoolReport {
         checksums: true,
         message: String::new(),
         released: false,
+        health: None,
     }
 }
 
@@ -704,6 +706,104 @@ async fn space_is_never_promised_twice() {
         place(&e, &late, None).await,
         Err(PlaceError::NoRoom(_))
     ));
+    e.store.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pool_health_is_kept_and_a_faulted_pool_gets_no_volumes() {
+    use torngat_api::storage::{PoolHealthState, PoolScan, ScanKind};
+    let e = env(Vec::new(), false).await;
+    let mut n1 = node(&e, "n1", "active").await;
+    let p = ready_pool(&e, &mut n1, "p1", "n1", 100 * GIB).await;
+    volume_type(&e, "fast", &["p1"]).await;
+    let uid = p.metadata.uid;
+    assert_eq!(p.status.health.state, PoolHealthState::Unknown);
+    let with = |h: PoolHealth| PoolReport {
+        health: Some(h),
+        ..report("p1", uid, 100 * GIB)
+    };
+    let scrubbed = 1_790_000_000;
+    let degraded = PoolHealth {
+        state: pool_health::State::Degraded.into(),
+        checksum_errors: 3,
+        scan: Some(Scan {
+            kind: scan::Kind::Resilver.into(),
+            percent: 42,
+        }),
+        last_scrub_end: scrubbed,
+        last_scrub_errors: 1,
+        message: "1 device(s) not online".into(),
+        ..Default::default()
+    };
+    n1.report_pool(with(degraded.clone())).await.unwrap();
+    let h = pool_now(&e, "p1").await.unwrap().status.health;
+    assert_eq!(h.state, PoolHealthState::Degraded);
+    assert_eq!(h.checksum_errors, 3);
+    assert_eq!(
+        h.scan,
+        Some(PoolScan {
+            kind: ScanKind::Resilver,
+            percent: 42
+        })
+    );
+    assert_eq!(h.last_scrub_time.unwrap().unix_timestamp(), scrubbed);
+    assert_eq!(h.message.as_deref(), Some("1 device(s) not online"));
+    // Degraded still takes volumes.
+    place(&e, &pending(&e, "a", 1).await, None).await.unwrap();
+
+    // The node no longer knows the last scrub (a resilver ran since): it is kept.
+    let faulted = PoolHealth {
+        state: pool_health::State::Faulted.into(),
+        ..Default::default()
+    };
+    n1.report_pool(with(faulted)).await.unwrap();
+    let h = pool_now(&e, "p1").await.unwrap().status.health;
+    assert_eq!(h.state, PoolHealthState::Faulted);
+    assert_eq!(h.last_scrub_time.unwrap().unix_timestamp(), scrubbed);
+    assert_eq!((h.last_scrub_errors, h.scan), (1, None));
+    assert!(matches!(
+        place(&e, &pending(&e, "b", 1).await, None).await,
+        Err(PlaceError::NoRoom(_))
+    ));
+
+    // Out of range, or a scrub that ends in the future (a clock ahead).
+    let refused = |h: PoolHealth| {
+        let mut n1 = n1.clone();
+        async move { n1.report_pool(with(h)).await.unwrap_err().code() }
+    };
+    let over = PoolHealth {
+        scan: Some(Scan {
+            kind: scan::Kind::Scrub.into(),
+            percent: 101,
+        }),
+        ..Default::default()
+    };
+    assert_eq!(refused(over).await, Code::InvalidArgument);
+    let hidden = PoolHealth {
+        message: "a\u{202e}b".into(),
+        ..Default::default()
+    };
+    assert_eq!(refused(hidden).await, Code::InvalidArgument);
+    let ahead = PoolHealth {
+        state: pool_health::State::Healthy.into(),
+        last_scrub_end: time::OffsetDateTime::now_utc().unix_timestamp() + 30 * 86_400,
+        ..Default::default()
+    };
+    n1.report_pool(with(ahead)).await.unwrap();
+    let h = pool_now(&e, "p1").await.unwrap().status.health;
+    assert_eq!(h.state, PoolHealthState::Healthy);
+    assert_eq!(h.last_scrub_time.unwrap().unix_timestamp(), scrubbed);
+    // Not ready: health is not known, the last scrub stays.
+    n1.report_pool(PoolReport {
+        ready: false,
+        health: Some(degraded),
+        ..report("p1", uid, 0)
+    })
+    .await
+    .unwrap();
+    let h = pool_now(&e, "p1").await.unwrap().status.health;
+    assert_eq!(h.state, PoolHealthState::Unknown);
+    assert_eq!(h.last_scrub_time.unwrap().unix_timestamp(), scrubbed);
     e.store.shutdown().await.unwrap();
 }
 

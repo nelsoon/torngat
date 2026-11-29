@@ -6,6 +6,8 @@ syntax = "proto3";
 // `torngat-api` crate (single schema source), tagged with `api_version`.
 package torngat.control.v1;
 
+import "storage.proto";
+
 service Control {
   // Report (or refresh) this node's inventory. Idempotent.
   rpc Register(RegisterRequest) returns (RegisterResponse);
@@ -98,6 +100,8 @@ message PoolReport {
   string message = 8;
   // The mark is removed: only for a pool being deleted.
   bool released = 9;
+  // Only for a ready pool, as its driver reported it.
+  torngat.storage.v1.PoolHealth health = 10;
 }
 
 // Empty org and project: the platform's.

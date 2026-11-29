@@ -46,6 +46,21 @@ pub trait Driver: Send + Sync + 'static {
         &self,
         r: DetachVolumeRequest,
     ) -> impl Future<Output = Result<DetachVolumeResponse, Status>> + Send;
+    /// Only for a driver whose pools have `Capabilities.scrubs`.
+    fn scrub_pool(
+        &self,
+        _: ScrubPoolRequest,
+    ) -> impl Future<Output = Result<ScrubPoolResponse, Status>> + Send {
+        async { Err(Status::unimplemented("this driver does not scrub")) }
+    }
+}
+
+/// A pool without known problems.
+pub(crate) fn healthy() -> PoolHealth {
+    PoolHealth {
+        state: pool_health::State::Healthy.into(),
+        ..Default::default()
+    }
 }
 
 /// A node without storage: every call fails, so its pools are shown as not ready.
@@ -181,6 +196,7 @@ delegate! {
     delete_volume(DeleteVolumeRequest) -> DeleteVolumeResponse;
     attach_volume(AttachVolumeRequest) -> AttachVolumeResponse;
     detach_volume(DetachVolumeRequest) -> DetachVolumeResponse;
+    scrub_pool(ScrubPoolRequest) -> ScrubPoolResponse;
 }
 
 /// The request's pool, if its source is a plain name: lowercase letters, digits, `-` and `_`, not

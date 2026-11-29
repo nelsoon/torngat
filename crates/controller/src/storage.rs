@@ -15,8 +15,8 @@ use std::collections::{BTreeSet, HashMap};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use torngat_api::storage::{
-    MAX_VOLUMES_PER_POOL, PoolRef, StorageCapabilities, StoragePool, Volume, VolumePhase,
-    VolumeType,
+    MAX_VOLUMES_PER_POOL, PoolHealth, PoolHealthState, PoolRef, StorageCapabilities, StoragePool,
+    Volume, VolumePhase, VolumeType,
 };
 use torngat_api::{Name, Scope};
 use torngat_store::{Key, Precondition, Store, StoreError, Versioned};
@@ -138,6 +138,7 @@ pub(crate) fn usable(p: &StoragePool) -> bool {
         && p.status.claimed
         && p.status.ready
         && !p.spec.unschedulable
+        && p.status.health.state != PoolHealthState::Faulted
         && p.status.reservations.len() < MAX_VOLUMES_PER_POOL
 }
 
@@ -491,6 +492,8 @@ pub(crate) struct PoolState {
     pub message: Option<String>,
     /// The node removed its mark (only for a pool being deleted).
     pub released: bool,
+    /// Only for a ready pool.
+    pub health: Option<PoolHealth>,
 }
 
 /// A node reports on a pool of its own. Never touches the reservations.
@@ -569,6 +572,15 @@ pub(crate) async fn report_pool(
             }
             new.capabilities = r.capabilities.clone();
             new.message = r.message.clone();
+            let mut health = r.health.clone().filter(|_| r.ready).unwrap_or_default();
+            // Kept when the node no longer knows it (a resilver ran since, or the node restarted):
+            // it only moves forward.
+            let kept = &p.status.health;
+            if health.last_scrub_time < kept.last_scrub_time {
+                health.last_scrub_time = kept.last_scrub_time;
+                health.last_scrub_errors = kept.last_scrub_errors;
+            }
+            new.health = health;
         }
         if new == p.status {
             return false;

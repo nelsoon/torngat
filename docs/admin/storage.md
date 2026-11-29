@@ -85,6 +85,39 @@ What a pool's `status` says:
 | `ready` | the node found it and marked it; volumes may go there |
 | `capacity_bytes` | what volumes may use in total, as the node reported it |
 | `reservations` | space promised to each volume, by uid (only when reading one pool) |
+| `health` | the storage's health, as the node last saw it (below) |
+
+### Health and scrubs
+
+The node looks at each pool every 10 s and reports `status.health`:
+
+| Field | Meaning |
+|---|---|
+| `state` | `healthy`; `degraded` (works, with less redundancy or with errors); `faulted` (lost devices or data); `unknown` (not ready, or not looked at yet) |
+| `read_errors`, `write_errors`, `checksum_errors` | over all the pool's devices, since they were opened or the counts cleared (`zpool clear`) |
+| `scan` | a `scrub` or `resilver` in progress, with its `percent` |
+| `last_scrub_time`, `last_scrub_errors` | when the last scrub that ran to the end ended, and the errors it found |
+| `message` | why it is not healthy, e.g. `1 device(s) not online` |
+
+- No new volumes go to a `faulted` pool; those already there are left alone. A `degraded` pool still takes volumes:
+  replace the device (`zpool replace`) and the pool goes back to `healthy` once resilvered.
+- ZFS: from `zpool status`. A pool is `degraded` when a device is not online, when a device counted errors, or when
+  data is lost (`zpool status -v` lists the files); `faulted` when the pool is suspended or unavailable.
+- LVM: a volume group with a missing physical volume is `faulted`: the volumes on that device are lost, and LVM changes
+  nothing else in the group until it is back or removed (`vgreduce --removemissing`). LVM itself reports no errors or
+  scrubs; RAID under the volume group (md) comes later.
+- The node starts a scrub of a ZFS pool every `scrub_interval_days` (30 by default; `0`: never), counted from the end of the
+  last one. A pool never scrubbed is scrubbed when the node first sees it. No scrub starts while a scrub or resilver
+  runs, or on a `faulted` pool. A scrub reads everything and slows the pool's volumes down while it runs: pause it with
+  `zpool scrub -p` (the node does not resume it), or set the interval to `0`. A scrub that the node started and that
+  you cancel (`zpool scrub -s`) is started again an interval later, or when the node restarts. One that cannot start
+  is tried again an hour later. If you scrub on your own schedule
+  (`zfs-scrub-monthly@.timer`, cron), set `0` here.
+
+```
+PATCH /v1/platform/storagePools/n1-tank
+{"spec": {"node": "n1", "driver": "zfs", "source": "tank", "scrub_interval_days": 7}}
+```
 
 A volume's `status.phase`: `pending` (no pool yet), `placing`, `placed` (has space), `ready` (exists on the node), `deleting`.
 Growing a volume first reserves the space; if there is none, it waits.

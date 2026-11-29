@@ -26,26 +26,35 @@ fn run(cmd: &str, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
 
-/// A volume group on a loop device, removed when dropped.
+/// A volume group on loop devices, removed when dropped.
 struct Group {
     name: String,
-    dev: String,
-    _file: tempfile::NamedTempFile,
+    /// Loop devices and their files.
+    devs: Vec<(String, tempfile::NamedTempFile)>,
+}
+
+fn loop_dev(mib: u64) -> (String, tempfile::NamedTempFile) {
+    let file = tempfile::NamedTempFile::new_in("/var/tmp").unwrap();
+    file.as_file().set_len(mib * MIB).unwrap();
+    let dev = run(
+        "losetup",
+        &["--find", "--show", file.path().to_str().unwrap()],
+    );
+    (dev, file)
 }
 
 impl Group {
     fn new() -> Self {
-        let file = tempfile::NamedTempFile::new_in("/var/tmp").unwrap();
-        file.as_file().set_len(512 * MIB).unwrap();
-        let path = file.path().to_str().unwrap().to_owned();
-        let dev = run("losetup", &["--find", "--show", &path]);
+        Self::on(&[512])
+    }
+    /// On one loop device of each size, in MiB.
+    fn on(mib: &[u64]) -> Self {
+        let devs: Vec<_> = mib.iter().map(|m| loop_dev(*m)).collect();
         let name = format!("tgtest{}", &Uuid::now_v7().simple().to_string()[24..]);
-        run("lvm", &["vgcreate", "--yes", &name, &dev]);
-        Self {
-            name,
-            dev,
-            _file: file,
-        }
+        let mut a = vec!["vgcreate", "--yes", &name];
+        a.extend(devs.iter().map(|(d, _)| d.as_str()));
+        run("lvm", &a);
+        Self { name, devs }
     }
     fn lv(&self, args: &[&str]) {
         let mut a = vec!["lvcreate", "--yes", "--activate=y"];
@@ -68,12 +77,12 @@ impl Drop for Group {
         let _ = Command::new("lvm")
             .args(["vgremove", "--yes", "--force", &self.name])
             .status();
-        let _ = Command::new("lvm")
-            .args(["pvremove", "--yes", &self.dev])
-            .status();
-        let _ = Command::new("losetup")
-            .args(["--detach", &self.dev])
-            .status();
+        for (dev, _) in &self.devs {
+            let _ = Command::new("lvm")
+                .args(["pvremove", "--yes", dev])
+                .status();
+            let _ = Command::new("losetup").args(["--detach", dev]).status();
+        }
     }
 }
 
@@ -296,4 +305,47 @@ async fn volumes_in_a_volume_group() {
         .await
         .unwrap();
     assert_eq!(g.tags(&g.name), "");
+}
+
+#[tokio::test]
+#[ignore = "needs root and lvm2"]
+async fn a_volume_group_with_a_missing_device_is_faulted() {
+    use pool_health::State;
+    let mut g = Group::on(&[256, 256]);
+    let d = LvmDriver;
+    let p = pool(&g, Uuid::now_v7(), Uuid::now_v7());
+    d.claim_pool(ClaimPoolRequest { pool: p.clone() })
+        .await
+        .unwrap();
+    let health = || async {
+        d.get_pool(GetPoolRequest { pool: p.clone() })
+            .await
+            .unwrap()
+            .health
+            .unwrap()
+    };
+    let h = health().await;
+    assert_eq!((h.state(), h.message.as_str()), (State::Healthy, ""));
+    // No scrubs for LVM.
+    let err = d.scrub_pool(ScrubPoolRequest { pool: p.clone() }).await;
+    assert_eq!(err.unwrap_err().code(), Code::Unimplemented);
+
+    // The second device goes away, then comes back (on another loop device, maybe).
+    let (dev, file) = g.devs.pop().unwrap();
+    run("losetup", &["--detach", &dev]);
+    let h = health().await;
+    assert_eq!(h.state(), State::Faulted, "{h:?}");
+    assert_eq!(h.message, "1 physical volume(s) missing");
+    let back = run(
+        "losetup",
+        &["--find", "--show", file.path().to_str().unwrap()],
+    );
+    g.devs.push((back, file));
+    run("lvm", &["pvscan", "--cache"]);
+    let h = health().await;
+    assert_eq!(h.state(), State::Healthy, "{h:?}");
+    d.release_pool(ReleasePoolRequest { pool: p })
+        .await
+        .unwrap();
+    println!("ok: faulted while a device is missing, healthy once it is back");
 }
