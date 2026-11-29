@@ -44,8 +44,6 @@ const BLOCK: u64 = 16 << 10;
 const DEVICE_WAIT: Duration = Duration::from_secs(10);
 /// Where pools are looked for, by default.
 const SEARCH: &str = "/dev/disk/by-id";
-/// Prefix of the device-mapper names of decrypted volumes.
-const MAPPINGS: &str = "torngat-vol-";
 
 /// Whether this node has ZFS (an image built with it).
 pub fn available() -> bool {
@@ -167,7 +165,7 @@ fn foreign_vdevs(status: &str) -> Vec<String> {
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or_default();
-            base.starts_with("zd") || dm_name(base).is_some_and(|n| n.trim().starts_with(MAPPINGS))
+            super::crypt::tenant_device(base, dm_name(base).as_deref())
         })
         .map(str::to_owned)
         .collect()

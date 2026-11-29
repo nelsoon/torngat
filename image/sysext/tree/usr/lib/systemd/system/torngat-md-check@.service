@@ -1,0 +1,10 @@
+[Unit]
+# Started by torngatd (it cannot write /sys itself) for the md arrays under an LVM pool.
+Description=Check of md array %i
+Documentation=https://github.com/nelsoon/torngat/blob/main/docs/admin/storage.md
+ConditionPathExists=/sys/block/%i/md/sync_action
+
+[Service]
+Type=oneshot
+# Starts a check of an idle array; fails if it does something else (resync, recovery).
+ExecStart=/usr/sbin/mdadm --misc --action=check /dev/%i

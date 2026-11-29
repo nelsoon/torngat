@@ -9,6 +9,8 @@
 //! - Deleting deactivates the volume first (which fails while anything has it open), overwrites its
 //!   first 16 MiB (the encryption header), discards its blocks where the disks can, then removes it.
 //! - Attached = active. Volumes are activated one by one; nothing is activated at boot.
+//! - A group on md arrays (its physical volumes) gets their health and checks (`md.rs`). One with an
+//!   array on a decrypted volume of an instance or a zvol is refused, on every call.
 
 use std::collections::BTreeMap;
 
@@ -22,6 +24,8 @@ use uuid::Uuid;
 use super::driver::{
     Driver, Marked, healthy, number, pool_ids, run_tool, volume_uid, what, write_zeros,
 };
+use super::md::{self, Sysfs};
+use crate::qemu::SYSTEMCTL;
 
 const LVM: &str = "/usr/sbin/lvm";
 const BLKDISCARD: &str = "/usr/sbin/blkdiscard";
@@ -162,6 +166,38 @@ async fn vg(name: &str) -> Result<Vg, Status> {
         .ok_or_else(|| Status::not_found("no such volume group"))
 }
 
+#[derive(Debug, Deserialize)]
+struct Pv {
+    pv_name: String,
+    vg_name: String,
+}
+
+/// The md arrays that group `vg` is on (its physical volumes or their partitions). A tenant can
+/// write an md superblock inside its volume: a group on an array on such a volume (or on a zvol)
+/// is refused.
+async fn own_arrays(vg: &str) -> Result<Vec<String>, Status> {
+    let mut a = vec!["pvs"];
+    a.extend(JSON);
+    a.extend(["-o", "pv_name,vg_name"]);
+    let mut arrays: Vec<String> = report::<Pv>(&a, "pv")
+        .await?
+        .into_iter()
+        .filter(|p| p.vg_name == vg)
+        .filter_map(|p| md::array_of(&p.pv_name))
+        .collect();
+    arrays.sort();
+    arrays.dedup();
+    let sys = Sysfs::default();
+    let foreign: Vec<String> = arrays.iter().flat_map(|a| sys.foreign(a)).collect();
+    if !foreign.is_empty() {
+        tracing::warn!(vg, devices = ?foreign, "volume group on an md array on volumes of this platform refused");
+        return Err(Status::failed_precondition(
+            "the volume group is on an md array on volumes of this platform: refused",
+        ));
+    }
+    Ok(arrays)
+}
+
 /// Every logical volume of the group.
 async fn lvs(vg: &str) -> Result<Vec<Lv>, Status> {
     let mut a = vec!["lvs"];
@@ -189,6 +225,8 @@ struct Group {
     name: String,
     mark: String,
     vg: Vg,
+    /// The md arrays it is on.
+    arrays: Vec<String>,
 }
 
 impl Group {
@@ -201,7 +239,13 @@ impl Group {
                 "the volume group is not marked as this pool",
             ));
         }
-        Ok(Self { name, mark, vg })
+        let arrays = own_arrays(&name).await?;
+        Ok(Self {
+            name,
+            mark,
+            vg,
+            arrays,
+        })
     }
 
     /// This pool's volumes.
@@ -287,6 +331,7 @@ impl Driver for LvmDriver {
                 ));
             }
             Marked::Not => {
+                own_arrays(&name).await?;
                 lvm(&["vgchange", "--addtag", &mark, &name]).await?;
             }
         }
@@ -321,12 +366,50 @@ impl Driver for LvmDriver {
         for l in g.volumes().await? {
             ours = ours.saturating_add(l.size()?);
         }
+        let sys = Sysfs::default();
+        let arrays: Vec<_> = g.arrays.iter().map(|a| sys.array(a)).collect();
         Ok(GetPoolResponse {
             capacity_bytes: number(&g.vg.vg_free)?.saturating_add(ours),
-            capabilities: Some(Capabilities::default()),
+            capabilities: Some(Capabilities {
+                scrubs: arrays.iter().any(md::Array::redundant),
+                ..Default::default()
+            }),
             allocation_unit_bytes: number(&g.vg.vg_extent_size)?,
-            health: Some(health(&g.vg)?),
+            health: Some(md::health(health(&g.vg)?, &arrays)),
         })
+    }
+
+    /// Checks its redundant md arrays that are complete and idle. Fails if none is checked or being
+    /// checked (degraded, rebuilding): the agent asks again later.
+    async fn scrub_pool(&self, r: ScrubPoolRequest) -> Result<ScrubPoolResponse, Status> {
+        let g = Group::of(&r.pool).await?;
+        let sys = Sysfs::default();
+        let arrays: Vec<_> = g.arrays.iter().map(|a| sys.array(a)).collect();
+        let mut checking = arrays.iter().any(md::Array::checking);
+        let mut errors = Vec::new();
+        for a in arrays.iter().filter(|a| a.checkable()) {
+            // torngatd cannot write sysfs: a unit of its own does.
+            let unit = format!("torngat-md-check@{}.service", a.name);
+            let args = ["start", unit.as_str()];
+            match run_tool(SYSTEMCTL, &args, &[]).await {
+                Ok(out) if out.status.success() => checking = true,
+                Ok(out) => errors.push(format!(
+                    "{}: {}",
+                    what(SYSTEMCTL, &args),
+                    String::from_utf8_lossy(&out.stderr).trim()
+                )),
+                Err(e) => errors.push(e.message().to_owned()),
+            }
+        }
+        if !errors.is_empty() {
+            return Err(Status::internal(errors.join("; ")));
+        }
+        if !checking {
+            return Err(Status::failed_precondition(
+                "no md array of the volume group can be checked now (degraded, rebuilding or not redundant)",
+            ));
+        }
+        Ok(ScrubPoolResponse {})
     }
 
     async fn list_volumes(&self, r: ListVolumesRequest) -> Result<ListVolumesResponse, Status> {

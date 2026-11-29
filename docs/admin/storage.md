@@ -105,8 +105,10 @@ The node looks at each pool every 10 s and reports `status.health`:
   data is lost (`zpool status -v` lists the files); `faulted` when the pool is suspended or unavailable.
 - LVM: a volume group with a missing physical volume is `faulted`: the volumes on that device are lost, and LVM changes
   nothing else in the group until it is back or removed (`vgreduce --removemissing`). LVM itself reports no errors or
-  scrubs; RAID under the volume group (md) comes later.
-- The node starts a scrub of a ZFS pool every `scrub_interval_days` (30 by default; `0`: never), counted from the end of the
+  scrubs. A group on md arrays gets their health ([below](#md-raid)): `degraded` with a member missing, `faulted` when an
+  array stopped or one without redundancy lost a device; `read_errors` are the read errors md corrected (md keeps them
+  for the life of the member: they do not change the state); a rebuild is shown as a `resilver`, a check as a `scrub`.
+- The node starts a scrub of a ZFS pool, or a check of the md arrays under an LVM pool, every `scrub_interval_days` (30 by default; `0`: never), counted from the end of the
   last one. A pool never scrubbed is scrubbed when the node first sees it. No scrub starts while a scrub or resilver
   runs, or on a `faulted` pool. A scrub reads everything and slows the pool's volumes down while it runs: pause it with
   `zpool scrub -p` (the node does not resume it), or set the interval to `0`. A scrub that the node started and that
@@ -203,6 +205,31 @@ PUT /v1/platform/settings/images
   encrypted. `torngat-zeroing` marks one whose creation is not finished yet: the node finishes it.
 - A volume is active only while it is in use. Deleting it overwrites its first 16 MiB, discards its blocks where
   the disks can, then removes it. Deactivating, and so deleting, fails while something has it open.
+
+### md RAID
+
+LVM itself makes no RAID here: put the volume group on md arrays for redundancy.
+
+```
+mdadm --create /dev/md/data --level=1 --raid-devices=2 /dev/disk/by-id/nvme-A /dev/disk/by-id/nvme-B
+mdadm --detail --scan >>/etc/mdadm/mdadm.conf
+vgcreate data /dev/md/data
+```
+
+- Only the arrays listed in `/etc/mdadm/mdadm.conf` are assembled, at boot (`torngat-md-assemble.service`), from disks
+  only (`DEVICE /dev/disk/by-id/*`, `AUTO -all`). Nothing is assembled because a disk appears: after adding one, run
+  `mdadm --assemble --scan`. An array missing a member starts degraded, and a member that shows up later is not
+  added back by itself (`mdadm /dev/md/data --re-add ...`). Members need a link in `/dev/disk/by-id` (a disk without a
+  serial number has none). A listed array that cannot be assembled fails `torngat-md-assemble.service`.
+- A group on an array that has a decrypted volume of an instance (`torngat-vol-*`) or a zvol under it is refused,
+  however the array was assembled: an instance can write an md superblock inside its volume.
+- The node checks the redundant arrays (RAID 1, 4, 5, 6, 10) every `scrub_interval_days` (`torngat-md-check@mdN.service`,
+  as `mdadm --action=check`), only when they are complete and idle. md keeps no time of the last check: the node
+  notes when it saw one end, and the pool's `last_scrub_errors` is md's `mismatch_cnt`. A check that you stop
+  (`echo idle > /sys/block/mdN/md/sync_action`) counts as done. mdadm's own checks (`mdcheck`) and monitor
+  (`mdmonitor`) are not in the image. A degraded or rebuilding array is not checked; the node tries again an hour later.
+- Replace a failed member with `mdadm /dev/md/data --remove ...` and `--add ...`: the pool is `degraded` until rebuilt.
+- RAID 0 and linear arrays work, without redundancy: a lost member makes the pool `faulted`.
 
 `torngatd run --fake-storage DIR` is for tests only: every pool is a directory under `DIR`, volumes are files
 attached as loop devices, and nothing keeps the file system from filling up.

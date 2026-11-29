@@ -1,0 +1,22 @@
+[Unit]
+Description=Assemble the md arrays listed in /etc/mdadm/mdadm.conf
+Documentation=https://github.com/nelsoon/torngat/blob/main/docs/admin/storage.md
+DefaultDependencies=no
+After=systemd-udev-trigger.service local-fs.target
+Before=torngatd.service shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+# Done once per boot: started again (a later transaction), mdadm would find the arrays running and fail.
+RemainAfterExit=yes
+# Nothing to do until an array is listed.
+ExecCondition=/usr/bin/grep -q ^ARRAY /etc/mdadm/mdadm.conf
+# The disks are there once udev is done with them. An array missing a disk starts degraded: a disk
+# that comes later is not added by itself (`mdadm --re-add`). An array that cannot be assembled
+# fails the unit.
+ExecStartPre=/usr/bin/udevadm settle --timeout=60
+ExecStart=/usr/sbin/mdadm --assemble --scan --config=/etc/mdadm/mdadm.conf
+
+[Install]
+WantedBy=multi-user.target
