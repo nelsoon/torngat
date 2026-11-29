@@ -598,7 +598,8 @@ fn tpm_anchors(dir: &Path) -> Res<Vec<Vec<u8>>> {
     Ok(out)
 }
 
-/// The storage drivers: LVM (ZFS later), or `--fake-storage` for every pool.
+/// The storage drivers: LVM, and ZFS where the node has its tools, or `--fake-storage` for every
+/// pool.
 fn storage_drivers(fake: Option<PathBuf>, gib: u64) -> torngat_agent::storage::Builtin {
     use torngat_agent::storage::{Builtin, FileDriver};
     Builtin::new(fake.map(|dir| {

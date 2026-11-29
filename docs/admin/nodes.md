@@ -53,7 +53,9 @@ The answer's `token` is what the node needs: write it to a file only root can re
 Each instance is a systemd unit of its own, `torngat-vm-<uid>.service`, in `torngat-vms.slice`:
 
 - It runs as a user of its own, made by systemd when it starts (`DynamicUser`): never root, never shared with
-  another instance. It has no capabilities, no network yet, and `/dev/kvm` as its only device.
+  another instance. It has no capabilities and `/dev/kvm` as its only device. The unit itself has no network
+  (`PrivateNetwork`): the agent makes a tap for each interface of the instance and hands QEMU the open files, so the
+  guest sees only its own interfaces.
 - It sees little of the node: `/usr`, `/dev/kvm` and its own state. `/etc`, `/var` and `/run` are empty but for that
   state, and it cannot make any file. Its state is read-only for it but for its two files (console log, UEFI
   variables), which a short unit `torngat-vm-init-<uid>.service` makes at its first start. Only the system calls of

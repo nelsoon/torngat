@@ -1,6 +1,7 @@
 # Networks
 
-Pre-alpha: the API and the addresses are there; nodes do not set up networks yet.
+Pre-alpha: the API, the addresses and the connection of instances to private and provider networks are there. This page
+says what works today.
 
 ## Host networks
 

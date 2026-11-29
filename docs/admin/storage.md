@@ -26,7 +26,9 @@ A disk is not used just because it is attached:
   (`zpool import -N -d /dev/disk/by-id`, no cache file, never `-f`): make pools on disks that have a link there. A pool
   that was not exported and that another machine had, or that this one had before its root was made anew, is not
   imported: check first that no other machine uses it (two at once destroy it), then `zpool import -N -f <pool>` once by
-  hand. A pool on the platform's own volumes (a guest can write one inside its disk) is never used.
+  hand. The ZFS host ID (`/etc/hostid`) is on the root file system too, and a random new one is made when the file is
+  missing: after the root is made anew, the node's pools look like another machine's until you import them as above. A
+  pool on the platform's own volumes (a guest can write one inside its disk) is never used.
 
 ## Build an image with ZFS
 

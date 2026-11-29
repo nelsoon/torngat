@@ -17,7 +17,7 @@ use crate::{
 
 /// Lifetime of the CA certificate.
 pub const CA_LIFETIME: Duration = Duration::days(3650);
-/// Lifetime of controller and node certificates (renewal comes with rotation, M1).
+/// Lifetime of controller and node certificates (renewal is not built yet: issue #86).
 pub const LEAF_LIFETIME: Duration = Duration::days(365);
 /// Tolerated clock skew between nodes when a certificate starts being valid.
 const BACKDATE: Duration = Duration::minutes(5);

@@ -28,8 +28,10 @@ node; without them no update can be made.
 
 ## Retire a node
 
-There is no API for it yet, and its name stays in use. Stop its instances, then erase its disks. For the root file system it is
-enough to erase the key slots, which **cannot be undone** and destroys the running system (it asks for `YES`):
+First [remove the node](nodes.md#remove-a-node) through the API, once nothing is left on it: that frees its name, and the
+node can no longer connect or get any volume key. Nothing changes on the machine itself, so the keys already on it stay
+there: erase its disks. For the root file system it is enough to erase the key slots, which **cannot be undone** and
+destroys the running system (it asks for `YES`):
 
 ```sh
 cryptsetup erase <root partition>

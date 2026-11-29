@@ -1269,7 +1269,7 @@ mod tests {
     #[test]
     fn uplinks_the_host_uses() {
         let addrs = r#"[
-          {"ifname":"eth0","addr_info":[{"local":"10.0.2.51","scope":"global"}]},
+          {"ifname":"eth0","addr_info":[{"local":"10.20.30.5","scope":"global"}]},
           {"ifname":"eth1","addr_info":[{"local":"fe80::1","scope":"link"}]},
           {"ifname":"eth2","addr_info":[]},
           {"ifname":"eth2.100","link":"eth2","addr_info":[{"local":"10.1.0.5","scope":"global"}]},

@@ -1,4 +1,4 @@
-//! Routers of private networks, and the node's egress (DESIGN §29.19).
+//! Routers of private networks, and the node's egress.
 //!
 //! Each private network on the node gets a router: a network namespace with a leg on the bridge
 //! (the network's first address, its guests' gateway) and a transit link to the node's egress
@@ -470,7 +470,7 @@ mod tests {
     fn blocked_addresses() {
         let json = r#"[
           {"ifname":"lo","addr_info":[{"local":"127.0.0.1","prefixlen":8}]},
-          {"ifname":"eth0","addr_info":[{"local":"10.0.2.51","prefixlen":24}]},
+          {"ifname":"eth0","addr_info":[{"local":"10.20.30.5","prefixlen":24}]},
           {"ifname":"eth1","addr_info":[{"local":"203.0.113.5","prefixlen":24}]}
         ]"#;
         let b: Vec<String> = blocked(json)
@@ -483,7 +483,7 @@ mod tests {
         assert_eq!(
             b,
             [
-                "10.0.2.0/24",
+                "10.20.30.0/24",
                 "127.0.0.0/8",
                 "169.254.0.0/16",
                 "203.0.113.0/24"
@@ -493,7 +493,7 @@ mod tests {
         let rules = egress_rules(&blocked(json).unwrap(), &[ns]);
         assert!(
             rules.contains(
-                "elements = { 10.0.2.0/24, 127.0.0.0/8, 169.254.0.0/16, 203.0.113.0/24 }"
+                "elements = { 10.20.30.0/24, 127.0.0.0/8, 169.254.0.0/16, 203.0.113.0/24 }"
             )
         );
         assert!(rules.contains("elements = { 203.0.113.53 }"));

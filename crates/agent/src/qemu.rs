@@ -751,7 +751,8 @@ fn state_made(uid: Uuid) -> Result<bool, String> {
 pub(crate) fn confined() -> Vec<String> {
     let mut p = sandbox();
     p.extend([
-        // Network: none for now; networks will hand QEMU its interfaces.
+        // Network: none for the unit itself; the agent hands QEMU the taps of its interfaces
+        // over QMP.
         "PrivateNetwork=yes".into(),
         "IPAddressDeny=any".into(),
         "RestrictAddressFamilies=AF_UNIX".into(),
