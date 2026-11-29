@@ -1,0 +1,22 @@
+[Unit]
+# Enabled by the multi-user.target.wants symlink shipped next to it.
+Description=Torngat instances: their guests shut down with the node
+Documentation=https://github.com/nelsoon/torngat/blob/main/docs/admin/nodes.md
+# Started early, stopped late: at shutdown torngatd is stopped first (it would start the instances
+# again), then this asks the guests to shut down, then the instances' units (ordered before this
+# one) are stopped. Restarting or stopping torngatd alone leaves the instances running, and so does
+# stopping this unit by hand (it acts only while the node shuts down).
+Before=torngatd.service
+# Their networks stay up while they shut down.
+After=systemd-sysext.service openvswitch-switch.service systemd-networkd.service
+# Also before the node is set up: instances can come later in the same boot.
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/true
+ExecStop=/usr/bin/torngatd stop-guests --timeout-secs=90
+TimeoutStopSec=150
+
+[Install]
+WantedBy=multi-user.target

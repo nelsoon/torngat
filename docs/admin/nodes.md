@@ -64,7 +64,9 @@ Each instance is a systemd unit of its own, `torngat-vm-<uid>.service`, in `torn
 - If something else than a file is found in place of its console log or UEFI variables, it does not start (its state
   was changed by something else than QEMU): look at `/var/lib/private/torngat-vm/<uid>/`, then remove what is wrong
   there (the UEFI variables are made again from the template, losing the guest's boot entries).
-- Restarting or updating `torngatd` does not touch it.
+- Restarting or updating `torngatd` does not touch it. When the node shuts down or reboots, `torngatd` is stopped
+  first, then `torngat-guests.service` asks every guest to shut down (ACPI power button) and waits up to 90 s for
+  them, then what is still running is stopped. After the boot, `torngatd` starts the instances again.
 - `systemctl status torngat-vm-<uid>` and `journalctl -u torngat-vm-<uid>` show QEMU's state and messages. The
   serial console is written to `/var/lib/torngat-vm/<uid>/console.log`, which stays after the instance stops: what
   the guest writes there is the tenant's. The directory (console log, UEFI variables) is removed once the instance is

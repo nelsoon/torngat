@@ -138,6 +138,14 @@ with `--zfs`) the pool is a ZFS pool, exported first so that `torngatd` imports 
 (as root, on a VM) checks `qemu-img` in its sandbox on loop devices; `crates/agent/tests/lvm.rs` and
 `crates/agent/tests/zfs.rs` check the storage drivers.
 
+## Recovery test
+
+`image/test/recovery.sh IMAGE`, same environment, plus `qemu-img`, `mtools` and `sfdisk`: a Debian guest (the cloud
+image with a NoCloud seed for cloud-init on its EFI partition, uploaded through the API) writes numbered records to its
+data disk, each flushed before it says so on its console. Then `torngatd` is restarted (QEMU goes on), the node is
+rebooted (the guest is shut down first, then started again) and its power is cut (QEMU of the node killed): each time the
+instance comes back and the guest finds every record it acknowledged. `DRIVER=zfs` as above. About 10 minutes.
+
 ## Hardware test
 
 `image/test/hardware.sh IMAGE`, same environment: boots on emulated server disk controllers and network
