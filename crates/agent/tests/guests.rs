@@ -29,7 +29,7 @@ use std::time::Duration;
 use serde_json::json;
 use torngat_agent::metadata::{self, Guests};
 use torngat_agent::net::{self, Ovs, System};
-use torngat_agent::qemu::{QemuConfig, QemuRuntime, console_log};
+use torngat_agent::qemu::{QemuConfig, QemuRuntime};
 use torngat_agent::{Disk, Runtime};
 use torngat_api::compute::Instance;
 use torngat_api::network::{NodeEgress, NodeNetworks, mac_of};
@@ -119,10 +119,13 @@ fn guest_disk(dir: &Path, raw: &Path, name: &str) -> Loop {
     Loop::new(&disk)
 }
 
-/// The guest's report line, once it is on its console.
-async fn report(uid: Uuid) -> Option<String> {
+/// The guest's report line, once it is on its console (read as the API does).
+async fn report(rt: &QemuRuntime, uid: Uuid) -> Option<String> {
     for _ in 0..300 {
-        let log = std::fs::read(console_log(uid)).unwrap_or_default();
+        let log = rt
+            .console_output(uid, torngat_agent::console::KEEP)
+            .await
+            .unwrap();
         if let Some(l) = String::from_utf8_lossy(&log)
             .lines()
             .find(|l| l.contains("TGNET "))
@@ -285,7 +288,10 @@ async fn guests_reach_the_internet() {
     let mode = ok(&format!("stat -c '%a %G' {}", table.display()));
     assert_eq!(mode.trim(), format!("640 {}", metadata::META_USER));
 
-    let (ra, rd) = (report(a.metadata.uid).await, report(d.metadata.uid).await);
+    let (ra, rd) = (
+        report(&rt, a.metadata.uid).await,
+        report(&rt, d.metadata.uid).await,
+    );
     let stop = || async {
         for i in [&a, &d] {
             let _ = rt.stop(i.metadata.uid).await;

@@ -113,8 +113,19 @@ fn project_object(
     Ok((scope, name, uid))
 }
 
+/// The caller's certificate (DER), kept to re-check its enrollment while a stream is open.
+fn client_cert<T>(req: &Request<T>) -> Result<Vec<u8>, Status> {
+    req.peer_certs()
+        .and_then(|c| c.first().map(|c| c.as_ref().to_vec()))
+        .ok_or_else(|| Status::unauthenticated("no client certificate"))
+}
+
 type UploadStream = Pin<Box<dyn Stream<Item = Result<UploadChunk, Status>> + Send>>;
 type AssignmentStream = Pin<Box<dyn Stream<Item = Result<AssignmentSet, Status>> + Send>>;
+type RequestStream = Pin<Box<dyn Stream<Item = Result<NodeRequest, Status>> + Send>>;
+
+/// How often an open `Requests` stream re-checks that its node is still enrolled.
+const ENROLLMENT_CHECK: Duration = Duration::from_secs(5);
 
 #[tonic::async_trait]
 impl Control for ControlService {
@@ -225,10 +236,7 @@ impl Control for ControlService {
         };
         let streams = self.streams.clone();
         // Kept to re-check enrollment while the stream is open: revoking a node ends it.
-        let cert = req
-            .peer_certs()
-            .and_then(|c| c.first().map(|c| c.as_ref().to_vec()))
-            .ok_or_else(|| Status::unauthenticated("no client certificate"))?;
+        let cert = client_cert(&req)?;
         let store = self.ctl.store.clone();
         let (tx, rx) = tokio::sync::mpsc::channel(4);
         tokio::spawn(async move {
@@ -473,6 +481,59 @@ impl Control for ControlService {
                     Err(e) => {
                         let _ = tx.send(Err(internal(e))).await;
                         return;
+                    }
+                }
+            }
+        });
+        Ok(Response::new(Box::pin(
+            tokio_stream::wrappers::ReceiverStream::new(rx),
+        )))
+    }
+
+    type RequestsStream = RequestStream;
+
+    async fn requests(
+        &self,
+        req: Request<tonic::Streaming<NodeAnswer>>,
+    ) -> Result<Response<Self::RequestsStream>, Status> {
+        let me = identity::authenticate(&self.ctl.store, &req).await?;
+        // Kept to re-check enrollment while the stream is open: revoking a node ends it.
+        let cert = client_cert(&req)?;
+        let mut answers = req.into_inner();
+        let (opened, mut requests) = self.ctl.links.open(&me);
+        let store = self.ctl.store.clone();
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        tokio::spawn(async move {
+            // `opened` is held until the stream ends: then the link closes.
+            // Just checked by `authenticate`.
+            let mut check = tokio::time::interval_at(
+                tokio::time::Instant::now() + ENROLLMENT_CHECK,
+                ENROLLMENT_CHECK,
+            );
+            loop {
+                tokio::select! {
+                    a = answers.message() => match a {
+                        Ok(Some(a)) => opened.answer(a),
+                        Ok(None) | Err(_) => return,
+                    },
+                    r = requests.recv() => {
+                        // Replaced by a newer stream.
+                        let Some(r) = r else {
+                            let err = Err(Status::aborted("replaced by a newer stream"));
+                            let _ = tokio::time::timeout(ENROLLMENT_CHECK, tx.send(err)).await;
+                            return;
+                        };
+                        // A node that stops reading loses its stream.
+                        let sent = tokio::time::timeout(ENROLLMENT_CHECK, tx.send(Ok(r))).await;
+                        if !matches!(sent, Ok(Ok(()))) {
+                            return;
+                        }
+                    }
+                    _ = check.tick() => {
+                        if let Err(e) = identity::check_enrolled(&store, &me, &cert).await {
+                            let _ = tokio::time::timeout(ENROLLMENT_CHECK, tx.send(Err(e))).await;
+                            return;
+                        }
                     }
                 }
             }

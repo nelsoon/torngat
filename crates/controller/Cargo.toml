@@ -45,7 +45,7 @@ tonic = { version = "0.14", default-features = false, features = ["transport", "
 pem = "4"
 rcgen = "0.14"
 tempfile = "3.4"
-tokio = { version = "1.35", features = ["rt-multi-thread", "macros"] }
+tokio = { version = "1.35", features = ["rt-multi-thread", "macros", "test-util"] }
 torngat-agent = { path = "../agent" }
 torngat-apiserver = { path = "../apiserver" }
 torngat-store = { path = "../store", features = ["test-util"] }

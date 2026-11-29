@@ -15,6 +15,7 @@
 
 pub mod auth;
 mod backup;
+mod console;
 mod crud;
 mod error;
 mod handlers;
@@ -34,6 +35,7 @@ use torngat_store::Store;
 
 pub use auth::AdminToken;
 pub use backup::Backup;
+pub use console::{ConsoleError, Consoles};
 pub use error::ApiError;
 
 /// Largest accepted request body.
@@ -48,6 +50,8 @@ pub struct AppState {
     pub backup: Backup,
     /// Where image uploads are kept; `None`: uploads are refused.
     pub uploads: Option<torngat_uploads::Uploads>,
+    /// Reads instances' console output from their nodes.
+    pub consoles: Consoles,
 }
 
 async fn not_found() -> ApiError {
@@ -67,6 +71,10 @@ pub fn router(state: AppState) -> Router {
             get(get_instance)
                 .patch(update_instance)
                 .delete(delete_instance),
+        )
+        .route(
+            "/v1/orgs/{org}/projects/{project}/instances/{instance}/consoleOutput",
+            get(console::get_console_output),
         )
         .route("/v1/operations/{id}", get(get_operation))
         .route("/v1/platform/nodes", get(list_nodes))

@@ -20,6 +20,7 @@ example with curl's `--config`.
 | List, read | `GET .../instances`, `GET .../instances/{name}` |
 | Change | `PATCH .../instances/{name}` with `etag` and `spec` |
 | Delete | `DELETE .../instances/{name}` |
+| Console output | `GET .../instances/{name}/consoleOutput?bytes={n}` |
 
 To create one:
 
@@ -41,6 +42,23 @@ To stop it, read its `metadata.etag`, then send a `PATCH`:
 - `spec` is replaced as a whole by a `PATCH`. Read the object again if the `etag` is refused: someone
   else changed it.
 - Memory is 64 MiB or more.
+
+### Console output
+
+```
+curl -H "Authorization: Bearer $TOKEN" \
+  "$API/v1/orgs/acme/projects/web/instances/vm-1/consoleOutput?bytes=65536" | cat -v
+```
+
+- The end of what the guest wrote to its serial console: the firmware, the kernel, cloud-init, a login prompt.
+  Cloud images write there by default. Useful when an instance does not boot or cannot be reached.
+- `bytes` is how much of the end you get: 64 KiB if not given, at most 1 MiB. The node keeps the last 1 MiB, from
+  the instance's first start on, stopped or running.
+- The bytes are the guest's, as it wrote them: they may hold terminal control sequences. Pass them through
+  `cat -v` or `less` rather than straight to a terminal.
+- `503 UNAVAILABLE`: the instance's node is not connected; retry. `400 FAILED_PRECONDITION`: the instance is not on
+  a node yet.
+- Typing on the console comes next.
 
 ### Disks
 

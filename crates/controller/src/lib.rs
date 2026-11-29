@@ -16,6 +16,7 @@ mod images;
 mod interfaces;
 pub mod join;
 pub mod keys;
+pub mod links;
 mod ops;
 mod scheduler;
 mod service;
@@ -66,6 +67,8 @@ impl Liveness {
 pub struct Controller {
     pub store: Store,
     pub live: Liveness,
+    /// Requests to the nodes connected to this controller.
+    pub links: links::Links,
     platform_key: Arc<PlatformKey>,
     /// Image uploads, if this controller keeps them.
     pub uploads: Option<torngat_uploads::Uploads>,
@@ -76,6 +79,7 @@ impl Controller {
         Self {
             store,
             live: Liveness::default(),
+            links: links::Links::default(),
             platform_key,
             uploads: None,
         }

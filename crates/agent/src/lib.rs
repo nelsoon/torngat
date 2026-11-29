@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod console;
 pub mod dhcp;
 pub mod fetch;
 pub mod import;
@@ -359,6 +360,20 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
         .assignments(AssignmentsRequest {})
         .await?
         .into_inner();
+    // What the controller asks: answered alongside the assignments.
+    let (answers, answers_rx) = tokio::sync::mpsc::channel(4);
+    // A controller without them (older) still gets the node's work done.
+    let mut requests = match client
+        .requests(tokio_stream::wrappers::ReceiverStream::new(answers_rx))
+        .await
+    {
+        Ok(r) => Some(r.into_inner()),
+        Err(s) if s.code() == tonic::Code::Unimplemented => {
+            tracing::warn!("the controller asks nothing of nodes: no console output");
+            None
+        }
+        Err(s) => return Err(s.into()),
+    };
     let mut reported = Reported::new();
     let mut retry =
         tokio::time::interval_at(tokio::time::Instant::now() + STORAGE_RETRY, STORAGE_RETRY);
@@ -418,7 +433,11 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                     .await?;
                 let opened = |image: &Image, staging: bool| {
                     let n = &image.metadata.name;
-                    let name = if staging { staging_volume(n) } else { image_volume(n) };
+                    let name = if staging {
+                        staging_volume(n)
+                    } else {
+                        image_volume(n)
+                    };
                     storage.image_volume(a, image, &name.ok()?)
                 };
                 importer
@@ -437,10 +456,58 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
             // The next retry comes a full interval after this pass, however long it took.
             retry.reset();
         }
-    }
-    .await;
+    };
+    let result = tokio::select! {
+        r = result => r,
+        r = answer_requests(runtime, requests.as_mut(), &answers) => r,
+    };
     heartbeat.abort();
     result
+}
+
+/// Answers the controller's requests, one at a time, until the stream ends (which ends the
+/// session, as the assignments stream does); never ends without a stream.
+async fn answer_requests<R: Runtime>(
+    runtime: &R,
+    requests: Option<&mut tonic::Streaming<NodeRequest>>,
+    answers: &tokio::sync::mpsc::Sender<NodeAnswer>,
+) -> Result<(), AgentError> {
+    let Some(requests) = requests else {
+        return std::future::pending().await;
+    };
+    while let Some(r) = requests.message().await? {
+        let answer = match r.request {
+            Some(node_request::Request::ConsoleOutput(c)) => console_output(runtime, &c).await,
+            // From a newer controller.
+            None => node_answer::Answer::Failed(Failed {}),
+        };
+        let a = NodeAnswer {
+            id: r.id,
+            answer: Some(answer),
+        };
+        if answers.send(a).await.is_err() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+async fn console_output<R: Runtime>(runtime: &R, c: &ConsoleOutputRequest) -> node_answer::Answer {
+    let Ok(uid) = Uuid::parse_str(&c.uid) else {
+        return node_answer::Answer::Failed(Failed {});
+    };
+    // Shorter than the controller waits: a stuck read does not hold back the next requests long.
+    let read = tokio::time::timeout(
+        Duration::from_secs(5),
+        runtime.console_output(uid, c.max_bytes.into()),
+    );
+    match read.await.unwrap_or_else(|_| Err("timed out".into())) {
+        Ok(data) => node_answer::Answer::ConsoleOutput(ConsoleOutput { data }),
+        Err(e) => {
+            tracing::warn!(%uid, error = %e, "cannot read a console log");
+            node_answer::Answer::Failed(Failed {})
+        }
+    }
 }
 
 /// Brings the runtime in line with the assigned set and reports changes. An instance starts once

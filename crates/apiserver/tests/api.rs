@@ -48,6 +48,9 @@ async fn env() -> Env {
         ca_hash: torngat_pki::CaHash([7; 32]),
         backup: torngat_apiserver::Backup::new(|| async { Ok(None) }),
         uploads: Some(torngat_uploads::Uploads::new(dir.path().join("uploads"))),
+        consoles: torngat_apiserver::Consoles::new(|_, _, _| async {
+            Err(torngat_apiserver::ConsoleError::Unreachable)
+        }),
     });
     Env {
         app,
@@ -1442,5 +1445,36 @@ async fn networks() {
         call(&e.app, "DELETE", one, None, true).await.0,
         StatusCode::OK
     );
+    e.store.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn console_output_needs_a_node() {
+    let e = env().await;
+    let console = format!("{BASE}/vm-1/consoleOutput");
+    let (s, _) = call(&e.app, "GET", &console, None, false).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let (s, _) = call(&e.app, "GET", &console, None, true).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, op) = call(
+        &e.app,
+        "POST",
+        &format!("{BASE}?instance_id=vm-1"),
+        Some(json!({"spec": spec()})),
+        true,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{op}");
+    let (s, v) = call(&e.app, "GET", &console, None, true).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["error"]["status"], "FAILED_PRECONDITION");
+    // On a node that this server cannot reach.
+    let segs = ["orgs", "acme", "projects", "web", "instances", "vm-1"];
+    edit(&e.store, &segs, "compute", |v| {
+        v["status"]["node"] = json!("n1")
+    })
+    .await;
+    let (s, v) = call(&e.app, "GET", &console, None, true).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{v}");
     e.store.shutdown().await.unwrap();
 }

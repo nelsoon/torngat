@@ -41,6 +41,12 @@ pub trait Runtime: Send + Sync + 'static {
     fn unsettled(&self) -> bool {
         false
     }
+    /// The last `max` bytes (at most) of the instance's console log; empty if it has none.
+    fn console_output(
+        &self,
+        uid: Uuid,
+        max: u64,
+    ) -> impl Future<Output = Result<Vec<u8>, String>> + Send;
 }
 
 /// In-memory runtime for tests: the running instances and the disks each started with.
@@ -94,6 +100,22 @@ impl Runtime for FakeRuntime {
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&uid);
         Ok(())
+    }
+
+    /// `console of <uid>` for a running instance.
+    async fn console_output(&self, uid: Uuid, max: u64) -> Result<Vec<u8>, String> {
+        let running = self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(&uid);
+        let mut out = if running {
+            format!("console of {uid}").into_bytes()
+        } else {
+            vec![]
+        };
+        out.truncate(usize::try_from(max).unwrap_or(usize::MAX));
+        Ok(out)
     }
 
     async fn running(&self) -> Vec<Uuid> {
