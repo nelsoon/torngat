@@ -584,8 +584,7 @@ const VOLUMES: &str = "/v1/orgs/acme/projects/web/volumes";
 
 /// Adds a node to the store, as the controller does.
 async fn add_node(store: &Store, n: &str) {
-    let node =
-        json!({"metadata": {"name": n, "scope": {"kind": "platform"}}, "spec": {}, "status": {}});
+    let node = json!({"metadata": {"name": n, "scope": {"kind": "platform"}}, "spec": {"roles": ["compute"]}, "status": {}});
     store
         .put(
             torngat_store::Key::new("platform", ["nodes", n]).unwrap(),
@@ -624,6 +623,62 @@ async fn edit(store: &Store, segs: &[&str], keyspace: &str, f: impl Fn(&mut Valu
         )
         .await
         .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_is_removed_once_empty() {
+    let e = storage_env().await;
+    const N: &str = "/v1/platform/nodes/n1";
+    let ident = torngat_store::Key::new("platform", ["nodeidentities", "n1"]).unwrap();
+    e.store
+        .put(
+            ident.clone(),
+            b"{}".to_vec(),
+            torngat_store::Precondition::Absent,
+        )
+        .await
+        .unwrap();
+    let (s, _) = call(&e.app, "DELETE", N, None, false).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+
+    // Its pool is still there: refused, nothing changed.
+    let (s, v) = call(&e.app, "DELETE", N, None, true).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert!(v.to_string().contains("storage pools"), "{v}");
+    assert!(e.store.get(&ident).await.unwrap().is_some());
+    let (_, v) = call(&e.app, "GET", N, None, true).await;
+    assert_eq!(v["spec"].get("unschedulable"), Some(&json!(false)), "{v}");
+    let pool = torngat_store::Key::new("platform", ["storagepools", "n1-data"]).unwrap();
+    e.store
+        .delete(pool, torngat_store::Precondition::None)
+        .await
+        .unwrap();
+
+    let (s, _) = call(&e.app, "DELETE", &format!("{N}?etag=%221%22"), None, true).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let (s, _) = call(&e.app, "DELETE", &format!("{N}?etag=nope"), None, true).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, v) = call(&e.app, "DELETE", N, None, true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(e.store.get(&ident).await.unwrap().is_none(), "not revoked");
+    let (s, _) = call(&e.app, "GET", N, None, true).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, _) = call(&e.app, "DELETE", N, None, true).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+
+    // Enrolled but never registered: still removed (its name is freed).
+    e.store
+        .put(
+            ident.clone(),
+            b"{}".to_vec(),
+            torngat_store::Precondition::Absent,
+        )
+        .await
+        .unwrap();
+    let (s, _) = call(&e.app, "DELETE", N, None, true).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(e.store.get(&ident).await.unwrap().is_none());
+    e.store.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

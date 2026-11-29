@@ -18,8 +18,7 @@ use uuid::Uuid;
 
 use crate::crud::{Input, Kind, Params, Update, any, invalid};
 use crate::handlers::{
-    DeleteQuery, ListQuery, ListResponse, body, decode, name, node_key, project_scope, query,
-    store_key,
+    DeleteQuery, ListQuery, ListResponse, body, decode, name, project_scope, query, store_key,
 };
 use crate::{ApiError, AppState};
 
@@ -36,7 +35,7 @@ impl From<StorageError> for ApiError {
     }
 }
 
-const POOLS: Kind = Kind {
+pub(crate) const POOLS: Kind = Kind {
     keyspace: "platform",
     segment: "storagepools",
     path: "storagePools",
@@ -86,7 +85,7 @@ pub async fn create_pool(
     let input = body(b)?;
     input.spec.validate()?;
     let node = &input.spec.node;
-    require(&st, node_key(node)?, "node", node).await?;
+    crate::handlers::require_node(&st, node).await?;
     // For a clear answer; the node itself refuses storage that another pool uses.
     let prefix = POOLS.prefix(&Scope::Platform)?;
     let spec = input.spec.clone();

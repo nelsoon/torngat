@@ -7,8 +7,8 @@
 
 ## Names
 
-Every node needs its own name: lowercase letters, digits and `-`, starting with a letter. A name cannot be used again, as
-nodes cannot be removed yet.
+Every node needs its own name: lowercase letters, digits and `-`, starting with a letter. A name can be used again once
+its node is [removed](#remove-a-node).
 
 ## Add a node
 
@@ -94,8 +94,26 @@ looked at right after it connects and every 30 minutes; the node sends them agai
 - Loop, device-mapper, md, zvol and removable devices, eMMC boot areas and the hidden paths of multipath NVMe
   namespaces are not listed. `smartd` is not running: watch the inventory.
 
+## Remove a node
+
+```
+DELETE /v1/platform/nodes/<name>
+```
+
+- Refused while anything is on the node: storage pools, instances, host networks, or an image it is importing. Move or
+  delete them first; the message says what is left.
+- Then it is decommissioned (nothing more is placed there) and checked again; if something was placed on it in
+  between, it is put back as it was and the removal is refused. Then its identity goes (it can no longer connect to
+  the controller, nor get any volume key, and its name can join again), then its record. `?etag=` makes it apply only
+  to the node as you last read it (409 if it changed: its agent reports often, read it again).
+- On the machine itself nothing changes: `torngatd` keeps trying to connect and is refused. Stop it, and wipe the disks
+  if the machine leaves (its volumes are encrypted, their keys were only in the cluster). To join it again, remove
+  `node.json` and `identity` from `/var/lib/torngat` and use a new token.
+- Restoring a backup made before the removal brings its identity back: remove it again.
+- A lost node (dead, its pools and instances cannot be emptied) cannot be removed yet.
+
 ## Not there yet
 
-- Removing a node through the API.
+- Removing a lost node: one whose pools, volumes and instances cannot be emptied.
 - Renewing node certificates: they last one year.
 - More than one controller. [Back it up](backup.md), or expect to lose the cluster with it.
