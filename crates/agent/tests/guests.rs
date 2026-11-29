@@ -119,6 +119,28 @@ fn guest_disk(dir: &Path, raw: &Path, name: &str) -> Loop {
     Loop::new(&disk)
 }
 
+/// Presses Enter on the instance's console and waits for a login prompt.
+async fn console_prompt(rt: &QemuRuntime, uid: Uuid) -> Result<(), String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut c = rt.console(uid).await.map_err(|e| e.to_string())?;
+    c.write_all(b"\r").await.map_err(|e| e.to_string())?;
+    let mut got = Vec::new();
+    let mut buf = [0; 4096];
+    let read = async {
+        while !String::from_utf8_lossy(&got).contains("login:") {
+            let n = c.read(&mut buf).await.map_err(|e| e.to_string())?;
+            if n == 0 {
+                return Err("closed".to_string());
+            }
+            got.extend_from_slice(&buf[..n]);
+        }
+        Ok(())
+    };
+    tokio::time::timeout(Duration::from_secs(30), read)
+        .await
+        .map_err(|_| format!("no login prompt in {:?}", String::from_utf8_lossy(&got)))?
+}
+
 /// The guest's report line, once it is on its console (read as the API does).
 async fn report(rt: &QemuRuntime, uid: Uuid) -> Option<String> {
     for _ in 0..300 {
@@ -331,6 +353,11 @@ async fn guests_reach_the_internet() {
     if login_ok {
         println!("ok: logged into with its SSH key");
     }
+    // Its interactive console: a login prompt answers a key press.
+    let prompt = console_prompt(&rt, a.metadata.uid).await;
+    if prompt.is_ok() {
+        println!("ok: its console answers with a login prompt");
+    }
 
     // Stopped: their taps go with QEMU (also one made persistent, as a QEMU taken over by its
     // guest could), then their ports, routers, egress and uplink.
@@ -358,8 +385,8 @@ async fn guests_reach_the_internet() {
         "{left} {ports}"
     );
     assert!(
-        a_ok && d_ok && login_ok,
-        "a: {ra}; d: {rd}; login: {login:?}"
+        a_ok && d_ok && login_ok && prompt.is_ok(),
+        "a: {ra}; d: {rd}; login: {login:?}; console: {prompt:?}"
     );
     println!("ok: taps, routers, egress and uplink gone");
     println!("PASS");

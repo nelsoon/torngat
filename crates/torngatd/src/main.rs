@@ -592,24 +592,46 @@ fn storage_drivers(fake: Option<PathBuf>, gib: u64) -> torngat_agent::storage::B
     }))
 }
 
-/// The API's console output, read from the nodes connected to this controller.
+/// The API's consoles, reached through the nodes connected to this controller.
 fn consoles(links: torngat_controller::links::Links) -> torngat_apiserver::Consoles {
-    use torngat_apiserver::ConsoleError;
+    use torngat_apiserver::{ConsoleError, ConsoleSession};
     use torngat_controller::links::LinkError;
-    torngat_apiserver::Consoles::new(move |node, uid, bytes| {
-        let links = links.clone();
-        async move {
-            links
-                .console_output(&node, uid, bytes)
-                .await
-                .map_err(|e| match e {
-                    LinkError::NotConnected | LinkError::Busy | LinkError::NoAnswer => {
-                        ConsoleError::Unreachable
-                    }
-                    LinkError::Failed => ConsoleError::Failed(format!("node {node}: {e}")),
-                })
+    fn error(node: &torngat_api::Name, e: LinkError) -> ConsoleError {
+        match e {
+            LinkError::NotConnected | LinkError::Busy | LinkError::NoAnswer => {
+                ConsoleError::Unreachable
+            }
+            LinkError::Taken => ConsoleError::Taken,
+            LinkError::Full => ConsoleError::Full,
+            LinkError::NoConsole => ConsoleError::NoConsole,
+            LinkError::Failed => ConsoleError::Failed(format!("node {node}: {e}")),
         }
-    })
+    }
+    let open_links = links.clone();
+    torngat_apiserver::Consoles::new(
+        move |node, uid, bytes| {
+            let links = links.clone();
+            async move {
+                links
+                    .console_output(&node, uid, bytes)
+                    .await
+                    .map_err(|e| error(&node, e))
+            }
+        },
+        move |node, uid, write| {
+            let links = open_links.clone();
+            async move {
+                let s = links
+                    .open_console(&node, uid, write)
+                    .await
+                    .map_err(|e| error(&node, e))?;
+                Ok(ConsoleSession {
+                    input: s.input,
+                    output: s.output,
+                })
+            }
+        },
+    )
 }
 
 async fn run(

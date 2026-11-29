@@ -21,6 +21,7 @@ example with curl's `--config`.
 | Change | `PATCH .../instances/{name}` with `etag` and `spec` |
 | Delete | `DELETE .../instances/{name}` |
 | Console output | `GET .../instances/{name}/consoleOutput?bytes={n}` |
+| Console session | `GET .../instances/{name}/console?mode=interactive\|watch` (WebSocket) |
 
 To create one:
 
@@ -58,7 +59,34 @@ curl -H "Authorization: Bearer $TOKEN" \
   `cat -v` or `less` rather than straight to a terminal.
 - `503 UNAVAILABLE`: the instance's node is not connected; retry. `400 FAILED_PRECONDITION`: the instance is not on
   a node yet.
-- Typing on the console comes next.
+
+### Console sessions
+
+A WebSocket on `.../instances/{name}/console` is the instance's serial console, as a terminal: what you send is
+typed on it, what comes back is what the guest writes (binary messages, the guest's bytes as they are). For
+example, with [websocat](https://github.com/vi/websocat) in a raw terminal:
+
+```
+stty raw -echo; websocat -b -H "Authorization: Bearer $TOKEN" \
+  "ws://$HOST/v1/orgs/acme/projects/web/instances/vm-1/console"; stty sane
+```
+
+- It is a real terminal: text programs (`vim`, `htop`), text installers, GRUB's menu and the firmware's setup
+  screen work. A serial line does not carry the window size: after resizing, run `resize` or
+  `stty rows R cols C` in the guest.
+- Logging in needs a password: cloud images have none by default. Set one with `user_data`, e.g.
+  `#cloud-config` with `chpasswd` (it is part of the instance: anyone who can read it can read the password).
+- `mode=interactive` (the default) may type: one session at a time per instance (`409 ABORTED` for a second).
+  `mode=watch` only sees the output; up to 8 sessions per instance in all.
+- A session starts with what the guest writes from then on: for what it wrote before, read the console output.
+  Press Enter to get a new prompt.
+- A session closes after 30 minutes without a message from the client (pings count), when the client cannot keep
+  up with the output, when the guest does not take typed input for 5 seconds, or when the instance stops. The close
+  frame says why. Messages are at most 4 KiB; input is limited to 16 KiB/s: a long paste goes slowly.
+- `409 ABORTED`: another session types, or 8 sessions are open. `400 FAILED_PRECONDITION`: the instance is not on a
+  node yet, or has no interactive console.
+- Instances started before this version have no interactive console until they are stopped and started again
+  (`400 FAILED_PRECONDITION`).
 
 ### Disks
 

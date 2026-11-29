@@ -33,6 +33,9 @@ service Control {
   // connect out, so the node keeps this stream open and answers each request by its id. A newer
   // stream from the same node replaces the older one.
   rpc Requests(stream NodeAnswer) returns (stream NodeRequest);
+  // One console session, opened by the caller when asked (OpenConsoleRequest): its first message
+  // names the session, then guest output goes up and typed input comes down. Either end closes it.
+  rpc Console(stream ConsoleUp) returns (stream ConsoleDown);
 }
 
 message RegisterRequest {
@@ -179,7 +182,17 @@ message NodeRequest {
   uint64 id = 1;
   oneof request {
     ConsoleOutputRequest console_output = 2;
+    OpenConsoleRequest open_console = 3;
   }
+}
+// Opens a console session on an instance: the node opens a Console stream for it, then answers.
+message OpenConsoleRequest {
+  // Names the Console stream; only the node it was asked of may open it.
+  uint64 session = 1;
+  // The instance's metadata.uid.
+  string uid = 2;
+  // The session may type; at most one per instance at a time. Otherwise it only watches.
+  bool write = 3;
 }
 // The end of an instance's console log.
 message ConsoleOutputRequest {
@@ -195,7 +208,35 @@ message NodeAnswer {
     // Empty if the instance has no console log (yet).
     ConsoleOutput console_output = 2;
     Failed failed = 3;
+    // The Console stream is open.
+    ConsoleOpened console_opened = 4;
+    ConsoleRefused console_refused = 5;
   }
+}
+message ConsoleOpened {}
+message ConsoleRefused {
+  enum Reason {
+    // Unknown (e.g. from a newer node): taken as a failure.
+    REASON_UNSPECIFIED = 0;
+    // Another session types on this console.
+    TAKEN = 1;
+    // Too many sessions on this console.
+    FULL = 2;
+    // The instance has no interactive console (started by an older version).
+    NO_CONSOLE = 3;
+  }
+  Reason reason = 1;
+}
+
+message ConsoleUp {
+  // The session, in the first message only.
+  uint64 session = 1;
+  // What the guest wrote.
+  bytes data = 2;
+}
+message ConsoleDown {
+  // What was typed, at most 4 KiB.
+  bytes data = 1;
 }
 // The node could not answer. Why is in its own log: the controller does not pass node text on.
 message Failed {}

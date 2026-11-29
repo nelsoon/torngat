@@ -9,6 +9,7 @@
 pub mod console;
 pub mod dhcp;
 pub mod fetch;
+pub mod hub;
 pub mod import;
 pub mod inventory;
 pub mod join;
@@ -362,6 +363,7 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
         .into_inner();
     // What the controller asks: answered alongside the assignments.
     let (answers, answers_rx) = tokio::sync::mpsc::channel(4);
+    let client_for_requests = client.clone();
     // A controller without them (older) still gets the node's work done.
     let mut requests = match client
         .requests(tokio_stream::wrappers::ReceiverStream::new(answers_rx))
@@ -459,7 +461,7 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
     };
     let result = tokio::select! {
         r = result => r,
-        r = answer_requests(runtime, requests.as_mut(), &answers) => r,
+        r = answer_requests(runtime, &client_for_requests, requests.as_mut(), &answers) => r,
     };
     heartbeat.abort();
     result
@@ -469,15 +471,36 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
 /// session, as the assignments stream does); never ends without a stream.
 async fn answer_requests<R: Runtime>(
     runtime: &R,
+    client: &ControlClient<Channel>,
     requests: Option<&mut tonic::Streaming<NodeRequest>>,
     answers: &tokio::sync::mpsc::Sender<NodeAnswer>,
 ) -> Result<(), AgentError> {
     let Some(requests) = requests else {
         return std::future::pending().await;
     };
+    let hubs = hub::Hubs::default();
+    // Console sessions end with the controller session.
+    let mut sessions = tokio::task::JoinSet::new();
     while let Some(r) = requests.message().await? {
+        while sessions.try_join_next().is_some() {}
         let answer = match r.request {
             Some(node_request::Request::ConsoleOutput(c)) => console_output(runtime, &c).await,
+            Some(node_request::Request::OpenConsole(c)) => {
+                match open_console(runtime, &hubs, &c).await {
+                    // Answered once its stream is open.
+                    Ok(attached) => {
+                        sessions.spawn(console_session(
+                            client.clone(),
+                            r.id,
+                            c.session,
+                            attached,
+                            answers.clone(),
+                        ));
+                        continue;
+                    }
+                    Err(a) => a,
+                }
+            }
             // From a newer controller.
             None => node_answer::Answer::Failed(Failed {}),
         };
@@ -490,6 +513,103 @@ async fn answer_requests<R: Runtime>(
         }
     }
     Ok(())
+}
+
+async fn open_console<R: Runtime>(
+    runtime: &R,
+    hubs: &hub::Hubs,
+    c: &OpenConsoleRequest,
+) -> Result<hub::Attached, node_answer::Answer> {
+    use console_refused::Reason;
+    use hub::AttachError;
+    let Ok(uid) = Uuid::parse_str(&c.uid) else {
+        return Err(node_answer::Answer::Failed(Failed {}));
+    };
+    let connect = || async {
+        tokio::time::timeout(Duration::from_secs(5), runtime.console(uid))
+            .await
+            .unwrap_or_else(|_| Err(AttachError::Failed("timed out".into())))
+    };
+    let refused =
+        |r: Reason| node_answer::Answer::ConsoleRefused(ConsoleRefused { reason: r.into() });
+    hubs.attach(uid, c.write, connect)
+        .await
+        .map_err(|e| match e {
+            AttachError::Taken => refused(Reason::Taken),
+            AttachError::Full => refused(Reason::Full),
+            AttachError::NoConsole => refused(Reason::NoConsole),
+            AttachError::Failed(e) => {
+                tracing::warn!(%uid, error = %e, "cannot open a console");
+                node_answer::Answer::Failed(Failed {})
+            }
+        })
+}
+
+/// How long typed input may wait for the guest to take it before the session ends.
+const INPUT_WAIT: Duration = Duration::from_secs(5);
+
+/// Passes one session's output up and its input down, each on its own, until either ends.
+async fn console_session(
+    mut client: ControlClient<Channel>,
+    request: u64,
+    session: u64,
+    mut attached: hub::Attached,
+    answers: tokio::sync::mpsc::Sender<NodeAnswer>,
+) {
+    let answer = |a| NodeAnswer {
+        id: request,
+        answer: Some(a),
+    };
+    let (up, up_rx) = tokio::sync::mpsc::channel(16);
+    let _ = up.try_send(ConsoleUp {
+        session,
+        data: vec![],
+    });
+    let mut down = match client
+        .console(tokio_stream::wrappers::ReceiverStream::new(up_rx))
+        .await
+    {
+        Ok(d) => d.into_inner(),
+        Err(e) => {
+            tracing::warn!(error = %e, "cannot open a console stream");
+            let _ = answers
+                .send(answer(node_answer::Answer::Failed(Failed {})))
+                .await;
+            return;
+        }
+    };
+    let opened = answer(node_answer::Answer::ConsoleOpened(ConsoleOpened {}));
+    if answers.send(opened).await.is_err() {
+        return;
+    }
+    let input = attached.input();
+    let output = async {
+        // Behind (a slow client) or closed: the session ends.
+        while let Ok(data) = attached.output.recv().await {
+            let data = data.to_vec();
+            if up.send(ConsoleUp { session: 0, data }).await.is_err() {
+                return;
+            }
+        }
+    };
+    let typed = async {
+        while let Ok(Some(d)) = down.message().await {
+            if d.data.len() > hub::CHUNK {
+                return;
+            }
+            // A watcher's input is dropped.
+            let Some(input) = &input else { continue };
+            // A guest that does not take it ends the session, rather than keep it stuck.
+            match tokio::time::timeout(INPUT_WAIT, input.send(d.data)).await {
+                Ok(Ok(())) => {}
+                _ => return,
+            }
+        }
+    };
+    tokio::select! {
+        () = output => {}
+        () = typed => {}
+    }
 }
 
 async fn console_output<R: Runtime>(runtime: &R, c: &ConsoleOutputRequest) -> node_answer::Answer {
