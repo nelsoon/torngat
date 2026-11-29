@@ -24,8 +24,8 @@ use torngat_api::compute::Instance;
 use torngat_api::image::{Image, image_volume, staging_volume};
 use torngat_api::settings::ImageSettings;
 use torngat_api::storage::{
-    LUKS_HEADER_BYTES, MAX_SCRUB_AHEAD_SECS, StorageDriver, StoragePool, Volume, VolumeOwner,
-    VolumePhase,
+    LUKS_HEADER_BYTES, MAX_SCRUB_AHEAD_SECS, StorageDriver, StoragePool, Throttle, Volume,
+    VolumeOwner, VolumePhase, VolumeType,
 };
 use torngat_api::{Name, Scope};
 use torngat_proto::storage::v1 as drv;
@@ -68,6 +68,8 @@ pub struct Disks {
 pub struct Assigned {
     pub pools: Vec<StoragePool>,
     pub volumes: Vec<Volume>,
+    /// The volumes' types: their disk limits.
+    pub volume_types: Vec<VolumeType>,
     /// Instances on this node, with the volumes each lists (in its project).
     pub instances: BTreeMap<Uuid, (Scope, BTreeSet<Name>)>,
     /// Images that this node imports.
@@ -76,6 +78,15 @@ pub struct Assigned {
 }
 
 impl Assigned {
+    /// The limits of `v`'s disk, from its type; `None` if the type is not known (then the disk
+    /// waits: never without its limits).
+    pub fn throttle(&self, v: &Volume) -> Option<Throttle> {
+        self.volume_types
+            .iter()
+            .find(|t| t.metadata.name == v.spec.volume_type)
+            .map(|t| t.spec.limits.for_size(v.spec.size_gib))
+    }
+
     /// The instances' volumes, by instance uid.
     pub fn instances(
         list: &[torngat_api::compute::Instance],
@@ -134,6 +145,17 @@ impl Assigned {
             .collect::<Result<Vec<Volume>, _>>()
             .map_err(|e| decode("volume", e))
             .ok()?;
+        // One by one: the volumes of a type that does not decode (a newer controller) wait, the
+        // others go on.
+        let volume_types = set
+            .volume_types_json
+            .iter()
+            .filter_map(|b| {
+                serde_json::from_slice::<VolumeType>(b)
+                    .map_err(|e| tracing::warn!(error = %e, "undecodable volume type"))
+                    .ok()
+            })
+            .collect();
         let images = set
             .images_json
             .iter()
@@ -151,6 +173,7 @@ impl Assigned {
         Some(Self {
             pools,
             volumes,
+            volume_types,
             instances,
             images,
             image_settings,
@@ -261,15 +284,21 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
                         // Not before it holds its image.
                         && (v.status.fill.is_none() || v.status.filled)
                 })
-                .and_then(|v| Some((v.metadata.uid, *self.open.get(&v.metadata.uid)?)));
-            match open {
-                Some((uid, size)) => out.ready.push(Disk {
-                    volume: uid,
-                    path: device(uid),
+                .and_then(|v| Some((v, *self.open.get(&v.metadata.uid)?)));
+            let limits = open.and_then(|(v, _)| a.throttle(v));
+            match (open, limits) {
+                (Some((v, size)), Some(throttle)) => out.ready.push(Disk {
+                    volume: v.metadata.uid,
+                    path: device(v.metadata.uid),
                     boot: boot.as_ref() == Some(n),
                     size,
+                    throttle,
                 }),
-                None => {
+                (Some(_), None) => {
+                    out.waiting
+                        .get_or_insert_with(|| format!("waiting for the limits of volume {n}"));
+                }
+                (None, _) => {
                     out.waiting
                         .get_or_insert_with(|| format!("waiting for volume {n}"));
                 }

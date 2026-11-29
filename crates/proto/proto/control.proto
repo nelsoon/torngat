@@ -70,6 +70,9 @@ message AssignmentSet {
   bytes networks_json = 8;
   // The controller could not read networks: leave the node's networks as they are.
   bool networks_unavailable = 9;
+  // JSON of torngat_api::storage::VolumeType: the types of those volumes (their disk limits).
+  // Empty with storage_unavailable.
+  repeated bytes volume_types_json = 10;
 }
 
 message InstanceReport {

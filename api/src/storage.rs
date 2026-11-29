@@ -27,6 +27,11 @@ pub const MAX_SCRUB_INTERVAL_DAYS: u32 = 3650;
 /// A last scrub that ends further ahead than this is not believed: a clock was ahead, and that
 /// pool would not be scrubbed again until the clock caught up.
 pub const MAX_SCRUB_AHEAD_SECS: i64 = 3600;
+/// Largest disk limit (IOPS or bytes per second). With the largest burst it stays within what QEMU
+/// takes (a burst's rate times its length at most 10^15).
+pub const MAX_DISK_LIMIT: u64 = 10_000_000_000;
+pub const MAX_BURST_FACTOR: u32 = 10;
+pub const MAX_BURST_SECONDS: u32 = 3600;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum StorageError {
@@ -52,6 +57,8 @@ pub enum StorageError {
     NotReserved,
     #[error("the pool holds too many volumes")]
     TooManyVolumes,
+    #[error("limits: {0}")]
+    Limits(&'static str),
 }
 
 // ---------- pools ----------
@@ -261,6 +268,174 @@ pub struct VolumeTypeSpec {
     pub pools: BTreeSet<Name>,
     #[serde(default)]
     pub description: String,
+    /// What each disk of this type may do. Changes apply to running instances too.
+    #[serde(default, skip_serializing_if = "DiskLimits::is_empty")]
+    pub limits: DiskLimits,
+}
+
+/// One limit: the same for every volume (`value`), or by the volume's size (`per_gib`, within
+/// `min` and `max`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Limit {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub per_gib: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<u64>,
+}
+
+impl Limit {
+    fn validate(&self) -> Result<(), StorageError> {
+        let ok = |n: u64| (1..=MAX_DISK_LIMIT).contains(&n);
+        let fine = match (self.value, self.per_gib) {
+            (Some(v), None) => ok(v) && self.min.is_none() && self.max.is_none(),
+            (None, Some(p)) => {
+                ok(p)
+                    && self.min.is_none_or(ok)
+                    && self.max.is_none_or(ok)
+                    && !matches!((self.min, self.max), (Some(a), Some(b)) if a > b)
+            }
+            _ => false,
+        };
+        if fine {
+            Ok(())
+        } else {
+            Err(StorageError::Limits(
+                "each is a value, or per_gib with an optional min and max (1 to 10^10, min <= max)",
+            ))
+        }
+    }
+
+    /// The limit for a volume of `size_gib`.
+    pub fn for_size(&self, size_gib: u64) -> u64 {
+        let n = match (self.value, self.per_gib) {
+            (Some(v), _) => v,
+            (None, Some(p)) => p
+                .saturating_mul(size_gib)
+                .max(self.min.unwrap_or(0))
+                .min(self.max.unwrap_or(MAX_DISK_LIMIT)),
+            (None, None) => 0,
+        };
+        n.min(MAX_DISK_LIMIT)
+    }
+}
+
+/// For a while, a disk may go `factor` times faster than its limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Burst {
+    pub factor: u32,
+    pub seconds: u32,
+}
+
+/// What each disk of a volume type may do. A kind (IOPS, bytes per second) is limited in total or
+/// for reads and writes apart, not both.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiskLimits {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iops: Option<Limit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_iops: Option<Limit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_iops: Option<Limit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes_per_sec: Option<Limit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_bytes_per_sec: Option<Limit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_bytes_per_sec: Option<Limit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub burst: Option<Burst>,
+}
+
+/// What a disk gets, as QEMU takes it: 0 is no limit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Throttle {
+    pub iops: u64,
+    pub iops_rd: u64,
+    pub iops_wr: u64,
+    pub bps: u64,
+    pub bps_rd: u64,
+    pub bps_wr: u64,
+    pub burst: Option<Burst>,
+}
+
+impl Throttle {
+    /// The limits by QEMU's names.
+    pub fn fields(&self) -> [(&'static str, u64); 6] {
+        [
+            ("iops", self.iops),
+            ("iops_rd", self.iops_rd),
+            ("iops_wr", self.iops_wr),
+            ("bps", self.bps),
+            ("bps_rd", self.bps_rd),
+            ("bps_wr", self.bps_wr),
+        ]
+    }
+}
+
+impl DiskLimits {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    fn all(&self) -> [Option<Limit>; 6] {
+        [
+            self.iops,
+            self.read_iops,
+            self.write_iops,
+            self.bytes_per_sec,
+            self.read_bytes_per_sec,
+            self.write_bytes_per_sec,
+        ]
+    }
+
+    pub fn validate(&self) -> Result<(), StorageError> {
+        for l in self.all().iter().flatten() {
+            l.validate()?;
+        }
+        let split = |r: &Option<Limit>, w: &Option<Limit>| r.is_some() || w.is_some();
+        if (self.iops.is_some() && split(&self.read_iops, &self.write_iops))
+            || (self.bytes_per_sec.is_some()
+                && split(&self.read_bytes_per_sec, &self.write_bytes_per_sec))
+        {
+            return Err(StorageError::Limits(
+                "a kind is limited in total or for reads and writes, not both",
+            ));
+        }
+        if let Some(b) = self.burst {
+            if self.all().iter().all(Option::is_none) {
+                return Err(StorageError::Limits("a burst needs a limit"));
+            }
+            if !(2..=MAX_BURST_FACTOR).contains(&b.factor)
+                || !(1..=MAX_BURST_SECONDS).contains(&b.seconds)
+            {
+                return Err(StorageError::Limits(
+                    "burst factor is 2 to 10 and seconds 1 to 3600",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The limits of a disk of `size_gib`.
+    pub fn for_size(&self, size_gib: u64) -> Throttle {
+        let get = |l: Option<Limit>| l.map_or(0, |l| l.for_size(size_gib));
+        Throttle {
+            iops: get(self.iops),
+            iops_rd: get(self.read_iops),
+            iops_wr: get(self.write_iops),
+            bps: get(self.bytes_per_sec),
+            bps_rd: get(self.read_bytes_per_sec),
+            bps_wr: get(self.write_bytes_per_sec),
+            burst: self.burst,
+        }
+    }
 }
 
 impl VolumeTypeSpec {
@@ -273,7 +448,7 @@ impl VolumeTypeSpec {
         {
             return Err(StorageError::Description);
         }
-        Ok(())
+        self.limits.validate()
     }
 }
 
@@ -437,6 +612,59 @@ mod tests {
 
     fn name(s: &str) -> Name {
         Name::new(s).unwrap_or_else(|e| unreachable!("{e}"))
+    }
+
+    fn limits(json: &str) -> Result<DiskLimits, String> {
+        let l: DiskLimits = serde_json::from_str(json).map_err(|e| e.to_string())?;
+        l.validate().map_err(|e| e.to_string())?;
+        Ok(l)
+    }
+
+    #[test]
+    fn disk_limits() {
+        let l = limits(
+            r#"{"iops":{"per_gib":3,"min":100,"max":3000},"write_bytes_per_sec":{"value":1000000},
+               "burst":{"factor":2,"seconds":60}}"#,
+        )
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        let t = |gib| l.for_size(gib);
+        assert_eq!(t(10).iops, 100);
+        assert_eq!(t(500).iops, 1500);
+        assert_eq!(t(4096).iops, 3000);
+        assert_eq!(t(1).bps_wr, 1_000_000);
+        assert_eq!((t(1).bps, t(1).iops_rd), (0, 0));
+        assert_eq!(
+            t(1).burst,
+            Some(Burst {
+                factor: 2,
+                seconds: 60
+            })
+        );
+        // Unlimited per GiB still stays within what QEMU takes.
+        let big = limits(r#"{"bytes_per_sec":{"per_gib":10000000000}}"#)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(big.for_size(MAX_VOLUME_GIB).bps, MAX_DISK_LIMIT);
+        assert!(DiskLimits::default().for_size(10) == Throttle::default());
+        assert!(limits("{}").is_ok_and(|l| l.is_empty()));
+
+        for bad in [
+            r#"{"iops":{"value":10},"read_iops":{"value":5}}"#,
+            r#"{"bytes_per_sec":{"value":10},"write_bytes_per_sec":{"value":5}}"#,
+            r#"{"iops":{"value":0}}"#,
+            r#"{"iops":{"value":10000000001}}"#,
+            r#"{"iops":{}}"#,
+            r#"{"iops":{"value":10,"per_gib":1}}"#,
+            r#"{"iops":{"value":10,"max":20}}"#,
+            r#"{"iops":{"per_gib":1,"min":20,"max":10}}"#,
+            r#"{"burst":{"factor":2,"seconds":10}}"#,
+            r#"{"iops":{"value":10},"burst":{"factor":1,"seconds":10}}"#,
+            r#"{"iops":{"value":10},"burst":{"factor":11,"seconds":10}}"#,
+            r#"{"iops":{"value":10},"burst":{"factor":2,"seconds":0}}"#,
+            r#"{"iops":{"value":10},"burst":{"factor":2,"seconds":3601}}"#,
+            r#"{"iopz":{"value":10}}"#,
+        ] {
+            assert!(limits(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

@@ -696,11 +696,21 @@ pub(crate) async fn report_volume(
     Ok(())
 }
 
-/// The pools of `node` that it should look after, and the volumes on them.
+/// What a node is sent of storage, encoded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AssignedStorage {
+    pub pools: Vec<Vec<u8>>,
+    pub volumes: Vec<Vec<u8>>,
+    /// The volumes' types, with only their name and limits: the other nodes' pools are not
+    /// this node's business.
+    pub volume_types: Vec<Vec<u8>>,
+}
+
+/// The pools of `node` that it should look after, the volumes on them, and their types.
 pub(crate) async fn assigned_storage(
     store: &Store,
     node: &Name,
-) -> Result<(Vec<Vec<u8>>, Vec<Vec<u8>>), ScheduleError> {
+) -> Result<AssignedStorage, ScheduleError> {
     let pools = all::<StoragePool>(store, &keys::storage_pools()?)
         .await?
         .ok_or_else(unreadable)?;
@@ -725,7 +735,24 @@ pub(crate) async fn assigned_storage(
                     VolumePhase::Placed | VolumePhase::Ready | VolumePhase::Deleting
                 )
         })
-        .map(|(_, v)| v.value)
+        .collect::<Vec<_>>();
+    let used: BTreeSet<&Name> = volumes.iter().map(|(v, _)| &v.spec.volume_type).collect();
+    let volume_types = all::<VolumeType>(store, &keys::volume_types()?)
+        .await?
+        .ok_or_else(unreadable)?
+        .into_iter()
+        .filter(|(t, _)| used.contains(&t.metadata.name))
+        .filter_map(|(mut t, _)| {
+            t.spec.pools.clear();
+            t.spec.description.clear();
+            // Not encodable (cannot happen): its volumes wait, as for a type not sent.
+            serde_json::to_vec(&t).ok()
+        })
         .collect();
-    Ok((pools, volumes))
+    let volumes = volumes.into_iter().map(|(_, v)| v.value).collect();
+    Ok(AssignedStorage {
+        pools,
+        volumes,
+        volume_types,
+    })
 }

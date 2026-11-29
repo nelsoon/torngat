@@ -47,7 +47,10 @@ call POST "/v1/platform/storagePools?storage_pool_id=n1-data" \
   "{\"spec\": {\"node\": \"n1\", \"driver\": \"$driver\", \"source\": \"data\"}}" >/dev/null
 ready() { [ "$(call GET /v1/platform/storagePools/n1-data | jq -r .status.ready)" = true ]; }
 until_true "pool ready" 60 ready
-call POST "/v1/platform/volumeTypes?volume_type_id=fast" '{"spec": {"pools": ["n1-data"]}}' >/dev/null
+# With limits: an instance starts only with them set (in QEMU), and they follow a volume's growth.
+call POST "/v1/platform/volumeTypes?volume_type_id=fast" '{"spec": {"pools": ["n1-data"], "limits": {
+  "iops": {"per_gib": 1000, "min": 2000}, "write_bytes_per_sec": {"value": 500000000},
+  "burst": {"factor": 2, "seconds": 10}}}}' >/dev/null
 
 image() { # PATH NAME URL CHECKSUM-JSON; an empty URL: uploaded
   local url=
@@ -130,7 +133,9 @@ grown || {
   guest "grep -a vdb $log" | tail -n 5 >&2
   fail "the guest did not see the disk grow"
 }
-echo "ok: the guest sees a disk added and grown while it runs"
+msg=$(vm | jq -r '.status.message // empty')
+case $msg in *throttle* | *"waiting for the limits"* | *"cannot update"*) fail "limits not applied: $msg" ;; esac
+echo "ok: the guest sees a disk added and grown while it runs (with limits)"
 call DELETE "$base/instances/vm" >/dev/null
 boot_gone() { [ "$(code "$(api GET "$base/volumes/vm-boot")")" = 404 ]; }
 until_true "boot disk deleted" 120 boot_gone

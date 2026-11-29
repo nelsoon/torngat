@@ -909,6 +909,14 @@ async fn interrupted_placement_growth_and_deletion() {
         .unwrap()
         .unwrap();
     assert_eq!(set.volumes_json.len(), 1);
+    // With the volume's type (its disk limits).
+    let types: Vec<torngat_api::storage::VolumeType> = set
+        .volume_types_json
+        .iter()
+        .map(|b| serde_json::from_slice(b).unwrap())
+        .collect();
+    assert_eq!(types.len(), 1);
+    assert_eq!(types[0].metadata.name, a.spec.volume_type);
     n1.report_volume(vr(false, 0, true)).await.unwrap();
     assert!(volume_now(&e, "a").await.is_none());
     assert!(

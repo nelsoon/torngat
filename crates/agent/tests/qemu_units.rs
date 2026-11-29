@@ -207,6 +207,7 @@ impl Loop {
             path: self.0.clone().into(),
             boot,
             size: self.size(),
+            throttle: Default::default(),
         }
     }
 
@@ -300,6 +301,42 @@ async fn instances_boot_from_their_disks() {
         .await
         .unwrap();
     assert_eq!(qemu_size(ua, &pid, data.2), 2 << 20, "not grown");
+    // Limited while it runs, with a burst; then the limits change, and go.
+    let limited = |iops: u64, bps_wr: u64, burst: u64| Disk {
+        throttle: torngat_api::storage::Throttle {
+            iops,
+            bps_wr,
+            burst: (burst > 0).then_some(torngat_api::storage::Burst {
+                factor: burst as u32,
+                seconds: 30,
+            }),
+            ..Default::default()
+        },
+        ..data.disk(false)
+    };
+    for (iops, bps_wr, burst) in [(500, 1 << 20, 2), (800, 0, 0), (0, 0, 0)] {
+        r.attach(
+            ua,
+            &[
+                boot.disk(true),
+                limited(iops, bps_wr, burst),
+                extra.disk(false),
+            ],
+        )
+        .await
+        .unwrap();
+        let t = qemu_throttle(ua, &pid, data.2);
+        assert_eq!(
+            (t["iops"].as_u64(), t["bps_wr"].as_u64(), t["bps"].as_u64()),
+            (Some(iops), Some(bps_wr), Some(0)),
+            "{t}"
+        );
+        let max = t
+            .get("iops_max")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        assert_eq!(max, iops * burst, "{t}");
+    }
     // Also from an agent that restarted, which asks QEMU what it has: nothing changes.
     let again = rt();
     again.running().await;
@@ -322,6 +359,7 @@ async fn instances_boot_from_their_disks() {
         path: dir.path().join("boot"),
         boot: true,
         size: 0,
+        throttle: Default::default(),
     };
     let e = r.start(&b, &[bad]).await.unwrap_err();
     assert!(e.contains("not a block device"), "{e}");
@@ -376,19 +414,35 @@ fn open_in(pid: &str) -> BTreeSet<std::path::PathBuf> {
         .collect()
 }
 
-/// The size QEMU gives `volume`'s disk.
-fn qemu_size(uid: Uuid, pid: &str, volume: Uuid) -> u64 {
+fn qmp(uid: Uuid, pid: &str) -> torngat_agent::qmp::Qmp {
     use std::time::Duration;
     let s =
         std::os::unix::net::UnixStream::connect(format!("/run/torngat-vm/{uid}/qmp.sock")).unwrap();
-    let mut q = torngat_agent::qmp::Qmp::new(
+    torngat_agent::qmp::Qmp::new(
         s,
         pid.parse().unwrap(),
         Duration::from_secs(5),
         Duration::from_secs(10),
     )
-    .unwrap();
-    let nodes = q
+    .unwrap()
+}
+
+/// What QEMU says of `volume`'s disk limits (`query-block`'s `inserted`).
+fn qemu_throttle(uid: Uuid, pid: &str, volume: Uuid) -> serde_json::Value {
+    let blocks = qmp(uid, pid).execute("query-block", None).unwrap();
+    let id = format!("disk-{volume}");
+    blocks
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["qdev"].as_str().is_some_and(|q| q.contains(&id)))
+        .map(|b| b["inserted"].clone())
+        .unwrap_or_else(|| panic!("no disk {id} in {blocks}"))
+}
+
+/// The size QEMU gives `volume`'s disk.
+fn qemu_size(uid: Uuid, pid: &str, volume: Uuid) -> u64 {
+    let nodes = qmp(uid, pid)
         .execute(
             "query-named-block-nodes",
             Some(serde_json::json!({ "flat": true })),
