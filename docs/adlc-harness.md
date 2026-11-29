@@ -114,15 +114,16 @@ findings as advisory and back them with deterministic checks.
 | Permissions; fmt, test-guard and stop hooks | `.claude/settings.json`, `.claude/hooks/` |
 | Test-weakening check (local and CI) | `scripts/test-integrity.sh`, `.github/workflows/test-integrity.yml` |
 | Risk gate (`risk:high` needs `risk-high-approved`) | `.github/workflows/test-integrity.yml` |
-| AI risk review and security review (same-repo PRs) | `.github/workflows/claude-review.yml` |
+| AI risk review and security review (same-repo PRs) | `.github/workflows/claude-review.yml`, prompt in `.github/prompts/security-review.md` (adapted from anthropics/claude-code-security-review, MIT; read from the base branch) |
 | `@claude` for collaborators | `.github/workflows/claude.yml` |
 | Weekly mutation testing (keys, pki, attest) | `.github/workflows/mutants.yml` |
 | Owner review on harness, crypto, tests, API | `.github/CODEOWNERS` |
 
 ### Owner setup (GitHub settings, not in code)
 1. Install the Claude GitHub App (`/install-github-app` in the Claude CLI) and add
-   `CLAUDE_CODE_OAUTH_TOKEN` (subscription) or `ANTHROPIC_API_KEY`. The security-review action
-   needs `ANTHROPIC_API_KEY`. Set a spend limit on the key.
+   `CLAUDE_CODE_OAUTH_TOKEN` (`claude setup-token`; personal subscription). All three Claude jobs
+   use it through `claude-code-action`. For a shared/org setup, switch to a Console API key or
+   workload identity federation (Anthropic's recommendation).
 2. Labels: `risk:low`, `risk:medium`, `risk:high`, `risk-high-approved`, `tests-change-approved`.
 3. Actions → General: "Require approval for all outside collaborators"; workflow token
    read-only by default.
