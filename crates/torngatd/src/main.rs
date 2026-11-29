@@ -739,6 +739,7 @@ async fn run(
     let agent = tokio::spawn(agent(agent_cfg, runtime, driver));
     let state = torngat_apiserver::AppState {
         consoles: consoles(links),
+        controller_node: Some(cfg.name.clone()),
         uploads: Some(uploads),
         store: store.clone(),
         token,

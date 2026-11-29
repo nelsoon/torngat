@@ -46,5 +46,6 @@ pub fn state(store: &Store, dir: &Path) -> AppState {
             |_, _, _| async { Err(ConsoleError::Unreachable) },
             |_, _, _| async { Err(ConsoleError::Unreachable) },
         ),
+        controller_node: None,
     }
 }

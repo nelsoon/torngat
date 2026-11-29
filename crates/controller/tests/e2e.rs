@@ -122,6 +122,7 @@ async fn env() -> Env {
         backup: torngat_apiserver::Backup::new(|| async { Ok(None) }),
         uploads: None,
         consoles: consoles(links),
+        controller_node: None,
     });
     Env {
         api,
