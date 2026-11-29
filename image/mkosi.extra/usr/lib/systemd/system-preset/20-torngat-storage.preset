@@ -3,4 +3,5 @@ disable zfs*
 disable lvm2-*
 disable blk-availability.service
 disable dm-event.*
+disable md*
 enable torngat-hostid.service

@@ -16,6 +16,12 @@ use uuid::Uuid;
 /// `59-torngat-volumes.rules` keeps them from being probed: their content is the tenant's.
 pub const MAPPING_PREFIX: &str = "torngat-vol-";
 
+/// Whether block device `name` (as in `/sys/block`) holds what a tenant wrote: a decrypted volume
+/// (`dm_name`: its device-mapper name) or a zvol. Storage found on such a device is never used.
+pub(crate) fn tenant_device(name: &str, dm_name: Option<&str>) -> bool {
+    name.starts_with("zd") || dm_name.is_some_and(|n| n.trim().starts_with(MAPPING_PREFIX))
+}
+
 pub fn mapping(uid: Uuid) -> String {
     format!("{MAPPING_PREFIX}{uid}")
 }

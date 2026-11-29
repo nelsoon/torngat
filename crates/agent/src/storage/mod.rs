@@ -12,6 +12,7 @@ pub mod crypt;
 pub mod driver;
 pub mod files;
 pub mod lvm;
+mod md;
 pub mod zfs;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -169,10 +170,42 @@ pub struct Storage<D, C> {
     volumes_reported: HashMap<Uuid, VolumeReport>,
     /// Volumes open for an instance on this node, with their size, as of the last pass.
     open: BTreeMap<Uuid, u64>,
-    /// Pools that this agent asked to scrub: when (seconds since the epoch), and whether the scrub
-    /// started. None is asked for again an interval after one started (even if it was cancelled),
-    /// or an hour after one did not.
-    scrubs_asked: HashMap<Uuid, (i64, bool)>,
+    /// Scrubs of each pool, as this agent saw them.
+    scrubs: HashMap<Uuid, Scrubs>,
+}
+
+/// What an agent knows of a pool's scrubs, until it restarts (the controller keeps the last end).
+#[derive(Debug, Default)]
+struct Scrubs {
+    /// When it last asked for one (seconds since the epoch), and whether it started. None is asked
+    /// for again an interval after one started (even if it was cancelled), or an hour after one
+    /// did not.
+    asked: Option<(i64, bool)>,
+    /// A scrub ran at the last pass.
+    running: bool,
+    /// When the last one that this agent saw run ended, and the errors it found: for drivers that
+    /// keep no time (md).
+    ended: Option<(i64, u64)>,
+}
+
+impl Scrubs {
+    /// `h`, with the end of the last scrub filled in if its driver keeps no time: a scrub that ran
+    /// at the last pass and runs no more ended now. One cancelled counts as ended.
+    fn note(&mut self, mut h: drv::PoolHealth, now: i64) -> drv::PoolHealth {
+        if h.last_scrub_end != 0 {
+            return h;
+        }
+        let running = h
+            .scan
+            .as_ref()
+            .is_some_and(|s| s.kind() == drv::scan::Kind::Scrub);
+        if self.running && h.scan.is_none() {
+            self.ended = Some((now, h.last_scrub_errors));
+        }
+        self.running = running;
+        (h.last_scrub_end, h.last_scrub_errors) = self.ended.unwrap_or_default();
+        h
+    }
 }
 
 impl<D: Drivers, C: Crypt> Storage<D, C> {
@@ -186,7 +219,7 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
             pools_reported: HashMap::new(),
             volumes_reported: HashMap::new(),
             open: BTreeMap::new(),
-            scrubs_asked: HashMap::new(),
+            scrubs: HashMap::new(),
         }
     }
 
@@ -304,7 +337,7 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
         fill_error: impl Fn(Uuid) -> Option<String>,
     ) -> Result<bool, AgentError> {
         let mut mine = BTreeMap::new();
-        self.scrubs_asked
+        self.scrubs
             .retain(|u, _| a.pools.iter().any(|p| p.metadata.uid == *u));
         for p in &a.pools {
             let r = self.pool_step(p, a).await;
@@ -417,7 +450,8 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
         let recent = |(asked, started): (i64, bool)| {
             (0..if started { interval } else { RETRY_SCRUB }).contains(&now.saturating_sub(asked))
         };
-        if self.scrubs_asked.get(&uid).copied().is_some_and(recent) || !scrub_due(p, h, now) {
+        let asked = self.scrubs.get(&uid).and_then(|s| s.asked);
+        if asked.is_some_and(recent) || !scrub_due(p, h, now) {
             return;
         }
         let pool = Some(self.pool(p));
@@ -433,7 +467,7 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
                 tracing::warn!(pool = %name, error = %s.message(), "cannot start a scrub: retried in an hour");
             }
         }
-        self.scrubs_asked.insert(uid, (now, r.is_ok()));
+        self.scrubs.entry(uid).or_default().asked = Some((now, r.is_ok()));
     }
 
     async fn pool_step(&mut self, p: &StoragePool, a: &Assigned) -> PoolReport {
@@ -488,8 +522,10 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
                 report.allocation_unit_bytes = info.allocation_unit_bytes;
                 report.snapshots = caps.snapshots;
                 report.checksums = caps.checksums;
-                let health = info.health.unwrap_or_default();
+                let mut health = info.health.unwrap_or_default();
                 if caps.scrubs {
+                    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+                    health = self.scrubs.entry(uid).or_default().note(health, now);
                     self.maybe_scrub(p, &health).await;
                 }
                 report.health = Some(pool_health(health));
@@ -904,6 +940,38 @@ mod tests {
             &health(State::Healthy, now + 400 * DAY, false),
             now
         ));
+    }
+
+    #[test]
+    fn scrub_ends_are_noted_when_the_driver_keeps_no_time() {
+        let mut s = Scrubs::default();
+        let check = |percent| drv::PoolHealth {
+            scan: Some(drv::Scan {
+                kind: drv::scan::Kind::Scrub.into(),
+                percent,
+            }),
+            last_scrub_errors: 4,
+            ..health(State::Healthy, 0, false)
+        };
+        assert_eq!(s.note(check(10), 100).last_scrub_end, 0);
+        assert_eq!(s.note(check(90), 200).last_scrub_end, 0);
+        // Done: ended now, and stays so.
+        let mut done = health(State::Healthy, 0, false);
+        done.last_scrub_errors = 4;
+        let h = s.note(done.clone(), 300);
+        assert_eq!((h.last_scrub_end, h.last_scrub_errors), (300, 4));
+        let h = s.note(health(State::Healthy, 0, false), 400);
+        assert_eq!((h.last_scrub_end, h.last_scrub_errors), (300, 4));
+        // A rebuild is not a scrub.
+        let h = s.note(health(State::Degraded, 0, true), 500);
+        let h2 = s.note(health(State::Healthy, 0, false), 600);
+        assert_eq!((h.last_scrub_end, h2.last_scrub_end), (300, 300));
+        // A driver's own time is left as it is.
+        assert_eq!(
+            s.note(health(State::Healthy, 50, false), 700)
+                .last_scrub_end,
+            50
+        );
     }
 
     #[test]

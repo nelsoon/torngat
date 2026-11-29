@@ -326,9 +326,14 @@ async fn a_volume_group_with_a_missing_device_is_faulted() {
     };
     let h = health().await;
     assert_eq!((h.state(), h.message.as_str()), (State::Healthy, ""));
-    // No scrubs for LVM.
+    // No scrubs for a group on plain disks.
+    let info = d
+        .get_pool(GetPoolRequest { pool: p.clone() })
+        .await
+        .unwrap();
+    assert!(!info.capabilities.unwrap().scrubs);
     let err = d.scrub_pool(ScrubPoolRequest { pool: p.clone() }).await;
-    assert_eq!(err.unwrap_err().code(), Code::Unimplemented);
+    assert_eq!(err.unwrap_err().code(), Code::FailedPrecondition);
 
     // The second device goes away, then comes back (on another loop device, maybe).
     let (dev, file) = g.devs.pop().unwrap();
@@ -348,4 +353,185 @@ async fn a_volume_group_with_a_missing_device_is_faulted() {
         .await
         .unwrap();
     println!("ok: faulted while a device is missing, healthy once it is back");
+}
+
+/// md arrays and what is under them, removed when dropped (with the check unit installed for the
+/// test).
+#[derive(Default)]
+struct Md {
+    arrays: Vec<String>,
+    groups: Vec<String>,
+    mappings: Vec<String>,
+    loops: Vec<(String, tempfile::NamedTempFile)>,
+}
+
+const CHECK_UNIT: &str = "/run/systemd/system/torngat-md-check@.service";
+
+impl Md {
+    fn new() -> Self {
+        let unit = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../image/sysext/tree/usr/lib/systemd/system/torngat-md-check@.service"
+        );
+        std::fs::copy(unit, CHECK_UNIT).unwrap();
+        run("systemctl", &["daemon-reload"]);
+        Self::default()
+    }
+    fn disk(&mut self) -> String {
+        let (dev, file) = loop_dev(128);
+        self.loops.push((dev.clone(), file));
+        dev
+    }
+    /// A mirror of `devs`: its device (`/dev/mdN`).
+    fn mirror(&mut self, devs: &[&str]) -> String {
+        let name = format!("/dev/md/tg{}", &Uuid::now_v7().simple().to_string()[26..]);
+        let mut a = vec![
+            "--create",
+            &name,
+            "--run",
+            "--assume-clean",
+            "--level=1",
+            "--metadata=1.2",
+            "--raid-devices=2",
+        ];
+        a.extend(devs);
+        run("mdadm", &a);
+        let dev = std::fs::canonicalize(&name).unwrap().display().to_string();
+        self.arrays.push(dev.clone());
+        dev
+    }
+    fn group(&mut self, dev: &str) -> String {
+        let name = format!("tgtest{}", &Uuid::now_v7().simple().to_string()[24..]);
+        run("lvm", &["vgcreate", "--yes", &name, dev]);
+        self.groups.push(name.clone());
+        name
+    }
+    fn sys(dev: &str, f: &str) -> String {
+        let n = dev.trim_start_matches("/dev/");
+        std::fs::read_to_string(format!("/sys/block/{n}/md/{f}"))
+            .unwrap()
+            .trim()
+            .to_owned()
+    }
+}
+
+impl Drop for Md {
+    fn drop(&mut self) {
+        let quiet = |cmd: &str, args: &[&str]| {
+            let _ = Command::new(cmd).args(args).output();
+        };
+        for g in &self.groups {
+            quiet("lvm", &["vgremove", "--yes", "--force", g]);
+        }
+        for a in &self.arrays {
+            quiet("lvm", &["pvremove", "--yes", a]);
+            quiet("mdadm", &["--stop", a]);
+        }
+        for m in &self.mappings {
+            quiet("dmsetup", &["remove", m]);
+        }
+        for (dev, _) in &self.loops {
+            quiet("mdadm", &["--zero-superblock", dev]);
+            quiet("losetup", &["--detach", dev]);
+        }
+        let _ = std::fs::remove_file(CHECK_UNIT);
+        quiet("systemctl", &["daemon-reload"]);
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs root, lvm2 and mdadm"]
+async fn a_volume_group_on_md_raid() {
+    use pool_health::State;
+    let mut md = Md::new();
+    let (a, b, spare) = (md.disk(), md.disk(), md.disk());
+    let array = md.mirror(&[&a, &b]);
+    let vg = md.group(&array);
+    let d = LvmDriver;
+    let p = Some(Pool {
+        uid: Uuid::now_v7().to_string(),
+        cluster_uid: Uuid::now_v7().to_string(),
+        source: vg.clone(),
+    });
+    d.claim_pool(ClaimPoolRequest { pool: p.clone() })
+        .await
+        .unwrap();
+    let info = || async {
+        d.get_pool(GetPoolRequest { pool: p.clone() })
+            .await
+            .unwrap()
+    };
+    let until = |what: &'static str, f: fn(&PoolHealth) -> bool| {
+        let info = &info;
+        async move {
+            for _ in 0..300 {
+                let h = info().await.health.unwrap();
+                if f(&h) {
+                    return h;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            panic!("never: {what}");
+        }
+    };
+    let i = info().await;
+    assert!(i.capabilities.unwrap().scrubs);
+    let h = i.health.unwrap();
+    assert_eq!((h.state(), h.message.as_str()), (State::Healthy, ""));
+
+    // A check, through the unit (the driver cannot write sysfs in its sandbox).
+    d.scrub_pool(ScrubPoolRequest { pool: p.clone() })
+        .await
+        .unwrap();
+    until("checked", |h| h.scan.is_none()).await;
+    assert_eq!(Md::sys(&array, "last_sync_action"), "check");
+    println!("ok: checked through torngat-md-check@");
+
+    // A member fails: degraded, and not checked; rebuilt onto a spare.
+    run("mdadm", &[&array, "--fail", &b]);
+    let h = until("degraded", |h| h.state() == State::Degraded).await;
+    let n = array.trim_start_matches("/dev/");
+    assert_eq!(h.message, format!("{n}: 1 of 2 device(s) missing"));
+    // Nothing to check while degraded: refused, so that the node asks again later.
+    let err = d.scrub_pool(ScrubPoolRequest { pool: p.clone() }).await;
+    assert_eq!(err.unwrap_err().code(), Code::FailedPrecondition);
+    assert_eq!(Md::sys(&array, "sync_action"), "idle");
+    run("mdadm", &[&array, "--remove", &b]);
+    run("mdadm", &[&array, "--add", &spare]);
+    until("rebuilt", |h| {
+        h.state() == State::Healthy && h.scan.is_none()
+    })
+    .await;
+    println!("ok: degraded with a member failed, healthy once rebuilt");
+    d.release_pool(ReleasePoolRequest { pool: p })
+        .await
+        .unwrap();
+
+    // An array on a decrypted volume of an instance (a mapping with such a name) is refused.
+    let under = md.disk();
+    let size = run("blockdev", &["--getsz", &under]);
+    let mapping = format!("torngat-vol-{}", Uuid::now_v7());
+    run(
+        "dmsetup",
+        &[
+            "create",
+            &mapping,
+            "--table",
+            &format!("0 {size} linear {under} 0"),
+        ],
+    );
+    md.mappings.push(mapping.clone());
+    let other = md.disk();
+    let bad = md.mirror(&[&format!("/dev/mapper/{mapping}"), &other]);
+    let bad_vg = md.group(&bad);
+    let q = Some(Pool {
+        uid: Uuid::now_v7().to_string(),
+        cluster_uid: Uuid::now_v7().to_string(),
+        source: bad_vg.clone(),
+    });
+    let err = d.claim_pool(ClaimPoolRequest { pool: q.clone() }).await;
+    assert_eq!(err.unwrap_err().code(), Code::FailedPrecondition);
+    let tags = run("lvm", &["vgs", "--noheadings", "-o", "vg_tags", &bad_vg]);
+    assert_eq!(tags, "", "a refused group is not marked");
+    println!("ok: a group on an array on a volume of an instance is refused");
 }
