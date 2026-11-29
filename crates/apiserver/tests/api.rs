@@ -48,9 +48,10 @@ async fn env() -> Env {
         ca_hash: torngat_pki::CaHash([7; 32]),
         backup: torngat_apiserver::Backup::new(|| async { Ok(None) }),
         uploads: Some(torngat_uploads::Uploads::new(dir.path().join("uploads"))),
-        consoles: torngat_apiserver::Consoles::new(|_, _, _| async {
-            Err(torngat_apiserver::ConsoleError::Unreachable)
-        }),
+        consoles: torngat_apiserver::Consoles::new(
+            |_, _, _| async { Err(torngat_apiserver::ConsoleError::Unreachable) },
+            |_, _, _| async { Err(torngat_apiserver::ConsoleError::Unreachable) },
+        ),
     });
     Env {
         app,

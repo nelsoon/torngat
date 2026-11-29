@@ -52,6 +52,8 @@ const STATE_ROOT: &str = "/var/lib/torngat-vm";
 const RUNTIME_ROOT: &str = "/run/torngat-vm";
 pub(crate) const SLICE: &str = "torngat-vms.slice";
 
+/// Most disk I/O worker threads in one QEMU.
+const IO_WORKERS: u64 = 32;
 /// Bound on every QMP exchange.
 const QMP_TIMEOUT: Duration = Duration::from_secs(5);
 /// Bound on a QMP session with a running QEMU (several commands).
@@ -136,6 +138,10 @@ pub async fn trim_console_logs() {
         }
         tokio::time::sleep(crate::console::TRIM_EVERY).await;
     }
+}
+
+fn console_socket(uid: Uuid) -> String {
+    format!("{RUNTIME_ROOT}/{uid}/console.sock")
 }
 
 fn qmp_socket(uid: Uuid) -> String {
@@ -455,7 +461,8 @@ pub fn properties(inst: &Instance, cfg: &QemuConfig) -> Vec<String> {
     let guest = inst.spec.memory_mib.saturating_mul(MIB);
     // QEMU itself: page tables, device emulation, buffers.
     let memory = guest.saturating_add(256 * MIB).saturating_add(guest / 16);
-    let tasks = 64 + 4 * u64::from(inst.spec.vcpus);
+    // QEMU's own threads, its disk I/O workers and each vCPU's.
+    let tasks = 32 + IO_WORKERS + 4 * u64::from(inst.spec.vcpus);
     let mut p = vec![
         format!("Description=Torngat instance {uid}"),
         "DynamicUser=yes".into(),
@@ -572,6 +579,10 @@ pub fn args(inst: &Instance, cfg: &QemuConfig) -> Vec<String> {
         format!("{}M", inst.spec.memory_mib),
         "-nodefaults".into(),
         "-no-user-config".into(),
+        // Disk I/O workers: QEMU's default (64) and its other threads would pass the unit's
+        // task limit under a burst of I/O, and QEMU aborts when it cannot make a thread.
+        "-object".into(),
+        format!("main-loop,id=main-loop,thread-pool-min=0,thread-pool-max={IO_WORKERS}"),
         // UEFI only.
         "-drive".into(),
         format!(
@@ -583,7 +594,12 @@ pub fn args(inst: &Instance, cfg: &QemuConfig) -> Vec<String> {
         "-display".into(),
         "none".into(),
         "-chardev".into(),
-        format!("file,id=console,path={},append=on", console_log(uid)),
+        // Kept in the log whether or not the agent is connected.
+        format!(
+            "socket,id=console,path={},server=on,wait=off,logfile={},logappend=on",
+            console_socket(uid),
+            console_log(uid)
+        ),
         "-serial".into(),
         "chardev:console".into(),
         "-qmp".into(),
@@ -719,16 +735,8 @@ impl QemuRuntime {
         timeout: Duration,
         f: impl FnOnce(&mut Qmp) -> std::io::Result<T> + Send + 'static,
     ) -> std::io::Result<T> {
-        let main: i32 = self
-            .show(uid, "MainPID")
-            .await
-            .map_err(std::io::Error::other)?
-            .parse()
-            .map_err(|_| std::io::Error::other("no main process"))?;
-        let stream = tokio::time::timeout(QMP_TIMEOUT, UnixStream::connect(qmp_socket(uid)))
-            .await
-            .map_err(|_| std::io::Error::other("qmp: cannot connect"))??
-            .into_std()?;
+        let (stream, main) = self.connect_own(uid, &qmp_socket(uid)).await?;
+        let stream = stream.into_std()?;
         let session = tokio::task::spawn_blocking(move || {
             let mut q = Qmp::new(stream, main, QMP_TIMEOUT, timeout)?;
             f(&mut q)
@@ -737,6 +745,28 @@ impl QemuRuntime {
             .await
             .map_err(|_| std::io::Error::other("qmp timed out"))?
             .map_err(std::io::Error::other)?
+    }
+
+    /// Connects to one of the instance's sockets: its directory belongs to the instance's user, so
+    /// a QEMU taken over by its guest could put another process's socket there. Refused unless
+    /// the other end is this unit's main process (also returned) and not root.
+    async fn connect_own(&self, uid: Uuid, path: &str) -> std::io::Result<(UnixStream, i32)> {
+        let main: i32 = self
+            .show(uid, "MainPID")
+            .await
+            .map_err(std::io::Error::other)?
+            .parse()
+            .map_err(|_| std::io::Error::other("no main process"))?;
+        let stream = tokio::time::timeout(QMP_TIMEOUT, UnixStream::connect(path))
+            .await
+            .map_err(|_| std::io::Error::other("cannot connect"))??;
+        let peer = rustix::net::sockopt::socket_peercred(&stream)?;
+        if main <= 0 || peer.pid.as_raw_nonzero().get() != main || peer.uid.is_root() {
+            return Err(std::io::Error::other(
+                "the socket is not the instance's own",
+            ));
+        }
+        Ok((stream, main))
     }
 
     /// QEMU's run state (e.g. `prelaunch` before the guest was let run, `running`).
@@ -809,6 +839,19 @@ impl QemuRuntime {
 impl Runtime for QemuRuntime {
     fn kind(&self) -> Option<RuntimeKind> {
         Some(RuntimeKind::Qemu)
+    }
+
+    async fn console(
+        &self,
+        uid: Uuid,
+    ) -> Result<Box<dyn crate::hub::ConsoleIo>, crate::hub::AttachError> {
+        use crate::hub::AttachError;
+        match self.connect_own(uid, &console_socket(uid)).await {
+            Ok((stream, _)) => Ok(Box::new(stream)),
+            // Started by an older version, with its console in a file only.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(AttachError::NoConsole),
+            Err(e) => Err(AttachError::Failed(format!("console: {e}"))),
+        }
     }
 
     async fn console_output(&self, uid: Uuid, max: u64) -> Result<Vec<u8>, String> {

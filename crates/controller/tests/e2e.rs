@@ -121,15 +121,7 @@ async fn env() -> Env {
         ca_hash: pki.ca.hash(),
         backup: torngat_apiserver::Backup::new(|| async { Ok(None) }),
         uploads: None,
-        consoles: torngat_apiserver::Consoles::new(move |node, uid, bytes| {
-            let links = links.clone();
-            async move {
-                links
-                    .console_output(&node, uid, bytes)
-                    .await
-                    .map_err(|e| torngat_apiserver::ConsoleError::Failed(e.to_string()))
-            }
-        }),
+        consoles: consoles(links),
     });
     Env {
         api,
@@ -138,6 +130,35 @@ async fn env() -> Env {
         pki,
         _dir: dir,
     }
+}
+
+/// The API's consoles through `links`; every error a failure, but a taken console.
+fn consoles(links: torngat_controller::links::Links) -> torngat_apiserver::Consoles {
+    use torngat_apiserver::ConsoleError;
+    use torngat_controller::links::LinkError;
+    let error = |e: LinkError| match e {
+        LinkError::Taken => ConsoleError::Taken,
+        LinkError::Full => ConsoleError::Full,
+        LinkError::NoConsole => ConsoleError::NoConsole,
+        e => ConsoleError::Failed(e.to_string()),
+    };
+    let open_links = links.clone();
+    torngat_apiserver::Consoles::new(
+        move |node, uid, bytes| {
+            let links = links.clone();
+            async move { links.console_output(&node, uid, bytes).await.map_err(error) }
+        },
+        move |node, uid, write| {
+            let links = open_links.clone();
+            async move {
+                let s = links.open_console(&node, uid, write).await.map_err(error)?;
+                Ok(torngat_apiserver::ConsoleSession {
+                    input: s.input,
+                    output: s.output,
+                })
+            }
+        },
+    )
 }
 
 /// Credentials for `node`, enrolled as `init` does for its own node.
@@ -491,5 +512,109 @@ async fn operations_complete_without_a_node_or_after_delete() {
     )
     .await;
     assert_eq!(op["error"]["code"], "CANCELLED");
+    e.store.shutdown().await.unwrap();
+}
+
+type Ws =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// Opens a console session on `url`, with the admin token if `auth`.
+async fn console(url: &str, auth: bool) -> Result<Ws, StatusCode> {
+    use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest};
+    let mut req = url.into_client_request().unwrap();
+    if auth {
+        req.headers_mut()
+            .insert("authorization", format!("Bearer {TOKEN}").parse().unwrap());
+    }
+    match tokio_tungstenite::connect_async(req).await {
+        Ok((ws, _)) => Ok(ws),
+        Err(tungstenite::Error::Http(r)) => Err(StatusCode::from_u16(r.status().as_u16()).unwrap()),
+        Err(e) => panic!("{e}"),
+    }
+}
+
+/// Reads from `ws` until what came contains `want`.
+async fn read_until(ws: &mut Ws, want: &str) {
+    use futures::StreamExt;
+    let mut got = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !String::from_utf8_lossy(&got).contains(want) {
+        let m = tokio::time::timeout_at(deadline, ws.next())
+            .await
+            .unwrap_or_else(|_| panic!("no {want:?} in {:?}", String::from_utf8_lossy(&got)))
+            .unwrap()
+            .unwrap();
+        got.extend_from_slice(&m.into_data());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn console_sessions_through_agent() {
+    use futures::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+    let e = env().await;
+    tokio::spawn(torngat_agent::run(
+        agent_cfg(&e, "n1").await,
+        FakeRuntime::default(),
+        torngat_agent::storage::NoDriver,
+        torngat_agent::storage::FakeCrypt::default(),
+    ));
+    let (s, op) = call(
+        &e.api,
+        "POST",
+        &format!("{BASE}?instance_id=vm-1"),
+        Some(json!({"spec": {"vcpus": 1, "memory_mib": 256}})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{op}");
+    eventually(&e.api, &format!("{BASE}/vm-1"), "vm-1 running", |v| {
+        v["status"]["phase"] == "running"
+    })
+    .await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(axum::serve(listener, e.api.clone()).into_future());
+    let url = format!("ws://{addr}{BASE}/vm-1/console");
+    let watch = format!("{url}?mode=watch");
+
+    assert_eq!(
+        console(&url, false).await.err(),
+        Some(StatusCode::UNAUTHORIZED)
+    );
+    assert_eq!(
+        console(&format!("ws://{addr}{BASE}/nope/console"), true)
+            .await
+            .err(),
+        Some(StatusCode::NOT_FOUND)
+    );
+    // The guest's output comes, what is typed goes to it.
+    let mut a = console(&url, true).await.unwrap();
+    read_until(&mut a, "console of").await;
+    a.send(Message::binary(b"hello\r".to_vec())).await.unwrap();
+    read_until(&mut a, "hello").await;
+    // One session types at a time; others may watch, and see what it types.
+    assert_eq!(console(&url, true).await.err(), Some(StatusCode::CONFLICT));
+    let mut w = console(&watch, true).await.unwrap();
+    // What a watcher sends is not typed.
+    w.send(Message::binary(b"ignored".to_vec())).await.unwrap();
+    a.send(Message::binary(b"again".to_vec())).await.unwrap();
+    read_until(&mut w, "again").await;
+    // Once the typing session leaves, another may type.
+    // The server may close first.
+    let _ = a.close(None).await;
+    drop(a);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut b = loop {
+        match console(&url, true).await {
+            Ok(b) => break b,
+            Err(StatusCode::CONFLICT) if Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(s) => panic!("{s}"),
+        }
+    };
+    b.send(Message::binary(b"third".to_vec())).await.unwrap();
+    read_until(&mut b, "third").await;
+    read_until(&mut w, "third").await;
     e.store.shutdown().await.unwrap();
 }

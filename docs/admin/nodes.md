@@ -55,7 +55,9 @@ Each instance is a systemd unit of its own, `torngat-vm-<uid>.service`, in `torn
 - `systemctl status torngat-vm-<uid>` and `journalctl -u torngat-vm-<uid>` show QEMU's state and messages. The
   serial console is written to `/var/lib/torngat-vm/<uid>/console.log`, which stays after the instance stops: what
   the guest writes there is the tenant's. Users read its end through the API. `torngatd` keeps its last 1 MiB: what
-  is before is punched out, so the file keeps its size (`ls`) but takes 1 to 1.25 MiB on disk (`du`).
+  is before is punched out, so the file keeps its size (`ls`) but takes 1 to 1.25 MiB on disk (`du`). The
+  serial port is QEMU's socket `/run/torngat-vm/<uid>/console.sock` (still logged to `console.log`): `torngatd`
+  holds its only connection while users have console sessions; do not connect to it by hand.
 - Do not start or stop these units by hand: `torngatd` starts again what should run and stops what should not.
 
 ## Not there yet

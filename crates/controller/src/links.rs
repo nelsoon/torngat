@@ -10,7 +10,10 @@ use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot};
 use torngat_api::Name;
-use torngat_proto::v1::{ConsoleOutputRequest, NodeAnswer, NodeRequest, node_answer, node_request};
+use torngat_proto::v1::{
+    ConsoleOutputRequest, NodeAnswer, NodeRequest, OpenConsoleRequest, console_refused::Reason,
+    node_answer, node_request,
+};
 use uuid::Uuid;
 
 /// How long a node has to answer.
@@ -28,7 +31,26 @@ pub enum LinkError {
     NoAnswer,
     #[error("the node could not answer")]
     Failed,
+    #[error("another session types on this console")]
+    Taken,
+    #[error("too many sessions on this console")]
+    Full,
+    #[error("the instance has no interactive console: restart it")]
+    NoConsole,
 }
+
+/// An open console session: input typed goes in, what the guest writes comes out (each piece at
+/// most [`CONSOLE_CHUNK`]). Dropping both ends closes it.
+#[derive(Debug)]
+pub struct ConsoleSession {
+    pub input: mpsc::Sender<Vec<u8>>,
+    pub output: mpsc::Receiver<Vec<u8>>,
+}
+
+/// Largest piece of console input or output.
+pub const CONSOLE_CHUNK: usize = 4096;
+
+type Waiting = Arc<Mutex<HashMap<(Name, u64), oneshot::Sender<ConsoleSession>>>>;
 
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<NodeAnswer>>>>;
 
@@ -45,6 +67,8 @@ struct Link {
 pub struct Links {
     links: Arc<Mutex<HashMap<Name, Link>>>,
     ids: Arc<AtomicU64>,
+    /// Console sessions asked of a node, until it opens their stream.
+    waiting: Waiting,
 }
 
 /// A node's stream, held by the service while it is open. Dropping it closes the link.
@@ -78,7 +102,7 @@ impl Links {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<Name, Link>> {
-        self.links.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.links)
     }
 
     async fn ask(
@@ -90,7 +114,7 @@ impl Links {
         let (tx, pending, rx) = {
             let links = self.lock();
             let link = links.get(node).ok_or(LinkError::NotConnected)?;
-            let mut p = link.pending.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut p = lock(&link.pending);
             if p.len() >= MAX_PENDING {
                 return Err(LinkError::Busy);
             }
@@ -142,6 +166,66 @@ impl Links {
             _ => Err(LinkError::Failed),
         }
     }
+
+    /// Opens a console session on instance `uid`, on `node`; `write`: it may type (one at a time).
+    pub async fn open_console(
+        &self,
+        node: &Name,
+        uid: Uuid,
+        write: bool,
+    ) -> Result<ConsoleSession, LinkError> {
+        let session = self.ids.fetch_add(1, Ordering::Relaxed);
+        let key = (node.clone(), session);
+        let (tx, mut rx) = oneshot::channel();
+        lock(&self.waiting).insert(key.clone(), tx);
+        let _forget = Unwait {
+            waiting: &self.waiting,
+            key: &key,
+        };
+        let request = node_request::Request::OpenConsole(OpenConsoleRequest {
+            session,
+            uid: uid.to_string(),
+            write,
+        });
+        match self.ask(node, request).await?.answer {
+            // The node opened the stream before it answered.
+            Some(node_answer::Answer::ConsoleOpened(_)) => {
+                rx.try_recv().map_err(|_| LinkError::Failed)
+            }
+            Some(node_answer::Answer::ConsoleRefused(r)) => Err(match r.reason() {
+                Reason::Taken => LinkError::Taken,
+                Reason::Full => LinkError::Full,
+                Reason::NoConsole => LinkError::NoConsole,
+                Reason::Unspecified => LinkError::Failed,
+            }),
+            _ => Err(LinkError::Failed),
+        }
+    }
+
+    /// Where the stream of console session `session` goes, if `node` was asked to open it.
+    pub(crate) fn console_waiting(
+        &self,
+        node: &Name,
+        session: u64,
+    ) -> Option<oneshot::Sender<ConsoleSession>> {
+        lock(&self.waiting).remove(&(node.clone(), session))
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Forgets a console session asked of a node however `open_console` ends.
+struct Unwait<'a> {
+    waiting: &'a Waiting,
+    key: &'a (Name, u64),
+}
+
+impl Drop for Unwait<'_> {
+    fn drop(&mut self) {
+        lock(self.waiting).remove(self.key);
+    }
 }
 
 /// Removes a request from the pending ones however `ask` ends (answer, timeout or cancel).
@@ -152,21 +236,14 @@ struct Forget<'a> {
 
 impl Drop for Forget<'_> {
     fn drop(&mut self) {
-        self.pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&self.id);
+        lock(self.pending).remove(&self.id);
     }
 }
 
 impl Opened {
     /// Hands an answer to the request waiting for it; answers to no pending request are dropped.
     pub(crate) fn answer(&self, a: NodeAnswer) {
-        let waiting = self
-            .pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&a.id);
+        let waiting = lock(&self.pending).remove(&a.id);
         if let Some(w) = waiting {
             let _ = w.send(a);
         }
@@ -183,10 +260,7 @@ impl Drop for Opened {
             links.remove(&self.node);
         }
         // Waiting callers see the link closed.
-        self.pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
+        lock(&self.pending).clear();
     }
 }
 

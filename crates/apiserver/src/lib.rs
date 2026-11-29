@@ -35,7 +35,7 @@ use torngat_store::Store;
 
 pub use auth::AdminToken;
 pub use backup::Backup;
-pub use console::{ConsoleError, Consoles};
+pub use console::{ConsoleError, Consoles, Session as ConsoleSession};
 pub use error::ApiError;
 
 /// Largest accepted request body.
@@ -71,6 +71,10 @@ pub fn router(state: AppState) -> Router {
             get(get_instance)
                 .patch(update_instance)
                 .delete(delete_instance),
+        )
+        .route(
+            "/v1/orgs/{org}/projects/{project}/instances/{instance}/console",
+            get(console::console_session),
         )
         .route(
             "/v1/orgs/{org}/projects/{project}/instances/{instance}/consoleOutput",

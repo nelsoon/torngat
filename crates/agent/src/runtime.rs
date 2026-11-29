@@ -8,6 +8,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use torngat_api::compute::{Instance, Runtime as RuntimeKind};
 use uuid::Uuid;
 
+use crate::hub::{AttachError, ConsoleIo};
+
 /// A disk for an instance: one of its volumes, open on this node.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Disk {
@@ -47,6 +49,12 @@ pub trait Runtime: Send + Sync + 'static {
         uid: Uuid,
         max: u64,
     ) -> impl Future<Output = Result<Vec<u8>, String>> + Send;
+    /// A connection to the instance's interactive console. The runtime may take only one at a
+    /// time: [`crate::hub::Hubs`] shares it.
+    fn console(
+        &self,
+        uid: Uuid,
+    ) -> impl Future<Output = Result<Box<dyn ConsoleIo>, AttachError>> + Send;
 }
 
 /// In-memory runtime for tests: the running instances and the disks each started with.
@@ -116,6 +124,36 @@ impl Runtime for FakeRuntime {
         };
         out.truncate(usize::try_from(max).unwrap_or(usize::MAX));
         Ok(out)
+    }
+
+    /// Says `console of <uid>` on connecting, then echoes what is typed.
+    async fn console(&self, uid: Uuid) -> Result<Box<dyn ConsoleIo>, AttachError> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        if !self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(&uid)
+        {
+            return Err(AttachError::Failed("not running".into()));
+        }
+        let (ours, mut guest) = tokio::io::duplex(4096);
+        tokio::spawn(async move {
+            if guest
+                .write_all(format!("console of {uid}\r\n").as_bytes())
+                .await
+                .is_err()
+            {
+                return;
+            }
+            let mut buf = [0; 256];
+            while let Ok(n @ 1..) = guest.read(&mut buf).await {
+                if guest.write_all(&buf[..n]).await.is_err() {
+                    return;
+                }
+            }
+        });
+        Ok(Box::new(ours))
     }
 
     async fn running(&self) -> Vec<Uuid> {

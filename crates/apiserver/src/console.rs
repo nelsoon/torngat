@@ -1,16 +1,22 @@
-//! An instance's console output: the end of its serial console log, read from its node.
+//! An instance's serial console: the end of its log (console output), and interactive sessions
+//! over a WebSocket, through its node.
 //!
 //! What the guest wrote, as it wrote it: bytes that a terminal may take as control sequences.
-//! Served as `application/octet-stream`, never as a page.
+//! Console output is served as `application/octet-stream`, never as a page; sessions send it as
+//! binary messages.
 
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::rejection::QueryRejection;
+use axum::extract::ws::rejection::WebSocketUpgradeRejection;
+use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade, close_code};
 use axum::extract::{Path, Query, State};
 use axum::http::header;
 use axum::response::IntoResponse;
+use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use torngat_api::Name;
 use uuid::Uuid;
@@ -28,16 +34,36 @@ pub enum ConsoleError {
     /// Not now (the node is not connected, busy or slow): may work on a retry.
     #[error("the instance's node cannot be reached")]
     Unreachable,
+    /// Another session types on the console.
+    #[error("another session types on this console")]
+    Taken,
+    #[error("too many sessions on this console")]
+    Full,
+    /// The instance has no interactive console (started by an older version).
+    #[error("the instance has no interactive console")]
+    NoConsole,
     #[error("{0}")]
     Failed(String),
 }
 
-type ReadFuture = Pin<Box<dyn Future<Output = Result<Vec<u8>, ConsoleError>> + Send>>;
-type Read = dyn Fn(Name, Uuid, u32) -> ReadFuture + Send + Sync;
+/// An open session: typed input goes in, what the guest writes comes out. Dropping it closes it.
+#[derive(Debug)]
+pub struct Session {
+    pub input: tokio::sync::mpsc::Sender<Vec<u8>>,
+    pub output: tokio::sync::mpsc::Receiver<Vec<u8>>,
+}
 
-/// Reads the end of an instance's console log from its node: `(node, instance uid, max bytes)`.
+type Boxed<T> = Pin<Box<dyn Future<Output = Result<T, ConsoleError>> + Send>>;
+type Read = dyn Fn(Name, Uuid, u32) -> Boxed<Vec<u8>> + Send + Sync;
+type Open = dyn Fn(Name, Uuid, bool) -> Boxed<Session> + Send + Sync;
+
+/// Reaches instances' consoles on their nodes: reads the end of a console log
+/// `(node, instance uid, max bytes)`, and opens a session `(node, instance uid, may type)`.
 #[derive(Clone)]
-pub struct Consoles(Arc<Read>);
+pub struct Consoles {
+    read: Arc<Read>,
+    open: Arc<Open>,
+}
 
 impl std::fmt::Debug for Consoles {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -46,12 +72,49 @@ impl std::fmt::Debug for Consoles {
 }
 
 impl Consoles {
-    pub fn new<F>(read: impl Fn(Name, Uuid, u32) -> F + Send + Sync + 'static) -> Self
+    pub fn new<R, O>(
+        read: impl Fn(Name, Uuid, u32) -> R + Send + Sync + 'static,
+        open: impl Fn(Name, Uuid, bool) -> O + Send + Sync + 'static,
+    ) -> Self
     where
-        F: Future<Output = Result<Vec<u8>, ConsoleError>> + Send + 'static,
+        R: Future<Output = Result<Vec<u8>, ConsoleError>> + Send + 'static,
+        O: Future<Output = Result<Session, ConsoleError>> + Send + 'static,
     {
-        Self(Arc::new(move |n, u, b| Box::pin(read(n, u, b))))
+        Self {
+            read: Arc::new(move |n, u, b| Box::pin(read(n, u, b))),
+            open: Arc::new(move |n, u, w| Box::pin(open(n, u, w))),
+        }
     }
+}
+
+fn api_error(e: ConsoleError) -> ApiError {
+    match e {
+        ConsoleError::Unreachable => ApiError::Unavailable,
+        ConsoleError::Taken => ApiError::Aborted(
+            "another session types on this console: use mode=watch, or retry later".into(),
+        ),
+        ConsoleError::Full => {
+            ApiError::Aborted("too many sessions on this console: retry later".into())
+        }
+        ConsoleError::NoConsole => ApiError::FailedPrecondition(
+            "the instance has no interactive console: stop and start it".into(),
+        ),
+        ConsoleError::Failed(e) => ApiError::Internal(e),
+    }
+}
+
+/// The node an instance is on, and its uid.
+async fn placed(
+    st: &AppState,
+    org: &str,
+    project: &str,
+    instance: &str,
+) -> Result<(Name, Uuid), ApiError> {
+    let inst = load_instance(st, org, project, instance).await?;
+    let node = inst.status.node.ok_or_else(|| {
+        ApiError::FailedPrecondition("the instance is not on a node yet: no console".into())
+    })?;
+    Ok((node, inst.metadata.uid))
 }
 
 #[derive(Debug, Deserialize)]
@@ -71,20 +134,147 @@ pub async fn get_console_output(
             "bytes must be from 1 to {MAX_BYTES}"
         )));
     }
-    let inst = load_instance(&st, &org, &project, &instance).await?;
-    let node = inst.status.node.ok_or_else(|| {
-        ApiError::FailedPrecondition("the instance is not on a node yet: no console".into())
-    })?;
-    let out = (st.consoles.0)(node, inst.metadata.uid, bytes)
+    let (node, uid) = placed(&st, &org, &project, &instance).await?;
+    let out = (st.consoles.read)(node, uid, bytes)
         .await
-        .map_err(|e| match e {
-            ConsoleError::Unreachable => ApiError::Unavailable,
-            ConsoleError::Failed(e) => ApiError::Internal(e),
-        })?;
+        .map_err(api_error)?;
     let headers = [
         (header::CONTENT_TYPE, "application/octet-stream"),
         (header::CACHE_CONTROL, "no-store"),
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
     ];
     Ok((headers, out))
+}
+
+/// A session closes after this long without a message from its client (pings count).
+const IDLE: Duration = Duration::from_secs(30 * 60);
+/// Typed input passed on per second, at most (a paste waits).
+const INPUT_RATE: usize = 16 << 10;
+/// Largest message from a client: what a node takes at once.
+const MAX_MESSAGE: usize = 4096;
+
+#[derive(Debug, Deserialize, Default, PartialEq, Eq, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    /// May type: one session at a time.
+    #[default]
+    Interactive,
+    /// Only sees the output.
+    Watch,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SessionQuery {
+    #[serde(default)]
+    mode: Mode,
+}
+
+/// `GET .../instances/{name}/console`, upgraded to a WebSocket: binary (or text) messages from
+/// the client are typed on the console, binary messages to it are what the guest writes.
+pub async fn console_session(
+    State(st): State<AppState>,
+    Path((org, project, instance)): Path<(String, String, String)>,
+    q: Result<Query<SessionQuery>, QueryRejection>,
+    ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+) -> Result<impl IntoResponse, ApiError> {
+    let Query(q) = q.map_err(|e| ApiError::InvalidArgument(e.body_text()))?;
+    let ws = ws.map_err(|e| ApiError::InvalidArgument(e.body_text()))?;
+    let (node, uid) = placed(&st, &org, &project, &instance).await?;
+    // Opened before the upgrade: refusals are plain HTTP errors.
+    let session = (st.consoles.open)(node.clone(), uid, q.mode == Mode::Interactive)
+        .await
+        .map_err(api_error)?;
+    let what = format!("orgs/{org}/projects/{project}/instances/{instance}");
+    tracing::info!(instance = %what, %node, mode = ?q.mode, "console session opened");
+    Ok(ws
+        .max_message_size(MAX_MESSAGE)
+        .max_frame_size(MAX_MESSAGE)
+        .on_upgrade(move |socket| async move {
+            let started = tokio::time::Instant::now();
+            let (end, typed, shown) = relay(socket, session, q.mode).await;
+            // What was typed is never logged: only how much.
+            tracing::info!(
+                instance = %what, mode = ?q.mode, seconds = started.elapsed().as_secs(),
+                bytes_in = typed, bytes_out = shown, end, "console session closed"
+            );
+        }))
+}
+
+/// Input allowed per second.
+struct Budget {
+    since: tokio::time::Instant,
+    left: usize,
+}
+
+impl Budget {
+    fn new() -> Self {
+        Self {
+            since: tokio::time::Instant::now(),
+            left: INPUT_RATE,
+        }
+    }
+
+    /// Waits until `n` bytes may go.
+    async fn take(&mut self, n: usize) {
+        if self.since.elapsed() >= Duration::from_secs(1) {
+            *self = Self::new();
+        }
+        if self.left < n {
+            tokio::time::sleep_until(self.since + Duration::from_secs(1)).await;
+            *self = Self::new();
+        }
+        self.left = self.left.saturating_sub(n);
+    }
+}
+
+/// Passes messages each way on its own until either end closes or the client is idle, then
+/// closes the socket with why; returns why and the bytes typed and shown.
+async fn relay(socket: WebSocket, session: Session, mode: Mode) -> (&'static str, usize, usize) {
+    let (mut sink, mut stream) = socket.split();
+    let Session { input, mut output } = session;
+    let (mut typed, mut shown) = (0, 0);
+    let from_client = async {
+        let mut budget = Budget::new();
+        loop {
+            let m = match tokio::time::timeout(IDLE, stream.next()).await {
+                Err(_) => return "idle",
+                Ok(Some(Ok(m))) => m,
+                Ok(_) => return "closed by the client",
+            };
+            let data: Vec<u8> = match m {
+                Message::Binary(b) => b.into(),
+                Message::Text(t) => t.as_str().as_bytes().to_vec(),
+                Message::Ping(_) | Message::Pong(_) => continue,
+                Message::Close(_) => return "closed by the client",
+            };
+            if mode == Mode::Watch || data.is_empty() {
+                continue;
+            }
+            budget.take(data.len()).await;
+            typed += data.len();
+            if input.send(data).await.is_err() {
+                return "closed by the node";
+            }
+        }
+    };
+    let to_client = async {
+        while let Some(data) = output.recv().await {
+            shown += data.len();
+            if sink.send(Message::Binary(data.into())).await.is_err() {
+                return "closed by the client";
+            }
+        }
+        "closed by the node"
+    };
+    let end = tokio::select! {
+        e = from_client => e,
+        e = to_client => e,
+    };
+    let _ = sink
+        .send(Message::Close(Some(CloseFrame {
+            code: close_code::NORMAL,
+            reason: end.into(),
+        })))
+        .await;
+    (end, typed, shown)
 }

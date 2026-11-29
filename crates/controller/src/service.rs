@@ -120,8 +120,30 @@ fn client_cert<T>(req: &Request<T>) -> Result<Vec<u8>, Status> {
         .ok_or_else(|| Status::unauthenticated("no client certificate"))
 }
 
+/// Sends on a node's stream; `false` if it is closed or the node did not read for a while.
+async fn send_bounded<T>(
+    tx: &tokio::sync::mpsc::Sender<Result<T, Status>>,
+    m: Result<T, Status>,
+) -> bool {
+    matches!(
+        tokio::time::timeout(ENROLLMENT_CHECK, tx.send(m)).await,
+        Ok(Ok(()))
+    )
+}
+
+/// Ends once the node is no longer enrolled (checked every [`ENROLLMENT_CHECK`]), with why.
+async fn revoked(store: &torngat_store::Store, me: &Name, cert: &[u8]) -> Status {
+    loop {
+        tokio::time::sleep(ENROLLMENT_CHECK).await;
+        if let Err(e) = identity::check_enrolled(store, me, cert).await {
+            return e;
+        }
+    }
+}
+
 type UploadStream = Pin<Box<dyn Stream<Item = Result<UploadChunk, Status>> + Send>>;
 type AssignmentStream = Pin<Box<dyn Stream<Item = Result<AssignmentSet, Status>> + Send>>;
+type ConsoleStream = Pin<Box<dyn Stream<Item = Result<ConsoleDown, Status>> + Send>>;
 type RequestStream = Pin<Box<dyn Stream<Item = Result<NodeRequest, Status>> + Send>>;
 
 /// How often an open `Requests` stream re-checks that its node is still enrolled.
@@ -491,6 +513,60 @@ impl Control for ControlService {
     }
 
     type RequestsStream = RequestStream;
+    type ConsoleStream = ConsoleStream;
+
+    async fn console(
+        &self,
+        req: Request<tonic::Streaming<ConsoleUp>>,
+    ) -> Result<Response<Self::ConsoleStream>, Status> {
+        use crate::links::{CONSOLE_CHUNK, ConsoleSession};
+        let me = identity::authenticate(&self.ctl.store, &req).await?;
+        let cert = client_cert(&req)?;
+        let mut up = req.into_inner();
+        let first = tokio::time::timeout(ENROLLMENT_CHECK, up.message())
+            .await
+            .map_err(|_| bad("console session"))??
+            .ok_or_else(|| bad("console session"))?;
+        // Only the node that was asked can open it.
+        let waiting = self
+            .ctl
+            .links
+            .console_waiting(&me, first.session)
+            .ok_or_else(|| Status::not_found("no such console session"))?;
+        let (input, mut input_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
+        let (output_tx, output) = tokio::sync::mpsc::channel(64);
+        waiting
+            .send(ConsoleSession { input, output })
+            .map_err(|_| Status::aborted("the console session was given up"))?;
+        let store = self.ctl.store.clone();
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        // Each direction on its own: a slow end never stops the other one, nor the checks.
+        tokio::spawn(async move {
+            let output = async {
+                // Waits while the client is slow: then the node closes the session.
+                while let Ok(Some(m)) = up.message().await {
+                    if m.data.len() > CONSOLE_CHUNK || output_tx.send(m.data).await.is_err() {
+                        return;
+                    }
+                }
+            };
+            let typed = async {
+                while let Some(data) = input_rx.recv().await {
+                    if !send_bounded(&tx, Ok(ConsoleDown { data })).await {
+                        return;
+                    }
+                }
+            };
+            tokio::select! {
+                () = output => {}
+                () = typed => {}
+                e = revoked(&store, &me, &cert) => { send_bounded(&tx, Err(e)).await; }
+            }
+        });
+        Ok(Response::new(Box::pin(
+            tokio_stream::wrappers::ReceiverStream::new(rx),
+        )))
+    }
 
     async fn requests(
         &self,
@@ -506,36 +582,25 @@ impl Control for ControlService {
         tokio::spawn(async move {
             // `opened` is held until the stream ends: then the link closes.
             // Just checked by `authenticate`.
-            let mut check = tokio::time::interval_at(
-                tokio::time::Instant::now() + ENROLLMENT_CHECK,
-                ENROLLMENT_CHECK,
-            );
-            loop {
-                tokio::select! {
-                    a = answers.message() => match a {
-                        Ok(Some(a)) => opened.answer(a),
-                        Ok(None) | Err(_) => return,
-                    },
-                    r = requests.recv() => {
-                        // Replaced by a newer stream.
-                        let Some(r) = r else {
-                            let err = Err(Status::aborted("replaced by a newer stream"));
-                            let _ = tokio::time::timeout(ENROLLMENT_CHECK, tx.send(err)).await;
-                            return;
-                        };
-                        // A node that stops reading loses its stream.
-                        let sent = tokio::time::timeout(ENROLLMENT_CHECK, tx.send(Ok(r))).await;
-                        if !matches!(sent, Ok(Ok(()))) {
-                            return;
-                        }
-                    }
-                    _ = check.tick() => {
-                        if let Err(e) = identity::check_enrolled(&store, &me, &cert).await {
-                            let _ = tokio::time::timeout(ENROLLMENT_CHECK, tx.send(Err(e))).await;
-                            return;
-                        }
+            let answered = async {
+                while let Ok(Some(a)) = answers.message().await {
+                    opened.answer(a);
+                }
+            };
+            let asked = async {
+                while let Some(r) = requests.recv().await {
+                    // A node that stops reading loses its stream.
+                    if !send_bounded(&tx, Ok(r)).await {
+                        return;
                     }
                 }
+                // Replaced by a newer stream.
+                send_bounded(&tx, Err(Status::aborted("replaced by a newer stream"))).await;
+            };
+            tokio::select! {
+                () = answered => {}
+                () = asked => {}
+                e = revoked(&store, &me, &cert) => { send_bounded(&tx, Err(e)).await; }
             }
         });
         Ok(Response::new(Box::pin(
