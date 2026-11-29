@@ -1,6 +1,6 @@
 # User guide
 
-Pre-alpha: there is an API, no command-line client or web interface yet, and a single administrator
+Pre-alpha: there is an API and a [command-line client](../admin/cli.md), no web interface yet, and a single administrator
 token. Instances can be given networks, but nodes do not connect them yet: interfaces get their addresses only.
 
 The API listens on the controller's loopback interface. Through a tunnel:
@@ -10,7 +10,8 @@ ssh -N -L 8080:127.0.0.1:8080 root@<controller>
 ```
 
 Every request needs the header `Authorization: Bearer <token>`. Keep the token off the command line, for
-example with curl's `--config`.
+example with curl's `--config`. The command-line client reads the token from a file and only talks to a
+loopback address.
 
 ## Instances
 

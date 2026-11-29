@@ -24,6 +24,8 @@ mod join_tokens;
 mod networks;
 mod settings;
 mod storage;
+#[cfg(feature = "test-util")]
+pub mod testing;
 
 use std::net::SocketAddr;
 
