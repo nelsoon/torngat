@@ -6,7 +6,7 @@
 //! (whose content the tenant chose) is refused, however it was assembled.
 
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use torngat_proto::storage::v1::{PoolHealth, Scan, pool_health::State, scan};
 
@@ -61,16 +61,10 @@ impl Sysfs {
         self.0.join("class/block").join(name)
     }
 
-    fn read(path: &Path) -> String {
-        std::fs::read_to_string(path)
-            .map(|s| s.trim().to_owned())
-            .unwrap_or_default()
-    }
-
     /// Array `name` as sysfs shows it now.
     pub(crate) fn array(&self, name: &str) -> Array {
         let md = self.block(name).join("md");
-        let get = |f: &str| Self::read(&md.join(f));
+        let get = |f: &str| crate::read_trimmed(&md.join(f));
         let int = |f: &str| get(f).parse().unwrap_or_default();
         let mut a = Array {
             name: name.to_owned(),
@@ -88,10 +82,12 @@ impl Sysfs {
                 continue;
             }
             let p = member.path();
-            a.errors = a
-                .errors
-                .saturating_add(Self::read(&p.join("errors")).parse().unwrap_or_default());
-            if Self::read(&p.join("state"))
+            a.errors = a.errors.saturating_add(
+                crate::read_trimmed(&p.join("errors"))
+                    .parse()
+                    .unwrap_or_default(),
+            );
+            if crate::read_trimmed(&p.join("state"))
                 .split(',')
                 .any(|s| s == "faulty")
             {
@@ -118,7 +114,7 @@ impl Sysfs {
                     continue;
                 }
                 let dir = self.block(&s);
-                let dm = Self::read(&dir.join("dm/name"));
+                let dm = crate::read_trimmed(&dir.join("dm/name"));
                 if tenant_device(&s, Some(&dm)) {
                     out.push(s);
                 } else if dir.join("partition").exists() {
@@ -252,7 +248,12 @@ mod tests {
     use crate::storage::driver::healthy;
 
     /// A sysfs with array `name` and its members (`dev-<m>` state, errors), each a slave.
-    fn array(root: &Path, name: &str, files: &[(&str, &str)], members: &[(&str, &str, u64)]) {
+    fn array(
+        root: &std::path::Path,
+        name: &str,
+        files: &[(&str, &str)],
+        members: &[(&str, &str, u64)],
+    ) {
         let md = root.join("class/block").join(name).join("md");
         std::fs::create_dir_all(&md).unwrap();
         for (f, v) in files {
@@ -270,7 +271,12 @@ mod tests {
         }
     }
 
-    fn mirror(root: &Path, name: &str, extra: &[(&str, &str)], members: &[(&str, &str, u64)]) {
+    fn mirror(
+        root: &std::path::Path,
+        name: &str,
+        extra: &[(&str, &str)],
+        members: &[(&str, &str, u64)],
+    ) {
         let mut files = vec![
             ("level", "raid1"),
             ("array_state", "clean"),

@@ -23,7 +23,17 @@ sha=$(curl -fsS "$base/SHA512SUMS" | awk -v f="$file" '$2 == f {print $1}')
 
 truncate -s 10G "$work/data.raw"
 qemu_args+=(-drive "file=$work/data.raw,if=none,id=data,format=raw" -device "virtio-blk-pci,drive=data,serial=data")
+# An NVMe disk: QEMU's has a health log, unlike virtio disks.
+truncate -s 1G "$work/nvme.raw"
+qemu_args+=(-drive "file=$work/nvme.raw,if=none,id=nv,format=raw" -device "nvme,drive=nv,serial=tgnvme")
 boot_node
+
+echo "== disks"
+disk() { call GET /v1/platform/nodes/n1 | jq -c "[.status.inventory.devices[] | select(.kind == \"disk\") | $1]"; }
+nvme() { [ "$(disk 'select(.attributes.protocol == "nvme") | .attributes.health')" = '["ok"]' ]; }
+until_true "the NVMe disk in the inventory" 60 nvme
+[ "$(disk 'select(.id == "disk:virtio-data") | .attributes.health')" = '["unknown"]' ] || fail "disks: $(disk .)"
+echo "ok: disks in the inventory: $(disk '.id + " " + .attributes.health' | tr -d '[]"')"
 
 driver=${DRIVER:-lvm}
 echo "== pool ($driver)"
