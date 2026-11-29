@@ -271,6 +271,14 @@ pub async fn join(
         }
         #[cfg(feature = "tpm")]
         crate::NodeKey::Tpm(k) => tpm_join(&mut client, &token, node, k, &csr).await?,
+        // Joining attests the key with the TPM itself: done with a key loaded here (`join` runs
+        // no other programs), never through the helper of `run`.
+        #[cfg(feature = "tpm")]
+        crate::NodeKey::TpmHelper(_) => {
+            return Err(JoinError::Tpm(
+                "a join needs the TPM in this process".into(),
+            ));
+        }
     };
     done(chain)
 }

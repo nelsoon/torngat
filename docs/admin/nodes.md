@@ -26,6 +26,10 @@ trust, in one of two ways:
 - a token made for that TPM. Read its pin on the new node with `torngatd tpm-pin` and pass it as
   `ek_sha256`.
 
+On a node with its key in the TPM, `torngatd` runs with a child, `torngatd tpm-helper`: only that child opens the
+TPM and signs with the key, so the programs `torngatd` runs (lvm, cryptsetup, systemctl) cannot reach it. If it
+stops, it is started again at the next connection.
+
 Make a token (API on the controller, through an SSH tunnel). `TOKEN` is the content of
 `/var/lib/torngat/admin-token`; with `node`, only a node of that name can use the token:
 

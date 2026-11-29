@@ -28,6 +28,15 @@ truncate -s 1G "$work/nvme.raw"
 qemu_args+=(-drive "file=$work/nvme.raw,if=none,id=nv,format=raw" -device "nvme,drive=nv,serial=tgnvme")
 boot_node
 
+echo "== tpm"
+# torngatd starts programs: it never holds the TPM; its helper does, and starts nothing.
+main=$(guest systemctl show -p MainPID --value torngatd)
+holds() { guest "for f in /proc/$1/fd/*; do readlink \$f; done" | grep -c '^/dev/tpm' || true; }
+[ "$(holds "$main")" = 0 ] || fail "torngatd holds the TPM"
+helper=$(guest "pgrep -P $main -f 'torngatd tpm-helper'") || fail "no TPM helper"
+[ "$(holds "$helper")" -ge 1 ] || fail "the TPM helper does not hold the TPM"
+echo "ok: only the TPM helper holds the TPM"
+
 echo "== disks"
 disk() { call GET /v1/platform/nodes/n1 | jq -c "[.status.inventory.devices[] | select(.kind == \"disk\") | $1]"; }
 nvme() { [ "$(disk 'select(.attributes.protocol == "nvme") | .attributes.health')" = '["ok"]' ]; }

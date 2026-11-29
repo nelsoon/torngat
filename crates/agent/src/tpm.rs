@@ -46,6 +46,16 @@ pub enum TpmError {
     /// The saved key blob is damaged (not a TPM refusal).
     #[error("malformed key blob")]
     BadBlob,
+    /// The helper process holding the key could not be started or talked to (not the TPM's
+    /// answer): it is started again.
+    #[error("tpm helper: {0}")]
+    Helper(String),
+}
+
+/// A CSR (DER) for a key that signs elsewhere (the TPM).
+pub(crate) fn csr_of(key: &impl rcgen::SigningKey) -> Result<Vec<u8>, TpmError> {
+    let p = rcgen::CertificateParams::new(Vec::<String>::new()).map_err(other)?;
+    Ok(p.serialize_request(key).map_err(other)?.der().to_vec())
 }
 
 fn other(e: impl std::fmt::Display) -> TpmError {
@@ -164,7 +174,7 @@ impl std::fmt::Debug for TpmKey {
 }
 
 /// Uncompressed SEC1 point of an ECC P-256 key, via the same parser the controller uses.
-fn point_of(public: &Public) -> Result<Vec<u8>, TpmError> {
+pub(crate) fn point_of(public: &Public) -> Result<Vec<u8>, TpmError> {
     let k = torngat_attest::wire::EccPublic::parse(&public.marshall()?).map_err(other)?;
     let mut p = vec![0x04];
     p.extend_from_slice(&k.x);
@@ -279,8 +289,7 @@ impl TpmKey {
 
     /// A CSR (DER) for this key.
     pub fn csr(&self) -> Result<Vec<u8>, TpmError> {
-        let p = rcgen::CertificateParams::new(Vec::<String>::new()).map_err(other)?;
-        Ok(p.serialize_request(self).map_err(other)?.der().to_vec())
+        csr_of(self)
     }
 
     /// Attests this key for a join: reads the EK certificate and creates an attestation key.
@@ -476,9 +485,21 @@ impl rcgen::SigningKey for TpmKey {
     }
 }
 
+/// What signs with the node key: the TPM in this process, or a helper process holding it.
+pub trait Sign: Send + Sync + std::fmt::Debug {
+    /// Signs SHA-256(`msg`); returns a DER ECDSA signature.
+    fn sign(&self, msg: &[u8]) -> Result<Vec<u8>, TpmError>;
+}
+
+impl Sign for TpmKey {
+    fn sign(&self, msg: &[u8]) -> Result<Vec<u8>, TpmError> {
+        TpmKey::sign(self, msg)
+    }
+}
+
 /// The key as a rustls client-authentication key.
 #[derive(Debug)]
-pub struct TlsKey(pub TpmKey);
+pub struct TlsKey(pub Arc<dyn Sign>);
 
 impl rustls::sign::SigningKey for TlsKey {
     fn choose_scheme(
@@ -496,7 +517,7 @@ impl rustls::sign::SigningKey for TlsKey {
 }
 
 #[derive(Debug)]
-struct TlsSigner(TpmKey);
+struct TlsSigner(Arc<dyn Sign>);
 
 impl rustls::sign::Signer for TlsSigner {
     fn sign(&self, message: &[u8]) -> Result<Vec<u8>, rustls::Error> {
