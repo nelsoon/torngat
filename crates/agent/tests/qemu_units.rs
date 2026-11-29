@@ -125,15 +125,63 @@ async fn instances_are_units_of_their_own() {
     let found: BTreeSet<_> = rt().running().await.into_iter().collect();
     assert!(found.contains(&ua) && found.contains(&ub), "{found:?}");
 
-    // A QEMU taken over by its guest puts B's control socket in its own directory: stopping A
-    // must not reach B.
-    let sock = format!("/run/torngat-vm/{ua}/qmp.sock");
-    std::fs::remove_file(&sock).unwrap();
-    std::os::unix::fs::symlink(format!("/run/torngat-vm/{ub}/qmp.sock"), &sock).unwrap();
-    let b_pid = show(ub, "MainPID");
-    r.stop(ua).await.unwrap();
-    assert_eq!(show(ub, "ActiveState"), "active");
-    assert_eq!(show(ub, "MainPID"), b_pid);
+    // The control sockets are root's, made by systemd where QEMU cannot reach: a QEMU taken over
+    // by its guest cannot put another instance's socket in their place. It has them open.
+    {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+        for u in [ua, ub] {
+            let dir = format!("/run/torngat-vm-control/{u}");
+            let m = std::fs::metadata(&dir).unwrap();
+            // Messages without the instance's uid: CodeQL takes a uid for a secret.
+            assert!(
+                m.uid() == 0 && m.permissions().mode() & 0o777 == 0o700,
+                "the control directory"
+            );
+            for s in ["qmp.sock", "console.sock"] {
+                let m = std::fs::symlink_metadata(format!("{dir}/{s}")).unwrap();
+                assert!(m.file_type().is_socket(), "{s}");
+                assert!(
+                    m.uid() == 0 && m.permissions().mode() & 0o777 == 0o600,
+                    "{s}"
+                );
+            }
+            assert!(!std::path::Path::new(&format!("/run/torngat-vm/{u}")).exists());
+            let pid = show(u, "MainPID");
+            let seen = std::fs::metadata(format!("/proc/{pid}/root/run/torngat-vm-control"));
+            assert!(
+                seen.is_err() || seen.unwrap().permissions().mode() & 0o777 == 0,
+                "QEMU sees the control sockets"
+            );
+            // The listening socket (made in the host's network namespace) is one of QEMU's files.
+            let listening = std::fs::read_to_string("/proc/1/net/unix").unwrap();
+            let inode = listening
+                .lines()
+                .find(|l| l.ends_with(&format!("{dir}/qmp.sock")))
+                .and_then(|l| l.split_whitespace().nth(6))
+                .unwrap()
+                .to_owned();
+            assert!(
+                open_in(&pid).contains(std::path::Path::new(&format!("socket:[{inode}]"))),
+                "QEMU does not hold its socket"
+            );
+        }
+    }
+
+    // A guest that quits by itself: its socket goes with it, and asking it does not start it again.
+    {
+        let pid = show(ua, "MainPID");
+        let _ = qmp(ua, &pid).execute("quit", None);
+        for _ in 0..50 {
+            if show(ua, "ActiveState") != "active" {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(!r.running().await.contains(&ua));
+        assert!(!std::path::Path::new(&format!("/run/torngat-vm-control/{ua}/qmp.sock")).exists());
+        assert_ne!(show(ua, "ActiveState"), "active");
+        r.start(&a, &[]).await.unwrap();
+    }
 
     // Stopped: the unit is gone, the console log stays; it starts again.
     r.stop(ua).await.unwrap();
@@ -431,7 +479,8 @@ fn open_in(pid: &str) -> BTreeSet<std::path::PathBuf> {
 fn qmp(uid: Uuid, pid: &str) -> torngat_agent::qmp::Qmp {
     use std::time::Duration;
     let s =
-        std::os::unix::net::UnixStream::connect(format!("/run/torngat-vm/{uid}/qmp.sock")).unwrap();
+        std::os::unix::net::UnixStream::connect(format!("/run/torngat-vm-control/{uid}/qmp.sock"))
+            .unwrap();
     torngat_agent::qmp::Qmp::new(
         s,
         pid.parse().unwrap(),

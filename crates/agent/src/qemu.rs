@@ -9,8 +9,12 @@
 //! - State: `/var/lib/torngat-vm/<uid>/` (console log, trimmed to its end, see
 //!   [`crate::console`]; UEFI variables), kept while the instance is assigned to the node, removed
 //!   once it is not (deleted) and not running; and
-//!   `/run/torngat-vm/<uid>/` (QMP socket, gone with the unit); both 0700 and owned by the
-//!   instance's user. QEMU's own messages go to the journal.
+//!   0700 and owned by the instance's user. QEMU's own messages go to the journal.
+//! - Control: QEMU's QMP and console sockets are made by systemd (root) in
+//!   `/run/torngat-vm-control/<uid>/` (root's, 0700; hidden from QEMU), through a socket unit bound
+//!   to the instance's (it stops with it), and handed to QEMU already listening. QEMU makes no
+//!   socket and cannot put one in their place. Instances started by an older version have theirs
+//!   in `/run/torngat-vm/<uid>/`, their own user's: connections there are still checked.
 //! - QEMU arguments are built only from validated, bounded fields (uid, vcpus, memory), never from
 //!   tenant strings; QEMU runs with its seccomp sandbox and without default devices or user
 //!   config.
@@ -53,7 +57,10 @@ pub const UNIT_PREFIX: &str = "torngat-vm-";
 const STATE_ROOT: &str = "/var/lib/torngat-vm";
 /// Where the state is (`DynamicUser`): `STATE_ROOT/<uid>` links there.
 const PRIVATE_STATE_ROOT: &str = "/var/lib/private/torngat-vm";
+/// Where older versions had QEMU make its sockets (the instance user's).
 const RUNTIME_ROOT: &str = "/run/torngat-vm";
+/// Where systemd makes them now (root's).
+const CONTROL_ROOT: &str = "/run/torngat-vm-control";
 pub(crate) const SLICE: &str = "torngat-vms.slice";
 
 /// Most disk I/O worker threads in one QEMU.
@@ -124,6 +131,11 @@ pub fn unit(uid: Uuid) -> String {
     format!("{UNIT_PREFIX}{uid}.service")
 }
 
+/// The socket unit that holds the instance's control sockets.
+fn socket_unit(uid: Uuid) -> String {
+    format!("{UNIT_PREFIX}{uid}.socket")
+}
+
 /// The instance's UEFI variables (boot entries), kept across its restarts.
 fn uefi_vars(uid: Uuid) -> String {
     format!("{STATE_ROOT}/{uid}/uefi-vars.fd")
@@ -176,12 +188,32 @@ pub async fn trim_console_logs() {
     }
 }
 
-fn console_socket(uid: Uuid) -> String {
-    format!("{RUNTIME_ROOT}/{uid}/console.sock")
+/// The instance's control sockets, in the order systemd hands them to QEMU (from fd 3).
+const QMP_SOCKET: &str = "qmp.sock";
+const CONSOLE_SOCKET: &str = "console.sock";
+const SOCKETS: [&str; 2] = [QMP_SOCKET, CONSOLE_SOCKET];
+
+/// The descriptor QEMU gets socket `name` as (`SD_LISTEN_FDS_START` is 3).
+fn socket_fd(name: &str) -> usize {
+    3 + SOCKETS.iter().position(|s| *s == name).unwrap_or(0)
 }
 
-fn qmp_socket(uid: Uuid) -> String {
-    format!("{RUNTIME_ROOT}/{uid}/qmp.sock")
+/// systemd-run's settings of the socket unit: root's sockets, in a directory of root's, gone with
+/// the instance's unit.
+pub fn socket_properties(uid: Uuid) -> Vec<String> {
+    let mut p: Vec<String> = SOCKETS
+        .iter()
+        .map(|s| format!("ListenStream={CONTROL_ROOT}/{uid}/{s}"))
+        .collect();
+    p.extend([
+        "SocketMode=0600".into(),
+        "DirectoryMode=0700".into(),
+        "RemoveOnStop=yes".into(),
+        // Starts the instance's unit with it, and stops with it: a guest that quit is not started
+        // again by the next connection.
+        format!("BindsTo={}", unit(uid)),
+    ]);
+    p
 }
 
 /// QEMU's names for a volume's disk: block node (at most 31 characters), device, and the serial
@@ -557,8 +589,6 @@ pub fn properties(inst: &Instance, cfg: &QemuConfig) -> Vec<String> {
         "SupplementaryGroups=kvm".into(),
         format!("StateDirectory=torngat-vm/{uid}"),
         "StateDirectoryMode=0700".into(),
-        format!("RuntimeDirectory=torngat-vm/{uid}"),
-        "RuntimeDirectoryMode=0700".into(),
         "UMask=0077".into(),
         // Its UEFI variables, made from the template at its first start, by its own user (the agent
         // writes nothing in the instance's directories). Copied, then renamed: an interrupted copy
@@ -581,6 +611,8 @@ pub fn properties(inst: &Instance, cfg: &QemuConfig) -> Vec<String> {
     ];
     p.extend(confined());
     p.extend([
+        // Other instances' sockets (its own are root's too, handed to it open).
+        format!("InaccessiblePaths=-{CONTROL_ROOT}"),
         // The agent decides about restarts.
         "Restart=no".into(),
         format!("TimeoutStopSec={}", KILL_AFTER.as_secs()),
@@ -684,14 +716,19 @@ pub fn args(inst: &Instance, cfg: &QemuConfig) -> Vec<String> {
         "-chardev".into(),
         // Kept in the log whether or not the agent is connected.
         format!(
-            "socket,id=console,path={},server=on,wait=off,logfile={},logappend=on",
-            console_socket(uid),
+            "socket,id=console,fd={},server=on,wait=off,logfile={},logappend=on",
+            socket_fd(CONSOLE_SOCKET),
             console_log(uid)
         ),
         "-serial".into(),
         "chardev:console".into(),
-        "-qmp".into(),
-        format!("unix:{},server=on,wait=off", qmp_socket(uid)),
+        "-chardev".into(),
+        format!(
+            "socket,id=qmp,fd={},server=on,wait=off",
+            socket_fd(QMP_SOCKET)
+        ),
+        "-object".into(),
+        "monitor-qmp,id=qmp-monitor,chardev=qmp".into(),
         // Paused until the agent has given it its disks.
         "-S".into(),
         "-boot".into(),
@@ -819,16 +856,14 @@ impl QemuRuntime {
 
     /// Runs `f` on a QMP session with the instance's QEMU, within `timeout`.
     ///
-    /// The socket's directory belongs to the instance's user: a QEMU taken over by its guest could
-    /// put another instance's socket there. Nothing is sent unless the other end is this unit's
-    /// main process.
+    /// Nothing is sent unless the other end is this unit's main process (see [`Self::connect_own`]).
     async fn qmp<T: Send + 'static>(
         &self,
         uid: Uuid,
         timeout: Duration,
         f: impl FnOnce(&mut Qmp) -> std::io::Result<T> + Send + 'static,
     ) -> std::io::Result<T> {
-        let (stream, main) = self.connect_own(uid, &qmp_socket(uid)).await?;
+        let (stream, main) = self.connect_own(uid, QMP_SOCKET).await?;
         let stream = stream.into_std()?;
         let session = tokio::task::spawn_blocking(move || {
             let mut q = Qmp::new(stream, main, QMP_TIMEOUT, timeout)?;
@@ -840,21 +875,41 @@ impl QemuRuntime {
             .map_err(std::io::Error::other)?
     }
 
-    /// Connects to one of the instance's sockets: its directory belongs to the instance's user, so
-    /// a QEMU taken over by its guest could put another process's socket there. Refused unless
-    /// the other end is this unit's main process (also returned) and not root.
-    async fn connect_own(&self, uid: Uuid, path: &str) -> std::io::Result<(UnixStream, i32)> {
+    /// Connects to one of the instance's sockets. Refused unless the other end is this unit's main
+    /// process (also returned) and not root: the sockets of instances started by an older version
+    /// are in a directory of the instance's user, where a QEMU taken over by its guest could put
+    /// another process's socket.
+    async fn connect_own(&self, uid: Uuid, name: &str) -> std::io::Result<(UnixStream, i32)> {
         let main: i32 = self
             .show(uid, "MainPID")
             .await
             .map_err(std::io::Error::other)?
             .parse()
             .map_err(|_| std::io::Error::other("no main process"))?;
-        let stream = tokio::time::timeout(QMP_TIMEOUT, UnixStream::connect(path))
-            .await
-            .map_err(|_| std::io::Error::other("cannot connect"))??;
+        // Not connected to at all while QEMU is not running: a connection to the socket of a
+        // stopped unit could start it again.
+        if main <= 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "not running",
+            ));
+        }
+        let connect = async |path: String| {
+            tokio::time::timeout(QMP_TIMEOUT, UnixStream::connect(path))
+                .await
+                .map_err(|_| std::io::Error::other("cannot connect"))?
+        };
+        let stream = match connect(format!("{CONTROL_ROOT}/{uid}/{name}")).await {
+            // Started by an older version: its own socket. TODO: drop once no node runs those.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                connect(format!("{RUNTIME_ROOT}/{uid}/{name}")).await?
+            }
+            r => r?,
+        };
+        // The peer is whoever last listened on the socket: systemd made it, QEMU listens on it
+        // again when it starts (seen on QEMU 11.1: its pid and user), so until then this refuses.
         let peer = rustix::net::sockopt::socket_peercred(&stream)?;
-        if main <= 0 || peer.pid.as_raw_nonzero().get() != main || peer.uid.is_root() {
+        if peer.pid.as_raw_nonzero().get() != main || peer.uid.is_root() {
             return Err(std::io::Error::other(
                 "the socket is not the instance's own",
             ));
@@ -925,6 +980,9 @@ impl QemuRuntime {
 
     /// Stops the unit: systemd sends SIGTERM, then SIGKILL after [`KILL_AFTER`].
     async fn stop_unit(&self, uid: Uuid) -> Result<(), String> {
+        // The socket first: it would start the instance again on a connection (none for those
+        // started by an older version).
+        let _ = output(SYSTEMCTL, &["stop", &socket_unit(uid)]).await;
         output(SYSTEMCTL, &["stop", &unit(uid)]).await.map(|_| ())
     }
 }
@@ -939,7 +997,7 @@ impl Runtime for QemuRuntime {
         uid: Uuid,
     ) -> Result<Box<dyn crate::hub::ConsoleIo>, crate::hub::AttachError> {
         use crate::hub::AttachError;
-        match self.connect_own(uid, &console_socket(uid)).await {
+        match self.connect_own(uid, CONSOLE_SOCKET).await {
             Ok((stream, _)) => Ok(Box::new(stream)),
             // Started by an older version, with its console in a file only.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(AttachError::NoConsole),
@@ -979,8 +1037,10 @@ impl Runtime for QemuRuntime {
                 return Err(format!("the UEFI firmware {f} is missing (package ovmf)"));
             }
         }
-        // A unit that failed before is kept until this.
-        let _ = output(SYSTEMCTL, &["reset-failed", &unit(uid)]).await;
+        // A socket left without its unit (an interrupted start) would refuse the new one; a unit
+        // that failed before is kept until this.
+        let _ = output(SYSTEMCTL, &["stop", &socket_unit(uid)]).await;
+        let _ = output(SYSTEMCTL, &["reset-failed", &unit(uid), &socket_unit(uid)]).await;
         // Closed (and gone) if the start fails before QEMU has them.
         remove_taps(uid).await?;
         let mut taps = open_taps(inst).await?;
@@ -995,6 +1055,11 @@ impl Runtime for QemuRuntime {
             "--quiet".into(),
             "--service-type=exec".into(),
         ];
+        run.extend(
+            socket_properties(uid)
+                .into_iter()
+                .map(|p| format!("--socket-property={p}")),
+        );
         run.extend(
             properties(inst, &self.cfg)
                 .into_iter()
@@ -1093,8 +1158,9 @@ impl Runtime for QemuRuntime {
             for uid in forget_state(Path::new(PRIVATE_STATE_ROOT), &keep) {
                 tracing::info!(%uid, "removed the state of an instance no longer here");
             }
-            // Their links.
+            // Their links, and the directories of their sockets (empty once their unit stopped).
             forget_state(Path::new(STATE_ROOT), &keep);
+            forget_state(Path::new(CONTROL_ROOT), &keep);
         });
         if let Err(e) = r.await {
             tracing::error!(error = %e, "cannot remove instances' state");
@@ -1353,6 +1419,27 @@ mod tests {
         assert!(p.contains(&mem), "{p:?}");
         assert!(p.contains(&"TasksMax=72".to_string()));
         assert!(p.contains(&format!("StateDirectory=torngat-vm/{}", i.metadata.uid)));
+        // QEMU makes no socket: systemd hands it its two, from a directory it cannot see.
+        assert!(!p.iter().any(|x| x.starts_with("RuntimeDirectory")));
+        assert!(p.contains(&format!("InaccessiblePaths=-{CONTROL_ROOT}")));
+        let a = args(&i, &QemuConfig::default());
+        assert_eq!((socket_fd(QMP_SOCKET), socket_fd(CONSOLE_SOCKET)), (3, 4));
+        assert!(a.iter().any(|x| x.starts_with("socket,id=qmp,fd=3,")));
+        assert!(a.iter().any(|x| x.starts_with("socket,id=console,fd=4,")));
+        assert!(!a.iter().any(|x| x.contains("path=") || x == "-qmp"));
+        let uid = i.metadata.uid;
+        let s = socket_properties(uid);
+        assert_eq!(
+            &s[..2],
+            [
+                format!("ListenStream={CONTROL_ROOT}/{uid}/qmp.sock"),
+                format!("ListenStream={CONTROL_ROOT}/{uid}/console.sock"),
+            ]
+        );
+        for want in ["SocketMode=0600", "DirectoryMode=0700", "RemoveOnStop=yes"] {
+            assert!(s.iter().any(|x| x == want), "missing {want}");
+        }
+        assert!(s.contains(&format!("BindsTo={}", unit(uid))));
     }
 
     #[test]
