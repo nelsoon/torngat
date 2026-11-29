@@ -75,6 +75,15 @@
             "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/hooks/test-guard.sh"
           }
         ]
+      },
+      {
+        "matcher": "Agent|Task",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/hooks/agent-model.sh"
+          }
+        ]
       }
     ]
   }

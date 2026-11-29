@@ -112,6 +112,7 @@ findings as advisory and back them with deterministic checks.
 |------|------|
 | Agent rules, project invariants, risk rubric | `CLAUDE.md` |
 | Permissions; fmt, test-guard and stop hooks | `.claude/settings.json`, `.claude/hooks/` |
+| Model routing: subagents with a fixed lower model, and the hook that refuses one on the session's model | `.claude/agents/`, `.claude/hooks/agent-model.sh` |
 | Test-weakening check (local and CI) | `scripts/test-integrity.sh`, `.github/workflows/test-integrity.yml` |
 | Risk gate (`risk:high` needs `risk-high-approved`) | `.github/workflows/test-integrity.yml` |
 | AI risk review and security review (same-repo PRs) | `.github/workflows/claude-review.yml`, prompt in `.github/prompts/security-review.md` (adapted from anthropics/claude-code-security-review, MIT; read from the base branch) |
