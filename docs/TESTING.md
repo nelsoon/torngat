@@ -5,6 +5,9 @@
 `cargo test --workspace --all-features --locked`, or `scripts/ci-local.sh` for everything CI runs
 (fmt, clippy, tests, cargo-deny).
 
+The store's write-budget measurement (writes/s of a single fsyncing replica) is an example, not a
+test: `cargo run -p torngat-store --example write_budget --release` (optional `STORM_WRITES=n`).
+
 ## Store simulation
 
 `crates/store/tests/sim.rs` is a seeded simulation of the replicated store. Upstream openraft is
