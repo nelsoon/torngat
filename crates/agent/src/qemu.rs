@@ -52,6 +52,8 @@ const STATE_ROOT: &str = "/var/lib/torngat-vm";
 const RUNTIME_ROOT: &str = "/run/torngat-vm";
 pub(crate) const SLICE: &str = "torngat-vms.slice";
 
+/// Most disk I/O worker threads in one QEMU.
+const IO_WORKERS: u64 = 32;
 /// Bound on every QMP exchange.
 const QMP_TIMEOUT: Duration = Duration::from_secs(5);
 /// Bound on a QMP session with a running QEMU (several commands).
@@ -459,7 +461,8 @@ pub fn properties(inst: &Instance, cfg: &QemuConfig) -> Vec<String> {
     let guest = inst.spec.memory_mib.saturating_mul(MIB);
     // QEMU itself: page tables, device emulation, buffers.
     let memory = guest.saturating_add(256 * MIB).saturating_add(guest / 16);
-    let tasks = 64 + 4 * u64::from(inst.spec.vcpus);
+    // QEMU's own threads, its disk I/O workers and each vCPU's.
+    let tasks = 32 + IO_WORKERS + 4 * u64::from(inst.spec.vcpus);
     let mut p = vec![
         format!("Description=Torngat instance {uid}"),
         "DynamicUser=yes".into(),
@@ -576,6 +579,10 @@ pub fn args(inst: &Instance, cfg: &QemuConfig) -> Vec<String> {
         format!("{}M", inst.spec.memory_mib),
         "-nodefaults".into(),
         "-no-user-config".into(),
+        // Disk I/O workers: QEMU's default (64) and its other threads would pass the unit's
+        // task limit under a burst of I/O, and QEMU aborts when it cannot make a thread.
+        "-object".into(),
+        format!("main-loop,id=main-loop,thread-pool-min=0,thread-pool-max={IO_WORKERS}"),
         // UEFI only.
         "-drive".into(),
         format!(
