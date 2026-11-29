@@ -8,6 +8,10 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
+[features]
+# `testing`: a store and an `AppState` for tests of this crate and of its clients.
+test-util = ["torngat-store/test-util"]
+
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "ws"] }
 serde.workspace = true
@@ -27,6 +31,7 @@ torngat-store = { path = "../store" }
 torngat-uploads = { path = "../uploads" }
 
 [dev-dependencies]
+torngat-apiserver = { path = ".", features = ["test-util"] }
 torngat-uploads = { path = "../uploads" }
 http-body-util = "0.1"
 tempfile = "3.4"

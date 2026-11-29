@@ -2,7 +2,6 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::collections::BTreeMap;
 use std::time::Duration;
 
 use axum::Router;
@@ -11,12 +10,11 @@ use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use torngat_apiserver::{AdminToken, AppState, router};
-use torngat_store::testnet::TestNet;
-use torngat_store::{Node, Store, default_config};
+use torngat_apiserver::{router, testing};
+use torngat_store::Store;
 use tower::ServiceExt;
 
-const TOKEN: &str = "test-token-0123456789-0123456789-abcdef";
+const TOKEN: &str = testing::TOKEN;
 const BASE: &str = "/v1/orgs/acme/projects/web/instances";
 
 struct Env {
@@ -27,32 +25,8 @@ struct Env {
 
 async fn env() -> Env {
     let dir = TempDir::new().unwrap();
-    let net = TestNet::default();
-    let store = Store::open(dir.path(), 1, default_config(), net.factory(1))
-        .await
-        .unwrap();
-    net.register(1, store.raft().clone());
-    store
-        .initialize(BTreeMap::from([(1, Node::default())]))
-        .await
-        .unwrap();
-    store
-        .raft()
-        .wait(Some(Duration::from_secs(10)))
-        .current_leader(1, "leader")
-        .await
-        .unwrap();
-    let app = router(AppState {
-        store: store.clone(),
-        token: AdminToken::new(TOKEN).unwrap(),
-        ca_hash: torngat_pki::CaHash([7; 32]),
-        backup: torngat_apiserver::Backup::new(|| async { Ok(None) }),
-        uploads: Some(torngat_uploads::Uploads::new(dir.path().join("uploads"))),
-        consoles: torngat_apiserver::Consoles::new(
-            |_, _, _| async { Err(torngat_apiserver::ConsoleError::Unreachable) },
-            |_, _, _| async { Err(torngat_apiserver::ConsoleError::Unreachable) },
-        ),
-    });
+    let store = testing::open_store(dir.path()).await;
+    let app = router(testing::state(&store, dir.path()));
     Env {
         app,
         store,

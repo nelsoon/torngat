@@ -3287,6 +3287,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "torngat-api",
+ "torngat-apiserver",
  "torngat-pki",
  "torngat-store",
  "torngat-uploads",
@@ -3312,6 +3313,24 @@ dependencies = [
  "time",
  "torngat-pki",
  "x509-parser",
+]
+
+[[package]]
+name = "torngat-cli"
+version = "0.0.1"
+dependencies = [
+ "axum",
+ "clap",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "torngat-api",
+ "torngat-apiserver",
+ "torngat-store",
 ]
 
 [[package]]

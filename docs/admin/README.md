@@ -10,7 +10,8 @@ Torngat is pre-alpha: do not run untrusted tenants or data you cannot lose on it
 6. [Storage for instances](storage.md): LVM, building with ZFS
 7. [Networks](networks.md): host networks, provider networks
 8. [Back up and restore the cluster](backup.md)
-9. [Troubleshooting](troubleshooting.md)
+9. [The command-line client](cli.md)
+10. [Troubleshooting](troubleshooting.md)
 
 ## The things to remember
 
