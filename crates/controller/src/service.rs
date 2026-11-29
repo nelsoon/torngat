@@ -735,18 +735,38 @@ async fn guest_config(
     })
 }
 
-/// Serialized instances currently assigned to `node`, in key order.
+/// Serialized instances currently assigned to `node`, in key order. An instance that does not
+/// decode fails it unless it is plainly on another node: a node is never sent a set without one
+/// of its instances (it would remove its state).
 async fn assigned_to(store: &torngat_store::Store, node: &Name) -> Result<Vec<Vec<u8>>, Status> {
     let rows = list_all(store, &keys::all_instances().map_err(internal)?)
         .await
         .map_err(store_err)?;
-    Ok(rows
-        .into_iter()
-        .filter_map(|(_, v)| {
-            let i: Instance = serde_json::from_slice(&v.value).ok()?;
-            (i.status.node.as_ref() == Some(node)).then(|| for_node(&v.value))
-        })
-        .collect())
+    let mut out = Vec::new();
+    for (k, v) in rows {
+        let on = match serde_json::from_slice::<Instance>(&v.value) {
+            Ok(i) => i.status.node.as_ref() == Some(node),
+            // Only the node it may be on is held back.
+            Err(e) => {
+                let elsewhere = serde_json::from_slice::<serde_json::Value>(&v.value)
+                    .ok()
+                    .and_then(|j| {
+                        j.pointer("/status/node")
+                            .map(|n| n.as_str().map(str::to_owned))
+                    })
+                    .is_some_and(|n| n.as_deref() != Some(node.as_str()));
+                if elsewhere {
+                    continue;
+                }
+                tracing::error!(key = ?k, error = %e, "an instance does not decode: this node's assignments are held");
+                return Err(Status::internal("an instance does not decode"));
+            }
+        };
+        if on {
+            out.push(for_node(&v.value));
+        }
+    }
+    Ok(out)
 }
 
 /// An instance as its node gets it, without what only its guest needs (SSH keys, user data: up

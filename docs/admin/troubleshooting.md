@@ -40,6 +40,7 @@
 | a volume: `key refused` | the node is not active, or no instance on it uses the volume | [nodes](nodes.md) |
 | an instance: `instances need the agent to run as root` | `torngatd` was started by hand as another user | run it as root, or through its service |
 | an instance: `qemu failed to start: ...` | QEMU's last messages follow | `journalctl -u torngat-vm-<uid>` |
+| controller log: `an instance does not decode: this node's assignments are held` | a stored instance cannot be read (damaged, or written by another version); its node gets no new assignments, its running instances go on | the log names the key; restore it from a [backup](backup.md) or delete it |
 | `/dev/kvm` missing | virtualization is off | turn it on in the firmware |
 
 To look at a node: `journalctl -b`, `systemctl --failed`, `bootctl status`, `systemd-cryptenroll <root

@@ -404,6 +404,20 @@ async fn instances_boot_from_their_disks() {
 
     r.stop(ua).await.unwrap();
     assert!(!r.running().await.contains(&ua));
+
+    // Deleted: its state (console log, UEFI variables) goes; that of the others stays.
+    let state = |u: Uuid| std::path::PathBuf::from(format!("/var/lib/torngat-vm/{u}"));
+    assert!(state(ua).join("uefi-vars.fd").exists());
+    let others: BTreeSet<Uuid> = std::fs::read_dir("/var/lib/torngat-vm")
+        .unwrap()
+        .filter_map(|e| Uuid::parse_str(e.ok()?.file_name().to_str()?).ok())
+        .filter(|u| *u != ua)
+        .collect();
+    r.forget(&others).await;
+    assert!(!state(ua).exists(), "state left");
+    for u in &others {
+        assert!(state(*u).exists(), "{u} removed");
+    }
 }
 
 /// The files a process has open.

@@ -703,16 +703,23 @@ pub async fn reconcile<R: Runtime>(
 ) -> Result<bool, AgentError> {
     let mut waiting = false;
     let running: BTreeSet<Uuid> = runtime.running().await.into_iter().collect();
-    waiting |= runtime.unsettled();
+    let unsettled = runtime.unsettled();
+    waiting |= unsettled;
     let wanted: BTreeSet<Uuid> = assigned.iter().map(|i| i.metadata.uid).collect();
 
     // Anything running that is no longer assigned here is stopped.
+    let mut keep = wanted.clone();
     for uid in running.difference(&wanted) {
         if let Err(e) = runtime.stop(*uid).await {
             tracing::warn!(%uid, error = %e, "failed to stop unassigned instance");
             waiting = true;
+            keep.insert(*uid);
         }
         reported.remove(uid);
+    }
+    // The state of instances no longer here (deleted) goes, unless one may still run.
+    if !unsettled {
+        runtime.forget(&keep).await;
     }
 
     for inst in assigned {
