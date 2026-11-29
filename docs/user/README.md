@@ -1,7 +1,7 @@
 # User guide
 
 Pre-alpha: there is an API and a [command-line client](../admin/cli.md), no web interface yet, and a single administrator
-token. Instances can be given networks, but nodes do not connect them yet: interfaces get their addresses only.
+token. Instances can be given networks: private networks (with NAT) and provider networks, which nodes connect.
 
 The API listens on the controller's loopback interface. Through a tunnel:
 

@@ -1,5 +1,5 @@
-//! The node's metadata service (DESIGN §29.19, M1.5b): what a guest gets at its first boot. The
-//! same service is to give workload identity later.
+//! The node's metadata service: what a guest gets at its first boot. The same service is to give
+//! workload identity later.
 //!
 //! - It speaks the OpenStack metadata format, for compatibility only: it is the one open format
 //!   that guest agents read from a plain HTTP service without a vendor's own identifiers: cloud-init
@@ -15,7 +15,7 @@
 //!   sandboxed ([`confinement`]). It reads the table the agent writes ([`Table`]: an entry per
 //!   client address) and answers `GET /openstack/{VERSION}/{meta_data.json,user_data,...}`. User
 //!   data is served as the tenant gave it; the rest is made by a serializer. Requests that came
-//!   through a proxy (`X-Forwarded-For`) are refused, as GCP does.
+//!   through a proxy (`X-Forwarded-For`) are refused.
 //! - The namespace only takes TCP to port 80 from client addresses, and sends only replies.
 
 use std::collections::{BTreeMap, BTreeSet};
