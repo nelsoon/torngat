@@ -45,17 +45,7 @@ until_true "the NVMe disk in the inventory" 60 nvme
 echo "ok: disks in the inventory: $(disk '.id + " " + .attributes.health' | tr -d '[]"')"
 
 driver=${DRIVER:-lvm}
-echo "== pool ($driver)"
-case $driver in
-  lvm) guest vgcreate --yes data /dev/disk/by-id/virtio-data >/dev/null ;;
-  # Exported: torngatd imports it itself, as after a reboot.
-  zfs) guest "zpool create -o cachefile=none -O mountpoint=none data /dev/disk/by-id/virtio-data && zpool export data" ;;
-  *) fail "DRIVER: lvm or zfs" ;;
-esac
-call POST "/v1/platform/storagePools?storage_pool_id=n1-data" \
-  "{\"spec\": {\"node\": \"n1\", \"driver\": \"$driver\", \"source\": \"data\"}}" >/dev/null
-ready() { [ "$(call GET /v1/platform/storagePools/n1-data | jq -r .status.ready)" = true ]; }
-until_true "pool ready" 60 ready
+make_pool "$driver"
 # With limits: an instance starts only with them set (in QEMU), and they follow a volume's growth.
 call POST "/v1/platform/volumeTypes?volume_type_id=fast" '{"spec": {"pools": ["n1-data"], "limits": {
   "iops": {"per_gib": 1000, "min": 2000}, "write_bytes_per_sec": {"value": 500000000},

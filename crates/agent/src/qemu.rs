@@ -54,6 +54,9 @@ use crate::qmp::Qmp;
 use crate::runtime::{Disk, Runtime};
 
 pub const UNIT_PREFIX: &str = "torngat-vm-";
+/// The node's unit that shuts the guests down when the node does (`torngatd stop-guests`): the
+/// instances' units are ordered before it, so it stops first.
+pub const GUESTS_UNIT: &str = "torngat-guests.service";
 const STATE_ROOT: &str = "/var/lib/torngat-vm";
 /// Where the state is (`DynamicUser`): `STATE_ROOT/<uid>` links there.
 const PRIVATE_STATE_ROOT: &str = "/var/lib/private/torngat-vm";
@@ -651,6 +654,8 @@ pub fn properties(inst: &Instance) -> Vec<String> {
     p.extend([
         // Other instances' sockets (its own are root's too, handed to it open).
         format!("InaccessiblePaths=-{CONTROL_ROOT}"),
+        // When the node shuts down, its guest is asked to shut down before QEMU is stopped.
+        format!("Before={GUESTS_UNIT}"),
         // The agent decides about restarts.
         "Restart=no".into(),
         format!("TimeoutStopSec={}", KILL_AFTER.as_secs()),
@@ -1099,6 +1104,70 @@ impl QemuRuntime {
         }
     }
 
+    /// Asks every running instance's guest to shut down, all at once, and waits for them (at most
+    /// [`QemuConfig::stop_timeout`]): what the node does when it shuts down. It stops no unit:
+    /// systemd stops those left right after (their stop waits for this). Paused guests are not
+    /// asked (they would not answer). Returns the instances still running, and why.
+    pub async fn stop_all(&self) -> Vec<(Uuid, String)> {
+        let units = match self.list_units().await {
+            Ok(u) => u,
+            Err(e) => return vec![(Uuid::nil(), e)],
+        };
+        let mut set = tokio::task::JoinSet::new();
+        for instance in units {
+            let rt = self.clone();
+            set.spawn(async move {
+                let asked = rt
+                    .qmp(instance, QMP_TIMEOUT, |q| {
+                        let r = q.execute("query-status", None)?;
+                        if r.get("running").and_then(serde_json::Value::as_bool) != Some(true) {
+                            return Ok(false);
+                        }
+                        q.execute("system_powerdown", None).map(|_| true)
+                    })
+                    .await;
+                let r = match asked {
+                    Ok(true) => match rt.wait_gone(instance, rt.cfg.stop_timeout).await {
+                        Ok(true) => Ok(()),
+                        Ok(false) => Err("its guest did not shut down in time".to_owned()),
+                        Err(e) => Err(e),
+                    },
+                    Ok(false) => Err("its guest is paused".to_owned()),
+                    Err(e) => Err(format!("cannot ask its guest: {e}")),
+                };
+                (instance, r)
+            });
+        }
+        let mut left = Vec::new();
+        while let Some(r) = set.join_next().await {
+            match r {
+                Ok((_, Ok(()))) => {}
+                Ok((uid, Err(e))) => left.push((uid, e)),
+                Err(e) => left.push((Uuid::nil(), e.to_string())),
+            }
+        }
+        left
+    }
+
+    /// The instances whose units run.
+    async fn list_units(&self) -> Result<Vec<Uuid>, String> {
+        let pattern = format!("{UNIT_PREFIX}*.service");
+        let out = output(
+            SYSTEMCTL,
+            &[
+                "list-units",
+                "--all",
+                "--type=service",
+                "--plain",
+                "--no-legend",
+                "--no-pager",
+                &pattern,
+            ],
+        )
+        .await?;
+        Ok(parse_units(&out))
+    }
+
     /// Stops the unit: systemd sends SIGTERM, then SIGKILL after [`KILL_AFTER`].
     async fn stop_unit(&self, uid: Uuid) -> Result<(), String> {
         // The socket first: it would start the instance again on a connection (none for those
@@ -1299,22 +1368,8 @@ impl Runtime for QemuRuntime {
     }
 
     async fn running(&self) -> Vec<Uuid> {
-        let pattern = format!("{UNIT_PREFIX}*.service");
-        let out = output(
-            SYSTEMCTL,
-            &[
-                "list-units",
-                "--all",
-                "--type=service",
-                "--plain",
-                "--no-legend",
-                "--no-pager",
-                &pattern,
-            ],
-        )
-        .await;
-        let out = match out {
-            Ok(o) => o,
+        let units = match self.list_units().await {
+            Ok(u) => u,
             Err(e) => {
                 tracing::warn!(error = %e, "cannot list instance units");
                 // Nothing is known to run, nor known not to: nothing of theirs is removed.
@@ -1322,7 +1377,6 @@ impl Runtime for QemuRuntime {
                 return vec![];
             }
         };
-        let units = parse_units(&out);
         self.started_set().retain(|u| units.contains(u));
         self.given_map().retain(|u, _| units.contains(u));
         self.limited_map().retain(|u, _| units.contains(u));
@@ -1541,6 +1595,8 @@ mod tests {
         assert!(p.contains(&mem), "{p:?}");
         assert!(p.contains(&"TasksMax=72".to_string()));
         assert!(p.contains(&format!("StateDirectory=torngat-vm/{}", i.metadata.uid)));
+        // Its guest is shut down before QEMU is stopped with the node.
+        assert!(p.contains(&format!("Before={GUESTS_UNIT}")));
         // QEMU makes no socket: systemd hands it its two, from a directory it cannot see.
         assert!(!p.iter().any(|x| x.starts_with("RuntimeDirectory")));
         assert!(p.contains(&format!("InaccessiblePaths=-{CONTROL_ROOT}")));

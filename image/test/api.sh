@@ -53,23 +53,50 @@ until_true() { # WHAT SECONDS COMMAND...
   fail "never: $what"
 }
 
-# Boots the image, makes it a cluster of one (n1), and waits until the node is active.
-boot_node() {
-  echo "== boot"
-  SERIAL="$work/serial.log" SSH_PORT=$ssh_port "$here/../boot.sh" "$img" "$work" -- -pidfile "$work/qemu.pid" \
-    "${qemu_args[@]}" >"$work/boot.log" 2>&1 &
+ssh_up() { guest true 2>/dev/null; }
+# Starts the VM (REUSE=1: again, on its disk as it is) and waits for SSH.
+start_node() { # [REUSE]
+  rm -f "$work/qemu.pid"
+  REUSE=${1:-} SERIAL="$work/serial.log" SSH_PORT=$ssh_port "$here/../boot.sh" "$img" "$work" -- \
+    -pidfile "$work/qemu.pid" "${qemu_args[@]}" >>"$work/boot.log" 2>&1 &
   boot_pid=$!
-  up() { guest true 2>/dev/null; }
-  until_true "SSH" 120 up
-  guest torngatd init --allow-unsealed-root --name n1 >"$work/init.log" 2>&1 ||
-    { tail -n 10 "$work/init.log" >&2; fail "torngatd init"; }
-  guest systemctl start torngatd
+  until_true "SSH" 300 ssh_up
+}
+# Forwards the API to this host (again, after the node rebooted) and waits for it.
+open_forward() {
+  if [ -n "$fwd_pid" ]; then
+    kill "$fwd_pid" 2>/dev/null || true
+    wait "$fwd_pid" 2>/dev/null || true
+  fi
   ssh "${ssh_opts[@]}" -N -L "127.0.0.1:$api_port:127.0.0.1:8080" -o ExitOnForwardFailure=yes root@127.0.0.1 \
     2>>"$work/forward.log" &
   fwd_pid=$!
+  until_true "API" 120 api_up
+}
+# Boots the image, makes it a cluster of one (n1), and waits until the node is active.
+boot_node() {
+  echo "== boot"
+  start_node
+  guest torngatd init --allow-unsealed-root --name n1 >"$work/init.log" 2>&1 ||
+    { tail -n 10 "$work/init.log" >&2; fail "torngatd init"; }
+  guest systemctl start torngatd
   token=$(guest cat /var/lib/torngat/admin-token)
-  until_true "API" 60 api_up
+  open_forward
   node_active() { [ "$(jq -r .status.phase <<<"$(call GET /v1/platform/nodes/n1)")" = active ]; }
   until_true "node active" 60 node_active
+}
+# A pool n1-data of DRIVER (lvm or zfs) on the disk with serial `data`; waits until it is ready.
+make_pool() { # DRIVER
+  echo "== pool ($1)"
+  case $1 in
+    lvm) guest vgcreate --yes data /dev/disk/by-id/virtio-data >/dev/null ;;
+    # Exported: torngatd imports it itself, as after a reboot.
+    zfs) guest "zpool create -o cachefile=none -O mountpoint=none data /dev/disk/by-id/virtio-data && zpool export data" ;;
+    *) fail "DRIVER: lvm or zfs" ;;
+  esac
+  call POST "/v1/platform/storagePools?storage_pool_id=n1-data" \
+    "{\"spec\": {\"node\": \"n1\", \"driver\": \"$1\", \"source\": \"data\"}}" >/dev/null
+  pool_ready() { [ "$(call GET /v1/platform/storagePools/n1-data | jq -r .status.ready)" = true ]; }
+  until_true "pool ready" 60 pool_ready
 }
 api_up() { [ "$(code "$(api GET /v1/platform/nodes/n1 2>/dev/null)")" = 200 ]; }

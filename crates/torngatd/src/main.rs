@@ -168,6 +168,14 @@ enum Cmd {
         #[arg(long)]
         tcti: String,
     },
+    /// Asks the instances' guests to shut down and waits for them, then stops what is left: run by
+    /// `torngat-guests.service` when the node shuts down (`torngatd` itself leaves them running).
+    #[command(hide = true)]
+    StopGuests {
+        /// How long a guest has to shut down.
+        #[arg(long, default_value_t = 90)]
+        timeout_secs: u64,
+    },
 }
 
 type Res<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -837,6 +845,26 @@ async fn main_async() -> Res<()> {
         .await??),
         #[cfg(not(feature = "tpm"))]
         Cmd::TpmHelper { .. } => Err("this torngatd was built without TPM support".into()),
+        Cmd::StopGuests { timeout_secs } => {
+            // Only when the node shuts down: stopping the unit by hand must not stop the guests
+            // (torngatd would start them again).
+            let state = tokio::process::Command::new("/usr/bin/systemctl")
+                .arg("is-system-running")
+                .output()
+                .await?;
+            if String::from_utf8_lossy(&state.stdout).trim() != "stopping" {
+                eprintln!("the node is not shutting down: the guests are left running");
+                return Ok(());
+            }
+            let rt = torngat_agent::qemu::QemuRuntime::new(torngat_agent::qemu::QemuConfig {
+                stop_timeout: Duration::from_secs(timeout_secs),
+                ..Default::default()
+            });
+            for (instance, e) in rt.stop_all().await {
+                eprintln!("instance {instance}: {e}; systemd stops it");
+            }
+            Ok(())
+        }
         Cmd::Init {
             data,
             name,
