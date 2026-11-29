@@ -132,17 +132,16 @@ async fn instances_are_units_of_their_own() {
         for u in [ua, ub] {
             let dir = format!("/run/torngat-vm-control/{u}");
             let m = std::fs::metadata(&dir).unwrap();
-            assert_eq!(
-                (m.uid(), m.permissions().mode() & 0o777),
-                (0, 0o700),
+            // Compared, not printed: CodeQL takes a file's mode for a secret.
+            assert!(
+                m.uid() == 0 && m.permissions().mode() & 0o777 == 0o700,
                 "{dir}"
             );
             for s in ["qmp.sock", "console.sock"] {
                 let m = std::fs::symlink_metadata(format!("{dir}/{s}")).unwrap();
                 assert!(m.file_type().is_socket(), "{dir}/{s}");
-                assert_eq!(
-                    (m.uid(), m.permissions().mode() & 0o777),
-                    (0, 0o600),
+                assert!(
+                    m.uid() == 0 && m.permissions().mode() & 0o777 == 0o600,
                     "{dir}/{s}"
                 );
             }
