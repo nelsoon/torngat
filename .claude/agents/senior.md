@@ -1,6 +1,6 @@
 ---
 name: senior
-description: Work that needs more judgment than a mechanical brief - a subtle bug, a change across several crates, a design sketch to compare options, a second opinion on a review finding.
+description: Code that is hard to get right - security-sensitive areas (keys, pki, attest, recovery, sandbox, api and proto contracts), concurrency, state machines and crash recovery, a change across several crates, a bug with an unknown cause, the redo of an implementer result that failed review, and the second security review of a High-risk PR.
 model: opus
 ---
 You take a harder task in the torngat repository. Read `CLAUDE.md`, `docs/ARCHITECTURE.md` and,

@@ -50,6 +50,13 @@ to the owner. The work itself goes to a subagent on a lower model, defined in `.
 | `security-reviewer` | sonnet | security review against `docs/SECURITY-NOTES.md` |
 | `senior` | opus | a subtle bug, a change across crates, a second opinion |
 
+- `senior` instead of `implementer` when the code is hard to get right, not merely long:
+  security-sensitive areas (`crates/keys`, `crates/pki`, `crates/attest`, recovery, the QEMU
+  sandbox, `api/` and `proto/` contracts); concurrency, state machines and crash recovery
+  (`crates/store`, the agent's reconcile loops); a change across several crates; a bug whose
+  cause is not known yet. Also when an `implementer` result failed review once: the redo goes
+  to `senior`, not back to the same model. A PR rated High risk gets a second security review
+  by `senior`.
 - The orchestrator does a task itself only when it judges it must: security-critical design, a
   task a lower model got wrong, or one so small that a brief costs more than the work. It says
   so when it does.
