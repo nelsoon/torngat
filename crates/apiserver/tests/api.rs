@@ -615,6 +615,14 @@ async fn a_node_is_removed_once_empty() {
     let (s, _) = call(&e.app, "DELETE", N, None, false).await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
 
+    // The controller's own node: refused before anything else, even once empty.
+    let mut st = testing::state(&e.store, e._dir.path());
+    st.controller_node = Some(torngat_api::Name::new("n1").unwrap());
+    let ctl = router(st);
+    let (s, v) = call(&ctl, "DELETE", N, None, true).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert!(v.to_string().contains("runs the controller"), "{v}");
+
     // Its pool is still there: refused, nothing changed.
     let (s, v) = call(&e.app, "DELETE", N, None, true).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");

@@ -104,6 +104,7 @@ looked at right after it connects and every 30 minutes; the node sends them agai
 DELETE /v1/platform/nodes/<name>
 ```
 
+- Refused for the node the controller runs on.
 - Refused while anything is on the node: storage pools, instances, host networks, or an image it is importing. Move or
   delete them first; the message says what is left.
 - Then it is decommissioned (nothing more is placed there) and checked again; if something was placed on it in

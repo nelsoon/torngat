@@ -54,6 +54,8 @@ pub struct AppState {
     pub uploads: Option<torngat_uploads::Uploads>,
     /// Reads instances' console output from their nodes.
     pub consoles: Consoles,
+    /// The node this controller runs on: it cannot be removed through the API.
+    pub controller_node: Option<torngat_api::Name>,
 }
 
 async fn not_found() -> ApiError {

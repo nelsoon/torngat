@@ -669,6 +669,11 @@ pub async fn delete_node(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let n = name("node", &node)?;
     let q = query(q)?;
+    if st.controller_node.as_ref() == Some(&n) {
+        return Err(ApiError::FailedPrecondition(format!(
+            "{n} runs the controller: it cannot be removed"
+        )));
+    }
     let key = node_key(&n)?;
     let identity = identity_key(&n)?;
     let cur = st.store.get(&key).await?;
