@@ -1114,11 +1114,11 @@ impl QemuRuntime {
             Err(e) => return vec![(Uuid::nil(), e)],
         };
         let mut set = tokio::task::JoinSet::new();
-        for uid in units {
+        for instance in units {
             let rt = self.clone();
             set.spawn(async move {
                 let asked = rt
-                    .qmp(uid, QMP_TIMEOUT, |q| {
+                    .qmp(instance, QMP_TIMEOUT, |q| {
                         let r = q.execute("query-status", None)?;
                         if r.get("running").and_then(serde_json::Value::as_bool) != Some(true) {
                             return Ok(false);
@@ -1127,7 +1127,7 @@ impl QemuRuntime {
                     })
                     .await;
                 let r = match asked {
-                    Ok(true) => match rt.wait_gone(uid, rt.cfg.stop_timeout).await {
+                    Ok(true) => match rt.wait_gone(instance, rt.cfg.stop_timeout).await {
                         Ok(true) => Ok(()),
                         Ok(false) => Err("its guest did not shut down in time".to_owned()),
                         Err(e) => Err(e),
@@ -1135,7 +1135,7 @@ impl QemuRuntime {
                     Ok(false) => Err("its guest is paused".to_owned()),
                     Err(e) => Err(format!("cannot ask its guest: {e}")),
                 };
-                (uid, r)
+                (instance, r)
             });
         }
         let mut left = Vec::new();

@@ -860,8 +860,8 @@ async fn main_async() -> Res<()> {
                 stop_timeout: Duration::from_secs(timeout_secs),
                 ..Default::default()
             });
-            for (uid, e) in rt.stop_all().await {
-                eprintln!("instance {uid}: {e}; systemd stops it");
+            for (instance, e) in rt.stop_all().await {
+                eprintln!("instance {instance}: {e}; systemd stops it");
             }
             Ok(())
         }
