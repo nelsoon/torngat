@@ -113,6 +113,7 @@ async fn env() -> Env {
             client_ca_pem: pki.ca_pem(),
         },
     ));
+    let links = ctl.links.clone();
     tokio::spawn(ctl.run_scheduler(Duration::from_millis(100)));
     let api = torngat_apiserver::router(AppState {
         store: store.clone(),
@@ -120,6 +121,15 @@ async fn env() -> Env {
         ca_hash: pki.ca.hash(),
         backup: torngat_apiserver::Backup::new(|| async { Ok(None) }),
         uploads: None,
+        consoles: torngat_apiserver::Consoles::new(move |node, uid, bytes| {
+            let links = links.clone();
+            async move {
+                links
+                    .console_output(&node, uid, bytes)
+                    .await
+                    .map_err(|e| torngat_apiserver::ConsoleError::Failed(e.to_string()))
+            }
+        }),
     });
     Env {
         api,
@@ -199,6 +209,21 @@ async fn call(
     (s, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
 }
 
+/// GET `uri`: the status and the body as it is.
+async fn get_raw(api: &axum::Router, uri: &str) -> (StatusCode, Vec<u8>) {
+    let req = Request::builder()
+        .uri(uri)
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .body(Body::empty())
+        .unwrap();
+    let r = api.clone().oneshot(req).await.unwrap();
+    let s = r.status();
+    (
+        s,
+        r.into_body().collect().await.unwrap().to_bytes().to_vec(),
+    )
+}
+
 async fn eventually(
     api: &axum::Router,
     uri: &str,
@@ -274,6 +299,22 @@ async fn instance_lifecycle_through_agent() {
     )
     .await;
     assert_eq!(runtime.running().await.len(), 1);
+
+    // Its console output comes from its node, cut to what was asked.
+    let uid = vm["metadata"]["uid"].as_str().unwrap();
+    let console = format!("{BASE}/vm-1/consoleOutput");
+    let (s, out) = get_raw(&e.api, &console).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(out, format!("console of {uid}").as_bytes());
+    let (s, out) = get_raw(&e.api, &format!("{console}?bytes=7")).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(out, b"console");
+    for bad in ["0", "1048577", "x"] {
+        let (s, _) = get_raw(&e.api, &format!("{console}?bytes={bad}")).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "bytes={bad}");
+    }
+    let (s, _) = get_raw(&e.api, &format!("{BASE}/nope/consoleOutput")).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
 
     // A failing start completes the operation with an error.
     let (_, op2) = call(

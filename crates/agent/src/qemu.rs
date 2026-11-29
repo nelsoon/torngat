@@ -6,7 +6,8 @@
 //!   system) and limited (memory, tasks, no core dumps: guest memory is the tenant's).
 //! - Units outlive the agent: restarting or updating `torngatd` does not touch them. The agent finds
 //!   its instances again by listing the units.
-//! - State: `/var/lib/torngat-vm/<uid>/` (console log, kept after the instance stops) and
+//! - State: `/var/lib/torngat-vm/<uid>/` (console log, kept after the instance stops and trimmed
+//!   to its end, see [`crate::console`]) and
 //!   `/run/torngat-vm/<uid>/` (QMP socket, gone with the unit); both 0700 and owned by the
 //!   instance's user. QEMU's own messages go to the journal.
 //! - QEMU arguments are built only from validated, bounded fields (uid, vcpus, memory), never from
@@ -122,7 +123,19 @@ fn uefi_vars(uid: Uuid) -> String {
 
 /// The instance's console log, on the host.
 pub fn console_log(uid: Uuid) -> String {
-    format!("{STATE_ROOT}/{uid}/console.log")
+    format!("{STATE_ROOT}/{uid}/{}", crate::console::LOG)
+}
+
+/// Keeps the instances' console logs small, forever.
+pub async fn trim_console_logs() {
+    loop {
+        let r =
+            tokio::task::spawn_blocking(|| crate::console::trim_all(Path::new(STATE_ROOT))).await;
+        if let Err(e) = r {
+            tracing::error!(error = %e, "console log trimming failed");
+        }
+        tokio::time::sleep(crate::console::TRIM_EVERY).await;
+    }
 }
 
 fn qmp_socket(uid: Uuid) -> String {
@@ -796,6 +809,14 @@ impl QemuRuntime {
 impl Runtime for QemuRuntime {
     fn kind(&self) -> Option<RuntimeKind> {
         Some(RuntimeKind::Qemu)
+    }
+
+    async fn console_output(&self, uid: Uuid, max: u64) -> Result<Vec<u8>, String> {
+        let path = console_log(uid);
+        tokio::task::spawn_blocking(move || crate::console::tail(Path::new(&path), max))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())
     }
 
     async fn start(&self, inst: &Instance, disks: &[Disk]) -> Result<(), String> {

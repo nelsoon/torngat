@@ -29,6 +29,10 @@ service Control {
   // What the guest of an instance assigned to the caller gets at its first boot (SSH keys, user
   // data), for the node's metadata service. Not in Assignments: it can be large.
   rpc GetGuestConfig(GuestConfigRequest) returns (GuestConfig);
+  // What the controller asks of the caller (such as an instance's console output): nodes only
+  // connect out, so the node keeps this stream open and answers each request by its id. A newer
+  // stream from the same node replaces the older one.
+  rpc Requests(stream NodeAnswer) returns (stream NodeRequest);
 }
 
 message RegisterRequest {
@@ -171,6 +175,34 @@ message GuestConfig {
   // The instance's metadata.generation these come from.
   uint64 generation = 3;
 }
+message NodeRequest {
+  uint64 id = 1;
+  oneof request {
+    ConsoleOutputRequest console_output = 2;
+  }
+}
+// The end of an instance's console log.
+message ConsoleOutputRequest {
+  // The instance's metadata.uid.
+  string uid = 1;
+  // At most this many bytes.
+  uint32 max_bytes = 2;
+}
+message NodeAnswer {
+  // The request's id.
+  uint64 id = 1;
+  oneof answer {
+    // Empty if the instance has no console log (yet).
+    ConsoleOutput console_output = 2;
+    Failed failed = 3;
+  }
+}
+// The node could not answer. Why is in its own log: the controller does not pass node text on.
+message Failed {}
+message ConsoleOutput {
+  bytes data = 1;
+}
+
 message VolumeKeyResponse {
   // 32 bytes. Never logged: has no Debug that shows it.
   bytes key = 1;

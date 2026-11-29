@@ -272,14 +272,25 @@ pub async fn get_instance(
     State(st): State<AppState>,
     Path((org, project, instance)): Path<(String, String, String)>,
 ) -> Result<Json<Instance>, ApiError> {
-    let scope = project_scope(&org, &project)?;
-    let n = name("instance", &instance)?;
+    load_instance(&st, &org, &project, &instance)
+        .await
+        .map(Json)
+}
+
+pub(crate) async fn load_instance(
+    st: &AppState,
+    org: &str,
+    project: &str,
+    instance: &str,
+) -> Result<Instance, ApiError> {
+    let scope = project_scope(org, project)?;
+    let n = name("instance", instance)?;
     let v = st
         .store
         .get(&instance_key(&scope, &n)?)
         .await?
         .ok_or_else(|| ApiError::NotFound(resource_path(&scope, "instances", &n)))?;
-    decode(v).map(Json)
+    decode(v)
 }
 
 #[derive(Debug, Deserialize)]

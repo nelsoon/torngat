@@ -592,6 +592,26 @@ fn storage_drivers(fake: Option<PathBuf>, gib: u64) -> torngat_agent::storage::B
     }))
 }
 
+/// The API's console output, read from the nodes connected to this controller.
+fn consoles(links: torngat_controller::links::Links) -> torngat_apiserver::Consoles {
+    use torngat_apiserver::ConsoleError;
+    use torngat_controller::links::LinkError;
+    torngat_apiserver::Consoles::new(move |node, uid, bytes| {
+        let links = links.clone();
+        async move {
+            links
+                .console_output(&node, uid, bytes)
+                .await
+                .map_err(|e| match e {
+                    LinkError::NotConnected | LinkError::Busy | LinkError::NoAnswer => {
+                        ConsoleError::Unreachable
+                    }
+                    LinkError::Failed => ConsoleError::Failed(format!("node {node}: {e}")),
+                })
+        }
+    })
+}
+
 async fn run(
     data: PathBuf,
     api: SocketAddr,
@@ -610,6 +630,7 @@ async fn run(
     let read = |p: PathBuf| std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()));
 
     let runtime = torngat_agent::qemu::QemuRuntime::new(Default::default());
+    tokio::spawn(torngat_agent::qemu::trim_console_logs());
     let controller_url = match (&cfg.role, &cfg.controller) {
         // The local agent dials the control endpoint where it listens (loopback if on all).
         (Role::Controller, _) if control.ip().is_unspecified() => {
@@ -684,9 +705,11 @@ async fn run(
         tls.cert_pem.clone(),
         tls.key_pem.clone(),
     ));
+    let links = ctl.links.clone();
     let scheduler = tokio::spawn(ctl.run_scheduler(Duration::from_millis(500)));
     let agent = tokio::spawn(agent(agent_cfg, runtime, driver));
     let state = torngat_apiserver::AppState {
+        consoles: consoles(links),
         uploads: Some(uploads),
         store: store.clone(),
         token,
