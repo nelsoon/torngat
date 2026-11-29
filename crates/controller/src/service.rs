@@ -77,6 +77,51 @@ fn message(m: String) -> Result<Option<String>, Status> {
     Ok((!m.is_empty()).then_some(m))
 }
 
+/// Of a ready pool, as its node reports it.
+fn pool_health(
+    h: torngat_proto::storage::v1::PoolHealth,
+) -> Result<torngat_api::storage::PoolHealth, Status> {
+    use torngat_api::storage::{MAX_SCRUB_AHEAD_SECS, PoolHealthState, PoolScan, ScanKind};
+    use torngat_proto::storage::v1::{pool_health::State as S, scan::Kind as K};
+    let scan = match &h.scan {
+        None => None,
+        Some(s) => {
+            let percent = u8::try_from(s.percent)
+                .ok()
+                .filter(|p| *p <= 100)
+                .ok_or_else(|| bad("scan percent"))?;
+            let kind = match s.kind() {
+                K::Unspecified => None,
+                K::Scrub => Some(ScanKind::Scrub),
+                K::Resilver => Some(ScanKind::Resilver),
+            };
+            kind.map(|kind| PoolScan { kind, percent })
+        }
+    };
+    let ahead =
+        OffsetDateTime::now_utc() + Duration::from_secs(MAX_SCRUB_AHEAD_SECS.unsigned_abs());
+    let last = match h.last_scrub_end {
+        0 => None,
+        t => Some(OffsetDateTime::from_unix_timestamp(t).map_err(|_| bad("last scrub"))?)
+            .filter(|t| *t <= ahead),
+    };
+    Ok(torngat_api::storage::PoolHealth {
+        state: match h.state() {
+            S::Unspecified => PoolHealthState::Unknown,
+            S::Healthy => PoolHealthState::Healthy,
+            S::Degraded => PoolHealthState::Degraded,
+            S::Faulted => PoolHealthState::Faulted,
+        },
+        read_errors: h.read_errors,
+        write_errors: h.write_errors,
+        checksum_errors: h.checksum_errors,
+        scan,
+        last_scrub_time: last,
+        last_scrub_errors: last.map_or(0, |_| h.last_scrub_errors),
+        message: message(h.message)?,
+    })
+}
+
 fn bad(what: &str) -> Status {
     Status::invalid_argument(format!("invalid {what}"))
 }
@@ -406,6 +451,7 @@ impl Control for ControlService {
             },
             message: message(r.message)?,
             released: r.released,
+            health: r.health.map(pool_health).transpose()?,
         };
         storage::report_pool(&self.ctl.store, &me, &name, state).await?;
         Ok(Response::new(ReportResponse {}))

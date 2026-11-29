@@ -3,14 +3,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let protoc = protoc_bin_vendored::protoc_bin_path()?;
     // SAFETY: set before any other thread is spawned in this build script.
     unsafe { std::env::set_var("PROTOC", protoc) };
+    // The control protocol carries the driver contract's PoolHealth: generated once, below.
     tonic_prost_build::configure()
         .build_server(true)
         .build_client(true)
+        .extern_path(".torngat.storage.v1", "crate::storage::v1")
         .skip_debug([
             "torngat.control.v1.VolumeKeyResponse",
             "torngat.control.v1.GuestConfig",
         ])
-        .compile_protos(&["proto/control.proto", "proto/storage.proto"], &["proto"])?;
+        .compile_protos(&["proto/control.proto"], &["proto"])?;
+    // Last: it replaces what the step above wrote for the imported file.
+    tonic_prost_build::configure()
+        .build_server(true)
+        .build_client(true)
+        .compile_protos(&["proto/storage.proto"], &["proto"])?;
     println!("cargo:rerun-if-changed=proto");
     Ok(())
 }

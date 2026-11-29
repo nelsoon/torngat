@@ -126,7 +126,7 @@ pub async fn update_pool(
     let n = name("storage pool", &pool)?;
     let check = async |old: StoragePool, new: StoragePoolSpec| {
         if old.spec.same_storage(&new) {
-            Ok(())
+            Ok(new.validate()?)
         } else {
             Err(ApiError::InvalidArgument(
                 "node, driver and source cannot change".into(),

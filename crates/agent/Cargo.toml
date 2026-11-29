@@ -27,6 +27,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 rustls-native-certs = "0.8"
 serde.workspace = true
 serde_json.workspace = true
+time.workspace = true
 thiserror.workspace = true
 tokio = { version = "1.35", features = ["sync", "time", "rt", "rt-multi-thread", "macros", "fs", "process", "net", "io-util"] }
 tokio-stream = "0.1"

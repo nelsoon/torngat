@@ -665,11 +665,13 @@ async fn storage_pools() {
     // The platform's part cannot be set by a client.
     let uri = format!("{POOLS}?storage_pool_id=forged");
     let forged = json!({"spec": {"node": "n1", "driver": "lvm", "source": "forged"},
-        "status": {"ready": true, "capacity_bytes": 1}});
+        "status": {"ready": true, "capacity_bytes": 1, "health": {"state": "healthy"}}});
     let (s, v) = call(&e.app, "POST", &uri, Some(forged), true).await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["status"]["ready"], false);
     assert_eq!(v["status"]["capacity_bytes"], 0);
+    assert_eq!(v["status"]["health"]["state"], "unknown");
+    assert_eq!(v["spec"]["scrub_interval_days"], 30);
 
     let one = format!("{POOLS}/n1-data");
     let patch = |spec: Value| call(&e.app, "PATCH", &one, Some(json!({"spec": spec})), true);
@@ -679,6 +681,11 @@ async fn storage_pools() {
     let (s, v) = patch(closed).await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["metadata"]["generation"], 2);
+    let never = json!({"node": "n1", "driver": "lvm", "source": "data", "scrub_interval_days": 0});
+    assert_eq!(patch(never).await.1["spec"]["scrub_interval_days"], 0);
+    let rare =
+        json!({"node": "n1", "driver": "lvm", "source": "data", "scrub_interval_days": 3651});
+    assert_eq!(patch(rare).await.0, StatusCode::BAD_REQUEST);
 
     // Fields written by a newer version do not get in the way.
     edit(&e.store, &["storagepools", "n1-data"], "platform", |v| {

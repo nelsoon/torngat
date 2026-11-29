@@ -197,6 +197,7 @@ impl Driver for FileDriver {
             capacity_bytes: self.capacity,
             capabilities: Some(Capabilities::default()),
             allocation_unit_bytes: ALLOCATION_UNIT,
+            health: Some(super::driver::healthy()),
         })
     }
 

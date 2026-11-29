@@ -19,7 +19,9 @@ use torngat_proto::storage::v1::attach_volume_response::Device;
 use torngat_proto::storage::v1::*;
 use uuid::Uuid;
 
-use super::driver::{Driver, Marked, number, pool_ids, run_tool, volume_uid, what, write_zeros};
+use super::driver::{
+    Driver, Marked, healthy, number, pool_ids, run_tool, volume_uid, what, write_zeros,
+};
 
 const LVM: &str = "/usr/sbin/lvm";
 const BLKDISCARD: &str = "/usr/sbin/blkdiscard";
@@ -52,6 +54,7 @@ struct Vg {
     vg_free: String,
     vg_extent_size: String,
     vg_tags: String,
+    vg_missing_pv_count: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -147,7 +150,11 @@ const JSON: [&str; 3] = ["--reportformat=json", "--units=b", "--nosuffix"];
 async fn vg(name: &str) -> Result<Vg, Status> {
     let mut a = vec!["vgs"];
     a.extend(JSON);
-    a.extend(["-o", "vg_free,vg_extent_size,vg_tags", name]);
+    a.extend([
+        "-o",
+        "vg_free,vg_extent_size,vg_tags,vg_missing_pv_count",
+        name,
+    ]);
     report::<Vg>(&a, "vg")
         .await?
         .into_iter()
@@ -161,6 +168,20 @@ async fn lvs(vg: &str) -> Result<Vec<Lv>, Status> {
     a.extend(JSON);
     a.extend(["-o", "lv_name,lv_size,lv_tags,lv_active,lv_dm_path", vg]);
     report(&a, "lv").await
+}
+
+/// A volume group with a missing device has lost the volumes on it, and LVM changes no other.
+fn health(vg: &Vg) -> Result<PoolHealth, Status> {
+    let missing = number(&vg.vg_missing_pv_count)?;
+    Ok(if missing == 0 {
+        healthy()
+    } else {
+        PoolHealth {
+            state: pool_health::State::Faulted.into(),
+            message: format!("{missing} physical volume(s) missing"),
+            ..Default::default()
+        }
+    })
 }
 
 /// A group marked as the request's pool.
@@ -304,6 +325,7 @@ impl Driver for LvmDriver {
             capacity_bytes: number(&g.vg.vg_free)?.saturating_add(ours),
             capabilities: Some(Capabilities::default()),
             allocation_unit_bytes: number(&g.vg.vg_extent_size)?,
+            health: Some(health(&g.vg)?),
         })
     }
 
@@ -454,6 +476,7 @@ mod tests {
             vg_free: "0".into(),
             vg_extent_size: "4194304".into(),
             vg_tags: tags.into(),
+            vg_missing_pv_count: "0".into(),
         };
         assert_eq!(marked(&vg(""), "torngat:a:b"), Marked::Not);
         assert_eq!(marked(&vg("os,torngat:a:b"), "torngat:a:b"), Marked::Ours);

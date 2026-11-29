@@ -19,10 +19,12 @@
 //!   volume or on a zvol is exported again and refused.
 //! - A zvol's device exists as long as the zvol does: attached = its device is there; detaching
 //!   changes nothing.
+//! - Health comes from `zpool status`; a scrub is started on request and never stopped.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use serde_json::Value;
 use tonic::{Code, Status};
 use torngat_api::storage::LUKS_HEADER_BYTES;
 use torngat_proto::storage::v1::attach_volume_response::Device;
@@ -169,6 +171,91 @@ fn foreign_vdevs(status: &str) -> Vec<String> {
         })
         .map(str::to_owned)
         .collect()
+}
+
+/// The health of pool `name` from `zpool status -j --json-int`.
+fn health(json: &str, name: &str) -> Result<PoolHealth, Status> {
+    use pool_health::State;
+    let bad = || Status::internal("zpool status: unexpected output");
+    let all: Value = serde_json::from_str(json).map_err(|_| bad())?;
+    let pool = &all["pools"][name];
+    let int = |v: &Value| v.as_u64().unwrap_or_default();
+    let mut h = PoolHealth::default();
+    // The devices: errors, and those not working.
+    let mut down = 0u64;
+    let mut stack: Vec<&Value> = pool["vdevs"]
+        .as_object()
+        .into_iter()
+        .flat_map(|m| m.values())
+        .collect();
+    while let Some(v) = stack.pop() {
+        match v["vdevs"].as_object() {
+            Some(children) => stack.extend(children.values()),
+            None => {
+                h.read_errors = h.read_errors.saturating_add(int(&v["read_errors"]));
+                h.write_errors = h.write_errors.saturating_add(int(&v["write_errors"]));
+                h.checksum_errors = h.checksum_errors.saturating_add(int(&v["checksum_errors"]));
+                down += u64::from(v["state"].as_str() != Some("ONLINE"));
+            }
+        }
+    }
+    let lost = int(&pool["error_count"]);
+    let errors = h
+        .read_errors
+        .saturating_add(h.write_errors)
+        .saturating_add(h.checksum_errors);
+    let state = match pool["state"].as_str().ok_or_else(bad)? {
+        "ONLINE" if lost == 0 && errors == 0 => State::Healthy,
+        "ONLINE" | "DEGRADED" => State::Degraded,
+        _ => State::Faulted,
+    };
+    h.state = state.into();
+    let mut why = Vec::new();
+    if down > 0 {
+        why.push(format!("{down} device(s) not online"));
+    }
+    if errors > 0 {
+        why.push(format!("{errors} device error(s)"));
+    }
+    if lost > 0 {
+        why.push(format!("permanent errors in {lost} file(s) or block(s)"));
+    }
+    if state != State::Healthy {
+        if why.is_empty() {
+            why.push(format!(
+                "pool {}",
+                pool["state"].as_str().unwrap_or("?").to_lowercase()
+            ));
+        }
+        h.message = why.join(", ");
+    }
+    let scan = &pool["scan_stats"];
+    let kind = match scan["function"].as_str() {
+        Some("SCRUB") => scan::Kind::Scrub,
+        Some("RESILVER") => scan::Kind::Resilver,
+        _ => scan::Kind::Unspecified,
+    };
+    match scan["state"].as_str() {
+        Some("SCANNING") if kind != scan::Kind::Unspecified => {
+            let total = int(&scan["to_examine"]).saturating_sub(int(&scan["skipped"]));
+            let done = int(&scan["issued"]);
+            let percent = if total == 0 {
+                0
+            } else {
+                (u128::from(done) * 100 / u128::from(total)).min(100)
+            };
+            h.scan = Some(Scan {
+                kind: kind.into(),
+                percent: u32::try_from(percent).unwrap_or(100),
+            });
+        }
+        Some("FINISHED") if kind == scan::Kind::Scrub => {
+            h.last_scrub_end = i64::try_from(int(&scan["end_time"])).unwrap_or_default();
+            h.last_scrub_errors = int(&scan["errors"]);
+        }
+        _ => {}
+    }
+    Ok(h)
 }
 
 impl ZfsDriver {
@@ -441,9 +528,33 @@ impl Driver for ZfsDriver {
             capabilities: Some(Capabilities {
                 snapshots: false,
                 checksums: true,
+                scrubs: true,
             }),
             allocation_unit_bytes: BLOCK,
+            // Not known if it cannot be read: the pool is still there.
+            health: run(ZPOOL, &["status", "-j", "--json-int", "-p", &g.name])
+                .await
+                .and_then(|out| health(&out, &g.name))
+                .inspect_err(|e| tracing::warn!(pool = %g.name, error = %e.message(), "pool health not known"))
+                .ok(),
         })
+    }
+
+    async fn scrub_pool(&self, r: ScrubPoolRequest) -> Result<ScrubPoolResponse, Status> {
+        let g = self.group(&r.pool).await?;
+        // A paused scrub goes on.
+        match run(ZPOOL, &["scrub", &g.name]).await {
+            Ok(_) => Ok(ScrubPoolResponse {}),
+            // zpool runs with LC_ALL=C.
+            Err(e)
+                if ["currently scrubbing", "currently resilvering"]
+                    .iter()
+                    .any(|m| e.message().contains(m)) =>
+            {
+                Ok(ScrubPoolResponse {})
+            }
+            Err(e) => Err(e),
+        }
     }
 
     async fn list_volumes(&self, r: ListVolumesRequest) -> Result<ListVolumesResponse, Status> {
@@ -585,6 +696,61 @@ impl Driver for ZfsDriver {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    /// `zpool status -j --json-int` of a mirror (ZFS 2.4), with `b`'s state and the scan given.
+    fn status_json(b: &str, scan: &str, errors: u64) -> String {
+        let leaf = |n: &str, state: &str, cksum: u64| {
+            format!(
+                r#""/dev/{n}":{{"name":"/dev/{n}","vdev_type":"disk","state":"{state}","read_errors":0,"write_errors":0,"checksum_errors":{cksum},"slow_ios":0}}"#
+            )
+        };
+        let state = if b == "ONLINE" { "ONLINE" } else { "DEGRADED" };
+        format!(
+            r#"{{"output_version":{{"command":"zpool status","vers_major":0,"vers_minor":1}},"pools":{{"tank":{{"name":"tank","state":"{state}",{scan}"vdevs":{{"tank":{{"name":"tank","vdev_type":"root","state":"{state}","read_errors":0,"write_errors":0,"checksum_errors":0,"vdevs":{{"mirror-0":{{"name":"mirror-0","vdev_type":"mirror","state":"{state}","read_errors":0,"write_errors":0,"checksum_errors":0,"vdevs":{{{},{}}}}}}}}}}},"error_count":{errors}}}}}}}"#,
+            leaf("a", "ONLINE", 0),
+            leaf("b", b, if b == "ONLINE" { 0 } else { 2 }),
+        )
+    }
+
+    #[test]
+    fn pool_health_from_zpool_status() {
+        use pool_health::State;
+        let finished = r#""scan_stats":{"function":"SCRUB","state":"FINISHED","start_time":1795921545,"end_time":1795921600,"to_examine":148992,"examined":76800,"skipped":55296,"errors":0,"scrub_pause":0,"issued":73728},"#;
+        let h = health(&status_json("ONLINE", finished, 0), "tank").unwrap();
+        assert_eq!(h.state(), State::Healthy);
+        assert_eq!(
+            (h.last_scrub_end, h.scan, h.message.as_str()),
+            (1795921600, None, "")
+        );
+
+        let resilver = r#""scan_stats":{"function":"RESILVER","state":"SCANNING","to_examine":1000,"skipped":200,"issued":400,"errors":0},"#;
+        let h = health(&status_json("OFFLINE", resilver, 0), "tank").unwrap();
+        assert_eq!(h.state(), State::Degraded);
+        assert_eq!(h.checksum_errors, 2);
+        let scan = h.scan.unwrap();
+        assert_eq!((scan.kind(), scan.percent), (scan::Kind::Resilver, 50));
+        // The last scrub is not known while another scan is the last one.
+        assert_eq!(h.last_scrub_end, 0);
+        assert_eq!(h.message, "1 device(s) not online, 2 device error(s)");
+
+        // Never scanned; data lost.
+        let h = health(&status_json("ONLINE", "", 3), "tank").unwrap();
+        assert_eq!(h.state(), State::Degraded);
+        assert_eq!(h.message, "permanent errors in 3 file(s) or block(s)");
+
+        let faulted = status_json("ONLINE", "", 0).replacen(
+            r#""state":"ONLINE""#,
+            r#""state":"SUSPENDED""#,
+            1,
+        );
+        let h = health(&faulted, "tank").unwrap();
+        assert_eq!(h.state(), State::Faulted);
+        assert_eq!(h.message, "pool suspended");
+
+        // Another pool, or not JSON.
+        assert!(health(&status_json("ONLINE", "", 0), "other").is_err());
+        assert!(health("cannot open", "tank").is_err());
+    }
 
     #[test]
     fn marks_names_and_sizes() {

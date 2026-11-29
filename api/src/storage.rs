@@ -21,6 +21,12 @@ pub const MAX_VOLUME_GIB: u64 = 64 * 1024;
 pub const MAX_VOLUMES_PER_POOL: usize = 1024;
 pub const MAX_POOLS_PER_TYPE: usize = 1024;
 pub const MAX_DESCRIPTION_LEN: usize = 255;
+/// Days between scrubs of a pool, by default.
+pub const SCRUB_INTERVAL_DAYS: u32 = 30;
+pub const MAX_SCRUB_INTERVAL_DAYS: u32 = 3650;
+/// A last scrub that ends further ahead than this is not believed: a clock was ahead, and that
+/// pool would not be scrubbed again until the clock caught up.
+pub const MAX_SCRUB_AHEAD_SECS: i64 = 3600;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum StorageError {
@@ -38,6 +44,8 @@ pub enum StorageError {
     Shrink,
     #[error("the type of a volume cannot change")]
     Type,
+    #[error("scrub_interval_days must be at most {MAX_SCRUB_INTERVAL_DAYS} (0: never)")]
+    ScrubInterval,
     #[error("not enough free space in the pool")]
     NoSpace,
     #[error("the volume has no space in the pool")]
@@ -69,10 +77,20 @@ pub struct StoragePoolSpec {
     /// No new volumes are placed here.
     #[serde(default)]
     pub unschedulable: bool,
+    /// Days between scrubs, which the node starts on its own; 0: never.
+    #[serde(default = "scrub_interval_days")]
+    pub scrub_interval_days: u32,
+}
+
+fn scrub_interval_days() -> u32 {
+    SCRUB_INTERVAL_DAYS
 }
 
 impl StoragePoolSpec {
     pub fn validate(&self) -> Result<(), StorageError> {
+        if self.scrub_interval_days > MAX_SCRUB_INTERVAL_DAYS {
+            return Err(StorageError::ScrubInterval);
+        }
         // The name ends up in command lines and device paths on the node.
         let ok = (1..=63).contains(&self.source.len())
             && self.source.as_bytes()[0].is_ascii_alphanumeric()
@@ -125,6 +143,69 @@ pub struct StoragePoolStatus {
     /// reservation for it fails; the controller also releases those of volumes that are gone.
     #[serde(default)]
     pub reservations: BTreeMap<Uuid, u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// As the node last saw it.
+    #[serde(default)]
+    pub health: PoolHealth,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PoolHealthState {
+    /// Not known: the node has not looked, or could not.
+    #[default]
+    Unknown,
+    Healthy,
+    /// Still works, with less redundancy or with errors.
+    Degraded,
+    /// Lost devices or data: no new volumes are placed here.
+    Faulted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScanKind {
+    /// Reads everything to find and repair errors.
+    Scrub,
+    /// Rebuilds redundancy onto a device.
+    Resilver,
+}
+
+/// A scrub or resilver in progress.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolScan {
+    pub kind: ScanKind,
+    /// 0 to 100.
+    pub percent: u8,
+}
+
+/// Health of a pool's storage.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolHealth {
+    #[serde(default)]
+    pub state: PoolHealthState,
+    /// Errors counted by the storage since it was opened or the counts were cleared, over all
+    /// its devices.
+    #[serde(default)]
+    pub read_errors: u64,
+    #[serde(default)]
+    pub write_errors: u64,
+    #[serde(default)]
+    pub checksum_errors: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan: Option<PoolScan>,
+    /// When the last scrub that ran to the end ended.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    pub last_scrub_time: Option<time::OffsetDateTime>,
+    /// Errors that the last scrub found.
+    #[serde(default)]
+    pub last_scrub_errors: u64,
+    /// Why it is not healthy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
 }
@@ -365,6 +446,7 @@ mod tests {
             driver: StorageDriver::Lvm,
             source: source.into(),
             unschedulable: false,
+            scrub_interval_days: SCRUB_INTERVAL_DAYS,
         };
         for ok in ["data", "vg_1", "0a", "a-b"] {
             assert_eq!(spec(ok).validate(), Ok(()), "{ok}");
@@ -375,6 +457,18 @@ mod tests {
         ] {
             assert_eq!(spec(bad).validate(), Err(StorageError::Source), "{bad}");
         }
+    }
+
+    #[test]
+    fn scrub_interval() {
+        let mut spec: StoragePoolSpec =
+            serde_json::from_str(r#"{"node":"n1","driver":"zfs","source":"tank"}"#)
+                .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(spec.scrub_interval_days, SCRUB_INTERVAL_DAYS);
+        spec.scrub_interval_days = 0;
+        assert_eq!(spec.validate(), Ok(()));
+        spec.scrub_interval_days = MAX_SCRUB_INTERVAL_DAYS + 1;
+        assert_eq!(spec.validate(), Err(StorageError::ScrubInterval));
     }
 
     #[test]

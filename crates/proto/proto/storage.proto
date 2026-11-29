@@ -23,8 +23,11 @@ service VolumeDriver {
   rpc ClaimPool(ClaimPoolRequest) returns (ClaimPoolResponse);
   // Removes the mark, if it is this one. Fails with FAILED_PRECONDITION while there are volumes.
   rpc ReleasePool(ReleasePoolRequest) returns (ReleasePoolResponse);
-  // The pool's size and what it can do. Changes nothing.
+  // The pool's size, health and what it can do. Changes nothing.
   rpc GetPool(GetPoolRequest) returns (GetPoolResponse);
+  // Starts a scrub, if the pool can (Capabilities.scrubs). Succeeds if a scrub or resilver already
+  // runs. FAILED_PRECONDITION if the pool's state does not allow one.
+  rpc ScrubPool(ScrubPoolRequest) returns (ScrubPoolResponse);
   // Every volume of this driver in the pool, to find leftovers.
   rpc ListVolumes(ListVolumesRequest) returns (ListVolumesResponse);
   // Makes a volume of at least this size. Succeeds only once its first and last 16 MiB are zero, so
@@ -55,6 +58,44 @@ message Pool {
 message Capabilities {
   bool snapshots = 1;
   bool checksums = 2;
+  // ScrubPool works.
+  bool scrubs = 3;
+}
+
+message PoolHealth {
+  enum State {
+    // Not known.
+    STATE_UNSPECIFIED = 0;
+    HEALTHY = 1;
+    // Works, with less redundancy or with errors.
+    DEGRADED = 2;
+    // Lost devices or data.
+    FAULTED = 3;
+  }
+  State state = 1;
+  // Over all of the pool's devices.
+  uint64 read_errors = 2;
+  uint64 write_errors = 3;
+  uint64 checksum_errors = 4;
+  // In progress, if any.
+  Scan scan = 5;
+  // When the last scrub that ran to the end ended, in seconds since the epoch; 0: not known.
+  int64 last_scrub_end = 6;
+  // Errors that it found.
+  uint64 last_scrub_errors = 7;
+  // Why it is not healthy, for the operator.
+  string message = 8;
+}
+
+message Scan {
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    SCRUB = 1;
+    RESILVER = 2;
+  }
+  Kind kind = 1;
+  // 0 to 100.
+  uint32 percent = 2;
 }
 
 message ClaimPoolRequest {
@@ -76,7 +117,13 @@ message GetPoolResponse {
   uint64 capacity_bytes = 1;
   Capabilities capabilities = 2;
   uint64 allocation_unit_bytes = 3;
+  PoolHealth health = 4;
 }
+
+message ScrubPoolRequest {
+  Pool pool = 1;
+}
+message ScrubPoolResponse {}
 
 message VolumeInfo {
   string uid = 1;

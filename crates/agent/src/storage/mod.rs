@@ -23,7 +23,8 @@ use torngat_api::compute::Instance;
 use torngat_api::image::{Image, image_volume, staging_volume};
 use torngat_api::settings::ImageSettings;
 use torngat_api::storage::{
-    LUKS_HEADER_BYTES, StorageDriver, StoragePool, Volume, VolumeOwner, VolumePhase,
+    LUKS_HEADER_BYTES, MAX_SCRUB_AHEAD_SECS, StorageDriver, StoragePool, Volume, VolumeOwner,
+    VolumePhase,
 };
 use torngat_api::{Name, Scope};
 use torngat_proto::storage::v1 as drv;
@@ -168,6 +169,10 @@ pub struct Storage<D, C> {
     volumes_reported: HashMap<Uuid, VolumeReport>,
     /// Volumes open for an instance on this node, with their size, as of the last pass.
     open: BTreeMap<Uuid, u64>,
+    /// Pools that this agent asked to scrub: when (seconds since the epoch), and whether the scrub
+    /// started. None is asked for again an interval after one started (even if it was cancelled),
+    /// or an hour after one did not.
+    scrubs_asked: HashMap<Uuid, (i64, bool)>,
 }
 
 impl<D: Drivers, C: Crypt> Storage<D, C> {
@@ -181,6 +186,7 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
             pools_reported: HashMap::new(),
             volumes_reported: HashMap::new(),
             open: BTreeMap::new(),
+            scrubs_asked: HashMap::new(),
         }
     }
 
@@ -298,6 +304,8 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
         fill_error: impl Fn(Uuid) -> Option<String>,
     ) -> Result<bool, AgentError> {
         let mut mine = BTreeMap::new();
+        self.scrubs_asked
+            .retain(|u, _| a.pools.iter().any(|p| p.metadata.uid == *u));
         for p in &a.pools {
             let r = self.pool_step(p, a).await;
             if !r.released {
@@ -400,7 +408,35 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
         Ok(changed)
     }
 
-    async fn pool_step(&self, p: &StoragePool, a: &Assigned) -> PoolReport {
+    /// Starts a scrub of `p` if one is due.
+    async fn maybe_scrub(&mut self, p: &StoragePool, h: &drv::PoolHealth) {
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let uid = p.metadata.uid;
+        let interval = i64::from(p.spec.scrub_interval_days) * DAY;
+        // Against the interval as it is now; a time ahead of the clock counts as long ago.
+        let recent = |(asked, started): (i64, bool)| {
+            (0..if started { interval } else { RETRY_SCRUB }).contains(&now.saturating_sub(asked))
+        };
+        if self.scrubs_asked.get(&uid).copied().is_some_and(recent) || !scrub_due(p, h, now) {
+            return;
+        }
+        let pool = Some(self.pool(p));
+        let name = &p.metadata.name;
+        let r = self
+            .drivers
+            .get(p.spec.driver)
+            .scrub_pool(drv::ScrubPoolRequest { pool })
+            .await;
+        match &r {
+            Ok(_) => tracing::info!(pool = %name, "scrub started"),
+            Err(s) => {
+                tracing::warn!(pool = %name, error = %s.message(), "cannot start a scrub: retried in an hour");
+            }
+        }
+        self.scrubs_asked.insert(uid, (now, r.is_ok()));
+    }
+
+    async fn pool_step(&mut self, p: &StoragePool, a: &Assigned) -> PoolReport {
         let mut report = PoolReport {
             name: p.metadata.name.to_string(),
             uid: p.metadata.uid.to_string(),
@@ -452,6 +488,11 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
                 report.allocation_unit_bytes = info.allocation_unit_bytes;
                 report.snapshots = caps.snapshots;
                 report.checksums = caps.checksums;
+                let health = info.health.unwrap_or_default();
+                if caps.scrubs {
+                    self.maybe_scrub(p, &health).await;
+                }
+                report.health = Some(pool_health(health));
                 // Never deleted: the operator looks at them.
                 let known = |f: &drv::VolumeInfo| {
                     Uuid::parse_str(&f.uid).is_ok_and(|u| {
@@ -690,6 +731,46 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
     }
 }
 
+const DAY: i64 = 86_400;
+/// After a scrub that did not start.
+const RETRY_SCRUB: i64 = 3600;
+
+/// Whether a scrub of `p` is due at `now` (seconds since the epoch): it is on, the pool works,
+/// nothing scans it, and the last scrub (as the driver or the controller knows it) ended an
+/// interval ago or was never seen.
+fn scrub_due(p: &StoragePool, h: &drv::PoolHealth, now: i64) -> bool {
+    use drv::pool_health::State;
+    let days = i64::from(p.spec.scrub_interval_days);
+    // Ended "in the future": a clock was ahead then, and the time says nothing.
+    let believed = |t: i64| {
+        if t > now.saturating_add(MAX_SCRUB_AHEAD_SECS) {
+            0
+        } else {
+            t
+        }
+    };
+    let kept = p
+        .status
+        .health
+        .last_scrub_time
+        .map_or(0, |t| t.unix_timestamp());
+    let last = believed(h.last_scrub_end).max(believed(kept));
+    days > 0
+        && matches!(h.state(), State::Healthy | State::Degraded)
+        && h.scan.is_none()
+        && (last == 0 || now.saturating_sub(last) >= days * DAY)
+}
+
+/// What the driver said, bounded for the controller.
+fn pool_health(mut h: drv::PoolHealth) -> drv::PoolHealth {
+    if let Some(s) = &mut h.scan {
+        s.percent = s.percent.min(100);
+    }
+    h.last_scrub_end = h.last_scrub_end.max(0);
+    h.message = sanitize(&h.message);
+    h
+}
+
 fn msg(s: tonic::Status) -> String {
     s.message().to_owned()
 }
@@ -731,5 +812,108 @@ where
             Ok(())
         }
         Err(s) => Err(s.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use drv::pool_health::State;
+
+    fn pool(days: u32, kept: Option<i64>) -> StoragePool {
+        let status = match kept {
+            Some(t) => serde_json::json!({"health": {"last_scrub_time":
+                time::OffsetDateTime::from_unix_timestamp(t).unwrap()
+                    .format(&time::format_description::well_known::Rfc3339).unwrap()}}),
+            None => serde_json::json!({}),
+        };
+        serde_json::from_value(serde_json::json!({
+            "metadata": {"name": "p1", "scope": Scope::Platform},
+            "spec": {"node": "n1", "driver": "zfs", "source": "tank", "scrub_interval_days": days},
+            "status": status,
+        }))
+        .unwrap()
+    }
+
+    fn health(state: State, last: i64, scan: bool) -> drv::PoolHealth {
+        drv::PoolHealth {
+            state: state.into(),
+            last_scrub_end: last,
+            scan: scan.then(|| drv::Scan {
+                kind: drv::scan::Kind::Resilver.into(),
+                percent: 3,
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn scrubs_are_due_after_their_interval() {
+        let now = 100 * DAY;
+        // Never scrubbed, or an interval ago.
+        assert!(scrub_due(
+            &pool(30, None),
+            &health(State::Healthy, 0, false),
+            now
+        ));
+        assert!(scrub_due(
+            &pool(30, None),
+            &health(State::Degraded, now - 30 * DAY, false),
+            now
+        ));
+        assert!(!scrub_due(
+            &pool(30, None),
+            &health(State::Healthy, now - 29 * DAY, false),
+            now
+        ));
+        // The controller's time counts when the driver lost it (a resilver ran since).
+        assert!(!scrub_due(
+            &pool(30, Some(now - DAY)),
+            &health(State::Healthy, 0, false),
+            now
+        ));
+        // Off, scanning, faulted or not known.
+        assert!(!scrub_due(
+            &pool(0, None),
+            &health(State::Healthy, 0, false),
+            now
+        ));
+        assert!(!scrub_due(
+            &pool(30, None),
+            &health(State::Healthy, 0, true),
+            now
+        ));
+        assert!(!scrub_due(
+            &pool(30, None),
+            &health(State::Faulted, 0, false),
+            now
+        ));
+        assert!(!scrub_due(
+            &pool(30, None),
+            &health(State::Unspecified, 0, false),
+            now
+        ));
+        // A last scrub far "in the future" (a clock was ahead) is not believed.
+        let ahead = |t| scrub_due(&pool(30, None), &health(State::Healthy, t, false), now);
+        assert!(ahead(now + DAY));
+        assert!(!ahead(now + 60));
+        // One far ahead does not hide the other.
+        assert!(!scrub_due(
+            &pool(30, Some(now - DAY)),
+            &health(State::Healthy, now + 400 * DAY, false),
+            now
+        ));
+    }
+
+    #[test]
+    fn health_goes_to_the_controller_bounded() {
+        let mut h = health(State::Degraded, -5, true);
+        h.scan.as_mut().unwrap().percent = 250;
+        h.message = "a\nb".into();
+        let r = pool_health(h);
+        assert_eq!(r.state(), State::Degraded);
+        assert_eq!((r.scan.unwrap().percent, r.last_scrub_end), (100, 0));
+        assert_eq!(r.message, "a b");
     }
 }
