@@ -105,3 +105,34 @@ findings as advisory and back them with deterministic checks.
 - [raunakkathuria/adlc (two human gates)](https://github.com/raunakkathuria/adlc)
 - [GitHub Copilot weekly releases — Nov 2](https://github.blog/changelog/2026-11-06-github-copilot-weekly-releases-november-2/)
 - [Copilot adaptive review depth](https://superpowerdaily.com/posts/github-lets-copilot-choose-how-deeply-to-review-each-code-change)
+
+## 5. What is in the repo now
+
+| Piece | File |
+|------|------|
+| Agent rules, project invariants, risk rubric | `CLAUDE.md` |
+| Permissions; fmt, test-guard and stop hooks | `.claude/settings.json`, `.claude/hooks/` |
+| Test-weakening check (local and CI) | `scripts/test-integrity.sh`, `.github/workflows/test-integrity.yml` |
+| Risk gate (`risk:high` needs `risk-high-approved`) | `.github/workflows/test-integrity.yml` |
+| AI risk review and security review (same-repo PRs) | `.github/workflows/claude-review.yml` |
+| `@claude` for collaborators | `.github/workflows/claude.yml` |
+| Weekly mutation testing (keys, pki, attest) | `.github/workflows/mutants.yml` |
+| Owner review on harness, crypto, tests, API | `.github/CODEOWNERS` |
+
+### Owner setup (GitHub settings, not in code)
+1. Install the Claude GitHub App (`/install-github-app` in the Claude CLI) and add
+   `CLAUDE_CODE_OAUTH_TOKEN` (subscription) or `ANTHROPIC_API_KEY`. The security-review action
+   needs `ANTHROPIC_API_KEY`. Set a spend limit on the key.
+2. Labels: `risk:low`, `risk:medium`, `risk:high`, `risk-high-approved`, `tests-change-approved`.
+3. Actions → General: "Require approval for all outside collaborators"; workflow token
+   read-only by default.
+4. Ruleset on `main`: require PR, 1 approval, Code Owner review, dismiss stale approvals,
+   required checks `check`, `deny`, `test-integrity`, `risk-gate`; block force-push and deletion.
+   Keep `risk-review` / `security-review` advisory for two weeks before considering them required.
+5. Fork PRs: no secrets reach them. After reading the diff, comment `@claude review` to get an AI
+   review; the PR text can still try prompt injection, so treat its output as advisory.
+
+### Not done yet
+- "Fails before the fix" for bug PRs: most tests are inline (`#[cfg(test)]` in `src/`), so the
+  new test can't be run against the old code mechanically. The rule stays a PR checklist item.
+- Spec gate (issue template + `spec:approved`) and the weekly escaped-defect agent (rollout step 4).
