@@ -252,6 +252,7 @@ impl Control for ControlService {
                     (node, Precondition::Revision(v.revision))
                 }
             };
+            let created = matches!(pre, Precondition::Absent);
             match self
                 .ctl
                 .store
@@ -263,6 +264,20 @@ impl Control for ControlService {
                 .await
             {
                 Ok(_) => {
+                    // Removed while this call was on its way: the record is not made again.
+                    let ikey = keys::node_identity(&me).map_err(internal)?;
+                    if created
+                        && self
+                            .ctl
+                            .store
+                            .get(&ikey)
+                            .await
+                            .map_err(store_err)?
+                            .is_none()
+                    {
+                        let _ = self.ctl.store.delete(key, Precondition::None).await;
+                        return Err(Status::permission_denied("node is not enrolled"));
+                    }
                     self.ctl.live.touch(&me);
                     return Ok(Response::new(RegisterResponse {}));
                 }

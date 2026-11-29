@@ -13,13 +13,13 @@ use uuid::Uuid;
 
 use crate::crud::{Input, Kind, Params, Update, any, invalid};
 use crate::handlers::{
-    DeleteQuery, ListQuery, ListResponse, body, decode, name, node_key, project_scope, query,
+    DeleteQuery, ListQuery, ListResponse, body, decode, name, project_scope, query,
 };
 use crate::{ApiError, AppState};
 
 type Body<T> = Result<Json<T>, JsonRejection>;
 
-const HOST_NETWORKS: Kind = Kind {
+pub(crate) const HOST_NETWORKS: Kind = Kind {
     keyspace: "platform",
     segment: "hostnetworks",
     path: "hostNetworks",
@@ -72,9 +72,7 @@ pub async fn create_host_network(
     let input = body(b)?;
     input.spec.validate()?;
     let node = &input.spec.node;
-    if st.store.get(&node_key(node)?).await?.is_none() {
-        return Err(invalid(format!("there is no node {node}")));
-    }
+    crate::handlers::require_node(&st, node).await?;
     let spec = input.spec.clone();
     let same = |h: &HostNetwork| {
         h.spec.node == spec.node && h.spec.uplink == spec.uplink && h.spec.vlan == spec.vlan

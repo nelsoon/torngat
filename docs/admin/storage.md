@@ -269,7 +269,8 @@ for each project, itself encrypted under the **platform key**: `/var/lib/torngat
 
 - A node gets a volume's key only while it is enrolled, the volume is on it, and an instance uses it, or the volume is an
   image's that this node imports now, or that it copies into a boot disk. The controller logs `volume key given`. A node must ask again after a reboot.
-- There is no way to remove a node yet, so a stolen one can still ask for its keys.
+- A removed node gets no key ([remove a node](nodes.md#remove-a-node)). A node cannot be removed while it has pools or
+  instances (a lost or stolen one: later); it is only given the keys of volumes on it that an instance uses.
 - A minute or so after a volume is gone, its key is destroyed. Copies may remain for a while in the store's own log and
   snapshots, and in backups; reading them takes the platform key, or
   for a backup the recovery code.

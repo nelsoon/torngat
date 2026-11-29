@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use torngat_api::compute::{Instance, InstanceSpec, InstanceStatus};
 use torngat_api::meta::Cell;
-use torngat_api::node::Node;
+use torngat_api::node::{Node, NodePhase};
 use torngat_api::operation::Operation;
 use torngat_api::{Etag, Name, Object, ObjectMeta, Scope};
 use torngat_store::{Key, Precondition, Prefix, StoreError, Versioned};
@@ -487,7 +487,7 @@ pub async fn get_operation(
     get_op(&st, id).await.map(Json)
 }
 
-// ---------- nodes (operator API, read-only in M0: agents register through the controller) ----------
+// ---------- nodes (operator API: agents register through the controller) ----------
 
 pub(crate) fn node_key(n: &Name) -> Result<Key, ApiError> {
     store_key("platform", &["nodes", n.as_str()])
@@ -504,6 +504,194 @@ pub async fn get_node(
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("platform/nodes/{n}")))?;
     decode(v).map(Json)
+}
+
+/// What is still on node `n`, by kind: a node is removed only once it has nothing.
+async fn on_node(st: &AppState, n: &Name) -> Result<Vec<&'static str>, ApiError> {
+    use crate::crud::any;
+    use torngat_api::image::{Image, ImagePhase};
+    use torngat_api::network::HostNetwork;
+    use torngat_api::storage::StoragePool;
+    let mut found = Vec::new();
+    let pools = crate::storage::POOLS.prefix(&Scope::Platform)?;
+    if any(st, &pools, |p: &StoragePool| p.spec.node == *n).await? {
+        found.push("storage pools");
+    }
+    let instances =
+        Prefix::new("compute", ["orgs"]).map_err(|e| ApiError::Internal(e.to_string()))?;
+    if any(st, &instances, |i: &Instance| {
+        i.status.node.as_ref() == Some(n)
+    })
+    .await?
+    {
+        found.push("instances");
+    }
+    let networks = crate::networks::HOST_NETWORKS.prefix(&Scope::Platform)?;
+    if any(st, &networks, |h: &HostNetwork| h.spec.node == *n).await? {
+        found.push("host networks");
+    }
+    // Ready ones are in its pools; failed ones hold nothing.
+    if any(st, &crate::images::IMAGES.all()?, |i: &Image| {
+        i.status.node.as_ref() == Some(n)
+            && matches!(i.status.phase, ImagePhase::Pending | ImagePhase::Importing)
+    })
+    .await?
+    {
+        found.push("images being imported");
+    }
+    Ok(found)
+}
+
+/// The record of an enrolled node's key (`torngat_pki::NodeIdentity`); deleting it revokes the
+/// node. Same layout as the controller's `keys::node_identity`.
+fn identity_key(n: &Name) -> Result<Key, ApiError> {
+    store_key("platform", &["nodeidentities", n.as_str()])
+}
+
+/// Deletes `key`, gone already or not.
+async fn remove(st: &AppState, key: Key) -> Result<(), ApiError> {
+    match st.store.delete(key, Precondition::None).await {
+        Ok(_) | Err(StoreError::PreconditionFailed { current: None }) => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Puts back a node's phase and `unschedulable` after a refused removal, if it is still as the
+/// removal left it (its agent's reports keep the phase, so they are retried over).
+async fn undecommission(store: torngat_store::Store, key: Key, before: (NodePhase, bool)) {
+    for _ in 0..5 {
+        let Ok(Some(cur)) = store.get(&key).await else {
+            break;
+        };
+        let Ok(mut node) = serde_json::from_slice::<Node>(&cur.value) else {
+            break;
+        };
+        if node.status.phase != NodePhase::Decommissioned || !node.spec.unschedulable {
+            return;
+        }
+        (node.status.phase, node.spec.unschedulable) = before;
+        let Ok(v) = serde_json::to_vec(&node) else {
+            break;
+        };
+        match store
+            .put(key.clone(), v, Precondition::Revision(cur.revision))
+            .await
+        {
+            Ok(_) => return,
+            Err(StoreError::PreconditionFailed { .. }) => continue,
+            Err(_) => break,
+        }
+    }
+    tracing::error!(key = ?key, "a node is left decommissioned after a refused removal");
+}
+
+/// Refuses a reference to node `n` unless it exists and is not being removed.
+pub(crate) async fn require_node(st: &AppState, n: &Name) -> Result<(), ApiError> {
+    let v = st
+        .store
+        .get(&node_key(n)?)
+        .await?
+        .ok_or_else(|| ApiError::InvalidArgument(format!("there is no node {n}")))?;
+    let node: Node = decode(v)?;
+    if node.status.phase == NodePhase::Decommissioned {
+        return Err(ApiError::FailedPrecondition(format!(
+            "node {n} is being removed"
+        )));
+    }
+    Ok(())
+}
+
+fn still_has(n: &Name, left: &[&str]) -> ApiError {
+    ApiError::FailedPrecondition(format!(
+        "{n} still has {}: move or delete them first",
+        left.join(", ")
+    ))
+}
+
+/// The end of [`delete_node`], once nothing was found on the node: decommissioned, checked again
+/// (put back if something came), revoked, removed.
+async fn remove_node(
+    st: AppState,
+    n: Name,
+    key: Key,
+    identity: Key,
+    cur: Option<Versioned>,
+    enrolled: bool,
+) -> Result<(), ApiError> {
+    // Nothing is placed on a decommissioned node; the check is done again after.
+    if let Some(c) = &cur {
+        let mut node: Node = decode(c.clone())?;
+        let before = (node.status.phase, node.spec.unschedulable);
+        node.status.phase = NodePhase::Decommissioned;
+        node.spec.unschedulable = true;
+        node.metadata.etag = None;
+        st.store
+            .put(
+                key.clone(),
+                serde_json::to_vec(&node).map_err(|e| ApiError::Internal(e.to_string()))?,
+                Precondition::Revision(c.revision),
+            )
+            .await
+            .map_err(|e| match e {
+                StoreError::PreconditionFailed { .. } => {
+                    ApiError::Aborted("the node changed; re-read it and retry".into())
+                }
+                e => e.into(),
+            })?;
+        match on_node(&st, &n).await {
+            Ok(l) if l.is_empty() => {}
+            other => {
+                // Put back as it was.
+                undecommission(st.store.clone(), key.clone(), before).await;
+                return Err(match other {
+                    Ok(l) => still_has(&n, &l),
+                    Err(e) => e,
+                });
+            }
+        }
+    }
+    if enrolled {
+        remove(&st, identity).await?;
+        tracing::info!(node = %n, "node identity revoked");
+    }
+    remove(&st, key).await?;
+    tracing::info!(node = %n, "node removed");
+    Ok(())
+}
+
+/// Removes node `n`: once nothing is on it, it is decommissioned (nothing more is placed there),
+/// checked again, revoked (it can no longer connect, and its name can join again), and its record
+/// goes.
+pub async fn delete_node(
+    State(st): State<AppState>,
+    Path(node): Path<String>,
+    q: Result<Query<DeleteQuery>, QueryRejection>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let n = name("node", &node)?;
+    let q = query(q)?;
+    let key = node_key(&n)?;
+    let identity = identity_key(&n)?;
+    let cur = st.store.get(&key).await?;
+    let enrolled = st.store.get(&identity).await?.is_some();
+    let missing = || ApiError::NotFound(format!("platform/nodes/{n}"));
+    if cur.is_none() && !enrolled {
+        return Err(missing());
+    }
+    match &cur {
+        Some(c) => crate::crud::check_etag(q.etag.clone().map(Etag).as_ref(), c)?,
+        // Only its identity is left: there is nothing an etag could name.
+        None if q.etag.is_some() => return Err(missing()),
+        None => {}
+    }
+    let left = on_node(&st, &n).await?;
+    if !left.is_empty() {
+        return Err(still_has(&n, &left));
+    }
+    // From here on in a task of its own: the caller going away does not leave it half done.
+    tokio::spawn(remove_node(st, n, key, identity, cur, enrolled))
+        .await
+        .map_err(|e| ApiError::Internal(e.to_string()))??;
+    Ok(Json(serde_json::json!({})))
 }
 
 pub async fn list_nodes(

@@ -82,7 +82,10 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/v1/operations/{id}", get(get_operation))
         .route("/v1/platform/nodes", get(list_nodes))
-        .route("/v1/platform/nodes/{node}", get(get_node))
+        .route(
+            "/v1/platform/nodes/{node}",
+            get(get_node).delete(delete_node),
+        )
         .route(
             "/v1/platform/joinTokens",
             get(join_tokens::list_join_tokens).post(join_tokens::create_join_token),

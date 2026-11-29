@@ -329,7 +329,7 @@ impl Kind {
     }
 }
 
-fn check_etag(sent: Option<&Etag>, cur: &Versioned) -> Result<(), ApiError> {
+pub(crate) fn check_etag(sent: Option<&Etag>, cur: &Versioned) -> Result<(), ApiError> {
     if let Some(e) = sent
         && parse_etag(e)? != cur.revision
     {
