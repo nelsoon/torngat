@@ -8,6 +8,7 @@
 
 pub mod console;
 pub mod dhcp;
+pub mod disks;
 pub mod fetch;
 pub mod hub;
 pub mod import;
@@ -40,6 +41,8 @@ use storage::{Crypt, Drivers};
 pub use storage::{Disks, Storage};
 
 pub const HEARTBEAT_EVERY: Duration = Duration::from_secs(2);
+/// How often the inventory (disk health) is looked at again; it is sent again when it changed.
+pub const INVENTORY_EVERY: Duration = Duration::from_secs(30 * 60);
 /// Storage steps that failed or wait are tried again this often, also without a change.
 /// Instances waiting for their disks, or that failed to start, are looked at again as often.
 pub const STORAGE_RETRY: Duration = Duration::from_secs(10);
@@ -299,6 +302,7 @@ pub async fn run_with<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N:
     let mut importer = import::Importer::new(tool);
     const MIN: Duration = Duration::from_millis(200);
     let mut backoff = MIN;
+    let disks = KnownDisks::default();
     loop {
         let started = std::time::Instant::now();
         let r = session(
@@ -307,6 +311,7 @@ pub async fn run_with<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N:
             &mut storage,
             &mut importer,
             &mut network,
+            &disks,
         )
         .await;
         // What a step found can no longer be reported: the next session starts it again.
@@ -327,6 +332,55 @@ pub async fn run_with<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N:
 /// avoid repeating itself.
 type Reported = BTreeMap<Uuid, (String, u64, String)>;
 
+/// A task that ends with the session, however the session ends.
+struct Aborting(tokio::task::JoinHandle<()>);
+
+impl Drop for Aborting {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// What the node's disks last said, kept across sessions: a disk asleep at reconnect keeps it.
+type KnownDisks = std::sync::Arc<std::sync::Mutex<Vec<torngat_api::node::Device>>>;
+
+/// Keeps the controller's copy of the node's inventory current: at once (the session registers
+/// without asking the disks, which can take a while), then every [`INVENTORY_EVERY`].
+async fn refresh_inventory(
+    mut client: ControlClient<Channel>,
+    mut last: torngat_api::node::NodeStatus,
+    disks: KnownDisks,
+) {
+    loop {
+        let mut now = inventory::collect(env!("CARGO_PKG_VERSION"));
+        now.inventory.devices = disks::collect(&last.inventory.devices).await;
+        if now != last {
+            match serde_json::to_vec(&now) {
+                Err(e) => tracing::error!(error = %e, "cannot encode the inventory"),
+                Ok(json) => {
+                    let r = client
+                        .register(RegisterRequest {
+                            api_version: API_VERSION.into(),
+                            node_status_json: json,
+                        })
+                        .await;
+                    match r {
+                        Ok(_) => {
+                            if let Ok(mut d) = disks.lock() {
+                                d.clone_from(&now.inventory.devices);
+                            }
+                            last = now;
+                        }
+                        // Tried again at the next look.
+                        Err(e) => tracing::warn!(error = %e, "cannot send the inventory"),
+                    }
+                }
+            }
+        }
+        tokio::time::sleep(INVENTORY_EVERY).await;
+    }
+}
+
 /// One connected session: register, heartbeat, follow assignments.
 pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: net::Network>(
     connector: &Connector,
@@ -334,28 +388,36 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
     storage: &mut Storage<D, C>,
     importer: &mut import::Importer<T>,
     network: &mut N,
+    disks: &KnownDisks,
 ) -> Result<(), AgentError> {
     let step_done = importer.notifier();
     storage.new_session();
     let mut client = connector.connect().await?;
-    let status = inventory::collect(env!("CARGO_PKG_VERSION"));
+    let mut status = inventory::collect(env!("CARGO_PKG_VERSION"));
+    status.inventory.devices = disks.lock().map(|d| d.clone()).unwrap_or_default();
     client
         .register(RegisterRequest {
             api_version: API_VERSION.into(),
             node_status_json: serde_json::to_vec(&status)?,
         })
         .await?;
+    // Disks wear and fail while the node runs.
+    let _inventory = Aborting(tokio::spawn(refresh_inventory(
+        client.clone(),
+        status,
+        disks.clone(),
+    )));
 
     let mut hb = client.clone();
     // Heartbeats keep going through transient errors (e.g. a controller leader change).
-    let heartbeat = tokio::spawn(async move {
+    let _heartbeat = Aborting(tokio::spawn(async move {
         loop {
             if let Err(e) = hb.heartbeat(HeartbeatRequest {}).await {
                 tracing::warn!(error = %e, "heartbeat failed");
             }
             tokio::time::sleep(HEARTBEAT_EVERY).await;
         }
-    });
+    }));
 
     let mut stream = client
         .assignments(AssignmentsRequest {})
@@ -463,7 +525,6 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
         r = result => r,
         r = answer_requests(runtime, &client_for_requests, requests.as_mut(), &answers) => r,
     };
-    heartbeat.abort();
     result
 }
 
@@ -751,15 +812,27 @@ const MAX_MESSAGE: usize = 1024;
 
 /// Makes runtime error text acceptable to the controller: no control characters, bounded length.
 pub fn sanitize(m: &str) -> String {
+    sanitize_to(m, MAX_MESSAGE)
+}
+
+/// `m` without hidden characters (made spaces), cut to at most `max` bytes.
+pub fn sanitize_to(m: &str, max: usize) -> String {
     let mut out = String::new();
     for c in m.chars() {
         let c = if torngat_api::is_hidden(c) { ' ' } else { c };
-        if out.len() + c.len_utf8() > MAX_MESSAGE {
+        if out.len() + c.len_utf8() > max {
             break;
         }
         out.push(c);
     }
     out
+}
+
+/// A sysfs (or other small text) file, trimmed; empty if it cannot be read.
+pub(crate) fn read_trimmed(path: &std::path::Path) -> String {
+    std::fs::read_to_string(path)
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_default()
 }
 
 #[cfg(test)]

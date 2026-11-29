@@ -60,6 +60,39 @@ Each instance is a systemd unit of its own, `torngat-vm-<uid>.service`, in `torn
   holds its only connection while users have console sessions; do not connect to it by hand.
 - Do not start or stop these units by hand: `torngatd` starts again what should run and stops what should not.
 
+## Disks
+
+A node's disks are in its inventory (`GET /v1/platform/nodes/<name>`, `status.inventory.devices` with `"kind": "disk"`),
+looked at right after it connects and every 30 minutes; the node sends them again when something changed.
+
+```json
+{"id": "disk:nvme-eui.0025385b71b0a1e2", "kind": "disk", "model": "Example NVMe 1TB",
+ "attributes": {"health": "ok", "protocol": "nvme", "serial": "S1234", "size_bytes": 1000204886016,
+   "rotational": false, "kernel_name": "nvme0n1", "wear_percent": 3, "media_errors": 0,
+   "critical_warning": 0, "available_spare_percent": 100}}
+```
+
+- `id` is `disk:` and the disk's most stable name in `/dev/disk/by-id` (WWN, then EUI, then model and serial): it stays
+  the same over reboots, unlike `kernel_name`. A disk with no such name (a virtual disk without a serial) goes by its
+  kernel name.
+- `health`, from SMART (ATA, SCSI) or the NVMe health log, through `smartctl`:
+
+  | `health` | Meaning |
+  |---|---|
+  | `ok` | the disk says it is fine |
+  | `warning` | it works, with reallocated, pending or uncorrectable sectors, media errors, grown defects, less spare than its threshold, or 90 % of its rated wear used: replace it soon |
+  | `failed` | the disk says it fails (SMART status, or an NVMe critical warning: reliability degraded, read only, backup or persistent memory failed) |
+  | `unknown` | no SMART: a virtual disk, one that does not answer, or one asleep since the agent started |
+
+- The counts are there as the disk reports them: `reallocated_sectors`, `pending_sectors`, `uncorrectable_sectors`
+  (ATA), `grown_defects` (SCSI), `wear_percent`, `media_errors`, `critical_warning`, `available_spare_percent` (NVMe).
+  Temperatures and hours are not kept: they change all the time (metrics, later). For the same reason the NVMe
+  temperature warning is left out of `critical_warning`.
+- A sleeping disk is not woken: it keeps what it said last. A disk that said `warning` or `failed` and then stops
+  answering keeps it; one that was `ok` becomes `unknown`. Each disk has 30 s to answer.
+- Loop, device-mapper, md, zvol and removable devices, eMMC boot areas and the hidden paths of multipath NVMe
+  namespaces are not listed. `smartd` is not running: watch the inventory.
+
 ## Not there yet
 
 - Removing a node through the API.

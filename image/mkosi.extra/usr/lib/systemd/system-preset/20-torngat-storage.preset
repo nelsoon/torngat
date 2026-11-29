@@ -4,4 +4,7 @@ disable lvm2-*
 disable blk-availability.service
 disable dm-event.*
 disable md*
+# torngatd reports disk health; smartd would mail no one.
+disable smartmontools.service
+disable smartd.service
 enable torngat-hostid.service
