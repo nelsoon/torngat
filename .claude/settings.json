@@ -26,9 +26,7 @@
       "Bash(cargo add:*)",
       "Bash(cargo update:*)",
       "Edit(.github/**)",
-      "Write(.github/**)",
       "Edit(.claude/**)",
-      "Write(.claude/**)",
       "Edit(deny.toml)",
       "Edit(rust-toolchain.toml)"
     ],
