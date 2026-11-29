@@ -5,9 +5,10 @@
 //!   what is in it. The agent (root) opens the log without following a symlink and without
 //!   blocking, and only uses it if it is a regular file with one link not owned by root: never
 //!   another file it would leak or a FIFO it would hang on.
-//! - The log keeps its last [`KEEP`] bytes. What is before is punched out (the file keeps its
-//!   size, and its start reads as zeros), so QEMU writes on at its end. Where holes cannot be
-//!   punched, the log starts over instead.
+//! - The log keeps its last [`KEEP`] bytes. What is before is cut out of the file (collapsed: it
+//!   shrinks, and QEMU appends on at its new end), so it stays small on disk and in size: QEMU's
+//!   unit limits its files' size. Where that cannot be done, the log starts over instead. Logs
+//!   that older versions punched holes in (their start reads as zeros) are cut the same way.
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -23,7 +24,7 @@ pub const LOG: &str = "console.log";
 pub const KEEP: u64 = 1 << 20;
 /// How far over [`KEEP`] a log grows before it is trimmed.
 const SLACK: u64 = 256 << 10;
-/// Holes are punched in whole blocks.
+/// Logs are cut in whole blocks (a multiple of the file system's).
 const BLOCK: u64 = 64 << 10;
 /// How often the logs are trimmed. A guest writes to its serial console at a few MB/s at most.
 pub const TRIM_EVERY: Duration = Duration::from_secs(5);
@@ -61,7 +62,7 @@ pub fn tail(path: &Path, max: u64) -> io::Result<Vec<u8>> {
     f.seek(SeekFrom::Start(size.saturating_sub(max)))?;
     let mut out = Vec::new();
     f.take(max).read_to_end(&mut out)?;
-    // What was punched out, if the read starts there.
+    // What an older version punched out (read as zeros), until the log is next trimmed.
     let start = out.iter().position(|&b| b != 0).unwrap_or(out.len());
     out.drain(..start);
     Ok(out)
@@ -72,25 +73,16 @@ pub fn trim(path: &Path) -> io::Result<()> {
     let Some(f) = open(path, true)? else {
         return Ok(());
     };
-    let m = f.metadata()?;
-    // What the log takes on disk: what was punched out does not count.
-    if m.blocks().saturating_mul(512) <= KEEP + SLACK {
+    let len = f.metadata()?.len();
+    if len <= KEEP + SLACK {
         return Ok(());
     }
-    let end = m.len().saturating_sub(KEEP) / BLOCK * BLOCK;
-    // Preallocated, not written: nothing to punch.
-    if end == 0 {
-        return Ok(());
-    }
-    match rustix::fs::fallocate(
-        &f,
-        FallocateFlags::PUNCH_HOLE | FallocateFlags::KEEP_SIZE,
-        0,
-        end,
-    ) {
+    let end = len.saturating_sub(KEEP) / BLOCK * BLOCK;
+    // Safe while QEMU appends (O_APPEND): the cut and each write hold the file's inode lock. Where it cannot be done (or it fails),
+    // the log starts over: it must stay under QEMU's file size limit.
+    match rustix::fs::fallocate(&f, FallocateFlags::COLLAPSE_RANGE, 0, end) {
         Ok(()) => Ok(()),
-        Err(rustix::io::Errno::OPNOTSUPP) => Ok(f.set_len(0)?),
-        Err(e) => Err(e.into()),
+        Err(_) => Ok(f.set_len(0)?),
     }
 }
 
@@ -184,13 +176,13 @@ mod tests {
         f.sync_all().unwrap();
         trim(&path).unwrap();
         let m = std::fs::metadata(&path).unwrap();
-        let on_disk = m.blocks() * 512;
-        // Punched out, or started over where the file system cannot punch holes.
+        // Cut, or started over where the file system cannot cut files.
         assert!(
-            m.len() == total && on_disk <= KEEP + 2 * BLOCK || m.len() == 0,
+            (KEEP..KEEP + BLOCK).contains(&m.len()) && m.blocks() * 512 <= KEEP + 2 * BLOCK
+                || m.len() == 0,
             "{m:?}"
         );
-        if m.len() == total {
+        if m.len() > 0 {
             let end = tail(&path, KEEP).unwrap();
             assert_eq!(end.len() as u64, KEEP);
             assert!(end.chunks(line.len()).all(|c| c == line));

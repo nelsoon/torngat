@@ -54,13 +54,23 @@ Each instance is a systemd unit of its own, `torngat-vm-<uid>.service`, in `torn
 
 - It runs as a user of its own, made by systemd when it starts (`DynamicUser`): never root, never shared with
   another instance. It has no capabilities, no network yet, and `/dev/kvm` as its only device.
-- Its memory is limited to the instance's plus 256 MiB and 1/16 for QEMU itself; it never makes a core dump.
+- It sees little of the node: `/usr`, `/dev/kvm` and its own state. `/etc`, `/var` and `/run` are empty but for that
+  state, and it cannot make any file. Its state is read-only for it but for its two files (console log, UEFI
+  variables), which a short unit `torngat-vm-init-<uid>.service` makes at its first start. Only the system calls of
+  a service are allowed, none of the privileged ones; QEMU adds its own filter.
+- Its memory is limited to the instance's plus 256 MiB and 1/16 for QEMU itself; its CPU to its vCPUs plus half a
+  CPU, and its files to 256 MiB (a guest that writes that much to its console while `torngatd` is not running to
+  trim the log is stopped). Its guest's disks have their own limits (volume types). It never makes a core dump.
+- If something else than a file is found in place of its console log or UEFI variables, it does not start (its state
+  was changed by something else than QEMU): look at `/var/lib/private/torngat-vm/<uid>/`, then remove what is wrong
+  there (the UEFI variables are made again from the template, losing the guest's boot entries).
 - Restarting or updating `torngatd` does not touch it.
 - `systemctl status torngat-vm-<uid>` and `journalctl -u torngat-vm-<uid>` show QEMU's state and messages. The
   serial console is written to `/var/lib/torngat-vm/<uid>/console.log`, which stays after the instance stops: what
   the guest writes there is the tenant's. The directory (console log, UEFI variables) is removed once the instance is
   no longer on the node (deleted) and not running. Users read its end through the API. `torngatd` keeps its last 1 MiB: what
-  is before is punched out, so the file keeps its size (`ls`) but takes 1 to 1.25 MiB on disk (`du`). The
+  is before is cut out every few seconds, so the file stays between 1 and 1.25 MiB (on a file system that cannot cut
+  files, it starts over instead). The
   serial port is the socket `/run/torngat-vm-control/<uid>/console.sock` (still logged to `console.log`), next to its
   QMP socket `qmp.sock`: systemd makes both (root's, through the unit `torngat-vm-<uid>.socket`, which stops with the
   instance) and hands them to QEMU. `torngatd` holds the console's only connection while users have console sessions;

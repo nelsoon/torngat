@@ -117,6 +117,51 @@ async fn instances_are_units_of_their_own() {
         assert_ne!(ns(&pid, "mnt"), ns("1", "mnt"), "sees the host's /dev");
         assert!(std::path::Path::new(&console_log(u)).exists());
         assert_eq!(show(u, "LimitCORE"), "0");
+        // Seccomp filters (systemd's, then QEMU's own).
+        assert_eq!(status(&pid, "Seccomp"), "2");
+        assert_eq!(show(u, "CPUQuotaPerSecUSec"), "1.500000s");
+        // What it sees of the host: no configuration, no other state, no node data.
+        let root = format!("/proc/{pid}/root");
+        let etc: BTreeSet<_> = std::fs::read_dir(format!("{root}/etc"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert!(etc.iter().all(|n| n == "ld.so.cache"), "{etc:?}");
+        for hidden in [
+            "/var/lib/torngat",
+            "/var/log",
+            "/run/systemd/private",
+            "/home",
+        ] {
+            let seen = std::fs::read_dir(format!("{root}{hidden}"));
+            assert!(seen.map_or(true, |d| d.count() == 0), "QEMU sees {hidden}");
+        }
+        let mounts = std::fs::read_to_string(format!("/proc/{pid}/mountinfo")).unwrap();
+        // Its /tmp and /var/tmp are in its memory, not on the node's disk.
+        for t in ["/tmp", "/var/tmp"] {
+            let fs = mounts
+                .lines()
+                .rfind(|l| l.split(' ').nth(4) == Some(t))
+                .and_then(|l| l.split(" - ").nth(1))
+                .and_then(|l| l.split(' ').next());
+            assert_eq!(fs, Some("tmpfs"), "{t}");
+        }
+        // Its state is read-only but for its two files.
+        let dir = format!("/var/lib/private/torngat-vm/{u}");
+        let opts = |path: &str| {
+            mounts
+                .lines()
+                .rfind(|l| l.split(' ').nth(4) == Some(path))
+                .map(|l| l.split(' ').nth(5).unwrap_or("").to_owned())
+        };
+        assert!(opts(&dir).is_some_and(|o| o.starts_with("ro")), "{mounts}");
+        for f in ["uefi-vars.fd", "console.log"] {
+            let o = opts(&format!("{dir}/{f}"));
+            assert!(
+                o.as_deref().is_some_and(|o| o.starts_with("rw")),
+                "{f}: {o:?}"
+            );
+        }
         assert_eq!(show(u, "DynamicUser"), "yes");
     }
     assert_eq!(users.len(), 2, "two instances share a user");
@@ -417,21 +462,10 @@ async fn instances_boot_from_their_disks() {
     // it is started again.
     let c = inst("c");
     let uc = c.metadata.uid;
-    let mut run = vec![
-        format!("--unit={}", unit(uc)),
-        "--slice=torngat-vms.slice".into(),
-        "--collect".into(),
-        "--quiet".into(),
-        "--service-type=exec".into(),
-    ];
-    run.extend(
-        qemu::properties(&c, &QemuConfig::default())
-            .into_iter()
-            .map(|p| format!("--property={p}")),
-    );
-    run.push("--".into());
-    run.push(QemuConfig::default().qemu);
-    run.extend(qemu::args(&c, &QemuConfig::default()));
+    // Started once: its state is made.
+    r.start(&c, &[]).await.unwrap();
+    r.stop(uc).await.unwrap();
+    let run = qemu::unit_command(&c, &QemuConfig::default());
     assert!(
         Command::new("systemd-run")
             .args(&run)
@@ -439,6 +473,13 @@ async fn instances_boot_from_their_disks() {
             .unwrap()
             .success()
     );
+    for _ in 0..50 {
+        if show(uc, "ActiveState") != "activating" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(show(uc, "ActiveState"), "active");
     let mut found = true;
     for _ in 0..50 {
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;

@@ -136,9 +136,47 @@ fn socket_unit(uid: Uuid) -> String {
     format!("{UNIT_PREFIX}{uid}.socket")
 }
 
+/// The instance's state directory where it really is (`DynamicUser`), as the unit sees it too.
+fn state_dir(uid: Uuid) -> String {
+    format!("{PRIVATE_STATE_ROOT}/{uid}")
+}
+
 /// The instance's UEFI variables (boot entries), kept across its restarts.
 fn uefi_vars(uid: Uuid) -> String {
-    format!("{STATE_ROOT}/{uid}/uefi-vars.fd")
+    format!("{}/uefi-vars.fd", state_dir(uid))
+}
+
+/// The console log, as the unit sees it.
+fn unit_console_log(uid: Uuid) -> String {
+    format!("{}/{}", state_dir(uid), crate::console::LOG)
+}
+
+/// Largest file QEMU may write: its two files are small (the console log is kept to about
+/// [`crate::console::KEEP`]). Not its guest's disks: the limit does not apply to block devices.
+const MAX_FILE: u64 = 256 * MIB;
+
+/// What the instance's units have of its state, and their common limits.
+fn state_properties(uid: Uuid) -> Vec<String> {
+    let mut p = vec![
+        "DynamicUser=yes".into(),
+        format!("StateDirectory=torngat-vm/{uid}"),
+        "StateDirectoryMode=0700".into(),
+        "UMask=0077".into(),
+        "LimitCORE=0".into(),
+        format!("LimitFSIZE={MAX_FILE}"),
+        // System calls: those of a service (an allowlist), none of the privileged ones.
+        "SystemCallFilter=@system-service".into(),
+        "SystemCallFilter=~@privileged @resources".into(),
+        "PrivateDevices=yes".into(),
+    ];
+    p.extend(confined());
+    // Its /tmp and /var/tmp in its memory, not on the node's disk (`PrivateTmp`'s /var/tmp is
+    // there; systemd-run cannot set `PrivateTmp=disconnected` yet).
+    p.extend([
+        "PrivateTmp=no".into(),
+        "TemporaryFileSystem=/tmp /var/tmp".into(),
+    ]);
+    p
 }
 
 /// The instance's console log, on the host.
@@ -576,7 +614,7 @@ fn update_disks(
 }
 
 /// The unit's settings. Pure function of validated fields and the configuration, for testing.
-pub fn properties(inst: &Instance, cfg: &QemuConfig) -> Vec<String> {
+pub fn properties(inst: &Instance) -> Vec<String> {
     let uid = inst.metadata.uid;
     let guest = inst.spec.memory_mib.saturating_mul(MIB);
     // QEMU itself: page tables, device emulation, buffers.
@@ -585,31 +623,31 @@ pub fn properties(inst: &Instance, cfg: &QemuConfig) -> Vec<String> {
     let tasks = 32 + IO_WORKERS + 4 * u64::from(inst.spec.vcpus);
     let mut p = vec![
         format!("Description=Torngat instance {uid}"),
-        "DynamicUser=yes".into(),
         "SupplementaryGroups=kvm".into(),
-        format!("StateDirectory=torngat-vm/{uid}"),
-        "StateDirectoryMode=0700".into(),
-        "UMask=0077".into(),
-        // Its UEFI variables, made from the template at its first start, by its own user (the agent
-        // writes nothing in the instance's directories). Copied, then renamed: an interrupted copy
-        // is not taken for the file. `$$` is systemd's escape for `$`.
+        // Its state is read-only but for its two files (made by [`init_properties`]' unit): it
+        // cannot make any file.
+        format!("ReadOnlyPaths={}", state_dir(uid)),
         format!(
-            "ExecStartPre=/bin/sh -c 'test -e \"$$1\" || {{ cp --no-preserve=mode \"$$0\" \"$$1.tmp\" && mv \"$$1.tmp\" \"$$1\"; }}' {} {}",
-            cfg.firmware_vars,
-            uefi_vars(uid)
+            "ReadWritePaths={} {}",
+            uefi_vars(uid),
+            unit_console_log(uid)
         ),
+        // Of the host's files, only /usr (and /dev/kvm, below) and the libraries' cache.
+        "TemporaryFileSystem=/var:ro /etc:ro /run:ro".into(),
+        "BindReadOnlyPaths=-/etc/ld.so.cache".into(),
+        "InaccessiblePaths=-/boot -/efi -/srv -/opt -/mnt -/media".into(),
         // Resources.
         format!("MemoryMax={memory}"),
         "MemorySwapMax=0".into(),
         format!("TasksMax={tasks}"),
-        "LimitCORE=0".into(),
+        // Its vCPUs and half a CPU for QEMU's own work.
+        format!("CPUQuota={}%", 100 * u64::from(inst.spec.vcpus) + 50),
         // Devices: a /dev of its own (null, zero, random, ..., no shared /dev/shm) and /dev/kvm.
-        "PrivateDevices=yes".into(),
         "BindPaths=/dev/kvm".into(),
         "DevicePolicy=closed".into(),
         "DeviceAllow=/dev/kvm rw".into(),
     ];
-    p.extend(confined());
+    p.extend(state_properties(uid));
     p.extend([
         // Other instances' sockets (its own are root's too, handed to it open).
         format!("InaccessiblePaths=-{CONTROL_ROOT}"),
@@ -618,6 +656,89 @@ pub fn properties(inst: &Instance, cfg: &QemuConfig) -> Vec<String> {
         format!("TimeoutStopSec={}", KILL_AFTER.as_secs()),
     ]);
     p
+}
+
+/// `systemd-run`'s arguments for the instance's units (QEMU paused, see [`args`]).
+pub fn unit_command(inst: &Instance, cfg: &QemuConfig) -> Vec<String> {
+    let uid = inst.metadata.uid;
+    let mut cmd = vec![cfg.qemu.clone()];
+    cmd.extend(args(inst, cfg));
+    run_args(
+        &unit(uid),
+        &[],
+        &socket_properties(uid),
+        &properties(inst),
+        cmd,
+    )
+}
+
+/// `systemd-run`'s arguments for unit `name` in the instances' slice.
+fn run_args(
+    name: &str,
+    flags: &[&str],
+    socket: &[String],
+    props: &[String],
+    cmd: Vec<String>,
+) -> Vec<String> {
+    let mut run: Vec<String> = vec![
+        format!("--unit={name}"),
+        format!("--slice={SLICE}"),
+        "--collect".into(),
+        "--quiet".into(),
+        "--service-type=exec".into(),
+    ];
+    run.extend(flags.iter().map(|f| (*f).to_owned()));
+    run.extend(socket.iter().map(|p| format!("--socket-property={p}")));
+    run.extend(props.iter().map(|p| format!("--property={p}")));
+    run.push("--".into());
+    run.extend(cmd);
+    run
+}
+
+/// The settings of the short unit that makes an instance's two files at its first start, as its own
+/// user (the agent writes nothing in the instance's directories): its UEFI variables, copied from
+/// the template then renamed (an interrupted copy is not taken for the file), and its console log.
+pub fn init_properties(uid: Uuid) -> Vec<String> {
+    let mut p = vec![
+        format!("Description=Torngat instance {uid}: first start"),
+        format!("RuntimeMaxSec={}", INIT_TIMEOUT.as_secs()),
+    ];
+    p.extend(state_properties(uid));
+    p
+}
+
+/// How long the first-start unit may take.
+const INIT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The command of [`init_properties`]' unit.
+fn init_command(uid: Uuid, cfg: &QemuConfig) -> Vec<String> {
+    vec![
+        "/bin/sh".into(),
+        "-c".into(),
+        r#"test -e "$1" || { cp --no-preserve=mode "$0" "$1.tmp" && mv "$1.tmp" "$1"; }; test -e "$2" || : >"$2""#.into(),
+        cfg.firmware_vars.clone(),
+        uefi_vars(uid),
+        unit_console_log(uid),
+    ]
+}
+
+/// Whether the instance's two files are there (regular files), or `Err` if something else is in
+/// their place.
+fn state_made(uid: Uuid) -> Result<bool, String> {
+    let mut made = true;
+    for f in [uefi_vars(uid), unit_console_log(uid)] {
+        match std::fs::symlink_metadata(&f) {
+            Ok(m) if m.file_type().is_file() => {}
+            Ok(_) => {
+                return Err(format!(
+                    "{f} is not a file: the instance's state was changed"
+                ));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => made = false,
+            Err(e) => return Err(format!("{f}: {e}")),
+        }
+    }
+    Ok(made)
 }
 
 /// What a unit that runs untrusted input is allowed, for QEMU and qemu-img: no network, no
@@ -718,7 +839,7 @@ pub fn args(inst: &Instance, cfg: &QemuConfig) -> Vec<String> {
         format!(
             "socket,id=console,fd={},server=on,wait=off,logfile={},logappend=on",
             socket_fd(CONSOLE_SOCKET),
-            console_log(uid)
+            unit_console_log(uid)
         ),
         "-serial".into(),
         "chardev:console".into(),
@@ -1041,6 +1162,30 @@ impl Runtime for QemuRuntime {
         // that failed before is kept until this.
         let _ = output(SYSTEMCTL, &["stop", &socket_unit(uid)]).await;
         let _ = output(SYSTEMCTL, &["reset-failed", &unit(uid), &socket_unit(uid)]).await;
+        // Its two files, at its first start (QEMU cannot make them).
+        if !state_made(uid)? {
+            let init = run_args(
+                &format!("{UNIT_PREFIX}init-{uid}.service"),
+                &["--wait"],
+                &[],
+                &init_properties(uid),
+                init_command(uid, &self.cfg),
+            );
+            let init: Vec<&str> = init.iter().map(String::as_str).collect();
+            output(SYSTEMD_RUN, &init)
+                .await
+                .map_err(|e| format!("cannot make the instance's state: {e}"))?;
+            if !state_made(uid)? {
+                return Err("the instance's state was not made".into());
+            }
+        }
+        // A log of an older version (holes punched, its size kept) would pass QEMU's file size
+        // limit at its first write.
+        let log = console_log(uid);
+        tokio::task::spawn_blocking(move || crate::console::trim(Path::new(&log)))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| format!("cannot trim the console log: {e}"))?;
         // Closed (and gone) if the start fails before QEMU has them.
         remove_taps(uid).await?;
         let mut taps = open_taps(inst).await?;
@@ -1048,26 +1193,7 @@ impl Runtime for QemuRuntime {
         self.given_map().remove(&uid);
         self.limited_map().remove(&uid);
         self.failing_map().remove(&uid);
-        let mut run: Vec<String> = vec![
-            format!("--unit={}", unit(uid)),
-            format!("--slice={SLICE}"),
-            "--collect".into(),
-            "--quiet".into(),
-            "--service-type=exec".into(),
-        ];
-        run.extend(
-            socket_properties(uid)
-                .into_iter()
-                .map(|p| format!("--socket-property={p}")),
-        );
-        run.extend(
-            properties(inst, &self.cfg)
-                .into_iter()
-                .map(|p| format!("--property={p}")),
-        );
-        run.push("--".into());
-        run.push(self.cfg.qemu.clone());
-        run.extend(args(inst, &self.cfg));
+        let run = unit_command(inst, &self.cfg);
         let run: Vec<&str> = run.iter().map(String::as_str).collect();
         output(SYSTEMD_RUN, &run).await?;
 
@@ -1362,11 +1488,7 @@ mod tests {
         assert!(a.contains(&"-nodefaults".to_string()));
         // The user-chosen instance name never reaches the command line.
         assert!(!a.iter().any(|x| x.contains("vm-1")));
-        assert!(
-            !properties(&i, &QemuConfig::default())
-                .iter()
-                .any(|x| x.contains("vm-1"))
-        );
+        assert!(!properties(&i).iter().any(|x| x.contains("vm-1")));
     }
 
     #[test]
@@ -1400,7 +1522,7 @@ mod tests {
     #[test]
     fn units_are_confined_and_limited() {
         let i = inst("vm-1", 2, 1024, &[]);
-        let p = properties(&i, &QemuConfig::default());
+        let p = properties(&i);
         for want in [
             "DynamicUser=yes",
             "LimitCORE=0",
