@@ -136,18 +136,26 @@ pub fn load(ident: &Path, cfg: &KeyConfig) -> Res<NodeKey> {
         #[cfg(feature = "tpm")]
         KeyConfig::Tpm { tcti } => {
             let path = ident.join("node.tpmkey");
-            let key = torngat_agent::tpm::TpmKey::load(tcti, &read(&path)?).map_err(|e| {
-                // Keys made before the storage root key was created noDA were wrapped under a
-                // different root key and no longer load.
-                format!(
-                    "{}: the TPM refused the node key ({e}); if the key was created before TPM \
+            // In a helper process: this one starts many programs, and would hand them the TPM.
+            // The same program even once updated on disk.
+            let exe = Path::new("/proc/self/exe");
+            let key = torngat_agent::tpm_helper::TpmHelper::start(exe, tcti, &read(&path)?)
+                .map_err(|e| {
+                    // Not the key's fault: keep it.
+                    if let torngat_agent::tpm::TpmError::Helper(_) = e {
+                        return format!("{}: cannot use the node key: {e}", path.display());
+                    }
+                    // Keys made before the storage root key was created noDA were wrapped under a
+                    // different root key and no longer load.
+                    format!(
+                        "{}: the TPM refused the node key ({e}); if the key was created before TPM \
                      keys were made noDA (development builds before 0.0.1's power-loss fix) or \
                      the TPM was cleared, delete this file and join again with a new token and a \
                      new node name",
-                    path.display()
-                )
-            })?;
-            Ok(NodeKey::Tpm(key))
+                        path.display()
+                    )
+                })?;
+            Ok(NodeKey::TpmHelper(std::sync::Arc::new(key)))
         }
         #[cfg(not(feature = "tpm"))]
         KeyConfig::Tpm { .. } => Err("this torngatd was built without TPM support".into()),

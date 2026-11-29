@@ -23,6 +23,8 @@ pub mod runtime;
 pub mod storage;
 #[cfg(feature = "tpm")]
 pub mod tpm;
+#[cfg(feature = "tpm")]
+pub mod tpm_helper;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -85,6 +87,9 @@ pub enum NodeKey {
     /// Held by the TPM; never leaves it.
     #[cfg(feature = "tpm")]
     Tpm(tpm::TpmKey),
+    /// Held by the TPM, used through a helper process (this process never opens the TPM).
+    #[cfg(feature = "tpm")]
+    TpmHelper(std::sync::Arc<tpm_helper::TpmHelper>),
 }
 
 impl std::fmt::Debug for NodeKey {
@@ -93,6 +98,8 @@ impl std::fmt::Debug for NodeKey {
             NodeKey::File(_) => f.write_str("NodeKey::File(<redacted>)"),
             #[cfg(feature = "tpm")]
             NodeKey::Tpm(k) => write!(f, "NodeKey::Tpm({k:?})"),
+            #[cfg(feature = "tpm")]
+            NodeKey::TpmHelper(k) => write!(f, "NodeKey::TpmHelper({k:?})"),
         }
     }
 }
@@ -103,7 +110,7 @@ impl NodeKey {
         match self {
             NodeKey::File(_) => torngat_pki::KeyStorage::File,
             #[cfg(feature = "tpm")]
-            NodeKey::Tpm(_) => torngat_pki::KeyStorage::Tpm,
+            NodeKey::Tpm(_) | NodeKey::TpmHelper(_) => torngat_pki::KeyStorage::Tpm,
         }
     }
 
@@ -117,6 +124,8 @@ impl NodeKey {
             }
             #[cfg(feature = "tpm")]
             NodeKey::Tpm(k) => k.csr().map_err(|e| e.to_string()),
+            #[cfg(feature = "tpm")]
+            NodeKey::TpmHelper(k) => k.csr().map_err(|e| e.to_string()),
         }
     }
 
@@ -132,7 +141,11 @@ impl NodeKey {
                 provider.key_provider.load_private_key(der).map_err(tls_err)
             }
             #[cfg(feature = "tpm")]
-            NodeKey::Tpm(k) => Ok(std::sync::Arc::new(tpm::TlsKey(k.clone()))),
+            NodeKey::Tpm(k) => Ok(std::sync::Arc::new(tpm::TlsKey(std::sync::Arc::new(
+                k.clone(),
+            )))),
+            #[cfg(feature = "tpm")]
+            NodeKey::TpmHelper(k) => Ok(std::sync::Arc::new(tpm::TlsKey(k.clone()))),
         }
     }
 }

@@ -161,6 +161,13 @@ enum Cmd {
         #[arg(long, default_value_t = 64, requires = "fake_storage")]
         fake_storage_gib: u64,
     },
+    /// Holds the node key for `run`, which starts it: requests on standard input, answers on
+    /// standard output.
+    #[command(hide = true)]
+    TpmHelper {
+        #[arg(long)]
+        tcti: String,
+    },
 }
 
 type Res<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -818,6 +825,17 @@ async fn main_async() -> Res<()> {
         )
         .init();
     match Cli::parse().cmd {
+        #[cfg(feature = "tpm")]
+        Cmd::TpmHelper { tcti } => Ok(tokio::task::spawn_blocking(move || {
+            torngat_agent::tpm_helper::serve(
+                &tcti,
+                std::io::stdin().lock(),
+                std::io::stdout().lock(),
+            )
+        })
+        .await??),
+        #[cfg(not(feature = "tpm"))]
+        Cmd::TpmHelper { .. } => Err("this torngatd was built without TPM support".into()),
         Cmd::Init {
             data,
             name,
