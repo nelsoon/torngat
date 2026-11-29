@@ -41,6 +41,12 @@ pub trait Runtime: Send + Sync + 'static {
     fn stop(&self, uid: Uuid) -> impl Future<Output = Result<(), String>> + Send;
     /// Uids of instances currently running.
     fn running(&self) -> impl Future<Output = Vec<Uuid>> + Send;
+    /// Removes what the runtime keeps of instances (console log, UEFI variables) that are not in
+    /// `keep`. Only called with every instance that is assigned or may still run in `keep`.
+    fn forget(&self, keep: &std::collections::BTreeSet<Uuid>) -> impl Future<Output = ()> + Send {
+        let _ = keep;
+        async {}
+    }
     /// The last [`running`](Self::running) could not tell about some instance: ask again soon.
     fn unsettled(&self) -> bool {
         false

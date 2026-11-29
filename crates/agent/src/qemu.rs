@@ -6,8 +6,9 @@
 //!   system) and limited (memory, tasks, no core dumps: guest memory is the tenant's).
 //! - Units outlive the agent: restarting or updating `torngatd` does not touch them. The agent finds
 //!   its instances again by listing the units.
-//! - State: `/var/lib/torngat-vm/<uid>/` (console log, kept after the instance stops and trimmed
-//!   to its end, see [`crate::console`]) and
+//! - State: `/var/lib/torngat-vm/<uid>/` (console log, trimmed to its end, see
+//!   [`crate::console`]; UEFI variables), kept while the instance is assigned to the node, removed
+//!   once it is not (deleted) and not running; and
 //!   `/run/torngat-vm/<uid>/` (QMP socket, gone with the unit); both 0700 and owned by the
 //!   instance's user. QEMU's own messages go to the journal.
 //! - QEMU arguments are built only from validated, bounded fields (uid, vcpus, memory), never from
@@ -50,6 +51,8 @@ use crate::runtime::{Disk, Runtime};
 
 pub const UNIT_PREFIX: &str = "torngat-vm-";
 const STATE_ROOT: &str = "/var/lib/torngat-vm";
+/// Where the state is (`DynamicUser`): `STATE_ROOT/<uid>` links there.
+const PRIVATE_STATE_ROOT: &str = "/var/lib/private/torngat-vm";
 const RUNTIME_ROOT: &str = "/run/torngat-vm";
 pub(crate) const SLICE: &str = "torngat-vms.slice";
 
@@ -129,6 +132,36 @@ fn uefi_vars(uid: Uuid) -> String {
 /// The instance's console log, on the host.
 pub fn console_log(uid: Uuid) -> String {
     format!("{STATE_ROOT}/{uid}/{}", crate::console::LOG)
+}
+
+/// Removes what is under `root` for instances not in `keep`, and returns their uids: their
+/// directories (with what is in them) and links (not what they point at). Only entries named
+/// after a uid are touched.
+pub(crate) fn forget_state(root: &Path, keep: &BTreeSet<Uuid>) -> Vec<Uuid> {
+    let mut gone = Vec::new();
+    for e in std::fs::read_dir(root).into_iter().flatten().flatten() {
+        let name = e.file_name();
+        let Some(uid) = name
+            .to_str()
+            .and_then(|n| Uuid::parse_str(n).ok().filter(|u| u.to_string() == n))
+        else {
+            continue;
+        };
+        if keep.contains(&uid) {
+            continue;
+        }
+        let removed = match e.file_type() {
+            // Does not follow links: what the instance's user left there is removed, not followed.
+            Ok(t) if t.is_dir() => std::fs::remove_dir_all(e.path()),
+            Ok(t) if t.is_symlink() => std::fs::remove_file(e.path()),
+            _ => continue,
+        };
+        match removed {
+            Ok(()) => gone.push(uid),
+            Err(err) => tracing::warn!(%uid, error = %err, "cannot remove an instance's state"),
+        }
+    }
+    gone
 }
 
 /// Keeps the instances' console logs small, forever.
@@ -1054,6 +1087,20 @@ impl Runtime for QemuRuntime {
         }
     }
 
+    async fn forget(&self, keep: &BTreeSet<Uuid>) {
+        let keep = keep.clone();
+        let r = tokio::task::spawn_blocking(move || {
+            for uid in forget_state(Path::new(PRIVATE_STATE_ROOT), &keep) {
+                tracing::info!(%uid, "removed the state of an instance no longer here");
+            }
+            // Their links.
+            forget_state(Path::new(STATE_ROOT), &keep);
+        });
+        if let Err(e) = r.await {
+            tracing::error!(error = %e, "cannot remove instances' state");
+        }
+    }
+
     async fn stop(&self, uid: Uuid) -> Result<(), String> {
         self.halt(uid).await?;
         remove_taps(uid).await
@@ -1078,6 +1125,8 @@ impl Runtime for QemuRuntime {
             Ok(o) => o,
             Err(e) => {
                 tracing::warn!(error = %e, "cannot list instance units");
+                // Nothing is known to run, nor known not to: nothing of theirs is removed.
+                self.unsettled.store(true, Ordering::Relaxed);
                 return vec![];
             }
         };
@@ -1158,6 +1207,48 @@ fn parse_units(out: &str) -> Vec<Uuid> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
+
+    #[test]
+    fn state_of_instances_no_longer_here_goes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("vm");
+        let (kept, gone, file) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        for u in [kept, gone] {
+            std::fs::create_dir_all(root.join(u.to_string())).unwrap();
+            std::fs::write(root.join(u.to_string()).join("console.log"), "x").unwrap();
+        }
+        // What the instance's user left: a link out is removed, not followed.
+        let outside = dir.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("precious"), "y").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join(gone.to_string()).join("link")).unwrap();
+        // Not an instance's directory.
+        std::fs::create_dir(root.join("other")).unwrap();
+        let upper = Uuid::now_v7().to_string().to_uppercase();
+        std::fs::create_dir(root.join(&upper)).unwrap();
+        std::fs::write(root.join(file.to_string()), "z").unwrap();
+
+        // As systemd makes them: links to the directories.
+        let links = dir.path().join("links");
+        std::fs::create_dir(&links).unwrap();
+        for u in [kept, gone] {
+            std::os::unix::fs::symlink(root.join(u.to_string()), links.join(u.to_string()))
+                .unwrap();
+        }
+
+        let removed = forget_state(&root, &BTreeSet::from([kept]));
+        assert_eq!(removed, vec![gone]);
+        assert_eq!(forget_state(&links, &BTreeSet::from([kept])), vec![gone]);
+        assert!(links.join(kept.to_string()).exists());
+        assert!(std::fs::symlink_metadata(links.join(gone.to_string())).is_err());
+        assert!(root.join(kept.to_string()).join("console.log").exists());
+        assert!(!root.join(gone.to_string()).exists());
+        assert!(outside.join("precious").exists());
+        for n in ["other", &upper, &file.to_string()] {
+            assert!(root.join(n).exists(), "{n}");
+        }
+        assert!(forget_state(&dir.path().join("none"), &BTreeSet::new()).is_empty());
+    }
     use std::collections::BTreeSet;
     use torngat_api::compute::{InstanceSpec, PowerState};
     use torngat_api::{Name, Object, ObjectMeta, Scope};
