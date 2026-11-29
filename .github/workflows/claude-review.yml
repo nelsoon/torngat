@@ -16,7 +16,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   risk-review:
-    if: github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft
+    if: github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft && github.actor != 'dependabot[bot]'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -46,7 +46,7 @@ jobs:
     # Prompt adapted from anthropics/claude-code-security-review (MIT); runs on the subscription
     # token via claude-code-action. The prompt is read from the base branch so a PR cannot weaken
     # its own review (falls back to the PR's copy only while the base has none).
-    if: github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft
+    if: github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft && github.actor != 'dependabot[bot]'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
