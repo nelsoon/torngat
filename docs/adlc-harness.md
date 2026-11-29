@@ -1,0 +1,107 @@
+# ADLC harness for torngat — research and proposal (Nov 2026)
+
+Sources: ADLC Manifesto v1.5 (Sept 2026), Anthropic's Claude Code security
+review docs and action, GitHub changelog (Oct–Nov 2026), Endor Labs / OX
+Security ADLC write-ups, community ADLC repos. Links at the end.
+
+## 1. What the ADLC Manifesto asks for (v1.5)
+
+- **Stage 0 — Requirements Quality Gate.** No implementation before a human
+  approves the next increment: scope, measurable outcome, risks.
+- **Implement → Review → Test → Deploy → Operate → Improve**, with humans at
+  requirements approval, quality review, release authorization.
+- **Agents may write tests but never approve their own work or weaken
+  acceptance criteria.** Bug fixes show a test failing before, passing after.
+- **Every behavior-changing input is versioned and owned**: code *and*
+  prompts, skills, `CLAUDE.md`, MCP config, model config.
+- **Autonomy on evidence**: permissions, budgets, stop controls enforced at
+  runtime (not just in prompts); denied actions blocked, not only logged.
+- **Security**: least privilege, short-lived credentials out of prompts,
+  untrusted content (PR text, tool output) can't override the contract.
+- **Feedback loop**: incidents and review misses become regression cases;
+  evidence can *reduce* autonomy.
+
+## 2. What Anthropic and GitHub provide now
+
+| Need | Tool |
+|------|------|
+| Agent on PRs/issues (`@claude`, scheduled, custom prompts) | `anthropics/claude-code-action` |
+| Security review on PRs | `anthropics/claude-code-security-review` action; `/security-review` locally |
+| Local gates before push | Claude Code hooks + `.claude/settings.json` permissions |
+| Required human review per path | `CODEOWNERS` + branch rulesets |
+| AI review depth by risk | Copilot code review "Adaptive" (public preview, Nov 17 2026) — optional second reviewer |
+| Agent command limits | Claude Code permission allowlist; Copilot agent terminal-command controls (Nov 13 2026) |
+
+**Key security caveat (Anthropic):** the security-review action is not
+hardened against prompt injection — run it on trusted PRs only. Treat AI
+findings as advisory and back them with deterministic checks.
+
+## 3. Proposed harness for this repo
+
+### Stage 0 — Spec gate
+- `.github/ISSUE_TEMPLATE/change.yml`: problem, outcome, acceptance criteria,
+  touched areas, expected risk level.
+- Agents implement only from an issue labelled `spec:approved` (set by you).
+
+### Implement (local agent)
+- `CLAUDE.md`: architecture, commands, the PR risk-block rule, "never edit
+  tests to make them pass", "crypto/keys changes require a failing test first".
+- `.claude/settings.json`: allow `cargo build/test/clippy/fmt/deny`; deny
+  network tools, `git push --force`, writes outside the repo.
+- Hooks: `PostToolUse` → `cargo fmt`; `Stop` → `cargo clippy -D warnings`
+  and `cargo test` on touched crates (agent can't finish while red).
+
+### Review (PR gates — required checks)
+1. Existing `ci.yml`: build, test, clippy, `cargo deny` (deterministic, blocking).
+2. Add deterministic security: `cargo audit`, `gitleaks` (secrets),
+   CodeQL or `semgrep` for Rust, `zizmor` for workflow files.
+3. **Risk review workflow** (claude-code-action): scores the diff with the
+   5-factor rubric, writes/updates the risk block, applies `risk:low|medium|high`.
+   A required status check fails on `risk:high` until a CODEOWNER approves.
+4. **Security review** (claude-code-security-review) on PRs touching
+   `crates/**/keys*`, recovery, backup/restore, `api/`, `image/`. Advisory comments.
+5. `CODEOWNERS`: you own keys/crypto, `.github/`, `.claude/`, `CLAUDE.md`
+   (harness changes are behavior changes — manifesto requirement).
+6. Ruleset on `main`: PR required, required checks above, 1 approval,
+   stale-approval dismissal on push, no bypass for bots.
+
+### Workflow hardening
+- Pin every action by full commit SHA (Dependabot keeps them fresh).
+- `permissions:` minimal per job; `pull_request` (not `pull_request_target`)
+  for AI jobs; skip AI jobs on forks / first-time contributors.
+- `ANTHROPIC_API_KEY` in an environment secret limited to `main`-based
+  workflows, or OIDC to a cloud provider instead of a long-lived key.
+- Agent commits via a GitHub App token so CI actually runs on them.
+
+### Test / Deploy
+- Protected acceptance tests: changes under `tests/` or to CI rules need
+  CODEOWNER review (agents can't weaken acceptance conditions).
+- Release notes + change inventory (code, `CLAUDE.md`, skills, workflows)
+  generated per release; you authorize the tag.
+
+### Feedback loop (Operate / Improve)
+- Label `escaped-defect` on any bug that passed review → scheduled agent
+  (weekly) turns each into a regression test PR and a rubric/prompt update
+  PR for `CLAUDE.md` or the review prompts.
+- Track per month: risk-level distribution, AI findings accepted vs
+  dismissed, escaped defects, reverts. If a reviewer's precision drops,
+  narrow its scope; if escapes rise, raise required human review.
+- Version the review prompts in `.github/prompts/` so changes are reviewed
+  like code.
+
+## 4. Rollout order
+1. `CLAUDE.md`, `.claude/settings.json`, hooks, PR template with risk block.
+2. `CODEOWNERS` + ruleset + SHA pinning + deterministic security checks.
+3. Risk-review and security-review workflows (advisory for two weeks, then required).
+4. Issue spec gate + feedback-loop scheduled agent.
+
+## Sources
+- [ADLC Manifesto](https://adlcmanifesto.org/) · [Enterprise adoption guide](https://adlcmanifesto.org/enterprise-adoption/)
+- [Automated security reviews in Claude Code](https://support.claude.com/en/articles/11932705-automated-security-reviews-in-claude-code)
+- [anthropics/claude-code-security-review](https://github.com/anthropics/claude-code-security-review)
+- [Claude Code GitHub Actions: setup and security](https://www.agensi.io/learn/claude-code-github-actions)
+- [Endor Labs — Secure ADLC](https://www.endorlabs.com/learn/the-secure-agentic-development-lifecycle-adlc-explained)
+- [OX Security — What is ADLC](https://www.ox.security/academy/governance-compliance/what-is-the-agentic-development-lifecycle-adlc/)
+- [raunakkathuria/adlc (two human gates)](https://github.com/raunakkathuria/adlc)
+- [GitHub Copilot weekly releases — Nov 2](https://github.blog/changelog/2026-11-06-github-copilot-weekly-releases-november-2/)
+- [Copilot adaptive review depth](https://superpowerdaily.com/posts/github-lets-copilot-choose-how-deeply-to-review-each-code-change)
