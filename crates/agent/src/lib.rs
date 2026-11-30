@@ -129,6 +129,22 @@ impl NodeKey {
         }
     }
 
+    /// Its public key: DER SubjectPublicKeyInfo.
+    pub fn spki(&self) -> Result<Vec<u8>, String> {
+        use rcgen::PublicKeyData;
+        match self {
+            NodeKey::File(pem) => {
+                let pem = std::str::from_utf8(pem).map_err(|e| e.to_string())?;
+                let key = torngat_pki::ca::parse_node_key(pem).map_err(|e| e.to_string())?;
+                Ok(key.subject_public_key_info())
+            }
+            #[cfg(feature = "tpm")]
+            NodeKey::Tpm(k) => Ok(k.subject_public_key_info()),
+            #[cfg(feature = "tpm")]
+            NodeKey::TpmHelper(k) => Ok(k.subject_public_key_info()),
+        }
+    }
+
     fn tls_key(
         &self,
         provider: &rustls::crypto::CryptoProvider,
@@ -356,16 +372,48 @@ pub async fn run_with<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N:
     }
 }
 
-/// `cfg` with the certificate in `cfg.cert_path`, if that is another one than `cfg.cert_pem`.
+/// `cfg` with the certificate in `cfg.cert_path`, if that is another one than `cfg.cert_pem` and
+/// one this node can use: for its key and its name.
 fn renewed_cert(cfg: &AgentConfig) -> Option<AgentConfig> {
     let path = cfg.cert_path.as_ref()?;
     let pem = std::fs::read(path)
         .map_err(|e| tracing::warn!(error = %e, path = %path.display(), "cannot read the node certificate"))
         .ok()?;
-    (pem != cfg.cert_pem).then(|| AgentConfig {
-        cert_pem: pem,
-        ..cfg.clone()
-    })
+    if pem == cfg.cert_pem {
+        return None;
+    }
+    match fits(cfg, &pem) {
+        Ok(()) => Some(AgentConfig {
+            cert_pem: pem,
+            ..cfg.clone()
+        }),
+        Err(e) => {
+            tracing::warn!(error = %e, path = %path.display(),
+                "the node certificate on disk is not usable: the current one stays in use");
+            None
+        }
+    }
+}
+
+/// Whether `pem` holds a certificate (first) for `cfg`'s key, with the name of its current one.
+fn fits(cfg: &AgentConfig, pem: &[u8]) -> Result<(), String> {
+    let leaf = |pem: &[u8]| {
+        torngat_pki::pem_certs(pem)
+            .ok()
+            .and_then(|c| c.into_iter().next())
+            .ok_or("no certificate")
+    };
+    let new = leaf(pem)?;
+    let current = leaf(&cfg.cert_pem)?;
+    let spki = torngat_pki::spki_sha256(&new).map_err(|e| e.to_string())?;
+    if !torngat_pki::digest_eq(&spki, &torngat_pki::hex_sha256(&cfg.key.spki()?)) {
+        return Err("it is for another key".into());
+    }
+    let name = |c: &[u8]| torngat_pki::subject(c).map_err(|e| e.to_string());
+    if name(&new)? != name(&current)? {
+        return Err("it is for another node".into());
+    }
+    Ok(())
 }
 
 /// What the agent last told the controller about an instance (phase, generation, message), to
@@ -888,15 +936,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_certificate_replaced_on_disk_is_picked_up() {
+    fn a_certificate_replaced_on_disk_is_picked_up_only_if_usable() {
+        let ca = torngat_pki::Ca::generate().unwrap();
+        let n1 = torngat_api::Name::new("n1").unwrap();
+        let key = torngat_pki::ca::node_key().unwrap();
+        let csr = torngat_pki::ca::node_csr(&key).unwrap();
+        let chain = |csr: &[u8], n: &torngat_api::Name| {
+            ca.sign_node_csr(csr, n).unwrap().chain_pem.into_bytes()
+        };
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("node.pem");
+        let first = chain(&csr, &n1);
         let mut cfg = AgentConfig {
             controller_url: "https://127.0.0.1:1".into(),
             controller_name: "controller.torngat".into(),
-            ca_pem: vec![],
-            cert_pem: b"first".to_vec(),
-            key: NodeKey::File(vec![]),
+            ca_pem: ca.cert_pem().as_bytes().to_vec(),
+            cert_pem: first.clone(),
+            key: NodeKey::File(key.serialize_pem().into_bytes()),
             cert_path: None,
         };
         assert!(renewed_cert(&cfg).is_none(), "no file to look at");
@@ -905,11 +961,27 @@ mod tests {
             renewed_cert(&cfg).is_none(),
             "unreadable: the current one stays"
         );
-        std::fs::write(&path, b"first").unwrap();
+        std::fs::write(&path, &first).unwrap();
         assert!(renewed_cert(&cfg).is_none(), "the same one");
-        std::fs::write(&path, b"second").unwrap();
+        // Not usable: the current one stays.
+        let other = torngat_pki::ca::node_csr(&torngat_pki::ca::node_key().unwrap()).unwrap();
+        for (what, bad) in [
+            ("empty", Vec::new()),
+            ("no certificate", key.serialize_pem().into_bytes()),
+            ("another key", chain(&other, &n1)),
+            (
+                "another node",
+                chain(&csr, &torngat_api::Name::new("n2").unwrap()),
+            ),
+        ] {
+            std::fs::write(&path, &bad).unwrap();
+            assert!(renewed_cert(&cfg).is_none(), "{what}");
+        }
+        // Renewed: for the same key and name.
+        let second = chain(&csr, &n1);
+        std::fs::write(&path, &second).unwrap();
         let next = renewed_cert(&cfg).unwrap();
-        assert_eq!(next.cert_pem, b"second");
+        assert_eq!(next.cert_pem, second);
         assert_eq!(next.cert_path, cfg.cert_path);
         assert_eq!(next.controller_url, cfg.controller_url);
     }

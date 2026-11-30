@@ -690,7 +690,7 @@ async fn run(
         (Role::Agent, Some(c)) => format!("https://{c}"),
         (Role::Agent, None) => return Err("node.json: missing controller address".into()),
     };
-    let mut agent_cfg = torngat_agent::AgentConfig {
+    let agent_cfg = torngat_agent::AgentConfig {
         controller_url,
         controller_name: torngat_pki::CONTROLLER_NAME.into(),
         ca_pem: read(ident.join("ca.pem"))?,
@@ -748,11 +748,11 @@ async fn run(
         &renewer.cert.chain_pem,
         renewer.cert.key_pem.as_bytes(),
     )?);
-    // The API and the other nodes need not wait for this one: tried again at the next check.
+    // The API and the other nodes need not wait for this one: tried again at the next check. A
+    // renewed `node.pem` is read by the agent before it connects (`cert_path`).
     if let Err(e) = renewer.node(now).await {
         tracing::error!(error = %e, "cannot renew this node's certificate");
     }
-    agent_cfg.cert_pem = read(ident.join("node.pem"))?;
     let tls = torngat_controller::TlsConfig {
         cert: slot.clone(),
         client_ca_pem: ca.cert_pem().as_bytes().to_vec(),
