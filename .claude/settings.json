@@ -26,11 +26,17 @@
       "Bash(cargo add:*)",
       "Bash(cargo update:*)",
       "Edit(.github/**)",
-      "Edit(.claude/**)",
       "Edit(scripts/test-push-guard.sh)",
       "Edit(scripts/test-simplify-gate.sh)",
       "Edit(deny.toml)",
-      "Edit(rust-toolchain.toml)"
+      "Edit(rust-toolchain.toml)",
+      "Edit(.claude/settings.json)",
+      "Edit(.claude/settings.local.json)",
+      "Edit(.claude/hooks/**)",
+      "Edit(.claude/agents/**)",
+      "Edit(.claude/worktrees/*/.claude/**)",
+      "Edit(.claude/worktrees/*/.github/**)",
+      "Edit(.claude/worktrees/*/CLAUDE.md)"
     ],
     "deny": [
       "Bash(git push --force:*)",
