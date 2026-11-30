@@ -89,8 +89,10 @@ pub struct Validity {
 }
 
 impl Validity {
-    /// A certificate issued at `now` for `lifetime`, backdated by the tolerated clock skew.
+    /// A certificate issued at `now` for `lifetime`, backdated by the tolerated clock skew. In
+    /// whole seconds, as certificates hold them: exactly what the certificate will say.
     pub fn starting(now: OffsetDateTime, lifetime: Duration) -> Self {
+        let now = now - Duration::nanoseconds(now.nanosecond().into());
         Self {
             not_before: now - BACKDATE,
             not_after: now + lifetime,
@@ -521,6 +523,11 @@ mod tests {
             c.tbs_certificate.subject_pki.raw,
             key.subject_public_key_info().as_slice()
         );
+        // A time with a fraction of a second: the validity is what the certificate says.
+        let v = Validity::starting(at(1_700_000_000) + Duration::milliseconds(750), LEAF_LIFETIME);
+        let issued = ca.sign_node_csr_with(&csr, &n, v).unwrap();
+        assert_eq!(Validity::of(&issued.cert_der).unwrap(), v);
+        assert_eq!(issued.not_after, v.not_after);
         // What the default lifetime gives.
         let fresh = ca.sign_node_csr(&csr, &n).unwrap();
         let fv = Validity::of(&fresh.cert_der).unwrap();

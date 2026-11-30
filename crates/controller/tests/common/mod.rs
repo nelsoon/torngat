@@ -65,7 +65,8 @@ pub async fn env_with(tpm_anchors: Vec<Vec<u8>>, tpm_required: bool, passes: boo
         store.clone(),
         std::sync::Arc::new(torngat_keys::PlatformKey::generate().unwrap()),
     )
-    .with_uploads(uploads.clone());
+    .with_uploads(uploads.clone())
+    .with_ca(ca.clone());
     let cl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let jl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let control = cl.local_addr().unwrap().to_string();
