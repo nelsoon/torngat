@@ -297,7 +297,9 @@ fn host_port(host: &str, port: u16) -> Res<String> {
 /// Writes a 0600 file, replacing any previous one atomically (temp file + rename), and durably
 /// (the directory is synced after the rename).
 pub(crate) fn replace_private(path: &Path, data: &[u8]) -> Res<()> {
-    let tmp = path.with_extension("tmp");
+    // `<name>.tmp`: files that differ only in their extension get temp files of their own.
+    let name = path.file_name().ok_or("no file name")?.to_string_lossy();
+    let tmp = path.with_file_name(format!("{name}.tmp"));
     let _ = std::fs::remove_file(&tmp);
     write_private(&tmp, data)?;
     std::fs::rename(&tmp, path)?;
@@ -944,5 +946,29 @@ async fn main_async() -> Res<()> {
             let driver = storage_drivers(fake_storage, fake_storage_gib);
             run(data, api, control, join, driver).await
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn replaced_files_have_temp_files_of_their_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let pem = dir.path().join("controller.pem");
+        let key = dir.path().join("controller.key");
+        // Something in the way of a temp file shared by the two (`controller.tmp`).
+        std::fs::create_dir(dir.path().join("controller.tmp")).unwrap();
+        replace_private(&pem, b"cert").unwrap();
+        replace_private(&key, b"key").unwrap();
+        replace_private(&pem, b"cert 2").unwrap();
+        assert_eq!(std::fs::read(&pem).unwrap(), b"cert 2");
+        assert_eq!(std::fs::read(&key).unwrap(), b"key");
+        assert!(!dir.path().join("controller.pem.tmp").exists());
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&key).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
     }
 }
