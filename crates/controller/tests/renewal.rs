@@ -193,10 +193,7 @@ async fn an_expired_certificate_cannot_renew_itself() {
         ),
     };
     assert!(
-        !matches!(
-            r,
-            Some(tonic::Code::Ok | tonic::Code::Unauthenticated)
-        ),
+        !matches!(r, Some(tonic::Code::Ok | tonic::Code::Unauthenticated)),
         "refused by TLS: {r:?}"
     );
     // Nothing was issued.

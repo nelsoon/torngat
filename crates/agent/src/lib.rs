@@ -468,7 +468,9 @@ fn usable(
 /// Writes a 0600 file, replacing any previous one atomically (`<name>.tmp`, then a rename) and
 /// durably (the directory is synced after the rename).
 pub fn replace_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
-    let _writing = WRITES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _writing = WRITES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     write_replacing(path, data)
 }
 
@@ -482,7 +484,9 @@ static WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// already holds a certificate that expires as late or later: a later writer never puts back an
 /// older certificate. Whether it wrote it.
 pub fn replace_certificate(path: &std::path::Path, pem: &[u8]) -> std::io::Result<bool> {
-    let _writing = WRITES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _writing = WRITES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let not_after = |pem: &[u8]| validity_of(pem).map(|v| v.not_after);
     let new = not_after(pem).ok_or_else(|| std::io::Error::other("not a certificate"))?;
     let kept = std::fs::read(path)
@@ -602,7 +606,9 @@ async fn keep_certificate_renewed(mut client: ControlClient<Channel>, cfg: Agent
                 match written {
                     Some(chain) => {
                         current = chain;
-                        tracing::info!("node certificate renewed: used from the next connection on");
+                        tracing::info!(
+                            "node certificate renewed: used from the next connection on"
+                        );
                     }
                     // A later one is on disk: taken from there.
                     None => {
