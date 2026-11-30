@@ -109,7 +109,7 @@ check_pair() { # KEY CERT
 # as sha256sum prints the hash of the certificate's DER form; # comments and blank lines are skipped.
 pins=$here/release/fingerprints
 check_pins() { # CERT...
-  local line n=0 c fp
+  local line n=0 c fp LC_ALL=C # [0-9a-f] and the digest stay ASCII, whatever the locale
   local -A pin=()
   [ -r "$pins" ] || die "cannot read $pins"
   while IFS= read -r line || [ -n "$line" ]; do

@@ -193,51 +193,55 @@ report fail "$got" '--keys without a directory'
 # Build order: the full build (not --check-keys) of a copy of build.sh, in a tree with a stub
 # sysext/build.sh, and stub tools first on PATH. Every stub logs its call; none signs anything.
 stubs=$tmp/stubs calls=$tmp/calls
-# A logged call that is part of the key checks: id, reading a certificate or a key's public half.
-key_check='^(id|openssl (x509|pkey)) '
-# Found before the stubs are on PATH: the openssl stub runs this one.
-real_openssl=$(command -v openssl)
+# A logged call that is part of the key checks: id, reading a certificate or a key's public half,
+# the key files' owner and mode.
+key_check='^(id |openssl (x509|pkey) |stat -c %u %a )'
+# Found before the stubs are on PATH: the openssl and stat stubs run these.
+real_openssl=$(command -v openssl) real_stat=$(command -v stat)
 mkdir "$stubs"
 : >"$tmp/torngatd"
 cat >"$stubs/stub" <<'EOF'
 #!/usr/bin/env bash
-# Logs its call, then does the least the build needs to go on; the first check after mkosi fails.
+# Logs its call, then does the least the build needs to go on; the first check after mkosi (or, with
+# --zfs, reading the modules runuser did not build) fails.
 printf '%s\n' "${0##*/} $*" >>"$STUB_CALLS"
 case ${0##*/} in
   id) echo 0 ;;
   openssl) exec "$REAL_OPENSSL" "$@" ;;
+  # The key files' owner and mode, as build.sh reads them: STUB_STAT ("UID MODE") for each file.
+  stat) if [ "$1 $2" = '-c %u %a' ]; then shift 2; for f; do echo "${STUB_STAT:?}"; done; else exec "$REAL_STAT" "$@"; fi ;;
   build.sh) f=${0%/*}/platform.raw && : >"$f" && echo "$f" ;; # sysext/build.sh
   cert-to-efi-sig-list | sign-efi-sig-list) : >"${!#}" ;;
-  mkosi) ;;
+  mkosi | chown | runuser) ;;
   *) exit 1 ;;
 esac
 EOF
 chmod +x "$stubs/stub"
 ln -s "$stubs/stub" "$tree/image/sysext/build.sh"
-for t in id openssl mkosi systemd-repart sbsign sbverify sign-efi-sig-list cert-to-efi-sig-list \
-  sfdisk jq mcopy objcopy runuser xz strip dpkg-query; do
+for t in id openssl stat chown mkosi systemd-repart sbsign sbverify sign-efi-sig-list \
+  cert-to-efi-sig-list sfdisk jq mcopy objcopy runuser xz strip dpkg-query; do
   ln -s stub "$stubs/$t"
 done
 # order EXPECT(refused|signed) LABEL [build.sh ARGS...]: refused means build.sh failed having run
-# nothing but the key checks; signed means it
-# went on to sign, and every key check (a key's public half, a certificate's fingerprint) came before
-# its first other call.
+# nothing but the key checks; signed means it went on to sign, and every key check (a key's public
+# half, a certificate's fingerprint, the key files' owner and mode) came before its first other call.
+# stub_stat ("UID MODE") is what stat says of the key files.
 order() {
   local want=$1 label=$2 got rc first last
   shift 2
   pin_case
   : >"$calls"
-  PATH=$stubs:$PATH STUB_CALLS=$calls REAL_OPENSSL=$real_openssl TMPDIR=$tmp \
-    SUDO_UID=65534 SUDO_GID=65534 SUDO_USER=nobody \
+  PATH=$stubs:$PATH STUB_CALLS=$calls REAL_OPENSSL=$real_openssl REAL_STAT=$real_stat \
+    STUB_STAT=${stub_stat:-} TMPDIR=$tmp SUDO_UID=65534 SUDO_GID=65534 SUDO_USER=nobody \
     "$build" --torngatd "$tmp/torngatd" --keys "$d" "$@" >/dev/null 2>&1 && rc=0 || rc=$?
   first=$(awk -v re="$key_check" '$0 !~ re { print NR; exit }' "$calls")
-  last=$(awk '/^openssl (pkey |x509 .*-outform DER)/ { n = NR } END { print n + 0 }' "$calls")
+  last=$(awk '/^(openssl (pkey |x509 .*-outform DER)|stat -c %u %a )/ { n = NR } END { print n + 0 }' "$calls")
   if [ -z "$first" ]; then
     got=refused
     [ "$rc" != 0 ] || got='exit 0 without signing'
   elif ((last == 0 || last > first)); then
     got="$(sed -n "${first}p" "$calls" | cut -d' ' -f1) called before a key check"
-  elif grep -q '^sign-efi-sig-list ' "$calls" && grep -q '^mkosi ' "$calls"; then
+  elif grep -q '^sign-efi-sig-list ' "$calls" && grep -qE '^(mkosi|runuser) ' "$calls"; then
     got=signed
   else
     got="ran $(awk -v re="$key_check" '$0 !~ re { print $1 }' "$calls" | paste -sd' '), then stopped"
@@ -246,8 +250,11 @@ order() {
 }
 new; release "$d"
 order signed 'build order, release: key checks first, then signing'
-ok 'build order, release: both certificates checked against the pins first' test "$(
-  awk -v re="$key_check" '$0 !~ re { exit } /^openssl x509 .*-outform DER/' "$calls" | wc -l)" = 2
+# checked_first PATTERN: how many logged calls match PATTERN before the first call that is not a
+# key check.
+checked_first() { awk -v re="$key_check" -v p="$1" '$0 !~ re { exit } $0 ~ p' "$calls" | wc -l; }
+ok 'build order, release: both certificates checked against the pins first' \
+  test "$(checked_first '^openssl x509 .*-outform DER')" = 2
 new; release "$d"; : >"$pins"
 own_pins=1 order refused 'build order, release, nothing pinned: nothing run'
 new; release "$d"; pin_case; pair "$d" pcr "/CN=test release pcr" "$d/pcr.key"
@@ -258,8 +265,14 @@ new; release "$d"; pair "$d" other "/CN=test other"; cp "$d/other.key" "$d/signi
 order refused 'build order, key that is not the certificate'"'"'s: nothing run'
 new; devpair "$d"; for f in signing pcr; do cp "$d/dev-$f.key" "$d/$f.key"; cp "$d/dev-$f.crt" "$d/$f.crt"; done
 order refused 'build order, development pairs at the release names: nothing run'
-new; release "$d"; chmod 640 "$d/signing.key"
-order refused 'build order, --zfs, signing key not mode 600: nothing run' --zfs
+new; release "$d"
+stub_stat='0 640' order refused 'build order, --zfs, keys root'"'"'s but not mode 600: nothing run' --zfs
+new; release "$d"
+stub_stat='1000 600' order refused 'build order, --zfs, keys mode 600 but not root'"'"'s: nothing run' --zfs
+new; release "$d"
+stub_stat='0 600' order signed 'build order, --zfs, keys root'"'"'s with mode 600: key checks first, then signing' --zfs
+ok 'build order, --zfs: owner and mode checked before the first other call' \
+  test "$(checked_first '^stat -c %u %a ')" = 1
 
 echo "image-keys: $pass passed, $fail failed"
 ((fail == 0))

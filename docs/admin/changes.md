@@ -97,7 +97,7 @@ GitHub environment `release` already set up.
    ```
 
 2. The two pairs, with the key types and parameters of the development pairs (`make_pair` in
-   `image/build.sh`, lines 67 to 73, and its calls at lines 119 and 121: RSA 3072 for image signing, RSA 2048 for the
+   `image/build.sh`, lines 67 to 76, and its calls at lines 119 and 121: RSA 3072 for image signing, RSA 2048 for the
    PCR policy, which every TPM supports; SHA-256; 3650 days). The subjects must not contain the
    word `development`, which a release build refuses:
 
@@ -116,23 +116,33 @@ GitHub environment `release` already set up.
    done >fingerprints
    ```
 
-4. Check them with the build's own checks: in the checkout, copy `signing.crt` and `pcr.crt` to
-   `image/release/`, append the two lines of `fingerprints` to `image/release/fingerprints`, and
-   run `image/build.sh --check-keys --keys "$dir"`. It must end with `keys are good`.
-
-5. The secrets, each base64-encoded on one line (GitHub hides a secret in the logs line by line)
-   and given on standard input, never as an argument:
+4. Check them with the build's own checks. You are still in `$dir` (step 1); `repo` is your
+   checkout of the repository, and `image/build.sh` runs from there:
 
    ```sh
-   base64 -w0 signing.key | gh secret set RELEASE_SIGNING_KEY --env release
-   base64 -w0 pcr.key | gh secret set RELEASE_PCR_KEY --env release
+   repo=/path/to/checkout
+   cp signing.crt pcr.crt "$repo/image/release/"
+   cat fingerprints >>"$repo/image/release/fingerprints"
+   (cd "$repo" && image/build.sh --check-keys --keys "$dir")
    ```
 
-   Run these from the checkout (or add `--repo`). The release workflow decodes them into its
-   private key directory, next to the pinned certificates.
+   It must end with `keys are good`.
+
+5. The secrets, each base64-encoded on one line (GitHub hides a secret in the logs line by line)
+   and given on standard input, never as an argument. Still in `$dir`; `gh` runs from the
+   checkout to find the repository:
+
+   ```sh
+   (cd "$repo" && base64 -w0 "$dir/signing.key" | gh secret set RELEASE_SIGNING_KEY --env release)
+   (cd "$repo" && base64 -w0 "$dir/pcr.key" | gh secret set RELEASE_PCR_KEY --env release)
+   ```
+
+   The release workflow decodes them into its private key directory, next to the pinned
+   certificates.
 
 6. An encrypted offline backup of the four files, for example with `gpg --symmetric` to two
-   offline media kept apart, its passphrase stored apart from them:
+   offline media kept apart, with a strong passphrase (long and random, from a password
+   manager's generator or dice, never reused) stored apart from them:
 
    ```sh
    tar -cf - signing.key signing.crt pcr.key pcr.crt | gpg --symmetric -o /media/BACKUP/release-keys.tar.gpg
