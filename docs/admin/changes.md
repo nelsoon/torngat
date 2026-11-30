@@ -23,8 +23,25 @@ For **no** and **may not**:
 A TPM that was cleared or replaced, or a disk moved to another machine, also loses the node's identity: join
 it again, under a new name. On a controller, [restore](backup.md) a backup.
 
-Keep the signing keys (`image/keys`) safe and backed up. Who has them can make an image that unlocks every
+Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
+
+## Release signing keys
+
+Release images are signed with the image signing key and the PCR policy key of the release; development
+(`--dev`) images with keys of their own, which never sign a release (see
+[Signing keys](../../image/README.md#signing-keys)).
+
+For now both release keys are secrets of a GitHub environment that only the release workflow (not there
+yet) can use: it runs on protected version tags, and each run waits for the owner's approval. The owner
+holds the keys. The workflow is to write them to a temporary directory and pass it with
+`image/build.sh --keys DIR`: they go in no argument or environment value, the repository or a
+developer's machine. Before 1.0 this is to be replaced by a key service that signs but never hands
+out the key.
+
+A release build without both keys stops; it never makes a key. Lab nodes run development images and
+enroll the development key: they do not boot a release image, and release nodes do not boot a
+development one.
 
 ## Retire a node
 

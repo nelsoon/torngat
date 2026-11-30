@@ -38,11 +38,32 @@ This writes `image/out/torngat_<version>.raw` (the disk image) and
 `image/keys/signing.{key,crt}` sign the boot loader and the UKI (Secure Boot), the `/usr` verity root
 hash and the platform extension. The kernel inside the UKI is deliberately not signed with it: that
 kernel could be booted with any initrd and command line (`tools/ukify`). `build.sh` checks both.
-`keys/pcr.{key,crt}` (RSA 2048) sign the TPM policy that unlocks the root. `--dev` images let
-anyone log in as root, so they use their own pairs, `dev-signing.*` and `dev-pcr.*`. If they are missing, `build.sh` creates development pairs. The certificate is installed as `/usr/lib/verity.d/torngat.crt`; the host only merges extensions
+`keys/pcr.{key,crt}` (RSA 2048) sign the TPM policy that unlocks the root. The certificate is installed as `/usr/lib/verity.d/torngat.crt`; the host only merges extensions
 signed with it (unsigned or unprotected extensions are refused, see
 `mkosi.extra/usr/lib/systemd/system/systemd-sysext.service.d/`). Keep `image/keys/` out of version
-control; for releases, use a key held offline or in an HSM.
+control. `--keys DIR` takes the keys from another directory, with the same file names.
+
+Release and development keys are kept apart:
+
+- `--dev` images let anyone log in as root, so they use their own pairs, `dev-signing.*` and
+  `dev-pcr.*`. If both files of a pair are missing, `build.sh` creates it, with `OU=development` in
+  the certificate's subject; it refuses a certificate without that mark.
+- A release build (no `--dev`) never creates a key: without `signing.{key,crt}` and `pcr.{key,crt}`
+  it stops before building anything. It refuses a certificate whose subject mentions
+  `development`, so a development pair copied or renamed to the release names is refused.
+- Both refuse a key that is not the certificate's, and a certificate with the same public key as
+  the other kind's in the same directory (a development key with a new, release-looking
+  certificate).
+
+`image/build.sh --check-keys [--dev] [--keys DIR]` does only this (creating development pairs as a
+`--dev` build would), without root or mkosi; `scripts/test-image-keys.sh` tests it. Pairs made
+before the mark existed are refused: the development ones (delete `dev-signing.*` and `dev-pcr.*`
+and build again), and the `signing.*` and `pcr.*` that a release build used to create by itself
+(they are development keys; build lab images with `--dev`). Then enroll the new key on lab
+machines and reseal their root ([Updates and changes](../docs/admin/changes.md)).
+
+Release keys are never in `image/keys` on a developer's machine: see
+[Release signing keys](../docs/admin/changes.md#release-signing-keys).
 
 ### Branding
 
