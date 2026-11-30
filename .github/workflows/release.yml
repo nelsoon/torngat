@@ -62,7 +62,7 @@ jobs:
           name: binaries
           path: dist/binaries/
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 1
 
   # The only job that can read the release keys: on a tag push, in the environment release (the
   # owner approves each run; only v* tags may deploy to it), in the env of the one step that signs.
@@ -96,7 +96,7 @@ jobs:
           name: image
           path: dist/image/
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 1
 
   # The same build on a pull request, with throwaway keys: no environment, no key, no upload.
   image-dry-run:

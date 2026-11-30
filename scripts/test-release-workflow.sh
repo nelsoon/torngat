@@ -188,7 +188,85 @@ check(jobs.get("preflight", {}).get("outputs", {}).get("container") == "${{ step
 
 # The one switch: the host image is not attached (it has no way to log in yet).
 check((w.get("env") or {}).get("ATTACH_HOST_IMAGE") == "no", "ATTACH_HOST_IMAGE: no, at the top of the workflow")
-check(sum(k == "ATTACH_HOST_IMAGE" for _, k, _ in walk(w)) == 1, "ATTACH_HOST_IMAGE set in one place")
+check(sum(k == "ATTACH_HOST_IMAGE" for _, k, _ in walk(w)) == 1, "ATTACH_HOST_IMAGE set in one place")# The whole shape: top-level keys, env and defaults, each job's keys and needs, and each job's
+# complete step list (uses, with, env, run, name, if, shell, in order) as expected. Anything added,
+# removed or changed (a step after signing, a shell: or start-up variable such as SHELLOPTS,
+# BASH_ENV or LD_PRELOAD, services, another upload path or run id) is a difference.
+CHECKOUT = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
+UPLOAD = "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02"
+TOOLCHAIN = "dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc"
+IMAGE_TOOLS = ("scripts/release/debian-setup.sh ca-certificates gh mkosi systemd-ukify systemd-repart erofs-utils "
+               "sbsigntool efitools binutils mtools fdisk dosfstools jq openssl cpio zstd kmod")
+TOKEN = {"GH_TOKEN": "${{ github.token }}"}
+
+
+def download(*names):
+    return "\n".join(f'gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name {n} --dir dist/{n}' for n in names)
+
+
+def checkout(**w):
+    return {"uses": CHECKOUT, "with": dict(w, **{"persist-credentials": False})}
+
+
+def upload(name):
+    return {"uses": UPLOAD, "with": {"name": name, "path": f"dist/{name}/", "if-no-files-found": "error", "retention-days": 1}}
+
+
+IMAGE_STEPS = [checkout(), {"run": IMAGE_TOOLS}, {"env": TOKEN, "run": download("binaries")}]
+EXPECTED_STEPS = {
+    "preflight": [checkout(**{"fetch-depth": 0}), {"id": "preflight", "run": "scripts/release/check.sh"}],
+    "binaries": [
+        checkout(),
+        {"run": "scripts/release/debian-setup.sh ca-certificates curl gcc libc6-dev pkg-config libtss2-dev binutils"},
+        {"uses": TOOLCHAIN, "with": {"toolchain": "1.98", "targets": "x86_64-unknown-linux-musl"}},
+        {"run": "scripts/release/build-binaries.sh dist/binaries"},
+        upload("binaries"),
+    ],
+    "image": IMAGE_STEPS + [
+        {"name": "Build and sign with the release keys",
+         "env": {"RELEASE_SIGNING_KEY": "${{ secrets.RELEASE_SIGNING_KEY }}", "RELEASE_PCR_KEY": "${{ secrets.RELEASE_PCR_KEY }}"},
+         "run": "scripts/release/build-image.sh --torngatd dist/binaries/torngatd --out dist/image"},
+        upload("image"),
+    ],
+    "image-dry-run": IMAGE_STEPS + [
+        {"run": "scripts/release/build-image.sh --torngatd dist/binaries/torngatd --out dist/image --dev"},
+    ],
+    "publish": [
+        checkout(),
+        {"env": TOKEN, "run": download("binaries", "image") + "\n"},
+        {"env": dict(TOKEN, GH_REPO="${{ github.repository }}"), "run": "scripts/release/publish.sh dist"},
+    ],
+}
+# needs, explicitly: image does not rely on binaries needing preflight.
+EXPECTED_NEEDS = {"preflight": [], "binaries": ["preflight"], "image": ["preflight", "binaries"],
+                  "image-dry-run": ["preflight", "binaries"], "publish": ["preflight", "binaries", "image"]}
+JOB_KEYS = {"runs-on", "timeout-minutes", "permissions", "steps"}
+EXPECTED_JOB_KEYS = {
+    "preflight": JOB_KEYS | {"outputs"},
+    "binaries": JOB_KEYS | {"needs", "container"},
+    "image": JOB_KEYS | {"needs", "if", "environment", "container"},
+    "image-dry-run": JOB_KEYS | {"needs", "if", "container"},
+    "publish": JOB_KEYS | {"needs", "if"},
+}
+check(set(w) == {"name", True, "permissions", "env", "defaults", "jobs"} or set(w) == {"name", "on", "permissions", "env", "defaults", "jobs"},
+      "top level: only name, on, permissions, env, defaults, jobs")
+check(w.get("env") == {"ATTACH_HOST_IMAGE": "no"}, "top-level env: ATTACH_HOST_IMAGE only")
+check(w.get("defaults") == {"run": {"shell": "bash"}}, "defaults: run.shell bash, nothing else")
+for j in EXPECTED_STEPS:
+    job = jobs.get(j, {})
+    check(set(job) == EXPECTED_JOB_KEYS[j], f"{j}: job keys exactly {sorted(EXPECTED_JOB_KEYS[j])} (no env, defaults, services)")
+    check(needs(j) == EXPECTED_NEEDS[j], f"{j}: needs exactly {EXPECTED_NEEDS[j]}")
+    check(job.get("runs-on") == "ubuntu-latest", f"{j}: runs on ubuntu-latest")
+    check(steps.get(j) == EXPECTED_STEPS[j], f"{j}: the complete step list as expected")
+check(not any(k == "shell" and where[-1:] != ("run",) for where, k, _ in walk(w)), "no shell: on a step or job")
+runs = [s.get("run", "") for j in steps for s in steps[j]]
+dl = [l for r in runs for l in r.splitlines() if "gh run download" in l]
+check(dl and all(re.fullmatch(r'gh run download "\$GITHUB_RUN_ID" --repo "\$GITHUB_REPOSITORY" --name (binaries|image) --dir dist/\1', l) for l in dl),
+      "gh run download only from this run (GITHUB_RUN_ID), into dist/")
+paths = {(s.get("with") or {}).get("path") for j in steps for s in steps[j] if str(s.get("uses", "")).startswith("actions/upload-artifact@")}
+check(paths == {"dist/binaries/", "dist/image/"}, "uploads only dist/binaries/ and dist/image/")
+check(all((s.get("with") or {}).get("retention-days") == 1 for j in steps for s in steps[j]
+          if str(s.get("uses", "")).startswith("actions/upload-artifact@")), "uploads kept 1 day (retention-days: 1)")
 PY
 # static FILE: the static checks of FILE, in $static; fails if any check fails or Python stops.
 static() {
@@ -237,6 +315,20 @@ mutant 'a cache setting' 's|^          targets: x86_64-unknown-linux-musl$|&\n  
 mutant 'a wider permission on publish' 's|^      contents: write$|&\n      id-token: write|'
 mutant 'image job on every event' '0,/^    if: github.event_name == .push. && github.ref_type == .tag.$/s//    if: always()/'
 mutant 'ATTACH_HOST_IMAGE yes' 's|^  ATTACH_HOST_IMAGE: "no"$|  ATTACH_HOST_IMAGE: "yes"|'
+mutant 'an extra step after signing in image' \
+  's|^        run: scripts/release/build-image.sh --torngatd dist/binaries/torngatd --out dist/image$|&\n      - run: ls /dev/shm|'
+mutant 'shell: bash -x {0} on the signing step' 's|^      - name: Build and sign with the release keys$|&\n        shell: bash -x {0}|'
+mutant 'defaults.run.shell: bash -x' 's|^    shell: bash$|    shell: bash -x|'
+mutant 'top-level SHELLOPTS: xtrace' 's|^env:$|&\n  SHELLOPTS: xtrace|'
+mutant 'top-level LD_PRELOAD' 's|^env:$|&\n  LD_PRELOAD: /tmp/x.so|'
+mutant 'job-level BASH_ENV in image' 's|^    environment: release$|&\n    env:\n      BASH_ENV: /tmp/x|'
+mutant 'an extra step in publish that undrafts' \
+  's|^        run: scripts/release/publish.sh dist$|&\n      - env:\n          GH_TOKEN: ${{ github.token }}\n        run: gh release edit "$GITHUB_REF_NAME" --draft=false|'
+mutant 'gh run download from another run id' '0,/"\$GITHUB_RUN_ID"/s//123456789/'
+mutant 'a services container in image' 's|^    environment: release$|&\n    services:\n      helper:\n        image: busybox|'
+mutant 'uploading /dev/shm/' 's|^          path: dist/image/$|          path: /dev/shm/|'
+mutant 'preflight removed from image.needs' 's|^    environment: release$|&|; 0,/^    needs: \[preflight, binaries\]$/s//    needs: [binaries]/'
+mutant 'artifacts kept 7 days' '0,/retention-days: 1$/s//retention-days: 7/'
 
 # inrepo DIR COMMAND...: COMMAND with lib.sh's functions, for the checkout at DIR.
 inrepo() { (repo=$1; shift; . "$repo/scripts/release/lib.sh"; "$@"); }
