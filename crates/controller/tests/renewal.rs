@@ -268,7 +268,10 @@ async fn a_running_node_renews_before_expiry_and_keeps_its_session() {
         std::fs::read(&path).unwrap() != first
     })
     .await;
-    assert!(OffsetDateTime::now_utc() < v.not_after, "renewed before expiry");
+    assert!(
+        OffsetDateTime::now_utc() < v.not_after,
+        "renewed before expiry"
+    );
     let new = leaf(&std::fs::read(&path).unwrap());
     assert_eq!(
         e.identity("n1").await.not_after,

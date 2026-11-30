@@ -1578,12 +1578,17 @@ async fn node_status_shows_the_certificate_from_the_identity() {
         .unwrap();
     let held = now + time::Duration::days(115);
     edit(&e.store, &["nodes", "n3"], "platform", |v| {
-        v["status"]["held_certificate_expire_time"] =
-            json!(held.format(&time::format_description::well_known::Rfc3339).unwrap());
+        v["status"]["held_certificate_expire_time"] = json!(
+            held.format(&time::format_description::well_known::Rfc3339)
+                .unwrap()
+        );
     })
     .await;
     let (_, v) = call(&e.app, "GET", "/v1/platform/nodes/n3", None, true).await;
     assert_eq!(v["status"]["certificate"]["warning"], json!(true), "{v}");
-    assert!(!renewed.certificate_status(now, None).warning, "only for what it holds");
+    assert!(
+        !renewed.certificate_status(now, None).warning,
+        "only for what it holds"
+    );
     e.store.shutdown().await.unwrap();
 }

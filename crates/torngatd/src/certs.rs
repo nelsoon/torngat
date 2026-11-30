@@ -320,17 +320,18 @@ mod tests {
         let ca = Arc::new(Ca::generate().unwrap());
         let now = now();
         let mut r = renewer(dir.path(), ca, late(now), expired(now)).await;
-        let slot = torngat_controller::CertSlot::from_pem(
-            &r.cert.chain_pem,
-            r.cert.key_pem.as_bytes(),
-        )
-        .unwrap();
+        let slot =
+            torngat_controller::CertSlot::from_pem(&r.cert.chain_pem, r.cert.key_pem.as_bytes())
+                .unwrap();
         // The node's certificate cannot be written this time (as after a failure at start).
         let node_pem = r.ident.join("node.pem");
         let blocked = r.ident.join("node.pem.tmp");
         std::fs::create_dir(&blocked).unwrap();
         r.check(now, &slot).await;
-        assert!(slot.validity().contains(now + DAY * 2), "controller renewed");
+        assert!(
+            slot.validity().contains(now + DAY * 2),
+            "controller renewed"
+        );
         let held = leaf(&std::fs::read(&node_pem).unwrap()).unwrap();
         assert!(!Validity::of(&held).unwrap().contains(now), "not yet");
         // The next check tries again, without a restart.

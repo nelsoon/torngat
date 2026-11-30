@@ -280,9 +280,17 @@ mod tests {
                 .certificate_status(renewed_at + HELD_GRACE - time::Duration::seconds(1), held)
                 .warning
         );
-        assert!(ident.certificate_status(renewed_at + HELD_GRACE, held).warning);
+        assert!(
+            ident
+                .certificate_status(renewed_at + HELD_GRACE, held)
+                .warning
+        );
         // Without a report, only the newest certificate counts.
-        assert!(!ident.certificate_status(renewed_at + HELD_GRACE, None).warning);
+        assert!(
+            !ident
+                .certificate_status(renewed_at + HELD_GRACE, None)
+                .warning
+        );
         // The certificate held is in its last sixth: warned about whatever was issued since.
         let held_late = Some(at(0) + ca::LEAF_LIFETIME);
         let late = at(0) + ca::LEAF_LIFETIME - ca::LEAF_LIFETIME / 6;

@@ -172,7 +172,9 @@ pub async fn warn_expiring_once(
         }
     }
     let mut n = 0;
-    for (k, v) in crate::scheduler::list_all(store, &prefix(crate::keys::node_identities())?).await? {
+    for (k, v) in
+        crate::scheduler::list_all(store, &prefix(crate::keys::node_identities())?).await?
+    {
         // Possibly written by a newer controller: left out.
         let Ok(ident) = serde_json::from_slice::<NodeIdentity>(&v.value) else {
             continue;

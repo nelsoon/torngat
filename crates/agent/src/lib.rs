@@ -1183,7 +1183,11 @@ mod tests {
         // What it reports holding: the one it would use.
         assert_eq!(
             held_expiry(&cfg),
-            Some(Validity::of(&first_cert(&second).unwrap()).unwrap().not_after)
+            Some(
+                Validity::of(&first_cert(&second).unwrap())
+                    .unwrap()
+                    .not_after
+            )
         );
     }
 
