@@ -102,8 +102,13 @@ and onboarded with TPM attestation.
 |---|---|
 | M0 | Raft controller, apiserver, CLI, node join with mTLS, immutable image, one node |
 | M1 | VMs on one node, local storage, cloud-init metadata, console |
-| M2 | Three nodes, organizations/folders/projects, IAM |
-| M3 | Tenant networking, security groups, NAT, floating IPs, IPv6 |
-| M4 | Shared storage, snapshots, live migration |
-| M5 | Rolling upgrades, observability, platform backup and restore |
-| M6 | Tenant backups, quotas, metering, audit: production 1.0 |
+| R1 | M1 made releasable on one node: in-place image update, certificate renewal, release signing keys, release process |
+| R2 | Three nodes, node roles, organizations/folders/projects, IAM, Terraform |
+| R3 | Tenant networking: VPCs, security groups, NAT, floating IPs, IPv6, L4 load balancer, DNS, VPN; first web UI |
+| R4 | Shared storage, snapshots, live migration, HA, automatic balancing |
+| R5 | Rolling upgrades, observability, local snapshots and backups, backup nodes, site recovery, metering |
+| R6 | Tenant backup policies, quotas, audit, hardening, Windows guests, VM import: production 1.0 |
+| After 1.0 | Light VMs, containers, functions, Kubernetes, L7 load balancer, object storage, edge, arm64 and riscv64 |
+
+M0 and M1 are done. The scope of each release is detailed in its tracking issue before work on
+it starts.
