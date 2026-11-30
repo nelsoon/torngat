@@ -5,7 +5,7 @@ What changed in each release of Torngat, newest first, and how to upgrade to it.
 
 Each release has a section `## <version>`, and in it a `### Upgrade` subsection that says how to
 go from the previous release to this one; the release workflow refuses a version without both and
-uses the section as the release notes ([cutting a release](docs/admin/changes.md#cut-a-release)).
+uses the section as the release notes ([cutting a release](docs/RELEASING.md#cut-a-release)).
 
 ## 2026.1.0
 

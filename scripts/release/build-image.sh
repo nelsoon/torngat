@@ -5,7 +5,7 @@
 #   scripts/release/build-image.sh --torngatd PATH --out DIR --dev    (a dry run: throwaway keys)
 #
 # A release takes the two release keys from the environment variables RELEASE_SIGNING_KEY and
-# RELEASE_PCR_KEY (each the key file in base64, docs/admin/changes.md) and stops if either is
+# RELEASE_PCR_KEY (each the key file in base64, docs/RELEASING.md) and stops if either is
 # missing, empty or not base64; it never makes a key.
 # - The first thing the script does, before it starts any program, is copy both into shell
 #   variables that are not exported and remove them from its environment: no program it starts

@@ -4,7 +4,7 @@
 # is a dry run: the same builds with throwaway --dev keys; it never reaches the release keys or the
 # environment, and publishes nothing.
 # The logic is in scripts/release/; scripts/test-release-workflow.sh checks this file (local and CI).
-# Owner setup and how a release is cut: docs/admin/changes.md#cut-a-release.
+# Owner setup, how a release is cut and the image job's trust boundary: docs/RELEASING.md.
 name: release
 on:
   push:
@@ -65,7 +65,9 @@ jobs:
           retention-days: 1
 
   # The only job that can read the release keys: on a tag push, in the environment release (the
-  # owner approves each run; only v* tags may deploy to it), in the env of the one step that signs.
+  # owner approves each run; only v* tags may deploy to it). Named in the env of the one step that
+  # signs, but any code that runs in this job can reach them (docs/RELEASING.md). Artifacts are kept
+  # 1 day: the signed extension is downloadable by any signed-in GitHub user meanwhile.
   image:
     if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: [preflight, binaries]

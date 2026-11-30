@@ -327,7 +327,7 @@ mutant 'an extra step in publish that undrafts' \
 mutant 'gh run download from another run id' '0,/"\$GITHUB_RUN_ID"/s//123456789/'
 mutant 'a services container in image' 's|^    environment: release$|&\n    services:\n      helper:\n        image: busybox|'
 mutant 'uploading /dev/shm/' 's|^          path: dist/image/$|          path: /dev/shm/|'
-mutant 'preflight removed from image.needs' 's|^    environment: release$|&|; 0,/^    needs: \[preflight, binaries\]$/s//    needs: [binaries]/'
+mutant 'preflight removed from image.needs' '0,/^    needs: \[preflight, binaries\]$/s//    needs: [binaries]/'
 mutant 'artifacts kept 7 days' '0,/retention-days: 1$/s//retention-days: 7/'
 
 # inrepo DIR COMMAND...: COMMAND with lib.sh's functions, for the checkout at DIR.
