@@ -699,6 +699,10 @@ pub async fn delete_node(
     Ok(Json(serde_json::json!({})))
 }
 
+pub async fn get_version() -> Json<torngat_api::version::VersionInfo> {
+    Json(torngat_api::version::VersionInfo::current())
+}
+
 pub async fn list_nodes(
     State(st): State<AppState>,
     q: Result<Query<ListQuery>, QueryRejection>,

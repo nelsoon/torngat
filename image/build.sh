@@ -8,7 +8,8 @@
 #   image/build.sh --check-keys [--dev] [--keys DIR]
 #
 #   --torngatd PATH         torngatd binary built for Debian 13 (cargo build --release -p torngatd)
-#   --version V             image and extension version (default: the workspace version)
+#   --version V             image and extension version (default: the workspace version). The release
+#                           name is always the workspace's (workspace.metadata.torngat.release-name).
 #   --authorized-keys FILE  SSH public keys allowed to log in as root
 #   --zfs                   compile the ZFS kernel modules and include ZFS (see README.md: do not give
 #                           such an image to others without legal advice)
@@ -31,6 +32,7 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' "$here/../Cargo.toml")
+release_name=$(sed -n '/^\[workspace.metadata.torngat\]/,/^\[/s/^release-name = "\(.*\)"/\1/p' "$here/../Cargo.toml")
 dev=
 zfs=
 keys_file=
@@ -49,6 +51,7 @@ while [ $# -gt 0 ]; do
     *) echo "build.sh: unknown argument $1" >&2; exit 2 ;;
   esac
 done
+[[ $release_name =~ ^[A-Za-z0-9][A-Za-z0-9._\ -]*$ ]] || die "no valid release-name in Cargo.toml: '$release_name'"
 if [ -z "$check_keys" ]; then
   : "${bin:?--torngatd is required}"
   [ "$(id -u)" = 0 ] || die "run as root (mkosi needs it)"
@@ -145,7 +148,7 @@ if [ -n "$keys_file" ]; then
   install -m 0600 "$keys_file" "$extra/root/.ssh/authorized_keys"
 fi
 
-args=(--image-version="$version" --extra-tree="$extra"
+args=(--image-version="$version" --environment="TORNGAT_RELEASE_NAME=$release_name" --extra-tree="$extra"
   --secure-boot-key="$key" --secure-boot-certificate="$cert"
   --verity-key="$key" --verity-certificate="$cert"
   --sign-expected-pcr-key="$pcr_key" --sign-expected-pcr-certificate="$pcr_cert"

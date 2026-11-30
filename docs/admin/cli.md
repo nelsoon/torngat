@@ -144,6 +144,19 @@ torngat --project acme/web network delete lan
 
 See [networks](networks.md) for what each kind means.
 
+## Version
+
+```sh
+torngat --version          # torngat 2026.1.0 (unnamed)
+torngat version            # the client's, and the server's if it answers
+torngat -o json version    # {"client": {...}, "server": {...} or null}
+```
+
+`torngat version` works without a token and when the server cannot be reached: it then prints the client's version
+only, with a note on standard error (and `"server": null` with `-o json`). The server's version comes from
+`GET /v1/version` (`{"version": "...", "name": "..."}`), which needs the admin token like every other route.
+See [Which version runs](changes.md#which-version-runs).
+
 ## Anything else
 
 ```sh

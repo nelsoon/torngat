@@ -23,6 +23,7 @@ pub mod operation;
 pub mod scheduling;
 pub mod settings;
 pub mod storage;
+pub mod version;
 
 pub use meta::{Etag, Object, ObjectMeta};
 
