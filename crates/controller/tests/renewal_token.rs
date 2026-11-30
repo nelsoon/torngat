@@ -350,7 +350,8 @@ async fn renewal_tokens_are_refused_alike_and_a_refusal_spends_nothing() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_token_gives_one_certificate_whether_the_certificate_expired_or_not() {
-    let e = env(Vec::new(), false).await;
+    // Without the controller's passes: its sweep would remove the expired token used below.
+    let e = common::env_with(Vec::new(), false, false).await;
     // Not expired: it works too.
     let cfg = node_cfg_valid(&e, "n1", "active", fresh()).await;
     let before = e.identity("n1").await;
@@ -447,7 +448,8 @@ async fn identity_bytes(e: &Env, node: &str) -> Vec<u8> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn expired_tokens_are_swept_and_leave_the_identity_as_it_was() {
-    let e = env(Vec::new(), false).await;
+    // Without the controller's passes: its own sweep would race the one under test.
+    let e = common::env_with(Vec::new(), false, false).await;
     let now = now();
     // a and c: tokens that expired a day ago; b: one still valid.
     node_cfg_valid(&e, "a", "active", expired()).await;
@@ -482,7 +484,8 @@ async fn expired_tokens_are_swept_and_leave_the_identity_as_it_was() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_sweep_that_meets_a_change_leaves_it() {
-    let e = env(Vec::new(), false).await;
+    // Without the controller's passes: its own sweep would race the one under test.
+    let e = common::env_with(Vec::new(), false, false).await;
     let now = now();
     node_cfg_valid(&e, "d", "active", expired()).await;
     token_made_at(&e, "d", now - DAY * 2, DAY).await;
@@ -499,7 +502,8 @@ async fn a_sweep_that_meets_a_change_leaves_it() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_renewal_drops_an_expired_token_and_keeps_a_valid_one() {
-    let e = env(Vec::new(), false).await;
+    // Without the controller's passes: its own sweep would race the one under test.
+    let e = common::env_with(Vec::new(), false, false).await;
     let now = now();
     let old = node_cfg_valid(&e, "e", "active", fresh()).await;
     token_made_at(&e, "e", now - DAY * 2, DAY).await;
