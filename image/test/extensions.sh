@@ -91,10 +91,11 @@ with_sig() { # NAME FILE
 }
 copy_in() { for n; do guest "cat >/var/tmp/$n.raw" <"$work/ext-$n.raw"; done; }
 merged() { guest "test -x /usr/bin/torngatd && systemd-sysext status --no-pager | grep -q torngat-platform"; }
-# Whether systemd alone (kernel, then its own verity.d) takes FILE: the control for each refusal.
-systemd_takes() { # NAME [FILE]
+# Whether systemd alone (kernel, then its own verity.d) takes FILE, extension NAME: the control for
+# each refusal.
+systemd_takes() { # NAME FILE
   guest "mkdir -p /run/probe && timeout 60 systemd-dissect --image-policy=root=signed+absent:usr=signed+absent \
-    --mount ${2:-/var/tmp/$1.raw} /run/probe >/dev/null 2>&1 && test -e /run/probe/usr/lib/extension-release.d/extension-release.$1; r=\$?
+    --mount $2 /run/probe >/dev/null 2>&1 && test -e /run/probe/usr/lib/extension-release.d/extension-release.$1; r=\$?
     systemd-dissect --umount /run/probe 2>/dev/null; exit \$r"
 }
 install_refused() { # NAME [MESSAGE]
