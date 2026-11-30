@@ -148,10 +148,14 @@ private() {
     i=$((i + 1))
   done
 }
+# Before make_pair writes there (as root): the key directory, or if it is missing the directory it
+# would be made in.
+p=$keys
+while [ ! -e "$p" ] && [ ! -L "$p" ]; do p=${p%/*}; p=${p:-/}; done
+private "0|${SUDO_UID:-$(id -u)}" "$p"
 make_pair "$key" "$cert" 3072 "Torngat development image signing"
 # The TPM checks this one's signatures: 2048 bits is what every TPM supports.
 make_pair "$pcr_key" "$pcr_cert" 2048 "Torngat development PCR policy signing"
-private "0|${SUDO_UID:-$(id -u)}" "$keys"
 check_pair "$key" "$cert"
 check_pair "$pcr_key" "$pcr_cert"
 [ -n "$dev" ] || check_pins "$cert" "$pcr_cert"

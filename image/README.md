@@ -67,6 +67,8 @@ Release and development keys are kept apart:
   text in it would reach the image without being checked or pinned.
 - Both refuse a key directory not owned by root or by the user who runs the build (`SUDO_UID` under
   sudo), or writable by anyone but its owner: the files are checked first and used by path later.
+  This is checked before a `--dev` build makes its pairs; when the directory is missing, it is the
+  directory it would be made in that is checked.
 
 `image/build.sh --check-keys [--dev] [--keys DIR]` does only this (creating development pairs as a
 `--dev` build would), pins included, without root or mkosi. A full build runs the same checks

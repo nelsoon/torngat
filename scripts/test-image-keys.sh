@@ -260,11 +260,12 @@ for t in id openssl stat chown mkosi systemd-repart sbsign sbverify sign-efi-sig
   ln -s stub "$stubs/$t"
 done
 # order EXPECT(refused|signed) LABEL [build.sh ARGS...]: refused means build.sh failed having run
-# nothing but the key checks; signed means it went on to sign, and every key check (a key's public
-# half, a certificate's fingerprint, owners and modes) came before its first other call.
+# nothing but the key checks (no key made either); signed means it went on to sign, and every key
+# check (a key's public half, a certificate's fingerprint, owners and modes) came before its first
+# other call but making a development pair (openssl req).
 # stats ("PATH UID MODE" lines) is what stat says of those paths; append, a file mkosi changes.
 order() {
-  local want=$1 label=$2 got rc first last
+  local want=$1 label=$2 got rc first use last
   shift 2
   pin_case
   : >"$calls"
@@ -273,12 +274,13 @@ order() {
     STUB_STATS=$tmp/stats STUB_APPEND=${append:-} TMPDIR=$tmp SUDO_UID=65534 SUDO_GID=65534 SUDO_USER=nobody \
     "$build" --torngatd "$tmp/torngatd" --keys "$d" "$@" >/dev/null 2>&1 && rc=0 || rc=$?
   first=$(awk -v re="$key_check" '$0 !~ re { print NR; exit }' "$calls")
+  use=$(awk -v re="$key_check" '$0 !~ re && !/^openssl req / { print NR; exit }' "$calls")
   last=$(awk '/^(openssl (pkey |x509 .*-outform DER)|stat -c %u %a )/ { n = NR } END { print n + 0 }' "$calls")
   if [ -z "$first" ]; then
     got=refused
     [ "$rc" != 0 ] || got='exit 0 without signing'
-  elif ((last == 0 || last > first)); then
-    got="$(sed -n "${first}p" "$calls" | cut -d' ' -f1) called before a key check"
+  elif [ -z "$use" ] || ((last == 0 || last > use)); then
+    got="$(sed -n "${use:-$first}p" "$calls" | cut -d' ' -f1-2) called before a key check"
   elif grep -q '^sign-efi-sig-list ' "$calls" && grep -qE '^(mkosi|runuser) ' "$calls"; then
     got=signed
   else
@@ -300,6 +302,22 @@ new; release "$d"; pin_case; pair "$d" pcr "/CN=test release pcr" "$d/pcr.key"
 own_pins=1 order refused 'build order, release, new certificate for the pinned PCR key: nothing run'
 new; devpair "$d"
 order signed 'build order, dev: key checks first, then signing' --dev
+# A --dev build makes missing pairs: only in a key directory (or, if missing, the directory it would
+# be made in) owned by root or the caller and writable by its owner only, checked before.
+new
+stats="$d 1000 700" order refused 'build order, dev, no pairs, key directory of another user: nothing made' --dev
+ok 'build order, dev, key directory of another user: left empty' test -z "$(ls -A "$d")"
+new
+stats="$d 0 775" order refused 'build order, dev, no pairs, key directory writable by its group: nothing made' --dev
+ok 'build order, dev, key directory writable by its group: left empty' test -z "$(ls -A "$d")"
+new; rmdir "$d"
+stats="$tmp 1000 700" order refused 'build order, dev, no key directory, parent of another user: nothing made' --dev
+ok 'build order, dev, parent of another user: key directory not made' test ! -e "$d"
+new; rmdir "$d"
+stats="$tmp 65534 700" order signed 'build order, dev, no key directory, parent of the caller: pairs made, checked, then signing' --dev
+ok 'build order, dev, parent of the caller: pairs made' test -s "$d/dev-signing.key" -a -s "$d/dev-pcr.crt"
+new; rmdir "$d"
+order signed 'build order, dev, no key directory, parent of root: pairs made, checked, then signing' --dev
 new; release "$d"; pair "$d" other "/CN=test other"; cp "$d/other.key" "$d/signing.key"
 order refused 'build order, key that is not the certificate'"'"'s: nothing run'
 new; devpair "$d"; for f in signing pcr; do cp "$d/dev-$f.key" "$d/$f.key"; cp "$d/dev-$f.crt" "$d/$f.crt"; done
