@@ -236,7 +236,8 @@ async fn an_expired_node_comes_back_with_a_renewal_token() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn renewal_tokens_are_refused_alike_and_a_refusal_spends_nothing() {
     let e = env(Vec::new(), false).await;
-    // Each case on a node of its own and from an address of its own (one attempt a minute each).
+    // Each case from an address of its own (one attempt a minute per address), most on a node of
+    // their own.
     let mut source = 10u8;
     let mut next = || {
         source += 1;
@@ -406,7 +407,7 @@ async fn a_newer_token_replaces_the_older_one() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn renewal_attempts_are_limited_per_source_and_per_node() {
+async fn attempts_are_limited_per_source_and_a_stranger_cannot_hold_a_node_back() {
     let e = env(Vec::new(), false).await;
     let n1 = node_cfg_valid(&e, "n1", "active", expired()).await;
     let n2 = node_cfg_valid(&e, "n2", "active", expired()).await;
@@ -417,18 +418,18 @@ async fn renewal_attempts_are_limited_per_source_and_per_node() {
         let s = r.expect_err(what);
         assert_eq!(s.code(), tonic::Code::ResourceExhausted, "{what}: {s}");
     };
-    // A refused attempt from 127.0.0.30 for n1 ...
+    // A stranger hammers n1 with wrong secrets: its first attempt is refused, the next ones are
+    // stopped by its address's limit, whatever node they name or token they hold.
     assert_denied(rpc(&e, 30, &bogus, csr_of(&n1)).await, "bogus");
-    // ... costs that address its minute, whatever the node ...
-    exhausted(rpc(&e, 30, &t2, csr_of(&n2)).await, "same source");
-    // ... and n1 its minute, whatever the address, even with its good token.
-    exhausted(rpc(&e, 31, &t1, csr_of(&n1)).await, "same node");
-    // Others go on: n2, whose attempt above was stopped by its address, from another one.
+    for _ in 0..3 {
+        exhausted(rpc(&e, 30, &bogus, csr_of(&n1)).await, "same source");
+    }
+    exhausted(rpc(&e, 30, &t2, csr_of(&n2)).await, "same source, good token");
+    // n1 itself, from another address, is not held back: at once, with its good token.
+    let chain = rpc(&e, 31, &t1, csr_of(&n1)).await.unwrap();
+    assert!(torngat_pki::issued_by(&leaf(chain.as_bytes()), e.ca.cert_der()));
+    // n2, whose attempt above was stopped by the stranger's address, from its own: the attempt
+    // refused for its number spent nothing.
     rpc(&e, 32, &t2, csr_of(&n2)).await.unwrap();
-    // The attempts refused for their number spent nothing: n1's token still works.
-    let token = RenewalToken::parse(&t1).unwrap();
-    identity::redeem(&e.store, &e.ca, &token, &csr_of(&n1), now())
-        .await
-        .unwrap();
     e.store.shutdown().await.unwrap();
 }
