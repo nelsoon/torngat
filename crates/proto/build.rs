@@ -14,6 +14,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // They carry a join token's secret.
             "torngat.control.v1.JoinRequest",
             "torngat.control.v1.TpmJoinRequest",
+            // The credential challenge and what the TPM recovered from it.
+            "torngat.control.v1.TpmChallenge",
+            "torngat.control.v1.TpmJoinAnswer",
         ])
         .compile_protos(&["proto/control.proto"], &["proto"])?;
     // Last: it replaces what the step above wrote for the imported file.
