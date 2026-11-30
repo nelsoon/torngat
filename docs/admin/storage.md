@@ -33,8 +33,11 @@ A disk is not used just because it is attached:
 ## Build an image with ZFS
 
 ```sh
-sudo image/build.sh --zfs --torngatd target/release/torngatd --authorized-keys ~/.ssh/id_ed25519.pub
+sudo image/build.sh --dev --zfs --torngatd target/release/torngatd --authorized-keys ~/.ssh/id_ed25519.pub
 ```
+
+This is a lab image, signed with development keys. A release build takes the release keys instead: see
+[release signing keys](changes.md#release-signing-keys).
 
 It downloads the ZFS source from Debian, compiles it for the image's kernel, and signs the modules with
 the image key; with Secure Boot the kernel loads no others. It takes a few minutes more.

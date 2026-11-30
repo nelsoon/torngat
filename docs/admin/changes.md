@@ -23,8 +23,35 @@ For **no** and **may not**:
 A TPM that was cleared or replaced, or a disk moved to another machine, also loses the node's identity: join
 it again, under a new name. On a controller, [restore](backup.md) a backup.
 
-Keep the signing keys (`image/keys`) safe and backed up. Who has them can make an image that unlocks every
+Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
+
+## Release signing keys
+
+Release images are signed with the image signing key and the PCR policy key of the release; development
+(`--dev`) images with keys of their own, which never sign a release (see
+[Signing keys](../../image/README.md#signing-keys)).
+
+For now both release keys are secrets of a GitHub environment that only the release workflow can use:
+it is to run on protected version tags, and each run waits for the owner's approval. The owner holds
+the keys. Before 1.0 this is to be replaced by a key service that signs but never hands out the key.
+
+The release workflow (#98) does not exist yet. It must:
+
+- receive each secret in an environment value of the one step that needs it (that step does hold the
+  key in its environment);
+- in that step, write it to a file in a private directory (mode 700) made there, and pass only the
+  directory's path on, as `image/build.sh --keys DIR`: never the key in an argument or in the
+  environment of another step;
+- remove the directory afterwards;
+- never interpolate `${{ secrets.* }}` into the text of a `run:` step.
+
+The keys are never in the repository or on a developer's machine.
+
+A release build without both keys stops; it never makes a key. Keys with a passphrase are not
+supported. Lab nodes run development images and
+enroll the development key: they do not boot a release image, and release nodes do not boot a
+development one.
 
 ## Retire a node
 
