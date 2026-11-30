@@ -64,6 +64,7 @@ to the owner. The work itself goes to a subagent on a lower model, defined in `.
   before it tells the owner something is done.
 - The simplify pass is done by the agent that wrote the change (`implementer` or `senior`), and
   its report says so in a `Simplify:` section; the orchestrator sends back a report without it.
+  `.claude/hooks/simplify-gate.sh` enforces that the section exists (not that the pass was good).
 - `.claude/hooks/agent-model.sh` refuses a subagent on the session's own model (a fork, an agent
   type without a model, `model: fable`). Do not work around it.
 - `.claude/hooks/push-guard.sh` refuses force, delete, tag and main pushes; do not work around it.
