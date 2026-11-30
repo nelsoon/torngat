@@ -122,11 +122,6 @@ put_back() { guest "torngat-install-extension /var/tmp/ours.raw" >"$work/out" 2>
 platform_keys() { guest "awk '\$8 == \"keyring\" && \$9 == \".platform:\" { print \$10 }' /proc/keys"; }
 pcr() { guest cat "/sys/class/tpm/tpm0/pcr-sha256/$1"; }
 warned() { guest "journalctl -b -u systemd-sysext -o cat" | grep -qF "$1"; }
-esp_dir() { # the directory next to the UKI where the boot loader looks for extensions
-  esp=$(/usr/sbin/sfdisk -J "$work/node/disk.raw" | jq '.partitiontable.partitions[0].start * 512')
-  uki=$(mdir -b -i "$work/node/disk.raw@@$esp" ::/EFI/Linux | grep -m1 '\.efi$')
-  echo "$uki.extra.d"
-}
 
 start node "$work/setup.fd"
 expect_up "first boot"
@@ -239,7 +234,9 @@ guest "chattr -i $mok && rm $mok"
 shut_down
 echo "ok: without MokIgnoreDB, unlocks by itself, B not merged at boot, MokIgnoreDB set again"
 
-xd=$(esp_dir)
+# The directory next to the UKI where the boot loader looks for extensions.
+esp=$(/usr/sbin/sfdisk -J "$work/node/disk.raw" | jq '.partitiontable.partitions[0].start * 512')
+xd=$(mdir -b -i "$work/node/disk.raw@@$esp" ::/EFI/Linux | grep -m1 '\.efi$').extra.d
 mmd -i "$work/node/disk.raw@@$esp" "$xd"
 for c in sysext confext; do mcopy -i "$work/node/disk.raw@@$esp" "$work/probe.$c.raw" "$xd/probe.$c.raw"; done
 REUSE=1 start node "$work/setup.fd"

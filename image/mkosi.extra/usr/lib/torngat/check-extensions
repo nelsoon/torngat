@@ -55,7 +55,7 @@ check() { # IMAGE
   dd if="$img" of="$t/part" bs=512 skip="$ss" count="$sn" status=none
   json=$(tr -d '\0' <"$t/part")
   [[ $json =~ ^\{\"rootHash\":\"([0-9a-f]{64})\",\"certificateFingerprint\":\"[0-9a-f]{64}\",\"signature\":\"([A-Za-z0-9+/]+={0,2})\"\}$ ]] &&
-    [ "$(tr -d '\0' <"$t/part" | wc -c)" = "${#json}" ] && head -c "${#json}" "$t/part" | cmp -s - <(printf %s "$json") ||
+    cmp -s "$t/part" <(printf %s "$json"; head -c $((sn * 512 - ${#json})) /dev/zero) ||
     refuse "$img: unexpected signature partition"
   root=${BASH_REMATCH[1]}
   printf %s "$root" >"$t/root"
