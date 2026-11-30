@@ -1542,6 +1542,7 @@ async fn node_status_shows_the_certificate_from_the_identity() {
         issue_time: now - time::Duration::days(340),
         not_after: now + time::Duration::days(25),
         ek_sha256: None,
+        renewal_token: None,
     };
     e.store
         .put(
@@ -1590,5 +1591,132 @@ async fn node_status_shows_the_certificate_from_the_identity() {
         !renewed.certificate_status(now, None).warning,
         "only for what it holds"
     );
+    e.store.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn renewal_tokens_are_made_for_enrolled_nodes_only_and_shown_once() {
+    let e = env().await;
+    const T: &str = "/v1/platform/nodes/n1:renewalToken";
+    let ikey = torngat_store::Key::new("platform", ["nodeidentities", "n1"]).unwrap();
+    let stored = |v: &torngat_store::Versioned| -> torngat_pki::NodeIdentity {
+        serde_json::from_slice(&v.value).unwrap()
+    };
+    // Admin only, as join tokens.
+    let (s, _) = call(&e.app, "POST", T, Some(json!({})), false).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+
+    // No such node.
+    let (s, v) = call(&e.app, "POST", T, Some(json!({})), true).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
+    // A node without an identity (removed, or never enrolled).
+    add_node(&e.store, "n1").await;
+    let (s, v) = call(&e.app, "POST", T, Some(json!({})), true).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["error"]["status"], "FAILED_PRECONDITION", "{v}");
+    assert!(v.to_string().contains("no identity"), "{v}");
+
+    let now = time::OffsetDateTime::now_utc();
+    let ident = torngat_pki::NodeIdentity {
+        spki_sha256: "00".repeat(32),
+        key_storage: torngat_pki::KeyStorage::File,
+        issue_time: now - time::Duration::days(400),
+        not_after: now - time::Duration::days(35),
+        ek_sha256: None,
+        renewal_token: None,
+    };
+    e.store
+        .put(
+            ikey.clone(),
+            serde_json::to_vec(&ident).unwrap(),
+            torngat_store::Precondition::Absent,
+        )
+        .await
+        .unwrap();
+
+    // Validation, and only this custom method.
+    for bad in [
+        json!({"ttl_seconds": 1}),
+        json!({"ttl_seconds": 99_999_999}),
+        json!({"node": "n2"}),
+    ] {
+        let (s, v) = call(&e.app, "POST", T, Some(bad.clone()), true).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{bad} -> {v}");
+    }
+    for uri in [
+        "/v1/platform/nodes/n1",
+        "/v1/platform/nodes/n1:other",
+        "/v1/platform/nodes/n1:renewalTokens",
+    ] {
+        let (s, v) = call(&e.app, "POST", uri, Some(json!({})), true).await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "{uri} -> {v}");
+    }
+    let (s, v) = call(
+        &e.app,
+        "POST",
+        "/v1/platform/nodes/N1:renewalToken",
+        Some(json!({})),
+        true,
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert!(
+        e.store.get(&ikey).await.unwrap().map(|v| stored(&v)) == Some(ident.clone()),
+        "nothing changed"
+    );
+
+    // Made: the token once, its hash only in the node's identity, the rest of it unchanged.
+    let (s, t) = call(&e.app, "POST", T, Some(json!({"ttl_seconds": 3600})), true).await;
+    assert_eq!(s, StatusCode::OK, "{t}");
+    assert_eq!(t["node"], "n1");
+    let text = t["token"].as_str().unwrap();
+    let token = torngat_pki::RenewalToken::parse(text).unwrap();
+    assert_eq!(token.node().as_str(), "n1");
+    let secret = torngat_pki::hex(token.secret());
+    let v = e.store.get(&ikey).await.unwrap().unwrap();
+    assert!(!String::from_utf8_lossy(&v.value).contains(&secret));
+    let first = stored(&v);
+    let rec = first.renewal_token.clone().unwrap();
+    assert!(rec.admits(token.secret(), now));
+    assert_eq!(rec.expire_time - rec.create_time, time::Duration::hours(1));
+    assert_eq!(
+        torngat_pki::NodeIdentity {
+            renewal_token: None,
+            ..first
+        },
+        ident,
+        "the identity is otherwise unchanged"
+    );
+    // Never shown again.
+    let (_, g) = call(&e.app, "GET", "/v1/platform/nodes/n1", None, true).await;
+    assert!(!g.to_string().contains(&secret), "{g}");
+    assert!(!g.to_string().contains(&rec.secret_sha256), "{g}");
+
+    // A new one replaces it: the first no longer works.
+    let (s, t2) = call(&e.app, "POST", T, Some(json!({})), true).await;
+    assert_eq!(s, StatusCode::OK, "{t2}");
+    let second = torngat_pki::RenewalToken::parse(t2["token"].as_str().unwrap()).unwrap();
+    let rec2 = stored(&e.store.get(&ikey).await.unwrap().unwrap())
+        .renewal_token
+        .unwrap();
+    assert!(rec2.admits(second.secret(), now));
+    assert!(!rec2.admits(token.secret(), now));
+    assert_eq!(
+        rec2.expire_time - rec2.create_time,
+        time::Duration::seconds(torngat_api::join::DEFAULT_TTL_SECONDS as i64)
+    );
+
+    // Being removed: refused.
+    edit(&e.store, &["nodes", "n1"], "platform", |v| {
+        v["status"]["phase"] = json!("decommissioned");
+    })
+    .await;
+    let (s, v) = call(&e.app, "POST", T, Some(json!({})), true).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert!(v.to_string().contains("being removed"), "{v}");
+    let rec3 = stored(&e.store.get(&ikey).await.unwrap().unwrap())
+        .renewal_token
+        .unwrap();
+    assert_eq!(rec3, rec2, "not replaced");
     e.store.shutdown().await.unwrap();
 }
