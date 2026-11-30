@@ -1,0 +1,160 @@
+//! Expired node certificates are refused on the controller's clock, also on a resumed TLS session
+//! (which carries the certificate of the session it resumes, never checked again by TLS) and on
+//! streams opened before the certificate expired.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod common;
+
+use std::time::Duration;
+
+use common::{env, node_cfg_valid};
+use time::OffsetDateTime;
+use torngat_agent::Connector;
+use torngat_pki::Validity;
+use torngat_proto::v1::HeartbeatRequest;
+
+/// A certificate valid from now for `secs` seconds (X.509 times have whole seconds).
+fn short(secs: i64) -> Validity {
+    Validity::starting(OffsetDateTime::now_utc(), time::Duration::seconds(secs))
+}
+
+async fn heartbeat(c: &Connector) -> Result<tonic::Code, String> {
+    let mut client = c.connect().await.map_err(|e| e.to_string())?;
+    Ok(match client.heartbeat(HeartbeatRequest {}).await {
+        Ok(_) => tonic::Code::Ok,
+        Err(s) => s.code(),
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_expired_certificate_is_refused_after_tls_resumption() {
+    let e = env(Vec::new(), false).await;
+    let cfg = node_cfg_valid(&e, "n1", "active", short(3)).await;
+    // One connector: the second connection resumes the first one's TLS session.
+    let c = Connector::new(&cfg).unwrap();
+    assert_eq!(heartbeat(&c).await, Ok(tonic::Code::Ok));
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    // A full handshake refuses the expired certificate (in TLS 1.3 the client may only learn it
+    // on its first request)...
+    let fresh = Connector::new(&cfg).unwrap();
+    let r = heartbeat(&fresh).await;
+    // Refused by TLS, not by the controller's check below.
+    assert!(
+        !matches!(r, Ok(tonic::Code::Ok | tonic::Code::Unauthenticated)),
+        "full handshake must fail: {r:?}"
+    );
+    // ...and a resumed one, which TLS does not check again, is refused by the controller.
+    assert_eq!(heartbeat(&c).await, Ok(tonic::Code::Unauthenticated));
+    e.store.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stream_ends_once_its_certificate_expires() {
+    let e = env(Vec::new(), false).await;
+    let cfg = node_cfg_valid(&e, "n1", "active", short(3)).await;
+    let mut client = torngat_agent::connect(&cfg).await.unwrap();
+    let (_answers, rx) = tokio::sync::mpsc::channel(1);
+    let mut requests = client
+        .requests(tokio_stream::wrappers::ReceiverStream::new(rx))
+        .await
+        .unwrap()
+        .into_inner();
+    // The re-check runs every 5 seconds.
+    let end = tokio::time::timeout(Duration::from_secs(15), requests.message())
+        .await
+        .expect("the stream must end");
+    let status = end.expect_err("ends with an error");
+    assert_eq!(status.code(), tonic::Code::Unauthenticated, "{status}");
+    e.store.shutdown().await.unwrap();
+}
+
+fn csr_of(cfg: &torngat_agent::AgentConfig) -> Vec<u8> {
+    let torngat_agent::NodeKey::File(pem) = &cfg.key else {
+        unreachable!()
+    };
+    let key = torngat_pki::ca::parse_node_key(std::str::from_utf8(pem).unwrap()).unwrap();
+    torngat_pki::ca::node_csr(&key).unwrap()
+}
+
+fn leaf(cfg: &torngat_agent::AgentConfig) -> Vec<u8> {
+    torngat_pki::pem_certs(&cfg.cert_pem).unwrap().remove(0)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_controller_node_re_signs_its_expired_certificate_for_its_key_only() {
+    use torngat_controller::identity::{ResignError, resign_expired};
+    let e = env(Vec::new(), false).await;
+    let now = OffsetDateTime::now_utc();
+    let day = time::Duration::days(1);
+    let past = Validity {
+        not_before: now - day * 2,
+        not_after: now - day,
+    };
+    let mut cfg = node_cfg_valid(&e, "n1", "active", past).await;
+    let n1 = common::n("n1");
+    // Still valid: nothing to do.
+    let valid = node_cfg_valid(&e, "n2", "active", short(3600)).await;
+    let r = resign_expired(
+        &e.store,
+        &e.ca,
+        &common::n("n2"),
+        &leaf(&valid),
+        &csr_of(&valid),
+        now,
+    )
+    .await;
+    assert!(r.unwrap().is_none());
+
+    // Another key is refused, and the identity is left as it was.
+    let before = e.identity("n1").await;
+    let other = node_cfg_valid(&e, "n3", "active", short(3600)).await;
+    let r = resign_expired(&e.store, &e.ca, &n1, &leaf(&cfg), &csr_of(&other), now).await;
+    assert!(matches!(r, Err(ResignError::OtherKey)), "{r:?}");
+    assert_eq!(e.identity("n1").await, before);
+    // A name that is not enrolled is refused.
+    let r = resign_expired(
+        &e.store,
+        &e.ca,
+        &common::n("n9"),
+        &leaf(&cfg),
+        &csr_of(&cfg),
+        now,
+    )
+    .await;
+    assert!(matches!(r, Err(ResignError::NotEnrolled)), "{r:?}");
+
+    // The expired certificate is refused by the controller...
+    assert!(
+        torngat_agent::connect(&cfg)
+            .await
+            .unwrap()
+            .heartbeat(HeartbeatRequest {})
+            .await
+            .is_err()
+    );
+    // ...and its node gets a new one for the same key.
+    let issued = resign_expired(&e.store, &e.ca, &n1, &leaf(&cfg), &csr_of(&cfg), now)
+        .await
+        .unwrap()
+        .expect("re-signed");
+    assert!(Validity::of(&issued.cert_der).unwrap().contains(now));
+    assert_eq!(
+        torngat_pki::spki_sha256(&issued.cert_der).unwrap(),
+        before.spki_sha256
+    );
+    let after = e.identity("n1").await;
+    assert_eq!(after.not_after, issued.not_after);
+    assert_eq!(
+        after.issue_time, before.issue_time,
+        "enrollment time is kept"
+    );
+    cfg.cert_pem = issued.chain_pem.into_bytes();
+    torngat_agent::connect(&cfg)
+        .await
+        .unwrap()
+        .heartbeat(HeartbeatRequest {})
+        .await
+        .unwrap();
+    e.store.shutdown().await.unwrap();
+}

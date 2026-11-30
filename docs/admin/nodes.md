@@ -134,8 +134,25 @@ DELETE /v1/platform/nodes/<name>
 - Restoring a backup made before the removal brings its identity back: remove it again.
 - A lost node (dead, its pools and instances cannot be emptied) cannot be removed yet.
 
+## Certificates
+
+Each node has a certificate for its key (`identity/node.pem`), and the controller one of its own for its endpoints
+(`pki/controller.pem`, for `pki/controller.key`). They last one year.
+
+- The controller renews its own certificate, for the same key, once two thirds of its lifetime have passed (about
+  four months before it expires): when `torngatd run` starts, then every hour while it runs. Nodes see the new one
+  at their next connection; connections already open go on, and nothing restarts. The log says `controller
+  certificate renewed`. One that has already expired (a controller switched off for a long time) is renewed when it
+  starts again.
+- On the controller's machine, the node's own certificate is signed again at start when it has expired, for the key
+  that node is enrolled with (the log says `expired node certificate re-signed`).
+- The controller refuses a node certificate that is expired or not valid yet, on its own clock, at every call, also
+  on connections opened before it expired: the node can no longer connect, and its open connections end within
+  5 seconds. Keep the controller's clock right (NTP).
+
 ## Not there yet
 
 - Removing a lost node: one whose pools, volumes and instances cannot be emptied.
-- Renewing node certificates: they last one year.
+- Renewing the certificates of other nodes, and a way back for a node whose certificate expired: until then they last
+  one year from the join, then the node must join again (remove it, then join with a new token).
 - More than one controller. [Back it up](backup.md), or expect to lose the cluster with it.

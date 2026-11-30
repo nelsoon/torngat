@@ -108,8 +108,7 @@ async fn env() -> Env {
         ctl.clone(),
         listener,
         TlsConfig {
-            cert_pem: cert,
-            key_pem: key,
+            cert: std::sync::Arc::new(torngat_controller::CertSlot::from_pem(&cert, &key).unwrap()),
             client_ca_pem: pki.ca_pem(),
         },
     ));

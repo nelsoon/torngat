@@ -35,6 +35,7 @@ use torngat_api::Name;
 use torngat_pki::{Ca, JoinToken, TpmPolicy};
 
 mod backup;
+mod certs;
 mod node_key;
 use node_key::{DEFAULT_TCTI, KeyConfig, TpmMode};
 
@@ -293,12 +294,16 @@ fn host_port(host: &str, port: u16) -> Res<String> {
     Ok(format!("{host}:{port}"))
 }
 
-/// Writes a 0600 file, replacing any previous one atomically (temp file + rename).
+/// Writes a 0600 file, replacing any previous one atomically (temp file + rename), and durably
+/// (the directory is synced after the rename).
 pub(crate) fn replace_private(path: &Path, data: &[u8]) -> Res<()> {
     let tmp = path.with_extension("tmp");
     let _ = std::fs::remove_file(&tmp);
     write_private(&tmp, data)?;
     std::fs::rename(&tmp, path)?;
+    if let Some(dir) = path.parent() {
+        std::fs::File::open(dir)?.sync_all()?;
+    }
     Ok(())
 }
 
@@ -683,7 +688,7 @@ async fn run(
         (Role::Agent, Some(c)) => format!("https://{c}"),
         (Role::Agent, None) => return Err("node.json: missing controller address".into()),
     };
-    let agent_cfg = torngat_agent::AgentConfig {
+    let mut agent_cfg = torngat_agent::AgentConfig {
         controller_url,
         controller_name: torngat_pki::CONTROLLER_NAME.into(),
         ca_pem: read(ident.join("ca.pem"))?,
@@ -725,9 +730,19 @@ async fn run(
         data: data.clone(),
         name: cfg.name.clone(),
     });
+    // Renewed first if due, or expired (as is this node's own certificate): the CA is here.
+    let ctl_cert = certs::ControllerCert::load(&pki, &ca, time::OffsetDateTime::now_utc())?;
+    let slot = Arc::new(torngat_controller::CertSlot::from_pem(
+        &ctl_cert.chain_pem,
+        ctl_cert.key_pem.as_bytes(),
+    )?);
+    match certs::node_cert(&store, &ca, &cfg.name, &ident, &agent_cfg).await {
+        Ok(c) => agent_cfg.cert_pem = c,
+        // The API and the other nodes need not wait for this one.
+        Err(e) => tracing::error!(error = %e, "cannot re-sign this node's expired certificate"),
+    }
     let tls = torngat_controller::TlsConfig {
-        cert_pem: read(pki.join("controller.pem"))?,
-        key_pem: read(pki.join("controller.key"))?,
+        cert: slot.clone(),
         client_ca_pem: ca.cert_pem().as_bytes().to_vec(),
     };
     let control_l = tokio::net::TcpListener::bind(control).await?;
@@ -740,9 +755,9 @@ async fn run(
     let joiner = tokio::spawn(torngat_controller::serve_join(
         torngat_controller::JoinService::new(store.clone(), ca.clone(), anchors),
         join_l,
-        tls.cert_pem.clone(),
-        tls.key_pem.clone(),
+        slot.clone(),
     ));
+    let renewer = tokio::spawn(certs::keep_renewed(pki.clone(), ca.clone(), ctl_cert, slot));
     let links = ctl.links.clone();
     let scheduler = tokio::spawn(ctl.run_scheduler(Duration::from_millis(500)));
     let agent = tokio::spawn(agent(agent_cfg, runtime, driver));
@@ -772,6 +787,7 @@ async fn run(
         r = controller => Err(format!("controller stopped: {r:?}").into()),
         r = joiner => Err(format!("join endpoint stopped: {r:?}").into()),
         r = scheduler => Err(format!("scheduler stopped: {r:?}").into()),
+        r = renewer => Err(format!("controller certificate renewal stopped: {r:?}").into()),
         r = agent => Err(format!("agent stopped: {r:?}").into()),
         _ = tokio::signal::ctrl_c() => {
             tracing::info!("shutting down");

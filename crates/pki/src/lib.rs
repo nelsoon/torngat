@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 
-pub use ca::{Ca, Issued};
+pub use ca::{Ca, Issued, LEAF_LIFETIME, Validity, renew_due};
 pub use token::{CaHash, JoinToken, JoinTokenRecord};
 
 /// DNS name the controller's certificate is issued for.
