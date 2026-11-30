@@ -110,6 +110,11 @@ impl Validity {
         })
     }
 
+    /// From when a certificate valid for this is renewed: two thirds of its lifetime.
+    pub fn renew_time(&self) -> OffsetDateTime {
+        self.not_before + (self.not_after - self.not_before) * 2 / 3
+    }
+
     /// Whether `now` is within the validity.
     pub fn contains(&self, now: OffsetDateTime) -> bool {
         self.not_before <= now && now <= self.not_after
@@ -119,7 +124,7 @@ impl Validity {
 /// Whether a certificate valid for `v` should be renewed at `now`: once two thirds of its
 /// lifetime have passed (also once it has expired).
 pub fn renew_due(v: &Validity, now: OffsetDateTime) -> bool {
-    now >= v.not_before + (v.not_after - v.not_before) * 2 / 3
+    now >= v.renew_time()
 }
 
 fn validity(p: &mut CertificateParams, v: Validity) -> OffsetDateTime {

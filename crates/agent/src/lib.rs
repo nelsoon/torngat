@@ -396,16 +396,16 @@ fn renewed_cert(cfg: &AgentConfig) -> Option<AgentConfig> {
     }
 }
 
+/// The first certificate (DER) in `pem`.
+fn first_cert(pem: &[u8]) -> Option<Vec<u8>> {
+    torngat_pki::pem_certs(pem).ok()?.into_iter().next()
+}
+
 /// Whether `pem` holds a certificate (first) this node can use: for `cfg`'s key, with the name of
 /// its current certificate, signed by its CA (`cfg.ca_pem`). For a certificate read from disk and
 /// for one the controller renewed alike.
 fn usable(cfg: &AgentConfig, pem: &[u8]) -> Result<(), String> {
-    let first = |pem: &[u8]| {
-        torngat_pki::pem_certs(pem)
-            .ok()
-            .and_then(|c| c.into_iter().next())
-            .ok_or("no certificate")
-    };
+    let first = |pem: &[u8]| first_cert(pem).ok_or("no certificate");
     let new = first(pem)?;
     let current = first(&cfg.cert_pem)?;
     let ca = first(&cfg.ca_pem)?;
@@ -455,8 +455,7 @@ pub const RENEW_RETRY_MAX: Duration = Duration::from_secs(3600);
 /// How long from `now` until a certificate valid for `v` is due for renewal (zero once due), at
 /// most an hour, so that a clock that jumps is noticed.
 fn renewal_wait(v: &torngat_pki::Validity, now: time::OffsetDateTime) -> Duration {
-    let due = v.not_before + (v.not_after - v.not_before) * 2 / 3;
-    Duration::try_from(due - now)
+    Duration::try_from(v.renew_time() - now)
         .unwrap_or(Duration::ZERO)
         .min(Duration::from_secs(3600))
 }
@@ -496,10 +495,7 @@ async fn keep_certificate_renewed(mut client: ControlClient<Channel>, cfg: Agent
     let mut current = cfg.cert_pem.clone();
     let mut retry = RENEW_RETRY_MIN;
     loop {
-        let validity = torngat_pki::pem_certs(&current)
-            .ok()
-            .and_then(|c| c.into_iter().next())
-            .and_then(|leaf| torngat_pki::Validity::of(&leaf).ok());
+        let validity = first_cert(&current).and_then(|leaf| torngat_pki::Validity::of(&leaf).ok());
         let Some(validity) = validity else {
             tracing::error!("the node certificate in use cannot be read: not renewed");
             return;
