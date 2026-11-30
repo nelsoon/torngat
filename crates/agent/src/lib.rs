@@ -1088,6 +1088,15 @@ mod tests {
                 "another node",
                 chain(&csr, &torngat_api::Name::new("n2").unwrap()),
             ),
+            (
+                "another CA",
+                torngat_pki::Ca::generate()
+                    .unwrap()
+                    .sign_node_csr(&csr, &n1)
+                    .unwrap()
+                    .chain_pem
+                    .into_bytes(),
+            ),
         ] {
             std::fs::write(&path, &bad).unwrap();
             assert!(renewed_cert(&cfg).is_none(), "{what}");
@@ -1099,6 +1108,23 @@ mod tests {
         assert_eq!(next.cert_pem, second);
         assert_eq!(next.cert_path, cfg.cert_path);
         assert_eq!(next.controller_url, cfg.controller_url);
+    }
+
+    #[test]
+    fn renewal_waits_for_two_thirds_of_the_lifetime() {
+        let at = |s| time::OffsetDateTime::from_unix_timestamp(s).unwrap();
+        let v = torngat_pki::Validity {
+            not_before: at(0),
+            not_after: at(3_000_000),
+        };
+        // Due at 2,000,000 s; waits are at most an hour.
+        assert_eq!(renewal_wait(&v, at(0)), Duration::from_secs(3600));
+        assert_eq!(
+            renewal_wait(&v, at(1_999_000)),
+            Duration::from_secs(1000)
+        );
+        assert_eq!(renewal_wait(&v, at(2_000_000)), Duration::ZERO);
+        assert_eq!(renewal_wait(&v, at(4_000_000)), Duration::ZERO, "expired");
     }
 
     #[test]
