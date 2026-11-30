@@ -104,7 +104,7 @@ torngat --project acme/web image import mine --url https://cloud.example/mine.ra
 torngat --project acme/web image list
 ```
 
-- `image` works on the images of the project (`--project`), or on the platform's with `--platform`.
+- `image` works on the images of the project (`--project`), or on the platform's with `--platform`. With `--platform` the project (the flag or `TORNGAT_PROJECT`) is not used.
 - `import` (also `create`) takes the `https://` URL, the checksum (`--sha256` or `--sha512`, lowercase hex) and the
   volume type that keeps the image. The command checks them as the API does before it sends anything.
 - `list` shows the phase (`pending`, `importing`, `ready`, `failed`, `deleting`), the format and the size of the disk.
@@ -117,7 +117,7 @@ See [storage](storage.md#images).
 ## Networks
 
 `network` works on the networks of the project (`--project`) by default. `--kind host` and `--kind provider` work on
-the platform's host networks and provider networks.
+the platform's host networks and provider networks. With either, the project (the flag or `TORNGAT_PROJECT`) is not used.
 
 ```sh
 torngat network --kind host create n1-provider --node n1 --uplink eno2 --vlan 100 \

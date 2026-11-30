@@ -212,6 +212,7 @@ async fn cli_against_the_api() {
     assert_eq!(o.code, 1);
     assert!(o.stderr.contains("loopback"), "{}", o.stderr);
 }
+
 #[tokio::test(flavor = "multi_thread")]
 async fn images_and_networks_against_the_api() {
     let e = Env::new().await;
