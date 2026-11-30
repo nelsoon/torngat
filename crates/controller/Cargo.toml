@@ -51,7 +51,7 @@ rcgen = "0.14"
 tempfile = "3.4"
 tokio = { version = "1.35", features = ["rt-multi-thread", "macros", "test-util"] }
 torngat-agent = { path = "../agent" }
-torngat-apiserver = { path = "../apiserver" }
+torngat-apiserver = { path = "../apiserver", features = ["test-util"] }
 torngat-store = { path = "../store", features = ["test-util"] }
 torngat-uploads = { path = "../uploads" }
 serde_json.workspace = true
