@@ -1687,7 +1687,17 @@ async fn renewal_tokens_are_made_for_enrolled_nodes_only_and_shown_once() {
         ident,
         "the identity is otherwise unchanged"
     );
-    // Never shown again.
+    // Never cached, never shown again.
+    let req = Request::builder()
+        .method("POST")
+        .uri(T)
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .header("content-type", "application/json")
+        .body(Body::from("{}"))
+        .unwrap();
+    let resp = e.app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()["cache-control"], "no-store");
     let (_, g) = call(&e.app, "GET", "/v1/platform/nodes/n1", None, true).await;
     assert!(!g.to_string().contains(&secret), "{g}");
     assert!(!g.to_string().contains(&rec.secret_sha256), "{g}");
