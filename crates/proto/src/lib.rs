@@ -54,6 +54,16 @@ pub mod v1 {
         }
     }
 
+    impl std::fmt::Debug for RenewWithTokenRequest {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("RenewWithTokenRequest")
+                .field("api_version", &self.api_version)
+                .field("token", &"<redacted>")
+                .field("csr_der", &self.csr_der.len())
+                .finish()
+        }
+    }
+
     impl std::fmt::Debug for TpmChallenge {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.debug_struct("TpmChallenge")
@@ -84,7 +94,7 @@ pub mod storage {
 
 #[cfg(test)]
 mod tests {
-    use super::v1::{JoinRequest, TpmChallenge, TpmJoinAnswer, TpmJoinRequest};
+    use super::v1::{JoinRequest, RenewWithTokenRequest, TpmChallenge, TpmJoinAnswer, TpmJoinRequest};
 
     const SECRET: [u8; 32] = [0xa5; 32];
 
@@ -118,6 +128,19 @@ mod tests {
             // Still useful for debugging.
             assert!(d.contains("0123456789abcdef") && d.contains("n1"), "{d}");
         }
+    }
+
+    #[test]
+    fn renewal_requests_never_show_the_token() {
+        let secret = "a5".repeat(32);
+        let r = RenewWithTokenRequest {
+            api_version: "v1alpha1".into(),
+            token: format!("torngatr1.n1.{secret}"),
+            csr_der: vec![1, 2, 3],
+        };
+        let d = format!("{r:?}");
+        assert!(!d.contains(&secret) && !d.contains("torngatr1"), "{d}");
+        assert!(d.contains("v1alpha1") && d.contains("csr_der: 3"), "{d}");
     }
 
     #[test]
