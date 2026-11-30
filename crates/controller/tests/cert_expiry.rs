@@ -70,6 +70,8 @@ async fn a_stream_ends_once_its_certificate_expires() {
 }
 
 fn csr_of(cfg: &torngat_agent::AgentConfig) -> Vec<u8> {
+    // Other kinds exist only with the `tpm` feature.
+    #[allow(irrefutable_let_patterns)]
     let torngat_agent::NodeKey::File(pem) = &cfg.key else {
         unreachable!()
     };

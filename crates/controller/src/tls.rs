@@ -4,7 +4,8 @@
 //! - [`CertSlot`]: the certificate chain and key that handshakes present. [`CertSlot::replace`]
 //!   takes effect for the next handshake; open connections keep theirs.
 //! - [`incoming`]: accepts TCP connections and runs each handshake in a task of its own, at most
-//!   [`Handshakes::max`] at once (more connections are closed at once) and each within
+//!   [`Handshakes::max`] at once, counting the connections tonic has not taken yet (more
+//!   connections are closed at once), and each within
 //!   [`Handshakes::timeout`], so that slow or silent clients cannot hold back the others. tonic
 //!   gets the TLS streams; their peer certificates reach `Request::peer_certs` as with tonic's own
 //!   TLS.
@@ -143,7 +144,12 @@ pub fn incoming(
     let (tx, rx) = tokio::sync::mpsc::channel(limits.max.max(1));
     tokio::spawn(async move {
         loop {
-            let (tcp, peer) = match listener.accept().await {
+            let accepted = tokio::select! {
+                a = listener.accept() => a,
+                // tonic has gone: stop accepting.
+                () = tx.closed() => return,
+            };
+            let (tcp, peer) = match accepted {
                 Ok(c) => c,
                 Err(e) => {
                     // Such as too many open files: wait instead of spinning.
@@ -152,9 +158,6 @@ pub fn incoming(
                     continue;
                 }
             };
-            if tx.is_closed() {
-                return;
-            }
             // Too many handshakes at once: shed this one.
             let Ok(permit) = permits.clone().try_acquire_owned() else {
                 tracing::debug!(%peer, "too many TLS handshakes in progress: connection dropped");
@@ -163,8 +166,9 @@ pub fn incoming(
             let acceptor = acceptor.clone();
             let tx = tx.clone();
             tokio::spawn(async move {
+                // Held until tonic has the connection, so that those it has not taken yet count too.
+                let _permit = permit;
                 let tls = tokio::time::timeout(limits.timeout, acceptor.accept(tcp)).await;
-                drop(permit);
                 match tls {
                     Ok(Ok(s)) => {
                         let _ = tx.send(Ok(s)).await;
@@ -217,6 +221,29 @@ mod tests {
             tokio::time::timeout(within, c.read(&mut b)).await,
             Ok(Ok(0) | Err(_))
         )
+    }
+
+    #[tokio::test]
+    async fn the_listener_closes_once_the_server_has_gone() {
+        let ca = torngat_pki::Ca::generate().unwrap();
+        let c = ca.issue_controller().unwrap();
+        let slot = Arc::new(
+            CertSlot::from_pem(c.chain_pem.as_bytes(), c.key_pem.unwrap().as_bytes()).unwrap(),
+        );
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let limits = Handshakes {
+            max: 4,
+            timeout: Duration::from_secs(1),
+        };
+        drop(incoming(l, server_config(slot, None).unwrap(), limits));
+        // Without connecting (which would wake an accept loop that only looks after accepting):
+        // the port is free again once the listener is closed.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while TcpListener::bind(addr).await.is_err() {
+            assert!(tokio::time::Instant::now() < deadline, "still listening");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     #[tokio::test]
