@@ -299,7 +299,7 @@ pub struct Renewed {
     /// When it expires.
     pub not_after: time::OffsetDateTime,
     /// False if the certificate file already held one that expires as late or later, which is
-    /// kept ([`crate::replace_certificate`]).
+    /// kept ([`crate::replace_certificate_apart`]).
     pub written: bool,
 }
 
@@ -308,7 +308,7 @@ pub struct Renewed {
 /// endpoint needs no client certificate. Trusts only the node's CA (`cfg.ca_pem`). The answer is
 /// used only if the agent would use it ([`crate::usable`]: this node's key and name, signed by its
 /// CA, valid now, expiring later than the current one, which may have expired), and is written to
-/// `cfg.cert_path` ([`crate::replace_certificate`]). A running agent takes it from there at its
+/// `cfg.cert_path` ([`crate::replace_certificate_apart`]). A running agent takes it from there at its
 /// next connection.
 pub async fn renew_with_token(
     addr: &str,
@@ -342,7 +342,8 @@ pub async fn renew_with_token(
     let not_after = crate::validity_of(chain.as_bytes())
         .ok_or(JoinError::BadCertificate)?
         .not_after;
-    let written = crate::replace_certificate(path, chain.as_bytes())
+    // Another process than the running agent: a temp file of its own.
+    let written = crate::replace_certificate_apart(path, chain.as_bytes())
         .map_err(|e| JoinError::Unusable(format!("{}: {e}", path.display())))?;
     Ok(Renewed { not_after, written })
 }
