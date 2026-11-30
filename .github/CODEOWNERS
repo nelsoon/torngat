@@ -13,4 +13,5 @@
 /crates/attest/         @nelsoon
 /crates/*/tests/        @nelsoon
 /docs/SECURITY-NOTES.md @nelsoon
+/image/release/         @nelsoon
 /api/                   @nelsoon

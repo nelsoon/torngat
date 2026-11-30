@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Builds the Torngat host image (and the platform extension it ships with). Needs root (mkosi),
 # mkosi 25 or later, systemd-repart 257 or later,
-# systemd-ukify, sbsigntool, efitools, binutils, mtools, fdisk and jq.
+# systemd-ukify, erofs-utils, sbsigntool, efitools, binutils, mtools, fdisk and jq (and xz-utils with
+# --zfs).
 #
 #   sudo image/build.sh --torngatd PATH [--version V] [--authorized-keys FILE] [--zfs] [--dev]
 #                       [--keys DIR]
@@ -23,7 +24,12 @@
 # development pairs when both files of a pair are missing. A development certificate has
 # OU=development in its subject: a --dev build needs it, a release build refuses a certificate whose
 # subject mentions development at all. Both refuse a certificate with the public key of another
-# certificate in DIR (signing, pcr, dev-signing, dev-pcr). The same key signs the boot loader and the UKI
+# certificate in DIR (signing, pcr, dev-signing, dev-pcr). A release build also refuses a certificate
+# whose SHA-256 (DER form) is not pinned in release/fingerprints, and stops while nothing is pinned
+# there; --check-keys checks that too. Both refuse a certificate file that is not exactly one PEM
+# certificate, and a key directory owned by someone else than root or the caller, or writable by
+# others. With --zfs, the key files must be root's (600), and the certificates, the key directory and
+# every directory above it root's and writable by root only. The same key signs the boot loader and the UKI
 # (Secure Boot; not the kernel inside the UKI, see tools/ukify), the /usr dm-verity root hash, and the platform extension; the certificate is installed in
 # /usr/lib/verity.d so the host only merges extensions signed with it.
 #
@@ -85,10 +91,15 @@ pubkey() { openssl x509 -in "$1" -noout -pubkey 2>/dev/null; }
 # not: copied or renamed, it is still refused. Each key has one use: no two certificates in the
 # directory may have the same key.
 check_pair() { # KEY CERT
-  local pub subject c other_pub
+  local pub subject c other_pub pem
   # One attribute per line, escaped: no value can make a line of its own.
   pub=$(pubkey "$2") && subject=$(openssl x509 -in "$2" -noout -subject \
     -nameopt sep_multiline,sname,esc_2253,esc_ctrl,esc_msb 2>/dev/null) || die "cannot read the certificate $2"
+  # The file is installed whole, and openssl reads only its first certificate: it must be that one
+  # certificate as openssl writes it, with nothing else around it but whitespace.
+  pem=$(tr '\0' '!' <"$2") && pem=${pem#"${pem%%[![:space:]]*}"} && pem=${pem%"${pem##*[![:space:]]}"}
+  [ "$pem" = "$(openssl x509 -in "$2" 2>/dev/null)" ] ||
+    die "$2 must hold one PEM certificate, as openssl writes it, and nothing else"
   [ "$(openssl pkey -in "$1" -pubout 2>/dev/null)" = "$pub" ] || die "$1 is not the key of $2"
   if [ -n "$dev" ]; then
     grep -qxF '    OU=development' <<<"$subject" ||
@@ -102,15 +113,68 @@ check_pair() { # KEY CERT
     [ "$other_pub" != "$pub" ] || die "$2 has the same key as $c"
   done
 }
+# A release build takes only the certificates pinned in release/fingerprints: one line per name,
+# as sha256sum prints the hash of the certificate's DER form; # comments and blank lines are skipped.
+pins=$here/release/fingerprints
+check_pins() { # CERT...
+  local line n=0 c fp LC_ALL=C # [0-9a-f] and the digest stay ASCII, whatever the locale
+  local -A pin=()
+  [ -r "$pins" ] || die "cannot read $pins"
+  while IFS= read -r line || [ -n "$line" ]; do
+    n=$((n + 1))
+    [[ $line =~ ^[[:space:]]*(#.*)?$ ]] && continue
+    [[ $line =~ ^([0-9a-f]{64})\ \ (signing\.crt|pcr\.crt)$ ]] && [ -z "${pin[${BASH_REMATCH[2]}]:-}" ] ||
+      die "$pins line $n: not '<sha256 of the DER certificate>  signing.crt' or '...  pcr.crt', each once"
+    pin[${BASH_REMATCH[2]}]=${BASH_REMATCH[1]}
+  done <"$pins"
+  ((${#pin[@]})) || die "no pinned release certificates in $pins: a release build needs them"
+  for c; do
+    fp=$(openssl x509 -in "$c" -outform DER 2>/dev/null | sha256sum) || die "cannot read the certificate $c"
+    [ "${pin[${c##*/}]:-}" = "${fp%% *}" ] || die "$c (SHA-256 ${fp%% *}) is not pinned in $pins"
+  done
+}
+# private UIDS PATH...: each PATH is owned by one of UIDS (an ERE such as 0|1000), and no one else may
+# write to it. The files are checked here and used by path later: whoever could write them, or the
+# directory they are in, could put other ones in their place.
+private() {
+  local uids=$1 out i=0 p
+  local -a st
+  shift
+  out=$(stat -c '%u %a' "$@") || die "cannot read the owner and mode of $*"
+  mapfile -t st <<<"$out"
+  for p; do
+    [[ ${st[i]% *} =~ ^($uids)$ ]] && (((8#${st[i]#* } & 8#022) == 0)) ||
+      die "$p must be owned by uid ${uids//|/ or }, and writable by its owner only"
+    i=$((i + 1))
+  done
+}
+# Before make_pair writes there (as root): the key directory, or if it is missing the directory it
+# would be made in.
+p=$keys
+while [ ! -e "$p" ] && [ ! -L "$p" ]; do p=${p%/*}; p=${p:-/}; done
+private "0|${SUDO_UID:-$(id -u)}" "$p"
 make_pair "$key" "$cert" 3072 "Torngat development image signing"
 # The TPM checks this one's signatures: 2048 bits is what every TPM supports.
 make_pair "$pcr_key" "$pcr_cert" 2048 "Torngat development PCR policy signing"
 check_pair "$key" "$cert"
 check_pair "$pcr_key" "$pcr_cert"
+[ -n "$dev" ] || check_pins "$cert" "$pcr_cert"
 if [ -n "$check_keys" ]; then
   echo "build.sh: keys are good: $cert $pcr_cert"
   exit 0
 fi
+# ZFS is compiled as a normal user (see zfs/mkosi.conf), who must not be able to read the keys, nor
+# change a certificate or replace the key directory or a directory above it. Checked here, before
+# anything is signed with them.
+if [ -n "$zfs" ]; then
+  [ "$(stat -c '%u %a' "$key" "$pcr_key" | sort -u)" = "0 600" ] ||
+    die "$key and $pcr_key must be root's, mode 600"
+  dirs=() p=$keys
+  while [ "$p" != / ]; do dirs+=("$p"); p=${p%/*}; p=${p:-/}; done
+  private 0 "$cert" "$pcr_cert" "${dirs[@]}" /
+fi
+# Compared again once the image is built, so that a file changed meanwhile is found.
+sums=$(sha256sum "$key" "$cert" "$pcr_key" "$pcr_cert")
 
 out=$here/out
 sysext=$("$here/sysext/build.sh" --torngatd "$bin" --version "$version" --key "$key" \
@@ -163,7 +227,6 @@ args=(--image-version="$version" --environment="TORNGAT_RELEASE_NAME=$release_na
 cd "$here"
 if [ -n "$zfs" ]; then
   # Compiled as a normal user: see zfs/mkosi.conf.
-  [ "$(stat -c '%u %a' "$key" "$pcr_key" | sort -u)" = "0 600" ] || die "$key and $pcr_key must be root's, mode 600"
   chown "$SUDO_UID:$SUDO_GID" "$extra.zfs"
   runuser -u "$SUDO_USER" -- env HOME="$(getent passwd "$SUDO_UID" | cut -d: -f6)" \
     mkosi --directory zfs --output-directory "$extra.zfs" --output tree -f build
@@ -185,6 +248,10 @@ if [ -n "$zfs" ]; then
 fi
 mkosi --directory initrd --output-directory "$extra.initrd" --image-version="$version" -f build
 mkosi "${args[@]}" -f build
+# The checks below compare the image with these files: they must still be the ones checked, and the
+# certificate installed in the image must be that one.
+[ "$(sha256sum "$key" "$cert" "$pcr_key" "$pcr_cert")" = "$sums" ] &&
+  cmp -s "$cert" "$extra/usr/lib/verity.d/torngat.crt" || die "the keys or certificates changed during the build"
 
 # The boot loader and UKIs must be signed with our key (mkosi silently installs a loader signed by
 # someone else when there is none it can sign). Nothing else may be: a signed kernel would boot with
