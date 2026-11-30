@@ -276,5 +276,9 @@ fn an_expired_node_comes_back_with_torngatd_renew() {
         "{err}"
     );
     assert!(!err.contains(&secret), "{err}");
-    assert_eq!(not_after(&std::fs::read(&node_pem).unwrap()), renewed, "kept");
+    assert_eq!(
+        not_after(&std::fs::read(&node_pem).unwrap()),
+        renewed,
+        "kept"
+    );
 }

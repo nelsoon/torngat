@@ -424,10 +424,16 @@ async fn attempts_are_limited_per_source_and_a_stranger_cannot_hold_a_node_back(
     for _ in 0..3 {
         exhausted(rpc(&e, 30, &bogus, csr_of(&n1)).await, "same source");
     }
-    exhausted(rpc(&e, 30, &t2, csr_of(&n2)).await, "same source, good token");
+    exhausted(
+        rpc(&e, 30, &t2, csr_of(&n2)).await,
+        "same source, good token",
+    );
     // n1 itself, from another address, is not held back: at once, with its good token.
     let chain = rpc(&e, 31, &t1, csr_of(&n1)).await.unwrap();
-    assert!(torngat_pki::issued_by(&leaf(chain.as_bytes()), e.ca.cert_der()));
+    assert!(torngat_pki::issued_by(
+        &leaf(chain.as_bytes()),
+        e.ca.cert_der()
+    ));
     // n2, whose attempt above was stopped by the stranger's address, from its own: the attempt
     // refused for its number spent nothing.
     rpc(&e, 32, &t2, csr_of(&n2)).await.unwrap();

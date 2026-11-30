@@ -1398,9 +1398,10 @@ mod tests {
         // Left by a process that is gone (above any pid Linux gives), and by one that runs (this
         // one's parent): only the first is removed. Other names are left alone.
         let gone = dir.path().join("node.pem.4194305.tmp");
-        let alive = dir
-            .path()
-            .join(format!("node.pem.{}.tmp", std::os::unix::process::parent_id()));
+        let alive = dir.path().join(format!(
+            "node.pem.{}.tmp",
+            std::os::unix::process::parent_id()
+        ));
         let other = dir.path().join("node.pem.x1.tmp");
         for f in [&gone, &alive, &other] {
             std::fs::write(f, b"half").unwrap();

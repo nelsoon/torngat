@@ -121,7 +121,14 @@ pub const MAX_RENEWAL_SOURCES: usize = 4096;
 #[derive(Debug)]
 pub(crate) struct SourceLimit {
     max: usize,
-    seen: Mutex<(HashMap<Source, Instant>, VecDeque<(Source, Instant)>)>,
+    seen: Mutex<Seen>,
+}
+
+/// The sources of a [`SourceLimit`]: when each last tried, and the same in the order they came.
+#[derive(Debug, Default)]
+struct Seen {
+    last: HashMap<Source, Instant>,
+    order: VecDeque<(Source, Instant)>,
 }
 
 impl Default for SourceLimit {
@@ -145,7 +152,7 @@ impl SourceLimit {
     /// endpoint's concurrency limit still bounds.
     pub(crate) fn allow(&self, source: Source, now: Instant) -> bool {
         let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
-        let (last, order) = &mut *seen;
+        let Seen { last, order } = &mut *seen;
         // Expired ones, from the front; then, only to make room for a newcomer, the oldest.
         while let Some(&(s, t)) = order.front() {
             let expired = now.saturating_duration_since(t) >= RENEWAL_INTERVAL;
@@ -170,7 +177,7 @@ impl SourceLimit {
         self.seen
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .0
+            .last
             .len()
     }
 }
