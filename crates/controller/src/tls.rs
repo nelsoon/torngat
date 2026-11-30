@@ -138,7 +138,9 @@ pub fn incoming(
     listener: TcpListener,
     config: rustls::ServerConfig,
     limits: Handshakes,
-) -> tokio_stream::wrappers::ReceiverStream<Result<TlsStream<TcpStream>, std::io::Error>> {
+) -> impl tokio_stream::Stream<Item = Result<TlsStream<TcpStream>, std::io::Error>> + Send + 'static
+{
+    use tokio_stream::StreamExt;
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
     let permits = Arc::new(tokio::sync::Semaphore::new(limits.max));
     let (tx, rx) = tokio::sync::mpsc::channel(limits.max.max(1));
@@ -166,12 +168,11 @@ pub fn incoming(
             let acceptor = acceptor.clone();
             let tx = tx.clone();
             tokio::spawn(async move {
-                // Held until tonic has the connection, so that those it has not taken yet count too.
-                let _permit = permit;
                 let tls = tokio::time::timeout(limits.timeout, acceptor.accept(tcp)).await;
                 match tls {
+                    // The permit goes with the connection, until tonic takes it.
                     Ok(Ok(s)) => {
-                        let _ = tx.send(Ok(s)).await;
+                        let _ = tx.send((s, permit)).await;
                     }
                     Ok(Err(e)) => tracing::debug!(%peer, error = %e, "TLS handshake failed"),
                     Err(_) => tracing::debug!(%peer, "TLS handshake timed out"),
@@ -179,7 +180,11 @@ pub fn incoming(
             });
         }
     });
-    tokio_stream::wrappers::ReceiverStream::new(rx)
+    tokio_stream::wrappers::ReceiverStream::new(rx).map(|(s, permit)| {
+        // Taken by tonic: no longer pending.
+        drop(permit);
+        Ok(s)
+    })
 }
 
 #[cfg(test)]
@@ -247,6 +252,66 @@ mod tests {
             assert!(tokio::time::Instant::now() < deadline, "still listening");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+
+    /// A TLS client handshake with the server at `addr` (which needs no client certificate).
+    async fn handshake(
+        addr: std::net::SocketAddr,
+        ca_pem: &[u8],
+    ) -> std::io::Result<tokio_rustls::client::TlsStream<TcpStream>> {
+        use rustls::pki_types::ServerName;
+        let mut roots = rustls::RootCertStore::empty();
+        for c in CertificateDer::pem_slice_iter(ca_pem) {
+            roots.add(c.unwrap()).unwrap();
+        }
+        let config = rustls::ClientConfig::builder_with_provider(provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let tcp = TcpStream::connect(addr).await?;
+        tokio_rustls::TlsConnector::from(Arc::new(config))
+            .connect(
+                ServerName::try_from(torngat_pki::CONTROLLER_NAME).unwrap(),
+                tcp,
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn connections_not_taken_yet_count_as_pending() {
+        use tokio_stream::StreamExt;
+        let ca = torngat_pki::Ca::generate().unwrap();
+        let c = ca.issue_controller().unwrap();
+        let slot = Arc::new(
+            CertSlot::from_pem(c.chain_pem.as_bytes(), c.key_pem.unwrap().as_bytes()).unwrap(),
+        );
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let limits = Handshakes {
+            max: 1,
+            timeout: Duration::from_secs(5),
+        };
+        let conns = incoming(l, server_config(slot, None).unwrap(), limits);
+        tokio::pin!(conns);
+        let ca_pem = ca.cert_pem().as_bytes();
+        // Done, not taken by the server yet: it still holds the only permit.
+        let _first = handshake(addr, ca_pem).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut shed = TcpStream::connect(addr).await.unwrap();
+        assert!(closed(&mut shed, Duration::from_secs(1)).await, "shed");
+        // Taken: the next one goes through.
+        tokio::time::timeout(Duration::from_secs(1), conns.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let _third = handshake(addr, ca_pem).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), conns.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]
