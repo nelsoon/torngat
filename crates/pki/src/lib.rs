@@ -76,6 +76,39 @@ pub struct NodeIdentity {
     pub ek_sha256: Option<String>,
 }
 
+/// How long the certificate a node holds may stay behind the newest one issued to it, past its
+/// own renewal time, before status warns: the node reports what it holds about every half hour.
+pub const HELD_GRACE: time::Duration = time::Duration::days(1);
+
+impl NodeIdentity {
+    /// What node status shows of the node's certificate: the newest one issued, from when it is
+    /// renewed (as the node computes it), and a warning when its renewal has not succeeded and
+    /// expiry is near.
+    ///
+    /// `held` is when the certificate the node reports holding expires (untrusted; the caller
+    /// keeps it only if it is not later than [`NodeIdentity::not_after`]). The warning is raised
+    /// when less than a sixth of the lifetime is left of the newest certificate issued, or when
+    /// the node holds an older one than the newest issued for longer than [`HELD_GRACE`] past its
+    /// renewal time (a renewal whose answer it never kept). A held certificate in its last sixth
+    /// is either the newest one or long past its renewal time: both cases are covered.
+    pub fn certificate_status(
+        &self,
+        now: OffsetDateTime,
+        held: Option<OffsetDateTime>,
+    ) -> torngat_api::node::NodeCertificate {
+        let expire_time = self.not_after;
+        let near = |t: OffsetDateTime| now >= t - ca::LEAF_LIFETIME / 6;
+        let behind = held.is_some_and(|h| {
+            h < expire_time && now >= ca::Validity::issued_until(h).renew_time() + HELD_GRACE
+        });
+        torngat_api::node::NodeCertificate {
+            expire_time,
+            renew_time: ca::Validity::issued_until(expire_time).renew_time(),
+            warning: near(expire_time) || behind,
+        }
+    }
+}
+
 /// Store location of the cluster [`TpmPolicy`]: keyspace and path segments.
 pub const TPM_POLICY_KEY: (&str, [&str; 2]) = ("platform", ["settings", "tpm"]);
 
@@ -176,6 +209,17 @@ pub fn subject(cert_der: &[u8]) -> Result<Vec<u8>, PkiError> {
     Ok(cert.tbs_certificate.subject.as_raw().to_vec())
 }
 
+/// Whether `cert_der` is signed by the CA certificate `ca_der`.
+pub fn issued_by(cert_der: &[u8], ca_der: &[u8]) -> bool {
+    let (Ok((_, cert)), Ok((_, ca))) = (
+        x509_parser::parse_x509_certificate(cert_der),
+        x509_parser::parse_x509_certificate(ca_der),
+    ) else {
+        return false;
+    };
+    cert.issuer() == ca.subject() && cert.verify_signature(Some(ca.public_key())).is_ok()
+}
+
 /// Constant-time comparison of two hex digests.
 pub fn digest_eq(a: &str, b: &str) -> bool {
     use subtle::ConstantTimeEq;
@@ -184,7 +228,94 @@ pub fn digest_eq(a: &str, b: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn certificate_status_warns_in_the_last_sixth() {
+        let at = |s| OffsetDateTime::from_unix_timestamp(s).unwrap();
+        let ident = NodeIdentity {
+            spki_sha256: String::new(),
+            key_storage: KeyStorage::File,
+            issue_time: at(0),
+            not_after: at(0) + ca::LEAF_LIFETIME,
+            ek_sha256: None,
+        };
+        let warn_from = ident.not_after - ca::LEAF_LIFETIME / 6;
+        let s = ident.certificate_status(warn_from - time::Duration::seconds(1), None);
+        assert_eq!(s.expire_time, ident.not_after);
+        // When the node renews it: from the certificate's real validity, as the agent does.
+        assert_eq!(
+            s.renew_time,
+            Validity::starting(at(0), ca::LEAF_LIFETIME).renew_time()
+        );
+        assert!(!s.warning);
+        assert!(ident.certificate_status(warn_from, None).warning);
+        assert!(ident.certificate_status(ident.not_after, None).warning);
+        // Holding the newest one changes nothing.
+        let held = Some(ident.not_after);
+        assert!(
+            !ident
+                .certificate_status(warn_from - time::Duration::seconds(1), held)
+                .warning
+        );
+    }
+
+    #[test]
+    fn certificate_status_warns_when_the_node_holds_an_older_one() {
+        let at = |s| OffsetDateTime::from_unix_timestamp(s).unwrap();
+        // Renewed (the newest one expires in a year); the node kept the old one.
+        let old = Validity::starting(at(0), ca::LEAF_LIFETIME);
+        let renewed_at = old.renew_time();
+        let ident = NodeIdentity {
+            spki_sha256: String::new(),
+            key_storage: KeyStorage::File,
+            issue_time: at(0),
+            not_after: Validity::starting(renewed_at, ca::LEAF_LIFETIME).not_after,
+            ek_sha256: None,
+        };
+        let held = Some(old.not_after);
+        // Within the grace: the node reports what it holds about every half hour.
+        assert!(
+            !ident
+                .certificate_status(renewed_at + HELD_GRACE - time::Duration::seconds(1), held)
+                .warning
+        );
+        assert!(
+            ident
+                .certificate_status(renewed_at + HELD_GRACE, held)
+                .warning
+        );
+        // Without a report, only the newest certificate counts.
+        assert!(
+            !ident
+                .certificate_status(renewed_at + HELD_GRACE, None)
+                .warning
+        );
+        // The certificate held is in its last sixth while a later one was issued: it is far past its
+        // renewal time, so warned about.
+        let held_late = Some(at(0) + ca::LEAF_LIFETIME);
+        let late = at(0) + ca::LEAF_LIFETIME - ca::LEAF_LIFETIME / 6;
+        let fresh = NodeIdentity {
+            not_after: late + ca::LEAF_LIFETIME,
+            ..ident.clone()
+        };
+        assert!(fresh.certificate_status(late, held_late).warning);
+    }
+
+    #[test]
+    fn issued_by_checks_the_signature() {
+        let ca = Ca::generate().unwrap();
+        let other = Ca::generate().unwrap();
+        let leaf = ca.issue_controller().unwrap().cert_der;
+        assert!(issued_by(&leaf, ca.cert_der()));
+        assert!(!issued_by(&leaf, other.cert_der()));
+        let mut bad = leaf.clone();
+        let last = bad.len() - 1;
+        bad[last] ^= 1;
+        assert!(!issued_by(&bad, ca.cert_der()));
+        assert!(!issued_by(b"junk", ca.cert_der()));
+    }
 
     #[test]
     fn hex_roundtrip() {

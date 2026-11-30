@@ -144,13 +144,27 @@ Each node has a certificate for its key (`identity/node.pem`), and the controlle
   at their next connection; connections already open go on, and nothing restarts. The log says `controller
   certificate renewed`. One that has already expired (a controller switched off for a long time) is renewed when it
   starts again.
-- On the controller's machine, the node's own certificate is renewed the same way, for the key that node is
-  enrolled with (the log says `node certificate renewed`). Its agent uses the new one from its next connection;
-  the connection it has goes on until then, at the latest until the old certificate expires. So a single-node
-  cluster keeps running past one year without anything to do.
-- If a renewal fails, the log says why (`cannot renew ...`) and it is tried again an hour later; the current
-  certificate stays in use. At start, a controller certificate that cannot be renewed stops `torngatd run` only once
-  it has expired.
+- Every node renews its own certificate, for the same key, once two thirds of its lifetime have passed: its agent
+  asks the controller over its connection, checks the answer (its key, its name, the cluster's CA), writes it to
+  `identity/node.pem` and uses it from its next connection on. The connection it has goes on until then, at the
+  latest until the old certificate expires; instances are never touched. The log says `node certificate renewed`.
+  A failed renewal keeps the current certificate and is tried again after a minute, then two, up to an hour.
+- On the controller's machine, `torngatd run` also re-signs the node's own certificate when it is due or has
+  expired (a controller switched off for a long time), at start and every hour; its agent renews it like any other
+  node's too, and takes one renewed there from the file. A single-node cluster keeps running past one year without
+  anything to do.
+- A node's status shows its certificate: `status.certificate.expire_time` (the newest certificate issued to it),
+  `renew_time` (from when the node renews it) and `warning`. The node also reports when the certificate it holds
+  expires (`status.held_certificate_expire_time`, about every half hour). `warning` is true when the newest
+  certificate or the one the node holds has less than a sixth of its lifetime left (about two months for one
+  year), or when the node still holds an older one than the newest issued a day after it should have renewed (the
+  answer was lost, or it could not write it): its renewal has not succeeded. Look at the node's log. The controller
+  also logs `node certificate expires soon` once a day for each such node. `torngat node list` shows the expiry and
+  `WARNING`.
+- A node asks for a certificate at most once a minute; an attempt that is refused also counts.
+- If the controller's own renewal fails, the log says why (`cannot renew ...`) and it is tried again an hour later;
+  the current certificate stays in use. At start, a controller certificate that cannot be renewed stops `torngatd
+  run` only once it has expired.
 - From this version on, the controller refuses an expired node certificate within seconds, including on
   connections that were already open: it checks it, on its own clock, at every call, and open connections end within
   5 seconds of the expiry (before, a node whose certificate had expired could keep working over connections it
@@ -162,13 +176,14 @@ Each node has a certificate for its key (`identity/node.pem`), and the controlle
   openssl x509 -enddate -noout -in /var/lib/torngat/identity/node.pem
   ```
 
-  Other nodes than the controller's are not renewed yet (see below): plan for any that expires soon.
+  Nodes renew their certificates from this version on; one that has already expired has no way back but the one
+  below.
 
 ## Not there yet
 
 - Removing a lost node: one whose pools, volumes and instances cannot be emptied.
-- Renewing the certificates of other nodes, and a way back for a node whose certificate expired: until then they last
-  one year from the join. An expired node that holds nothing (no pools, instances or host networks) can be
+- A way back for a node whose certificate expired (it was off, or could not renew, for months). An expired node that
+  holds nothing (no pools, instances or host networks) can be
   [removed](#remove-a-node) and joined again with a new token. One that holds something cannot be removed (removal
   is refused while anything is on it), so it has no way back until the renewal token planned in #86.
 - More than one controller. [Back it up](backup.md), or expect to lose the cluster with it.

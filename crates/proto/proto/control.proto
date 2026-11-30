@@ -38,6 +38,17 @@ service Control {
   // One console session, opened by the caller when asked (OpenConsoleRequest): its first message
   // names the session, then guest output goes up and typed input comes down. Either end closes it.
   rpc Console(stream ConsoleUp) returns (stream ConsoleDown);
+  // A new certificate for the caller's own key, which it asks for once two thirds of its current
+  // certificate's lifetime have passed. Only for the key the caller is enrolled with (the CSR's
+  // signature proves it holds it), while it is enrolled and not decommissioned; at most one a
+  // minute per node (RESOURCE_EXHAUSTED).
+  rpc RenewCertificate(RenewCertificateRequest) returns (JoinResponse);
+}
+
+message RenewCertificateRequest {
+  string api_version = 1;
+  // PKCS#10 CSR (DER) signed by the caller's node key. Only its public key is used.
+  bytes csr_der = 2;
 }
 
 message RegisterRequest {

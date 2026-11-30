@@ -54,6 +54,34 @@ pub struct NodeStatus {
     pub agent_version: Option<String>,
     #[serde(default)]
     pub inventory: Inventory,
+    /// The node's certificate. Server-set (from the newest certificate issued to the node): never
+    /// taken from the agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate: Option<NodeCertificate>,
+    /// When the certificate the node holds expires, as the node reports it (untrusted: kept only
+    /// if it is not later than the newest certificate issued to the node).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    pub held_certificate_expire_time: Option<time::OffsetDateTime>,
+}
+
+/// A node's certificate, as node status shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeCertificate {
+    /// When the newest certificate issued to the node expires.
+    #[serde(with = "time::serde::rfc3339")]
+    pub expire_time: time::OffsetDateTime,
+    /// From when the node renews it: two thirds of its lifetime, as the node computes it (exact for
+    /// the certificates the cluster issues, which all have the same lifetime).
+    #[serde(with = "time::serde::rfc3339")]
+    pub renew_time: time::OffsetDateTime,
+    /// Renewal has not succeeded: less than a sixth of the lifetime is left of the newest
+    /// certificate issued or of the one the node holds, or the node has kept an older one than the
+    /// newest issued for more than a day past its renewal time.
+    pub warning: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -74,6 +74,8 @@ pub struct Controller {
     platform_key: Arc<PlatformKey>,
     /// Image uploads, if this controller keeps them.
     pub uploads: Option<torngat_uploads::Uploads>,
+    /// The cluster CA, if this controller renews node certificates.
+    ca: Option<Arc<torngat_pki::Ca>>,
 }
 
 impl Controller {
@@ -84,7 +86,14 @@ impl Controller {
             links: links::Links::default(),
             platform_key,
             uploads: None,
+            ca: None,
         }
+    }
+
+    /// Renews node certificates with `ca` (`RenewCertificate`).
+    pub fn with_ca(mut self, ca: Arc<torngat_pki::Ca>) -> Self {
+        self.ca = Some(ca);
+        self
     }
 
     /// Keeps image uploads in `uploads`.
@@ -97,6 +106,8 @@ impl Controller {
     pub async fn run_scheduler(self, every: Duration) {
         const HOUSEKEEPING_EVERY: Duration = Duration::from_secs(60);
         let mut last_housekeeping: Option<Instant> = None;
+        const CERTIFICATES_EVERY: Duration = Duration::from_secs(24 * 3600);
+        let mut last_certificates: Option<Instant> = None;
         loop {
             let world = match disks::disks_once(&self).await {
                 Ok((w, 0)) => w,
@@ -133,6 +144,14 @@ impl Controller {
                 }
                 if let Err(e) = destroy_volume_keys_once(&self.store).await {
                     tracing::warn!(error = %e, "volume key pass failed");
+                }
+                // Once a day: nodes whose certificate renewal has not succeeded.
+                if last_certificates.is_none_or(|t| t.elapsed() >= CERTIFICATES_EVERY) {
+                    last_certificates = Some(Instant::now());
+                    let now = time::OffsetDateTime::now_utc();
+                    if let Err(e) = identity::warn_expiring_once(&self.store, now).await {
+                        tracing::warn!(error = %e, "certificate expiry pass failed");
+                    }
                 }
             }
             tokio::time::sleep(every).await;

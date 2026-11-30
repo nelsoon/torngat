@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use torngat_api::compute::{Instance, InstanceSpec, InstanceStatus};
 use torngat_api::meta::Cell;
-use torngat_api::node::{Node, NodePhase};
+use torngat_api::node::{Node, NodePhase, NodeSpec, NodeStatus};
 use torngat_api::operation::Operation;
 use torngat_api::{Etag, Name, Object, ObjectMeta, Scope};
 use torngat_store::{Key, Precondition, Prefix, StoreError, Versioned};
@@ -503,7 +503,21 @@ pub async fn get_node(
         .get(&node_key(&n)?)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("platform/nodes/{n}")))?;
-    decode(v).map(Json)
+    let mut node: Node = decode(v)?;
+    with_certificate(&st, &mut node).await?;
+    Ok(Json(node))
+}
+
+/// Shows the node's certificate from its identity (the newest certificate issued to it): server
+/// state, whatever the stored status says.
+async fn with_certificate(st: &AppState, node: &mut Node) -> Result<(), ApiError> {
+    let ident = st.store.get(&identity_key(&node.metadata.name)?).await?;
+    let held = node.status.held_certificate_expire_time;
+    let now = time::OffsetDateTime::now_utc();
+    node.status.certificate = ident
+        .and_then(|v| serde_json::from_slice::<torngat_pki::NodeIdentity>(&v.value).ok())
+        .map(|i| i.certificate_status(now, held));
+    Ok(())
 }
 
 /// What is still on node `n`, by kind: a node is removed only once it has nothing.
@@ -710,5 +724,9 @@ pub async fn list_nodes(
     let q = query(q)?;
     let prefix =
         Prefix::new("platform", ["nodes"]).map_err(|e| ApiError::Internal(e.to_string()))?;
-    list(&st, q, &prefix, node_key).await
+    let Json(mut page) = list::<NodeSpec, NodeStatus>(&st, q, &prefix, node_key).await?;
+    for node in &mut page.items {
+        with_certificate(&st, node).await?;
+    }
+    Ok(Json(page))
 }

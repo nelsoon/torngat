@@ -1525,6 +1525,75 @@ async fn console_output_needs_a_node() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn node_status_shows_the_certificate_from_the_identity() {
+    let e = env().await;
+    add_node(&e.store, "n1").await;
+    add_node(&e.store, "n2").await;
+    // What a stored status says is not shown: the identity is.
+    edit(&e.store, &["nodes", "n1"], "platform", |v| {
+        v["status"]["certificate"] = json!({"expire_time": "2099-01-01T00:00:00Z",
+            "renew_time": "2098-01-01T00:00:00Z", "warning": false});
+    })
+    .await;
+    let now = time::OffsetDateTime::now_utc();
+    let ident = torngat_pki::NodeIdentity {
+        spki_sha256: "00".repeat(32),
+        key_storage: torngat_pki::KeyStorage::File,
+        issue_time: now - time::Duration::days(340),
+        not_after: now + time::Duration::days(25),
+        ek_sha256: None,
+    };
+    e.store
+        .put(
+            torngat_store::Key::new("platform", ["nodeidentities", "n1"]).unwrap(),
+            serde_json::to_vec(&ident).unwrap(),
+            torngat_store::Precondition::Absent,
+        )
+        .await
+        .unwrap();
+    let expected = serde_json::to_value(ident.certificate_status(now, None)).unwrap();
+    let (s, v) = call(&e.app, "GET", "/v1/platform/nodes/n1", None, true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["status"]["certificate"], expected, "{v}");
+    assert_eq!(v["status"]["certificate"]["warning"], json!(true));
+    let (_, v) = call(&e.app, "GET", "/v1/platform/nodes", None, true).await;
+    let items = v["items"].as_array().unwrap();
+    assert_eq!(items[0]["status"]["certificate"], expected, "{v}");
+    // No identity: nothing to show.
+    assert!(items[1]["status"].get("certificate").is_none(), "{v}");
+
+    // Renewed months ago, but the node reports still holding the old one: warned about.
+    add_node(&e.store, "n3").await;
+    let renewed = torngat_pki::NodeIdentity {
+        not_after: now + time::Duration::days(240),
+        ..ident.clone()
+    };
+    e.store
+        .put(
+            torngat_store::Key::new("platform", ["nodeidentities", "n3"]).unwrap(),
+            serde_json::to_vec(&renewed).unwrap(),
+            torngat_store::Precondition::Absent,
+        )
+        .await
+        .unwrap();
+    let held = now + time::Duration::days(115);
+    edit(&e.store, &["nodes", "n3"], "platform", |v| {
+        v["status"]["held_certificate_expire_time"] = json!(
+            held.format(&time::format_description::well_known::Rfc3339)
+                .unwrap()
+        );
+    })
+    .await;
+    let (_, v) = call(&e.app, "GET", "/v1/platform/nodes/n3", None, true).await;
+    assert_eq!(v["status"]["certificate"]["warning"], json!(true), "{v}");
+    assert!(
+        !renewed.certificate_status(now, None).warning,
+        "only for what it holds"
+    );
+    e.store.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn version() {
     let e = env().await;
     let (s, v) = call(&e.app, "GET", "/v1/version", None, true).await;

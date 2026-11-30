@@ -351,6 +351,7 @@ pub async fn run_with<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N:
         let started = std::time::Instant::now();
         let r = session(
             &connector,
+            &cfg,
             &runtime,
             &mut storage,
             &mut importer,
@@ -375,36 +376,73 @@ pub async fn run_with<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N:
 /// `cfg` with the certificate in `cfg.cert_path`, if that is another one than `cfg.cert_pem` and
 /// one this node can use: for its key and its name.
 fn renewed_cert(cfg: &AgentConfig) -> Option<AgentConfig> {
-    let path = cfg.cert_path.as_ref()?;
-    let pem = std::fs::read(path)
-        .map_err(|e| tracing::warn!(error = %e, path = %path.display(), "cannot read the node certificate"))
-        .ok()?;
-    if pem == cfg.cert_pem {
-        return None;
-    }
-    match fits(cfg, &pem) {
-        Ok(()) => Some(AgentConfig {
-            cert_pem: pem,
-            ..cfg.clone()
-        }),
-        Err(e) => {
-            tracing::warn!(error = %e, path = %path.display(),
-                "the node certificate on disk is not usable: the current one stays in use");
-            None
-        }
-    }
+    from_disk(cfg, &cfg.cert_pem).map(|pem| AgentConfig {
+        cert_pem: pem,
+        ..cfg.clone()
+    })
 }
 
-/// Whether `pem` holds a certificate (first) for `cfg`'s key, with the name of its current one.
-fn fits(cfg: &AgentConfig, pem: &[u8]) -> Result<(), String> {
-    let leaf = |pem: &[u8]| {
-        torngat_pki::pem_certs(pem)
-            .ok()
-            .and_then(|c| c.into_iter().next())
-            .ok_or("no certificate")
+/// The certificate in `cfg.cert_path`, if it is another one than `current` and one this node can
+/// use instead ([`usable`]); why not, when it cannot.
+fn on_disk(cfg: &AgentConfig, current: &[u8]) -> Result<Option<Vec<u8>>, String> {
+    let Some(path) = cfg.cert_path.as_ref() else {
+        return Ok(None);
     };
-    let new = leaf(pem)?;
-    let current = leaf(&cfg.cert_pem)?;
+    let pem = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if pem == current {
+        return Ok(None);
+    }
+    usable(cfg, current, &pem, time::OffsetDateTime::now_utc())
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(Some(pem))
+}
+
+/// [`on_disk`], with a warning when the file cannot be used.
+fn from_disk(cfg: &AgentConfig, current: &[u8]) -> Option<Vec<u8>> {
+    on_disk(cfg, current)
+        .map_err(|e| {
+            tracing::warn!(error = %e,
+                "the node certificate on disk is not usable: the current one stays in use");
+        })
+        .ok()
+        .flatten()
+}
+
+/// When the certificate this node holds expires: the one on disk if it would be used, otherwise
+/// the one in use. Reported to the controller (`held_certificate_expire_time`). Quiet: it runs at
+/// each inventory look, and a file that cannot be used is warned about when it is read to be used.
+fn held_expiry(cfg: &AgentConfig) -> Option<time::OffsetDateTime> {
+    let pem = on_disk(cfg, &cfg.cert_pem)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| cfg.cert_pem.clone());
+    Some(validity_of(&pem)?.not_after)
+}
+
+/// The first certificate (DER) in `pem`.
+fn first_cert(pem: &[u8]) -> Option<Vec<u8>> {
+    torngat_pki::pem_certs(pem).ok()?.into_iter().next()
+}
+
+/// The validity of the first certificate in `pem`.
+fn validity_of(pem: &[u8]) -> Option<torngat_pki::Validity> {
+    torngat_pki::Validity::of(&first_cert(pem)?).ok()
+}
+
+/// Whether `pem` holds a certificate (first) this node can use instead of `current`: for `cfg`'s
+/// key, with the name of `current`, signed by its CA (`cfg.ca_pem`), valid at `now` and expiring
+/// later than `current` (never an older or expired one). For a certificate read from disk and for
+/// one the controller renewed alike.
+fn usable(
+    cfg: &AgentConfig,
+    current: &[u8],
+    pem: &[u8],
+    now: time::OffsetDateTime,
+) -> Result<(), String> {
+    let first = |pem: &[u8]| first_cert(pem).ok_or("no certificate");
+    let new = first(pem)?;
+    let current = first(current)?;
+    let ca = first(&cfg.ca_pem)?;
     let spki = torngat_pki::spki_sha256(&new).map_err(|e| e.to_string())?;
     if !torngat_pki::digest_eq(&spki, &torngat_pki::hex_sha256(&cfg.key.spki()?)) {
         return Err("it is for another key".into());
@@ -413,7 +451,188 @@ fn fits(cfg: &AgentConfig, pem: &[u8]) -> Result<(), String> {
     if name(&new)? != name(&current)? {
         return Err("it is for another node".into());
     }
+    if !torngat_pki::issued_by(&new, &ca) {
+        return Err("it is not signed by the cluster CA".into());
+    }
+    let validity = |c: &[u8]| torngat_pki::Validity::of(c).map_err(|e| e.to_string());
+    let v = validity(&new)?;
+    if !v.contains(now) {
+        return Err("it is expired or not valid yet".into());
+    }
+    if v.not_after <= validity(&current)?.not_after {
+        return Err("it expires no later than the current one".into());
+    }
     Ok(())
+}
+
+/// Writes a 0600 file, replacing any previous one atomically (`<name>.tmp`, then a rename) and
+/// durably (the directory is synced after the rename).
+pub fn replace_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    let _writing = writing();
+    write_replacing(path, data)
+}
+
+/// Held by every [`replace_private`] and [`replace_certificate`] while it writes: two writers of
+/// one file in this process (on the controller's machine, the agent and the controller's renewer
+/// both write `node.pem`) would otherwise share its temp file, and one could rename the other's
+/// half-written file into place. Writes are rare and small.
+static WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn writing() -> std::sync::MutexGuard<'static, ()> {
+    WRITES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Writes `pem` (a certificate chain) to `path` as [`replace_private`] does, unless the file
+/// already holds a certificate that expires as late or later: a later writer never puts back an
+/// older certificate. Whether it wrote it.
+pub fn replace_certificate(path: &std::path::Path, pem: &[u8]) -> std::io::Result<bool> {
+    let _writing = writing();
+    let not_after = |pem: &[u8]| validity_of(pem).map(|v| v.not_after);
+    let new = not_after(pem).ok_or_else(|| std::io::Error::other("not a certificate"))?;
+    let kept = std::fs::read(path)
+        .ok()
+        .and_then(|old| not_after(&old))
+        .is_some_and(|old| old >= new);
+    if kept {
+        return Ok(false);
+    }
+    write_replacing(path, pem)?;
+    Ok(true)
+}
+
+/// The write of [`replace_private`], under its lock.
+fn write_replacing(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let name = path
+        .file_name()
+        .ok_or_else(|| std::io::Error::other("no file name"))?
+        .to_string_lossy();
+    let tmp = path.with_file_name(format!("{name}.tmp"));
+    let _ = std::fs::remove_file(&tmp);
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    f.write_all(data)?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, path)?;
+    if let Some(dir) = path.parent() {
+        std::fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
+}
+
+/// First wait after a failed renewal; it doubles up to [`RENEW_RETRY_MAX`].
+pub const RENEW_RETRY_MIN: Duration = Duration::from_secs(60);
+pub const RENEW_RETRY_MAX: Duration = Duration::from_secs(3600);
+
+/// The wait after a failed renewal that follows `retry`.
+fn next_retry(retry: Duration) -> Duration {
+    (retry * 2).min(RENEW_RETRY_MAX)
+}
+
+/// How long from `now` until a certificate valid for `v` is due for renewal (zero once due), at
+/// most an hour, so that a clock that jumps is noticed.
+fn renewal_wait(v: &torngat_pki::Validity, now: time::OffsetDateTime) -> Duration {
+    Duration::try_from(v.renew_time() - now)
+        .unwrap_or(Duration::ZERO)
+        .min(Duration::from_secs(3600))
+}
+
+/// Asks the controller for a new certificate over `client` and keeps it in `path` once it is
+/// checked. The certificate in use is not touched: the next connection uses the new one. `None`
+/// if the file already held a later one (written meanwhile by the controller's renewer).
+async fn renew_once(
+    client: &mut ControlClient<Channel>,
+    cfg: &AgentConfig,
+    current: &[u8],
+    path: &std::path::Path,
+) -> Result<Option<Vec<u8>>, String> {
+    // Slow for a TPM key.
+    let csr = blocking(|| cfg.key.csr())?;
+    let chain = client
+        .renew_certificate(RenewCertificateRequest {
+            api_version: API_VERSION.into(),
+            csr_der: csr,
+        })
+        .await
+        .map_err(|s| format!("refused: {}", s.message()))?
+        .into_inner()
+        .cert_chain_pem
+        .into_bytes();
+    usable(cfg, current, &chain, time::OffsetDateTime::now_utc())
+        .map_err(|e| format!("unusable answer: {e}"))?;
+    let written =
+        replace_certificate(path, &chain).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(written.then_some(chain))
+}
+
+/// How long to wait after a renewal, the new certificate being valid for `v`: until it is due,
+/// and at least [`RENEW_RETRY_MIN`], so that a node whose clock runs ahead of the controller's does
+/// not ask again at once.
+fn wait_after_renewal(v: &torngat_pki::Validity, now: time::OffsetDateTime) -> Duration {
+    renewal_wait(v, now).max(RENEW_RETRY_MIN)
+}
+
+/// Renews the node's certificate over `client` once two thirds of its lifetime have passed, for
+/// as long as the session lasts. Failures leave the current certificate in use and are tried
+/// again after [`RENEW_RETRY_MIN`], doubling up to [`RENEW_RETRY_MAX`]. Nothing to do without a
+/// `cert_path` to keep it in.
+async fn keep_certificate_renewed(mut client: ControlClient<Channel>, cfg: AgentConfig) {
+    let Some(path) = cfg.cert_path.clone() else {
+        return;
+    };
+    let mut current = cfg.cert_pem.clone();
+    let mut retry = RENEW_RETRY_MIN;
+    loop {
+        let Some(validity) = validity_of(&current) else {
+            tracing::error!("the node certificate in use cannot be read: not renewed");
+            return;
+        };
+        let wait = renewal_wait(&validity, time::OffsetDateTime::now_utc());
+        if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
+            continue;
+        }
+        // Renewed meanwhile by another way (on the controller's machine, at its start or hourly).
+        if let Some(pem) = from_disk(&cfg, &current) {
+            current = pem;
+            continue;
+        }
+        match renew_once(&mut client, &cfg, &current, &path).await {
+            Ok(written) => {
+                match written {
+                    Some(chain) => {
+                        current = chain;
+                        tracing::info!(
+                            "node certificate renewed: used from the next connection on"
+                        );
+                    }
+                    // A later one is on disk: taken from there.
+                    None => {
+                        if let Some(pem) = from_disk(&cfg, &current) {
+                            current = pem;
+                        }
+                    }
+                }
+                retry = RENEW_RETRY_MIN;
+                if let Some(v) = validity_of(&current) {
+                    tokio::time::sleep(wait_after_renewal(&v, time::OffsetDateTime::now_utc()))
+                        .await;
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, retry_in = ?retry,
+                    "cannot renew the node certificate: the current one stays in use");
+                tokio::time::sleep(retry).await;
+                retry = next_retry(retry);
+            }
+        }
+    }
 }
 
 /// What the agent last told the controller about an instance (phase, generation, message), to
@@ -438,10 +657,13 @@ async fn refresh_inventory(
     mut client: ControlClient<Channel>,
     mut last: torngat_api::node::NodeStatus,
     disks: KnownDisks,
+    cfg: AgentConfig,
 ) {
     loop {
         let mut now = inventory::collect(env!("CARGO_PKG_VERSION"));
         now.inventory.devices = disks::collect(&last.inventory.devices).await;
+        // A renewed certificate is reported within one look.
+        now.held_certificate_expire_time = held_expiry(&cfg);
         if now != last {
             match serde_json::to_vec(&now) {
                 Err(e) => tracing::error!(error = %e, "cannot encode the inventory"),
@@ -472,6 +694,7 @@ async fn refresh_inventory(
 /// One connected session: register, heartbeat, follow assignments.
 pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: net::Network>(
     connector: &Connector,
+    cfg: &AgentConfig,
     runtime: &R,
     storage: &mut Storage<D, C>,
     importer: &mut import::Importer<T>,
@@ -483,17 +706,24 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
     let mut client = connector.connect().await?;
     let mut status = inventory::collect(env!("CARGO_PKG_VERSION"));
     status.inventory.devices = disks.lock().map(|d| d.clone()).unwrap_or_default();
+    status.held_certificate_expire_time = held_expiry(cfg);
     client
         .register(RegisterRequest {
             api_version: API_VERSION.into(),
             node_status_json: serde_json::to_vec(&status)?,
         })
         .await?;
+    // Renewed over this connection; used from the next one on.
+    let _renewal = Aborting(tokio::spawn(keep_certificate_renewed(
+        client.clone(),
+        cfg.clone(),
+    )));
     // Disks wear and fail while the node runs.
     let _inventory = Aborting(tokio::spawn(refresh_inventory(
         client.clone(),
         status,
         disks.clone(),
+        cfg.clone(),
     )));
 
     let mut hb = client.clone();
@@ -937,16 +1167,23 @@ mod tests {
 
     #[test]
     fn a_certificate_replaced_on_disk_is_picked_up_only_if_usable() {
+        use torngat_pki::{LEAF_LIFETIME, Validity};
         let ca = torngat_pki::Ca::generate().unwrap();
         let n1 = torngat_api::Name::new("n1").unwrap();
         let key = torngat_pki::ca::node_key().unwrap();
         let csr = torngat_pki::ca::node_csr(&key).unwrap();
-        let chain = |csr: &[u8], n: &torngat_api::Name| {
-            ca.sign_node_csr(csr, n).unwrap().chain_pem.into_bytes()
+        let now = time::OffsetDateTime::now_utc();
+        let issue = |ca: &torngat_pki::Ca, csr: &[u8], n: &torngat_api::Name, v: Validity| {
+            ca.sign_node_csr_with(csr, n, v)
+                .unwrap()
+                .chain_pem
+                .into_bytes()
         };
+        // Issued now, and a little later (whole seconds: it expires later).
+        let at = |secs| Validity::starting(now + time::Duration::seconds(secs), LEAF_LIFETIME);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("node.pem");
-        let first = chain(&csr, &n1);
+        let first = issue(&ca, &csr, &n1, at(0));
         let mut cfg = AgentConfig {
             controller_url: "https://127.0.0.1:1".into(),
             controller_name: "controller.torngat".into(),
@@ -965,25 +1202,177 @@ mod tests {
         assert!(renewed_cert(&cfg).is_none(), "the same one");
         // Not usable: the current one stays.
         let other = torngat_pki::ca::node_csr(&torngat_pki::ca::node_key().unwrap()).unwrap();
+        let day = time::Duration::days(1);
         for (what, bad) in [
             ("empty", Vec::new()),
             ("no certificate", key.serialize_pem().into_bytes()),
-            ("another key", chain(&other, &n1)),
+            ("another key", issue(&ca, &other, &n1, at(2))),
             (
                 "another node",
-                chain(&csr, &torngat_api::Name::new("n2").unwrap()),
+                issue(&ca, &csr, &torngat_api::Name::new("n2").unwrap(), at(2)),
+            ),
+            (
+                "another CA",
+                issue(&torngat_pki::Ca::generate().unwrap(), &csr, &n1, at(2)),
+            ),
+            ("older", issue(&ca, &csr, &n1, at(-3600))),
+            (
+                "expired",
+                issue(
+                    &ca,
+                    &csr,
+                    &n1,
+                    Validity {
+                        not_before: now - day * 2,
+                        not_after: now - day,
+                    },
+                ),
+            ),
+            (
+                "not valid yet",
+                issue(
+                    &ca,
+                    &csr,
+                    &n1,
+                    Validity {
+                        not_before: now + day,
+                        not_after: now + day * 400,
+                    },
+                ),
             ),
         ] {
             std::fs::write(&path, &bad).unwrap();
             assert!(renewed_cert(&cfg).is_none(), "{what}");
+            // The same check for a renewed certificate the controller answers with.
+            assert!(usable(&cfg, &first, &bad, now).is_err(), "{what}");
         }
-        // Renewed: for the same key and name.
-        let second = chain(&csr, &n1);
+        // Renewed: for the same key and name, from the same CA, expiring later.
+        let second = issue(&ca, &csr, &n1, at(2));
+        assert_eq!(usable(&cfg, &first, &second, now), Ok(()));
         std::fs::write(&path, &second).unwrap();
         let next = renewed_cert(&cfg).unwrap();
         assert_eq!(next.cert_pem, second);
         assert_eq!(next.cert_path, cfg.cert_path);
         assert_eq!(next.controller_url, cfg.controller_url);
+        // What it reports holding: the one it would use.
+        assert_eq!(
+            held_expiry(&cfg),
+            Some(
+                Validity::of(&first_cert(&second).unwrap())
+                    .unwrap()
+                    .not_after
+            )
+        );
+    }
+
+    #[test]
+    fn concurrent_writers_never_leave_an_empty_or_mixed_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node.pem");
+        // Contents of different lengths: a mix or a cut would show.
+        let contents: Vec<Vec<u8>> = (1..=4u8)
+            .map(|i| vec![b'a' + i; 4096 * usize::from(i)])
+            .collect();
+        replace_private(&path, &contents[0]).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader = {
+            let (path, contents, stop) = (path.clone(), contents.clone(), stop.clone());
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let got = std::fs::read(&path).unwrap();
+                    assert!(contents.contains(&got), "a file of {} bytes", got.len());
+                }
+            })
+        };
+        let writers: Vec<_> = contents
+            .iter()
+            .cloned()
+            .map(|c| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..50 {
+                        replace_private(&path, &c).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for w in writers {
+            w.join().unwrap();
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        reader.join().unwrap();
+        assert!(contents.contains(&std::fs::read(&path).unwrap()));
+    }
+
+    #[test]
+    fn an_older_certificate_never_replaces_a_later_one() {
+        use torngat_pki::{LEAF_LIFETIME, Validity};
+        let ca = torngat_pki::Ca::generate().unwrap();
+        let n1 = torngat_api::Name::new("n1").unwrap();
+        let csr = torngat_pki::ca::node_csr(&torngat_pki::ca::node_key().unwrap()).unwrap();
+        let now = time::OffsetDateTime::now_utc();
+        let issue = |secs| {
+            let v = Validity::starting(now + time::Duration::seconds(secs), LEAF_LIFETIME);
+            ca.sign_node_csr_with(&csr, &n1, v)
+                .unwrap()
+                .chain_pem
+                .into_bytes()
+        };
+        let (older, later) = (issue(0), issue(10));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node.pem");
+        assert!(replace_certificate(&path, &later).unwrap(), "no file yet");
+        assert!(!replace_certificate(&path, &older).unwrap());
+        assert!(!replace_certificate(&path, &later).unwrap(), "the same");
+        assert_eq!(std::fs::read(&path).unwrap(), later);
+        assert!(replace_certificate(&path, b"junk").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), later);
+        // A file that is not a certificate is replaced.
+        std::fs::write(&path, b"").unwrap();
+        assert!(replace_certificate(&path, &older).unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), older);
+    }
+
+    #[test]
+    fn after_a_renewal_the_next_attempt_waits_at_least_a_minute() {
+        let at = |s| time::OffsetDateTime::from_unix_timestamp(s).unwrap();
+        let v = torngat_pki::Validity {
+            not_before: at(0),
+            not_after: at(3_000_000),
+        };
+        // Already due on this clock: not again at once.
+        assert_eq!(wait_after_renewal(&v, at(2_500_000)), RENEW_RETRY_MIN);
+        // Otherwise until it is due, at most an hour at a time.
+        assert_eq!(
+            wait_after_renewal(&v, at(1_999_000)),
+            Duration::from_secs(1000)
+        );
+        assert_eq!(wait_after_renewal(&v, at(0)), Duration::from_secs(3600));
+    }
+
+    #[test]
+    fn failed_renewals_are_retried_doubling_up_to_an_hour() {
+        let mut waits = vec![RENEW_RETRY_MIN];
+        for _ in 0..8 {
+            let last = *waits.last().unwrap();
+            waits.push(next_retry(last));
+        }
+        let minutes: Vec<u64> = waits.iter().map(|d| d.as_secs() / 60).collect();
+        assert_eq!(minutes, [1, 2, 4, 8, 16, 32, 60, 60, 60]);
+    }
+
+    #[test]
+    fn renewal_waits_for_two_thirds_of_the_lifetime() {
+        let at = |s| time::OffsetDateTime::from_unix_timestamp(s).unwrap();
+        let v = torngat_pki::Validity {
+            not_before: at(0),
+            not_after: at(3_000_000),
+        };
+        // Due at 2,000,000 s; waits are at most an hour.
+        assert_eq!(renewal_wait(&v, at(0)), Duration::from_secs(3600));
+        assert_eq!(renewal_wait(&v, at(1_999_000)), Duration::from_secs(1000));
+        assert_eq!(renewal_wait(&v, at(2_000_000)), Duration::ZERO);
+        assert_eq!(renewal_wait(&v, at(4_000_000)), Duration::ZERO, "expired");
     }
 
     #[test]

@@ -94,16 +94,39 @@ pub struct Columns {
 }
 
 pub const NODES: Columns = Columns {
-    headers: &["NAME", "PHASE", "AGENT VERSION", "SCHEDULABLE"],
+    headers: &[
+        "NAME",
+        "PHASE",
+        "AGENT VERSION",
+        "SCHEDULABLE",
+        "CERTIFICATE EXPIRES",
+    ],
     row: |v| {
         vec![
             field(v, "/metadata/name"),
             field(v, "/status/phase"),
             field(v, "/status/agent_version"),
             yes_no(v.pointer("/spec/unschedulable") != Some(&Value::Bool(true))),
+            certificate(v),
         ]
     },
 };
+
+/// A node's certificate expiry (its day), with `WARNING` when its renewal has not succeeded.
+fn certificate(v: &Value) -> String {
+    let Some(expires) = v
+        .pointer("/status/certificate/expire_time")
+        .and_then(Value::as_str)
+    else {
+        return "-".into();
+    };
+    let day = sanitize(expires.get(..10).unwrap_or(expires).as_bytes());
+    if v.pointer("/status/certificate/warning") == Some(&Value::Bool(true)) {
+        format!("{day} WARNING")
+    } else {
+        day
+    }
+}
 
 /// A size in bytes, as GiB (`-` when it is missing).
 fn gib(v: &Value, pointer: &str) -> String {
@@ -286,8 +309,16 @@ mod tests {
             "status": {"phase": "active", "agent_version": "2026.1.0"}});
         assert_eq!(
             render(&NODES, &[node]),
-            "NAME  PHASE   AGENT VERSION  SCHEDULABLE\nn1    active  2026.1.0       yes\n"
+            "NAME  PHASE   AGENT VERSION  SCHEDULABLE  CERTIFICATE EXPIRES\n\
+             n1    active  2026.1.0       yes          -\n"
         );
+        let cert = |warning| {
+            json!({"metadata": {"name": "n1"}, "status": {"certificate": {
+                "expire_time": "2027-11-30T05:23:51Z", "renew_time": "2027-08-01T05:23:51Z",
+                "warning": warning}}})
+        };
+        assert_eq!(certificate(&cert(false)), "2027-11-30");
+        assert_eq!(certificate(&cert(true)), "2027-11-30 WARNING");
         let pool = json!({"metadata": {"name": "p"}, "spec": {"node": "n1", "driver": "lvm"},
             "status": {"capacity_bytes": 3u64 << 30, "health": {"state": "healthy"}}});
         assert_eq!(
