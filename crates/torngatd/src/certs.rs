@@ -20,6 +20,14 @@ use crate::{Res, replace_private};
 /// How often a running controller checks whether its certificate is due for renewal.
 pub(crate) const CHECK_EVERY: Duration = Duration::from_secs(3600);
 
+/// The leaf (DER) of a PEM chain.
+fn leaf(chain_pem: &[u8]) -> Res<Vec<u8>> {
+    Ok(torngat_pki::pem_certs(chain_pem)?
+        .into_iter()
+        .next()
+        .ok_or("no certificate")?)
+}
+
 /// The controller's server certificate chain (PEM) and its key (PEM).
 pub(crate) struct ControllerCert {
     pub chain_pem: Vec<u8>,
@@ -28,11 +36,7 @@ pub(crate) struct ControllerCert {
 
 impl ControllerCert {
     fn validity(&self) -> Res<Validity> {
-        let leaf = torngat_pki::pem_certs(&self.chain_pem)?
-            .into_iter()
-            .next()
-            .ok_or("controller.pem: no certificate")?;
-        Ok(Validity::of(&leaf)?)
+        Ok(Validity::of(&leaf(&self.chain_pem)?)?)
     }
 
     /// Reads it from `pki` and renews it first if it is due.
@@ -95,10 +99,7 @@ pub(crate) async fn node_cert(
     ident: &Path,
     cfg: &torngat_agent::AgentConfig,
 ) -> Res<Vec<u8>> {
-    let leaf = torngat_pki::pem_certs(&cfg.cert_pem)?
-        .into_iter()
-        .next()
-        .ok_or("node.pem: no certificate")?;
+    let leaf = leaf(&cfg.cert_pem)?;
     let now = OffsetDateTime::now_utc();
     if Validity::of(&leaf)?.contains(now) {
         return Ok(cfg.cert_pem.clone());
@@ -127,10 +128,6 @@ mod tests {
         torngat_pki::spki_sha256(&issued.cert_der).unwrap()
     }
 
-    fn leaf(chain: &[u8]) -> Vec<u8> {
-        torngat_pki::pem_certs(chain).unwrap().remove(0)
-    }
-
     #[test]
     fn an_expired_controller_certificate_is_renewed_for_its_key_at_load() {
         let dir = tempfile::tempdir().unwrap();
@@ -146,7 +143,7 @@ mod tests {
             },
         );
         let cert = ControllerCert::load(dir.path(), &ca, now).unwrap();
-        let l = leaf(&cert.chain_pem);
+        let l = leaf(&cert.chain_pem).unwrap();
         assert!(Validity::of(&l).unwrap().contains(now));
         assert_eq!(torngat_pki::spki_sha256(&l).unwrap(), spki, "same key");
         let on_disk = std::fs::read(dir.path().join("controller.pem")).unwrap();
@@ -171,7 +168,7 @@ mod tests {
         assert!(!cert.renew_if_due(dir.path(), &ca, early).unwrap());
         let due = start + LEAF_LIFETIME * 2 / 3;
         assert!(cert.renew_if_due(dir.path(), &ca, due).unwrap());
-        let renewed = Validity::of(&leaf(&cert.chain_pem)).unwrap();
+        let renewed = Validity::of(&leaf(&cert.chain_pem).unwrap()).unwrap();
         assert_eq!(renewed, Validity::starting(due, LEAF_LIFETIME));
         assert!(!cert.renew_if_due(dir.path(), &ca, due).unwrap(), "once");
     }

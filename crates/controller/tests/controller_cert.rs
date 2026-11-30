@@ -11,8 +11,7 @@ use std::sync::Arc;
 use common::{env, node_cfg};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
-use time::OffsetDateTime;
-use torngat_pki::{LEAF_LIFETIME, Validity};
+use torngat_pki::Validity;
 use torngat_proto::v1::HeartbeatRequest;
 
 /// The leaf the server at `addr` presents, with the node credentials `client` if it needs some.
@@ -65,20 +64,16 @@ async fn the_controller_certificate_is_replaced_while_serving() {
     let mut open = torngat_agent::connect(&cfg).await.unwrap();
     open.heartbeat(HeartbeatRequest {}).await.unwrap();
 
-    // Renewed with a new key here only to tell the two apart; the controller keeps its key.
+    // Another key here only to tell the two apart (the controller renews for its own key).
     let next = e.ca.issue_controller().unwrap();
-    let v = Validity::starting(OffsetDateTime::now_utc(), LEAF_LIFETIME);
-    let next =
-        e.ca.reissue_controller(next.key_pem.as_deref().unwrap(), v)
-            .map(|i| (i, next.key_pem.clone().unwrap()))
-            .unwrap();
+    let next_key = next.key_pem.clone().unwrap();
     e.cert
-        .replace(next.0.chain_pem.as_bytes(), next.1.as_bytes())
+        .replace(next.chain_pem.as_bytes(), next_key.as_bytes())
         .unwrap();
 
     let after = served_leaf(&e.join, ca_pem, None).await;
     assert_ne!(after, before);
-    assert_eq!(after, next.0.cert_der);
+    assert_eq!(after, next.cert_der);
     assert_eq!(served_leaf(&e.control, ca_pem, node).await, after);
     // The open connection goes on; a new one works.
     open.heartbeat(HeartbeatRequest {}).await.unwrap();
