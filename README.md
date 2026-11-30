@@ -9,7 +9,7 @@ A multi-tenant cloud platform that runs on anything from a single edge box to 50
 Named after the Torngat Mountains, in northern Labrador and Nunavik. The image above is also the host's boot splash
 (`image/branding/`).
 
-Status: pre-alpha: the M0 skeleton is done, M1 (nodes, storage, images, networks) is in progress. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), and the [administrator and user guides](docs/README.md).
+Status: pre-alpha: M0 (skeleton) and M1 (VMs on one node: storage, images, networks, console) are done; R1, the first single-node release, is next. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), and the [administrator and user guides](docs/README.md).
 
 ## Licensing
 - Core (this repository): **AGPL-3.0**, see [LICENSE](LICENSE). Contributions require a CLA (to be published).
