@@ -526,3 +526,27 @@ async fn a_renewal_drops_an_expired_token_and_keeps_a_valid_one() {
     assert!(e.identity("f").await.renewal_token.is_some(), "valid: kept");
     e.store.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_controller_removes_expired_tokens_by_itself() {
+    // The passes are started below, once the token is stored: their first housekeeping pass runs
+    // at once, the next ones a minute apart. Nothing else writes the identity meanwhile (no agent
+    // runs, no token is made).
+    let e = common::env_with(Vec::new(), false, false).await;
+    let now = now();
+    node_cfg_valid(&e, "a", "active", expired()).await;
+    let before = identity_bytes(&e, "a").await;
+    token_made_at(&e, "a", now - DAY * 2, DAY).await;
+    assert!(e.identity("a").await.renewal_token.is_some());
+    tokio::spawn(e.ctl.clone().run_scheduler(Duration::from_millis(100)));
+    let deadline = OffsetDateTime::now_utc() + time::Duration::seconds(30);
+    until(
+        "the expired token was never removed",
+        deadline,
+        async || e.identity("a").await.renewal_token.is_none(),
+    )
+    .await;
+    // As it was before the token: what the previous version reads.
+    assert_eq!(identity_bytes(&e, "a").await, before);
+    e.store.shutdown().await.unwrap();
+}
