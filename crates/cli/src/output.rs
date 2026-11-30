@@ -105,15 +105,32 @@ pub const NODES: Columns = Columns {
     },
 };
 
+/// A size in bytes, as GiB (`-` when it is missing).
+fn gib(v: &Value, pointer: &str) -> String {
+    v.pointer(pointer)
+        .and_then(Value::as_u64)
+        .map_or("-".to_string(), |b| {
+            format!("{:.1}", b as f64 / (1u64 << 30) as f64)
+        })
+}
+
+/// The strings of an array field, joined by commas.
+fn list(v: &Value, pointer: &str) -> String {
+    v.pointer(pointer)
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .unwrap_or_default()
+}
+
 pub const POOLS: Columns = Columns {
     headers: &["NAME", "NODE", "DRIVER", "HEALTH", "CAPACITY GIB"],
     row: |v| {
-        let cap = v
-            .pointer("/status/capacity_bytes")
-            .and_then(Value::as_u64)
-            .map_or("-".to_string(), |b| {
-                format!("{:.1}", b as f64 / (1u64 << 30) as f64)
-            });
+        let cap = gib(v, "/status/capacity_bytes");
         vec![
             field(v, "/metadata/name"),
             field(v, "/spec/node"),
@@ -127,19 +144,9 @@ pub const POOLS: Columns = Columns {
 pub const VOLUME_TYPES: Columns = Columns {
     headers: &["NAME", "POOLS", "DESCRIPTION"],
     row: |v| {
-        let pools = v
-            .pointer("/spec/pools")
-            .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(Value::as_str)
-                    .collect::<Vec<_>>()
-                    .join(",")
-            })
-            .unwrap_or_default();
         vec![
             field(v, "/metadata/name"),
-            pools,
+            list(v, "/spec/pools"),
             field(v, "/spec/description"),
         ]
     },
@@ -167,6 +174,66 @@ pub const INSTANCES: Columns = Columns {
             field(v, "/status/node"),
             field(v, "/spec/vcpus"),
             field(v, "/spec/memory_mib"),
+        ]
+    },
+};
+
+pub const IMAGES: Columns = Columns {
+    headers: &["NAME", "TYPE", "PHASE", "FORMAT", "SIZE GIB"],
+    row: |v| {
+        vec![
+            field(v, "/metadata/name"),
+            field(v, "/spec/volume_type"),
+            field(v, "/status/phase"),
+            field(v, "/status/format"),
+            gib(v, "/status/size_bytes"),
+        ]
+    },
+};
+
+pub const HOST_NETWORKS: Columns = Columns {
+    headers: &["NAME", "NODE", "UPLINK", "VLAN", "ROLES", "READY"],
+    row: |v| {
+        vec![
+            field(v, "/metadata/name"),
+            field(v, "/spec/node"),
+            field(v, "/spec/uplink"),
+            field(v, "/spec/vlan"),
+            list(v, "/spec/roles"),
+            yes_no(v.pointer("/status/ready") == Some(&Value::Bool(true))),
+        ]
+    },
+};
+
+pub const PROVIDER_NETWORKS: Columns = Columns {
+    headers: &["NAME", "PHYSNET", "VLAN", "CIDR", "TENANTS", "EGRESS"],
+    row: |v| {
+        let on = |p: &str| yes_no(v.pointer(p) == Some(&Value::Bool(true)));
+        vec![
+            field(v, "/metadata/name"),
+            field(v, "/spec/physnet"),
+            field(v, "/spec/vlan"),
+            field(v, "/spec/pool/cidr"),
+            on("/spec/tenants"),
+            on("/spec/egress"),
+        ]
+    },
+};
+
+/// Networks of a project: private (`spec.private.cidr`) or on a provider network.
+pub const NETWORKS: Columns = Columns {
+    headers: &["NAME", "KIND", "CIDR", "PROVIDER NETWORK"],
+    row: |v| {
+        let kind = if v.pointer("/spec/private").is_some() {
+            "private"
+        } else {
+            "provider"
+        };
+        vec![
+            field(v, "/metadata/name"),
+            kind.into(),
+            field(v, "/spec/private/cidr"),
+            field(v, "/spec/provider/network"),
         ]
     },
 };
@@ -226,6 +293,50 @@ mod tests {
         assert_eq!(
             render(&POOLS, &[pool]),
             "NAME  NODE  DRIVER  HEALTH   CAPACITY GIB\np     n1    lvm     healthy  3.0\n"
+        );
+    }
+
+    #[test]
+    fn images() {
+        let img = json!({"metadata": {"name": "debian"}, "spec": {"volume_type": "fast"},
+            "status": {"phase": "ready", "format": "qcow2", "size_bytes": 2u64 << 30}});
+        let pending = json!({"metadata": {"name": "new"}, "spec": {"volume_type": "fast"},
+            "status": {"phase": "pending"}});
+        assert_eq!(
+            render(&IMAGES, &[img, pending]),
+            "NAME    TYPE  PHASE    FORMAT  SIZE GIB\n\
+             debian  fast  ready    qcow2   2.0\n\
+             new     fast  pending  -       -\n"
+        );
+    }
+
+    #[test]
+    fn networks() {
+        let host = json!({"metadata": {"name": "n1-provider"},
+            "spec": {"node": "n1", "uplink": "eno2", "vlan": 100, "mtu": 1500,
+                "roles": ["provider", "tenant"], "physnet": "physnet1"},
+            "status": {"ready": true}});
+        assert_eq!(
+            render(&HOST_NETWORKS, &[host]),
+            "NAME         NODE  UPLINK  VLAN  ROLES            READY\n\
+             n1-provider  n1    eno2    100   provider,tenant  yes\n"
+        );
+        let provider = json!({"metadata": {"name": "public"},
+            "spec": {"physnet": "physnet1", "pool": {"scope": "external", "cidr": "203.0.113.0/24"},
+                "tenants": true}, "status": {}});
+        assert_eq!(
+            render(&PROVIDER_NETWORKS, &[provider]),
+            "NAME    PHYSNET   VLAN  CIDR            TENANTS  EGRESS\n\
+             public  physnet1  -     203.0.113.0/24  yes      no\n"
+        );
+        let lan =
+            json!({"metadata": {"name": "lan"}, "spec": {"private": {"cidr": "192.0.2.0/24"}}});
+        let wan = json!({"metadata": {"name": "wan"}, "spec": {"provider": {"network": "public"}}});
+        assert_eq!(
+            render(&NETWORKS, &[lan, wan]),
+            "NAME  KIND      CIDR          PROVIDER NETWORK\n\
+             lan   private   192.0.2.0/24  -\n\
+             wan   provider  -             public\n"
         );
     }
 
