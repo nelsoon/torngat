@@ -19,6 +19,17 @@ fn short(secs: i64) -> Validity {
     Validity::starting(OffsetDateTime::now_utc(), time::Duration::seconds(secs))
 }
 
+/// Lifetime of the certificates that expire during a test: long enough for its first calls on a
+/// loaded machine (they are made right after it is issued, setup is done before).
+const LIFETIME: i64 = 15;
+
+/// How long from now until `t` (zero if it has passed).
+fn until(t: OffsetDateTime) -> Duration {
+    (t - OffsetDateTime::now_utc())
+        .try_into()
+        .unwrap_or(Duration::ZERO)
+}
+
 async fn heartbeat(c: &Connector) -> Result<tonic::Code, String> {
     let mut client = c.connect().await.map_err(|e| e.to_string())?;
     Ok(match client.heartbeat(HeartbeatRequest {}).await {
@@ -30,11 +41,14 @@ async fn heartbeat(c: &Connector) -> Result<tonic::Code, String> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_expired_certificate_is_refused_after_tls_resumption() {
     let e = env(Vec::new(), false).await;
-    let cfg = node_cfg_valid(&e, "n1", "active", short(3)).await;
+    let v = short(LIFETIME);
+    let cfg = node_cfg_valid(&e, "n1", "active", v).await;
     // One connector: the second connection resumes the first one's TLS session.
     let c = Connector::new(&cfg).unwrap();
     assert_eq!(heartbeat(&c).await, Ok(tonic::Code::Ok));
-    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(v.contains(OffsetDateTime::now_utc()), "made while valid");
+    // Past its end, whole seconds included.
+    tokio::time::sleep(until(v.not_after) + Duration::from_secs(2)).await;
     // A full handshake refuses the expired certificate (in TLS 1.3 the client may only learn it
     // on its first request)...
     let fresh = Connector::new(&cfg).unwrap();
@@ -52,7 +66,8 @@ async fn an_expired_certificate_is_refused_after_tls_resumption() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stream_ends_once_its_certificate_expires() {
     let e = env(Vec::new(), false).await;
-    let cfg = node_cfg_valid(&e, "n1", "active", short(3)).await;
+    let v = short(LIFETIME);
+    let cfg = node_cfg_valid(&e, "n1", "active", v).await;
     let mut client = torngat_agent::connect(&cfg).await.unwrap();
     let (_answers, rx) = tokio::sync::mpsc::channel(1);
     let mut requests = client
@@ -60,10 +75,21 @@ async fn a_stream_ends_once_its_certificate_expires() {
         .await
         .unwrap()
         .into_inner();
-    // The re-check runs every 5 seconds.
-    let end = tokio::time::timeout(Duration::from_secs(15), requests.message())
-        .await
-        .expect("the stream must end");
+    // Open while the certificate is valid...
+    let early = until(v.not_after - time::Duration::seconds(1));
+    assert!(
+        tokio::time::timeout(early, requests.message())
+            .await
+            .is_err(),
+        "the stream must stay open while its certificate is valid"
+    );
+    // ...and ended after, at the next re-check (every 5 seconds), with room for a loaded machine.
+    let end = tokio::time::timeout(
+        until(v.not_after) + Duration::from_secs(15),
+        requests.message(),
+    )
+    .await
+    .expect("the stream must end");
     let status = end.expect_err("ends with an error");
     assert_eq!(status.code(), tonic::Code::Unauthenticated, "{status}");
     e.store.shutdown().await.unwrap();
