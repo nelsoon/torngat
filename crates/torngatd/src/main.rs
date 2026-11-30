@@ -3,6 +3,8 @@
 //! - `init`: create a new cluster on this node (CA, controller, first node, admin token, first
 //!   join token).
 //! - `join`: enroll this node into an existing cluster with a join token.
+//! - `renew`: get a new certificate for this node with a renewal token (the way back for a node
+//!   whose certificate has expired).
 //! - `run`: run whatever this node was set up as (controller node: store, API server, controller,
 //!   join endpoint and agent; other nodes: agent only).
 //! - `restore`: set this machine up from a backup of the controller.
@@ -100,6 +102,18 @@ enum Cmd {
         /// stolen disk gives everything on it away (see `torngat-seal-root`).
         #[arg(long)]
         allow_unsealed_root: bool,
+    },
+    /// Get a new certificate for this node's key with a renewal token, also once its certificate
+    /// has expired. A running torngatd uses it from its next connection on.
+    Renew {
+        #[arg(long, default_value = "/var/lib/torngat")]
+        data: PathBuf,
+        /// File holding the renewal token (keeps it out of the process list and shell history).
+        #[arg(long)]
+        token_file: PathBuf,
+        /// Port of the controller's join endpoint, on the controller host this node uses.
+        #[arg(long, default_value_t = JOIN_PORT)]
+        join_port: u16,
     },
     /// Make a new recovery code, for backups made from now on (stop torngatd first).
     NewRecoveryCode {
@@ -571,6 +585,111 @@ async fn join(
     Ok(())
 }
 
+/// `addr` (`host:port`, as `node.json` keeps the controller) with another port.
+fn with_port(addr: &str, port: u16) -> Res<String> {
+    let (host, _) = addr
+        .rsplit_once(':')
+        .filter(|(h, _)| !h.is_empty())
+        .ok_or_else(|| format!("invalid controller address {addr:?}"))?;
+    Ok(format!("{host}:{port}"))
+}
+
+/// Reads `node.json` from `data`.
+fn node_config(data: &Path) -> Res<NodeConfig> {
+    let raw = std::fs::read(data.join("node.json"))
+        .map_err(|e| format!("{}: {e} (run init or join first)", data.display()))?;
+    Ok(serde_json::from_slice(&raw)?)
+}
+
+/// The node's credentials in `ident` (its certificate kept in `node.pem`), for the controller at
+/// `controller_url`.
+fn agent_config(
+    ident: &Path,
+    cfg: &NodeConfig,
+    controller_url: String,
+) -> Res<torngat_agent::AgentConfig> {
+    let read = |p: PathBuf| std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()));
+    Ok(torngat_agent::AgentConfig {
+        controller_url,
+        controller_name: torngat_pki::CONTROLLER_NAME.into(),
+        ca_pem: read(ident.join("ca.pem"))?,
+        cert_pem: read(ident.join("node.pem"))?,
+        key: node_key::load(ident, &cfg.key)?,
+        cert_path: Some(ident.join("node.pem")),
+    })
+}
+
+/// Warns (only) when `file`, which holds a secret, can be read by its group or others.
+fn warn_if_shared(file: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(m) = std::fs::metadata(file)
+        && m.permissions().mode() & 0o077 != 0
+    {
+        eprintln!(
+            "warning: {} can be read by others than its owner: keep tokens readable by root only \
+             (chmod 600)",
+            file.display()
+        );
+    }
+}
+
+async fn renew(data: PathBuf, token_file: PathBuf, join_port: u16) -> Res<()> {
+    let cfg = node_config(&data)?;
+    let controller = match (&cfg.role, &cfg.controller) {
+        (Role::Controller, _) => {
+            return Err(
+                "this node runs the controller: `torngatd run` renews its certificate \
+                 itself when it starts, also once it has expired"
+                    .into(),
+            );
+        }
+        (Role::Agent, Some(c)) => c,
+        (Role::Agent, None) => return Err("node.json: missing controller address".into()),
+    };
+    let text = zeroize::Zeroizing::new(
+        std::fs::read_to_string(&token_file)
+            .map_err(|e| format!("{}: {e}", token_file.display()))?,
+    );
+    let token = torngat_pki::RenewalToken::parse(&text)
+        .map_err(|_| format!("{}: not a renewal token", token_file.display()))?;
+    warn_if_shared(&token_file);
+    // Checked before the secret goes anywhere.
+    if token.node() != &cfg.name {
+        return Err(format!(
+            "the token is for node {}, this node is {}",
+            token.node(),
+            cfg.name
+        )
+        .into());
+    }
+    let join_addr = with_port(controller, join_port)?;
+    let ident = data.join("identity");
+    let agent_cfg = agent_config(&ident, &cfg, format!("https://{controller}"))?;
+    let renewed = torngat_agent::join::renew_with_token(&join_addr, &agent_cfg, &token)
+        .await
+        .map_err(|e| match e {
+            torngat_agent::join::JoinError::Refused(m) => format!("renewal refused: {m}"),
+            e => e.to_string(),
+        })?;
+    if renewed.written {
+        println!(
+            "Certificate of {} renewed, valid until {}.",
+            cfg.name, renewed.not_after
+        );
+    } else {
+        println!(
+            "{} already holds a certificate valid as long or longer: kept.",
+            ident.join("node.pem").display()
+        );
+    }
+    println!(
+        "The token is used up; you can delete {}. A running torngatd uses the new certificate \
+         from its next connection on (within seconds); otherwise start it.",
+        token_file.display()
+    );
+    Ok(())
+}
+
 /// The files of `pki/tpm-roots/*.pem`.
 fn read_tpm_roots(dir: &Path) -> Res<Vec<Vec<u8>>> {
     let mut out = Vec::new();
@@ -656,15 +775,11 @@ async fn run(
     join_addr: SocketAddr,
     driver: torngat_agent::storage::Builtin,
 ) -> Res<()> {
-    let cfg: NodeConfig = serde_json::from_slice(
-        &std::fs::read(data.join("node.json"))
-            .map_err(|e| format!("{}: {e} (run init or join first)", data.display()))?,
-    )?;
+    let cfg = node_config(&data)?;
     let ident = data.join("identity");
     // Re-assert permissions in case an older version or an operator loosened/tightened them.
     data_root(&data)?;
     private_dir(&ident)?;
-    let read = |p: PathBuf| std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()));
 
     let runtime = torngat_agent::qemu::QemuRuntime::new(Default::default());
     tokio::spawn(torngat_agent::qemu::trim_console_logs());
@@ -682,14 +797,7 @@ async fn run(
         (Role::Agent, Some(c)) => format!("https://{c}"),
         (Role::Agent, None) => return Err("node.json: missing controller address".into()),
     };
-    let agent_cfg = torngat_agent::AgentConfig {
-        controller_url,
-        controller_name: torngat_pki::CONTROLLER_NAME.into(),
-        ca_pem: read(ident.join("ca.pem"))?,
-        cert_pem: read(ident.join("node.pem"))?,
-        key: node_key::load(&ident, &cfg.key)?,
-        cert_path: Some(ident.join("node.pem")),
-    };
+    let agent_cfg = agent_config(&ident, &cfg, controller_url)?;
 
     if cfg.role == Role::Agent {
         tracing::info!(node = %cfg.name, "torngatd running (agent)");
@@ -938,6 +1046,11 @@ async fn main_async() -> Res<()> {
             )
             .await
         }
+        Cmd::Renew {
+            data,
+            token_file,
+            join_port,
+        } => renew(data, token_file, join_port).await,
         Cmd::Run {
             data,
             api,
@@ -956,6 +1069,15 @@ async fn main_async() -> Res<()> {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn the_join_endpoint_is_on_the_controller_host_of_node_json() {
+        assert_eq!(with_port("10.0.0.1:7443", 7444).unwrap(), "10.0.0.1:7444");
+        assert_eq!(with_port("ctl.example:7443", 9).unwrap(), "ctl.example:9");
+        assert_eq!(with_port("[fd00::1]:7443", 7444).unwrap(), "[fd00::1]:7444");
+        assert!(with_port("10.0.0.1", 7444).is_err());
+        assert!(with_port(":7443", 7444).is_err());
+    }
 
     #[test]
     fn replaced_files_have_temp_files_of_their_own() {

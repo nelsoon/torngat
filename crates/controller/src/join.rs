@@ -19,8 +19,16 @@
 //! same key. Within [`RETRY_WINDOW`] of enrollment, a CSR for exactly the enrolled key gets a fresh
 //! certificate without a token. That is safe: the certificate is useless without the private key,
 //! and the CSR signature proves the caller holds it.
+//!
+//! `RenewWithToken`: an enrolled node, also one whose certificate has expired (it cannot use the
+//! control endpoint), gets a certificate for its enrolled key with a renewal token an admin made
+//! for it ([`identity::redeem`]). Attempts are limited to one a minute per source (IPv4 address or
+//! IPv6 /64), refused or not ([`SourceLimit`]), and every refusal about the token or the node gets
+//! one answer. There is no limit per node: guessing a 256-bit secret is hopeless anyway, and a
+//! limit by node name would let anyone who knows the name hold back that node's renewal.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -31,13 +39,14 @@ use torngat_pki::{Ca, Issued, JoinTokenRecord, KeyStorage, NodeIdentity, TpmPoli
 use torngat_proto::API_VERSION;
 use torngat_proto::v1::join_server::Join;
 use torngat_proto::v1::{
-    JoinRequest, JoinResponse, ResumeJoinRequest, TpmChallenge, TpmJoinAnswer, TpmJoinRequest,
+    JoinRequest, JoinResponse, RenewWithTokenRequest, ResumeJoinRequest, TpmChallenge,
+    TpmJoinAnswer, TpmJoinRequest,
 };
 use torngat_store::{Key, Precondition, Store, StoreError, Versioned};
 
-use crate::identity::{self, EnrollError};
+use crate::identity::{self, EnrollError, ResignError};
 use crate::keys;
-use crate::service::{internal, store_err};
+use crate::service::{RENEWAL_INTERVAL, internal, store_err};
 
 /// Largest join request accepted (a CSR is well under 1 KiB, an EK certificate a few KiB).
 pub const MAX_JOIN_REQUEST: usize = 16 * 1024;
@@ -74,6 +83,103 @@ pub struct JoinService {
     /// DER CA certificates trusted to issue TPM endorsement key certificates.
     tpm_anchors: Arc<Vec<Vec<u8>>>,
     pending: Arc<Mutex<HashMap<String, PendingJoin>>>,
+    /// `RenewWithToken` attempts, by source.
+    renewal_sources: Arc<SourceLimit>,
+}
+
+/// Where a request comes from, for [`SourceLimit`]: an IPv4 address, or an IPv6 /64 (what one
+/// host usually has to itself).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Source {
+    V4(Ipv4Addr),
+    V6([u8; 8]),
+}
+
+impl Source {
+    pub(crate) fn of(ip: IpAddr) -> Self {
+        match ip {
+            IpAddr::V4(a) => Self::V4(a),
+            IpAddr::V6(a) => match a.to_ipv4_mapped() {
+                // An IPv4 client of a dual-stack socket.
+                Some(v4) => Self::V4(v4),
+                None => {
+                    let mut net = [0; 8];
+                    net.copy_from_slice(&a.octets()[..8]);
+                    Self::V6(net)
+                }
+            },
+        }
+    }
+}
+
+/// Sources remembered at most: past it the oldest is forgotten (see [`SourceLimit::allow`]).
+pub const MAX_RENEWAL_SOURCES: usize = 4096;
+
+/// At most one `RenewWithToken` attempt per [`Source`] per [`RENEWAL_INTERVAL`], refused or not.
+/// It bounds the work strangers can make; it guards no secret (256 random bits). Entries are kept
+/// in the order they came, so that expired ones are dropped from the front without a scan.
+#[derive(Debug)]
+pub(crate) struct SourceLimit {
+    max: usize,
+    seen: Mutex<Seen>,
+}
+
+/// The sources of a [`SourceLimit`]: when each last tried, and the same in the order they came.
+#[derive(Debug, Default)]
+struct Seen {
+    last: HashMap<Source, Instant>,
+    order: VecDeque<(Source, Instant)>,
+}
+
+impl Default for SourceLimit {
+    fn default() -> Self {
+        Self::with_max(MAX_RENEWAL_SOURCES)
+    }
+}
+
+impl SourceLimit {
+    pub(crate) fn with_max(max: usize) -> Self {
+        Self {
+            max: max.max(1),
+            seen: Mutex::default(),
+        }
+    }
+
+    /// Takes `source`'s attempt at `now`, unless it had one less than [`RENEWAL_INTERVAL`]
+    /// before. Once it holds its maximum of sources, the oldest is forgotten rather than the
+    /// newcomer refused: refusing would let whoever has that many addresses keep every node from
+    /// renewing, while forgetting only lets such a caller try somewhat more often, which the
+    /// endpoint's concurrency limit still bounds.
+    pub(crate) fn allow(&self, source: Source, now: Instant) -> bool {
+        let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        let Seen { last, order } = &mut *seen;
+        // Expired ones, from the front; then, only to make room for a newcomer, the oldest.
+        while let Some(&(s, t)) = order.front() {
+            let expired = now.saturating_duration_since(t) >= RENEWAL_INTERVAL;
+            if !expired && (last.contains_key(&source) || last.len() < self.max) {
+                break;
+            }
+            order.pop_front();
+            if last.get(&s) == Some(&t) {
+                last.remove(&s);
+            }
+        }
+        if last.contains_key(&source) {
+            return false;
+        }
+        last.insert(source, now);
+        order.push_back((source, now));
+        true
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .last
+            .len()
+    }
 }
 
 impl std::fmt::Debug for JoinService {
@@ -91,6 +197,7 @@ impl JoinService {
             ca,
             tpm_anchors: Arc::new(tpm_anchors),
             pending: Arc::default(),
+            renewal_sources: Arc::default(),
         }
     }
 
@@ -177,6 +284,30 @@ fn denied() -> Status {
     Status::permission_denied("invalid join token")
 }
 
+/// One answer for every renewal token or node problem (malformed, unknown, wrong secret, expired,
+/// used, replaced, another key, no such node, removed, decommissioned).
+fn renewal_denied() -> Status {
+    Status::permission_denied("invalid renewal token")
+}
+
+fn redeem_status(e: ResignError) -> Status {
+    use torngat_pki::PkiError;
+    match e {
+        ResignError::Store(e) => store_err(e),
+        // Only once the token was found good: nothing was spent.
+        ResignError::Changed => Status::aborted("the node's identity changed, retry"),
+        ResignError::Pki(e @ (PkiError::BadCsr | PkiError::UnsupportedKey)) => {
+            Status::invalid_argument(e.to_string())
+        }
+        e @ (ResignError::Encoding(_) | ResignError::Pki(_)) => internal(e),
+        ResignError::NotEnrolled
+        | ResignError::OtherKey
+        | ResignError::NoNode
+        | ResignError::Decommissioned
+        | ResignError::BadToken => renewal_denied(),
+    }
+}
+
 fn check_version(v: &str) -> Result<(), Status> {
     if v == API_VERSION {
         Ok(())
@@ -254,6 +385,48 @@ impl Join for JoinService {
         }
         tracing::info!(%node, ?peer, "node certificate re-issued for its enrolled key");
         Ok(response(self.issue(&r.csr_der, &node)?))
+    }
+
+    async fn renew_with_token(
+        &self,
+        req: Request<RenewWithTokenRequest>,
+    ) -> Result<Response<JoinResponse>, Status> {
+        use zeroize::Zeroize;
+        let peer = req.remote_addr();
+        let mut r = req.into_inner();
+        check_version(&r.api_version)?;
+        let token = torngat_pki::RenewalToken::parse(&r.token);
+        r.token.zeroize();
+        // One attempt a minute per source, refused or not, before anything else is looked at.
+        // Without a peer address (never over TCP), one shared source.
+        let source = Source::of(peer.map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |a| a.ip()));
+        if !self.renewal_sources.allow(source, Instant::now()) {
+            return Err(Status::resource_exhausted(
+                "too many renewal attempts from this address, retry in a minute",
+            ));
+        }
+        let token = token.map_err(|_| renewal_denied())?;
+        let node = token.node();
+        csr_spki(&r.csr_der)?;
+        match identity::redeem(
+            &self.store,
+            &self.ca,
+            &token,
+            &r.csr_der,
+            OffsetDateTime::now_utc(),
+        )
+        .await
+        {
+            Ok(issued) => {
+                tracing::info!(%node, ?peer, not_after = %issued.not_after,
+                    "node certificate renewed with a renewal token");
+                Ok(response(issued))
+            }
+            Err(e) => {
+                tracing::warn!(%node, ?peer, error = %e, "renewal token refused");
+                Err(redeem_status(e))
+            }
+        }
     }
 
     async fn begin_tpm_join(
@@ -397,4 +570,62 @@ pub async fn expire_join_tokens_once(store: &Store) -> Result<usize, StoreError>
         }
     }
     Ok(n)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    fn ip(s: &str) -> Source {
+        Source::of(s.parse().unwrap())
+    }
+
+    #[test]
+    fn sources_are_ipv4_addresses_or_ipv6_64s() {
+        assert_ne!(ip("192.0.2.1"), ip("192.0.2.2"));
+        assert_eq!(ip("2001:db8:1:2::1"), ip("2001:db8:1:2:ffff::9"), "one /64");
+        assert_ne!(ip("2001:db8:1:2::1"), ip("2001:db8:1:3::1"));
+        // An IPv4 client of a dual-stack socket is its IPv4 address.
+        assert_eq!(ip("::ffff:192.0.2.1"), ip("192.0.2.1"));
+    }
+
+    #[test]
+    fn one_attempt_a_minute_per_source() {
+        let limit = SourceLimit::default();
+        let t0 = Instant::now();
+        assert!(limit.allow(ip("192.0.2.1"), t0));
+        assert!(!limit.allow(
+            ip("192.0.2.1"),
+            t0 + RENEWAL_INTERVAL - Duration::from_secs(1)
+        ));
+        assert!(limit.allow(ip("2001:db8::1"), t0));
+        assert!(
+            !limit.allow(ip("2001:db8::2"), t0),
+            "another address of the same /64 shares its minute"
+        );
+        assert!(limit.allow(ip("192.0.2.2"), t0), "per source");
+        // Once the minute has passed, the next one goes through; the old entries are gone.
+        let t1 = t0 + RENEWAL_INTERVAL;
+        assert!(limit.allow(ip("192.0.2.1"), t1));
+        assert_eq!(limit.len(), 1);
+        assert!(!limit.allow(ip("192.0.2.1"), t1));
+    }
+
+    #[test]
+    fn a_full_limit_forgets_its_oldest_source() {
+        let limit = SourceLimit::with_max(3);
+        let t0 = Instant::now();
+        let at = |s| t0 + Duration::from_secs(s);
+        for (i, a) in ["192.0.2.1", "192.0.2.2", "192.0.2.3"].iter().enumerate() {
+            assert!(limit.allow(ip(a), at(i as u64)));
+        }
+        // A newcomer is let in; the oldest is forgotten, the others are not.
+        assert!(limit.allow(ip("192.0.2.4"), at(4)));
+        assert_eq!(limit.len(), 3);
+        assert!(!limit.allow(ip("192.0.2.2"), at(5)));
+        assert!(!limit.allow(ip("192.0.2.4"), at(5)));
+        assert!(limit.allow(ip("192.0.2.1"), at(5)), "forgotten");
+        assert_eq!(limit.len(), 3);
+    }
 }

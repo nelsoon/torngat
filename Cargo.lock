@@ -3327,9 +3327,11 @@ dependencies = [
  "hyper-util",
  "serde_json",
  "tempfile",
+ "time",
  "tokio",
  "torngat-api",
  "torngat-apiserver",
+ "torngat-pki",
  "torngat-store",
 ]
 
@@ -3366,6 +3368,7 @@ dependencies = [
  "tracing",
  "uuid",
  "x509-parser",
+ "zeroize",
 ]
 
 [[package]]
@@ -3400,6 +3403,7 @@ dependencies = [
  "time",
  "torngat-api",
  "x509-parser",
+ "zeroize",
 ]
 
 [[package]]

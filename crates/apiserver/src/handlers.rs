@@ -558,7 +558,7 @@ async fn on_node(st: &AppState, n: &Name) -> Result<Vec<&'static str>, ApiError>
 
 /// The record of an enrolled node's key (`torngat_pki::NodeIdentity`); deleting it revokes the
 /// node. Same layout as the controller's `keys::node_identity`.
-fn identity_key(n: &Name) -> Result<Key, ApiError> {
+pub(crate) fn identity_key(n: &Name) -> Result<Key, ApiError> {
     store_key("platform", &["nodeidentities", n.as_str()])
 }
 

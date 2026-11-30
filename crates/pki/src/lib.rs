@@ -7,7 +7,8 @@
 //!   CSR whose requested names and extensions are ignored. Only its public key is used.
 //! - [`token`]: single-use join tokens. The cluster stores a SHA-256 of the secret, never the
 //!   secret. The token text also pins the CA, so a joining node can authenticate the controller
-//!   before it sends the secret.
+//!   before it sends the secret. Renewal tokens ([`RenewalToken`]) give a node that is already
+//!   enrolled a certificate for its enrolled key once, also when its certificate has expired.
 //!
 //! A node's identity is its certificate name **and** the public key recorded at join
 //! ([`NodeIdentity`]): the controller checks both on every call, which also makes deleting the
@@ -23,7 +24,7 @@ use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 
 pub use ca::{Ca, Issued, LEAF_LIFETIME, Validity, renew_due};
-pub use token::{CaHash, JoinToken, JoinTokenRecord};
+pub use token::{CaHash, JoinToken, JoinTokenRecord, RenewalToken, RenewalTokenRecord};
 
 /// DNS name the controller's certificate is issued for.
 pub const CONTROLLER_NAME: &str = "controller.torngat";
@@ -44,6 +45,8 @@ pub enum PkiError {
     UnsupportedKey,
     #[error("malformed join token")]
     BadToken,
+    #[error("malformed renewal token")]
+    BadRenewalToken,
     #[error("randomness unavailable")]
     Random,
     #[error("io: {0}")]
@@ -74,6 +77,11 @@ pub struct NodeIdentity {
     /// For TPM keys: SHA-256 (hex) of the attested TPM's endorsement key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ek_sha256: Option<String>,
+    /// The node's outstanding renewal token, if an admin made one: only the SHA-256 of its secret.
+    /// Spent by the compare-and-swap that records the certificate it gives, so a token gives at
+    /// most one certificate; gone with the identity when the node is removed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renewal_token: Option<RenewalTokenRecord>,
 }
 
 /// How long the certificate a node holds may stay behind the newest one issued to it, past its
@@ -81,6 +89,17 @@ pub struct NodeIdentity {
 pub const HELD_GRACE: time::Duration = time::Duration::days(1);
 
 impl NodeIdentity {
+    /// Drops the renewal token if it has expired at `now`; whether it did. An expired token is
+    /// refused anyway: dropping it leaves the identity as if it never had one (which the previous
+    /// version can read).
+    pub fn drop_expired_renewal_token(&mut self, now: OffsetDateTime) -> bool {
+        let expired = self.renewal_token.as_ref().is_some_and(|t| t.expired(now));
+        if expired {
+            self.renewal_token = None;
+        }
+        expired
+    }
+
     /// What node status shows of the node's certificate: the newest one issued, from when it is
     /// renewed (as the node computes it), and a warning when its renewal has not succeeded and
     /// expiry is near.
@@ -240,6 +259,7 @@ mod tests {
             issue_time: at(0),
             not_after: at(0) + ca::LEAF_LIFETIME,
             ek_sha256: None,
+            renewal_token: None,
         };
         let warn_from = ident.not_after - ca::LEAF_LIFETIME / 6;
         let s = ident.certificate_status(warn_from - time::Duration::seconds(1), None);
@@ -273,6 +293,7 @@ mod tests {
             issue_time: at(0),
             not_after: Validity::starting(renewed_at, ca::LEAF_LIFETIME).not_after,
             ek_sha256: None,
+            renewal_token: None,
         };
         let held = Some(old.not_after);
         // Within the grace: the node reports what it holds about every half hour.
@@ -301,6 +322,44 @@ mod tests {
             ..ident.clone()
         };
         assert!(fresh.certificate_status(late, held_late).warning);
+    }
+
+    #[test]
+    fn an_identity_without_a_renewal_token_is_stored_as_before() {
+        // What the previous version wrote and reads (it refuses unknown fields).
+        let old = r#"{"spki_sha256":"00","key_storage":"file","issue_time":"2026-01-01T00:00:00Z","not_after":"2027-01-01T00:00:00Z"}"#;
+        let ident: NodeIdentity = serde_json::from_str(old).unwrap();
+        assert_eq!(ident.renewal_token, None);
+        assert_eq!(serde_json::to_string(&ident).unwrap(), old);
+        // With one: only its hash and times.
+        let t = RenewalToken::generate(torngat_api::Name::new("n1").unwrap()).unwrap();
+        let with = NodeIdentity {
+            renewal_token: Some(t.record(ident.issue_time, token::DEFAULT_TTL)),
+            ..ident
+        };
+        let json = serde_json::to_string(&with).unwrap();
+        assert!(json.contains("renewal_token") && !json.contains(&hex(t.secret())));
+        assert_eq!(serde_json::from_str::<NodeIdentity>(&json).unwrap(), with);
+    }
+
+    #[test]
+    fn only_an_expired_renewal_token_is_dropped() {
+        let at = |s| OffsetDateTime::from_unix_timestamp(s).unwrap();
+        let t = RenewalToken::generate(torngat_api::Name::new("n1").unwrap()).unwrap();
+        let rec = t.record(at(1_000), time::Duration::seconds(100));
+        let mut ident = NodeIdentity {
+            spki_sha256: String::new(),
+            key_storage: KeyStorage::File,
+            issue_time: at(0),
+            not_after: at(5_000),
+            ek_sha256: None,
+            renewal_token: Some(rec.clone()),
+        };
+        assert!(!ident.drop_expired_renewal_token(at(1_099)));
+        assert_eq!(ident.renewal_token, Some(rec));
+        assert!(ident.drop_expired_renewal_token(at(1_100)));
+        assert_eq!(ident.renewal_token, None);
+        assert!(!ident.drop_expired_renewal_token(at(1_100)), "nothing left");
     }
 
     #[test]

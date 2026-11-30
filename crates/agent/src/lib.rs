@@ -469,7 +469,7 @@ fn usable(
 /// durably (the directory is synced after the rename).
 pub fn replace_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
     let _writing = writing();
-    write_replacing(path, data)
+    write_replacing(path, data, &shared_tmp(path)?)
 }
 
 /// Held by every [`replace_private`] and [`replace_certificate`] while it writes: two writers of
@@ -488,6 +488,60 @@ fn writing() -> std::sync::MutexGuard<'static, ()> {
 /// already holds a certificate that expires as late or later: a later writer never puts back an
 /// older certificate. Whether it wrote it.
 pub fn replace_certificate(path: &std::path::Path, pem: &[u8]) -> std::io::Result<bool> {
+    replace_certificate_with(path, pem, &shared_tmp(path)?)
+}
+
+/// [`replace_certificate`] through a temp file of this process's own (`<name>.<pid>.tmp`): for a
+/// program other than the running `torngatd` (`torngatd renew`), whose writes the in-process lock
+/// does not serialize, so that the two never share a temp file. Such temp files left by a process
+/// that is gone are removed first.
+pub fn replace_certificate_apart(path: &std::path::Path, pem: &[u8]) -> std::io::Result<bool> {
+    let name = file_name(path)?;
+    remove_stale_tmps(path, &name);
+    let tmp = path.with_file_name(format!("{name}.{}.tmp", std::process::id()));
+    replace_certificate_with(path, pem, &tmp)
+}
+
+fn file_name(path: &std::path::Path) -> std::io::Result<String> {
+    Ok(path
+        .file_name()
+        .ok_or_else(|| std::io::Error::other("no file name"))?
+        .to_string_lossy()
+        .into_owned())
+}
+
+/// The temp file of the writers of the running process: `<name>.tmp`.
+fn shared_tmp(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    Ok(path.with_file_name(format!("{}.tmp", file_name(path)?)))
+}
+
+/// Removes `<name>.<pid>.tmp` next to `path` for every process `<pid>` that no longer runs.
+fn remove_stale_tmps(path: &std::path::Path, name: &str) {
+    let Some(entries) = path.parent().and_then(|d| std::fs::read_dir(d).ok()) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let file = e.file_name();
+        let Some(pid) = file
+            .to_str()
+            .and_then(|f| f.strip_prefix(name))
+            .and_then(|f| f.strip_prefix('.'))
+            .and_then(|f| f.strip_suffix(".tmp"))
+            .filter(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        else {
+            continue;
+        };
+        if !std::path::Path::new("/proc").join(pid).exists() {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+fn replace_certificate_with(
+    path: &std::path::Path,
+    pem: &[u8],
+    tmp: &std::path::Path,
+) -> std::io::Result<bool> {
     let _writing = writing();
     let not_after = |pem: &[u8]| validity_of(pem).map(|v| v.not_after);
     let new = not_after(pem).ok_or_else(|| std::io::Error::other("not a certificate"))?;
@@ -498,28 +552,27 @@ pub fn replace_certificate(path: &std::path::Path, pem: &[u8]) -> std::io::Resul
     if kept {
         return Ok(false);
     }
-    write_replacing(path, pem)?;
+    write_replacing(path, pem, tmp)?;
     Ok(true)
 }
 
-/// The write of [`replace_private`], under its lock.
-fn write_replacing(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+/// The write of [`replace_private`], under its lock, through `tmp`.
+fn write_replacing(
+    path: &std::path::Path,
+    data: &[u8],
+    tmp: &std::path::Path,
+) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
-    let name = path
-        .file_name()
-        .ok_or_else(|| std::io::Error::other("no file name"))?
-        .to_string_lossy();
-    let tmp = path.with_file_name(format!("{name}.tmp"));
-    let _ = std::fs::remove_file(&tmp);
+    let _ = std::fs::remove_file(tmp);
     let mut f = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(&tmp)?;
+        .open(tmp)?;
     f.write_all(data)?;
     f.sync_all()?;
-    std::fs::rename(&tmp, path)?;
+    std::fs::rename(tmp, path)?;
     if let Some(dir) = path.parent() {
         std::fs::File::open(dir)?.sync_all()?;
     }
@@ -1331,6 +1384,39 @@ mod tests {
         std::fs::write(&path, b"").unwrap();
         assert!(replace_certificate(&path, &older).unwrap());
         assert_eq!(std::fs::read(&path).unwrap(), older);
+    }
+
+    #[test]
+    fn another_process_writes_through_a_temp_file_of_its_own() {
+        let ca = torngat_pki::Ca::generate().unwrap();
+        let n1 = torngat_api::Name::new("n1").unwrap();
+        let pem = ca.issue_node(&n1).unwrap().chain_pem.into_bytes();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node.pem");
+        // The running process's temp file is in the way: not used.
+        std::fs::create_dir(dir.path().join("node.pem.tmp")).unwrap();
+        // Left by a process that is gone (above any pid Linux gives), and by one that runs (this
+        // one's parent): only the first is removed. Other names are left alone.
+        let gone = dir.path().join("node.pem.4194305.tmp");
+        let alive = dir.path().join(format!(
+            "node.pem.{}.tmp",
+            std::os::unix::process::parent_id()
+        ));
+        let other = dir.path().join("node.pem.x1.tmp");
+        for f in [&gone, &alive, &other] {
+            std::fs::write(f, b"half").unwrap();
+        }
+        assert!(replace_certificate_apart(&path, &pem).unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), pem);
+        assert!(!gone.exists());
+        assert!(alive.exists() && other.exists());
+        let own = dir
+            .path()
+            .join(format!("node.pem.{}.tmp", std::process::id()));
+        assert!(!own.exists(), "renamed into place");
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
     }
 
     #[test]

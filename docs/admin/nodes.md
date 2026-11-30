@@ -46,6 +46,7 @@ The answer's `token` is what the node needs: write it to a file only root can re
 |---|---|
 | List nodes | `GET /v1/platform/nodes` |
 | List, revoke tokens | `GET /v1/platform/joinTokens`, `DELETE /v1/platform/joinTokens/{id}` |
+| Renewal token for a node whose certificate expired | `POST /v1/platform/nodes/{node}:renewalToken` ([below](#a-node-whose-certificate-has-expired)) |
 | Allow nodes without a TPM | `PUT /v1/platform/settings/tpm` with `{"required": false}` (weaker) |
 
 ## Instances on a node
@@ -176,14 +177,59 @@ Each node has a certificate for its key (`identity/node.pem`), and the controlle
   openssl x509 -enddate -noout -in /var/lib/torngat/identity/node.pem
   ```
 
-  Nodes renew their certificates from this version on; one that has already expired has no way back but the one
-  below.
+  Nodes renew their certificates from this version on; one that has already expired comes back with a
+  [renewal token](#a-node-whose-certificate-has-expired).
+
+### A node whose certificate has expired
+
+A node that was off, or could not renew, for longer than its certificate lasts can no longer connect: the controller
+refuses an expired certificate. Its instances keep running, but it gets no work and no keys. To bring it back with the
+key it already has:
+
+1. Make a renewal token for it:
+
+   ```sh
+   torngat node renewal-token n2 --out n2.renewal-token
+   ```
+
+   The token goes to a new file (mode 0600) and is never printed. Through the API:
+   `POST /v1/platform/nodes/n2:renewalToken` with `{}` or `{"ttl_seconds": 3600}`; the answer's `token` is shown
+   only then. A token works once, for that node only, and only with the key it is enrolled with (TPM or file): it
+   gives no certificate for another key or name, and makes no new node. It lasts 24 hours unless asked otherwise
+   (`--ttl-seconds`, from 60 seconds to 7 days). A new one for the same node replaces the previous one. It is refused
+   for a node that is being removed, for one that has no identity (removed: [join it again](#add-a-node)), and for
+   the controller's own node (see below).
+2. Copy the file to the node, readable by root only, and run there:
+
+   ```sh
+   torngatd renew --token-file <file>
+   ```
+
+   It reaches the controller host of `node.json` on the join port (`--join-port`, default 7444), which needs no
+   client certificate. It checks the answer as the agent does (its key, its name, the cluster's CA, valid now, later
+   than the one it has) and writes `identity/node.pem`. A running `torngatd` uses it from its next connection on,
+   within seconds: no restart. If `torngatd` is not running, start it.
+3. Delete the token file: the token is used up.
+
+A refused attempt does not use the token up, but the controller takes one attempt a minute from each address (for
+IPv6, each /64), refused or not (`too many renewal attempts from this address`): wait a minute. Attempts from other
+addresses do not hold a node back, but requests from the same address share its minute: nodes behind one NAT, or in
+one IPv6 /64, and anything else that sends from there. A stray or hostile sender on that address can hold back the
+renewal of a node there; renew from another address, or stop that sender. Every problem with the token or the node gets the same answer, `invalid renewal
+token`; the controller's log says which (`renewal token refused`). If the answer of a renewal that went through was
+lost, the token is used up all the same: make another. `torngatd renew` warns when the token file can be read by
+others than root.
+
+Do not roll the controller back to an older version while a renewal token is outstanding: an older controller cannot
+read the identity of a node that has one, and refuses that node until the controller is upgraded again (or the node is
+removed and joined again). A token is outstanding until it is used, or until it has expired and the controller has
+removed it: it does so about a minute after the expiry (64 tokens a minute at most), while it runs. A token replaced
+by a newer one is gone, but the newer one is then outstanding.
+
+The controller's own node needs none of this: `torngatd run` re-signs its certificate when it starts, also once it has
+expired. The API refuses to make a renewal token for it, and `torngatd renew` refuses to run there.
 
 ## Not there yet
 
 - Removing a lost node: one whose pools, volumes and instances cannot be emptied.
-- A way back for a node whose certificate expired (it was off, or could not renew, for months). An expired node that
-  holds nothing (no pools, instances or host networks) can be
-  [removed](#remove-a-node) and joined again with a new token. One that holds something cannot be removed (removal
-  is refused while anything is on it), so it has no way back until the renewal token planned in #86.
 - More than one controller. [Back it up](backup.md), or expect to lose the cluster with it.

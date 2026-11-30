@@ -26,6 +26,8 @@ pub struct Env {
     pub uploads: torngat_uploads::Uploads,
     /// The nodes connected to the controller (a stream id per session).
     pub links: torngat_controller::links::Links,
+    /// The controller, for a test that starts its passes itself (`env_with(.., false)`).
+    pub ctl: Controller,
     _dir: TempDir,
 }
 
@@ -97,7 +99,7 @@ async fn env_full(
         tls.cert,
     ));
     if passes {
-        tokio::spawn(ctl.run_scheduler(Duration::from_millis(100)));
+        tokio::spawn(ctl.clone().run_scheduler(Duration::from_millis(100)));
     }
     Env {
         store,
@@ -107,6 +109,7 @@ async fn env_full(
         join,
         uploads,
         links,
+        ctl,
         _dir: dir,
     }
 }
