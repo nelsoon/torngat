@@ -7,3 +7,4 @@ mkosi.key
 /image/keys
 /image/mkosi.output
 /image/mkosi.cache
+.claude/worktrees/

@@ -134,8 +134,41 @@ DELETE /v1/platform/nodes/<name>
 - Restoring a backup made before the removal brings its identity back: remove it again.
 - A lost node (dead, its pools and instances cannot be emptied) cannot be removed yet.
 
+## Certificates
+
+Each node has a certificate for its key (`identity/node.pem`), and the controller one of its own for its endpoints
+(`pki/controller.pem`, for `pki/controller.key`). They last one year.
+
+- The controller renews its own certificate, for the same key, once two thirds of its lifetime have passed (about
+  four months before it expires): when `torngatd run` starts, then every hour while it runs. Nodes see the new one
+  at their next connection; connections already open go on, and nothing restarts. The log says `controller
+  certificate renewed`. One that has already expired (a controller switched off for a long time) is renewed when it
+  starts again.
+- On the controller's machine, the node's own certificate is renewed the same way, for the key that node is
+  enrolled with (the log says `node certificate renewed`). Its agent uses the new one from its next connection;
+  the connection it has goes on until then, at the latest until the old certificate expires. So a single-node
+  cluster keeps running past one year without anything to do.
+- If a renewal fails, the log says why (`cannot renew ...`) and it is tried again an hour later; the current
+  certificate stays in use. At start, a controller certificate that cannot be renewed stops `torngatd run` only once
+  it has expired.
+- From this version on, the controller refuses an expired node certificate within seconds, including on
+  connections that were already open: it checks it, on its own clock, at every call, and open connections end within
+  5 seconds of the expiry (before, a node whose certificate had expired could keep working over connections it
+  resumed). The node then stops getting work and keys; its running instances are not stopped. Keep the
+  controller's clock right (NTP).
+- Before deploying this version, look at the expiry of each node's certificate, on each node:
+
+  ```sh
+  openssl x509 -enddate -noout -in /var/lib/torngat/identity/node.pem
+  ```
+
+  Other nodes than the controller's are not renewed yet (see below): plan for any that expires soon.
+
 ## Not there yet
 
 - Removing a lost node: one whose pools, volumes and instances cannot be emptied.
-- Renewing node certificates: they last one year.
+- Renewing the certificates of other nodes, and a way back for a node whose certificate expired: until then they last
+  one year from the join. An expired node that holds nothing (no pools, instances or host networks) can be
+  [removed](#remove-a-node) and joined again with a new token. One that holds something cannot be removed (removal
+  is refused while anything is on it), so it has no way back until the renewal token planned in #86.
 - More than one controller. [Back it up](backup.md), or expect to lose the cluster with it.
