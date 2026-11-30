@@ -42,6 +42,9 @@ torngat node get n2
 torngat node delete n2
 ```
 
+`node list` shows when each node's certificate expires, with `WARNING` when its renewal has not succeeded and
+expiry is near; `node get` shows it in `status.certificate` (see [Certificates](nodes.md#certificates)).
+
 ## Storage
 
 ```sh
