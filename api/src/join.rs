@@ -93,7 +93,7 @@ impl CreateRenewalTokenRequest {
 
 /// The answer to `POST /v1/platform/nodes/{node}:renewalToken`. Only the token's hash is stored:
 /// it is shown this once. A node has at most one: making another replaces it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RenewalTokenInfo {
     pub node: Name,
     #[serde(with = "time::serde::rfc3339")]
@@ -106,7 +106,7 @@ pub struct RenewalTokenInfo {
 
 /// A join token as the API shows it. The secret is never stored, so `token` is only present in
 /// the response to the create call.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JoinTokenInfo {
     /// Token id (16 hex digits); the resource is `platform/joinTokens/{name}`.
     pub name: String,
@@ -121,6 +121,36 @@ pub struct JoinTokenInfo {
     /// The full token text to pass to `join`. Only returned once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
+}
+
+/// What `Debug` shows of a token: whether there is one, never its text.
+fn redacted(token: &Option<String>) -> Option<&'static str> {
+    token.as_ref().map(|_| "<redacted>")
+}
+
+impl std::fmt::Debug for RenewalTokenInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RenewalTokenInfo")
+            .field("node", &self.node)
+            .field("create_time", &self.create_time)
+            .field("expire_time", &self.expire_time)
+            .field("token", &"<redacted>")
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for JoinTokenInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JoinTokenInfo")
+            .field("name", &self.name)
+            .field("node", &self.node)
+            .field("description", &self.description)
+            .field("create_time", &self.create_time)
+            .field("expire_time", &self.expire_time)
+            .field("ek_sha256", &self.ek_sha256)
+            .field("token", &redacted(&self.token))
+            .finish()
+    }
 }
 
 #[cfg(test)]
@@ -153,6 +183,38 @@ mod tests {
             serde_json::from_str::<CreateJoinTokenRequest>(r#"{"secret":"x"}"#).is_err(),
             "unknown fields are rejected"
         );
+    }
+
+    #[test]
+    fn token_infos_never_show_the_token_in_debug() {
+        let secret = "a5".repeat(32);
+        let t = OffsetDateTime::UNIX_EPOCH;
+        let renewal = RenewalTokenInfo {
+            node: Name::new("n1").unwrap(),
+            create_time: t,
+            expire_time: t,
+            token: format!("torngatr1.n1.{secret}"),
+        };
+        let join = JoinTokenInfo {
+            name: "0123456789abcdef".into(),
+            node: Some(Name::new("n2").unwrap()),
+            description: "rack 4".into(),
+            create_time: t,
+            expire_time: t,
+            ek_sha256: None,
+            token: Some(format!("torngat1.0123456789abcdef.{secret}.{}", "00".repeat(32))),
+        };
+        for d in [format!("{renewal:?}"), format!("{join:?}")] {
+            assert!(!d.contains(&secret) && !d.contains("torngat"), "{d}");
+            assert!(d.contains("<redacted>"), "{d}");
+        }
+        // Still useful for debugging.
+        assert!(format!("{renewal:?}").contains("n1"));
+        let d = format!("{join:?}");
+        assert!(d.contains("0123456789abcdef") && d.contains("rack 4"), "{d}");
+        // A listed join token has none: shown as such.
+        let listed = JoinTokenInfo { token: None, ..join };
+        assert!(format!("{listed:?}").contains("token: None"));
     }
 
     #[test]

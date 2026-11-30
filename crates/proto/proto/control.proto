@@ -283,7 +283,8 @@ service Join {
   // (`POST /v1/platform/nodes/{node}:renewalToken`) and a CSR for the key it is enrolled with give
   // it a new certificate, once. Not while it is decommissioned or once it was removed. Every
   // token or node problem is PERMISSION_DENIED with one message; RESOURCE_EXHAUSTED for more than
-  // one attempt a minute per node or per source address; INVALID_ARGUMENT for a malformed CSR.
+  // one attempt a minute from one source (IPv4 address or IPv6 /64), whatever node it names;
+  // INVALID_ARGUMENT for a malformed CSR.
   rpc RenewWithToken(RenewWithTokenRequest) returns (JoinResponse);
 }
 
