@@ -5,10 +5,16 @@
 # Usage: scripts/test-image-keys.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
-build=$PWD/image/build.sh
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 pass=0 fail=0 n=0
+# The cases run a copy of build.sh in a tree of its own, with its own pin file (and, for the build
+# order, a stub sysext/build.sh).
+tree=$tmp/tree
+build=$tree/image/build.sh pins=$tree/image/release/fingerprints
+mkdir -p "$tree/image/release" "$tree/image/sysext"
+cp Cargo.toml "$tree/"
+cp image/build.sh "$tree/image/"
 
 # pair DIR NAME SUBJECT [EXISTING-KEY]: DIR/NAME.{key,crt}; with EXISTING-KEY, a new certificate
 # for that key.
@@ -21,11 +27,23 @@ release() { pair "$1" signing "/CN=test release image signing" && pair "$1" pcr 
 devpair() { pair "$1" dev-signing "/OU=development/CN=test image" && pair "$1" dev-pcr "/OU=development/CN=test pcr"; }
 # new: a fresh directory for the next case, in $d.
 new() { n=$((n + 1)); d=$tmp/$n; mkdir "$d"; }
+fingerprint() { openssl x509 -in "$1" -outform DER 2>/dev/null | sha256sum | cut -d' ' -f1; }
+# pin_case: the pin file pins the case's release certificates (those that can be read), unless
+# own_pins is set (the case wrote its own).
+pin_case() {
+  local f h
+  [ -z "${own_pins:-}" ] || return 0
+  : >"$pins"
+  for f in signing pcr; do
+    if h=$(fingerprint "$d/$f.crt"); then echo "$h  $f.crt" >>"$pins"; fi
+  done
+}
 # check EXPECT(pass|fail) LABEL MESSAGE-PART [build.sh ARGS...]: also checks that a refused build
 # left the key directory as it was.
 check() {
   local want=$1 label=$2 part=$3 rc got err before
   shift 3
+  pin_case
   before=$(ls -A "$d" 2>&1 || true)
   err=$("$build" --check-keys --keys "$d" "$@" 2>&1 >/dev/null) && rc=0 || rc=$?
   case $rc in 0) got=pass ;; 1) got=fail ;; *) got="exit-$rc" ;; esac
@@ -125,18 +143,59 @@ check fail 'dev, release key with a development certificate' 'same key as' --dev
 new; devpair "$d"; pair "$d" other "/OU=development/CN=test other"; cp "$d/other.key" "$d/dev-pcr.key"
 check fail 'dev, PCR key that is not the certificate'"'"'s' 'is not the key of' --dev
 
+# Release certificate pins: these cases write the tree's pin file themselves (own_pins).
+pinline() { echo "$(fingerprint "$d/$1.crt")  $1.crt"; } # NAME
+new; release "$d"; { pinline signing; pinline pcr; } >"$pins"
+own_pins=1 check pass 'pins, both certificates pinned' ''
+new; release "$d"; pinline signing >"$pins"
+own_pins=1 check fail 'pins, PCR certificate not pinned' 'pcr.crt (SHA-256'
+new; release "$d"; : >"$pins"
+own_pins=1 check fail 'pins, empty pin file' 'no pinned release certificates'
+new; release "$d"; cp image/release/fingerprints "$pins"
+own_pins=1 check fail 'pins, comments only (the committed file'"'"'s form)' 'no pinned release certificates'
+new; release "$d"; rm "$pins"
+own_pins=1 check fail 'pins, no pin file' 'cannot read'
+new; mkdir "$d/other"; release "$d/other"; d=$d/other pinline signing >"$pins"; release "$d"; pinline pcr >>"$pins"
+own_pins=1 check fail 'pins, signing pin of another certificate' 'signing.crt (SHA-256'
+new; release "$d"; { pinline pcr | sed 's/pcr/signing/'; pinline signing | sed 's/signing/pcr/'; } >"$pins"
+own_pins=1 check fail 'pins, each certificate pinned under the other'"'"'s name' 'is not pinned'
+new; release "$d"; pin_case; pair "$d" signing "/CN=test release image signing" "$d/signing.key"
+own_pins=1 check fail 'pins, new certificate for the pinned signing key' 'signing.crt (SHA-256'
+new; release "$d"; { echo '# release pins'; echo; echo '   '; echo '  # indented'; pinline signing; printf '\t\n'; pinline pcr; } >"$pins"
+own_pins=1 check pass 'pins, comment and blank lines skipped' ''
+new; release "$d"; { pinline signing; printf '%s' "$(pinline pcr)"; } >"$pins"
+own_pins=1 check pass 'pins, last line without a newline' ''
+new; release "$d"; { pinline signing; pinline pcr; pinline signing; } >"$pins"
+own_pins=1 check fail 'pins, a name pinned twice' 'line 3: not'
+# malformed LABEL SED-EXPR: the PCR pin, then the signing pin changed by SED-EXPR (line 2).
+malformed() {
+  new; release "$d"; { pinline pcr; pinline signing | sed "$2"; } >"$pins"
+  own_pins=1 check fail "pins, malformed line: $1" 'line 2: not'
+}
+malformed 'one space' 's/  / /'
+malformed 'upper-case hex' 's/^[0-9a-f]*/\U&/'
+malformed 'colons (openssl -fingerprint form)' 's/^\(..\)\(..\)/\1:\2:/'
+malformed 'short hash' 's/^.//'
+malformed 'unknown name' 's/signing\.crt$/other.crt/'
+malformed 'path as name' 's/  /  keys\//'
+malformed 'binary-mode marker' 's/  / */'
+malformed 'trailing text' 's/$/ x/'
+malformed 'carriage return' 's/$/\r/'
+new; devpair "$d"; echo garbage >"$pins"
+own_pins=1 check pass 'dev, pin file not read' '' --dev
+new; release "$d"
+build=$PWD/image/build.sh own_pins=1 check fail 'pins, the repository'"'"'s pin file: throwaway certificates refused' 'pinned'
+
 err=$("$build" --check-keys --keys 2>&1 >/dev/null) && got=pass || got=fail
 [[ $err == *'--keys needs a directory'* ]] || got="fail with: $err"
 report fail "$got" '--keys without a directory'
 
 # Build order: the full build (not --check-keys) of a copy of build.sh, in a tree with a stub
 # sysext/build.sh, and stub tools first on PATH. Every stub logs its call; none signs anything.
-tree=$tmp/tree stubs=$tmp/stubs calls=$tmp/calls
+stubs=$tmp/stubs calls=$tmp/calls
 # Found before the stubs are on PATH: the openssl stub runs this one.
 real_openssl=$(command -v openssl)
-mkdir -p "$tree/image/sysext" "$stubs"
-cp Cargo.toml "$tree/"
-cp image/build.sh "$tree/image/"
+mkdir "$stubs"
 : >"$tmp/torngatd"
 cat >"$stubs/stub" <<'EOF'
 #!/usr/bin/env bash
@@ -159,16 +218,18 @@ for t in id openssl mkosi systemd-repart sbsign sbverify sign-efi-sig-list cert-
 done
 # order EXPECT(refused|signed) LABEL [build.sh ARGS...]: refused means build.sh failed having run
 # nothing but the key checks (id, reading certificates and the keys' public halves); signed means it
-# went on to sign, and every key check came before its first other call.
+# went on to sign, and every key check (a key's public half, a certificate's fingerprint) came before
+# its first other call.
 order() {
   local want=$1 label=$2 got rc first last
   shift 2
+  pin_case
   : >"$calls"
   PATH=$stubs:$PATH STUB_CALLS=$calls REAL_OPENSSL=$real_openssl TMPDIR=$tmp \
     SUDO_UID=65534 SUDO_GID=65534 SUDO_USER=nobody \
-    "$tree/image/build.sh" --torngatd "$tmp/torngatd" --keys "$d" "$@" >/dev/null 2>&1 && rc=0 || rc=$?
+    "$build" --torngatd "$tmp/torngatd" --keys "$d" "$@" >/dev/null 2>&1 && rc=0 || rc=$?
   first=$(awk '!/^(id|openssl (x509|pkey)) / { print NR; exit }' "$calls")
-  last=$(awk '/^openssl pkey / { n = NR } END { print n + 0 }' "$calls")
+  last=$(awk '/^openssl (pkey |x509 .*-outform DER)/ { n = NR } END { print n + 0 }' "$calls")
   if [ -z "$first" ]; then
     got=refused
     [ "$rc" != 0 ] || got='exit 0 without signing'
@@ -183,6 +244,12 @@ order() {
 }
 new; release "$d"
 order signed 'build order, release: key checks first, then signing'
+ok 'build order, release: both certificates checked against the pins first' test "$(
+  awk '!/^(id|openssl (x509|pkey)) / { exit } /^openssl x509 .*-outform DER/' "$calls" | wc -l)" = 2
+new; release "$d"; : >"$pins"
+own_pins=1 order refused 'build order, release, nothing pinned: nothing run'
+new; release "$d"; pin_case; pair "$d" pcr "/CN=test release pcr" "$d/pcr.key"
+own_pins=1 order refused 'build order, release, new certificate for the pinned PCR key: nothing run'
 new; devpair "$d"
 order signed 'build order, dev: key checks first, then signing' --dev
 new; release "$d"; pair "$d" other "/CN=test other"; cp "$d/other.key" "$d/signing.key"

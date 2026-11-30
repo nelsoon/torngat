@@ -23,7 +23,9 @@
 # development pairs when both files of a pair are missing. A development certificate has
 # OU=development in its subject: a --dev build needs it, a release build refuses a certificate whose
 # subject mentions development at all. Both refuse a certificate with the public key of another
-# certificate in DIR (signing, pcr, dev-signing, dev-pcr). The same key signs the boot loader and the UKI
+# certificate in DIR (signing, pcr, dev-signing, dev-pcr). A release build also refuses a certificate
+# whose SHA-256 (DER form) is not pinned in release/fingerprints, and stops while nothing is pinned
+# there; --check-keys checks that too. The same key signs the boot loader and the UKI
 # (Secure Boot; not the kernel inside the UKI, see tools/ukify), the /usr dm-verity root hash, and the platform extension; the certificate is installed in
 # /usr/lib/verity.d so the host only merges extensions signed with it.
 #
@@ -102,11 +104,32 @@ check_pair() { # KEY CERT
     [ "$other_pub" != "$pub" ] || die "$2 has the same key as $c"
   done
 }
+# A release build takes only the certificates pinned in release/fingerprints: one line per name,
+# as sha256sum prints the hash of the certificate's DER form; # comments and blank lines are skipped.
+pins=$here/release/fingerprints
+check_pins() { # CERT...
+  local line n=0 c fp
+  local -A pin=()
+  [ -r "$pins" ] || die "cannot read $pins"
+  while IFS= read -r line || [ -n "$line" ]; do
+    n=$((n + 1))
+    [[ $line =~ ^[[:space:]]*(#.*)?$ ]] && continue
+    [[ $line =~ ^([0-9a-f]{64})\ \ (signing\.crt|pcr\.crt)$ ]] && [ -z "${pin[${BASH_REMATCH[2]}]:-}" ] ||
+      die "$pins line $n: not '<sha256 of the DER certificate>  signing.crt' or '...  pcr.crt', each once"
+    pin[${BASH_REMATCH[2]}]=${BASH_REMATCH[1]}
+  done <"$pins"
+  ((${#pin[@]})) || die "no pinned release certificates in $pins: a release build needs them"
+  for c; do
+    fp=$(openssl x509 -in "$c" -outform DER 2>/dev/null | sha256sum) || die "cannot read the certificate $c"
+    [ "${pin[${c##*/}]:-}" = "${fp%% *}" ] || die "$c (SHA-256 ${fp%% *}) is not pinned in $pins"
+  done
+}
 make_pair "$key" "$cert" 3072 "Torngat development image signing"
 # The TPM checks this one's signatures: 2048 bits is what every TPM supports.
 make_pair "$pcr_key" "$pcr_cert" 2048 "Torngat development PCR policy signing"
 check_pair "$key" "$cert"
 check_pair "$pcr_key" "$pcr_cert"
+[ -n "$dev" ] || check_pins "$cert" "$pcr_cert"
 if [ -n "$check_keys" ]; then
   echo "build.sh: keys are good: $cert $pcr_cert"
   exit 0

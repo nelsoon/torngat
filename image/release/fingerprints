@@ -1,0 +1,8 @@
+# Release certificates pinned for image/build.sh: a release build (without --dev) takes no other, and
+# stops while nothing is pinned here. One line per certificate, as sha256sum prints the SHA-256 of
+# its DER form (openssl x509 -in FILE -outform DER | sha256sum):
+#   <64 lowercase hex digits>  signing.crt
+#   <64 lowercase hex digits>  pcr.crt
+# Lines starting with # and blank lines are skipped; any other line stops the build.
+# The certificates themselves go next to this file. How to make the keys and record them:
+# docs/admin/changes.md, "Release signing keys".
