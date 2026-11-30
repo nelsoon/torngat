@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Table test for the signing key checks of image/build.sh (--check-keys: no mkosi, no root). Every key
-# is a throwaway one made in a temporary directory, and none is ever printed.
+# Table test for the signing key checks of image/build.sh (--check-keys: no mkosi, no root), and for
+# the full build's order (stub tools: nothing runs before the key checks passed). Every key is a
+# throwaway one made in a temporary directory, and none is ever printed.
 # Usage: scripts/test-image-keys.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -127,6 +128,69 @@ check fail 'dev, PCR key that is not the certificate'"'"'s' 'is not the key of' 
 err=$("$build" --check-keys --keys 2>&1 >/dev/null) && got=pass || got=fail
 [[ $err == *'--keys needs a directory'* ]] || got="fail with: $err"
 report fail "$got" '--keys without a directory'
+
+# Build order: the full build (not --check-keys) of a copy of build.sh, in a tree with a stub
+# sysext/build.sh, and stub tools first on PATH. Every stub logs its call; none signs anything.
+tree=$tmp/tree stubs=$tmp/stubs calls=$tmp/calls
+# Found before the stubs are on PATH: the openssl stub runs this one.
+real_openssl=$(command -v openssl)
+mkdir -p "$tree/image/sysext" "$stubs"
+cp Cargo.toml "$tree/"
+cp image/build.sh "$tree/image/"
+: >"$tmp/torngatd"
+cat >"$stubs/stub" <<'EOF'
+#!/usr/bin/env bash
+# Logs its call, then does the least the build needs to go on; the first check after mkosi fails.
+printf '%s\n' "${0##*/} $*" >>"$STUB_CALLS"
+case ${0##*/} in
+  id) echo 0 ;;
+  openssl) exec "$REAL_OPENSSL" "$@" ;;
+  build.sh) f=${0%/*}/platform.raw && : >"$f" && echo "$f" ;; # sysext/build.sh
+  cert-to-efi-sig-list | sign-efi-sig-list) : >"${!#}" ;;
+  mkosi) ;;
+  *) exit 1 ;;
+esac
+EOF
+chmod +x "$stubs/stub"
+ln -s "$stubs/stub" "$tree/image/sysext/build.sh"
+for t in id openssl mkosi systemd-repart sbsign sbverify sign-efi-sig-list cert-to-efi-sig-list \
+  sfdisk jq mcopy objcopy runuser xz strip dpkg-query; do
+  ln -s stub "$stubs/$t"
+done
+# order EXPECT(refused|signed) LABEL [build.sh ARGS...]: refused means build.sh failed having run
+# nothing but the key checks (id, reading certificates and the keys' public halves); signed means it
+# went on to sign, and every key check came before its first other call.
+order() {
+  local want=$1 label=$2 got rc first last
+  shift 2
+  : >"$calls"
+  PATH=$stubs:$PATH STUB_CALLS=$calls REAL_OPENSSL=$real_openssl TMPDIR=$tmp \
+    SUDO_UID=65534 SUDO_GID=65534 SUDO_USER=nobody \
+    "$tree/image/build.sh" --torngatd "$tmp/torngatd" --keys "$d" "$@" >/dev/null 2>&1 && rc=0 || rc=$?
+  first=$(awk '!/^(id|openssl (x509|pkey)) / { print NR; exit }' "$calls")
+  last=$(awk '/^openssl pkey / { n = NR } END { print n + 0 }' "$calls")
+  if [ -z "$first" ]; then
+    got=refused
+    [ "$rc" != 0 ] || got='exit 0 without signing'
+  elif ((last == 0 || last > first)); then
+    got="$(sed -n "${first}p" "$calls" | cut -d' ' -f1) called before a key check"
+  elif grep -q '^sign-efi-sig-list ' "$calls" && grep -q '^mkosi ' "$calls"; then
+    got=signed
+  else
+    got="ran $(awk '!/^(id|openssl (x509|pkey)) / { print $1 }' "$calls" | paste -sd' '), then stopped"
+  fi
+  report "$want" "$got" "$label"
+}
+new; release "$d"
+order signed 'build order, release: key checks first, then signing'
+new; devpair "$d"
+order signed 'build order, dev: key checks first, then signing' --dev
+new; release "$d"; pair "$d" other "/CN=test other"; cp "$d/other.key" "$d/signing.key"
+order refused 'build order, key that is not the certificate'"'"'s: nothing run'
+new; devpair "$d"; for f in signing pcr; do cp "$d/dev-$f.key" "$d/$f.key"; cp "$d/dev-$f.crt" "$d/$f.crt"; done
+order refused 'build order, development pairs at the release names: nothing run'
+new; release "$d"; chmod 640 "$d/signing.key"
+order refused 'build order, --zfs, signing key not mode 600: nothing run' --zfs
 
 echo "image-keys: $pass passed, $fail failed"
 ((fail == 0))

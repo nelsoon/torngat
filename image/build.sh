@@ -111,6 +111,10 @@ if [ -n "$check_keys" ]; then
   echo "build.sh: keys are good: $cert $pcr_cert"
   exit 0
 fi
+# ZFS is compiled as a normal user (see zfs/mkosi.conf), who must not be able to read the keys.
+# Checked here, before anything is signed with them.
+[ -z "$zfs" ] || [ "$(stat -c '%u %a' "$key" "$pcr_key" | sort -u)" = "0 600" ] ||
+  die "$key and $pcr_key must be root's, mode 600"
 
 out=$here/out
 sysext=$("$here/sysext/build.sh" --torngatd "$bin" --version "$version" --key "$key" \
@@ -163,7 +167,6 @@ args=(--image-version="$version" --environment="TORNGAT_RELEASE_NAME=$release_na
 cd "$here"
 if [ -n "$zfs" ]; then
   # Compiled as a normal user: see zfs/mkosi.conf.
-  [ "$(stat -c '%u %a' "$key" "$pcr_key" | sort -u)" = "0 600" ] || die "$key and $pcr_key must be root's, mode 600"
   chown "$SUDO_UID:$SUDO_GID" "$extra.zfs"
   runuser -u "$SUDO_USER" -- env HOME="$(getent passwd "$SUDO_UID" | cut -d: -f6)" \
     mkosi --directory zfs --output-directory "$extra.zfs" --output tree -f build
