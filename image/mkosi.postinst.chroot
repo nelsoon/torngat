@@ -10,8 +10,10 @@ set -euo pipefail
 version=${IMAGE_VERSION:?}
 [[ $version =~ ^[A-Za-z0-9._+~-]+$ ]] || { echo "mkosi.postinst: bad image version: $version" >&2; exit 1; }
 name=${TORNGAT_RELEASE_NAME:?}
-name_re='^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$'
-[[ $name =~ $name_re ]] || { echo "mkosi.postinst: bad release name: $name" >&2; exit 1; }
+# The same rule as image/build.sh and api/src/release_name.rs (scripts/test-release-name.sh), ASCII only
+# whatever the locale.
+valid_release_name() { local LC_ALL=C; [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$ ]]; }
+valid_release_name "$name" || { echo "mkosi.postinst: bad release name: $name" >&2; exit 1; }
 . /usr/lib/os-release
 cat >/usr/lib/os-release.new <<EOR
 NAME="Torngat"

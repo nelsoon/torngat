@@ -32,9 +32,13 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' "$here/../Cargo.toml")
-# Same reading as api/build.rs: the exact key in that section, the value up to the closing quote, a
-# comment allowed after the header and after the value. Two definitions give two lines (refused below).
-release_name=$(sed -n '/^[[:space:]]*\[workspace\.metadata\.torngat\][[:space:]]*\(#.*\)\{0,1\}$/,/^[[:space:]]*\[/s/^[[:space:]]*release-name[[:space:]]*=[[:space:]]*"\([^"]*\)"[[:space:]]*\(#.*\)\{0,1\}$/\1/p' "$here/../Cargo.toml")
+# The release name: the same reading and rule as api/src/release_name.rs, tested with the same cases by
+# scripts/test-release-name.sh. Reading: the exact key in that section, the value up to the closing
+# quote, a comment allowed after the header and after the value; two definitions give two lines
+# (refused by the rule). Rule: ASCII only, whatever the caller's locale (LC_ALL=C for the match).
+read_release_name() { sed -n '/^[[:space:]]*\[workspace\.metadata\.torngat\][[:space:]]*\(#.*\)\{0,1\}$/,/^[[:space:]]*\[/s/^[[:space:]]*release-name[[:space:]]*=[[:space:]]*"\([^"]*\)"[[:space:]]*\(#.*\)\{0,1\}$/\1/p' "$1"; }
+valid_release_name() { local LC_ALL=C; [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$ ]]; }
+release_name=$(read_release_name "$here/../Cargo.toml")
 dev=
 zfs=
 keys_file=
@@ -53,8 +57,7 @@ while [ $# -gt 0 ]; do
     *) echo "build.sh: unknown argument $1" >&2; exit 2 ;;
   esac
 done
-name_re='^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$'
-[[ $release_name =~ $name_re ]] || die "release-name in Cargo.toml is missing, defined twice or not valid (1 to 32 of letters, digits, '.', '_', '-', the first a letter or digit): '$release_name'"
+valid_release_name "$release_name" || die "release-name in Cargo.toml is missing, defined twice or not valid (1 to 32 of letters, digits, '.', '_', '-', the first a letter or digit): '$release_name'"
 if [ -z "$check_keys" ]; then
   : "${bin:?--torngatd is required}"
   [ "$(id -u)" = 0 ] || die "run as root (mkosi needs it)"
