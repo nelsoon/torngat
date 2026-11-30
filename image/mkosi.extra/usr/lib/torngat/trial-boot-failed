@@ -1,0 +1,16 @@
+#!/bin/bash
+# trial-boot-failed [--force]
+#
+# Called when a boot fails: by emergency.service (in the initrd too, with --force) and by
+# torngat-boot-check.service. In a trial boot (an image being tried after an update, not yet marked
+# good), it reboots: systemd-boot counted the try, so the next boot starts the previous image.
+# Otherwise it does nothing, and emergency mode is what it was (locked, unless a development image).
+#
+# --force: emergency mode was started irreversibly, so a normal reboot could not stop it. Services are
+# not stopped then (there is nothing left to stop cleanly); processes are killed and file systems
+# unmounted or made read-only first.
+[ -e /sys/firmware/efi/efivars/LoaderBootCountPath-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f ] || exit 0
+# Marked good (only after torngat-boot-check passed): this image stays.
+! systemctl -q is-active systemd-bless-boot.service || exit 0
+echo "torngat: this image failed its trial boot: rebooting into the previous one" >/dev/kmsg
+exec systemctl "$@" reboot

@@ -3,3 +3,6 @@ enable systemd-resolved.service
 enable torngat-ssh-keygen.service
 # The TPM policy will be a signed one for the UKI, not one predicted on the machine.
 disable systemd-pcrlock*
+# It would replace the signed boot loader on the ESP with the unsigned one from a newer /usr, which
+# Secure Boot then refuses. The boot loader is not updated in place.
+disable systemd-boot-update.service

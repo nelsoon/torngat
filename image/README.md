@@ -3,12 +3,23 @@
 Every Torngat node runs the same immutable host image, built with [mkosi](https://github.com/systemd/mkosi)
 from Debian 13 packages:
 
-| Partition | Contents |
-|---|---|
-| ESP | systemd-boot and a signed unified kernel image (UKI): kernel, initrd and command line |
-| `usr` (erofs, read-only) | the operating system, verified block by block by dm-verity |
-| `usr-verity`, `usr-verity-sig` | the verity hash tree and its signed root hash |
-| `root` (LUKS2 + ext4, writable) | `/etc` and `/var`: node identity, state, installed extensions. Not in the image: the initrd creates it at first boot, on the rest of the disk, from a template in `/usr`. |
+| Partition | Size | Contents |
+|---|---|---|
+| ESP | 512 MiB | systemd-boot and signed unified kernel images (UKI): kernel, initrd and command line |
+| `usr` slot A (erofs, read-only) | 3 GiB | the operating system, verified block by block by dm-verity; labelled `torngat_<version>` |
+| `usr-verity`, `usr-verity-sig` of slot A | 256 MiB, 16 KiB | the verity hash tree and its signed root hash |
+| `usr`, `usr-verity`, `usr-verity-sig` of slot B | the same | empty (labelled `_empty`): where an update writes the next version |
+| `root` (LUKS2 + ext4, writable) | the rest | `/etc` and `/var`: node identity, state, installed extensions. Not in the image: the initrd creates it at first boot, on the rest of the disk, from a template in `/usr`. |
+
+Each UKI finds its own `/usr` slot: the `usrhash=` on its signed command line is the slot's verity
+root hash, whose two halves are the UUIDs of the slot's data and hash partitions. The slots have fixed
+sizes, which an installed node cannot change: `build.sh` stops when `/usr` fills more than 75% of
+one. Nodes installed from an image with one `/usr` slot (before this layout) must be reinstalled.
+
+The ESP is mounted on `/efi` when something uses it (`torngat-esp-generator`; systemd's own is off
+with `systemd.gpt_auto=no`), `nosuid,nodev,noexec`, readable by root only. systemd-boot itself is
+never updated from `/usr` (`systemd-boot-update.service` is disabled): it would replace the signed
+boot loader with an unsigned one.
 
 The platform itself (`torngatd` and its systemd units) is not part of `/usr`. It ships as the
 **`torngat-platform` system extension**: a separate signed erofs image in
@@ -31,7 +42,12 @@ sudo image/build.sh --dev --torngatd target/release/torngatd --authorized-keys ~
 
 This is a lab image (`--dev`, with development keys it creates); a release build, without `--dev`,
 needs the release keys (see [Signing keys](#signing-keys)). It writes
-`image/out/torngat_<version>.raw` (the disk image) and `image/out/torngat-platform_<version>.raw` (the extension, also preinstalled in the image).
+`image/out/torngat_<version>.raw` (the disk image) and `image/out/torngat-platform_<version>.raw` (the extension, also preinstalled in the image),
+and what an update of the host installs: the UKI, `torngat_<version>.efi`, and the three partitions of
+`/usr` slot A, `torngat_<version>.<type>.<partition UUID, 32 hex digits>.raw` (types `usr-x86-64`,
+`usr-x86-64-verity`, `usr-x86-64-verity-sig`). `build.sh` checks that these are the image's own,
+the layout above, the 75% limit, `panic=30` on the command line and the runtime watchdog in `/usr`.
+The disk image is about 7 GiB with its empty slot (a sparse file: it takes less space on disk).
 `--zfs` adds ZFS (see [storage](../docs/admin/storage.md)); it also needs xz-utils and more time.
 `--dev` adds root autologin on the console: never use it outside a lab.
 
@@ -121,7 +137,8 @@ banner and login message are `mkosi.extra/etc/{issue,issue.net,motd}`.
 image/boot.sh image/out/torngat_<version>.raw
 ```
 
-UEFI, a software TPM with an endorsement certificate, nested KVM and SSH on `localhost:2222`.
+UEFI, a software TPM with an endorsement certificate, nested KVM and SSH on `localhost:2222`. The
+copy of the image is grown to `DISK_SIZE` (default 16G).
 
 With `SECURE_BOOT_VARS=FILE` the firmware enforces Secure Boot with the keys in that variable store
 (`virt-fw-vars`, Debian package `python3-virt-firmware`, makes one; see `test/secure-boot.sh`).
@@ -161,7 +178,8 @@ torngat-seal-root            # shows the recovery key, once: store it away from 
 The TPM unlocks the disk only with Secure Boot in this state (PCR 7), in the initrd of a UKI whose
 policy we signed (PCR 11), with nothing added to its command line or extensions (PCR 12 and 13) and before any root was
 opened (PCR 15). `torngatd init` and `join` refuse a root that is not sealed. When the TPM refuses
-(changed Secure Boot keys, a `dbx` update, a new TPM), the recovery key is asked for on the console;
+(changed Secure Boot keys, a `dbx` update, a new TPM), the recovery key is asked for on the console
+(except in a trial boot, which reboots into the previous image instead: see [below](#trial-boots-and-fallback));
 then run `torngat-seal-root --reseal`. It accepts the firmware as it is, so find out first why the TPM
 refused, and be careful with a recovery key prompt that you did not expect.
 
@@ -239,6 +257,35 @@ extension is put back. Do not copy files into `/var/lib/extensions` by hand: `sy
 refuses the whole merge when any one image there is bad, which would leave the node without the
 platform until the file is removed.
 
+## Trial boots and fallback
+
+An update installs its UKI with a boot counter of one try, `torngat_<version>+1.efi`. systemd-boot
+boots the newest entry and counts the try (`+0-1`); the next boot starts the previous entry unless
+this one was marked good by then. In such a trial boot (systemd-boot sets `LoaderBootCountPath`):
+
+- The initrd never asks for the recovery key (`unlock-root` passes `headless=1`): a root the TPM
+  does not unlock, like any failure that would stop in emergency mode (`make-root`, the barrier,
+  `/usr`), reboots instead (`emergency.service.d/10-torngat.conf`, `trial-boot-failed`).
+  Outside a trial boot this is unchanged: the recovery key is asked for, and emergency mode stays.
+- `torngat-boot-check.service` (in `/usr`, required by `boot-complete.target`, which only a trial boot
+  starts) waits until the root was unlocked by the TPM (or, on a machine without one, by its key
+  file), the platform extension is merged, systemd-networkd and Open vSwitch are active, and on a
+  node that is set up `torngatd` too, all for 30 seconds in a row without `torngatd` restarting. Then
+  `systemd-bless-boot` marks the entry good (it loses its counter). A failure, or 15 minutes without
+  success, reboots.
+- A kernel panic reboots after 30 seconds (`panic=30`), and so does a hung kernel or service manager
+  on a machine with a hardware watchdog (`RuntimeWatchdogSec=1min`). A power cut during the trial
+  also falls back. A hang without a watchdog (or in the firmware or boot loader) needs a power cycle.
+
+Development images (`--dev`) also have
+`/usr/lib/systemd/system/torngat-boot-check.service.d/50-dev-test.conf` (written by `build.sh`): with
+`torngat.test.boot-check=fail` on the signed command line, the boot check fails. A release build
+stops if its image has that file.
+
+`CERT=FILE SSH_KEY=KEY KEYS=DIR image/test/trial-boot.sh IMAGE` (a `--dev` image, same environment
+as `test/sealed-root.sh`) tests this on a sealed node that is set up: the layout, a new UKI that is
+marked good, and the fallback after a TPM refusal (no prompt), a failed boot check and a power cut.
+
 ## Power-loss test
 
 `image/test/power-loss.sh IMAGE [CYCLES]` (default 10) checks that an acknowledged write survives a
@@ -269,4 +316,6 @@ are created noDA; a lockout fails the test.
 - Secure Boot key enrollment through a BMC.
 - The image certificate in the kernel's trusted keyring, so the kernel itself, not only
   `systemd-sysext`, decides which signed extensions are trusted.
-- A/B updates of the image itself (systemd-sysupdate).
+- Installing an update of the image into the other `/usr` slot, and its checks: the layout, boot
+  counting and the fallback are there, the command that writes the slot and the UKI is not.
+- The boot check does not yet wait for `torngatd` to have registered with its controller.

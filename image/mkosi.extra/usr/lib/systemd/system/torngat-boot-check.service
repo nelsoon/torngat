@@ -1,0 +1,16 @@
+[Unit]
+Description=Check that the Node Came Up Healthy
+Documentation=https://github.com/nelsoon/torngat/blob/main/docs/admin/changes.md
+# Required by boot-complete.target (the symlink next to this file, in /usr so that it comes with the
+# image, not with /etc). That target is only started in a trial boot: systemd-bless-boot marks the
+# image good after it. Can also be started by hand.
+Before=boot-complete.target
+After=multi-user.target
+# A failure or the timeout below, in a trial boot: reboot into the previous image.
+OnFailure=torngat-trial-boot-failed.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/torngat/boot-check
+TimeoutStartSec=15min

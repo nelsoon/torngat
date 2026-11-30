@@ -26,6 +26,17 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## Two copies of the operating system
+
+The system disk holds two copies of the operating system: the one that runs, and room for the next
+version, which an update will write next to it (the command that does this is not there yet). A
+new version is tried once: if it does not come up healthy, without asking for anything, the node
+restarts into the previous one by itself. A node also restarts by itself 30 seconds after a kernel
+crash, and, with a hardware watchdog, when its kernel hangs.
+
+A node installed from an image of an earlier version has one copy only. Reinstall it once, which
+erases it: back up first, and on a controller see [backups](backup.md).
+
 ## Which version runs
 
 Versions are `year.release-of-the-year.revision` (the first is `2026.1.0`), and each release has a name. Every
