@@ -29,13 +29,15 @@ ok() {
 }
 
 # --- The workflow file -------------------------------------------------------------------------
-# One line per check from the Python below: pass|fail, a tab, the label.
+# The static checks, in Python: one line per check, pass|fail, a tab, the label.
+# Arguments: the workflow file, and the directory of the repository's other workflows.
 read -r -d '' py <<'PY' || true
-import re, sys
+import os, re, sys
 import yaml
 
-path = sys.argv[1]
-w = yaml.safe_load(open(path))
+path, others = sys.argv[1], sys.argv[2]
+raw = open(path).read()
+w = yaml.safe_load(raw)
 
 
 def check(cond, label):
@@ -43,7 +45,7 @@ def check(cond, label):
 
 
 def walk(node, where=()):
-    """Every (path, key, value) of a mapping, and every string, in the tree."""
+    """Every (path, key, value) of a mapping in the tree."""
     if isinstance(node, dict):
         for k, v in node.items():
             yield where, k, v
@@ -51,17 +53,6 @@ def walk(node, where=()):
     elif isinstance(node, list):
         for i, v in enumerate(node):
             yield from walk(v, where + (i,))
-
-
-def strings(node):
-    """Every string in the tree, keys included."""
-    if isinstance(node, str):
-        return [node]
-    if isinstance(node, dict):
-        return [s for k, v in node.items() for s in strings(k) + strings(v)]
-    if isinstance(node, list):
-        return [s for v in node for s in strings(v)]
-    return []
 
 
 TAG = "github.event_name == 'push' && github.ref_type == 'tag'"
@@ -75,13 +66,12 @@ check(set(on) == {"push", "pull_request"}, "triggers: push and pull_request only
 check(on.get("push") == {"tags": ["v*"]}, "push: tags v* only, no branch")
 check(on.get("pull_request") == {"paths": [".github/workflows/release.yml", "image/**", "scripts/release/**"]},
       "pull_request: only for the workflow, image/ and scripts/release/")
-raw = open(path).read()
 check("pull_request_target" not in raw and "workflow_run" not in raw, "no pull_request_target or workflow_run")
-check(set(jobs) == {"check", "binaries", "image", "image-dry-run", "publish"},
-      "jobs: check, binaries, image, image-dry-run, publish")
+check(set(jobs) == {"preflight", "binaries", "image", "image-dry-run", "publish"},
+      "jobs: preflight, binaries, image, image-dry-run, publish")
 
 perms = {
-    "check": {"contents": "read"},
+    "preflight": {"contents": "read"},
     "binaries": {"contents": "read"},
     "image": {"contents": "read", "actions": "read"},
     "image-dry-run": {"contents": "read", "actions": "read"},
@@ -93,39 +83,55 @@ for j, p in perms.items():
 uses = [(j, s["uses"]) for j in steps for s in steps[j] if "uses" in s]
 uses += [(j, jobs[j]["uses"]) for j in jobs if "uses" in jobs[j]]
 check(uses, "the workflow uses actions (the pin check below is not empty)")
+pinned = "".join(open(os.path.join(others, f)).read() for f in sorted(os.listdir(others))
+                 if f.endswith((".yml", ".yaml")) and f != "release.yml")
 for j, u in uses:
     check(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}", u), f"{j}: {u} pinned to a full commit SHA")
+    check(re.search(r"uses: " + re.escape(u) + r"(\s|$)", pinned), f"{j}: {u} pinned at that SHA in another workflow")
     check("cache" not in u.lower(), f"{j}: {u} is no cache action")
 check(not any("cache" in str(k).lower() for _, k, _ in walk(w)), "no cache settings anywhere (keys named *cache*)")
 check(not any(k == "continue-on-error" for _, k, _ in walk(w)), "no continue-on-error")
-check(not any(k == "secrets" for _, k, _ in walk(w)), "no 'secrets:' (inherit) anywhere")
 
-# The release keys: in one step's env of the image job, nowhere else.
+# Expressions: every ${{ }} is one of these, and every if is one of the two triggers. GitHub's
+# expressions ignore case, so the word checks below do too.
+EXPRESSIONS = {
+    "steps.preflight.outputs.container", "needs.preflight.outputs.container",
+    "github.token", "github.repository",
+    "secrets.RELEASE_SIGNING_KEY", "secrets.RELEASE_PCR_KEY",
+}
+VARS = set()  # vars.* allowed: none
+exprs = [e.strip() for e in re.findall(r"\$\{\{(.*?)\}\}", raw, re.S)]
+ifs = [v for _, k, v in walk(w) if k == "if"]
+for e in exprs:
+    check(e in EXPRESSIONS, f"expression '{e}' is on the list")
+for v in ifs:
+    check(v in (TAG, PR), f"if '{v}' is one of the two triggers")
+check(not any("[" in e for e in exprs + [str(v) for v in ifs]), "no [ ] indexing in an expression or if")
+check(not re.search(r"(?i)\b(to|from)json\s*\(", raw), "no toJSON( or fromJSON( anywhere")
+check(set(m.lower() for m in re.findall(r"(?i)\bvars\s*[.\[]\s*([A-Za-z0-9_]*)", raw)) <= VARS,
+      f"no vars. use outside the allow-list {sorted(VARS)}")
+
+# The release keys: the word secrets appears twice, in the two env entries of one step of the image
+# job, and nowhere else (comments included).
 SECRETS = {"RELEASE_SIGNING_KEY": "${{ secrets.RELEASE_SIGNING_KEY }}", "RELEASE_PCR_KEY": "${{ secrets.RELEASE_PCR_KEY }}"}
-outside = {k: v for k, v in w.items() if k != "jobs"}
-check(not any("secrets." in s for s in strings(outside)), "no secret outside the jobs")
-for j in jobs:
-    if j != "image":
-        check(not any("secrets." in s for s in strings(jobs[j])), f"{j}: no secret")
-        check("environment" not in jobs[j], f"{j}: no environment")
+lines = [l.strip() for l in raw.splitlines() if re.search(r"(?i)secrets", l)]
+check(lines == [f"{k}: {v}" for k, v in SECRETS.items()] and len(re.findall(r"(?i)secrets", raw)) == 2,
+      "the word secrets only in the two env entries of the signing step")
 image = jobs.get("image", {})
+signing = [s for s in steps.get("image", []) if s.get("env") == SECRETS]
+check(len(signing) == 1 and signing[0].get("run") == "scripts/release/build-image.sh --torngatd dist/binaries/torngatd --out dist/image",
+      "image: one step has the two release keys as its whole env, and runs build-image.sh as a release build")
 check(image.get("environment") == "release", "image: environment release")
 check(image.get("if") == TAG, f"image: only on a tag push ({TAG})")
-with_secrets = [s for s in steps.get("image", []) if any("secrets." in x for x in strings(s))]
-check(len(with_secrets) == 1 and with_secrets[0].get("env") == SECRETS,
-      "image: the two release keys in the env of one step, and nothing else in that env")
-check(len(with_secrets) == 1 and not any("secrets." in x for x in strings({k: v for k, v in with_secrets[0].items() if k != "env"})),
-      "image: no secret outside that step's env")
-check(len(with_secrets) == 1 and with_secrets[0].get("run") == "scripts/release/build-image.sh --torngatd dist/binaries/torngatd --out dist/image",
-      "image: that step runs build-image.sh as a release build (no --dev)")
-check(not any("secrets." in x for x in strings({k: v for k, v in image.items() if k != "steps"})),
-      "image: no secret in the job's own settings")
+for j in jobs:
+    if j != "image":
+        check("environment" not in jobs[j], f"{j}: no environment")
 dry = jobs.get("image-dry-run", {})
 check(dry.get("if") == PR, f"image-dry-run: only on a pull request ({PR})")
 check(any(s.get("run") == "scripts/release/build-image.sh --torngatd dist/binaries/torngatd --out dist/image --dev"
           for s in steps.get("image-dry-run", [])), "image-dry-run: build-image.sh --dev (throwaway keys)")
 check(jobs.get("publish", {}).get("if") == TAG, "publish: only on a tag push")
-for j in ("check", "binaries"):
+for j in ("preflight", "binaries"):
     check("if" not in jobs.get(j, {}), f"{j}: runs for both triggers")
 
 # Scripts get nothing interpolated: values come in through env.
@@ -158,34 +164,77 @@ def closure(j):
 
 
 for j in jobs:
-    if j != "check":
-        check("check" in closure(j), f"{j}: needs check")
+    if j != "preflight":
+        check("preflight" in closure(j), f"{j}: needs preflight")
 check({"binaries", "image"} <= closure("publish"), "publish: needs binaries and image")
 check({"binaries"} <= closure("image") and {"binaries"} <= closure("image-dry-run"), "image jobs: need binaries")
-co = [s for s in steps.get("check", []) if str(s.get("uses", "")).startswith("actions/checkout@")]
-check(co and (co[0].get("with") or {}).get("fetch-depth") == 0, "check: full clone (fetch-depth 0, for origin/main)")
-check(any(s.get("run") == "scripts/release/check.sh" for s in steps.get("check", [])), "check: runs scripts/release/check.sh")
+co = [s for s in steps.get("preflight", []) if str(s.get("uses", "")).startswith("actions/checkout@")]
+check(co and (co[0].get("with") or {}).get("fetch-depth") == 0, "preflight: full clone (fetch-depth 0, for origin/main)")
+check(any(s.get("run") == "scripts/release/check.sh" for s in steps.get("preflight", [])),
+      "preflight: runs scripts/release/check.sh")
 check(any(s.get("run") == "scripts/release/build-binaries.sh dist/binaries" for s in steps.get("binaries", [])),
       "binaries: runs build-binaries.sh")
 check(any(s.get("run") == "scripts/release/publish.sh dist" for s in steps.get("publish", [])), "publish: runs publish.sh")
 
 for j in ("binaries", "image", "image-dry-run"):
     c = jobs.get(j, {}).get("container", {})
-    check(c.get("image") == "${{ needs.check.outputs.container }}", f"{j}: the pinned container from scripts/release/debian.env")
+    check(c.get("image") == "${{ needs.preflight.outputs.container }}", f"{j}: the pinned container from scripts/release/debian.env")
     check(c.get("options") == ("--privileged" if j.startswith("image") else None),
           f"{j}: {'privileged' if j.startswith('image') else 'not privileged'}")
-check(jobs.get("check", {}).get("outputs", {}).get("container") == "${{ steps.check.outputs.container }}",
-      "check: hands on the container")
+check(jobs.get("preflight", {}).get("outputs", {}).get("container") == "${{ steps.preflight.outputs.container }}",
+      "preflight: hands on the container")
 
 # The one switch: the host image is not attached (it has no way to log in yet).
 check((w.get("env") or {}).get("ATTACH_HOST_IMAGE") == "no", "ATTACH_HOST_IMAGE: no, at the top of the workflow")
 check(sum(k == "ATTACH_HOST_IMAGE" for _, k, _ in walk(w)) == 1, "ATTACH_HOST_IMAGE set in one place")
 PY
-static=$(python3 -I -c "$py" .github/workflows/release.yml 2>"$tmp/py.err") || {
-  sed 's/^/  python: /' "$tmp/py.err"
-  static+=$'\nfail\tthe static checks ran to the end (python3 with PyYAML)'
+# static FILE: the static checks of FILE, in $static; fails if any check fails or Python stops.
+static() {
+  local rc=0
+  static=$(python3 -I -c "$py" "$1" .github/workflows 2>"$tmp/py.err") || rc=$?
+  if [ "$rc" != 0 ]; then
+    static+=$'\nfail\tthe static checks ran to the end (python3 with PyYAML): '$(tr '\n' ' ' <"$tmp/py.err")
+  fi
+  static=${static#$'\n'}
+  ! grep -q '^fail' <<<"$static"
 }
-while IFS=$'\t' read -r got label; do report pass "$got" "release.yml: $label"; done <<<"${static#$'\n'}"
+static .github/workflows/release.yml || true
+while IFS=$'\t' read -r got label; do report pass "$got" "release.yml: $label"; done <<<"$static"
+
+# The static checks catch these changes (each applied alone to a copy of release.yml).
+# mutant LABEL SED-SCRIPT
+mutant() {
+  local m=$tmp/mutant.yml got=pass
+  sed -e "$2" .github/workflows/release.yml >"$m"
+  if cmp -s "$m" .github/workflows/release.yml; then got="unchanged: the mutation does not apply"
+  elif static "$m"; then got="not caught"
+  elif grep -q 'ran to the end' <<<"$static"; then got="Python stopped, not a check: $(tail -n1 <<<"$static")"
+  fi
+  report pass "$got" "release.yml mutant caught: $1"
+
+}
+bin_run='      - run: scripts/release/build-binaries.sh dist/binaries'
+with_env() { # STEP-LINE ENV-LINE: a sed script giving that step that env entry
+  printf 's|^%s$|%s|' "$1" "${1/- run:/- env:\\n          $2\\n        run:}"
+}
+mutant 'toJSON(secrets) in the binaries job' "$(with_env "$bin_run" 'X: ${{ toJSON(secrets) }}')"
+mutant "secrets['RELEASE_PCR_KEY'] in the binaries job" "$(with_env "$bin_run" "X: \${{ secrets['RELEASE_PCR_KEY'] }}")"
+mutant 'SECRETS.RELEASE_PCR_KEY (upper case) in the binaries job' "$(with_env "$bin_run" 'X: ${{ SECRETS.RELEASE_PCR_KEY }}')"
+mutant 'secrets.RELEASE_PCR_KEY in the binaries job' "$(with_env "$bin_run" 'X: ${{ secrets.RELEASE_PCR_KEY }}')"
+mutant 'a vars. value in the binaries job' "$(with_env "$bin_run" 'X: ${{ vars.SOMETHING }}')"
+mutant "github['head_ref'] in the binaries job" "$(with_env "$bin_run" "X: \${{ github['head_ref'] }}")"
+mutant 'fromJSON() in a container image' 's|image: ${{ needs.preflight.outputs.container }}|image: ${{ fromJSON(needs.preflight.outputs.container) }}|'
+mutant 'a release key as an upload name in the image job' '0,/name: image$/s//name: ${{ secrets.RELEASE_PCR_KEY }}/'
+mutant 'the word secrets in a comment' 's|^  # The only job that can read|  # secrets: the only job that can read|'
+mutant 'a ${{ }} in a run script' 's|--out dist/image --dev$|--out ${{ github.token }} --dev|'
+mutant 'environment release on the dry run' 's|^  image-dry-run:$|&\n    environment: release|'
+mutant 'pull_request_target trigger' 's|^  pull_request:$|  pull_request_target:|'
+mutant 'an action pinned to a tag' 's|dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc|dtolnay/rust-toolchain@v1|'
+mutant 'an action at a SHA not pinned elsewhere' 's|rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc|rust-toolchain@0123456789abcdef0123456789abcdef01234567|'
+mutant 'a cache setting' 's|^          targets: x86_64-unknown-linux-musl$|&\n          cache: true|'
+mutant 'a wider permission on publish' 's|^      contents: write$|&\n      id-token: write|'
+mutant 'image job on every event' '0,/^    if: github.event_name == .push. && github.ref_type == .tag.$/s//    if: always()/'
+mutant 'ATTACH_HOST_IMAGE yes' 's|^  ATTACH_HOST_IMAGE: "no"$|  ATTACH_HOST_IMAGE: "yes"|'
 
 # inrepo DIR COMMAND...: COMMAND with lib.sh's functions, for the checkout at DIR.
 inrepo() { (repo=$1; shift; . "$repo/scripts/release/lib.sh"; "$@"); }

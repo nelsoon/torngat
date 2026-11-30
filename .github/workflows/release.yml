@@ -1,7 +1,7 @@
-# Release workflow (#98). A pushed version tag (vYYYY.R.P) is a release: check, build, sign with the
-# release keys after the owner approves the run (environment release), then a draft GitHub release
-# that the owner publishes. A pull request that changes this file, image/ or scripts/release/ is a
-# dry run: the same builds with throwaway --dev keys; it never reaches the release keys or the
+# Release workflow (#98). A pushed version tag (vYYYY.R.P) is a release: preflight checks, build, sign
+# with the release keys after the owner approves the run (environment release), then a draft GitHub
+# release that the owner publishes. A pull request that changes this file, image/ or scripts/release/
+# is a dry run: the same builds with throwaway --dev keys; it never reaches the release keys or the
 # environment, and publishes nothing.
 # The logic is in scripts/release/; scripts/test-release-workflow.sh checks this file (local and CI).
 # Owner setup and how a release is cut: docs/admin/changes.md#cut-a-release.
@@ -23,29 +23,30 @@ defaults:
   run:
     shell: bash
 jobs:
-  check:
+  # Not named "check": that is ci.yml's job, a required check on main.
+  preflight:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: read
     outputs:
-      container: ${{ steps.check.outputs.container }}
+      container: ${{ steps.preflight.outputs.container }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
-      - id: check
+      - id: preflight
         run: scripts/release/check.sh
 
   binaries:
-    needs: check
+    needs: preflight
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
       contents: read
     container:
-      image: ${{ needs.check.outputs.container }}
+      image: ${{ needs.preflight.outputs.container }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -67,7 +68,7 @@ jobs:
   # owner approves each run; only v* tags may deploy to it), in the env of the one step that signs.
   image:
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: [check, binaries]
+    needs: [preflight, binaries]
     runs-on: ubuntu-latest
     timeout-minutes: 120
     environment: release
@@ -75,7 +76,7 @@ jobs:
       contents: read
       actions: read
     container:
-      image: ${{ needs.check.outputs.container }}
+      image: ${{ needs.preflight.outputs.container }}
       options: --privileged
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -97,17 +98,17 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # The same build on a pull request, with throwaway keys: no environment, no secret, no upload.
+  # The same build on a pull request, with throwaway keys: no environment, no key, no upload.
   image-dry-run:
     if: github.event_name == 'pull_request'
-    needs: [check, binaries]
+    needs: [preflight, binaries]
     runs-on: ubuntu-latest
     timeout-minutes: 120
     permissions:
       contents: read
       actions: read
     container:
-      image: ${{ needs.check.outputs.container }}
+      image: ${{ needs.preflight.outputs.container }}
       options: --privileged
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -121,7 +122,7 @@ jobs:
 
   publish:
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: [check, binaries, image]
+    needs: [preflight, binaries, image]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
