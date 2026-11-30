@@ -3400,6 +3400,7 @@ dependencies = [
  "time",
  "torngat-api",
  "x509-parser",
+ "zeroize",
 ]
 
 [[package]]
