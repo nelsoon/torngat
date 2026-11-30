@@ -8,7 +8,8 @@ set -euo pipefail
 # platform extension and Debian's own tools match on them. mkosi adds IMAGE_ID and IMAGE_VERSION
 # after this.
 version=${IMAGE_VERSION:?}
-[[ $version =~ ^[A-Za-z0-9._+~-]+$ ]] || { echo "mkosi.postinst: bad image version: $version" >&2; exit 1; }
+# ASCII only whatever the locale.
+(LC_ALL=C; [[ $version =~ ^[A-Za-z0-9._+~-]+$ ]]) || { echo "mkosi.postinst: bad image version: $version" >&2; exit 1; }
 name=${TORNGAT_RELEASE_NAME:?}
 # The same rule as image/build.sh and api/src/release_name.rs (scripts/test-release-name.sh), ASCII only
 # whatever the locale.
