@@ -98,7 +98,7 @@ and onboarded with TPM attestation.
 
 ## Milestones
 
-| Milestone | Delivers |
+| Milestone or release | Delivers |
 |---|---|
 | M0 | Raft controller, apiserver, CLI, node join with mTLS, immutable image, one node |
 | M1 | VMs on one node, local storage, cloud-init metadata, console |
@@ -110,5 +110,6 @@ and onboarded with TPM attestation.
 | R6 | Tenant backup policies, quotas, audit, hardening, Windows guests, VM import: production 1.0 |
 | After 1.0 | Light VMs, containers, functions, Kubernetes, L7 load balancer, object storage, edge, arm64 and riscv64 |
 
-M0 and M1 are done. The scope of each release is detailed in its tracking issue before work on
-it starts.
+M0 and M1 are done. The sections above describe the target design; this table says when each
+part is delivered. The scope of each release is detailed in its tracking issue before work on it
+starts.
