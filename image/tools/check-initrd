@@ -8,7 +8,11 @@
 set -euo pipefail
 die() { echo "check-initrd: $*" >&2; exit 1; }
 [ $# -eq 1 ] || die "usage: check-initrd INITRD"
-list=$(zstd -dcq -- "$1" | cpio -itv --quiet 2>/dev/null) || die "cannot read $1 as a zstd-compressed cpio archive"
+# The UKI's initrd section is mkosi's initrd (this one, first) and then its kernel modules and
+# firmware, in more archives; zstd stops at the first byte that does not continue its frames, cpio at
+# the end of the first archive: this lists the first. The masks below must be in it.
+list=$({ zstd -dcq -- "$1" 2>/dev/null || true; } | cpio -itv --quiet 2>/dev/null) && [ -n "$list" ] ||
+  die "cannot read $1 as a zstd-compressed cpio archive"
 # cpio -tv: MODE LINKS OWNER GROUP SIZE MONTH DAY TIME-OR-YEAR PATH [-> TARGET]. Paths have no spaces.
 units=$(awk '{ p = $9; sub(/^\.?\//, "", p) } p ~ /(^|\/)systemd\/system\/[^\/]*(sysext|confext)[^\/]*$/ {
   print p, (substr($1, 1, 1) == "l" && $10 == "->" && $11 == "/dev/null" && NF == 11) ? "masked" : "NOT-MASKED" }' <<<"$list")

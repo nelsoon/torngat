@@ -378,6 +378,10 @@ initrd() { # LABEL WANT(pass|fail) MESSAGE [SETUP-COMMAND...]
   report "$want" "$got" "$label"
 }
 initrd 'initrd: every sysext and confext unit masked' pass '' true
+mkdir -p "$tmp/more/usr/lib/firmware" && : >"$tmp/more/usr/lib/firmware/x.bin"
+(cd "$tmp/more" && find . | cpio -o -H newc --quiet | zstd -q -c) >>"$tmp/initrd.zst"
+err=$(image/tools/check-initrd "$tmp/initrd.zst" 2>&1) && got=pass || got="fail with: $err"
+report pass "$got" 'initrd: followed by another archive, as in a UKI'
 initrd 'initrd: systemd-sysext-initrd.service not masked' fail 'units that can merge extensions' \
   sh -c 'rm usr/lib/systemd/system/systemd-sysext-initrd.service && : >usr/lib/systemd/system/systemd-sysext-initrd.service'
 initrd 'initrd: a new confext unit, not masked' fail 'units that can merge extensions' \
