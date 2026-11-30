@@ -9,6 +9,7 @@ if ! pkg-config --exists tss2-esys; then
 fi
 scripts/test-push-guard.sh | grep -v '^ok'
 scripts/test-simplify-gate.sh | grep -v '^ok'
+scripts/test-image-keys.sh | grep -v '^ok'
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo clippy -p torngatd --no-default-features --locked -- -D warnings
