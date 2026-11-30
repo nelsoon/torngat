@@ -163,7 +163,8 @@ before 1.0, R6):
 - Bash reads start-up variables such as `SHELLOPTS` and `BASH_ENV` (and the loader reads
   `LD_PRELOAD`) before the first line of `build-image.sh` runs. An edited workflow can set them, and
   so can an earlier compromised step of the job, through `$GITHUB_ENV`.
-  `scripts/test-release-workflow.sh` refuses any environment variable the workflow does not expect,
+  `scripts/test-release-workflow.sh` refuses, in the workflow file, any environment variable it does
+  not expect, at the top level, in a job, in a job's container or in a step (and any `services`),
   but it checks the workflow file only: it cannot see what a step writes to `$GITHUB_ENV`, and a
   pull request or tag that edits the workflow also brings its own copy of the test.
 
@@ -195,7 +196,8 @@ The owner does this; the workflow is `.github/workflows/release.yml`, its logic 
    - `image` waits for your approval (environment `release`). **Approving it is what releases
      signed bits**: the job signs the host image and the platform extension with the release keys
      (pinned certificates, no `--dev`, no ZFS), and uploads the extension as the run artifact
-     `image`, which any signed-in GitHub user can download while it is kept. Artifacts are kept 1
+     `image`, which any signed-in GitHub user can download while it is kept (the repository is
+     public: its run artifacts are readable by anyone signed in to GitHub). Artifacts are kept 1
      day (`retention-days: 1`, the minimum), so approve within a day of the `binaries` job, or the
      `image` job cannot fetch `torngatd`: then use "Re-run all jobs" on the run.
 
@@ -212,7 +214,8 @@ The owner does this; the workflow is `.github/workflows/release.yml`, its logic 
        `git fetch`;
      - no other run is waiting for the environment `release` (reject any you did not start).
    - `publish` makes a **draft** release titled `Torngat <version> (<name>)`, with the changelog
-     section as its text, attaches the files and prints `SHA256SUMS` in its log. Rerunning a
+     section as its text, attaches the files and prints `SHA256SUMS` in its log. One `publish` runs
+     at a time per tag (a concurrency group, nothing cancelled): a second run for the same tag waits. Rerunning a
      failed run takes the draft it left, only if this workflow made it and it holds no other file;
      any other draft, or a published release, stops it.
 4. Read the draft before you publish it. It must hold exactly these files and nothing else:

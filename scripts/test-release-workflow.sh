@@ -98,7 +98,7 @@ check(not any(k == "continue-on-error" for _, k, _ in walk(w)), "no continue-on-
 # expressions ignore case, so the word checks below do too.
 EXPRESSIONS = {
     "steps.preflight.outputs.container", "needs.preflight.outputs.container",
-    "github.token", "github.repository",
+    "github.token", "github.repository", "github.ref",
     "secrets.RELEASE_SIGNING_KEY", "secrets.RELEASE_PCR_KEY",
 }
 VARS = set()  # vars.* allowed: none
@@ -246,8 +246,16 @@ EXPECTED_JOB_KEYS = {
     "binaries": JOB_KEYS | {"needs", "container"},
     "image": JOB_KEYS | {"needs", "if", "environment", "container"},
     "image-dry-run": JOB_KEYS | {"needs", "if", "container"},
-    "publish": JOB_KEYS | {"needs", "if"},
+    "publish": JOB_KEYS | {"needs", "if", "concurrency"},
 }
+CONTAINER = "${{ needs.preflight.outputs.container }}"
+EXPECTED_CONTAINER = {"binaries": {"image": CONTAINER},
+                      "image": {"image": CONTAINER, "options": "--privileged"},
+                      "image-dry-run": {"image": CONTAINER, "options": "--privileged"}}
+EXPECTED_TIMEOUT = {"preflight": 10, "binaries": 60, "image": 120, "image-dry-run": 120, "publish": 30}
+# One publish at a time per tag, never cancelled.
+check(jobs.get("publish", {}).get("concurrency") == {"group": "release-publish-${{ github.ref }}", "cancel-in-progress": False},
+      "publish: concurrency group per tag ref, no cancel-in-progress")
 check(set(w) == {"name", True, "permissions", "env", "defaults", "jobs"} or set(w) == {"name", "on", "permissions", "env", "defaults", "jobs"},
       "top level: only name, on, permissions, env, defaults, jobs")
 check(w.get("env") == {"ATTACH_HOST_IMAGE": "no"}, "top-level env: ATTACH_HOST_IMAGE only")
@@ -257,6 +265,10 @@ for j in EXPECTED_STEPS:
     check(set(job) == EXPECTED_JOB_KEYS[j], f"{j}: job keys exactly {sorted(EXPECTED_JOB_KEYS[j])} (no env, defaults, services)")
     check(needs(j) == EXPECTED_NEEDS[j], f"{j}: needs exactly {EXPECTED_NEEDS[j]}")
     check(job.get("runs-on") == "ubuntu-latest", f"{j}: runs on ubuntu-latest")
+    check(job.get("timeout-minutes") == EXPECTED_TIMEOUT[j], f"{j}: timeout-minutes {EXPECTED_TIMEOUT[j]}")
+    if j in EXPECTED_CONTAINER:
+        check(job.get("container") == EXPECTED_CONTAINER[j],
+              f"{j}: container block exactly {EXPECTED_CONTAINER[j]} (no volumes, env, credentials, ports)")
     check(steps.get(j) == EXPECTED_STEPS[j], f"{j}: the complete step list as expected")
 check(not any(k == "shell" and where[-1:] != ("run",) for where, k, _ in walk(w)), "no shell: on a step or job")
 runs = [s.get("run", "") for j in steps for s in steps[j]]
@@ -328,6 +340,11 @@ mutant 'gh run download from another run id' '0,/"\$GITHUB_RUN_ID"/s//123456789/
 mutant 'a services container in image' 's|^    environment: release$|&\n    services:\n      helper:\n        image: busybox|'
 mutant 'uploading /dev/shm/' 's|^          path: dist/image/$|          path: /dev/shm/|'
 mutant 'preflight removed from image.needs' '0,/^    needs: \[preflight, binaries\]$/s//    needs: [binaries]/'
+mutant 'volumes ["/:/host"] in image.container' 's|^      options: --privileged$|&\n      volumes: ["/:/host"]|'
+mutant 'env BASH_ENV in image.container' 's|^      options: --privileged$|&\n      env:\n        BASH_ENV: /tmp/x|'
+mutant 'credentials in image.container' 's|^      options: --privileged$|&\n      credentials:\n        username: x\n        password: y|'
+mutant 'publish timeout 30 changed to 3000' 's|^    timeout-minutes: 30$|    timeout-minutes: 3000|'
+mutant 'publish concurrency cancels in progress' 's|^      cancel-in-progress: false$|      cancel-in-progress: true|'
 mutant 'artifacts kept 7 days' '0,/retention-days: 1$/s//retention-days: 7/'
 
 # inrepo DIR COMMAND...: COMMAND with lib.sh's functions, for the checkout at DIR.
