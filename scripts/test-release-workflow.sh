@@ -545,67 +545,92 @@ left() { local d; while IFS= read -r d; do [ ! -e "$d" ] || return 1; done < <(c
 ok 'build-image: no key directory made in any case is left, refused ones included' left
 
 # --- publish.sh ----------------------------------------------------------------------------------
+# A stub gh: one line per call in $STUB_LOG/calls (arguments joined by |, the notes file as NOTES,
+# its text kept in $STUB_LOG/notes). The release's state is in the file $STUB_STATE: none, draft or
+# published; release create makes it draft. STUB_FAIL=upload makes the upload fail.
 tree publish
 bin=$tmp/stubs-publish
 mkdir -p "$bin"
 cat >"$bin/gh" <<'STUB'
 #!/usr/bin/env bash
-printf '%s\n' "$@" >"$STUB_LOG/args"
-prev=
-for a; do [ "$prev" = --notes-file ] && cp "$a" "$STUB_LOG/notes"; prev=$a; done
+args=() prev=
+for a; do
+  if [ "$prev" = --notes-file ]; then cp "$a" "$STUB_LOG/notes"; a=NOTES; fi
+  args+=("$a"); prev=$a
+done
+(IFS='|'; echo "${args[*]}") >>"$STUB_LOG/calls"
+state=$(cat "$STUB_STATE")
+case $1:$2 in
+  release:view)
+    case $state in
+      none) echo "release not found" >&2; exit 1 ;;
+      draft) echo true ;;
+      published) echo false ;;
+    esac ;;
+  release:create) echo draft >"$STUB_STATE" ;;
+  release:upload) [ "${STUB_FAIL:-}" != upload ] || { echo "upload failed" >&2; exit 1; } ;;
+esac
 STUB
 chmod +x "$bin/gh"
 d=$t/dist
 cli=torngat_${version}_x86_64-linux-musl ext=torngat-platform_$version.raw host=torngat_$version.raw
-# pub WANT LABEL MESSAGE-PART [VAR=VALUE...]: publish.sh on $d, with a tag push of v<version>.
+# pub WANT LABEL MESSAGE-PART [VAR=VALUE...]: publish.sh on $d, with a tag push of v<version>; the
+# release's state is $t/state (none unless the case set it).
 pub() {
   local want=$1 label=$2 part=$3
   shift 3
-  n=$((n + 1)); l=$tmp/log$n; mkdir "$l"
-  run "$want" "publish: $label" "$part" env PATH="$bin:$PATH" STUB_LOG="$l" GITHUB_EVENT_NAME=push \
-    GITHUB_REF_TYPE=tag GITHUB_REF_NAME="v$version" ATTACH_HOST_IMAGE=no "$@" "$t/scripts/release/publish.sh" "$d"
+  n=$((n + 1)); l=$tmp/log$n; mkdir "$l"; : >"$l/calls"
+  run "$want" "publish: $label" "$part" env PATH="$bin:$PATH" STUB_LOG="$l" STUB_STATE="$t/state" \
+    GITHUB_EVENT_NAME=push GITHUB_REF_TYPE=tag GITHUB_REF_NAME="v$version" ATTACH_HOST_IMAGE=no "$@" \
+    "$t/scripts/release/publish.sh" "$d"
 }
-dist() { # make the dist directory: CLI and extension, and the host image with "host"
+dist() { # make the dist directory: CLI and extension, and the host image with "host"; no release yet
   rm -rf "$d"; mkdir -p "$d/binaries" "$d/image"
   echo cli >"$d/binaries/$cli"; echo torngatd >"$d/binaries/torngatd"; echo ext >"$d/image/$ext"
   [ "${1:-}" != host ] || echo host >"$d/image/$host"
+  echo none >"$t/state"
 }
+view="release|view|v$version|--json|isDraft|--jq|.isDraft"
+text="--title|Torngat $version ($name)|--notes-file|NOTES"
+upload="release|upload|v$version|--clobber|$d/binaries/$cli|$d/image/$ext|$d/SHA256SUMS"
 dist
 pub pass 'release' ''
-ok 'publish: a draft release for the tag, titled with the version and name, with the CLI, the extension and SHA256SUMS' \
-  test "$(cat "$l/args")" = "release
-create
-v$version
---draft
---verify-tag
---title
-Torngat $version ($name)
---notes-file
-$(sed -n 9p "$l/args")
-$d/binaries/$cli
-$d/image/$ext
-$d/SHA256SUMS"
+ok 'publish: no release yet: a draft for the tag, titled with the version and name, then the CLI, the extension and SHA256SUMS' \
+  test "$(cat "$l/calls")" = "$view
+release|create|v$version|--draft|--verify-tag|$text
+$upload"
 ok 'publish: the notes are the changelog section' test "$(cat "$l/notes")" = "$(scripts/release/changelog.sh "$version")"
 ok 'publish: SHA256SUMS has the two files, by name' test "$(cut -d' ' -f3 "$d/SHA256SUMS")" = "$cli
 $ext"
 ok 'publish: SHA256SUMS checks out' eval '(cd "$d/binaries" && grep " $cli\$" ../SHA256SUMS | sha256sum -c --quiet) &&
   (cd "$d/image" && grep " $ext\$" ../SHA256SUMS | sha256sum -c --quiet)'
+dist
+pub fail 'first attempt, the upload fails' 'upload failed' STUB_FAIL=upload
+ok 'publish: the failed attempt left a draft' test "$(cat "$t/state")" = draft
+pub pass 'rerun after a failed attempt' ''
+ok 'publish: rerun: the draft gets its title and text again and the files replaced, no second release' \
+  test "$(cat "$l/calls")" = "$view
+release|edit|v$version|$text
+$upload"
+echo published >"$t/state"
+pub fail 'a published release for the tag' 'a published release for v'"$version"' exists already'
+ok 'publish: published release: nothing changed' test "$(cat "$l/calls")" = "$view"
 dist host
 pub fail 'host image there with ATTACH_HOST_IMAGE=no' 'ATTACH_HOST_IMAGE is no'
-ok 'publish: host image with the switch off: gh not run' test ! -e "$l/args"
+ok 'publish: host image with the switch off: gh not run' test ! -s "$l/calls"
 pub pass 'ATTACH_HOST_IMAGE=yes' '' ATTACH_HOST_IMAGE=yes
 ok 'publish: ATTACH_HOST_IMAGE=yes: the host image is attached and in SHA256SUMS' \
-  eval 'grep -qxF "$d/image/$host" "$l/args" && grep -q " $host\$" "$d/SHA256SUMS"'
+  eval 'tail -n1 "$l/calls" | grep -qF "|$d/image/$host|" && grep -q " $host\$" "$d/SHA256SUMS"'
 dist
 pub fail 'ATTACH_HOST_IMAGE=yes without the host image' "missing $d/image/$host" ATTACH_HOST_IMAGE=yes
 pub fail 'ATTACH_HOST_IMAGE neither yes nor no' 'must be yes or no' ATTACH_HOST_IMAGE=
 rm "$d/binaries/$cli"
 pub fail 'no CLI' "missing $d/binaries/$cli"
-ok 'publish: missing file: gh not run' test ! -e "$l/args"
+ok 'publish: missing file: gh not run' test ! -s "$l/calls"
 dist
 pub fail 'tag of another version' "the tag is not v$version" GITHUB_REF_NAME=v2026.9.9
 pub fail 'pull request' 'only a version tag' GITHUB_EVENT_NAME=pull_request
-ok 'publish: pull request: gh not run' test ! -e "$l/args"
+ok 'publish: pull request: gh not run' test ! -s "$l/calls"
 
 # --- build-binaries.sh ---------------------------------------------------------------------------
 # A stub cargo that "builds" by copying: torngatd from $STUB_DAEMON, the CLI from $STUB_CLI.

@@ -8,6 +8,9 @@
 # its text, and attaches the CLI, the platform extension and DIST/SHA256SUMS (their SHA-256, as
 # sha256sum prints them). The host image only if ATTACH_HOST_IMAGE is yes, and if it is no a host
 # image in DIST stops it: the two jobs must agree. The owner reads the draft and publishes it.
+# A rerun after a failed attempt takes the draft that attempt left: its title and text are set
+# again and the files replaced (--clobber). A release for the tag that is published already is
+# never touched: that stops it (a mistake in a published release is a new revision).
 # Needs gh, logged in with GH_TOKEN. Tested by scripts/test-release-workflow.sh.
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/../.." && pwd)
@@ -34,5 +37,12 @@ for f in "${files[@]}"; do
   printf '%s  %s\n' "${sum%% *}" "${f##*/}"
 done >"$dist/SHA256SUMS"
 "$repo/scripts/release/changelog.sh" "$version" >"$tmp/notes"
-gh release create "$tag" --draft --verify-tag --title "Torngat $version ($name)" \
-  --notes-file "$tmp/notes" "${files[@]}" "$dist/SHA256SUMS"
+text=(--title "Torngat $version ($name)" --notes-file "$tmp/notes")
+if draft=$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null); then
+  [ "$draft" = true ] ||
+    die "a published release for $tag exists already and is never changed: release a new revision"
+  gh release edit "$tag" "${text[@]}"
+else
+  gh release create "$tag" --draft --verify-tag "${text[@]}"
+fi
+gh release upload "$tag" --clobber "${files[@]}" "$dist/SHA256SUMS"
