@@ -56,7 +56,7 @@ Release and development keys are kept apart:
 - A release build takes only the release certificates pinned in `image/release/fingerprints`
   (SHA-256 of the DER form, one `sha256sum` line each for `signing.crt` and `pcr.crt`; `#` comments
   and blank lines are skipped, any other line stops it). It stops while nothing is pinned, which is
-  the case until the release keys are made ([Release signing keys](../docs/admin/changes.md#release-signing-keys)).
+  the case until the release keys are made ([Releasing Torngat](../docs/RELEASING.md)).
   There is no option to skip this; `--dev` builds do not read the file.
 - Both refuse a key that is not the certificate's, and a certificate with the same public key as
   another of the four in the same directory (a development key with a new, release-looking
@@ -101,7 +101,7 @@ machines and reseal their root ([Updates and changes](../docs/admin/changes.md))
 extension; `build.sh` builds that one.
 
 Release keys are never in `image/keys` on a developer's machine: see
-[Release signing keys](../docs/admin/changes.md#release-signing-keys).
+[Releasing Torngat](../docs/RELEASING.md).
 
 ### Branding
 
