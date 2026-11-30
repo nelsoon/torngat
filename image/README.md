@@ -19,8 +19,9 @@ QEMU comes from trixie-backports (pinned in `mkosi.sandbox/etc/apt/preferences.d
 
 ## Build
 
-Needs Debian 13 (or newer) with mkosi 25+, systemd-repart 257+, systemd-ukify,
-sbsigntool, efitools, binutils, mtools, fdisk, jq and root. Build `torngatd` first on
+Needs Debian 13 (or newer) with mkosi 25+, systemd-repart 257+, systemd-ukify, erofs-utils
+(systemd-repart makes the erofs `/usr` and extension with it), sbsigntool, efitools, binutils,
+mtools, fdisk, jq and root. Build `torngatd` first on
 Debian 13, so it links against the image's libraries:
 
 ```sh
@@ -52,13 +53,21 @@ Release and development keys are kept apart:
 - A release build (no `--dev`) never creates a key: without `signing.{key,crt}` and `pcr.{key,crt}`
   it stops before building anything. It refuses a certificate whose subject mentions
   `development`, so a development pair copied or renamed to the release names is refused.
+- A release build takes only the release certificates pinned in `image/release/fingerprints`
+  (SHA-256 of the DER form, one `sha256sum` line each for `signing.crt` and `pcr.crt`; `#` comments
+  and blank lines are skipped, any other line stops it). It stops while nothing is pinned, which is
+  the case until the release keys are made ([Release signing keys](../docs/admin/changes.md#release-signing-keys)).
+  There is no option to skip this; `--dev` builds do not read the file.
 - Both refuse a key that is not the certificate's, and a certificate with the same public key as
   another of the four in the same directory (a development key with a new, release-looking
   certificate, or one key for signing and PCR policy); certificates elsewhere are not seen. Keys
   with a passphrase are not supported.
 
 `image/build.sh --check-keys [--dev] [--keys DIR]` does only this (creating development pairs as a
-`--dev` build would), without root or mkosi; `scripts/test-image-keys.sh` tests it. Pairs made
+`--dev` build would), pins included, without root or mkosi. A full build runs the same checks (and,
+with `--zfs`, that both key files are root's with mode 600) before it builds or signs anything.
+`scripts/test-image-keys.sh` tests both: `--check-keys`, and the full build with stub tools, where
+nothing may run before the checks passed. Pairs made
 before the mark existed are refused: the development ones (delete `dev-signing.*` and `dev-pcr.*`
 and build again), and the `signing.*` and `pcr.*` that a release build used to create by itself
 (they are development keys; build lab images with `--dev`). Then enroll the new key on lab

@@ -65,12 +65,88 @@ The release workflow (#98) does not exist yet. It must:
 - remove the directory afterwards;
 - never interpolate `${{ secrets.* }}` into the text of a `run:` step.
 
-The keys are never in the repository or on a developer's machine.
+The keys are never in the repository or on a developer's machine; they exist in clear only in the
+owner's memory-backed directory while the owner makes them (below), in the environment's secrets
+and in the encrypted offline backup.
 
 A release build without both keys stops; it never makes a key. Keys with a passphrase are not
 supported. Lab nodes run development images and
 enroll the development key: they do not boot a release image, and release nodes do not boot a
 development one.
+
+The release certificates are public and pinned in the repository: `image/release/signing.crt`,
+`image/release/pcr.crt`, and their SHA-256 fingerprints in `image/release/fingerprints`. A release
+build (and `image/build.sh --check-keys` without `--dev`) refuses any other certificate, and stops
+while nothing is pinned. There is no option to skip this: a new release key means a reviewed change
+to that directory.
+
+### Make the release keys
+
+The owner does this, once per key change, by hand: never an agent, a script in CI or a shared
+machine. It needs a checkout of the repository, `openssl`, `gh` (logged in as the owner) and the
+GitHub environment `release` already set up.
+
+1. A private directory in memory, so the keys never reach a disk (keep swap off or encrypted while
+   you do this):
+
+   ```sh
+   umask 077
+   dir=$(mktemp -d -p "${XDG_RUNTIME_DIR:?}")
+   findmnt -no FSTYPE -T "$dir"    # must say tmpfs
+   cd "$dir"
+   ```
+
+2. The two pairs, with the key types and parameters of the development pairs (`make_pair` in
+   `image/build.sh`, lines 67 to 73, and its calls at lines 119 and 121: RSA 3072 for image signing, RSA 2048 for the
+   PCR policy, which every TPM supports; SHA-256; 3650 days). The subjects must not contain the
+   word `development`, which a release build refuses:
+
+   ```sh
+   openssl req -new -x509 -newkey rsa:3072 -nodes -sha256 -days 3650 \
+     -subj "/CN=Torngat release image signing" -keyout signing.key -out signing.crt
+   openssl req -new -x509 -newkey rsa:2048 -nodes -sha256 -days 3650 \
+     -subj "/CN=Torngat release PCR policy signing" -keyout pcr.key -out pcr.crt
+   ```
+
+3. The fingerprints, from the certificates' DER form, in the pin file's format:
+
+   ```sh
+   for f in signing pcr; do
+     printf '%s  %s.crt\n' "$(openssl x509 -in $f.crt -outform DER | sha256sum | cut -d' ' -f1)" "$f"
+   done >fingerprints
+   ```
+
+4. Check them with the build's own checks: in the checkout, copy `signing.crt` and `pcr.crt` to
+   `image/release/`, append the two lines of `fingerprints` to `image/release/fingerprints`, and
+   run `image/build.sh --check-keys --keys "$dir"`. It must end with `keys are good`.
+
+5. The secrets, each base64-encoded on one line (GitHub hides a secret in the logs line by line)
+   and given on standard input, never as an argument:
+
+   ```sh
+   base64 -w0 signing.key | gh secret set RELEASE_SIGNING_KEY --env release
+   base64 -w0 pcr.key | gh secret set RELEASE_PCR_KEY --env release
+   ```
+
+   Run these from the checkout (or add `--repo`). The release workflow decodes them into its
+   private key directory, next to the pinned certificates.
+
+6. An encrypted offline backup of the four files, for example with `gpg --symmetric` to two
+   offline media kept apart, its passphrase stored apart from them:
+
+   ```sh
+   tar -cf - signing.key signing.crt pcr.key pcr.crt | gpg --symmetric -o /media/BACKUP/release-keys.tar.gpg
+   ```
+
+   Check that it decrypts before going on.
+
+7. Remove the directory: `cd / && rm -rf "$dir"`.
+
+8. Open a pull request with `image/release/signing.crt`, `image/release/pcr.crt` and the two new
+   lines of `image/release/fingerprints`, after `image/build.sh --check-keys --keys DIR` passed in
+   step 4. The reviewer computes the fingerprints again from the committed certificates. Changing
+   a release key also means enrolling the new certificate on every node and resealing (see the
+   table above: an image signed with another key does not boot by itself).
 
 ## Retire a node
 
