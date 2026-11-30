@@ -14,9 +14,12 @@ use torngat_agent::Connector;
 use torngat_pki::Validity;
 use torngat_proto::v1::HeartbeatRequest;
 
-/// A certificate valid from now for `secs` seconds (X.509 times have whole seconds).
+/// A certificate valid from now for `secs` seconds, in whole seconds as X.509 holds them (so that
+/// this is exactly the certificate's validity).
 fn short(secs: i64) -> Validity {
-    Validity::starting(OffsetDateTime::now_utc(), time::Duration::seconds(secs))
+    let now = OffsetDateTime::now_utc();
+    let now = now - time::Duration::nanoseconds(now.nanosecond().into());
+    Validity::starting(now, time::Duration::seconds(secs))
 }
 
 /// Lifetime of the certificates that expire during a test: long enough for its first calls on a
@@ -110,8 +113,8 @@ fn leaf(cfg: &torngat_agent::AgentConfig) -> Vec<u8> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_controller_node_re_signs_its_expired_certificate_for_its_key_only() {
-    use torngat_controller::identity::{ResignError, resign_expired};
+async fn the_controller_node_re_signs_its_due_or_expired_certificate_for_its_key_only() {
+    use torngat_controller::identity::{ResignError, resign_due};
     let e = env(Vec::new(), false).await;
     let now = OffsetDateTime::now_utc();
     let day = time::Duration::days(1);
@@ -121,9 +124,9 @@ async fn the_controller_node_re_signs_its_expired_certificate_for_its_key_only()
     };
     let mut cfg = node_cfg_valid(&e, "n1", "active", past).await;
     let n1 = common::n("n1");
-    // Still valid: nothing to do.
+    // Not due yet: nothing to do.
     let valid = node_cfg_valid(&e, "n2", "active", short(3600)).await;
-    let r = resign_expired(
+    let r = resign_due(
         &e.store,
         &e.ca,
         &common::n("n2"),
@@ -137,11 +140,11 @@ async fn the_controller_node_re_signs_its_expired_certificate_for_its_key_only()
     // Another key is refused, and the identity is left as it was.
     let before = e.identity("n1").await;
     let other = node_cfg_valid(&e, "n3", "active", short(3600)).await;
-    let r = resign_expired(&e.store, &e.ca, &n1, &leaf(&cfg), &csr_of(&other), now).await;
+    let r = resign_due(&e.store, &e.ca, &n1, &leaf(&cfg), &csr_of(&other), now).await;
     assert!(matches!(r, Err(ResignError::OtherKey)), "{r:?}");
     assert_eq!(e.identity("n1").await, before);
     // A name that is not enrolled is refused.
-    let r = resign_expired(
+    let r = resign_due(
         &e.store,
         &e.ca,
         &common::n("n9"),
@@ -162,7 +165,7 @@ async fn the_controller_node_re_signs_its_expired_certificate_for_its_key_only()
             .is_err()
     );
     // ...and its node gets a new one for the same key.
-    let issued = resign_expired(&e.store, &e.ca, &n1, &leaf(&cfg), &csr_of(&cfg), now)
+    let issued = resign_due(&e.store, &e.ca, &n1, &leaf(&cfg), &csr_of(&cfg), now)
         .await
         .unwrap()
         .expect("re-signed");
@@ -184,5 +187,78 @@ async fn the_controller_node_re_signs_its_expired_certificate_for_its_key_only()
         .heartbeat(HeartbeatRequest {})
         .await
         .unwrap();
+
+    // Still valid but past two thirds of its lifetime: due, re-signed for the same key.
+    let late = Validity {
+        not_before: now - day * 3,
+        not_after: now + day,
+    };
+    let cfg = node_cfg_valid(&e, "n4", "active", late).await;
+    let n4 = common::n("n4");
+    let issued = resign_due(&e.store, &e.ca, &n4, &leaf(&cfg), &csr_of(&cfg), now)
+        .await
+        .unwrap()
+        .expect("due");
+    assert!(Validity::of(&issued.cert_der).unwrap().not_after > late.not_after);
+    assert_eq!(
+        torngat_pki::spki_sha256(&issued.cert_der).unwrap(),
+        torngat_pki::spki_sha256(&leaf(&cfg)).unwrap()
+    );
+    assert_eq!(e.identity("n4").await.not_after, issued.not_after);
+    e.store.shutdown().await.unwrap();
+}
+
+/// When the node's record was last written by a registration (never: the epoch).
+async fn updated(e: &common::Env, node: &str) -> OffsetDateTime {
+    let v = e
+        .store
+        .get(&torngat_controller::keys::node(&common::n(node)).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let node: torngat_api::node::Node = serde_json::from_slice(&v.value).unwrap();
+    node.metadata
+        .update_time
+        .unwrap_or(OffsetDateTime::UNIX_EPOCH)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_running_agent_moves_to_its_renewed_certificate() {
+    let e = env(Vec::new(), false).await;
+    let v = short(LIFETIME);
+    let mut cfg = node_cfg_valid(&e, "n1", "active", v).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("node.pem");
+    std::fs::write(&path, &cfg.cert_pem).unwrap();
+    cfg.cert_path = Some(path.clone());
+    let csr = csr_of(&cfg);
+    tokio::spawn(torngat_agent::run(
+        cfg,
+        torngat_agent::FakeRuntime::default(),
+        torngat_agent::storage::NoDriver,
+        torngat_agent::storage::FakeCrypt::default(),
+    ));
+    // Connected and registered with the first certificate...
+    let deadline = tokio::time::Instant::now() + until(v.not_after);
+    while updated(&e, "n1").await == OffsetDateTime::UNIX_EPOCH {
+        assert!(tokio::time::Instant::now() < deadline, "never registered");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // ...then renewed (same key) while the agent runs, as the controller's renewer writes it.
+    let renewed = Validity::starting(OffsetDateTime::now_utc(), time::Duration::days(1));
+    let issued =
+        e.ca.sign_node_csr_with(&csr, &common::n("n1"), renewed)
+            .unwrap();
+    std::fs::write(&path, issued.chain_pem.as_bytes()).unwrap();
+    // Its connection ends once the old certificate expires; it connects again with the new one
+    // and registers.
+    let deadline = tokio::time::Instant::now() + until(v.not_after) + Duration::from_secs(30);
+    while updated(&e, "n1").await <= v.not_after {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the agent never came back with its renewed certificate"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
     e.store.shutdown().await.unwrap();
 }

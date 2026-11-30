@@ -144,8 +144,13 @@ Each node has a certificate for its key (`identity/node.pem`), and the controlle
   at their next connection; connections already open go on, and nothing restarts. The log says `controller
   certificate renewed`. One that has already expired (a controller switched off for a long time) is renewed when it
   starts again.
-- On the controller's machine, the node's own certificate is signed again at start when it has expired, for the key
-  that node is enrolled with (the log says `expired node certificate re-signed`).
+- On the controller's machine, the node's own certificate is renewed the same way, for the key that node is
+  enrolled with (the log says `node certificate renewed`). Its agent uses the new one from its next connection;
+  the connection it has goes on until then, at the latest until the old certificate expires. So a single-node
+  cluster keeps running past one year without anything to do.
+- If a renewal fails, the log says why (`cannot renew ...`) and it is tried again an hour later; the current
+  certificate stays in use. At start, a controller certificate that cannot be renewed stops `torngatd run` only once
+  it has expired.
 - The controller refuses a node certificate that is expired or not valid yet, on its own clock, at every call, also
   on connections opened before it expired: the node can no longer connect, and its open connections end within
   5 seconds. Keep the controller's clock right (NTP).

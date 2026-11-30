@@ -203,6 +203,7 @@ pub async fn node_cfg(e: &Env, name: &str, phase: &str) -> torngat_agent::AgentC
         ca_pem: e.ca.cert_pem().as_bytes().to_vec(),
         cert_pem: issued.chain_pem.into_bytes(),
         key: torngat_agent::NodeKey::File(issued.key_pem.unwrap().into_bytes()),
+        cert_path: None,
     }
 }
 
@@ -230,5 +231,6 @@ pub async fn node_cfg_valid(
         ca_pem: e.ca.cert_pem().as_bytes().to_vec(),
         cert_pem: issued.chain_pem.into_bytes(),
         key: torngat_agent::NodeKey::File(key.serialize_pem().into_bytes()),
+        cert_path: None,
     }
 }

@@ -156,10 +156,14 @@ pub enum ResignError {
 }
 
 /// On the controller's own machine, which holds the CA (and whose node `init` enrolled without
-/// attestation): a new certificate for its node `name` when the one it has (`cert_der`) is not
-/// valid at `now`, for the key the node is enrolled with (`csr_der`, whose signature proves the
-/// key is held). Records the new expiry in the node's identity. `None` while `cert_der` is valid.
-pub async fn resign_expired(
+/// attestation): a new certificate for its node `name` once the one it has (`cert_der`) is due
+/// for renewal at `now` (two thirds of its lifetime, or expired), for the key the node is enrolled
+/// with (`csr_der`, whose signature proves the key is held). Records the new expiry in the node's
+/// identity, never its `issue_time`. `None` while `cert_der` is not due.
+///
+/// Renewing before expiry gives nothing that holding the key does not already give: the
+/// certificate is only good for that key, which the identity already accepts.
+pub async fn resign_due(
     store: &Store,
     ca: &torngat_pki::Ca,
     name: &Name,
@@ -167,7 +171,7 @@ pub async fn resign_expired(
     csr_der: &[u8],
     now: OffsetDateTime,
 ) -> Result<Option<torngat_pki::Issued>, ResignError> {
-    if Validity::of(cert_der)?.contains(now) {
+    if !torngat_pki::renew_due(&Validity::of(cert_der)?, now) {
         return Ok(None);
     }
     let enc = |e: &dyn std::fmt::Display| ResignError::Encoding(e.to_string());

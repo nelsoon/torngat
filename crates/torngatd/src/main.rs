@@ -696,6 +696,7 @@ async fn run(
         ca_pem: read(ident.join("ca.pem"))?,
         cert_pem: read(ident.join("node.pem"))?,
         key: node_key::load(&ident, &cfg.key)?,
+        cert_path: Some(ident.join("node.pem")),
     };
 
     if cfg.role == Role::Agent {
@@ -732,17 +733,26 @@ async fn run(
         data: data.clone(),
         name: cfg.name.clone(),
     });
-    // Renewed first if due, or expired (as is this node's own certificate): the CA is here.
-    let ctl_cert = certs::ControllerCert::load(&pki, &ca, time::OffsetDateTime::now_utc())?;
+    // Both renewed first if due (or expired): the CA is here.
+    let now = time::OffsetDateTime::now_utc();
+    let renewer = certs::Renewer {
+        cert: certs::ControllerCert::load(&pki, &ca, now)?,
+        pki: pki.clone(),
+        ident: ident.clone(),
+        ca: ca.clone(),
+        store: store.clone(),
+        node: cfg.name.clone(),
+        key: agent_cfg.key.clone(),
+    };
     let slot = Arc::new(torngat_controller::CertSlot::from_pem(
-        &ctl_cert.chain_pem,
-        ctl_cert.key_pem.as_bytes(),
+        &renewer.cert.chain_pem,
+        renewer.cert.key_pem.as_bytes(),
     )?);
-    match certs::node_cert(&store, &ca, &cfg.name, &ident, &agent_cfg).await {
-        Ok(c) => agent_cfg.cert_pem = c,
-        // The API and the other nodes need not wait for this one.
-        Err(e) => tracing::error!(error = %e, "cannot re-sign this node's expired certificate"),
+    // The API and the other nodes need not wait for this one: tried again at the next check.
+    if let Err(e) = renewer.node(now).await {
+        tracing::error!(error = %e, "cannot renew this node's certificate");
     }
+    agent_cfg.cert_pem = read(ident.join("node.pem"))?;
     let tls = torngat_controller::TlsConfig {
         cert: slot.clone(),
         client_ca_pem: ca.cert_pem().as_bytes().to_vec(),
@@ -759,7 +769,7 @@ async fn run(
         join_l,
         slot.clone(),
     ));
-    let renewer = tokio::spawn(certs::keep_renewed(pki.clone(), ca.clone(), ctl_cert, slot));
+    let renewer = tokio::spawn(renewer.run(slot));
     let links = ctl.links.clone();
     let scheduler = tokio::spawn(ctl.run_scheduler(Duration::from_millis(500)));
     let agent = tokio::spawn(agent(agent_cfg, runtime, driver));
@@ -789,7 +799,7 @@ async fn run(
         r = controller => Err(format!("controller stopped: {r:?}").into()),
         r = joiner => Err(format!("join endpoint stopped: {r:?}").into()),
         r = scheduler => Err(format!("scheduler stopped: {r:?}").into()),
-        r = renewer => Err(format!("controller certificate renewal stopped: {r:?}").into()),
+        r = renewer => Err(format!("certificate renewal stopped: {r:?}").into()),
         r = agent => Err(format!("agent stopped: {r:?}").into()),
         _ = tokio::signal::ctrl_c() => {
             tracing::info!("shutting down");

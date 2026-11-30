@@ -161,6 +161,9 @@ pub struct AgentConfig {
     /// Node certificate chain (PEM).
     pub cert_pem: Vec<u8>,
     pub key: NodeKey,
+    /// Where `cert_pem` is kept, if it can be replaced there (a renewed certificate): read again
+    /// before each connection to the controller.
+    pub cert_path: Option<std::path::PathBuf>,
 }
 
 impl std::fmt::Debug for AgentConfig {
@@ -302,8 +305,9 @@ pub async fn run_with<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N:
     tool: T,
     mut network: N,
 ) {
+    let mut cfg = cfg;
     let setup = Connector::new(&cfg).and_then(|c| Ok((c, cluster_uid(&cfg.ca_pem)?)));
-    let (connector, cluster) = match setup {
+    let (mut connector, cluster) = match setup {
         Ok(c) => c,
         Err(e) => {
             // Bad local credentials: retrying cannot help.
@@ -317,6 +321,18 @@ pub async fn run_with<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N:
     let mut backoff = MIN;
     let disks = KnownDisks::default();
     loop {
+        // A certificate replaced on disk is used from this connection on; the current one stays
+        // if the new one is unusable.
+        if let Some(next) = renewed_cert(&cfg) {
+            match Connector::new(&next) {
+                Ok(c) => {
+                    connector = c;
+                    cfg = next;
+                    tracing::info!("node certificate reloaded");
+                }
+                Err(e) => tracing::warn!(error = %e, "the new node certificate cannot be used"),
+            }
+        }
         let started = std::time::Instant::now();
         let r = session(
             &connector,
@@ -339,6 +355,18 @@ pub async fn run_with<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N:
         tokio::time::sleep(backoff).await;
         backoff = (backoff * 2).min(Duration::from_secs(10));
     }
+}
+
+/// `cfg` with the certificate in `cfg.cert_path`, if that is another one than `cfg.cert_pem`.
+fn renewed_cert(cfg: &AgentConfig) -> Option<AgentConfig> {
+    let path = cfg.cert_path.as_ref()?;
+    let pem = std::fs::read(path)
+        .map_err(|e| tracing::warn!(error = %e, path = %path.display(), "cannot read the node certificate"))
+        .ok()?;
+    (pem != cfg.cert_pem).then(|| AgentConfig {
+        cert_pem: pem,
+        ..cfg.clone()
+    })
 }
 
 /// What the agent last told the controller about an instance (phase, generation, message), to
@@ -857,7 +885,35 @@ pub(crate) fn read_trimmed(path: &std::path::Path) -> String {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn a_certificate_replaced_on_disk_is_picked_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node.pem");
+        let mut cfg = AgentConfig {
+            controller_url: "https://127.0.0.1:1".into(),
+            controller_name: "controller.torngat".into(),
+            ca_pem: vec![],
+            cert_pem: b"first".to_vec(),
+            key: NodeKey::File(vec![]),
+            cert_path: None,
+        };
+        assert!(renewed_cert(&cfg).is_none(), "no file to look at");
+        cfg.cert_path = Some(path.clone());
+        assert!(
+            renewed_cert(&cfg).is_none(),
+            "unreadable: the current one stays"
+        );
+        std::fs::write(&path, b"first").unwrap();
+        assert!(renewed_cert(&cfg).is_none(), "the same one");
+        std::fs::write(&path, b"second").unwrap();
+        let next = renewed_cert(&cfg).unwrap();
+        assert_eq!(next.cert_pem, b"second");
+        assert_eq!(next.cert_path, cfg.cert_path);
+        assert_eq!(next.controller_url, cfg.controller_url);
+    }
 
     #[test]
     fn sanitize_bounds_and_strips() {

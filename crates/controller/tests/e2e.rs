@@ -186,6 +186,7 @@ fn unenrolled_cfg(e: &Env, cert_pem: Vec<u8>, key_pem: Vec<u8>) -> AgentConfig {
         ca_pem: e.pki.ca_pem(),
         cert_pem,
         key: torngat_agent::NodeKey::File(key_pem),
+        cert_path: None,
     }
 }
 

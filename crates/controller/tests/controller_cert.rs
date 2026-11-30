@@ -115,14 +115,16 @@ async fn a_client_without_a_certificate_is_refused_on_the_control_port() {
         Ok(mut tls) => {
             let _ = tls.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n").await;
             let mut b = [0u8; 64];
-            match tokio::time::timeout(std::time::Duration::from_secs(5), tls.read(&mut b)).await
-            {
+            match tokio::time::timeout(std::time::Duration::from_secs(5), tls.read(&mut b)).await {
                 Ok(Ok(0) | Err(_)) => true,
                 Ok(Ok(_)) | Err(_) => false,
             }
         }
     };
-    assert!(refused, "the control port must refuse a client without a certificate");
+    assert!(
+        refused,
+        "the control port must refuse a client without a certificate"
+    );
     // The same port takes a client with one.
     let cfg = node_cfg(&e, "n1", "active").await;
     torngat_agent::connect(&cfg)
