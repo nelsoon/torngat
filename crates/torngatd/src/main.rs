@@ -601,6 +601,24 @@ fn node_config(data: &Path) -> Res<NodeConfig> {
     Ok(serde_json::from_slice(&raw)?)
 }
 
+/// The node's credentials in `ident` (its certificate kept in `node.pem`), for the controller at
+/// `controller_url`.
+fn agent_config(
+    ident: &Path,
+    cfg: &NodeConfig,
+    controller_url: String,
+) -> Res<torngat_agent::AgentConfig> {
+    let read = |p: PathBuf| std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()));
+    Ok(torngat_agent::AgentConfig {
+        controller_url,
+        controller_name: torngat_pki::CONTROLLER_NAME.into(),
+        ca_pem: read(ident.join("ca.pem"))?,
+        cert_pem: read(ident.join("node.pem"))?,
+        key: node_key::load(ident, &cfg.key)?,
+        cert_path: Some(ident.join("node.pem")),
+    })
+}
+
 async fn renew(data: PathBuf, token_file: PathBuf, join_port: u16) -> Res<()> {
     let cfg = node_config(&data)?;
     let controller = match (&cfg.role, &cfg.controller) {
@@ -631,15 +649,7 @@ async fn renew(data: PathBuf, token_file: PathBuf, join_port: u16) -> Res<()> {
     }
     let join_addr = with_port(controller, join_port)?;
     let ident = data.join("identity");
-    let read = |p: PathBuf| std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()));
-    let agent_cfg = torngat_agent::AgentConfig {
-        controller_url: format!("https://{controller}"),
-        controller_name: torngat_pki::CONTROLLER_NAME.into(),
-        ca_pem: read(ident.join("ca.pem"))?,
-        cert_pem: read(ident.join("node.pem"))?,
-        key: node_key::load(&ident, &cfg.key)?,
-        cert_path: Some(ident.join("node.pem")),
-    };
+    let agent_cfg = agent_config(&ident, &cfg, format!("https://{controller}"))?;
     let renewed = torngat_agent::join::renew_with_token(&join_addr, &agent_cfg, &token)
         .await
         .map_err(|e| match e {
@@ -755,7 +765,6 @@ async fn run(
     // Re-assert permissions in case an older version or an operator loosened/tightened them.
     data_root(&data)?;
     private_dir(&ident)?;
-    let read = |p: PathBuf| std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()));
 
     let runtime = torngat_agent::qemu::QemuRuntime::new(Default::default());
     tokio::spawn(torngat_agent::qemu::trim_console_logs());
@@ -773,14 +782,7 @@ async fn run(
         (Role::Agent, Some(c)) => format!("https://{c}"),
         (Role::Agent, None) => return Err("node.json: missing controller address".into()),
     };
-    let agent_cfg = torngat_agent::AgentConfig {
-        controller_url,
-        controller_name: torngat_pki::CONTROLLER_NAME.into(),
-        ca_pem: read(ident.join("ca.pem"))?,
-        cert_pem: read(ident.join("node.pem"))?,
-        key: node_key::load(&ident, &cfg.key)?,
-        cert_path: Some(ident.join("node.pem")),
-    };
+    let agent_cfg = agent_config(&ident, &cfg, controller_url)?;
 
     if cfg.role == Role::Agent {
         tracing::info!(node = %cfg.name, "torngatd running (agent)");

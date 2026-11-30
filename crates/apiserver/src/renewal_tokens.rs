@@ -35,8 +35,11 @@ pub async fn post_node(
     let n = name("node", node)?;
     let req = body(b)?;
     req.validate().map_err(ApiError::InvalidArgument)?;
-    let missing = || ApiError::NotFound(format!("platform/nodes/{n}"));
-    let cur = st.store.get(&node_key(&n)?).await?.ok_or_else(missing)?;
+    let cur = st
+        .store
+        .get(&node_key(&n)?)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("platform/nodes/{n}")))?;
     let record: Node = decode(cur)?;
     if record.status.phase == NodePhase::Decommissioned {
         return Err(ApiError::FailedPrecondition(format!(

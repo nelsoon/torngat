@@ -113,8 +113,8 @@ async fn token_made_at(
     t.encode().to_string()
 }
 
-/// `RenewWithToken` from source address 127.0.0.`source`, trusting the cluster CA.
-async fn rpc(e: &Env, source: u8, token: &str, csr: Vec<u8>) -> Result<String, tonic::Status> {
+/// A join endpoint client from source address 127.0.0.`source`, trusting the cluster CA.
+async fn client(e: &Env, source: u8) -> JoinClient<tonic::transport::Channel> {
     use tonic::transport::{Certificate, Channel, ClientTlsConfig};
     let tls = ClientTlsConfig::new()
         .ca_certificate(Certificate::from_pem(e.ca.cert_pem()))
@@ -128,6 +128,12 @@ async fn rpc(e: &Env, source: u8, token: &str, csr: Vec<u8>) -> Result<String, t
         .await
         .unwrap();
     JoinClient::new(channel)
+}
+
+/// `RenewWithToken` from source address 127.0.0.`source`.
+async fn rpc(e: &Env, source: u8, token: &str, csr: Vec<u8>) -> Result<String, tonic::Status> {
+    client(e, source)
+        .await
         .renew_with_token(RenewWithTokenRequest {
             api_version: API_VERSION.into(),
             token: token.into(),
@@ -311,27 +317,15 @@ async fn renewal_tokens_are_refused_alike_and_a_refusal_spends_nothing() {
     assert_denied(rpc(&e, next(), &tj, csr_of(&j)).await, "no node record");
 
     // Another API version.
-    let s = {
-        use tonic::transport::{Certificate, Channel, ClientTlsConfig};
-        let tls = ClientTlsConfig::new()
-            .ca_certificate(Certificate::from_pem(e.ca.cert_pem()))
-            .domain_name(torngat_pki::CONTROLLER_NAME);
-        let ch = Channel::from_shared(format!("https://{}", e.join))
-            .unwrap()
-            .tls_config(tls)
-            .unwrap()
-            .connect()
-            .await
-            .unwrap();
-        JoinClient::new(ch)
-            .renew_with_token(RenewWithTokenRequest {
-                api_version: "v0".into(),
-                token: ta.clone(),
-                csr_der: csr_of(&a),
-            })
-            .await
-            .unwrap_err()
-    };
+    let s = client(&e, next())
+        .await
+        .renew_with_token(RenewWithTokenRequest {
+            api_version: "v0".into(),
+            token: ta.clone(),
+            csr_der: csr_of(&a),
+        })
+        .await
+        .unwrap_err();
     assert_eq!(s.code(), tonic::Code::FailedPrecondition, "{s}");
 
     // None of the refusals spent a token or gave a certificate: each still works once for its own
