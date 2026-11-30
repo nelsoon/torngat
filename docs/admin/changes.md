@@ -47,10 +47,10 @@ from the controller's has not been updated with it.
 
 ## Release signing keys
 
-A node trusts the certificate that is in its image, and boots only an image signed by the matching key. Release images are signed with keys that exist only in the project's release
-environment and in an encrypted offline backup. The keys are never in the repository or on a developer's machine;
-they exist in clear only in the owner's memory-backed directory while the owner makes them (below), in the environment's secrets
-and in the encrypted offline backup.
+A node trusts the certificate that is in its image, and boots only an image signed by the matching key.
+The keys are never in the repository or on a developer's machine; they exist in clear only in the
+owner's memory-backed directory while the owner makes them, in the release environment's secrets and in
+the encrypted offline backup.
 
 Development builds (`--dev`, for labs) use development keys of their own, which a release build refuses: lab nodes do
 not boot a release image, and release nodes do not boot a development one. A release build takes only the
