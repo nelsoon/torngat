@@ -619,6 +619,20 @@ fn agent_config(
     })
 }
 
+/// Warns (only) when `file`, which holds a secret, can be read by its group or others.
+fn warn_if_shared(file: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(m) = std::fs::metadata(file)
+        && m.permissions().mode() & 0o077 != 0
+    {
+        eprintln!(
+            "warning: {} can be read by others than its owner: keep tokens readable by root only \
+             (chmod 600)",
+            file.display()
+        );
+    }
+}
+
 async fn renew(data: PathBuf, token_file: PathBuf, join_port: u16) -> Res<()> {
     let cfg = node_config(&data)?;
     let controller = match (&cfg.role, &cfg.controller) {
@@ -638,6 +652,7 @@ async fn renew(data: PathBuf, token_file: PathBuf, join_port: u16) -> Res<()> {
     );
     let token = torngat_pki::RenewalToken::parse(&text)
         .map_err(|_| format!("{}: not a renewal token", token_file.display()))?;
+    warn_if_shared(&token_file);
     // Checked before the secret goes anywhere.
     if token.node() != &cfg.name {
         return Err(format!(

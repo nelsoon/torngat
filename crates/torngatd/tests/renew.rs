@@ -216,9 +216,13 @@ fn an_expired_node_comes_back_with_torngatd_renew() {
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(err.contains("the token is for node n3"), "{err}");
     assert!(!err.contains(&secret), "{err}");
+    // A token file others can read: warned about, not refused.
+    assert!(err.contains("can be read by others"), "{err}");
 
-    // `torngatd renew` with it, on n2.
+    // `torngatd renew` with it, on n2, in a file only its owner reads.
     std::fs::write(&token_file, format!("{text}\n")).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o600)).unwrap();
     let o = torngatd(&[
         "renew",
         "--data",
@@ -233,6 +237,8 @@ fn an_expired_node_comes_back_with_torngatd_renew() {
         String::from_utf8_lossy(&o.stderr),
     );
     assert!(o.status.success(), "{err}");
+    let renewed_at = Instant::now();
+    assert!(!err.contains("can be read by others"), "{err}");
     assert!(out.contains("renewed") && out.contains("delete"), "{out}");
     assert!(!out.contains(&secret) && !err.contains(&secret));
     let pem = std::fs::read(&node_pem).unwrap();
@@ -244,14 +250,16 @@ fn an_expired_node_comes_back_with_torngatd_renew() {
         torngat_pki::ca::csr_spki_sha256(&csr).unwrap(),
         "same key"
     );
-    use std::os::unix::fs::PermissionsExt;
     let mode = std::fs::metadata(&node_pem).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
 
     // The running torngatd of n2 uses it: it connects and registers what it holds.
     api.wait_node("n2", "never came back", |v| held(v) == Some(renewed));
 
-    // Again: refused (used up, and within the minute), without the secret in what is shown.
+    // Again, once this address may try again (one attempt a minute): refused as used up, through
+    // the real compare-and-swap, without the secret in what is shown.
+    let free_again = renewed_at + Duration::from_secs(62);
+    std::thread::sleep(free_again.saturating_duration_since(Instant::now()));
     let o = torngatd(&[
         "renew",
         "--data",
@@ -263,6 +271,10 @@ fn an_expired_node_comes_back_with_torngatd_renew() {
     ]);
     assert!(!o.status.success());
     let err = String::from_utf8_lossy(&o.stderr);
-    assert!(err.contains("renewal refused"), "{err}");
+    assert!(
+        err.contains("renewal refused: invalid renewal token"),
+        "{err}"
+    );
     assert!(!err.contains(&secret), "{err}");
+    assert_eq!(not_after(&std::fs::read(&node_pem).unwrap()), renewed, "kept");
 }
