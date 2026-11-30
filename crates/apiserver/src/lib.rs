@@ -85,6 +85,7 @@ pub fn router(state: AppState) -> Router {
             "/v1/orgs/{org}/projects/{project}/instances/{instance}/consoleOutput",
             get(console::get_console_output),
         )
+        .route("/v1/version", get(get_version))
         .route("/v1/operations/{id}", get(get_operation))
         .route("/v1/platform/nodes", get(list_nodes))
         .route(

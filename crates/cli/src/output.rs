@@ -306,11 +306,11 @@ mod tests {
     #[test]
     fn nodes_and_pools() {
         let node = json!({"metadata": {"name": "n1"}, "spec": {"roles": []},
-            "status": {"phase": "active", "agent_version": "0.0.1"}});
+            "status": {"phase": "active", "agent_version": "2026.1.0"}});
         assert_eq!(
             render(&NODES, &[node]),
             "NAME  PHASE   AGENT VERSION  SCHEDULABLE  CERTIFICATE EXPIRES\n\
-             n1    active  0.0.1          yes          -\n"
+             n1    active  2026.1.0       yes          -\n"
         );
         let cert = |warning| {
             json!({"metadata": {"name": "n1"}, "status": {"certificate": {

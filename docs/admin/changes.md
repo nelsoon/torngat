@@ -26,6 +26,25 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## Which version runs
+
+Versions are `year.release-of-the-year.revision` (the first is `2026.1.0`), and each release has a name. Every
+part of one build reports the same two values:
+
+| What | How | Shows |
+|---|---|---|
+| The CLI | `torngat --version`, or `torngat version` | `2026.1.0 (unnamed)`, or a table |
+| The controller's API | `torngat version`, or `torngat api GET /v1/version` | `{"version": "2026.1.0", "name": "..."}` |
+| A node's daemon | `torngatd --version` on the node | `2026.1.0 (unnamed)` |
+| A node's agent, as the controller knows it | `torngat node list` (`AGENT VERSION`), `torngat node get NAME` | the bare version |
+| A node's image | `hostnamectl`, or `/etc/os-release` on the node | `PRETTY_NAME="Torngat 2026.1.0 unnamed (Debian ...)"`, and `TORNGAT_RELEASE_NAME=` |
+
+The release name is 1 to 32 ASCII characters: letters, digits, `.`, `_` or `-`, the first a letter or a digit
+(no spaces, no accented letters). The build refuses any other, in the API crate and in the image build alike.
+
+The image's version is also in the name of its file, `torngat_<version>.raw`. A node whose agent version differs
+from the controller's has not been updated with it.
+
 ## Release signing keys
 
 Release images are signed with the image signing key and the PCR policy key of the release; development

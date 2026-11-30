@@ -3,11 +3,15 @@ resolver = "3"
 members = ["api", "crates/*", "third_party/*"]
 
 [workspace.package]
-version = "0.0.1"
+version = "2026.1.0"
 edition = "2024"
 rust-version = "1.98"
 license = "AGPL-3.0-only"
 repository = "https://github.com/nelsoon/torngat"
+
+# The release name: the one place it is written. api/build.rs and image/build.sh read it here.
+[workspace.metadata.torngat]
+release-name = "unnamed"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }

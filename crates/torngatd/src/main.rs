@@ -44,7 +44,7 @@ const CONTROL_PORT: u16 = 7443;
 const JOIN_PORT: u16 = 7444;
 
 #[derive(Parser)]
-#[command(version, about)]
+#[command(version = torngat_api::version::LONG, about)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
