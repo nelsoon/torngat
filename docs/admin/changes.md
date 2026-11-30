@@ -55,15 +55,17 @@ For now both release keys are secrets of a GitHub environment that only the rele
 it is to run on protected version tags, and each run waits for the owner's approval. The owner holds
 the keys. Before 1.0 this is to be replaced by a key service that signs but never hands out the key.
 
-The release workflow (#98) does not exist yet. It must:
+The release workflow (`.github/workflows/release.yml`, [Cut a release](#cut-a-release)):
 
-- receive each secret in an environment value of the one step that needs it (that step does hold the
-  key in its environment);
-- in that step, write it to a file in a private directory (mode 700) made there, and pass only the
-  directory's path on, as `image/build.sh --keys DIR`: never the key in an argument or in the
-  environment of another step;
-- remove the directory afterwards;
-- never interpolate `${{ secrets.* }}` into the text of a `run:` step.
+- receives each secret in an environment value of the one step that needs it (that step does hold
+  the key in its environment), in the one job that signs, only on a version tag and in the
+  environment `release`;
+- in that step (`scripts/release/build-image.sh`), writes it to a file in a private directory in
+  memory (mode 700, root's) made there, unsets the two values, and passes only the directory's path
+  on, as `image/build.sh --keys DIR`: never the key in an argument or in the environment of another
+  step or program;
+- removes the directory when the step ends, also when it fails;
+- never interpolates `${{ secrets.* }}` (or anything else) into the text of a `run:` step.
 
 The keys are never in the repository or on a developer's machine; they exist in clear only in the
 owner's memory-backed directory while the owner makes them (below), in the environment's secrets
@@ -172,6 +174,87 @@ GitHub environment `release` already set up.
    step 4. The reviewer computes the fingerprints again from the committed certificates. Changing
    a release key also means enrolling the new certificate on every node and resealing (see the
    table above: an image signed with another key does not boot by itself).
+
+## Cut a release
+
+The owner does this; the workflow is `.github/workflows/release.yml`, its logic in
+`scripts/release/`, and `scripts/test-release-workflow.sh` checks both (local and CI).
+
+1. On `main`, in a reviewed pull request: the new version in `Cargo.toml` (`[workspace.package]
+   version`, `year.release.revision`), the release name if it changes
+   (`[workspace.metadata.torngat] release-name`), and a section `## <version>` in `CHANGELOG.md`
+   with what changed and a `### Upgrade` subsection that says how to go from the previous release
+   (at least one line; for this alpha it may say to install again).
+2. Tag that commit of `main` and push the tag (only the owner can, see the settings below):
+
+   ```sh
+   git switch main && git pull --ff-only
+   git tag -a v2026.1.0 -m "Torngat 2026.1.0"
+   git push origin v2026.1.0
+   ```
+
+3. The workflow runs:
+   - `check` stops it unless the tag is exactly `v` and the workspace version, the tagged commit
+     is on `origin/main` (the branch rules protect `main` only: a tag could be put on any commit),
+     and `CHANGELOG.md` has the version's section with a non-empty `### Upgrade`.
+   - `binaries` builds the `torngat` CLI (static, musl, x86_64) and `torngatd` for the image, from
+     `Cargo.lock` as committed, in a Debian 13 container pinned by digest, with packages from the
+     Debian snapshot archive at a pinned date (`scripts/release/debian.env`). No cache is used.
+   - `image` waits for your approval (environment `release`). Check that the run is for the tag
+     you pushed before you approve it: the approved job gets the release keys. It builds and signs
+     the host image and the platform extension as a release build (pinned certificates, no `--dev`,
+     no ZFS).
+   - `publish` makes a **draft** release titled `Torngat <version> (<name>)`, with the changelog
+     section as its text, and attaches the CLI (`torngat_<version>_x86_64-linux-musl`), the
+     platform extension (`torngat-platform_<version>.raw`) and `SHA256SUMS`. The host image is built
+     and signed but not attached (`ATTACH_HOST_IMAGE: "no"` in the workflow): it has no way to log
+     in yet (no password, autologin or SSH key) until first-boot setup exists.
+4. Read the draft and publish it. With immutable releases on, its files and tag cannot change
+   afterwards: a mistake is a new revision.
+
+A pull request that changes the workflow, `image/` or `scripts/release/` runs the same checks and
+builds as a dry run, with throwaway `--dev` keys, without the environment or the secrets, and
+publishes nothing.
+
+Not done yet: signing the downloads without a stored key (GitHub artifact attestations) is waiting
+for `actions/attest-build-provenance` to be pinned in the workflow (marked `TODO(owner)` there).
+
+### Verify a download
+
+In the directory with the downloaded files and `SHA256SUMS`:
+
+```sh
+sha256sum --check --ignore-missing SHA256SUMS
+```
+
+Every file you downloaded must say `OK`. Get `SHA256SUMS` from the release page itself, not from a
+copy. Once the attestations are in place, also check that a file was built by this repository's
+release workflow:
+
+```sh
+gh attestation verify torngat_2026.1.0_x86_64-linux-musl --repo nelsoon/torngat \
+  --signer-workflow nelsoon/torngat/.github/workflows/release.yml
+```
+
+The platform extension is also checked by the node itself: `torngat-install-extension` merges only
+an extension signed with the key of the node's image.
+
+### GitHub settings for releases
+
+The owner sets these once, in the repository's settings; the workflow relies on them:
+
+- Environment `release`: required reviewer the owner, self-review allowed (the owner approves
+  their own tag's run), "Allow administrators to bypass" off; deployment branches and tags:
+  selected tags only, the rule `v*`; secrets `RELEASE_SIGNING_KEY` and `RELEASE_PCR_KEY`
+  ([Make the release keys](#make-the-release-keys), step 5). No repository or organization secret
+  of the same name.
+- A tag ruleset on `refs/tags/v*`: only the owner may create them; no update, no deletion, no
+  bypass.
+- Actions → General: "Require actions to be pinned to a full-length commit SHA"; workflow token
+  read-only by default.
+- Releases: immutable releases on.
+- The ruleset on `main`: "Require review from Code Owners" (`.github/CODEOWNERS` covers the
+  workflow, `scripts/` and `image/release/`).
 
 ## Retire a node
 

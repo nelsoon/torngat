@@ -101,7 +101,9 @@ machines and reseal their root ([Updates and changes](../docs/admin/changes.md))
 extension; `build.sh` builds that one.
 
 Release keys are never in `image/keys` on a developer's machine: see
-[Release signing keys](../docs/admin/changes.md#release-signing-keys).
+[Release signing keys](../docs/admin/changes.md#release-signing-keys). Release images are built
+only by the release workflow, through `scripts/release/build-image.sh`
+([Cut a release](../docs/admin/changes.md#cut-a-release)).
 
 ### Branding
 
