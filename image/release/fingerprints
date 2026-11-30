@@ -5,4 +5,4 @@
 #   <64 lowercase hex digits>  pcr.crt
 # Lines starting with # and blank lines are skipped; any other line stops the build.
 # The certificates themselves go next to this file. How to make the keys and record them:
-# docs/admin/changes.md, "Release signing keys".
+# docs/RELEASING.md.

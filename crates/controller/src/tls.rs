@@ -1,0 +1,344 @@
+//! TLS for the controller's endpoints, done here rather than by tonic so that the controller's
+//! certificate can be replaced while it serves.
+//!
+//! - [`CertSlot`]: the certificate chain and key that handshakes present. [`CertSlot::replace`]
+//!   takes effect for the next handshake; open connections keep theirs.
+//! - [`incoming`]: accepts TCP connections and runs each handshake in a task of its own, at most
+//!   [`Handshakes::max`] at once, counting the connections tonic has not taken yet (more
+//!   connections are closed at once), and each within
+//!   [`Handshakes::timeout`], so that slow or silent clients cannot hold back the others. tonic
+//!   gets the TLS streams; their peer certificates reach `Request::peer_certs` as with tonic's own
+//!   TLS.
+
+use std::sync::{Arc, PoisonError, RwLock};
+use std::time::Duration;
+
+use rustls::crypto::CryptoProvider;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::server::{ClientHello, ResolvesServerCert, WebPkiClientVerifier};
+use rustls::sign::CertifiedKey;
+use tokio::net::{TcpListener, TcpStream};
+use tokio_rustls::server::TlsStream;
+use torngat_pki::Validity;
+
+/// Bounds on the TLS handshakes in progress on one endpoint.
+#[derive(Debug, Clone, Copy)]
+pub struct Handshakes {
+    /// At once; more connections are closed without a handshake.
+    pub max: usize,
+    /// For each, from the TCP connection on.
+    pub timeout: Duration,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum TlsError {
+    #[error("tls: {0}")]
+    Rustls(#[from] rustls::Error),
+    #[error("malformed certificate or key")]
+    Pem,
+    #[error("client verifier: {0}")]
+    Verifier(String),
+}
+
+fn provider() -> Arc<CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
+/// The certificate chain and key the controller presents. The key is never shown.
+pub struct CertSlot {
+    current: RwLock<(Arc<CertifiedKey>, Validity)>,
+}
+
+impl std::fmt::Debug for CertSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CertSlot")
+            .field("validity", &self.validity())
+            .finish_non_exhaustive()
+    }
+}
+
+fn certified(chain_pem: &[u8], key_pem: &[u8]) -> Result<(Arc<CertifiedKey>, Validity), TlsError> {
+    let chain = CertificateDer::pem_slice_iter(chain_pem)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| TlsError::Pem)?;
+    let leaf = chain.first().ok_or(TlsError::Pem)?;
+    let validity = Validity::of(leaf.as_ref()).map_err(|_| TlsError::Pem)?;
+    let key = PrivateKeyDer::from_pem_slice(key_pem).map_err(|_| TlsError::Pem)?;
+    // Checks that the key belongs to the leaf.
+    let ck = CertifiedKey::from_der(chain, key, &provider())?;
+    Ok((Arc::new(ck), validity))
+}
+
+impl CertSlot {
+    /// From a PEM chain (leaf first) and its PEM private key.
+    pub fn from_pem(chain_pem: &[u8], key_pem: &[u8]) -> Result<Self, TlsError> {
+        Ok(Self {
+            current: RwLock::new(certified(chain_pem, key_pem)?),
+        })
+    }
+
+    /// Presents `chain_pem` (for `key_pem`) from the next handshake on.
+    pub fn replace(&self, chain_pem: &[u8], key_pem: &[u8]) -> Result<(), TlsError> {
+        let new = certified(chain_pem, key_pem)?;
+        *self.current.write().unwrap_or_else(PoisonError::into_inner) = new;
+        Ok(())
+    }
+
+    /// The validity of the certificate presented now.
+    pub fn validity(&self) -> Validity {
+        self.current
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .1
+    }
+}
+
+impl ResolvesServerCert for CertSlot {
+    fn resolve(&self, _hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        Some(
+            self.current
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .0
+                .clone(),
+        )
+    }
+}
+
+/// Server TLS presenting `cert`; with `client_ca_pem`, clients must present a certificate it
+/// signed.
+pub fn server_config(
+    cert: Arc<CertSlot>,
+    client_ca_pem: Option<&[u8]>,
+) -> Result<rustls::ServerConfig, TlsError> {
+    let provider = provider();
+    let builder = rustls::ServerConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()?;
+    let builder = match client_ca_pem {
+        Some(pem) => {
+            let mut roots = rustls::RootCertStore::empty();
+            for c in CertificateDer::pem_slice_iter(pem) {
+                roots.add(c.map_err(|_| TlsError::Pem)?)?;
+            }
+            let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+                .build()
+                .map_err(|e| TlsError::Verifier(e.to_string()))?;
+            builder.with_client_cert_verifier(verifier)
+        }
+        None => builder.with_no_client_auth(),
+    };
+    let mut config = builder.with_cert_resolver(cert);
+    config.alpn_protocols = vec![b"h2".to_vec()];
+    Ok(config)
+}
+
+/// The TLS connections made on `listener`, for `Server::serve_with_incoming`.
+pub fn incoming(
+    listener: TcpListener,
+    config: rustls::ServerConfig,
+    limits: Handshakes,
+) -> impl tokio_stream::Stream<Item = Result<TlsStream<TcpStream>, std::io::Error>> + Send + 'static
+{
+    use tokio_stream::StreamExt;
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let permits = Arc::new(tokio::sync::Semaphore::new(limits.max));
+    let (tx, rx) = tokio::sync::mpsc::channel(limits.max.max(1));
+    tokio::spawn(async move {
+        loop {
+            let accepted = tokio::select! {
+                a = listener.accept() => a,
+                // tonic has gone: stop accepting.
+                () = tx.closed() => return,
+            };
+            let (tcp, peer) = match accepted {
+                Ok(c) => c,
+                Err(e) => {
+                    // Such as too many open files: wait instead of spinning.
+                    tracing::warn!(error = %e, "cannot accept a connection");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+            };
+            // Too many handshakes at once: shed this one.
+            let Ok(permit) = permits.clone().try_acquire_owned() else {
+                tracing::debug!(%peer, "too many TLS handshakes in progress: connection dropped");
+                continue;
+            };
+            let acceptor = acceptor.clone();
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let tls = tokio::time::timeout(limits.timeout, acceptor.accept(tcp)).await;
+                match tls {
+                    // The permit goes with the connection, until tonic takes it.
+                    Ok(Ok(s)) => {
+                        let _ = tx.send((s, permit)).await;
+                    }
+                    Ok(Err(e)) => tracing::debug!(%peer, error = %e, "TLS handshake failed"),
+                    Err(_) => tracing::debug!(%peer, "TLS handshake timed out"),
+                }
+            });
+        }
+    });
+    tokio_stream::wrappers::ReceiverStream::new(rx).map(|(s, permit)| {
+        // Taken by tonic: no longer pending.
+        drop(permit);
+        Ok(s)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn slot_needs_a_matching_key_and_shows_no_key() {
+        let ca = torngat_pki::Ca::generate().unwrap();
+        let a = ca.issue_controller().unwrap();
+        let b = ca.issue_controller().unwrap();
+        let a_key = a.key_pem.clone().unwrap();
+        let slot = CertSlot::from_pem(a.chain_pem.as_bytes(), a_key.as_bytes()).unwrap();
+        assert_eq!(
+            slot.validity().not_after,
+            Validity::of(&a.cert_der).unwrap().not_after
+        );
+        // The key of another certificate is refused, and the slot keeps what it had.
+        let b_key = b.key_pem.clone().unwrap();
+        assert!(
+            slot.replace(a.chain_pem.as_bytes(), b_key.as_bytes())
+                .is_err()
+        );
+        assert!(slot.replace(b"junk", a_key.as_bytes()).is_err());
+        assert_eq!(slot.validity(), Validity::of(&a.cert_der).unwrap());
+        slot.replace(b.chain_pem.as_bytes(), b_key.as_bytes())
+            .unwrap();
+        assert_eq!(slot.validity(), Validity::of(&b.cert_der).unwrap());
+        let d = format!("{slot:?}");
+        assert!(!d.contains("PRIVATE") && !d.contains(&b_key[30..60]), "{d}");
+    }
+
+    /// A slot holding a fresh controller certificate, and its CA.
+    fn ca_and_slot() -> (torngat_pki::Ca, Arc<CertSlot>) {
+        let ca = torngat_pki::Ca::generate().unwrap();
+        let c = ca.issue_controller().unwrap();
+        let slot = Arc::new(
+            CertSlot::from_pem(c.chain_pem.as_bytes(), c.key_pem.unwrap().as_bytes()).unwrap(),
+        );
+        (ca, slot)
+    }
+
+    fn slot() -> Arc<CertSlot> {
+        ca_and_slot().1
+    }
+
+    /// Whether the server closes `c` within `within`.
+    async fn closed(c: &mut TcpStream, within: Duration) -> bool {
+        use tokio::io::AsyncReadExt;
+        let mut b = [0u8; 64];
+        matches!(
+            tokio::time::timeout(within, c.read(&mut b)).await,
+            Ok(Ok(0) | Err(_))
+        )
+    }
+
+    #[tokio::test]
+    async fn the_listener_closes_once_the_server_has_gone() {
+        let slot = slot();
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let limits = Handshakes {
+            max: 4,
+            timeout: Duration::from_secs(1),
+        };
+        drop(incoming(l, server_config(slot, None).unwrap(), limits));
+        // Without connecting (which would wake an accept loop that only looks after accepting):
+        // the port is free again once the listener is closed.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while TcpListener::bind(addr).await.is_err() {
+            assert!(tokio::time::Instant::now() < deadline, "still listening");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// A TLS client handshake with the server at `addr` (which needs no client certificate).
+    async fn handshake(
+        addr: std::net::SocketAddr,
+        ca_pem: &[u8],
+    ) -> std::io::Result<tokio_rustls::client::TlsStream<TcpStream>> {
+        use rustls::pki_types::ServerName;
+        let mut roots = rustls::RootCertStore::empty();
+        for c in CertificateDer::pem_slice_iter(ca_pem) {
+            roots.add(c.unwrap()).unwrap();
+        }
+        let config = rustls::ClientConfig::builder_with_provider(provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let tcp = TcpStream::connect(addr).await?;
+        tokio_rustls::TlsConnector::from(Arc::new(config))
+            .connect(
+                ServerName::try_from(torngat_pki::CONTROLLER_NAME).unwrap(),
+                tcp,
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn connections_not_taken_yet_count_as_pending() {
+        use tokio_stream::StreamExt;
+        let (ca, slot) = ca_and_slot();
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let limits = Handshakes {
+            max: 1,
+            timeout: Duration::from_secs(5),
+        };
+        let conns = incoming(l, server_config(slot, None).unwrap(), limits);
+        tokio::pin!(conns);
+        let ca_pem = ca.cert_pem().as_bytes();
+        // Done, not taken by the server yet: it still holds the only permit.
+        let _first = handshake(addr, ca_pem).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut shed = TcpStream::connect(addr).await.unwrap();
+        assert!(closed(&mut shed, Duration::from_secs(1)).await, "shed");
+        // Taken: the next one goes through.
+        tokio::time::timeout(Duration::from_secs(1), conns.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let _third = handshake(addr, ca_pem).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), conns.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn silent_clients_are_bounded_in_number_and_time() {
+        use tokio_stream::StreamExt;
+        let slot = slot();
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let limits = Handshakes {
+            max: 1,
+            timeout: Duration::from_millis(500),
+        };
+        let mut conns = incoming(l, server_config(slot, None).unwrap(), limits);
+        // One silent client takes the only handshake: the next is closed at once.
+        let mut silent = TcpStream::connect(addr).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut second = TcpStream::connect(addr).await.unwrap();
+        assert!(closed(&mut second, Duration::from_millis(300)).await);
+        // The silent one is closed at its timeout, and gave no connection.
+        assert!(closed(&mut silent, Duration::from_secs(2)).await);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), conns.next())
+                .await
+                .is_err()
+        );
+    }
+}

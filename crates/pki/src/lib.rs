@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 
-pub use ca::{Ca, Issued};
+pub use ca::{Ca, Issued, LEAF_LIFETIME, Validity, renew_due};
 pub use token::{CaHash, JoinToken, JoinTokenRecord};
 
 /// DNS name the controller's certificate is issued for.
@@ -163,6 +163,17 @@ pub fn spki_sha256(cert_der: &[u8]) -> Result<String, PkiError> {
         return Err(PkiError::BadCertificate);
     }
     Ok(hex(&sha256(cert.tbs_certificate.subject_pki.raw)))
+}
+
+/// A certificate's subject name (DER). Ours carry the name they are issued for, which is also their
+/// only DNS name.
+pub fn subject(cert_der: &[u8]) -> Result<Vec<u8>, PkiError> {
+    let (rest, cert) =
+        x509_parser::parse_x509_certificate(cert_der).map_err(|_| PkiError::BadCertificate)?;
+    if !rest.is_empty() {
+        return Err(PkiError::BadCertificate);
+    }
+    Ok(cert.tbs_certificate.subject.as_raw().to_vec())
 }
 
 /// Constant-time comparison of two hex digests.
