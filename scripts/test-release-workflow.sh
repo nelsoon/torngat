@@ -416,10 +416,34 @@ run fail 'check: release name not valid' 'release-name' chk pull_request branch 
 # A stub image/build.sh that records what it was given and saw, and makes the two outputs. The
 # release name functions stay (lib.sh reads them from image/build.sh).
 tree image
-shm_before=$(ls -d /dev/shm/torngat-keys.* 2>/dev/null || true)
+# Every tool build-image.sh, lib.sh and the stub start goes through a wrapper first, which logs in
+# $STUB_LOG/children its name and whether any RELEASE_* variable is in its environment (never a
+# value), then runs the real tool from $REAL_PATH. The wrapper for id answers $STUB_UID instead; the
+# one for mktemp also logs the path it made.
 bin=$tmp/stubs-image
 mkdir -p "$bin"
-printf '#!/bin/sh\necho "${STUB_UID:-0}"\n' >"$bin/id"
+cat >"$bin/wrapper" <<'STUB'
+#!/bin/bash
+name=${0##*/}
+vars=$(compgen -e RELEASE_ || true)
+seen=clean
+[ -z "$vars" ] || seen=RELEASE
+echo "$name $seen" >>"$STUB_LOG/children"
+if [ "$name" = id ]; then echo "${STUB_UID:-0}"; exit 0; fi
+IFS=: read -ra dirs <<<"$REAL_PATH"
+for d in "${dirs[@]}"; do [ -x "$d/$name" ] && [ ! -d "$d/$name" ] && real=$d/$name && break; done
+if [ "$name" = mktemp ]; then
+  made=$("$real" "$@") || exit
+  echo "$made" >>"$STUB_LOG/mktemp"
+  echo "$made"
+  exit 0
+fi
+exec "$real" "$@"
+STUB
+chmod +x "$bin/wrapper"
+for c in id dirname sed grep wc cut cat mktemp stat base64 install mkdir mv rm sha256sum; do
+  ln -s wrapper "$bin/$c"
+done
 {
   echo '#!/usr/bin/env bash'
   grep -E '^(read_release_name|valid_release_name)\(\) \{' image/build.sh
@@ -442,7 +466,7 @@ echo ext >"$here/out/torngat-platform_$v.raw"
 echo host >"$here/out/torngat_$v.raw"
 STUB
 } >"$t/image/build.sh"
-chmod +x "$bin/id" "$t/image/build.sh"
+chmod +x "$t/image/build.sh"
 echo 'signing certificate' >"$t/image/release/signing.crt"
 echo 'pcr certificate' >"$t/image/release/pcr.crt"
 head -c 2400 /dev/urandom >"$tmp/signing.key"
@@ -459,7 +483,7 @@ img() {
   n=$((n + 1)); l=$tmp/log$n; mkdir "$l"
   rm -rf "$t/dist" "$t/image/out"/*
   run "$want" "build-image: $label" "$part" env -u RELEASE_SIGNING_KEY -u RELEASE_PCR_KEY \
-    PATH="$bin:$PATH" STUB_LOG="$l" ATTACH_HOST_IMAGE=no "${e[@]}" \
+    PATH="$bin:$PATH" REAL_PATH="$PATH" STUB_LOG="$l" ATTACH_HOST_IMAGE=no "${e[@]}" \
     "$t/scripts/release/build-image.sh" --torngatd /x/torngatd --out "$t/dist" "$@"
   # The output never has a key.
   [[ $out != *"$sk"* && $out != *"$pk"* ]] || report pass fail "build-image: $label: a key in the output"
@@ -481,6 +505,9 @@ signing.crt 644 $(sum "$t/image/release/signing.crt")
 signing.key 600 $(sum "$tmp/signing.key")"
 ok 'build-image: release: image/build.sh does not get the key variables' \
   test "$(grep -c '^RELEASE_' "$l/env")" = 0
+ok 'build-image: release: no program started gets a RELEASE_ variable' test "$(grep -c ' RELEASE$' "$l/children")" = 0
+ok 'build-image: release: dirname, sed, id, mktemp, stat, base64 and install went through the check' \
+  test "$(cut -d' ' -f1 "$l/children" | sort -u | grep -cxE 'dirname|sed|id|mktemp|stat|base64|install')" = 7
 ok 'build-image: release: no key in image/build.sh'"'"'s environment' \
   test "$(grep -cF -e "$sk" -e "$pk" "$l/env")" = 0
 ok 'build-image: release: the key directory is removed' removed
@@ -512,8 +539,10 @@ img fail '--dev with RELEASE_SIGNING_KEY set: refused' 'must not get the release
 img fail '--dev with RELEASE_PCR_KEY set, even empty: refused' 'must not get the release keys' RELEASE_PCR_KEY= -- --dev
 ok 'build-image: --dev with a key: image/build.sh not run' eval '! ran'
 img fail 'unknown argument' 'unknown argument --zfs' -- --zfs
-ok 'build-image: no key directory left in /dev/shm by any case, refused ones included' \
-  test "$(ls -d /dev/shm/torngat-keys.* 2>/dev/null || true)" = "$shm_before"
+ok 'build-image: no program started in any case gets a RELEASE_ variable' \
+  test "$(cat "$tmp"/log*/children | grep -c ' RELEASE$')" = 0
+left() { local d; while IFS= read -r d; do [ ! -e "$d" ] || return 1; done < <(cat "$tmp"/log*/mktemp); }
+ok 'build-image: no key directory made in any case is left, refused ones included' left
 
 # --- publish.sh ----------------------------------------------------------------------------------
 tree publish
