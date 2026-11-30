@@ -18,8 +18,11 @@ one. Nodes installed from an image with one `/usr` slot (before this layout) mus
 
 The ESP is mounted on `/efi` when something uses it (`torngat-esp-generator`; systemd's own is off
 with `systemd.gpt_auto=no`), `nosuid,nodev,noexec`, readable by root only. systemd-boot itself is
-never updated from `/usr` (`systemd-boot-update.service` is disabled): it would replace the signed
-boot loader with an unsigned one.
+never updated from `/usr` (`systemd-boot-update.service` is disabled): the boot loader has one copy,
+not two like `/usr`, so a new one that fails could not fall back. What writes to the ESP at boot: systemd-boot
+renames a UKI with a boot counter, `systemd-boot-random-seed.service` refreshes `loader/random-seed`,
+and `systemd-bless-boot` renames a UKI it marks good. Instances never see it (`/efi` is inaccessible in
+their units), and it is unmounted again after 2 minutes unused.
 
 The platform itself (`torngatd` and its systemd units) is not part of `/usr`. It ships as the
 **`torngat-platform` system extension**: a separate signed erofs image in
@@ -287,8 +290,10 @@ Development images (`--dev`) also have
 `torngat.test.boot-check=fail` on the signed command line, the boot check fails. A release build
 stops if any file in its `/usr` holds that string (`check-usr.sh`).
 
-Never run `bootctl install` or `bootctl update` on a node: they copy the unsigned boot loader from
-`/usr` to the ESP, and Secure Boot then refuses to start it.
+Do not run `bootctl install` or `bootctl update` on a node. `update` replaces the boot loader on the
+ESP with the one in `/usr` when that one is newer (`systemd-bootx64.efi.signed`, which the build signs
+with the image key); with the same version, as in a fresh image, it changes nothing. The boot loader
+has no second copy: one that fails to start cannot fall back.
 
 `CERT=FILE SSH_KEY=KEY KEYS=DIR image/test/trial-boot.sh IMAGE` (a `--dev` image, same environment
 as `test/sealed-root.sh`) tests this: the layout; a new UKI marked good on a sealed node before and
