@@ -213,6 +213,13 @@ mod tests {
         assert!(!d.contains("PRIVATE") && !d.contains(&b_key[30..60]), "{d}");
     }
 
+    /// A slot holding a fresh controller certificate.
+    fn slot() -> Arc<CertSlot> {
+        let ca = torngat_pki::Ca::generate().unwrap();
+        let c = ca.issue_controller().unwrap();
+        Arc::new(CertSlot::from_pem(c.chain_pem.as_bytes(), c.key_pem.unwrap().as_bytes()).unwrap())
+    }
+
     /// Whether the server closes `c` within `within`.
     async fn closed(c: &mut TcpStream, within: Duration) -> bool {
         use tokio::io::AsyncReadExt;
@@ -225,11 +232,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_listener_closes_once_the_server_has_gone() {
-        let ca = torngat_pki::Ca::generate().unwrap();
-        let c = ca.issue_controller().unwrap();
-        let slot = Arc::new(
-            CertSlot::from_pem(c.chain_pem.as_bytes(), c.key_pem.unwrap().as_bytes()).unwrap(),
-        );
+        let slot = slot();
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
         let limits = Handshakes {
@@ -249,11 +252,7 @@ mod tests {
     #[tokio::test]
     async fn silent_clients_are_bounded_in_number_and_time() {
         use tokio_stream::StreamExt;
-        let ca = torngat_pki::Ca::generate().unwrap();
-        let c = ca.issue_controller().unwrap();
-        let slot = Arc::new(
-            CertSlot::from_pem(c.chain_pem.as_bytes(), c.key_pem.unwrap().as_bytes()).unwrap(),
-        );
+        let slot = slot();
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
         let limits = Handshakes {

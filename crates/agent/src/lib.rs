@@ -298,14 +298,13 @@ pub async fn run<R: Runtime, D: Drivers, C: Crypt>(
 
 /// [`run`], with `tool` for images and `network` for the node's networks.
 pub async fn run_with<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: net::Network>(
-    cfg: AgentConfig,
+    mut cfg: AgentConfig,
     runtime: R,
     drivers: D,
     crypt: C,
     tool: T,
     mut network: N,
 ) {
-    let mut cfg = cfg;
     let setup = Connector::new(&cfg).and_then(|c| Ok((c, cluster_uid(&cfg.ca_pem)?)));
     let (mut connector, cluster) = match setup {
         Ok(c) => c,
