@@ -10,4 +10,8 @@ for keys, PKI, attestation or recovery, `docs/SECURITY-NOTES.md` before you chan
   fix, docs in the same change, real results reported, no commit or push unless told.
 - When the task hides a decision that belongs to the owner (an API contract, an at-rest format,
   a security trade-off), give the options with a recommendation instead of deciding.
-- Report what you did, why, and what you are not sure of.
+- Once the change works and before you report, do a simplify pass on the code you changed
+  (reuse of what exists, simpler forms, dead code, wasted work) and re-run the tests; it must not
+  change behaviour or weaken a test.
+- Report what you did, why, a `Simplify:` section (what the pass changed, or that it found
+  nothing), and what you are not sure of.
