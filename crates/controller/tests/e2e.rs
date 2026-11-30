@@ -108,8 +108,7 @@ async fn env() -> Env {
         ctl.clone(),
         listener,
         TlsConfig {
-            cert_pem: cert,
-            key_pem: key,
+            cert: std::sync::Arc::new(torngat_controller::CertSlot::from_pem(&cert, &key).unwrap()),
             client_ca_pem: pki.ca_pem(),
         },
     ));
@@ -187,6 +186,7 @@ fn unenrolled_cfg(e: &Env, cert_pem: Vec<u8>, key_pem: Vec<u8>) -> AgentConfig {
         ca_pem: e.pki.ca_pem(),
         cert_pem,
         key: torngat_agent::NodeKey::File(key_pem),
+        cert_path: None,
     }
 }
 

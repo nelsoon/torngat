@@ -45,6 +45,12 @@ pub const MAX_JOIN_REQUEST: usize = 16 * 1024;
 pub const RETRY_WINDOW: time::Duration = time::Duration::hours(1);
 /// Join requests handled at once across all callers; more are shed.
 pub const MAX_CONCURRENT_JOINS: usize = 16;
+/// TLS handshakes in progress on the join endpoint: at most 256 at once (more connections are
+/// closed), 10 seconds each.
+pub const JOIN_HANDSHAKES: crate::tls::Handshakes = crate::tls::Handshakes {
+    max: 256,
+    timeout: Duration::from_secs(10),
+};
 /// How long a TPM challenge stays open, and how many may be open at once.
 pub const CHALLENGE_TTL: Duration = Duration::from_secs(120);
 pub const MAX_CHALLENGES: usize = 64;
@@ -345,19 +351,15 @@ impl Join for JoinService {
     }
 }
 
-/// Serves enrollment on `listener` with server-only TLS (`cert_pem` must be the controller's
-/// certificate chain).
+/// Serves enrollment on `listener` with server-only TLS, presenting the controller's certificate.
 pub async fn serve_join(
     svc: JoinService,
     listener: tokio::net::TcpListener,
-    cert_pem: Vec<u8>,
-    key_pem: Vec<u8>,
-) -> Result<(), tonic::transport::Error> {
-    use tonic::transport::{Identity, Server, ServerTlsConfig};
-    let tls = ServerTlsConfig::new().identity(Identity::from_pem(cert_pem, key_pem));
+    cert: Arc<crate::tls::CertSlot>,
+) -> Result<(), crate::ServeError> {
+    let config = crate::tls::server_config(cert, None)?;
     // Unauthenticated endpoint: bound the work any caller can create.
-    Server::builder()
-        .tls_config(tls)?
+    tonic::transport::Server::builder()
         .timeout(std::time::Duration::from_secs(30))
         .concurrency_limit_per_connection(2)
         .max_concurrent_streams(2)
@@ -370,8 +372,9 @@ pub async fn serve_join(
             torngat_proto::v1::join_server::JoinServer::new(svc)
                 .max_decoding_message_size(MAX_JOIN_REQUEST),
         )
-        .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
-        .await
+        .serve_with_incoming(crate::tls::incoming(listener, config, JOIN_HANDSHAKES))
+        .await?;
+    Ok(())
 }
 
 /// Deletes expired join tokens. Returns how many were removed.

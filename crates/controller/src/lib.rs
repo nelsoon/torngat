@@ -21,6 +21,7 @@ mod ops;
 mod scheduler;
 mod service;
 pub mod storage;
+pub mod tls;
 pub mod volume_keys;
 
 use std::collections::HashMap;
@@ -37,6 +38,7 @@ pub use join::{JoinService, expire_join_tokens_once, serve_join};
 pub use ops::complete_operations_once;
 pub use scheduler::schedule_once;
 pub use service::ControlService;
+pub use tls::CertSlot;
 pub use volume_keys::destroy_volume_keys_once;
 
 /// A node is considered alive if it sent a heartbeat within this window.
@@ -138,19 +140,28 @@ impl Controller {
     }
 }
 
-/// TLS material for the control endpoint (PEM).
-#[derive(Clone)]
+/// TLS for the control endpoint.
+#[derive(Debug, Clone)]
 pub struct TlsConfig {
-    pub cert_pem: Vec<u8>,
-    pub key_pem: Vec<u8>,
-    /// CA that signs node certificates; clients must present one.
+    /// The controller's certificate, also for the join endpoint; replaced when it is renewed.
+    pub cert: Arc<tls::CertSlot>,
+    /// CA that signs node certificates (PEM); clients must present one.
     pub client_ca_pem: Vec<u8>,
 }
 
-impl std::fmt::Debug for TlsConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("TlsConfig(<redacted>)")
-    }
+/// TLS handshakes in progress on the control endpoint: at most 1024 at once (more connections
+/// are closed, and their nodes try again), 10 seconds each.
+pub const CONTROL_HANDSHAKES: tls::Handshakes = tls::Handshakes {
+    max: 1024,
+    timeout: std::time::Duration::from_secs(10),
+};
+
+#[derive(Debug, thiserror::Error)]
+pub enum ServeError {
+    #[error(transparent)]
+    Tls(#[from] tls::TlsError),
+    #[error(transparent)]
+    Transport(#[from] tonic::transport::Error),
 }
 
 /// Serves the control protocol on a bound listener, with mandatory client certificates signed
@@ -159,18 +170,15 @@ pub async fn serve(
     ctl: Controller,
     listener: tokio::net::TcpListener,
     tls: TlsConfig,
-) -> Result<(), tonic::transport::Error> {
-    use tonic::transport::{Certificate, Identity, Server, ServerTlsConfig};
-    let tls = ServerTlsConfig::new()
-        .identity(Identity::from_pem(tls.cert_pem, tls.key_pem))
-        .client_ca_root(Certificate::from_pem(tls.client_ca_pem));
-    Server::builder()
-        .tls_config(tls)?
+) -> Result<(), ServeError> {
+    let config = tls::server_config(tls.cert, Some(&tls.client_ca_pem))?;
+    tonic::transport::Server::builder()
         // Per connection; a node has one assignment stream at a time.
         .max_concurrent_streams(32)
         .add_service(torngat_proto::v1::control_server::ControlServer::new(
             ControlService::new(ctl),
         ))
-        .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
-        .await
+        .serve_with_incoming(tls::incoming(listener, config, CONTROL_HANDSHAKES))
+        .await?;
+    Ok(())
 }

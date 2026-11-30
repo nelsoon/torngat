@@ -35,6 +35,7 @@ use torngat_api::Name;
 use torngat_pki::{Ca, JoinToken, TpmPolicy};
 
 mod backup;
+mod certs;
 mod node_key;
 use node_key::{DEFAULT_TCTI, KeyConfig, TpmMode};
 
@@ -293,12 +294,18 @@ fn host_port(host: &str, port: u16) -> Res<String> {
     Ok(format!("{host}:{port}"))
 }
 
-/// Writes a 0600 file, replacing any previous one atomically (temp file + rename).
+/// Writes a 0600 file, replacing any previous one atomically (temp file + rename), and durably
+/// (the directory is synced after the rename).
 pub(crate) fn replace_private(path: &Path, data: &[u8]) -> Res<()> {
-    let tmp = path.with_extension("tmp");
+    // `<name>.tmp`: files that differ only in their extension get temp files of their own.
+    let name = path.file_name().ok_or("no file name")?.to_string_lossy();
+    let tmp = path.with_file_name(format!("{name}.tmp"));
     let _ = std::fs::remove_file(&tmp);
     write_private(&tmp, data)?;
     std::fs::rename(&tmp, path)?;
+    if let Some(dir) = path.parent() {
+        std::fs::File::open(dir)?.sync_all()?;
+    }
     Ok(())
 }
 
@@ -689,6 +696,7 @@ async fn run(
         ca_pem: read(ident.join("ca.pem"))?,
         cert_pem: read(ident.join("node.pem"))?,
         key: node_key::load(&ident, &cfg.key)?,
+        cert_path: Some(ident.join("node.pem")),
     };
 
     if cfg.role == Role::Agent {
@@ -725,9 +733,28 @@ async fn run(
         data: data.clone(),
         name: cfg.name.clone(),
     });
+    // Both renewed first if due (or expired): the CA is here.
+    let now = time::OffsetDateTime::now_utc();
+    let renewer = certs::Renewer {
+        cert: certs::ControllerCert::load(&pki, &ca, now)?,
+        pki: pki.clone(),
+        ident: ident.clone(),
+        ca: ca.clone(),
+        store: store.clone(),
+        node: cfg.name.clone(),
+        key: agent_cfg.key.clone(),
+    };
+    let slot = Arc::new(torngat_controller::CertSlot::from_pem(
+        &renewer.cert.chain_pem,
+        renewer.cert.key_pem.as_bytes(),
+    )?);
+    // The API and the other nodes need not wait for this one: tried again at the next check. A
+    // renewed `node.pem` is read by the agent before it connects (`cert_path`).
+    if let Err(e) = renewer.node(now).await {
+        tracing::error!(error = %e, "cannot renew this node's certificate");
+    }
     let tls = torngat_controller::TlsConfig {
-        cert_pem: read(pki.join("controller.pem"))?,
-        key_pem: read(pki.join("controller.key"))?,
+        cert: slot.clone(),
         client_ca_pem: ca.cert_pem().as_bytes().to_vec(),
     };
     let control_l = tokio::net::TcpListener::bind(control).await?;
@@ -740,9 +767,9 @@ async fn run(
     let joiner = tokio::spawn(torngat_controller::serve_join(
         torngat_controller::JoinService::new(store.clone(), ca.clone(), anchors),
         join_l,
-        tls.cert_pem.clone(),
-        tls.key_pem.clone(),
+        slot.clone(),
     ));
+    let renewer = tokio::spawn(renewer.run(slot));
     let links = ctl.links.clone();
     let scheduler = tokio::spawn(ctl.run_scheduler(Duration::from_millis(500)));
     let agent = tokio::spawn(agent(agent_cfg, runtime, driver));
@@ -772,6 +799,7 @@ async fn run(
         r = controller => Err(format!("controller stopped: {r:?}").into()),
         r = joiner => Err(format!("join endpoint stopped: {r:?}").into()),
         r = scheduler => Err(format!("scheduler stopped: {r:?}").into()),
+        r = renewer => Err(format!("certificate renewal stopped: {r:?}").into()),
         r = agent => Err(format!("agent stopped: {r:?}").into()),
         _ = tokio::signal::ctrl_c() => {
             tracing::info!("shutting down");
@@ -928,5 +956,29 @@ async fn main_async() -> Res<()> {
             let driver = storage_drivers(fake_storage, fake_storage_gib);
             run(data, api, control, join, driver).await
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn replaced_files_have_temp_files_of_their_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let pem = dir.path().join("controller.pem");
+        let key = dir.path().join("controller.key");
+        // Something in the way of a temp file shared by the two (`controller.tmp`).
+        std::fs::create_dir(dir.path().join("controller.tmp")).unwrap();
+        replace_private(&pem, b"cert").unwrap();
+        replace_private(&key, b"key").unwrap();
+        replace_private(&pem, b"cert 2").unwrap();
+        assert_eq!(std::fs::read(&pem).unwrap(), b"cert 2");
+        assert_eq!(std::fs::read(&key).unwrap(), b"key");
+        assert!(!dir.path().join("controller.pem.tmp").exists());
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&key).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
     }
 }
