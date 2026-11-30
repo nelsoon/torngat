@@ -210,10 +210,16 @@ key it already has:
    within seconds: no restart. If `torngatd` is not running, start it.
 3. Delete the token file: the token is used up.
 
-A refused attempt does not use the token up, but the controller takes one attempt a minute per node and per source
-address, refused or not (`too many renewal attempts`): wait a minute. Every problem with the token or the node gets the
-same answer, `invalid renewal token`; the controller's log says which (`renewal token refused`). If the answer of a
-renewal that went through was lost, the token is used up all the same: make another.
+A refused attempt does not use the token up, but the controller takes one attempt a minute from each address (for
+IPv6, each /64), refused or not (`too many renewal attempts from this address`): wait a minute. Attempts from other
+addresses do not hold a node back. Every problem with the token or the node gets the same answer, `invalid renewal
+token`; the controller's log says which (`renewal token refused`). If the answer of a renewal that went through was
+lost, the token is used up all the same: make another. `torngatd renew` warns when the token file can be read by
+others than root.
+
+Do not roll the controller back to an older version while a renewal token is outstanding: an older controller cannot
+read the identity of a node that has one, and refuses that node until the controller is upgraded again (or the node is
+removed and joined again).
 
 The controller's own node needs none of this: `torngatd run` re-signs its certificate when it starts, also once it has
 expired, and `torngatd renew` refuses to run there.

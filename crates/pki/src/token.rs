@@ -258,8 +258,10 @@ impl RenewalTokenRecord {
         now >= self.expire_time
     }
 
-    /// Whether `secret` is this token's secret and the token is still valid at `now`. The secret
-    /// comparison is constant time and always performed.
+    /// Whether `secret` is this token's secret and the token is still valid at `now`. The hashes
+    /// are compared in constant time, also for an expired token. A node that has no token record
+    /// is refused before any comparison (`identity::redeem` in the controller), as an unknown join
+    /// token is.
     pub fn admits(&self, secret: &[u8], now: OffsetDateTime) -> bool {
         let digest = zeroize::Zeroizing::new(hex(&sha256(secret)));
         digest_eq(&self.secret_sha256, &digest) & !self.expired(now)
