@@ -142,6 +142,12 @@ impl Controller {
                 if let Err(e) = expire_join_tokens_once(&self.store).await {
                     tracing::warn!(error = %e, "join token expiry pass failed");
                 }
+                // Also so that the previous version can read those identities again.
+                let now = time::OffsetDateTime::now_utc();
+                let max = identity::MAX_TOKEN_EXPIRIES;
+                if let Err(e) = identity::expire_renewal_tokens_once(&self.store, now, max).await {
+                    tracing::warn!(error = %e, "renewal token expiry pass failed");
+                }
                 if let Err(e) = destroy_volume_keys_once(&self.store).await {
                     tracing::warn!(error = %e, "volume key pass failed");
                 }

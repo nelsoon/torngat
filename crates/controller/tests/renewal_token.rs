@@ -439,3 +439,82 @@ async fn attempts_are_limited_per_source_and_a_stranger_cannot_hold_a_node_back(
     rpc(&e, 32, &t2, csr_of(&n2)).await.unwrap();
     e.store.shutdown().await.unwrap();
 }
+
+async fn identity_bytes(e: &Env, node: &str) -> Vec<u8> {
+    let key = keys::node_identity(&n(node)).unwrap();
+    e.store.get(&key).await.unwrap().unwrap().value
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn expired_tokens_are_swept_and_leave_the_identity_as_it_was() {
+    let e = env(Vec::new(), false).await;
+    let now = now();
+    // a and c: tokens that expired a day ago; b: one still valid.
+    node_cfg_valid(&e, "a", "active", expired()).await;
+    node_cfg_valid(&e, "b", "active", expired()).await;
+    node_cfg_valid(&e, "c", "active", expired()).await;
+    let a_before = identity_bytes(&e, "a").await;
+    let c_before = identity_bytes(&e, "c").await;
+    token_made_at(&e, "a", now - DAY * 2, DAY).await;
+    let b_token = token_made_at(&e, "b", now, DAY).await;
+    token_made_at(&e, "c", now - DAY * 2, DAY).await;
+    assert_ne!(identity_bytes(&e, "a").await, a_before);
+
+    // Before they expire (injected time), nothing goes.
+    let r = identity::expire_renewal_tokens_once(&e.store, now - DAY - DAY / 2, 10).await;
+    assert_eq!(r.unwrap(), 0);
+    // At most `max` a pass: the rest at the next.
+    let r = identity::expire_renewal_tokens_once(&e.store, now, 1).await;
+    assert_eq!(r.unwrap(), 1);
+    let r = identity::expire_renewal_tokens_once(&e.store, now, 1).await;
+    assert_eq!(r.unwrap(), 1);
+    let r = identity::expire_renewal_tokens_once(&e.store, now, 1).await;
+    assert_eq!(r.unwrap(), 0);
+    // Byte for byte as before the token: what the previous version reads.
+    assert_eq!(identity_bytes(&e, "a").await, a_before);
+    assert_eq!(identity_bytes(&e, "c").await, c_before);
+    // The valid one is kept, and still works.
+    let b = e.identity("b").await;
+    let rec = b.renewal_token.unwrap();
+    assert!(rec.admits(RenewalToken::parse(&b_token).unwrap().secret(), now));
+    e.store.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sweep_that_meets_a_change_leaves_it() {
+    let e = env(Vec::new(), false).await;
+    let now = now();
+    node_cfg_valid(&e, "d", "active", expired()).await;
+    token_made_at(&e, "d", now - DAY * 2, DAY).await;
+    let key = keys::node_identity(&n("d")).unwrap();
+    let read = e.store.get(&key).await.unwrap().unwrap();
+    // Meanwhile, an admin makes a new token.
+    let text = make_token(&e, "d").await;
+    let r = identity::expire_renewal_token(&e.store, key, read, now).await;
+    assert!(!r.unwrap(), "left alone");
+    let rec = e.identity("d").await.renewal_token.unwrap();
+    assert!(rec.admits(RenewalToken::parse(&text).unwrap().secret(), now));
+    e.store.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_renewal_drops_an_expired_token_and_keeps_a_valid_one() {
+    let e = env(Vec::new(), false).await;
+    let now = now();
+    let old = node_cfg_valid(&e, "e", "active", fresh()).await;
+    token_made_at(&e, "e", now - DAY * 2, DAY).await;
+    let current = identity::identity_record(&e.store, &n("e")).await.unwrap();
+    identity::reissue(&e.store, &e.ca, &n("e"), &csr_of(&old), current, now)
+        .await
+        .unwrap();
+    assert_eq!(e.identity("e").await.renewal_token, None, "expired: dropped");
+
+    let live = node_cfg_valid(&e, "f", "active", fresh()).await;
+    token_made_at(&e, "f", now, DAY).await;
+    let current = identity::identity_record(&e.store, &n("f")).await.unwrap();
+    identity::reissue(&e.store, &e.ca, &n("f"), &csr_of(&live), current, now)
+        .await
+        .unwrap();
+    assert!(e.identity("f").await.renewal_token.is_some(), "valid: kept");
+    e.store.shutdown().await.unwrap();
+}

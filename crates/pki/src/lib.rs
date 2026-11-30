@@ -89,6 +89,17 @@ pub struct NodeIdentity {
 pub const HELD_GRACE: time::Duration = time::Duration::days(1);
 
 impl NodeIdentity {
+    /// Drops the renewal token if it has expired at `now`; whether it did. An expired token is
+    /// refused anyway: dropping it leaves the identity as if it never had one (which the previous
+    /// version can read).
+    pub fn drop_expired_renewal_token(&mut self, now: OffsetDateTime) -> bool {
+        let expired = self.renewal_token.as_ref().is_some_and(|t| t.expired(now));
+        if expired {
+            self.renewal_token = None;
+        }
+        expired
+    }
+
     /// What node status shows of the node's certificate: the newest one issued, from when it is
     /// renewed (as the node computes it), and a warning when its renewal has not succeeded and
     /// expiry is near.
@@ -329,6 +340,26 @@ mod tests {
         let json = serde_json::to_string(&with).unwrap();
         assert!(json.contains("renewal_token") && !json.contains(&hex(t.secret())));
         assert_eq!(serde_json::from_str::<NodeIdentity>(&json).unwrap(), with);
+    }
+
+    #[test]
+    fn only_an_expired_renewal_token_is_dropped() {
+        let at = |s| OffsetDateTime::from_unix_timestamp(s).unwrap();
+        let t = RenewalToken::generate(torngat_api::Name::new("n1").unwrap()).unwrap();
+        let rec = t.record(at(1_000), time::Duration::seconds(100));
+        let mut ident = NodeIdentity {
+            spki_sha256: String::new(),
+            key_storage: KeyStorage::File,
+            issue_time: at(0),
+            not_after: at(5_000),
+            ek_sha256: None,
+            renewal_token: Some(rec.clone()),
+        };
+        assert!(!ident.drop_expired_renewal_token(at(1_099)));
+        assert_eq!(ident.renewal_token, Some(rec));
+        assert!(ident.drop_expired_renewal_token(at(1_100)));
+        assert_eq!(ident.renewal_token, None);
+        assert!(!ident.drop_expired_renewal_token(at(1_100)), "nothing left");
     }
 
     #[test]
