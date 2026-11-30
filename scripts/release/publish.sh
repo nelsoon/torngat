@@ -9,8 +9,13 @@
 # sha256sum prints them). The host image only if ATTACH_HOST_IMAGE is yes, and if it is no a host
 # image in DIST stops it: the two jobs must agree. The owner reads the draft and publishes it.
 # A rerun after a failed attempt takes the draft that attempt left: its title and text are set
-# again and the files replaced (--clobber). A release for the tag that is published already is
-# never touched: that stops it (a mistake in a published release is a new revision).
+# again and the files replaced (--clobber). It takes it only if github-actions[bot] made it and
+# every file already on it has one of the names this run attaches; any other draft stops it, for
+# the owner to inspect and delete. A release for the tag that is published already is never
+# touched: that stops it too (a mistake in a published release is a new revision). It never makes
+# a second draft. If gh cannot read the release for any reason other than "release not found"
+# (gh's message for a tag without a release), it stops and shows gh's error.
+# SHA256SUMS is printed to the log, for the owner to compare with the draft's.
 # Needs gh, logged in with GH_TOKEN. Tested by scripts/test-release-workflow.sh.
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/../.." && pwd)
@@ -36,13 +41,29 @@ for f in "${files[@]}"; do
   sum=$(sha256sum <"$f")
   printf '%s  %s\n' "${sum%% *}" "${f##*/}"
 done >"$dist/SHA256SUMS"
+echo "publish.sh: SHA256SUMS of $tag:"
+cat "$dist/SHA256SUMS"
 "$repo/scripts/release/changelog.sh" "$version" >"$tmp/notes"
 text=(--title "Torngat $version ($name)" --notes-file "$tmp/notes")
-if draft=$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null); then
-  [ "$draft" = true ] ||
+# One line each: draft or not, who made it, then the name of every file on it.
+if found=$(gh release view "$tag" --json isDraft,author,assets --jq '.isDraft, .author.login, .assets[].name' 2>"$tmp/err"); then
+  mapfile -t found <<<"$found"
+  [ "${found[0]}" = true ] ||
     die "a published release for $tag exists already and is never changed: release a new revision"
+  inspect="inspect the draft release $tag on GitHub and delete it, then run the workflow again"
+  [ "${found[1]:-}" = 'github-actions[bot]' ] ||
+    die "the draft release $tag was made by '${found[1]:-}', not by this workflow: $inspect"
+  for a in "${found[@]:2}"; do
+    [ -n "$a" ] || continue
+    known=
+    for f in "${files[@]}" "$dist/SHA256SUMS"; do [ "$a" != "${f##*/}" ] || known=1; done
+    [ -n "$known" ] || die "the draft release $tag has a file this workflow does not attach, '$a': $inspect"
+  done
   gh release edit "$tag" "${text[@]}"
-else
+elif [ "$(cat "$tmp/err")" = "release not found" ]; then
   gh release create "$tag" --draft --verify-tag "${text[@]}"
+else
+  cat "$tmp/err" >&2
+  die "cannot read the release for $tag (gh's error above)"
 fi
 gh release upload "$tag" --clobber "${files[@]}" "$dist/SHA256SUMS"

@@ -551,8 +551,10 @@ ok 'build-image: no key directory made in any case is left, refused ones include
 
 # --- publish.sh ----------------------------------------------------------------------------------
 # A stub gh: one line per call in $STUB_LOG/calls (arguments joined by |, the notes file as NOTES,
-# its text kept in $STUB_LOG/notes). The release's state is in the file $STUB_STATE: none, draft or
-# published; release create makes it draft. STUB_FAIL=upload makes the upload fail.
+# its text kept in $STUB_LOG/notes). The release is the directory $STUB_REL: state (none, draft or
+# published), author, and assets (one name per line). release create makes a draft by
+# github-actions[bot] with no file; release upload adds the files' names. STUB_FAIL=upload makes
+# the upload fail after the first file; STUB_FAIL=view makes view fail with a server error.
 tree publish
 bin=$tmp/stubs-publish
 mkdir -p "$bin"
@@ -564,38 +566,49 @@ for a; do
   args+=("$a"); prev=$a
 done
 (IFS='|'; echo "${args[*]}") >>"$STUB_LOG/calls"
-state=$(cat "$STUB_STATE")
+r=$STUB_REL
 case $1:$2 in
   release:view)
-    case $state in
+    [ "${STUB_FAIL:-}" != view ] || { echo "HTTP 502: Bad Gateway (https://api.github.com/graphql)" >&2; exit 1; }
+    case $(cat "$r/state") in
       none) echo "release not found" >&2; exit 1 ;;
       draft) echo true ;;
       published) echo false ;;
-    esac ;;
-  release:create) echo draft >"$STUB_STATE" ;;
-  release:upload) [ "${STUB_FAIL:-}" != upload ] || { echo "upload failed" >&2; exit 1; } ;;
+    esac
+    cat "$r/author" "$r/assets" ;;
+  release:create) echo draft >"$r/state"; echo 'github-actions[bot]' >"$r/author"; : >"$r/assets" ;;
+  release:upload)
+    shift 4 # release upload TAG --clobber
+    for f; do
+      grep -qxF "${f##*/}" "$r/assets" || echo "${f##*/}" >>"$r/assets"
+      [ "${STUB_FAIL:-}" != upload ] || { echo "upload failed" >&2; exit 1; }
+    done ;;
 esac
 STUB
 chmod +x "$bin/gh"
-d=$t/dist
+d=$t/dist r=$t/release
 cli=torngat_${version}_x86_64-linux-musl ext=torngat-platform_$version.raw host=torngat_$version.raw
-# pub WANT LABEL MESSAGE-PART [VAR=VALUE...]: publish.sh on $d, with a tag push of v<version>; the
-# release's state is $t/state (none unless the case set it).
+# pub WANT LABEL MESSAGE-PART [VAR=VALUE...]: publish.sh on $d, with a tag push of v<version>.
 pub() {
   local want=$1 label=$2 part=$3
   shift 3
   n=$((n + 1)); l=$tmp/log$n; mkdir "$l"; : >"$l/calls"
-  run "$want" "publish: $label" "$part" env PATH="$bin:$PATH" STUB_LOG="$l" STUB_STATE="$t/state" \
+  run "$want" "publish: $label" "$part" env PATH="$bin:$PATH" STUB_LOG="$l" STUB_REL="$r" \
     GITHUB_EVENT_NAME=push GITHUB_REF_TYPE=tag GITHUB_REF_NAME="v$version" ATTACH_HOST_IMAGE=no "$@" \
     "$t/scripts/release/publish.sh" "$d"
+}
+# release STATE AUTHOR ASSET...: the release as gh would show it.
+release() {
+  mkdir -p "$r"; echo "$1" >"$r/state"; echo "$2" >"$r/author"; shift 2
+  printf '%s\n' "$@" | sed '/^$/d' >"$r/assets"
 }
 dist() { # make the dist directory: CLI and extension, and the host image with "host"; no release yet
   rm -rf "$d"; mkdir -p "$d/binaries" "$d/image"
   echo cli >"$d/binaries/$cli"; echo torngatd >"$d/binaries/torngatd"; echo ext >"$d/image/$ext"
   [ "${1:-}" != host ] || echo host >"$d/image/$host"
-  echo none >"$t/state"
+  release none ''
 }
-view="release|view|v$version|--json|isDraft|--jq|.isDraft"
+view="release|view|v$version|--json|isDraft,author,assets|--jq|.isDraft, .author.login, .assets[].name"
 text="--title|Torngat $version ($name)|--notes-file|NOTES"
 upload="release|upload|v$version|--clobber|$d/binaries/$cli|$d/image/$ext|$d/SHA256SUMS"
 dist
@@ -609,15 +622,33 @@ ok 'publish: SHA256SUMS has the two files, by name' test "$(cut -d' ' -f3 "$d/SH
 $ext"
 ok 'publish: SHA256SUMS checks out' eval '(cd "$d/binaries" && grep " $cli\$" ../SHA256SUMS | sha256sum -c --quiet) &&
   (cd "$d/image" && grep " $ext\$" ../SHA256SUMS | sha256sum -c --quiet)'
+ok 'publish: SHA256SUMS is printed to the log' eval '[[ $out == *"$(cat "$d/SHA256SUMS")"* ]]'
 dist
-pub fail 'first attempt, the upload fails' 'upload failed' STUB_FAIL=upload
-ok 'publish: the failed attempt left a draft' test "$(cat "$t/state")" = draft
+pub fail 'first attempt, the upload fails after one file' 'upload failed' STUB_FAIL=upload
+ok 'publish: the failed attempt left a draft by github-actions[bot] with one file' \
+  test "$(cat "$r/state" "$r/author" "$r/assets")" = "draft
+github-actions[bot]
+$cli"
 pub pass 'rerun after a failed attempt' ''
 ok 'publish: rerun: the draft gets its title and text again and the files replaced, no second release' \
   test "$(cat "$l/calls")" = "$view
 release|edit|v$version|$text
 $upload"
-echo published >"$t/state"
+release draft 'github-actions[bot]' "$cli" "$ext" SHA256SUMS
+pub pass 'rerun on a complete draft of this workflow' ''
+release draft 'github-actions[bot]' "$cli" evil.sh
+pub fail 'draft with a file this workflow does not attach' "has a file this workflow does not attach, 'evil.sh': inspect"
+ok 'publish: foreign file: nothing changed' test "$(cat "$l/calls")" = "$view"
+release draft 'github-actions[bot]' "$host"
+pub fail 'draft with the host image while ATTACH_HOST_IMAGE=no' "does not attach, '$host'"
+release draft someone "$cli"
+pub fail 'draft made by someone else' "was made by 'someone', not by this workflow: inspect"
+ok 'publish: foreign author: nothing changed' test "$(cat "$l/calls")" = "$view"
+release none ''
+pub fail 'gh cannot read the release (server error)' 'HTTP 502' STUB_FAIL=view
+ok 'publish: view error: gh'"'"'s error shown, no release made' \
+  eval '[[ $out == *"cannot read the release for v$version"* ]] && test "$(cat "$l/calls")" = "$view"'
+release published 'github-actions[bot]' "$cli" "$ext" SHA256SUMS
 pub fail 'a published release for the tag' 'a published release for v'"$version"' exists already'
 ok 'publish: published release: nothing changed' test "$(cat "$l/calls")" = "$view"
 dist host
