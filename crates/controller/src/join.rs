@@ -19,8 +19,14 @@
 //! same key. Within [`RETRY_WINDOW`] of enrollment, a CSR for exactly the enrolled key gets a fresh
 //! certificate without a token. That is safe: the certificate is useless without the private key,
 //! and the CSR signature proves the caller holds it.
+//!
+//! `RenewWithToken`: an enrolled node, also one whose certificate has expired (it cannot use the
+//! control endpoint), gets a certificate for its enrolled key with a renewal token an admin made
+//! for it ([`identity::redeem`]). Attempts are limited to one a minute per source address and per
+//! node, refused or not, and every refusal about the token or the node gets one answer.
 
 use std::collections::HashMap;
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -31,13 +37,14 @@ use torngat_pki::{Ca, Issued, JoinTokenRecord, KeyStorage, NodeIdentity, TpmPoli
 use torngat_proto::API_VERSION;
 use torngat_proto::v1::join_server::Join;
 use torngat_proto::v1::{
-    JoinRequest, JoinResponse, ResumeJoinRequest, TpmChallenge, TpmJoinAnswer, TpmJoinRequest,
+    JoinRequest, JoinResponse, RenewWithTokenRequest, ResumeJoinRequest, TpmChallenge,
+    TpmJoinAnswer, TpmJoinRequest,
 };
 use torngat_store::{Key, Precondition, Store, StoreError, Versioned};
 
-use crate::identity::{self, EnrollError};
+use crate::identity::{self, EnrollError, ResignError};
 use crate::keys;
-use crate::service::{internal, store_err};
+use crate::service::{RenewalLimit, internal, store_err};
 
 /// Largest join request accepted (a CSR is well under 1 KiB, an EK certificate a few KiB).
 pub const MAX_JOIN_REQUEST: usize = 16 * 1024;
@@ -74,6 +81,9 @@ pub struct JoinService {
     /// DER CA certificates trusted to issue TPM endorsement key certificates.
     tpm_anchors: Arc<Vec<Vec<u8>>>,
     pending: Arc<Mutex<HashMap<String, PendingJoin>>>,
+    /// `RenewWithToken` attempts, by node and by source address.
+    renewals: Arc<RenewalLimit<Name>>,
+    renewal_sources: Arc<RenewalLimit<IpAddr>>,
 }
 
 impl std::fmt::Debug for JoinService {
@@ -91,6 +101,8 @@ impl JoinService {
             ca,
             tpm_anchors: Arc::new(tpm_anchors),
             pending: Arc::default(),
+            renewals: Arc::default(),
+            renewal_sources: Arc::default(),
         }
     }
 
@@ -177,6 +189,30 @@ fn denied() -> Status {
     Status::permission_denied("invalid join token")
 }
 
+/// One answer for every renewal token or node problem (malformed, unknown, wrong secret, expired,
+/// used, replaced, another key, no such node, removed, decommissioned).
+fn renewal_denied() -> Status {
+    Status::permission_denied("invalid renewal token")
+}
+
+fn redeem_status(e: ResignError) -> Status {
+    use torngat_pki::PkiError;
+    match e {
+        ResignError::Store(e) => store_err(e),
+        // Only once the token was found good: nothing was spent.
+        ResignError::Changed => Status::aborted("the node's identity changed, retry"),
+        ResignError::Pki(e @ (PkiError::BadCsr | PkiError::UnsupportedKey)) => {
+            Status::invalid_argument(e.to_string())
+        }
+        e @ (ResignError::Encoding(_) | ResignError::Pki(_)) => internal(e),
+        ResignError::NotEnrolled
+        | ResignError::OtherKey
+        | ResignError::NoNode
+        | ResignError::Decommissioned
+        | ResignError::BadToken => renewal_denied(),
+    }
+}
+
 fn check_version(v: &str) -> Result<(), Status> {
     if v == API_VERSION {
         Ok(())
@@ -254,6 +290,50 @@ impl Join for JoinService {
         }
         tracing::info!(%node, ?peer, "node certificate re-issued for its enrolled key");
         Ok(response(self.issue(&r.csr_der, &node)?))
+    }
+
+    async fn renew_with_token(
+        &self,
+        req: Request<RenewWithTokenRequest>,
+    ) -> Result<Response<JoinResponse>, Status> {
+        use zeroize::Zeroize;
+        let peer = req.remote_addr();
+        let mut r = req.into_inner();
+        check_version(&r.api_version)?;
+        let token = torngat_pki::RenewalToken::parse(&r.token);
+        r.token.zeroize();
+        // One attempt a minute per source address, then per node, refused or not.
+        let now = Instant::now();
+        let source = peer.map_or(IpAddr::V6(Ipv6Addr::UNSPECIFIED), |a| a.ip());
+        let too_often = || Status::resource_exhausted("too many renewal attempts, retry in a minute");
+        if !self.renewal_sources.allow(&source, now) {
+            return Err(too_often());
+        }
+        let token = token.map_err(|_| renewal_denied())?;
+        let node = token.node().clone();
+        if !self.renewals.allow(&node, now) {
+            return Err(too_often());
+        }
+        csr_spki(&r.csr_der)?;
+        match identity::redeem(
+            &self.store,
+            &self.ca,
+            &token,
+            &r.csr_der,
+            OffsetDateTime::now_utc(),
+        )
+        .await
+        {
+            Ok(issued) => {
+                tracing::info!(%node, ?peer, not_after = %issued.not_after,
+                    "node certificate renewed with a renewal token");
+                Ok(response(issued))
+            }
+            Err(e) => {
+                tracing::warn!(%node, ?peer, error = %e, "renewal token refused");
+                Err(redeem_status(e))
+            }
+        }
     }
 
     async fn begin_tpm_join(

@@ -147,6 +147,12 @@ pub enum ResignError {
     OtherKey,
     #[error("the node's identity changed meanwhile, try again")]
     Changed,
+    #[error("no node of that name is registered")]
+    NoNode,
+    #[error("node is decommissioned")]
+    Decommissioned,
+    #[error("no valid renewal token with that secret")]
+    BadToken,
     #[error(transparent)]
     Pki(#[from] torngat_pki::PkiError),
     #[error(transparent)]
@@ -215,8 +221,59 @@ pub async fn reissue(
     current: torngat_store::Versioned,
     now: OffsetDateTime,
 ) -> Result<torngat_pki::Issued, ResignError> {
+    reissue_if(store, ca, name, csr_der, current, now, |_| Ok(())).await
+}
+
+/// A new certificate for the node a renewal token was made for, valid from `now`, for the key it
+/// is enrolled with (`csr_der` must be for it): the way back for a node whose certificate has
+/// expired, which cannot ask over the control connection. Only while the node is registered and
+/// not decommissioned, and its identity holds a renewal token with `token`'s secret that has not
+/// expired at `now` (constant-time comparison of the hashes). The token is spent by the
+/// compare-and-swap of [`reissue`] that records the new expiry, and only by it: a refused request
+/// leaves it as it was, and two requests with one token give one certificate. The decommission
+/// check reads the node record, which the compare-and-swap does not cover (as for
+/// `RenewCertificate`): removal deletes the identity right after decommissioning, which revokes
+/// a certificate given in between.
+pub async fn redeem(
+    store: &Store,
+    ca: &torngat_pki::Ca,
+    token: &torngat_pki::RenewalToken,
+    csr_der: &[u8],
+    now: OffsetDateTime,
+) -> Result<torngat_pki::Issued, ResignError> {
+    let name = token.node();
+    let enc = |e: &dyn std::fmt::Display| ResignError::Encoding(e.to_string());
+    let nkey = crate::keys::node(name).map_err(|e| enc(&e))?;
+    let node = store.get(&nkey).await?.ok_or(ResignError::NoNode)?;
+    let node: torngat_api::node::Node =
+        serde_json::from_slice(&node.value).map_err(|e| enc(&e))?;
+    if node.status.phase == torngat_api::node::NodePhase::Decommissioned {
+        return Err(ResignError::Decommissioned);
+    }
+    let current = identity_record(store, name).await?;
+    reissue_if(store, ca, name, csr_der, current, now, |ident| {
+        match ident.renewal_token.take() {
+            Some(t) if t.admits(token.secret(), now) => Ok(()),
+            _ => Err(ResignError::BadToken),
+        }
+    })
+    .await
+}
+
+/// [`reissue`], once `check` accepts the identity (and changes it: what it changes is written
+/// with the new expiry).
+async fn reissue_if(
+    store: &Store,
+    ca: &torngat_pki::Ca,
+    name: &Name,
+    csr_der: &[u8],
+    current: torngat_store::Versioned,
+    now: OffsetDateTime,
+    check: impl FnOnce(&mut NodeIdentity) -> Result<(), ResignError>,
+) -> Result<torngat_pki::Issued, ResignError> {
     let enc = |e: &dyn std::fmt::Display| ResignError::Encoding(e.to_string());
     let mut ident: NodeIdentity = serde_json::from_slice(&current.value).map_err(|e| enc(&e))?;
+    check(&mut ident)?;
     let spki = torngat_pki::ca::csr_spki_sha256(csr_der)?;
     if !torngat_pki::digest_eq(&ident.spki_sha256, &spki) {
         return Err(ResignError::OtherKey);

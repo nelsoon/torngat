@@ -40,23 +40,29 @@ pub struct ControlService {
     /// The newest assignment stream of each node.
     streams: Arc<Mutex<HashMap<Name, u64>>>,
     /// When each node last asked for a certificate.
-    renewals: Arc<RenewalLimit>,
+    renewals: Arc<RenewalLimit<Name>>,
 }
 
-/// At most one certificate request per node per [`RENEWAL_INTERVAL`], refused or not: a refused
-/// one costs the node its minute too.
-#[derive(Debug, Default)]
-pub(crate) struct RenewalLimit(Mutex<HashMap<Name, Instant>>);
+/// At most one certificate request per node (or other key: a source address) per
+/// [`RENEWAL_INTERVAL`], refused or not: a refused one costs it its minute too.
+#[derive(Debug)]
+pub(crate) struct RenewalLimit<K>(Mutex<HashMap<K, Instant>>);
 
-impl RenewalLimit {
-    /// Takes `node`'s attempt at `now`, unless it had one less than [`RENEWAL_INTERVAL`] before.
-    pub(crate) fn allow(&self, node: &Name, now: Instant) -> bool {
+impl<K> Default for RenewalLimit<K> {
+    fn default() -> Self {
+        Self(Mutex::new(HashMap::new()))
+    }
+}
+
+impl<K: Eq + std::hash::Hash + Clone> RenewalLimit<K> {
+    /// Takes `key`'s attempt at `now`, unless it had one less than [`RENEWAL_INTERVAL`] before.
+    pub(crate) fn allow(&self, key: &K, now: Instant) -> bool {
         let mut last = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         last.retain(|_, t| now.saturating_duration_since(*t) < RENEWAL_INTERVAL);
-        if last.contains_key(node) {
+        if last.contains_key(key) {
             return false;
         }
-        last.insert(node.clone(), now);
+        last.insert(key.clone(), now);
         true
     }
 }

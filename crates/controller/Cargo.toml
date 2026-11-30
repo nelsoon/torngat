@@ -30,6 +30,7 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring"]
 tracing = "0.1"
 uuid.workspace = true
 x509-parser = "0.18"
+zeroize = "1.9"
 torngat-api = { path = "../../api" }
 torngat-attest = { path = "../attest" }
 torngat-keys = { path = "../keys" }
