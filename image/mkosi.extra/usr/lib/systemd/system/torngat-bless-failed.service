@@ -5,5 +5,8 @@ DefaultDependencies=no
 
 [Service]
 Type=oneshot
+# Only if systemd-bless-boot ran and failed: not when its job failed because the boot check failed or
+# did not finish in time (it never ran then, and the check's failure reboots by itself).
+ExecCondition=/usr/bin/systemctl -q is-failed systemd-bless-boot.service
 # <2>: critical, in the kernel log (on the console) and the journal.
 ExecStart=/bin/sh -c 'echo "<2>torngat: this image passed its boot check but could not be marked good: the next reboot starts the previous image" >/dev/kmsg'

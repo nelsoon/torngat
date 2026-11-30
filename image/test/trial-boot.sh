@@ -23,8 +23,8 @@
 #    normal boot: a TPM refusal asks for the recovery key.
 # 8. A machine without a TPM: the root opened with its key file passes the boot check, and a failed
 #    check falls back.
-# 9. A trial boot that waits forever, in the system (a mount whose device never comes) or in the
-#    initrd (no device ever comes), reboots after its bound (20 and 15 minutes) into the previous UKI.
+# 9. A trial boot that waits forever, in the system or in the initrd (a mount whose device never
+#    comes), reboots after its bound (20 and 15 minutes) into the previous UKI.
 # 10. A trial boot whose image cannot be marked good (the ESP read-only) says so on the console and
 #    keeps running; the next boot is the previous UKI.
 # 11. Two disks: /efi is the boot partition booted from, not another one; a copy of the image attached
@@ -80,12 +80,14 @@ make_uki good "$keys/dev-pcr.key"
 openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$work/other-pcr.key" 2>/dev/null
 make_uki other-pcr "$work/other-pcr.key"
 make_uki check-fails "$keys/dev-pcr.key" torngat.test.boot-check=fail
-# Waits forever for a device that never comes: a mount in the system; in the initrd, any device
-# (udev never looks at the disks).
+# Waits forever for a device that never comes, as for the root's: a mount that the system needs
+# (local-fs.target), and one that initrd.target needs (ordered by its options only: a mount before
+# local-fs.target in the initrd would make an ordering cycle with make-root).
+hang=/dev/disk/by-partlabel/torngat-test-none
 make_uki hang-system "$keys/dev-pcr.key" \
-  systemd.mount-extra=/dev/disk/by-partlabel/torngat-test-none:/mnt/torngat-test:ext4:x-systemd.device-timeout=infinity
-make_uki hang-initrd "$keys/dev-pcr.key" \
-  'rd.systemd.mask=systemd-udev-trigger.service rd.systemd.default_device_timeout_sec=infinity'
+  "systemd.mount-extra=$hang:/mnt/torngat-test:ext4:x-systemd.device-timeout=infinity"
+hang_options=nofail,x-systemd.device-timeout=infinity,x-systemd.required-by=initrd.target,x-systemd.before=initrd.target
+make_uki hang-initrd "$keys/dev-pcr.key" "rd.systemd.mount-extra=$hang:/run/torngat-test:ext4:$hang_options"
 
 # On the disk of the machine started last ($dir).
 disk() { esp_of "$dir/disk.raw"; }
@@ -126,6 +128,11 @@ expect_good() { # VARS UNLOCK WHAT
   no_failed_units
   shut_down
   [ "$(others)" = "torngat_$new.efi" ] || fail "$3: after the trial: $(others)"
+}
+# A failed check (or one not done in time) is not reported as a failed mark-good: systemd-bless-boot
+# never ran.
+not_blessed_report() { # WHAT
+  ! grep -aq 'could not be marked good' "$dir/serial.log" || fail "$1: reported as a failed mark-good"
 }
 # The new UKI was refused (its counter used): remove it.
 expect_bad() { # WHAT
@@ -208,6 +215,7 @@ grep -aq 'failed its trial boot' "$dir/serial.log" || fail "the fallback was not
 # The trial boot's journal (the one before this boot).
 guest "journalctl -b -1 -o cat | grep -q 'torngat-boot-check.service: Triggering OnFailure'" ||
   fail "the boot check did not fail"
+not_blessed_report "a failed boot check"
 shut_down
 expect_bad "after the failed boot check"
 
@@ -271,6 +279,10 @@ hang() { # NAME WHAT SECONDS BOUND-MESSAGE
   ((SECONDS - t0 >= $3)) || fail "$2: back after $((SECONDS - t0)) s, before the bound"
   ! grep -aq 'failed its trial boot' "$dir/serial.log" || fail "$2: it failed instead of waiting"
   grep -aqF "$4" "$dir/serial.log" || fail "$2: no bound set"
+  not_blessed_report "$2"
+  # The system's journal (kept on the root) says why: the job timed out. The initrd's is gone.
+  [[ $4 != boot-complete.target* ]] || guest "journalctl -b -1 -o cat | grep -q 'boot-complete.target.*timed out'" ||
+    fail "$2: no job timeout in the trial boot's journal"
   shut_down
   expect_bad "after: $2"
 }
@@ -292,6 +304,7 @@ echo "LoaderBootCountPath: $(guest 'cat /sys/firmware/efi/efivars/LoaderBootCoun
 sleep 40
 [ "$(trial)" = torngat.test.trial=other-pcr ] || fail "no tries left: rebooted"
 [ "$(guest systemctl is-active systemd-bless-boot.service)" != active ] || fail "no tries left: marked good"
+not_blessed_report "no tries left"
 shut_down
 # systemd-boot counted this boot too (+0-2).
 [[ " $(others) " == *" torngat_$new+0-2.efi "* ]] || fail "no tries left: $(others)"
@@ -325,27 +338,30 @@ truncate -s 60M "$work/other-esp.raw"
 dd if="$work/other-esp.raw" of="$work/other.raw" bs=1M seek=1 conv=notrunc status=none
 other=$(/usr/sbin/sfdisk -J "$work/other.raw" | jq -r '.partitiontable.partitions[0].uuid | ascii_downcase')
 cp --sparse=always "$img" "$work/copy.raw"
-qmp() { # HMP-COMMAND...: through QEMU's QMP socket
-  python3 - "$work/qmp" "$@" <<'PY'
+# Attaches the copy read-only to the PCIe port left free for it (QMP: q35's root bus has no hotplug).
+attach_copy() {
+  python3 - "$work/qmp" "$work/copy.raw" <<'PY'
 import json, socket, sys
 s = socket.socket(socket.AF_UNIX)
 s.connect(sys.argv[1])
 f = s.makefile("rw")
 f.readline()
-for c in [{"execute": "qmp_capabilities"}] + [
-        {"execute": "human-monitor-command", "arguments": {"command-line": a}} for a in sys.argv[2:]]:
+for c in [{"execute": "qmp_capabilities"},
+          {"execute": "blockdev-add", "arguments": {"node-name": "copy", "driver": "raw", "read-only": True,
+              "file": {"driver": "file", "filename": sys.argv[2], "read-only": True}}},
+          {"execute": "device_add", "arguments": {"driver": "virtio-blk-pci", "drive": "copy", "bus": "copyport"}}]:
     f.write(json.dumps(c) + "\n")
     f.flush()
     while True:
         r = json.loads(f.readline())
         if "return" in r or "error" in r:
             break
-    if "error" in r or r["return"]:
+    if "error" in r:
         sys.exit(str(r))
 PY
 }
 qemu_args=(-drive "file=$work/other.raw,if=none,id=other,format=raw" -device virtio-blk-pci,drive=other
-  -qmp "unix:$work/qmp,server=on,wait=off")
+  -device pcie-root-port,id=copyport,chassis=1 -qmp "unix:$work/qmp,server=on,wait=off")
 start two ""
 expect_up "two disks"
 booted=$(guest /usr/lib/torngat/loader-var LoaderDevicePartUUID | tr 'A-F' 'a-f') || fail "no LoaderDevicePartUUID"
@@ -354,9 +370,12 @@ mounted=$(guest 'ls /efi/EFI >/dev/null && blkid -p -s PART_ENTRY_UUID -o value 
 [ "$mounted" = "$booted" ] && [ "$mounted" != "$other" ] || fail "two disks: /efi is $mounted, booted from $booted"
 echo "ok: two disks: /efi is the boot partition booted from"
 guest systemctl stop efi.mount || fail "unmounting /efi"
-qmp "drive_add 0 if=none,id=copy,file=$work/copy.raw,format=raw,readonly=on" \
-  "device_add virtio-blk-pci,drive=copy,id=copydev" || fail "attaching the copy"
-sleep 5
+attach_copy || fail "attaching the copy"
+for _ in $(seq 30); do
+  [ "$(guest "lsblk -rno PARTUUID | grep -cixF $booted")" = 2 ] && break
+  sleep 1
+done
+[ "$(guest "lsblk -rno PARTUUID | grep -cixF $booted")" = 2 ] || fail "a copy attached: not seen"
 if guest ls /efi/EFI >/dev/null 2>&1; then fail "a copy attached: /efi was mounted"; fi
 guest systemctl -q is-failed torngat-esp-check.service || fail "a copy attached: not refused by torngat-esp-check"
 echo "ok: a copy of the image attached later: /efi is not mounted"

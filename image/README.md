@@ -66,7 +66,8 @@ needs the release keys (see [Signing keys](#signing-keys)). It writes
 and what an update of the host installs: the UKI, `torngat_<version>.efi`, and the three partitions of
 `/usr` slot A, `torngat_<version>.<type>.<partition UUID, 32 hex digits>.raw` (types `usr-x86-64`,
 `usr-x86-64-verity`, `usr-x86-64-verity-sig`). `build.sh` checks that these are the image's own,
-the layout above, the 75% limit, `panic=30` on the command line and the runtime watchdog in `/usr`.
+the layout above, the 75% limit, the UKI's command line (`check-cmdline.sh`: `panic=30`, nothing found
+by type, no `torngat.test.` switch in a release build) and the runtime watchdog in `/usr`.
 The disk image is about 7 GiB with its empty slot (a sparse file: it takes less space on disk).
 `--zfs` adds ZFS (see [storage](../docs/admin/storage.md)); it also needs xz-utils and more time.
 `--dev` adds root autologin on the console: never use it outside a lab.
@@ -298,13 +299,15 @@ rename the counters and so choose which of the signed images on it boots. In a t
   node that is set up `torngatd` too, all for 30 seconds in a row without `torngatd` restarting. Then
   `systemd-bless-boot` marks the entry good (it loses its counter). A failure of the check, or 15
   minutes of it without success, reboots; a shutdown or reboot asked for meanwhile stays what it was.
-  If marking it good fails (the ESP cannot be written), the console and the journal say so and the
-  node keeps running the new image, which a later reboot leaves for the previous one: a healthy node
-  is not restarted for it. (Booting an entry with no tries left still starts the check, which fails,
+  If marking it good fails (the ESP cannot be written), the console and the journal say so
+  (`torngat-bless-failed.service`, only when `systemd-bless-boot` ran: not after a failed or late
+  check) and the node keeps running the new image, which a later reboot leaves for the previous one:
+  a healthy node is not restarted for it. (Booting an entry with no tries left still starts the check, which fails,
   so the entry is not marked good; nothing reboots.)
 - The waits are bounded (`torngat-trial-generator`, trial boots only): the initrd must reach
   `initrd.target` within 15 minutes, and the system `boot-complete.target` (the check passed) within
-  20 minutes of its start, or the node reboots. Outside a trial boot every wait stays as it is
+  20 minutes of its start, or the node reboots (`JobTimeoutAction=`: the job's time counts from the
+  start of the boot, also while it waits for others, such as `multi-user.target`). Outside a trial boot every wait stays as it is
   (forever for the root's device and its creation, and the recovery key prompt).
 - A kernel panic reboots after 30 seconds (`panic=30`), and so does a hung kernel or service manager
   on a machine with a hardware watchdog (`RuntimeWatchdogSec=1min`, in the initrd too, which has the
