@@ -33,11 +33,14 @@ part of one build reports the same two values:
 
 | What | How | Shows |
 |---|---|---|
-| The CLI | `torngat --version`, or `torngat version` | `2026.1.0 (name)`, or a table |
+| The CLI | `torngat --version`, or `torngat version` | `2026.1.0 (unnamed)`, or a table |
 | The controller's API | `torngat version`, or `torngat api GET /v1/version` | `{"version": "2026.1.0", "name": "..."}` |
-| A node's daemon | `torngatd --version` on the node | `2026.1.0 (name)` |
+| A node's daemon | `torngatd --version` on the node | `2026.1.0 (unnamed)` |
 | A node's agent, as the controller knows it | `torngat node list` (`AGENT VERSION`), `torngat node get NAME` | the bare version |
-| A node's image | `hostnamectl`, or `/etc/os-release` on the node | `PRETTY_NAME="Torngat 2026.1.0 name (Debian ...)"`, and `TORNGAT_RELEASE_NAME=` |
+| A node's image | `hostnamectl`, or `/etc/os-release` on the node | `PRETTY_NAME="Torngat 2026.1.0 unnamed (Debian ...)"`, and `TORNGAT_RELEASE_NAME=` |
+
+The release name is 1 to 32 characters: letters, digits, `.`, `_` or `-`, the first a letter or a digit (no
+spaces). The build refuses any other, in the API crate and in the image build alike.
 
 The image's version is also in the name of its file, `torngat_<version>.raw`. A node whose agent version differs
 from the controller's has not been updated with it.

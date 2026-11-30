@@ -19,9 +19,9 @@ pub const LONG: &str = concat!(
     ")"
 );
 
-/// Body of `GET /v1/version`.
+/// Body of `GET /v1/version`. Unknown fields are accepted: a client must read the answer of a
+/// newer server.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct VersionInfo {
     pub version: String,
     pub name: String,
@@ -58,6 +58,19 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<VersionInfo>(v).unwrap(),
             VersionInfo::current()
+        );
+    }
+
+    #[test]
+    fn newer_servers_may_add_fields() {
+        let v = serde_json::json!({"version": "2030.2.1", "name": "x", "commit": "abc"});
+        let got = serde_json::from_value::<VersionInfo>(v).unwrap();
+        assert_eq!(
+            got,
+            VersionInfo {
+                version: "2030.2.1".into(),
+                name: "x".into()
+            }
         );
     }
 }
