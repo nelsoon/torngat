@@ -1,13 +1,22 @@
 #!/usr/bin/env bash
-# Table test for the signing key checks of image/build.sh (--check-keys: no mkosi, no root). Every key
-# is a throwaway one made in a temporary directory, and none is ever printed.
+# Table test for the signing key checks of image/build.sh (--check-keys: no mkosi, no root), and for
+# the full build's order (stub tools: nothing runs before the key checks passed). Every key is a
+# throwaway one made in a temporary directory, and none is ever printed.
 # Usage: scripts/test-image-keys.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
-build=$PWD/image/build.sh
+# Key directories are writable by their owner only, whatever the caller's umask (build.sh checks).
+umask 022
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 pass=0 fail=0 n=0
+# The cases run a copy of build.sh in a tree of its own, with its own pin file (and, for the build
+# order, a stub sysext/build.sh).
+tree=$tmp/tree
+build=$tree/image/build.sh pins=$tree/image/release/fingerprints
+mkdir -p "$tree/image/release" "$tree/image/sysext"
+cp Cargo.toml "$tree/"
+cp image/build.sh "$tree/image/"
 
 # pair DIR NAME SUBJECT [EXISTING-KEY]: DIR/NAME.{key,crt}; with EXISTING-KEY, a new certificate
 # for that key.
@@ -20,11 +29,23 @@ release() { pair "$1" signing "/CN=test release image signing" && pair "$1" pcr 
 devpair() { pair "$1" dev-signing "/OU=development/CN=test image" && pair "$1" dev-pcr "/OU=development/CN=test pcr"; }
 # new: a fresh directory for the next case, in $d.
 new() { n=$((n + 1)); d=$tmp/$n; mkdir "$d"; }
+fingerprint() { openssl x509 -in "$1" -outform DER 2>/dev/null | sha256sum | cut -d' ' -f1; }
+# pin_case: the pin file pins the case's release certificates (those that can be read), unless
+# own_pins is set (the case wrote its own).
+pin_case() {
+  local f h
+  [ -z "${own_pins:-}" ] || return 0
+  : >"$pins"
+  for f in signing pcr; do
+    if h=$(fingerprint "$d/$f.crt"); then echo "$h  $f.crt" >>"$pins"; fi
+  done
+}
 # check EXPECT(pass|fail) LABEL MESSAGE-PART [build.sh ARGS...]: also checks that a refused build
 # left the key directory as it was.
 check() {
   local want=$1 label=$2 part=$3 rc got err before
   shift 3
+  pin_case
   before=$(ls -A "$d" 2>&1 || true)
   err=$("$build" --check-keys --keys "$d" "$@" 2>&1 >/dev/null) && rc=0 || rc=$?
   case $rc in 0) got=pass ;; 1) got=fail ;; *) got="exit-$rc" ;; esac
@@ -124,9 +145,218 @@ check fail 'dev, release key with a development certificate' 'same key as' --dev
 new; devpair "$d"; pair "$d" other "/OU=development/CN=test other"; cp "$d/other.key" "$d/dev-pcr.key"
 check fail 'dev, PCR key that is not the certificate'"'"'s' 'is not the key of' --dev
 
+# Release certificate pins: these cases write the tree's pin file themselves (own_pins).
+pinline() { echo "$(fingerprint "$d/$1.crt")  $1.crt"; } # NAME
+new; release "$d"; { pinline signing; pinline pcr; } >"$pins"
+own_pins=1 check pass 'pins, both certificates pinned' ''
+new; release "$d"; pinline signing >"$pins"
+own_pins=1 check fail 'pins, PCR certificate not pinned' 'pcr.crt (SHA-256'
+new; release "$d"; : >"$pins"
+own_pins=1 check fail 'pins, empty pin file' 'no pinned release certificates'
+new; release "$d"; cp image/release/fingerprints "$pins"
+own_pins=1 check fail 'pins, comments only (the committed file'"'"'s form)' 'no pinned release certificates'
+new; release "$d"; rm "$pins"
+own_pins=1 check fail 'pins, no pin file' 'cannot read'
+new; mkdir "$d/other"; release "$d/other"; d=$d/other pinline signing >"$pins"; release "$d"; pinline pcr >>"$pins"
+own_pins=1 check fail 'pins, signing pin of another certificate' 'signing.crt (SHA-256'
+new; release "$d"; { pinline pcr | sed 's/pcr/signing/'; pinline signing | sed 's/signing/pcr/'; } >"$pins"
+own_pins=1 check fail 'pins, each certificate pinned under the other'"'"'s name' 'is not pinned'
+new; release "$d"; pin_case; pair "$d" signing "/CN=test release image signing" "$d/signing.key"
+own_pins=1 check fail 'pins, new certificate for the pinned signing key' 'signing.crt (SHA-256'
+new; release "$d"; { echo '# release pins'; echo; echo '   '; echo '  # indented'; pinline signing; printf '\t\n'; pinline pcr; } >"$pins"
+own_pins=1 check pass 'pins, comment and blank lines skipped' ''
+new; release "$d"; { pinline signing; printf '%s' "$(pinline pcr)"; } >"$pins"
+own_pins=1 check pass 'pins, last line without a newline' ''
+new; release "$d"; { pinline signing; pinline pcr; pinline signing; } >"$pins"
+own_pins=1 check fail 'pins, a name pinned twice' 'line 3: not'
+# malformed LABEL SED-EXPR: the PCR pin, then the signing pin changed by SED-EXPR (line 2).
+malformed() {
+  new; release "$d"; { pinline pcr; pinline signing | sed "$2"; } >"$pins"
+  own_pins=1 check fail "pins, malformed line: $1" 'line 2: not'
+}
+malformed 'one space' 's/  / /'
+malformed 'upper-case hex' 's/^[0-9a-f]*/\U&/'
+malformed 'colons (openssl -fingerprint form)' 's/^\(..\)\(..\)/\1:\2:/'
+malformed 'short hash' 's/^.//'
+malformed 'unknown name' 's/signing\.crt$/other.crt/'
+malformed 'path as name' 's/  /  keys\//'
+malformed 'binary-mode marker' 's/  / */'
+malformed 'trailing text' 's/$/ x/'
+malformed 'carriage return' 's/$/\r/'
+new; devpair "$d"; echo garbage >"$pins"
+own_pins=1 check pass 'dev, pin file not read' '' --dev
+new; release "$d"
+build=$PWD/image/build.sh own_pins=1 check fail 'pins, the repository'"'"'s pin file: throwaway certificates refused' 'pinned'
+
+# A certificate file is installed whole: it must be one PEM certificate (as openssl writes it), with
+# nothing else in the file but whitespace around it. The pin is taken of the first certificate only.
+new; release "$d"; pair "$d" other "/CN=test other"; cat "$d/other.crt" >>"$d/signing.crt"
+check fail 'release, a second certificate after the pinned one' 'one PEM certificate'
+new; release "$d"; echo 'trailing text' >>"$d/signing.crt"
+check fail 'release, text after the certificate' 'one PEM certificate'
+new; release "$d"; { echo 'leading text'; cat "$d/pcr.crt"; } >"$d/x" && mv "$d/x" "$d/pcr.crt"
+check fail 'release, text before the PCR certificate' 'one PEM certificate'
+new; release "$d"; printf '\0' >>"$d/signing.crt"
+check fail 'release, a NUL byte after the certificate' 'one PEM certificate'
+new; release "$d"; { printf '\n  \n'; cat "$d/signing.crt"; printf ' \n\n'; } >"$d/x" && mv "$d/x" "$d/signing.crt"
+check pass 'release, whitespace around the certificate' ''
+new; devpair "$d"; pair "$d" other "/OU=development/CN=test other"; cat "$d/other.crt" >>"$d/dev-pcr.crt"
+check fail 'dev, a second certificate in the PCR certificate file' 'one PEM certificate' --dev
+
+# The key directory: owned by root or the caller, writable by its owner only.
+new; release "$d"; chmod 775 "$d"
+check fail 'release, key directory writable by its group' 'writable by its owner only'
+new; release "$d"; chmod 757 "$d"
+check fail 'release, key directory writable by others' 'writable by its owner only'
+new; devpair "$d"; chmod 770 "$d"
+check fail 'dev, key directory writable by its group' 'writable by its owner only' --dev
+new; release "$d"; chmod 700 "$d"
+check pass 'release, key directory private to the caller' ''
+
 err=$("$build" --check-keys --keys 2>&1 >/dev/null) && got=pass || got=fail
 [[ $err == *'--keys needs a directory'* ]] || got="fail with: $err"
 report fail "$got" '--keys without a directory'
+
+# Build order: the full build (not --check-keys) of a copy of build.sh, in a tree with a stub
+# sysext/build.sh, and stub tools first on PATH. Every stub logs its call; none signs anything.
+stubs=$tmp/stubs calls=$tmp/calls
+# A logged call that is part of the key checks: id, reading a certificate or a key's public half,
+# the key files' owner and mode.
+key_check='^(id |openssl (x509|pkey) |stat -c %u %a )'
+# Found before the stubs are on PATH: the openssl and stat stubs run these.
+real_openssl=$(command -v openssl) real_stat=$(command -v stat)
+mkdir "$stubs"
+: >"$tmp/torngatd"
+cat >"$stubs/stub" <<'EOF'
+#!/usr/bin/env bash
+# Logs its call, then does the least the build needs to go on; the first check after mkosi (or, with
+# --zfs, reading the modules runuser did not build) fails.
+printf '%s\n' "${0##*/} $*" >>"$STUB_CALLS"
+case ${0##*/} in
+  id) echo 0 ;;
+  openssl) exec "$REAL_OPENSSL" "$@" ;;
+  # Owner and mode as build.sh reads them: from the table STUB_STATS ("PATH UID MODE" lines), else
+  # root's, 755 for a directory and 600 for a file.
+  stat)
+    [ "$1 $2" = '-c %u %a' ] || exec "$REAL_STAT" "$@"
+    shift 2
+    for f; do
+      s=$(awk -v f="$f" '$1 == f { print $2, $3 }' "$STUB_STATS")
+      [ -n "$s" ] || if [ -d "$f" ]; then s='0 755'; else s='0 600'; fi
+      echo "$s"
+    done ;;
+  build.sh) f=${0%/*}/platform.raw && : >"$f" && echo "$f" ;; # sysext/build.sh
+  cert-to-efi-sig-list | sign-efi-sig-list) : >"${!#}" ;;
+  # STUB_APPEND: a file that mkosi changes (as something running during the build could).
+  mkosi) [ -z "$STUB_APPEND" ] || echo >>"$STUB_APPEND" ;;
+  chown | runuser) ;;
+  *) exit 1 ;;
+esac
+EOF
+chmod +x "$stubs/stub"
+ln -s "$stubs/stub" "$tree/image/sysext/build.sh"
+for t in id openssl stat chown mkosi systemd-repart sbsign sbverify sign-efi-sig-list \
+  cert-to-efi-sig-list sfdisk jq mcopy objcopy runuser xz strip dpkg-query; do
+  ln -s stub "$stubs/$t"
+done
+# order EXPECT(refused|signed) LABEL [build.sh ARGS...]: refused means build.sh failed having run
+# nothing but the key checks (no key made either); signed means it went on to sign, and every key
+# check (a key's public half, a certificate's fingerprint, owners and modes) came before its first
+# other call but making a development pair (openssl req).
+# stats ("PATH UID MODE" lines) is what stat says of those paths; append, a file mkosi changes.
+order() {
+  local want=$1 label=$2 got rc first use last
+  shift 2
+  pin_case
+  : >"$calls"
+  printf '%s\n' "${stats:-}" >"$tmp/stats"
+  PATH=$stubs:$PATH STUB_CALLS=$calls REAL_OPENSSL=$real_openssl REAL_STAT=$real_stat \
+    STUB_STATS=$tmp/stats STUB_APPEND=${append:-} TMPDIR=$tmp SUDO_UID=65534 SUDO_GID=65534 SUDO_USER=nobody \
+    "$build" --torngatd "$tmp/torngatd" --keys "$d" "$@" >/dev/null 2>&1 && rc=0 || rc=$?
+  first=$(awk -v re="$key_check" '$0 !~ re { print NR; exit }' "$calls")
+  use=$(awk -v re="$key_check" '$0 !~ re && !/^openssl req / { print NR; exit }' "$calls")
+  last=$(awk '/^(openssl (pkey |x509 .*-outform DER)|stat -c %u %a )/ { n = NR } END { print n + 0 }' "$calls")
+  if [ -z "$first" ]; then
+    got=refused
+    [ "$rc" != 0 ] || got='exit 0 without signing'
+  elif [ -z "$use" ] || ((last == 0 || last > use)); then
+    got="$(sed -n "${use:-$first}p" "$calls" | cut -d' ' -f1-2) called before a key check"
+  elif grep -q '^sign-efi-sig-list ' "$calls" && grep -qE '^(mkosi|runuser) ' "$calls"; then
+    got=signed
+  else
+    got="ran $(awk -v re="$key_check" '$0 !~ re { print $1 }' "$calls" | paste -sd' '), then stopped"
+  fi
+  report "$want" "$got" "$label"
+}
+new; release "$d"
+order signed 'build order, release: key checks first, then signing'
+# checked_first PATTERN: how many logged calls match PATTERN before the first call that is not a
+# key check.
+checked_first() { awk -v re="$key_check" -v p="$1" '$0 !~ re { exit } $0 ~ p' "$calls" | wc -l; }
+ok 'build order, release: both certificates checked against the pins first' \
+  test "$(checked_first '^openssl x509 .*-outform DER')" = 2
+ok 'build order, release: goes on to the checks of the built image' grep -q '^sfdisk ' "$calls"
+new; release "$d"; : >"$pins"
+own_pins=1 order refused 'build order, release, nothing pinned: nothing run'
+new; release "$d"; pin_case; pair "$d" pcr "/CN=test release pcr" "$d/pcr.key"
+own_pins=1 order refused 'build order, release, new certificate for the pinned PCR key: nothing run'
+new; devpair "$d"
+order signed 'build order, dev: key checks first, then signing' --dev
+# A --dev build makes missing pairs: only in a key directory (or, if missing, the directory it would
+# be made in) owned by root or the caller and writable by its owner only, checked before.
+new
+stats="$d 1000 700" order refused 'build order, dev, no pairs, key directory of another user: nothing made' --dev
+ok 'build order, dev, key directory of another user: left empty' test -z "$(ls -A "$d")"
+new
+stats="$d 0 775" order refused 'build order, dev, no pairs, key directory writable by its group: nothing made' --dev
+ok 'build order, dev, key directory writable by its group: left empty' test -z "$(ls -A "$d")"
+new; rmdir "$d"
+stats="$tmp 1000 700" order refused 'build order, dev, no key directory, parent of another user: nothing made' --dev
+ok 'build order, dev, parent of another user: key directory not made' test ! -e "$d"
+new; rmdir "$d"
+stats="$tmp 65534 700" order signed 'build order, dev, no key directory, parent of the caller: pairs made, checked, then signing' --dev
+ok 'build order, dev, parent of the caller: pairs made' test -s "$d/dev-signing.key" -a -s "$d/dev-pcr.crt"
+new; rmdir "$d"
+order signed 'build order, dev, no key directory, parent of root: pairs made, checked, then signing' --dev
+new; release "$d"; pair "$d" other "/CN=test other"; cp "$d/other.key" "$d/signing.key"
+order refused 'build order, key that is not the certificate'"'"'s: nothing run'
+new; devpair "$d"; for f in signing pcr; do cp "$d/dev-$f.key" "$d/$f.key"; cp "$d/dev-$f.crt" "$d/$f.crt"; done
+order refused 'build order, development pairs at the release names: nothing run'
+new; release "$d"
+append=$d/signing.crt order signed 'build order, certificate changed during the build: signing went on'
+ok 'build order, certificate changed during the build: stopped before the checks of the built image' \
+  test "$(grep -c '^sfdisk ' "$calls")" = 0
+# The key directory (stat stub): root's or the caller's (SUDO_UID 65534), writable by its owner only.
+new; release "$d"
+stats="$d 0 775" order refused 'build order, key directory writable by its group: nothing run'
+new; release "$d"
+stats="$d 1000 700" order refused 'build order, key directory of another user: nothing run'
+new; release "$d"
+stats="$d 65534 700" order signed 'build order, key directory of the caller: key checks first, then signing'
+new; release "$d"
+stats="$d/signing.key 0 640
+$d/pcr.key 0 640" order refused 'build order, --zfs, keys root'"'"'s but not mode 600: nothing run' --zfs
+new; release "$d"
+stats="$d/signing.key 1000 600
+$d/pcr.key 1000 600" order refused 'build order, --zfs, keys mode 600 but not root'"'"'s: nothing run' --zfs
+# With --zfs, code built as the caller runs during the build: it may not write a certificate, the key
+# directory or any directory above it.
+new; release "$d"
+stats="$d/signing.crt 65534 644" order refused 'build order, --zfs, certificate of the caller: nothing run' --zfs
+new; release "$d"
+stats="$d/pcr.crt 0 664" order refused 'build order, --zfs, certificate writable by its group: nothing run' --zfs
+new; release "$d"
+stats="$d 65534 700" order refused 'build order, --zfs, key directory of the caller: nothing run' --zfs
+new; release "$d"
+stats="$tmp 65534 700" order refused 'build order, --zfs, directory above the keys of the caller: nothing run' --zfs
+new; release "$d"
+stats="/ 0 777" order refused 'build order, --zfs, / writable by others: nothing run' --zfs
+new; release "$d"
+order signed 'build order, --zfs, keys root'"'"'s with mode 600: key checks first, then signing' --zfs
+ok 'build order, --zfs: owners and modes checked before the first other call' \
+  test "$(checked_first '^stat -c %u %a ')" = 3
+ok 'build order, --zfs: certificates and every directory up to / checked first' \
+  test "$(checked_first "^stat -c %u %a $d/signing.crt $d/pcr.crt $d .* /\$")" = 1
 
 echo "image-keys: $pass passed, $fail failed"
 ((fail == 0))
