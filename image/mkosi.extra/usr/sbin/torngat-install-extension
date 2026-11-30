@@ -19,16 +19,15 @@ refresh() {
   systemctl restart systemd-sysext.service
 }
 
-policy=root=signed+absent:usr=signed+absent
-
 mkdir -p "$dir"
 cp -- "$1" "$tmp"
 sync "$tmp"
-# Refuse unsigned, unprotected or unreadable images before touching the live extension. This does
-# not check that the signing key is trusted: the merge does, and the rollback below covers it.
-if ! systemd-dissect --validate --image-policy="$policy" "$tmp" >/dev/null; then
+# Refuse, before touching the live extension, an image not signed with this image's certificate (the
+# kernel alone would take one signed by any certificate in the firmware's db) or whose data does not
+# match its signature. What the check does not cover (another OS version) the rollback below does.
+if ! /usr/lib/torngat/check-extensions "$tmp"; then
   rm -f "$tmp"
-  echo "torngat-install-extension: $1 is not a signed extension image" >&2
+  echo "torngat-install-extension: $1 is not an extension signed for this image" >&2
   exit 1
 fi
 rm -f "$prev"

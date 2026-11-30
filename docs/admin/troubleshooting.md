@@ -22,6 +22,10 @@
 | ... "a factory reset is requested" | | reboot first: it makes the root anew |
 | `torngat-enroll-secure-boot`: "no db entries" | the vendor keys were cleared too | restore the factory keys, then clear only the platform key |
 | ... "already set up" | enrolling would erase the node | reinstall it |
+| `torngat-install-extension`: "not signed by a certificate of this image" | the file is not the platform extension for this image: another key (release or development), or changed | get the extension of the same release as the image, and check its [checksum](changes.md#verify-a-download) |
+| `torngatd` missing after a boot; `journalctl -u systemd-sysext` says `check-extensions: ... refused` or `not signed` | a file was put in `/var/lib/extensions` (or another extensions directory) by hand | remove it, then `torngat-install-extension` the right extension |
+| `journalctl -u systemd-sysext`: "the kernel trusts the firmware's Secure Boot certificates on this boot" | expected on the first boot; later, someone or another system removed `MokIgnoreDB` | nothing: it is set again, extensions are checked anyway. At every boot: the firmware does not keep the variable |
+| ... "cannot set MokIgnoreDB" | the firmware refused the variable | firmware update; extensions are checked anyway |
 | `the TPM refused the node key` | TPM cleared or replaced | join again as the message says, under a new name. A controller: [restore](backup.md) a backup |
 | `node name is already in use` | the name was used before | another `--name` |
 | `platform.key` is missing, malformed, or not this cluster's | the file was lost, damaged or replaced | put the right file back: the volumes depend on it ([storage](storage.md#volume-keys)) |

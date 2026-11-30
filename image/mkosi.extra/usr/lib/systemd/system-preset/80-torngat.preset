@@ -1,5 +1,9 @@
 enable systemd-networkd.service
 enable systemd-resolved.service
 enable torngat-ssh-keygen.service
+# Extensions are merged by systemd-sysext.service only, after check-extensions: not by configuration
+# extensions over /etc, nor through systemd-sysext's own service socket.
+disable systemd-confext.service
+disable systemd-sysext.socket
 # The TPM policy will be a signed one for the UKI, not one predicted on the machine.
 disable systemd-pcrlock*

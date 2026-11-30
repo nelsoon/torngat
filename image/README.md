@@ -41,8 +41,7 @@ needs the release keys (see [Signing keys](#signing-keys)). It writes
 hash and the platform extension. The kernel inside the UKI is deliberately not signed with it: that
 kernel could be booted with any initrd and command line (`tools/ukify`). `build.sh` checks both.
 `keys/pcr.{key,crt}` (RSA 2048) sign the TPM policy that unlocks the root. The certificate is installed as `/usr/lib/verity.d/torngat.crt`; the host only merges extensions
-signed with it (unsigned or unprotected extensions are refused, see
-`mkosi.extra/usr/lib/systemd/system/systemd-sysext.service.d/`). Keep `image/keys/` out of version
+signed with that certificate itself (see [Extension trust](#extension-trust)). Keep `image/keys/` out of version
 control. `--keys DIR` takes the keys from another directory, with the same file names.
 
 Release and development keys are kept apart:
@@ -234,10 +233,38 @@ torngat-install-extension torngat-platform_<new>.raw
 
 It replaces `/var/lib/extensions/torngat-platform.raw`, re-merges the extensions and restarts
 `torngatd`. Running instances are separate processes and keep running while `torngatd` restarts.
-If the new image does not merge (for example, it is not signed with the image's key), the previous
-extension is put back. Do not copy files into `/var/lib/extensions` by hand: `systemd-sysext`
+An image not signed with this image's certificate is refused before anything changes; if the new
+image does not merge for another reason (another OS version, damaged), the previous extension is
+put back. Do not copy files into `/var/lib/extensions` by hand: `systemd-sysext`
 refuses the whole merge when any one image there is bad, which would leave the node without the
 platform until the file is removed.
+
+## Extension trust
+
+`systemd-sysext` alone merges an extension whose dm-verity root hash is signed by any key the kernel
+trusts, and Debian's kernel trusts every certificate in the firmware's Secure Boot `db` (and any
+certificate one of them issued), and failing that any certificate in `/etc/verity.d` or
+`/run/verity.d`. So before every merge, at boot and by `torngat-install-extension`,
+`/usr/lib/torngat/check-extensions` refuses (and nothing is merged) unless each extension is an image
+as `sysext/build.sh` makes it, whose root hash is signed by a certificate in `/usr/lib/verity.d`
+itself (no chain, nothing else trusted) and whose data matches that root hash. Directory extensions
+are refused; configuration extensions (`systemd-confext`) and `systemd-sysext`'s service socket are
+off.
+
+It also sets the EFI variable `MokIgnoreDB`, so that from the next boot on the kernel leaves `db` out
+of its keyrings and refuses such signatures itself. The firmware does not measure it (PCR 7 is
+unchanged). The kernel reads it at its start: on the first boot, and on the boot after someone
+removed it, the kernel still trusts `db`, the check alone decides, and a warning in
+`journalctl -u systemd-sysext` says so; the variable is set again. Without `db` the kernel also
+refuses modules signed with the image key, so an image built with `--zfs` removes the variable and
+the check always decides alone. Root can still merge anything by hand, or remove the variable: this
+keeps foreign extensions out of the boot and update paths, not out of root's hands.
+
+`image/test/extensions.sh IMAGE`, same environment as the [Secure Boot test](#secure-boot-test), tests
+it: foreign certificates in `db`, issued by an authority in `db`, in `/etc/verity.d` and in
+`/run/verity.d`, at boot and with `torngat-install-extension`, with and without the variable (with
+controls showing that `systemd-sysext` alone would take them), and a sealed root that unlocks either
+way. See `docs/SECURITY-NOTES.md` for its limits.
 
 ## Power-loss test
 
@@ -267,6 +294,6 @@ are created noDA; a lockout fails the test.
 ## Not done yet
 
 - Secure Boot key enrollment through a BMC.
-- The image certificate in the kernel's trusted keyring, so the kernel itself, not only
-  `systemd-sysext`, decides which signed extensions are trusted.
+- The image certificate as the kernel's only trust for extensions and modules (our own kernel
+  build): the kernel still trusts Debian's own keys, and with `--zfs` the firmware's `db`.
 - A/B updates of the image itself (systemd-sysupdate).
