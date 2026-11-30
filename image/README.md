@@ -62,11 +62,33 @@ Release and development keys are kept apart:
   another of the four in the same directory (a development key with a new, release-looking
   certificate, or one key for signing and PCR policy); certificates elsewhere are not seen. Keys
   with a passphrase are not supported.
+- Both refuse a certificate file that is not exactly one PEM certificate as `openssl` writes it
+  (whitespace around it is fine): the file is installed whole, so a second certificate or other
+  text in it would reach the image without being checked or pinned.
+- Both refuse a key directory not owned by root or by the user who runs the build (`SUDO_UID` under
+  sudo), or writable by anyone but its owner: the files are checked first and used by path later.
 
 `image/build.sh --check-keys [--dev] [--keys DIR]` does only this (creating development pairs as a
-`--dev` build would), pins included, without root or mkosi. A full build runs the same checks (and,
-with `--zfs`, that both key files are root's with mode 600) before it builds or signs anything.
-`scripts/test-image-keys.sh` tests both: `--check-keys`, and the full build with stub tools, where
+`--dev` build would), pins included, without root or mkosi. A full build runs the same checks
+before it builds or signs anything, and compares the keys and certificates again once the image is
+built (a file changed during the build stops it).
+
+With `--zfs`, ZFS is compiled by the user who ran `sudo`, and that code runs while the keys are in
+use. So the build also requires both key files to be root's with mode 600, and the certificates,
+the key directory and every directory above it up to `/` to be root's and writable by root only.
+`image/keys` in a checkout owned by a normal user is refused: keep the keys in a directory such as
+`/root/torngat-keys` and give it with `--keys` (a `--dev` build creates the pairs there the first
+time). To keep existing development keys (and not enroll new ones on lab machines), move them:
+
+```sh
+sudo install -d -m 700 /root/torngat-keys
+sudo mv image/keys/dev-signing.* image/keys/dev-pcr.* /root/torngat-keys/
+sudo chown root:root /root/torngat-keys/*
+sudo chmod 600 /root/torngat-keys/*.key
+sudo chmod 644 /root/torngat-keys/*.crt
+```
+
+`scripts/test-image-keys.sh` tests all this: `--check-keys`, and the full build with stub tools, where
 nothing may run before the checks passed. Pairs made
 before the mark existed are refused: the development ones (delete `dev-signing.*` and `dev-pcr.*`
 and build again), and the `signing.*` and `pcr.*` that a release build used to create by itself

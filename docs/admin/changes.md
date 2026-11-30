@@ -97,7 +97,7 @@ GitHub environment `release` already set up.
    ```
 
 2. The two pairs, with the key types and parameters of the development pairs (`make_pair` in
-   `image/build.sh`, lines 67 to 76, and its calls at lines 119 and 121: RSA 3072 for image signing, RSA 2048 for the
+   `image/build.sh`, and the two calls to it: RSA 3072 for image signing, RSA 2048 for the
    PCR policy, which every TPM supports; SHA-256; 3650 days). The subjects must not contain the
    word `development`, which a release build refuses:
 
@@ -126,6 +126,12 @@ GitHub environment `release` already set up.
    (cd "$repo" && image/build.sh --check-keys --keys "$dir")
    ```
 
+   The `cat … >>` (append) is for the first keys only, when the file has no pin yet. When you
+   replace a key, replace its role's line instead: the pin file holds exactly one line per
+   certificate (`signing.crt`, `pcr.crt`), and a second line for a role stops the build. Edit
+   `$repo/image/release/fingerprints` and put the new line from `fingerprints` in place of the old
+   one for that role.
+
    It must end with `keys are good`.
 
 5. The secrets, each base64-encoded on one line (GitHub hides a secret in the logs line by line)
@@ -142,13 +148,22 @@ GitHub environment `release` already set up.
 
 6. An encrypted offline backup of the four files, for example with `gpg --symmetric` to two
    offline media kept apart, with a strong passphrase (long and random, from a password
-   manager's generator or dice, never reused) stored apart from them:
+   manager's generator or dice, never reused) stored apart from them. `--no-symkey-cache` keeps
+   gpg-agent from remembering the passphrase, so each check below asks for it again:
 
    ```sh
-   tar -cf - signing.key signing.crt pcr.key pcr.crt | gpg --symmetric -o /media/BACKUP/release-keys.tar.gpg
+   tar -cf - signing.key signing.crt pcr.key pcr.crt |
+     gpg --symmetric --no-symkey-cache -o /media/BACKUP-A/release-keys.tar.gpg
+   cp /media/BACKUP-A/release-keys.tar.gpg /media/BACKUP-B/release-keys.tar.gpg
    ```
 
-   Check that it decrypts before going on.
+   Check that each copy decrypts, typing the passphrase each time (this lists the four names,
+   it writes nothing):
+
+   ```sh
+   gpg --no-symkey-cache --decrypt /media/BACKUP-A/release-keys.tar.gpg | tar -tf -
+   gpg --no-symkey-cache --decrypt /media/BACKUP-B/release-keys.tar.gpg | tar -tf -
+   ```
 
 7. Remove the directory: `cd / && rm -rf "$dir"`.
 
