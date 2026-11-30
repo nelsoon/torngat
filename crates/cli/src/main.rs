@@ -9,9 +9,15 @@ use std::process::ExitCode;
 
 use std::fmt::Write as _;
 
+use std::net::Ipv4Addr;
+
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde_json::{Value, json};
 use torngat_api::compute::{BootDisk, DiskRef, ImageRef, InstanceSpec, PowerState};
+use torngat_api::image::{Checksum, ImageSource, ImageSpec};
+use torngat_api::network::{
+    Cidr, HostNetworkSpec, IpPool, NetworkSpec, PoolScope, ProviderNetworkSpec, TrafficRole,
+};
 use torngat_api::{Name, NameError};
 
 use http::{ApiError, Client};
@@ -44,7 +50,7 @@ struct Cli {
         default_value = "/var/lib/torngat/admin-token"
     )]
     token_file: PathBuf,
-    /// Project for volumes and instances, as ORG/PROJECT.
+    /// Project for volumes, instances, images and networks of a project, as ORG/PROJECT.
     #[arg(long, global = true, env = "TORNGAT_PROJECT")]
     project: Option<String>,
     /// Output format (default: a table for lists, JSON for get).
@@ -77,6 +83,10 @@ enum Command {
     /// Instances (needs --project)
     #[command(subcommand)]
     Instance(InstanceCmd),
+    /// Images (the project's, or the platform's with --platform)
+    Image(ImageArgs),
+    /// Networks (the project's, or host or provider networks with --kind)
+    Network(NetworkArgs),
     /// A raw API call: prints the answer
     Api {
         /// GET, POST, PATCH, PUT or DELETE
@@ -99,6 +109,7 @@ struct NameArg {
 #[derive(Subcommand, Debug)]
 enum Crud {
     List,
+    #[command(visible_alias = "show")]
     Get(NameArg),
     Delete(NameArg),
 }
@@ -211,6 +222,290 @@ struct InstanceCreate {
     stopped: bool,
 }
 
+#[derive(Args, Debug)]
+struct ImageArgs {
+    /// The platform's images, not the project's (which need --project)
+    #[arg(long, global = true)]
+    platform: bool,
+    #[command(subcommand)]
+    cmd: ImageCmd,
+}
+
+#[derive(Subcommand, Debug)]
+enum ImageCmd {
+    #[command(flatten)]
+    Crud(Crud),
+    /// Import an image from an https URL
+    #[command(alias = "create")]
+    Import(ImageImport),
+}
+
+#[derive(Args, Debug)]
+struct ImageImport {
+    #[arg(value_parser = parse_name)]
+    name: Name,
+    /// https:// URL of the file
+    #[arg(long)]
+    url: String,
+    /// Expected SHA-256 of the file, lowercase hex
+    #[arg(long, conflicts_with = "sha512", required_unless_present = "sha512")]
+    sha256: Option<String>,
+    /// Expected SHA-512 of the file, lowercase hex
+    #[arg(long)]
+    sha512: Option<String>,
+    /// Volume type that keeps the image
+    #[arg(long = "type", value_parser = parse_name)]
+    volume_type: Name,
+    #[arg(long)]
+    description: Option<String>,
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+enum NetKind {
+    /// A network of the project (needs --project)
+    Project,
+    /// What a node's uplink carries
+    Host,
+    /// A network outside the platform that instances can be on
+    Provider,
+}
+
+#[derive(Args, Debug)]
+struct NetworkArgs {
+    /// Which networks
+    #[arg(long, global = true, value_enum, default_value = "project")]
+    kind: NetKind,
+    #[command(subcommand)]
+    cmd: NetworkCmd,
+}
+
+#[derive(Subcommand, Debug)]
+enum NetworkCmd {
+    #[command(flatten)]
+    Crud(Crud),
+    /// Create a network; the options that apply depend on --kind
+    Create(Box<NetworkCreate>),
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug)]
+enum Role {
+    Platform,
+    Storage,
+    Provider,
+    Tenant,
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug)]
+enum PoolKind {
+    External,
+    Internal,
+}
+
+/// Options of every kind of network. Each kind takes some; `NetworkCreate::body` refuses the others.
+#[derive(Args, Debug)]
+struct NetworkCreate {
+    #[arg(value_parser = parse_name)]
+    name: Name,
+    /// host: node that has the uplink
+    #[arg(long, value_parser = parse_name)]
+    node: Option<Name>,
+    /// host: NIC or bond on the node
+    #[arg(long)]
+    uplink: Option<String>,
+    /// host, provider: VLAN id (untagged without)
+    #[arg(long)]
+    vlan: Option<u16>,
+    /// host: MTU (default 1500)
+    #[arg(long)]
+    mtu: Option<u32>,
+    /// host: what the uplink carries (repeatable)
+    #[arg(long = "role", value_enum)]
+    roles: Vec<Role>,
+    /// host (provider role), provider: physical network
+    #[arg(long, value_parser = parse_name)]
+    physnet: Option<Name>,
+    /// provider, project (private): addresses, a.b.c.d/n
+    #[arg(long, value_parser = parse_cidr)]
+    cidr: Option<Cidr>,
+    /// provider: gateway, inside the CIDR
+    #[arg(long)]
+    gateway: Option<Ipv4Addr>,
+    /// provider: first address given to instances
+    #[arg(long)]
+    first: Option<Ipv4Addr>,
+    /// provider: last address given to instances
+    #[arg(long)]
+    last: Option<Ipv4Addr>,
+    /// provider: whether the addresses reach outside your networks
+    #[arg(long, value_enum)]
+    pool_scope: Option<PoolKind>,
+    /// provider: projects may put instances on it
+    #[arg(long)]
+    tenants: bool,
+    /// provider: private networks go out by it
+    #[arg(long)]
+    egress: bool,
+    /// provider: name server for DHCP (repeatable, at most 3)
+    #[arg(long = "dns")]
+    dns: Vec<Ipv4Addr>,
+    /// project: use this provider network instead of private addresses
+    #[arg(long, value_parser = parse_name)]
+    provider_network: Option<Name>,
+}
+
+const DEFAULT_MTU: u32 = 1500;
+
+impl NetworkCreate {
+    /// The options that were given, by flag.
+    fn given(&self) -> impl Iterator<Item = &'static str> {
+        [
+            ("--node", self.node.is_some()),
+            ("--uplink", self.uplink.is_some()),
+            ("--vlan", self.vlan.is_some()),
+            ("--mtu", self.mtu.is_some()),
+            ("--role", !self.roles.is_empty()),
+            ("--physnet", self.physnet.is_some()),
+            ("--cidr", self.cidr.is_some()),
+            ("--gateway", self.gateway.is_some()),
+            ("--first", self.first.is_some()),
+            ("--last", self.last.is_some()),
+            ("--pool-scope", self.pool_scope.is_some()),
+            ("--tenants", self.tenants),
+            ("--egress", self.egress),
+            ("--dns", !self.dns.is_empty()),
+            ("--provider-network", self.provider_network.is_some()),
+        ]
+        .into_iter()
+        .filter_map(|(flag, set)| set.then_some(flag))
+    }
+
+    /// The request body for a network of `kind`, checked as the API checks it.
+    fn body(&self, kind: NetKind) -> Result<Value, String> {
+        let (allowed, what): (&[&str], _) = match kind {
+            NetKind::Host => (
+                &[
+                    "--node",
+                    "--uplink",
+                    "--vlan",
+                    "--mtu",
+                    "--role",
+                    "--physnet",
+                ],
+                "a host network",
+            ),
+            NetKind::Provider => (
+                &[
+                    "--physnet",
+                    "--vlan",
+                    "--cidr",
+                    "--gateway",
+                    "--first",
+                    "--last",
+                    "--pool-scope",
+                    "--tenants",
+                    "--egress",
+                    "--dns",
+                ],
+                "a provider network",
+            ),
+            NetKind::Project => (&["--cidr", "--provider-network"], "a network of a project"),
+        };
+        if let Some(flag) = self.given().find(|f| !allowed.contains(f)) {
+            return Err(format!("{flag} does not apply to {what}"));
+        }
+        let spec = match kind {
+            NetKind::Host => self.host_spec()?,
+            NetKind::Provider => self.provider_spec()?,
+            NetKind::Project => self.project_spec()?,
+        };
+        Ok(json!({"spec": spec}))
+    }
+
+    fn host_spec(&self) -> Result<Value, String> {
+        let spec = HostNetworkSpec {
+            node: need(&self.node, "--node")?,
+            uplink: need(&self.uplink, "--uplink")?,
+            vlan: self.vlan,
+            mtu: self.mtu.unwrap_or(DEFAULT_MTU),
+            roles: self
+                .roles
+                .iter()
+                .map(|r| match r {
+                    Role::Platform => TrafficRole::Platform,
+                    Role::Storage => TrafficRole::Storage,
+                    Role::Provider => TrafficRole::Provider,
+                    Role::Tenant => TrafficRole::Tenant,
+                })
+                .collect(),
+            physnet: self.physnet.clone(),
+        };
+        spec.validate().map_err(|e| e.to_string())?;
+        serde_json::to_value(&spec).map_err(|e| e.to_string())
+    }
+
+    fn provider_spec(&self) -> Result<Value, String> {
+        let spec = ProviderNetworkSpec {
+            physnet: need(&self.physnet, "--physnet")?,
+            vlan: self.vlan,
+            pool: IpPool {
+                scope: match need(&self.pool_scope, "--pool-scope")? {
+                    PoolKind::External => PoolScope::External,
+                    PoolKind::Internal => PoolScope::Internal,
+                },
+                cidr: need(&self.cidr, "--cidr")?,
+                gateway: need(&self.gateway, "--gateway")?,
+                first: need(&self.first, "--first")?,
+                last: need(&self.last, "--last")?,
+            },
+            tenants: self.tenants,
+            egress: self.egress,
+            dns: self.dns.clone(),
+        };
+        spec.validate().map_err(|e| e.to_string())?;
+        serde_json::to_value(&spec).map_err(|e| e.to_string())
+    }
+
+    fn project_spec(&self) -> Result<Value, String> {
+        let spec = match (self.cidr, &self.provider_network) {
+            (Some(cidr), None) => NetworkSpec::Private { cidr },
+            (None, Some(network)) => NetworkSpec::Provider {
+                network: network.clone(),
+            },
+            _ => return Err("give --cidr (a private network) or --provider-network".into()),
+        };
+        spec.validate().map_err(|e| e.to_string())?;
+        serde_json::to_value(&spec).map_err(|e| e.to_string())
+    }
+}
+
+fn need<T: Clone>(v: &Option<T>, flag: &str) -> Result<T, String> {
+    v.clone().ok_or_else(|| format!("{flag} is required"))
+}
+
+fn parse_cidr(s: &str) -> Result<Cidr, String> {
+    Cidr::parse(s).map_err(|e| e.to_string())
+}
+
+/// The body of an image import, checked as the API checks it.
+fn image_body(a: &ImageImport) -> Result<Value, String> {
+    let checksum = match (&a.sha256, &a.sha512) {
+        (Some(h), None) => Checksum::Sha256(h.clone()),
+        (None, Some(h)) => Checksum::Sha512(h.clone()),
+        _ => return Err("give --sha256 or --sha512".into()),
+    };
+    let spec = ImageSpec {
+        source: ImageSource {
+            url: Some(a.url.clone()),
+            checksum,
+        },
+        volume_type: a.volume_type.clone(),
+        description: a.description.clone().unwrap_or_default(),
+    };
+    spec.validate().map_err(|e| e.to_string())?;
+    let spec = serde_json::to_value(&spec).map_err(|e| e.to_string())?;
+    Ok(json!({"spec": spec}))
+}
+
 fn parse_name(s: &str) -> Result<Name, NameError> {
     Name::new(s)
 }
@@ -264,6 +559,35 @@ const INSTANCE: Kind = Kind {
     id_param: "instance_id",
     project: true,
     columns: &output::INSTANCES,
+};
+
+const PLATFORM_IMAGE: Kind = Kind {
+    collection: "images",
+    id_param: "image_id",
+    project: false,
+    columns: &output::IMAGES,
+};
+const IMAGE: Kind = Kind {
+    project: true,
+    ..PLATFORM_IMAGE
+};
+const HOST_NETWORK: Kind = Kind {
+    collection: "hostNetworks",
+    id_param: "host_network_id",
+    project: false,
+    columns: &output::HOST_NETWORKS,
+};
+const PROVIDER_NETWORK: Kind = Kind {
+    collection: "providerNetworks",
+    id_param: "provider_network_id",
+    project: false,
+    columns: &output::PROVIDER_NETWORKS,
+};
+const NETWORK: Kind = Kind {
+    collection: "networks",
+    id_param: "network_id",
+    project: true,
+    columns: &output::NETWORKS,
 };
 
 impl Kind {
@@ -539,6 +863,24 @@ async fn run(cli: &Cli) -> Result<(), String> {
             print(&output::sanitize(&c.request("GET", &path, None).await?));
             Ok(())
         }
+        Command::Image(ImageArgs { platform, cmd }) => {
+            let kind = if *platform { &PLATFORM_IMAGE } else { &IMAGE };
+            match cmd {
+                ImageCmd::Crud(k) => crud(c, kind, cli, k).await,
+                ImageCmd::Import(a) => create(c, kind, cli, &a.name, image_body(a)?).await,
+            }
+        }
+        Command::Network(NetworkArgs { kind, cmd }) => {
+            let k = match kind {
+                NetKind::Host => &HOST_NETWORK,
+                NetKind::Provider => &PROVIDER_NETWORK,
+                NetKind::Project => &NETWORK,
+            };
+            match cmd {
+                NetworkCmd::Crud(op) => crud(c, k, cli, op).await,
+                NetworkCmd::Create(a) => create(c, k, cli, &a.name, a.body(*kind)?).await,
+            }
+        }
         Command::Api { method, path, data } => {
             if !path.starts_with('/') {
                 return Err("the path must start with /".into());
@@ -750,6 +1092,281 @@ mod tests {
                 "power_state": "stopped", "future": [1]}})
         );
         assert!(update_body(&json!({"spec": {}}), |_| {}).is_err());
+    }
+
+    fn parsed(argv: &[&str]) -> Command {
+        let mut v = vec!["torngat"];
+        v.extend_from_slice(argv);
+        Cli::try_parse_from(v).unwrap().command
+    }
+
+    fn net_create(argv: &[&str]) -> (NetKind, Box<NetworkCreate>) {
+        let mut v = vec!["network"];
+        v.extend_from_slice(argv);
+        match parsed(&v) {
+            Command::Network(NetworkArgs {
+                kind,
+                cmd: NetworkCmd::Create(a),
+            }) => (kind, a),
+            _ => panic!("not a network create"),
+        }
+    }
+
+    fn net_body(argv: &[&str]) -> Result<Value, String> {
+        let (kind, a) = net_create(argv);
+        a.body(kind)
+    }
+
+    #[test]
+    fn image_commands() {
+        let hex = "ab".repeat(32);
+        let import = |extra: &[&str]| {
+            let mut v = vec![
+                "torngat",
+                "image",
+                "import",
+                "debian",
+                "--url",
+                "https://cloud.example/d.qcow2",
+                "--type",
+                "fast",
+            ];
+            v.extend_from_slice(extra);
+            Cli::try_parse_from(v)
+        };
+        // A checksum is required, and only one.
+        assert!(import(&[]).is_err());
+        assert!(import(&["--sha256", &hex, "--sha512", &hex]).is_err());
+        let Command::Image(ImageArgs {
+            platform,
+            cmd: ImageCmd::Import(a),
+        }) = import(&["--sha256", &hex, "--description", "Debian 13", "--platform"])
+            .unwrap()
+            .command
+        else {
+            panic!("not an import");
+        };
+        assert!(platform);
+        assert_eq!(
+            image_body(&a).unwrap(),
+            json!({"spec": {"source": {"url": "https://cloud.example/d.qcow2",
+                "checksum": {"sha256": hex}}, "volume_type": "fast",
+                "description": "Debian 13"}})
+        );
+        // The API's checks, before the request.
+        let mut bad = a;
+        bad.url = "http://cloud.example/d".into();
+        assert!(image_body(&bad).unwrap_err().contains("https"));
+        bad.url = "https://cloud.example/d".into();
+        bad.sha256 = Some("ABC".into());
+        assert!(image_body(&bad).unwrap_err().contains("checksum"));
+        // `create` and `show` are other names for `import` and `get`.
+        assert!(matches!(
+            parsed(&["image", "show", "debian"]),
+            Command::Image(ImageArgs {
+                cmd: ImageCmd::Crud(Crud::Get(_)),
+                ..
+            })
+        ));
+        assert!(
+            Cli::try_parse_from([
+                "torngat",
+                "image",
+                "create",
+                "d",
+                "--url",
+                "https://h/x",
+                "--sha512",
+                "ab",
+                "--type",
+                "fast"
+            ])
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn image_and_network_paths() {
+        assert_eq!(
+            IMAGE.item_path(Some("a/b"), &n("d")).unwrap(),
+            "/v1/orgs/a/projects/b/images/d"
+        );
+        assert!(IMAGE.collection_path(None).is_err());
+        assert_eq!(
+            PLATFORM_IMAGE.collection_path(None).unwrap(),
+            "/v1/platform/images"
+        );
+        assert_eq!(
+            HOST_NETWORK.item_path(None, &n("h")).unwrap(),
+            "/v1/platform/hostNetworks/h"
+        );
+        assert_eq!(
+            PROVIDER_NETWORK.collection_path(None).unwrap(),
+            "/v1/platform/providerNetworks"
+        );
+        assert_eq!(
+            NETWORK.collection_path(Some("a/b")).unwrap(),
+            "/v1/orgs/a/projects/b/networks"
+        );
+        assert!(NETWORK.collection_path(None).is_err());
+    }
+
+    #[test]
+    fn host_network_bodies() {
+        let body = net_body(&[
+            "--kind",
+            "host",
+            "create",
+            "n1-provider",
+            "--node",
+            "n1",
+            "--uplink",
+            "eno2",
+            "--vlan",
+            "100",
+            "--role",
+            "provider",
+            "--role",
+            "tenant",
+            "--physnet",
+            "physnet1",
+        ])
+        .unwrap();
+        assert_eq!(
+            body,
+            json!({"spec": {"node": "n1", "uplink": "eno2", "vlan": 100, "mtu": 1500,
+                "roles": ["provider", "tenant"], "physnet": "physnet1"}})
+        );
+        // Needed options, the API's checks, and options of other kinds.
+        let with = |extra: &[&str]| {
+            let mut v = vec!["--kind", "host", "create", "h"];
+            v.extend_from_slice(extra);
+            net_body(&v)
+        };
+        let err = |extra: &[&str], what: &str| {
+            let e = with(extra).unwrap_err();
+            assert!(e.contains(what), "{e}");
+        };
+        err(&["--uplink", "e", "--role", "platform"], "--node");
+        err(&["--node", "n1", "--role", "platform"], "--uplink");
+        err(&["--node", "n1", "--uplink", "e"], "role");
+        err(
+            &["--node", "n1", "--uplink", "e", "--role", "provider"],
+            "physnet",
+        );
+        err(
+            &[
+                "--node",
+                "n1",
+                "--uplink",
+                "e",
+                "--role",
+                "platform",
+                "--cidr",
+                "192.0.2.0/24",
+            ],
+            "--cidr does not apply to a host network",
+        );
+    }
+
+    #[test]
+    fn provider_network_bodies() {
+        let all = [
+            "--kind",
+            "provider",
+            "create",
+            "public",
+            "--physnet",
+            "physnet1",
+            "--vlan",
+            "200",
+            "--cidr",
+            "203.0.113.0/24",
+            "--gateway",
+            "203.0.113.1",
+            "--first",
+            "203.0.113.10",
+            "--last",
+            "203.0.113.200",
+            "--pool-scope",
+            "external",
+            "--tenants",
+            "--egress",
+            "--dns",
+            "203.0.113.53",
+        ];
+        assert_eq!(
+            net_body(&all).unwrap(),
+            json!({"spec": {"physnet": "physnet1", "vlan": 200,
+                "pool": {"scope": "external", "cidr": "203.0.113.0/24", "gateway": "203.0.113.1",
+                    "first": "203.0.113.10", "last": "203.0.113.200"},
+                "tenants": true, "egress": true, "dns": ["203.0.113.53"]}})
+        );
+        // Each required option, left out.
+        for flag in [
+            "--physnet",
+            "--cidr",
+            "--gateway",
+            "--first",
+            "--last",
+            "--pool-scope",
+        ] {
+            let at = all.iter().position(|a| *a == flag).unwrap();
+            let v: Vec<&str> = all[..at].iter().chain(&all[at + 2..]).copied().collect();
+            assert!(net_body(&v).unwrap_err().contains(flag), "{flag}");
+        }
+        // The gateway must be inside the addresses.
+        let mut v = all.to_vec();
+        let at = v.iter().position(|a| *a == "203.0.113.1").unwrap();
+        v[at] = "198.51.100.1";
+        assert!(net_body(&v).is_err());
+        let mut v = all.to_vec();
+        v.extend(["--node", "n1"]);
+        assert!(net_body(&v).unwrap_err().contains("--node does not apply"));
+        // Not a CIDR (host bits): refused by the command line itself.
+        assert!(
+            Cli::try_parse_from([
+                "torngat",
+                "network",
+                "create",
+                "x",
+                "--cidr",
+                "192.0.2.1/24"
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn project_network_bodies() {
+        assert_eq!(
+            net_body(&["create", "lan", "--cidr", "192.0.2.0/24"]).unwrap(),
+            json!({"spec": {"private": {"cidr": "192.0.2.0/24"}}})
+        );
+        assert_eq!(
+            net_body(&["create", "wan", "--provider-network", "public"]).unwrap(),
+            json!({"spec": {"provider": {"network": "public"}}})
+        );
+        assert!(net_body(&["create", "x"]).is_err());
+        assert!(
+            net_body(&[
+                "create",
+                "x",
+                "--cidr",
+                "192.0.2.0/24",
+                "--provider-network",
+                "p"
+            ])
+            .is_err()
+        );
+        // /30 is too small; loopback is reserved.
+        assert!(net_body(&["create", "x", "--cidr", "192.0.2.0/30"]).is_err());
+        assert!(net_body(&["create", "x", "--cidr", "127.0.0.0/24"]).is_err());
+        let e = net_body(&["create", "x", "--cidr", "192.0.2.0/24", "--egress"]).unwrap_err();
+        assert!(
+            e.contains("--egress does not apply to a network of a project"),
+            "{e}"
+        );
     }
 
     #[test]

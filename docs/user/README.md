@@ -183,6 +183,10 @@ POST /v1/orgs/acme/projects/web/images?image_id=debian-13
 - The image's volumes are listed with the project's volumes, with `status.owner.image`. They cannot be changed, deleted or
   used in `disks`: deleting the image deletes them.
 - The operator publishes platform images (`/v1/platform/images`) for every project.
+- With the [command-line client](../admin/cli.md#images):
+  `torngat --project acme/web image import debian-13 --url https://cloud.example/debian-13-genericcloud-amd64.qcow2 --sha512 <128 hex digits> --type fast`,
+  then `image list`, `image show debian-13` and `image delete debian-13`. `--platform` instead of `--project` is for the
+  platform's images. Images that are uploaded, not downloaded, are not in the client yet.
 - Without `source.url`, the image is uploaded instead, in parts (resumable):
 
   ```
@@ -214,6 +218,9 @@ POST /v1/orgs/acme/projects/web/networks?network_id=wan
   network the NAT may go out by (they would be out of reach).
 - A **provider** network gives the instance an address of a network outside the platform, chosen by the operator
   (`GET /v1/platform/providerNetworks` lists them). **Nothing filters what comes in**: the guest's own firewall must.
+- With the [command-line client](../admin/cli.md#networks):
+  `torngat --project acme/web network create lan --cidr 10.0.0.0/24`, or
+  `network create wan --provider-network public`, then `network list`, `network show lan` and `network delete lan`.
 - An instance's `spec.interfaces: [{"network": "lan"}, ...]` (at most 8, each on a different network) gives it an
   interface on each, in order. `status.interfaces` shows the MAC and address each got. Interfaces change only while the
   instance is stopped.

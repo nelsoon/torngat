@@ -1,7 +1,7 @@
 # The command-line client
 
-`torngat` is a small client for the API. It does the main operations on nodes, pools, volume types, volumes
-and instances. Anything else is one `torngat api` call away.
+`torngat` is a small client for the API. It does the main operations on nodes, pools, volume types, volumes,
+instances, images and networks. Anything else is one `torngat api` call away.
 
 ## Install
 
@@ -26,8 +26,8 @@ ssh -N -L 8080:127.0.0.1:8080 root@<controller>
 - `--token-file PATH` (`TORNGAT_TOKEN_FILE`): default `/var/lib/torngat/admin-token`, which only root can read. Copy the
   token to a file of your own (mode 0600) to run as another user. The token is never taken on the command line,
   and never printed.
-- `--project ORG/PROJECT` (`TORNGAT_PROJECT`): for volumes and instances.
-- `-o table|json`: lists are tables by default. `get` always prints JSON. With `-o json`, a list is a JSON array.
+- `--project ORG/PROJECT` (`TORNGAT_PROJECT`): for volumes, instances, and the images and networks of a project.
+- `-o table|json`: lists are tables by default. `get` (also `show`) always prints JSON. With `-o json`, a list is a JSON array.
 
 Errors go to standard error as `error: <status>: <message>`, with exit code 1. Failures with no HTTP status (the API is
 not reachable, the answer is not JSON, a timeout) also print `error: ...` and exit with 1. A wrong command line
@@ -90,6 +90,59 @@ torngat instance delete vm-1
   changed it in between, they try again, up to 3 more times.
 - `console` prints the end of the serial console log. Control characters are shown as `^X`, so that a guest cannot
   drive your terminal.
+
+## Images
+
+```sh
+torngat image --platform import debian-13 --url https://cloud.example/debian-13-genericcloud-amd64.qcow2 \
+  --sha512 <128 hex digits> --type fast --description "Debian 13"
+torngat image --platform list
+torngat image --platform show debian-13
+torngat image --platform delete debian-13
+
+torngat --project acme/web image import mine --url https://cloud.example/mine.raw --sha256 <64 hex digits> --type fast
+torngat --project acme/web image list
+```
+
+- `image` works on the images of the project (`--project`), or on the platform's with `--platform`. With `--platform` the project (the flag or `TORNGAT_PROJECT`) is not used.
+- `import` (also `create`) takes the `https://` URL, the checksum (`--sha256` or `--sha512`, lowercase hex) and the
+  volume type that keeps the image. The command checks them as the API does before it sends anything.
+- `list` shows the phase (`pending`, `importing`, `ready`, `failed`, `deleting`), the format and the size of the disk.
+  `show` prints the whole image, including `status.message`.
+- An image without a URL is uploaded in parts through the API (see the [user guide](../user/README.md#images)); the
+  client does not do that yet.
+
+See [storage](storage.md#images).
+
+## Networks
+
+`network` works on the networks of the project (`--project`) by default. `--kind host` and `--kind provider` work on
+the platform's host networks and provider networks. With either, the project (the flag or `TORNGAT_PROJECT`) is not used.
+
+```sh
+torngat network --kind host create n1-provider --node n1 --uplink eno2 --vlan 100 \
+  --role provider --physnet physnet1
+torngat network --kind provider create public --physnet physnet1 --vlan 200 \
+  --cidr 203.0.113.0/24 --gateway 203.0.113.1 --first 203.0.113.10 --last 203.0.113.200 \
+  --pool-scope external --tenants --egress --dns 203.0.113.53
+torngat network --kind provider list
+
+torngat --project acme/web network create lan --cidr 192.0.2.0/24
+torngat --project acme/web network create wan --provider-network public
+torngat --project acme/web network list
+torngat --project acme/web network show lan
+torngat --project acme/web network delete lan
+```
+
+- Host network: `--node`, `--uplink` and at least one `--role` (`platform`, `storage`, `provider`, `tenant`; repeatable)
+  are needed; `--vlan`, `--mtu` (default 1500) and `--physnet` (for the provider role, and only then) are optional.
+- Provider network: `--physnet`, `--cidr`, `--gateway`, `--first`, `--last` and `--pool-scope` (`external` or
+  `internal`) are needed; `--vlan`, `--tenants`, `--egress` and `--dns` (up to 3, repeatable) are optional.
+- Network of a project: `--cidr` for a private network, or `--provider-network` for one that is open to projects.
+- An option that does not belong to the kind is refused, and the specs are checked as the API checks them.
+  Changing a network is not in the client: a `PATCH` through `torngat api` (see below).
+
+See [networks](networks.md) for what each kind means.
 
 ## Anything else
 
