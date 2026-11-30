@@ -46,7 +46,8 @@ attach_host_image() {
 # debian_setting NAME: NAME's value in scripts/release/debian.env (read, never sourced), checked.
 debian_setting() {
   local file=$repo/scripts/release/debian.env v LC_ALL=C
-  v=$(sed -n "s/^$1=//p" "$file") && [ "$(wc -l <<<"$v")" = 1 ] || die "$file must set $1 once"
+  [ "$(grep -c "^$1=" "$file")" = 1 ] || die "$file must set $1 once"
+  v=$(sed -n "s/^$1=//p" "$file")
   case $1 in
     DEBIAN_IMAGE) [[ $v =~ ^debian:trixie@sha256:[0-9a-f]{64}$ ]] ;;
     DEBIAN_SNAPSHOT) [[ $v =~ ^[0-9]{8}T[0-9]{6}Z$ ]] ;;
