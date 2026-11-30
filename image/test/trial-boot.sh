@@ -23,6 +23,13 @@
 #    normal boot: a TPM refusal asks for the recovery key.
 # 8. A machine without a TPM: the root opened with its key file passes the boot check, and a failed
 #    check falls back.
+# 9. A trial boot that waits forever, in the system (a mount whose device never comes) or in the
+#    initrd (no device ever comes), reboots after its bound (20 and 15 minutes) into the previous UKI.
+# 10. A trial boot whose image cannot be marked good (the ESP read-only) says so on the console and
+#    keeps running; the next boot is the previous UKI.
+# 11. Two disks: /efi is the boot partition booted from, not another one; a copy of the image attached
+#    later (same partition UUIDs) makes the mount of /efi refused.
+# About 90 minutes.
 # Outside a trial boot a TPM refusal still asks for the recovery key: sealed-root.sh.
 #
 # Run it as a normal user. Needs what sealed-root.sh needs. Environment: see there (KEYS too), and an
@@ -73,6 +80,12 @@ make_uki good "$keys/dev-pcr.key"
 openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$work/other-pcr.key" 2>/dev/null
 make_uki other-pcr "$work/other-pcr.key"
 make_uki check-fails "$keys/dev-pcr.key" torngat.test.boot-check=fail
+# Waits forever for a device that never comes: a mount in the system; in the initrd, any device
+# (udev never looks at the disks).
+make_uki hang-system "$keys/dev-pcr.key" \
+  systemd.mount-extra=/dev/disk/by-partlabel/torngat-test-none:/mnt/torngat-test:ext4:x-systemd.device-timeout=infinity
+make_uki hang-initrd "$keys/dev-pcr.key" \
+  'rd.systemd.mask=systemd-udev-trigger.service rd.systemd.default_device_timeout_sec=infinity'
 
 # On the disk of the machine started last ($dir).
 disk() { esp_of "$dir/disk.raw"; }
@@ -85,8 +98,9 @@ no_prompt() { # WHAT
 trial() { guest 'grep -o "torngat\.test\.trial=[a-z-]*" /proc/cmdline' 2>/dev/null; }
 unlocked() { guest cat /run/torngat/root-unlock; }
 # Waits for the node to be up on the original UKI; it may come up on the one tried first.
-expect_previous() { # WHAT
-  for _ in $(seq 150); do
+expect_previous() { # WHAT [SECONDS]
+  local _
+  for _ in $(seq $((${2:-300} / 2))); do
     alive
     no_prompt "$1"
     if [ -z "$(trial)" ] && guest true 2>/dev/null; then echo "ok: $1: back on the previous UKI"; return; fi
@@ -149,6 +163,13 @@ guest systemctl start torngatd || fail "starting torngatd"
 [ "$(guest systemctl show -P RuntimeWatchdogUSec)" = 1min ] || fail "no runtime watchdog"
 [ "$(guest systemctl is-enabled systemd-boot-update.service)" = disabled ] ||
   fail "systemd-boot-update.service would replace the signed boot loader"
+# They would install into the empty slot (_empty) whatever /etc/sysupdate.d names, and reboot.
+[ "$(guest systemctl is-enabled systemd-sysupdate.timer systemd-sysupdate-reboot.timer | xargs)" = "disabled disabled" ] &&
+  [ "$(guest systemctl is-active systemd-sysupdate.timer systemd-sysupdate-reboot.timer | xargs)" = "inactive inactive" ] ||
+  fail "the sysupdate timers are on"
+# torngatd does not see the boot partition (root.key on a node without a TPM).
+guest 'ls /efi/EFI >/dev/null && ! nsenter -t "$(systemctl show -P MainPID torngatd)" -m -- ls /efi/EFI >/dev/null 2>&1' ||
+  fail "torngatd can read /efi"
 options=$(guest 'ls /efi/EFI/Linux >/dev/null && findmnt -t vfat -no OPTIONS /efi') || fail "no ESP on /efi"
 [[ ,$options, == ,rw,nosuid,nodev,noexec,*,fmask=0077,dmask=0077,* ]] || fail "ESP mount options: $options"
 [ "$(unlocked)" = "tpm or recovery key" ] || fail "outside a trial boot: $(unlocked)"
@@ -193,7 +214,10 @@ REUSE=1 start node "$work/setup.fd"
 expect_up "trial boot to power off"
 [ "$(trial)" = torngat.test.trial=good ] || fail "power-off: the new UKI did not boot"
 [ "$(guest systemctl is-active systemd-bless-boot.service)" != active ] || fail "power-off: marked good already"
+# QEMU runs without -no-reboot: a guest that reboots keeps it running, and shut_down fails. And the
+# console has one boot only.
 shut_down
+[ "$(grep -ac 'Linux version' "$dir/serial.log")" = 1 ] || fail "power-off: the guest booted again"
 REUSE=1 start node "$work/setup.fd"
 expect_previous "a power-off during the trial boot"
 shut_down
@@ -214,6 +238,41 @@ REUSE=1 start node "$work/setup.fd"
 expect_previous "a power cut during the trial boot"
 shut_down
 expect_bad "after the power cut"
+
+# The ESP read-only when the image is to be marked good: it is not, the console says so, the node
+# keeps running the new UKI, and the next boot is the previous one.
+try good
+REUSE=1 start node "$work/setup.fd"
+expect_up "trial boot, ESP read-only"
+guest 'ls /efi/EFI >/dev/null && mount -o remount,ro /efi' || fail "remounting /efi read-only"
+for _ in $(seq 60); do
+  grep -aq 'could not be marked good' "$dir/serial.log" && break
+  sleep 2
+done
+grep -aq 'could not be marked good' "$dir/serial.log" || fail "a failed mark-good was not reported"
+[ "$(guest systemctl is-active torngat-boot-check.service)" = active ] || fail "ESP read-only: the check did not pass"
+[ "$(trial)" = torngat.test.trial=good ] || fail "ESP read-only: rebooted"
+shut_down
+REUSE=1 start node "$work/setup.fd"
+expect_previous "an image not marked good"
+shut_down
+expect_bad "after the failed mark-good"
+
+# Waits forever: the bounds reboot (no emergency mode, so no message of ours; not before the bound).
+hang() { # NAME WHAT SECONDS BOUND-MESSAGE
+  local t0
+  try "$1"
+  t0=$SECONDS
+  REUSE=1 start node "$work/setup.fd"
+  expect_previous "$2" $(($3 + 600))
+  ((SECONDS - t0 >= $3)) || fail "$2: back after $((SECONDS - t0)) s, before the bound"
+  ! grep -aq 'failed its trial boot' "$dir/serial.log" || fail "$2: it failed instead of waiting"
+  grep -aqF "$4" "$dir/serial.log" || fail "$2: no bound set"
+  shut_down
+  expect_bad "after: $2"
+}
+hang hang-system "a trial boot waiting forever in the system" 1200 'boot-complete.target must be reached within 20min'
+hang hang-initrd "a trial boot waiting forever in the initrd" 900 'initrd.target must be reached within 15min'
 
 # No tries left: the only entry (the original set aside), with a TPM policy that the TPM refuses.
 mren -i "$(disk)" "$uki" "$uki.off"
@@ -253,4 +312,51 @@ grep -aq 'failed its trial boot' "$dir/serial.log" || fail "no TPM: the fallback
 shut_down
 expect_bad "no TPM, after the failed boot check"
 done_with
+
+# Two disks, the second with an ESP of its own (another UUID): /efi is the one booted from. A copy of
+# the image attached later (an installation stick: the same partition UUIDs): /efi is not mounted.
+truncate -s 64M "$work/other.raw"
+printf 'label: gpt\n,,U\n' | /usr/sbin/sfdisk -q "$work/other.raw"
+truncate -s 60M "$work/other-esp.raw"
+/usr/sbin/mkfs.vfat -n OTHER "$work/other-esp.raw" >/dev/null
+dd if="$work/other-esp.raw" of="$work/other.raw" bs=1M seek=1 conv=notrunc status=none
+other=$(/usr/sbin/sfdisk -J "$work/other.raw" | jq -r '.partitiontable.partitions[0].uuid | ascii_downcase')
+cp --sparse=always "$img" "$work/copy.raw"
+qmp() { # HMP-COMMAND...: through QEMU's QMP socket
+  python3 - "$work/qmp" "$@" <<'PY'
+import json, socket, sys
+s = socket.socket(socket.AF_UNIX)
+s.connect(sys.argv[1])
+f = s.makefile("rw")
+f.readline()
+for c in [{"execute": "qmp_capabilities"}] + [
+        {"execute": "human-monitor-command", "arguments": {"command-line": a}} for a in sys.argv[2:]]:
+    f.write(json.dumps(c) + "\n")
+    f.flush()
+    while True:
+        r = json.loads(f.readline())
+        if "return" in r or "error" in r:
+            break
+    if "error" in r or r["return"]:
+        sys.exit(str(r))
+PY
+}
+qemu_args=(-drive "file=$work/other.raw,if=none,id=other,format=raw" -device virtio-blk-pci,drive=other
+  -qmp "unix:$work/qmp,server=on,wait=off")
+start two ""
+expect_up "two disks"
+booted=$(guest /usr/lib/torngat/loader-var LoaderDevicePartUUID | tr 'A-F' 'a-f') || fail "no LoaderDevicePartUUID"
+mounted=$(guest 'ls /efi/EFI >/dev/null && blkid -p -s PART_ENTRY_UUID -o value "$(findmnt -no SOURCE -t vfat /efi)"') ||
+  fail "two disks: no ESP on /efi"
+[ "$mounted" = "$booted" ] && [ "$mounted" != "$other" ] || fail "two disks: /efi is $mounted, booted from $booted"
+echo "ok: two disks: /efi is the boot partition booted from"
+guest systemctl stop efi.mount || fail "unmounting /efi"
+qmp "drive_add 0 if=none,id=copy,file=$work/copy.raw,format=raw,readonly=on" \
+  "device_add virtio-blk-pci,drive=copy,id=copydev" || fail "attaching the copy"
+sleep 5
+if guest ls /efi/EFI >/dev/null 2>&1; then fail "a copy attached: /efi was mounted"; fi
+guest systemctl -q is-failed torngat-esp-check.service || fail "a copy attached: not refused by torngat-esp-check"
+echo "ok: a copy of the image attached later: /efi is not mounted"
+done_with
+qemu_args=()
 echo "PASS"

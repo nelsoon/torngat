@@ -7,3 +7,8 @@ disable systemd-pcrlock*
 # loader has one copy, not two like /usr: a new one that fails could not fall back. It is not updated
 # in place.
 disable systemd-boot-update.service
+# They would install whatever a definition in /etc/sysupdate.d names into the empty /usr slot
+# (`_empty`, systemd-sysupdate's own convention) and reboot by themselves. Host updates run
+# systemd-sysupdate themselves, when an administrator asks.
+disable systemd-sysupdate.timer
+disable systemd-sysupdate-reboot.timer

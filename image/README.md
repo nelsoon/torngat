@@ -1,7 +1,7 @@
 # Host image
 
 Every Torngat node runs the same immutable host image, built with [mkosi](https://github.com/systemd/mkosi)
-from Debian 13 packages:
+from Debian 13 packages. Its disk has **layout 1**:
 
 | Partition | Size | Contents |
 |---|---|---|
@@ -16,13 +16,30 @@ root hash, whose two halves are the UUIDs of the slot's data and hash partitions
 sizes, which an installed node cannot change: `build.sh` stops when `/usr` fills more than 75% of
 one. Nodes installed from an image with one `/usr` slot (before this layout) must be reinstalled.
 
+Layout 1, exactly (`build.sh` checks it on every build): a GPT with, in this order, the ESP (512 MiB),
+then slot A (`usr` 3 GiB, `usr-verity` 256 MiB, `usr-verity-sig` 16 KiB, labelled `torngat_<version>`,
+`torngat_<version>_verity`, `torngat_<version>_verity_sig`), then slot B (the same three types and
+sizes; `_empty` while empty, then the labels of the version written there), then the root, made at
+first boot. Seven partitions in the image, eight on a node. A UKI of layout 1 on a disk of the older
+layout (one slot) finds no partitions with the UUIDs its `usrhash=` names: it waits for them (90
+seconds), then stops in emergency mode, or reboots into the previous image in a trial boot, without
+having mounted the root (expected from the boot order; not tested). Rules for the host updater (from
+the next part of the host update on): it refuses a disk that is not layout 1, and refuses to install a
+version whose root hash is already in the other slot (the partition UUIDs would be the same twice).
+
 The ESP is mounted on `/efi` when something uses it (`torngat-esp-generator`; systemd's own is off
 with `systemd.gpt_auto=no`), `nosuid,nodev,noexec`, readable by root only. systemd-boot itself is
 never updated from `/usr` (`systemd-boot-update.service` is disabled): the boot loader has one copy,
 not two like `/usr`, so a new one that fails could not fall back. What writes to the ESP at boot: systemd-boot
 renames a UKI with a boot counter, `systemd-boot-random-seed.service` refreshes `loader/random-seed`,
-and `systemd-bless-boot` renames a UKI it marks good. Instances never see it (`/efi` is inaccessible in
-their units), and it is unmounted again after 2 minutes unused.
+and `systemd-bless-boot` renames a UKI it marks good. Instances and `torngatd` never see it (`/efi` is
+inaccessible in their units), and it is unmounted again after 2 minutes unused. The generator takes
+the UUID only from a volatile variable (`loader-var`), and before each mount `torngat-esp-check`
+refuses it when more than one partition has that UUID (a copy of the image attached since the boot,
+such as an installation stick).
+
+The systemd-sysupdate timers are disabled: `_empty` is systemd-sysupdate's own convention, so a
+definition in `/etc/sysupdate.d` would otherwise install into slot B and reboot by itself.
 
 The platform itself (`torngatd` and its systemd units) is not part of `/usr`. It ships as the
 **`torngat-platform` system extension**: a separate signed erofs image in
@@ -268,7 +285,8 @@ this one was marked good by then. systemd-boot sets `LoaderBootCountPath` (volat
 at each boot of a counted entry, also of one with no tries left (`+0-1` becomes `+0-2`, when it is
 the only entry or chosen in the menu). `/usr/lib/torngat/trial-boot` decides: a trial boot is a
 volatile variable naming a counted UKI under `\EFI\Linux\` that had a try left (`+L-D` with L > 0, or
-`+0-1`). Anything else is a normal boot. In a trial boot:
+`+0-1`). Anything else is a normal boot. Whoever can write the ESP (with the disk, or as root) can
+rename the counters and so choose which of the signed images on it boots. In a trial boot:
 
 - The initrd never asks for the recovery key (`unlock-root` passes `headless=1`): a root the TPM
   does not unlock, like any failure that would stop in emergency mode (`make-root`, the barrier,
@@ -278,12 +296,20 @@ volatile variable naming a counted UKI under `\EFI\Linux\` that had a try left (
   starts) waits until the root was unlocked by the TPM (or, on a machine without one, by its key
   file), the platform extension is merged, systemd-networkd and Open vSwitch are active, and on a
   node that is set up `torngatd` too, all for 30 seconds in a row without `torngatd` restarting. Then
-  `systemd-bless-boot` marks the entry good (it loses its counter). A failure, or 15 minutes without
-  success, reboots; a shutdown or reboot asked for meanwhile stays what it was. (Booting an entry with
-  no tries left still starts the check, which fails, so the entry is not marked good; nothing reboots.)
+  `systemd-bless-boot` marks the entry good (it loses its counter). A failure of the check, or 15
+  minutes of it without success, reboots; a shutdown or reboot asked for meanwhile stays what it was.
+  If marking it good fails (the ESP cannot be written), the console and the journal say so and the
+  node keeps running the new image, which a later reboot leaves for the previous one: a healthy node
+  is not restarted for it. (Booting an entry with no tries left still starts the check, which fails,
+  so the entry is not marked good; nothing reboots.)
+- The waits are bounded (`torngat-trial-generator`, trial boots only): the initrd must reach
+  `initrd.target` within 15 minutes, and the system `boot-complete.target` (the check passed) within
+  20 minutes of its start, or the node reboots. Outside a trial boot every wait stays as it is
+  (forever for the root's device and its creation, and the recovery key prompt).
 - A kernel panic reboots after 30 seconds (`panic=30`), and so does a hung kernel or service manager
-  on a machine with a hardware watchdog (`RuntimeWatchdogSec=1min`). A power cut during the trial
-  also falls back. A hang without a watchdog (or in the firmware or boot loader) needs a power cycle.
+  on a machine with a hardware watchdog (`RuntimeWatchdogSec=1min`, in the initrd too, which has the
+  watchdog drivers). A power cut during the trial also falls back. A hang without a watchdog (or in the
+  firmware or boot loader) needs a power cycle.
 
 Development images (`--dev`) also have
 `/usr/lib/systemd/system/torngat-boot-check.service.d/50-dev-test.conf` (written by `build.sh`): with
@@ -298,8 +324,10 @@ has no second copy: one that fails to start cannot fall back.
 `CERT=FILE SSH_KEY=KEY KEYS=DIR image/test/trial-boot.sh IMAGE` (a `--dev` image, same environment
 as `test/sealed-root.sh`) tests this: the layout; a new UKI marked good on a sealed node before and
 after it is set up; the fallback after a TPM refusal (no prompt), a failed boot check, a power-off and
-a power cut; an entry with no tries left that asks for the recovery key as a normal boot; and, on a
-machine without a TPM, a UKI marked good and a failed check that falls back.
+a power cut; a failed mark-good; waits forever in the system and in the initrd; an entry with no tries
+left that asks for the recovery key as a normal boot; on a machine without a TPM, a UKI marked good
+and a failed check that falls back; and, with two disks, that `/efi` is the boot partition booted
+from, and that a copy of the image attached later keeps it from being mounted. About 90 minutes.
 
 ## Power-loss test
 

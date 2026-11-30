@@ -300,6 +300,8 @@ for f in "${ukis[@]}"; do
   [ "$(grep -o ' root=' <<<"$cmdline" | wc -l)" = 1 ] || die "${f##*/} must have one root="
   # panic=30: a kernel that panics reboots, and a trial boot falls back.
   [ "$(grep -o ' panic=' <<<"$cmdline" | wc -l)" = 1 ] || die "${f##*/} must have one panic="
+  # Test switches (torngat.test.*) are for --dev images only.
+  [ -n "$dev" ] || [[ $cmdline != *" torngat.test."* ]] || die "a torngat.test. option in the command line of ${f##*/}"
   for o in root=/dev/mapper/root systemd.gpt_auto=no systemd.import_credentials=no rd.fstab=no panic=30; do
     [[ $cmdline == *" $o "* ]] || die "no $o in the command line of ${f##*/}"
   done
@@ -323,24 +325,24 @@ while IFS= read -r f; do
   esac
 done <"$extra/files"
 
-# Two /usr slots after the ESP, in this order: A as built (the version in its labels), then B empty
-# and of the same sizes. The root comes after them, at first boot.
+# Disk layout 1 (image/README.md): two /usr slots after the ESP, in this order: A as built (the
+# version in its labels), then B empty and of the same sizes. The root comes after them, at first boot.
 raw=$out/torngat_$version.raw
 sfdisk -J "$raw" | jq -r '.partitiontable.partitions[] | "\(.type) \(.start) \(.size) \(.uuid) \(.name)"' \
   >"$extra/parts"
 mapfile -t parts <"$extra/parts"
-[ "${#parts[@]}" = 7 ] || die "the image has ${#parts[@]} partitions, not the ESP and two /usr slots of three"
+[ "${#parts[@]}" = 7 ] || die "layout 1: the image has ${#parts[@]} partitions, not the ESP and two /usr slots of three"
 usr=8484680C-9521-48C6-9C11-B0720656F69E verity=77FF5F63-E7B6-4633-ACF4-1565B864C0E6
 sig=E7BB33FB-06CF-4E81-8273-E543B413E2E2
 want=("$usr torngat_$version" "$verity torngat_${version}_verity" "$sig torngat_${version}_verity_sig"
   "$usr _empty" "$verity _empty" "$sig _empty")
 for i in 0 1 2 3 4 5; do
   read -r type start size uuid label <<<"${parts[i + 1]}"
-  [ "$type $label" = "${want[i]}" ] || die "partition $((i + 2)) is '$type $label', not '${want[i]}'"
+  [ "$type $label" = "${want[i]}" ] || die "layout 1: partition $((i + 2)) is '$type $label', not '${want[i]}'"
   if ((i < 3)); then
     a_start[i]=$start a_size[i]=$size a_uuid[i]=${uuid,,}
   else
-    [ "$size" = "${a_size[i - 3]}" ] || die "partition $((i + 2)) is not the size of partition $((i - 1))"
+    [ "$size" = "${a_size[i - 3]}" ] || die "layout 1: partition $((i + 2)) is not the size of partition $((i - 1))"
   fi
 done
 # The UKI finds its /usr by the two halves of usrhash= (systemd-veritysetup-generator).

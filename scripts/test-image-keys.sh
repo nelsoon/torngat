@@ -391,19 +391,41 @@ usr_tree; rm "$usr/lib/systemd/system.conf.d/80-torngat.conf"
 usr_check fail 'usr check, no runtime watchdog: refused' release
 rm -rf "$usr"
 
-# trial-boot on a made-up LoaderBootCountPath (4 bytes of attributes, then UTF-16): 0 is a trial boot.
-marker() { # WANT LABEL ATTRIBUTES PATH (no PATH: no variable)
-  local f=$tmp/LoaderBootCountPath got=normal
+# loader-var and trial-boot on made-up EFI variables (4 bytes of attributes, then UTF-16), in a
+# directory of their own instead of /sys/firmware/efi/efivars.
+efivars=$tmp/efivars
+mkdir "$efivars"
+sed "s|^var=/sys/firmware/efi/efivars/|var=$efivars/|" image/mkosi.extra/usr/lib/torngat/loader-var >"$tmp/loader-var"
+sed "s|/usr/lib/torngat/loader-var|bash $tmp/loader-var|" image/mkosi.extra/usr/lib/torngat/trial-boot >"$tmp/trial-boot"
+efivar() { # NAME ATTRIBUTES VALUE (no VALUE: none)
+  local f=$efivars/$1-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f
   rm -f "$f"
-  [ $# = 3 ] || { printf "$3"; printf '%s' "$4" | sed 's/./&\x00/g'; printf '\0\0'; } >"$f"
-  sed "s|^var=.*|var=$f|" image/mkosi.extra/usr/lib/torngat/trial-boot >"$tmp/trial-boot"
+  [ $# = 2 ] || { printf "$2"; printf '%s' "$3" | sed 's/./&\x00/g'; printf '\0\0'; } >"$f"
+}
+marker() { # WANT LABEL ATTRIBUTES PATH (no PATH: no variable)
+  local got=normal
+  efivar LoaderBootCountPath "${@:3}"
   ! bash "$tmp/trial-boot" || got=trial
   report "$1" "$got" "$2"
 }
+loader_var() { # WANT(value|refused) LABEL ATTRIBUTES VALUE
+  local got
+  efivar LoaderDevicePartUUID "$3" "$4"
+  got=$(bash "$tmp/loader-var" LoaderDevicePartUUID) || got=refused
+  [ "$got" = refused ] || [ "$got" != "$4" ] || got=value
+  report "$1" "$got" "$2"
+}
+loader_var value 'loader-var, a volatile partition UUID: read' '\x06\0\0\0' 'a999621d-2ba0-4853-aad5-8123c0bd01be'
+loader_var refused 'loader-var, a non-volatile one: refused' '\x07\0\0\0' 'a999621d-2ba0-4853-aad5-8123c0bd01be'
+printf '\x06\0\0\0\xe9\0\0\0' >"$efivars/LoaderDevicePartUUID-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
+got=refused; ! bash "$tmp/loader-var" LoaderDevicePartUUID >/dev/null || got=value
+report refused "$got" 'loader-var, a value that is not ASCII: refused'
 marker trial 'trial-boot marker, +1 booted (now +0-1): trial' '\x06\0\0\0' '\EFI\Linux\torngat_2026.1.1+0-1.efi'
 marker trial 'trial-boot marker, tries left (+2-1): trial' '\x06\0\0\0' '\EFI\Linux\torngat_2026.1.1+2-1.efi'
 marker trial 'trial-boot marker, a name with + in it (mkosi'"'"'s): trial' '\x06\0\0\0' '\EFI\Linux\torngat-6.12+deb13-amd64+0-1.efi'
-marker normal 'trial-boot marker, no tries left before this boot (+0-2): normal' '\x06\0\0\0' '\EFI\Linux\torngat_2026.1.1+0-2.efi'
+marker trial 'trial-boot marker, a try left after this boot (+1-2): trial' '\x06\0\0\0' '\EFI\Linux\torngat_2026.1.1+1-2.efi'
+marker normal 'trial-boot marker, booted again with no try left (+0-3): normal' '\x06\0\0\0' '\EFI\Linux\torngat_2026.1.1+0-3.efi'
+marker normal 'trial-boot marker, no try left before this boot (+0-2; also the last of two tries: updates use one): normal' '\x06\0\0\0' '\EFI\Linux\torngat_2026.1.1+0-2.efi'
 marker normal 'trial-boot marker, non-volatile variable: normal' '\x07\0\0\0' '\EFI\Linux\torngat_2026.1.1+0-1.efi'
 marker normal 'trial-boot marker, no counter in the name: normal' '\x06\0\0\0' '\EFI\Linux\torngat_2026.1.1.efi'
 marker normal 'trial-boot marker, not under \EFI\Linux: normal' '\x06\0\0\0' '\loader\entries\torngat+0-1.conf'

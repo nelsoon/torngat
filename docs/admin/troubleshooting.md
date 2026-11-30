@@ -8,6 +8,9 @@
 | `make-root: the root partition is missing or not encrypted` | something replaced the root | check the disk |
 | `make-root: ... root.key ... is damaged` | the only key of a node without a TPM | restore it from its backup |
 | `make-root: two copies of this image are attached` | a stick or second disk has the same image | remove it, reboot |
+| `esp-check: 2 partitions have the boot partition's UUID` | a stick or disk with a copy of the image was attached | remove it |
+| `torngat: this image failed its trial boot: rebooting into the previous one` | a new version did not come up healthy | nothing: the node runs the previous version; find out why before trying it again |
+| `torngat: this image passed its boot check but could not be marked good` | the boot partition could not be written | check the disk; the next reboot starts the previous version |
 | `make-root: cannot tell whether there is a TPM` | firmware problem | check the firmware settings |
 | `make-root: line N failed` | often a TPM that does not work | check the TPM in the firmware |
 | Asks for a passphrase, on a node without a TPM | its key file is gone, or a TPM was turned on | restore the file, or turn the TPM off |
