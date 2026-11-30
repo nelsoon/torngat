@@ -45,6 +45,11 @@ only root can change, up to `/` (not `image/keys` in your checkout): see
 It downloads the ZFS source from Debian, compiles it for the image's kernel, and signs the modules with
 the image key; with Secure Boot the kernel loads no others. It takes a few minutes more.
 
+On a machine that ran an image without ZFS before, ZFS does not load at the first boot of an image
+with ZFS: the image without ZFS left a firmware setting (the EFI variable `MokIgnoreDB`) that keeps the
+kernel from trusting the image key for modules. That boot removes it (`journalctl -u systemd-sysext`
+says "MokIgnoreDB removed"): reboot once more before you use ZFS.
+
 - **Do not give such an image to others without legal advice.** The licenses of ZFS and Linux may not allow
   distributing the compiled module. Torngat distributes only the instructions to build it.
 - Whoever has the image key can load code into the kernel of your machines.

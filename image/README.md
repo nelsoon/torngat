@@ -244,12 +244,15 @@ platform until the file is removed.
 `systemd-sysext` alone merges an extension whose dm-verity root hash is signed by any key the kernel
 trusts, and Debian's kernel trusts every certificate in the firmware's Secure Boot `db` (and any
 certificate one of them issued), and failing that any certificate in `/etc/verity.d` or
-`/run/verity.d`. So before every merge, at boot and by `torngat-install-extension`,
-`/usr/lib/torngat/check-extensions` refuses (and nothing is merged) unless each extension is an image
-as `sysext/build.sh` makes it, whose root hash is signed by a certificate in `/usr/lib/verity.d`
-itself (no chain, nothing else trusted) and whose data matches that root hash. Directory extensions
-are refused; configuration extensions (`systemd-confext`) and `systemd-sysext`'s service socket are
-off.
+`/run/verity.d`. So before every merge (at boot, on a restart or reload of `systemd-sysext.service`,
+and by `torngat-install-extension`), `/usr/lib/torngat/check-extensions` refuses, and nothing is
+merged, unless each extension is an image as `sysext/build.sh` makes it, whose root hash is signed by
+a certificate in `/usr/lib/verity.d` itself (no chain, nothing else trusted) and whose data matches
+that root hash, all of it. Directory extensions are refused. Nothing else merges extensions:
+configuration extensions (`systemd-confext.service`) and `systemd-sysext`'s service socket are masked
+in the image, and in the initrd `systemd-sysext` and `systemd-confext` are masked too, so extensions
+put next to the UKI on the boot partition (`<uki>.efi.extra.d/*.sysext.raw`, `*.confext.raw`, which
+the boot loader passes on to the initrd) are not merged, before the root is opened or after.
 
 It also sets the EFI variable `MokIgnoreDB`, so that from the next boot on the kernel leaves `db` out
 of its keyrings and refuses such signatures itself. The firmware does not measure it (PCR 7 is
@@ -257,14 +260,22 @@ unchanged). The kernel reads it at its start: on the first boot, and on the boot
 removed it, the kernel still trusts `db`, the check alone decides, and a warning in
 `journalctl -u systemd-sysext` says so; the variable is set again. Without `db` the kernel also
 refuses modules signed with the image key, so an image built with `--zfs` removes the variable and
-the check always decides alone. Root can still merge anything by hand, or remove the variable: this
-keeps foreign extensions out of the boot and update paths, not out of root's hands.
+the check always decides alone. On a machine that ran an image without ZFS before, the variable is
+still there at the first boot of a `--zfs` image: ZFS does not load on that boot
+(`modprobe zfs`: "Key was rejected by service"; the journal says "MokIgnoreDB removed"), and loads
+after one more reboot. Root can still merge anything by hand, or remove the variable: this keeps
+foreign extensions out of the boot and update paths, not out of root's hands.
 
 `image/test/extensions.sh IMAGE`, same environment as the [Secure Boot test](#secure-boot-test), tests
-it: foreign certificates in `db`, issued by an authority in `db`, in `/etc/verity.d` and in
-`/run/verity.d`, at boot and with `torngat-install-extension`, with and without the variable (with
-controls showing that `systemd-sysext` alone would take them), and a sealed root that unlocks either
-way. See `docs/SECURITY-NOTES.md` for its limits.
+it, with controls showing that `systemd-sysext` alone would take what is refused. At boot: an
+extension signed by a certificate in `db` (on a boot where the kernel trusts `db`) and one signed by a
+certificate in `/etc/verity.d`; extensions on the boot partition (not merged in the initrd); the
+sealed root unlocking with and without the variable. Through a restart of the unit, which runs the
+same check: a certificate issued by an authority in `db`, one in `/run/verity.d`, a directory, a name
+with a space; through a reload: the first two. Through `torngat-install-extension`: all of those
+signers, changed data, a changed signature partition, a file system in front of the partitions.
+`image/test/zfs-db.sh IMAGE` does the `--zfs` case with an image built with `--zfs`. See
+`docs/SECURITY-NOTES.md` for the limits.
 
 ## Power-loss test
 

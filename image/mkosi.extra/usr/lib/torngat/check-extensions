@@ -3,9 +3,11 @@
 # an extension whose dm-verity root hash is signed by any key the kernel trusts, and Debian's kernel
 # trusts every certificate in the firmware's Secure Boot db (and any certificate one of them issued);
 # failing that, any certificate in /etc/verity.d or /run/verity.d. Here an extension passes only if
-#   - it is an image with exactly a root partition, its verity hash partition and its signature,
+#   - it is a GPT image (and nothing else at its start) with exactly a root partition, its verity
+#     hash partition and its signature,
 #   - its root hash is signed by a certificate in /usr/lib/verity.d itself (no chain, no db), and
-#   - its data is what that root hash describes (whatever else systemd may read a root hash from).
+#   - its data partition is what that root hash describes, all of it (whatever else systemd may read
+#     a root hash from).
 #
 #   check-extensions          every extension systemd-sysext would merge (before each merge)
 #   check-extensions FILE     one extension image (torngat-install-extension, before installing it)
@@ -17,6 +19,7 @@
 # hand, and remove the variable: this keeps foreign extensions from being merged by accident or by a
 # signature from the firmware's keys, not root from doing so.
 set -euo pipefail
+export LC_ALL=C # lengths in bytes
 p=
 [ -z "${JOURNAL_STREAM:-}" ] || p='<4>' # a warning in the journal
 warn() { echo "${p}check-extensions: $*" >&2; }
@@ -33,7 +36,10 @@ certs=(/usr/lib/verity.d/*.crt)
 [ -e "${certs[0]}" ] || refuse "no certificate in /usr/lib/verity.d"
 
 check() { # IMAGE
-  local img=$1 parts start size type ds= dn= hs= ss= sn= json root c
+  local img=$1 probe parts start size type ds= dn= hs= ss= sn= json root c dump
+  # A file system at the start too would let systemd take the file as that file system.
+  probe=$(blkid -p -o export -- "$img" 2>/dev/null) && grep -qx PTTYPE=gpt <<<"$probe" &&
+    ! grep -q '^TYPE=' <<<"$probe" || refuse "$img: not a GPT image, or not only one"
   parts=$(partx -g -r -o START,SECTORS,TYPE -- "$img" 2>/dev/null) || refuse "$img: no partition table"
   [ "$(wc -l <<<"$parts")" = 3 ] || refuse "$img: not 3 partitions"
   while read -r start size type; do
@@ -44,9 +50,12 @@ check() { # IMAGE
     esac
   done <<<"$parts"
   [ -n "$ds" ] && [ -n "$hs" ] && [ -n "$ss" ] || refuse "$img: not a root, verity and signature partition"
-  # As systemd-repart writes it; anything else (another key, escapes, a key twice) is refused.
-  json=$(dd if="$img" bs=512 skip="$ss" count="$sn" status=none | tr -d '\0')
-  [[ $json =~ ^\{\"rootHash\":\"([0-9a-f]{64})\",\"certificateFingerprint\":\"[0-9a-f]{64}\",\"signature\":\"([A-Za-z0-9+/]+={0,2})\"\}$ ]] ||
+  # As systemd-repart writes it: this JSON, then NULs to the end. Anything else (another key, escapes,
+  # a key twice, a newline, a NUL within) is refused.
+  dd if="$img" of="$t/part" bs=512 skip="$ss" count="$sn" status=none
+  json=$(tr -d '\0' <"$t/part")
+  [[ $json =~ ^\{\"rootHash\":\"([0-9a-f]{64})\",\"certificateFingerprint\":\"[0-9a-f]{64}\",\"signature\":\"([A-Za-z0-9+/]+={0,2})\"\}$ ]] &&
+    [ "$(tr -d '\0' <"$t/part" | wc -c)" = "${#json}" ] && head -c "${#json}" "$t/part" | cmp -s - <(printf %s "$json") ||
     refuse "$img: unexpected signature partition"
   root=${BASH_REMATCH[1]}
   printf %s "$root" >"$t/root"
@@ -59,6 +68,10 @@ check() { # IMAGE
         refuse "$img: cannot read its data"
       veritysetup verify "$loop" "$img" "$root" --hash-offset=$((hs * 512)) >/dev/null 2>&1 ||
         refuse "$img: its data does not match its signed root hash"
+      # The hash tree must cover the whole data partition, not a part of it.
+      dump=$(veritysetup dump "$img" --hash-offset=$((hs * 512)) 2>/dev/null) &&
+        [ "$(awk -F: '/^Data blocks:/ { b = $2 } /^Data block size:/ { s = $2 } END { print b * s }' <<<"$dump")" = $((dn * 512)) ] ||
+        refuse "$img: its signed root hash does not cover all its data"
       losetup -d "$loop"
       loop=
       return 0
@@ -101,8 +114,10 @@ for d in /etc/verity.d /run/verity.d; do
 done
 
 list=$(systemd-sysext list --no-legend) || refuse "systemd-sysext list failed"
+# NAME TYPE PATH TIME. No jq in the image: a name with a space shifts the columns and is refused.
 while read -r name type path _; do
   [ -n "$name" ] || continue
-  [ "$type" = raw ] || refuse "$path: a $type, not a signed image"
+  [ "$type" = raw ] && [ -f "$path" ] && [ "${path##*/}" = "$name.raw" ] ||
+    refuse "$name: not an image file named after it ($type $path)"
   check "$path"
 done <<<"$list"

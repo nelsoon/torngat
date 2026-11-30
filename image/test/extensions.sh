@@ -9,19 +9,28 @@
 # a certificate put in /etc/verity.d (E) and by one put in /run/verity.d (R).
 # 1. First boot, in Setup Mode: our extension merges. The kernel still trusts db: systemd alone takes
 #    B's extension (control), torngat-install-extension refuses it. MokIgnoreDB is set, with a warning.
+#    Configuration extensions and systemd-sysext's socket are masked.
 # 2. After enrollment (Secure Boot on) the kernel trusts no firmware certificate. The root is sealed.
-#    torngat-install-extension refuses B, V's leaf, E, R (systemd alone takes E and R: controls) and
-#    ours with a byte of its data changed, and installs ours. The merge itself
-#    (systemd-sysext.service) refuses V's leaf, R and a directory.
+#    torngat-install-extension refuses B, V's leaf, E, R (systemd alone takes E and R: controls), ours
+#    with a byte of its data changed, with a newline after or a NUL within its signature's JSON, or
+#    behind a file system at the start of the file (which systemd-dissect takes instead: control),
+#    and installs ours. A restart of systemd-sysext.service (the same check as
+#    at boot) refuses V's leaf, R, a directory and a name with a space; a reload refuses V's leaf and
+#    keeps what is merged.
 # 3. B's extension put in place by hand and MokIgnoreDB removed: the next boot unlocks the root by
 #    itself (PCR 7 unchanged), the kernel trusts db again (control), the boot does not merge B's
 #    extension, warns and sets MokIgnoreDB again. Ours installs again.
-# 4. E's extension put in place by hand, its certificate in /etc/verity.d: the next boot unlocks by
+# 4. Extensions put next to the UKI on the boot partition (B-signed, for the initrd), on a boot where
+#    the kernel trusts db: measured (PCR 12, 13: the recovery key is asked for), taken by systemd
+#    alone (control), but not merged in the initrd.
+# 5. E's extension put in place by hand, its certificate in /etc/verity.d: the next boot unlocks by
 #    itself and does not merge it.
-# 5. Ours back: it merges at boot, PCR 7 unchanged, no failed units.
-# 6. An image with kernel modules of its own (ZFS): MokIgnoreDB is removed, B is still refused.
+# 6. Ours back: it merges at boot, PCR 7 unchanged, no failed units.
+# 7. An image with kernel modules of its own (ZFS): MokIgnoreDB is removed, B in place is refused.
+#    Simulated by hiding the modules directory; a real --zfs image is in zfs-db.sh.
 #
-# Run it as a normal user. Needs what secure-boot.sh needs; environment: see there. About 10 minutes.
+# Run it as a normal user. Needs what secure-boot.sh needs, plus systemd-repart, erofs-utils and gdisk;
+# environment: see there. About 15 minutes.
 set -euo pipefail
 img=${1:?usage: extensions.sh IMAGE}
 : "${SSH_KEY:?set SSH_KEY to the private key of the image root user}"
@@ -33,6 +42,7 @@ port=${SSH_PORT:-2222}
 ext=/var/lib/extensions/torngat-platform.raw
 mok=/sys/firmware/efi/efivars/MokIgnoreDB-605dab50-e046-4300-abb6-3dd810dd8b23
 owner=7a3f2c1e-5d0b-4f6a-9c38-1b2e4d6f8a90
+refused='not signed by a certificate of this image (/usr/lib/verity.d)'
 mkcert() { # NAME [openssl req arguments]
   openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj "/CN=extension test $1" \
     -keyout "$work/$1.key" -out "$work/$1.crt" "${@:2}" 2>/dev/null
@@ -48,55 +58,75 @@ mkcert R
 # The factory keys without the platform key (Setup Mode), plus B and V in db.
 virt-fw-vars -i /usr/share/OVMF/OVMF_VARS_4M.ms.fd -o "$work/setup.fd" -d PK --add-db "$owner" "$work/B.crt" \
   --add-db "$owner" "$work/V.crt" >"$work/vars.log" 2>&1 || { cat "$work/vars.log" >&2; fail "virt-fw-vars"; }
+# B-signed extensions for the initrd, as the boot loader passes them on from the boot partition.
+for c in sysext confext; do
+  t=$work/tree-$c d=$work/tree-$c/usr/lib S=SYSEXT_SCOPE
+  [ $c = sysext ] || d=$t/etc S=CONFEXT_SCOPE
+  mkdir -p "$d/extension-release.d"
+  printf 'ID=_any\n%s=initrd system\n' "$S" >"$d/extension-release.d/extension-release.probe"
+  systemd-repart --make-ddi=$c --copy-source="$t" --empty=create --size=auto --seed=random \
+    --private-key="$work/B.key" --certificate="$work/B.crt" --dry-run=no "$work/probe.$c.raw" >"$work/repart.log" 2>&1 ||
+    { cat "$work/repart.log" >&2; fail "systemd-repart"; }
+done
 
 # Start and size (sectors) of our extension's partition of type TYPE.
 part() { /usr/sbin/sfdisk -J "$work/ext-ours.raw" | jq -r --arg t "$1" '.partitiontable.partitions[] | select(.type == $t) | "\(.start) \(.size)"'; }
-# Our extension with its root hash signed with NAME.key, as systemd-repart signs it.
+SIG=41092B05-9FC8-4523-994F-2DEF0408B176
+DATA=4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709
+# Ours with its root hash signed with NAME.key, as systemd-repart signs it.
 resign() { # NAME
-  local out=$work/ext-$1.raw start size
-  cp --sparse=always "$work/ext-ours.raw" "$out"
-  read -r start size < <(part 41092B05-9FC8-4523-994F-2DEF0408B176)
-  dd if="$out" bs=512 skip="$start" count="$size" status=none | tr -d '\0' >"$work/sig.json"
   jq -j .rootHash "$work/sig.json" >"$work/roothash"
   openssl smime -sign -binary -noattr -md sha256 -outform DER -signer "$work/$1.crt" -inkey "$work/$1.key" \
     -in "$work/roothash" -out "$work/sig.der"
   jq -cj --arg f "$(openssl x509 -in "$work/$1.crt" -outform DER | sha256sum | cut -c1-64)" \
     --arg s "$(base64 -w0 "$work/sig.der")" '.certificateFingerprint = $f | .signature = $s' \
     "$work/sig.json" >"$work/sig.new"
-  dd if=/dev/zero of="$out" bs=512 seek="$start" count="$size" conv=notrunc status=none
-  dd if="$work/sig.new" of="$out" bs=512 seek="$start" conv=notrunc status=none
+  with_sig "$1" "$work/sig.new"
+}
+# Ours with FILE, then NULs, as its signature partition.
+with_sig() { # NAME FILE
+  cp --sparse=always "$work/ext-ours.raw" "$work/ext-$1.raw"
+  dd if=/dev/zero of="$work/ext-$1.raw" bs=512 seek="$sig_start" count="$sig_size" conv=notrunc status=none
+  dd if="$2" of="$work/ext-$1.raw" bs=512 seek="$sig_start" conv=notrunc status=none
 }
 copy_in() { for n; do guest "cat >/var/tmp/$n.raw" <"$work/ext-$n.raw"; done; }
 merged() { guest "test -x /usr/bin/torngatd && systemd-sysext status --no-pager | grep -q torngat-platform"; }
-# Whether systemd alone (kernel, then its own verity.d) takes NAME: the control for each refusal.
-systemd_takes() { # NAME
+# Whether systemd alone (kernel, then its own verity.d) takes FILE: the control for each refusal.
+systemd_takes() { # NAME [FILE]
   guest "mkdir -p /run/probe && timeout 60 systemd-dissect --image-policy=root=signed+absent:usr=signed+absent \
-    --mount /var/tmp/$1.raw /run/probe >/dev/null 2>&1 && test -e /run/probe/usr/bin/torngatd; r=\$?
+    --mount ${2:-/var/tmp/$1.raw} /run/probe >/dev/null 2>&1 && test -e /run/probe/usr/lib/extension-release.d/extension-release.$1; r=\$?
     systemd-dissect --umount /run/probe 2>/dev/null; exit \$r"
 }
-install_refused() { # NAME
+install_refused() { # NAME [MESSAGE]
   if guest "torngat-install-extension /var/tmp/$1.raw" >"$work/out" 2>&1; then fail "$1: installed"; fi
-  grep -q 'not signed by a certificate of this image' "$work/out" || { cat "$work/out" >&2; fail "$1: unexpected refusal"; }
+  grep -qF "${2:-$refused}" "$work/out" || { cat "$work/out" >&2; fail "$1: unexpected refusal"; }
   merged || fail "$1: our extension is gone after the refusal"
   echo "ok: torngat-install-extension refuses $1"
 }
+# The journal from now on: logged MESSAGE finds only lines written after the last mark.
+mark() { cursor=$(guest "journalctl -n 1 --show-cursor -o cat" | sed -n 's/^-- cursor: //p'); [ -n "$cursor" ] || fail "no journal cursor"; }
+logged() { guest "journalctl -u systemd-sysext --after-cursor='$cursor' -o cat" | grep -qF "$1"; }
 # Puts NAME in place of the installed extension by hand (a new file: the merged one stays intact).
 place() { guest "cp /var/tmp/$1.raw $ext.new && mv $ext.new $ext"; }
-# The same, then the merge as torngat-install-extension and the boot run it.
-merge_refused() { # NAME
-  place "$1"
+# The merge as torngat-install-extension and the boot run it refuses what is there, saying MESSAGE.
+restart_refused() { # WHAT MESSAGE
+  mark
   if guest "systemctl reset-failed systemd-sysext; systemctl restart systemd-sysext" 2>/dev/null; then
     fail "$1: merged"
   fi
-  guest "journalctl -u systemd-sysext -n 20 -o cat" | grep -q 'not signed by a certificate of this image' ||
-    fail "$1: not refused by check-extensions"
+  logged "$2" || fail "$1: not refused by check-extensions: $(guest "journalctl -u systemd-sysext --after-cursor='$cursor' -o cat")"
   if merged; then fail "$1: something is merged"; fi
   echo "ok: the merge refuses $1"
 }
 put_back() { guest "torngat-install-extension /var/tmp/ours.raw" >"$work/out" 2>&1 || { cat "$work/out" >&2; fail "ours: not installed"; }; merged || fail "ours: not merged"; }
 platform_keys() { guest "awk '\$8 == \"keyring\" && \$9 == \".platform:\" { print \$10 }' /proc/keys"; }
-pcr7() { guest cat /sys/class/tpm/tpm0/pcr-sha256/7; }
-warned() { guest "journalctl -b -u systemd-sysext -o cat" | grep -q "$1"; }
+pcr() { guest cat "/sys/class/tpm/tpm0/pcr-sha256/$1"; }
+warned() { guest "journalctl -b -u systemd-sysext -o cat" | grep -qF "$1"; }
+esp_dir() { # the directory next to the UKI where the boot loader looks for extensions
+  esp=$(/usr/sbin/sfdisk -J "$work/node/disk.raw" | jq '.partitiontable.partitions[0].start * 512')
+  uki=$(mdir -b -i "$work/node/disk.raw@@$esp" ::/EFI/Linux | grep -m1 '\.efi$')
+  echo "$uki.extra.d"
+}
 
 start node "$work/setup.fd"
 expect_up "first boot"
@@ -105,14 +135,38 @@ guest "test -e $mok" || fail "MokIgnoreDB not set"
 warned 'MokIgnoreDB was missing: set' || fail "no warning that MokIgnoreDB was set"
 [ "$(platform_keys)" != empty ] || fail "the kernel trusts no db certificate at the first boot: the controls below would prove nothing"
 warned 'the kernel trusts the firmware' || fail "no warning that the kernel trusts db"
+[ "$(guest 'systemctl is-enabled systemd-confext.service systemd-sysext.socket' | xargs)" = "masked masked" ] ||
+  fail "systemd-confext.service, systemd-sysext.socket: $(guest 'systemctl is-enabled systemd-confext.service systemd-sysext.socket' | xargs)"
+guest 'systemctl is-active -q systemd-confext.service systemd-sysext.socket' && fail "a masked unit is active"
+echo "ok: configuration extensions and the sysext socket are masked"
 guest "cat $ext" >"$work/ext-ours.raw"
+read -r sig_start sig_size < <(part $SIG)
+dd if="$work/ext-ours.raw" bs=512 skip="$sig_start" count="$sig_size" status=none | tr -d '\0' >"$work/sig.json"
 for n in B Vleaf E R; do resign "$n"; done
-# Ours with one byte of its data changed: still signed, but not what the signed root hash describes.
-cp --sparse=always "$work/ext-ours.raw" "$work/ext-changed.raw"
-read -r start _ < <(part 4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709)
-printf x | dd of="$work/ext-changed.raw" bs=1 seek=$((start * 512 + 8192)) conv=notrunc status=none
+# Still signed, but: a byte of its data changed; its signature's JSON followed by a newline, or with
+# a NUL within it.
+cp --sparse=always "$work/ext-ours.raw" "$work/ext-data.raw"
+read -r start _ < <(part $DATA)
+printf x | dd of="$work/ext-data.raw" bs=1 seek=$((start * 512 + 8192)) conv=notrunc status=none
+{ cat "$work/sig.json"; echo; } >"$work/sig.new"
+with_sig newline "$work/sig.new"
+{ head -c 20 "$work/sig.json"; printf '\0'; tail -c +21 "$work/sig.json"; } >"$work/sig.new"
+with_sig nul "$work/sig.new"
+# Ours behind an erofs file system at the start of the file (the partition table moved past it):
+# systemd-dissect takes such a file as that file system, partx as the partitions.
+mkdir -p "$work/evil/usr/lib/extension-release.d"
+echo ID=_any >"$work/evil/usr/lib/extension-release.d/extension-release.torngat-platform"
+mkfs.erofs "$work/evil.erofs" "$work/evil" >/dev/null 2>&1 || fail "mkfs.erofs"
+truncate -s $(($(stat -c %s "$work/ext-ours.raw") + (2 << 20))) "$work/ext-poly.raw"
+first=2048 i=1
+while read -r s n ty u; do
+  /usr/sbin/sgdisk -a 8 -j 128 -n $i:$first:+$n -t $i:"$ty" -u $i:"$u" "$work/ext-poly.raw" >/dev/null || fail "sgdisk"
+  dd if="$work/ext-ours.raw" of="$work/ext-poly.raw" bs=512 skip="$s" seek="$first" count="$n" conv=notrunc status=none
+  first=$((first + n)) i=$((i + 1))
+done < <(/usr/sbin/sfdisk -J "$work/ext-ours.raw" | jq -r '.partitiontable.partitions[] | "\(.start) \(.size) \(.type) \(.uuid)"')
+dd if="$work/evil.erofs" of="$work/ext-poly.raw" bs=1024 skip=1 seek=1 conv=notrunc status=none
 copy_in B
-systemd_takes B || fail "control: systemd does not take B's extension while the kernel trusts db"
+systemd_takes torngat-platform /var/tmp/B.raw || fail "control: systemd does not take B's extension while the kernel trusts db"
 install_refused B
 guest torngat-enroll-secure-boot >"$work/out" 2>&1 || { cat "$work/out" >&2; fail "enrollment"; }
 shut_down
@@ -123,58 +177,95 @@ expect_up "after enrollment"
 expect_enforced
 [ "$(platform_keys)" = empty ] || fail "the kernel still trusts db certificates: $(platform_keys)"
 guest "test -e /var/lib/torngat-seal/sealable" || fail "not sealable"
-guest torngat-seal-root >/dev/null 2>"$work/seal.err" || { cat "$work/seal.err" >&2; fail "sealing"; }
+recovery=$(guest torngat-seal-root 2>"$work/seal.err") || { cat "$work/seal.err" >&2; fail "sealing"; }
+recovery=$(grep -oE '[a-z]{8}(-[a-z]{8}){7}' <<<"$recovery") || fail "no recovery key shown"
 [ "$(slots)" = "recovery tpm2" ] || fail "slots after sealing: $(slots)"
-pcr=$(pcr7)
-copy_in ours B Vleaf E R changed
+pcr7=$(pcr 7)
+copy_in ours B Vleaf E R data newline nul poly
 guest "mkdir -p /etc/verity.d /run/verity.d" && guest "cat >/etc/verity.d/E.crt" <"$work/E.crt" &&
   guest "cat >/run/verity.d/R.crt" <"$work/R.crt"
-if systemd_takes B; then fail "the kernel still takes B's extension"; fi
-systemd_takes E || fail "control: systemd does not take E's extension (/etc/verity.d)"
-systemd_takes R || fail "control: systemd does not take R's extension (/run/verity.d)"
+if systemd_takes torngat-platform /var/tmp/B.raw; then fail "the kernel still takes B's extension"; fi
+systemd_takes torngat-platform /var/tmp/E.raw || fail "control: systemd does not take E's extension (/etc/verity.d)"
+systemd_takes torngat-platform /var/tmp/R.raw || fail "control: systemd does not take R's extension (/run/verity.d)"
 for n in B Vleaf E R; do install_refused "$n"; done
-if guest "torngat-install-extension /var/tmp/changed.raw" >"$work/out" 2>&1; then fail "changed: installed"; fi
-grep -q 'does not match its signed root hash' "$work/out" || { cat "$work/out" >&2; fail "changed: unexpected refusal"; }
-echo "ok: torngat-install-extension refuses ours with its data changed"
+install_refused data 'does not match its signed root hash'
+install_refused newline 'unexpected signature partition'
+install_refused nul 'unexpected signature partition'
+guest "systemd-dissect --json=short /var/tmp/poly.raw" | grep -q '"partno":null' ||
+  fail "control: systemd-dissect does not take poly.raw as a file system"
+install_refused poly 'not a GPT image, or not only one'
 put_back
 echo "ok: torngat-install-extension installs ours"
-merge_refused Vleaf
-put_back
-merge_refused R
-put_back
+for n in Vleaf R; do
+  place $n
+  mark
+  status=$(guest "systemd-sysext status --no-pager")
+  if guest "systemctl reload systemd-sysext" 2>/dev/null; then fail "$n: reload merged"; fi
+  logged "$refused" || fail "$n: reload not refused by check-extensions"
+  [ "$(guest "systemd-sysext status --no-pager")" = "$status" ] || fail "$n: reload changed what is merged"
+  echo "ok: a reload refuses $n and keeps what is merged"
+  restart_refused "$n" "$refused"
+  put_back
+done
 guest "mkdir -p /run/extensions/probe/usr/lib/extension-release.d && echo ID=_any \
   >/run/extensions/probe/usr/lib/extension-release.d/extension-release.probe"
-if guest "systemctl restart systemd-sysext" 2>/dev/null; then fail "a directory extension merged"; fi
-guest "journalctl -u systemd-sysext -n 20 -o cat" | grep -q 'a directory, not a signed image' || fail "directory: not refused"
+restart_refused "a directory" 'probe: not an image file named after it (directory'
 guest "rm -r /run/extensions/probe /run/verity.d/R.crt"
 put_back
-echo "ok: the merge refuses a directory extension"
+guest "mkdir -p /run/extensions && cp /var/tmp/ours.raw '/run/extensions/a b.raw'"
+if guest "systemd-sysext list --no-legend" | grep -q '^a b '; then
+  restart_refused "a name with a space" 'a: not an image file named after it'
+else
+  fail "a name with a space: not listed by systemd-sysext (the case is not tested)"
+fi
+guest "rm '/run/extensions/a b.raw'"
+put_back
 place B
 guest "chattr -i $mok && rm $mok"
 shut_down
 
 REUSE=1 start node "$work/setup.fd"
 expect_up "MokIgnoreDB removed (sealed root)"
-[ "$(pcr7)" = "$pcr" ] || fail "PCR 7 changed"
+[ "$(pcr 7)" = "$pcr7" ] || fail "PCR 7 changed"
 [ "$(platform_keys)" != empty ] || fail "the kernel trusts no db certificate without MokIgnoreDB"
-systemd_takes B || fail "control: systemd does not take B's extension without MokIgnoreDB"
+systemd_takes torngat-platform /var/tmp/B.raw || fail "control: systemd does not take B's extension without MokIgnoreDB"
 if merged; then fail "B's extension merged at boot"; fi
-guest "journalctl -b -u systemd-sysext -o cat" | grep -q 'not signed by a certificate of this image' ||
-  fail "B at boot: not refused by check-extensions"
+warned "/var/lib/extensions/torngat-platform.raw: $refused" || fail "B at boot: not refused by check-extensions"
 warned 'MokIgnoreDB was missing: set' || fail "MokIgnoreDB: no warning"
 warned 'the kernel trusts the firmware' || fail "keyring: no warning"
 guest "test -e $mok" || fail "MokIgnoreDB not set again"
 put_back
-place E
+guest "chattr -i $mok && rm $mok"
 shut_down
 echo "ok: without MokIgnoreDB, unlocks by itself, B not merged at boot, MokIgnoreDB set again"
+
+xd=$(esp_dir)
+mmd -i "$work/node/disk.raw@@$esp" "$xd"
+for c in sysext confext; do mcopy -i "$work/node/disk.raw@@$esp" "$work/probe.$c.raw" "$xd/probe.$c.raw"; done
+REUSE=1 start node "$work/setup.fd"
+expect_locked "extensions on the boot partition"
+printf %s "$recovery" | type_line
+expect_up "recovery key, extensions on the boot partition"
+[ "$(platform_keys)" != empty ] || fail "boot partition: the kernel trusts no db certificate"
+for n in 12 13; do [ "$(pcr $n | tr -d 0)" != "" ] || fail "PCR $n: the boot loader did not pass the extensions on"; done
+guest "cat >/var/tmp/probe.sysext.raw" <"$work/probe.sysext.raw"
+systemd_takes probe /var/tmp/probe.sysext.raw || fail "control: systemd does not take the B-signed sysext"
+guest 'journalctl -b -o cat' >"$work/journal"
+[ "$(grep -c "Merged extensions into '/usr'" "$work/journal")" = 1 ] || fail "boot partition: merged in the initrd"
+if grep -q "Merged extensions into '/etc'\|/\.extra/" "$work/journal"; then fail "boot partition: confext merged or looked at"; fi
+shut_down
+mdeltree -i "$work/node/disk.raw@@$esp" "$xd"
+echo "ok: extensions on the boot partition are measured but not merged in the initrd"
+REUSE=1 start node "$work/setup.fd"
+expect_up "boot partition clean again"
+place E
+shut_down
 
 REUSE=1 start node "$work/setup.fd"
 expect_up "E installed by hand"
 [ "$(platform_keys)" = empty ] || fail "the kernel trusts db certificates again"
 if merged; then fail "E's extension merged at boot"; fi
-guest "journalctl -b -u systemd-sysext -o cat" | grep -q 'not signed by a certificate of this image' ||
-  fail "E at boot: not refused by check-extensions"
+warned "/var/lib/extensions/torngat-platform.raw: $refused" || fail "E at boot: not refused by check-extensions"
 put_back
 guest "rm /etc/verity.d/E.crt"
 shut_down
@@ -183,22 +274,23 @@ echo "ok: E (/etc/verity.d) not merged at boot"
 REUSE=1 start node "$work/setup.fd"
 expect_up "ours back"
 merged || fail "our extension is not merged at boot"
-[ "$(pcr7)" = "$pcr" ] || fail "PCR 7 changed"
+[ "$(pcr 7)" = "$pcr7" ] || fail "PCR 7 changed"
 if warned 'check-extensions'; then fail "unexpected warnings: $(guest 'journalctl -b -u systemd-sysext -o cat')"; fi
 no_failed_units
 echo "ok: ours merges at boot"
 # An image with kernel modules of its own (ZFS, signed with the image key, which the kernel finds only
-# in db): MokIgnoreDB is removed, the check still decides alone. Shown by hiding the modules directory.
+# in db): MokIgnoreDB is removed, and B in place is refused. Shown by hiding the modules directory.
 k=$(guest uname -r)
+place B
 guest "mount -t tmpfs tmpfs /usr/lib/modules/$k && mkdir /usr/lib/modules/$k/updates &&
   : >/usr/lib/modules/$k/updates/zfs.ko"
-guest /usr/lib/torngat/check-extensions >"$work/out" 2>&1 || { cat "$work/out" >&2; fail "own modules: refused"; }
-guest "/usr/lib/torngat/check-extensions /var/tmp/B.raw" >/dev/null 2>&1 && fail "own modules: B accepted"
+if guest /usr/lib/torngat/check-extensions >"$work/out" 2>&1; then fail "own modules: B accepted"; fi
 guest "umount /usr/lib/modules/$k"
-grep -q 'MokIgnoreDB removed' "$work/out" || { cat "$work/out" >&2; fail "own modules: MokIgnoreDB not removed"; }
+grep -qF "/var/lib/extensions/torngat-platform.raw: $refused" "$work/out" || { cat "$work/out" >&2; fail "own modules: B not refused"; }
+grep -qF 'MokIgnoreDB removed' "$work/out" || { cat "$work/out" >&2; fail "own modules: MokIgnoreDB not removed"; }
 if guest "test -e $mok"; then fail "own modules: MokIgnoreDB still there"; fi
-guest /usr/lib/torngat/check-extensions 2>&1 | grep -q 'MokIgnoreDB was missing: set' || fail "MokIgnoreDB not set again"
+put_back
 guest "test -e $mok" || fail "MokIgnoreDB not set again"
 done_with
-echo "ok: an image with its own kernel modules keeps db, the check still refuses B"
+echo "ok: an image with its own kernel modules keeps db, B is refused"
 echo "PASS"
