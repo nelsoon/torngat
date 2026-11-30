@@ -58,6 +58,38 @@ certificates pinned in the repository and never makes a key.
 
 How the project makes, keeps and changes these keys is described in the source repository, in `docs/RELEASING.md`.
 
+## Verify a download
+
+Each release on the project's GitHub releases page has these files:
+
+| File | What it is |
+|---|---|
+| `torngat_<version>_x86_64-linux-musl` | the `torngat` command-line tool, for any x86_64 Linux (rename it `torngat`, make it executable) |
+| `torngat-platform_<version>.raw` | the platform extension, for nodes that run a release image; install it with `torngat-install-extension FILE` |
+| `SHA256SUMS` | the SHA-256 checksum of each file above |
+
+The host image is not among them yet: it has no way to log in until first-boot setup exists.
+
+Download the files you need and `SHA256SUMS` into one directory, then:
+
+```sh
+sha256sum --check --ignore-missing SHA256SUMS
+```
+
+Every file you downloaded must say `OK`.
+
+What this proves: the file is the one listed on the release page, not damaged on the way. What it
+does not prove: who made it. `SHA256SUMS` comes from the same page as the files, so whoever could
+change a file there could change its checksum too.
+
+The platform extension also carries its own signature: a node merges it only if it was signed with
+the key its image trusts; otherwise `torngat-install-extension` refuses it and keeps the previous
+one. The command-line tool has no such signature.
+
+**Not available yet:** checking that a file was built by the project's own release workflow
+(signed build attestations). No release has them yet; this page will say how to check them once
+releases carry them.
+
 ## Retire a node
 
 First [remove the node](nodes.md#remove-a-node) through the API, once nothing is left on it: that frees its name, and the

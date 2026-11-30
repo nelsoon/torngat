@@ -101,7 +101,9 @@ machines and reseal their root ([Updates and changes](../docs/admin/changes.md))
 extension; `build.sh` builds that one.
 
 Release keys are never in `image/keys` on a developer's machine: see
-[Releasing Torngat](../docs/RELEASING.md).
+[Releasing Torngat](../docs/RELEASING.md). Release images are built
+only by the release workflow, through `scripts/release/build-image.sh`
+([Cut a release](../docs/RELEASING.md#cut-a-release)).
 
 ### Branding
 

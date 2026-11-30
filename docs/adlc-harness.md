@@ -142,6 +142,7 @@ findings as advisory and back them with deterministic checks.
 | AI risk review and security review (same-repo PRs) | `.github/workflows/claude-review.yml`, prompt in `.github/prompts/security-review.md` (adapted from anthropics/claude-code-security-review, MIT; read from the base branch) |
 | `@claude` for collaborators | `.github/workflows/claude.yml` |
 | Weekly mutation testing (keys, pki, attest) | `.github/workflows/mutants.yml` |
+| Release workflow (version tags; dry run on pull requests that change it, `image/` or `scripts/release/`): preflight checks, build, sign with the release keys after the owner's approval, draft release. No caches, every action pinned, the keys named only in the signing step of the `image` job, in the environment `release` (any code that runs in that job can reach them) | `.github/workflows/release.yml`, logic in `scripts/release/`, tested by `scripts/test-release-workflow.sh` (local and CI); how to cut a release and the `image` job's trust boundary: `docs/RELEASING.md` |
 | Owner review on harness, crypto, tests, API | `.github/CODEOWNERS` |
 
 ### Owner setup (GitHub settings, not in code)
@@ -157,6 +158,12 @@ findings as advisory and back them with deterministic checks.
    Keep `risk-review` / `security-review` advisory for two weeks before considering them required.
 5. Fork PRs: no secrets reach them. After reading the diff, comment `@claude review` to get an AI
    review; the PR text can still try prompt injection, so treat its output as advisory.
+6. Releases ([GitHub settings for releases](RELEASING.md#github-settings-for-releases)):
+   environment `release` (required reviewer the owner, self-review allowed, no administrator
+   bypass, deployment tags `v*` only, secrets `RELEASE_SIGNING_KEY` and `RELEASE_PCR_KEY`); a tag
+   ruleset on `refs/tags/v*` (owner only, no update or deletion); Actions → General "Require
+   actions to be pinned to a full-length commit SHA"; immutable releases; "Require review from
+   Code Owners" on `main` (item 4).
 
 ### Not done yet
 - "Fails before the fix" for bug PRs: most tests are inline (`#[cfg(test)]` in `src/`), so the
