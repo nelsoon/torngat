@@ -3,8 +3,9 @@
 # the full build's order (stub tools: nothing runs before the key checks passed). Every key is a
 # throwaway one made in a temporary directory, and none is ever printed.
 # Also, without a lab: image/check-usr.sh, which build.sh runs on the built /usr (the boot check's
-# test switch only in a --dev image), and image/mkosi.extra/usr/lib/torngat/trial-boot (which boots
-# are trial boots), on made-up inputs.
+# test switch only in a --dev image), image/check-cmdline.sh, which it runs on each UKI's command
+# line, and image/mkosi.extra/usr/lib/torngat/trial-boot (which boots are trial boots) and loader-var,
+# on made-up inputs.
 # Usage: scripts/test-image-keys.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -390,6 +391,26 @@ usr_check fail 'usr check, release, the switch in another file: refused' release
 usr_tree; rm "$usr/lib/systemd/system.conf.d/80-torngat.conf"
 usr_check fail 'usr check, no runtime watchdog: refused' release
 rm -rf "$usr"
+
+# check-cmdline.sh on made-up command lines, the first one shaped like the image's own.
+base="usrhash=$(printf '0%.0s' {1..64}) root=/dev/mapper/root rootfstype=ext4 rw mount.usr=/dev/mapper/usr"
+base+=" mount.usrfstype=erofs mount.usrflags=ro systemd.gpt_auto=no rd.fstab=no noresume"
+base+=" systemd.import_credentials=no console=ttyS0 console=tty0 systemd.firstboot=no panic=30"
+cmdline_check() { # WANT LABEL MODE CMDLINE
+  local got=fail
+  ! image/check-cmdline.sh "$3" test.efi <<<"$4" >/dev/null 2>&1 || got=pass
+  report "$1" "$got" "$2"
+}
+cmdline_check pass 'command line, release, as built' release "$base"
+cmdline_check pass 'command line, dev, as built' dev "$base"
+cmdline_check fail 'command line, release, the boot check'"'"'s test switch: refused' release "$base torngat.test.boot-check=fail"
+cmdline_check fail 'command line, release, another torngat.test. option, first: refused' release "torngat.test.trial=x $base"
+cmdline_check pass 'command line, dev, test switches' dev "$base torngat.test.trial=x torngat.test.boot-check=fail"
+cmdline_check fail 'command line, no panic=30: refused' dev "${base/ panic=30/}"
+cmdline_check fail 'command line, a second panic=: refused' dev "$base panic=0"
+cmdline_check fail 'command line, a second root=: refused' release "$base root=/dev/sda2"
+cmdline_check fail 'command line, no systemd.gpt_auto=no: refused' release "${base/ systemd.gpt_auto=no/}"
+cmdline_check fail 'command line, no systemd.import_credentials=no: refused' release "${base/ systemd.import_credentials=no/}"
 
 # loader-var and trial-boot on made-up EFI variables (4 bytes of attributes, then UTF-16), in a
 # directory of their own instead of /sys/firmware/efi/efivars.

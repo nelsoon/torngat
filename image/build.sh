@@ -289,6 +289,8 @@ for f in EFI/BOOT/BOOTX64.EFI EFI/systemd/systemd-bootx64.efi; do
   signed_by_us "$extra/esp/$f" || die "$f on the ESP is missing or not signed with $cert"
 done
 ukis=("$extra"/esp/EFI/Linux/*.efi)
+mode=release
+[ -z "$dev" ] || mode=dev
 for f in "${ukis[@]}"; do
   signed_by_us "$f" || die "no UKI on the ESP, or not signed with $cert: ${f##*/}"
   section() { rm -f "$extra/section"; objcopy -O binary --only-section="$1" "$f" "$extra/section"; tr -d '\0' <"$extra/section"; }
@@ -297,14 +299,8 @@ for f in "${ukis[@]}"; do
   [[ $cmdline =~ \ usrhash=([0-9a-f]{64})\  ]] || die "no usrhash= in the command line of ${f##*/}"
   [ -z "${usrhash:-}" ] || [ "$usrhash" = "${BASH_REMATCH[1]}" ] || die "the UKIs are for different /usr"
   usrhash=${BASH_REMATCH[1]}
-  [ "$(grep -o ' root=' <<<"$cmdline" | wc -l)" = 1 ] || die "${f##*/} must have one root="
-  # panic=30: a kernel that panics reboots, and a trial boot falls back.
-  [ "$(grep -o ' panic=' <<<"$cmdline" | wc -l)" = 1 ] || die "${f##*/} must have one panic="
-  # Test switches (torngat.test.*) are for --dev images only.
-  [ -n "$dev" ] || [[ $cmdline != *" torngat.test."* ]] || die "a torngat.test. option in the command line of ${f##*/}"
-  for o in root=/dev/mapper/root systemd.gpt_auto=no systemd.import_credentials=no rd.fstab=no panic=30; do
-    [[ $cmdline == *" $o "* ]] || die "no $o in the command line of ${f##*/}"
-  done
+  # root=, panic=30, nothing found by type, no test switch in a release build.
+  "$here/check-cmdline.sh" "$mode" "${f##*/}" <<<"$cmdline"
   # A policy for a later phase would let a substituted root unseal the disk key.
   [ "$(section .pcrsig | jq '[.[] | length] == [1]')" = true ] ||
     die "${f##*/} must have exactly one signed PCR policy"
@@ -325,8 +321,9 @@ while IFS= read -r f; do
   esac
 done <"$extra/files"
 
-# Disk layout 1 (image/README.md): two /usr slots after the ESP, in this order: A as built (the
-# version in its labels), then B empty and of the same sizes. The root comes after them, at first boot.
+# Disk layout 1 (image/README.md), exactly: the ESP (512 MiB), then two /usr slots in this order: A as
+# built (the version in its labels), then B empty, each of usr 3 GiB, usr-verity 256 MiB and
+# usr-verity-sig 16 KiB (sizes in 512-byte sectors). The root comes after them, at first boot.
 raw=$out/torngat_$version.raw
 sfdisk -J "$raw" | jq -r '.partitiontable.partitions[] | "\(.type) \(.start) \(.size) \(.uuid) \(.name)"' \
   >"$extra/parts"
@@ -334,16 +331,15 @@ mapfile -t parts <"$extra/parts"
 [ "${#parts[@]}" = 7 ] || die "layout 1: the image has ${#parts[@]} partitions, not the ESP and two /usr slots of three"
 usr=8484680C-9521-48C6-9C11-B0720656F69E verity=77FF5F63-E7B6-4633-ACF4-1565B864C0E6
 sig=E7BB33FB-06CF-4E81-8273-E543B413E2E2
-want=("$usr torngat_$version" "$verity torngat_${version}_verity" "$sig torngat_${version}_verity_sig"
-  "$usr _empty" "$verity _empty" "$sig _empty")
+read -r type _ size _ <<<"${parts[0]}"
+[ "$type $size" = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B 1048576" ] ||
+  die "layout 1: partition 1 is '$type', $size sectors, not the ESP of 512 MiB"
+want=("$usr 6291456 torngat_$version" "$verity 524288 torngat_${version}_verity" "$sig 32 torngat_${version}_verity_sig"
+  "$usr 6291456 _empty" "$verity 524288 _empty" "$sig 32 _empty")
 for i in 0 1 2 3 4 5; do
   read -r type start size uuid label <<<"${parts[i + 1]}"
-  [ "$type $label" = "${want[i]}" ] || die "layout 1: partition $((i + 2)) is '$type $label', not '${want[i]}'"
-  if ((i < 3)); then
-    a_start[i]=$start a_size[i]=$size a_uuid[i]=${uuid,,}
-  else
-    [ "$size" = "${a_size[i - 3]}" ] || die "layout 1: partition $((i + 2)) is not the size of partition $((i - 1))"
-  fi
+  [ "$type $size $label" = "${want[i]}" ] || die "layout 1: partition $((i + 2)) is '$type $size $label', not '${want[i]}'"
+  ((i >= 3)) || a_start[i]=$start a_size[i]=$size a_uuid[i]=${uuid,,}
 done
 # The UKI finds its /usr by the two halves of usrhash= (systemd-veritysetup-generator).
 as_uuid() { echo "${1:0:8}-${1:8:4}-${1:12:4}-${1:16:4}-${1:20:12}"; }
@@ -368,5 +364,5 @@ done
 # the bundle's copy of slot A, the same bytes as above.
 fsck.erofs -d0 --extract="$extra.usr" --no-preserve "$out/torngat_$version.usr-x86-64.${a_uuid[0]//-/}.raw" ||
   die "cannot extract /usr"
-"$here/check-usr.sh" "$([ -n "$dev" ] && echo dev || echo release)" "$extra.usr"
+"$here/check-usr.sh" "$mode" "$extra.usr"
 echo "build.sh: $raw"
