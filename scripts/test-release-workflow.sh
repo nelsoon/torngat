@@ -187,10 +187,12 @@ static=$(python3 -I -c "$py" .github/workflows/release.yml 2>"$tmp/py.err") || {
 }
 while IFS=$'\t' read -r got label; do report pass "$got" "release.yml: $label"; done <<<"${static#$'\n'}"
 
+# inrepo DIR COMMAND...: COMMAND with lib.sh's functions, for the checkout at DIR.
+inrepo() { (repo=$1; shift; . "$repo/scripts/release/lib.sh"; "$@"); }
 # The pins in the repository: what the workflow builds in.
-(repo=$root; . scripts/release/lib.sh; debian_setting DEBIAN_IMAGE >/dev/null) 2>/dev/null && got=pass || got=fail
+inrepo "$root" debian_setting DEBIAN_IMAGE >/dev/null 2>&1 && got=pass || got=fail
 report pass "$got" "scripts/release/debian.env: DEBIAN_IMAGE filled in (debian:trixie@sha256:<digest>)"
-(repo=$root; . scripts/release/lib.sh; debian_setting DEBIAN_SNAPSHOT >/dev/null) 2>/dev/null && got=pass || got=fail
+inrepo "$root" debian_setting DEBIAN_SNAPSHOT >/dev/null 2>&1 && got=pass || got=fail
 report pass "$got" "scripts/release/debian.env: DEBIAN_SNAPSHOT filled in (YYYYMMDDTHHMMSSZ)"
 for f in .github/workflows/ci.yml scripts/ci-local.sh; do
   got=fail; grep -qE '^[ -]*(run: )?scripts/test-release-workflow\.sh( |$)' "$f" && got=pass
@@ -199,7 +201,7 @@ done
 
 # --- A copy of the repository for the helpers ------------------------------------------------------
 # tree NAME: $t, a new copy of the files the helpers read, with a filled-in debian.env.
-version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+version=$(inrepo "$root" workspace_version) name=$(inrepo "$root" release_name)
 tree() {
   t=$tmp/$1
   mkdir -p "$t/scripts/release" "$t/image/release" "$t/image/out"
@@ -224,7 +226,7 @@ run() {
 tree lib
 vcase() { # WANT VERSION
   local got=fail
-  (repo=$t; . "$t/scripts/release/lib.sh"; valid_version "$2") && got=pass
+  inrepo "$t" valid_version "$2" && got=pass
   report "$1" "$got" "version '${2//$'\n'/\\n}'"
 }
 vcase pass 2026.1.0
@@ -241,19 +243,19 @@ vcase fail v2026.1.0
 vcase fail ''
 vcase fail $'2026.1.0\n'
 vcase pass "$version"
-mode() { (repo=$t; . "$t/scripts/release/lib.sh"; GITHUB_EVENT_NAME=$1 GITHUB_REF_TYPE=$2 release_mode) 2>&1; }
+mode() { GITHUB_EVENT_NAME=$1 GITHUB_REF_TYPE=$2 inrepo "$t" release_mode 2>&1; }
 ok 'mode: tag push is a release' test "$(mode push tag)" = release
 ok 'mode: pull request is a dry run' test "$(mode pull_request branch)" = dry-run
 run fail 'mode: branch push refused' 'tag push or a pull request' mode push branch
 run fail 'mode: workflow_dispatch refused' 'tag push or a pull request' mode workflow_dispatch tag
 run fail 'mode: no event refused' 'tag push or a pull request' mode '' ''
-switch() { (repo=$t; . "$t/scripts/release/lib.sh"; ATTACH_HOST_IMAGE=$1 attach_host_image && echo yes || echo no) 2>&1; }
+switch() { ATTACH_HOST_IMAGE=$1 inrepo "$t" eval 'attach_host_image && echo yes || echo no' 2>&1; }
 ok 'switch: yes attaches' test "$(switch yes)" = yes
 ok 'switch: no does not' test "$(switch no)" = no
 run fail 'switch: YES refused' 'must be yes or no' switch YES
 run fail 'switch: true refused' 'must be yes or no' switch true
 run fail 'switch: empty refused' 'must be yes or no' switch ''
-setting() { (repo=$t; . "$t/scripts/release/lib.sh"; debian_setting "$1"); }
+setting() { inrepo "$t" debian_setting "$1"; }
 ok 'debian.env: a filled-in image is read' test "$(setting DEBIAN_IMAGE)" = "debian:trixie@sha256:$(printf 'a%.0s' {1..64})"
 printf 'DEBIAN_IMAGE=debian:trixie@sha256:OWNER\nDEBIAN_SNAPSHOT=OWNER\n' >"$t/scripts/release/debian.env"
 run fail 'debian.env: placeholder digest refused' 'not filled in' setting DEBIAN_IMAGE
@@ -332,7 +334,7 @@ chk() { # EVENT REF-TYPE REF-NAME
 run pass "check: tag v$version on main" '' chk push tag "v$version"
 ok 'check: hands on version, name and container' test "$(cat "$t/output")" = \
   "version=$version
-name=$(sed -n 's/^release-name = "\(.*\)"/\1/p' Cargo.toml)
+name=$name
 container=debian:trixie@sha256:$(printf 'a%.0s' {1..64})"
 run fail 'check: tag of another version' "the tag is not v$version" chk push tag v2026.1.1
 run fail 'check: tag without the v' "the tag is not v$version" chk push tag "$version"
@@ -477,7 +479,6 @@ STUB
 chmod +x "$bin/gh"
 d=$t/dist
 cli=torngat_${version}_x86_64-linux-musl ext=torngat-platform_$version.raw host=torngat_$version.raw
-name=$(sed -n 's/^release-name = "\(.*\)"/\1/p' Cargo.toml)
 # pub WANT LABEL MESSAGE-PART [VAR=VALUE...]: publish.sh on $d, with a tag push of v<version>.
 pub() {
   local want=$1 label=$2 part=$3
