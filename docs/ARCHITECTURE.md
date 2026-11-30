@@ -106,7 +106,7 @@ and onboarded with TPM attestation.
 | R2 | Three nodes, node roles, organizations/folders/projects, IAM, Terraform |
 | R3 | Tenant networking: VPCs, security groups, NAT, floating IPs, IPv6, L4 load balancer, DNS, VPN; first web UI |
 | R4 | Shared storage, snapshots, live migration, HA, automatic balancing |
-| R5 | Rolling upgrades, observability, local snapshots and backups, backup nodes, site recovery, metering |
+| R5 | Rolling upgrades, observability, status page, platform restore, local snapshots and backups, backup nodes, site recovery, metering |
 | R6 | Tenant backup policies, quotas, audit, hardening, Windows guests, VM import: production 1.0 |
 | After 1.0 | Light VMs, containers, functions, Kubernetes, L7 load balancer, object storage, edge, arm64 and riscv64 |
 
