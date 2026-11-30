@@ -1,14 +1,13 @@
-//! The controller's own certificates, which it signs itself (it holds the CA). Both are renewed
-//! for the same key once two thirds of their lifetime have passed (or once expired): when `run`
-//! starts, then every [`CHECK_EVERY`] while it runs ([`Renewer`]).
+//! The controller's own certificates, which it signs itself (it holds the CA).
 //!
-//! - Its server certificate (`pki/controller.pem`, for `pki/controller.key`). The endpoints present
-//!   the new one from their next handshake on. At start, a failed renewal is fatal only once the
-//!   certificate has expired.
-//! - Its node's certificate (`identity/node.pem`), for the key the node is enrolled with. The
-//!   node's agent reads it again before each connection: an open connection keeps the old one,
-//!   valid for a third of its lifetime still, and the controller ends it at the latest when that
-//!   one expires.
+//! - Its server certificate (`pki/controller.pem`, for `pki/controller.key`): renewed for the same
+//!   key once two thirds of its lifetime have passed (or once expired), when `run` starts and then
+//!   every [`CHECK_EVERY`] ([`Renewer`]). The endpoints present the new one from their next
+//!   handshake on. At start, a failed renewal is fatal only once the certificate has expired.
+//! - Its node's certificate (`identity/node.pem`): its agent renews it over its connection like
+//!   any node's (`RenewCertificate`). Only at start, when it is due or has expired, `run` re-signs
+//!   it here, for the key the node is enrolled with: an expired certificate cannot ask over the
+//!   connection, which refuses it, and other nodes get theirs back with a renewal token (later).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -76,7 +75,7 @@ impl ControllerCert {
     }
 }
 
-/// Keeps the controller's certificates renewed.
+/// Keeps the controller's certificate renewed; signs its node's at start.
 pub(crate) struct Renewer {
     pub pki: PathBuf,
     pub ident: PathBuf,
@@ -105,8 +104,8 @@ impl Renewer {
         Ok(true)
     }
 
-    /// Re-signs this node's certificate (`node.pem`) if it is due at `now`, for the key it is
-    /// enrolled with. Whether it did.
+    /// At start: re-signs this node's certificate (`node.pem`) if it is due at `now`, for the key
+    /// it is enrolled with. Whether it did.
     pub async fn node(&self, now: OffsetDateTime) -> Res<bool> {
         let path = self.ident.join("node.pem");
         let current = leaf(&std::fs::read(&path)?)?;
@@ -130,22 +129,15 @@ impl Renewer {
         Ok(true)
     }
 
-    /// Both checks at `now`; failures are logged, and tried again at the next check.
-    pub async fn check(&mut self, now: OffsetDateTime, slot: &torngat_controller::CertSlot) {
-        let present = |chain: &[u8], key: &[u8]| Ok(slot.replace(chain, key)?);
-        if let Err(e) = self.controller(now, present) {
-            tracing::warn!(error = %e, "cannot renew the controller certificate");
-        }
-        if let Err(e) = self.node(now).await {
-            tracing::warn!(node = %self.node, error = %e, "cannot renew the node certificate");
-        }
-    }
-
-    /// Checks every [`CHECK_EVERY`], forever.
+    /// Checks the server certificate every [`CHECK_EVERY`], forever; failures are logged and tried
+    /// again at the next check.
     pub async fn run(mut self, slot: Arc<torngat_controller::CertSlot>) {
         loop {
             tokio::time::sleep(CHECK_EVERY).await;
-            self.check(OffsetDateTime::now_utc(), &slot).await;
+            let present = |chain: &[u8], key: &[u8]| Ok(slot.replace(chain, key)?);
+            if let Err(e) = self.controller(OffsetDateTime::now_utc(), present) {
+                tracing::warn!(error = %e, "cannot renew the controller certificate");
+            }
         }
     }
 }

@@ -297,16 +297,7 @@ fn host_port(host: &str, port: u16) -> Res<String> {
 /// Writes a 0600 file, replacing any previous one atomically (temp file + rename), and durably
 /// (the directory is synced after the rename).
 pub(crate) fn replace_private(path: &Path, data: &[u8]) -> Res<()> {
-    // `<name>.tmp`: files that differ only in their extension get temp files of their own.
-    let name = path.file_name().ok_or("no file name")?.to_string_lossy();
-    let tmp = path.with_file_name(format!("{name}.tmp"));
-    let _ = std::fs::remove_file(&tmp);
-    write_private(&tmp, data)?;
-    std::fs::rename(&tmp, path)?;
-    if let Some(dir) = path.parent() {
-        std::fs::File::open(dir)?.sync_all()?;
-    }
-    Ok(())
+    torngat_agent::replace_private(path, data).map_err(|e| format!("{}: {e}", path.display()).into())
 }
 
 async fn open_store(data: &Path) -> Res<torngat_store::Store> {
@@ -726,7 +717,8 @@ async fn run(
     private_dir(&uploads_dir)?;
     let uploads = torngat_uploads::Uploads::new(uploads_dir);
     let ctl = torngat_controller::Controller::new(store.clone(), platform_key.clone())
-        .with_uploads(uploads.clone());
+        .with_uploads(uploads.clone())
+        .with_ca(ca.clone());
     let backups = Arc::new(backup::Backups {
         store: store.clone(),
         platform_key,

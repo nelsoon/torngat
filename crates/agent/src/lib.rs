@@ -351,6 +351,7 @@ pub async fn run_with<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N:
         let started = std::time::Instant::now();
         let r = session(
             &connector,
+            &cfg,
             &runtime,
             &mut storage,
             &mut importer,
@@ -382,7 +383,7 @@ fn renewed_cert(cfg: &AgentConfig) -> Option<AgentConfig> {
     if pem == cfg.cert_pem {
         return None;
     }
-    match fits(cfg, &pem) {
+    match usable(cfg, &pem) {
         Ok(()) => Some(AgentConfig {
             cert_pem: pem,
             ..cfg.clone()
@@ -395,16 +396,19 @@ fn renewed_cert(cfg: &AgentConfig) -> Option<AgentConfig> {
     }
 }
 
-/// Whether `pem` holds a certificate (first) for `cfg`'s key, with the name of its current one.
-fn fits(cfg: &AgentConfig, pem: &[u8]) -> Result<(), String> {
-    let leaf = |pem: &[u8]| {
+/// Whether `pem` holds a certificate (first) this node can use: for `cfg`'s key, with the name of
+/// its current certificate, signed by its CA (`cfg.ca_pem`). For a certificate read from disk and
+/// for one the controller renewed alike.
+fn usable(cfg: &AgentConfig, pem: &[u8]) -> Result<(), String> {
+    let first = |pem: &[u8]| {
         torngat_pki::pem_certs(pem)
             .ok()
             .and_then(|c| c.into_iter().next())
             .ok_or("no certificate")
     };
-    let new = leaf(pem)?;
-    let current = leaf(&cfg.cert_pem)?;
+    let new = first(pem)?;
+    let current = first(&cfg.cert_pem)?;
+    let ca = first(&cfg.ca_pem)?;
     let spki = torngat_pki::spki_sha256(&new).map_err(|e| e.to_string())?;
     if !torngat_pki::digest_eq(&spki, &torngat_pki::hex_sha256(&cfg.key.spki()?)) {
         return Err("it is for another key".into());
@@ -413,7 +417,112 @@ fn fits(cfg: &AgentConfig, pem: &[u8]) -> Result<(), String> {
     if name(&new)? != name(&current)? {
         return Err("it is for another node".into());
     }
+    if !torngat_pki::issued_by(&new, &ca) {
+        return Err("it is not signed by the cluster CA".into());
+    }
     Ok(())
+}
+
+/// Writes a 0600 file, replacing any previous one atomically (`<name>.tmp`, then a rename) and
+/// durably (the directory is synced after the rename).
+pub fn replace_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let name = path
+        .file_name()
+        .ok_or_else(|| std::io::Error::other("no file name"))?
+        .to_string_lossy();
+    let tmp = path.with_file_name(format!("{name}.tmp"));
+    let _ = std::fs::remove_file(&tmp);
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    f.write_all(data)?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, path)?;
+    if let Some(dir) = path.parent() {
+        std::fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
+}
+
+/// First wait after a failed renewal; it doubles up to [`RENEW_RETRY_MAX`].
+pub const RENEW_RETRY_MIN: Duration = Duration::from_secs(60);
+pub const RENEW_RETRY_MAX: Duration = Duration::from_secs(3600);
+
+/// How long from `now` until a certificate valid for `v` is due for renewal (zero once due), at
+/// most an hour, so that a clock that jumps is noticed.
+fn renewal_wait(v: &torngat_pki::Validity, now: time::OffsetDateTime) -> Duration {
+    let due = v.not_before + (v.not_after - v.not_before) * 2 / 3;
+    Duration::try_from(due - now)
+        .unwrap_or(Duration::ZERO)
+        .min(Duration::from_secs(3600))
+}
+
+/// Asks the controller for a new certificate over `client` and keeps it in `path` once it is
+/// checked. The certificate in use is not touched: the next connection uses the new one.
+async fn renew_once(
+    client: &mut ControlClient<Channel>,
+    cfg: &AgentConfig,
+    path: &std::path::Path,
+) -> Result<Vec<u8>, String> {
+    // Slow for a TPM key.
+    let csr = blocking(|| cfg.key.csr())?;
+    let chain = client
+        .renew_certificate(RenewCertificateRequest {
+            api_version: API_VERSION.into(),
+            csr_der: csr,
+        })
+        .await
+        .map_err(|s| format!("refused: {}", s.message()))?
+        .into_inner()
+        .cert_chain_pem
+        .into_bytes();
+    usable(cfg, &chain).map_err(|e| format!("unusable answer: {e}"))?;
+    replace_private(path, &chain).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(chain)
+}
+
+/// Renews the node's certificate over `client` once two thirds of its lifetime have passed, for
+/// as long as the session lasts. Failures leave the current certificate in use and are tried
+/// again after [`RENEW_RETRY_MIN`], doubling up to [`RENEW_RETRY_MAX`]. Nothing to do without a
+/// `cert_path` to keep it in.
+async fn keep_certificate_renewed(mut client: ControlClient<Channel>, cfg: AgentConfig) {
+    let Some(path) = cfg.cert_path.clone() else {
+        return;
+    };
+    let mut current = cfg.cert_pem.clone();
+    let mut retry = RENEW_RETRY_MIN;
+    loop {
+        let validity = torngat_pki::pem_certs(&current)
+            .ok()
+            .and_then(|c| c.into_iter().next())
+            .and_then(|leaf| torngat_pki::Validity::of(&leaf).ok());
+        let Some(validity) = validity else {
+            tracing::error!("the node certificate in use cannot be read: not renewed");
+            return;
+        };
+        let wait = renewal_wait(&validity, time::OffsetDateTime::now_utc());
+        if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
+            continue;
+        }
+        match renew_once(&mut client, &cfg, &path).await {
+            Ok(chain) => {
+                current = chain;
+                retry = RENEW_RETRY_MIN;
+                tracing::info!("node certificate renewed: used from the next connection on");
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, retry_in = ?retry,
+                    "cannot renew the node certificate: the current one stays in use");
+                tokio::time::sleep(retry).await;
+                retry = (retry * 2).min(RENEW_RETRY_MAX);
+            }
+        }
+    }
 }
 
 /// What the agent last told the controller about an instance (phase, generation, message), to
@@ -472,6 +581,7 @@ async fn refresh_inventory(
 /// One connected session: register, heartbeat, follow assignments.
 pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: net::Network>(
     connector: &Connector,
+    cfg: &AgentConfig,
     runtime: &R,
     storage: &mut Storage<D, C>,
     importer: &mut import::Importer<T>,
@@ -489,6 +599,11 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
             node_status_json: serde_json::to_vec(&status)?,
         })
         .await?;
+    // Renewed over this connection; used from the next one on.
+    let _renewal = Aborting(tokio::spawn(keep_certificate_renewed(
+        client.clone(),
+        cfg.clone(),
+    )));
     // Disks wear and fail while the node runs.
     let _inventory = Aborting(tokio::spawn(refresh_inventory(
         client.clone(),

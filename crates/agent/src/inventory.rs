@@ -155,6 +155,8 @@ pub fn collect(agent_version: &str) -> NodeStatus {
             devices: vec![],
             traits,
         },
+        // Server-set.
+        certificate: None,
     }
 }
 

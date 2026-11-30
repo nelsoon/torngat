@@ -155,11 +155,85 @@ pub enum ResignError {
     Encoding(String),
 }
 
+/// Logs a warning for each node whose certificate expires soon without having been renewed
+/// ([`NodeIdentity::certificate_status`]). How many.
+pub async fn warn_expiring_once(
+    store: &Store,
+    now: OffsetDateTime,
+) -> Result<usize, torngat_store::StoreError> {
+    let prefix = crate::keys::node_identities()
+        .map_err(|e| torngat_store::StoreError::Raft(format!("node identity prefix: {e}")))?;
+    let mut n = 0;
+    for (k, v) in crate::scheduler::list_all(store, &prefix).await? {
+        // Possibly written by a newer controller: left out.
+        let Ok(ident) = serde_json::from_slice::<NodeIdentity>(&v.value) else {
+            continue;
+        };
+        let status = ident.certificate_status(now);
+        if status.warning {
+            let node = k.as_str().rsplit('/').next().unwrap_or_default().to_owned();
+            tracing::warn!(%node, expire_time = %status.expire_time,
+                "node certificate expires soon: its renewal has not succeeded");
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
+/// The identity record of `name` as stored now, to give to [`reissue`].
+pub async fn identity_record(
+    store: &Store,
+    name: &Name,
+) -> Result<torngat_store::Versioned, ResignError> {
+    let key = crate::keys::node_identity(name).map_err(|e| ResignError::Encoding(e.to_string()))?;
+    store.get(&key).await?.ok_or(ResignError::NotEnrolled)
+}
+
+/// A new certificate for `name`, valid from `now`, for the key it is enrolled with in `current`
+/// (its identity record, read before): `csr_der` must be for that key (its signature proves the
+/// key is held). Records the new expiry in the identity, never its `issue_time`, with a
+/// compare-and-swap on `current`: if the identity changed or went in between (the node was
+/// removed), there is no certificate.
+pub async fn reissue(
+    store: &Store,
+    ca: &torngat_pki::Ca,
+    name: &Name,
+    csr_der: &[u8],
+    current: torngat_store::Versioned,
+    now: OffsetDateTime,
+) -> Result<torngat_pki::Issued, ResignError> {
+    let enc = |e: &dyn std::fmt::Display| ResignError::Encoding(e.to_string());
+    let mut ident: NodeIdentity = serde_json::from_slice(&current.value).map_err(|e| enc(&e))?;
+    let spki = torngat_pki::ca::csr_spki_sha256(csr_der)?;
+    if !torngat_pki::digest_eq(&ident.spki_sha256, &spki) {
+        return Err(ResignError::OtherKey);
+    }
+    let issued = ca.sign_node_csr_with(
+        csr_der,
+        name,
+        Validity::starting(now, torngat_pki::LEAF_LIFETIME),
+    )?;
+    ident.not_after = issued.not_after;
+    let key = crate::keys::node_identity(name).map_err(|e| enc(&e))?;
+    let value = serde_json::to_vec(&ident).map_err(|e| enc(&e))?;
+    match store
+        .put(
+            key,
+            value,
+            torngat_store::Precondition::Revision(current.revision),
+        )
+        .await
+    {
+        Ok(_) => Ok(issued),
+        Err(torngat_store::StoreError::PreconditionFailed { .. }) => Err(ResignError::Changed),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// On the controller's own machine, which holds the CA (and whose node `init` enrolled without
-/// attestation): a new certificate for its node `name` once the one it has (`cert_der`) is due
-/// for renewal at `now` (two thirds of its lifetime, or expired), for the key the node is enrolled
-/// with (`csr_der`, whose signature proves the key is held). Records the new expiry in the node's
-/// identity, never its `issue_time`. `None` while `cert_der` is not due.
+/// attestation): [`reissue`] for its node `name` once the certificate it has (`cert_der`) is due
+/// for renewal at `now` (two thirds of its lifetime, or expired). For an expired certificate,
+/// which cannot ask over the control connection. `None` while `cert_der` is not due.
 ///
 /// Renewing before expiry gives nothing that holding the key does not already give: the
 /// certificate is only good for that key, which the identity already accepts.
@@ -174,33 +248,8 @@ pub async fn resign_due(
     if !torngat_pki::renew_due(&Validity::of(cert_der)?, now) {
         return Ok(None);
     }
-    let enc = |e: &dyn std::fmt::Display| ResignError::Encoding(e.to_string());
-    let key = crate::keys::node_identity(name).map_err(|e| enc(&e))?;
-    let cur = store.get(&key).await?.ok_or(ResignError::NotEnrolled)?;
-    let mut ident: NodeIdentity = serde_json::from_slice(&cur.value).map_err(|e| enc(&e))?;
-    let spki = torngat_pki::ca::csr_spki_sha256(csr_der)?;
-    if !torngat_pki::digest_eq(&ident.spki_sha256, &spki) {
-        return Err(ResignError::OtherKey);
-    }
-    let issued = ca.sign_node_csr_with(
-        csr_der,
-        name,
-        Validity::starting(now, torngat_pki::LEAF_LIFETIME),
-    )?;
-    ident.not_after = issued.not_after;
-    let value = serde_json::to_vec(&ident).map_err(|e| enc(&e))?;
-    match store
-        .put(
-            key,
-            value,
-            torngat_store::Precondition::Revision(cur.revision),
-        )
-        .await
-    {
-        Ok(_) => Ok(Some(issued)),
-        Err(torngat_store::StoreError::PreconditionFailed { .. }) => Err(ResignError::Changed),
-        Err(e) => Err(e.into()),
-    }
+    let current = identity_record(store, name).await?;
+    Ok(Some(reissue(store, ca, name, csr_der, current, now).await?))
 }
 
 #[cfg(test)]

@@ -54,6 +54,23 @@ pub struct NodeStatus {
     pub agent_version: Option<String>,
     #[serde(default)]
     pub inventory: Inventory,
+    /// The node's certificate. Server-set (from the newest certificate issued to the node): never
+    /// taken from the agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate: Option<NodeCertificate>,
+}
+
+/// A node's certificate, as node status shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeCertificate {
+    /// When the newest certificate issued to the node expires.
+    #[serde(with = "time::serde::rfc3339")]
+    pub expire_time: time::OffsetDateTime,
+    /// From when the node renews it (two thirds of its lifetime).
+    #[serde(with = "time::serde::rfc3339")]
+    pub renew_time: time::OffsetDateTime,
+    /// Renewal has not succeeded and expiry is near (less than a sixth of the lifetime left).
+    pub warning: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

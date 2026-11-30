@@ -33,6 +33,10 @@ pub fn node_identity(name: &Name) -> Result<Key, KeyError> {
     Key::new("platform", ["nodeidentities", name.as_str()])
 }
 
+pub fn node_identities() -> Result<Prefix, KeyError> {
+    Prefix::new("platform", ["nodeidentities"])
+}
+
 /// A join token record ([`torngat_pki::JoinTokenRecord`]), by token id.
 pub fn join_token(id: &str) -> Result<Key, KeyError> {
     Key::new("platform", ["jointokens", id])
