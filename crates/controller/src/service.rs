@@ -55,10 +55,7 @@ impl ControlService {
     /// Takes `node`'s renewal for now, unless it had one less than [`RENEWAL_INTERVAL`] ago.
     fn renewal_allowed(&self, node: &Name) -> bool {
         let now = Instant::now();
-        let mut last = self
-            .renewals
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut last = self.renewals.lock().unwrap_or_else(PoisonError::into_inner);
         last.retain(|_, t| now.duration_since(*t) < RENEWAL_INTERVAL);
         if last.contains_key(node) {
             return false;
@@ -745,11 +742,10 @@ impl Control for ControlService {
         let me = identity::authenticate(&self.ctl.store, &req).await?;
         let r = req.into_inner();
         check_version(&r.api_version)?;
-        let ca = self
-            .ctl
-            .ca
-            .as_ref()
-            .ok_or_else(|| Status::unimplemented("this controller does not renew certificates"))?;
+        let ca =
+            self.ctl.ca.as_ref().ok_or_else(|| {
+                Status::unimplemented("this controller does not renew certificates")
+            })?;
         if !self.renewal_allowed(&me) {
             return Err(Status::resource_exhausted(
                 "a certificate was asked for less than a minute ago",

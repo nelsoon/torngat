@@ -1119,10 +1119,7 @@ mod tests {
         };
         // Due at 2,000,000 s; waits are at most an hour.
         assert_eq!(renewal_wait(&v, at(0)), Duration::from_secs(3600));
-        assert_eq!(
-            renewal_wait(&v, at(1_999_000)),
-            Duration::from_secs(1000)
-        );
+        assert_eq!(renewal_wait(&v, at(1_999_000)), Duration::from_secs(1000));
         assert_eq!(renewal_wait(&v, at(2_000_000)), Duration::ZERO);
         assert_eq!(renewal_wait(&v, at(4_000_000)), Duration::ZERO, "expired");
     }

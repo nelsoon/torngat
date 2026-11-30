@@ -524,7 +524,10 @@ mod tests {
             key.subject_public_key_info().as_slice()
         );
         // A time with a fraction of a second: the validity is what the certificate says.
-        let v = Validity::starting(at(1_700_000_000) + Duration::milliseconds(750), LEAF_LIFETIME);
+        let v = Validity::starting(
+            at(1_700_000_000) + Duration::milliseconds(750),
+            LEAF_LIFETIME,
+        );
         let issued = ca.sign_node_csr_with(&csr, &n, v).unwrap();
         assert_eq!(Validity::of(&issued.cert_der).unwrap(), v);
         assert_eq!(issued.not_after, v.not_after);

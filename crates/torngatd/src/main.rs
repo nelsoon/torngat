@@ -297,7 +297,8 @@ fn host_port(host: &str, port: u16) -> Res<String> {
 /// Writes a 0600 file, replacing any previous one atomically (temp file + rename), and durably
 /// (the directory is synced after the rename).
 pub(crate) fn replace_private(path: &Path, data: &[u8]) -> Res<()> {
-    torngat_agent::replace_private(path, data).map_err(|e| format!("{}: {e}", path.display()).into())
+    torngat_agent::replace_private(path, data)
+        .map_err(|e| format!("{}: {e}", path.display()).into())
 }
 
 async fn open_store(data: &Path) -> Res<torngat_store::Store> {
