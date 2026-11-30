@@ -1716,6 +1716,33 @@ async fn renewal_tokens_are_made_for_enrolled_nodes_only_and_shown_once() {
         time::Duration::seconds(torngat_api::join::DEFAULT_TTL_SECONDS as i64)
     );
 
+    // The controller's own node: refused (`torngatd run` renews it), nothing replaced.
+    let mut st = testing::state(&e.store, e._dir.path());
+    st.controller_node = Some(torngat_api::Name::new("n1").unwrap());
+    let ctl = router(st);
+    let (s, v) = call(&ctl, "POST", T, Some(json!({})), true).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["error"]["status"], "FAILED_PRECONDITION", "{v}");
+    assert!(v.to_string().contains("torngatd run"), "{v}");
+    let unchanged = stored(&e.store.get(&ikey).await.unwrap().unwrap())
+        .renewal_token
+        .unwrap();
+    assert_eq!(unchanged, rec2, "not replaced");
+    // Another node through that controller: made as before.
+    add_node(&e.store, "n2").await;
+    let (s, v) = call(
+        &ctl,
+        "POST",
+        "/v1/platform/nodes/n2:renewalToken",
+        Some(json!({})),
+        true,
+    )
+    .await;
+    assert!(
+        v.to_string().contains("no identity"),
+        "{s} {v}: past the controller check"
+    );
+
     // Being removed: refused.
     edit(&e.store, &["nodes", "n1"], "platform", |v| {
         v["status"]["phase"] = json!("decommissioned");

@@ -197,7 +197,8 @@ key it already has:
    only then. A token works once, for that node only, and only with the key it is enrolled with (TPM or file): it
    gives no certificate for another key or name, and makes no new node. It lasts 24 hours unless asked otherwise
    (`--ttl-seconds`, from 60 seconds to 7 days). A new one for the same node replaces the previous one. It is refused
-   for a node that is being removed, and for one that has no identity (removed: [join it again](#add-a-node)).
+   for a node that is being removed, for one that has no identity (removed: [join it again](#add-a-node)), and for
+   the controller's own node (see below).
 2. Copy the file to the node, readable by root only, and run there:
 
    ```sh
@@ -226,7 +227,7 @@ removed it: it does so about a minute after the expiry (64 tokens a minute at mo
 by a newer one is gone, but the newer one is then outstanding.
 
 The controller's own node needs none of this: `torngatd run` re-signs its certificate when it starts, also once it has
-expired, and `torngatd renew` refuses to run there.
+expired. The API refuses to make a renewal token for it, and `torngatd renew` refuses to run there.
 
 ## Not there yet
 

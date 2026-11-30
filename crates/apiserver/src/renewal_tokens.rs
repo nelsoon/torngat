@@ -22,8 +22,9 @@ use crate::{ApiError, AppState};
 /// The custom method on a node: `{node}:renewalToken`.
 const METHOD: &str = ":renewalToken";
 
-/// `POST /v1/platform/nodes/{node}:renewalToken`. Refused for a node that does not exist, is
-/// being removed (decommissioned) or has no identity (removed, or never enrolled).
+/// `POST /v1/platform/nodes/{node}:renewalToken`. Refused for the controller's own node (renewed by
+/// `torngatd run`), and for a node that does not exist, is being removed (decommissioned) or has
+/// no identity (removed, or never enrolled).
 pub async fn post_node(
     State(st): State<AppState>,
     Path(path): Path<String>,
@@ -35,6 +36,13 @@ pub async fn post_node(
     let n = name("node", node)?;
     let req = body(b)?;
     req.validate().map_err(ApiError::InvalidArgument)?;
+    // `torngatd renew` refuses to run there: a token would only wait to expire.
+    if st.controller_node.as_ref() == Some(&n) {
+        return Err(ApiError::FailedPrecondition(format!(
+            "{n} runs the controller: `torngatd run` renews its certificate when it starts, also \
+             once it has expired; it needs no renewal token"
+        )));
+    }
     let cur = st
         .store
         .get(&node_key(&n)?)

@@ -47,7 +47,8 @@ torngat node renewal-token n2 --out n2.renewal-token [--ttl-seconds 3600]
 expiry is near; `node get` shows it in `status.certificate` (see [Certificates](nodes.md#certificates)).
 `node renewal-token` makes a one-time token that gives a node whose certificate has expired a new one (`torngatd
 renew` on that node, see [A node whose certificate has expired](nodes.md#a-node-whose-certificate-has-expired)). It
-writes the token to `--out`, a file it makes with mode 0600 (it refuses one that exists), and never prints it.
+writes the token to `--out`, a file it makes with mode 0600 (it refuses one that exists), and never prints it. It is
+refused for the controller's own node, whose certificate `torngatd run` renews when it starts.
 
 ## Storage
 
