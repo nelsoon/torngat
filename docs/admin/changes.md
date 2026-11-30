@@ -32,13 +32,21 @@ Release images are signed with the image signing key and the PCR policy key of t
 (`--dev`) images with keys of their own, which never sign a release (see
 [Signing keys](../../image/README.md#signing-keys)).
 
-For now both release keys are secrets of a GitHub environment that only the release workflow (not there
-yet) can use: it runs on protected version tags, and each run waits for the owner's approval. The owner
-holds the keys. In the workflow, the step that receives the secrets writes each to a file in a
-private directory (mode 700) made in that step; the build step gets only the directory's path, as
-`image/build.sh --keys DIR`, and the directory is removed afterwards. The keys are never in an
-argument, in the repository or on a developer's machine. Before 1.0 this is to be replaced by a key
-service that signs but never hands out the key.
+For now both release keys are secrets of a GitHub environment that only the release workflow can use:
+it is to run on protected version tags, and each run waits for the owner's approval. The owner holds
+the keys. Before 1.0 this is to be replaced by a key service that signs but never hands out the key.
+
+The release workflow (#98) does not exist yet. It must:
+
+- receive each secret in an environment value of the one step that needs it (that step does hold the
+  key in its environment);
+- in that step, write it to a file in a private directory (mode 700) made there, and pass only the
+  directory's path on, as `image/build.sh --keys DIR`: never the key in an argument or in the
+  environment of another step;
+- remove the directory afterwards;
+- never interpolate `${{ secrets.* }}` into the text of a `run:` step.
+
+The keys are never in the repository or on a developer's machine.
 
 A release build without both keys stops; it never makes a key. Keys with a passphrase are not
 supported. Lab nodes run development images and

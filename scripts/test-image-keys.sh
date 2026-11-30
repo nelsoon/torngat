@@ -88,6 +88,8 @@ new; release "$d"; pair "$d" other "/CN=test other"; cp "$d/other.key" "$d/signi
 check fail 'release, key that is not the certificate'"'"'s' 'is not the key of'
 new; release "$d"; echo garbage >"$d/signing.crt"
 check fail 'release, unreadable certificate' 'cannot read the certificate'
+new; release "$d"; echo garbage >"$d/dev-signing.crt"
+check fail 'release, unreadable development certificate next to it' 'cannot read the certificate'
 
 # Development builds: create their pairs, take only development certificates.
 new

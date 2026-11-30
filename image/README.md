@@ -25,11 +25,12 @@ Debian 13, so it links against the image's libraries:
 
 ```sh
 cargo build --release -p torngatd --locked
-sudo image/build.sh --torngatd target/release/torngatd --authorized-keys ~/.ssh/id_ed25519.pub
+sudo image/build.sh --dev --torngatd target/release/torngatd --authorized-keys ~/.ssh/id_ed25519.pub
 ```
 
-This writes `image/out/torngat_<version>.raw` (the disk image) and
-`image/out/torngat-platform_<version>.raw` (the extension, also preinstalled in the image).
+This is a lab image (`--dev`, with development keys it creates); a release build, without `--dev`,
+needs the release keys (see [Signing keys](#signing-keys)). It writes
+`image/out/torngat_<version>.raw` (the disk image) and `image/out/torngat-platform_<version>.raw` (the extension, also preinstalled in the image).
 `--zfs` adds ZFS (see [storage](../docs/admin/storage.md)); it also needs xz-utils and more time.
 `--dev` adds root autologin on the console: never use it outside a lab.
 
@@ -62,6 +63,9 @@ before the mark existed are refused: the development ones (delete `dev-signing.*
 and build again), and the `signing.*` and `pcr.*` that a release build used to create by itself
 (they are development keys; build lab images with `--dev`). Then enroll the new key on lab
 machines and reseal their root ([Updates and changes](../docs/admin/changes.md)).
+
+`sysext/build.sh`, called directly, does none of these checks: never use it to sign a release
+extension; `build.sh` builds that one.
 
 Release keys are never in `image/keys` on a developer's machine: see
 [Release signing keys](../docs/admin/changes.md#release-signing-keys).
