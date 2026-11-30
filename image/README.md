@@ -261,7 +261,11 @@ platform until the file is removed.
 
 An update installs its UKI with a boot counter of one try, `torngat_<version>+1.efi`. systemd-boot
 boots the newest entry and counts the try (`+0-1`); the next boot starts the previous entry unless
-this one was marked good by then. In such a trial boot (systemd-boot sets `LoaderBootCountPath`):
+this one was marked good by then. systemd-boot sets `LoaderBootCountPath` (volatile) to the new name
+at each boot of a counted entry, also of one with no tries left (`+0-1` becomes `+0-2`, when it is
+the only entry or chosen in the menu). `/usr/lib/torngat/trial-boot` decides: a trial boot is a
+volatile variable naming a counted UKI under `\EFI\Linux\` that had a try left (`+L-D` with L > 0, or
+`+0-1`). Anything else is a normal boot. In a trial boot:
 
 - The initrd never asks for the recovery key (`unlock-root` passes `headless=1`): a root the TPM
   does not unlock, like any failure that would stop in emergency mode (`make-root`, the barrier,
@@ -272,7 +276,8 @@ this one was marked good by then. In such a trial boot (systemd-boot sets `Loade
   file), the platform extension is merged, systemd-networkd and Open vSwitch are active, and on a
   node that is set up `torngatd` too, all for 30 seconds in a row without `torngatd` restarting. Then
   `systemd-bless-boot` marks the entry good (it loses its counter). A failure, or 15 minutes without
-  success, reboots.
+  success, reboots; a shutdown or reboot asked for meanwhile stays what it was. (Booting an entry with
+  no tries left still starts the check, which fails, so the entry is not marked good; nothing reboots.)
 - A kernel panic reboots after 30 seconds (`panic=30`), and so does a hung kernel or service manager
   on a machine with a hardware watchdog (`RuntimeWatchdogSec=1min`). A power cut during the trial
   also falls back. A hang without a watchdog (or in the firmware or boot loader) needs a power cycle.
@@ -280,11 +285,16 @@ this one was marked good by then. In such a trial boot (systemd-boot sets `Loade
 Development images (`--dev`) also have
 `/usr/lib/systemd/system/torngat-boot-check.service.d/50-dev-test.conf` (written by `build.sh`): with
 `torngat.test.boot-check=fail` on the signed command line, the boot check fails. A release build
-stops if its image has that file.
+stops if any file in its `/usr` holds that string (`check-usr.sh`).
+
+Never run `bootctl install` or `bootctl update` on a node: they copy the unsigned boot loader from
+`/usr` to the ESP, and Secure Boot then refuses to start it.
 
 `CERT=FILE SSH_KEY=KEY KEYS=DIR image/test/trial-boot.sh IMAGE` (a `--dev` image, same environment
-as `test/sealed-root.sh`) tests this on a sealed node that is set up: the layout, a new UKI that is
-marked good, and the fallback after a TPM refusal (no prompt), a failed boot check and a power cut.
+as `test/sealed-root.sh`) tests this: the layout; a new UKI marked good on a sealed node before and
+after it is set up; the fallback after a TPM refusal (no prompt), a failed boot check, a power-off and
+a power cut; an entry with no tries left that asks for the recovery key as a normal boot; and, on a
+machine without a TPM, a UKI marked good and a failed check that falls back.
 
 ## Power-loss test
 

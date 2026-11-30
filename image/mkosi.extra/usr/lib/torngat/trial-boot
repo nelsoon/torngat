@@ -1,0 +1,20 @@
+#!/bin/bash
+# Exits 0 if this is a trial boot: the first boot of a new image, which systemd-boot counted. Used by
+# unlock-root (in the initrd too: initrd/mkosi.conf) and trial-boot-failed.
+#
+# systemd-boot renames a counted UKI on each boot of it (+1 becomes +0-1, then +0-2 when it is booted
+# again with no tries left) and sets LoaderBootCountPath, for this boot only, to its new name. An
+# update installs its UKI with one try, so only a boot that leaves it at +0-1 (or one that still has
+# tries left) is a trial. Anything else is a normal boot: a variable that persists (set by someone
+# else), a path that is not a counted UKI, or an entry booted again once its try was used (chosen in
+# the boot menu): that one asks for the recovery key as usual.
+var=/sys/firmware/efi/efivars/LoaderBootCountPath-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f
+[ -f "$var" ] || exit 1
+# 4 bytes of attributes (little endian), then the path in UTF-16. (efivarfs files cannot be seeked in.)
+attributes=$(cat "$var" | od -An -tu1 -N1 | tr -d ' ')
+# Bit 0: EFI_VARIABLE_NON_VOLATILE.
+[[ $attributes =~ ^[0-9]+$ ]] && ((attributes % 2 == 0)) || exit 1
+path=$(cat "$var" | tail -c +5 | tr -d '\0')
+[[ $path =~ ^\\EFI\\Linux\\[A-Za-z0-9._~-][A-Za-z0-9._+~-]*\+([0-9]{1,4})(-([0-9]{1,4}))?\.efi$ ]] || exit 1
+left=$((10#${BASH_REMATCH[1]})) used=$((10#${BASH_REMATCH[3]:-0}))
+((left > 0 || used == 1))

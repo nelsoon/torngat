@@ -185,14 +185,14 @@ sysext=$("$here/sysext/build.sh" --torngatd "$bin" --version "$version" --key "$
 
 extra=$(mktemp -d)
 mkdir "$extra.initrd" "$extra.zfs" "$extra.sign"
-trap 'rm -rf "$extra" "$extra.initrd" "$extra.zfs" "$extra.sign"' EXIT
+trap 'rm -rf "$extra" "$extra.initrd" "$extra.zfs" "$extra.sign" "$extra.usr"' EXIT
 # The extra tree's own modes are copied onto the image: / must stay 0755, /root 0700.
 chmod 0755 "$extra"
 install -D -m 0644 "$cert" "$extra/usr/lib/verity.d/torngat.crt"
 install -D -m 0644 "$sysext" "$extra/var/lib/extensions/torngat-platform.raw"
 # A switch that makes the boot check fail, for the fallback test (test/trial-boot.sh): a UKI with
-# torngat.test.boot-check=fail on its signed command line. Never in a release image (checked once it
-# is built).
+# torngat.test.boot-check=fail on its signed command line. Never in a release image (check-usr.sh,
+# once it is built).
 dev_hook=lib/systemd/system/torngat-boot-check.service.d/50-dev-test.conf
 if [ -n "$dev" ]; then
   install -d -m 0755 "$extra/usr/${dev_hook%/*}"
@@ -362,15 +362,9 @@ for i in 0 1 2; do
 done
 [ "${#ukis[@]}" = 1 ] && cmp -s "$out/torngat_$version.efi" "${ukis[0]}" ||
   die "$out/torngat_$version.efi is missing or not the UKI on the ESP"
-# Files in /usr (paths relative to it). dump.erofs succeeds also for a missing file: compare what it
-# prints.
-usr_file() { dump.erofs --offset=$((a_start[0] * 512)) --cat --path="$1" "$raw" 2>/dev/null; }
-usr_file lib/systemd/system.conf.d/80-torngat.conf | grep -qx 'RuntimeWatchdogSec=[1-9][0-9]*[a-z]*' ||
-  die "no runtime watchdog in /usr/lib/systemd/system.conf.d/80-torngat.conf"
-if [ -n "$dev" ]; then
-  usr_file "$dev_hook" | grep -q torngat.test.boot-check=fail || die "no /usr/$dev_hook in a --dev image"
-else
-  # Empty output means missing: the watchdog check above found a file the same way.
-  [ -z "$(usr_file "$dev_hook")" ] || die "/usr/$dev_hook in a release image"
-fi
+# What is in /usr: the watchdog, and the test switch in a --dev image only (check-usr.sh). Read from
+# the bundle's copy of slot A, the same bytes as above.
+fsck.erofs -d0 --extract="$extra.usr" --no-preserve "$out/torngat_$version.usr-x86-64.${a_uuid[0]//-/}.raw" ||
+  die "cannot extract /usr"
+"$here/check-usr.sh" "$([ -n "$dev" ] && echo dev || echo release)" "$extra.usr"
 echo "build.sh: $raw"

@@ -28,11 +28,16 @@ node; without them no update can be made.
 
 ## Two copies of the operating system
 
-The system disk holds two copies of the operating system: the one that runs, and room for the next
-version, which an update will write next to it (the command that does this is not there yet). A
-new version is tried once: if it does not come up healthy, without asking for anything, the node
-restarts into the previous one by itself. A node also restarts by itself 30 seconds after a kernel
-crash, and, with a hardware watchdog, when its kernel hangs.
+The system disk holds two copies of the operating system: the one that runs, and room for another
+version next to it. A new version is tried once. If it does not come up healthy without asking for
+anything (the disk unlocked by the TPM, the platform running, and on a node that is set up `torngatd`
+running), the node restarts into the previous version by itself, without the recovery key prompt. A
+node also restarts by itself 30 seconds after a kernel crash, and, with a hardware watchdog, when its
+kernel hangs.
+
+To see whether a new version was kept, check the version that runs ([below](#which-version-runs)): after
+a fallback, the node reports the previous version. Today, a new version can only be installed by
+writing a new image to the disk, which erases the node (see the table above).
 
 A node installed from an image of an earlier version has one copy only. Reinstall it once, which
 erases it: back up first, and on a controller see [backups](backup.md).

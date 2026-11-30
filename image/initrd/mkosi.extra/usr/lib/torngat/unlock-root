@@ -1,12 +1,12 @@
 #!/bin/bash
 # Unlocks the root, and asks for the recovery key on the console if that fails.
 #
-# Except in a trial boot (an image being tried after an update: systemd-boot set LoaderBootCountPath):
-# then nothing is asked, and a failure reboots (emergency.service.d/10-torngat.conf) into the previous
+# Except in a trial boot (an image being tried after an update: /usr/lib/torngat/trial-boot): then
+# nothing is asked, and a failure reboots (emergency.service.d/10-torngat.conf) into the previous
 # image. Records how the root was opened in /run/torngat/root-unlock, for torngat-boot-check.
 set -euo pipefail
 trial=
-[ ! -e /sys/firmware/efi/efivars/LoaderBootCountPath-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f ] || trial=1
+! /usr/lib/torngat/trial-boot || trial=1
 # A machine without a TPM: make-root found the key on the boot partition.
 key=/run/torngat/root.key
 options=luks,discard

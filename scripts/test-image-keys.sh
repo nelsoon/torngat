@@ -2,6 +2,9 @@
 # Table test for the signing key checks of image/build.sh (--check-keys: no mkosi, no root), and for
 # the full build's order (stub tools: nothing runs before the key checks passed). Every key is a
 # throwaway one made in a temporary directory, and none is ever printed.
+# Also, without a lab: image/check-usr.sh, which build.sh runs on the built /usr (the boot check's
+# test switch only in a --dev image), and image/mkosi.extra/usr/lib/torngat/trial-boot (which boots
+# are trial boots), on made-up inputs.
 # Usage: scripts/test-image-keys.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -357,6 +360,55 @@ ok 'build order, --zfs: owners and modes checked before the first other call' \
   test "$(checked_first '^stat -c %u %a ')" = 3
 ok 'build order, --zfs: certificates and every directory up to / checked first' \
   test "$(checked_first "^stat -c %u %a $d/signing.crt $d/pcr.crt $d .* /\$")" = 1
+
+# check-usr.sh on a made-up /usr: the switch, with the drop-in's own text from build.sh.
+usr=$tmp/usr
+usr_tree() {
+  rm -rf "$usr"
+  mkdir -p "$usr/lib/systemd/system.conf.d" "$usr/lib/systemd/system/torngat-boot-check.service.d" "$usr/share"
+  printf '[Manager]\nRuntimeWatchdogSec=1min\n' >"$usr/lib/systemd/system.conf.d/80-torngat.conf"
+}
+dev_dropin() {
+  sed -n '/^  cat >"$extra\/usr\/$dev_hook" <<.EOF.$/,/^EOF$/p' image/build.sh | sed '1d;$d' \
+    >"$usr/lib/systemd/system/torngat-boot-check.service.d/50-dev-test.conf"
+}
+usr_check() { # WANT LABEL MODE
+  local got=fail
+  ! image/check-usr.sh "$3" "$usr" >/dev/null 2>&1 || got=pass
+  report "$1" "$got" "$2"
+}
+usr_tree; dev_dropin
+ok 'usr check, the drop-in text found in build.sh' grep -q 'torngat.test.boot-check=fail' \
+  "$usr/lib/systemd/system/torngat-boot-check.service.d/50-dev-test.conf"
+usr_check fail 'usr check, release, the dev drop-in in /usr: refused' release
+usr_check pass 'usr check, dev, the dev drop-in in /usr' dev
+usr_tree
+usr_check pass 'usr check, release, no switch' release
+usr_check fail 'usr check, dev, no switch: refused' dev
+printf 'binary\0data torngat.test.boot-check=fail\0' >"$usr/share/other"
+usr_check fail 'usr check, release, the switch in another file: refused' release
+usr_tree; rm "$usr/lib/systemd/system.conf.d/80-torngat.conf"
+usr_check fail 'usr check, no runtime watchdog: refused' release
+rm -rf "$usr"
+
+# trial-boot on a made-up LoaderBootCountPath (4 bytes of attributes, then UTF-16): 0 is a trial boot.
+marker() { # WANT LABEL ATTRIBUTES PATH (no PATH: no variable)
+  local f=$tmp/LoaderBootCountPath got=normal
+  rm -f "$f"
+  [ $# = 3 ] || { printf "$3"; printf '%s' "$4" | sed 's/./&\x00/g'; printf '\0\0'; } >"$f"
+  sed "s|^var=.*|var=$f|" image/mkosi.extra/usr/lib/torngat/trial-boot >"$tmp/trial-boot"
+  ! bash "$tmp/trial-boot" || got=trial
+  report "$1" "$got" "$2"
+}
+marker trial 'trial-boot marker, +1 booted (now +0-1): trial' '\x06\0\0\0' '\EFI\Linux\torngat_2026.1.1+0-1.efi'
+marker trial 'trial-boot marker, tries left (+2-1): trial' '\x06\0\0\0' '\EFI\Linux\torngat_2026.1.1+2-1.efi'
+marker trial 'trial-boot marker, a name with + in it (mkosi'"'"'s): trial' '\x06\0\0\0' '\EFI\Linux\torngat-6.12+deb13-amd64+0-1.efi'
+marker normal 'trial-boot marker, no tries left before this boot (+0-2): normal' '\x06\0\0\0' '\EFI\Linux\torngat_2026.1.1+0-2.efi'
+marker normal 'trial-boot marker, non-volatile variable: normal' '\x07\0\0\0' '\EFI\Linux\torngat_2026.1.1+0-1.efi'
+marker normal 'trial-boot marker, no counter in the name: normal' '\x06\0\0\0' '\EFI\Linux\torngat_2026.1.1.efi'
+marker normal 'trial-boot marker, not under \EFI\Linux: normal' '\x06\0\0\0' '\loader\entries\torngat+0-1.conf'
+marker normal 'trial-boot marker, a path with ..: normal' '\x06\0\0\0' '\EFI\Linux\..\x+0-1.efi'
+marker normal 'trial-boot marker, no variable: normal' '\x06\0\0\0'
 
 echo "image-keys: $pass passed, $fail failed"
 ((fail == 0))

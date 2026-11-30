@@ -11,12 +11,18 @@
 #
 # 1. Layout: two /usr slots, B empty and the size of A; the ESP mounted on /efi when used; panic=30,
 #    the runtime watchdog; the boot loader is not updated from /usr.
-# 2. On a sealed node that is set up, a new UKI boots without a prompt, passes torngat-boot-check
+# 2. On a sealed node that is not set up yet, a new UKI is marked good (torngatd is not required).
+# 3. On a sealed node that is set up, a new UKI boots without a prompt, passes torngat-boot-check
 #    and is marked good (its counter is gone).
-# 3. A UKI whose TPM policy is signed by another key: no recovery key prompt; it reboots by itself
+# 4. A UKI whose TPM policy is signed by another key: no recovery key prompt; it reboots by itself
 #    into the previous UKI, and stays marked bad.
-# 4. A UKI whose boot check fails (the development images' switch): it reboots into the previous one.
-# 5. A power cut during the trial boot: the next boot starts the previous one.
+# 5. A UKI whose boot check fails (the development images' switch): it reboots into the previous one.
+# 6. A power-off during the trial boot stays a power-off, and the next boot is the previous UKI. So
+#    does a power cut.
+# 7. A UKI with no tries left, booted again (the only entry, as when chosen in the boot menu), is a
+#    normal boot: a TPM refusal asks for the recovery key.
+# 8. A machine without a TPM: the root opened with its key file passes the boot check, and a failed
+#    check falls back.
 # Outside a trial boot a TPM refusal still asks for the recovery key: sealed-root.sh.
 #
 # Run it as a normal user. Needs what sealed-root.sh needs. Environment: see there (KEYS too), and an
@@ -41,41 +47,12 @@ read -r type b_size label <<<"${parts[4]}"
 [ "$type $b_size $label" = "$usr $a_size _empty" ] || fail "partition 5 is not an empty slot B: ${parts[4]}"
 echo "ok: two /usr slots, B empty"
 
-virt-fw-vars -i /usr/share/OVMF/OVMF_VARS_4M.ms.fd -o "$work/setup.fd" -d PK \
-  >"$work/vars.log" 2>&1 || { cat "$work/vars.log" >&2; fail "virt-fw-vars"; }
-start node "$work/setup.fd"
-expect_up "first boot"
-guest torngat-enroll-secure-boot >"$work/out" 2>&1 || { cat "$work/out" >&2; fail "enrollment"; }
-shut_down
-REUSE=1 start node "$work/setup.fd"
-expect_up "after enrollment"
-expect_enforced
-guest torngat-seal-root >/dev/null 2>"$work/seal.err" || { cat "$work/seal.err" >&2; fail "sealing"; }
-guest torngatd init --name n1 >"$work/init.log" 2>&1 || { tail -5 "$work/init.log" >&2; fail "init"; }
-guest systemctl start torngatd || fail "starting torngatd"
-# The root is made at first boot, after both slots.
-[ "$(guest "cat /sys/class/block/\$(basename $dev)/partition")" = 8 ] ||
-  fail "the root is not the partition after the slots"
-[ "$(guest cat /proc/sys/kernel/panic)" = 30 ] || fail "no panic=30"
-[ "$(guest systemctl show -P RuntimeWatchdogUSec)" = 1min ] || fail "no runtime watchdog"
-[ "$(guest systemctl is-enabled systemd-boot-update.service)" = disabled ] ||
-  fail "systemd-boot-update.service would replace the signed boot loader"
-options=$(guest 'ls /efi/EFI/Linux >/dev/null && findmnt -t vfat -no OPTIONS /efi') || fail "no ESP on /efi"
-[[ ,$options, == ,rw,nosuid,nodev,noexec,*,fmask=0077,dmask=0077,* ]] || fail "ESP mount options: $options"
-[ "$(guest cat /run/torngat/root-unlock)" = "tpm or recovery key" ] || fail "outside a trial boot: $(guest cat /run/torngat/root-unlock)"
-# Outside a trial boot nothing pulls the check in.
-[ "$(guest systemctl is-active torngat-boot-check.service)" = inactive ] || fail "boot check outside a trial boot"
-no_failed_units
-echo "ok: sealed node set up; the ESP, panic=30, the watchdog, no boot loader update"
-shut_down
-
-# The UKIs to try: version V.1 (newer), a test option naming each.
-esp=$(/usr/sbin/sfdisk -J "$work/node/disk.raw" | jq '.partitiontable.partitions[0].start * 512')
-disk=$work/node/disk.raw@@$esp
-mdir -b -i "$disk" ::/EFI/Linux >"$work/ukis"
+# The UKIs to try, from the image's own: version V.1 (newer), a test option naming each.
+esp_of() { echo "$1@@$(/usr/sbin/sfdisk -J "$1" | jq '.partitiontable.partitions[0].start * 512')"; }
+mdir -b -i "$(esp_of "$img")" ::/EFI/Linux >"$work/ukis"
 [ "$(wc -l <"$work/ukis")" = 1 ] || fail "not one UKI on the ESP: $(cat "$work/ukis")"
 uki=$(cat "$work/ukis")
-mcopy -n -i "$disk" "$uki" "$work/uki.efi"
+mcopy -n -i "$(esp_of "$img")" "$uki" "$work/uki.efi"
 for s in linux initrd osrel uname cmdline; do
   objcopy -O binary --only-section=".$s" "$work/uki.efi" "$work/uki.$s"
 done
@@ -97,13 +74,16 @@ openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$work/other-p
 make_uki other-pcr "$work/other-pcr.key"
 make_uki check-fails "$keys/dev-pcr.key" torngat.test.boot-check=fail
 
-try() { mcopy -i "$disk" "$work/$1.efi" "::/EFI/Linux/torngat_$new+1.efi"; } # NAME
+# On the disk of the machine started last ($dir).
+disk() { esp_of "$dir/disk.raw"; }
+try() { mcopy -i "$(disk)" "$work/$1.efi" "::/EFI/Linux/torngat_$new+1.efi"; } # NAME
 # The UKIs on the ESP, apart from the original one.
-others() { mdir -b -i "$disk" ::/EFI/Linux | grep -vxF "$uki" | sed 's|.*/||' | xargs; }
+others() { mdir -b -i "$(disk)" ::/EFI/Linux | grep -vxF "$uki" | sed 's|.*/||' | xargs; }
 no_prompt() { # WHAT
   ! grep -saqi 'enter recovery key\|enter passphrase' "$dir/serial.log" || fail "$1: asked for a key"
 }
 trial() { guest 'grep -o "torngat\.test\.trial=[a-z-]*" /proc/cmdline' 2>/dev/null; }
+unlocked() { guest cat /run/torngat/root-unlock; }
 # Waits for the node to be up on the original UKI; it may come up on the one tried first.
 expect_previous() { # WHAT
   for _ in $(seq 150); do
@@ -114,29 +94,78 @@ expect_previous() { # WHAT
   done
   fail "$1: not back on the previous UKI (see $dir/serial.log)"
 }
+# Boots the new UKI tried (VARS for start) and waits for it to be marked good. UNLOCK: how the root
+# must have been opened.
+expect_good() { # VARS UNLOCK WHAT
+  REUSE=1 start "${dir##*/}" "$1"
+  expect_up "$3"
+  no_prompt "$3"
+  [ "$(trial)" = torngat.test.trial=good ] || fail "$3: the new UKI was not booted: $(guest cat /proc/cmdline)"
+  [ "$(unlocked)" = "$2" ] || fail "$3: root opened by $(unlocked)"
+  for _ in $(seq 90); do
+    [ "$(guest systemctl is-active systemd-bless-boot.service)" = active ] && break
+    sleep 2
+  done
+  [ "$(guest systemctl is-active torngat-boot-check.service systemd-bless-boot.service | xargs)" = "active active" ] ||
+    fail "$3: the new UKI was not marked good"
+  guest test -e "/efi/EFI/Linux/torngat_$new.efi" || fail "$3: the new UKI keeps its counter: $(guest ls /efi/EFI/Linux)"
+  no_failed_units
+  shut_down
+  [ "$(others)" = "torngat_$new.efi" ] || fail "$3: after the trial: $(others)"
+}
+# The new UKI was refused (its counter used): remove it.
+expect_bad() { # WHAT
+  [ "$(others)" = "torngat_$new+0-1.efi" ] || fail "$1: $(others)"
+  mdel -i "$(disk)" "::/EFI/Linux/torngat_$new+0-1.efi"
+}
+
+virt-fw-vars -i /usr/share/OVMF/OVMF_VARS_4M.ms.fd -o "$work/setup.fd" -d PK \
+  >"$work/vars.log" 2>&1 || { cat "$work/vars.log" >&2; fail "virt-fw-vars"; }
+start node "$work/setup.fd"
+expect_up "first boot"
+guest torngat-enroll-secure-boot >"$work/out" 2>&1 || { cat "$work/out" >&2; fail "enrollment"; }
+shut_down
+REUSE=1 start node "$work/setup.fd"
+expect_up "after enrollment"
+expect_enforced
+recovery=$(guest torngat-seal-root 2>"$work/seal.err") || { cat "$work/seal.err" >&2; fail "sealing"; }
+recovery=$(grep -oE '[a-z]{8}(-[a-z]{8}){7}' <<<"$recovery") || fail "no recovery key shown"
+shut_down
 
 try good
+expect_good "$work/setup.fd" tpm "trial boot of a node not set up"
+mdel -i "$(disk)" "::/EFI/Linux/torngat_$new.efi"
+echo "ok: a node not set up: the new UKI is marked good"
+
 REUSE=1 start node "$work/setup.fd"
-expect_up "trial boot"
-no_prompt "trial boot"
-[ "$(trial)" = torngat.test.trial=good ] || fail "the new UKI was not booted: $(guest cat /proc/cmdline)"
-[ "$(guest cat /run/torngat/root-unlock)" = tpm ] || fail "trial boot: $(guest cat /run/torngat/root-unlock)"
-for _ in $(seq 90); do
-  [ "$(guest systemctl is-active systemd-bless-boot.service)" = active ] && break
-  sleep 2
-done
-[ "$(guest systemctl is-active torngat-boot-check.service systemd-bless-boot.service | xargs)" = "active active" ] ||
-  fail "the new UKI was not marked good"
-guest test -e "/efi/EFI/Linux/torngat_$new.efi" || fail "the new UKI keeps its counter: $(guest ls /efi/EFI/Linux)"
+expect_up "sealed"
+guest test ! -e /var/lib/torngat/node.json || fail "the node was set up already"
+guest torngatd init --name n1 >"$work/init.log" 2>&1 || { tail -5 "$work/init.log" >&2; fail "init"; }
+guest systemctl start torngatd || fail "starting torngatd"
+# The root is made at first boot, after both slots.
+[ "$(guest "cat /sys/class/block/\$(basename $dev)/partition")" = 8 ] ||
+  fail "the root is not the partition after the slots"
+[ "$(guest cat /proc/sys/kernel/panic)" = 30 ] || fail "no panic=30"
+[ "$(guest systemctl show -P RuntimeWatchdogUSec)" = 1min ] || fail "no runtime watchdog"
+[ "$(guest systemctl is-enabled systemd-boot-update.service)" = disabled ] ||
+  fail "systemd-boot-update.service would replace the signed boot loader"
+options=$(guest 'ls /efi/EFI/Linux >/dev/null && findmnt -t vfat -no OPTIONS /efi') || fail "no ESP on /efi"
+[[ ,$options, == ,rw,nosuid,nodev,noexec,*,fmask=0077,dmask=0077,* ]] || fail "ESP mount options: $options"
+[ "$(unlocked)" = "tpm or recovery key" ] || fail "outside a trial boot: $(unlocked)"
+# Outside a trial boot nothing pulls the check in.
+[ "$(guest systemctl is-active torngat-boot-check.service)" = inactive ] || fail "boot check outside a trial boot"
 no_failed_units
+echo "ok: sealed node set up; the ESP, panic=30, the watchdog, no boot loader update"
 shut_down
-[ "$(others)" = "torngat_$new.efi" ] || fail "after the good trial: $(others)"
+
+try good
+expect_good "$work/setup.fd" tpm "trial boot"
 REUSE=1 start node "$work/setup.fd"
 expect_up "the new UKI, once good"
 [ "$(trial)" = torngat.test.trial=good ] || fail "the good UKI is not the default"
-[ "$(guest cat /run/torngat/root-unlock)" = "tpm or recovery key" ] || fail "a UKI marked good booted as a trial"
+[ "$(unlocked)" = "tpm or recovery key" ] || fail "a UKI marked good booted as a trial"
 shut_down
-mdel -i "$disk" "::/EFI/Linux/torngat_$new.efi"
+mdel -i "$(disk)" "::/EFI/Linux/torngat_$new.efi"
 echo "ok: a new UKI boots without a prompt, passes the boot check and is marked good"
 
 try other-pcr
@@ -146,8 +175,7 @@ grep -aq 'failed its trial boot' "$dir/serial.log" || fail "the fallback was not
 # The audit record of the unit's failure, on the console.
 grep -aq "unit=systemd-cryptsetup@root .*res=failed" "$dir/serial.log" || fail "the root was not refused"
 shut_down
-[ "$(others)" = "torngat_$new+0-1.efi" ] || fail "after the TPM refusal: $(others)"
-mdel -i "$disk" "::/EFI/Linux/torngat_$new+0-1.efi"
+expect_bad "after the TPM refusal"
 
 try check-fails
 REUSE=1 start node "$work/setup.fd"
@@ -157,8 +185,19 @@ grep -aq 'failed its trial boot' "$dir/serial.log" || fail "the fallback was not
 guest "journalctl -b -1 -o cat | grep -q 'torngat-boot-check.service: Triggering OnFailure'" ||
   fail "the boot check did not fail"
 shut_down
-[ "$(others)" = "torngat_$new+0-1.efi" ] || fail "after the failed boot check: $(others)"
-mdel -i "$disk" "::/EFI/Linux/torngat_$new+0-1.efi"
+expect_bad "after the failed boot check"
+
+# Powered off while the boot check runs (it needs 30 s): stopping it must not turn into a reboot.
+try good
+REUSE=1 start node "$work/setup.fd"
+expect_up "trial boot to power off"
+[ "$(trial)" = torngat.test.trial=good ] || fail "power-off: the new UKI did not boot"
+[ "$(guest systemctl is-active systemd-bless-boot.service)" != active ] || fail "power-off: marked good already"
+shut_down
+REUSE=1 start node "$work/setup.fd"
+expect_previous "a power-off during the trial boot"
+shut_down
+expect_bad "after the power-off"
 
 try good
 REUSE=1 start node "$work/setup.fd"
@@ -174,5 +213,44 @@ stop
 REUSE=1 start node "$work/setup.fd"
 expect_previous "a power cut during the trial boot"
 shut_down
-[ "$(others)" = "torngat_$new+0-1.efi" ] || fail "after the power cut: $(others)"
+expect_bad "after the power cut"
+
+# No tries left: the only entry (the original set aside), with a TPM policy that the TPM refuses.
+mren -i "$(disk)" "$uki" "$uki.off"
+mcopy -i "$(disk)" "$work/other-pcr.efi" "::/EFI/Linux/torngat_$new+0-1.efi"
+REUSE=1 start node "$work/setup.fd"
+expect_locked "no tries left"
+printf %s "$recovery" | type_line
+expect_up "no tries left, recovery key"
+[ "$(trial)" = torngat.test.trial=other-pcr ] || fail "no tries left: another UKI was booted"
+[ "$(unlocked)" = "tpm or recovery key" ] || fail "no tries left: booted as a trial"
+echo "LoaderBootCountPath: $(guest 'cat /sys/firmware/efi/efivars/LoaderBootCountPath-* | tail -c +5 | tr -d "\0"')"
+# systemd-bless-boot's generator still starts the check (the variable is set), which cannot vouch for a
+# root opened with the recovery key: the entry is not marked good, and nothing reboots.
+sleep 40
+[ "$(trial)" = torngat.test.trial=other-pcr ] || fail "no tries left: rebooted"
+[ "$(guest systemctl is-active systemd-bless-boot.service)" != active ] || fail "no tries left: marked good"
+shut_down
+# systemd-boot counted this boot too (+0-2).
+[[ " $(others) " == *" torngat_$new+0-2.efi "* ]] || fail "no tries left: $(others)"
+mdel -i "$(disk)" "::/EFI/Linux/torngat_$new+0-2.efi"
+mren -i "$(disk)" "$uki.off" "$uki"
+echo "ok: an entry with no tries left boots as a normal boot (the recovery key is asked for)"
+done_with
+
+# A machine without a TPM: the root's key file on the ESP.
+NO_TPM=1 start no-tpm ""
+expect_up "no TPM, first boot"
+shut_down
+try good
+NO_TPM=1 expect_good "" key-file "no TPM, trial boot"
+mdel -i "$(disk)" "::/EFI/Linux/torngat_$new.efi"
+echo "ok: no TPM: the new UKI is marked good"
+try check-fails
+NO_TPM=1 REUSE=1 start no-tpm ""
+expect_previous "no TPM, a failed boot check"
+grep -aq 'failed its trial boot' "$dir/serial.log" || fail "no TPM: the fallback was not the trial boot's"
+shut_down
+expect_bad "no TPM, after the failed boot check"
+done_with
 echo "PASS"
