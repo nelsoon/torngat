@@ -212,14 +212,18 @@ key it already has:
 
 A refused attempt does not use the token up, but the controller takes one attempt a minute from each address (for
 IPv6, each /64), refused or not (`too many renewal attempts from this address`): wait a minute. Attempts from other
-addresses do not hold a node back. Every problem with the token or the node gets the same answer, `invalid renewal
+addresses do not hold a node back, but requests from the same address share its minute: nodes behind one NAT, or in
+one IPv6 /64, and anything else that sends from there. A stray or hostile sender on that address can hold back the
+renewal of a node there; renew from another address, or stop that sender. Every problem with the token or the node gets the same answer, `invalid renewal
 token`; the controller's log says which (`renewal token refused`). If the answer of a renewal that went through was
 lost, the token is used up all the same: make another. `torngatd renew` warns when the token file can be read by
 others than root.
 
 Do not roll the controller back to an older version while a renewal token is outstanding: an older controller cannot
 read the identity of a node that has one, and refuses that node until the controller is upgraded again (or the node is
-removed and joined again).
+removed and joined again). A token is outstanding until it is used, or until it has expired and the controller has
+removed it: it does so about a minute after the expiry (64 tokens a minute at most), while it runs. A token replaced
+by a newer one is gone, but the newer one is then outstanding.
 
 The controller's own node needs none of this: `torngatd run` re-signs its certificate when it starts, also once it has
 expired, and `torngatd renew` refuses to run there.
