@@ -193,6 +193,8 @@ report fail "$got" '--keys without a directory'
 # Build order: the full build (not --check-keys) of a copy of build.sh, in a tree with a stub
 # sysext/build.sh, and stub tools first on PATH. Every stub logs its call; none signs anything.
 stubs=$tmp/stubs calls=$tmp/calls
+# A logged call that is part of the key checks: id, reading a certificate or a key's public half.
+key_check='^(id|openssl (x509|pkey)) '
 # Found before the stubs are on PATH: the openssl stub runs this one.
 real_openssl=$(command -v openssl)
 mkdir "$stubs"
@@ -217,7 +219,7 @@ for t in id openssl mkosi systemd-repart sbsign sbverify sign-efi-sig-list cert-
   ln -s stub "$stubs/$t"
 done
 # order EXPECT(refused|signed) LABEL [build.sh ARGS...]: refused means build.sh failed having run
-# nothing but the key checks (id, reading certificates and the keys' public halves); signed means it
+# nothing but the key checks; signed means it
 # went on to sign, and every key check (a key's public half, a certificate's fingerprint) came before
 # its first other call.
 order() {
@@ -228,7 +230,7 @@ order() {
   PATH=$stubs:$PATH STUB_CALLS=$calls REAL_OPENSSL=$real_openssl TMPDIR=$tmp \
     SUDO_UID=65534 SUDO_GID=65534 SUDO_USER=nobody \
     "$build" --torngatd "$tmp/torngatd" --keys "$d" "$@" >/dev/null 2>&1 && rc=0 || rc=$?
-  first=$(awk '!/^(id|openssl (x509|pkey)) / { print NR; exit }' "$calls")
+  first=$(awk -v re="$key_check" '$0 !~ re { print NR; exit }' "$calls")
   last=$(awk '/^openssl (pkey |x509 .*-outform DER)/ { n = NR } END { print n + 0 }' "$calls")
   if [ -z "$first" ]; then
     got=refused
@@ -238,14 +240,14 @@ order() {
   elif grep -q '^sign-efi-sig-list ' "$calls" && grep -q '^mkosi ' "$calls"; then
     got=signed
   else
-    got="ran $(awk '!/^(id|openssl (x509|pkey)) / { print $1 }' "$calls" | paste -sd' '), then stopped"
+    got="ran $(awk -v re="$key_check" '$0 !~ re { print $1 }' "$calls" | paste -sd' '), then stopped"
   fi
   report "$want" "$got" "$label"
 }
 new; release "$d"
 order signed 'build order, release: key checks first, then signing'
 ok 'build order, release: both certificates checked against the pins first' test "$(
-  awk '!/^(id|openssl (x509|pkey)) / { exit } /^openssl x509 .*-outform DER/' "$calls" | wc -l)" = 2
+  awk -v re="$key_check" '$0 !~ re { exit } /^openssl x509 .*-outform DER/' "$calls" | wc -l)" = 2
 new; release "$d"; : >"$pins"
 own_pins=1 order refused 'build order, release, nothing pinned: nothing run'
 new; release "$d"; pin_case; pair "$d" pcr "/CN=test release pcr" "$d/pcr.key"
