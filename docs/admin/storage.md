@@ -48,7 +48,14 @@ the image key; with Secure Boot the kernel loads no others. It takes a few minut
 On a machine that ran an image without ZFS before, ZFS does not load at the first boot of an image
 with ZFS: the image without ZFS left a firmware setting (the EFI variable `MokIgnoreDB`) that keeps the
 kernel from trusting the image key for modules. That boot removes it (`journalctl -u systemd-sysext`
-says "MokIgnoreDB removed"): reboot once more before you use ZFS.
+says "MokIgnoreDB removed"): reboot once more before you use ZFS. An older image with ZFS, from before
+images took care of this, does not remove it, and ZFS stays off there. On such a node, remove it, then
+reboot:
+
+```sh
+v=/sys/firmware/efi/efivars/MokIgnoreDB-605dab50-e046-4300-abb6-3dd810dd8b23
+chattr -i "$v" && rm "$v"
+```
 
 - **Do not give such an image to others without legal advice.** The licenses of ZFS and Linux may not allow
   distributing the compiled module. Torngat distributes only the instructions to build it.

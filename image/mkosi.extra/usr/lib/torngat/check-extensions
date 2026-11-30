@@ -3,8 +3,9 @@
 # an extension whose dm-verity root hash is signed by any key the kernel trusts, and Debian's kernel
 # trusts every certificate in the firmware's Secure Boot db (and any certificate one of them issued);
 # failing that, any certificate in /etc/verity.d or /run/verity.d. Here an extension passes only if
-#   - it is a GPT image (and nothing else at its start) with exactly a root partition, its verity
-#     hash partition and its signature,
+#   - it is a GPT image with 512-byte sectors (one partition table: no other header systemd could
+#     take, no file system at its start) with exactly a root partition, its verity hash partition
+#     and its signature, and systemd-dissect sees those same three partitions,
 #   - its root hash is signed by a certificate in /usr/lib/verity.d itself (no chain, no db), and
 #   - its data partition is what that root hash describes, all of it (whatever else systemd may read
 #     a root hash from).
@@ -26,7 +27,7 @@ warn() { echo "${p}check-extensions: $*" >&2; }
 refuse() { echo "check-extensions: $*" >&2; exit 1; }
 t=$(mktemp -d)
 loop=
-trap '[ -z "$loop" ] || losetup -d "$loop"; rm -rf "$t"' EXIT
+trap '[ -z "$loop" ] || losetup -d "$loop" || true; rm -rf "$t"' EXIT
 
 # Partition types (x86-64): root, its verity hash and its verity signature.
 data=4f68bce3-e8cd-4db1-96e7-fbcaf984b709
@@ -36,17 +37,26 @@ certs=(/usr/lib/verity.d/*.crt)
 [ -e "${certs[0]}" ] || refuse "no certificate in /usr/lib/verity.d"
 
 check() { # IMAGE
-  local img=$1 probe parts start size type ds= dn= hs= ss= sn= json root c dump
+  local img=$1 probe parts start size type uuid ds= dn= du= hs= hu= ss= sn= su= json root c signer= dump off out
+  # The partition table as systemd finds it is the one checked here. systemd takes the sector size
+  # whose header (at 512, 1024, 2048 or 4096 bytes) says "EFI PART" with revision 1.0; blkid and partx
+  # read the one at 512 whatever its revision. So: that one, with revision 1.0, and no other.
+  [ "$(od -An -tx1 -j 512 -N 12 -- "$img" | tr -d ' \n')" = 454649205041525400000100 ] ||
+    refuse "$img: not a GPT image, or not only one"
+  for off in 1024 2048 4096; do
+    [ "$(od -An -tx1 -j "$off" -N 8 -- "$img" | tr -d ' \n')" != 4546492050415254 ] ||
+      refuse "$img: not a GPT image, or not only one"
+  done
   # A file system at the start too would let systemd take the file as that file system.
   probe=$(blkid -p -o export -- "$img" 2>/dev/null) && grep -qx PTTYPE=gpt <<<"$probe" &&
     ! grep -q '^TYPE=' <<<"$probe" || refuse "$img: not a GPT image, or not only one"
-  parts=$(partx -g -r -o START,SECTORS,TYPE -- "$img" 2>/dev/null) || refuse "$img: no partition table"
+  parts=$(partx -g -r -o START,SECTORS,TYPE,UUID -- "$img" 2>/dev/null) || refuse "$img: no partition table"
   [ "$(wc -l <<<"$parts")" = 3 ] || refuse "$img: not 3 partitions"
-  while read -r start size type; do
+  while read -r start size type uuid; do
     case ${type,,} in
-      "$data") ds=$start dn=$size ;;
-      "$hash") hs=$start ;;
-      "$sig") ss=$start sn=$size ;;
+      "$data") ds=$start dn=$size du=${uuid,,} ;;
+      "$hash") hs=$start hu=${uuid,,} ;;
+      "$sig") ss=$start sn=$size su=${uuid,,} ;;
     esac
   done <<<"$parts"
   [ -n "$ds" ] && [ -n "$hs" ] && [ -n "$ss" ] || refuse "$img: not a root, verity and signature partition"
@@ -62,27 +72,33 @@ check() { # IMAGE
   base64 -d <<<"${BASH_REMATCH[2]}" >"$t/sig" || refuse "$img: unreadable signature"
   # -nointern: the signer must be the given certificate; -noverify: nothing is trusted beyond it.
   for c in "${certs[@]}"; do
-    if openssl smime -verify -binary -inform DER -in "$t/sig" -content "$t/root" -certfile "$c" -nointern \
-      -noverify -out /dev/null 2>/dev/null; then
-      loop=$(losetup --find --show --read-only --offset $((ds * 512)) --sizelimit $((dn * 512)) -- "$img") ||
-        refuse "$img: cannot read its data"
-      veritysetup verify "$loop" "$img" "$root" --hash-offset=$((hs * 512)) >/dev/null 2>&1 ||
-        refuse "$img: its data does not match its signed root hash"
-      # The hash tree must cover the whole data partition, not a part of it.
-      dump=$(veritysetup dump "$img" --hash-offset=$((hs * 512)) 2>/dev/null) &&
-        [ "$(awk -F: '/^Data blocks:/ { b = $2 } /^Data block size:/ { s = $2 } END { print b * s }' <<<"$dump")" = $((dn * 512)) ] ||
-        refuse "$img: its signed root hash does not cover all its data"
-      losetup -d "$loop"
-      loop=
-      return 0
-    fi
+    openssl smime -verify -binary -inform DER -in "$t/sig" -content "$t/root" -certfile "$c" -nointern \
+      -noverify -out /dev/null 2>/dev/null && signer=$c && break
   done
-  refuse "$img: not signed by a certificate of this image (/usr/lib/verity.d)"
+  [ -n "$signer" ] || refuse "$img: not signed by a certificate of this image (/usr/lib/verity.d)"
+  loop=$(losetup --find --show --read-only --offset $((ds * 512)) --sizelimit $((dn * 512)) -- "$img") ||
+    refuse "$img: cannot read its data"
+  veritysetup verify "$loop" "$img" "$root" --hash-offset=$((hs * 512)) >/dev/null 2>&1 ||
+    refuse "$img: its data does not match its signed root hash"
+  # The hash tree must cover the whole data partition, not a part of it.
+  dump=$(veritysetup dump "$img" --hash-offset=$((hs * 512)) 2>/dev/null) &&
+    [ "$(awk -F: '/^Data blocks:/ { b = $2 } /^Data block size:/ { s = $2 } END { print b * s }' <<<"$dump")" = $((dn * 512)) ] ||
+    refuse "$img: its signed root hash does not cover all its data"
+  losetup -d "$loop"
+  loop=
+  # And systemd itself sees this table: 512-byte sectors, these three partitions and no other. (In
+  # its JSON a quote within a string is escaped, so these patterns only match its own keys.)
+  out=$(systemd-dissect --json=short --image-policy=root=signed+absent:usr=signed+absent -- "$img" 2>/dev/null) &&
+    [[ $out == *'"sectorSize":512,'* ]] && [ "$(grep -o '"designator":' <<<"$out" | wc -l)" = 3 ] &&
+    [[ $out == *"\"designator\":\"root\",\"partition_uuid\":\"$du\","* ]] &&
+    [[ $out == *"\"designator\":\"root-verity\",\"partition_uuid\":\"$hu\","* ]] &&
+    [[ $out == *"\"designator\":\"root-verity-sig\",\"partition_uuid\":\"$su\","* ]] ||
+    refuse "$img: systemd does not see the partitions checked here"
 }
 
 if [ $# -gt 0 ]; then
   [ $# -eq 1 ] && [ -f "$1" ] || refuse "usage: check-extensions [FILE]"
-  check "$1"
+  check "$(realpath -- "$1")" # an absolute path: no argument below can look like an option
   exit 0
 fi
 

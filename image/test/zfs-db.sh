@@ -5,8 +5,9 @@
 #
 #   SSH_KEY=KEY CERT=FILE image/test/zfs-db.sh IMAGE
 #
-# 1. A machine that never ran an image without ZFS: zfs loads, MokIgnoreDB is not set, an extension
-#    signed by B (a certificate in db) is refused.
+# 1. A machine that never ran an image without ZFS: zfs loads, MokIgnoreDB is not set, the kernel
+#    trusts db, and an extension signed by B (a certificate in db), which systemd alone takes
+#    (control), is refused.
 # 2. MokIgnoreDB left by an image without ZFS: on the next boot zfs does not load, the boot removes the
 #    variable and says so; on the boot after, zfs loads again.
 #
@@ -28,7 +29,7 @@ virt-fw-vars -i /usr/share/OVMF/OVMF_VARS_4M.fd -o "$work/vars.fd" --secure-boot
   --add-kek "$owner" "$cert" --add-db "$owner" "$cert" --add-db "$owner" "$work/B.crt" >"$work/vars.log" 2>&1 ||
   { cat "$work/vars.log" >&2; fail "virt-fw-vars"; }
 zfs_loads() { guest 'modprobe zfs 2>&1 && test -e /dev/zfs' >"$work/modprobe" 2>&1; }
-warned() { guest "journalctl -b -u systemd-sysext -o cat" | grep -qF "$1"; }
+warned() { local out; out=$(guest "journalctl -b -u systemd-sysext -o cat"); grep -qF -- "$1" <<<"$out"; }
 
 start node "$work/vars.fd"
 expect_up "first boot"
@@ -44,10 +45,17 @@ dd if="$work/B.raw" bs=512 skip="$start" count="$size" status=none | tr -d '\0' 
 jq -j .rootHash "$work/sig.json" >"$work/roothash"
 openssl smime -sign -binary -noattr -md sha256 -outform DER -signer "$work/B.crt" -inkey "$work/B.key" \
   -in "$work/roothash" -out "$work/sig.der"
-jq -cj --arg s "$(base64 -w0 "$work/sig.der")" '.signature = $s' "$work/sig.json" >"$work/sig.new"
+jq -cj --arg f "$(openssl x509 -in "$work/B.crt" -outform DER | sha256sum | cut -c1-64)" \
+  --arg s "$(base64 -w0 "$work/sig.der")" '.certificateFingerprint = $f | .signature = $s' "$work/sig.json" >"$work/sig.new"
 dd if=/dev/zero of="$work/B.raw" bs=512 seek="$start" count="$size" conv=notrunc status=none
 dd if="$work/sig.new" of="$work/B.raw" bs=512 seek="$start" conv=notrunc status=none
 guest "cat >/var/tmp/B.raw" <"$work/B.raw"
+# The kernel trusts db here, so systemd alone takes B's extension (control).
+[ "$(guest "awk '\$8 == \"keyring\" && \$9 == \".platform:\" { print \$10 }' /proc/keys")" != empty ] ||
+  fail "the kernel trusts no db certificate: the control would prove nothing"
+guest "mkdir -p /run/probe && timeout 60 systemd-dissect --image-policy=root=signed+absent:usr=signed+absent \
+  --mount /var/tmp/B.raw /run/probe >/dev/null 2>&1 && test -x /run/probe/usr/bin/torngatd; r=\$?
+  systemd-dissect --umount /run/probe 2>/dev/null; exit \$r" || fail "control: systemd does not take B's extension"
 if guest "torngat-install-extension /var/tmp/B.raw" >"$work/out" 2>&1; then fail "B: installed"; fi
 grep -qF 'not signed by a certificate of this image' "$work/out" || { cat "$work/out" >&2; fail "B: unexpected refusal"; }
 echo "ok: zfs loads, no MokIgnoreDB, B refused"

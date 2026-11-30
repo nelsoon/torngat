@@ -21,7 +21,7 @@ QEMU comes from trixie-backports (pinned in `mkosi.sandbox/etc/apt/preferences.d
 
 Needs Debian 13 (or newer) with mkosi 25+, systemd-repart 257+, systemd-ukify, erofs-utils
 (systemd-repart makes the erofs `/usr` and extension with it), sbsigntool, efitools, binutils,
-mtools, fdisk, jq and root. Build `torngatd` first on
+mtools, fdisk, jq, cpio, zstd and root. Build `torngatd` first on
 Debian 13, so it links against the image's libraries:
 
 ```sh
@@ -246,11 +246,16 @@ trusts, and Debian's kernel trusts every certificate in the firmware's Secure Bo
 certificate one of them issued), and failing that any certificate in `/etc/verity.d` or
 `/run/verity.d`. So before every merge (at boot, on a restart or reload of `systemd-sysext.service`,
 and by `torngat-install-extension`), `/usr/lib/torngat/check-extensions` refuses, and nothing is
-merged, unless each extension is an image as `sysext/build.sh` makes it, whose root hash is signed by
-a certificate in `/usr/lib/verity.d` itself (no chain, nothing else trusted) and whose data matches
-that root hash, all of it. Directory extensions are refused. Nothing else merges extensions:
+merged, unless each extension is an image as `sysext/build.sh` makes it: one GPT for 512-byte
+sectors (no second header that systemd could take for another sector size, no file system at the
+start), with a root, a verity and a signature partition, which `systemd-dissect` sees too; whose
+root hash is signed by a certificate in `/usr/lib/verity.d` itself (no chain, nothing else trusted)
+and whose data matches that root hash, all of it. Directory extensions are refused. The signature
+partition must hold exactly the JSON that `systemd-repart` writes now: a `systemd-repart` that writes
+it differently makes every extension refused, so run `test/extensions.sh` when the build tools change. Nothing else merges extensions:
 configuration extensions (`systemd-confext.service`) and `systemd-sysext`'s service socket are masked
-in the image, and in the initrd `systemd-sysext` and `systemd-confext` are masked too, so extensions
+in the image, and in the initrd every `systemd-sysext*` and `systemd-confext*` unit is masked too
+(`build.sh` checks it with `tools/check-initrd`), so extensions
 put next to the UKI on the boot partition (`<uki>.efi.extra.d/*.sysext.raw`, `*.confext.raw`, which
 the boot loader passes on to the initrd) are not merged, before the root is opened or after.
 
@@ -266,14 +271,15 @@ still there at the first boot of a `--zfs` image: ZFS does not load on that boot
 after one more reboot. Root can still merge anything by hand, or remove the variable: this keeps
 foreign extensions out of the boot and update paths, not out of root's hands.
 
-`image/test/extensions.sh IMAGE`, same environment as the [Secure Boot test](#secure-boot-test), tests
-it, with controls showing that `systemd-sysext` alone would take what is refused. At boot: an
+`image/test/extensions.sh IMAGE`, same environment as the [Secure Boot test](#secure-boot-test) plus
+`systemd-repart`, `erofs-utils`, `gdisk` and `python3` on the test host, tests it, with controls showing that `systemd-sysext` alone would take what is refused. At boot: an
 extension signed by a certificate in `db` (on a boot where the kernel trusts `db`) and one signed by a
 certificate in `/etc/verity.d`; extensions on the boot partition (not merged in the initrd); the
 sealed root unlocking with and without the variable. Through a restart of the unit, which runs the
 same check: a certificate issued by an authority in `db`, one in `/run/verity.d`, a directory, a name
-with a space; through a reload: the first two. Through `torngat-install-extension`: all of those
-signers, changed data, a changed signature partition, a file system in front of the partitions.
+with a space, a versioned directory; through a reload: the first two. Through `torngat-install-extension`: all of those
+signers, changed data, a changed signature partition, a file system in front of the partitions, a
+second partition table for 4096-byte sectors.
 `image/test/zfs-db.sh IMAGE` does the `--zfs` case with an image built with `--zfs`. See
 `docs/SECURITY-NOTES.md` for the limits.
 

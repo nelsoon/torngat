@@ -8,14 +8,18 @@
 # The foreign extensions are ours with the root hash signed again: by B, by a certificate V issued, by
 # a certificate put in /etc/verity.d (E) and by one put in /run/verity.d (R).
 # 1. First boot, in Setup Mode: our extension merges. The kernel still trusts db: systemd alone takes
-#    B's extension (control), torngat-install-extension refuses it. MokIgnoreDB is set, with a warning.
+#    B's extension (control), torngat-install-extension refuses it. The same for a file with two
+#    partition tables, ours for 512-byte sectors (revision 1.1) and B's for 4096-byte ones, which
+#    systemd alone reads as B's (control), and refused with revision 1.0 for both (systemd refuses it
+#    too). MokIgnoreDB is set, with a warning.
 #    Configuration extensions and systemd-sysext's socket are masked.
 # 2. After enrollment (Secure Boot on) the kernel trusts no firmware certificate. The root is sealed.
 #    torngat-install-extension refuses B, V's leaf, E, R (systemd alone takes E and R: controls), ours
 #    with a byte of its data changed, with a newline after or a NUL within its signature's JSON, or
 #    behind a file system at the start of the file (which systemd-dissect takes instead: control),
 #    and installs ours. A restart of systemd-sysext.service (the same check as
-#    at boot) refuses V's leaf, R, a directory and a name with a space; a reload refuses V's leaf and
+#    at boot) refuses V's leaf, R, a directory, a name with a space and a versioned directory; a reload
+#    refuses V's leaf and
 #    keeps what is merged.
 # 3. B's extension put in place by hand and MokIgnoreDB removed: the next boot unlocks the root by
 #    itself (PCR 7 unchanged), the kernel trusts db again (control), the boot does not merge B's
@@ -26,10 +30,12 @@
 # 5. E's extension put in place by hand, its certificate in /etc/verity.d: the next boot unlocks by
 #    itself and does not merge it.
 # 6. Ours back: it merges at boot, PCR 7 unchanged, no failed units.
-# 7. An image with kernel modules of its own (ZFS): MokIgnoreDB is removed, B in place is refused.
+# 7. An image with kernel modules of its own (ZFS): MokIgnoreDB is removed, ours passes, B in place
+#    is refused.
 #    Simulated by hiding the modules directory; a real --zfs image is in zfs-db.sh.
 #
-# Run it as a normal user. Needs what secure-boot.sh needs, plus systemd-repart, erofs-utils and gdisk;
+# Run it as a normal user. Needs what secure-boot.sh needs, plus systemd-repart, erofs-utils, gdisk and
+# python3;
 # environment: see there. About 15 minutes.
 set -euo pipefail
 img=${1:?usage: extensions.sh IMAGE}
@@ -58,7 +64,13 @@ mkcert R
 # The factory keys without the platform key (Setup Mode), plus B and V in db.
 virt-fw-vars -i /usr/share/OVMF/OVMF_VARS_4M.ms.fd -o "$work/setup.fd" -d PK --add-db "$owner" "$work/B.crt" \
   --add-db "$owner" "$work/V.crt" >"$work/vars.log" 2>&1 || { cat "$work/vars.log" >&2; fail "virt-fw-vars"; }
-# B-signed extensions for the initrd, as the boot loader passes them on from the boot partition.
+# B-signed extensions for the initrd, as the boot loader passes them on from the boot partition, and
+# one (other.sysext) to hide behind ours in a second partition table.
+mkdir -p "$work/tree-other/usr/lib/extension-release.d"
+echo ID=_any >"$work/tree-other/usr/lib/extension-release.d/extension-release.poly4k"
+systemd-repart --make-ddi=sysext --copy-source="$work/tree-other" --empty=create --size=auto --seed=random \
+  --private-key="$work/B.key" --certificate="$work/B.crt" --dry-run=no "$work/other.sysext.raw" >"$work/repart.log" 2>&1 ||
+  { cat "$work/repart.log" >&2; fail "systemd-repart"; }
 for c in sysext confext; do
   t=$work/tree-$c d=$work/tree-$c/usr/lib S=SYSEXT_SCOPE
   [ $c = sysext ] || d=$t/etc S=CONFEXT_SCOPE
@@ -106,7 +118,7 @@ install_refused() { # NAME [MESSAGE]
 }
 # The journal from now on: logged MESSAGE finds only lines written after the last mark.
 mark() { cursor=$(guest "journalctl -n 1 --show-cursor -o cat" | sed -n 's/^-- cursor: //p'); [ -n "$cursor" ] || fail "no journal cursor"; }
-logged() { guest "journalctl -u systemd-sysext --after-cursor='$cursor' -o cat" | grep -qF "$1"; }
+logged() { local out; out=$(guest "journalctl -u systemd-sysext --after-cursor='$cursor' -o cat"); grep -qF -- "$1" <<<"$out"; }
 # Puts NAME in place of the installed extension by hand (a new file: the merged one stays intact).
 place() { guest "cp /var/tmp/$1.raw $ext.new && mv $ext.new $ext"; }
 # The merge as torngat-install-extension and the boot run it refuses what is there, saying MESSAGE.
@@ -122,7 +134,7 @@ restart_refused() { # WHAT MESSAGE
 put_back() { guest "torngat-install-extension /var/tmp/ours.raw" >"$work/out" 2>&1 || { cat "$work/out" >&2; fail "ours: not installed"; }; merged || fail "ours: not merged"; }
 platform_keys() { guest "awk '\$8 == \"keyring\" && \$9 == \".platform:\" { print \$10 }' /proc/keys"; }
 pcr() { guest cat "/sys/class/tpm/tpm0/pcr-sha256/$1"; }
-warned() { guest "journalctl -b -u systemd-sysext -o cat" | grep -qF "$1"; }
+warned() { local out; out=$(guest "journalctl -b -u systemd-sysext -o cat"); grep -qF -- "$1" <<<"$out"; }
 
 start node "$work/setup.fd"
 expect_up "first boot"
@@ -161,9 +173,21 @@ while read -r s n ty u; do
   first=$((first + n)) i=$((i + 1))
 done < <(/usr/sbin/sfdisk -J "$work/ext-ours.raw" | jq -r '.partitiontable.partitions[] | "\(.start) \(.size) \(.type) \(.uuid)"')
 dd if="$work/evil.erofs" of="$work/ext-poly.raw" bs=1024 skip=1 seek=1 conv=notrunc status=none
-copy_in B
+# Ours under a 512-byte-sector table of revision 1.1 (blkid and partx take it), B's under a
+# 4096-byte-sector one (systemd takes it); and the same with revision 1.0 for both (systemd refuses).
+python3 -I "$here/gpt-two-tables.py" "$work/ext-ours.raw" "$work/other.sysext.raw" "$work/ext-poly4k.raw" ||
+  fail "gpt-two-tables.py"
+python3 -I "$here/gpt-two-tables.py" "$work/ext-ours.raw" "$work/other.sysext.raw" "$work/ext-poly4k10.raw" --rev10 ||
+  fail "gpt-two-tables.py"
+copy_in B poly4k poly4k10
 systemd_takes torngat-platform /var/tmp/B.raw || fail "control: systemd does not take B's extension while the kernel trusts db"
 install_refused B
+systemd_takes poly4k /var/tmp/poly4k.raw || fail "control: systemd does not take B's table in poly4k.raw"
+install_refused poly4k 'not a GPT image, or not only one'
+if guest "systemd-dissect --json=short /var/tmp/poly4k10.raw" >/dev/null 2>&1; then
+  fail "control: systemd takes poly4k10.raw (two tables)"
+fi
+install_refused poly4k10 'not a GPT image, or not only one'
 guest torngat-enroll-secure-boot >"$work/out" 2>&1 || { cat "$work/out" >&2; fail "enrollment"; }
 shut_down
 echo "ok: first boot"
@@ -187,7 +211,7 @@ for n in B Vleaf E R; do install_refused "$n"; done
 install_refused data 'does not match its signed root hash'
 install_refused newline 'unexpected signature partition'
 install_refused nul 'unexpected signature partition'
-guest "systemd-dissect --json=short /var/tmp/poly.raw" | grep -q '"partno":null' ||
+grep -q '"partno":null' <<<"$(guest "systemd-dissect --json=short /var/tmp/poly.raw")" ||
   fail "control: systemd-dissect does not take poly.raw as a file system"
 install_refused poly 'not a GPT image, or not only one'
 put_back
@@ -209,12 +233,17 @@ restart_refused "a directory" 'probe: not an image file named after it (director
 guest "rm -r /run/extensions/probe /run/verity.d/R.crt"
 put_back
 guest "mkdir -p /run/extensions && cp /var/tmp/ours.raw '/run/extensions/a b.raw'"
-if guest "systemd-sysext list --no-legend" | grep -q '^a b '; then
+if grep -q '^a b ' <<<"$(guest "systemd-sysext list --no-legend")"; then
   restart_refused "a name with a space" 'a: not an image file named after it'
 else
   fail "a name with a space: not listed by systemd-sysext (the case is not tested)"
 fi
 guest "rm '/run/extensions/a b.raw'"
+put_back
+guest "mkdir -p /run/extensions/torngat-platform.raw.v &&
+  cp /var/tmp/ours.raw /run/extensions/torngat-platform.raw.v/torngat-platform_9.raw"
+restart_refused "a versioned directory" 'torngat-platform: not an image file named after it'
+guest "rm -r /run/extensions/torngat-platform.raw.v"
 put_back
 place B
 guest "chattr -i $mok && rm $mok"
@@ -249,6 +278,7 @@ for n in 12 13; do [ "$(pcr $n | tr -d 0)" != "" ] || fail "PCR $n: the boot loa
 guest "cat >/var/tmp/probe.sysext.raw" <"$work/probe.sysext.raw"
 systemd_takes probe /var/tmp/probe.sysext.raw || fail "control: systemd does not take the B-signed sysext"
 guest 'journalctl -b -o cat' >"$work/journal"
+merged || fail "boot partition: ours is not merged"
 [ "$(grep -c "Merged extensions into '/usr'" "$work/journal")" = 1 ] || fail "boot partition: merged in the initrd"
 if grep -q "Merged extensions into '/etc'\|/\.extra/" "$work/journal"; then fail "boot partition: confext merged or looked at"; fi
 shut_down
@@ -279,16 +309,17 @@ echo "ok: ours merges at boot"
 # An image with kernel modules of its own (ZFS, signed with the image key, which the kernel finds only
 # in db): MokIgnoreDB is removed, and B in place is refused. Shown by hiding the modules directory.
 k=$(guest uname -r)
-place B
 guest "mount -t tmpfs tmpfs /usr/lib/modules/$k && mkdir /usr/lib/modules/$k/updates &&
   : >/usr/lib/modules/$k/updates/zfs.ko"
+guest /usr/lib/torngat/check-extensions >"$work/out" 2>&1 || { cat "$work/out" >&2; fail "own modules: ours refused"; }
+grep -qF 'MokIgnoreDB removed' "$work/out" || { cat "$work/out" >&2; fail "own modules: MokIgnoreDB not removed"; }
+if guest "test -e $mok"; then fail "own modules: MokIgnoreDB still there"; fi
+place B
 if guest /usr/lib/torngat/check-extensions >"$work/out" 2>&1; then fail "own modules: B accepted"; fi
 guest "umount /usr/lib/modules/$k"
 grep -qF "/var/lib/extensions/torngat-platform.raw: $refused" "$work/out" || { cat "$work/out" >&2; fail "own modules: B not refused"; }
-grep -qF 'MokIgnoreDB removed' "$work/out" || { cat "$work/out" >&2; fail "own modules: MokIgnoreDB not removed"; }
-if guest "test -e $mok"; then fail "own modules: MokIgnoreDB still there"; fi
 put_back
 guest "test -e $mok" || fail "MokIgnoreDB not set again"
 done_with
-echo "ok: an image with its own kernel modules keeps db, B is refused"
+echo "ok: an image with its own kernel modules keeps db, ours passes, B is refused"
 echo "PASS"
