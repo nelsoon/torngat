@@ -27,6 +27,7 @@
       "Bash(cargo update:*)",
       "Edit(.github/**)",
       "Edit(.claude/**)",
+      "Edit(scripts/test-push-guard.sh)",
       "Edit(deny.toml)",
       "Edit(rust-toolchain.toml)"
     ],
@@ -90,7 +91,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/hooks/push-guard.sh"
+            "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/hooks/push-guard.sh",
+            "timeout": 10
           }
         ]
       }

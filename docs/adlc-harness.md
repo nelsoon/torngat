@@ -27,7 +27,7 @@ Security ADLC write-ups, community ADLC repos. Links at the end.
 |------|------|
 | Agent on PRs/issues (`@claude`, scheduled, custom prompts) | `anthropics/claude-code-action` |
 | Security review on PRs | `anthropics/claude-code-security-review` action; `/security-review` locally |
-| Local gates before push | Claude Code hooks (`push-guard.sh` checks every `git push`) + `.claude/settings.json` permissions (prefix rules: they miss other spellings of a command) |
+| Local gates before push | `.claude/settings.json` permissions (prefix rules: they miss other spellings of a command) + Claude Code hooks (`push-guard.sh`, a best-effort guard on top) |
 | Required human review per path | `CODEOWNERS` + branch rulesets |
 | AI review depth by risk | Copilot code review "Adaptive" (public preview, Nov 17 2026) — optional second reviewer |
 | Agent command limits | Claude Code permission allowlist; Copilot agent terminal-command controls (Nov 13 2026) |
@@ -50,9 +50,15 @@ findings as advisory and back them with deterministic checks.
   network tools and writes outside the repo. Its `git push --force` / `git push -f`
   deny rules match the start of the command only, so they miss `-uf`,
   `--force-with-lease`, a `+refspec`, a push after `&&`, and pushes to main.
-- `PreToolUse` hook on Bash (`push-guard.sh`): parses every `git push` in the command
-  line and refuses force pushes, deletions, tag and mirror pushes, pushes to main or
-  master, and pushes it cannot parse; the owner makes those pushes.
+- `PreToolUse` hook on Bash (`push-guard.sh`): a best-effort guard on top of the
+  permission rules. It splits the command line like a shell and refuses force pushes,
+  deletions, tag and mirror pushes, pushes to main or master or to a remote other than
+  `origin`, a push on a line that also changes git state, git `--output` / `--no-index`,
+  write redirections onto the harness files, lines over 8 KB that mention git, and what it
+  cannot parse; the owner makes those pushes. It does not see a push whose words are built
+  from variables or run through another program, other tools that push, or code run by
+  the allowed build and test commands. Hooks need `jq`. Protection of main itself must
+  come from the repository's branch rules, not from this hook.
 - Hooks: `PostToolUse` → `cargo fmt`; `Stop` → `cargo clippy -D warnings`
   and `cargo test` on touched crates (agent can't finish while red).
 
@@ -118,7 +124,7 @@ findings as advisory and back them with deterministic checks.
 | Agent rules, project invariants, risk rubric | `CLAUDE.md` |
 | Permissions; fmt, test-guard and stop hooks | `.claude/settings.json`, `.claude/hooks/` |
 | Model routing: subagents with a fixed lower model, and the hook that refuses one on the session's model | `.claude/agents/`, `.claude/hooks/agent-model.sh` |
-| Push guard: refuses force, delete, tag and mirror pushes, pushes to main or master, and pushes it cannot parse (`git push` itself runs without a prompt) | `.claude/hooks/push-guard.sh`, tested by `scripts/test-push-guard.sh` (local and CI) |
+| Push guard (best effort; main's protection is the branch rules' job): refuses force, delete, tag and mirror pushes, pushes to main, master or a remote other than `origin`, git `--output`, and what it cannot parse (`git push` itself runs without a prompt) | `.claude/hooks/push-guard.sh`, tested by `scripts/test-push-guard.sh` (local and CI) |
 | Test-weakening check (local and CI) | `scripts/test-integrity.sh`, `.github/workflows/test-integrity.yml` |
 | Risk gate (`risk:high` needs `risk-high-approved`) | `.github/workflows/test-integrity.yml` |
 | AI risk review and security review (same-repo PRs) | `.github/workflows/claude-review.yml`, prompt in `.github/prompts/security-review.md` (adapted from anthropics/claude-code-security-review, MIT; read from the base branch) |

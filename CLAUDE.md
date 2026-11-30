@@ -64,6 +64,7 @@ to the owner. The work itself goes to a subagent on a lower model, defined in `.
   before it tells the owner something is done.
 - `.claude/hooks/agent-model.sh` refuses a subagent on the session's own model (a fork, an agent
   type without a model, `model: fable`). Do not work around it.
+- `.claude/hooks/push-guard.sh` refuses force, delete, tag and main pushes; do not work around it.
 
 ## Project invariants (torngat-specific)
 [docs/SECURITY-NOTES.md](docs/SECURITY-NOTES.md) is the threat model. Each entry there is an
