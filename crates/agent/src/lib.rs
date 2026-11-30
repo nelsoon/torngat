@@ -383,29 +383,39 @@ fn renewed_cert(cfg: &AgentConfig) -> Option<AgentConfig> {
 }
 
 /// The certificate in `cfg.cert_path`, if it is another one than `current` and one this node can
-/// use instead ([`usable`]).
-fn from_disk(cfg: &AgentConfig, current: &[u8]) -> Option<Vec<u8>> {
-    let path = cfg.cert_path.as_ref()?;
-    let pem = std::fs::read(path)
-        .map_err(|e| tracing::warn!(error = %e, path = %path.display(), "cannot read the node certificate"))
-        .ok()?;
+/// use instead ([`usable`]); why not, when it cannot.
+fn on_disk(cfg: &AgentConfig, current: &[u8]) -> Result<Option<Vec<u8>>, String> {
+    let Some(path) = cfg.cert_path.as_ref() else {
+        return Ok(None);
+    };
+    let pem = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     if pem == current {
-        return None;
+        return Ok(None);
     }
-    match usable(cfg, current, &pem, time::OffsetDateTime::now_utc()) {
-        Ok(()) => Some(pem),
-        Err(e) => {
-            tracing::warn!(error = %e, path = %path.display(),
+    usable(cfg, current, &pem, time::OffsetDateTime::now_utc())
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(Some(pem))
+}
+
+/// [`on_disk`], with a warning when the file cannot be used.
+fn from_disk(cfg: &AgentConfig, current: &[u8]) -> Option<Vec<u8>> {
+    on_disk(cfg, current)
+        .map_err(|e| {
+            tracing::warn!(error = %e,
                 "the node certificate on disk is not usable: the current one stays in use");
-            None
-        }
-    }
+        })
+        .ok()
+        .flatten()
 }
 
 /// When the certificate this node holds expires: the one on disk if it would be used, otherwise
-/// the one in use. Reported to the controller (`held_certificate_expire_time`).
+/// the one in use. Reported to the controller (`held_certificate_expire_time`). Quiet: it runs at
+/// each inventory look, and a file that cannot be used is warned about when it is read to be used.
 fn held_expiry(cfg: &AgentConfig) -> Option<time::OffsetDateTime> {
-    let pem = from_disk(cfg, &cfg.cert_pem).unwrap_or_else(|| cfg.cert_pem.clone());
+    let pem = on_disk(cfg, &cfg.cert_pem)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| cfg.cert_pem.clone());
     Some(validity_of(&pem)?.not_after)
 }
 
@@ -458,6 +468,36 @@ fn usable(
 /// Writes a 0600 file, replacing any previous one atomically (`<name>.tmp`, then a rename) and
 /// durably (the directory is synced after the rename).
 pub fn replace_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    let _writing = WRITES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    write_replacing(path, data)
+}
+
+/// Held by every [`replace_private`] and [`replace_certificate`] while it writes: two writers of
+/// one file in this process (on the controller's machine, the agent and the controller's renewer
+/// both write `node.pem`) would otherwise share its temp file, and one could rename the other's
+/// half-written file into place. Writes are rare and small.
+static WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Writes `pem` (a certificate chain) to `path` as [`replace_private`] does, unless the file
+/// already holds a certificate that expires as late or later: a later writer never puts back an
+/// older certificate. Whether it wrote it.
+pub fn replace_certificate(path: &std::path::Path, pem: &[u8]) -> std::io::Result<bool> {
+    let _writing = WRITES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let not_after = |pem: &[u8]| validity_of(pem).map(|v| v.not_after);
+    let new = not_after(pem).ok_or_else(|| std::io::Error::other("not a certificate"))?;
+    let kept = std::fs::read(path)
+        .ok()
+        .and_then(|old| not_after(&old))
+        .is_some_and(|old| old >= new);
+    if kept {
+        return Ok(false);
+    }
+    write_replacing(path, pem)?;
+    Ok(true)
+}
+
+/// The write of [`replace_private`], under its lock.
+fn write_replacing(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     let name = path
@@ -498,13 +538,14 @@ fn renewal_wait(v: &torngat_pki::Validity, now: time::OffsetDateTime) -> Duratio
 }
 
 /// Asks the controller for a new certificate over `client` and keeps it in `path` once it is
-/// checked. The certificate in use is not touched: the next connection uses the new one.
+/// checked. The certificate in use is not touched: the next connection uses the new one. `None`
+/// if the file already held a later one (written meanwhile by the controller's renewer).
 async fn renew_once(
     client: &mut ControlClient<Channel>,
     cfg: &AgentConfig,
     current: &[u8],
     path: &std::path::Path,
-) -> Result<Vec<u8>, String> {
+) -> Result<Option<Vec<u8>>, String> {
     // Slow for a TPM key.
     let csr = blocking(|| cfg.key.csr())?;
     let chain = client
@@ -519,8 +560,16 @@ async fn renew_once(
         .into_bytes();
     usable(cfg, current, &chain, time::OffsetDateTime::now_utc())
         .map_err(|e| format!("unusable answer: {e}"))?;
-    replace_private(path, &chain).map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(chain)
+    let written =
+        replace_certificate(path, &chain).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(written.then_some(chain))
+}
+
+/// How long to wait after a renewal, the new certificate being valid for `v`: until it is due,
+/// and at least [`RENEW_RETRY_MIN`], so that a node whose clock runs ahead of the controller's does
+/// not ask again at once.
+fn wait_after_renewal(v: &torngat_pki::Validity, now: time::OffsetDateTime) -> Duration {
+    renewal_wait(v, now).max(RENEW_RETRY_MIN)
 }
 
 /// Renews the node's certificate over `client` once two thirds of its lifetime have passed, for
@@ -549,10 +598,24 @@ async fn keep_certificate_renewed(mut client: ControlClient<Channel>, cfg: Agent
             continue;
         }
         match renew_once(&mut client, &cfg, &current, &path).await {
-            Ok(chain) => {
-                current = chain;
+            Ok(written) => {
+                match written {
+                    Some(chain) => {
+                        current = chain;
+                        tracing::info!("node certificate renewed: used from the next connection on");
+                    }
+                    // A later one is on disk: taken from there.
+                    None => {
+                        if let Some(pem) = from_disk(&cfg, &current) {
+                            current = pem;
+                        }
+                    }
+                }
                 retry = RENEW_RETRY_MIN;
-                tracing::info!("node certificate renewed: used from the next connection on");
+                if let Some(v) = validity_of(&current) {
+                    tokio::time::sleep(wait_after_renewal(&v, time::OffsetDateTime::now_utc()))
+                        .await;
+                }
             }
             Err(e) => {
                 tracing::warn!(error = %e, retry_in = ?retry,
@@ -1192,6 +1255,91 @@ mod tests {
                     .not_after
             )
         );
+    }
+
+    #[test]
+    fn concurrent_writers_never_leave_an_empty_or_mixed_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node.pem");
+        // Contents of different lengths: a mix or a cut would show.
+        let contents: Vec<Vec<u8>> = (1..=4u8)
+            .map(|i| vec![b'a' + i; 4096 * usize::from(i)])
+            .collect();
+        replace_private(&path, &contents[0]).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader = {
+            let (path, contents, stop) = (path.clone(), contents.clone(), stop.clone());
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let got = std::fs::read(&path).unwrap();
+                    assert!(contents.contains(&got), "a file of {} bytes", got.len());
+                }
+            })
+        };
+        let writers: Vec<_> = contents
+            .iter()
+            .cloned()
+            .map(|c| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..50 {
+                        replace_private(&path, &c).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for w in writers {
+            w.join().unwrap();
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        reader.join().unwrap();
+        assert!(contents.contains(&std::fs::read(&path).unwrap()));
+    }
+
+    #[test]
+    fn an_older_certificate_never_replaces_a_later_one() {
+        use torngat_pki::{LEAF_LIFETIME, Validity};
+        let ca = torngat_pki::Ca::generate().unwrap();
+        let n1 = torngat_api::Name::new("n1").unwrap();
+        let csr = torngat_pki::ca::node_csr(&torngat_pki::ca::node_key().unwrap()).unwrap();
+        let now = time::OffsetDateTime::now_utc();
+        let issue = |secs| {
+            let v = Validity::starting(now + time::Duration::seconds(secs), LEAF_LIFETIME);
+            ca.sign_node_csr_with(&csr, &n1, v)
+                .unwrap()
+                .chain_pem
+                .into_bytes()
+        };
+        let (older, later) = (issue(0), issue(10));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node.pem");
+        assert!(replace_certificate(&path, &later).unwrap(), "no file yet");
+        assert!(!replace_certificate(&path, &older).unwrap());
+        assert!(!replace_certificate(&path, &later).unwrap(), "the same");
+        assert_eq!(std::fs::read(&path).unwrap(), later);
+        assert!(replace_certificate(&path, b"junk").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), later);
+        // A file that is not a certificate is replaced.
+        std::fs::write(&path, b"").unwrap();
+        assert!(replace_certificate(&path, &older).unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), older);
+    }
+
+    #[test]
+    fn after_a_renewal_the_next_attempt_waits_at_least_a_minute() {
+        let at = |s| time::OffsetDateTime::from_unix_timestamp(s).unwrap();
+        let v = torngat_pki::Validity {
+            not_before: at(0),
+            not_after: at(3_000_000),
+        };
+        // Already due on this clock: not again at once.
+        assert_eq!(wait_after_renewal(&v, at(2_500_000)), RENEW_RETRY_MIN);
+        // Otherwise until it is due, at most an hour at a time.
+        assert_eq!(
+            wait_after_renewal(&v, at(1_999_000)),
+            Duration::from_secs(1000)
+        );
+        assert_eq!(wait_after_renewal(&v, at(0)), Duration::from_secs(3600));
     }
 
     #[test]

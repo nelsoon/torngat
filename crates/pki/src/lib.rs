@@ -87,9 +87,10 @@ impl NodeIdentity {
     ///
     /// `held` is when the certificate the node reports holding expires (untrusted; the caller
     /// keeps it only if it is not later than [`NodeIdentity::not_after`]). The warning is raised
-    /// when less than a sixth of the lifetime is left of the newest certificate issued or of the
-    /// one the node holds, or when the node holds an older one than the newest issued for longer
-    /// than [`HELD_GRACE`] past its renewal time (a renewal whose answer it never kept).
+    /// when less than a sixth of the lifetime is left of the newest certificate issued, or when
+    /// the node holds an older one than the newest issued for longer than [`HELD_GRACE`] past its
+    /// renewal time (a renewal whose answer it never kept). A held certificate in its last sixth
+    /// is either the newest one or long past its renewal time: both cases are covered.
     pub fn certificate_status(
         &self,
         now: OffsetDateTime,
@@ -103,7 +104,7 @@ impl NodeIdentity {
         torngat_api::node::NodeCertificate {
             expire_time,
             renew_time: ca::Validity::issued_until(expire_time).renew_time(),
-            warning: near(expire_time) || held.is_some_and(near) || behind,
+            warning: near(expire_time) || behind,
         }
     }
 }
@@ -291,7 +292,8 @@ mod tests {
                 .certificate_status(renewed_at + HELD_GRACE, None)
                 .warning
         );
-        // The certificate held is in its last sixth: warned about whatever was issued since.
+        // The certificate held is in its last sixth while a later one was issued: it is far past its
+        // renewal time, so warned about.
         let held_late = Some(at(0) + ca::LEAF_LIFETIME);
         let late = at(0) + ca::LEAF_LIFETIME - ca::LEAF_LIFETIME / 6;
         let fresh = NodeIdentity {

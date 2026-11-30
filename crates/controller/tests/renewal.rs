@@ -143,6 +143,68 @@ async fn decommissioned_or_removed_nodes_get_no_certificate() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_expired_certificate_cannot_renew_itself() {
+    let e = env(Vec::new(), false).await;
+    // 15 s, issued after setup; the first call is made right away.
+    let start = now();
+    let v = Validity {
+        not_before: start,
+        not_after: start + time::Duration::seconds(15),
+    };
+    let cfg = node_cfg_valid(&e, "n1", "active", v).await;
+    let before = e.identity("n1").await;
+    // One connector: the second connection resumes the first one's TLS session, which TLS does not
+    // check again; the controller does.
+    let c = torngat_agent::Connector::new(&cfg).unwrap();
+    c.connect()
+        .await
+        .unwrap()
+        .heartbeat(torngat_proto::v1::HeartbeatRequest {})
+        .await
+        .unwrap();
+    let past = Duration::try_from(v.not_after - OffsetDateTime::now_utc()).unwrap_or_default();
+    tokio::time::sleep(past + Duration::from_secs(2)).await;
+    let s = c
+        .connect()
+        .await
+        .unwrap()
+        .renew_certificate(RenewCertificateRequest {
+            api_version: API_VERSION.into(),
+            csr_der: csr_of(&cfg),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(s.code(), tonic::Code::Unauthenticated, "{s}");
+    // A full handshake is refused by TLS.
+    let fresh = torngat_agent::Connector::new(&cfg).unwrap();
+    let r = match fresh.connect().await {
+        Err(_) => None,
+        Ok(mut client) => Some(
+            match client
+                .renew_certificate(RenewCertificateRequest {
+                    api_version: API_VERSION.into(),
+                    csr_der: csr_of(&cfg),
+                })
+                .await
+            {
+                Ok(_) => tonic::Code::Ok,
+                Err(s) => s.code(),
+            },
+        ),
+    };
+    assert!(
+        !matches!(
+            r,
+            Some(tonic::Code::Ok | tonic::Code::Unauthenticated)
+        ),
+        "refused by TLS: {r:?}"
+    );
+    // Nothing was issued.
+    assert_eq!(e.identity("n1").await, before);
+    e.store.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_agent_cannot_set_its_certificate_status() {
     let e = env(Vec::new(), false).await;
     let cfg = node_cfg_valid(&e, "n1", "active", late()).await;

@@ -125,9 +125,13 @@ impl Renewer {
         )
         .await?
         .ok_or("node certificate not due")?;
-        replace_private(&path, issued.chain_pem.as_bytes())?;
-        tracing::info!(node = %self.node, not_after = %issued.not_after, "node certificate renewed");
-        Ok(true)
+        // The agent may have written a later one meanwhile: that one stays.
+        let written = torngat_agent::replace_certificate(&path, issued.chain_pem.as_bytes())
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        if written {
+            tracing::info!(node = %self.node, not_after = %issued.not_after, "node certificate renewed");
+        }
+        Ok(written)
     }
 
     /// Both at `now`; failures are logged, and tried again at the next check.
