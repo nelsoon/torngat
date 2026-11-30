@@ -161,12 +161,12 @@ guest systemctl start torngatd || fail "starting torngatd"
   fail "the root is not the partition after the slots"
 [ "$(guest cat /proc/sys/kernel/panic)" = 30 ] || fail "no panic=30"
 [ "$(guest systemctl show -P RuntimeWatchdogUSec)" = 1min ] || fail "no runtime watchdog"
-[ "$(guest systemctl is-enabled systemd-boot-update.service)" = disabled ] ||
-  fail "systemd-boot-update.service would replace the signed boot loader"
-# They would install into the empty slot (_empty) whatever /etc/sysupdate.d names, and reboot.
-[ "$(guest systemctl is-enabled systemd-sysupdate.timer systemd-sysupdate-reboot.timer | xargs)" = "disabled disabled" ] &&
-  [ "$(guest systemctl is-active systemd-sysupdate.timer systemd-sysupdate-reboot.timer | xargs)" = "inactive inactive" ] ||
-  fail "the sysupdate timers are on"
+# The boot loader is not updated in place; the sysupdate timers would install into the empty slot
+# (_empty) whatever /etc/sysupdate.d names, and reboot.
+masked="systemd-boot-update.service systemd-sysupdate.timer systemd-sysupdate-reboot.timer"
+[ "$(guest systemctl is-enabled $masked | xargs)" = "masked masked masked" ] &&
+  [ "$(guest systemctl is-active $masked | xargs)" = "inactive inactive inactive" ] ||
+  fail "not masked, or active: $(guest systemctl is-enabled $masked | xargs)"
 # torngatd does not see the boot partition (root.key on a node without a TPM).
 guest 'ls /efi/EFI >/dev/null && ! nsenter -t "$(systemctl show -P MainPID torngatd)" -m -- ls /efi/EFI >/dev/null 2>&1' ||
   fail "torngatd can read /efi"

@@ -29,7 +29,7 @@ version whose root hash is already in the other slot (the partition UUIDs would 
 
 The ESP is mounted on `/efi` when something uses it (`torngat-esp-generator`; systemd's own is off
 with `systemd.gpt_auto=no`), `nosuid,nodev,noexec`, readable by root only. systemd-boot itself is
-never updated from `/usr` (`systemd-boot-update.service` is disabled): the boot loader has one copy,
+never updated from `/usr` (`systemd-boot-update.service` is masked): the boot loader has one copy,
 not two like `/usr`, so a new one that fails could not fall back. What writes to the ESP at boot: systemd-boot
 renames a UKI with a boot counter, `systemd-boot-random-seed.service` refreshes `loader/random-seed`,
 and `systemd-bless-boot` renames a UKI it marks good. Instances and `torngatd` never see it (`/efi` is
@@ -38,7 +38,7 @@ the UUID only from a volatile variable (`loader-var`), and before each mount `to
 refuses it when more than one partition has that UUID (a copy of the image attached since the boot,
 such as an installation stick).
 
-The systemd-sysupdate timers are disabled: `_empty` is systemd-sysupdate's own convention, so a
+The systemd-sysupdate timers are masked: `_empty` is systemd-sysupdate's own convention, so a
 definition in `/etc/sysupdate.d` would otherwise install into slot B and reboot by itself.
 
 The platform itself (`torngatd` and its systemd units) is not part of `/usr`. It ships as the
