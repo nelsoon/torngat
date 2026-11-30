@@ -16,6 +16,10 @@ RestartSec=2s
 # (an update, a crash) does not touch them.
 # It holds keys.
 LimitCORE=0
+# Open files (soft and hard): sockets, the store, instances' disks and consoles. Well above the
+# controller's bounds on TLS handshakes in progress (1024 control + 256 join), so that silent
+# connections cannot use up the descriptors that joins, the API, the store and renewals need.
+LimitNOFILE=65536
 ProtectSystem=full
 # LVM keeps copies of the volume groups' metadata there; the rest of /etc/lvm (its configuration
 # and devices file, which root tools outside this sandbox follow) stays read-only.

@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use tempfile::TempDir;
 use torngat_api::Name;
-use torngat_controller::{Controller, JoinService, TlsConfig, keys};
+use torngat_controller::{CertSlot, Controller, JoinService, TlsConfig, keys};
 use torngat_pki::{Ca, JoinToken, NodeIdentity, TpmPolicy};
 use torngat_store::testnet::TestNet;
 use torngat_store::{Node, Precondition, Store, default_config};
@@ -17,6 +17,8 @@ use torngat_store::{Node, Precondition, Store, default_config};
 pub struct Env {
     pub store: Store,
     pub ca: Arc<Ca>,
+    /// The controller's certificate, on both endpoints.
+    pub cert: Arc<CertSlot>,
     pub control: String,
     pub join: String,
     /// The controller's image uploads.
@@ -51,9 +53,11 @@ pub async fn env_with(tpm_anchors: Vec<Vec<u8>>, tpm_required: bool, passes: boo
     set_policy(&store, tpm_required).await;
     let ca = Arc::new(Ca::generate().unwrap());
     let c = ca.issue_controller().unwrap();
+    let cert = Arc::new(
+        CertSlot::from_pem(c.chain_pem.as_bytes(), c.key_pem.unwrap().as_bytes()).unwrap(),
+    );
     let tls = TlsConfig {
-        cert_pem: c.chain_pem.into_bytes(),
-        key_pem: c.key_pem.unwrap().into_bytes(),
+        cert: cert.clone(),
         client_ca_pem: ca.cert_pem().as_bytes().to_vec(),
     };
     let uploads = torngat_uploads::Uploads::new(dir.path().join("uploads"));
@@ -70,8 +74,7 @@ pub async fn env_with(tpm_anchors: Vec<Vec<u8>>, tpm_required: bool, passes: boo
     tokio::spawn(torngat_controller::serve_join(
         JoinService::new(store.clone(), ca.clone(), tpm_anchors),
         jl,
-        tls.cert_pem,
-        tls.key_pem,
+        tls.cert,
     ));
     if passes {
         tokio::spawn(ctl.run_scheduler(Duration::from_millis(100)));
@@ -79,6 +82,7 @@ pub async fn env_with(tpm_anchors: Vec<Vec<u8>>, tpm_required: bool, passes: boo
     Env {
         store,
         ca,
+        cert,
         control,
         join,
         uploads,
@@ -199,5 +203,34 @@ pub async fn node_cfg(e: &Env, name: &str, phase: &str) -> torngat_agent::AgentC
         ca_pem: e.ca.cert_pem().as_bytes().to_vec(),
         cert_pem: issued.chain_pem.into_bytes(),
         key: torngat_agent::NodeKey::File(issued.key_pem.unwrap().into_bytes()),
+        cert_path: None,
+    }
+}
+
+/// An enrolled node in `phase` whose certificate is valid for `v`: its credentials.
+pub async fn node_cfg_valid(
+    e: &Env,
+    name: &str,
+    phase: &str,
+    v: torngat_pki::Validity,
+) -> torngat_agent::AgentConfig {
+    let key = torngat_pki::ca::node_key().unwrap();
+    let csr = torngat_pki::ca::node_csr(&key).unwrap();
+    let issued = e.ca.sign_node_csr_with(&csr, &n(name), v).unwrap();
+    torngat_controller::identity::enroll(
+        &e.store,
+        &n(name),
+        &issued.identity(torngat_pki::KeyStorage::File).unwrap(),
+    )
+    .await
+    .unwrap();
+    set_phase(e, name, phase).await;
+    torngat_agent::AgentConfig {
+        controller_url: format!("https://{}", e.control),
+        controller_name: torngat_pki::CONTROLLER_NAME.into(),
+        ca_pem: e.ca.cert_pem().as_bytes().to_vec(),
+        cert_pem: issued.chain_pem.into_bytes(),
+        key: torngat_agent::NodeKey::File(key.serialize_pem().into_bytes()),
+        cert_path: None,
     }
 }
