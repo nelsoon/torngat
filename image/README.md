@@ -248,7 +248,8 @@ certificate one of them issued), and failing that any certificate in `/etc/verit
 and by `torngat-install-extension`), `/usr/lib/torngat/check-extensions` refuses, and nothing is
 merged, unless each extension is an image as `sysext/build.sh` makes it: one GPT for 512-byte
 sectors (no second header that systemd could take for another sector size, no file system at the
-start), with a root, a verity and a signature partition, which `systemd-dissect` sees too; whose
+start), with a root, a verity and a signature partition, which `systemd-dissect` sees too, and no
+file next to it that systemd would take a root hash or hash tree from (`NAME.roothash`, `.verity`, ...); whose
 root hash is signed by a certificate in `/usr/lib/verity.d` itself (no chain, nothing else trusted)
 and whose data matches that root hash, all of it. Directory extensions are refused. The signature
 partition must hold exactly the JSON that `systemd-repart` writes now: a `systemd-repart` that writes
@@ -272,14 +273,16 @@ after one more reboot. Root can still merge anything by hand, or remove the vari
 foreign extensions out of the boot and update paths, not out of root's hands.
 
 `image/test/extensions.sh IMAGE`, same environment as the [Secure Boot test](#secure-boot-test) plus
-`systemd-repart`, `erofs-utils`, `gdisk` and `python3` on the test host, tests it, with controls showing that `systemd-sysext` alone would take what is refused. At boot: an
+`systemd-repart`, `erofs-utils`, `gdisk`, `mtools`, `jq` and `python3` on the test host, tests it, with controls showing that `systemd-sysext` alone would take what is refused. At boot: an
 extension signed by a certificate in `db` (on a boot where the kernel trusts `db`) and one signed by a
 certificate in `/etc/verity.d`; extensions on the boot partition (not merged in the initrd); the
 sealed root unlocking with and without the variable. Through a restart of the unit, which runs the
 same check: a certificate issued by an authority in `db`, one in `/run/verity.d`, a directory, a name
-with a space, a versioned directory; through a reload: the first two. Through `torngat-install-extension`: all of those
-signers, changed data, a changed signature partition, a file system in front of the partitions, a
-second partition table for 4096-byte sectors.
+with a space, a versioned directory, a hash tree file next to ours; through a reload: the first two. Through
+`torngat-install-extension`: all of those signers, changed data, a changed signature partition, a file system in
+front of the partitions, a second partition table for 4096-byte sectors, another signer's partitions in the backup
+GPT behind a damaged primary one. A backup GPT or a hybrid MBR behind an intact primary GPT: the check and systemd
+both read the primary. `/var/lib/extensions.mutable` is not used by the merge.
 `image/test/zfs-db.sh IMAGE` does the `--zfs` case with an image built with `--zfs`. See
 `docs/SECURITY-NOTES.md` for the limits.
 

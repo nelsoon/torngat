@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
-"""One file, two partition tables: GOOD's for 512-byte sectors, OTHER's for 4096-byte sectors.
+"""One file, two partition tables: GOOD's partitions where they were, OTHER's somewhere else.
 
-  gpt-two-tables.py GOOD OTHER OUT [--rev10]
+  gpt-two-tables.py GOOD OTHER OUT [--rev10 | --backup | --badcrc | --hybrid]
 
 GOOD and OTHER are images with a 512-byte-sector GPT (as systemd-repart makes them). In OUT, GOOD's
-partitions are where they were, under a header at byte 512 with revision 1.1 (1.0 with --rev10) and
-its entries moved to sector 64; OTHER's partitions start at 32 MiB, under a header at byte 4096 for
-4096-byte sectors. blkid and partx read the first; systemd takes the sector size whose header has
-revision 1.0 (with --rev10 both have it). Used by extensions.sh.
+partitions are where they were. By default they are under a header at byte 512 with revision 1.1
+(1.0 with --rev10) and their entries moved to sector 64, and OTHER's start at 32 MiB, under a header
+at byte 4096 for 4096-byte sectors: blkid and partx read the first, systemd takes the sector size
+whose header has revision 1.0 (with --rev10 both have it). With --backup, GOOD's table is the primary
+GPT and OTHER's partitions (at 32 MiB) are in the backup GPT; --badcrc is the same with a bad CRC in
+the primary header, so that every reader takes the backup; --hybrid adds an MBR partition on OTHER's
+data (at 32 MiB) next to the protective one. Used by extensions.sh.
 """
 import struct
 import sys
@@ -38,19 +41,20 @@ def entries(parts, sector, starts):
     return bytes(blob)
 
 
-def header(me, alt, first, last, guid, elba, ent, rev):
+def header(me, alt, first, last, guid, elba, ent, rev=0x00010000, crc_ok=True):
     h = bytearray(92)
     h[:8] = b'EFI PART'
     struct.pack_into('<IIIIQQQQ', h, 8, rev, 92, 0, 0, me, alt, first, last)
     h[56:72] = guid
     struct.pack_into('<QIII', h, 72, elba, 128, 128, zlib.crc32(ent))
-    struct.pack_into('<I', h, 16, zlib.crc32(bytes(h)))
+    struct.pack_into('<I', h, 16, zlib.crc32(bytes(h)) ^ (0 if crc_ok else 1))
     return bytes(h)
 
 
 def main():
     good, other, out = sys.argv[1:4]
-    rev = 0x00010000 if sys.argv[4:] == ['--rev10'] else 0x00010001
+    mode = sys.argv[4] if len(sys.argv) > 4 else ''
+    assert len(sys.argv) <= 5 and mode in ('', '--rev10', '--backup', '--badcrc', '--hybrid'), sys.argv
     gdata, gh, gparts = read_gpt(good)
     _, _, oparts = read_gpt(other)
     size = max(len(gdata), 32 << 20) + sum(len(b) + 4096 for _, b, _ in oparts) + (2 << 20)
@@ -65,18 +69,38 @@ def main():
     for _, body, first in gparts:
         put(first * 512, body)
     ent = entries(gparts, 512, [f for _, _, f in gparts])
-    put(512, header(1, last, 96, last - 33, gh[56:72], 64, ent, rev))
-    put(64 * 512, ent)
-    put((last - 32) * 512, ent)
-    put(last * 512, header(last, 1, 96, last - 33, gh[56:72], last - 32, ent, rev))
-    k, at, starts = 4096, (32 << 20) // 4096, []
-    for _, body, _ in oparts:
-        starts.append(at)
-        put(at * k, body)
-        at += -(-len(body) // k)
-    ent4 = entries(oparts, k, starts)
-    put(2 * k, ent4)
-    put(k, header(1, size // k - 1, 6, size // k - 7, uuid.uuid4().bytes_le, 2, ent4, 0x00010000))
+    if mode in ('', '--rev10'):
+        rev = 0x00010000 if mode == '--rev10' else 0x00010001
+        put(512, header(1, last, 96, last - 33, gh[56:72], 64, ent, rev))
+        put(64 * 512, ent)
+        put((last - 32) * 512, ent)
+        put(last * 512, header(last, 1, 96, last - 33, gh[56:72], last - 32, ent, rev))
+        k, at, starts = 4096, (32 << 20) // 4096, []
+        for _, body, _ in oparts:
+            starts.append(at)
+            put(at * k, body)
+            at += -(-len(body) // k)
+        ent4 = entries(oparts, k, starts)
+        put(2 * k, ent4)
+        put(k, header(1, size // k - 1, 6, size // k - 7, uuid.uuid4().bytes_le, 2, ent4))
+    else:
+        at, starts = (32 << 20) // 512, []
+        for _, body, _ in oparts:
+            starts.append(at)
+            put(at * 512, body)
+            at += -(-len(body) // 512)
+        put(512, header(1, last, 34, last - 33, gh[56:72], 2, ent, crc_ok=mode != '--badcrc'))
+        put(2 * 512, ent)
+        back = ent if mode == '--hybrid' else entries(oparts, 512, starts)
+        put((last - 32) * 512, back)
+        put(last * 512, header(last, 1, 34, last - 33, gh[56:72], last - 32, back))
+        if mode == '--hybrid':
+            mbr = bytearray(512)
+            struct.pack_into('<B3sB3sII', mbr, 446, 0, b'\0\x02\0', 0xEE, b'\xff\xff\xff', 1, 2047)
+            struct.pack_into('<B3sB3sII', mbr, 462, 0, b'\xff\xff\xff', 0x83, b'\xff\xff\xff', starts[0],
+                             len(oparts[0][1]) // 512)
+            mbr[510:512] = b'\x55\xaa'
+            put(0, bytes(mbr))
     open(out, 'wb').write(buf)
 
 

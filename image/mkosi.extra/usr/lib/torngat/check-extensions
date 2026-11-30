@@ -37,7 +37,13 @@ certs=(/usr/lib/verity.d/*.crt)
 [ -e "${certs[0]}" ] || refuse "no certificate in /usr/lib/verity.d"
 
 check() { # IMAGE
-  local img=$1 probe parts start size type uuid ds= dn= du= hs= hu= ss= sn= su= json root c signer= dump off out
+  local img=$1 probe parts start size type uuid ds= dn= du= hs= hu= ss= sn= su= json root c signer= dump off out side
+  # systemd takes a root hash, its signature or a hash tree from these files next to the image before
+  # what the image holds. Without them the root hash it uses is the one checked here, and so the data it
+  # mounts is what that root hash describes, however it reads the partitions.
+  for side in roothash roothash.p7s usrhash usrhash.p7s verity; do
+    [ ! -e "${img%.raw}.$side" ] || refuse "$img: ${img%.raw}.$side next to it: only what the image holds is checked"
+  done
   # The partition table as systemd finds it is the one checked here. systemd takes the sector size
   # whose header (at 512, 1024, 2048 or 4096 bytes) says "EFI PART" with revision 1.0; blkid and partx
   # read the one at 512 whatever its revision. So: that one, with revision 1.0, and no other.
@@ -121,7 +127,7 @@ else
   fi
   # db (and MokListRT) go to .platform, MokListRT with MokListTrustedRT to .machine: both count.
   keys=$(awk '$8 == "keyring" && ($9 == ".platform:" || $9 == ".machine:") { print $9, $10 }' /proc/keys)
-  if ! grep -qx '.platform: empty' <<<"$keys" || grep -v ': empty$' <<<"$keys" | grep -q .; then
+  if ! grep -qx '.platform: empty' <<<"$keys" || grep -qv ': empty$' <<<"$keys"; then
     warn "the kernel trusts the firmware's Secure Boot certificates on this boot (${keys//$'\n'/, }); only extensions signed by this image's certificate are merged"
   fi
 fi
@@ -133,7 +139,7 @@ list=$(systemd-sysext list --no-legend) || refuse "systemd-sysext list failed"
 # NAME TYPE PATH TIME. No jq in the image: a name with a space shifts the columns and is refused.
 while read -r name type path _; do
   [ -n "$name" ] || continue
-  [ "$type" = raw ] && [ -f "$path" ] && [ "${path##*/}" = "$name.raw" ] ||
+  [ "$type" = raw ] && [[ $path == /* ]] && [ -f "$path" ] && [ "${path##*/}" = "$name.raw" ] ||
     refuse "$name: not an image file named after it ($type $path)"
   check "$path"
 done <<<"$list"

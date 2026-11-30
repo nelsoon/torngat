@@ -11,16 +11,18 @@
 #    B's extension (control), torngat-install-extension refuses it. The same for a file with two
 #    partition tables, ours for 512-byte sectors (revision 1.1) and B's for 4096-byte ones, which
 #    systemd alone reads as B's (control), and refused with revision 1.0 for both (systemd refuses it
-#    too). MokIgnoreDB is set, with a warning.
+#    too); and for B's partitions in the backup GPT behind a primary header with a bad CRC (control).
+#    With B's in the backup GPT behind an intact primary, or with a hybrid MBR on B's data, the check
+#    and systemd both read ours. MokIgnoreDB is set, with a warning.
 #    Configuration extensions and systemd-sysext's socket are masked.
 # 2. After enrollment (Secure Boot on) the kernel trusts no firmware certificate. The root is sealed.
 #    torngat-install-extension refuses B, V's leaf, E, R (systemd alone takes E and R: controls), ours
 #    with a byte of its data changed, with a newline after or a NUL within its signature's JSON, or
 #    behind a file system at the start of the file (which systemd-dissect takes instead: control),
 #    and installs ours. A restart of systemd-sysext.service (the same check as
-#    at boot) refuses V's leaf, R, a directory, a name with a space and a versioned directory; a reload
-#    refuses V's leaf and
-#    keeps what is merged.
+#    at boot) refuses V's leaf, R, a directory, a name with a space, a versioned directory and a
+#    hash tree file next to ours; a reload refuses V's leaf and R and keeps what is merged. The merge
+#    does not use /var/lib/extensions.mutable (systemd-sysext --mutable=auto does: control).
 # 3. B's extension put in place by hand and MokIgnoreDB removed: the next boot unlocks the root by
 #    itself (PCR 7 unchanged), the kernel trusts db again (control), the boot does not merge B's
 #    extension, warns and sets MokIgnoreDB again. Ours installs again.
@@ -34,9 +36,8 @@
 #    is refused.
 #    Simulated by hiding the modules directory; a real --zfs image is in zfs-db.sh.
 #
-# Run it as a normal user. Needs what secure-boot.sh needs, plus systemd-repart, erofs-utils, gdisk and
-# python3;
-# environment: see there. About 15 minutes.
+# Run it as a normal user. Needs what secure-boot.sh needs, plus systemd-repart, erofs-utils, gdisk,
+# mtools, jq and python3; environment: see there. About 15 minutes.
 set -euo pipefail
 img=${1:?usage: extensions.sh IMAGE}
 : "${SSH_KEY:?set SSH_KEY to the private key of the image root user}"
@@ -179,7 +180,13 @@ python3 -I "$here/gpt-two-tables.py" "$work/ext-ours.raw" "$work/other.sysext.ra
   fail "gpt-two-tables.py"
 python3 -I "$here/gpt-two-tables.py" "$work/ext-ours.raw" "$work/other.sysext.raw" "$work/ext-poly4k10.raw" --rev10 ||
   fail "gpt-two-tables.py"
-copy_in B poly4k poly4k10
+# Ours under a primary GPT and B's in the backup GPT; the same with a bad primary header CRC (every
+# reader takes the backup); ours with a hybrid MBR whose second partition is B's data.
+for m in backup badcrc hybrid; do
+  python3 -I "$here/gpt-two-tables.py" "$work/ext-ours.raw" "$work/other.sysext.raw" "$work/ext-$m.raw" --$m ||
+    fail "gpt-two-tables.py"
+done
+copy_in B poly4k poly4k10 backup badcrc hybrid
 systemd_takes torngat-platform /var/tmp/B.raw || fail "control: systemd does not take B's extension while the kernel trusts db"
 install_refused B
 systemd_takes poly4k /var/tmp/poly4k.raw || fail "control: systemd does not take B's table in poly4k.raw"
@@ -188,6 +195,14 @@ if guest "systemd-dissect --json=short /var/tmp/poly4k10.raw" >/dev/null 2>&1; t
   fail "control: systemd takes poly4k10.raw (two tables)"
 fi
 install_refused poly4k10 'not a GPT image, or not only one'
+systemd_takes poly4k /var/tmp/badcrc.raw || fail "control: systemd does not take B's backup table in badcrc.raw"
+install_refused badcrc
+for m in backup hybrid; do
+  guest "/usr/lib/torngat/check-extensions /var/tmp/$m.raw" >"$work/out" 2>&1 || { cat "$work/out" >&2; fail "$m: ours refused"; }
+  systemd_takes torngat-platform /var/tmp/$m.raw || fail "$m: systemd does not take ours"
+  if systemd_takes poly4k /var/tmp/$m.raw; then fail "$m: systemd takes B's"; fi
+  echo "ok: $m: the check and systemd both read ours"
+done
 guest torngat-enroll-secure-boot >"$work/out" 2>&1 || { cat "$work/out" >&2; fail "enrollment"; }
 shut_down
 echo "ok: first boot"
@@ -245,6 +260,20 @@ guest "mkdir -p /run/extensions/torngat-platform.raw.v &&
 restart_refused "a versioned directory" 'torngat-platform: not an image file named after it'
 guest "rm -r /run/extensions/torngat-platform.raw.v"
 put_back
+# A file next to ours that systemd would take its hash tree from.
+guest ": >/var/lib/extensions/torngat-platform.verity"
+restart_refused "a side file" 'torngat-platform.verity next to it'
+guest "rm /var/lib/extensions/torngat-platform.verity"
+put_back
+# A writable layer over /usr: systemd-sysext uses it only when asked to (control).
+guest "mkdir -p /var/lib/extensions.mutable/usr/lib && : >/var/lib/extensions.mutable/usr/lib/mutable-probe"
+guest "systemd-sysext refresh --mutable=auto --image-policy=root=signed+absent:usr=signed+absent && test -e /usr/lib/mutable-probe" ||
+  fail "control: systemd-sysext --mutable=auto does not use /var/lib/extensions.mutable"
+guest "systemctl reset-failed systemd-sysext; systemctl restart systemd-sysext" || fail "mutable: the merge failed"
+if guest "test -e /usr/lib/mutable-probe"; then fail "mutable: /var/lib/extensions.mutable used by the merge"; fi
+merged || fail "mutable: ours is not merged"
+guest "rm -r /var/lib/extensions.mutable"
+echo "ok: the merge does not use /var/lib/extensions.mutable"
 place B
 guest "chattr -i $mok && rm $mok"
 shut_down
