@@ -406,7 +406,7 @@ impl Join for JoinService {
             ));
         }
         let token = token.map_err(|_| renewal_denied())?;
-        let node = token.node().clone();
+        let node = token.node();
         csr_spki(&r.csr_der)?;
         match identity::redeem(
             &self.store,
