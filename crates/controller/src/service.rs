@@ -40,7 +40,25 @@ pub struct ControlService {
     /// The newest assignment stream of each node.
     streams: Arc<Mutex<HashMap<Name, u64>>>,
     /// When each node last asked for a certificate.
-    renewals: Arc<Mutex<HashMap<Name, Instant>>>,
+    renewals: Arc<RenewalLimit>,
+}
+
+/// At most one certificate request per node per [`RENEWAL_INTERVAL`], refused or not: a refused
+/// one costs the node its minute too.
+#[derive(Debug, Default)]
+pub(crate) struct RenewalLimit(Mutex<HashMap<Name, Instant>>);
+
+impl RenewalLimit {
+    /// Takes `node`'s attempt at `now`, unless it had one less than [`RENEWAL_INTERVAL`] before.
+    pub(crate) fn allow(&self, node: &Name, now: Instant) -> bool {
+        let mut last = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        last.retain(|_, t| now.saturating_duration_since(*t) < RENEWAL_INTERVAL);
+        if last.contains_key(node) {
+            return false;
+        }
+        last.insert(node.clone(), now);
+        true
+    }
 }
 
 impl ControlService {
@@ -50,18 +68,6 @@ impl ControlService {
             streams: Arc::default(),
             renewals: Arc::default(),
         }
-    }
-
-    /// Takes `node`'s renewal for now, unless it had one less than [`RENEWAL_INTERVAL`] ago.
-    fn renewal_allowed(&self, node: &Name) -> bool {
-        let now = Instant::now();
-        let mut last = self.renewals.lock().unwrap_or_else(PoisonError::into_inner);
-        last.retain(|_, t| now.duration_since(*t) < RENEWAL_INTERVAL);
-        if last.contains_key(node) {
-            return false;
-        }
-        last.insert(node.clone(), now);
-        true
     }
 }
 
@@ -244,6 +250,17 @@ impl Control for ControlService {
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
         // Server-set: shown from the node's identity, never taken from the agent.
         reported.certificate = None;
+        // Untrusted: a node cannot hold a certificate expiring after the newest one issued.
+        if let Some(held) = reported.held_certificate_expire_time {
+            let newest = identity::identity_record(&self.ctl.store, &me)
+                .await
+                .ok()
+                .and_then(|v| serde_json::from_slice::<torngat_pki::NodeIdentity>(&v.value).ok())
+                .map(|i| i.not_after);
+            if newest.is_none_or(|n| held > n) {
+                reported.held_certificate_expire_time = None;
+            }
+        }
         let key = keys::node(&me).map_err(internal)?;
 
         for _ in 0..CAS_RETRIES {
@@ -746,7 +763,7 @@ impl Control for ControlService {
             self.ctl.ca.as_ref().ok_or_else(|| {
                 Status::unimplemented("this controller does not renew certificates")
             })?;
-        if !self.renewal_allowed(&me) {
+        if !self.renewals.allow(&me, Instant::now()) {
             return Err(Status::resource_exhausted(
                 "a certificate was asked for less than a minute ago",
             ));
@@ -870,4 +887,24 @@ fn for_node(stored: &[u8]) -> Vec<u8> {
         spec.remove("user_data");
     }
     serde_json::to_vec(&v).unwrap_or_else(|_| stored.to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn one_certificate_request_a_minute_per_node() {
+        let limit = RenewalLimit::default();
+        let n1 = Name::new("n1").unwrap();
+        let n2 = Name::new("n2").unwrap();
+        let t0 = Instant::now();
+        assert!(limit.allow(&n1, t0));
+        assert!(!limit.allow(&n1, t0 + RENEWAL_INTERVAL - Duration::from_secs(1)));
+        assert!(limit.allow(&n2, t0), "per node");
+        // Once the minute has passed, the next one goes through.
+        assert!(limit.allow(&n1, t0 + RENEWAL_INTERVAL));
+        assert!(!limit.allow(&n1, t0 + RENEWAL_INTERVAL));
+    }
 }

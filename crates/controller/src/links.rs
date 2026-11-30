@@ -101,6 +101,11 @@ impl Links {
         (opened, rx)
     }
 
+    /// The id of `node`'s open stream, if it has one: a new one for each of its sessions.
+    pub fn stream_of(&self, node: &Name) -> Option<u64> {
+        self.lock().get(node).map(|l| l.stream)
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<Name, Link>> {
         lock(&self.links)
     }

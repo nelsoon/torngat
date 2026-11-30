@@ -155,24 +155,35 @@ pub enum ResignError {
     Encoding(String),
 }
 
-/// Logs a warning for each node whose certificate expires soon without having been renewed
-/// ([`NodeIdentity::certificate_status`]). How many.
+/// Logs a warning for each node whose certificate renewal has not succeeded
+/// ([`NodeIdentity::certificate_status`], with what the node reports holding). How many.
 pub async fn warn_expiring_once(
     store: &Store,
     now: OffsetDateTime,
 ) -> Result<usize, torngat_store::StoreError> {
-    let prefix = crate::keys::node_identities()
-        .map_err(|e| torngat_store::StoreError::Raft(format!("node identity prefix: {e}")))?;
+    let prefix = |p: Result<torngat_store::Prefix, torngat_store::KeyError>| {
+        p.map_err(|e| torngat_store::StoreError::Raft(format!("prefix: {e}")))
+    };
+    // What each node reports holding.
+    let mut held = std::collections::HashMap::new();
+    for (_, v) in crate::scheduler::list_all(store, &prefix(crate::keys::nodes())?).await? {
+        if let Ok(node) = serde_json::from_slice::<torngat_api::node::Node>(&v.value) {
+            held.insert(node.metadata.name, node.status.held_certificate_expire_time);
+        }
+    }
     let mut n = 0;
-    for (k, v) in crate::scheduler::list_all(store, &prefix).await? {
+    for (k, v) in crate::scheduler::list_all(store, &prefix(crate::keys::node_identities())?).await? {
         // Possibly written by a newer controller: left out.
         let Ok(ident) = serde_json::from_slice::<NodeIdentity>(&v.value) else {
             continue;
         };
-        let status = ident.certificate_status(now);
+        let node = k.as_str().rsplit('/').next().unwrap_or_default().to_owned();
+        let node_held = Name::new(node.as_str())
+            .ok()
+            .and_then(|name| held.get(&name).copied().flatten());
+        let status = ident.certificate_status(now, node_held);
         if status.warning {
-            let node = k.as_str().rsplit('/').next().unwrap_or_default().to_owned();
-            tracing::warn!(%node, expire_time = %status.expire_time,
+            tracing::warn!(%node, expire_time = %status.expire_time, held = ?node_held,
                 "node certificate expires soon: its renewal has not succeeded");
             n += 1;
         }

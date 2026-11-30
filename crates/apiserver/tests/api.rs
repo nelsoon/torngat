@@ -1551,7 +1551,7 @@ async fn node_status_shows_the_certificate_from_the_identity() {
         )
         .await
         .unwrap();
-    let expected = serde_json::to_value(ident.certificate_status(now)).unwrap();
+    let expected = serde_json::to_value(ident.certificate_status(now, None)).unwrap();
     let (s, v) = call(&e.app, "GET", "/v1/platform/nodes/n1", None, true).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["status"]["certificate"], expected, "{v}");
@@ -1561,5 +1561,29 @@ async fn node_status_shows_the_certificate_from_the_identity() {
     assert_eq!(items[0]["status"]["certificate"], expected, "{v}");
     // No identity: nothing to show.
     assert!(items[1]["status"].get("certificate").is_none(), "{v}");
+
+    // Renewed months ago, but the node reports still holding the old one: warned about.
+    add_node(&e.store, "n3").await;
+    let renewed = torngat_pki::NodeIdentity {
+        not_after: now + time::Duration::days(240),
+        ..ident.clone()
+    };
+    e.store
+        .put(
+            torngat_store::Key::new("platform", ["nodeidentities", "n3"]).unwrap(),
+            serde_json::to_vec(&renewed).unwrap(),
+            torngat_store::Precondition::Absent,
+        )
+        .await
+        .unwrap();
+    let held = now + time::Duration::days(115);
+    edit(&e.store, &["nodes", "n3"], "platform", |v| {
+        v["status"]["held_certificate_expire_time"] =
+            json!(held.format(&time::format_description::well_known::Rfc3339).unwrap());
+    })
+    .await;
+    let (_, v) = call(&e.app, "GET", "/v1/platform/nodes/n3", None, true).await;
+    assert_eq!(v["status"]["certificate"]["warning"], json!(true), "{v}");
+    assert!(!renewed.certificate_status(now, None).warning, "only for what it holds");
     e.store.shutdown().await.unwrap();
 }

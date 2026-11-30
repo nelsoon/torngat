@@ -24,6 +24,8 @@ pub struct Env {
     /// The controller's image uploads.
     #[allow(dead_code)]
     pub uploads: torngat_uploads::Uploads,
+    /// The nodes connected to the controller (a stream id per session).
+    pub links: torngat_controller::links::Links,
     _dir: TempDir,
 }
 
@@ -34,6 +36,20 @@ pub async fn env(tpm_anchors: Vec<Vec<u8>>, tpm_required: bool) -> Env {
 
 /// Without the controller's background passes if `passes` is false: for tests that set states by hand.
 pub async fn env_with(tpm_anchors: Vec<Vec<u8>>, tpm_required: bool, passes: bool) -> Env {
+    env_full(tpm_anchors, tpm_required, passes, true).await
+}
+
+/// A controller that does not renew certificates (no CA given to it).
+pub async fn env_without_ca() -> Env {
+    env_full(Vec::new(), false, true, false).await
+}
+
+async fn env_full(
+    tpm_anchors: Vec<Vec<u8>>,
+    tpm_required: bool,
+    passes: bool,
+    renews: bool,
+) -> Env {
     let dir = TempDir::new().unwrap();
     let net = TestNet::default();
     let store = Store::open(dir.path(), 1, default_config(), net.factory(1))
@@ -61,16 +77,19 @@ pub async fn env_with(tpm_anchors: Vec<Vec<u8>>, tpm_required: bool, passes: boo
         client_ca_pem: ca.cert_pem().as_bytes().to_vec(),
     };
     let uploads = torngat_uploads::Uploads::new(dir.path().join("uploads"));
-    let ctl = Controller::new(
+    let mut ctl = Controller::new(
         store.clone(),
         std::sync::Arc::new(torngat_keys::PlatformKey::generate().unwrap()),
     )
-    .with_uploads(uploads.clone())
-    .with_ca(ca.clone());
+    .with_uploads(uploads.clone());
+    if renews {
+        ctl = ctl.with_ca(ca.clone());
+    }
     let cl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let jl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let control = cl.local_addr().unwrap().to_string();
     let join = jl.local_addr().unwrap().to_string();
+    let links = ctl.links.clone();
     tokio::spawn(torngat_controller::serve(ctl.clone(), cl, tls.clone()));
     tokio::spawn(torngat_controller::serve_join(
         JoinService::new(store.clone(), ca.clone(), tpm_anchors),
@@ -87,6 +106,7 @@ pub async fn env_with(tpm_anchors: Vec<Vec<u8>>, tpm_required: bool, passes: boo
         control,
         join,
         uploads,
+        links,
         _dir: dir,
     }
 }

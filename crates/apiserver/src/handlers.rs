@@ -512,12 +512,11 @@ pub async fn get_node(
 /// state, whatever the stored status says.
 async fn with_certificate(st: &AppState, node: &mut Node) -> Result<(), ApiError> {
     let ident = st.store.get(&identity_key(&node.metadata.name)?).await?;
-    node.status.certificate = match ident {
-        Some(v) => serde_json::from_slice::<torngat_pki::NodeIdentity>(&v.value)
-            .ok()
-            .map(|i| i.certificate_status(time::OffsetDateTime::now_utc())),
-        None => None,
-    };
+    let held = node.status.held_certificate_expire_time;
+    let now = time::OffsetDateTime::now_utc();
+    node.status.certificate = ident
+        .and_then(|v| serde_json::from_slice::<torngat_pki::NodeIdentity>(&v.value).ok())
+        .map(|i| i.certificate_status(now, held));
     Ok(())
 }
 

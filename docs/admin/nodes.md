@@ -149,14 +149,19 @@ Each node has a certificate for its key (`identity/node.pem`), and the controlle
   `identity/node.pem` and uses it from its next connection on. The connection it has goes on until then, at the
   latest until the old certificate expires; instances are never touched. The log says `node certificate renewed`.
   A failed renewal keeps the current certificate and is tried again after a minute, then two, up to an hour.
-- On the controller's machine, `torngatd run` re-signs the node's own certificate at start if it is due or has
-  expired (a controller switched off for a long time); after that its agent renews it like any other node's. A
-  single-node cluster keeps running past one year without anything to do.
+- On the controller's machine, `torngatd run` also re-signs the node's own certificate when it is due or has
+  expired (a controller switched off for a long time), at start and every hour; its agent renews it like any other
+  node's too, and takes one renewed there from the file. A single-node cluster keeps running past one year without
+  anything to do.
 - A node's status shows its certificate: `status.certificate.expire_time` (the newest certificate issued to it),
-  `renew_time` (from when it renews) and `warning`, true once less than a sixth of its lifetime is left (about two
-  months for one year): its renewal has not succeeded for a while. Look at the node's log. The controller also logs
-  `node certificate expires soon` once a day for each such node. `torngat node list` shows the expiry and
+  `renew_time` (from when the node renews it) and `warning`. The node also reports when the certificate it holds
+  expires (`status.held_certificate_expire_time`, about every half hour). `warning` is true when the newest
+  certificate or the one the node holds has less than a sixth of its lifetime left (about two months for one
+  year), or when the node still holds an older one than the newest issued a day after it should have renewed (the
+  answer was lost, or it could not write it): its renewal has not succeeded. Look at the node's log. The controller
+  also logs `node certificate expires soon` once a day for each such node. `torngat node list` shows the expiry and
   `WARNING`.
+- A node asks for a certificate at most once a minute; an attempt that is refused also counts.
 - If the controller's own renewal fails, the log says why (`cannot renew ...`) and it is tried again an hour later;
   the current certificate stays in use. At start, a controller certificate that cannot be renewed stops `torngatd
   run` only once it has expired.

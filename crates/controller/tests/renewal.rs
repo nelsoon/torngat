@@ -8,7 +8,7 @@ mod common;
 
 use std::time::Duration;
 
-use common::{Env, env, n, node_cfg_valid, set_phase};
+use common::{env, n, node_cfg_valid, set_phase};
 use time::OffsetDateTime;
 use torngat_agent::AgentConfig;
 use torngat_controller::identity;
@@ -164,6 +164,56 @@ async fn an_agent_cannot_set_its_certificate_status() {
         .unwrap();
     let node: torngat_api::node::Node = serde_json::from_slice(&v.value).unwrap();
     assert_eq!(node.status.certificate, None);
+
+    // What it reports holding is kept only if not later than the newest certificate issued.
+    let newest = e.identity("n1").await.not_after;
+    let rfc = |t: OffsetDateTime| {
+        t.format(&time::format_description::well_known::Rfc3339)
+            .unwrap()
+    };
+    for (held, kept) in [(newest + DAY, false), (newest, true), (newest - DAY, true)] {
+        let status = serde_json::json!({"held_certificate_expire_time": rfc(held)});
+        c.register(RegisterRequest {
+            api_version: API_VERSION.into(),
+            node_status_json: serde_json::to_vec(&status).unwrap(),
+        })
+        .await
+        .unwrap();
+        let v = e
+            .store
+            .get(&torngat_controller::keys::node(&n("n1")).unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        let node: torngat_api::node::Node = serde_json::from_slice(&v.value).unwrap();
+        let expected = kept.then_some(held);
+        assert_eq!(node.status.held_certificate_expire_time, expected, "{held}");
+    }
+    e.store.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn renewal_needs_a_controller_with_the_ca_and_the_same_api_version() {
+    // A controller without the CA does not renew.
+    let e = common::env_without_ca().await;
+    let cfg = node_cfg_valid(&e, "n1", "active", late()).await;
+    let s = renew(&cfg, csr_of(&cfg)).await.unwrap_err();
+    assert_eq!(s.code(), tonic::Code::Unimplemented, "{s}");
+    e.store.shutdown().await.unwrap();
+
+    // Another API version is refused, and does not use up the node's attempt.
+    let e = env(Vec::new(), false).await;
+    let cfg = node_cfg_valid(&e, "n1", "active", late()).await;
+    let mut c = torngat_agent::connect(&cfg).await.unwrap();
+    let s = c
+        .renew_certificate(RenewCertificateRequest {
+            api_version: "v0".into(),
+            csr_der: csr_of(&cfg),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(s.code(), tonic::Code::FailedPrecondition, "{s}");
+    renew(&cfg, csr_of(&cfg)).await.unwrap();
     e.store.shutdown().await.unwrap();
 }
 
@@ -177,20 +227,6 @@ async fn expiring_certificates_are_warned_about() {
     e.store.shutdown().await.unwrap();
 }
 
-/// When the node's record was last written by a registration (never: the epoch).
-async fn registered(e: &Env, node: &str) -> OffsetDateTime {
-    let v = e
-        .store
-        .get(&torngat_controller::keys::node(&n(node)).unwrap())
-        .await
-        .unwrap()
-        .unwrap();
-    let node: torngat_api::node::Node = serde_json::from_slice(&v.value).unwrap();
-    node.metadata
-        .update_time
-        .unwrap_or(OffsetDateTime::UNIX_EPOCH)
-}
-
 /// Waits until `cond` holds, at most until `deadline`.
 async fn until(what: &str, deadline: OffsetDateTime, mut cond: impl AsyncFnMut() -> bool) {
     while !cond().await {
@@ -202,11 +238,11 @@ async fn until(what: &str, deadline: OffsetDateTime, mut cond: impl AsyncFnMut()
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_running_node_renews_before_expiry_and_keeps_its_session() {
     let e = env(Vec::new(), false).await;
-    // Due after 20 s, expired after 30 s.
+    // Due after 60 s, expired after 90 s: room for a loaded machine.
     let start = now();
     let v = Validity {
         not_before: start,
-        not_after: start + time::Duration::seconds(30),
+        not_after: start + time::Duration::seconds(90),
     };
     let mut cfg = node_cfg_valid(&e, "n1", "active", v).await;
     let dir = tempfile::tempdir().unwrap();
@@ -220,37 +256,35 @@ async fn a_running_node_renews_before_expiry_and_keeps_its_session() {
         torngat_agent::storage::NoDriver,
         torngat_agent::storage::FakeCrypt::default(),
     ));
-    let margin = time::Duration::seconds(30);
-    until("never registered", v.not_after, async || {
-        registered(&e, "n1").await != OffsetDateTime::UNIX_EPOCH
+    // Its session: one stream id each (inventory updates do not change it).
+    let n1 = n("n1");
+    until("never connected", v.renew_time(), async || {
+        e.links.stream_of(&n1).is_some()
     })
     .await;
+    let session = e.links.stream_of(&n1);
     // Renewed over its connection before expiry, and kept on disk.
     until("never renewed", v.not_after, async || {
         std::fs::read(&path).unwrap() != first
     })
     .await;
-    let renewed_at = OffsetDateTime::now_utc();
-    assert!(renewed_at < v.not_after, "renewed before expiry");
+    assert!(OffsetDateTime::now_utc() < v.not_after, "renewed before expiry");
     let new = leaf(&std::fs::read(&path).unwrap());
     assert_eq!(
         e.identity("n1").await.not_after,
         Validity::of(&new).unwrap().not_after
     );
-    // The session goes on: no new registration until the old certificate expires.
-    let session = registered(&e, "n1").await;
-    assert!(session < renewed_at);
-    tokio::time::sleep(
-        Duration::try_from(v.not_after - OffsetDateTime::now_utc() - time::Duration::seconds(1))
-            .unwrap_or_default(),
-    )
-    .await;
-    assert_eq!(registered(&e, "n1").await, session, "same session");
-    // Then it connects with the new one, without anything else to do.
+    // The session goes on until the old certificate expires...
+    let before_expiry = v.not_after - time::Duration::seconds(2);
+    while OffsetDateTime::now_utc() < before_expiry {
+        assert_eq!(e.links.stream_of(&n1), session, "same session");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    // ...then it connects with the new one, without anything else to do.
     until(
         "never came back with the new certificate",
-        v.not_after + margin,
-        async || registered(&e, "n1").await > v.not_after,
+        v.not_after + time::Duration::seconds(30),
+        async || e.links.stream_of(&n1).is_some_and(|s| Some(s) != session),
     )
     .await;
     e.store.shutdown().await.unwrap();

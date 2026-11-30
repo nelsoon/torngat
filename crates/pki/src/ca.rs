@@ -110,6 +110,15 @@ impl Validity {
         })
     }
 
+    /// The validity of a certificate this CA issued for [`LEAF_LIFETIME`] that expires at
+    /// `not_after` (as [`Validity::starting`] makes it): what a node's identity knows of it.
+    pub fn issued_until(not_after: OffsetDateTime) -> Self {
+        Self {
+            not_before: not_after - LEAF_LIFETIME - BACKDATE,
+            not_after,
+        }
+    }
+
     /// From when a certificate valid for this is renewed: two thirds of its lifetime.
     pub fn renew_time(&self) -> OffsetDateTime {
         self.not_before + (self.not_after - self.not_before) * 2 / 3
