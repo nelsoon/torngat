@@ -1,0 +1,30 @@
+# Changelog
+
+What changed in each release of Torngat, newest first, and how to upgrade to it. Versions are
+`year.release.revision` ([which version runs](docs/admin/changes.md#which-version-runs)).
+
+Each release has a section `## <version>`, and in it a `### Upgrade` subsection that says how to
+go from the previous release to this one; the release workflow refuses a version without both and
+uses the section as the release notes ([cutting a release](docs/RELEASING.md#cut-a-release)).
+
+## 2026.1.0
+
+The first release. Torngat is pre-alpha: try it on machines you can erase, not for work that
+matters.
+
+- Virtual machines on one node, with disks, images, networks and a console, through the API and
+  the `torngat` command-line tool.
+- An immutable, signed host image for the nodes, with the platform as a separate signed extension
+  that can be updated without a new image.
+- Disk encryption sealed to the node's TPM and Secure Boot, with a recovery key.
+- Every part reports the same version and release name (`torngat --version`, `torngatd --version`,
+  the API, the image).
+- Downloads: the `torngat` command-line tool for x86_64 Linux and the platform extension, with
+  their SHA-256 checksums. The host image is not among them yet: it has no way to log in until
+  first-boot setup exists. Build a lab image from source meanwhile ([image/README.md](image/README.md)).
+
+### Upgrade
+
+There is no upgrade path to this release. Machines that run an earlier, development build must be
+installed again from scratch: back up anything you want to keep, then write the new image, which
+erases the disk.

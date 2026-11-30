@@ -1,0 +1,154 @@
+# Release workflow (#98). A pushed version tag (vYYYY.R.P) is a release: preflight checks, build, sign
+# with the release keys after the owner approves the run (environment release), then a draft GitHub
+# release that the owner publishes. A pull request that changes this file, image/ or scripts/release/
+# is a dry run: the same builds with throwaway --dev keys; it never reaches the release keys or the
+# environment, and publishes nothing.
+# The logic is in scripts/release/; scripts/test-release-workflow.sh checks this file (local and CI).
+# Owner setup, how a release is cut and the image job's trust boundary: docs/RELEASING.md.
+name: release
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - image/**
+      - scripts/release/**
+permissions: {}
+env:
+  # The one switch for the host image: built and signed, but not attached while it is "no". A release
+  # image has no way to log in yet (no password, autologin or SSH key); first-boot setup comes first.
+  ATTACH_HOST_IMAGE: "no"
+defaults:
+  run:
+    shell: bash
+jobs:
+  # Not named "check": that is ci.yml's job, a required check on main.
+  preflight:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      container: ${{ steps.preflight.outputs.container }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: preflight
+        run: scripts/release/check.sh
+
+  binaries:
+    needs: preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    container:
+      image: ${{ needs.preflight.outputs.container }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: scripts/release/debian-setup.sh ca-certificates curl gcc libc6-dev pkg-config libtss2-dev binutils
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: "1.98"
+          targets: x86_64-unknown-linux-musl
+      - run: scripts/release/build-binaries.sh dist/binaries
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: binaries
+          path: dist/binaries/
+          if-no-files-found: error
+          retention-days: 1
+
+  # The only job that can read the release keys: on a tag push, in the environment release (the
+  # owner approves each run; only v* tags may deploy to it). Named in the env of the one step that
+  # signs, but any code that runs in this job can reach them (docs/RELEASING.md). Artifacts are kept
+  # 1 day: the signed extension is downloadable by any signed-in GitHub user meanwhile.
+  image:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [preflight, binaries]
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    environment: release
+    permissions:
+      contents: read
+      actions: read
+    container:
+      image: ${{ needs.preflight.outputs.container }}
+      options: --privileged
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: scripts/release/debian-setup.sh ca-certificates gh mkosi systemd-ukify systemd-repart erofs-utils sbsigntool efitools binutils mtools fdisk dosfstools jq openssl cpio zstd kmod
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name binaries --dir dist/binaries
+      - name: Build and sign with the release keys
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+          RELEASE_PCR_KEY: ${{ secrets.RELEASE_PCR_KEY }}
+        run: scripts/release/build-image.sh --torngatd dist/binaries/torngatd --out dist/image
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: image
+          path: dist/image/
+          if-no-files-found: error
+          retention-days: 1
+
+  # The same build on a pull request, with throwaway keys: no environment, no key, no upload.
+  image-dry-run:
+    if: github.event_name == 'pull_request'
+    needs: [preflight, binaries]
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      actions: read
+    container:
+      image: ${{ needs.preflight.outputs.container }}
+      options: --privileged
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: scripts/release/debian-setup.sh ca-certificates gh mkosi systemd-ukify systemd-repart erofs-utils sbsigntool efitools binutils mtools fdisk dosfstools jq openssl cpio zstd kmod
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name binaries --dir dist/binaries
+      - run: scripts/release/build-image.sh --torngatd dist/binaries/torngatd --out dist/image --dev
+
+  publish:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [preflight, binaries, image]
+    # One publish at a time per tag: a second run for the same tag waits, it does not interleave.
+    concurrency:
+      group: release-publish-${{ github.ref }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name binaries --dir dist/binaries
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name image --dir dist/image
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: scripts/release/publish.sh dist
+      # TODO(owner): sign the downloads without a stored key (GitHub artifact attestations). This
+      # needs actions/attest-build-provenance pinned to a full commit SHA (none is pinned in this
+      # repository yet), the permissions id-token: write and attestations: write on this job (and in
+      # scripts/test-release-workflow.sh), and a step after publish.sh with subject-path set to
+      # dist/binaries/torngat_*_x86_64-linux-musl, dist/image/*.raw and dist/SHA256SUMS.

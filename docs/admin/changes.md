@@ -47,30 +47,48 @@ from the controller's has not been updated with it.
 
 ## Release signing keys
 
-Release images are signed with the image signing key and the PCR policy key of the release; development
-(`--dev`) images with keys of their own, which never sign a release (see
-[Signing keys](../../image/README.md#signing-keys)).
+A node trusts the certificate that is in its image, and boots only an image signed by the matching key.
+The keys are never in the repository or on a developer's machine; they exist in clear only in the
+owner's memory-backed directory while the owner makes them, in the release environment's secrets and in
+the encrypted offline backup.
 
-For now both release keys are secrets of a GitHub environment that only the release workflow can use:
-it is to run on protected version tags, and each run waits for the owner's approval. The owner holds
-the keys. Before 1.0 this is to be replaced by a key service that signs but never hands out the key.
+Development builds (`--dev`, for labs) use development keys of their own, which a release build refuses: lab nodes do
+not boot a release image, and release nodes do not boot a development one. A release build takes only the
+certificates pinned in the repository and never makes a key.
 
-The release workflow (#98) does not exist yet. It must:
+How the project makes, keeps and changes these keys is described in the source repository, in `docs/RELEASING.md`.
 
-- receive each secret in an environment value of the one step that needs it (that step does hold the
-  key in its environment);
-- in that step, write it to a file in a private directory (mode 700) made there, and pass only the
-  directory's path on, as `image/build.sh --keys DIR`: never the key in an argument or in the
-  environment of another step;
-- remove the directory afterwards;
-- never interpolate `${{ secrets.* }}` into the text of a `run:` step.
+## Verify a download
 
-The keys are never in the repository or on a developer's machine.
+Each release on the project's GitHub releases page has these files:
 
-A release build without both keys stops; it never makes a key. Keys with a passphrase are not
-supported. Lab nodes run development images and
-enroll the development key: they do not boot a release image, and release nodes do not boot a
-development one.
+| File | What it is |
+|---|---|
+| `torngat_<version>_x86_64-linux-musl` | the `torngat` command-line tool, for any x86_64 Linux (rename it `torngat`, make it executable) |
+| `torngat-platform_<version>.raw` | the platform extension, for nodes that run a release image; install it with `torngat-install-extension FILE` |
+| `SHA256SUMS` | the SHA-256 checksum of each file above |
+
+The host image is not among them yet: it has no way to log in until first-boot setup exists.
+
+Download the files you need and `SHA256SUMS` into one directory, then:
+
+```sh
+sha256sum --check --ignore-missing SHA256SUMS
+```
+
+Every file you downloaded must say `OK`.
+
+What this proves: the file is the one listed on the release page, not damaged on the way. What it
+does not prove: who made it. `SHA256SUMS` comes from the same page as the files, so whoever could
+change a file there could change its checksum too.
+
+The platform extension also carries its own signature: a node merges it only if it was signed with
+the key its image trusts; otherwise `torngat-install-extension` refuses it and keeps the previous
+one. The command-line tool has no such signature.
+
+**Not available yet:** checking that a file was built by the project's own release workflow
+(signed build attestations). No release has them yet; this page will say how to check them once
+releases carry them.
 
 ## Retire a node
 
