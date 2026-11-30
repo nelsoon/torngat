@@ -406,13 +406,17 @@ fn from_disk(cfg: &AgentConfig, current: &[u8]) -> Option<Vec<u8>> {
 /// the one in use. Reported to the controller (`held_certificate_expire_time`).
 fn held_expiry(cfg: &AgentConfig) -> Option<time::OffsetDateTime> {
     let pem = from_disk(cfg, &cfg.cert_pem).unwrap_or_else(|| cfg.cert_pem.clone());
-    let leaf = first_cert(&pem)?;
-    Some(torngat_pki::Validity::of(&leaf).ok()?.not_after)
+    Some(validity_of(&pem)?.not_after)
 }
 
 /// The first certificate (DER) in `pem`.
 fn first_cert(pem: &[u8]) -> Option<Vec<u8>> {
     torngat_pki::pem_certs(pem).ok()?.into_iter().next()
+}
+
+/// The validity of the first certificate in `pem`.
+fn validity_of(pem: &[u8]) -> Option<torngat_pki::Validity> {
+    torngat_pki::Validity::of(&first_cert(pem)?).ok()
 }
 
 /// Whether `pem` holds a certificate (first) this node can use instead of `current`: for `cfg`'s
@@ -530,8 +534,7 @@ async fn keep_certificate_renewed(mut client: ControlClient<Channel>, cfg: Agent
     let mut current = cfg.cert_pem.clone();
     let mut retry = RENEW_RETRY_MIN;
     loop {
-        let validity = first_cert(&current).and_then(|leaf| torngat_pki::Validity::of(&leaf).ok());
-        let Some(validity) = validity else {
+        let Some(validity) = validity_of(&current) else {
             tracing::error!("the node certificate in use cannot be read: not renewed");
             return;
         };
