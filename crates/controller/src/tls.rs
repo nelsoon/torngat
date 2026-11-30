@@ -218,11 +218,18 @@ mod tests {
         assert!(!d.contains("PRIVATE") && !d.contains(&b_key[30..60]), "{d}");
     }
 
-    /// A slot holding a fresh controller certificate.
-    fn slot() -> Arc<CertSlot> {
+    /// A slot holding a fresh controller certificate, and its CA.
+    fn ca_and_slot() -> (torngat_pki::Ca, Arc<CertSlot>) {
         let ca = torngat_pki::Ca::generate().unwrap();
         let c = ca.issue_controller().unwrap();
-        Arc::new(CertSlot::from_pem(c.chain_pem.as_bytes(), c.key_pem.unwrap().as_bytes()).unwrap())
+        let slot = Arc::new(
+            CertSlot::from_pem(c.chain_pem.as_bytes(), c.key_pem.unwrap().as_bytes()).unwrap(),
+        );
+        (ca, slot)
+    }
+
+    fn slot() -> Arc<CertSlot> {
+        ca_and_slot().1
     }
 
     /// Whether the server closes `c` within `within`.
@@ -281,11 +288,7 @@ mod tests {
     #[tokio::test]
     async fn connections_not_taken_yet_count_as_pending() {
         use tokio_stream::StreamExt;
-        let ca = torngat_pki::Ca::generate().unwrap();
-        let c = ca.issue_controller().unwrap();
-        let slot = Arc::new(
-            CertSlot::from_pem(c.chain_pem.as_bytes(), c.key_pem.unwrap().as_bytes()).unwrap(),
-        );
+        let (ca, slot) = ca_and_slot();
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
         let limits = Handshakes {
