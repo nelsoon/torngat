@@ -57,15 +57,18 @@ the keys. Before 1.0 this is to be replaced by a key service that signs but neve
 
 The release workflow (`.github/workflows/release.yml`, [Cut a release](#cut-a-release)):
 
-- receives each secret in an environment value of the one step that needs it (that step does hold
-  the key in its environment), in the one job that signs, only on a version tag and in the
-  environment `release`;
-- in that step (`scripts/release/build-image.sh`), writes it to a file in a private directory in
-  memory (mode 700, root's) made there, unsets the two values, and passes only the directory's path
-  on, as `image/build.sh --keys DIR`: never the key in an argument or in the environment of another
-  step or program;
-- removes the directory when the step ends, also when it fails;
-- never interpolates `${{ secrets.* }}` (or anything else) into the text of a `run:` step.
+- receives each key in an environment value of the one step that needs it, in the one job that
+  signs, only on a version tag and in the environment `release`;
+- in that step, `scripts/release/build-image.sh` first copies both values into shell variables and
+  removes them from its environment, before it starts any program: no program it starts has them
+  in its environment (the environment the step's shell and the script started with still holds
+  them, readable by root and the same user in the build container);
+- decodes each one through standard input into a file in a private directory in memory (tmpfs,
+  mode 700, root's) made there, and passes only the directory's path on, as
+  `image/build.sh --keys DIR`: never the key in an argument;
+- removes the directory when the script ends, also when it fails or is interrupted (a killed job
+  takes the container, and its memory, with it);
+- interpolates nothing into the text of a `run:` step.
 
 The keys are never in the repository or on a developer's machine; they exist in clear only in the
 owner's memory-backed directory while the owner makes them (below), in the environment's secrets
@@ -194,19 +197,28 @@ The owner does this; the workflow is `.github/workflows/release.yml`, its logic 
    ```
 
 3. The workflow runs:
-   - `check` stops it unless the tag is exactly `v` and the workspace version, the tagged commit
-     is on `origin/main` (the branch rules protect `main` only: a tag could be put on any commit),
-     and `CHANGELOG.md` has the version's section with a non-empty `### Upgrade`.
+   - `preflight` stops it unless the tag is exactly `v` and the workspace version, the tagged
+     commit is on `origin/main` (the branch rules protect `main` only: a tag could be put on any
+     commit), and `CHANGELOG.md` has the version's section with a non-empty `### Upgrade`.
    - `binaries` builds the `torngat` CLI (static, musl, x86_64) and `torngatd` for the image, from
      `Cargo.lock` as committed, in a Debian 13 container pinned by digest, with packages from the
      Debian snapshot archive at a pinned date (`scripts/release/debian.env`). No cache is used.
-   - `image` waits for your approval (environment `release`). Check that the run is for the tag
-     you pushed before you approve it: the approved job gets the release keys. It builds and signs
-     the host image and the platform extension as a release build (pinned certificates, no `--dev`,
-     no ZFS).
+   - `image` waits for your approval (environment `release`); the approved job gets the release
+     keys. It builds and signs the host image and the platform extension as a release build
+     (pinned certificates, no `--dev`, no ZFS). The run uses the workflow file and scripts of the
+     tagged commit, the approval screen does not show which commit that is, and `preflight`
+     cannot vouch for itself (a changed workflow brings its own). Before you approve, on the run's
+     page:
+     - it was started by your tag (event `push`, ref `v<version>`);
+     - its commit is that tag's: compare with `git rev-parse v<version>^{commit}`;
+     - that commit is on `main`: `git merge-base --is-ancestor v<version> origin/main` after
+       `git fetch`;
+     - no other run is waiting for the environment `release` (reject any you did not start).
    - `publish` makes a **draft** release titled `Torngat <version> (<name>)`, with the changelog
      section as its text, and attaches the CLI (`torngat_<version>_x86_64-linux-musl`), the
-     platform extension (`torngat-platform_<version>.raw`) and `SHA256SUMS`. The host image is built
+     platform extension (`torngat-platform_<version>.raw`) and `SHA256SUMS`; rerunning a failed run
+     takes the draft it left and replaces its files, and a published release is never changed. The
+     host image is built
      and signed but not attached (`ATTACH_HOST_IMAGE: "no"` in the workflow): it has no way to log
      in yet (no password, autologin or SSH key) until first-boot setup exists.
 4. Read the draft and publish it. With immutable releases on, its files and tag cannot change
@@ -218,6 +230,8 @@ publishes nothing.
 
 Not done yet: signing the downloads without a stored key (GitHub artifact attestations) is waiting
 for `actions/attest-build-provenance` to be pinned in the workflow (marked `TODO(owner)` there).
+So criterion 2 of #98 is only partly met: the draft release has the files and their checksums, but
+no signature over them, and not the host image.
 
 ### Verify a download
 
@@ -227,11 +241,16 @@ In the directory with the downloaded files and `SHA256SUMS`:
 sha256sum --check --ignore-missing SHA256SUMS
 ```
 
-Every file you downloaded must say `OK`. Get `SHA256SUMS` from the release page itself, not from a
-copy. Once the attestations are in place, also check that a file was built by this repository's
-release workflow:
+Every file you downloaded must say `OK`. This finds a damaged download; it does not prove where the
+file came from: `SHA256SUMS` is on the same page as the files, so whoever could change one could
+change the other.
+
+**Not available yet.** No release has attestations, so the command below fails on every release
+made so far. Once the workflow attests its downloads, it will check that a file was built by this
+repository's release workflow:
 
 ```sh
+# Future: fails until the release workflow attests its downloads.
 gh attestation verify torngat_2026.1.0_x86_64-linux-musl --repo nelsoon/torngat \
   --signer-workflow nelsoon/torngat/.github/workflows/release.yml
 ```

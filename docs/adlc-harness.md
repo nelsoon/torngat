@@ -142,7 +142,7 @@ findings as advisory and back them with deterministic checks.
 | AI risk review and security review (same-repo PRs) | `.github/workflows/claude-review.yml`, prompt in `.github/prompts/security-review.md` (adapted from anthropics/claude-code-security-review, MIT; read from the base branch) |
 | `@claude` for collaborators | `.github/workflows/claude.yml` |
 | Weekly mutation testing (keys, pki, attest) | `.github/workflows/mutants.yml` |
-| Release workflow (version tags; dry run on pull requests that change it, `image/` or `scripts/release/`): check, build, sign with the release keys after the owner's approval, draft release. No caches, every action pinned, the keys only in the signing step of the `image` job, in the environment `release` | `.github/workflows/release.yml`, logic in `scripts/release/`, tested by `scripts/test-release-workflow.sh` (local and CI); how to cut a release: `docs/admin/changes.md#cut-a-release` |
+| Release workflow (version tags; dry run on pull requests that change it, `image/` or `scripts/release/`): preflight checks, build, sign with the release keys after the owner's approval, draft release. No caches, every action pinned, the keys only in the signing step of the `image` job, in the environment `release` | `.github/workflows/release.yml`, logic in `scripts/release/`, tested by `scripts/test-release-workflow.sh` (local and CI); how to cut a release: `docs/admin/changes.md#cut-a-release` |
 | Owner review on harness, crypto, tests, API | `.github/CODEOWNERS` |
 
 ### Owner setup (GitHub settings, not in code)

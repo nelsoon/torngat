@@ -13,7 +13,9 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 pass=0 fail=0 n=0
 
+# Every label reported, for the check of the names docs/SECURITY-NOTES.md cites (at the end).
 report() { # WANT GOT LABEL
+  printf '%s\n' "$3" >>"$tmp/labels"
   if [ "$2" = "$1" ]; then
     pass=$((pass + 1)); printf 'ok    %-4s %s\n' "$1" "$3"
   else
@@ -372,6 +374,8 @@ run pass "CHANGELOG.md: section for the workspace version $version, with its Upg
 # --- check.sh ------------------------------------------------------------------------------------
 # A git repository whose main is in refs/remotes/origin/main, as a full clone by actions/checkout has it.
 tree check
+# The caller's git configuration (signing, hooks, default branch) does not apply.
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 git -C "$t" init -q -b main
 git -C "$t" -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m main
 git -C "$t" update-ref refs/remotes/origin/main HEAD
@@ -485,8 +489,8 @@ img() {
   run "$want" "build-image: $label" "$part" env -u RELEASE_SIGNING_KEY -u RELEASE_PCR_KEY \
     PATH="$bin:$PATH" REAL_PATH="$PATH" STUB_LOG="$l" ATTACH_HOST_IMAGE=no "${e[@]}" \
     "$t/scripts/release/build-image.sh" --torngatd /x/torngatd --out "$t/dist" "$@"
-  # The output never has a key.
-  [[ $out != *"$sk"* && $out != *"$pk"* ]] || report pass fail "build-image: $label: a key in the output"
+  # The output never has a key (checked for every case at the end).
+  [[ $out != *"$sk"* && $out != *"$pk"* ]] || echo "$label" >>"$tmp/leaks"
 }
 ran() { [ -e "$l/args" ]; }
 removed() { [ -s "$l/keys" ] && [ ! -e "$(cat "$l/keys")" ]; }
@@ -541,6 +545,7 @@ ok 'build-image: --dev with a key: image/build.sh not run' eval '! ran'
 img fail 'unknown argument' 'unknown argument --zfs' -- --zfs
 ok 'build-image: no program started in any case gets a RELEASE_ variable' \
   test "$(cat "$tmp"/log*/children | grep -c ' RELEASE$')" = 0
+ok "build-image: no case's output holds a key" test ! -s "$tmp/leaks"
 left() { local d; while IFS= read -r d; do [ ! -e "$d" ] || return 1; done < <(cat "$tmp"/log*/mktemp); }
 ok 'build-image: no key directory made in any case is left, refused ones included' left
 
@@ -665,6 +670,17 @@ torngatd"
 bins fail 'dynamically linked CLI' 'not a static executable' "$(command -v bash)"
 bins fail 'CLI that is not an executable' 'not a static executable' "$t/Cargo.toml"
 ok 'binaries: refused CLI: nothing handed on' test ! -e "$t/out"
+
+# --- docs/SECURITY-NOTES.md -----------------------------------------------------------------------
+# Each test name its release workflow entries cite (in backquotes after "Tests:") is one reported above.
+cited=$(awk '/^- \*\*release workflow\*\*/ { on = 1; next } /^- \*\*/ { on = 0 } on' docs/SECURITY-NOTES.md |
+  sed -n 's/.*Tests: //p' | grep -o '`[^`]*`' | sed 's/^`//; s/`$//')
+ok 'SECURITY-NOTES: the release workflow entries cite tests' test "$(grep -c . <<<"$cited")" -ge 40
+while IFS= read -r c; do
+  [ -n "$c" ] || continue
+  got=fail; grep -qxF -- "$c" "$tmp/labels" && got=pass
+  report pass "$got" "SECURITY-NOTES cites an existing test: $c"
+done <<<"$cited"
 
 echo "release-workflow: $pass passed, $fail failed"
 ((fail == 0))
