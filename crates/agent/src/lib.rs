@@ -468,9 +468,7 @@ fn usable(
 /// Writes a 0600 file, replacing any previous one atomically (`<name>.tmp`, then a rename) and
 /// durably (the directory is synced after the rename).
 pub fn replace_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
-    let _writing = WRITES
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _writing = writing();
     write_replacing(path, data)
 }
 
@@ -480,13 +478,17 @@ pub fn replace_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<(
 /// half-written file into place. Writes are rare and small.
 static WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+fn writing() -> std::sync::MutexGuard<'static, ()> {
+    WRITES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Writes `pem` (a certificate chain) to `path` as [`replace_private`] does, unless the file
 /// already holds a certificate that expires as late or later: a later writer never puts back an
 /// older certificate. Whether it wrote it.
 pub fn replace_certificate(path: &std::path::Path, pem: &[u8]) -> std::io::Result<bool> {
-    let _writing = WRITES
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _writing = writing();
     let not_after = |pem: &[u8]| validity_of(pem).map(|v| v.not_after);
     let new = not_after(pem).ok_or_else(|| std::io::Error::other("not a certificate"))?;
     let kept = std::fs::read(path)
