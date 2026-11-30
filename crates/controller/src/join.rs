@@ -305,7 +305,8 @@ impl Join for JoinService {
         // One attempt a minute per source address, then per node, refused or not.
         let now = Instant::now();
         let source = peer.map_or(IpAddr::V6(Ipv6Addr::UNSPECIFIED), |a| a.ip());
-        let too_often = || Status::resource_exhausted("too many renewal attempts, retry in a minute");
+        let too_often =
+            || Status::resource_exhausted("too many renewal attempts, retry in a minute");
         if !self.renewal_sources.allow(&source, now) {
             return Err(too_often());
         }

@@ -448,7 +448,9 @@ async fn renewal_tokens_go_to_a_new_private_file_never_to_the_screen() {
     };
 
     // Refused (no identity): no file left behind.
-    let o = e.run(&["node", "renewal-token", "n1", "--out", out_s]).await;
+    let o = e
+        .run(&["node", "renewal-token", "n1", "--out", out_s])
+        .await;
     assert_eq!(o.code, 1, "{}", o.stdout);
     assert!(o.stderr.contains("FAILED_PRECONDITION"), "{}", o.stderr);
     assert!(!out.exists());
@@ -473,7 +475,15 @@ async fn renewal_tokens_go_to_a_new_private_file_never_to_the_screen() {
         .await
         .unwrap();
     let o = e
-        .ok(&["node", "renewal-token", "n1", "--out", out_s, "--ttl-seconds", "3600"])
+        .ok(&[
+            "node",
+            "renewal-token",
+            "n1",
+            "--out",
+            out_s,
+            "--ttl-seconds",
+            "3600",
+        ])
         .await;
     let text = std::fs::read_to_string(&out).unwrap();
     let token = torngat_pki::RenewalToken::parse(&text).unwrap();
@@ -482,13 +492,19 @@ async fn renewal_tokens_go_to_a_new_private_file_never_to_the_screen() {
     assert_eq!(mode, 0o600);
     let secret = torngat_pki::hex(token.secret());
     assert!(!o.stdout.contains(&secret) && !o.stderr.contains(&secret));
-    assert!(o.stdout.contains(out_s) && o.stdout.contains("torngatd renew"), "{}", o.stdout);
+    assert!(
+        o.stdout.contains(out_s) && o.stdout.contains("torngatd renew"),
+        "{}",
+        o.stdout
+    );
     let rec = identity().await.unwrap().renewal_token.unwrap();
     assert!(rec.admits(token.secret(), rec.create_time));
     assert_eq!(rec.expire_time - rec.create_time, time::Duration::hours(1));
 
     // An existing file is never overwritten, and costs no token.
-    let o = e.run(&["node", "renewal-token", "n1", "--out", out_s]).await;
+    let o = e
+        .run(&["node", "renewal-token", "n1", "--out", out_s])
+        .await;
     assert_eq!(o.code, 1);
     assert!(o.stderr.contains("exists"), "{}", o.stderr);
     assert_eq!(std::fs::read_to_string(&out).unwrap(), text);

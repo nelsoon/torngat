@@ -332,8 +332,13 @@ pub async fn renew_with_token(
         .map_err(refused)?
         .into_inner()
         .cert_chain_pem;
-    crate::usable(cfg, &cfg.cert_pem, chain.as_bytes(), time::OffsetDateTime::now_utc())
-        .map_err(JoinError::Unusable)?;
+    crate::usable(
+        cfg,
+        &cfg.cert_pem,
+        chain.as_bytes(),
+        time::OffsetDateTime::now_utc(),
+    )
+    .map_err(JoinError::Unusable)?;
     let not_after = crate::validity_of(chain.as_bytes())
         .ok_or(JoinError::BadCertificate)?
         .not_after;

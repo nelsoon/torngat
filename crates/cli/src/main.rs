@@ -957,7 +957,10 @@ async fn renewal_token(
     };
     let path = format!("{}:renewalToken", NODE.item_path(None, name)?);
     let made = async {
-        let answer = parse(&c.request("POST", &path, Some(body.to_string().into_bytes())).await?)?;
+        let answer = parse(
+            &c.request("POST", &path, Some(body.to_string().into_bytes()))
+                .await?,
+        )?;
         let token = answer["token"]
             .as_str()
             .ok_or("the answer holds no token")?;
@@ -974,9 +977,7 @@ async fn renewal_token(
         "Renewal token for {name} written to {} (single use, expires {expire_time}).",
         out.display()
     );
-    println!(
-        "Copy it to {name} for root only, then run there: torngatd renew --token-file <file>"
-    );
+    println!("Copy it to {name} for root only, then run there: torngatd renew --token-file <file>");
     Ok(())
 }
 

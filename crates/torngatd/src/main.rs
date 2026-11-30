@@ -605,9 +605,11 @@ async fn renew(data: PathBuf, token_file: PathBuf, join_port: u16) -> Res<()> {
     let cfg = node_config(&data)?;
     let controller = match (&cfg.role, &cfg.controller) {
         (Role::Controller, _) => {
-            return Err("this node runs the controller: `torngatd run` renews its certificate \
+            return Err(
+                "this node runs the controller: `torngatd run` renews its certificate \
                  itself when it starts, also once it has expired"
-                .into());
+                    .into(),
+            );
         }
         (Role::Agent, Some(c)) => c,
         (Role::Agent, None) => return Err("node.json: missing controller address".into()),

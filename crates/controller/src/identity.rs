@@ -245,18 +245,23 @@ pub async fn redeem(
     let enc = |e: &dyn std::fmt::Display| ResignError::Encoding(e.to_string());
     let nkey = crate::keys::node(name).map_err(|e| enc(&e))?;
     let node = store.get(&nkey).await?.ok_or(ResignError::NoNode)?;
-    let node: torngat_api::node::Node =
-        serde_json::from_slice(&node.value).map_err(|e| enc(&e))?;
+    let node: torngat_api::node::Node = serde_json::from_slice(&node.value).map_err(|e| enc(&e))?;
     if node.status.phase == torngat_api::node::NodePhase::Decommissioned {
         return Err(ResignError::Decommissioned);
     }
     let current = identity_record(store, name).await?;
-    reissue_if(store, ca, name, csr_der, current, now, |ident| {
-        match ident.renewal_token.take() {
+    reissue_if(
+        store,
+        ca,
+        name,
+        csr_der,
+        current,
+        now,
+        |ident| match ident.renewal_token.take() {
             Some(t) if t.admits(token.secret(), now) => Ok(()),
             _ => Err(ResignError::BadToken),
-        }
-    })
+        },
+    )
     .await
 }
 

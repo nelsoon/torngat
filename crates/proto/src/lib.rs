@@ -94,7 +94,9 @@ pub mod storage {
 
 #[cfg(test)]
 mod tests {
-    use super::v1::{JoinRequest, RenewWithTokenRequest, TpmChallenge, TpmJoinAnswer, TpmJoinRequest};
+    use super::v1::{
+        JoinRequest, RenewWithTokenRequest, TpmChallenge, TpmJoinAnswer, TpmJoinRequest,
+    };
 
     const SECRET: [u8; 32] = [0xa5; 32];
 
