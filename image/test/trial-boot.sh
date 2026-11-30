@@ -193,8 +193,11 @@ try other-pcr
 REUSE=1 start node "$work/setup.fd"
 expect_previous "a TPM policy signed by another key"
 grep -aq 'failed its trial boot' "$dir/serial.log" || fail "the fallback was not the trial boot's"
-# The audit record of the unit's failure, on the console.
-grep -aq "unit=systemd-cryptsetup@root .*res=failed" "$dir/serial.log" || fail "the root was not refused"
+# It failed in the initrd: the trial's initrd set its bound, its system never did. (The audit
+# record of the unit's failure is not reliable on the console: the kernel rate-limits them.)
+sed -n '1,/failed its trial boot/p' "$dir/serial.log" >"$work/until-fallback"
+grep -aq 'initrd.target must be reached' "$work/until-fallback" &&
+  ! grep -aq 'boot-complete.target must be reached' "$work/until-fallback" || fail "the root was not refused in the initrd"
 shut_down
 expect_bad "after the TPM refusal"
 
