@@ -507,7 +507,11 @@ async fn a_renewal_drops_an_expired_token_and_keeps_a_valid_one() {
     identity::reissue(&e.store, &e.ca, &n("e"), &csr_of(&old), current, now)
         .await
         .unwrap();
-    assert_eq!(e.identity("e").await.renewal_token, None, "expired: dropped");
+    assert_eq!(
+        e.identity("e").await.renewal_token,
+        None,
+        "expired: dropped"
+    );
 
     let live = node_cfg_valid(&e, "f", "active", fresh()).await;
     token_made_at(&e, "f", now, DAY).await;

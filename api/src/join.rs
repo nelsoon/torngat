@@ -202,7 +202,10 @@ mod tests {
             create_time: t,
             expire_time: t,
             ek_sha256: None,
-            token: Some(format!("torngat1.0123456789abcdef.{secret}.{}", "00".repeat(32))),
+            token: Some(format!(
+                "torngat1.0123456789abcdef.{secret}.{}",
+                "00".repeat(32)
+            )),
         };
         for d in [format!("{renewal:?}"), format!("{join:?}")] {
             assert!(!d.contains(&secret) && !d.contains("torngat"), "{d}");
@@ -211,9 +214,15 @@ mod tests {
         // Still useful for debugging.
         assert!(format!("{renewal:?}").contains("n1"));
         let d = format!("{join:?}");
-        assert!(d.contains("0123456789abcdef") && d.contains("rack 4"), "{d}");
+        assert!(
+            d.contains("0123456789abcdef") && d.contains("rack 4"),
+            "{d}"
+        );
         // A listed join token has none: shown as such.
-        let listed = JoinTokenInfo { token: None, ..join };
+        let listed = JoinTokenInfo {
+            token: None,
+            ..join
+        };
         assert!(format!("{listed:?}").contains("token: None"));
     }
 
