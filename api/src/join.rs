@@ -123,11 +123,6 @@ pub struct JoinTokenInfo {
     pub token: Option<String>,
 }
 
-/// What `Debug` shows of a token: whether there is one, never its text.
-fn redacted(token: &Option<String>) -> Option<&'static str> {
-    token.as_ref().map(|_| "<redacted>")
-}
-
 impl std::fmt::Debug for RenewalTokenInfo {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RenewalTokenInfo")
@@ -148,7 +143,7 @@ impl std::fmt::Debug for JoinTokenInfo {
             .field("create_time", &self.create_time)
             .field("expire_time", &self.expire_time)
             .field("ek_sha256", &self.ek_sha256)
-            .field("token", &redacted(&self.token))
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
             .finish()
     }
 }
