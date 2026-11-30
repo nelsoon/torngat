@@ -14,19 +14,21 @@
       "Bash(git status:*)",
       "Bash(git diff:*)",
       "Bash(git log:*)",
+      "Bash(git push:*)",
+      "Bash(gh pr create:*)",
       "Bash(gh pr view:*)",
       "Bash(gh pr diff:*)",
       "Bash(gh issue view:*)"
     ],
     "ask": [
-      "Bash(git push:*)",
-      "Bash(gh pr create:*)",
       "Bash(gh pr edit:*)",
       "Bash(gh pr merge:*)",
       "Bash(cargo add:*)",
       "Bash(cargo update:*)",
       "Edit(.github/**)",
       "Edit(.claude/**)",
+      "Edit(scripts/test-push-guard.sh)",
+      "Edit(scripts/test-simplify-gate.sh)",
       "Edit(deny.toml)",
       "Edit(rust-toolchain.toml)"
     ],
@@ -51,6 +53,18 @@
           {
             "type": "command",
             "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/hooks/fmt-rust.sh"
+          }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "matcher": "^(implementer|senior)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/hooks/simplify-gate.sh",
+            "timeout": 10
           }
         ]
       }
@@ -82,6 +96,16 @@
           {
             "type": "command",
             "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/hooks/agent-model.sh"
+          }
+        ]
+      },
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/hooks/push-guard.sh",
+            "timeout": 10
           }
         ]
       }

@@ -13,5 +13,9 @@ rules and project invariants bind you.
 - Update `docs/admin` and `docs/user` in the same change when behaviour changes.
 - Before reporting: `cargo fmt --all`, clippy and the tests of the crates you touched. Report
   the commands and their real results, including failures.
+- Once the change works and before you report, do a simplify pass on the code you changed:
+  reuse what already exists, simpler forms, dead code, wasted work. Then re-run the tests. The
+  pass must not change behaviour or weaken a test.
 - Do not commit, push or open a PR unless the brief says so. No attribution trailers.
-- Report: what changed (files), what you ran, what is left or uncertain.
+- Report: what changed (files), what you ran, a `Simplify:` section (what the pass changed, or
+  that it found nothing), what is left or uncertain.

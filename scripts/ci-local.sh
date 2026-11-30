@@ -7,6 +7,8 @@ if ! pkg-config --exists tss2-esys; then
   echo "ci-local: pkg-config cannot find tss2-esys (install libtss2-dev or set PKG_CONFIG_PATH)" >&2
   exit 1
 fi
+scripts/test-push-guard.sh | grep -v '^ok'
+scripts/test-simplify-gate.sh | grep -v '^ok'
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo clippy -p torngatd --no-default-features --locked -- -D warnings

@@ -27,7 +27,7 @@ Security ADLC write-ups, community ADLC repos. Links at the end.
 |------|------|
 | Agent on PRs/issues (`@claude`, scheduled, custom prompts) | `anthropics/claude-code-action` |
 | Security review on PRs | `anthropics/claude-code-security-review` action; `/security-review` locally |
-| Local gates before push | Claude Code hooks + `.claude/settings.json` permissions |
+| Local gates before push | `.claude/settings.json` permissions (prefix rules: they miss other spellings of a command) + Claude Code hooks (`push-guard.sh`, a best-effort guard on top) |
 | Required human review per path | `CODEOWNERS` + branch rulesets |
 | AI review depth by risk | Copilot code review "Adaptive" (public preview, Nov 17 2026) — optional second reviewer |
 | Agent command limits | Claude Code permission allowlist; Copilot agent terminal-command controls (Nov 13 2026) |
@@ -47,7 +47,29 @@ findings as advisory and back them with deterministic checks.
 - `CLAUDE.md`: architecture, commands, the PR risk-block rule, "never edit
   tests to make them pass", "crypto/keys changes require a failing test first".
 - `.claude/settings.json`: allow `cargo build/test/clippy/fmt/deny`; deny
-  network tools, `git push --force`, writes outside the repo.
+  network tools and writes outside the repo. Its `git push --force` / `git push -f`
+  deny rules match the start of the command only, so they miss `-uf`,
+  `--force-with-lease`, a `+refspec`, a push after `&&`, and pushes to main.
+- `PreToolUse` hook on Bash (`push-guard.sh`): a best-effort push guard on top of the
+  permission rules. It splits each line that mentions git, push or `gh` like a shell would.
+  - Refused: force pushes, deletions, tag and mirror pushes; pushes to main or master or
+    to a remote other than `origin`; pushes moved by config or environment (`GIT_SSH*`,
+    `GIT_DIR`, `pushurl`, …); a push on a line that also changes git state (checkout,
+    config, reset, rebase, merge, pull, stash, …); any git argument with an expansion
+    (`$`, a backtick) and git `--output` / `--no-index`; `gh pr create` with `--repo`,
+    `--web`, `--attach`, a `--head` with an owner, or a body, template or recover file
+    outside the repository, `/tmp` and `$TMPDIR`; lines over 8 KB that mention git, push
+    or gh; and what it cannot parse. The owner makes those pushes.
+  - Checked only partly: a write redirection onto the harness files, and only on lines
+    the hook parses.
+  - Not covered (known limits): a write to a harness file on a line that mentions neither
+    git, push nor gh, for example a redirection after an allowed command, or an option
+    that writes a file hidden in another allowed command; a push whose words are built
+    from variables or run through another program; other tools that push; code run by
+    the allowed build and test commands (build scripts, tests). Hooks need `jq`.
+  - Main is protected by the repository's branch rules, which apply to administrators
+    too; this hook does not replace them. Recommended: a repository ruleset that also
+    blocks force-push and deletion of other branches and of tags.
 - Hooks: `PostToolUse` → `cargo fmt`; `Stop` → `cargo clippy -D warnings`
   and `cargo test` on touched crates (agent can't finish while red).
 
@@ -113,6 +135,8 @@ findings as advisory and back them with deterministic checks.
 | Agent rules, project invariants, risk rubric | `CLAUDE.md` |
 | Permissions; fmt, test-guard and stop hooks | `.claude/settings.json`, `.claude/hooks/` |
 | Model routing: subagents with a fixed lower model, and the hook that refuses one on the session's model | `.claude/agents/`, `.claude/hooks/agent-model.sh` |
+| Push guard (best effort; main's protection is the branch rules' job): refuses force, delete, tag and mirror pushes, pushes to main, master or a remote other than `origin`, git `--output` and expanded git arguments, risky `gh pr create` options, and what it cannot parse (`git push` and `gh pr create` run without a prompt); known limits listed in section 3 | `.claude/hooks/push-guard.sh`, tested by `scripts/test-push-guard.sh` (local and CI) |
+| Simplify gate: an `implementer` or `senior` report without a `Simplify:` section is sent back to the agent once (it checks that the section exists, not that the pass was done well; the orchestrator still reads it) | `.claude/hooks/simplify-gate.sh` (`SubagentStop`), tested by `scripts/test-simplify-gate.sh` (local and CI) |
 | Test-weakening check (local and CI) | `scripts/test-integrity.sh`, `.github/workflows/test-integrity.yml` |
 | Risk gate (`risk:high` needs `risk-high-approved`) | `.github/workflows/test-integrity.yml` |
 | AI risk review and security review (same-repo PRs) | `.github/workflows/claude-review.yml`, prompt in `.github/prompts/security-review.md` (adapted from anthropics/claude-code-security-review, MIT; read from the base branch) |
