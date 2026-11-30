@@ -24,6 +24,7 @@ impl Out {
 
 struct Env {
     api: String,
+    store: torngat_store::Store,
     dir: tempfile::TempDir,
 }
 
@@ -47,7 +48,7 @@ impl Env {
             )
             .await
             .unwrap();
-        Env { api, dir }
+        Env { api, store, dir }
     }
 
     async fn run(&self, args: &[&str]) -> Out {
@@ -432,4 +433,64 @@ async fn images_and_networks_against_the_api() {
         .ok(&["network", "--kind", "host", "list", "-o", "json"])
         .await;
     assert_eq!(o.json().as_array().unwrap().len(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn renewal_tokens_go_to_a_new_private_file_never_to_the_screen() {
+    use std::os::unix::fs::PermissionsExt;
+    let e = Env::new().await;
+    let out = e.dir.path().join("renewal-token");
+    let out_s = out.to_str().unwrap();
+    let ikey = Key::new("platform", ["nodeidentities", "n1"]).unwrap();
+    let identity = || async {
+        let v = e.store.get(&ikey).await.unwrap()?;
+        Some(serde_json::from_slice::<torngat_pki::NodeIdentity>(&v.value).unwrap())
+    };
+
+    // Refused (no identity): no file left behind.
+    let o = e.run(&["node", "renewal-token", "n1", "--out", out_s]).await;
+    assert_eq!(o.code, 1, "{}", o.stdout);
+    assert!(o.stderr.contains("FAILED_PRECONDITION"), "{}", o.stderr);
+    assert!(!out.exists());
+    // The token is never taken from or put on the command line.
+    let o = e.run(&["node", "renewal-token", "n1"]).await;
+    assert_eq!(o.code, 2, "--out is required");
+
+    let ident = torngat_pki::NodeIdentity {
+        spki_sha256: "00".repeat(32),
+        key_storage: torngat_pki::KeyStorage::File,
+        issue_time: time::OffsetDateTime::UNIX_EPOCH,
+        not_after: time::OffsetDateTime::UNIX_EPOCH,
+        ek_sha256: None,
+        renewal_token: None,
+    };
+    e.store
+        .put(
+            ikey.clone(),
+            serde_json::to_vec(&ident).unwrap(),
+            Precondition::Absent,
+        )
+        .await
+        .unwrap();
+    let o = e
+        .ok(&["node", "renewal-token", "n1", "--out", out_s, "--ttl-seconds", "3600"])
+        .await;
+    let text = std::fs::read_to_string(&out).unwrap();
+    let token = torngat_pki::RenewalToken::parse(&text).unwrap();
+    assert_eq!(token.node().as_str(), "n1");
+    let mode = std::fs::metadata(&out).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    let secret = torngat_pki::hex(token.secret());
+    assert!(!o.stdout.contains(&secret) && !o.stderr.contains(&secret));
+    assert!(o.stdout.contains(out_s) && o.stdout.contains("torngatd renew"), "{}", o.stdout);
+    let rec = identity().await.unwrap().renewal_token.unwrap();
+    assert!(rec.admits(token.secret(), rec.create_time));
+    assert_eq!(rec.expire_time - rec.create_time, time::Duration::hours(1));
+
+    // An existing file is never overwritten, and costs no token.
+    let o = e.run(&["node", "renewal-token", "n1", "--out", out_s]).await;
+    assert_eq!(o.code, 1);
+    assert!(o.stderr.contains("exists"), "{}", o.stderr);
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), text);
+    assert_eq!(identity().await.unwrap().renewal_token, Some(rec));
 }
