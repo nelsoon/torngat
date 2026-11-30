@@ -21,8 +21,8 @@
 # --dev. A release build refuses to start without them and never creates them; a --dev build creates
 # development pairs when both files of a pair are missing. A development certificate has
 # OU=development in its subject: a --dev build needs it, a release build refuses a certificate whose
-# subject mentions development at all, or that has the public key of the other build's certificate
-# in DIR. The same key signs the boot loader and the UKI
+# subject mentions development at all. Both refuse a certificate with the public key of another
+# certificate in DIR (signing, pcr, dev-signing, dev-pcr). The same key signs the boot loader and the UKI
 # (Secure Boot; not the kernel inside the UKI, see tools/ukify), the /usr dm-verity root hash, and the platform extension; the certificate is installed in
 # /usr/lib/verity.d so the host only merges extensions signed with it.
 #
@@ -36,6 +36,7 @@ zfs=
 keys_file=
 keys=$here/keys
 check_keys=
+die() { echo "build.sh: $*" >&2; exit 1; }
 while [ $# -gt 0 ]; do
   case $1 in
     --torngatd) bin=$2; shift 2 ;;
@@ -43,12 +44,11 @@ while [ $# -gt 0 ]; do
     --authorized-keys) keys_file=$2; shift 2 ;;
     --zfs) zfs=1; shift ;;
     --dev) dev=1; shift ;;
-    --keys) keys=$(realpath -m -- "$2"); shift 2 ;;
+    --keys) [ -n "${2:-}" ] || die "--keys needs a directory"; keys=$(realpath -m -- "$2"); shift 2 ;;
     --check-keys) check_keys=1; shift ;;
     *) echo "build.sh: unknown argument $1" >&2; exit 2 ;;
   esac
 done
-die() { echo "build.sh: $*" >&2; exit 1; }
 if [ -z "$check_keys" ]; then
   : "${bin:?--torngatd is required}"
   [ "$(id -u)" = 0 ] || die "run as root (mkosi needs it)"
@@ -73,30 +73,31 @@ make_pair() { # KEY CERT RSA-BITS COMMON-NAME
 }
 pubkey() { openssl x509 -in "$1" -noout -pubkey 2>/dev/null; }
 # Reads only the key's public half. The subject marks a development certificate, the file name does
-# not: copied or renamed, it is still refused.
-check_pair() { # KEY CERT OTHER-CERT (the other kind of build's, in the same directory)
-  local pub subject other_pub
-  pub=$(pubkey "$2") && subject=$(openssl x509 -in "$2" -noout -subject -nameopt RFC2253 2>/dev/null) ||
-    die "cannot read the certificate $2"
+# not: copied or renamed, it is still refused. Each key has one use: no two certificates in the
+# directory may have the same key.
+check_pair() { # KEY CERT
+  local pub subject c other_pub
+  # One attribute per line, escaped: no value can make a line of its own.
+  pub=$(pubkey "$2") && subject=$(openssl x509 -in "$2" -noout -subject \
+    -nameopt sep_multiline,sname,esc_2253,esc_ctrl,esc_msb 2>/dev/null) || die "cannot read the certificate $2"
   [ "$(openssl pkey -in "$1" -pubout 2>/dev/null)" = "$pub" ] || die "$1 is not the key of $2"
   if [ -n "$dev" ]; then
-    [[ ,${subject#subject=}, == *,OU=development,* ]] ||
+    grep -qxF '    OU=development' <<<"$subject" ||
       die "$2 is not a development certificate (no OU=development in its subject)"
   else
-    [[ ${subject,,} != *development* ]] || die "$2 is a development certificate: $subject"
+    [[ ${subject,,} != *development* ]] || die "$2 is a development certificate: ${subject//$'\n'/ }"
   fi
-  if [ -e "$3" ]; then
-    other_pub=$(pubkey "$3") || die "cannot read the certificate $3"
-    [ "$other_pub" != "$pub" ] || die "$2 has the same key as $3"
-  fi
+  for c in "$keys"/{signing,pcr,dev-signing,dev-pcr}.crt; do
+    [ "$c" != "$2" ] && [ -e "$c" ] || continue
+    other_pub=$(pubkey "$c") || die "cannot read the certificate $c"
+    [ "$other_pub" != "$pub" ] || die "$2 has the same key as $c"
+  done
 }
 make_pair "$key" "$cert" 3072 "Torngat development image signing"
 # The TPM checks this one's signatures: 2048 bits is what every TPM supports.
 make_pair "$pcr_key" "$pcr_cert" 2048 "Torngat development PCR policy signing"
-other=$keys/dev-
-[ -z "$dev" ] || other=$keys/
-check_pair "$key" "$cert" "${other}signing.crt"
-check_pair "$pcr_key" "$pcr_cert" "${other}pcr.crt"
+check_pair "$key" "$cert"
+check_pair "$pcr_key" "$pcr_cert"
 if [ -n "$check_keys" ]; then
   echo "build.sh: keys are good: $cert $pcr_cert"
   exit 0

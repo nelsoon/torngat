@@ -79,6 +79,11 @@ check fail 'release, development key with a release-looking certificate' 'same k
 new; release "$d"; devpair "$d"; pair "$d" pcr "/CN=test release pcr" "$d/dev-pcr.key"
 cp "$d/dev-pcr.key" "$d/pcr.key"
 check fail 'release, development PCR key with a release-looking certificate' 'same key as'
+new; release "$d"; devpair "$d"; pair "$d" pcr "/CN=test release pcr" "$d/dev-signing.key"
+cp "$d/dev-signing.key" "$d/pcr.key"
+check fail 'release, development signing key as the PCR key' 'same key as'
+new; release "$d"; pair "$d" pcr "/CN=test release pcr" "$d/signing.key"; cp "$d/signing.key" "$d/pcr.key"
+check fail 'release, one key for signing and PCR policy' 'same key as'
 new; release "$d"; pair "$d" other "/CN=test other"; cp "$d/other.key" "$d/signing.key"
 check fail 'release, key that is not the certificate'"'"'s' 'is not the key of'
 new; release "$d"; echo garbage >"$d/signing.crt"
@@ -104,6 +109,11 @@ new; devpair "$d"; rm "$d/dev-pcr.crt"
 check fail 'dev, PCR key without certificate: not made again' 'need both' --dev
 new; pair "$d" dev-signing "/CN=Torngat development image signing"; pair "$d" dev-pcr "/OU=development/CN=test pcr"
 check fail 'dev, signing pair made before OU=development' 'not a development certificate' --dev
+new; pair "$d" dev-signing '/CN=test image\,OU=development'; pair "$d" dev-pcr "/OU=development/CN=test pcr"
+check fail 'dev, OU=development only inside an escaped common name' 'not a development certificate' --dev
+new; devpair "$d"; pair "$d" dev-pcr "/OU=development/CN=test pcr" "$d/dev-signing.key"
+cp "$d/dev-signing.key" "$d/dev-pcr.key"
+check fail 'dev, one key for signing and PCR policy' 'same key as' --dev
 new; release "$d"; for f in signing pcr; do cp "$d/$f.key" "$d/dev-$f.key"; cp "$d/$f.crt" "$d/dev-$f.crt"; done
 check fail 'dev, release pairs copied to the development names' 'not a development certificate' --dev
 new; devpair "$d"; release "$d"; pair "$d" dev-signing "/OU=development/CN=test image" "$d/signing.key"
@@ -111,6 +121,10 @@ cp "$d/signing.key" "$d/dev-signing.key"
 check fail 'dev, release key with a development certificate' 'same key as' --dev
 new; devpair "$d"; pair "$d" other "/OU=development/CN=test other"; cp "$d/other.key" "$d/dev-pcr.key"
 check fail 'dev, PCR key that is not the certificate'"'"'s' 'is not the key of' --dev
+
+err=$("$build" --check-keys --keys 2>&1 >/dev/null) && got=pass || got=fail
+[[ $err == *'--keys needs a directory'* ]] || got="fail with: $err"
+report fail "$got" '--keys without a directory'
 
 echo "image-keys: $pass passed, $fail failed"
 ((fail == 0))

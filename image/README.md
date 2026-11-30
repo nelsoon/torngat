@@ -52,8 +52,9 @@ Release and development keys are kept apart:
   it stops before building anything. It refuses a certificate whose subject mentions
   `development`, so a development pair copied or renamed to the release names is refused.
 - Both refuse a key that is not the certificate's, and a certificate with the same public key as
-  the other kind's in the same directory (a development key with a new, release-looking
-  certificate).
+  another of the four in the same directory (a development key with a new, release-looking
+  certificate, or one key for signing and PCR policy); certificates elsewhere are not seen. Keys
+  with a passphrase are not supported.
 
 `image/build.sh --check-keys [--dev] [--keys DIR]` does only this (creating development pairs as a
 `--dev` build would), without root or mkosi; `scripts/test-image-keys.sh` tests it. Pairs made

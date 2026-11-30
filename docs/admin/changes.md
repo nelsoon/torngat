@@ -34,12 +34,14 @@ Release images are signed with the image signing key and the PCR policy key of t
 
 For now both release keys are secrets of a GitHub environment that only the release workflow (not there
 yet) can use: it runs on protected version tags, and each run waits for the owner's approval. The owner
-holds the keys. The workflow is to write them to a temporary directory and pass it with
-`image/build.sh --keys DIR`: they go in no argument or environment value, the repository or a
-developer's machine. Before 1.0 this is to be replaced by a key service that signs but never hands
-out the key.
+holds the keys. In the workflow, the step that receives the secrets writes each to a file in a
+private directory (mode 700) made in that step; the build step gets only the directory's path, as
+`image/build.sh --keys DIR`, and the directory is removed afterwards. The keys are never in an
+argument, in the repository or on a developer's machine. Before 1.0 this is to be replaced by a key
+service that signs but never hands out the key.
 
-A release build without both keys stops; it never makes a key. Lab nodes run development images and
+A release build without both keys stops; it never makes a key. Keys with a passphrase are not
+supported. Lab nodes run development images and
 enroll the development key: they do not boot a release image, and release nodes do not boot a
 development one.
 
