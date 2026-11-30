@@ -3223,7 +3223,7 @@ dependencies = [
 
 [[package]]
 name = "torngat-agent"
-version = "0.0.1"
+version = "2026.1.0"
 dependencies = [
  "bytes",
  "dhcproto",
@@ -3260,7 +3260,7 @@ dependencies = [
 
 [[package]]
 name = "torngat-api"
-version = "0.0.1"
+version = "2026.1.0"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -3272,7 +3272,7 @@ dependencies = [
 
 [[package]]
 name = "torngat-apiserver"
-version = "0.0.1"
+version = "2026.1.0"
 dependencies = [
  "axum",
  "futures-util",
@@ -3298,7 +3298,7 @@ dependencies = [
 
 [[package]]
 name = "torngat-attest"
-version = "0.0.1"
+version = "2026.1.0"
 dependencies = [
  "aes",
  "cfb-mode",
@@ -3317,7 +3317,7 @@ dependencies = [
 
 [[package]]
 name = "torngat-cli"
-version = "0.0.1"
+version = "2026.1.0"
 dependencies = [
  "axum",
  "clap",
@@ -3335,7 +3335,7 @@ dependencies = [
 
 [[package]]
 name = "torngat-controller"
-version = "0.0.1"
+version = "2026.1.0"
 dependencies = [
  "axum",
  "futures",
@@ -3370,7 +3370,7 @@ dependencies = [
 
 [[package]]
 name = "torngat-keys"
-version = "0.0.1"
+version = "2026.1.0"
 dependencies = [
  "getrandom 0.4.3",
  "p256",
@@ -3386,7 +3386,7 @@ dependencies = [
 
 [[package]]
 name = "torngat-pki"
-version = "0.0.1"
+version = "2026.1.0"
 dependencies = [
  "getrandom 0.4.3",
  "pem",
@@ -3404,7 +3404,7 @@ dependencies = [
 
 [[package]]
 name = "torngat-proto"
-version = "0.0.1"
+version = "2026.1.0"
 dependencies = [
  "prost",
  "protoc-bin-vendored",
@@ -3415,7 +3415,7 @@ dependencies = [
 
 [[package]]
 name = "torngat-store"
-version = "0.0.1"
+version = "2026.1.0"
 dependencies = [
  "fjall",
  "futures",
@@ -3432,7 +3432,7 @@ dependencies = [
 
 [[package]]
 name = "torngat-uploads"
-version = "0.0.1"
+version = "2026.1.0"
 dependencies = [
  "sha2 0.11.1",
  "tempfile",
@@ -3445,7 +3445,7 @@ dependencies = [
 
 [[package]]
 name = "torngatd"
-version = "0.0.1"
+version = "2026.1.0"
 dependencies = [
  "clap",
  "rmp-serde",

@@ -8,7 +8,8 @@
 #   image/build.sh --check-keys [--dev] [--keys DIR]
 #
 #   --torngatd PATH         torngatd binary built for Debian 13 (cargo build --release -p torngatd)
-#   --version V             image and extension version (default: the workspace version)
+#   --version V             image and extension version (default: the workspace version). The release
+#                           name is always the workspace's (workspace.metadata.torngat.release-name).
 #   --authorized-keys FILE  SSH public keys allowed to log in as root
 #   --zfs                   compile the ZFS kernel modules and include ZFS (see README.md: do not give
 #                           such an image to others without legal advice)
@@ -31,6 +32,13 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' "$here/../Cargo.toml")
+# The release name: the same reading and rule as api/src/release_name.rs, tested with the same cases by
+# scripts/test-release-name.sh. Reading: the exact key in that section, the value up to the closing
+# quote, a comment allowed after the header and after the value; two definitions give two lines
+# (refused by the rule). Rule: ASCII only, whatever the caller's locale (LC_ALL=C for the match).
+read_release_name() { sed -n '/^[[:space:]]*\[workspace\.metadata\.torngat\][[:space:]]*\(#.*\)\{0,1\}$/,/^[[:space:]]*\[/s/^[[:space:]]*release-name[[:space:]]*=[[:space:]]*"\([^"]*\)"[[:space:]]*\(#.*\)\{0,1\}$/\1/p' "$1"; }
+valid_release_name() { local LC_ALL=C; [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$ ]]; }
+release_name=$(read_release_name "$here/../Cargo.toml")
 dev=
 zfs=
 keys_file=
@@ -49,6 +57,7 @@ while [ $# -gt 0 ]; do
     *) echo "build.sh: unknown argument $1" >&2; exit 2 ;;
   esac
 done
+valid_release_name "$release_name" || die "release-name in Cargo.toml is missing, defined twice or not valid (1 to 32 of letters, digits, '.', '_', '-', the first a letter or digit): '$release_name'"
 if [ -z "$check_keys" ]; then
   : "${bin:?--torngatd is required}"
   [ "$(id -u)" = 0 ] || die "run as root (mkosi needs it)"
@@ -145,7 +154,7 @@ if [ -n "$keys_file" ]; then
   install -m 0600 "$keys_file" "$extra/root/.ssh/authorized_keys"
 fi
 
-args=(--image-version="$version" --extra-tree="$extra"
+args=(--image-version="$version" --environment="TORNGAT_RELEASE_NAME=$release_name" --extra-tree="$extra"
   --secure-boot-key="$key" --secure-boot-certificate="$cert"
   --verity-key="$key" --verity-certificate="$cert"
   --sign-expected-pcr-key="$pcr_key" --sign-expected-pcr-certificate="$pcr_cert"

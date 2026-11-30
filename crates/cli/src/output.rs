@@ -283,10 +283,10 @@ mod tests {
     #[test]
     fn nodes_and_pools() {
         let node = json!({"metadata": {"name": "n1"}, "spec": {"roles": []},
-            "status": {"phase": "active", "agent_version": "0.0.1"}});
+            "status": {"phase": "active", "agent_version": "2026.1.0"}});
         assert_eq!(
             render(&NODES, &[node]),
-            "NAME  PHASE   AGENT VERSION  SCHEDULABLE\nn1    active  0.0.1          yes\n"
+            "NAME  PHASE   AGENT VERSION  SCHEDULABLE\nn1    active  2026.1.0       yes\n"
         );
         let pool = json!({"metadata": {"name": "p"}, "spec": {"node": "n1", "driver": "lvm"},
             "status": {"capacity_bytes": 3u64 << 30, "health": {"state": "healthy"}}});
