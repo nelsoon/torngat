@@ -17,7 +17,8 @@ use crate::{
 
 /// Lifetime of the CA certificate.
 pub const CA_LIFETIME: Duration = Duration::days(3650);
-/// Lifetime of controller and node certificates (renewal is not built yet: issue #86).
+/// Lifetime of controller and node certificates. They are renewed with the same key once two
+/// thirds of it have passed ([`renew_due`]).
 pub const LEAF_LIFETIME: Duration = Duration::days(365);
 /// Tolerated clock skew between nodes when a certificate starts being valid.
 const BACKDATE: Duration = Duration::minutes(5);
@@ -80,11 +81,53 @@ fn serial() -> Result<SerialNumber, PkiError> {
     Ok(SerialNumber::from_slice(&b))
 }
 
-fn validity(p: &mut CertificateParams, lifetime: Duration) -> OffsetDateTime {
-    let now = OffsetDateTime::now_utc();
-    p.not_before = now - BACKDATE;
-    p.not_after = now + lifetime;
+/// When a certificate is valid, both ends included (as in X.509).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Validity {
+    pub not_before: OffsetDateTime,
+    pub not_after: OffsetDateTime,
+}
+
+impl Validity {
+    /// A certificate issued at `now` for `lifetime`, backdated by the tolerated clock skew.
+    pub fn starting(now: OffsetDateTime, lifetime: Duration) -> Self {
+        Self {
+            not_before: now - BACKDATE,
+            not_after: now + lifetime,
+        }
+    }
+
+    /// The validity of a certificate (DER).
+    pub fn of(cert_der: &[u8]) -> Result<Self, PkiError> {
+        let (_, cert) =
+            x509_parser::parse_x509_certificate(cert_der).map_err(|_| PkiError::BadCertificate)?;
+        let v = cert.validity();
+        Ok(Self {
+            not_before: v.not_before.to_datetime(),
+            not_after: v.not_after.to_datetime(),
+        })
+    }
+
+    /// Whether `now` is within the validity.
+    pub fn contains(&self, now: OffsetDateTime) -> bool {
+        self.not_before <= now && now <= self.not_after
+    }
+}
+
+/// Whether a certificate valid for `v` should be renewed at `now`: once two thirds of its
+/// lifetime have passed (also once it has expired).
+pub fn renew_due(v: &Validity, now: OffsetDateTime) -> bool {
+    now >= v.not_before + (v.not_after - v.not_before) * 2 / 3
+}
+
+fn validity(p: &mut CertificateParams, v: Validity) -> OffsetDateTime {
+    p.not_before = v.not_before;
+    p.not_after = v.not_after;
     p.not_after
+}
+
+fn now_for(lifetime: Duration) -> Validity {
+    Validity::starting(OffsetDateTime::now_utc(), lifetime)
 }
 
 fn leaf_params(san: &str, eku: ExtendedKeyUsagePurpose) -> Result<CertificateParams, PkiError> {
@@ -130,7 +173,7 @@ impl Ca {
             excluded_subtrees: vec![],
         });
         p.serial_number = Some(serial()?);
-        validity(&mut p, CA_LIFETIME);
+        validity(&mut p, now_for(CA_LIFETIME));
         let cert = p.self_signed(&key)?;
         let key_pem = key.serialize_pem();
         Ok(Self {
@@ -210,24 +253,43 @@ impl Ca {
     pub fn issue_controller(&self) -> Result<Issued, PkiError> {
         let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
         let mut p = leaf_params(CONTROLLER_NAME, ExtendedKeyUsagePurpose::ServerAuth)?;
-        let na = validity(&mut p, LEAF_LIFETIME);
+        let na = validity(&mut p, now_for(LEAF_LIFETIME));
         self.sign(&p, &key, Some(key.serialize_pem()), na)
+    }
+
+    /// Issues the controller's server certificate again for its existing key (PEM, P-256): the
+    /// renewal of the controller's own certificate. The key is not returned.
+    pub fn reissue_controller(&self, key_pem: &str, v: Validity) -> Result<Issued, PkiError> {
+        let key = parse_node_key(key_pem)?;
+        let mut p = leaf_params(CONTROLLER_NAME, ExtendedKeyUsagePurpose::ServerAuth)?;
+        let na = validity(&mut p, v);
+        self.sign(&p, &key, None, na)
     }
 
     /// Issues a node client certificate with a new key (for the node running `init`).
     pub fn issue_node(&self, node: &Name) -> Result<Issued, PkiError> {
         let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
         let mut p = node_params(node)?;
-        let na = validity(&mut p, LEAF_LIFETIME);
+        let na = validity(&mut p, now_for(LEAF_LIFETIME));
         self.sign(&p, &key, Some(key.serialize_pem()), na)
     }
 
     /// Signs a node's CSR (DER). Only the CSR's public key is used: names, subject and
     /// extensions all come from here. The CSR's signature (proof of key possession) is checked.
     pub fn sign_node_csr(&self, csr_der: &[u8], node: &Name) -> Result<Issued, PkiError> {
+        self.sign_node_csr_with(csr_der, node, now_for(LEAF_LIFETIME))
+    }
+
+    /// [`Ca::sign_node_csr`], valid for `v`.
+    pub fn sign_node_csr_with(
+        &self,
+        csr_der: &[u8],
+        node: &Name,
+        v: Validity,
+    ) -> Result<Issued, PkiError> {
         let csr = parse_csr(csr_der)?;
         let mut p = node_params(node)?;
-        let na = validity(&mut p, LEAF_LIFETIME);
+        let na = validity(&mut p, v);
         self.sign(&p, &csr.public_key, None, na)
     }
 }
@@ -416,6 +478,86 @@ mod tests {
             spki_sha256(&issued.cert_der).unwrap()
         );
         assert!(csr_spki_sha256(b"junk").is_err());
+    }
+
+    fn at(unix: i64) -> OffsetDateTime {
+        OffsetDateTime::from_unix_timestamp(unix).unwrap()
+    }
+
+    #[test]
+    fn renewal_is_due_at_two_thirds_of_the_lifetime() {
+        let v = Validity {
+            not_before: at(0),
+            not_after: at(300),
+        };
+        assert!(!renew_due(&v, at(0)));
+        assert!(!renew_due(&v, at(199)));
+        assert!(renew_due(&v, at(200)));
+        assert!(renew_due(&v, at(301)), "an expired certificate is due too");
+        // As issued: backdated by 5 minutes, so due 100 s before two thirds after issue.
+        let now = at(1_000_000_000);
+        let v = Validity::starting(now, LEAF_LIFETIME);
+        let two_thirds = now + LEAF_LIFETIME * 2 / 3;
+        assert!(!renew_due(&v, two_thirds - Duration::seconds(101)));
+        assert!(renew_due(&v, two_thirds - Duration::seconds(100)));
+        assert!(v.contains(now) && v.contains(v.not_after) && v.contains(v.not_before));
+        assert!(!v.contains(v.not_after + Duration::seconds(1)));
+        assert!(!v.contains(v.not_before - Duration::seconds(1)));
+    }
+
+    #[test]
+    fn node_certificate_with_a_given_validity_keeps_key_and_name() {
+        let ca = Ca::generate().unwrap();
+        let key = node_key().unwrap();
+        let csr = node_csr(&key).unwrap();
+        let n = Name::new("n1").unwrap();
+        let v = Validity::starting(at(1_700_000_000), Duration::days(3));
+        let issued = ca.sign_node_csr_with(&csr, &n, v).unwrap();
+        assert_eq!(Validity::of(&issued.cert_der).unwrap(), v);
+        assert_eq!(issued.not_after, v.not_after);
+        let c = parse(&issued.cert_der);
+        assert_eq!(dns_sans(&c), vec!["n1.node.torngat".to_owned()]);
+        assert_eq!(
+            c.tbs_certificate.subject_pki.raw,
+            key.subject_public_key_info().as_slice()
+        );
+        // What the default lifetime gives.
+        let fresh = ca.sign_node_csr(&csr, &n).unwrap();
+        let fv = Validity::of(&fresh.cert_der).unwrap();
+        assert_eq!(fv.not_after - fv.not_before, LEAF_LIFETIME + BACKDATE);
+        assert!(Validity::of(b"junk").is_err());
+    }
+
+    #[test]
+    fn controller_certificate_is_reissued_for_the_same_key() {
+        let ca = Ca::generate().unwrap();
+        let first = ca.issue_controller().unwrap();
+        let key_pem = first.key_pem.clone().unwrap();
+        let v = Validity::starting(at(1_700_000_000), LEAF_LIFETIME);
+        let again = ca.reissue_controller(&key_pem, v).unwrap();
+        assert!(again.key_pem.is_none(), "the key is not handed out again");
+        assert_eq!(
+            spki_sha256(&again.cert_der).unwrap(),
+            spki_sha256(&first.cert_der).unwrap()
+        );
+        assert_eq!(Validity::of(&again.cert_der).unwrap(), v);
+        let c = parse(&again.cert_der);
+        assert_eq!(dns_sans(&c), vec![CONTROLLER_NAME.to_owned()]);
+        let eku = c.extended_key_usage().unwrap().unwrap().value;
+        assert!(eku.server_auth && !eku.client_auth);
+        assert!(
+            c.verify_signature(Some(parse(ca.cert_der()).public_key()))
+                .is_ok()
+        );
+        assert!(again.chain_pem.ends_with(ca.cert_pem()));
+        assert_ne!(
+            parse(&first.cert_der).tbs_certificate.serial,
+            c.tbs_certificate.serial
+        );
+        // Only P-256 keys.
+        let ed = KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+        assert!(ca.reissue_controller(&ed.serialize_pem(), v).is_err());
+        assert!(ca.reissue_controller("junk", v).is_err());
     }
 
     #[test]

@@ -56,6 +56,7 @@ async fn join_then_run_as_an_enrolled_node() {
             ca_pem: creds.ca_pem.into_bytes(),
             cert_pem: creds.cert_chain_pem.into_bytes(),
             key: NodeKey::File(key.into_bytes()),
+            cert_path: None,
         },
         FakeRuntime::default(),
         torngat_agent::storage::NoDriver,
