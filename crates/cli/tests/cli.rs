@@ -212,3 +212,223 @@ async fn cli_against_the_api() {
     assert_eq!(o.code, 1);
     assert!(o.stderr.contains("loopback"), "{}", o.stderr);
 }
+#[tokio::test(flavor = "multi_thread")]
+async fn images_and_networks_against_the_api() {
+    let e = Env::new().await;
+    fn in_project<'a>(rest: &[&'a str]) -> Vec<&'a str> {
+        let mut v = vec!["--project", "acme/web"];
+        v.extend_from_slice(rest);
+        v
+    }
+    let hex = "ab".repeat(32);
+
+    // Images are kept in a volume type.
+    e.ok(&[
+        "pool", "create", "n1-data", "--node", "n1", "--driver", "lvm", "--source", "data",
+    ])
+    .await;
+    e.ok(&["volume-type", "create", "fast", "--pool", "n1-data"])
+        .await;
+    let o = e
+        .ok(&[
+            "image",
+            "--platform",
+            "import",
+            "debian",
+            "--url",
+            "https://cloud.example/debian.qcow2",
+            "--sha256",
+            &hex,
+            "--type",
+            "fast",
+            "--description",
+            "Debian 13",
+        ])
+        .await;
+    assert_eq!(o.json()["spec"]["volume_type"], "fast");
+    let o = e.ok(&["image", "--platform", "show", "debian"]).await;
+    let img = o.json();
+    assert_eq!(img["spec"]["description"], "Debian 13");
+    assert_eq!(img["spec"]["source"]["checksum"]["sha256"], hex);
+    let o = e.ok(&["image", "--platform", "list"]).await;
+    assert!(o.stdout.starts_with("NAME"), "{}", o.stdout);
+    assert!(
+        o.stdout.contains("debian") && o.stdout.contains("fast"),
+        "{}",
+        o.stdout
+    );
+    // The platform's image is not the project's.
+    let o = e.ok(&in_project(&["image", "list", "-o", "json"])).await;
+    assert_eq!(o.json().as_array().unwrap().len(), 0);
+    let o = e.run(&["image", "list"]).await;
+    assert_eq!(o.code, 1);
+    assert!(o.stderr.contains("--project"), "{}", o.stderr);
+    let sha512 = "cd".repeat(64);
+    e.ok(&in_project(&[
+        "image",
+        "import",
+        "mine",
+        "--url",
+        "https://cloud.example/mine.raw",
+        "--sha512",
+        &sha512,
+        "--type",
+        "fast",
+    ]))
+    .await;
+    let o = e.ok(&in_project(&["image", "list", "-o", "json"])).await;
+    assert_eq!(o.json()[0]["metadata"]["name"], "mine");
+    // Checked before the request is sent.
+    let o = e
+        .run(&in_project(&[
+            "image",
+            "import",
+            "bad",
+            "--url",
+            "http://cloud.example/x",
+            "--sha256",
+            &hex,
+            "--type",
+            "fast",
+        ]))
+        .await;
+    assert_eq!(o.code, 1);
+    assert!(o.stderr.contains("https"), "{}", o.stderr);
+    e.ok(&in_project(&["image", "delete", "mine"])).await;
+    e.ok(&["image", "--platform", "delete", "debian"]).await;
+    let o = e.run(&["image", "--platform", "show", "debian"]).await;
+    // Deleted at once, or marked for deletion until its volumes are gone.
+    assert!(
+        (o.code == 1 && o.stderr.contains("NOT_FOUND"))
+            || (o.code == 0 && o.json()["metadata"]["delete_time"].is_string()),
+        "{}{}",
+        o.stdout,
+        o.stderr
+    );
+
+    // Host networks.
+    e.ok(&[
+        "network",
+        "--kind",
+        "host",
+        "create",
+        "n1-provider",
+        "--node",
+        "n1",
+        "--uplink",
+        "eno2",
+        "--vlan",
+        "100",
+        "--role",
+        "provider",
+        "--physnet",
+        "physnet1",
+    ])
+    .await;
+    let o = e.ok(&["network", "--kind", "host", "list"]).await;
+    assert!(
+        o.stdout.contains("n1-provider") && o.stdout.contains("eno2"),
+        "{}",
+        o.stdout
+    );
+    let o = e
+        .ok(&["network", "--kind", "host", "show", "n1-provider"])
+        .await;
+    assert_eq!(o.json()["spec"]["physnet"], "physnet1");
+    assert_eq!(o.json()["spec"]["mtu"], 1500);
+    let o = e
+        .run(&[
+            "network", "--kind", "host", "create", "x", "--node", "n1", "--uplink", "eno3",
+            "--role", "provider",
+        ])
+        .await;
+    assert_eq!(o.code, 1);
+    assert!(o.stderr.contains("physnet"), "{}", o.stderr);
+
+    // Provider networks.
+    e.ok(&[
+        "network",
+        "--kind",
+        "provider",
+        "create",
+        "public",
+        "--physnet",
+        "physnet1",
+        "--vlan",
+        "200",
+        "--cidr",
+        "203.0.113.0/24",
+        "--gateway",
+        "203.0.113.1",
+        "--first",
+        "203.0.113.10",
+        "--last",
+        "203.0.113.200",
+        "--pool-scope",
+        "external",
+        "--tenants",
+        "--dns",
+        "203.0.113.53",
+    ])
+    .await;
+    let o = e.ok(&["network", "--kind", "provider", "list"]).await;
+    assert!(
+        o.stdout.contains("public") && o.stdout.contains("203.0.113.0/24"),
+        "{}",
+        o.stdout
+    );
+    let o = e
+        .ok(&["network", "--kind", "provider", "get", "public"])
+        .await;
+    assert_eq!(o.json()["spec"]["pool"]["gateway"], "203.0.113.1");
+    assert_eq!(o.json()["spec"]["tenants"], true);
+
+    // Networks of a project: private, and on a provider network.
+    e.ok(&in_project(&[
+        "network",
+        "create",
+        "lan",
+        "--cidr",
+        "192.0.2.0/24",
+    ]))
+    .await;
+    e.ok(&in_project(&[
+        "network",
+        "create",
+        "wan",
+        "--provider-network",
+        "public",
+    ]))
+    .await;
+    let o = e.ok(&in_project(&["network", "list"])).await;
+    assert!(
+        o.stdout.contains("lan") && o.stdout.contains("192.0.2.0/24") && o.stdout.contains("wan"),
+        "{}",
+        o.stdout
+    );
+    let o = e.ok(&in_project(&["network", "list", "-o", "json"])).await;
+    assert_eq!(o.json().as_array().unwrap().len(), 2);
+    let o = e.ok(&in_project(&["network", "show", "lan"])).await;
+    assert_eq!(o.json()["spec"]["private"]["cidr"], "192.0.2.0/24");
+    let o = e.run(&["network", "list"]).await;
+    assert_eq!(o.code, 1);
+    assert!(o.stderr.contains("--project"), "{}", o.stderr);
+
+    // A provider network that a project's network names is not deleted.
+    let o = e
+        .run(&["network", "--kind", "provider", "delete", "public"])
+        .await;
+    assert_eq!(o.code, 1, "{}", o.stdout);
+    e.ok(&in_project(&["network", "delete", "wan"])).await;
+    e.ok(&in_project(&["network", "delete", "lan"])).await;
+    let o = e.ok(&in_project(&["network", "list", "-o", "json"])).await;
+    assert_eq!(o.json().as_array().unwrap().len(), 0);
+    e.ok(&["network", "--kind", "provider", "delete", "public"])
+        .await;
+    e.ok(&["network", "--kind", "host", "delete", "n1-provider"])
+        .await;
+    let o = e
+        .ok(&["network", "--kind", "host", "list", "-o", "json"])
+        .await;
+    assert_eq!(o.json().as_array().unwrap().len(), 0);
+}
