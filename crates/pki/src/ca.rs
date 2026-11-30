@@ -70,6 +70,7 @@ impl Issued {
             issue_time: OffsetDateTime::now_utc(),
             not_after: self.not_after,
             ek_sha256: None,
+            renewal_token: None,
         })
     }
 }
@@ -89,8 +90,10 @@ pub struct Validity {
 }
 
 impl Validity {
-    /// A certificate issued at `now` for `lifetime`, backdated by the tolerated clock skew.
+    /// A certificate issued at `now` for `lifetime`, backdated by the tolerated clock skew. In
+    /// whole seconds, as certificates hold them: exactly what the certificate will say.
     pub fn starting(now: OffsetDateTime, lifetime: Duration) -> Self {
+        let now = now - Duration::nanoseconds(now.nanosecond().into());
         Self {
             not_before: now - BACKDATE,
             not_after: now + lifetime,
@@ -108,6 +111,20 @@ impl Validity {
         })
     }
 
+    /// The validity of a certificate this CA issued for [`LEAF_LIFETIME`] that expires at
+    /// `not_after` (as [`Validity::starting`] makes it): what a node's identity knows of it.
+    pub fn issued_until(not_after: OffsetDateTime) -> Self {
+        Self {
+            not_before: not_after - LEAF_LIFETIME - BACKDATE,
+            not_after,
+        }
+    }
+
+    /// From when a certificate valid for this is renewed: two thirds of its lifetime.
+    pub fn renew_time(&self) -> OffsetDateTime {
+        self.not_before + (self.not_after - self.not_before) * 2 / 3
+    }
+
     /// Whether `now` is within the validity.
     pub fn contains(&self, now: OffsetDateTime) -> bool {
         self.not_before <= now && now <= self.not_after
@@ -117,7 +134,7 @@ impl Validity {
 /// Whether a certificate valid for `v` should be renewed at `now`: once two thirds of its
 /// lifetime have passed (also once it has expired).
 pub fn renew_due(v: &Validity, now: OffsetDateTime) -> bool {
-    now >= v.not_before + (v.not_after - v.not_before) * 2 / 3
+    now >= v.renew_time()
 }
 
 fn validity(p: &mut CertificateParams, v: Validity) -> OffsetDateTime {
@@ -521,6 +538,14 @@ mod tests {
             c.tbs_certificate.subject_pki.raw,
             key.subject_public_key_info().as_slice()
         );
+        // A time with a fraction of a second: the validity is what the certificate says.
+        let v = Validity::starting(
+            at(1_700_000_000) + Duration::milliseconds(750),
+            LEAF_LIFETIME,
+        );
+        let issued = ca.sign_node_csr_with(&csr, &n, v).unwrap();
+        assert_eq!(Validity::of(&issued.cert_der).unwrap(), v);
+        assert_eq!(issued.not_after, v.not_after);
         // What the default lifetime gives.
         let fresh = ca.sign_node_csr(&csr, &n).unwrap();
         let fv = Validity::of(&fresh.cert_der).unwrap();

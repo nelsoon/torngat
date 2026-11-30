@@ -3,7 +3,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use time::OffsetDateTime;
 use tokio_stream::Stream;
@@ -31,11 +31,34 @@ const CAS_RETRIES: usize = 8;
 /// Longest status message accepted from an agent.
 const MAX_MESSAGE: usize = 1024;
 
+/// A node asks for a new certificate at most this often.
+pub const RENEWAL_INTERVAL: Duration = Duration::from_secs(60);
+
 #[derive(Debug, Clone)]
 pub struct ControlService {
     ctl: Controller,
     /// The newest assignment stream of each node.
     streams: Arc<Mutex<HashMap<Name, u64>>>,
+    /// When each node last asked for a certificate.
+    renewals: Arc<RenewalLimit>,
+}
+
+/// At most one certificate request per node per [`RENEWAL_INTERVAL`], refused or not: a refused
+/// one costs the node its minute too.
+#[derive(Debug, Default)]
+pub(crate) struct RenewalLimit(Mutex<HashMap<Name, Instant>>);
+
+impl RenewalLimit {
+    /// Takes `node`'s attempt at `now`, unless it had one less than [`RENEWAL_INTERVAL`] before.
+    pub(crate) fn allow(&self, node: &Name, now: Instant) -> bool {
+        let mut last = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        last.retain(|_, t| now.saturating_duration_since(*t) < RENEWAL_INTERVAL);
+        if last.contains_key(node) {
+            return false;
+        }
+        last.insert(node.clone(), now);
+        true
+    }
 }
 
 impl ControlService {
@@ -43,7 +66,24 @@ impl ControlService {
         Self {
             ctl,
             streams: Arc::default(),
+            renewals: Arc::default(),
         }
+    }
+}
+
+fn resign_status(e: identity::ResignError) -> Status {
+    use identity::ResignError as E;
+    match e {
+        E::NotEnrolled => Status::permission_denied("node is not enrolled with this key"),
+        E::OtherKey => {
+            Status::permission_denied("the CSR is not for the key this node is enrolled with")
+        }
+        E::Changed => Status::aborted("the node's identity changed, retry"),
+        E::Pki(e @ (torngat_pki::PkiError::BadCsr | torngat_pki::PkiError::UnsupportedKey)) => {
+            Status::invalid_argument(e.to_string())
+        }
+        E::Store(e) => store_err(e),
+        e => internal(e),
     }
 }
 
@@ -208,6 +248,19 @@ impl Control for ControlService {
         reported
             .validate()
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        // Server-set: shown from the node's identity, never taken from the agent.
+        reported.certificate = None;
+        // Untrusted: a node cannot hold a certificate expiring after the newest one issued.
+        if let Some(held) = reported.held_certificate_expire_time {
+            let newest = identity::identity_record(&self.ctl.store, &me)
+                .await
+                .ok()
+                .and_then(|v| serde_json::from_slice::<torngat_pki::NodeIdentity>(&v.value).ok())
+                .map(|i| i.not_after);
+            if newest.is_none_or(|n| held > n) {
+                reported.held_certificate_expire_time = None;
+            }
+        }
         let key = keys::node(&me).map_err(internal)?;
 
         for _ in 0..CAS_RETRIES {
@@ -699,6 +752,44 @@ impl Control for ControlService {
         Ok(Response::new(g?))
     }
 
+    async fn renew_certificate(
+        &self,
+        req: Request<RenewCertificateRequest>,
+    ) -> Result<Response<JoinResponse>, Status> {
+        let me = identity::authenticate(&self.ctl.store, &req).await?;
+        let r = req.into_inner();
+        check_version(&r.api_version)?;
+        let ca =
+            self.ctl.ca.as_ref().ok_or_else(|| {
+                Status::unimplemented("this controller does not renew certificates")
+            })?;
+        if !self.renewals.allow(&me, Instant::now()) {
+            return Err(Status::resource_exhausted(
+                "a certificate was asked for less than a minute ago",
+            ));
+        }
+        // Not while it is being removed (decommissioned first, then its identity goes).
+        let key = keys::node(&me).map_err(internal)?;
+        if let Some(v) = self.ctl.store.get(&key).await.map_err(store_err)? {
+            let node: Node = serde_json::from_slice(&v.value).map_err(internal)?;
+            if node.status.phase == NodePhase::Decommissioned {
+                return Err(Status::permission_denied("node is decommissioned"));
+            }
+        }
+        let store = &self.ctl.store;
+        let current = identity::identity_record(store, &me)
+            .await
+            .map_err(resign_status)?;
+        let now = OffsetDateTime::now_utc();
+        let issued = identity::reissue(store, ca, &me, &r.csr_der, current, now)
+            .await
+            .map_err(resign_status)?;
+        tracing::info!(node = %me, not_after = %issued.not_after, "node certificate renewed");
+        Ok(Response::new(JoinResponse {
+            cert_chain_pem: issued.chain_pem,
+        }))
+    }
+
     async fn get_volume_key(
         &self,
         req: Request<VolumeKeyRequest>,
@@ -796,4 +887,24 @@ fn for_node(stored: &[u8]) -> Vec<u8> {
         spec.remove("user_data");
     }
     serde_json::to_vec(&v).unwrap_or_else(|_| stored.to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn one_certificate_request_a_minute_per_node() {
+        let limit = RenewalLimit::default();
+        let n1 = Name::new("n1").unwrap();
+        let n2 = Name::new("n2").unwrap();
+        let t0 = Instant::now();
+        assert!(limit.allow(&n1, t0));
+        assert!(!limit.allow(&n1, t0 + RENEWAL_INTERVAL - Duration::from_secs(1)));
+        assert!(limit.allow(&n2, t0), "per node");
+        // Once the minute has passed, the next one goes through.
+        assert!(limit.allow(&n1, t0 + RENEWAL_INTERVAL));
+        assert!(!limit.allow(&n1, t0 + RENEWAL_INTERVAL));
+    }
 }

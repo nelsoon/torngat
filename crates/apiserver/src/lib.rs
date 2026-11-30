@@ -22,6 +22,7 @@ mod handlers;
 mod images;
 mod join_tokens;
 mod networks;
+mod renewal_tokens;
 mod settings;
 mod storage;
 #[cfg(feature = "test-util")]
@@ -90,7 +91,10 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/platform/nodes", get(list_nodes))
         .route(
             "/v1/platform/nodes/{node}",
-            get(get_node).delete(delete_node),
+            get(get_node)
+                .delete(delete_node)
+                // `{node}:renewalToken`
+                .post(renewal_tokens::post_node),
         )
         .route(
             "/v1/platform/joinTokens",

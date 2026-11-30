@@ -155,6 +155,10 @@ pub fn collect(agent_version: &str) -> NodeStatus {
             devices: vec![],
             traits,
         },
+        // Server-set.
+        certificate: None,
+        // Filled by the session, which knows the certificate.
+        held_certificate_expire_time: None,
     }
 }
 

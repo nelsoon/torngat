@@ -70,7 +70,7 @@ enum Format {
 enum Command {
     /// Nodes
     #[command(subcommand)]
-    Node(Crud),
+    Node(NodeCmd),
     /// Storage pools
     #[command(subcommand)]
     Pool(PoolCmd),
@@ -114,6 +114,24 @@ enum Crud {
     #[command(visible_alias = "show")]
     Get(NameArg),
     Delete(NameArg),
+}
+
+#[derive(Subcommand, Debug)]
+enum NodeCmd {
+    #[command(flatten)]
+    Crud(Crud),
+    /// Make a one-time renewal token for a node whose certificate has expired (see `torngatd
+    /// renew`): written to a new file only you can read, never printed
+    RenewalToken {
+        #[arg(value_parser = parse_name)]
+        name: Name,
+        /// The file to write it to: made with mode 0600, refused if it exists
+        #[arg(long)]
+        out: PathBuf,
+        /// Lifetime in seconds (default 24 hours, at most 7 days)
+        #[arg(long)]
+        ttl_seconds: Option<u64>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -850,7 +868,12 @@ async fn run(cli: &Cli) -> Result<(), String> {
     let c = &client;
     let project = cli.project.as_deref();
     match &cli.command {
-        Command::Node(k) => crud(c, &NODE, cli, k).await,
+        Command::Node(NodeCmd::Crud(k)) => crud(c, &NODE, cli, k).await,
+        Command::Node(NodeCmd::RenewalToken {
+            name,
+            out,
+            ttl_seconds,
+        }) => renewal_token(c, name, out, *ttl_seconds).await,
         Command::Pool(PoolCmd::Crud(k)) => crud(c, &POOL, cli, k).await,
         Command::Pool(PoolCmd::Create {
             name,
@@ -945,6 +968,52 @@ async fn run(cli: &Cli) -> Result<(), String> {
             Ok(())
         }
     }
+}
+
+/// Makes a renewal token for node `name` and writes it to `out`, a new file of mode 0600, made
+/// before the token is (so that an existing file costs no token) and removed if there is none.
+/// The token is never printed.
+async fn renewal_token(
+    c: &Client,
+    name: &Name,
+    out: &std::path::Path,
+    ttl_seconds: Option<u64>,
+) -> Result<(), String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(out)
+        .map_err(|e| format!("{}: {e}", out.display()))?;
+    let body = match ttl_seconds {
+        Some(t) => json!({ "ttl_seconds": t }),
+        None => json!({}),
+    };
+    let path = format!("{}:renewalToken", NODE.item_path(None, name)?);
+    let made = async {
+        let answer = parse(
+            &c.request("POST", &path, Some(body.to_string().into_bytes()))
+                .await?,
+        )?;
+        let token = answer["token"]
+            .as_str()
+            .ok_or("the answer holds no token")?;
+        file.write_all(format!("{token}\n").as_bytes())
+            .and_then(|()| file.sync_all())
+            .map_err(|e| format!("{}: {e}", out.display()))?;
+        Ok::<_, String>(answer["expire_time"].as_str().unwrap_or("?").to_owned())
+    }
+    .await;
+    let expire_time = made.inspect_err(|_| {
+        let _ = std::fs::remove_file(out);
+    })?;
+    println!(
+        "Renewal token for {name} written to {} (single use, expires {expire_time}).",
+        out.display()
+    );
+    println!("Copy it to {name} for root only, then run there: torngatd renew --token-file <file>");
+    Ok(())
 }
 
 async fn power(c: &Client, cli: &Cli, name: &Name, state: &'static str) -> Result<(), String> {

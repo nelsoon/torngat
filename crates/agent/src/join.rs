@@ -6,6 +6,9 @@
 //!    for `controller.torngat`. Nothing is sent on this connection; it only discovers the CA.
 //! 3. Call `Join` over a normally verified TLS connection (trusting that CA alone) with the token
 //!    and a CSR for a fresh key. The secret therefore only ever goes to the pinned cluster.
+//!
+//! [`renew_with_token`]: a node already enrolled, whose certificate may have expired, calls
+//! `RenewWithToken` on the same endpoint, trusting the CA it already has.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -16,10 +19,10 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
 use tonic::transport::{Certificate, Channel, ClientTlsConfig};
 use torngat_api::Name;
-use torngat_pki::{CONTROLLER_NAME, CaHash, JoinToken};
+use torngat_pki::{CONTROLLER_NAME, CaHash, JoinToken, RenewalToken};
 use torngat_proto::API_VERSION;
 use torngat_proto::v1::join_client::JoinClient;
-use torngat_proto::v1::{JoinRequest, ResumeJoinRequest};
+use torngat_proto::v1::{JoinRequest, RenewWithTokenRequest, ResumeJoinRequest};
 
 use crate::blocking;
 #[cfg(feature = "tpm")]
@@ -39,6 +42,8 @@ pub enum JoinError {
     Refused(String),
     #[error("controller returned an unusable certificate")]
     BadCertificate,
+    #[error("the controller's certificate cannot be used: {0}")]
+    Unusable(String),
     #[error("key: {0}")]
     Key(String),
     #[error("{0}")]
@@ -179,8 +184,13 @@ pub async fn discover_ca(addr: &str, pin: CaHash) -> Result<CertificateDer<'stat
 async fn join_channel(addr: &str, pin: CaHash) -> Result<(JoinClient<Channel>, String), JoinError> {
     let ca_der = discover_ca(addr, pin).await?;
     let ca_pem = pem::encode(&pem::Pem::new("CERTIFICATE", ca_der.to_vec()));
+    Ok((channel_trusting(addr, ca_pem.as_bytes()).await?, ca_pem))
+}
+
+/// A channel to the join endpoint at `addr`, trusting only the CA certificate(s) in `ca_pem`.
+async fn channel_trusting(addr: &str, ca_pem: &[u8]) -> Result<JoinClient<Channel>, JoinError> {
     let tls = ClientTlsConfig::new()
-        .ca_certificate(Certificate::from_pem(&ca_pem))
+        .ca_certificate(Certificate::from_pem(ca_pem))
         .domain_name(CONTROLLER_NAME);
     let channel = Channel::from_shared(format!("https://{addr}"))
         .map_err(|e| JoinError::Connect(e.to_string()))?
@@ -191,7 +201,7 @@ async fn join_channel(addr: &str, pin: CaHash) -> Result<(JoinClient<Channel>, S
         .connect()
         .await
         .map_err(|e| JoinError::Connect(e.to_string()))?;
-    Ok((JoinClient::new(channel), ca_pem))
+    Ok(JoinClient::new(channel))
 }
 
 fn refused(s: tonic::Status) -> JoinError {
@@ -281,6 +291,61 @@ pub async fn join(
         }
     };
     done(chain)
+}
+
+/// A renewed certificate, checked and kept.
+#[derive(Debug)]
+pub struct Renewed {
+    /// When it expires.
+    pub not_after: time::OffsetDateTime,
+    /// False if the certificate file already held one that expires as late or later, which is
+    /// kept ([`crate::replace_certificate_apart`]).
+    pub written: bool,
+}
+
+/// Asks the controller whose join endpoint is `addr` (`host:port`) for a new certificate with a
+/// renewal token made for this node, also when its certificate (`cfg.cert_pem`) has expired: the
+/// endpoint needs no client certificate. Trusts only the node's CA (`cfg.ca_pem`). The answer is
+/// used only if the agent would use it ([`crate::usable`]: this node's key and name, signed by its
+/// CA, valid now, expiring later than the current one, which may have expired), and is written to
+/// `cfg.cert_path` ([`crate::replace_certificate_apart`]). A running agent takes it from there at its
+/// next connection.
+pub async fn renew_with_token(
+    addr: &str,
+    cfg: &crate::AgentConfig,
+    token: &RenewalToken,
+) -> Result<Renewed, JoinError> {
+    let path = cfg
+        .cert_path
+        .as_ref()
+        .ok_or_else(|| JoinError::Key("no certificate file to write".into()))?;
+    let mut client = channel_trusting(addr, &cfg.ca_pem).await?;
+    // Slow for a TPM key.
+    let csr = blocking(|| cfg.key.csr()).map_err(JoinError::Key)?;
+    let chain = client
+        .renew_with_token(RenewWithTokenRequest {
+            api_version: API_VERSION.into(),
+            token: token.encode().to_string(),
+            csr_der: csr,
+        })
+        .await
+        .map_err(refused)?
+        .into_inner()
+        .cert_chain_pem;
+    crate::usable(
+        cfg,
+        &cfg.cert_pem,
+        chain.as_bytes(),
+        time::OffsetDateTime::now_utc(),
+    )
+    .map_err(JoinError::Unusable)?;
+    let not_after = crate::validity_of(chain.as_bytes())
+        .ok_or(JoinError::BadCertificate)?
+        .not_after;
+    // Another process than the running agent: a temp file of its own.
+    let written = crate::replace_certificate_apart(path, chain.as_bytes())
+        .map_err(|e| JoinError::Unusable(format!("{}: {e}", path.display())))?;
+    Ok(Renewed { not_after, written })
 }
 
 #[cfg(feature = "tpm")]

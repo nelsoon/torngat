@@ -38,6 +38,17 @@ service Control {
   // One console session, opened by the caller when asked (OpenConsoleRequest): its first message
   // names the session, then guest output goes up and typed input comes down. Either end closes it.
   rpc Console(stream ConsoleUp) returns (stream ConsoleDown);
+  // A new certificate for the caller's own key, which it asks for once two thirds of its current
+  // certificate's lifetime have passed. Only for the key the caller is enrolled with (the CSR's
+  // signature proves it holds it), while it is enrolled and not decommissioned; at most one a
+  // minute per node (RESOURCE_EXHAUSTED).
+  rpc RenewCertificate(RenewCertificateRequest) returns (JoinResponse);
+}
+
+message RenewCertificateRequest {
+  string api_version = 1;
+  // PKCS#10 CSR (DER) signed by the caller's node key. Only its public key is used.
+  bytes csr_der = 2;
 }
 
 message RegisterRequest {
@@ -268,6 +279,21 @@ service Join {
   // answers with the activated credential and a certification of its key.
   rpc BeginTpmJoin(TpmJoinRequest) returns (TpmChallenge);
   rpc FinishTpmJoin(TpmJoinAnswer) returns (JoinResponse);
+  // An enrolled node whose certificate expired (or not): a renewal token an admin made for it
+  // (`POST /v1/platform/nodes/{node}:renewalToken`) and a CSR for the key it is enrolled with give
+  // it a new certificate, once. Not while it is decommissioned or once it was removed. Every
+  // token or node problem is PERMISSION_DENIED with one message; RESOURCE_EXHAUSTED for more than
+  // one attempt a minute from one source (IPv4 address or IPv6 /64), whatever node it names;
+  // INVALID_ARGUMENT for a malformed CSR.
+  rpc RenewWithToken(RenewWithTokenRequest) returns (JoinResponse);
+}
+
+message RenewWithTokenRequest {
+  string api_version = 1;
+  // The renewal token: `torngatr1.<node>.<secret>`. Secret: never logged.
+  string token = 2;
+  // PKCS#10 CSR (DER) signed by the node's enrolled key. Only its public key is used.
+  bytes csr_der = 3;
 }
 
 message JoinRequest {

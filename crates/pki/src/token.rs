@@ -5,6 +5,9 @@
 //! - `secret`: 32 random bytes (64 hex). Only its SHA-256 is stored.
 //! - `ca`: SHA-256 of the cluster CA certificate (64 hex). The joining node refuses a controller
 //!   whose CA does not match, before sending the secret.
+//!
+//! Renewal tokens ([`RenewalToken`]): `torngatr1.<node>.<secret>`, the same secret size, hash
+//! at rest and constant-time comparison as join tokens.
 
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
@@ -162,10 +165,164 @@ impl JoinTokenRecord {
     }
 }
 
+/// Prefix of renewal tokens: another than join tokens', so that neither is taken for the other.
+pub const RENEWAL_PREFIX: &str = "torngatr1";
+
+/// A one-time token that gives an enrolled node a certificate for the key it is enrolled with,
+/// also once its certificate has expired. Text form: `torngatr1.<node>.<secret>`, `secret` being
+/// 32 random bytes (64 hex) as in a join token, of which only the SHA-256 is stored (in the node's
+/// identity, [`crate::NodeIdentity::renewal_token`]). The node needs no CA pin: it has the CA
+/// already. The secret is erased when the token is dropped and leaves it only through
+/// [`RenewalToken::encode`].
+pub struct RenewalToken {
+    node: Name,
+    secret: zeroize::Zeroizing<[u8; 32]>,
+}
+
+impl std::fmt::Debug for RenewalToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RenewalToken")
+            .field("node", &self.node)
+            .finish_non_exhaustive()
+    }
+}
+
+impl RenewalToken {
+    pub fn generate(node: Name) -> Result<Self, PkiError> {
+        Ok(Self {
+            node,
+            secret: zeroize::Zeroizing::new(random::<32>()?),
+        })
+    }
+
+    /// The only node it is for.
+    pub fn node(&self) -> &Name {
+        &self.node
+    }
+
+    pub fn secret(&self) -> &[u8; 32] {
+        &self.secret
+    }
+
+    /// The text an operator gives to `torngatd renew`, erased when dropped.
+    pub fn encode(&self) -> zeroize::Zeroizing<String> {
+        let secret = zeroize::Zeroizing::new(hex(self.secret.as_ref()));
+        let node = self.node.as_str();
+        // Sized once, so that no copy of the secret is left behind by a reallocation.
+        let mut s = zeroize::Zeroizing::new(String::with_capacity(
+            RENEWAL_PREFIX.len() + node.len() + secret.len() + 2,
+        ));
+        for part in [RENEWAL_PREFIX, ".", node, ".", secret.as_str()] {
+            s.push_str(part);
+        }
+        s
+    }
+
+    /// Parses the text form (surrounding white space ignored).
+    pub fn parse(s: &str) -> Result<Self, PkiError> {
+        let mut it = s.trim().split('.');
+        let (Some(RENEWAL_PREFIX), Some(node), Some(secret), None) =
+            (it.next(), it.next(), it.next(), it.next())
+        else {
+            return Err(PkiError::BadRenewalToken);
+        };
+        let node = Name::new(node).map_err(|_| PkiError::BadRenewalToken)?;
+        let secret = zeroize::Zeroizing::new(unhex::<32>(secret).ok_or(PkiError::BadRenewalToken)?);
+        Ok(Self { node, secret })
+    }
+
+    /// The stored record for this token, made at `now`, valid for `ttl`.
+    pub fn record(&self, now: OffsetDateTime, ttl: time::Duration) -> RenewalTokenRecord {
+        RenewalTokenRecord {
+            secret_sha256: hex(&sha256(self.secret.as_ref())),
+            create_time: now,
+            expire_time: now + ttl,
+        }
+    }
+}
+
+/// What the cluster stores of a renewal token, in its node's identity. Server-written only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RenewalTokenRecord {
+    /// SHA-256 of the secret, lowercase hex.
+    pub secret_sha256: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub create_time: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub expire_time: OffsetDateTime,
+}
+
+impl RenewalTokenRecord {
+    pub fn expired(&self, now: OffsetDateTime) -> bool {
+        now >= self.expire_time
+    }
+
+    /// Whether `secret` is this token's secret and the token is still valid at `now`. The hashes
+    /// are compared in constant time, also for an expired token. A node that has no token record
+    /// is refused before any comparison (`identity::redeem` in the controller), as an unknown join
+    /// token is.
+    pub fn admits(&self, secret: &[u8], now: OffsetDateTime) -> bool {
+        let digest = zeroize::Zeroizing::new(hex(&sha256(secret)));
+        digest_eq(&self.secret_sha256, &digest) & !self.expired(now)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn renewal_tokens_encode_parse_and_hide_their_secret() {
+        let n1 = Name::new("n1").unwrap();
+        let t = RenewalToken::generate(n1.clone()).unwrap();
+        let s = t.encode();
+        assert!(s.starts_with("torngatr1.n1."), "{}", s.as_str());
+        let p = RenewalToken::parse(&format!("{}\n", s.as_str())).unwrap();
+        assert_eq!(p.node(), &n1);
+        assert_eq!(p.secret(), t.secret());
+        let secret = hex(t.secret());
+        assert!(!format!("{t:?}").contains(&secret));
+        assert!(format!("{t:?}").contains("n1"));
+        // Never taken for a join token, nor a join token for it.
+        assert!(JoinToken::parse(&s).is_err());
+        let join = JoinToken::generate().unwrap().encode(&CaHash([7; 32]));
+        assert!(RenewalToken::parse(&join).is_err());
+        for bad in [
+            "",
+            "torngatr1",
+            "torngatr1.n1",
+            &s.replacen("torngatr1", "torngatr2", 1),
+            &s.replacen("torngatr1", "torngat1", 1),
+            &format!("{}.x", s.as_str()),
+            &s.to_uppercase(),
+            &s[..s.len() - 1],
+            &s.replacen(".n1.", ".N1.", 1),
+            &s.replacen(".n1.", ".a.b.", 1),
+            &s.replacen(".n1.", "..", 1),
+        ] {
+            assert!(RenewalToken::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn renewal_records_admit_only_the_right_secret_before_expiry() {
+        let t = RenewalToken::generate(Name::new("n1").unwrap()).unwrap();
+        let now = OffsetDateTime::from_unix_timestamp(1_000_000).unwrap();
+        let r = t.record(now, DEFAULT_TTL);
+        assert_eq!(r.create_time, now);
+        assert_eq!(r.expire_time, now + DEFAULT_TTL);
+        assert!(r.admits(t.secret(), now));
+        assert!(r.admits(t.secret(), now + DEFAULT_TTL - time::Duration::seconds(1)));
+        assert!(!r.admits(t.secret(), now + DEFAULT_TTL), "expired");
+        assert!(!r.admits(&[0; 32], now));
+        let other = RenewalToken::generate(Name::new("n1").unwrap()).unwrap();
+        assert!(!r.admits(other.secret(), now));
+        // The stored record never contains the secret.
+        let json = serde_json::to_string(&r).unwrap();
+        assert!(!json.contains(&hex(t.secret())));
+    }
 
     #[test]
     fn encode_parse_roundtrip() {

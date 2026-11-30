@@ -1,14 +1,14 @@
-//! The controller's own certificates, which it signs itself (it holds the CA). Both are renewed
-//! for the same key once two thirds of their lifetime have passed (or once expired): when `run`
-//! starts, then every [`CHECK_EVERY`] while it runs ([`Renewer`]).
+//! The controller's own certificates, which it signs itself (it holds the CA).
 //!
-//! - Its server certificate (`pki/controller.pem`, for `pki/controller.key`). The endpoints present
-//!   the new one from their next handshake on. At start, a failed renewal is fatal only once the
-//!   certificate has expired.
-//! - Its node's certificate (`identity/node.pem`), for the key the node is enrolled with. The
-//!   node's agent reads it again before each connection: an open connection keeps the old one,
-//!   valid for a third of its lifetime still, and the controller ends it at the latest when that
-//!   one expires.
+//! - Its server certificate (`pki/controller.pem`, for `pki/controller.key`): renewed for the same
+//!   key once two thirds of its lifetime have passed (or once expired), when `run` starts and then
+//!   every [`CHECK_EVERY`] ([`Renewer`]). The endpoints present the new one from their next
+//!   handshake on. At start, a failed renewal is fatal only once the certificate has expired.
+//! - Its node's certificate (`identity/node.pem`): its agent renews it over its connection like
+//!   any node's (`RenewCertificate`). Here too, for the key the node is enrolled with, when it is
+//!   due or has expired, at start and at each check: an expired certificate cannot ask over the
+//!   connection, which refuses it, so a failed re-sign at start is tried again without a restart.
+//!   The agent takes a certificate renewed here from the file before asking itself.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -76,7 +76,7 @@ impl ControllerCert {
     }
 }
 
-/// Keeps the controller's certificates renewed.
+/// Keeps the controller's certificate and its node's renewed.
 pub(crate) struct Renewer {
     pub pki: PathBuf,
     pub ident: PathBuf,
@@ -105,8 +105,8 @@ impl Renewer {
         Ok(true)
     }
 
-    /// Re-signs this node's certificate (`node.pem`) if it is due at `now`, for the key it is
-    /// enrolled with. Whether it did.
+    /// Re-signs this node's certificate (`node.pem`) if it is due at `now` (or expired), for the
+    /// key it is enrolled with. Whether it did.
     pub async fn node(&self, now: OffsetDateTime) -> Res<bool> {
         let path = self.ident.join("node.pem");
         let current = leaf(&std::fs::read(&path)?)?;
@@ -125,12 +125,16 @@ impl Renewer {
         )
         .await?
         .ok_or("node certificate not due")?;
-        replace_private(&path, issued.chain_pem.as_bytes())?;
-        tracing::info!(node = %self.node, not_after = %issued.not_after, "node certificate renewed");
-        Ok(true)
+        // The agent may have written a later one meanwhile: that one stays.
+        let written = torngat_agent::replace_certificate(&path, issued.chain_pem.as_bytes())
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        if written {
+            tracing::info!(node = %self.node, not_after = %issued.not_after, "node certificate renewed");
+        }
+        Ok(written)
     }
 
-    /// Both checks at `now`; failures are logged, and tried again at the next check.
+    /// Both at `now`; failures are logged, and tried again at the next check.
     pub async fn check(&mut self, now: OffsetDateTime, slot: &torngat_controller::CertSlot) {
         let present = |chain: &[u8], key: &[u8]| Ok(slot.replace(chain, key)?);
         if let Err(e) = self.controller(now, present) {
@@ -311,6 +315,34 @@ mod tests {
         assert!(r.node(year).await.unwrap());
         let last = leaf(&std::fs::read(&path).unwrap()).unwrap();
         assert!(Validity::of(&last).unwrap().contains(year));
+        r.store.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn each_check_renews_both_and_retries_a_failed_node_re_sign() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca = Arc::new(Ca::generate().unwrap());
+        let now = now();
+        let mut r = renewer(dir.path(), ca, late(now), expired(now)).await;
+        let slot =
+            torngat_controller::CertSlot::from_pem(&r.cert.chain_pem, r.cert.key_pem.as_bytes())
+                .unwrap();
+        // The node's certificate cannot be written this time (as after a failure at start).
+        let node_pem = r.ident.join("node.pem");
+        let blocked = r.ident.join("node.pem.tmp");
+        std::fs::create_dir(&blocked).unwrap();
+        r.check(now, &slot).await;
+        assert!(
+            slot.validity().contains(now + DAY * 2),
+            "controller renewed"
+        );
+        let held = leaf(&std::fs::read(&node_pem).unwrap()).unwrap();
+        assert!(!Validity::of(&held).unwrap().contains(now), "not yet");
+        // The next check tries again, without a restart.
+        std::fs::remove_dir(&blocked).unwrap();
+        r.check(now, &slot).await;
+        let held = leaf(&std::fs::read(&node_pem).unwrap()).unwrap();
+        assert!(Validity::of(&held).unwrap().contains(now), "node re-signed");
         r.store.shutdown().await.unwrap();
     }
 }

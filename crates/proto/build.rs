@@ -14,6 +14,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // They carry a join token's secret.
             "torngat.control.v1.JoinRequest",
             "torngat.control.v1.TpmJoinRequest",
+            // A renewal token.
+            "torngat.control.v1.RenewWithTokenRequest",
             // The credential challenge and what the TPM recovered from it.
             "torngat.control.v1.TpmChallenge",
             "torngat.control.v1.TpmJoinAnswer",
