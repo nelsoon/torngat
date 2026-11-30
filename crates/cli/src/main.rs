@@ -30,7 +30,7 @@ const PAGE_SIZE: u32 = 100;
 #[derive(Parser, Debug)]
 #[command(
     name = "torngat",
-    version,
+    version = torngat_api::version::LONG,
     about = "Command-line client for the Torngat API"
 )]
 struct Cli {
@@ -87,6 +87,8 @@ enum Command {
     Image(ImageArgs),
     /// Networks (the project's, or host or provider networks with --kind)
     Network(NetworkArgs),
+    /// The version of this client and of the server
+    Version,
     /// A raw API call: prints the answer
     Api {
         /// GET, POST, PATCH, PUT or DELETE
@@ -829,7 +831,39 @@ async fn patch_spec(c: &Client, path: &str, change: impl Fn(&mut Value)) -> Resu
     Err(last.map_or_else(|| "no tries".to_string(), String::from))
 }
 
+/// Prints the client's version and, if the server answers, the server's.
+async fn version(cli: &Cli) {
+    use torngat_api::version::{NAME, VERSION, VersionInfo};
+    let server = async {
+        let c = Client::new(&cli.api, &cli.token_file)?;
+        let body = c.request("GET", "/v1/version", None).await?;
+        serde_json::from_slice::<VersionInfo>(&body).map_err(|e| e.to_string())
+    }
+    .await
+    .map_err(|e: String| output::sanitize(e.as_bytes()).replace(['\n', '\t'], " "));
+    if let Err(e) = &server {
+        eprintln!("the server's version is not known: {e}");
+    }
+    if cli.output == Some(Format::Json) {
+        print_json(&json!({
+            "client": {"version": VERSION, "name": NAME},
+            "server": server.as_ref().ok(),
+        }));
+        return;
+    }
+    let mut rows = vec![vec!["client".to_string(), VERSION.into(), NAME.into()]];
+    if let Ok(s) = &server {
+        rows.push(vec!["server".into(), s.version.clone(), s.name.clone()]);
+    }
+    print(&output::table(&["", "VERSION", "NAME"], &rows));
+}
+
 async fn run(cli: &Cli) -> Result<(), String> {
+    if matches!(cli.command, Command::Version) {
+        // Works without a token or a reachable server: the client's version is always known.
+        version(cli).await;
+        return Ok(());
+    }
     let client = Client::new(&cli.api, &cli.token_file)?;
     let c = &client;
     let project = cli.project.as_deref();
@@ -904,6 +938,7 @@ async fn run(cli: &Cli) -> Result<(), String> {
                 NetworkCmd::Create(a) => create(c, k, cli, &a.name, a.body(*kind)?).await,
             }
         }
+        Command::Version => Ok(()),
         Command::Api { method, path, data } => {
             if !path.starts_with('/') {
                 return Err("the path must start with /".into());
@@ -1435,6 +1470,16 @@ mod tests {
         assert!(
             e.contains("--egress does not apply to a network of a project"),
             "{e}"
+        );
+    }
+
+    #[test]
+    fn version_command() {
+        assert!(matches!(parsed(&["version"]), Command::Version));
+        let e = Cli::try_parse_from(["torngat", "--version"]).unwrap_err();
+        assert_eq!(
+            e.to_string().trim(),
+            format!("torngat {}", torngat_api::version::LONG)
         );
     }
 

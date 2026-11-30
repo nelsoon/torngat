@@ -11,7 +11,7 @@ ssh -N -L 8080:127.0.0.1:8080 root@<controller>
 
 Every request needs the header `Authorization: Bearer <token>`. Keep the token off the command line, for
 example with curl's `--config`. The command-line client reads the token from a file and only talks to a
-loopback address.
+loopback address. `torngat version` shows which version the server runs.
 
 ## Instances
 

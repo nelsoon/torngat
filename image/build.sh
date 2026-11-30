@@ -4,16 +4,26 @@
 # systemd-ukify, sbsigntool, efitools, binutils, mtools, fdisk and jq.
 #
 #   sudo image/build.sh --torngatd PATH [--version V] [--authorized-keys FILE] [--zfs] [--dev]
+#                       [--keys DIR]
+#   image/build.sh --check-keys [--dev] [--keys DIR]
 #
 #   --torngatd PATH         torngatd binary built for Debian 13 (cargo build --release -p torngatd)
-#   --version V             image and extension version (default: the workspace version)
+#   --version V             image and extension version (default: the workspace version). The release
+#                           name is always the workspace's (workspace.metadata.torngat.release-name).
 #   --authorized-keys FILE  SSH public keys allowed to log in as root
 #   --zfs                   compile the ZFS kernel modules and include ZFS (see README.md: do not give
 #                           such an image to others without legal advice)
 #   --dev                   root autologin on the console (lab images only)
+#   --keys DIR              where the signing keys are (default: keys/ next to this script)
+#   --check-keys            only pick and check the signing keys (creating development pairs as a
+#                           --dev build would), then stop; needs neither root nor --torngatd
 #
-# Signing: keys/signing.key and keys/signing.crt (dev-signing.* with --dev) are used if present,
-# otherwise a development key pair is created there. The same key signs the boot loader and the UKI
+# Signing: DIR/signing.{key,crt} and DIR/pcr.{key,crt}, or DIR/dev-signing.* and DIR/dev-pcr.* with
+# --dev. A release build refuses to start without them and never creates them; a --dev build creates
+# development pairs when both files of a pair are missing. A development certificate has
+# OU=development in its subject: a --dev build needs it, a release build refuses a certificate whose
+# subject mentions development at all. Both refuse a certificate with the public key of another
+# certificate in DIR (signing, pcr, dev-signing, dev-pcr). The same key signs the boot loader and the UKI
 # (Secure Boot; not the kernel inside the UKI, see tools/ukify), the /usr dm-verity root hash, and the platform extension; the certificate is installed in
 # /usr/lib/verity.d so the host only merges extensions signed with it.
 #
@@ -22,9 +32,19 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' "$here/../Cargo.toml")
+# The release name: the same reading and rule as api/src/release_name.rs, tested with the same cases by
+# scripts/test-release-name.sh. Reading: the exact key in that section, the value up to the closing
+# quote, a comment allowed after the header and after the value; two definitions give two lines
+# (refused by the rule). Rule: ASCII only, whatever the caller's locale (LC_ALL=C for the match).
+read_release_name() { sed -n '/^[[:space:]]*\[workspace\.metadata\.torngat\][[:space:]]*\(#.*\)\{0,1\}$/,/^[[:space:]]*\[/s/^[[:space:]]*release-name[[:space:]]*=[[:space:]]*"\([^"]*\)"[[:space:]]*\(#.*\)\{0,1\}$/\1/p' "$1"; }
+valid_release_name() { local LC_ALL=C; [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$ ]]; }
+release_name=$(read_release_name "$here/../Cargo.toml")
 dev=
 zfs=
 keys_file=
+keys=$here/keys
+check_keys=
+die() { echo "build.sh: $*" >&2; exit 1; }
 while [ $# -gt 0 ]; do
   case $1 in
     --torngatd) bin=$2; shift 2 ;;
@@ -32,37 +52,65 @@ while [ $# -gt 0 ]; do
     --authorized-keys) keys_file=$2; shift 2 ;;
     --zfs) zfs=1; shift ;;
     --dev) dev=1; shift ;;
+    --keys) [ -n "${2:-}" ] || die "--keys needs a directory"; keys=$(realpath -m -- "$2"); shift 2 ;;
+    --check-keys) check_keys=1; shift ;;
     *) echo "build.sh: unknown argument $1" >&2; exit 2 ;;
   esac
 done
-: "${bin:?--torngatd is required}"
-die() { echo "build.sh: $*" >&2; exit 1; }
-[ "$(id -u)" = 0 ] || { echo "build.sh: run as root (mkosi needs it)" >&2; exit 1; }
-[ -z "$zfs" ] || [ "${SUDO_UID:-0}" != 0 ] || die "with --zfs, run with sudo from a normal user (who compiles ZFS)"
+valid_release_name "$release_name" || die "release-name in Cargo.toml is missing, defined twice or not valid (1 to 32 of letters, digits, '.', '_', '-', the first a letter or digit): '$release_name'"
+if [ -z "$check_keys" ]; then
+  : "${bin:?--torngatd is required}"
+  [ "$(id -u)" = 0 ] || die "run as root (mkosi needs it)"
+  [ -z "$zfs" ] || [ "${SUDO_UID:-0}" != 0 ] || die "with --zfs, run with sudo from a normal user (who compiles ZFS)"
+fi
 
-# Dev images let anyone log in as root: machines that trust the other key must not boot them.
-name=signing
-[ -n "$dev" ] && name=dev-signing
-key=$here/keys/$name.key
-cert=$here/keys/$name.crt
-pcr_key=$here/keys/${dev:+dev-}pcr.key
-pcr_cert=$here/keys/${dev:+dev-}pcr.crt
+# Dev images let anyone log in as root: machines that trust the other key must not boot them, and a
+# release image must never be signed with a key made by this script.
+key=$keys/${dev:+dev-}signing.key
+cert=$keys/${dev:+dev-}signing.crt
+pcr_key=$keys/${dev:+dev-}pcr.key
+pcr_cert=$keys/${dev:+dev-}pcr.crt
 make_pair() { # KEY CERT RSA-BITS COMMON-NAME
   if [ ! -e "$1" ] && [ ! -e "$2" ]; then
+    [ -n "$dev" ] || die "no $1 and $2: a release build needs them and never creates them"
     echo "build.sh: creating a development key in $1" >&2
-    (umask 077 && mkdir -p "$here/keys" &&
-      openssl req -new -x509 -newkey "rsa:$3" -nodes -sha256 -days 3650 -subj "/CN=$4" \
-        -keyout "$1" -out "$2" 2>/dev/null)
+    (umask 077 && mkdir -p "$keys" &&
+      openssl req -new -x509 -newkey "rsa:$3" -nodes -sha256 -days 3650 \
+        -subj "/OU=development/CN=$4" -keyout "$1" -out "$2" 2>/dev/null)
   fi
-  [ -e "$1" ] && [ -e "$2" ] || { echo "build.sh: need both $1 and $2" >&2; exit 1; }
+  [ -e "$1" ] && [ -e "$2" ] || die "need both $1 and $2"
 }
-if [ -z "$dev" ] && [ -e "$key" ] && [ ! -e "$pcr_key" ]; then
-  echo "build.sh: $key has no PCR policy key next to it ($pcr_key)" >&2
-  exit 1
-fi
+pubkey() { openssl x509 -in "$1" -noout -pubkey 2>/dev/null; }
+# Reads only the key's public half. The subject marks a development certificate, the file name does
+# not: copied or renamed, it is still refused. Each key has one use: no two certificates in the
+# directory may have the same key.
+check_pair() { # KEY CERT
+  local pub subject c other_pub
+  # One attribute per line, escaped: no value can make a line of its own.
+  pub=$(pubkey "$2") && subject=$(openssl x509 -in "$2" -noout -subject \
+    -nameopt sep_multiline,sname,esc_2253,esc_ctrl,esc_msb 2>/dev/null) || die "cannot read the certificate $2"
+  [ "$(openssl pkey -in "$1" -pubout 2>/dev/null)" = "$pub" ] || die "$1 is not the key of $2"
+  if [ -n "$dev" ]; then
+    grep -qxF '    OU=development' <<<"$subject" ||
+      die "$2 is not a development certificate (no OU=development in its subject)"
+  else
+    [[ ${subject,,} != *development* ]] || die "$2 is a development certificate: ${subject//$'\n'/ }"
+  fi
+  for c in "$keys"/{signing,pcr,dev-signing,dev-pcr}.crt; do
+    [ "$c" != "$2" ] && [ -e "$c" ] || continue
+    other_pub=$(pubkey "$c") || die "cannot read the certificate $c"
+    [ "$other_pub" != "$pub" ] || die "$2 has the same key as $c"
+  done
+}
 make_pair "$key" "$cert" 3072 "Torngat development image signing"
 # The TPM checks this one's signatures: 2048 bits is what every TPM supports.
 make_pair "$pcr_key" "$pcr_cert" 2048 "Torngat development PCR policy signing"
+check_pair "$key" "$cert"
+check_pair "$pcr_key" "$pcr_cert"
+if [ -n "$check_keys" ]; then
+  echo "build.sh: keys are good: $cert $pcr_cert"
+  exit 0
+fi
 
 out=$here/out
 sysext=$("$here/sysext/build.sh" --torngatd "$bin" --version "$version" --key "$key" \
@@ -106,7 +154,7 @@ if [ -n "$keys_file" ]; then
   install -m 0600 "$keys_file" "$extra/root/.ssh/authorized_keys"
 fi
 
-args=(--image-version="$version" --extra-tree="$extra"
+args=(--image-version="$version" --environment="TORNGAT_RELEASE_NAME=$release_name" --extra-tree="$extra"
   --secure-boot-key="$key" --secure-boot-certificate="$cert"
   --verity-key="$key" --verity-certificate="$cert"
   --sign-expected-pcr-key="$pcr_key" --sign-expected-pcr-certificate="$pcr_cert"

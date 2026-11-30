@@ -20,9 +20,12 @@ pub mod name;
 pub mod network;
 pub mod node;
 pub mod operation;
+#[cfg(test)]
+mod release_name;
 pub mod scheduling;
 pub mod settings;
 pub mod storage;
+pub mod version;
 
 pub use meta::{Etag, Object, ObjectMeta};
 

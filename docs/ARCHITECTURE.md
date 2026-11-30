@@ -86,7 +86,11 @@ of the model from day one.
 
 - Immutable Debian-based image built with mkosi: read-only `/usr` verified by dm-verity, with the
   platform shipped as signed systemd-sysext layers that update without a reboot.
-- Calendar versioning (`YYYY.R.P`), two major releases a year, skip-level upgrades.
+- Versions are `year.release-of-the-year.revision` (`2026.1.0` is the first), and each release has a
+  name. The version is the workspace's in `Cargo.toml`, the name is
+  `workspace.metadata.torngat.release-name` there; the CLI, `torngatd`, the API
+  (`GET /v1/version`) and the image all report them. Two major releases a year (the release of
+  the year counts them, the revision is what changes in between), skip-level upgrades.
 - Rolling upgrades in waves; workloads are live-migrated or restarted within tenant maintenance
   windows.
 

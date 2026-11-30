@@ -1730,3 +1730,18 @@ async fn renewal_tokens_are_made_for_enrolled_nodes_only_and_shown_once() {
     assert_eq!(rec3, rec2, "not replaced");
     e.store.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn version() {
+    let e = env().await;
+    let (s, v) = call(&e.app, "GET", "/v1/version", None, true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        v,
+        json!({"version": torngat_api::version::VERSION, "name": torngat_api::version::NAME})
+    );
+    let (s, v) = call(&e.app, "GET", "/v1/version", None, false).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    assert_eq!(v["error"]["status"], "UNAUTHENTICATED");
+    e.store.shutdown().await.unwrap();
+}

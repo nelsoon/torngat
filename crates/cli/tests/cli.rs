@@ -215,6 +215,36 @@ async fn cli_against_the_api() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn version_of_client_and_server() {
+    use torngat_api::version::{LONG, NAME, VERSION};
+    let e = Env::new().await;
+
+    let o = e.ok(&["version"]).await;
+    let lines: Vec<&str> = o.stdout.lines().collect();
+    assert_eq!(lines.len(), 3, "{}", o.stdout);
+    assert!(lines[0].contains("VERSION"), "{}", o.stdout);
+    for (line, who) in lines[1..].iter().zip(["client", "server"]) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        assert_eq!(cols, [who, VERSION, NAME], "{}", o.stdout);
+    }
+    let o = e.ok(&["-o", "json", "version"]).await;
+    let expect = json!({"version": VERSION, "name": NAME});
+    assert_eq!(o.json(), json!({"client": expect, "server": expect}));
+
+    let o = e.ok(&["--version"]).await;
+    assert_eq!(o.stdout.trim(), format!("torngat {LONG}"));
+
+    // With a wrong or a missing token: the client's version, and no failure.
+    std::fs::write(e.dir.path().join("bad"), "wrong\n").unwrap();
+    for token in ["bad", "missing"] {
+        let o = e.exec(&["-o", "json", "version"], token, &e.api).await;
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        assert_eq!(o.json(), json!({"client": expect, "server": null}));
+        assert!(o.stderr.contains("not known"), "{}", o.stderr);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn images_and_networks_against_the_api() {
     let e = Env::new().await;
     fn in_project<'a>(rest: &[&'a str]) -> Vec<&'a str> {
