@@ -84,7 +84,8 @@ for target in 127.0.0.1:8080 "$addr:8443"; do
   plain_probe "${target%:*}" "${target#*:}" >"$work/plain" 2>"$work/plain.err" || rc=$?
   [ "$(head -n 1 "$work/plain")" = connected ] || { cat "$work/plain.err" >&2; fail "$target: no connection for a plain request"; }
   [ "$rc" = 0 ] || fail "$target: the plain request or its reply failed (status $rc)"
-  if tail -n +2 "$work/plain" | grep -aq 'HTTP/'; then fail "$target answered plain HTTP"; fi
+  # Not a pipeline: under pipefail, tail killed by grep's early exit would read as "no HTTP".
+  if grep -aq 'HTTP/' <(tail -n +2 "$work/plain"); then fail "$target answered plain HTTP"; fi
 done
 echo "ok: plain HTTP gets no response on 127.0.0.1:8080 and 8443"
 # s_client may close on the end of its input before the response comes: a few tries, same assertions.
