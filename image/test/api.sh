@@ -7,6 +7,7 @@
 ssh_port=${SSH_PORT:-2222}
 api_port=${API_PORT:-18080}
 here=$(cd "$(dirname "$0")" && pwd)
+. "$here/console.sh"
 work=$(mktemp -d "${TMPDIR:-/var/tmp}/torngat-$NAME.XXXXXX")
 boot_pid= fwd_pid= token= ok=0
 qemu_args=()
@@ -16,11 +17,14 @@ ssh_opts=(-i "$SSH_KEY" -p "$ssh_port" -o BatchMode=yes -o ConnectTimeout=3
 guest() { ssh "${ssh_opts[@]}" root@127.0.0.1 "$@"; }
 fail() { echo "FAIL: $*" >&2; exit 1; }
 cleanup() {
+  local rc=$?
   set +e
   [ -n "$fwd_pid" ] && kill "$fwd_pid" 2>/dev/null
   kill "$(cat "$work/qemu.pid" 2>/dev/null)" 2>/dev/null
   [ -n "$boot_pid" ] && wait "$boot_pid" 2>/dev/null
+  [ -z "$boot_pid" ] || no_ordering_cycle "$work/serial.log" || { ok=0 rc=1; }
   if [ "$ok" = 1 ]; then rm -rf "$work"; else echo "workdir kept: $work" >&2; fi
+  exit "$rc"
 }
 trap cleanup EXIT
 
@@ -56,6 +60,7 @@ until_true() { # WHAT SECONDS COMMAND...
 ssh_up() { guest true 2>/dev/null; }
 # Starts the VM (REUSE=1: again, on its disk as it is) and waits for SSH.
 start_node() { # [REUSE]
+  [ -z "$boot_pid" ] || no_ordering_cycle "$work/serial.log" # of the boot before, which QEMU writes over
   rm -f "$work/qemu.pid"
   REUSE=${1:-} SERIAL="$work/serial.log" SSH_PORT=$ssh_port "$here/../boot.sh" "$img" "$work" -- \
     -pidfile "$work/qemu.pid" "${qemu_args[@]}" >>"$work/boot.log" 2>&1 &

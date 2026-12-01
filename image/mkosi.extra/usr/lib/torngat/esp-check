@@ -1,0 +1,8 @@
+#!/bin/bash
+# Fails unless exactly one partition has the UUID of the boot partition this was booted from
+# (torngat-esp-check.service, before each mount of /efi).
+set -euo pipefail
+id=$(/usr/lib/torngat/loader-var LoaderDevicePartUUID) || { echo "esp-check: no boot partition UUID" >&2; exit 1; }
+udevadm settle
+n=$(lsblk -rno PARTUUID | grep -cixF -- "$id" || true)
+[ "$n" = 1 ] || { echo "esp-check: $n partitions have the boot partition's UUID $id: remove the copy" >&2; exit 1; }
