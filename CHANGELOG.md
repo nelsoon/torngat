@@ -20,8 +20,10 @@ matters.
 - Every part reports the same version and release name (`torngat --version`, `torngatd --version`,
   the API, the image).
 - Downloads: the `torngat` command-line tool for x86_64 Linux and the platform extension, with
-  their SHA-256 checksums. The host image is not among them yet: it has no way to log in until
-  first-boot setup exists. Build a lab image from source meanwhile ([image/README.md](image/README.md)).
+  their SHA-256 checksums and build attestations that tie each file to the project's release
+  workflow ([verify a download](docs/admin/changes.md#verify-a-download)). The host image is not
+  among them yet: it has no way to log in until first-boot setup exists. Build a lab image from
+  source meanwhile ([image/README.md](image/README.md)).
 
 ### Upgrade
 
