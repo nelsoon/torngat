@@ -95,6 +95,18 @@ fn sim_config() -> Config {
     }
 }
 
+/// [`sim_config`] with the production values that matter for how replicas behave toward each
+/// other, taken from the store's `default_config`: pre-vote and the entries per append. The
+/// timing stays the simulation's own.
+fn production_config() -> Config {
+    let production = torngat_store::default_config();
+    Config {
+        enable_pre_vote: production.enable_pre_vote,
+        max_payload_entries: production.max_payload_entries,
+        ..sim_config()
+    }
+}
+
 // ---------------------------------------------------------------- history
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -160,6 +172,8 @@ struct Sim {
     /// Logical clock ordering invocations and completions across clients.
     clock: AtomicU64,
     schedule: Mutex<Vec<String>>,
+    /// The Raft settings of every replica.
+    config: fn() -> Config,
 }
 
 impl Sim {
@@ -187,7 +201,7 @@ impl Sim {
 
     /// Opens replica `id` in its directory, starts its watcher and makes it reachable.
     async fn start_node(&self, id: NodeId) {
-        let store = open_unregistered(&self.net, self.dirs[&id].path(), id, sim_config()).await;
+        let store = open_unregistered(&self.net, self.dirs[&id].path(), id, (self.config)()).await;
         // Subscribe before the node is reachable so no applied entry can be missed.
         let mut watch = store.watch(Prefix::new("sim", []).unwrap());
         let log = self.logs[&id].clone();
@@ -511,7 +525,7 @@ fn hash_of<T: Hash>(t: &T) -> u64 {
     h.finish()
 }
 
-async fn run_seed(seed: u64) -> Report {
+async fn run_seed(seed: u64, config: fn() -> Config) -> Report {
     let virtual_start = tokio::time::Instant::now();
     let stop_clock = Arc::new(AtomicBool::new(false));
     let clock = tokio::spawn(clock_driver(stop_clock.clone()));
@@ -530,6 +544,7 @@ async fn run_seed(seed: u64) -> Report {
         hist: Mutex::default(),
         clock: AtomicU64::new(1),
         schedule: Mutex::default(),
+        config,
     });
     for v in &voters {
         sim.start_node(*v).await;
@@ -950,13 +965,13 @@ fn check_segment(seed: u64, replica: NodeId, seg: &[&Ev], acked_puts: &BTreeMap<
 
 // ---------------------------------------------------------------- entry points
 
-fn run_in_runtime(seed: u64) -> Report {
+fn run_in_runtime(seed: u64, config: fn() -> Config) -> Report {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .start_paused(true)
         .build()
         .unwrap()
-        .block_on(run_seed(seed))
+        .block_on(run_seed(seed, config))
 }
 
 fn env_u64(name: &str) -> Option<u64> {
@@ -978,8 +993,22 @@ fn panic_message(p: &(dyn std::any::Any + Send)) -> String {
         .unwrap_or_else(|| "non-string panic".into())
 }
 
+/// The default configuration of the simulation.
 #[test]
 fn simulation() {
+    run_seeds(sim_config);
+}
+
+/// The same simulation, with the same invariants, under the production values that matter
+/// (pre-vote on, 16 entries per append).
+#[test]
+fn simulation_with_production_settings() {
+    run_seeds(production_config);
+}
+
+/// Runs the selected seeds under `config`, and prints the `TORNGAT_SIM_DETERMINISM` report if
+/// asked.
+fn run_seeds(config: fn() -> Config) {
     let started = Instant::now();
     let seeds = selected_seeds();
     let threads = env_u64("TORNGAT_SIM_THREADS")
@@ -994,7 +1023,7 @@ fn simulation() {
             scope.spawn(|| {
                 while let Some(&seed) = seeds.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let t = Instant::now();
-                    match catch_unwind(AssertUnwindSafe(|| run_in_runtime(seed))) {
+                    match catch_unwind(AssertUnwindSafe(|| run_in_runtime(seed, config))) {
                         Ok(_) => {
                             eprintln!("sim seed {seed}: ok in {:.1}s", t.elapsed().as_secs_f64())
                         }
@@ -1021,7 +1050,7 @@ fn simulation() {
 
     if std::env::var_os("TORNGAT_SIM_DETERMINISM").is_some() && !seeds.is_empty() {
         let seed = seeds[0];
-        let (a, b) = (run_in_runtime(seed), run_in_runtime(seed));
+        let (a, b) = (run_in_runtime(seed, config), run_in_runtime(seed, config));
         let common = a
             .schedule
             .iter()

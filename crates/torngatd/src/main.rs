@@ -20,7 +20,7 @@
 //!                     (vendor CAs trusted for TPM endorsement certificates) — controller only
 //! keys/               platform.key, which every volume depends on — controller only
 //! admin-token         bootstrap admin token for the API — controller only
-//! store/              replicated store — controller only
+//! store/              replicated store, and its cluster uid (`cluster`) — controller only
 //! instances/          workload runtime state
 //! ```
 
@@ -315,16 +315,58 @@ pub(crate) fn replace_private(path: &Path, data: &[u8]) -> Res<()> {
         .map_err(|e| format!("{}: {e}", path.display()).into())
 }
 
-async fn open_store(data: &Path) -> Res<torngat_store::Store> {
-    private_dir(&data.join("store"))?;
+/// Whether opening a store may make a new cluster of it.
+#[derive(Clone, Copy)]
+enum Cluster {
+    /// `init` and `restore` only: a store that is not initialized gets a cluster uid, if it has
+    /// none, and is initialized as a single-voter cluster.
+    New,
+    /// Every other opening: the store must be initialized and have its cluster uid file. Nothing
+    /// is created.
+    Existing,
+}
+
+/// Opens this controller's store, the only voter of its cluster. The cluster uid file is checked
+/// before anything else. Only `Cluster::New` makes a cluster, and makes its uid before the store
+/// is initialized, so that an initialized store always has one; with `Cluster::Existing` a store
+/// that is not initialized is refused, and so is an initialized one without its uid file.
+async fn open_store(data: &Path, cluster: Cluster) -> Res<torngat_store::Store> {
+    use torngat_store::ClusterUid;
+    let dir = data.join("store");
+    private_dir(&dir)?;
+    let file = dir.join(torngat_store::cluster::FILE);
+    let uid = ClusterUid::read(&dir).map_err(|e| format!("{}: {e}", file.display()))?;
     let store = torngat_store::Store::open(
-        data.join("store"),
+        &dir,
         1,
         torngat_store::default_config(),
         torngat_store::nonet::NoNetwork,
     )
     .await?;
-    if !store.raft().is_initialized().await? {
+    let initialized = store.raft().is_initialized().await?;
+    let refusal = match (cluster, initialized, uid.is_some()) {
+        (Cluster::Existing, false, _) => Some(format!(
+            "{}: the store is not initialized: this is not a controller that was set up (use \
+             `torngatd init` or `torngatd restore` to make one)",
+            dir.display()
+        )),
+        (_, true, false) => Some(format!(
+            "{}: the store is initialized but has no cluster uid file (it was removed, or the \
+             store is damaged): refusing to open it",
+            file.display()
+        )),
+        _ => None,
+    };
+    if let Some(refusal) = refusal {
+        store.shutdown().await?;
+        return Err(refusal.into());
+    }
+    if !initialized {
+        if uid.is_none() {
+            ClusterUid::from_bytes(torngat_pki::random()?)
+                .create(&dir)
+                .map_err(|e| format!("{}: {e}", file.display()))?;
+        }
         store
             .initialize(BTreeMap::from([(1, torngat_store::Node::default())]))
             .await?;
@@ -436,7 +478,7 @@ async fn init(
     let ca = Ca::generate()?;
     let my_identity = set_up_controller(&data, &ca, &name, &key_cfg, &roots)?;
 
-    let store = open_store(&data).await?;
+    let store = open_store(&data, Cluster::New).await?;
     let setup = async {
         let platform_key = load_platform_key(&store, &data).await?;
         let code = backup::new_code(&store, &platform_key).await?;
@@ -526,7 +568,7 @@ async fn new_recovery_code(data: PathBuf) -> Res<()> {
     if cfg.role != Role::Controller {
         return Err("this node is not a controller".into());
     }
-    let store = open_store(&data)
+    let store = open_store(&data, Cluster::Existing)
         .await
         .map_err(|e| format!("cannot open the store, is torngatd running? ({e})"))?;
     let made = async {
@@ -818,7 +860,7 @@ async fn run(
     let anchors = tpm_anchors(&pki.join("tpm-roots"))?;
     let token = std::fs::read_to_string(data.join("admin-token"))?;
     let token = torngat_apiserver::AdminToken::new(token.trim())?;
-    let store = open_store(&data).await?;
+    let store = open_store(&data, Cluster::Existing).await?;
 
     let platform_key = Arc::new(load_platform_key(&store, &data).await?);
     // Image uploads, until their node has them.
@@ -1077,6 +1119,117 @@ mod tests {
         assert_eq!(with_port("[fd00::1]:7443", 7444).unwrap(), "[fd00::1]:7444");
         assert!(with_port("10.0.0.1", 7444).is_err());
         assert!(with_port(":7443", 7444).is_err());
+    }
+
+    /// The cluster uid is made once with the cluster and kept; an initialized store without one,
+    /// or with a malformed one, does not open.
+    #[tokio::test]
+    async fn the_store_has_a_cluster_uid_from_its_first_opening() {
+        use torngat_store::{ClusterUid, Key, Precondition};
+        let data = tempfile::tempdir().unwrap();
+        let dir = data.path().join("store");
+        let k = Key::new("compute", ["a"]).unwrap();
+        let s = open_store(data.path(), Cluster::New).await.unwrap();
+        s.put(k.clone(), b"1".to_vec(), Precondition::Absent)
+            .await
+            .unwrap();
+        s.shutdown().await.unwrap();
+        let uid = ClusterUid::read(&dir).unwrap().unwrap();
+
+        let s = open_store(data.path(), Cluster::Existing).await.unwrap();
+        s.shutdown().await.unwrap();
+        assert_eq!(ClusterUid::read(&dir).unwrap(), Some(uid));
+
+        // An initialized store without its file is refused, and nothing makes a new one; put the
+        // file back and it opens, data intact.
+        std::fs::remove_file(dir.join(torngat_store::cluster::FILE)).unwrap();
+        let e = open_store(data.path(), Cluster::Existing)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("initialized but has no cluster uid file"), "{e}");
+        assert_eq!(ClusterUid::read(&dir).unwrap(), None);
+        uid.create(&dir).unwrap();
+        let s = open_store(data.path(), Cluster::Existing).await.unwrap();
+        assert_eq!(s.get(&k).await.unwrap().unwrap().value, b"1");
+        s.shutdown().await.unwrap();
+        assert_eq!(ClusterUid::read(&dir).unwrap(), Some(uid));
+
+        std::fs::write(
+            dir.join(torngat_store::cluster::FILE),
+            "torngat-cluster 1 x\n",
+        )
+        .unwrap();
+        let e = open_store(data.path(), Cluster::Existing)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("cluster") && e.contains("not a cluster uid file"),
+            "{e}"
+        );
+    }
+
+    /// A uid already written for a store that was never initialized (a crash in between) is kept.
+    #[tokio::test]
+    async fn a_uid_written_before_initialization_is_kept() {
+        use torngat_store::ClusterUid;
+        let data = tempfile::tempdir().unwrap();
+        let dir = data.path().join("store");
+        private_dir(&dir).unwrap();
+        let uid = ClusterUid::from_bytes([9; 16]);
+        uid.create(&dir).unwrap();
+        let s = open_store(data.path(), Cluster::New).await.unwrap();
+        s.shutdown().await.unwrap();
+        assert_eq!(ClusterUid::read(&dir).unwrap(), Some(uid));
+    }
+
+    /// Only `init` and `restore` make a cluster: any other opening of a store that is not
+    /// initialized is refused, makes no uid and initializes nothing.
+    #[tokio::test]
+    async fn opening_an_uninitialized_store_makes_no_cluster() {
+        let data = tempfile::tempdir().unwrap();
+        let dir = data.path().join("store");
+        let file = dir.join(torngat_store::cluster::FILE);
+        let e = open_store(data.path(), Cluster::Existing)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("not initialized"), "{e}");
+        assert!(!file.exists());
+        // Nothing was initialized: opening it again as a new cluster works from the start.
+        let s = open_store(data.path(), Cluster::New).await.unwrap();
+        s.shutdown().await.unwrap();
+        assert!(file.exists());
+    }
+
+    /// The uid of a store that was never initialized is not given to a new empty cluster by an
+    /// opening that is not `init` or `restore`.
+    #[tokio::test]
+    async fn an_old_uid_is_not_given_to_a_new_empty_cluster() {
+        use torngat_store::ClusterUid;
+        let data = tempfile::tempdir().unwrap();
+        let dir = data.path().join("store");
+        private_dir(&dir).unwrap();
+        let uid = ClusterUid::from_bytes([7; 16]);
+        uid.create(&dir).unwrap();
+        let e = open_store(data.path(), Cluster::Existing)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("not initialized"), "{e}");
+        assert_eq!(ClusterUid::read(&dir).unwrap(), Some(uid));
+        // The store is still not initialized: a refused opening did not initialize it.
+        let s = torngat_store::Store::open(
+            &dir,
+            1,
+            torngat_store::default_config(),
+            torngat_store::nonet::NoNetwork,
+        )
+        .await
+        .unwrap();
+        assert!(!s.raft().is_initialized().await.unwrap());
+        s.shutdown().await.unwrap();
     }
 
     #[test]
