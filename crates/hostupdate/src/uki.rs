@@ -2,10 +2,11 @@
 //! a UKI for this node.
 
 use crate::cert::ImageCertificate;
+use crate::cmdline::Mode;
 use crate::der::{self, OCTET_STRING, OID, SEQUENCE};
 use crate::pe::Pe;
 use crate::pkcs7::{SHA256, SPC_INDIRECT_DATA, SignedData};
-use crate::{Refusal, RootHash, Section, Signed, cmdline, osrel};
+use crate::{Refusal, RootHash, Section, Signed, cmdline, layout, osrel};
 
 /// Largest `.pcrpkey` section (a PEM RSA 4096 public key is about 800 bytes).
 pub const MAX_PCRPKEY_SIZE: usize = 4096;
@@ -38,8 +39,12 @@ fn stated_digest(spc: &[u8]) -> Result<&[u8], Refusal> {
 /// - one Authenticode signature (SHA-256, RSA PKCS#1 v1.5) by `trusted` itself, carrying that
 ///   certificate only, over this file's Authenticode digest; a development signer on a node whose
 ///   certificate is not one is refused before the signer is compared;
-/// - `.cmdline`: `image/check-cmdline.sh`'s release rules, a line of at most 2047 bytes, one `usrhash=`;
-/// - `.osrel`: `IMAGE_VERSION` is `version`;
+/// - `.cmdline`: `image/check-cmdline.sh`'s rules, a line of at most 2047 bytes, one `usrhash=`;
+///   the rules are the development ones (a `torngat.test.` switch is allowed) when `trusted` is a
+///   development certificate and the release ones otherwise: the mode comes from the node's own
+///   certificate, never from the UKI;
+/// - `.osrel`: `IMAGE_VERSION` is `version`, and the one `TORNGAT_LAYOUT` line states the
+///   supported layout ([`layout::LAYOUT`]);
 /// - `.pcrpkey`: byte for byte `pcr_public_key`, the running PCR policy key.
 ///
 /// One part of [`crate::check`], public for tests: only that gives a [`crate::Verified`].
@@ -64,9 +69,18 @@ pub fn check(
         return Err(Refusal::UkiDigestMismatch);
     }
 
-    let usrhash = cmdline::check(pe.section(Section::Cmdline)?)?;
-    if osrel::image_version(pe.section(Section::Osrel)?)? != version {
+    let mode = if trusted.is_development() {
+        Mode::Development
+    } else {
+        Mode::Release
+    };
+    let usrhash = cmdline::check(pe.section(Section::Cmdline)?, mode)?;
+    let osrel = pe.section(Section::Osrel)?;
+    if osrel::image_version(osrel)? != version {
         return Err(Refusal::OsrelVersionMismatch);
+    }
+    if osrel::layout(osrel)? != layout::LAYOUT {
+        return Err(Refusal::LayoutUnsupported);
     }
     pcr_key(pe.section(Section::Pcrpkey)?, pcr_public_key)?;
     Ok(usrhash)

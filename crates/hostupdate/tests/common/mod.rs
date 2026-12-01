@@ -18,12 +18,13 @@ macro_rules! vector {
 #[allow(unused_imports)]
 pub(crate) use vector;
 
-pub const UKI: &[u8] = vector!("uki.efi");
-pub const IMAGE_CRT: &[u8] = vector!("image.crt");
-pub const DEV_CRT: &[u8] = vector!("dev.crt");
+// The `l1-` vectors: UKIs whose `.osrel` states `TORNGAT_LAYOUT=1`.
+pub const UKI: &[u8] = vector!("l1-uki.efi");
+pub const IMAGE_CRT: &[u8] = vector!("l1-image.crt");
+pub const DEV_CRT: &[u8] = vector!("l1-dev.crt");
 pub const PCR: &[u8] = vector!("pcr.pem");
 pub const PCR_OTHER: &[u8] = vector!("pcr-other.pem");
-pub const VERITY_SIG: &[u8] = vector!("verity-sig.json");
+pub const VERITY_SIG: &[u8] = vector!("l1-verity-sig.json");
 pub const VERSION: &str = "2026.2.0";
 pub const RUNNING: &str = "2026.1.0";
 
@@ -156,7 +157,6 @@ impl Names {
 
     pub fn bundle<'a>(&'a self, uki: &'a [u8], verity_sig: &'a [u8]) -> Bundle<'a> {
         Bundle {
-            layout: "1",
             uki_name: &self.uki,
             uki,
             usr_name: &self.usr,

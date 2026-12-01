@@ -4,7 +4,7 @@
 
 use uuid::{Uuid, uuid};
 
-use crate::{Refusal, RootHash};
+use crate::{Refusal, RootHash, Version};
 
 /// The only disk layout an update may need.
 pub const LAYOUT: &str = "1";
@@ -41,38 +41,50 @@ pub enum Slot {
     B,
 }
 
-/// A slot's labels: all `_empty`, or `torngat_V`, `torngat_V_verity`, `torngat_V_verity_sig`.
-fn slot_version<'a>(slot: &[Partition<'a>]) -> Result<Option<&'a str>, Refusal> {
-    match slot {
-        [usr, verity, sig] if [usr, verity, sig].iter().all(|p| p.label == EMPTY) => Ok(None),
-        [usr, verity, sig] => {
-            let v = usr.label.strip_prefix("torngat_").filter(|v| !v.is_empty());
-            match v {
-                Some(v)
-                    if verity.label.strip_prefix(usr.label) == Some("_verity")
-                        && sig.label.strip_prefix(usr.label) == Some("_verity_sig") =>
-                {
-                    Ok(Some(v))
-                }
-                _ => Err(Refusal::DiskNotLayout1),
-            }
+/// What a slot's labels say.
+enum Labels<'a> {
+    /// All three `_empty`.
+    Empty,
+    /// `torngat_V`, `torngat_V_verity`, `torngat_V_verity_sig` (V not yet checked as a version).
+    Version(&'a str),
+    /// Anything else: mixed, or not this layout's forms.
+    Other,
+}
+
+fn slot_labels<'a>(slot: &[Partition<'a>]) -> Labels<'a> {
+    let [usr, verity, sig] = slot else {
+        return Labels::Other;
+    };
+    if [usr, verity, sig].iter().all(|p| p.label == EMPTY) {
+        return Labels::Empty;
+    }
+    match usr.label.strip_prefix("torngat_").filter(|v| !v.is_empty()) {
+        Some(v)
+            if verity.label.strip_prefix(usr.label) == Some("_verity")
+                && sig.label.strip_prefix(usr.label) == Some("_verity_sig") =>
+        {
+            Labels::Version(v)
         }
-        _ => Err(Refusal::DiskNotLayout1),
+        _ => Labels::Other,
     }
 }
 
 /// Checks that `disk` is layout 1 on an installed node (eight partitions), and that the bundle
-/// (which [`crate::check`] has found to state layout 1) can go into the slot the node did not boot from:
-/// the booted slot is the one whose data and hash partitions have the UUIDs of `booted`'s halves;
-/// the other one must be empty (all three labelled `_empty`); the booted one must not be labelled
-/// with `version`; and no partition may already have the UUID of a half of `new`. Returns the
-/// slot to write.
+/// (which [`crate::check`] has found to state layout 1) can go into the slot the node did not boot
+/// from. The booted slot is the one whose data and hash partitions have the UUIDs of `booted`'s
+/// halves; its labels must be this layout's forms (empty, or one version) and not `new`'s version.
+/// The target is the other one, accepted when it is empty (all three labelled `_empty`) or holds
+/// a complete older image: its three labels are those of one version that is neither `running`
+/// nor `new`. A target with any other labels is refused. No partition anywhere may already have
+/// the UUID of a half of `new_hash`. Returns the slot to write and the version it holds, if any
+/// (whose boot file the caller removes before writing).
 pub(crate) fn check(
     disk: &[Partition<'_>],
     booted: &RootHash,
-    new: &RootHash,
-    version: &str,
-) -> Result<Slot, Refusal> {
+    new_hash: &RootHash,
+    running: Version,
+    new: Version,
+) -> Result<(Slot, Option<Version>), Refusal> {
     let [esp, a @ .., root] = disk else {
         return Err(Refusal::DiskNotLayout1);
     };
@@ -93,28 +105,39 @@ pub(crate) fn check(
         }
     }
     let (slot_a, slot_b) = a.split_at(3);
-    let (a_version, b_version) = (slot_version(slot_a)?, slot_version(slot_b)?);
 
     let is = |slot: &[Partition<'_>], hash: &RootHash| {
         let (usr, verity) = hash.uuids();
         slot[0].uuid == usr && slot[1].uuid == verity
     };
-    let (target, target_version, booted_version) = if is(slot_a, booted) {
-        (Slot::B, b_version, a_version)
+    let (target, target_slot, booted_slot) = if is(slot_a, booted) {
+        (Slot::B, slot_b, slot_a)
     } else if is(slot_b, booted) {
-        (Slot::A, a_version, b_version)
+        (Slot::A, slot_a, slot_b)
     } else {
         return Err(Refusal::BootedSlotNotFound);
     };
-    if target_version.is_some() {
-        return Err(Refusal::TargetSlotNotEmpty);
-    }
-    if booted_version == Some(version) {
+    let booted_version = match slot_labels(booted_slot) {
+        Labels::Other => return Err(Refusal::DiskNotLayout1),
+        Labels::Empty => None,
+        Labels::Version(v) => Some(v),
+    };
+    let replaces = match slot_labels(target_slot) {
+        Labels::Empty => None,
+        Labels::Other => return Err(Refusal::TargetSlotLabels),
+        Labels::Version(v) => match Version::parse(v) {
+            None => return Err(Refusal::TargetSlotLabels),
+            Some(v) if v == new => return Err(Refusal::TargetSlotHoldsNewVersion),
+            Some(v) if v == running => return Err(Refusal::TargetSlotHoldsRunningVersion),
+            Some(v) => Some(v),
+        },
+    };
+    if booted_version == Some(new.to_string().as_str()) {
         return Err(Refusal::VersionInOtherSlot);
     }
-    let (usr, verity) = new.uuids();
+    let (usr, verity) = new_hash.uuids();
     if disk.iter().any(|p| p.uuid == usr || p.uuid == verity) {
         return Err(Refusal::RootHashOnDisk);
     }
-    Ok(target)
+    Ok((target, replaces))
 }

@@ -1,4 +1,5 @@
-//! The UKI's `.osrel` section (an os-release file) and its `IMAGE_VERSION`.
+//! The UKI's `.osrel` section (an os-release file): its `IMAGE_VERSION` and the disk layout it
+//! states (`TORNGAT_LAYOUT=1`).
 //!
 //! os-release readers differ: systemd's userspace parser takes `\` escapes, line continuations and
 //! quoted values over several lines, systemd-boot's takes none of these. Only a subset that every
@@ -24,8 +25,13 @@ fn value(v: &str) -> Option<&str> {
     (!v.contains(|c: char| matches!(c, ' ' | '"' | '\'') || special(c))).then_some(v)
 }
 
-/// The one `IMAGE_VERSION` of an os-release file.
-pub fn image_version(section: &[u8]) -> Result<&str, Refusal> {
+/// The one line `key=` of an os-release file: its value as written and without its quotes.
+/// `twice` is the refusal for a second one.
+fn find<'a>(
+    section: &'a [u8],
+    key: &str,
+    twice: Refusal,
+) -> Result<Option<(&'a str, &'a str)>, Refusal> {
     if section.len() > MAX_OSREL_SIZE {
         return Err(Refusal::SectionTooLarge(Section::Osrel));
     }
@@ -41,16 +47,35 @@ pub fn image_version(section: &[u8]) -> Result<&str, Refusal> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let (key, v) = line.split_once('=').ok_or(Refusal::OsrelMalformed)?;
-        if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        let (k, raw) = line.split_once('=').ok_or(Refusal::OsrelMalformed)?;
+        if k.is_empty() || !k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
             return Err(Refusal::OsrelMalformed);
         }
-        let v = value(v).ok_or(Refusal::OsrelMalformed)?;
-        if key == "IMAGE_VERSION" && found.replace(v).is_some() {
-            return Err(Refusal::OsrelImageVersionTwice);
+        let v = value(raw).ok_or(Refusal::OsrelMalformed)?;
+        if k == key && found.replace((raw, v)).is_some() {
+            return Err(twice);
         }
     }
-    found.ok_or(Refusal::OsrelNoImageVersion)
+    Ok(found)
+}
+
+/// The one `IMAGE_VERSION` of an os-release file.
+pub fn image_version(section: &[u8]) -> Result<&str, Refusal> {
+    find(section, "IMAGE_VERSION", Refusal::OsrelImageVersionTwice)?
+        .map(|(_, v)| v)
+        .ok_or(Refusal::OsrelNoImageVersion)
+}
+
+/// The one `TORNGAT_LAYOUT` of an os-release file: the disk layout the image needs. Stricter than
+/// the other keys: the value must be bare (`TORNGAT_LAYOUT=1`, not `TORNGAT_LAYOUT="1"`), since
+/// it is a statement a caller acts on. Whether the layout is a supported one is for the caller
+/// ([`crate::layout::LAYOUT`]).
+pub fn layout(section: &[u8]) -> Result<&str, Refusal> {
+    match find(section, "TORNGAT_LAYOUT", Refusal::OsrelLayoutTwice)? {
+        None => Err(Refusal::OsrelNoLayout),
+        Some((raw, v)) if raw == v => Ok(v),
+        Some(_) => Err(Refusal::LayoutUnsupported),
+    }
 }
 
 #[cfg(test)]
@@ -118,6 +143,47 @@ mod tests {
         ] {
             assert_eq!(image_version(text.as_bytes()), Err(want), "{text:?}");
         }
+    }
+
+    #[test]
+    fn the_layout_is_one_bare_line() {
+        let with = |line: &str| layout(format!("{OSREL}{line}\n").as_bytes()).map(str::to_owned);
+        assert_eq!(with("TORNGAT_LAYOUT=1").as_deref(), Ok("1"));
+        assert_eq!(with("TORNGAT_LAYOUT=2").as_deref(), Ok("2"));
+        assert_eq!(with("TORNGAT_LAYOUT=").as_deref(), Ok(""));
+        assert_eq!(layout(OSREL.as_bytes()), Err(Refusal::OsrelNoLayout));
+        assert_eq!(with("# TORNGAT_LAYOUT=1"), Err(Refusal::OsrelNoLayout));
+        assert_eq!(with("torngat_layout=1"), Err(Refusal::OsrelNoLayout));
+        assert_eq!(with("TORNGAT_LAYOUT_X=1"), Err(Refusal::OsrelNoLayout));
+        for twice in [
+            "TORNGAT_LAYOUT=1\nTORNGAT_LAYOUT=1",
+            "TORNGAT_LAYOUT=1\nTORNGAT_LAYOUT=2",
+        ] {
+            assert_eq!(with(twice), Err(Refusal::OsrelLayoutTwice), "{twice}");
+        }
+        // A quoted value is not bare.
+        for line in [
+            "TORNGAT_LAYOUT=\"1\"",
+            "TORNGAT_LAYOUT='1'",
+            "TORNGAT_LAYOUT=\"\"",
+        ] {
+            assert_eq!(with(line), Err(Refusal::LayoutUnsupported), "{line}");
+        }
+        // Anything the other keys refuse is refused here too.
+        assert_eq!(with("TORNGAT_LAYOUT=1 "), Err(Refusal::OsrelMalformed));
+        assert_eq!(with("TORNGAT_LAYOUT=$1"), Err(Refusal::OsrelMalformed));
+        // The layout line does not change what the version reads.
+        let text = format!("{OSREL}TORNGAT_LAYOUT=1\nTORNGAT_LAYOUT=1\n");
+        assert_eq!(image_version(text.as_bytes()), Ok("2026.2.0"));
+        // The section limit applies.
+        let mut text = format!("{OSREL}TORNGAT_LAYOUT=1\n");
+        text.extend(std::iter::repeat_n('#', MAX_OSREL_SIZE - text.len()));
+        assert_eq!(layout(text.as_bytes()), Ok("1"));
+        text.extend(['#']);
+        assert_eq!(
+            layout(text.as_bytes()),
+            Err(Refusal::SectionTooLarge(Section::Osrel))
+        );
     }
 
     #[test]

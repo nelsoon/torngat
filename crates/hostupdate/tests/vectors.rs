@@ -39,6 +39,7 @@ fn a_good_bundle_passes() {
     assert_eq!(got.version(), Version::parse(VERSION).unwrap());
     assert_eq!(got.usrhash(), root_hash());
     assert_eq!(got.target(), Slot::B);
+    assert_eq!(got.replaces(), None);
     // The three UUIDs to write: the halves of the root hash, and the signature partition's own.
     let (usr, verity) = root_hash().uuids();
     assert_eq!((got.usr_uuid(), got.verity_uuid()), (usr, verity));
@@ -54,39 +55,39 @@ fn a_good_bundle_passes() {
 #[test]
 fn verity_signatures_with_attributes_or_without_the_certificate_pass() {
     assert_eq!(
-        run(UKI, vector!("verity-sig-attrs.json")).map(|_| ()),
+        run(UKI, vector!("l1-verity-sig-attrs.json")).map(|_| ()),
         Ok(())
     );
-    assert!(run(UKI, vector!("verity-sig-nocert.json")).is_ok());
+    assert!(run(UKI, vector!("l1-verity-sig-nocert.json")).is_ok());
 }
 
 #[test]
 fn each_signed_uki_is_refused_by_its_rule() {
     for (file, want) in [
-        (&vector!("uki-unsigned.efi")[..], Refusal::UkiUnsigned),
+        (&vector!("l1-uki-unsigned.efi")[..], Refusal::UkiUnsigned),
         (
-            vector!("uki-dev-signer.efi"),
+            vector!("l1-uki-dev-signer.efi"),
             Refusal::DevelopmentSigner(Signed::Uki),
         ),
         (
-            vector!("uki-other-signer.efi"),
+            vector!("l1-uki-other-signer.efi"),
             Refusal::UntrustedSigner(Signed::Uki),
         ),
         (
-            vector!("uki-addcert.efi"),
+            vector!("l1-uki-addcert.efi"),
             Refusal::SignatureCertificates(Signed::Uki),
         ),
         (
-            vector!("uki-test-switch.efi"),
+            vector!("l1-uki-test-switch.efi"),
             Refusal::Cmdline(CmdlineFault::TestSwitch),
         ),
-        (vector!("uki-no-usrhash.efi"), Refusal::UsrhashMissing),
-        (vector!("uki-two-usrhash.efi"), Refusal::UsrhashTwice),
+        (vector!("l1-uki-no-usrhash.efi"), Refusal::UsrhashMissing),
+        (vector!("l1-uki-two-usrhash.efi"), Refusal::UsrhashTwice),
         (
-            vector!("uki-osrel-version.efi"),
+            vector!("l1-uki-osrel-version.efi"),
             Refusal::OsrelVersionMismatch,
         ),
-        (vector!("uki-pcrpkey.efi"), Refusal::PcrKeyMismatch),
+        (vector!("l1-uki-pcrpkey.efi"), Refusal::PcrKeyMismatch),
     ] {
         assert_eq!(run(file, VERITY_SIG), Err(want), "{want:?}");
     }
@@ -96,15 +97,15 @@ fn each_signed_uki_is_refused_by_its_rule() {
 fn each_verity_signature_is_refused_by_its_rule() {
     for (json, want) in [
         (
-            &vector!("verity-sig-dev.json")[..],
+            &vector!("l1-verity-sig-dev.json")[..],
             Refusal::DevelopmentSigner(Signed::VeritySig),
         ),
         (
-            vector!("verity-sig-other.json"),
+            vector!("l1-verity-sig-other.json"),
             Refusal::UntrustedSigner(Signed::VeritySig),
         ),
         (
-            vector!("verity-sig-other-hash.json"),
+            vector!("l1-verity-sig-other-hash.json"),
             Refusal::VerityRootHashMismatch,
         ),
     ] {
@@ -116,18 +117,107 @@ fn each_verity_signature_is_refused_by_its_rule() {
 fn a_development_node_trusts_its_own_development_key_only() {
     let dev = ImageCertificate::from_pem(DEV_CRT).unwrap();
     assert!(dev.is_development() && !image_certificate().is_development());
-    let dev_uki = vector!("uki-dev-signer.efi");
+    let dev_uki = vector!("l1-uki-dev-signer.efi");
     assert_eq!(uki::check(dev_uki, &dev, PCR, VERSION), Ok(root_hash()));
     assert_eq!(
         uki::check(UKI, &dev, PCR, VERSION),
         Err(Refusal::UntrustedSigner(Signed::Uki))
     );
-    let sig = partition(vector!("verity-sig-dev.json"));
+    let sig = partition(vector!("l1-verity-sig-dev.json"));
     assert_eq!(verity::check(&sig, &dev, &root_hash()), Ok(()));
     let sig = partition(VERITY_SIG);
     assert_eq!(
         verity::check(&sig, &dev, &root_hash()),
         Err(Refusal::UntrustedSigner(Signed::VeritySig))
+    );
+}
+
+#[test]
+fn the_layout_is_read_from_the_signed_osrel() {
+    // The older vectors (signed by their own certificate) have no TORNGAT_LAYOUT line.
+    let old_cert = ImageCertificate::from_pem(vector!("image.crt")).unwrap();
+    let old_sig = vector!("verity-sig.json");
+    assert_eq!(
+        run_with(
+            &old_cert,
+            vector!("uki.efi"),
+            old_sig,
+            &Disk::good(),
+            &Names::good()
+        ),
+        Err(Refusal::OsrelNoLayout)
+    );
+    for (file, want) in [
+        (
+            &vector!("l1-uki-layout-2.efi")[..],
+            Refusal::LayoutUnsupported,
+        ),
+        // Not bare.
+        (
+            vector!("l1-uki-layout-quoted.efi"),
+            Refusal::LayoutUnsupported,
+        ),
+        (
+            vector!("l1-uki-layout-twice.efi"),
+            Refusal::OsrelLayoutTwice,
+        ),
+    ] {
+        assert_eq!(run(file, VERITY_SIG), Err(want), "{want:?}");
+        assert_eq!(
+            uki::check(file, &image_certificate(), PCR, VERSION),
+            Err(want)
+        );
+    }
+    assert_eq!(run(UKI, VERITY_SIG).map(|_| ()), Ok(()));
+}
+
+#[test]
+fn the_command_line_mode_is_the_nodes_not_the_bundles() {
+    let dev = ImageCertificate::from_pem(DEV_CRT).unwrap();
+    let release = image_certificate();
+    let (switch, switch_sig) = (
+        vector!("l1-uki-dev-test-switch.efi"),
+        vector!("l1-verity-sig-dev.json"),
+    );
+    let disk = Disk::good();
+    let on = |cert: &ImageCertificate, uki: &[u8], sig: &[u8]| {
+        run_with(cert, uki, sig, &disk, &Names::good()).map(|_| ())
+    };
+    // A development node accepts a torngat.test. switch in a development-signed bundle.
+    assert_eq!(on(&dev, switch, switch_sig), Ok(()));
+    assert_eq!(uki::check(switch, &dev, PCR, VERSION), Ok(root_hash()));
+    // A release node refuses that bundle: its signer is a development one.
+    assert_eq!(
+        on(&release, switch, switch_sig),
+        Err(Refusal::DevelopmentSigner(Signed::Uki))
+    );
+    // The same switch under the release node's own signature: the release rules refuse it.
+    assert_eq!(
+        on(&release, vector!("l1-uki-test-switch.efi"), VERITY_SIG),
+        Err(Refusal::Cmdline(CmdlineFault::TestSwitch))
+    );
+    // A development node trusts only its own development key, switch or not.
+    assert_eq!(
+        on(&dev, vector!("l1-uki-test-switch.efi"), VERITY_SIG),
+        Err(Refusal::UntrustedSigner(Signed::Uki))
+    );
+    // A development-signed bundle without a switch is still refused by a release node.
+    assert_eq!(
+        on(
+            &release,
+            vector!("l1-uki-dev-signer.efi"),
+            vector!("l1-verity-sig-dev.json")
+        ),
+        Err(Refusal::DevelopmentSigner(Signed::Uki))
+    );
+    // The development rules relax the switch only: the other rules apply.
+    assert_eq!(
+        on(
+            &dev,
+            vector!("l1-uki-dev-signer.efi"),
+            vector!("l1-verity-sig-dev.json")
+        ),
+        Ok(())
     );
 }
 
@@ -164,15 +254,6 @@ fn versions_and_names() {
     swapped.usr = format!("torngat_{VERSION}.usr-x86-64.{}.raw", verity.simple());
     swapped.verity = format!("torngat_{VERSION}.usr-x86-64-verity.{}.raw", usr.simple());
     assert_eq!(with_names(&swapped), Err(Refusal::PartitionUuidMismatch));
-    let names = Names::good();
-    let mut layout2 = names.bundle(UKI, VERITY_SIG);
-    layout2.layout = "2";
-    let disk = Disk::good();
-    let parts = disk.partitions();
-    assert_eq!(
-        check(&node(&cert, &parts), &layout2),
-        Err(Refusal::LayoutUnsupported)
-    );
 }
 
 #[test]
@@ -192,8 +273,8 @@ fn the_signature_partition_uuid_must_be_its_own() {
     // The new data or hash partition's UUID.
     assert_eq!(with(usr, &disk), Err(Refusal::VeritySigUuidNotFresh));
     assert_eq!(with(verity, &disk), Err(Refusal::VeritySigUuidNotFresh));
-    // The UUID of a partition on the disk: the booted slot's, the target's, the ESP's.
-    for i in [1, 4, 0] {
+    // The UUID of any partition on the disk.
+    for i in 0..8 {
         assert_eq!(
             with(disk.uuids[i], &disk),
             Err(Refusal::VeritySigUuidNotFresh),
@@ -203,16 +284,11 @@ fn the_signature_partition_uuid_must_be_its_own() {
 }
 
 #[test]
-fn the_disk_must_be_layout_1_with_an_empty_target() {
+fn the_disk_must_be_layout_1() {
     let cert = image_certificate();
     let on =
         |disk: &Disk| run_with(&cert, UKI, VERITY_SIG, disk, &Names::good()).map(|v| v.target());
     assert_eq!(on(&Disk::good()), Ok(Slot::B));
-    // The slot not booted from holds a version: the next update needs it emptied first.
-    assert_eq!(
-        on(&Disk::new(labels(RUNNING), labels("2025.9.0"))),
-        Err(Refusal::TargetSlotNotEmpty)
-    );
     // The booted slot is labelled with the bundle's version.
     assert_eq!(
         on(&Disk::new(labels(VERSION), empty())),
@@ -222,14 +298,10 @@ fn the_disk_must_be_layout_1_with_an_empty_target() {
     let mut d = Disk::good();
     d.uuids[2] = uuid::Uuid::from_bytes([3; 16]);
     assert_eq!(on(&d), Err(Refusal::BootedSlotNotFound));
-    // The new root hash's UUIDs are already on the disk (in the empty slot).
-    let mut d = Disk::good();
-    d.uuids[4] = root_hash().uuids().0;
-    assert_eq!(on(&d), Err(Refusal::RootHashOnDisk));
     let mut d = Disk::good();
     d.uuids[6] = d.uuids[0];
     assert_eq!(on(&d), Err(Refusal::DiskPartitionUuidTwice));
-    // Shapes that are not layout 1.
+    // Shapes that are not layout 1 (the labels of the booted slot are part of it).
     for change in [
         (|d: &mut Disk| d.sizes[0] -= 512) as fn(&mut Disk),
         |d| d.sizes[1] += 1 << 20,
@@ -240,9 +312,8 @@ fn the_disk_must_be_layout_1_with_an_empty_target() {
         |d| d.types[0] = d.types[7],
         |d| d.labels[1] = "torngat_2026.1.0_hash".into(),
         |d| d.labels[2] = "torngat_2026.1.1_verity_sig".into(),
-        |d| d.labels[4] = "torngat_x_verity".into(),
-        |d| d.labels[3] = "_Empty".into(),
         |d| d.labels[0] = "torngat_".into(),
+        |d| d.labels[1] = "_empty".into(),
     ] {
         let mut d = Disk::good();
         change(&mut d);
@@ -259,6 +330,214 @@ fn the_disk_must_be_layout_1_with_an_empty_target() {
             Err(Refusal::DiskNotLayout1)
         );
     }
+}
+
+/// `disk` with the node booted from slot B: slots swap their UUIDs.
+fn booted_from_b(mut disk: Disk) -> Disk {
+    disk.uuids.swap(1, 4);
+    disk.uuids.swap(2, 5);
+    disk
+}
+
+#[test]
+fn the_target_slot_is_empty_or_holds_one_complete_older_version() {
+    let cert = image_certificate();
+    let on = |disk: &Disk| {
+        run_with(&cert, UKI, VERITY_SIG, disk, &Names::good()).map(|v| (v.target(), v.replaces()))
+    };
+    let older = Version::parse("2025.9.0");
+    // Empty: nothing to replace.
+    assert_eq!(on(&Disk::good()), Ok((Slot::B, None)));
+    // One older version: its three labels, which the caller must replace.
+    assert_eq!(
+        on(&Disk::new(labels(RUNNING), labels("2025.9.0"))),
+        Ok((Slot::B, older))
+    );
+    // Newer than the bundle's, too: only the new and the running versions are refused.
+    assert_eq!(
+        on(&Disk::new(labels(RUNNING), labels("2027.1.0"))),
+        Ok((Slot::B, Version::parse("2027.1.0")))
+    );
+    // From slot B the target is A, the same way.
+    assert_eq!(
+        on(&booted_from_b(Disk::new(
+            labels("2025.9.0"),
+            labels(RUNNING)
+        ))),
+        Ok((Slot::A, older))
+    );
+    assert_eq!(
+        on(&booted_from_b(Disk::new(empty(), labels(RUNNING)))),
+        Ok((Slot::A, None))
+    );
+}
+
+#[test]
+fn each_target_slot_refusal() {
+    let cert = image_certificate();
+    let on = |disk: &Disk| {
+        run_with(&cert, UKI, VERITY_SIG, disk, &Names::good()).map(|v| (v.target(), v.replaces()))
+    };
+    let older = labels("2025.9.0");
+    let with_target = |change: fn(&mut Disk)| {
+        let mut d = Disk::new(labels(RUNNING), older.clone());
+        change(&mut d);
+        d
+    };
+    // Mixed or malformed labels, whichever partition and slot: the target is neither empty nor
+    // one complete version.
+    for (what, change) in [
+        (
+            "two versions",
+            (|d: &mut Disk| d.labels[4] = "torngat_2025.9.1_verity".into()) as fn(&mut Disk),
+        ),
+        ("two versions, signature", |d| {
+            d.labels[5] = "torngat_2025.8.0_verity_sig".into()
+        }),
+        ("data of another", |d| {
+            d.labels[3] = "torngat_2025.8.0".into()
+        }),
+        ("hash empty", |d| d.labels[4] = "_empty".into()),
+        ("data empty", |d| d.labels[3] = "_empty".into()),
+        ("signature empty", |d| d.labels[5] = "_empty".into()),
+        ("empty but one labelled", |d| {
+            d.labels[3] = "_empty".into();
+            d.labels[4] = "_empty".into();
+            d.labels[5] = "torngat_2025.9.0_verity_sig".into();
+        }),
+        ("not this layout's form", |d| {
+            d.labels[4] = "torngat_2025.9.0_hash".into()
+        }),
+        ("suffix on the data label", |d| {
+            d.labels[3] = "torngat_2025.9.0_x".into()
+        }),
+        ("wrong case", |d| d.labels[3] = "_Empty".into()),
+        ("no version", |d| {
+            d.labels = [
+                d.labels[0].clone(),
+                d.labels[1].clone(),
+                d.labels[2].clone(),
+                "torngat_".into(),
+                "torngat__verity".into(),
+                "torngat__verity_sig".into(),
+            ]
+        }),
+        ("not a version", |d| {
+            d.labels[3] = "torngat_x".into();
+            d.labels[4] = "torngat_x_verity".into();
+            d.labels[5] = "torngat_x_verity_sig".into();
+        }),
+        ("a version in another form", |d| {
+            d.labels[3] = "torngat_2025.09.0".into();
+            d.labels[4] = "torngat_2025.09.0_verity".into();
+            d.labels[5] = "torngat_2025.09.0_verity_sig".into();
+        }),
+    ] {
+        assert_eq!(
+            on(&with_target(change)),
+            Err(Refusal::TargetSlotLabels),
+            "{what}"
+        );
+        // The same with the node booted from B and the target A.
+        let mut d = with_target(change);
+        d.labels.rotate_left(3);
+        assert_eq!(
+            on(&booted_from_b(d)),
+            Err(Refusal::TargetSlotLabels),
+            "{what}, A"
+        );
+    }
+    // The target holds the new version, or the running one.
+    assert_eq!(
+        on(&Disk::new(labels(RUNNING), labels(VERSION))),
+        Err(Refusal::TargetSlotHoldsNewVersion)
+    );
+    assert_eq!(
+        on(&Disk::new(labels(RUNNING), labels(RUNNING))),
+        Err(Refusal::TargetSlotHoldsRunningVersion)
+    );
+    assert_eq!(
+        on(&booted_from_b(Disk::new(labels(VERSION), labels(RUNNING)))),
+        Err(Refusal::TargetSlotHoldsNewVersion)
+    );
+    // The booted slot holds the new version (whatever the target holds).
+    for target in [empty(), older.clone()] {
+        assert_eq!(
+            on(&Disk::new(labels(VERSION), target)),
+            Err(Refusal::VersionInOtherSlot)
+        );
+    }
+    // A booted slot that is not one complete version or empty is not layout 1.
+    let mut d = Disk::new(labels(RUNNING), older);
+    d.labels[1] = "torngat_2026.1.0_hash".into();
+    assert_eq!(on(&d), Err(Refusal::DiskNotLayout1));
+    // A UUID of the new root hash on any other partition of the disk, in either slot, with an
+    // empty target or a labelled one.
+    let (usr, verity) = root_hash().uuids();
+    for target in [empty(), labels("2025.9.0")] {
+        for i in [0, 3, 4, 5, 6, 7] {
+            for half in [usr, verity] {
+                let mut d = Disk::new(labels(RUNNING), target.clone());
+                d.uuids[i] = half;
+                assert_eq!(on(&d), Err(Refusal::RootHashOnDisk), "partition {i}");
+            }
+        }
+    }
+}
+
+/// `names` with the signature partition file's UUID replaced (each build has its own).
+fn names_with_sig_uuid(names: Names, uuid: uuid::Uuid) -> Names {
+    let verity_sig = names.verity_sig.replace(
+        &uuid::Uuid::from_bytes([9; 16]).simple().to_string(),
+        &uuid.simple().to_string(),
+    );
+    Names {
+        verity_sig,
+        ..names
+    }
+}
+
+#[test]
+fn three_updates_in_a_row_use_both_slots() {
+    let cert = image_certificate();
+    // Slot A runs 2026.1.0, slot B is empty: 2026.2.0 goes to B.
+    let first_disk = Disk::good();
+    let parts = first_disk.partitions();
+    let sig = partition(VERITY_SIG);
+    let names = Names::good();
+    let first = check(&node(&cert, &parts), &names.bundle(UKI, &sig)).unwrap();
+    assert_eq!((first.target(), first.replaces()), (Slot::B, None));
+
+    // As the disk is after it, and after the reboot: B holds what was written and is booted, A
+    // still holds 2026.1.0. The next release goes to A, replacing 2026.1.0.
+    let mut disk = Disk::new(labels(RUNNING), labels(VERSION));
+    (disk.uuids[4], disk.uuids[5], disk.uuids[6]) = (
+        first.usr_uuid(),
+        first.verity_uuid(),
+        first.verity_sig_uuid(),
+    );
+    let uki_v3 = vector!("l1-uki-v3.efi");
+    let sig_v3 = partition(vector!("l1-verity-sig-other-hash.json"));
+    let hash_v3 = RootHash::from_hex(
+        std::str::from_utf8(vector!("l1-other-root-hash.txt"))
+            .unwrap()
+            .trim_end(),
+    )
+    .unwrap();
+    let names_v3 = names_with_sig_uuid(
+        Names::new("2026.3.0", &hash_v3),
+        uuid::Uuid::from_bytes([10; 16]),
+    );
+    let parts = disk.partitions();
+    let mut booted_b = node(&cert, &parts);
+    booted_b.running_version = VERSION;
+    booted_b.booted_usrhash = first.usrhash();
+    // 2026.1.0 is still in A: the check accepts it as the target and says it replaces it.
+    let second = check(&booted_b, &names_v3.bundle(uki_v3, &sig_v3)).unwrap();
+    assert_eq!(second.target(), Slot::A);
+    assert_eq!(second.replaces(), Version::parse(RUNNING));
+    assert_eq!(second.version(), Version::parse("2026.3.0").unwrap());
+    assert_eq!(second.usrhash(), hash_v3);
 }
 
 #[test]

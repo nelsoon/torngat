@@ -3,22 +3,33 @@
 //! reads only the bytes and values it is given. Nothing calls this crate yet.
 //!
 //! [`check`] runs them all, in this order, and stops at the first refusal:
-//! 1. the bundle states layout 1 ([`layout::LAYOUT`]), and its version (from its file names, all
-//!    of one version) is `year.release.revision` and strictly greater than the running one
-//!    ([`version`]);
+//! 1. the bundle's version (from its file names, all of one version) is `year.release.revision`
+//!    and strictly greater than the running one ([`version`]);
 //! 2. the UKI ([`uki::check`]): one Authenticode signature by the node's own image certificate,
 //!    verified (digest of the PE as Authenticode defines it, PKCS#7 SignedData, signer certificate
 //!    equal to the trusted one, RSA signature); a PE shape in which the sections this crate reads
 //!    are read as systemd-stub reads them, for the shape the image build writes ([`pe`] rules; see
 //!    "what is not checked" below); its `.cmdline` passes
-//!    `image/check-cmdline.sh`'s release rules and names one `usrhash=`; its `.osrel` has the
-//!    bundle's `IMAGE_VERSION`; its `.pcrpkey` is the running PCR policy key;
+//!    `image/check-cmdline.sh`'s rules and names one `usrhash=` (the development rules, which
+//!    allow `torngat.test.` switches, when the node's own certificate is a development one, the
+//!    release rules otherwise: never chosen by the bundle); its `.osrel` has the bundle's
+//!    `IMAGE_VERSION` and states the layout (below); its `.pcrpkey` is the running PCR policy key;
 //! 3. the verity signature partition ([`verity::check`]): the root hash signed (PKCS#7) by the same
 //!    certificate is the UKI's `usrhash=`;
 //! 4. the partition files' UUIDs are the halves of that root hash, as the build makes them;
-//! 5. the disk is layout 1, the slot not booted from is empty, and neither this version nor this
-//!    root hash is already on the disk; the verity signature partition's UUID (from its file
-//!    name) is not another UUID of the new slot or of the disk.
+//! 5. the disk is layout 1 and the slot not booted from can take the bundle: it is empty, or holds
+//!    a complete older image (its three labels are those of one valid version that is neither the
+//!    running one nor the new one; [`Verified::replaces`] says which), and neither this version
+//!    nor this root hash is already on the disk; the verity signature partition's UUID (from its
+//!    file name) is not another UUID of the new slot or of the disk.
+//!
+//! # The layout statement
+//!
+//! The bundle states the disk layout it needs in the signed `.osrel` section of its UKI, as one
+//! line `TORNGAT_LAYOUT=1` (bare value, exactly once, like no other key); a missing line, a
+//! second one and any other value are refused, so the statement is covered by the signature and
+//! cannot be changed by whoever carries the bundle. The image build does not write this line
+//! yet (a later change to `image/`): until it does, no real image passes this check.
 //!
 //! A development-signed UKI or verity signature on a node whose certificate is not a development
 //! one is refused explicitly ([`Refusal::DevelopmentSigner`]), before the signer is compared with
@@ -46,7 +57,8 @@
 //!   pass these bytes and names; write exactly those files, under those names, after [`check`]
 //!   passed, and nothing that was not checked. The GPT description is read right before the
 //!   check, and the write must go to the slot [`Verified::target`] names (sysupdate chooses by
-//!   itself: confirm it chose that one).
+//!   itself: confirm it chose that one). When [`Verified::replaces`] is a version, the target
+//!   still holds that image: remove that version's boot file before writing the slot.
 //! - **What is not checked here:** the contents of the `usr` and `usr-verity` partition files
 //!   (run `veritysetup verify` on the written slot against [`Verified::usrhash`] before the boot
 //!   entry is written); that the firmware's `db` trusts the signer (§31.1 of the design: check
@@ -152,7 +164,7 @@ pub enum Refusal {
     #[error("the bundle's files are not all of one version")]
     FileVersionsDiffer,
     // Layout.
-    #[error("the bundle needs a disk layout other than layout 1")]
+    #[error("the UKI's TORNGAT_LAYOUT is not a bare 1, the only layout supported")]
     LayoutUnsupported,
     #[error("the disk is not layout 1")]
     DiskNotLayout1,
@@ -160,9 +172,13 @@ pub enum Refusal {
     DiskPartitionUuidTwice,
     #[error("neither /usr slot is the one booted from")]
     BootedSlotNotFound,
-    #[error("the slot not booted from is not empty")]
-    TargetSlotNotEmpty,
-    #[error("the slot booted from already holds this version")]
+    #[error("the slot not booted from is neither empty nor one complete older version")]
+    TargetSlotLabels,
+    #[error("the slot not booted from already holds the bundle's version")]
+    TargetSlotHoldsNewVersion,
+    #[error("the slot not booted from holds the running version")]
+    TargetSlotHoldsRunningVersion,
+    #[error("the slot booted from is labelled with the bundle's version")]
     VersionInOtherSlot,
     #[error("a partition on the disk already has a UUID of this root hash")]
     RootHashOnDisk,
@@ -242,6 +258,10 @@ pub enum Refusal {
     OsrelImageVersionTwice,
     #[error("the UKI's IMAGE_VERSION is not the bundle's version")]
     OsrelVersionMismatch,
+    #[error("the UKI's .osrel has no TORNGAT_LAYOUT")]
+    OsrelNoLayout,
+    #[error("the UKI's .osrel has TORNGAT_LAYOUT twice")]
+    OsrelLayoutTwice,
     #[error("the UKI's PCR policy key is not the running one")]
     PcrKeyMismatch,
     // The verity signature partition and the partition files.
@@ -317,11 +337,10 @@ pub struct Node<'a> {
     pub disk: &'a [Partition<'a>],
 }
 
-/// The update bundle: the layout it states it needs, and the files `image/build.sh` writes (names
-/// and contents of the UKI and the signature partition; names only of the two partitions whose
-/// contents `veritysetup verify` checks once written).
+/// The update bundle: the files `image/build.sh` writes (names and contents of the UKI and the
+/// signature partition; names only of the two partitions whose contents `veritysetup verify`
+/// checks once written). The layout it needs is stated in the UKI's signed `.osrel`, not here.
 pub struct Bundle<'a> {
-    pub layout: &'a str,
     /// `torngat_V.efi`.
     pub uki_name: &'a str,
     pub uki: &'a [u8],
@@ -349,7 +368,6 @@ impl std::fmt::Debug for Node<'_> {
 impl std::fmt::Debug for Bundle<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Bundle")
-            .field("layout", &self.layout)
             .field("uki_name", &self.uki_name)
             .field("uki_len", &self.uki.len())
             .field("usr_name", &self.usr_name)
@@ -368,6 +386,7 @@ pub struct Verified {
     version: Version,
     usrhash: RootHash,
     target: Slot,
+    replaces: Option<Version>,
     usr_uuid: uuid::Uuid,
     verity_uuid: uuid::Uuid,
     verity_sig_uuid: uuid::Uuid,
@@ -387,6 +406,12 @@ impl Verified {
     /// The slot to write (the one not booted from).
     pub fn target(&self) -> Slot {
         self.target
+    }
+
+    /// The version the target slot holds, whose boot file the caller removes before writing, or
+    /// `None` when the slot is empty.
+    pub fn replaces(&self) -> Option<Version> {
+        self.replaces
     }
 
     /// The UUID of the `usr` partition to write: the first half of [`Self::usrhash`].
@@ -409,9 +434,6 @@ impl Verified {
 /// Every check, in the order of the crate documentation.
 pub fn check(node: &Node<'_>, bundle: &Bundle<'_>) -> Result<Verified, Refusal> {
     use version::PartitionKind::{Usr, UsrVerity, UsrVeritySig};
-    if bundle.layout != layout::LAYOUT {
-        return Err(Refusal::LayoutUnsupported);
-    }
     let v = version::uki_file(bundle.uki_name)?;
     let (usr_v, usr_uuid) = version::partition_file(bundle.usr_name, Usr)?;
     let (verity_v, verity_uuid) = version::partition_file(bundle.verity_name, UsrVerity)?;
@@ -420,6 +442,8 @@ pub fn check(node: &Node<'_>, bundle: &Bundle<'_>) -> Result<Verified, Refusal> 
         return Err(Refusal::FileVersionsDiffer);
     }
     let version = version::newer(v, node.running_version)?;
+    // Parsed by `newer` just above: it cannot fail here.
+    let running = Version::parse(node.running_version).ok_or(Refusal::RunningVersionMalformed)?;
     let text = version.to_string();
 
     let usrhash = uki::check(bundle.uki, node.certificate, node.pcr_public_key, &text)?;
@@ -427,7 +451,8 @@ pub fn check(node: &Node<'_>, bundle: &Bundle<'_>) -> Result<Verified, Refusal> 
     if (usr_uuid, verity_uuid) != usrhash.uuids() {
         return Err(Refusal::PartitionUuidMismatch);
     }
-    let target = layout::check(node.disk, &node.booted_usrhash, &usrhash, &text)?;
+    let (target, replaces) =
+        layout::check(node.disk, &node.booted_usrhash, &usrhash, running, version)?;
     // Nothing else on the disk or in the new slot may carry the signature partition's UUID.
     if sig_uuid == usr_uuid
         || sig_uuid == verity_uuid
@@ -439,6 +464,7 @@ pub fn check(node: &Node<'_>, bundle: &Bundle<'_>) -> Result<Verified, Refusal> 
         version,
         usrhash,
         target,
+        replaces,
         usr_uuid,
         verity_uuid,
         verity_sig_uuid: sig_uuid,

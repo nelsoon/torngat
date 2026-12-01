@@ -136,10 +136,12 @@ pub fn script_rules(mode: Mode, section: &[u8]) -> Result<(), CmdlineFault> {
     Ok(())
 }
 
-/// The update's check of a UKI's `.cmdline`: a line of at most [`MAX_CMDLINE_LEN`] bytes, the script's
-/// release rules, and exactly one `usrhash=` (in any spelling the initrd reads: `rd.usrhash=`
-/// counts too), written `usrhash=` and 64 lowercase hex digits. Returns that root hash.
-pub fn check(section: &[u8]) -> Result<RootHash, Refusal> {
+/// The update's check of a UKI's `.cmdline`: a line of at most [`MAX_CMDLINE_LEN`] bytes, the
+/// script's rules of `mode` (which [`crate::uki::check`] takes from the node's own certificate,
+/// never from the bundle), and exactly one `usrhash=` (in any spelling the initrd reads:
+/// `rd.usrhash=` counts too), written `usrhash=` and 64 lowercase hex digits. Returns that root
+/// hash.
+pub fn check(section: &[u8], mode: Mode) -> Result<RootHash, Refusal> {
     let too_large = Refusal::SectionTooLarge(crate::Section::Cmdline);
     if section.len() > MAX_CMDLINE_SIZE {
         return Err(too_large);
@@ -147,7 +149,7 @@ pub fn check(section: &[u8]) -> Result<RootHash, Refusal> {
     if line(section).map_err(Refusal::Cmdline)?.len() > MAX_CMDLINE_LEN {
         return Err(too_large);
     }
-    script_rules(Mode::Release, section).map_err(Refusal::Cmdline)?;
+    script_rules(mode, section).map_err(Refusal::Cmdline)?;
     // The script passed: words() cannot fail.
     usrhash(&words(section).map_err(Refusal::Cmdline)?)
 }
@@ -175,6 +177,11 @@ mod tests {
     const BASE: &str = "root=/dev/mapper/root systemd.gpt_auto=no systemd.import_credentials=no \
                         rd.fstab=no panic=30";
     const HASH: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    /// The release rules, as the node's update check applies them to a release node.
+    fn check(section: &[u8]) -> Result<RootHash, Refusal> {
+        super::check(section, Mode::Release)
+    }
 
     fn release(line: &str) -> Result<(), CmdlineFault> {
         script_rules(Mode::Release, line.as_bytes())
@@ -258,6 +265,27 @@ mod tests {
             check(format!("{ok} torngat.test.x").as_bytes()),
             Err(Refusal::Cmdline(CmdlineFault::TestSwitch))
         );
+    }
+
+    #[test]
+    fn the_mode_decides_the_test_switches() {
+        let ok = format!("{BASE} usrhash={HASH} torngat.test.boot-check=fail");
+        let dev = super::check(ok.as_bytes(), Mode::Development);
+        assert_eq!(dev.unwrap().to_string(), HASH);
+        assert_eq!(
+            super::check(ok.as_bytes(), Mode::Release),
+            Err(Refusal::Cmdline(CmdlineFault::TestSwitch))
+        );
+        // Development mode relaxes that one rule only.
+        for bad in [
+            format!("{BASE} usrhash={HASH} sysctl.kernel.panic=1"),
+            BASE.to_string(),
+        ] {
+            assert!(
+                super::check(bad.as_bytes(), Mode::Development).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     /// `BASE usrhash=HASH x...x` of `len` bytes.
