@@ -14,10 +14,13 @@
 //! | Booted entry counted | `/usr/lib/torngat/loader-var LoaderBootCountPath`: exit 0 yes, 1 no |
 //! | Marked good | `systemctl is-active systemd-bless-boot.service`: exit 0 yes, 3 no |
 //!
-//! Any other result of a program (exit 2, which the image's programs give when the EFI variables
-//! cannot be read, another code, a timeout, a program that does not start) means this boot's state
-//! is unknown: the last update stays what it was, or is `unknown` (`boot_unreadable`) when nothing
-//! was read yet. It is never taken as a "no", which could report `confirmed` too early.
+//! The two image programs run with `TORNGAT_EFI_STRICT=1`, which only this caller sets: they then
+//! exit 2, not 1, when the EFI variables cannot be read (systemd-boot's `LoaderInfo` missing, or
+//! the variable's file unreadable); for their other callers nothing changes. Any result but a
+//! documented yes or no (2, another code, a timeout, a program that does not start) means this
+//! boot's state is unknown: the last update stays what it was for [`UNREADABLE_LOOKS`] looks in a
+//! row, then is `unknown` (`boot_unreadable`), as it is at once when nothing was read yet. It is
+//! never taken as a "no", which could report `confirmed` too early.
 //!
 //! The disk is the one under `/dev/mapper/usr`, the device the running `/usr` is mounted from,
 //! never one found by a partition UUID: a guest's disk can carry any UUIDs and labels.
@@ -30,7 +33,7 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use torngat_api::node::{HostSlots, HostStatus, HostUpdate, SlotContents, SlotName};
@@ -46,8 +49,13 @@ const PROGRAM_TIMEOUT: Duration = Duration::from_secs(10);
 /// the cause: a failed boot check, a TPM refusal, a timeout, a power cut), so the node booted the
 /// previous one.
 pub const NOT_MARKED_GOOD: &str = "not_marked_good";
-/// Unknown: the image's programs could not say what this boot is, and nothing was read before.
+/// Unknown: the image's programs could not say what this boot is, and nothing was read before
+/// (or not for [`UNREADABLE_LOOKS`] looks in a row).
 pub const BOOT_UNREADABLE: &str = "boot_unreadable";
+/// Looks in a row without a known boot state after which the last update read is no longer
+/// shown: five minutes at one look a minute. A blip keeps it; a lasting failure does not leave a
+/// stale `trial` on show.
+pub const UNREADABLE_LOOKS: u32 = 5;
 /// Unknown: the last update contradicted the versions; it is left out.
 pub const UPDATE_INCONSISTENT: &str = "update_inconsistent";
 /// Unknown: the slots contradicted the running version; they are left out.
@@ -73,23 +81,23 @@ pub struct Facts {
 }
 
 /// What the agent remembers between looks, across sessions: the last update read with a known
-/// boot state, and the reason last warned about.
+/// boot state, how many looks in a row had none, and the reason last warned about.
 #[derive(Debug, Default)]
 pub struct Memory {
     update: Option<HostUpdate>,
+    unreadable: u32,
     warned: Option<String>,
 }
 
-/// [`Memory`], shared by the sessions of one agent.
-pub type Shared = Arc<Mutex<Memory>>;
-
-/// This host's status, or `None` on a machine that is not the host image.
-pub async fn collect(memory: &Shared) -> Option<HostStatus> {
+/// The status of the host image under `root` (`/` but in tests), or `None` on a machine that is
+/// not the host image.
+pub async fn collect(root: &Path, memory: &Mutex<Memory>) -> Option<HostStatus> {
     // sysfs, udev and /proc reads block: off the async workers.
-    let facts = tokio::task::spawn_blocking(|| facts(Path::new("/")))
+    let r = root.to_path_buf();
+    let facts = tokio::task::spawn_blocking(move || facts(&r))
         .await
         .ok()??;
-    let boot = boot().await;
+    let boot = boot(root).await;
     let mut m = memory.lock().unwrap_or_else(PoisonError::into_inner);
     Some(m.status(&facts, boot))
 }
@@ -139,20 +147,25 @@ fn unknown(reason: &str) -> HostUpdate {
 
 impl Memory {
     /// The status to report from `facts` and this boot's state (`None`: the programs could not
-    /// tell). Only a known boot state changes the last update; without one it stays what it was,
-    /// or is `unknown` ([`BOOT_UNREADABLE`]) when none was read yet. A reason is warned about once,
-    /// when it appears.
+    /// tell). Only a known boot state changes the last update; without one it stays what it was
+    /// for [`UNREADABLE_LOOKS`] looks in a row, then (or at once, when none was read yet) it is
+    /// `unknown` ([`BOOT_UNREADABLE`]) until the state is read again. A reason is warned about
+    /// once, when it appears.
     pub fn status(&mut self, facts: &Facts, boot: Option<Boot>) -> HostStatus {
         let update = match boot {
             Some(_) => {
+                self.unreadable = 0;
                 let u = last_update(facts.running, facts.slots, boot);
                 self.update = Some(u.clone());
                 u
             }
-            None => self
-                .update
-                .clone()
-                .unwrap_or_else(|| unknown(BOOT_UNREADABLE)),
+            None => {
+                self.unreadable = self.unreadable.saturating_add(1);
+                match &self.update {
+                    Some(u) if self.unreadable < UNREADABLE_LOOKS => u.clone(),
+                    _ => unknown(BOOT_UNREADABLE),
+                }
+            }
         };
         let status = checked(facts, update);
         let reason = match &status.last_update {
@@ -345,10 +358,12 @@ fn slots(root: &Path) -> Option<Slots> {
 
 /// The answer of one of the image's programs: `Some(true)` when it exits 0, `Some(false)` when it
 /// exits `no` (its documented "no"), `None` for anything else (another exit code, a signal, a
-/// timeout, a program that does not start): it could not tell.
-async fn answer(program: &str, args: &[&str], no: i32) -> Option<bool> {
+/// timeout, a program that does not start): it could not tell. `TORNGAT_EFI_STRICT=1` asks the
+/// image's `loader-var` and `trial-boot` to exit 2 when they cannot read the EFI variables.
+async fn answer(program: &Path, args: &[&str], no: i32) -> Option<bool> {
     let mut child = tokio::process::Command::new(program)
         .args(args)
+        .env("TORNGAT_EFI_STRICT", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -372,13 +387,14 @@ fn exit_answer(code: Option<i32>, no: i32) -> Option<bool> {
 }
 
 /// What this boot is, from the image's own programs; `None` when one of them could not tell.
-async fn boot() -> Option<Boot> {
-    let trial = answer("/usr/lib/torngat/trial-boot", &[], 1).await?;
-    let counted = answer("/usr/lib/torngat/loader-var", &["LoaderBootCountPath"], 1).await?;
+async fn boot(root: &Path) -> Option<Boot> {
+    let program = |name: &str| root.join("usr/lib/torngat").join(name);
+    let trial = answer(&program("trial-boot"), &[], 1).await?;
+    let counted = answer(&program("loader-var"), &["LoaderBootCountPath"], 1).await?;
     // `is-active`: 3 is "not active" (LSB); 1 and others are failures to ask.
     let blessed = trial
         && answer(
-            crate::qemu::SYSTEMCTL,
+            Path::new(crate::qemu::SYSTEMCTL),
             &["is-active", "--quiet", "systemd-bless-boot.service"],
             3,
         )
@@ -706,6 +722,44 @@ mod tests {
         // Read at last: the real state, and nothing left to warn about.
         assert_eq!(m.status(&f, Some(NORMAL)).last_update, failed);
         assert_eq!(m.warned, None);
+    }
+
+    #[test]
+    fn a_lasting_unreadable_boot_state_becomes_unknown_once() {
+        let t = node("2026.1.0", empty());
+        let f = facts(t.path()).unwrap();
+        let trial = Boot {
+            trial: true,
+            counted: true,
+            blessed: false,
+        };
+        let mut m = Memory::default();
+        let on_trial = m.status(&f, Some(trial));
+        assert_eq!(
+            on_trial.last_update,
+            HostUpdate::Trial {
+                version: "2026.1.0".into()
+            }
+        );
+        // Fewer looks than the limit: still the trial, nothing to warn about.
+        for _ in 1..UNREADABLE_LOOKS {
+            assert_eq!(m.status(&f, None), on_trial);
+            assert_eq!(m.warned, None);
+        }
+        // At the limit: unknown, warned once, and it stays so (no flapping).
+        let gone = m.status(&f, None);
+        assert_eq!(gone.last_update, unknown(BOOT_UNREADABLE));
+        assert_eq!(m.warned.as_deref(), Some(BOOT_UNREADABLE));
+        for _ in 0..3 * UNREADABLE_LOOKS {
+            assert_eq!(m.status(&f, None), gone);
+        }
+        // Read again: the real state at once, one transition back.
+        assert_eq!(m.status(&f, Some(trial)), on_trial);
+        assert_eq!(m.warned, None);
+        // And the count starts over.
+        for _ in 1..UNREADABLE_LOOKS {
+            assert_eq!(m.status(&f, None), on_trial);
+        }
     }
 
     #[test]

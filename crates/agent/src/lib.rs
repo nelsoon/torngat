@@ -706,15 +706,71 @@ impl Drop for Aborting {
     }
 }
 
-/// What the node's disks last said, kept across sessions: a disk asleep at reconnect keeps it.
-type KnownDisks = std::sync::Arc<std::sync::Mutex<Vec<torngat_api::node::Device>>>;
+/// How long the very first session of the agent waits for the host status before it registers
+/// without it (the image's programs answer in milliseconds; each may take up to 10 seconds when
+/// something is wrong). Later sessions register with the host status last reported, at once.
+const FIRST_HOST_WAIT: Duration = Duration::from_secs(5);
 
-/// What the agent keeps across its sessions.
-#[derive(Debug, Default)]
-pub struct Kept {
-    disks: KnownDisks,
-    /// The last host status read (`host::Memory`).
-    host: host::Shared,
+/// What the agent keeps across its sessions, shared with each session's refresh. Cloning shares
+/// it.
+#[derive(Debug, Clone)]
+pub struct Kept(std::sync::Arc<KeptState>);
+
+#[derive(Debug)]
+struct KeptState {
+    /// What the node's disks last said: a disk asleep at reconnect keeps it.
+    disks: std::sync::Mutex<Vec<torngat_api::node::Device>>,
+    /// What the host status reader remembers (`host::Memory`).
+    host: std::sync::Mutex<host::Memory>,
+    /// The host status last reported to a controller (`Some(None)`: reported without one);
+    /// `None` until the first report.
+    reported_host: std::sync::Mutex<Option<Option<torngat_api::node::HostStatus>>>,
+    /// Where the host status is read: `/`, or a made-up tree in tests.
+    host_root: std::path::PathBuf,
+    /// Looks the refresh finished (each: the host status, and the full inventory when due).
+    looks: std::sync::atomic::AtomicU64,
+}
+
+impl Default for Kept {
+    fn default() -> Self {
+        Self::with_host_root("/".into())
+    }
+}
+
+impl Kept {
+    /// Reads the host status under `root` instead of `/` (tests).
+    pub fn with_host_root(host_root: std::path::PathBuf) -> Self {
+        Self(std::sync::Arc::new(KeptState {
+            disks: Default::default(),
+            host: Default::default(),
+            reported_host: Default::default(),
+            host_root,
+            looks: Default::default(),
+        }))
+    }
+
+    /// How many looks the refresh finished (tests and diagnostics).
+    pub fn looks(&self) -> u64 {
+        self.0.looks.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn disks(&self) -> Vec<torngat_api::node::Device> {
+        self.0.disks.lock().map(|d| d.clone()).unwrap_or_default()
+    }
+
+    async fn host(&self) -> Option<torngat_api::node::HostStatus> {
+        host::collect(&self.0.host_root, &self.0.host).await
+    }
+
+    /// What the controller now has, after a successful `Register`.
+    fn reported(&self, status: &torngat_api::node::NodeStatus) {
+        if let Ok(mut d) = self.0.disks.lock() {
+            d.clone_from(&status.inventory.devices);
+        }
+        if let Ok(mut h) = self.0.reported_host.lock() {
+            *h = Some(status.host.clone());
+        }
+    }
 }
 
 /// Sends `now` when it differs from what the controller has (`last`), which it then becomes. A
@@ -723,7 +779,7 @@ async fn report(
     client: &mut ControlClient<Channel>,
     last: &mut torngat_api::node::NodeStatus,
     now: torngat_api::node::NodeStatus,
-    disks: &KnownDisks,
+    kept: &Kept,
 ) {
     if now == *last {
         return;
@@ -739,9 +795,7 @@ async fn report(
                 .await;
             match r {
                 Ok(_) => {
-                    if let Ok(mut d) = disks.lock() {
-                        d.clone_from(&now.inventory.devices);
-                    }
+                    kept.reported(&now);
                     *last = now;
                 }
                 Err(e) => tracing::warn!(error = %e, "cannot send the inventory"),
@@ -750,27 +804,26 @@ async fn report(
     }
 }
 
-/// Keeps the controller's copy of the node's status current: the host status
-/// (`NodeStatus::host`, which the session registers without) at once and every [`HOST_EVERY`];
-/// the inventory at once (the session registers without asking the disks, which can take a
-/// while), then every [`INVENTORY_EVERY`].
+/// Keeps the controller's copy of the node's status current, from what the session registered
+/// (`last`): the host status at once and every [`HOST_EVERY`]; the inventory at once (the session
+/// registers without asking the disks, which can take a while), then every [`INVENTORY_EVERY`].
+/// Only a status that changed is sent.
 async fn refresh_inventory(
     mut client: ControlClient<Channel>,
     mut last: torngat_api::node::NodeStatus,
-    disks: KnownDisks,
-    host_memory: host::Shared,
+    kept: Kept,
     cfg: AgentConfig,
 ) {
     let mut full_look = tokio::time::Instant::now();
     loop {
         // First, and alone: it is quick, and a full look waits for the disks.
-        let host = host::collect(&host_memory).await;
+        let host = kept.host().await;
         if host != last.host {
             let now = torngat_api::node::NodeStatus {
                 host: host.clone(),
                 ..last.clone()
             };
-            report(&mut client, &mut last, now, &disks).await;
+            report(&mut client, &mut last, now, &kept).await;
         }
         if tokio::time::Instant::now() >= full_look {
             full_look = tokio::time::Instant::now() + INVENTORY_EVERY;
@@ -779,8 +832,11 @@ async fn refresh_inventory(
             // A renewed certificate is reported within one look.
             now.held_certificate_expire_time = held_expiry(&cfg);
             now.host = host;
-            report(&mut client, &mut last, now, &disks).await;
+            report(&mut client, &mut last, now, &kept).await;
         }
+        kept.0
+            .looks
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         tokio::time::sleep(HOST_EVERY).await;
     }
 }
@@ -799,16 +855,25 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
     storage.new_session();
     let mut client = connector.connect().await?;
     let mut status = inventory::collect(env!("CARGO_PKG_VERSION"));
-    status.inventory.devices = kept.disks.lock().map(|d| d.clone()).unwrap_or_default();
+    status.inventory.devices = kept.disks();
     status.held_certificate_expire_time = held_expiry(cfg);
-    // Without the host status, which can take seconds to read (the image's programs): the
-    // refresh below sends it right after.
+    // The host status last reported, as the disks: a reconnect (a controller restarted) sends
+    // what the controller had, and the refresh sends only what changed since. The very first
+    // session reads it, for a few seconds at most, and otherwise registers without it once.
+    let reported = kept.0.reported_host.lock().ok().and_then(|h| h.clone());
+    status.host = match reported {
+        Some(host) => host,
+        None => tokio::time::timeout(FIRST_HOST_WAIT, kept.host())
+            .await
+            .unwrap_or_default(),
+    };
     client
         .register(RegisterRequest {
             api_version: API_VERSION.into(),
             node_status_json: serde_json::to_vec(&status)?,
         })
         .await?;
+    kept.reported(&status);
     // Renewed over this connection; used from the next one on.
     let _renewal = Aborting(tokio::spawn(keep_certificate_renewed(
         client.clone(),
@@ -818,8 +883,7 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
     let _inventory = Aborting(tokio::spawn(refresh_inventory(
         client.clone(),
         status,
-        kept.disks.clone(),
-        kept.host.clone(),
+        kept.clone(),
         cfg.clone(),
     )));
 
