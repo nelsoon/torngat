@@ -1302,6 +1302,16 @@ async fn a_stream_ends_when_its_certificate_expires_while_the_index_is_rebuilt()
     );
     store.shutdown().await.unwrap();
 }
+/// Confirmation timing with short windows, ticks every 100 ms.
+fn quick(confirmed_for: Duration, grace: Duration) -> Timing {
+    Timing {
+        every: Duration::from_millis(100),
+        confirmed_for,
+        grace,
+        ..Timing::default()
+    }
+}
+
 /// Enrolls and registers `name` in `store`: its certificate.
 async fn enrolled(store: &Store, ca: &torngat_pki::Ca, name: &str) -> Vec<u8> {
     let issued = ca.issue_node(&n(name)).unwrap();
@@ -1340,7 +1350,12 @@ async fn a_late_confirmation_holds_streams_without_ending_them() {
     let (_dir, store) = store().await;
     let ca = torngat_pki::Ca::generate().unwrap();
     let cert = enrolled(&store, &ca, "n1").await;
-    let faults = Arc::new(Faults::default());
+    // Short windows (the defaults are seconds), with a grace this test never reaches.
+    let timing = quick(Duration::from_millis(300), Duration::from_secs(60));
+    let faults = Arc::new(Faults {
+        timing: Some(timing),
+        ..Default::default()
+    });
     let index = NodeIndex::start_faulty(store.clone(), faults.clone());
     assert!(index.sync().await);
     let mut rx = stream(
@@ -1352,7 +1367,8 @@ async fn a_late_confirmation_holds_streams_without_ending_them() {
     );
     assert_eq!(rx.recv().await.unwrap().unwrap().instances_json.len(), 0);
     faults.late.store(true, SeqCst);
-    tokio::time::sleep(CONFIRMED_FOR + Duration::from_millis(500)).await;
+    // Three times the window: the last confirmation is past it however late the ticks run.
+    tokio::time::sleep(timing.confirmed_for * 3).await;
     assert!(matches!(index.view(&n("n1"), &cert), View::Wait));
     assert!(index.heartbeat(&n("n1"), &cert).await.is_none());
     // A change for n1 wakes its stream, which sends nothing and stays open.
@@ -1387,7 +1403,11 @@ async fn streams_end_after_the_grace_period_or_at_a_definite_loss() {
     let (_dir, store) = store().await;
     let ca = torngat_pki::Ca::generate().unwrap();
     let cert = enrolled(&store, &ca, "n1").await;
-    let faults = Arc::new(Faults::default());
+    let timing = quick(Duration::from_millis(300), Duration::from_millis(1500));
+    let faults = Arc::new(Faults {
+        timing: Some(timing),
+        ..Default::default()
+    });
     let index = NodeIndex::start_faulty(store.clone(), faults.clone());
     assert!(index.sync().await);
     let mut rx = stream(
@@ -1400,14 +1420,14 @@ async fn streams_end_after_the_grace_period_or_at_a_definite_loss() {
     rx.recv().await.unwrap().unwrap();
     faults.late.store(true, SeqCst);
     let started = std::time::Instant::now();
-    let end = tokio::time::timeout(CONFIRM_GRACE + Duration::from_secs(5), rx.recv())
+    let end = tokio::time::timeout(timing.grace + Duration::from_secs(10), rx.recv())
         .await
         .expect("ends after the grace period")
         .unwrap();
     assert_eq!(end.unwrap_err().code(), tonic::Code::Unavailable);
     // The last confirmation was at most a second (one tick) before `started`.
     assert!(
-        started.elapsed() >= CONFIRM_GRACE - CONFIRM_EVERY,
+        started.elapsed() >= timing.grace - timing.every,
         "not before the grace period: {:?}",
         started.elapsed()
     );
@@ -1568,7 +1588,20 @@ async fn a_cut_off_leader_stops_serving() {
     .expect("a leader");
     let ca = torngat_pki::Ca::generate().unwrap();
     let cert = enrolled(&leader, &ca, "n1").await;
-    let index = NodeIndex::start(leader.clone());
+    // The real quorum and apply bounds, shorter windows: 1 s to serve, 4 s of grace.
+    let timing = Timing {
+        every: Duration::from_millis(200),
+        confirmed_for: Duration::from_secs(1),
+        grace: Duration::from_secs(4),
+        ..Timing::default()
+    };
+    let index = NodeIndex::start_faulty(
+        leader.clone(),
+        Arc::new(Faults {
+            timing: Some(timing),
+            ..Default::default()
+        }),
+    );
     assert!(index.sync().await);
     assert!(matches!(
         index.heartbeat(&n("n1"), &cert).await,
@@ -1585,7 +1618,13 @@ async fn a_cut_off_leader_stops_serving() {
 
     net.isolate(leader.id());
     let cut = std::time::Instant::now();
-    tokio::time::sleep(CONFIRMED_FOR + Duration::from_secs(1)).await;
+    // When the stream ends, timed apart from the checks below.
+    let ended = tokio::spawn(async move {
+        let end = tokio::time::timeout(Duration::from_secs(30), rx.recv()).await;
+        (end, cut.elapsed())
+    });
+    // Past the window by more than a confirmation's whole bound (quorum and apply, 3 s).
+    tokio::time::sleep(timing.confirmed_for + timing.quorum + timing.apply).await;
     assert!(
         !matches!(index.view(&n("n1"), &cert), View::Ready(_)),
         "not serving"
@@ -1598,10 +1637,8 @@ async fn a_cut_off_leader_stops_serving() {
         matches!(code, tonic::Code::Internal | tonic::Code::Unavailable),
         "refused: {code:?}"
     );
-    let end = tokio::time::timeout(CONFIRM_GRACE + Duration::from_secs(5), rx.recv())
-        .await
-        .expect("the stream ends")
-        .unwrap();
+    let (end, after) = ended.await.unwrap();
+    let end = end.expect("the stream ends").unwrap();
     // At its store re-check (every 5 s), which the store refuses without a quorum, or at the
     // latest once the grace period has passed.
     let code = end.unwrap_err().code();
@@ -1609,13 +1646,229 @@ async fn a_cut_off_leader_stops_serving() {
         matches!(code, tonic::Code::Internal | tonic::Code::Unavailable),
         "{code:?}"
     );
+    // The grace, plus one confirmation's bound (it notices at the end of one), plus room for a
+    // loaded machine: far below the 30 s the stream is given, so one that does not end at the
+    // grace (or its re-check) fails.
+    let bound = timing.grace + timing.quorum + timing.apply + Duration::from_secs(5);
     assert!(
-        cut.elapsed() <= CONFIRM_GRACE + Duration::from_secs(3),
-        "within the grace period: {:?}",
-        cut.elapsed()
+        after <= bound,
+        "ended {after:?} after the cut, bound {bound:?}"
     );
     net.heal();
     for s in &stores {
         s.shutdown().await.unwrap();
     }
+}
+/// Writes to other keys, without pause, until dropped: keeps changes queued in the store's
+/// buffer and in the index's queue while a test checks its own writes.
+struct Noise(tokio::task::JoinHandle<()>);
+
+impl Noise {
+    fn start(store: &Store) -> Self {
+        let store = store.clone();
+        Self(tokio::spawn(async move {
+            // Until aborted.
+            for i in (0..16u64).cycle() {
+                let name = format!("noise{i}");
+                let _ = store
+                    .put(
+                        ikey(&name),
+                        instance(&name, Some("n5"), &[]),
+                        Precondition::None,
+                    )
+                    .await;
+            }
+        }))
+    }
+}
+
+impl Drop for Noise {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Every write answered before a sync is in the index when the sync returns, with other changes
+/// queued all the while, also when they still wait in the store's buffer (the index takes
+/// nothing from its watch while it confirms, as if it had fallen behind).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sync_holds_every_write_answered_before_it() {
+    let (_dir, store) = store().await;
+    // Nothing is taken from the watch while the index confirms: what a sync must see is still
+    // in the store's buffer then.
+    let index = NodeIndex::start_faulty(
+        store.clone(),
+        Arc::new(Faults {
+            hold_pump: true.into(),
+            ..Default::default()
+        }),
+    );
+    assert!(index.sync().await);
+    let _noise = Noise::start(&store);
+    for i in 0..300 {
+        let name = format!("a{i}");
+        store
+            .put(
+                ikey(&name),
+                instance(&name, Some("n1"), &[]),
+                Precondition::None,
+            )
+            .await
+            .unwrap();
+        assert!(index.sync().await);
+        let set = index.set_for(&n("n1")).unwrap();
+        assert_eq!(set.instances.unwrap().len(), i + 1, "write {i}");
+    }
+    drop(_noise);
+    store.shutdown().await.unwrap();
+}
+
+/// A node whose identity was removed (revoked) is refused by the very next heartbeat, answered
+/// from the index, with other changes queued all the while.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revoked_node_is_refused_by_the_next_heartbeat() {
+    let (_dir, store) = store().await;
+    let ca = torngat_pki::Ca::generate().unwrap();
+    let issued = ca.issue_node(&n("n1")).unwrap();
+    let identity =
+        serde_json::to_vec(&issued.identity(torngat_pki::KeyStorage::File).unwrap()).unwrap();
+    let ikey_ = keys::node_identity(&n("n1")).unwrap();
+    store
+        .put(
+            keys::node(&n("n1")).unwrap(),
+            node_record("n1", uid(10)),
+            Precondition::None,
+        )
+        .await
+        .unwrap();
+    // Nothing is taken from the watch while the index confirms: what a sync must see is still
+    // in the store's buffer then.
+    let index = NodeIndex::start_faulty(
+        store.clone(),
+        Arc::new(Faults {
+            hold_pump: true.into(),
+            ..Default::default()
+        }),
+    );
+    assert!(index.sync().await);
+    let _noise = Noise::start(&store);
+    for i in 0..100 {
+        store
+            .put(ikey_.clone(), identity.clone(), Precondition::None)
+            .await
+            .unwrap();
+        let (reads, _) = store.op_counts();
+        crate::service::heartbeat_check(&index, &store, &n("n1"), &issued.cert_der)
+            .await
+            .unwrap();
+        store
+            .delete(ikey_.clone(), Precondition::None)
+            .await
+            .unwrap();
+        let r = crate::service::heartbeat_check(&index, &store, &n("n1"), &issued.cert_der).await;
+        assert_eq!(
+            r.map_err(|s| s.code()),
+            Err(tonic::Code::PermissionDenied),
+            "revocation {i}"
+        );
+        assert_eq!(store.op_counts().0, reads, "answered from the index ({i})");
+    }
+    drop(_noise);
+    store.shutdown().await.unwrap();
+}
+
+/// A new stream's first set holds a write answered just before the stream was asked for, with
+/// other changes queued all the while.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_stream_holds_a_write_answered_just_before() {
+    let (_dir, store) = store().await;
+    let ca = torngat_pki::Ca::generate().unwrap();
+    let cert = enrolled(&store, &ca, "n1").await;
+    // Nothing is taken from the watch while the index confirms: what a sync must see is still
+    // in the store's buffer then.
+    let index = NodeIndex::start_faulty(
+        store.clone(),
+        Arc::new(Faults {
+            hold_pump: true.into(),
+            ..Default::default()
+        }),
+    );
+    assert!(index.sync().await);
+    let _noise = Noise::start(&store);
+    for i in 0..50 {
+        let name = format!("a{i}");
+        store
+            .put(
+                ikey(&name),
+                instance(&name, Some("n1"), &[]),
+                Precondition::None,
+            )
+            .await
+            .unwrap();
+        let mut rx = stream(
+            &index,
+            &store,
+            "n1",
+            cert.clone(),
+            crate::service::STREAM_SYNC,
+        );
+        let first = rx.recv().await.unwrap().unwrap();
+        assert_eq!(first.instances_json.len(), i + 1, "stream {i}");
+    }
+    drop(_noise);
+    store.shutdown().await.unwrap();
+}
+
+/// A change applied while the last confirmation has grown past its window (between two
+/// confirmations, with nothing announced) wakes the stream, which waits; the next confirmation
+/// that succeeds wakes it again, and it sends the change then, not at its five-second re-check.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_change_made_while_waiting_is_sent_at_the_next_confirmation() {
+    let (_dir, store) = store().await;
+    let ca = torngat_pki::Ca::generate().unwrap();
+    let cert = enrolled(&store, &ca, "n1").await;
+    // A 300 ms window, confirmations 2 s apart: the window ends between two of them.
+    let timing = Timing {
+        every: Duration::from_secs(2),
+        ..quick(Duration::from_millis(300), Duration::from_secs(60))
+    };
+    let faults = Arc::new(Faults {
+        timing: Some(timing),
+        ..Default::default()
+    });
+    let index = NodeIndex::start_faulty(store.clone(), faults);
+    assert!(index.sync().await);
+    let started = std::time::Instant::now();
+    let mut rx = stream(
+        &index,
+        &store,
+        "n1",
+        cert.clone(),
+        crate::service::STREAM_SYNC,
+    );
+    assert_eq!(rx.recv().await.unwrap().unwrap().instances_json.len(), 0);
+    tokio::time::sleep(timing.confirmed_for * 3).await;
+    assert!(matches!(index.view(&n("n1"), &cert), View::Wait));
+    store
+        .put(
+            ikey("a"),
+            instance("a", Some("n1"), &[]),
+            Precondition::None,
+        )
+        .await
+        .unwrap();
+    let set = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+        .await
+        .expect("sent")
+        .unwrap()
+        .unwrap();
+    assert_eq!(set.instances_json.len(), 1);
+    // At the next confirmation (2 s after the index was ready, at most a confirmation later),
+    // before the stream's own re-check, 5 s after it started.
+    assert!(
+        started.elapsed() < Duration::from_millis(4500),
+        "sent {:?} after the stream started",
+        started.elapsed()
+    );
+    store.shutdown().await.unwrap();
 }

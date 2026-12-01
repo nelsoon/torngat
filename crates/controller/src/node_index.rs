@@ -14,9 +14,16 @@
 //!   other than its allocations) or to an object that does not decode wakes every stream. A
 //!   change that leaves what nodes get of a network, provider network, volume type or the
 //!   settings as it was (their status, etag, update time) wakes none.
-//! - Its watch is drained into a queue of its own by a task of its own, also while it reads,
-//!   builds or waits for a confirmation, so that the store's buffer (4,096 changes per watcher)
-//!   does not run over meanwhile; that queue is bounded ([`FEED_CHANGES`], [`FEED_BYTES`]). A
+//! - [`NodeIndex::sync`] answers after a confirmation started after it was called, once the
+//!   index has applied its own queue and everything still in the store's buffer for its watch:
+//!   every write this controller answered before the call is in it (the store queues a change
+//!   for its watchers before it answers its writer, and the confirmation waits until what was
+//!   committed is applied). A stream's first set and a heartbeat answered from the index see
+//!   those writes.
+//! - Its task takes the watch's changes into a queue of its own while it reads, builds or waits
+//!   for a confirmation, so that the store's buffer (4,096 changes per watcher) does not run over
+//!   meanwhile; that queue is bounded ([`FEED_CHANGES`], [`FEED_BYTES`]), and read before the
+//!   watch, by the same task, so changes keep their order. A
 //!   watch that lagged, a queue that ran over, or a snapshot installed under the watch (all
 //!   [`StoreError::WatchLagged`]) rebuilds it all with a new read: while it is rebuilt nothing is
 //!   served, and no set is ever built from what was there before. Rebuilds that keep failing are
@@ -910,6 +917,28 @@ const FEED_CHANGES: usize = 65_536;
 /// Most bytes of values (and keys) that queue may hold.
 const FEED_BYTES: usize = 256 << 20;
 
+/// The timing of leadership confirmations: the constants above, or a test's.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Timing {
+    pub every: Duration,
+    pub quorum: Duration,
+    pub apply: Duration,
+    pub confirmed_for: Duration,
+    pub grace: Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Self {
+            every: CONFIRM_EVERY,
+            quorum: CONFIRM_QUORUM,
+            apply: CONFIRM_APPLY,
+            confirmed_for: CONFIRMED_FOR,
+            grace: CONFIRM_GRACE,
+        }
+    }
+}
+
 /// Shortest and longest wait before the task is started again after it panicked.
 const RESTART_MIN: Duration = Duration::from_secs(1);
 const RESTART_MAX: Duration = Duration::from_secs(60);
@@ -957,6 +986,7 @@ struct Shared {
     sync: mpsc::Sender<oneshot::Sender<()>>,
     store: Store,
     hooks: Hooks,
+    timing: Timing,
     /// How many times it was built.
     builds: std::sync::atomic::AtomicU64,
 }
@@ -984,8 +1014,8 @@ impl Shared {
             return Lead::Lost;
         }
         match st.confirmed.map(|t| t.elapsed()) {
-            Some(age) if age < CONFIRMED_FOR => Lead::Serving,
-            Some(age) if age < CONFIRM_GRACE => Lead::Waiting,
+            Some(age) if age < self.timing.confirmed_for => Lead::Serving,
+            Some(age) if age < self.timing.grace => Lead::Waiting,
             _ => Lead::Lost,
         }
     }
@@ -995,6 +1025,9 @@ impl Shared {
     /// the last confirmation growing old).
     fn confirmed(&self, at: Instant, outcome: Result<(), Unconfirmed>) {
         let mut st = self.write();
+        // What it was a moment ago, grown old since the last announcement included (a slow
+        // confirmation can span the end of [`CONFIRMED_FOR`] without any announcement).
+        let live = self.lead(&st);
         match &outcome {
             Ok(()) => {
                 st.confirmed = Some(at);
@@ -1005,8 +1038,9 @@ impl Shared {
             Err(_) => {}
         }
         let after = self.lead(&st);
-        let before = std::mem::replace(&mut st.announced, after);
+        let announced = std::mem::replace(&mut st.announced, after);
         drop(st);
+        let before = if announced != after { announced } else { live };
         if before != after {
             match (after, outcome) {
                 (Lead::Serving, _) => {
@@ -1118,6 +1152,7 @@ impl NodeIndex {
             nodes: Mutex::default(),
             sync,
             store,
+            timing: hooks.timing().unwrap_or_default(),
             hooks,
             builds: Default::default(),
         });
@@ -1232,80 +1267,79 @@ fn held_bytes(e: &Event) -> usize {
     e.key.as_str().len() + e.value.as_ref().map_or(0, |v| v.len())
 }
 
-/// The index's own queue of changes, filled from its watch by a task of its own, so that the
-/// watch is drained while the index reads, builds or waits for a confirmation. Bounded by
-/// [`FEED_CHANGES`] and [`FEED_BYTES`]: past them it reports a lag, as the watch would.
+/// The index's watch, and its own queue of the changes taken from the watch while the index was
+/// busy (reading, building, waiting at a test's pause, confirming), so that the store's buffer
+/// (4,096 changes per watcher) does not run over meanwhile. Both belong to the index's task
+/// alone, and are read queue first: the changes keep their order, and a drain after a
+/// confirmation takes everything the store had queued for the watch by then (the store queues a
+/// change before it answers its writer). The queue is bounded by [`FEED_CHANGES`] and
+/// [`FEED_BYTES`]: past them it reports a lag, as the watch would.
 struct Feed {
-    rx: mpsc::UnboundedReceiver<Result<Event, StoreError>>,
-    held: Arc<(
-        std::sync::atomic::AtomicUsize,
-        std::sync::atomic::AtomicUsize,
-    )>,
-    _forward: Task,
+    watch: torngat_store::Watch,
+    hooks: Hooks,
+    queue: std::collections::VecDeque<Result<Event, StoreError>>,
+    bytes: usize,
+    /// The queue ran over: what it holds is taken, then a lag.
+    over: bool,
 }
 
 impl Feed {
-    fn start(mut watch: torngat_store::Watch) -> Self {
-        use std::sync::atomic::Ordering::SeqCst;
-        let (tx, rx) = mpsc::unbounded_channel();
-        let held: Arc<(
-            std::sync::atomic::AtomicUsize,
-            std::sync::atomic::AtomicUsize,
-        )> = Arc::default();
-        let counts = held.clone();
-        let forward = tokio::spawn(async move {
-            loop {
-                let r = watch.next().await;
-                let end = r.is_err();
-                if let Ok(e) = &r {
-                    let size = held_bytes(e);
-                    let changes = counts.0.fetch_add(1, SeqCst) + 1;
-                    let bytes = counts.1.fetch_add(size, SeqCst) + size;
-                    if changes > FEED_CHANGES || bytes > FEED_BYTES {
-                        // Ends the queue: what is in it is taken, then a lag.
-                        return;
-                    }
-                }
-                if tx.send(r).is_err() || end {
-                    return;
-                }
-            }
-        });
+    fn new(watch: torngat_store::Watch, hooks: Hooks) -> Self {
         Self {
-            rx,
-            held,
-            _forward: Task(forward),
+            watch,
+            hooks,
+            queue: Default::default(),
+            bytes: 0,
+            over: false,
         }
     }
 
-    fn took(&self, r: &Result<Event, StoreError>) {
-        use std::sync::atomic::Ordering::SeqCst;
-        if let Ok(e) = r {
+    /// Runs `op`, taking the watch's changes into the queue meanwhile.
+    async fn during<F: std::future::Future>(&mut self, op: F) -> F::Output {
+        tokio::pin!(op);
+        loop {
+            let ended =
+                self.over || matches!(self.queue.back(), Some(Err(_))) || self.hooks.hold_pump();
+            tokio::select! {
+                biased;
+                out = &mut op => return out,
+                r = self.watch.next(), if !ended => self.hold(r),
+            }
+        }
+    }
+
+    fn hold(&mut self, r: Result<Event, StoreError>) {
+        if let Ok(e) = &r {
             let size = held_bytes(e);
-            self.held.0.fetch_sub(1, SeqCst);
-            self.held.1.fetch_sub(size, SeqCst);
+            if self.queue.len() >= FEED_CHANGES || self.bytes + size > FEED_BYTES {
+                self.over = true;
+                return;
+            }
+            self.bytes += size;
         }
+        self.queue.push_back(r);
     }
 
-    /// The next change if one is queued; a lag once the queue has ended (overflowed).
+    /// The next change already there: in the queue, then in the watch; a lag once the queue has
+    /// run over and is empty.
     fn try_next(&mut self) -> Option<Result<Event, StoreError>> {
-        match self.rx.try_recv() {
-            Ok(r) => {
-                self.took(&r);
-                Some(r)
+        if let Some(r) = self.queue.pop_front() {
+            if let Ok(e) = &r {
+                self.bytes -= held_bytes(e);
             }
-            Err(mpsc::error::TryRecvError::Empty) => None,
-            Err(mpsc::error::TryRecvError::Disconnected) => Some(Err(StoreError::WatchLagged)),
+            return Some(r);
         }
+        if self.over {
+            return Some(Err(StoreError::WatchLagged));
+        }
+        self.watch.try_next()
     }
 
+    /// The next change, waiting for one.
     async fn next(&mut self) -> Result<Event, StoreError> {
-        match self.rx.recv().await {
-            Some(r) => {
-                self.took(&r);
-                r
-            }
-            None => Err(StoreError::WatchLagged),
+        match self.try_next() {
+            Some(r) => r,
+            None => self.watch.next().await,
         }
     }
 }
@@ -1351,10 +1385,9 @@ async fn confirm(shared: &Shared) -> Result<(), Unconfirmed> {
     if shared.hooks.late() {
         return Err(Unconfirmed::QuorumLate);
     }
-    shared
-        .store
-        .confirm_leader_within(CONFIRM_QUORUM, CONFIRM_APPLY)
-        .await
+    shared.hooks.slow().await;
+    let t = &shared.timing;
+    shared.store.confirm_leader_within(t.quorum, t.apply).await
 }
 
 /// Runs the task, and starts it again after it panicked (waiting [`RESTART_MIN`], doubling up to
@@ -1407,10 +1440,13 @@ async fn run(
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         // Opened before the read, and drained from then on: nothing written after the read is
         // missed, and the store's buffer does not run over while the index reads and builds.
-        let mut feed = Feed::start(shared.store.watch_any(prefixes.clone()));
-        shared.hooks.at(Point::Subscribed).await;
+        let mut feed = Feed::new(
+            shared.store.watch_any(prefixes.clone()),
+            shared.hooks.clone(),
+        );
+        feed.during(shared.hooks.at(Point::Subscribed)).await;
         let read_at = Instant::now();
-        let (rows, applied) = match shared.store.read_prefixes(&prefixes).await {
+        let (rows, applied) = match feed.during(shared.store.read_prefixes(&prefixes)).await {
             Ok(r) => r,
             Err(StoreError::Closed) => return,
             Err(e) => {
@@ -1427,14 +1463,15 @@ async fn run(
         // Built away from the runtime's workers: it decodes every object.
         let logged = std::mem::take(&mut shared.write().world.logged);
         let l = layout.clone();
-        match tokio::task::spawn_blocking(move || World::build(&l, rows, logged)).await {
+        let built = tokio::task::spawn_blocking(move || World::build(&l, rows, logged));
+        match feed.during(built).await {
             Ok(world) => shared.write().world = world,
             Err(e) => {
                 tracing::error!(error = %e, "the node index could not be built");
                 return;
             }
         }
-        shared.hooks.at(Point::Read).await;
+        feed.during(shared.hooks.at(Point::Read)).await;
         match drain(&mut feed, &layout, applied, &shared) {
             Next::Go => failed_builds = 0,
             Next::Rebuild => {
@@ -1460,7 +1497,7 @@ async fn run(
         for w in waiting.drain(..) {
             let _ = w.send(());
         }
-        let mut tick = tokio::time::interval(CONFIRM_EVERY);
+        let mut tick = tokio::time::interval(shared.timing.every);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         tick.reset();
         let next = loop {
@@ -1474,7 +1511,7 @@ async fn run(
                         batch.push(w);
                     }
                     let at = Instant::now();
-                    let outcome = confirm(&shared).await;
+                    let outcome = feed.during(confirm(&shared)).await;
                     let ok = outcome.is_ok();
                     shared.confirmed(at, outcome);
                     if !ok {
@@ -1488,10 +1525,10 @@ async fn run(
                 }
                 _ = tick.tick() => {
                     let at = Instant::now();
-                    let outcome = confirm(&shared).await;
+                    let outcome = feed.during(confirm(&shared)).await;
                     shared.confirmed(at, outcome);
                 }
-                e = feed.next() => match e {
+                e = feed.next(), if !shared.hooks.hold_pump() => match e {
                     Ok(e) => apply_event(e, &layout, applied, &shared),
                     Err(StoreError::Closed) => break Next::Stop,
                     Err(e) => {
@@ -1546,6 +1583,14 @@ pub(crate) struct Faults {
     pub late: std::sync::atomic::AtomicBool,
     /// Makes the task panic once, when woken.
     pub crash: std::sync::atomic::AtomicBool,
+    /// The changes are taken from the watch only by a drain (a sync's, a build's): not while the
+    /// index is busy, nor as they come (as by an index that fell behind). They wait in the
+    /// store's buffer.
+    pub hold_pump: std::sync::atomic::AtomicBool,
+    /// Makes the next confirmation wait this long before it asks the store.
+    pub slow_once: Mutex<Option<Duration>>,
+    /// The timing of confirmations, instead of the constants.
+    pub timing: Option<Timing>,
 }
 
 #[cfg(test)]
@@ -1611,6 +1656,36 @@ impl Hooks {
             return f.late.load(std::sync::atomic::Ordering::SeqCst);
         }
         false
+    }
+
+    async fn slow(&self) {
+        #[cfg(test)]
+        if let Some(f) = &self.0 {
+            let wait = f
+                .slow_once
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some(wait) = wait {
+                tokio::time::sleep(wait).await;
+            }
+        }
+    }
+
+    fn hold_pump(&self) -> bool {
+        #[cfg(test)]
+        if let Some(f) = &self.0 {
+            return f.hold_pump.load(std::sync::atomic::Ordering::SeqCst);
+        }
+        false
+    }
+
+    fn timing(&self) -> Option<Timing> {
+        #[cfg(test)]
+        if let Some(f) = &self.0 {
+            return f.timing;
+        }
+        None
     }
 
     fn crash(&self) {

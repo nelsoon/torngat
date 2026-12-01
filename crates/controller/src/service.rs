@@ -1080,7 +1080,11 @@ mod tests {
     /// index's copy, or the store's `identity::check_enrolled`). A source check, on the code
     /// without its comments: the handlers must be exactly the RPCs of the `Control` service in
     /// `control.proto` (a new RPC fails it until it is classified here), each a recognised
-    /// `async fn` item of the service's impl whose first statements are these.
+    /// `async fn` item of the service's impl whose first statements are these. One such impl
+    /// only, and no raw string in it (comments are found outside string literals only).
+    ///
+    /// Not covered: what a handler does with `me` afterwards (that it acts for that node only),
+    /// which each handler's own tests check.
     #[test]
     fn every_control_rpc_authenticates_its_caller() {
         let proto = without_comments(include_str!("../../proto/proto/control.proto"));
@@ -1099,8 +1103,23 @@ mod tests {
         let start = src
             .find("impl Control for ControlService {")
             .expect("the service's impl");
+        // In the service's code, not in this test's own strings.
+        let code = &src[..src.find("#[cfg(test)]\nmod tests").expect("the tests")];
+        assert_eq!(
+            code.matches("impl Control for").count(),
+            1,
+            "one impl of the Control service"
+        );
         let body = &src[start..];
         let body = &body[..body.find("\n}\n").expect("its end")];
+        // A raw string (`r"`, `r#"`) could hide what looks like a comment from the check above.
+        let b: Vec<char> = body.chars().collect();
+        let raw = (1..b.len()).any(|i| {
+            b[i - 1] == 'r'
+                && (b[i] == '"' || b[i] == '#')
+                && !(i >= 2 && (b[i - 2].is_alphanumeric() || b[i - 2] == '_'))
+        });
+        assert!(!raw, "a raw string in the Control service's impl");
         // Items at the impl's indentation: an `async fn` handler, a `type`, or the closing lines
         // of a handler's signature and body. Anything else is not recognised.
         let mut handlers: Vec<(String, Vec<&str>)> = Vec::new();
