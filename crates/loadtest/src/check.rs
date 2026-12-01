@@ -127,10 +127,15 @@ impl NodeView {
                 });
             }
         }
+        // The API is read page by page while the scheduler places instances: one it still shows
+        // unplaced may already be here (placement only ever goes from no node to one).
         let expected: BTreeMap<Uuid, u64> = api
             .iter()
-            .filter(|(_, (n, _))| n.as_deref() == Some(me))
-            .map(|(u, (_, g))| (*u, *g))
+            .filter_map(|(u, (n, g))| match n.as_deref() {
+                Some(n) if n == me => Some((*u, *g)),
+                None => self.current.get(u).map(|c| (*u, *c)),
+                Some(_) => None,
+            })
             .collect();
         if expected == self.current {
             return Ok(());
@@ -263,6 +268,21 @@ mod tests {
         let mut again = vec![];
         let _ = v.compare("n1", &view, &mut again);
         assert!(again.is_empty());
+    }
+
+    #[test]
+    fn an_instance_the_api_still_shows_unplaced_may_already_be_here() {
+        let t = OffsetDateTime::now_utc();
+        let mut v = NodeView::default();
+        v.take("n1", &[inst(1, "n1", 1, t)], t, t);
+        let mut view = api(&[]);
+        view.insert(Uuid::from_u128(1), (None, 1));
+        let mut f = vec![];
+        assert!(v.compare("n1", &view, &mut f).is_ok());
+        // Unplaced and not here: nothing expected either.
+        view.insert(Uuid::from_u128(2), (None, 1));
+        assert!(v.compare("n1", &view, &mut f).is_ok());
+        assert!(f.is_empty());
     }
 
     #[test]

@@ -139,6 +139,10 @@ async fn timed<T>(
             Ok(v)
         }
         Err(s) => {
+            // An error that does not come from the controller's own answers says why here.
+            if matches!(s.code(), tonic::Code::Internal | tonic::Code::Unknown) {
+                tracing::warn!(what, code = ?s.code(), message = s.message(), "call failed");
+            }
             stats.count(&format!("{what}.err.{:?}", s.code()));
             Err(End::Rpc(what, s.code()))
         }
@@ -219,17 +223,14 @@ impl FakeNode {
         };
         let mut reported = std::collections::HashMap::new();
         let mut first = true;
-        let mut _flapping = None;
+        let mut flapping = None;
         loop {
             tokio::select! {
                 set = sets.message() => {
                     let set = match set {
                         Ok(Some(s)) => s,
                         Ok(None) => return End::Closed("assignments"),
-                        Err(s) => {
-                            stats.count(&format!("assignments.end.{:?}", s.code()));
-                            return End::Rpc("assignments", s.code());
-                        }
+                        Err(s) => return End::Rpc("assignments", s.code()),
                     };
                     stats.count("assignments.sets");
                     if first {
@@ -244,8 +245,8 @@ impl FakeNode {
                     let Some(instances) = self.take(&set) else {
                         return End::Undecodable;
                     };
-                    if let (Some(flap), None, Some(i)) = (self.flap, &_flapping, instances.first()) {
-                        _flapping = Some(flap_tasks(flap, &client, i, &self.status, &stats));
+                    if let (Some(flap), None, Some(i)) = (self.flap, &flapping, instances.first()) {
+                        flapping = Some(flap_tasks(flap, &client, i, &self.status, &stats));
                     }
                     if let Err(e) = report(&mut client, &instances, &mut reported, &stats).await {
                         return e;
@@ -260,10 +261,7 @@ impl FakeNode {
                         }
                     }
                     Ok(None) => return End::Closed("requests"),
-                    Err(s) => {
-                        stats.count(&format!("requests.end.{:?}", s.code()));
-                        return End::Rpc("requests", s.code());
-                    }
+                    Err(s) => return End::Rpc("requests", s.code()),
                 },
                 _ = self.shared.reconnect.changed() => return End::Forced,
             }

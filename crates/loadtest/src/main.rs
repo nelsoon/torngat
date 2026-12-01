@@ -409,13 +409,27 @@ async fn run(args: RunArgs) -> Res<()> {
     let mut usr2 = signal(SignalKind::user_defined2())?;
     let mut term = signal(SignalKind::terminate())?;
     let mut int = signal(SignalKind::interrupt())?;
-    // At the end of each phase, with the API.
-    let check = || async {
-        if let Some(api) = &api {
-            let project = args.project.as_deref().unwrap_or_default();
-            let settle = Duration::from_secs(args.settle_secs);
-            settle_check(api, project, &views, &stats, settle).await;
-        }
+    // Each phase is checked against the API once it has ended, in a task of its own, so that
+    // signals keep being handled meanwhile; it is reported once checked.
+    let mut checks = tokio::task::JoinSet::new();
+    let end_phase = |next: &str, checks: &mut tokio::task::JoinSet<()>| {
+        let ended = stats.rotate(next);
+        let (api, views, out) = (api.clone(), views.clone(), args.out.clone());
+        let project = args.project.clone().unwrap_or_default();
+        let settle = Duration::from_secs(args.settle_secs);
+        checks.spawn(async move {
+            let mut ended = ended;
+            if let Some(api) = api {
+                let found = Stats::default();
+                settle_check(&api, &project, &views, &found, settle).await;
+                let mut found = found.rotate("");
+                (found.start, found.secs) = (ended.start, 0.0);
+                ended.merge(&found);
+            }
+            if let Err(e) = report(&ended, &out) {
+                eprintln!("error: cannot write the report: {e}");
+            }
+        });
     };
     loop {
         tokio::select! {
@@ -424,16 +438,15 @@ async fn run(args: RunArgs) -> Res<()> {
                 reconnect_tx.send_modify(|g| *g += 1);
             }
             _ = usr2.recv() => {
-                check().await;
                 let next = std::fs::read_to_string(&args.phase_file).unwrap_or_default();
-                report(&stats.rotate(next.trim()), &args.out)?;
+                end_phase(next.trim(), &mut checks);
             }
             _ = term.recv() => break,
             _ = int.recv() => break,
         }
     }
-    check().await;
-    report(&stats.rotate(""), &args.out)?;
+    end_phase("", &mut checks);
+    while checks.join_next().await.is_some() {}
     Ok(())
 }
 

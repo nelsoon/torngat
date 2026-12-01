@@ -2,7 +2,6 @@
 //! against the cluster CA, the admin token read from its file and sent as a header marked
 //! sensitive (never printed). Connections are kept open and reused.
 
-use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -177,24 +176,12 @@ impl Api {
     /// (not one view: the checks allow for that).
     pub async fn instances(&self, project: &str) -> Result<ApiView, ApiError> {
         let started = Instant::now();
-        let mut view = HashMap::new();
-        let mut token: Option<String> = None;
-        loop {
-            let mut path = format!("{}/instances?page_size=1000", project_path(project));
-            if let Some(t) = &token {
-                path.push_str(&format!("&page_token={t}"));
-            }
-            let page: Page =
-                serde_json::from_slice(&self.call("list_page", Method::GET, &path, None).await?)
-                    .map_err(local)?;
-            for i in page.items {
-                view.insert(i.metadata.uid, (i.status.node, i.metadata.generation));
-            }
-            match page.next_page_token {
-                Some(t) => token = Some(t),
-                None => break,
-            }
-        }
+        let view = self
+            .all::<Item>(project)
+            .await?
+            .into_iter()
+            .map(|i| (i.metadata.uid, (i.status.node, i.metadata.generation)))
+            .collect();
         self.stats.time("api.list_all", started.elapsed());
         Ok(view)
     }
@@ -204,21 +191,25 @@ impl Api {
         &self,
         project: &str,
     ) -> Result<Vec<serde_json::Value>, ApiError> {
+        self.all(project).await
+    }
+
+    /// Every instance of `project`, page by page, decoded as `T`.
+    async fn all<T: serde::de::DeserializeOwned>(&self, project: &str) -> Result<Vec<T>, ApiError> {
         let mut out = Vec::new();
+        let first = format!("{}/instances?page_size=1000", project_path(project));
         let mut token: Option<String> = None;
         loop {
-            let mut path = format!("{}/instances?page_size=1000", project_path(project));
-            if let Some(t) = &token {
-                path.push_str(&format!("&page_token={t}"));
-            }
-            let mut page: serde_json::Value =
+            let path = match &token {
+                Some(t) => format!("{first}&page_token={t}"),
+                None => first.clone(),
+            };
+            let page: Page<T> =
                 serde_json::from_slice(&self.call("list_page", Method::GET, &path, None).await?)
                     .map_err(local)?;
-            if let Some(items) = page["items"].as_array_mut() {
-                out.append(items);
-            }
-            match page["next_page_token"].as_str() {
-                Some(t) => token = Some(t.to_owned()),
+            out.extend(page.items);
+            match page.next_page_token {
+                Some(t) => token = Some(t),
                 None => return Ok(out),
             }
         }
@@ -232,8 +223,8 @@ pub fn project_path(project: &str) -> String {
 }
 
 #[derive(Deserialize)]
-struct Page {
-    items: Vec<Item>,
+struct Page<T> {
+    items: Vec<T>,
     next_page_token: Option<String>,
 }
 

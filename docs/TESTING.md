@@ -38,9 +38,10 @@ open-file limit (`ulimit -n 65536`) on both sides: each fake node holds one conn
 
 Signals to `run` mark what happens: `SIGUSR2` ends a phase (the next one is named by the content
 of `--phase-file`), `SIGUSR1` makes every node end its session and reconnect at once,
-`SIGINT`/`SIGTERM` end the run. At the end of each phase every node's latest set is compared with
-the API's list of instances (for `--settle-secs`, 60 by default), then the phase is printed and
-appended to `--out` as a JSON line; `torngat-loadtest merge a.jsonl b.jsonl` adds up the reports of
+`SIGINT`/`SIGTERM` end the run. Once a phase has ended, every node's latest set is compared with
+the API's list of instances (in a task of its own, so that signals are still handled; for up to
+`--settle-secs`, 60 by default, and until the scheduler has placed every instance), then the phase
+is printed and appended to `--out` as a JSON line; `torngat-loadtest merge a.jsonl b.jsonl` adds up the reports of
 several generators by phase.
 
 What it reports, per phase: latency (count, median, 99th and 99.9th percentiles, maximum) of
@@ -55,7 +56,12 @@ instance whose status names another node, the same uid twice or an older generat
 node had; a node never gets an instance the API places on another node; a set never leaves out
 an instance the API still places on its node; and once the system has settled, each node's
 latest set is the API's. The first three hold in any history; the last two rely on what the
-tool's scenarios do (instances placed once and never moved, uids never reused).
+tool's scenarios do (instances placed once and never moved, uids never reused). The API is read
+page by page, not as one view: an instance it still shows unplaced is not held against a node
+that already has it.
+
+`run --tcp-nodelay` is an experiment: the nodes dial with the same TLS but set `TCP_NODELAY` on
+their side, which the agent's connector does not.
 
 The controller's side is read from its debug log
 (`RUST_LOG=...,torngat_controller::node_index=debug,torngat_store::sm=debug`): `node index
