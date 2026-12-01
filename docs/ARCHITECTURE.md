@@ -41,6 +41,12 @@ Improvement Proposals ([AIP](https://google.aip.dev)). Mutations that take time 
 - Desired state and durable status go through Raft (3 or 5 voters; 1 on a single node). Liveness
   and metrics are soft state kept in memory.
 - Controllers use the same resource API as external clients, never the store directly.
+- Each agent holds a stream of what is assigned to its node (instances, storage, images,
+  networks). The controller builds these sets from a per-node index kept in memory: one watch on
+  its store, read in full at start and again whenever the watch lagged or a snapshot was
+  installed. A change wakes only the streams of the nodes it touches, and a set is sent only
+  when it differs. Heartbeats are answered from the same index, and reports that change nothing
+  (`Register`, `ReportInstance`) write nothing, so a reconnecting agent costs no Raft writes.
 - Storage, network and device drivers talk to the agent over versioned gRPC contracts, so drivers
   can live outside this repository.
 
