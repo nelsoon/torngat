@@ -209,7 +209,7 @@ check(sum(k == "ATTACH_HOST_IMAGE" for _, k, _ in walk(w)) == 1, "ATTACH_HOST_IM
 # removed or changed (a step after signing, a shell: or start-up variable such as SHELLOPTS,
 # BASH_ENV or LD_PRELOAD, services, another upload path or run id) is a difference.
 CHECKOUT = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
-UPLOAD = "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02"
+UPLOAD = "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9"
 TOOLCHAIN = "dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc"
 ATTEST = "actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6"
 # The files publish.sh attaches (not the host image while ATTACH_HOST_IMAGE is no), one per line.
