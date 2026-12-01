@@ -13,9 +13,11 @@ The TPM, by itself, if all of this holds:
 - nothing was added to the command line, nor credentials or extensions (PCR 12, 13);
 - no root was opened yet (PCR 15).
 
-Otherwise the console asks for the recovery key. When you did not expect that, find out why before you
-type it: the system asking may have been started with a command line or files on the boot partition
-that someone else put there, and could keep the key.
+Otherwise the console asks for the recovery key. While a new version of the host is being tried, it does
+not ask: the node restarts into the previous version instead ([changes](changes.md#two-copies-of-the-operating-system)).
+When you did not expect the prompt, find out why before you type the key: the system asking may have
+been started with a command line or files on the boot partition that someone else put there, and could
+keep the key.
 
 ## What it protects
 
@@ -61,9 +63,10 @@ its key is a file on the boot partition, `torngat/root.key`:
 - It must be accepted: `torngatd init --tpm optional --allow-unsealed-root` (first node), or on a cluster that
   allows nodes without a TPM, `torngatd join --tpm off --allow-unsealed-root`. The node shows the
   trait `disk-not-protected` in the API.
-- The file is the **only** key and there is no recovery key. Back it up; without it the node's data is gone. To
-  read it, mount the boot partition (the first one on the disk).
+- The file is the **only** key and there is no recovery key. Back it up; without it the node's data is gone. On
+  the node it is `/efi/torngat/root.key`.
 - Adding or turning on a TPM later locks the node. Turn it off again, or reinstall to use it.
 - `torngat-enroll-secure-boot` is still useful, but `torngat-seal-root` refuses.
 
-A node that was sealed never falls back to this: with its TPM off or broken it asks for the recovery key.
+A node that was sealed never falls back to this: with its TPM off or broken it asks for the recovery key (while
+a new version is being tried, it restarts into the previous one instead: [changes](changes.md#two-copies-of-the-operating-system)).

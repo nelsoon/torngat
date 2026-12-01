@@ -53,8 +53,9 @@ qemu_args=(-machine i8042=off -device qemu-xhci -device usb-kbd -qmp "unix:$work
 export NO_TPM=1
 start keyboard "$work/ours.fd"
 expect_up "USB keyboard machine"
-guest 'set -e; dev=$(cryptsetup status root | sed -n "s/ *device: *//p"); mount -o ro /dev/disk/by-partlabel/esp /mnt 2>/dev/null || mount -o ro "$(blkid -t TYPE=vfat -o device | head -1)" /mnt
-  echo -n usbkeyboard >/root/new; cryptsetup luksAddKey --pbkdf pbkdf2 --key-file /mnt/torngat/root.key "$dev" /root/new' || fail "adding a passphrase"
+# The ESP is on /efi (mounted read-write when used: a second, read-only mount of it is refused).
+guest 'set -e; dev=$(cryptsetup status root | sed -n "s/ *device: *//p")
+  echo -n usbkeyboard >/root/new; cryptsetup luksAddKey --pbkdf pbkdf2 --key-file /efi/torngat/root.key "$dev" /root/new' || fail "adding a passphrase"
 shut_down
 esp=$(/usr/sbin/sfdisk -J "$work/keyboard/disk.raw" | jq '.partitiontable.partitions[0].start * 512')
 mdel -i "$work/keyboard/disk.raw@@$esp" ::/torngat/root.key

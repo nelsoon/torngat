@@ -29,6 +29,10 @@ ReadWritePaths=-/etc/lvm/backup -/etc/lvm/archive
 # ZFS, if the image has it: the sandbox below cannot load modules. Nothing is imported by this.
 ExecStartPre=+-/usr/sbin/modprobe -q zfs
 ProtectHome=yes
+# The boot partition (on /efi when used) holds the boot loader, the UKIs and, on a node without a TPM,
+# the root's key: torngatd needs none of it. (An update of the host writes there through a command an
+# administrator runs, not from this service.)
+InaccessiblePaths=-/efi -/boot
 PrivateTmp=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes

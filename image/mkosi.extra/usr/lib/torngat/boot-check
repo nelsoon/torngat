@@ -1,0 +1,50 @@
+#!/bin/bash
+# Whether the node came up healthy (torngat-boot-check.service). In a trial boot, the image being tried
+# is marked good only once this passed; if it fails or does not pass in time, the node reboots into the
+# previous image.
+set -uo pipefail
+say() { echo "torngat-boot-check: $*"; }
+
+# Can only get worse: checked once.
+case $(cat /run/torngat/root-unlock 2>/dev/null) in
+  tpm) ;;
+  # A machine without a TPM: the key on its boot partition (make-root).
+  key-file) ;;
+  *) say "the root was not unlocked by the TPM"; exit 1 ;;
+esac
+
+# What is not healthy yet, if anything (one line).
+waiting_for() {
+  [ -e /usr/lib/extension-release.d/extension-release.torngat-platform ] ||
+    { echo "the platform extension to be merged"; return; }
+  local u
+  for u in systemd-networkd openvswitch-switch ovsdb-server ovs-vswitchd; do
+    systemctl -q is-active "$u.service" || { echo "$u to be active"; return; }
+  done
+  # A node that is set up (torngatd's own condition).
+  if [ -e /var/lib/torngat/node.json ]; then
+    systemctl -q is-active torngatd.service || { echo "torngatd to be active"; return; }
+    # Next (#87): /run/torngat/ready, which torngatd will write once it registered with its
+    # controller. Further conditions on a node that is set up go here too.
+  fi
+}
+
+# Everything must hold for 30 seconds in a row, torngatd without restarting: it is a simple service,
+# active as soon as it started, even if it fails right after.
+since= run= last=
+while :; do
+  what=$(waiting_for)
+  now=$(cut -d. -f1 /proc/uptime)
+  id=$(systemctl show -P InvocationID torngatd.service)
+  if [ -n "$what" ]; then
+    [ "$what" = "$last" ] || say "waiting for $what"
+    since=
+  elif [ -z "$since" ] || [ "$id" != "$run" ]; then
+    since=$now run=$id
+  elif ((now - since >= 30)); then
+    say "healthy"
+    exit 0
+  fi
+  last=$what
+  sleep 5
+done

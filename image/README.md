@@ -1,14 +1,48 @@
 # Host image
 
 Every Torngat node runs the same immutable host image, built with [mkosi](https://github.com/systemd/mkosi)
-from Debian 13 packages:
+from Debian 13 packages. Its disk has **layout 1**:
 
-| Partition | Contents |
-|---|---|
-| ESP | systemd-boot and a signed unified kernel image (UKI): kernel, initrd and command line |
-| `usr` (erofs, read-only) | the operating system, verified block by block by dm-verity |
-| `usr-verity`, `usr-verity-sig` | the verity hash tree and its signed root hash |
-| `root` (LUKS2 + ext4, writable) | `/etc` and `/var`: node identity, state, installed extensions. Not in the image: the initrd creates it at first boot, on the rest of the disk, from a template in `/usr`. |
+| Partition | Size | Contents |
+|---|---|---|
+| ESP | 512 MiB | systemd-boot and signed unified kernel images (UKI): kernel, initrd and command line |
+| `usr` slot A (erofs, read-only) | 3 GiB | the operating system, verified block by block by dm-verity; labelled `torngat_<version>` |
+| `usr-verity`, `usr-verity-sig` of slot A | 256 MiB, 16 KiB | the verity hash tree and its signed root hash |
+| `usr`, `usr-verity`, `usr-verity-sig` of slot B | the same | empty (labelled `_empty`): where an update writes the next version |
+| `root` (LUKS2 + ext4, writable) | the rest | `/etc` and `/var`: node identity, state, installed extensions. Not in the image: the initrd creates it at first boot, on the rest of the disk, from a template in `/usr`. |
+
+Each UKI finds its own `/usr` slot: the `usrhash=` on its signed command line is the slot's verity
+root hash, whose two halves are the UUIDs of the slot's data and hash partitions. The slots have fixed
+sizes, which an installed node cannot change: `build.sh` stops when `/usr` fills more than 75% of
+one. Nodes installed from an image with one `/usr` slot (before this layout) must be reinstalled.
+
+Layout 1, exactly (`build.sh` checks it on every build): a GPT with, in this order, the ESP (512 MiB),
+then slot A (`usr` 3 GiB, `usr-verity` 256 MiB, `usr-verity-sig` 16 KiB, labelled `torngat_<version>`,
+`torngat_<version>_verity`, `torngat_<version>_verity_sig`), then slot B (the same three types and
+sizes; `_empty` while empty, then the labels of the version written there), then the root, made at
+first boot. Seven partitions in the image, eight on a node. A UKI of layout 1 on a disk of the older
+layout (one slot) finds no partitions with the UUIDs its `usrhash=` names: it waits for them (90
+seconds), then stops in emergency mode, or reboots into the previous image in a trial boot, without
+having mounted the root (expected from the boot order; not tested). Rules for the host updater (from
+the next part of the host update on): it refuses a disk that is not layout 1, and refuses to install a
+version whose root hash is already in the other slot (the partition UUIDs would be the same twice).
+
+The ESP is mounted on `/efi` when something uses it (`torngat-esp-generator`; systemd's own is off
+with `systemd.gpt_auto=no`), `nosuid,nodev,noexec`, readable by root only. systemd-boot itself is
+never updated from `/usr` (`systemd-boot-update.service` is removed from `/usr` and masked): the boot
+loader has one copy, not two like `/usr`, so a new one that fails could not fall back. What writes to
+the ESP at boot: systemd-boot renames a UKI with a boot counter, `systemd-boot-random-seed.service`
+refreshes `loader/random-seed`, and `systemd-bless-boot` renames a UKI it marks good. Instances and
+`torngatd` cannot reach it by its path (`/efi` is inaccessible in their units); `torngatd` runs as
+root, though, and could still open the partition's device. It is unmounted again after 2 minutes
+unused. The generator takes the UUID only from a volatile variable (`loader-var`), and before each
+mount `torngat-esp-check` refuses it when more than one partition has that UUID (a copy of the image
+attached since the boot, such as an installation stick).
+
+The systemd-sysupdate timers are removed from `/usr` and masked (`check-usr.sh` refuses a `/usr` with
+them or with `systemd-boot-update.service`): `_empty` is systemd-sysupdate's own convention, so a
+definition in `/etc/sysupdate.d` would otherwise install into slot B and reboot by itself. The
+`systemd-sysupdate` program stays, for host updates.
 
 The platform itself (`torngatd` and its systemd units) is not part of `/usr`. It ships as the
 **`torngat-platform` system extension**: a separate signed erofs image in
@@ -31,7 +65,26 @@ sudo image/build.sh --dev --torngatd target/release/torngatd --authorized-keys ~
 
 This is a lab image (`--dev`, with development keys it creates); a release build, without `--dev`,
 needs the release keys (see [Signing keys](#signing-keys)). It writes
-`image/out/torngat_<version>.raw` (the disk image) and `image/out/torngat-platform_<version>.raw` (the extension, also preinstalled in the image).
+`image/out/torngat_<version>.raw` (the disk image) and `image/out/torngat-platform_<version>.raw` (the extension, also preinstalled in the image),
+and what an update of the host installs: the UKI, `torngat_<version>.efi`, and the three partitions of
+`/usr` slot A, `torngat_<version>.<type>.<partition UUID, 32 hex digits>.raw` (types `usr-x86-64`,
+`usr-x86-64-verity`, `usr-x86-64-verity-sig`). `build.sh` checks that these are the image's own,
+the layout above, the 75% limit, the UKI's command line (`check-cmdline.sh`: `root=`, `panic=30`,
+nothing found by type, no later value overriding these, no `sysctl.` option, no `torngat.test.`
+switch in a release build; only words of printable ASCII one space apart, as mkosi and ukify write
+them, then at most a newline and the one NUL at the end: no tab, other whitespace, control byte or
+byte from 0x7F up, which the kernel, systemd and the check would split differently; no quote,
+backslash or `--`, which would make the kernel or systemd read it otherwise; a fixed list of options,
+not an allowlist: the others, such as `usrhash=`, `mount.usr=`, `init=`, rely on the command line
+being built from `mkosi.conf`, signed in the UKI and measured), and `check-usr.sh`: the runtime
+watchdog in `/usr` and in the initrd with its drivers (not empty files), and no unit in `/usr` that
+would update the boot loader or install into the empty slot by itself. The initrd is read by
+`extract-initrd.py`, which accepts only what mkosi and ukify make now: zstd-compressed cpio archives
+in the `newc` format, one after the other, with only zeros between them. An initrd with an
+uncompressed archive (or one compressed otherwise) is refused at build time. Images built without
+ZFS have two zstd-compressed archives and pass; a `--zfs` build has not been through this check yet,
+and would be refused at build time if its initrd ends with an uncompressed archive.
+The disk image is about 7 GiB with its empty slot (a sparse file: it takes less space on disk).
 `--zfs` adds ZFS (see [storage](../docs/admin/storage.md)); it also needs xz-utils and more time.
 `--dev` adds root autologin on the console: never use it outside a lab.
 
@@ -120,7 +173,8 @@ banner and login message are `mkosi.extra/etc/{issue,issue.net,motd}`.
 image/boot.sh image/out/torngat_<version>.raw
 ```
 
-UEFI, a software TPM with an endorsement certificate, nested KVM and SSH on `localhost:2222`.
+UEFI, a software TPM with an endorsement certificate, nested KVM and SSH on `localhost:2222`. The
+copy of the image is grown to `DISK_SIZE` (default 16G).
 
 With `SECURE_BOOT_VARS=FILE` the firmware enforces Secure Boot with the keys in that variable store
 (`virt-fw-vars`, Debian package `python3-virt-firmware`, makes one; see `test/secure-boot.sh`).
@@ -160,7 +214,8 @@ torngat-seal-root            # shows the recovery key, once: store it away from 
 The TPM unlocks the disk only with Secure Boot in this state (PCR 7), in the initrd of a UKI whose
 policy we signed (PCR 11), with nothing added to its command line or extensions (PCR 12 and 13) and before any root was
 opened (PCR 15). `torngatd init` and `join` refuse a root that is not sealed. When the TPM refuses
-(changed Secure Boot keys, a `dbx` update, a new TPM), the recovery key is asked for on the console;
+(changed Secure Boot keys, a `dbx` update, a new TPM), the recovery key is asked for on the console
+(except in a trial boot, which reboots into the previous image instead: see [below](#trial-boots-and-fallback));
 then run `torngat-seal-root --reseal`. It accepts the firmware as it is, so find out first why the TPM
 refused, and be careful with a recovery key prompt that you did not expect.
 
@@ -239,6 +294,70 @@ put back. Do not copy files into `/var/lib/extensions` by hand: `systemd-sysext`
 refuses the whole merge when any one image there is bad, which would leave the node without the
 platform until the file is removed.
 
+## Trial boots and fallback
+
+An update installs its UKI with a boot counter of one try, `torngat_<version>+1.efi`. systemd-boot
+boots the newest entry and counts the try (`+0-1`); the next boot starts the previous entry unless
+this one was marked good by then. systemd-boot sets `LoaderBootCountPath` (volatile) to the new name
+at each boot of a counted entry, also of one with no tries left (`+0-1` becomes `+0-2`, when it is
+the only entry or chosen in the menu). `/usr/lib/torngat/trial-boot` decides: a trial boot is a
+volatile variable naming a counted UKI under `\EFI\Linux\` that had a try left (`+L-D` with L > 0, or
+`+0-1`). Anything else is a normal boot. Whoever can write the ESP (with the disk, or as root) can
+rename the counters and so choose which of the signed images on it boots. In a trial boot:
+
+- The initrd never asks for the recovery key (`unlock-root` passes `headless=1`): a root the TPM
+  does not unlock, like any failure that would stop in emergency mode (`make-root`, the barrier,
+  `/usr`), reboots instead (`emergency.service.d/10-torngat.conf`, `trial-boot-failed`).
+  Outside a trial boot this is unchanged: the recovery key is asked for, and emergency mode stays.
+- `torngat-boot-check.service` (in `/usr`, required by `boot-complete.target`, which only a trial boot
+  starts) waits until the root was unlocked by the TPM (or, on a machine without one, by its key
+  file), the platform extension is merged, systemd-networkd and Open vSwitch are active, and on a
+  node that is set up `torngatd` too, all for 30 seconds in a row without `torngatd` restarting. Then
+  `systemd-bless-boot` marks the entry good (it loses its counter). A failure of the check, or 15
+  minutes of it without success, reboots; a shutdown or reboot asked for meanwhile stays what it was.
+  If marking it good fails (the ESP cannot be written), the console and the journal say so
+  (`torngat-bless-failed.service`, only when `systemd-bless-boot` ran: not after a failed or late
+  check) and the node keeps running the new image, which a later reboot leaves for the previous one:
+  a healthy node is not restarted for it. (Booting an entry with no tries left still starts the
+  check, which fails, so the entry is not marked good; nothing reboots.)
+- The waits are bounded (`torngat-trial-generator`, trial boots only): the initrd must reach
+  `initrd.target` within 15 minutes of the initrd's start, and the system `boot-complete.target` (the
+  check passed) within 20 minutes of the system's start (after the switch from the initrd), or the
+  node reboots (`JobTimeoutSec=`, `JobTimeoutAction=`: each job is queued when its service manager
+  starts, and its time counts from then, also while it waits for others, such as
+  `multi-user.target`). Between `initrd.target` and the system's start (the switch to the root)
+  the trial bounds do not apply: neither a hung job nor anything else there is bounded. Only a
+  service manager that stops running is caught, by the hardware watchdog on a machine with one; any
+  other hang there needs a power cycle. The bounds can also send a good image
+  back: a root file system check (in the initrd) longer than 15 minutes, or a machine whose start
+  takes longer than 20 minutes (many disks, a slow network). Outside a trial boot every wait stays as
+  it is (forever for the root's device and its creation, and the recovery key prompt).
+- A kernel panic reboots after 30 seconds (`panic=30`), and so does a hung kernel or service manager
+  on a machine with a hardware watchdog (`RuntimeWatchdogSec=1min`, in the initrd too, which has the
+  watchdog drivers; `check-usr.sh` checks both on every build). This is not tested with a watchdog
+  device. A power cut during the trial also falls back. A hang without a watchdog (or in the firmware
+  or boot loader) needs a power cycle.
+- In a trial boot, a root that its TPM (or key file) does not unlock is reported on the console
+  (`torngat: trial boot: the root was not unlocked (by tpm)`) before the reboot.
+
+Development images (`--dev`) also have
+`/usr/lib/systemd/system/torngat-boot-check.service.d/50-dev-test.conf` (written by `build.sh`): with
+`torngat.test.boot-check=fail` on the signed command line, the boot check fails. A release build
+stops if any file in its `/usr` holds that string (`check-usr.sh`).
+
+Do not run `bootctl install` or `bootctl update` on a node. `update` replaces the boot loader on the
+ESP with the one in `/usr` when that one is newer (`systemd-bootx64.efi.signed`, which the build signs
+with the image key); with the same version, as in a fresh image, it changes nothing. The boot loader
+has no second copy: one that fails to start cannot fall back.
+
+`CERT=FILE SSH_KEY=KEY KEYS=DIR image/test/trial-boot.sh IMAGE` (a `--dev` image, same environment
+as `test/sealed-root.sh`) tests this: the layout; a new UKI marked good on a sealed node before and
+after it is set up; the fallback after a TPM refusal (no prompt), a failed boot check, a power-off and
+a power cut; a failed mark-good; waits forever in the system and in the initrd; an entry with no tries
+left that asks for the recovery key as a normal boot; on a machine without a TPM, a UKI marked good
+and a failed check that falls back; and, with two disks, that `/efi` is the boot partition booted
+from, and that a copy of the image attached later keeps it from being mounted. About 90 minutes.
+
 ## Extension trust
 
 `systemd-sysext` alone merges an extension whose dm-verity root hash is signed by any key the kernel
@@ -263,7 +382,13 @@ it differently makes every extension refused, so run `test/extensions.sh` when t
 configuration extensions (`systemd-confext.service`) and `systemd-sysext`'s service socket are masked
 in the image, and in the initrd every `systemd-sysext*` and `systemd-confext*` unit is masked too
 and the two programs are removed (`build.sh` checks both with `tools/check-initrd`, in mkosi's
-initrd, the first archive of the UKI's initrd section; it reads no other, and the later ones are expected to hold only kernel modules and firmware), so extensions
+initrd, the first archive of the UKI's initrd section, and then in all its archives as one, which
+`extract-initrd.py` writes, refusing any path under a link: a later archive can neither replace a mask
+nor add a `systemd-sysext*` or `systemd-confext*` unit under a `systemd/system/` directory, nor the two
+programs under `bin` or `sbin`). `check-initrd` knows these names and paths only: a later archive could
+still bring code that merges extensions under another name (a program, a unit or drop-in, a
+generator), which nothing here refuses; the later archives are mkosi's kernel modules and firmware,
+signed in the UKI with the rest. So extensions
 put next to the UKI on the boot partition (`<uki>.efi.extra.d/*.sysext.raw`, `*.confext.raw`, which
 the boot loader passes on to the initrd) are not merged, before the root is opened or after.
 
@@ -276,7 +401,12 @@ refuses modules signed with the image key, so an image built with `--zfs` remove
 the check always decides alone. On a machine that ran an image without ZFS before, the variable is
 still there at the first boot of a `--zfs` image: ZFS does not load on that boot
 (`modprobe zfs`: "Key was rejected by service"; the journal says "MokIgnoreDB removed"), and loads
-after one more reboot. Root can still merge anything by hand, or remove the variable: this keeps
+after one more reboot. A fallback to the previous image (see [Trial boots and
+fallback](#trial-boots-and-fallback)) does not undo what the newer image did with the variable, once
+its system reached the check: between two images both with or both without ZFS this changes nothing;
+from a newer image without ZFS back to one with ZFS, ZFS does not load for one boot (that boot
+removes the variable again); from a newer image with ZFS back to one without, the first boot after
+the fallback trusts `db`, warns and sets the variable again. Root can still merge anything by hand, or remove the variable: this keeps
 foreign extensions out of the boot and update paths, not out of root's hands.
 
 `image/test/extensions.sh IMAGE`, same environment as the [Secure Boot test](#secure-boot-test) plus
@@ -327,4 +457,6 @@ are created noDA; a lockout fails the test.
 - Secure Boot key enrollment through a BMC.
 - The image certificate as the kernel's only trust for extensions and modules (our own kernel
   build): the kernel still trusts Debian's own keys, and with `--zfs` the firmware's `db`.
-- A/B updates of the image itself (systemd-sysupdate).
+- Installing an update of the image into the other `/usr` slot, and its checks: the layout, boot
+  counting and the fallback are there, the command that writes the slot and the UKI is not.
+- The boot check does not yet wait for `torngatd` to have registered with its controller.

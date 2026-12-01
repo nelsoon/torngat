@@ -1,12 +1,31 @@
 #!/bin/bash
 # Unlocks the root, and asks for the recovery key on the console if that fails.
+#
+# Except in a trial boot (an image being tried after an update: /usr/lib/torngat/trial-boot): then
+# nothing is asked, a failure says so on the console ("the root was not unlocked") and reboots
+# (emergency.service.d/10-torngat.conf) into the previous image. Records how the root was opened in
+# /run/torngat/root-unlock, for torngat-boot-check.
 set -euo pipefail
+trial=
+! /usr/lib/torngat/trial-boot || trial=1
 # A machine without a TPM: make-root found the key on the boot partition.
 key=/run/torngat/root.key
 options=luks,discard
+how=key-file
 if [ ! -e "$key" ]; then
   key=-
   # The volume key is measured into PCR 15.
   options+=,tpm2-device=auto,tpm2-measure-pcr=yes
+  # Without a key file and without asking, only the TPM can open it.
+  how=tpm
+  [ -n "$trial" ] || how='tpm or recovery key'
 fi
-exec systemd-cryptsetup attach root /dev/gpt-auto-root-luks "$key" "$options"
+[ -z "$trial" ] || options+=,headless=1
+# On the console (the kernel log), so that a refusal in a trial boot is seen before it reboots.
+systemd-cryptsetup attach root /dev/gpt-auto-root-luks "$key" "$options" || {
+  rc=$?
+  [ -z "$trial" ] || echo "torngat: trial boot: the root was not unlocked (by $how)" >/dev/kmsg || true
+  exit "$rc"
+}
+mkdir -p /run/torngat
+echo "$how" >/run/torngat/root-unlock
