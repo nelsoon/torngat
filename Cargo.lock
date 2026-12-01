@@ -3385,6 +3385,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "torngat-hostupdate"
+version = "2026.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "pem",
+ "rsa",
+ "sha2 0.11.1",
+ "thiserror 2.0.21",
+ "uuid",
+]
+
+[[package]]
 name = "torngat-keys"
 version = "2026.1.0"
 dependencies = [
