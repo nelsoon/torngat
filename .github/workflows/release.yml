@@ -57,7 +57,7 @@ jobs:
           toolchain: "1.98"
           targets: x86_64-unknown-linux-musl
       - run: scripts/release/build-binaries.sh dist/binaries
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: binaries
           path: dist/binaries/
@@ -93,7 +93,7 @@ jobs:
           RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
           RELEASE_PCR_KEY: ${{ secrets.RELEASE_PCR_KEY }}
         run: scripts/release/build-image.sh --torngatd dist/binaries/torngatd --out dist/image
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: image
           path: dist/image/
