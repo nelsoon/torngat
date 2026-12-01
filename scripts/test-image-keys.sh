@@ -438,7 +438,7 @@ cmdline_check fail 'command line, no systemd.import_credentials=no: refused' rel
 cmdline_check fail 'command line, no rd.fstab=no: refused' release "${base/ rd.fstab=no/}"
 cmdline_check fail 'command line, fstab=no instead of rd.fstab=no: refused' release "${base/ rd.fstab=no/ fstab=no}"
 # The last value wins: a later one, in any spelling, overrides the one required.
-cmdline_check pass 'command line, words split by tabs and newlines' release "${base// /$'\t'}"$'\n'
+cmdline_check fail 'command line, words split by tabs and newlines: refused' release "${base// /$'\t'}"$'\n'
 cmdline_check fail 'command line, a later systemd.gpt_auto=yes: refused' release "$base systemd.gpt_auto=yes"
 cmdline_check fail 'command line, a later rd.systemd.gpt_auto=yes: refused' release "$base rd.systemd.gpt_auto=yes"
 cmdline_check fail 'command line, a later systemd.gpt-auto=yes: refused' release "$base systemd.gpt-auto=yes"
@@ -466,6 +466,23 @@ cmdline_check fail 'command line, a backslash at the end: refused' release "$bas
 cmdline_check fail 'command line, the required words after --: refused' release "root=/dev/mapper/root -- ${base/root=\/dev\/mapper\/root /}"
 cmdline_check fail 'command line, -- at the end: refused' dev "$base --"
 cmdline_check pass 'command line, words with - and -- inside them, no bare --' release "$base x--y --z"
+# Only printable ASCII words one space apart: systemd 257 does not split on \v or \f (and then ignores
+# the value it cannot read), the kernel splits on 0xA0, bash on neither or both.
+cmdline_check fail 'command line, systemd.gpt_auto=no\vx: refused' release "$base systemd.gpt_auto=no"$'\v'x
+cmdline_check fail 'command line, rd.fstab=no\fx: refused' release "$base rd.fstab=no"$'\f'x
+cmdline_check fail 'command line, systemd.import_credentials=no\vx: refused' release "$base systemd.import_credentials=no"$'\v'x
+cmdline_check fail 'command line, x\xa0panic=0: refused' release "$base x"$'\xc2\xa0'panic=0
+cmdline_check fail 'command line, x\xa0--\xa0 before the required words: refused' release \
+  "x"$'\xc2\xa0'--$'\xc2\xa0'"${base/ panic=30/} panic=30"
+cmdline_check fail 'command line, a carriage return: refused' release "$base"$'\r'
+cmdline_check fail 'command line, a DEL byte: refused' release "$base x"$'\x7f'
+cmdline_check fail 'command line, two spaces: refused' release "${base/ /  }"
+cmdline_check fail 'command line, a space first: refused' release " $base"
+cmdline_check fail 'command line, a space last: refused' release "$base "
+cmdline_check fail 'command line, sysctl.kernel.panic=0: refused' release "$base sysctl.kernel.panic=0"
+cmdline_check fail 'command line, sysctl.kernel/panic=0: refused' dev "$base sysctl.kernel/panic=0"
+cmdline_check fail 'command line, sysctl/kernel.panic=0: refused' release "$base sysctl/kernel.panic=0"
+cmdline_check pass 'command line, another sysctl.kernel. option' release "$base sysctl.kernel.panic_on_oops=1"
 # The section as build.sh passes it: a NUL only as its last byte (as the UKI has it).
 cmdline_nul() { # WANT LABEL PRINTF-FORMAT (%s is $base)
   local got=fail
@@ -478,6 +495,9 @@ cmdline_nul fail 'command line, a NUL then panic=0: refused' '%s\0panic=0'
 cmdline_nul fail 'command line, the required words after a NUL: refused' 'quiet\0%s'
 cmdline_nul fail 'command line, two NULs at the end: refused' '%s\0\0'
 cmdline_nul fail 'command line, only a NUL: refused' '\0'
+cmdline_nul pass 'command line, a newline then a NUL at the end' '%s\n\0'
+cmdline_nul fail 'command line, a NUL then a newline at the end: refused' '%s\0\n'
+cmdline_nul fail 'command line, two newlines at the end: refused' '%s\n\n'
 
 # extract-initrd.py on made-up UKI initrds: two zstd-compressed cpio archives (the second in two
 # frames), with or without zeros between them, as ukify joins them. Needs zstd and cpio.
@@ -493,7 +513,7 @@ tail -c +50001 "$x/b.cpio" | zstd -q >>"$x/b.zst"
 extract() { # WANT LABEL INITRD
   local got=fail
   rm -rf "$x/out"
-  if image/extract-initrd.py "$3" "$x/out" 'usr/lib/systemd/system.conf.d/*' \
+  if image/extract-initrd.py "$3" "$x/out" "$x/all.zst" 'usr/lib/systemd/system.conf.d/*' \
     'usr/lib/modules/*/kernel/drivers/watchdog/*' >/dev/null 2>&1 &&
     cmp -s "$x/out/usr/lib/systemd/system.conf.d/80-torngat.conf" "$x/a/usr/lib/systemd/system.conf.d/80-torngat.conf" &&
     cmp -s "$x/out/usr/lib/modules/6.12/kernel/drivers/watchdog/iTCO_wdt.ko.xz" \
@@ -533,7 +553,7 @@ sys.stdout.buffer.write(out)' "$@" | zstd -q -c
 extract_refused() { # LABEL MESSAGE INITRD
   local err got=fail
   rm -rf "$x/out"
-  err=$(image/extract-initrd.py "$3" "$x/out" 'usr/lib/systemd/system.conf.d/*' 2>&1) && got=pass
+  err=$(image/extract-initrd.py "$3" "$x/out" "$x/all.zst" 'usr/lib/systemd/system.conf.d/*' 2>&1) && got=pass
   [ "$got" = pass ] || [[ $err == *"$2"* && $err != *Traceback* ]] || got="fail with: $err"
   report fail "$got" "$1"
 }
@@ -541,7 +561,7 @@ conf=usr/lib/systemd/system.conf.d/80-torngat.conf
 newc usr:d:1: "$conf:f:1:RuntimeWatchdogSec=1min" >"$x/plain"
 rm -rf "$x/out"
 got=fail
-image/extract-initrd.py "$x/plain" "$x/out" 'usr/lib/systemd/system.conf.d/*' >/dev/null 2>&1 &&
+image/extract-initrd.py "$x/plain" "$x/out" "$x/all.zst" 'usr/lib/systemd/system.conf.d/*' >/dev/null 2>&1 &&
   [ "$(cat "$x/out/$conf")" = RuntimeWatchdogSec=1min ] && got=pass
 report pass "$got" 'initrd extract, a made-up archive as newc writes it (control)'
 newc ./usr:d:1: "./$conf:f:1:x" >"$x/dot"
@@ -558,6 +578,34 @@ newc "$conf:f:1:RuntimeWatchdogSec=1min" "$conf:f:1:RuntimeWatchdogSec=0" >"$x/t
 extract_refused 'initrd extract, a file twice in one archive: refused' 'twice' "$x/twice"
 { newc "$conf:f:1:RuntimeWatchdogSec=1min"; newc "$conf:f:1:RuntimeWatchdogSec=0"; } >"$x/twice2"
 extract_refused 'initrd extract, a file again in the next archive: refused' 'twice' "$x/twice2"
+# The kernel replaces a file with a later entry of any type.
+{ newc "$conf:f:1:RuntimeWatchdogSec=1min"; newc "$conf:l:1:/dev/null"; } >"$x/linkover"
+extract_refused 'initrd extract, a link over the file in the next archive: refused' 'twice' "$x/linkover"
+newc "$conf:f:1:RuntimeWatchdogSec=1min" "$conf:d:1:" >"$x/dirover"
+extract_refused 'initrd extract, a directory over the file: refused' 'twice' "$x/dirover"
+newc "$conf:l:1:/dev/null" "$conf:f:1:RuntimeWatchdogSec=1min" >"$x/linkfirst"
+extract_refused 'initrd extract, a link then the file: refused' 'twice' "$x/linkfirst"
+# edit OFFSET BYTE: newc's output with that byte (decimal) of the archive changed.
+edit() {
+  zstd -dcq | python3 -I -c '
+import sys
+d = bytearray(sys.stdin.buffer.read())
+d[int(sys.argv[1])] = int(sys.argv[2])
+sys.stdout.buffer.write(d)' "$@" | zstd -q -c
+}
+# The kernel reads the header's fields as hexadecimal digits only; int() also takes a space, +, 0x, _.
+# The file size's field starts at byte 54, with 00.
+for c in '54 32 a space' '54 43 +' '55 120 0x' '55 95 _'; do
+  read -r at byte what <<<"$c"
+  newc "$conf:f:1:RuntimeWatchdogSec=1min" | edit "$at" "$byte" >"$x/hex"
+  extract_refused "initrd extract, a header field with $what: refused" 'malformed cpio' "$x/hex"
+done
+newc "$conf:f:1:RuntimeWatchdogSec=1min" | edit $((110 + 3)) 0 >"$x/nulname"
+extract_refused 'initrd extract, a NUL inside a name: refused' 'NUL' "$x/nulname"
+newc "$conf:f:1:RuntimeWatchdogSec=1min" | edit $((110 + ${#conf})) 120 >"$x/nonul"
+extract_refused 'initrd extract, a name without its final NUL: refused' 'NUL' "$x/nonul"
+newc "$conf:f:1:RuntimeWatchdogSec=1min" | edit 100 48 | edit 101 48 >"$x/nameless" # name size 0
+extract_refused 'initrd extract, a name of size 0: refused' 'NUL' "$x/nameless"
 newc "$conf:f:2:" "usr/lib/other:f:2:RuntimeWatchdogSec=1min" >"$x/hardlink"
 extract_refused 'initrd extract, a hard link (no data in its entry): refused' 'hard link' "$x/hardlink"
 newc -n "$conf:f:1:RuntimeWatchdogSec=1min" >"$x/notrailer"
@@ -572,6 +620,34 @@ printf '\x28\xb5\x2f\xfd\x00\x00\x15\x00\x00\xff\xff' >"$x/badframe" # one compr
 extract_refused 'initrd extract, a frame zstd cannot decompress: refused' 'cannot decompress' "$x/badframe"
 printf '070701zz' | zstd -q -c >"$x/badheader"
 extract_refused 'initrd extract, a cpio header cut short: refused' 'cpio' "$x/badheader"
+# ALL, every archive as one, as build.sh passes it to tools/check-initrd (which reads one archive):
+# the first archive has the masks (mkosi's), a later one may not unmask a unit or bring the programs.
+masks=()
+for u in systemd-sysext.service systemd-sysext@.service systemd-sysext.socket systemd-sysext-initrd.service \
+  systemd-confext.service systemd-confext-initrd.service; do
+  masks+=("usr/lib/systemd/system/$u:l:1:/dev/null")
+done
+all_check() { # WANT LABEL MESSAGE ENTRY... (of the second archive)
+  local want=$1 label=$2 msg=$3 err got=fail
+  shift 3
+  { newc "${masks[@]}" "$conf:f:1:RuntimeWatchdogSec=1min"; newc "$@"; } >"$x/two"
+  rm -rf "$x/out"
+  err=$(image/extract-initrd.py "$x/two" "$x/out" "$x/all.zst" 'usr/lib/systemd/system.conf.d/*' 2>&1 &&
+    image/tools/check-initrd "$x/all.zst" 2>&1) && got=pass
+  [ "$got" = pass ] || [[ $err == *"$msg"* ]] || got="fail with: $err"
+  report "$want" "$got" "$label"
+}
+all_check pass 'initrd extract, every archive for check-initrd, nothing in the second' '' usr/lib/other:f:1:x
+image/tools/check-initrd "$x/two" >/dev/null 2>&1 && got=pass || got=fail
+report pass "$got" 'initrd extract, the first archive passes check-initrd alone (control)'
+all_check fail 'initrd extract, systemd-sysext in the second archive: refused' 'programs that can merge' \
+  usr/lib/other:f:1:x usr/bin/systemd-sysext:f:1:x
+all_check fail 'initrd extract, systemd-confext (a link) in the second archive: refused' 'programs that can merge' \
+  usr/sbin/systemd-confext:l:1:systemd-sysext
+all_check fail 'initrd extract, a mask replaced in the second archive: refused' 'units that can merge' \
+  "usr/lib/systemd/system/systemd-sysext-initrd.service:f:1:[Unit]"
+all_check fail 'initrd extract, a new confext unit in the second archive: refused' 'units that can merge' \
+  "usr/lib/systemd/system/systemd-confext-x.service:f:1:[Unit]"
 rm -rf "$x"
 
 # loader-var and trial-boot on made-up EFI variables (4 bytes of attributes, then UTF-16), in a

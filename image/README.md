@@ -70,12 +70,20 @@ and what an update of the host installs: the UKI, `torngat_<version>.efi`, and t
 `/usr` slot A, `torngat_<version>.<type>.<partition UUID, 32 hex digits>.raw` (types `usr-x86-64`,
 `usr-x86-64-verity`, `usr-x86-64-verity-sig`). `build.sh` checks that these are the image's own,
 the layout above, the 75% limit, the UKI's command line (`check-cmdline.sh`: `root=`, `panic=30`,
-nothing found by type, no later value overriding these, no `torngat.test.` switch in a release build;
-no quote, backslash, `--` or NUL inside, which would make the kernel or systemd read it otherwise; a
-fixed list of options, not an allowlist: the others, such as `usrhash=`, `mount.usr=`, `init=`, rely
-on the command line being built from `mkosi.conf`, signed in the UKI and measured), and
-`check-usr.sh`: the runtime watchdog in `/usr` and in the initrd with its drivers (not empty files), and
-no unit in `/usr` that would update the boot loader or install into the empty slot by itself.
+nothing found by type, no later value overriding these, no `sysctl.kernel.panic=`, no `torngat.test.`
+switch in a release build; only words of printable ASCII one space apart, as mkosi and ukify write
+them, then at most a newline and the one NUL at the end: no tab, other whitespace, control byte or
+byte from 0x7F up, which the kernel, systemd and the check would split differently; no quote,
+backslash or `--`, which would make the kernel or systemd read it otherwise; a fixed list of options,
+not an allowlist: the others, such as `usrhash=`, `mount.usr=`, `init=`, rely on the command line
+being built from `mkosi.conf`, signed in the UKI and measured), and `check-usr.sh`: the runtime
+watchdog in `/usr` and in the initrd with its drivers (not empty files), and no unit in `/usr` that
+would update the boot loader or install into the empty slot by itself. The initrd is read by
+`extract-initrd.py`, which accepts only what mkosi and ukify make now: zstd-compressed cpio archives
+in the `newc` format, one after the other, with only zeros between them. An initrd with an
+uncompressed archive (or one compressed otherwise) is refused at build time: `tools/check-initrd`
+mentions such an archive at the end of an initrd built on the lab (possibly with `--zfs`, which has
+not been built with this check yet).
 The disk image is about 7 GiB with its empty slot (a sparse file: it takes less space on disk).
 `--zfs` adds ZFS (see [storage](../docs/admin/storage.md)); it also needs xz-utils and more time.
 `--dev` adds root autologin on the console: never use it outside a lab.
@@ -374,7 +382,8 @@ it differently makes every extension refused, so run `test/extensions.sh` when t
 configuration extensions (`systemd-confext.service`) and `systemd-sysext`'s service socket are masked
 in the image, and in the initrd every `systemd-sysext*` and `systemd-confext*` unit is masked too
 and the two programs are removed (`build.sh` checks both with `tools/check-initrd`, in mkosi's
-initrd, the first archive of the UKI's initrd section; it reads no other, and the later ones are expected to hold only kernel modules and firmware), so extensions
+initrd, the first archive of the UKI's initrd section, and then in all its archives as one, which
+`extract-initrd.py` writes: a later archive can neither unmask a unit nor add a program), so extensions
 put next to the UKI on the boot partition (`<uki>.efi.extra.d/*.sysext.raw`, `*.confext.raw`, which
 the boot loader passes on to the initrd) are not merged, before the root is opened or after.
 
@@ -387,7 +396,12 @@ refuses modules signed with the image key, so an image built with `--zfs` remove
 the check always decides alone. On a machine that ran an image without ZFS before, the variable is
 still there at the first boot of a `--zfs` image: ZFS does not load on that boot
 (`modprobe zfs`: "Key was rejected by service"; the journal says "MokIgnoreDB removed"), and loads
-after one more reboot. Root can still merge anything by hand, or remove the variable: this keeps
+after one more reboot. A fallback to the previous image (see [Trial boots and
+fallback](#trial-boots-and-fallback)) does not undo what the newer image did with the variable, once
+its system reached the check: between two images both with or both without ZFS this changes nothing;
+from a newer image without ZFS back to one with ZFS, ZFS does not load for one boot (that boot
+removes the variable again); from a newer image with ZFS back to one without, the first boot after
+the fallback trusts `db`, warns and sets the variable again. Root can still merge anything by hand, or remove the variable: this keeps
 foreign extensions out of the boot and update paths, not out of root's hands.
 
 `image/test/extensions.sh IMAGE`, same environment as the [Secure Boot test](#secure-boot-test) plus

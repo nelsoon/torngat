@@ -41,7 +41,7 @@
 | `there is no recovery code` | the cluster was made before they existed | [make one](backup.md#recovery-code) |
 | `wrong recovery code, or a damaged or forged backup` | | check the file; a code made later does not open earlier backups |
 | `vgs` shows nothing | the disk is not in LVM's list, on purpose | [storage](storage.md#nothing-is-opened-by-itself) |
-| `modprobe zfs`: "Key was rejected" | the module was not signed by this image's key, or the key is not enrolled; or the first boot of an image with ZFS on a machine that ran one without (`journalctl -u systemd-sysext`: "MokIgnoreDB removed") | rebuild the image; enroll the key; after "MokIgnoreDB removed", reboot once more ([storage](storage.md#build-an-image-with-zfs)) |
+| `modprobe zfs`: "Key was rejected" | the module was not signed by this image's key, or the key is not enrolled; or the first boot of an image with ZFS on a machine that ran one without, also after an update to an image without ZFS fell back to it (`journalctl -u systemd-sysext`: "MokIgnoreDB removed") | rebuild the image; enroll the key; after "MokIgnoreDB removed", reboot once more ([storage](storage.md#build-an-image-with-zfs)) |
 | `zpool import`: "in use from another system" | another machine had the pool, or the root was made anew | [storage](storage.md#nothing-is-opened-by-itself) |
 | a pool: `no storage driver on this node` | a ZFS pool on a node whose image was built without ZFS (no `zfs` and `zpool` tools) | use an image built with `--zfs` ([storage](storage.md#build-an-image-with-zfs)) |
 | a pool: `no such volume group` | `source` names no volume group that the node sees | `vgs`; a disk made elsewhere needs `lvmdevices --adddev` ([storage](storage.md#nothing-is-opened-by-itself)) |
