@@ -513,12 +513,17 @@ impl RaftSnapshotBuilder<TypeConfig> for SnapshotBuilder {
         let sm = self.sm.clone();
         let view = self.view.clone();
         TypeConfig::spawn_blocking(move || {
+            let started = std::time::Instant::now();
             let built = (|| {
                 let meta = sm.read_applied(&view)?;
                 let data = sm.encode_data(&view)?;
                 sm.save_built_snapshot(&meta, &data)?;
                 io::Result::Ok((meta, data))
             })();
+            if let Ok((meta, data)) = &built {
+                tracing::debug!(index = ?meta.last_log_id.as_ref().map(|l| l.index),
+                    bytes = data.len(), took = ?started.elapsed(), "snapshot built");
+            }
             // Release the view before the state machine handle (see `StateMachine`).
             drop(view);
             let (meta, data) = built?;

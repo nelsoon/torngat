@@ -211,6 +211,20 @@ impl Store {
         self.raft.metrics().borrow_watched().current_leader == Some(self.id)
     }
 
+    /// This replica's last log index, last applied index and last snapshot's index (0 for
+    /// none), from its Raft metrics: for measurements in debug logs.
+    pub fn progress(&self) -> (u64, u64, u64) {
+        use openraft::async_runtime::WatchReceiver;
+        let m = self.raft.metrics();
+        let m = m.borrow_watched();
+        let index = |l: Option<&openraft::alias::LogIdOf<TypeConfig>>| l.map_or(0, |l| l.index);
+        (
+            m.last_log_index.unwrap_or(0),
+            index(m.last_applied.as_ref()),
+            index(m.snapshot.as_ref()),
+        )
+    }
+
     /// Access to Raft for membership changes, metrics and RPC handling.
     pub fn raft(&self) -> &Raft {
         &self.raft
