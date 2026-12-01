@@ -11,8 +11,9 @@ use tonic::{Request, Response, Status};
 use torngat_api::compute::{Instance, InstancePhase, Runtime};
 use torngat_api::image::ImageFormat;
 use torngat_api::meta::Cell;
-use torngat_api::node::{Node, NodePhase, NodeSpec, NodeStatus, Role};
+use torngat_api::node::{HostStatus, HostUpdate, Node, NodePhase, NodeSpec, NodeStatus, Role};
 use torngat_api::{Name, Object, ObjectMeta, Scope};
+use torngat_hostupdate::Version;
 use torngat_proto::API_VERSION;
 use torngat_proto::v1::control_server::Control;
 use torngat_proto::v1::*;
@@ -107,6 +108,24 @@ fn check_version(v: &str) -> Result<(), Status> {
             "unsupported api_version {v:?}, controller speaks {API_VERSION}"
         )))
     }
+}
+
+/// The versions in a node's host status (already through [`HostStatus::validate`]), parsed as
+/// release versions (`torngat_hostupdate::Version`, the rule of the release scripts), and a
+/// failed update newer than the version that runs (a fallback goes back to an older one). Only
+/// what passes is stored, to be shown: nothing is decided from it.
+fn host_versions(h: &HostStatus) -> Result<(), &'static str> {
+    if !h.versions().all(|v| Version::parse(v).is_some()) {
+        return Err("host version is not a release version");
+    }
+    if let (HostUpdate::Failed { version, .. }, Some(running)) = (&h.last_update, &h.os_version)
+        && Version::parse(version) <= Version::parse(running)
+    {
+        return Err(
+            "host status contradicts itself: a failed update is not newer than the version that runs",
+        );
+    }
+    Ok(())
 }
 
 /// An agent's message, or `None` if empty.
@@ -248,6 +267,9 @@ impl Control for ControlService {
         reported
             .validate()
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        if let Some(host) = &reported.host {
+            host_versions(host).map_err(Status::invalid_argument)?;
+        }
         // Server-set: shown from the node's identity, never taken from the agent.
         reported.certificate = None;
         // Untrusted: a node cannot hold a certificate expiring after the newest one issued.
@@ -893,6 +915,56 @@ fn for_node(stored: &[u8]) -> Vec<u8> {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn host_versions_are_release_versions() {
+        let host = |os: &str, failed: &str| HostStatus {
+            os_version: Some(os.into()),
+            last_update: HostUpdate::Failed {
+                version: failed.into(),
+                reason: "not_marked_good".into(),
+            },
+            ..Default::default()
+        };
+        assert_eq!(host_versions(&host("2026.1.0", "2026.2.0")), Ok(()));
+        assert_eq!(host_versions(&host("2026.1.9", "2026.1.10")), Ok(()));
+        // Version text the API accepts, but not a release version: leading zeros, release 0, a
+        // year of three digits, parts out of range.
+        for bad in [
+            "2026.01.0",
+            "2026.0.0",
+            "2026.1.00",
+            "202.1.0",
+            "2026.1000.0",
+            "2026.1.10000",
+        ] {
+            assert!(host_versions(&host(bad, "2027.1.0")).is_err(), "{bad}");
+            assert!(host_versions(&host("2026.1.0", bad)).is_err(), "{bad}");
+            let h = HostStatus {
+                platform_version: Some(bad.into()),
+                ..Default::default()
+            };
+            assert_eq!(
+                h.validate(),
+                Ok(()),
+                "{bad}: only the controller refuses it"
+            );
+            assert!(host_versions(&h).is_err(), "{bad}");
+        }
+        // A failed update older than the running version (an operator told the update failed
+        // when it is the old one that runs), or of the running one.
+        assert!(host_versions(&host("2026.2.0", "2026.1.0")).is_err());
+        assert!(host_versions(&host("2026.2.0", "2026.2.0")).is_err());
+        // Without a running version, a failed update is shown as it is.
+        let h = HostStatus {
+            last_update: HostUpdate::Failed {
+                version: "2026.2.0".into(),
+                reason: "not_marked_good".into(),
+            },
+            ..Default::default()
+        };
+        assert_eq!(host_versions(&h), Ok(()));
+    }
 
     #[test]
     fn one_certificate_request_a_minute_per_node() {
