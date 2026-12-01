@@ -23,8 +23,9 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::sync::{broadcast, oneshot};
 
-use crate::key::{Key, Prefix};
-use crate::types::{Command, Precondition, Response, TypeConfig, Versioned};
+use crate::key::{Key, KeyError, Prefix};
+use crate::snapshot;
+use crate::types::{Command, MAX_VALUE_LEN, Precondition, Response, TypeConfig, Versioned};
 
 const LAST_APPLIED_LOG: &str = "last_applied_log";
 const LAST_MEMBERSHIP: &str = "last_membership";
@@ -181,6 +182,16 @@ impl StateMachine {
         let _ = self.events.send(Signal::Closed);
     }
 
+    /// `key` and the index of the last entry applied, from one view of the local state.
+    pub(crate) fn get_applied(&self, key: &Key) -> io::Result<(Option<Versioned>, Option<u64>)> {
+        let view = self.db.snapshot();
+        let applied: Option<LogIdOf<TypeConfig>> = read(&view, &self.meta, LAST_APPLIED_LOG)?;
+        Ok((
+            read(&view, &self.data, key.as_str())?,
+            applied.map(|l| l.index()),
+        ))
+    }
+
     fn read_applied<R: Readable>(&self, view: &R) -> io::Result<SnapshotMetaOf<TypeConfig>> {
         Ok(SnapshotMetaOf::<TypeConfig> {
             last_log_id: read(view, &self.meta, LAST_APPLIED_LOG)?,
@@ -196,7 +207,7 @@ impl StateMachine {
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
             kvs.insert(k, deserialize(&v)?);
         }
-        serialize(&kvs)
+        snapshot::encode(&kvs)
     }
 
     fn save_built_snapshot(
@@ -220,10 +231,42 @@ impl StateMachine {
     }
 
     fn install(&self, meta: &SnapshotMetaOf<TypeConfig>, data: Vec<u8>) -> io::Result<()> {
-        let kvs: BTreeMap<String, Versioned> = deserialize(&data)?;
-        // Snapshot data comes from another voter; still refuse keys that would not validate.
-        for k in kvs.keys() {
-            Key::try_from(k.clone()).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let kvs = snapshot::decode(&data)?;
+        // Snapshot data comes from another voter, which is trusted to be a voter and not to be
+        // correct: refuse what the state machine would never hold, before anything is written.
+        // (openraft ignores a snapshot at or below its committed log, and asserts, so its core
+        // stops, on one whose log id contradicts its vote or its committed log. A snapshot
+        // refused here stops this replica's core too: it is not just skipped.)
+        let invalid = |e: String| io::Error::new(io::ErrorKind::InvalidData, e);
+        let last_index = meta.last_log_id.as_ref().map(|l| l.index());
+        for (position, (k, v)) in kvs.iter().enumerate() {
+            if let Err(e) = Key::try_from(k.clone()) {
+                // The key is another voter's data: its bytes are not quoted.
+                let rule = match e {
+                    KeyError::Empty => "a segment is empty",
+                    KeyError::BadChar(_) => "a segment has a forbidden character",
+                    KeyError::SegmentTooLong => "a segment is too long",
+                    KeyError::TooLong => "the key is too long",
+                };
+                return Err(invalid(format!(
+                    "snapshot refused: the key of entry {} is not valid: {rule}",
+                    position + 1
+                )));
+            }
+            if v.value.len() > MAX_VALUE_LEN {
+                return Err(invalid(format!(
+                    "snapshot refused: an entry's value is {} bytes, over the limit of {MAX_VALUE_LEN}",
+                    v.value.len()
+                )));
+            }
+            // A revision is the index of the entry that wrote it; none is past the snapshot.
+            if Some(v.revision) > last_index {
+                return Err(invalid(format!(
+                    "snapshot refused: an entry's revision {} is past the snapshot's last log index {}",
+                    v.revision,
+                    last_index.map_or_else(|| "(none)".to_owned(), |i| i.to_string()),
+                )));
+            }
         }
         let _g = self
             .snapshot_lock
@@ -407,6 +450,15 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
             .get(&self.snapshot, SNAPSHOT_DATA)
             .map_err(io::Error::other)?
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "snapshot data missing"))?;
+        // A stored snapshot this release cannot send (made before snapshot format versions, or by
+        // a later release) is an error, not something to rebuild around: openraft reads it when
+        // the replica starts, so the replica does not start.
+        snapshot::body(&data).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("the replica's stored snapshot: {e}"),
+            )
+        })?;
         Ok(Some(SnapshotOf::<TypeConfig, Self::SnapshotData> {
             meta,
             snapshot: Cursor::new(data.to_vec()),
@@ -477,4 +529,167 @@ fn serialize<T: Serialize>(v: &T) -> io::Result<Vec<u8>> {
 
 fn deserialize<T: DeserializeOwned>(b: &[u8]) -> io::Result<T> {
     rmp_serde::from_slice(b).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    fn put_stored_snapshot(sm: &StateMachine, data: &[u8]) {
+        let mut batch = sm.db.batch().durability(Some(PersistMode::SyncAll));
+        batch.insert(
+            &sm.snapshot,
+            SNAPSHOT_META,
+            serialize(&SnapshotMetaOf::<TypeConfig>::default()).unwrap(),
+        );
+        batch.insert(&sm.snapshot, SNAPSHOT_DATA, data);
+        batch.commit().unwrap();
+    }
+
+    fn meta_at(index: Option<u64>) -> SnapshotMetaOf<TypeConfig> {
+        SnapshotMetaOf::<TypeConfig> {
+            last_log_id: index.map(|i| {
+                LogIdOf::<TypeConfig>::new(
+                    openraft::impls::leader_id_adv::LeaderId {
+                        term: 1,
+                        node_id: 1,
+                    },
+                    i,
+                )
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn entry(revision: u64, len: usize) -> BTreeMap<String, Versioned> {
+        BTreeMap::from([(
+            "compute/orgs/acme".to_owned(),
+            Versioned {
+                revision,
+                value: vec![7; len],
+            },
+        )])
+    }
+
+    /// Installs `kvs` at `index` into a fresh replica; returns the result and whether the replica
+    /// is still empty (nothing stored, nothing applied).
+    async fn install_into_fresh(
+        kvs: &BTreeMap<String, Versioned>,
+        index: Option<u64>,
+    ) -> (io::Result<()>, bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sm = StateMachine::open(dir.path()).unwrap();
+        let r = sm
+            .install_snapshot(&meta_at(index), Cursor::new(snapshot::encode(kvs).unwrap()))
+            .await;
+        let applied = sm.read_applied(&sm.db.snapshot()).unwrap().last_log_id;
+        (r, sm.dump().unwrap().is_empty() && applied.is_none())
+    }
+
+    /// A snapshot is refused, with nothing written, if a value is over the size limit; one at
+    /// the limit is installed.
+    #[tokio::test]
+    async fn snapshot_with_an_oversized_value_is_refused() {
+        let (r, untouched) = install_into_fresh(&entry(5, MAX_VALUE_LEN + 1), Some(10)).await;
+        let e = r.unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        assert!(e.to_string().contains("over the limit"), "{e}");
+        assert!(untouched);
+        let (r, _) = install_into_fresh(&entry(5, MAX_VALUE_LEN), Some(10)).await;
+        r.unwrap();
+    }
+
+    /// A revision is the index of the entry that wrote it, so none can be past the snapshot's
+    /// last log index; one at it is fine.
+    #[tokio::test]
+    async fn snapshot_with_a_revision_past_its_last_log_index_is_refused() {
+        let (r, untouched) = install_into_fresh(&entry(11, 1), Some(10)).await;
+        let e = r.unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        assert!(e.to_string().contains("past the snapshot"), "{e}");
+        assert!(untouched);
+        let (r, _) = install_into_fresh(&entry(10, 1), Some(10)).await;
+        r.unwrap();
+    }
+
+    /// Without a last log id nothing has been applied, so a snapshot may hold no entry; an empty
+    /// one is fine.
+    #[tokio::test]
+    async fn snapshot_with_entries_but_no_last_log_id_is_refused() {
+        let (r, untouched) = install_into_fresh(&entry(0, 1), None).await;
+        let e = r.unwrap_err();
+        assert!(e.to_string().contains("(none)"), "{e}");
+        assert!(untouched);
+        let (r, _) = install_into_fresh(&BTreeMap::new(), None).await;
+        r.unwrap();
+    }
+
+    /// A key that does not validate is refused, with the rule and the entry's position, and
+    /// without the key's own text.
+    #[tokio::test]
+    async fn snapshot_with_an_invalid_key_is_refused_without_quoting_it() {
+        let v = Versioned {
+            revision: 1,
+            value: b"v".to_vec(),
+        };
+        let kvs = BTreeMap::from([
+            ("compute/orgs/acme".to_owned(), v.clone()),
+            ("compute/orgs/acme-SECRET".to_owned(), v),
+        ]);
+        let (r, untouched) = install_into_fresh(&kvs, Some(10)).await;
+        let e = r.unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        let text = e.to_string();
+        assert!(!text.contains("SECRET"), "{text}");
+        assert!(
+            text.contains("entry 2") && text.contains("forbidden character"),
+            "{text}"
+        );
+        assert!(untouched);
+    }
+
+    fn one_key() -> BTreeMap<String, Versioned> {
+        BTreeMap::from([(
+            "compute/orgs/acme".to_owned(),
+            Versioned {
+                revision: 3,
+                value: b"v".to_vec(),
+            },
+        )])
+    }
+
+    /// A snapshot stored by a release before format versions is an error when read (the replica
+    /// does not start), and one received in that format is not installed.
+    #[tokio::test]
+    async fn unversioned_snapshots_are_neither_served_nor_installed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sm = StateMachine::open(dir.path()).unwrap();
+        let old = rmp_serde::to_vec_named(&one_key()).unwrap();
+
+        put_stored_snapshot(&sm, &old);
+        let e = sm.get_current_snapshot().await.unwrap_err();
+        assert!(e.to_string().contains("no format version"), "{e}");
+        let mut later = snapshot::encode(&one_key()).unwrap();
+        later[snapshot::MAGIC.len()] = snapshot::VERSION + 1;
+        put_stored_snapshot(&sm, &later);
+        let e = sm.get_current_snapshot().await.unwrap_err();
+        assert!(e.to_string().contains("format 2"), "{e}");
+        let current = snapshot::encode(&one_key()).unwrap();
+        put_stored_snapshot(&sm, &current);
+        let got = sm.get_current_snapshot().await.unwrap().unwrap();
+        assert_eq!(got.snapshot.into_inner(), current);
+
+        let meta = meta_at(Some(3));
+        let e = sm
+            .install_snapshot(&meta, Cursor::new(old))
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("no format version"), "{e}");
+        assert!(sm.dump().unwrap().is_empty());
+        sm.install_snapshot(&meta, Cursor::new(current))
+            .await
+            .unwrap();
+        assert_eq!(sm.dump().unwrap().len(), 1);
+    }
 }

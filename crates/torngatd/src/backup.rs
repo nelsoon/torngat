@@ -14,8 +14,8 @@ use torngat_store::{Key, Precondition, Store};
 use zeroize::Zeroizing;
 
 use crate::{
-    NodeConfig, Res, Role, data_root, fresh_controller, node_key, open_store, platform_key_path,
-    private_dir, read_line, read_tpm_roots, set_up_controller, write_private,
+    Cluster, NodeConfig, Res, Role, data_root, fresh_controller, node_key, open_store,
+    platform_key_path, private_dir, read_line, read_tpm_roots, set_up_controller, write_private,
 };
 
 /// A new field needs a default, so that older backups still open.
@@ -167,7 +167,7 @@ pub async fn restore(data: PathBuf, file: PathBuf, tpm_device: String) -> Res<()
     let roots: Vec<_> = b.tpm_roots.into_iter().map(String::into_bytes).collect();
     let identity = set_up_controller(&data, &ca, &b.name, &key_cfg, &roots)?;
 
-    let store = open_store(&data).await?;
+    let store = open_store(&data, Cluster::New).await?;
     let filled = async {
         // A token that was used after the backup must not work again.
         let tokens = keys::join_tokens()?;

@@ -347,3 +347,247 @@ async fn snapshot_install_resets_watchers() {
         s.shutdown().await.unwrap();
     }
 }
+/// `local_get` answers from this replica's applied state, also on a follower and while cut off:
+/// behind the cluster by what it has not applied, never ahead, and up to date again once it has.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_get_may_be_behind_and_says_how_far() {
+    let net = TestNet::default();
+    let dirs: Vec<TempDir> = (0..3).map(|_| TempDir::new().unwrap()).collect();
+    let mut stores = Vec::new();
+    for (i, d) in dirs.iter().enumerate() {
+        stores.push(open(&net, d.path(), i as NodeId + 1).await);
+    }
+    stores[0].initialize(members(&[1, 2, 3])).await.unwrap();
+    let all: Vec<&Store> = stores.iter().collect();
+    let leader_id = wait_leader(&all, None).await;
+    let leader = *all.iter().find(|s| s.id() == leader_id).unwrap();
+    let follower = *all.iter().find(|s| s.id() != leader_id).unwrap();
+
+    let r1 = leader
+        .put(key("peer"), b"v1".to_vec(), Precondition::None)
+        .await
+        .unwrap();
+    applied(follower, r1).await;
+    // A follower cannot read linearizably; it can read locally.
+    assert!(matches!(
+        follower.get(&key("peer")).await,
+        Err(StoreError::NotLeader { .. })
+    ));
+    let local = follower.local_get(&key("peer")).unwrap();
+    assert!(local.applied_index() >= Some(r1));
+    assert_eq!(local.into_stale_value().unwrap().value, b"v1");
+
+    // Cut off, it misses a later write: its read is behind, and its applied index says so.
+    net.isolate(follower.id());
+    let r2 = leader
+        .put(key("peer"), b"v2".to_vec(), Precondition::None)
+        .await
+        .unwrap();
+    assert_eq!(
+        leader.get(&key("peer")).await.unwrap().unwrap().value,
+        b"v2"
+    );
+    let stale = follower.local_get(&key("peer")).unwrap();
+    assert!(stale.applied_index() < Some(r2), "{stale:?}");
+    let v = stale.clone().into_stale_value().unwrap();
+    assert_eq!((v.revision, v.value.as_slice()), (r1, &b"v1"[..]));
+    // Never a value from after its applied index.
+    assert!(Some(v.revision) <= stale.applied_index());
+    assert!(
+        follower
+            .local_get(&key("missing"))
+            .unwrap()
+            .into_stale_value()
+            .is_none()
+    );
+
+    // Back in, it catches up, and so does what it reads.
+    net.heal();
+    applied(follower, r2).await;
+    let fresh = follower.local_get(&key("peer")).unwrap();
+    assert!(fresh.applied_index() >= Some(r2));
+    assert_eq!(fresh.into_stale_value().unwrap().revision, r2);
+
+    for s in &stores {
+        s.shutdown().await.unwrap();
+    }
+    assert!(matches!(
+        stores[0].local_get(&key("peer")),
+        Err(StoreError::Closed)
+    ));
+}
+
+async fn applied(s: &Store, r: u64) {
+    s.raft()
+        .wait(Some(Duration::from_secs(15)))
+        .applied_index_at_least(Some(r), "applied")
+        .await
+        .unwrap();
+}
+
+/// `local_get` is not linearizable: it may only serve the peer transport's authorization.
+/// Scans the workspace's crates for any other file that uses the identifier (a call, a path, a
+/// method reference, a comment).
+#[test]
+fn local_get_is_called_only_where_allowed() {
+    // The definition, and this test file (which tests it). The peer transport's file must be
+    // added here by name in the change that adds it, and nothing else.
+    const ALLOWED: [&str; 2] = ["crates/store/src/lib.rs", "crates/store/tests/store.rs"];
+    // The bare identifier: not part of a longer one such as `my_local_get` or `local_get_all`.
+    let uses = |text: &str| {
+        text.match_indices("local_get").any(|(i, m)| {
+            let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+            !word(text[..i].chars().next_back()) && !word(text[i + m.len()..].chars().next())
+        })
+    };
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut found = Vec::new();
+    let mut dirs = vec![root.join("crates"), root.join("api")];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            // `file_type` does not follow symlinks: a linked directory or file is not scanned.
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                if entry.file_name() != "target" {
+                    dirs.push(path);
+                }
+            } else if kind.is_file()
+                && path.extension().is_some_and(|e| e == "rs")
+                && uses(&std::fs::read_to_string(&path).unwrap())
+            {
+                let rel = path.strip_prefix(&root).unwrap();
+                found.push(rel.to_string_lossy().into_owned());
+            }
+        }
+    }
+    found.sort();
+    assert!(
+        found.iter().all(|f| ALLOWED.contains(&f.as_str())),
+        "Store::local_get used outside the peer transport: {found:?}"
+    );
+    // The scan itself works: it finds the definition.
+    assert!(found.iter().any(|f| f == ALLOWED[0]), "{found:?}");
+    // And the matcher is a word match.
+    assert!(uses("s.local_get(&k)") && uses("[`Store::local_get`]") && uses("local_get"));
+    assert!(!uses("my_local_get(") && !uses("local_get_all()") && !uses("local_getx"));
+}
+
+/// With pre-vote, a node cut off from the others cannot raise its term (it would not win), so it
+/// does not unseat the leader when it comes back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cut_off_node_does_not_raise_its_term() {
+    let net = TestNet::default();
+    let dirs: Vec<TempDir> = (0..3).map(|_| TempDir::new().unwrap()).collect();
+    let mut stores = Vec::new();
+    for (i, d) in dirs.iter().enumerate() {
+        stores.push(open(&net, d.path(), i as NodeId + 1).await);
+    }
+    stores[0].initialize(members(&[1, 2, 3])).await.unwrap();
+    let all: Vec<&Store> = stores.iter().collect();
+    let leader_id = wait_leader(&all, None).await;
+    let leader = *all.iter().find(|s| s.id() == leader_id).unwrap();
+    let follower = *all.iter().find(|s| s.id() != leader_id).unwrap();
+    let term = |s: &Store| {
+        use openraft::async_runtime::WatchReceiver;
+        s.raft().metrics().borrow_watched().current_term
+    };
+    let r = leader
+        .put(key("t"), vec![], Precondition::None)
+        .await
+        .unwrap();
+    applied(follower, r).await;
+    let before = term(leader);
+    assert_eq!(term(follower), before);
+
+    net.isolate(follower.id());
+    // Several election timeouts (at most 1.2 s each: without pre-vote, one election each). That
+    // nothing happens can only be shown over a window; the term is checked throughout it.
+    let window = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < window {
+        assert_eq!(term(follower), before, "the cut-off node raised its term");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    net.heal();
+    // The leader still leads: a write after the heal is accepted and reaches the follower (which
+    // proves that it hears the leader again, unlike a wait of fixed length), and no term moved.
+    let r = leader
+        .put(key("t"), vec![1], Precondition::None)
+        .await
+        .unwrap();
+    applied(follower, r).await;
+    assert_eq!(wait_leader(&all, None).await, leader_id);
+    assert_eq!((term(leader), term(follower)), (before, before));
+
+    for s in &stores {
+        s.shutdown().await.unwrap();
+    }
+}
+
+/// A replica whose stored snapshot predates snapshot format versions does not start: the error
+/// names the format, nothing is rebuilt or rewritten, and the data stays as it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unversioned_stored_snapshot_stops_the_start() {
+    use fjall::{Database, KeyspaceCreateOptions, PersistMode, Readable};
+    use torngat_store::snapshot::MAGIC;
+    let net = TestNet::default();
+    let dir = TempDir::new().unwrap();
+    let cfg = || openraft::Config {
+        snapshot_policy: openraft::SnapshotPolicy::LogsSinceLast(10),
+        max_in_snapshot_log_to_keep: 0,
+        ..default_config()
+    };
+    // Reads the stored snapshot data of the stopped replica, after writing `write` if given.
+    let snapshot_data = |write: Option<Vec<u8>>| {
+        let db = Database::builder(dir.path().join("sm")).open().unwrap();
+        let ks = db
+            .keyspace("sm_snapshot", KeyspaceCreateOptions::default)
+            .unwrap();
+        if let Some(data) = write {
+            let mut batch = db.batch().durability(Some(PersistMode::SyncAll));
+            batch.insert(&ks, "data", data);
+            batch.commit().unwrap();
+        }
+        db.snapshot().get(&ks, "data").unwrap().unwrap().to_vec()
+    };
+
+    let s = Store::open(dir.path(), 1, cfg(), net.factory(1))
+        .await
+        .unwrap();
+    net.register(1, s.raft().clone());
+    s.initialize(members(&[1])).await.unwrap();
+    wait_leader(&[&s], None).await;
+    for i in 0..30 {
+        s.put(key(&format!("k{i}")), vec![1], Precondition::None)
+            .await
+            .unwrap();
+    }
+    s.raft()
+        .wait(Some(Duration::from_secs(15)))
+        .metrics(
+            |m| m.purged.is_some() && m.snapshot.is_some(),
+            "snapshot built and log purged",
+        )
+        .await
+        .unwrap();
+    s.shutdown().await.unwrap();
+    net.unregister(1);
+
+    // What a release before format versions stored: the map alone.
+    let current = snapshot_data(None);
+    assert!(current.starts_with(MAGIC));
+    let old = current[MAGIC.len() + 1..].to_vec();
+    assert_eq!(snapshot_data(Some(old.clone())), old);
+
+    let e = Store::open(dir.path(), 1, cfg(), net.factory(1))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        e.contains("stored snapshot") && e.contains("no format version"),
+        "{e}"
+    );
+    // Nothing was rebuilt or rewritten, and the database is free again.
+    assert_eq!(snapshot_data(None), old);
+}

@@ -37,6 +37,10 @@ Every write is classified as acknowledged, definitely failed (precondition faile
 a non-leader before anything was appended) or unknown (timeout, Raft error, shutdown); unknown
 writes may or may not have been applied and the checks allow for both.
 
+A second test, `simulation_with_production_settings`, runs the same seeds and checks the same
+invariants with the production Raft settings that matter between replicas (pre-vote on, at most 16
+entries per append) on top of the simulation's own timing. The seed variables apply to both.
+
 ### Running
 
 ```sh

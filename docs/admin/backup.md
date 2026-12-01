@@ -51,7 +51,8 @@ If it fails halfway, remove what it made in `/var/lib/torngat` before trying aga
 
 The controller keeps its name, and gets a new identity, a new admin token and new certificates for its endpoints and
 its API (the backup holds the cluster's CA, not those keys). Clients keep the same CA file. Other nodes connect again
-by themselves.
+by themselves, because the cluster's certificate authority is the backup's. A restored controller is a new cluster:
+its store gets a new cluster identity, which the controller keeps for good.
 
 The cluster is then as it was at the backup:
 
