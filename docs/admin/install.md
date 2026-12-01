@@ -56,13 +56,14 @@ mkdir -p /etc/systemd/system/torngatd.service.d
 cat > /etc/systemd/system/torngatd.service.d/api.conf <<'CONF'
 [Service]
 ExecStart=
-ExecStart=/usr/bin/torngatd run --api-tls 0.0.0.0:8443
+ExecStart=/usr/bin/torngatd run --api-tls <management address>:8443
 CONF
 systemctl daemon-reload
 systemctl restart torngatd
 ```
 
-Use the address of the management network rather than `0.0.0.0` to listen there only. The listener presents the
+Use the controller's address on the management network: listening on every address (`0.0.0.0`) exposes the API on
+every network the controller is on. The listener presents the
 API's certificate, `/var/lib/torngat/pki/api.pem`, which `torngatd init` made from the cluster's CA; the controller
 renews it like its other certificates ([certificates](nodes.md#certificates)). If the file is missing or damaged,
 `torngatd` does not start (the log says which file): it never serves the API without TLS on the network. Clients

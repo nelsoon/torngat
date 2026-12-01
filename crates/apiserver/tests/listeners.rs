@@ -173,30 +173,39 @@ async fn refused_requests_are_limited_per_address() {
     s.store.shutdown().await.unwrap();
 }
 
+/// The plain listener on a free loopback port (`serve` binds it itself), and a way to connect
+/// once it listens.
+async fn loopback(state: torngat_apiserver::AppState) -> SocketAddr {
+    let addr = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap()
+    };
+    tokio::spawn(serve(addr, state));
+    addr
+}
+
+async fn connect_plain(addr: SocketAddr) -> TcpStream {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match TcpStream::connect(addr).await {
+            Ok(c) => return c,
+            Err(_) if Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+}
+
 /// The plain listener on loopback has no refusal limit: it stays the way in from the controller
 /// itself, and every user of an SSH tunnel arrives there as 127.0.0.1.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_loopback_listener_has_no_refusal_limit() {
     let dir = tempfile::TempDir::new().unwrap();
     let store = testing::open_store(dir.path()).await;
-    let state = testing::state(&store, dir.path());
-    // A free port: `serve` binds it itself.
-    let addr = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap()
-    };
-    tokio::spawn(serve(addr, state));
+    let addr = loopback(testing::state(&store, dir.path())).await;
     let send = |head: Vec<u8>| async move {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut c = loop {
-            match TcpStream::connect(addr).await {
-                Ok(c) => break c,
-                Err(_) if Instant::now() < deadline => {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-                Err(e) => panic!("{e}"),
-            }
-        };
+        let mut c = connect_plain(addr).await;
         c.write_all(&head).await.unwrap();
         status_line(&mut c).await
     };
@@ -209,6 +218,91 @@ async fn the_loopback_listener_has_no_refusal_limit() {
         );
     }
     assert_eq!(send(get(TOKEN)).await.unwrap(), "HTTP/1.1 200 OK");
+    store.shutdown().await.unwrap();
+}
+
+/// A request that keeps its connection (no `Connection: close`).
+fn keep(token: &str) -> Vec<u8> {
+    format!("GET /v1/platform/nodes HTTP/1.1\r\nHost: api\r\nAuthorization: Bearer {token}\r\n\r\n")
+        .into_bytes()
+}
+
+/// Reads one whole answer (head and its `Content-Length` body) on `c`; its status line.
+async fn read_answer(c: &mut (impl AsyncReadExt + Unpin)) -> String {
+    let mut got = Vec::new();
+    let mut b = [0u8; 4096];
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(end) = got.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&got[..end]).to_ascii_lowercase();
+                let len: usize = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .map_or(0, |v| v.trim().parse().unwrap());
+                if got.len() >= end + 4 + len {
+                    return;
+                }
+            }
+            let n = c.read(&mut b).await.unwrap();
+            assert!(n > 0, "closed before a whole answer");
+            got.extend_from_slice(&b[..n]);
+        }
+    })
+    .await
+    .unwrap();
+    String::from_utf8_lossy(&got)
+        .lines()
+        .next()
+        .unwrap()
+        .to_owned()
+}
+
+/// Whether the server ends `c` (within 5 seconds) without another request.
+async fn ended(c: &mut (impl AsyncReadExt + Unpin)) -> bool {
+    let mut b = [0u8; 64];
+    matches!(
+        tokio::time::timeout(Duration::from_secs(5), c.read(&mut b)).await,
+        Ok(Ok(0) | Err(_))
+    )
+}
+
+/// After a refused request the server ends the connection, on both listeners; an authenticated
+/// caller keeps its connection for the next request.
+async fn refused_connections_end(
+    mut c: impl AsyncReadExt + AsyncWriteExt + Unpin,
+    mut ok: impl AsyncReadExt + AsyncWriteExt + Unpin,
+) {
+    c.write_all(&keep("wrong-token-wrong-token-wrong-token-x"))
+        .await
+        .unwrap();
+    assert_eq!(read_answer(&mut c).await, "HTTP/1.1 401 Unauthorized");
+    assert!(ended(&mut c).await, "the refused connection stays open");
+    for _ in 0..2 {
+        ok.write_all(&keep(TOKEN)).await.unwrap();
+        assert_eq!(read_answer(&mut ok).await, "HTTP/1.1 200 OK");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_request_ends_its_connection() {
+    // TLS, with its refusal limit.
+    let s = server().await;
+    refused_connections_end(s.connect().await, s.connect().await).await;
+    // Past the limit (429) too.
+    for i in 0..MAX_REFUSALS {
+        s.send(&get(&format!("wrong-token-{i}-wrong-token-wrong-token")))
+            .await;
+    }
+    let mut c = s.connect().await;
+    c.write_all(&keep(TOKEN)).await.unwrap();
+    assert_eq!(read_answer(&mut c).await, "HTTP/1.1 429 Too Many Requests");
+    assert!(ended(&mut c).await);
+    s.store.shutdown().await.unwrap();
+    // Plain, on loopback.
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = testing::open_store(dir.path()).await;
+    let addr = loopback(testing::state(&store, dir.path())).await;
+    refused_connections_end(connect_plain(addr).await, connect_plain(addr).await).await;
     store.shutdown().await.unwrap();
 }
 

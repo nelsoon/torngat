@@ -35,7 +35,9 @@ mod storage;
 pub mod testing;
 
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::Router;
@@ -339,6 +341,12 @@ impl Connections {
                 req
             },
         );
+        // The permit goes with the connection's IO, so it is held as long as the connection is
+        // open, also once it is upgraded (a WebSocket console takes the IO with it).
+        let io = Counted {
+            io,
+            _permit: permit,
+        };
         tokio::spawn(async move {
             let conn = hyper::server::conn::http1::Builder::new()
                 .timer(TokioTimer::new())
@@ -353,8 +361,53 @@ impl Connections {
             if let Err(e) = conn.await {
                 tracing::debug!(%peer, error = %e, "API connection ended");
             }
-            drop(permit);
         });
+    }
+}
+
+/// A connection's IO and its place among the open connections, released when the IO is dropped.
+struct Counted<IO> {
+    io: IO,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl<IO: AsyncRead + Unpin> AsyncRead for Counted<IO> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_read(cx, buf)
+    }
+}
+
+impl<IO: AsyncWrite + Unpin> AsyncWrite for Counted<IO> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
     }
 }
 
@@ -386,6 +439,48 @@ mod tests {
         assert_eq!(MAX_CONNECTIONS, 1024);
         assert_eq!(MAX_HEAD, 64 * 1024);
         assert_eq!(HEAD_TIMEOUT, Duration::from_secs(10));
+    }
+
+    /// A WebSocket keeps its connection's place until it is closed.
+    #[tokio::test]
+    async fn an_upgraded_connection_stays_counted() {
+        use axum::extract::ws::WebSocketUpgrade;
+        let app = Router::new().route(
+            "/ws",
+            get(|ws: WebSocketUpgrade| async move {
+                ws.on_upgrade(|mut s| async move { while let Some(Ok(_)) = s.recv().await {} })
+            }),
+        );
+        let conns = Connections::new(app, 1, None);
+        let mut ws = connect(&conns);
+        ws.write_all(
+            b"GET /ws HTTP/1.1\r\nHost: x\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\
+              Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut b = [0u8; 256];
+        let n = tokio::time::timeout(Duration::from_secs(5), ws.read(&mut b))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            b[..n].starts_with(b"HTTP/1.1 101"),
+            "{:?}",
+            String::from_utf8_lossy(&b[..n])
+        );
+        // Upgraded and open: still counted, the next connection is closed unanswered.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(conns.open.available_permits(), 0);
+        let mut other = connect(&conns);
+        assert_eq!(answer(&mut other).await, "");
+        // Closed: its place is free again.
+        drop(ws);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while conns.open.available_permits() == 0 {
+            assert!(tokio::time::Instant::now() < deadline, "still counted");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     #[tokio::test]

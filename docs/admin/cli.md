@@ -22,6 +22,7 @@ default. From another machine it uses TLS, once the API listens on the network
 # Once: copy the cluster's CA certificate from the controller, and check it.
 scp root@<controller>:/var/lib/torngat/identity/ca.pem ~/.config/torngat/ca.pem
 openssl x509 -in ~/.config/torngat/ca.pem -outform DER | sha256sum
+# Compare: it must be the CA: sha256:... line that torngatd init printed. If it differs, stop.
 export TORNGAT_API=https://<controller>:8443 TORNGAT_CA_FILE=~/.config/torngat/ca.pem
 torngat node list
 ```
@@ -29,8 +30,10 @@ torngat node list
 An SSH tunnel to the controller's loopback port (`ssh -N -L 8080:127.0.0.1:8080 root@<controller>`) works too,
 with the default `--api`.
 
-The SHA-256 must be the one `torngatd init` printed as `CA: sha256:...` (on the controller, the same command on
-`/var/lib/torngat/identity/ca.pem` gives it again). The file must hold that one certificate and nothing else
+The SHA-256 that the command prints must equal the `CA: sha256:...` line that `torngatd init` printed, which you
+kept when you set the cluster up. If it differs, stop: do not use the file, and find out why. Take the reference
+value from that kept output, not from a second command run over the same connection you copied the file through:
+whoever could change the file on the way could change that answer too. The file must hold that one certificate and nothing else
 (the client refuses a file with two). The client trusts it and nothing else: no system certificate, and there is
 no option to skip the check.
 
