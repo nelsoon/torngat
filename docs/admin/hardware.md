@@ -5,7 +5,10 @@
 - x86-64 with hardware virtualization, UEFI and Secure Boot. Legacy BIOS does not work.
 - A TPM 2.0 with SHA-256 PCRs, strongly recommended, and needed on a controller that matters. See [without a
   TPM](disk-encryption.md#without-a-tpm).
-- A system disk with 512-byte logical sectors. The whole disk is used.
+- A system disk with 512-byte logical sectors, of at least 16 GiB. The whole disk is used: about 7 GiB
+  hold two copies of the operating system (the running one and room for the next), the rest is the
+  node's own data.
+- A hardware watchdog, recommended: a node whose kernel hangs then restarts by itself.
 - Console access (a BMC's remote console or a screen): the recovery key can only be typed there.
 
 Tested in virtual machines only so far, not on server hardware.

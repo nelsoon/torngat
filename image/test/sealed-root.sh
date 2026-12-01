@@ -205,7 +205,9 @@ grep -aq 'missing or not encrypted' "$dir/serial.log" || fail "plain root: not r
 done_with
 echo "ok: an unencrypted root is refused, the emergency shell is locked"
 
-# The partition table is written at the end: cut before and after that (4 and 5 partitions).
+# The partition table is written at the end: cut before and after that (the image's partitions, then
+# one more: the root).
+built=$(/usr/sbin/sfdisk -J "$img" | jq '.partitiontable.partitions | length')
 before=0
 after=0
 # How long it takes depends on the host: go on until two cuts were after it.
@@ -217,7 +219,7 @@ for delay in $(seq 5 3 59); do
   stop
   n=$(/usr/sbin/sfdisk -J "$dir/disk.raw" 2>/dev/null | jq '.partitiontable.partitions | length')
   echo "cut after $delay s: $n partitions"
-  if [ "$n" = 4 ]; then before=$((before + 1)); else after=$((after + 1)); fi
+  if [ "$n" = "$built" ]; then before=$((before + 1)); else after=$((after + 1)); fi
   REUSE=1 start cut "$work/ours.fd"
   expect_up "power cut after $delay s of the first boot"
   guest test -s "$prov" || fail "no provisional key after a power cut"

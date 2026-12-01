@@ -1,0 +1,22 @@
+#!/bin/bash
+# loader-var NAME: prints the value of systemd-boot's EFI variable NAME (ASCII text only), if it is set
+# and volatile: systemd-boot sets these for the current boot only, so a persistent one was set by
+# someone else. Exits 1 otherwise. Used by trial-boot and torngat-esp-generator (in the initrd too).
+var=/sys/firmware/efi/efivars/$1-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f
+[ -f "$var" ] || exit 1
+# 4 bytes of attributes (little endian), then the value in UTF-16. (efivarfs files cannot be seeked
+# in: read once.)
+hex=$(od -An -v -tx1 <"$var" | tr -d ' \n')
+# Bit 0 of the attributes: EFI_VARIABLE_NON_VOLATILE.
+[[ $hex =~ ^[0-9a-f]{8}([0-9a-f]{4})*$ ]] && ((16#${hex:0:2} % 2 == 0)) || exit 1
+value= i=8
+while ((i + 4 <= ${#hex})); do
+  c=${hex:i:2}${hex:i+2:2}
+  i=$((i + 4))
+  [ "$c" != 0000 ] || break
+  # Printable ASCII only, one byte (the second byte zero).
+  [[ ${c:2:2} == 00 ]] && ((16#${c:0:2} >= 32 && 16#${c:0:2} < 127)) || exit 1
+  value+=$(printf "\\x${c:0:2}")
+done
+[ -n "$value" ] || exit 1
+printf '%s\n' "$value"

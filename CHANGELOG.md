@@ -17,6 +17,9 @@ matters.
 - An immutable, signed host image for the nodes, with the platform as a separate signed extension
   that can be updated without a new image.
 - Disk encryption sealed to the node's TPM and Secure Boot, with a recovery key.
+- Room for two copies of the host's operating system (the system disk needs 16 GiB at least), and
+  a new version that does not come up healthy falls back to the previous one by itself. Installing
+  a new version in place is not there yet.
 - A node merges only a platform extension signed with its own image's key, not one signed by any
   other certificate its firmware trusts, at boot as when installing one.
 - Every part reports the same version and release name (`torngat --version`, `torngatd --version`,

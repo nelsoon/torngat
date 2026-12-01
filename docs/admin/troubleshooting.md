@@ -8,6 +8,11 @@
 | `make-root: the root partition is missing or not encrypted` | something replaced the root | check the disk |
 | `make-root: ... root.key ... is damaged` | the only key of a node without a TPM | restore it from its backup |
 | `make-root: two copies of this image are attached` | a stick or second disk has the same image | remove it, reboot |
+| `esp-check: 2 partitions have the boot partition's UUID` | a stick or disk with a copy of the image was attached | remove it |
+| `torngat: this image failed its trial boot: rebooting into the previous one` | a new version did not come up healthy | nothing: the node runs the previous version; find out why before trying it again |
+| `torngat: trial boot: the root was not unlocked`, then the message above | the TPM did not unlock the disk for the new version | nothing: the node runs the previous version; find out why (changed Secure Boot keys, a firmware update) before trying it again |
+| After a new version, the node runs the previous one again, with no "failed its trial boot" message | the new version did not finish starting in time (15 minutes to unlock the disk, 20 minutes for the rest), so the node restarted | on the node, `journalctl -b -1` shows what the new version was waiting for (a job that "timed out"); with no log, it stopped before the disk was unlocked: watch the console on the next try. A long disk check or a slow start can cause this too |
+| `torngat: this image passed its boot check but could not be marked good` | the boot partition could not be written | check the disk; the next reboot starts the previous version |
 | `make-root: cannot tell whether there is a TPM` | firmware problem | check the firmware settings |
 | `make-root: line N failed` | often a TPM that does not work | check the TPM in the firmware |
 | Asks for a passphrase, on a node without a TPM | its key file is gone, or a TPM was turned on | restore the file, or turn the TPM off |
@@ -36,7 +41,7 @@
 | `there is no recovery code` | the cluster was made before they existed | [make one](backup.md#recovery-code) |
 | `wrong recovery code, or a damaged or forged backup` | | check the file; a code made later does not open earlier backups |
 | `vgs` shows nothing | the disk is not in LVM's list, on purpose | [storage](storage.md#nothing-is-opened-by-itself) |
-| `modprobe zfs`: "Key was rejected" | the module was not signed by this image's key, or the key is not enrolled; or the first boot of an image with ZFS on a machine that ran one without (`journalctl -u systemd-sysext`: "MokIgnoreDB removed") | rebuild the image; enroll the key; after "MokIgnoreDB removed", reboot once more ([storage](storage.md#build-an-image-with-zfs)) |
+| `modprobe zfs`: "Key was rejected" | the module was not signed by this image's key, or the key is not enrolled; or the first boot of an image with ZFS on a machine that ran one without, also after a failed update to an image without ZFS, when the node falls back to the image with ZFS (`journalctl -u systemd-sysext`: "MokIgnoreDB removed") | rebuild the image; enroll the key; after "MokIgnoreDB removed", reboot once more ([storage](storage.md#build-an-image-with-zfs)) |
 | `zpool import`: "in use from another system" | another machine had the pool, or the root was made anew | [storage](storage.md#nothing-is-opened-by-itself) |
 | a pool: `no storage driver on this node` | a ZFS pool on a node whose image was built without ZFS (no `zfs` and `zpool` tools) | use an image built with `--zfs` ([storage](storage.md#build-an-image-with-zfs)) |
 | a pool: `no such volume group` | `source` names no volume group that the node sees | `vgs`; a disk made elsewhere needs `lvmdevices --adddev` ([storage](storage.md#nothing-is-opened-by-itself)) |
