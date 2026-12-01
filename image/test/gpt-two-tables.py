@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """One file, two partition tables: GOOD's partitions where they were, OTHER's somewhere else.
 
-  gpt-two-tables.py GOOD OTHER OUT [--rev10 | --backup | --badcrc | --hybrid]
+  gpt-two-tables.py GOOD OTHER OUT [--rev10 | --backup | --badcrc | --hybrid | --fu0 | --outside]
 
 GOOD and OTHER are images with a 512-byte-sector GPT (as systemd-repart makes them). In OUT, GOOD's
 partitions are where they were. By default they are under a header at byte 512 with revision 1.1
@@ -10,7 +10,12 @@ at byte 4096 for 4096-byte sectors: blkid and partx read the first, systemd take
 whose header has revision 1.0 (with --rev10 both have it). With --backup, GOOD's table is the primary
 GPT and OTHER's partitions (at 32 MiB) are in the backup GPT; --badcrc is the same with a bad CRC in
 the primary header, so that every reader takes the backup; --hybrid adds an MBR partition on OTHER's
-data (at 32 MiB) next to the protective one. Used by extensions.sh.
+data (at 32 MiB) next to the protective one. With --fu0 it is the other way round: OTHER's
+partitions in the primary GPT, whose header (valid, revision 1.0) says its first usable sector is 0,
+and GOOD's in the backup GPT: the kernel takes the primary, blkid and partx refuse it (it lies inside
+its own usable range) and read the backup. With --outside both GPTs are GOOD's with one more entry
+first, on sectors 1 to 33, outside the usable range: the kernel makes a partition of it, blkid and
+partx skip it. Used by extensions.sh.
 """
 import struct
 import sys
@@ -54,7 +59,8 @@ def header(me, alt, first, last, guid, elba, ent, rev=0x00010000, crc_ok=True):
 def main():
     good, other, out = sys.argv[1:4]
     mode = sys.argv[4] if len(sys.argv) > 4 else ''
-    assert len(sys.argv) <= 5 and mode in ('', '--rev10', '--backup', '--badcrc', '--hybrid'), sys.argv
+    assert len(sys.argv) <= 5 and mode in ('', '--rev10', '--backup', '--badcrc', '--hybrid', '--fu0', '--outside'), \
+        sys.argv
     gdata, gh, gparts = read_gpt(good)
     _, _, oparts = read_gpt(other)
     size = max(len(gdata), 32 << 20) + sum(len(b) + 4096 for _, b, _ in oparts) + (2 << 20)
@@ -89,9 +95,19 @@ def main():
             starts.append(at)
             put(at * 512, body)
             at += -(-len(body) // 512)
-        put(512, header(1, last, 34, last - 33, gh[56:72], 2, ent, crc_ok=mode != '--badcrc'))
-        put(2 * 512, ent)
-        back = ent if mode == '--hybrid' else entries(oparts, 512, starts)
+        prim, back, fu = ent, entries(oparts, 512, starts), 34
+        if mode == '--hybrid':
+            back = ent
+        elif mode == '--fu0':
+            prim, back, fu = back, ent, 0
+        elif mode == '--outside':
+            extra = bytearray(128)
+            extra[:16] = uuid.UUID('0fc63daf-8483-4772-8e79-3d69d8477de4').bytes_le  # Linux data
+            extra[16:32] = uuid.uuid4().bytes_le
+            struct.pack_into('<QQ', extra, 32, 1, 33)
+            prim = back = (bytes(extra) + ent)[:len(ent)]
+        put(512, header(1, last, fu, last - 33, gh[56:72], 2, prim, crc_ok=mode != '--badcrc'))
+        put(2 * 512, prim)
         put((last - 32) * 512, back)
         put(last * 512, header(last, 1, 34, last - 33, gh[56:72], last - 32, back))
         if mode == '--hybrid':

@@ -247,16 +247,23 @@ certificate one of them issued), and failing that any certificate in `/etc/verit
 `/run/verity.d`. So before every merge (at boot, on a restart or reload of `systemd-sysext.service`,
 and by `torngat-install-extension`), `/usr/lib/torngat/check-extensions` refuses, and nothing is
 merged, unless each extension is an image as `sysext/build.sh` makes it: one GPT for 512-byte
-sectors (no second header that systemd could take for another sector size, no file system at the
-start), with a root, a verity and a signature partition, which `systemd-dissect` sees too, and no
-file next to it that systemd would take a root hash or hash tree from (`NAME.roothash`, `.verity`, ...); whose
-root hash is signed by a certificate in `/usr/lib/verity.d` itself (no chain, nothing else trusted)
-and whose data matches that root hash, all of it. Directory extensions are refused. The signature
+sectors as `systemd-repart` writes it (no second header that systemd could take for another sector
+size, no file system at the start, a backup copy that says the same as the primary one, no entry
+but its three partitions), so that the kernel, which makes the partition devices systemd mounts, and
+systemd, which finds the partitions and reads the signature with blkid, see the same three
+partitions; a root, a verity and a signature partition, which `systemd-dissect --validate` sees too
+(it mounts nothing); no file next to it that systemd would take a root hash, its signature or a hash
+tree from (`NAME.roothash`, `.verity`, ...); a root hash signed by a certificate in
+`/usr/lib/verity.d` itself (no chain, nothing else trusted); and data that matches that root hash,
+all of it. Directory extensions are refused. The unit also sets `SYSTEMD_DISSECT_VERITY_SIDECAR=0`,
+so that the merge takes nothing from such files or from extended attributes of the image
+(`user.verity.roothash`, ...); `systemd-sysext` run by hand without it takes both. The signature
 partition must hold exactly the JSON that `systemd-repart` writes now: a `systemd-repart` that writes
 it differently makes every extension refused, so run `test/extensions.sh` when the build tools change. Nothing else merges extensions:
 configuration extensions (`systemd-confext.service`) and `systemd-sysext`'s service socket are masked
 in the image, and in the initrd every `systemd-sysext*` and `systemd-confext*` unit is masked too
-(`build.sh` checks it with `tools/check-initrd`), so extensions
+and the two programs are removed (`build.sh` checks both with `tools/check-initrd`, in mkosi's
+initrd, the first archive of the UKI's initrd section), so extensions
 put next to the UKI on the boot partition (`<uki>.efi.extra.d/*.sysext.raw`, `*.confext.raw`, which
 the boot loader passes on to the initrd) are not merged, before the root is opened or after.
 
@@ -278,11 +285,15 @@ extension signed by a certificate in `db` (on a boot where the kernel trusts `db
 certificate in `/etc/verity.d`; extensions on the boot partition (not merged in the initrd); the
 sealed root unlocking with and without the variable. Through a restart of the unit, which runs the
 same check: a certificate issued by an authority in `db`, one in `/run/verity.d`, a directory, a name
-with a space, a versioned directory, a hash tree file next to ours; through a reload: the first two. Through
-`torngat-install-extension`: all of those signers, changed data, a changed signature partition, a file system in
-front of the partitions, a second partition table for 4096-byte sectors, another signer's partitions in the backup
-GPT behind a damaged primary one. A backup GPT or a hybrid MBR behind an intact primary GPT: the check and systemd
-both read the primary. `/var/lib/extensions.mutable` is not used by the merge.
+with a space, a versioned directory, another signer's partitions where the kernel reads them, each of
+the five files next to ours that systemd would take a root hash, its signature or a hash tree from;
+through a reload: the first two. Through `torngat-install-extension`: all of those signers, changed
+data, a changed signature partition, a file system in front of the partitions, a second partition
+table for 4096-byte sectors, a backup GPT that differs from the primary one (behind a damaged primary
+GPT, or an intact one), a hybrid MBR, a primary GPT that only the kernel takes (another signer's
+partitions) with ours in the backup, one more entry that only the kernel takes, the five files next to
+it, a file that is not a regular one or is larger than 1 GiB. A root hash in an extended attribute of
+ours is ignored by the merge, and `/var/lib/extensions.mutable` is not used by it.
 `image/test/zfs-db.sh IMAGE` does the `--zfs` case with an image built with `--zfs`. See
 `docs/SECURITY-NOTES.md` for the limits.
 

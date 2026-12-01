@@ -390,6 +390,12 @@ initrd 'initrd: a mask linked elsewhere than /dev/null' fail 'units that can mer
   sh -c 'rm usr/lib/systemd/system/systemd-confext.service && ln -s /dev/zero usr/lib/systemd/system/systemd-confext.service'
 initrd 'initrd: a shipped mask missing (another archive?)' fail 'systemd-sysext.socket is not masked' \
   rm usr/lib/systemd/system/systemd-sysext.socket
+initrd 'initrd: the systemd-sysext program' fail 'programs that can merge extensions' \
+  sh -c 'mkdir -p usr/bin && : >usr/bin/systemd-sysext'
+initrd 'initrd: the systemd-confext program (a link)' fail 'programs that can merge extensions' \
+  sh -c 'mkdir -p usr/bin && ln -s systemd-sysext usr/bin/systemd-confext'
+initrd 'initrd: other systemd programs' pass '' \
+  sh -c 'mkdir -p usr/bin && : >usr/bin/systemd-dissect && : >usr/bin/systemd-sysext.bak'
 printf 'not an archive' >"$tmp/initrd.zst"
 err=$(image/tools/check-initrd "$tmp/initrd.zst" 2>&1) && got=pass || got=fail
 [[ $got == pass || $err == *'cannot read'* ]] || got="fail with: $err"

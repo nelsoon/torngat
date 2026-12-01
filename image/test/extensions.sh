@@ -12,17 +12,23 @@
 #    partition tables, ours for 512-byte sectors (revision 1.1) and B's for 4096-byte ones, which
 #    systemd alone reads as B's (control), and refused with revision 1.0 for both (systemd refuses it
 #    too); and for B's partitions in the backup GPT behind a primary header with a bad CRC (control).
-#    With B's in the backup GPT behind an intact primary, or with a hybrid MBR on B's data, the check
-#    and systemd both read ours. MokIgnoreDB is set, with a warning.
+#    Refused too, though systemd alone reads ours (controls): B's partitions in the backup GPT behind
+#    an intact primary, and a hybrid MBR on B's data. And where the kernel reads other partitions
+#    than blkid (controls): B's in a primary GPT that blkid refuses (first usable sector 0) and ours
+#    in the backup, or one more entry, outside the usable range. For ours the kernel and blkid read
+#    the same. MokIgnoreDB is set, with a warning.
 #    Configuration extensions and systemd-sysext's socket are masked.
 # 2. After enrollment (Secure Boot on) the kernel trusts no firmware certificate. The root is sealed.
 #    torngat-install-extension refuses B, V's leaf, E, R (systemd alone takes E and R: controls), ours
 #    with a byte of its data changed, with a newline after or a NUL within its signature's JSON, or
 #    behind a file system at the start of the file (which systemd-dissect takes instead: control),
-#    and installs ours. A restart of systemd-sysext.service (the same check as
-#    at boot) refuses V's leaf, R, a directory, a name with a space, a versioned directory and a
-#    hash tree file next to ours; a reload refuses V's leaf and R and keeps what is merged. The merge
-#    does not use /var/lib/extensions.mutable (systemd-sysext --mutable=auto does: control).
+#    a file that is not a regular one or is larger than 1 GiB, and installs ours. A restart of
+#    systemd-sysext.service (the same check as at boot) refuses V's leaf, R, a directory, a name with
+#    a space, a versioned directory, the file with B's partitions where the kernel reads them, and
+#    each of the five side files next to ours (as torngat-install-extension does); a reload refuses
+#    V's leaf and R and keeps what is merged. The merge ignores a root hash in an extended attribute
+#    of ours (systemd-sysext alone takes it: control), and does not use /var/lib/extensions.mutable
+#    (systemd-sysext --mutable=auto does: control).
 # 3. B's extension put in place by hand and MokIgnoreDB removed: the next boot unlocks the root by
 #    itself (PCR 7 unchanged), the kernel trusts db again (control), the boot does not merge B's
 #    extension, warns and sets MokIgnoreDB again. Ours installs again.
@@ -133,6 +139,12 @@ restart_refused() { # WHAT MESSAGE
   echo "ok: the merge refuses $1"
 }
 put_back() { guest "torngat-install-extension /var/tmp/ours.raw" >"$work/out" 2>&1 || { cat "$work/out" >&2; fail "ours: not installed"; }; merged || fail "ours: not merged"; }
+# The partitions (number, start, size) of /var/tmp/NAME.raw as the kernel makes them on a loop device
+# (once udev is done with it: it reads the table again), and as partx (blkid) reads them.
+kernel_parts() { guest "l=\$(losetup -f --show -r -P /var/tmp/$1.raw) && udevadm settle && for p in /sys/class/block/\${l##*/}/\${l##*/}p*; do
+  [ ! -e \$p ] || echo \$(cat \$p/partition \$p/start \$p/size); done | sort; losetup -d \$l"; }
+partx_parts() { guest "partx -g -r -o NR,START,SECTORS /var/tmp/$1.raw | sort"; }
+tables='unexpected partition table (not one GPT as systemd-repart writes it)'
 platform_keys() { guest "awk '\$8 == \"keyring\" && \$9 == \".platform:\" { print \$10 }' /proc/keys"; }
 pcr() { guest cat "/sys/class/tpm/tpm0/pcr-sha256/$1"; }
 warned() { local out; out=$(guest "journalctl -b -u systemd-sysext -o cat"); grep -qF -- "$1" <<<"$out"; }
@@ -181,12 +193,16 @@ python3 -I "$here/gpt-two-tables.py" "$work/ext-ours.raw" "$work/other.sysext.ra
 python3 -I "$here/gpt-two-tables.py" "$work/ext-ours.raw" "$work/other.sysext.raw" "$work/ext-poly4k10.raw" --rev10 ||
   fail "gpt-two-tables.py"
 # Ours under a primary GPT and B's in the backup GPT; the same with a bad primary header CRC (every
-# reader takes the backup); ours with a hybrid MBR whose second partition is B's data.
-for m in backup badcrc hybrid; do
+# reader takes the backup); ours with a hybrid MBR whose second partition is B's data; B's in a
+# primary GPT that only the kernel takes (first usable sector 0) and ours in the backup, which blkid
+# takes; ours in both, with an entry before them outside the usable range, which only the kernel takes.
+for m in backup badcrc hybrid fu0 outside; do
   python3 -I "$here/gpt-two-tables.py" "$work/ext-ours.raw" "$work/other.sysext.raw" "$work/ext-$m.raw" --$m ||
     fail "gpt-two-tables.py"
 done
-copy_in B poly4k poly4k10 backup badcrc hybrid
+copy_in ours B poly4k poly4k10 backup badcrc hybrid fu0 outside
+[ "$(kernel_parts ours)" = "$(partx_parts ours)" ] || fail "the kernel and partx read other partitions in ours"
+echo "ok: the kernel and partx read the same partitions in ours"
 systemd_takes torngat-platform /var/tmp/B.raw || fail "control: systemd does not take B's extension while the kernel trusts db"
 install_refused B
 systemd_takes poly4k /var/tmp/poly4k.raw || fail "control: systemd does not take B's table in poly4k.raw"
@@ -196,13 +212,17 @@ if guest "systemd-dissect --json=short /var/tmp/poly4k10.raw" >/dev/null 2>&1; t
 fi
 install_refused poly4k10 'not a GPT image, or not only one'
 systemd_takes poly4k /var/tmp/badcrc.raw || fail "control: systemd does not take B's backup table in badcrc.raw"
-install_refused badcrc
+install_refused badcrc "$tables"
+# Two tables that differ, or a hybrid MBR: refused even where systemd reads ours (controls).
 for m in backup hybrid; do
-  guest "/usr/lib/torngat/check-extensions /var/tmp/$m.raw" >"$work/out" 2>&1 || { cat "$work/out" >&2; fail "$m: ours refused"; }
-  systemd_takes torngat-platform /var/tmp/$m.raw || fail "$m: systemd does not take ours"
-  if systemd_takes poly4k /var/tmp/$m.raw; then fail "$m: systemd takes B's"; fi
-  echo "ok: $m: the check and systemd both read ours"
+  systemd_takes torngat-platform /var/tmp/$m.raw || fail "control: systemd does not take ours in $m.raw"
+  install_refused $m "$tables"
 done
+# The kernel makes other partitions than blkid finds (controls): B's, or one more.
+[ "$(kernel_parts fu0)" != "$(partx_parts fu0)" ] || fail "control: the kernel and partx read the same partitions in fu0.raw"
+install_refused fu0 "$tables"
+[ "$(kernel_parts outside)" != "$(partx_parts outside)" ] || fail "control: the kernel and partx read the same partitions in outside.raw"
+install_refused outside "$tables"
 guest torngat-enroll-secure-boot >"$work/out" 2>&1 || { cat "$work/out" >&2; fail "enrollment"; }
 shut_down
 echo "ok: first boot"
@@ -216,7 +236,7 @@ recovery=$(guest torngat-seal-root 2>"$work/seal.err") || { cat "$work/seal.err"
 recovery=$(grep -oE '[a-z]{8}(-[a-z]{8}){7}' <<<"$recovery") || fail "no recovery key shown"
 [ "$(slots)" = "recovery tpm2" ] || fail "slots after sealing: $(slots)"
 pcr7=$(pcr 7)
-copy_in ours B Vleaf E R data newline nul poly
+copy_in ours B Vleaf E R data newline nul poly fu0
 guest "mkdir -p /etc/verity.d /run/verity.d" && guest "cat >/etc/verity.d/E.crt" <"$work/E.crt" &&
   guest "cat >/run/verity.d/R.crt" <"$work/R.crt"
 if systemd_takes torngat-platform /var/tmp/B.raw; then fail "the kernel still takes B's extension"; fi
@@ -229,6 +249,11 @@ install_refused nul 'unexpected signature partition'
 grep -q '"partno":null' <<<"$(guest "systemd-dissect --json=short /var/tmp/poly.raw")" ||
   fail "control: systemd-dissect does not take poly.raw as a file system"
 install_refused poly 'not a GPT image, or not only one'
+# Not a regular file (cp would read it without end), or larger than any extension.
+guest "ln -sf /dev/zero /var/tmp/zero.raw && truncate -s 1025M /var/tmp/big.raw"
+install_refused zero 'is not a regular file'
+install_refused big 'larger than 1 GiB'
+guest "rm /var/tmp/zero.raw /var/tmp/big.raw"
 put_back
 echo "ok: torngat-install-extension installs ours"
 for n in Vleaf R; do
@@ -260,15 +285,45 @@ guest "mkdir -p /run/extensions/torngat-platform.raw.v &&
 restart_refused "a versioned directory" 'torngat-platform: not an image file named after it'
 guest "rm -r /run/extensions/torngat-platform.raw.v"
 put_back
-# A file next to ours that systemd would take its hash tree from.
-guest ": >/var/lib/extensions/torngat-platform.verity"
-restart_refused "a side file" 'torngat-platform.verity next to it'
-guest "rm /var/lib/extensions/torngat-platform.verity"
+# B's partitions where the kernel reads them, ours where blkid does.
+place fu0
+restart_refused fu0 "$tables"
+put_back
+# Each file next to ours that systemd-sysext alone takes a root hash, its signature or a hash tree
+# from: refused at the merge and by torngat-install-extension.
+for s in roothash roothash.p7s usrhash usrhash.p7s verity; do
+  guest ": >/var/lib/extensions/torngat-platform.$s"
+  restart_refused "a side file (.$s)" "torngat-platform.$s next to it"
+  if guest "torngat-install-extension /var/tmp/ours.raw" >"$work/out" 2>&1; then fail ".$s: installed"; fi
+  grep -qF "torngat-platform.$s next to the extension: remove it first" "$work/out" || { cat "$work/out" >&2; fail ".$s: unexpected refusal"; }
+  echo "ok: torngat-install-extension refuses a side file (.$s)"
+  guest "rm /var/lib/extensions/torngat-platform.$s"
+  put_back
+done
+# A root hash in an extended attribute of ours (user.verity.roothash, set by extracting a tar file):
+# systemd-sysext alone takes it (control: the merge fails), the unit ignores it.
+python3 -I - "$work/ext-ours.raw" "$work/xattr.tar" <<'EOF'
+import sys, tarfile
+t = tarfile.open(sys.argv[2], 'w', format=tarfile.PAX_FORMAT)
+i = t.gettarinfo(sys.argv[1], arcname='torngat-platform.raw')
+i.pax_headers = {'SCHILY.xattr.user.verity.roothash': '0' * 64}
+t.addfile(i, open(sys.argv[1], 'rb'))
+t.close()
+EOF
+guest "cat >/var/tmp/xattr.tar" <"$work/xattr.tar"
+guest "mkdir /var/tmp/x && tar --xattrs --xattrs-include='user.*' -xf /var/tmp/xattr.tar -C /var/tmp/x &&
+  cp --preserve=xattr /var/tmp/x/torngat-platform.raw $ext.new && mv $ext.new $ext && rm -r /var/tmp/x /var/tmp/xattr.tar"
+if guest "systemd-sysext refresh --image-policy=root=signed+absent:usr=signed+absent" >"$work/out" 2>&1; then
+  fail "control: systemd-sysext does not take user.verity.roothash"
+fi
+guest "systemctl reset-failed systemd-sysext; systemctl restart systemd-sysext" >"$work/out" 2>&1 || { cat "$work/out" >&2; fail "xattr: the merge failed"; }
+merged || fail "xattr: ours is not merged"
+echo "ok: the merge ignores user.verity.roothash"
 put_back
 # A writable layer over /usr: systemd-sysext uses it only when asked to (control).
 guest "mkdir -p /var/lib/extensions.mutable/usr/lib && : >/var/lib/extensions.mutable/usr/lib/mutable-probe"
-guest "systemd-sysext refresh --mutable=auto --image-policy=root=signed+absent:usr=signed+absent && test -e /usr/lib/mutable-probe" ||
-  fail "control: systemd-sysext --mutable=auto does not use /var/lib/extensions.mutable"
+guest "systemd-sysext refresh --mutable=auto --image-policy=root=signed+absent:usr=signed+absent && test -e /usr/lib/mutable-probe" \
+  >"$work/out" 2>&1 || { cat "$work/out" >&2; fail "control: systemd-sysext --mutable=auto does not use /var/lib/extensions.mutable"; }
 guest "systemctl reset-failed systemd-sysext; systemctl restart systemd-sysext" || fail "mutable: the merge failed"
 if guest "test -e /usr/lib/mutable-probe"; then fail "mutable: /var/lib/extensions.mutable used by the merge"; fi
 merged || fail "mutable: ours is not merged"
