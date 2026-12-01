@@ -315,6 +315,138 @@ fn each_pe_shape_rule_has_its_refusal() {
     assert_eq!(check_uki(&f), Err(Refusal::PeTrailingData));
 }
 
+/// The `l3-` fixture (`make_l3.py`): a signature of 1985 bytes of DER followed by 7 bytes of zero
+/// padding inside dwLength, the entry ending the file.
+mod padding_in_the_signature_entry {
+    use super::*;
+
+    const DER: usize = 1985;
+
+    fn table() -> usize {
+        le32(L3_UKI, SECURITY)
+    }
+
+    fn check(f: &[u8]) -> Result<torngat_hostupdate::RootHash, Refusal> {
+        uki::check(f, &l3_certificate(), PCR, VERSION)
+    }
+
+    /// The fixture with `inside` bytes of zero padding counted in dwLength (the vector has 7) and
+    /// `after` more that are not.
+    fn padded(inside: usize, after: usize) -> Vec<u8> {
+        let end = table() + 8 + DER;
+        let mut f = L3_UKI[..end].to_vec();
+        f.resize(end + inside + after, 0);
+        set32(&mut f, table(), 8 + DER + inside);
+        set32(&mut f, SECURITY + 4, 8 + DER + inside + after);
+        f
+    }
+
+    #[test]
+    fn the_fixture_has_the_real_shape() {
+        let (table, f) = (table(), L3_UKI);
+        assert_eq!(le32(f, table), 2000);
+        assert_eq!(le32(f, SECURITY + 4), 2000);
+        assert_eq!(table + 2000, f.len());
+        // 8 header bytes, a DER SEQUENCE of 1985 bytes, 7 zero bytes.
+        let der = &f[table + 8..];
+        assert_eq!(&der[..2], &[0x30, 0x82]);
+        assert_eq!(4 + usize::from(u16::from_be_bytes([der[2], der[3]])), DER);
+        assert_eq!(&der[DER..], &[0; 7]);
+        assert_eq!(padded(7, 0), f);
+        assert_eq!(check(f), Ok(root_hash()));
+    }
+
+    #[test]
+    fn up_to_7_zero_bytes_inside_and_up_to_7_after_are_accepted() {
+        for inside in 0..=7 {
+            for after in 0..=7 {
+                assert_eq!(
+                    check(&padded(inside, after)),
+                    Ok(root_hash()),
+                    "{inside} inside, {after} after"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn eight_or_more_bytes_of_padding_inside_dwlength_are_refused() {
+        for inside in [8, 9, 15, 16, 64] {
+            for after in [0, 7] {
+                assert_eq!(
+                    check(&padded(inside, after)),
+                    Err(Refusal::SignatureMalformed(Signed::Uki)),
+                    "{inside} inside, {after} after"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn eight_or_more_bytes_after_dwlength_are_another_entry() {
+        for inside in [0, 7] {
+            for after in [8, 16] {
+                assert_eq!(
+                    check(&padded(inside, after)),
+                    Err(Refusal::UkiSignatureCount),
+                    "{inside} inside, {after} after"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_byte_that_is_not_zero_in_the_padding_is_refused() {
+        // Inside dwLength: the signature is malformed; after it: trailing data.
+        for at in 0..7 {
+            let mut f = padded(7, 7);
+            f[table() + 8 + DER + at] = 1;
+            assert_eq!(
+                check(&f),
+                Err(Refusal::SignatureMalformed(Signed::Uki)),
+                "inside {at}"
+            );
+            let mut f = padded(7, 7);
+            f[table() + 8 + DER + 7 + at] = 1;
+            assert_eq!(check(&f), Err(Refusal::PeTrailingData), "after {at}");
+        }
+        // A second element (an empty SEQUENCE) in place of the padding.
+        let mut f = padded(2, 0);
+        let n = f.len();
+        f[n - 2..].copy_from_slice(&[0x30, 0x00]);
+        assert_eq!(check(&f), Err(Refusal::SignatureMalformed(Signed::Uki)));
+    }
+
+    #[test]
+    fn a_signature_cut_short_of_its_element_is_refused() {
+        // dwLength ends inside the DER: what is left is at least 8 bytes (another entry) ...
+        let mut f = L3_UKI.to_vec();
+        set32(&mut f, table(), 2000 - 8);
+        assert_eq!(check(&f), Err(Refusal::UkiSignatureCount));
+        // ... or fewer, and the element is cut.
+        let mut f = padded(0, 0);
+        f.truncate(f.len() - 1);
+        set32(&mut f, table(), 8 + DER - 1);
+        set32(&mut f, SECURITY + 4, 8 + DER - 1);
+        assert_eq!(check(&f), Err(Refusal::SignatureMalformed(Signed::Uki)));
+    }
+
+    #[test]
+    fn a_verity_signature_gets_no_padding() {
+        // The JSON carries the exact DER: one zero byte after it is refused.
+        let der = verity_signature();
+        assert_eq!(check_verity(&verity_with(&der)), Ok(()));
+        for extra in [1, 7, 8] {
+            let padded = [&der[..], &vec![0; extra]].concat();
+            assert_eq!(
+                check_verity(&verity_with(&padded)),
+                Err(Refusal::SignatureMalformed(Signed::VeritySig)),
+                "{extra} bytes"
+            );
+        }
+    }
+}
+
 #[test]
 fn limits_at_the_limit_and_one_over() {
     // Each gate lets the input at the limit through to the next check (which then refuses these
@@ -433,5 +565,52 @@ mod relocations {
             set32(f, block(0), address);
         };
         assert_eq!(check(&change), Err(Refusal::UkiDigestMismatch));
+    }
+
+    /// The check of a table holding one DIR64 fixup, at `offset` in the page at RVA `page` (the
+    /// other 63 entries become padding). It is accepted when the signature no longer matches.
+    fn one_fixup(page: usize, offset: usize) -> Result<torngat_hostupdate::RootHash, Refusal> {
+        check(&|f: &mut Vec<u8>| {
+            set32(f, block(0), page);
+            for i in 0..64 {
+                f[block(8) + 2 * i..][..2].copy_from_slice(&[0, 0]);
+            }
+            f[block(8)..][..2].copy_from_slice(&(10u16 << 12 | offset as u16).to_le_bytes());
+        })
+    }
+
+    #[test]
+    fn a_fixup_over_the_headers_is_refused() {
+        // SizeOfHeaders is 0x600: a fixup from 0x5F9 on has a byte in them; the first free place is 0x600.
+        let into = Err(Refusal::PeRelocationIntoReadSection);
+        assert_eq!(one_fixup(0, 0), into);
+        assert_eq!(one_fixup(0, 0x5F0), into);
+        assert_eq!(one_fixup(0, 0x5F8), into);
+        assert_eq!(one_fixup(0, 0x5F9), into);
+        assert_eq!(one_fixup(0, 0x5FF), into);
+        assert_eq!(one_fixup(0, 0x600), Err(Refusal::UkiDigestMismatch));
+    }
+
+    #[test]
+    fn a_fixup_over_the_relocation_directory_is_refused() {
+        // The directory is at 0x6000, 0x88 bytes. One fixup ends at 0x6000, one starts at 0x6087.
+        let into = Err(Refusal::PeRelocationIntoReadSection);
+        assert_eq!(one_fixup(0x5000, 0xFF8), Err(Refusal::UkiDigestMismatch));
+        assert_eq!(one_fixup(0x5000, 0xFF9), into);
+        assert_eq!(one_fixup(0x6000, 0), into);
+        assert_eq!(one_fixup(0x6000, 0x80), into);
+        assert_eq!(one_fixup(0x6000, 0x87), into);
+        assert_eq!(one_fixup(0x6000, 0x88), Err(Refusal::UkiDigestMismatch));
+    }
+
+    #[test]
+    fn a_fixup_reaching_past_the_image_is_refused() {
+        // SizeOfImage is 0x10000: 0xFFF8 is the last place for 8 bytes.
+        let into = Err(Refusal::PeRelocationIntoReadSection);
+        assert_eq!(one_fixup(0xF000, 0xFF8), Err(Refusal::UkiDigestMismatch));
+        assert_eq!(one_fixup(0xF000, 0xFF9), into);
+        assert_eq!(one_fixup(0xF000, 0xFFF), into);
+        assert_eq!(one_fixup(0x10000, 0), into);
+        assert_eq!(one_fixup(0xFFFF_F000, 0xFF8), into);
     }
 }

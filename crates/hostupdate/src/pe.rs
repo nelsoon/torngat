@@ -7,18 +7,24 @@
 //! - the section data follows the headers without gap or overlap, in table order, so that the
 //!   Authenticode "sorted sections" and "extra data" rules all hash the same bytes;
 //! - one certificate table entry, right after the sections (at most 7 bytes of zero padding
-//!   between, to its 8-byte alignment), to the end of the file: no trailing data;
+//!   between, to its 8-byte alignment), to the end of the file: no trailing data. The entry's
+//!   signature is one DER element, which may be followed inside `dwLength` by at most 7 bytes of
+//!   zero padding (the image build's `sbsign` counts the padding to the 8-byte boundary in
+//!   `dwLength`) and after `dwLength` by at most 7 more (other writers leave it out), so at most
+//!   14 bytes, all zero, follow the signature; the signature handed on is the element alone;
 //! - no COFF symbol table, no two sections with one name as systemd-stub compares names (up to
 //!   the first NUL), no `.profile` section (a multi-profile UKI can carry another command line);
 //! - base relocations only as the image build writes them: the directory is empty, or it lies in
 //!   one section's file data and holds well-formed blocks of `ABSOLUTE` and `DIR64` entries
-//!   (at most [`MAX_RELOCATION_ENTRIES`]), none of whose fixups touches a section this crate
-//!   reads, so that the loader never rewrites what the checks read;
+//!   (at most [`MAX_RELOCATION_ENTRIES`]), none of whose eight fixup bytes lies in a section this
+//!   crate reads, in the headers (`0..SizeOfHeaders` in memory), in the relocation directory
+//!   itself or at or past `SizeOfImage`, so that the loader rewrites neither what the checks
+//!   read nor the headers and table they were read through, and nothing outside the image;
 //! - sections at increasing addresses in memory that do not overlap the headers, each other or
 //!   the end of the image, so that what the loader puts in memory at a section is that section's
 //!   file data.
 
-use crate::{Refusal, Section, Signed};
+use crate::{Refusal, Section, Signed, der};
 
 /// Largest UKI accepted: three must fit the 512 MiB ESP (a UKI is about 90 MiB today).
 pub const MAX_UKI_SIZE: usize = 160 << 20;
@@ -173,7 +179,7 @@ impl<'a> Pe<'a> {
         }
 
         // The loader rewrites the places the relocation entries name: none may be in a section
-        // the checks read, or what is in memory would no longer be what they read.
+        // the checks read, in the headers or the table, or outside the image.
         if directories > BASE_RELOCATION_DIRECTORY {
             let at = opt + 112 + 8 * BASE_RELOCATION_DIRECTORY;
             let (rva, size) = (u32_at(image, at)?, u32_at(image, at + 4)?);
@@ -181,7 +187,10 @@ impl<'a> Pe<'a> {
             if size != 0 {
                 let table = in_section(image, &sections, rva, size)
                     .ok_or(Refusal::PeRelocationsMalformed)?;
-                check_relocations(table, &read_ranges(&sections))?;
+                let mut protected = read_ranges(&sections);
+                // The headers, the table itself and everything from the end of the image on.
+                protected.extend([0..headers_size, rva..rva + size, image_size..usize::MAX]);
+                check_relocations(table, &protected)?;
             }
         }
 
@@ -220,11 +229,20 @@ impl<'a> Pe<'a> {
             rest if rest.iter().any(|&b| b != 0) => return Err(Refusal::PeTrailingData),
             _ => {}
         }
+        // The entry's data is the one DER element, then the same kind of padding when dwLength
+        // counts it (as on the image build's real files): 7 zero bytes at most. Padding after
+        // dwLength and padding inside it can both be there, so up to 14 zero bytes follow the
+        // signature, all of them zero and none a second element; the signature is the element.
+        let malformed = Refusal::SignatureMalformed(Signed::Uki);
+        let (signature, padding) = der::read(&entry[8..length], malformed)?;
+        if padding.len() >= 8 || padding.iter().any(|&b| b != 0) {
+            return Err(malformed);
+        }
         Ok(Self {
             image,
             sections,
             hashed: [0..checksum, checksum + 4..security, security + 8..table_at],
-            signature: &entry[8..length],
+            signature: signature.raw,
         })
     }
 
@@ -292,7 +310,8 @@ fn read_ranges(sections: &[SectionHeader]) -> Vec<std::ops::Range<usize>> {
 /// 8, a multiple of 4, within the directory) and 16-bit entries (type in the top 4 bits, offset in
 /// the page in the low 12), exactly filling `table`. Only `ABSOLUTE` (padding) and `DIR64`
 /// entries are accepted, at most [`MAX_RELOCATION_ENTRIES`] of them, and no `DIR64` fixup's eight
-/// bytes may overlap one of `protected` (memory ranges).
+/// bytes may overlap one of `protected` (memory ranges: the sections read, the headers, the table,
+/// what is past the image).
 fn check_relocations(table: &[u8], protected: &[std::ops::Range<usize>]) -> Result<(), Refusal> {
     let malformed = Refusal::PeRelocationsMalformed;
     let (mut rest, mut entries) = (table, 0usize);
@@ -562,11 +581,26 @@ mod tests {
         f
     }
 
-    /// An entry (WIN_CERTIFICATE, PKCS#7) of `len` bytes, 8-aligned.
+    /// A DER SEQUENCE of `len` bytes in all (four of header, zeros inside; `len` is 0x84 or more).
+    fn der_sequence(len: usize) -> Vec<u8> {
+        let mut d = vec![0x30, 0x82];
+        d.extend_from_slice(&((len - 4) as u16).to_be_bytes());
+        d.resize(len, 0);
+        d
+    }
+
+    /// An entry (WIN_CERTIFICATE, PKCS#7) of `len` bytes, whose data is one DER element.
     fn entry(len: usize) -> Vec<u8> {
-        let mut e = vec![0; len];
-        e[..4].copy_from_slice(&(len as u32).to_le_bytes());
-        e[4..8].copy_from_slice(&[0x00, 0x02, 0x02, 0x00]);
+        padded(len - 8, 0, 0)
+    }
+
+    /// An entry whose data is a DER element of `der` bytes and `inside` zero bytes, all counted in
+    /// `dwLength`, then `after` zero bytes that are not.
+    fn padded(der: usize, inside: usize, after: usize) -> Vec<u8> {
+        let mut e = ((8 + der + inside) as u32).to_le_bytes().to_vec();
+        e.extend_from_slice(&[0x00, 0x02, 0x02, 0x00]);
+        e.extend_from_slice(&der_sequence(der));
+        e.resize(e.len() + inside + after, 0);
         e
     }
 
@@ -580,6 +614,72 @@ mod tests {
             Pe::parse(&f).err(),
             Some(Refusal::SignatureTooLarge(Signed::Uki))
         );
+    }
+
+    #[test]
+    fn zero_padding_after_the_signature_is_accepted_up_to_7_bytes_inside_and_7_after() {
+        // The real image's shape: DER of 1985 bytes, 7 bytes of padding inside dwLength.
+        let f = grown(0, &padded(1985, 7, 0));
+        assert_eq!(Pe::parse(&f).unwrap().signature, &der_sequence(1985)[..]);
+        // Any padding inside and after, each at most 7: the signature is the element alone.
+        for inside in 0..=7 {
+            for after in 0..=7 {
+                let f = grown(0, &padded(0x200, inside, after));
+                let pe = Pe::parse(&f).unwrap();
+                assert_eq!(pe.signature, &der_sequence(0x200)[..], "{inside} + {after}");
+            }
+        }
+    }
+
+    #[test]
+    fn padding_that_is_not_7_zero_bytes_or_fewer_is_refused() {
+        let signature = Err(Refusal::SignatureMalformed(Signed::Uki));
+        let got = |e: &[u8]| Pe::parse(&grown(0, e)).map(|pe| pe.signature.len());
+        // 8 or more inside dwLength: a second element or data, zeros or not.
+        for inside in [8, 9, 16, 64] {
+            assert_eq!(got(&padded(0x200, inside, 0)), signature, "{inside} inside");
+            assert_eq!(got(&padded(0x200, inside, 7)), signature, "{inside} inside");
+        }
+        // 8 or more after dwLength is another entry.
+        for after in [8, 16] {
+            assert_eq!(
+                got(&padded(0x200, 0, after)),
+                Err(Refusal::UkiSignatureCount)
+            );
+            assert_eq!(
+                got(&padded(0x200, 7, after)),
+                Err(Refusal::UkiSignatureCount)
+            );
+        }
+        // A byte that is not zero, at each place of the padding, inside or after.
+        for (inside, after) in [(7, 0), (7, 7), (0, 7), (3, 4)] {
+            for at in 0..inside + after {
+                let mut e = padded(0x200, inside, after);
+                let n = e.len() - inside - after + at;
+                e[n] = 1;
+                let want = if at < inside {
+                    signature
+                } else {
+                    Err(Refusal::PeTrailingData)
+                };
+                assert_eq!(got(&e), want, "{inside} + {after}, byte {at}");
+            }
+        }
+        // A second DER element inside dwLength is not padding.
+        let mut e = padded(0x200, 2, 0);
+        let n = e.len() - 2;
+        e[n..].copy_from_slice(&[0x30, 0x00]);
+        assert_eq!(got(&e), signature);
+        // The element must be whole in dwLength and well formed.
+        assert_eq!(got(&padded(0x200, 0, 0)), Ok(0x200));
+        let mut e = padded(0x200, 0, 0);
+        set32(&mut e, 0, 8 + 0x200 - 1);
+        e.extend_from_slice(&[0]);
+        assert_eq!(got(&e), signature);
+        let mut e = padded(0x200, 0, 0);
+        e[9] = 0x80; // an indefinite length
+        assert_eq!(got(&e), signature);
+        assert_eq!(got(&[8, 0, 0, 0, 0, 2, 2, 0]), signature); // no data at all
     }
 
     #[test]

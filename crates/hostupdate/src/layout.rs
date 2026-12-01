@@ -72,12 +72,15 @@ fn slot_labels<'a>(slot: &[Partition<'a>]) -> Labels<'a> {
 /// Checks that `disk` is layout 1 on an installed node (eight partitions), and that the bundle
 /// (which [`crate::check`] has found to state layout 1) can go into the slot the node did not boot
 /// from. The booted slot is the one whose data and hash partitions have the UUIDs of `booted`'s
-/// halves; its labels must be this layout's forms (empty, or one version) and not `new`'s version.
-/// The target is the other one, accepted when it is empty (all three labelled `_empty`) or holds
-/// a complete older image: its three labels are those of one version that is neither `running`
-/// nor `new`. A target with any other labels is refused. No partition anywhere may already have
-/// the UUID of a half of `new_hash`. Returns the slot to write and the version it holds, if any
-/// (whose boot file the caller removes before writing).
+/// halves; it is the running image, so its three labels must be this layout's forms of the
+/// `running` version: mixed or malformed labels are [`Refusal::DiskNotLayout1`], `_empty` labels
+/// or another version's (the bundle's: [`Refusal::VersionInOtherSlot`]) are
+/// [`Refusal::BootedSlotNotRunning`]. The target is the other one, accepted when it is empty (all
+/// three labelled `_empty`) or holds one complete image of another version: its three labels are
+/// those of one version that is neither `running` nor `new` (it may be newer than either, an
+/// image that failed its trial boot). A target with any other labels is refused. No partition
+/// anywhere may already have the UUID of a half of `new_hash`. Returns the slot to write and the
+/// version it holds, if any (whose boot file the caller removes before writing).
 pub(crate) fn check(
     disk: &[Partition<'_>],
     booted: &RootHash,
@@ -132,8 +135,12 @@ pub(crate) fn check(
             Some(v) => Some(v),
         },
     };
+    // The booted slot holds the running image: nothing else is a disk this node booted from.
     if booted_version == Some(new.to_string().as_str()) {
         return Err(Refusal::VersionInOtherSlot);
+    }
+    if booted_version != Some(running.to_string().as_str()) {
+        return Err(Refusal::BootedSlotNotRunning);
     }
     let (usr, verity) = new_hash.uuids();
     if disk.iter().any(|p| p.uuid == usr || p.uuid == verity) {

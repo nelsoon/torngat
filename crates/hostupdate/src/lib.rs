@@ -17,11 +17,13 @@
 //! 3. the verity signature partition ([`verity::check`]): the root hash signed (PKCS#7) by the same
 //!    certificate is the UKI's `usrhash=`;
 //! 4. the partition files' UUIDs are the halves of that root hash, as the build makes them;
-//! 5. the disk is layout 1 and the slot not booted from can take the bundle: it is empty, or holds
-//!    a complete older image (its three labels are those of one valid version that is neither the
-//!    running one nor the new one; [`Verified::replaces`] says which), and neither this version
-//!    nor this root hash is already on the disk; the verity signature partition's UUID (from its
-//!    file name) is not another UUID of the new slot or of the disk.
+//! 5. the disk is layout 1, the slot booted from is labelled with the running version, and the
+//!    slot not booted from can take the bundle: it is empty, or holds one complete image of
+//!    another version (its three labels are those of one valid version that is neither the
+//!    running one nor the bundle's, and may be newer than both, an image whose trial failed;
+//!    [`Verified::replaces`] says which), and neither this version nor this root hash is already
+//!    on the disk; the verity signature partition's UUID (from its file name) is not another UUID
+//!    of the new slot or of the disk.
 //!
 //! # The layout statement
 //!
@@ -181,7 +183,7 @@ pub enum Refusal {
     DiskPartitionUuidTwice,
     #[error("neither /usr slot is the one booted from")]
     BootedSlotNotFound,
-    #[error("the slot not booted from is neither empty nor one complete older version")]
+    #[error("the slot not booted from is neither empty nor one complete image of one version")]
     TargetSlotLabels,
     #[error("the slot not booted from already holds the bundle's version")]
     TargetSlotHoldsNewVersion,
@@ -189,6 +191,8 @@ pub enum Refusal {
     TargetSlotHoldsRunningVersion,
     #[error("the slot booted from is labelled with the bundle's version")]
     VersionInOtherSlot,
+    #[error("the slot booted from is not labelled with the running version")]
+    BootedSlotNotRunning,
     #[error("a partition on the disk already has a UUID of this root hash")]
     RootHashOnDisk,
     // The node's certificate.
@@ -217,7 +221,9 @@ pub enum Refusal {
     PeRelocationsMalformed,
     #[error("the UKI's base relocation table has an entry of a type other than ABSOLUTE or DIR64")]
     PeRelocationType,
-    #[error("the UKI's base relocation table changes a section the checks read")]
+    #[error(
+        "the UKI's base relocation table changes a section the checks read, the headers or the table itself, or reaches past the image"
+    )]
     PeRelocationIntoReadSection,
     #[error("the UKI's sections overlap in memory")]
     PeSectionsOverlap,

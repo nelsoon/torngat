@@ -26,6 +26,10 @@ pub const DEV_CRT: &[u8] = vector!("l1-dev.crt");
 pub const L2_UKI: &[u8] = vector!("l2-uki.efi");
 pub const L2_CRT: &[u8] = vector!("l2-image.crt");
 pub const L2_VERITY_SIG: &[u8] = vector!("l2-verity-sig.json");
+// The `l3-` vectors: the same UKI, its signature entry padded inside dwLength as on a real image.
+pub const L3_UKI: &[u8] = vector!("l3-uki.efi");
+pub const L3_CRT: &[u8] = vector!("l3-image.crt");
+pub const L3_VERITY_SIG: &[u8] = vector!("l3-verity-sig.json");
 pub const PCR: &[u8] = vector!("pcr.pem");
 pub const PCR_OTHER: &[u8] = vector!("pcr-other.pem");
 pub const VERITY_SIG: &[u8] = vector!("l1-verity-sig.json");
@@ -52,6 +56,10 @@ pub fn partition(json: &[u8]) -> Vec<u8> {
 
 pub fn l2_certificate() -> ImageCertificate {
     ImageCertificate::from_pem(L2_CRT).unwrap()
+}
+
+pub fn l3_certificate() -> ImageCertificate {
+    ImageCertificate::from_pem(L3_CRT).unwrap()
 }
 
 pub fn image_certificate() -> ImageCertificate {

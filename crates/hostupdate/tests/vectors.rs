@@ -55,6 +55,21 @@ fn a_good_bundle_with_base_relocations_passes() {
 }
 
 #[test]
+fn a_good_bundle_with_the_signature_padded_inside_dwlength_passes() {
+    // The shape of a real image's file (`make_l3.py`): 7 bytes of zero padding in dwLength.
+    let got = run_with(
+        &l3_certificate(),
+        L3_UKI,
+        L3_VERITY_SIG,
+        &Disk::good(),
+        &Names::good(),
+    )
+    .unwrap();
+    assert_eq!(got.version(), Version::parse(VERSION).unwrap());
+    assert_eq!(got.usrhash(), root_hash());
+}
+
+#[test]
 fn a_good_bundle_without_base_relocations_passes() {
     let got = run(UKI, VERITY_SIG).unwrap();
     assert_eq!(got.version(), Version::parse(VERSION).unwrap());
@@ -246,7 +261,8 @@ fn the_command_line_mode_is_the_nodes_not_the_bundles() {
 fn versions_and_names() {
     let cert = image_certificate();
     let at = |running: &str| {
-        let disk = Disk::good();
+        // The booted slot is labelled with the running version, whichever it is.
+        let disk = Disk::new(labels(running), empty());
         let parts = disk.partitions();
         let sig = partition(VERITY_SIG);
         let names = Names::good();
@@ -382,7 +398,7 @@ fn booted_from_b(mut disk: Disk) -> Disk {
 }
 
 #[test]
-fn the_target_slot_is_empty_or_holds_one_complete_older_version() {
+fn the_target_slot_is_empty_or_holds_one_complete_image_of_another_version() {
     let cert = image_certificate();
     let on = |disk: &Disk| {
         run_with(&cert, UKI, VERITY_SIG, disk, &Names::good()).map(|v| (v.target(), v.replaces()))
@@ -395,7 +411,8 @@ fn the_target_slot_is_empty_or_holds_one_complete_older_version() {
         on(&Disk::new(labels(RUNNING), labels("2025.9.0"))),
         Ok((Slot::B, older))
     );
-    // Newer than the bundle's, too: only the new and the running versions are refused.
+    // Newer than the bundle's, too (an image whose trial boot failed must be replaceable): only
+    // the new and the running versions are refused.
     assert_eq!(
         on(&Disk::new(labels(RUNNING), labels("2027.1.0"))),
         Ok((Slot::B, Version::parse("2027.1.0")))
@@ -525,6 +542,69 @@ fn each_target_slot_refusal() {
             }
         }
     }
+}
+
+#[test]
+fn the_booted_slot_is_labelled_with_the_running_version() {
+    let cert = image_certificate();
+    let on = |disk: &Disk| {
+        run_with(&cert, UKI, VERITY_SIG, disk, &Names::good()).map(|v| (v.target(), v.replaces()))
+    };
+    let mixed = |a: [&str; 3]| a.map(String::from);
+    for target in [empty(), labels("2025.9.0"), labels("2027.1.0")] {
+        // Booted slot all `_empty`, another valid version (older, newer), not a version at all.
+        for (what, booted_labels) in [
+            ("empty", empty()),
+            ("older", labels("2025.9.0")),
+            ("newer", labels("2027.1.0")),
+            ("not a version", labels("x")),
+        ] {
+            let want = Err(Refusal::BootedSlotNotRunning);
+            let disk = Disk::new(booted_labels.clone(), target.clone());
+            assert_eq!(on(&disk), want, "{what}");
+            // Booted from B: the same slot labels with the slots swapped.
+            let mut d = Disk::new(target.clone(), booted_labels);
+            d.uuids.swap(1, 4);
+            d.uuids.swap(2, 5);
+            assert_eq!(on(&d), want, "{what}, B");
+        }
+    }
+    // Mixed labels in the booted slot are not layout 1 at all.
+    for (what, booted_labels) in [
+        (
+            "running and empty",
+            mixed(["torngat_2026.1.0", "_empty", "_empty"]),
+        ),
+        (
+            "empty and running",
+            mixed([
+                "_empty",
+                "torngat_2026.1.0_verity",
+                "torngat_2026.1.0_verity_sig",
+            ]),
+        ),
+        (
+            "two versions",
+            mixed([
+                "torngat_2026.1.0",
+                "torngat_2025.9.0_verity",
+                "torngat_2026.1.0_verity_sig",
+            ]),
+        ),
+    ] {
+        let disk = Disk::new(booted_labels, labels("2025.9.0"));
+        assert_eq!(on(&disk), Err(Refusal::DiskNotLayout1), "{what}");
+    }
+    // The running version in the booted slot is accepted, whatever the target holds.
+    assert_eq!(
+        on(&Disk::new(labels(RUNNING), empty())),
+        Ok((Slot::B, None))
+    );
+    // The bundle's version in the booted slot keeps its own refusal.
+    assert_eq!(
+        on(&Disk::new(labels(VERSION), empty())),
+        Err(Refusal::VersionInOtherSlot)
+    );
 }
 
 /// `names` with the signature partition file's UUID replaced (each build has its own).
