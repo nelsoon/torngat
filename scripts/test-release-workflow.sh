@@ -77,7 +77,7 @@ perms = {
     "binaries": {"contents": "read"},
     "image": {"contents": "read", "actions": "read"},
     "image-dry-run": {"contents": "read", "actions": "read"},
-    "publish": {"contents": "write", "actions": "read"},
+    "publish": {"contents": "write", "actions": "read", "id-token": "write", "attestations": "write"},
 }
 for j, p in perms.items():
     check(jobs.get(j, {}).get("permissions") == p, f"{j}: permissions exactly {p}")
@@ -87,10 +87,26 @@ uses += [(j, jobs[j]["uses"]) for j in jobs if "uses" in jobs[j]]
 check(uses, "the workflow uses actions (the pin check below is not empty)")
 pinned = "".join(open(os.path.join(others, f)).read() for f in sorted(os.listdir(others))
                  if f.endswith((".yml", ".yaml")) and f != "release.yml")
+# Actions no other workflow uses: each in the one job named, at the one SHA the owner reviewed.
+ONLY_HERE = {("publish", "actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6")}
+
+
+def pinned_here(j, u):
+    """Action u in job j: at that SHA in another workflow, or on ONLY_HERE with that job."""
+    return (j, u) in ONLY_HERE or bool(re.search(r"uses: " + re.escape(u) + r"(\s|$)", pinned))
+
+
 for j, u in uses:
     check(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}", u), f"{j}: {u} pinned to a full commit SHA")
-    check(re.search(r"uses: " + re.escape(u) + r"(\s|$)", pinned), f"{j}: {u} pinned at that SHA in another workflow")
+    check(pinned_here(j, u), f"{j}: {u} pinned at that SHA in another workflow, or on the list of actions only this one uses")
     check("cache" not in u.lower(), f"{j}: {u} is no cache action")
+# The rule on its own: the complete step lists below refuse the same mutants, so these show it works by itself.
+(only_job, only_use), = ONLY_HERE
+OTHER_SHA = "0123456789abcdef0123456789abcdef01234567"
+check(pinned_here(only_job, only_use), "pin rule: the listed action, in its job, at its SHA, is accepted")
+check(not pinned_here("binaries", only_use), "pin rule: the listed action in another job is refused")
+check(not pinned_here(only_job, only_use.split("@")[0] + "@" + OTHER_SHA), "pin rule: the listed action at another SHA is refused")
+check(not pinned_here("binaries", "example/action@" + OTHER_SHA), "pin rule: an action at a SHA no other workflow uses is refused")
 check(not any("cache" in str(k).lower() for _, k, _ in walk(w)), "no cache settings anywhere (keys named *cache*)")
 check(not any(k == "continue-on-error" for _, k, _ in walk(w)), "no continue-on-error")
 
@@ -195,6 +211,9 @@ check(sum(k == "ATTACH_HOST_IMAGE" for _, k, _ in walk(w)) == 1, "ATTACH_HOST_IM
 CHECKOUT = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
 UPLOAD = "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02"
 TOOLCHAIN = "dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc"
+ATTEST = "actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6"
+# The files publish.sh attaches (not the host image while ATTACH_HOST_IMAGE is no), one per line.
+SUBJECTS = "dist/binaries/torngat_*_x86_64-linux-musl\ndist/image/torngat-platform_*.raw\ndist/SHA256SUMS\n"
 IMAGE_TOOLS = ("scripts/release/debian-setup.sh ca-certificates gh mkosi systemd-ukify systemd-repart erofs-utils "
                "sbsigntool efitools binutils mtools fdisk dosfstools jq openssl cpio zstd kmod")
 TOKEN = {"GH_TOKEN": "${{ github.token }}"}
@@ -235,6 +254,7 @@ EXPECTED_STEPS = {
         checkout(),
         {"env": TOKEN, "run": download("binaries", "image") + "\n"},
         {"env": dict(TOKEN, GH_REPO="${{ github.repository }}"), "run": "scripts/release/publish.sh dist"},
+        {"uses": ATTEST, "with": {"subject-path": SUBJECTS}},
     ],
 }
 # needs, explicitly: image does not rely on binaries needing preflight.
@@ -279,6 +299,15 @@ paths = {(s.get("with") or {}).get("path") for j in steps for s in steps[j] if s
 check(paths == {"dist/binaries/", "dist/image/"}, "uploads only dist/binaries/ and dist/image/")
 check(all((s.get("with") or {}).get("retention-days") == 1 for j in steps for s in steps[j]
           if str(s.get("uses", "")).startswith("actions/upload-artifact@")), "uploads kept 1 day (retention-days: 1)")
+# The attestation: one step, in publish only, after publish.sh, on exactly the attached files.
+attest = [(j, i) for j in steps for i, s in enumerate(steps[j]) if str(s.get("uses", "")).startswith("actions/attest@")]
+pub = [i for i, s in enumerate(steps.get("publish", [])) if s.get("run") == "scripts/release/publish.sh dist"]
+check(len(attest) == 1 and attest[0][0] == "publish" and pub and attest[0][1] > pub[0],
+      "publish: one attestation step, after publish.sh, and none elsewhere")
+check([(steps[j][i].get("with") or {}) for j, i in attest] == [{"subject-path": SUBJECTS}],
+      "publish: attests exactly the CLI, the platform extension and SHA256SUMS (not the host image)")
+check(all(set(steps[j][i]) == {"uses", "with"} and set(steps[j][i].get("with") or {}) == {"subject-path"} for j, i in attest),
+      "attestation step: no input but subject-path, no other key")
 PY
 # static FILE: the static checks of FILE, in $static; fails if any check fails or Python stops.
 static() {
@@ -294,10 +323,10 @@ static .github/workflows/release.yml || true
 while IFS=$'\t' read -r got label; do report pass "$got" "release.yml: $label"; done <<<"$static"
 
 # The static checks catch these changes (each applied alone to a copy of release.yml).
-# mutant LABEL SED-SCRIPT
+# mutant LABEL SED-SCRIPT [SED-OPTION]: -z for a script that spans lines (the file is one buffer).
 mutant() {
   local m=$tmp/mutant.yml got=pass
-  sed -e "$2" .github/workflows/release.yml >"$m"
+  sed ${3:+"$3"} -e "$2" .github/workflows/release.yml >"$m"
   if cmp -s "$m" .github/workflows/release.yml; then got="unchanged: the mutation does not apply"
   elif static "$m"; then got="not caught"
   elif grep -q 'ran to the end' <<<"$static"; then got="Python stopped, not a check: $(tail -n1 <<<"$static")"
@@ -324,7 +353,7 @@ mutant 'pull_request_target trigger' 's|^  pull_request:$|  pull_request_target:
 mutant 'an action pinned to a tag' 's|dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc|dtolnay/rust-toolchain@v1|'
 mutant 'an action at a SHA not pinned elsewhere' 's|rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc|rust-toolchain@0123456789abcdef0123456789abcdef01234567|'
 mutant 'a cache setting' 's|^          targets: x86_64-unknown-linux-musl$|&\n          cache: true|'
-mutant 'a wider permission on publish' 's|^      contents: write$|&\n      id-token: write|'
+mutant 'a wider permission on publish' '/^  publish:$/,/^    steps:$/s|^      actions: read$|      actions: write|'
 mutant 'image job on every event' '0,/^    if: github.event_name == .push. && github.ref_type == .tag.$/s//    if: always()/'
 mutant 'ATTACH_HOST_IMAGE yes' 's|^  ATTACH_HOST_IMAGE: "no"$|  ATTACH_HOST_IMAGE: "yes"|'
 mutant 'an extra step after signing in image' \
@@ -346,6 +375,26 @@ mutant 'credentials in image.container' 's|^      options: --privileged$|&\n    
 mutant 'publish timeout 30 changed to 3000' 's|^    timeout-minutes: 30$|    timeout-minutes: 3000|'
 mutant 'publish concurrency cancels in progress' 's|^      cancel-in-progress: false$|      cancel-in-progress: true|'
 mutant 'artifacts kept 7 days' '0,/retention-days: 1$/s//retention-days: 7/'
+attest=actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+mutant 'the attest action on a tag' "s|$attest|actions/attest@v4.2.2|"
+mutant 'the attest action at another SHA' "s|$attest|actions/attest@0123456789abcdef0123456789abcdef01234567|"
+mutant 'id-token and attestations write on the binaries job' \
+  '/^  binaries:$/,/^    steps:$/s|^      contents: read$|&\n      id-token: write\n      attestations: write|'
+mutant 'id-token and attestations write on the image job' \
+  '/^  image:$/,/^    steps:$/s|^      actions: read$|&\n      id-token: write\n      attestations: write|'
+mutant 'a third extra permission on publish' 's|^      attestations: write$|&\n      packages: write|'
+mutant 'the attest step before publish.sh' \
+  's|\(      - env:\n[^-]*run: scripts/release/publish.sh dist\n\)\(\(      #[^\n]*\n\)*\)\(      - uses: actions/attest@[^\n]*\n\(        [^\n]*\n\)*\)|\2\4\1|' -z
+mutant 'an extra subject path that takes the host image' 's|^            dist/SHA256SUMS$|&\n            dist/image/*.raw|'
+mutant 'the attest step in the image job' \
+  "s|^        run: scripts/release/build-image.sh --torngatd dist/binaries/torngatd --out dist/image\$|&\n      - uses: $attest\n        with:\n          subject-path: dist/image/*.raw|"
+mutant 'a second attest step in publish' \
+  "s|^            dist/SHA256SUMS\$|&\n      - uses: $attest\n        with:\n          subject-path: dist/image/*.raw|"
+mutant 'an extra input on the attest step' 's|^          subject-path: [|]$|          show-summary: false\n&|'
+mutant 'a subject path removed (the platform extension)' '\|^            dist/image/torngat-platform_\*\.raw$|d'
+mutant 'image removed from publish.needs' 's|^    needs: \[preflight, binaries, image\]$|    needs: [preflight, binaries]|'
+mutant 'id-token write on the image-dry-run job' '/^  image-dry-run:$/,/^    steps:$/s|^      actions: read$|&\n      id-token: write|'
+mutant 'id-token write on the preflight job' '/^  preflight:$/,/^    steps:$/s|^      contents: read$|&\n      id-token: write|'
 
 # inrepo DIR COMMAND...: COMMAND with lib.sh's functions, for the checkout at DIR.
 inrepo() { (repo=$1; shift; . "$repo/scripts/release/lib.sh"; "$@"); }
