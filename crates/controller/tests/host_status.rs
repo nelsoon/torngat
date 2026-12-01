@@ -11,7 +11,7 @@ use axum::http::{Request, StatusCode};
 use common::{Env, env, n, node_cfg};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
-use torngat_agent::AgentConfig;
+use torngat_agent::{AgentConfig, Kept};
 use torngat_api::node::{HostUpdate, Node};
 use torngat_proto::API_VERSION;
 use torngat_proto::v1::RegisterRequest;
@@ -164,13 +164,183 @@ async fn a_bad_host_status_is_refused_whole() {
     e.store.shutdown().await.unwrap();
 }
 
-/// Scans every workspace crate but those that make or show the host status (the agent, the CLI,
-/// `api/` itself), outside test code (`tests/` directories, `#[cfg(test)] mod tests` blocks) and
-/// comments: no code names the host status (its types, the `.host` field, `"host"`, the JSON
-/// pointer `/status/host`, `last_update`, `os_version`, `platform_version`, `"slots"` or
-/// `/slots`) except inside the `decides-nothing` regions, which are exactly three: the shared
-/// check (`crates/hostupdate/src/status.rs`), the controller's `host_versions` and its call in
-/// the `Register` handler (`crates/controller/src/service.rs`). A new use fails here; it needs a
+/// A host image tree as the agent reads it: os-release and the platform's extension-release
+/// (no disk, no image programs: the boot state stays unknown, which is deterministic).
+fn host_tree(platform: &str) -> tempfile::TempDir {
+    let t = tempfile::tempdir().unwrap();
+    let put = |path: &str, text: &str| {
+        let p = t.path().join(path);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    };
+    put(
+        "usr/lib/os-release",
+        "VARIANT_ID=torngat-host\nIMAGE_VERSION=2026.1.0\n",
+    );
+    put(
+        "usr/lib/extension-release.d/extension-release.torngat-platform",
+        &format!("SYSEXT_VERSION_ID={platform}\n"),
+    );
+    t
+}
+
+/// One agent session with `kept`, as `torngat_agent::run` runs them; ended by aborting it.
+fn session(cfg: &AgentConfig, kept: &Kept) -> tokio::task::JoinHandle<()> {
+    let (cfg, kept) = (cfg.clone(), kept.clone());
+    tokio::spawn(async move {
+        let connector = torngat_agent::Connector::new(&cfg).unwrap();
+        let uid = torngat_agent::cluster_uid(&cfg.ca_pem).unwrap();
+        let mut storage = torngat_agent::Storage::new(
+            torngat_agent::storage::NoDriver,
+            torngat_agent::storage::FakeCrypt::default(),
+            uid,
+        );
+        let mut importer =
+            torngat_agent::import::Importer::new(torngat_agent::import::QemuImg::default());
+        let mut network = torngat_agent::net::Off;
+        let runtime = torngat_agent::FakeRuntime::default();
+        let _ = torngat_agent::session(
+            &connector,
+            &cfg,
+            &runtime,
+            &mut storage,
+            &mut importer,
+            &mut network,
+            &kept,
+        )
+        .await;
+    })
+}
+
+/// Runs one session until its refresh finished its first look (the host status, then the full
+/// inventory), and returns the writes made to node `n1` meanwhile.
+async fn writes_in_one_session(e: &Env, cfg: &AgentConfig, kept: &Kept) -> Vec<Node> {
+    let key = torngat_controller::keys::node(&n("n1")).unwrap();
+    let mut watch = e
+        .store
+        .watch(torngat_store::Prefix::new("platform", ["nodes"]).unwrap());
+    let looks = kept.looks();
+    let task = session(cfg, kept);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    while kept.looks() == looks {
+        assert!(tokio::time::Instant::now() < deadline, "no look");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    task.abort();
+    let _ = task.await;
+    // Every write is published once applied, before the `Register` that made it returns.
+    let mut writes = Vec::new();
+    while let Ok(Ok(ev)) =
+        tokio::time::timeout(std::time::Duration::from_millis(500), watch.next()).await
+    {
+        if ev.key == key {
+            writes.push(serde_json::from_slice(&ev.value.unwrap()).unwrap());
+        }
+    }
+    writes
+}
+
+/// A session starts with the host status last reported (a controller restarted, the agent kept
+/// running): one `Register`, with the same `host`, and nothing more unless it changed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reconnect_sends_the_host_status_once() {
+    let e = env(Vec::new(), false).await;
+    let cfg = node_cfg(&e, "n1", "active").await;
+    let tree = host_tree("2026.1.1");
+    let kept = Kept::with_host_root(tree.path().to_path_buf());
+
+    // The agent's first session: the host status is in its first `Register`.
+    let first = writes_in_one_session(&e, &cfg, &kept).await;
+    assert!(!first.is_empty());
+    let host = first[0].status.host.clone();
+    assert_eq!(
+        host.as_ref().and_then(|h| h.platform_version.as_deref()),
+        Some("2026.1.1")
+    );
+    assert!(
+        first.iter().all(|n| n.status.host == host),
+        "host never missing"
+    );
+
+    // A reconnect, nothing changed: exactly one write, with the same host.
+    let again = writes_in_one_session(&e, &cfg, &kept).await;
+    assert_eq!(again.len(), 1, "{again:?}");
+    assert_eq!(again[0].status.host, host);
+
+    // A reconnect after the platform changed: the first `Register` still says what was
+    // reported, then the refresh sends the new one.
+    std::fs::write(
+        tree.path()
+            .join("usr/lib/extension-release.d/extension-release.torngat-platform"),
+        "SYSEXT_VERSION_ID=2026.1.2\n",
+    )
+    .unwrap();
+    let changed = writes_in_one_session(&e, &cfg, &kept).await;
+    assert_eq!(changed.len(), 2, "{changed:?}");
+    assert_eq!(changed[0].status.host, host);
+    assert_eq!(
+        changed[1]
+            .status
+            .host
+            .as_ref()
+            .and_then(|h| h.platform_version.as_deref()),
+        Some("2026.1.2")
+    );
+    e.store.shutdown().await.unwrap();
+}
+/// Longest `decides-nothing` region, in lines between its markers: a marker cannot be moved to
+/// exempt more than a small check.
+const MAX_REGION_LINES: usize = 20;
+
+/// Where the block whose opening brace is just before `body` closes (the index of its `}`).
+fn closing_brace(body: &str) -> Option<usize> {
+    let mut depth = 1usize;
+    body.char_indices().find_map(|(j, c)| {
+        match c {
+            '{' => depth += 1,
+            '}' => depth -= 1,
+            _ => {}
+        }
+        (depth == 0).then_some(j)
+    })
+}
+
+/// `text` without its `#[cfg(test)] mod tests { … }` blocks (brace-balanced; the rest is kept).
+fn without_test_modules(text: &str, file: &std::path::Path) -> String {
+    const START: &str = "#[cfg(test)]\nmod tests {";
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(i) = rest.find(START) {
+        out.push_str(&rest[..i]);
+        let body = &rest[i + START.len()..];
+        let end = closing_brace(body)
+            .unwrap_or_else(|| panic!("{}: unbalanced test module", file.display()));
+        rest = &body[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Whether `code` holds a `NodeStatus { … }` (a literal or a pattern) that names `host`: in
+/// `NodeStatus { host, .. }` or `NodeStatus { host: h, .. }`.
+fn destructures_host(code: &str) -> bool {
+    code.match_indices("NodeStatus {").any(|(i, m)| {
+        let body = &code[i + m.len()..];
+        body[..closing_brace(body).unwrap_or(body.len())]
+            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .any(|w| w == "host")
+    })
+}
+
+/// In every workspace crate but those that make or show the host status (the agent, the CLI,
+/// `api/` itself), `third_party/` included, outside each crate's top-level `tests/` directory (and
+/// `target/`), its `#[cfg(test)] mod tests { … }` blocks and `//` comment lines: no code names the
+/// host status (`HostStatus`, `HostUpdate`, `HostSlots`, `SlotContents`, `SlotName`, the field
+/// `.host`, `"host"`, `/status/host`, `last_update`, `os_version`, `platform_version`, `"slots"`,
+/// `/slots`, or `host` inside a `NodeStatus { … }`) except inside `decides-nothing` regions, which
+/// are exactly three, each at most [`MAX_REGION_LINES`] lines: the shared check
+/// (`crates/hostupdate/src/status.rs`), the controller's `host_versions` and its call in the
+/// `Register` handler (`crates/controller/src/service.rs`). A new use fails here; it needs a
 /// reason, and a change to the "node host status" entry of `docs/SECURITY-NOTES.md`.
 #[test]
 fn nothing_decides_from_host_status() {
@@ -191,48 +361,56 @@ fn nothing_decides_from_host_status() {
     ];
     let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let skipped = ["api", "crates/agent", "crates/cli"].map(|d| workspace.join(d));
-    let mut dirs: Vec<_> = ["crates", "third_party"]
+    let crates: Vec<_> = ["crates", "third_party"]
         .iter()
         .flat_map(|d| std::fs::read_dir(workspace.join(d)).unwrap())
         .map(|e| e.unwrap().path())
         .filter(|p| p.is_dir() && !skipped.contains(p))
         .collect();
     let mut files = Vec::new();
-    while let Some(d) = dirs.pop() {
-        for e in std::fs::read_dir(&d).unwrap() {
-            let p = e.unwrap().path();
-            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-            if p.is_dir() && !matches!(name, "tests" | "target") {
-                dirs.extend([p]);
-            } else if name.ends_with(".rs") {
-                files.extend([p]);
+    for krate in &crates {
+        let mut dirs = vec![krate.clone()];
+        while let Some(d) = dirs.pop() {
+            for e in std::fs::read_dir(&d).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    if p != krate.join("tests") && p != krate.join("target") {
+                        dirs.extend([p]);
+                    }
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    files.extend([p]);
+                }
             }
         }
     }
     assert!(files.len() > 50, "{} files", files.len());
     let mut regions = Vec::new();
     for f in &files {
-        let mut text = std::fs::read_to_string(f).unwrap();
-        if let Some(i) = text.find("#[cfg(test)]\nmod tests {") {
-            text.truncate(i);
-        }
+        let text = without_test_modules(&std::fs::read_to_string(f).unwrap(), f);
         // Only what is outside the regions, and not in comments.
         let mut code = String::new();
-        let mut inside = false;
+        let mut inside: Option<usize> = None;
         for line in text.lines() {
             let t = line.trim_start();
             if t.starts_with("// decides-nothing: begin") {
-                assert!(!inside, "{}: nested region", f.display());
-                inside = true;
+                assert!(inside.is_none(), "{}: nested region", f.display());
+                inside = Some(0);
                 regions.extend([f.clone()]);
             } else if t.starts_with("// decides-nothing: end") {
-                assert!(inside, "{}: end without begin", f.display());
-                inside = false;
-            } else if !inside && !t.starts_with("//") {
+                assert!(inside.is_some(), "{}: end without begin", f.display());
+                inside = None;
+            } else if let Some(n) = &mut inside {
+                *n += 1;
+                assert!(
+                    *n <= MAX_REGION_LINES,
+                    "{}: a region longer than {MAX_REGION_LINES} lines",
+                    f.display()
+                );
+            } else if !t.starts_with("//") {
                 code.extend([line, "\n"]);
             }
         }
-        assert!(!inside, "{}: region not closed", f.display());
+        assert!(inside.is_none(), "{}: region not closed", f.display());
         for name in names {
             // `.host` as a field, not `.hostname` or `.host_networks`.
             let used = code.match_indices(name).any(|(i, _)| {
@@ -240,6 +418,11 @@ fn nothing_decides_from_host_status() {
             });
             assert!(!used, "{} names {name}", f.display());
         }
+        assert!(
+            !destructures_host(&code),
+            "{} names host in a NodeStatus",
+            f.display()
+        );
     }
     let service = workspace.join("crates/controller/src/service.rs");
     let shared = workspace.join("crates/hostupdate/src/status.rs");
@@ -247,4 +430,20 @@ fn nothing_decides_from_host_status() {
     let mut want = vec![shared, service.clone(), service];
     want.sort();
     assert_eq!(regions, want, "the exempt regions");
+}
+
+/// The scan's own helpers: a destructuring is seen; only the test block is cut.
+#[test]
+fn the_scan_sees_destructuring_and_cuts_only_test_blocks() {
+    assert!(destructures_host("let NodeStatus { host, .. } = s;"));
+    assert!(destructures_host(
+        "match s { NodeStatus { phase, host: Some(h), .. } => {} }"
+    ));
+    assert!(!destructures_host(
+        "NodeStatus { phase, ..Default::default() }"
+    ));
+    assert!(!destructures_host("fn f(host: &str) {}"));
+    let p = std::path::Path::new("x.rs");
+    let text = "a\n#[cfg(test)]\nmod tests {\n fn t() { x.host }\n}\nb.host\n";
+    assert_eq!(without_test_modules(text, p), "a\n\nb.host\n");
 }

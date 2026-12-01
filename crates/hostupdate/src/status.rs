@@ -6,9 +6,7 @@
 //! function on both sides, so that a node never sends what its controller refuses: the
 //! controller refuses a `Register` whole.
 
-// decides-nothing: begin (the shared check: the only code outside the agent, the CLI and `api/`
-// that reads these fields; `crates/controller/tests/host_status.rs` holds it to that)
-use torngat_api::node::{HostStatus, HostUpdate, InventoryError};
+use torngat_api::node::InventoryError;
 
 use crate::Version;
 
@@ -26,8 +24,12 @@ pub enum StatusFault {
 }
 
 /// Checks a node's host status, as the agent sends it and the controller stores it. Only what
-/// passes is stored, to be shown: nothing is decided from it.
-pub fn check(h: &HostStatus) -> Result<(), StatusFault> {
+/// passes is stored, to be shown: nothing is decided from it. (The only code outside the agent,
+/// the CLI and `api/` that reads these fields: `crates/controller/tests/host_status.rs` holds it to
+/// that.)
+// decides-nothing: begin
+pub fn check(h: &torngat_api::node::HostStatus) -> Result<(), StatusFault> {
+    use torngat_api::node::HostUpdate;
     h.validate()?;
     if !h.versions().all(|v| Version::parse(v).is_some()) {
         return Err(StatusFault::NotARelease);
@@ -45,6 +47,7 @@ pub fn check(h: &HostStatus) -> Result<(), StatusFault> {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    use torngat_api::node::{HostStatus, HostUpdate};
 
     fn host(os: &str, failed: &str) -> HostStatus {
         HostStatus {
