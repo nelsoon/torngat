@@ -126,6 +126,32 @@ impl StateMachine {
         start_after: Option<&Key>,
         limit: usize,
     ) -> io::Result<Vec<(Key, Versioned)>> {
+        self.list_in(&self.db.snapshot(), prefix, start_after, limit)
+    }
+
+    /// Every key under each of `prefixes` (in the order given, each in key order) and the index
+    /// of the last entry applied, all from one view of the local state: the view reflects every
+    /// entry up to that index and none after it.
+    pub(crate) fn list_applied(
+        &self,
+        prefixes: &[Prefix],
+    ) -> io::Result<(crate::Rows, Option<u64>)> {
+        let view = self.db.snapshot();
+        let applied: Option<LogIdOf<TypeConfig>> = read(&view, &self.meta, LAST_APPLIED_LOG)?;
+        let mut out = Vec::new();
+        for p in prefixes {
+            out.extend(self.list_in(&view, p, None, usize::MAX)?);
+        }
+        Ok((out, applied.map(|l| l.index())))
+    }
+
+    fn list_in<R: Readable>(
+        &self,
+        view: &R,
+        prefix: &Prefix,
+        start_after: Option<&Key>,
+        limit: usize,
+    ) -> io::Result<Vec<(Key, Versioned)>> {
         let mut out = Vec::new();
         if limit == 0 {
             return Ok(out);
@@ -146,7 +172,6 @@ impl StateMachine {
         if start >= end {
             return Ok(out);
         }
-        let view = self.db.snapshot();
         for item in view.range(&self.data, start..end) {
             let (k, v) = item.into_inner().map_err(io::Error::other)?;
             // Cheap byte check first: `p-x` sorts inside the range but is a different segment.
@@ -409,13 +434,16 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
             .await?
             .map_err(io::Error::other)?;
 
-        // Only after the batch is durable: answer clients and notify watchers.
-        for (r, resp) in responses {
-            r.send(resp);
-        }
+        // Only after the batch is durable: notify watchers, then answer clients. Watchers first,
+        // so that a write is in every watcher's queue before its writer learns it is done: a
+        // watcher that takes what is queued after that write was answered has it (the
+        // controller's node index relies on it to see writes made before a request).
         for e in events {
             // No receivers is fine.
             let _ = self.events.send(Signal::Change(e));
+        }
+        for (r, resp) in responses {
+            r.send(resp);
         }
         Ok(())
     }

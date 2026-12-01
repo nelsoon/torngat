@@ -591,3 +591,140 @@ async fn an_unversioned_stored_snapshot_stops_the_start() {
     // Nothing was rebuilt or rewritten, and the database is free again.
     assert_eq!(snapshot_data(None), old);
 }
+
+/// A watch of several prefixes gets the changes under any of them, in the order applied, and
+/// `try_next` takes what is queued without waiting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_watch_of_several_prefixes() {
+    let net = TestNet::default();
+    let dir = TempDir::new().unwrap();
+    let s = open(&net, dir.path(), 1).await;
+    s.initialize(members(&[1])).await.unwrap();
+    wait_leader(&[&s], None).await;
+    let mut w = s.watch_any(vec![
+        Prefix::new("compute", ["orgs"]).unwrap(),
+        Prefix::new("platform", ["nodes"]).unwrap(),
+    ]);
+    assert!(w.try_next().is_none(), "nothing queued yet");
+    let a = s.put(key("a"), vec![1], Precondition::None).await.unwrap();
+    s.put(
+        Key::new("platform", ["other", "x"]).unwrap(),
+        vec![2],
+        Precondition::None,
+    )
+    .await
+    .unwrap();
+    let n = s
+        .put(
+            Key::new("platform", ["nodes", "n1"]).unwrap(),
+            vec![3],
+            Precondition::None,
+        )
+        .await
+        .unwrap();
+    let d = s.delete(key("a"), Precondition::None).await.unwrap();
+    let got: Vec<_> = std::iter::from_fn(|| w.try_next())
+        .map(|e| {
+            let e = e.unwrap();
+            (e.key.to_string(), e.revision, e.value.is_some())
+        })
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            (key("a").to_string(), a, true),
+            ("platform/nodes/n1".to_owned(), n, true),
+            (key("a").to_string(), d, false),
+        ]
+    );
+    s.shutdown().await.unwrap();
+    assert!(matches!(w.try_next(), Some(Err(StoreError::Closed))));
+}
+
+/// A write is in a watch's queue by the time its writer is answered: what a watcher takes after
+/// that, without waiting, includes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_change_is_queued_before_its_write_returns() {
+    let net = TestNet::default();
+    let dir = TempDir::new().unwrap();
+    let s = open(&net, dir.path(), 1).await;
+    s.initialize(members(&[1])).await.unwrap();
+    wait_leader(&[&s], None).await;
+    let mut w = s.watch(Prefix::new("compute", []).unwrap());
+    for i in 0..200 {
+        let r = s
+            .put(key(&format!("k{i}")), vec![1], Precondition::None)
+            .await
+            .unwrap();
+        let e = w.try_next().expect("queued before put returned").unwrap();
+        assert_eq!(e.revision, r);
+        let r = s
+            .delete(key(&format!("k{i}")), Precondition::None)
+            .await
+            .unwrap();
+        let e = w
+            .try_next()
+            .expect("queued before delete returned")
+            .unwrap();
+        assert_eq!((e.revision, e.value), (r, None));
+    }
+    s.shutdown().await.unwrap();
+}
+
+/// `read_prefixes` reads several prefixes from one view, with the index applied in it: the
+/// changes made after it have revisions above that index, those before it at or below.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn read_prefixes_is_one_view_with_its_applied_index() {
+    let net = TestNet::default();
+    let dir = TempDir::new().unwrap();
+    let s = open(&net, dir.path(), 1).await;
+    s.initialize(members(&[1])).await.unwrap();
+    wait_leader(&[&s], None).await;
+    let node = |n: &str| Key::new("platform", ["nodes", n]).unwrap();
+    s.put(node("n2"), vec![2], Precondition::None)
+        .await
+        .unwrap();
+    let b = s.put(key("b"), vec![1], Precondition::None).await.unwrap();
+    s.put(node("n1"), vec![1], Precondition::None)
+        .await
+        .unwrap();
+    s.put(
+        Key::new("platform", ["other", "x"]).unwrap(),
+        vec![9],
+        Precondition::None,
+    )
+    .await
+    .unwrap();
+    // A delete is the last entry: the index covers it although no key carries its revision.
+    s.put(key("gone"), vec![1], Precondition::None)
+        .await
+        .unwrap();
+    let last = s.delete(key("gone"), Precondition::None).await.unwrap();
+    let mut w = s.watch(Prefix::new("compute", []).unwrap());
+    let (rows, applied) = s
+        .read_prefixes(&[
+            Prefix::new("compute", []).unwrap(),
+            Prefix::new("platform", ["nodes"]).unwrap(),
+        ])
+        .await
+        .unwrap();
+    let keys: Vec<_> = rows
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.revision))
+        .collect();
+    let n1 = rows[1].1.revision;
+    let n2 = rows[2].1.revision;
+    assert_eq!(
+        keys,
+        vec![
+            (key("b").to_string(), b),
+            ("platform/nodes/n1".to_owned(), n1),
+            ("platform/nodes/n2".to_owned(), n2),
+        ]
+    );
+    assert!(applied >= Some(last), "{applied:?} {last}");
+    let after = s.put(key("c"), vec![1], Precondition::None).await.unwrap();
+    assert!(Some(after) > applied);
+    assert_eq!(w.next().await.unwrap().revision, after);
+    s.shutdown().await.unwrap();
+}
