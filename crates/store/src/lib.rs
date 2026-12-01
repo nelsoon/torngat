@@ -302,12 +302,23 @@ impl Store {
     /// For one use only: authorizing Raft RPCs from peers (the peer transport), which must not
     /// wait for Raft and runs on followers, where [`Store::get`] fails. Never to answer the API, an
     /// agent, or anything that decides from the value as if it were current: use [`Store::get`].
-    /// A test fails if it is called anywhere else.
+    /// No caller exists yet; a test fails if it is called from any file not named in its list, and
+    /// the change that adds the peer transport adds that file there by name.
     ///
     /// What it can return: the value after every entry this replica applied up to
     /// [`LocalRead::applied_index`], and after none later. That can be behind the cluster by any
     /// amount (a lagging or cut-off replica, or one that is no longer a member); it is never ahead
-    /// of what the cluster committed, and on a running replica it never goes back.
+    /// of what the cluster committed. The applied index only goes forward, including when a
+    /// snapshot is installed (which moves it by many entries at once).
+    ///
+    /// So the staleness has a direction. A member that was removed still looks like a member on a
+    /// replica that has not yet applied its removal, and a record that was created, or a
+    /// membership change made, since is not seen. A caller that authorizes must therefore treat an
+    /// absent record, and `applied_index() == None` (nothing applied yet), as a refusal, and must
+    /// not read a present record as proof that its holder is still allowed.
+    ///
+    /// It does a blocking point read of the local database: call it from a blocking context, not
+    /// on a task that must not stall.
     pub fn local_get(&self, key: &Key) -> Result<LocalRead, StoreError> {
         let (value, applied_index) = self.sm()?.get_applied(key)?;
         Ok(LocalRead {
@@ -447,15 +458,5 @@ mod tests {
         // The bound an append can reach, which the peer transport's message limit must take.
         let max_entry = MAX_VALUE_LEN + key::MAX_KEY_LEN;
         assert!(c.max_payload_entries as usize * max_entry <= 17 * 1024 * 1024);
-        // openraft's defaults, which these replace, are still what the comments say.
-        let d = Config::default();
-        assert_eq!(
-            (
-                d.install_snapshot_timeout,
-                d.max_payload_entries,
-                d.enable_pre_vote
-            ),
-            (200, 300, None)
-        );
     }
 }

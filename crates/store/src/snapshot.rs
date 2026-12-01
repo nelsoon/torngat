@@ -2,17 +2,24 @@
 //! follower that is too far behind.
 //!
 //! Format 1: the six bytes `TGSNAP`, one version byte (`1`), then a MessagePack map (named
-//! fields) from every key to its [`Versioned`] value, in key order, and nothing after it.
+//! fields) from every key to its [`Versioned`] value, in strictly increasing key order (a key
+//! twice, or out of order, is refused), and nothing after it. MessagePack has more than one way
+//! to write a number or a byte string, so several byte strings can still decode to one state;
+//! only the encoder's output is unique.
 //!
 //! Before format 1 the data was that map alone, without a version. Such data starts with a
 //! MessagePack map marker (`0x80`-`0x8f`, `0xde` or `0xdf`), never with `T` (`0x54`), so it can
 //! never be taken for format 1, nor format 1 for it. It is refused when installed
 //! ([`FormatError::Unversioned`]), like an unknown version: a replica never reads data it does
-//! not know how to read. A replica's own stored snapshot in an older or unknown format is not
-//! served at all; it is rebuilt from the state machine (see `StateMachine::get_current_snapshot`).
+//! not know how to read. A replica's own stored snapshot in an older or unknown format stops the
+//! replica from starting, with the same error (see `StateMachine::get_current_snapshot`).
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::fmt;
 use std::io;
+
+use serde::de::{self, DeserializeSeed, MapAccess, Visitor};
 
 use crate::types::Versioned;
 
@@ -35,6 +42,8 @@ pub enum FormatError {
     NotASnapshot,
     #[error("snapshot data is malformed; refused")]
     Malformed,
+    #[error("snapshot data has a key twice or keys out of order; refused")]
+    KeysNotInOrder,
 }
 
 impl From<FormatError> for io::Error {
@@ -67,13 +76,51 @@ pub(crate) fn encode(kvs: &BTreeMap<String, Versioned>) -> io::Result<Vec<u8>> {
 }
 
 /// Decodes format [`VERSION`]; refuses anything else, including bytes after the map.
+///
+/// The error carries no text from the decoder: what it prints can quote the data (an unexpected
+/// string, an unknown field name), and snapshot data holds tenants' objects.
 pub(crate) fn decode(data: &[u8]) -> io::Result<BTreeMap<String, Versioned>> {
     let mut rd = body(data)?;
-    let kvs = rmp_serde::decode::from_read(&mut rd).map_err(|_| FormatError::Malformed)?;
-    if !rd.is_empty() {
-        return Err(FormatError::Malformed.into());
+    let unordered = Cell::new(false);
+    let decoded = Ordered(&unordered).deserialize(&mut rmp_serde::Deserializer::new(&mut rd));
+    match decoded {
+        Ok(_) if !rd.is_empty() => Err(FormatError::Malformed.into()),
+        Ok(kvs) => Ok(kvs),
+        Err(_) if unordered.get() => Err(FormatError::KeysNotInOrder.into()),
+        Err(_) => Err(FormatError::Malformed.into()),
     }
-    Ok(kvs)
+}
+
+/// Reads the map, refusing a key that is not greater than the one before it. Sets the flag when
+/// that is why it fails.
+struct Ordered<'a>(&'a Cell<bool>);
+
+impl<'de> DeserializeSeed<'de> for Ordered<'_> {
+    type Value = BTreeMap<String, Versioned>;
+
+    fn deserialize<D: de::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Ordered<'_> {
+    type Value = BTreeMap<String, Versioned>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a map of keys in increasing order")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut out = BTreeMap::new();
+        while let Some((k, v)) = map.next_entry::<String, Versioned>()? {
+            if out.last_key_value().is_some_and(|(last, _)| *last >= k) {
+                self.0.set(true);
+                return Err(de::Error::custom("keys not in increasing order"));
+            }
+            out.insert(k, v);
+        }
+        Ok(out)
+    }
 }
 
 #[cfg(test)]
@@ -130,6 +177,36 @@ mod tests {
     fn format_1_known_answer() {
         assert_eq!(encode(&kvs()).unwrap(), hex(FORMAT_1));
         assert_eq!(decode(&hex(FORMAT_1)).unwrap(), kvs());
+    }
+
+    /// [`FORMAT_1`] with its two entries swapped, and with the first one twice. Known-answer
+    /// vectors for refusals; never edit them.
+    const OUT_OF_ORDER: &str = "
+        5447534e4150 01
+        82
+        b1 636f6d707574652f6f7267732f62657461
+           82 a8 7265766973696f6e cd 012c a5 76616c7565 90
+        b1 636f6d707574652f6f7267732f61636d65
+           82 a8 7265766973696f6e 07 a5 76616c7565 93 01 02 03";
+    const DUPLICATE_KEY: &str = "
+        5447534e4150 01
+        82
+        b1 636f6d707574652f6f7267732f61636d65
+           82 a8 7265766973696f6e 07 a5 76616c7565 93 01 02 03
+        b1 636f6d707574652f6f7267732f61636d65
+           82 a8 7265766973696f6e cd 012c a5 76616c7565 90";
+
+    #[test]
+    fn repeated_and_unordered_keys_are_refused() {
+        for data in [OUT_OF_ORDER, DUPLICATE_KEY] {
+            let e = decode(&hex(data)).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+            assert!(e.to_string().contains("twice or keys out of order"), "{e}");
+        }
+        // Other malformed data is still just malformed.
+        let full = hex(FORMAT_1);
+        let e = decode(&full[..full.len() - 1]).unwrap_err();
+        assert!(e.to_string().contains("malformed"), "{e}");
     }
 
     #[test]

@@ -317,14 +317,13 @@ pub(crate) fn replace_private(path: &Path, data: &[u8]) -> Res<()> {
 
 /// Opens this controller's store, the only voter of its cluster, and makes it a new cluster the
 /// first time. The cluster uid file is checked before anything else, and made before the store
-/// is initialized, so that an initialized store always has one.
+/// is initialized, so that an initialized store always has one: one that has none is refused.
 async fn open_store(data: &Path) -> Res<torngat_store::Store> {
     use torngat_store::ClusterUid;
     let dir = data.join("store");
     private_dir(&dir)?;
-    let in_dir =
-        |e: std::io::Error| format!("{}: {e}", dir.join(torngat_store::cluster::FILE).display());
-    let uid = ClusterUid::read(&dir).map_err(in_dir)?;
+    let file = dir.join(torngat_store::cluster::FILE);
+    let uid = ClusterUid::read(&dir).map_err(|e| format!("{}: {e}", file.display()))?;
     let store = torngat_store::Store::open(
         &dir,
         1,
@@ -334,12 +333,18 @@ async fn open_store(data: &Path) -> Res<torngat_store::Store> {
     .await?;
     let initialized = store.raft().is_initialized().await?;
     if uid.is_none() {
-        // A new cluster; or a store made before cluster uids, which is a cluster of its own.
-        let uid = ClusterUid::from_bytes(torngat_pki::random()?);
-        uid.create(&dir).map_err(in_dir)?;
         if initialized {
-            tracing::info!(cluster = %uid, "the store had no cluster uid; it was given one");
+            store.shutdown().await?;
+            return Err(format!(
+                "{}: the store is initialized but has no cluster uid file (it was removed, or \
+                 the store is damaged): refusing to open it",
+                file.display()
+            )
+            .into());
         }
+        ClusterUid::from_bytes(torngat_pki::random()?)
+            .create(&dir)
+            .map_err(|e| format!("{}: {e}", file.display()))?;
     }
     if !initialized {
         store
@@ -1096,8 +1101,8 @@ mod tests {
         assert!(with_port(":7443", 7444).is_err());
     }
 
-    /// The cluster uid is made once with the cluster and kept; a store made before cluster uids
-    /// gets one and keeps working; a malformed uid file stops the store from opening.
+    /// The cluster uid is made once with the cluster and kept; an initialized store without one,
+    /// or with a malformed one, does not open.
     #[tokio::test]
     async fn the_store_has_a_cluster_uid_from_its_first_opening() {
         use torngat_store::{ClusterUid, Key, Precondition};
@@ -1115,13 +1120,17 @@ mod tests {
         s.shutdown().await.unwrap();
         assert_eq!(ClusterUid::read(&dir).unwrap(), Some(uid));
 
-        // Made before cluster uids: given a new one, data intact.
+        // An initialized store without its file is refused, and nothing makes a new one; put the
+        // file back and it opens, data intact.
         std::fs::remove_file(dir.join(torngat_store::cluster::FILE)).unwrap();
+        let e = open_store(data.path()).await.unwrap_err().to_string();
+        assert!(e.contains("initialized but has no cluster uid file"), "{e}");
+        assert_eq!(ClusterUid::read(&dir).unwrap(), None);
+        uid.create(&dir).unwrap();
         let s = open_store(data.path()).await.unwrap();
         assert_eq!(s.get(&k).await.unwrap().unwrap().value, b"1");
         s.shutdown().await.unwrap();
-        let adopted = ClusterUid::read(&dir).unwrap().unwrap();
-        assert_ne!(adopted, uid);
+        assert_eq!(ClusterUid::read(&dir).unwrap(), Some(uid));
 
         std::fs::write(
             dir.join(torngat_store::cluster::FILE),

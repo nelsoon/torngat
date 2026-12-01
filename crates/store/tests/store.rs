@@ -426,25 +426,36 @@ async fn applied(s: &Store, r: u64) {
 }
 
 /// `local_get` is not linearizable: it may only serve the peer transport's authorization.
-/// Scans the workspace's crates for any other caller. (Add the peer transport's files here when
-/// it exists, and nothing else.)
+/// Scans the workspace's crates for any other file that uses the identifier (a call, a path, a
+/// method reference, a comment).
 #[test]
 fn local_get_is_called_only_where_allowed() {
+    // The definition, and this test file (which tests it). The peer transport's file must be
+    // added here by name in the change that adds it, and nothing else.
     const ALLOWED: [&str; 2] = ["crates/store/src/lib.rs", "crates/store/tests/store.rs"];
+    // The bare identifier: not part of a longer one such as `my_local_get` or `local_get_all`.
+    let uses = |text: &str| {
+        text.match_indices("local_get").any(|(i, m)| {
+            let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+            !word(text[..i].chars().next_back()) && !word(text[i + m.len()..].chars().next())
+        })
+    };
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut found = Vec::new();
     let mut dirs = vec![root.join("crates"), root.join("api")];
     while let Some(dir) = dirs.pop() {
         for entry in std::fs::read_dir(&dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                if path.file_name().is_some_and(|n| n != "target") {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            // `file_type` does not follow symlinks: a linked directory or file is not scanned.
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                if entry.file_name() != "target" {
                     dirs.push(path);
                 }
-            } else if path.extension().is_some_and(|e| e == "rs")
-                && std::fs::read_to_string(&path)
-                    .unwrap()
-                    .contains("local_get(")
+            } else if kind.is_file()
+                && path.extension().is_some_and(|e| e == "rs")
+                && uses(&std::fs::read_to_string(&path).unwrap())
             {
                 let rel = path.strip_prefix(&root).unwrap();
                 found.push(rel.to_string_lossy().into_owned());
@@ -454,10 +465,13 @@ fn local_get_is_called_only_where_allowed() {
     found.sort();
     assert!(
         found.iter().all(|f| ALLOWED.contains(&f.as_str())),
-        "Store::local_get called outside the peer transport: {found:?}"
+        "Store::local_get used outside the peer transport: {found:?}"
     );
     // The scan itself works: it finds the definition.
     assert!(found.iter().any(|f| f == ALLOWED[0]), "{found:?}");
+    // And the matcher is a word match.
+    assert!(uses("s.local_get(&k)") && uses("[`Store::local_get`]") && uses("local_get"));
+    assert!(!uses("my_local_get(") && !uses("local_get_all()") && !uses("local_getx"));
 }
 
 /// With pre-vote, a node cut off from the others cannot raise its term (it would not win), so it
@@ -488,27 +502,33 @@ async fn a_cut_off_node_does_not_raise_its_term() {
     assert_eq!(term(follower), before);
 
     net.isolate(follower.id());
-    // Several election timeouts (at most 1.2 s each): without pre-vote, one election each.
-    tokio::time::sleep(Duration::from_secs(5)).await;
-    assert_eq!(term(follower), before, "the cut-off node raised its term");
+    // Several election timeouts (at most 1.2 s each: without pre-vote, one election each). That
+    // nothing happens can only be shown over a window; the term is checked throughout it.
+    let window = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < window {
+        assert_eq!(term(follower), before, "the cut-off node raised its term");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     net.heal();
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    assert_eq!(wait_leader(&all, None).await, leader_id);
-    assert_eq!(term(leader), before);
-    leader
+    // The leader still leads: a write after the heal is accepted and reaches the follower (which
+    // proves that it hears the leader again, unlike a wait of fixed length), and no term moved.
+    let r = leader
         .put(key("t"), vec![1], Precondition::None)
         .await
         .unwrap();
+    applied(follower, r).await;
+    assert_eq!(wait_leader(&all, None).await, leader_id);
+    assert_eq!((term(leader), term(follower)), (before, before));
 
     for s in &stores {
         s.shutdown().await.unwrap();
     }
 }
 
-/// A single replica whose stored snapshot predates snapshot format versions (and whose log was
-/// purged past it) starts as before: the snapshot is built again, in the current format.
+/// A replica whose stored snapshot predates snapshot format versions does not start: the error
+/// names the format, nothing is rebuilt or rewritten, and the data stays as it was.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_unversioned_stored_snapshot_is_built_again_at_start() {
+async fn an_unversioned_stored_snapshot_stops_the_start() {
     use fjall::{Database, KeyspaceCreateOptions, PersistMode, Readable};
     use torngat_store::snapshot::MAGIC;
     let net = TestNet::default();
@@ -538,10 +558,8 @@ async fn an_unversioned_stored_snapshot_is_built_again_at_start() {
     net.register(1, s.raft().clone());
     s.initialize(members(&[1])).await.unwrap();
     wait_leader(&[&s], None).await;
-    let mut last = 0;
     for i in 0..30 {
-        last = s
-            .put(key(&format!("k{i}")), vec![1], Precondition::None)
+        s.put(key(&format!("k{i}")), vec![1], Precondition::None)
             .await
             .unwrap();
     }
@@ -562,17 +580,14 @@ async fn an_unversioned_stored_snapshot_is_built_again_at_start() {
     let old = current[MAGIC.len() + 1..].to_vec();
     assert_eq!(snapshot_data(Some(old.clone())), old);
 
-    let s = Store::open(dir.path(), 1, cfg(), net.factory(1))
+    let e = Store::open(dir.path(), 1, cfg(), net.factory(1))
         .await
-        .unwrap();
-    net.register(1, s.raft().clone());
-    wait_leader(&[&s], None).await;
-    assert!(s.get(&key("k29")).await.unwrap().is_some());
-    let r = s
-        .put(key("after"), vec![2], Precondition::None)
-        .await
-        .unwrap();
-    assert!(r > last);
-    s.shutdown().await.unwrap();
-    assert!(snapshot_data(None).starts_with(MAGIC));
+        .unwrap_err()
+        .to_string();
+    assert!(
+        e.contains("stored snapshot") && e.contains("no format version"),
+        "{e}"
+    );
+    // Nothing was rebuilt or rewritten, and the database is free again.
+    assert_eq!(snapshot_data(None), old);
 }

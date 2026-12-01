@@ -2,9 +2,12 @@
 //! `cluster` of each replica's store directory.
 //!
 //! A new cluster (`torngatd init`, `torngatd restore`) gets a new uid before its store is
-//! initialized; a store made before cluster uids gets one the first time it is opened. The file
-//! is created once and never rewritten. It is checked when the store is opened: a file that is
-//! not in the format below stops the store from opening. Nothing compares it with another
+//! initialized, and nothing makes one later: an initialized store without the file is refused
+//! when it is opened (by the caller, see `torngatd`). The file is created once and never
+//! rewritten: it appears whole or not at all (written to a temporary file, then linked into
+//! place), and a file that is there, even a torn or empty one, is never replaced. It is checked
+//! when the store is opened: a file that is not in the format below stops the store from
+//! opening. Nothing compares it with another
 //! replica's yet: the peer transport will refuse a peer of another cluster, and `run` will refuse
 //! a store whose uid is not the one in `node.json`.
 //!
@@ -19,6 +22,10 @@ use std::path::Path;
 pub const FILE: &str = "cluster";
 const PREFIX: &str = "torngat-cluster ";
 const VERSION: &str = "1";
+/// Where the file is written before it is linked into place. A fixed name: a store directory has
+/// one opener at a time (the store's own lock), so a leftover of a crash is the only file this
+/// can meet, and `create` removes it first.
+const TMP: &str = "cluster.tmp";
 /// Larger than any valid file; a larger one is refused without being read whole.
 const MAX_LEN: u64 = 128;
 
@@ -45,16 +52,30 @@ impl ClusterUid {
         Self::parse(&text).map(Some)
     }
 
-    /// Creates the file in `dir` (0600, synced, and the directory synced); refuses to replace one.
+    /// Creates the file in `dir`, whole or not at all (0600, synced, the directory synced);
+    /// refuses to replace one (`AlreadyExists`).
     pub fn create(&self, dir: &Path) -> io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(dir.join(FILE))?;
-        f.write_all(self.file_text().as_bytes())?;
-        f.sync_all()?;
+        let (tmp, file) = (dir.join(TMP), dir.join(FILE));
+        // A leftover of a crash before the link.
+        match std::fs::remove_file(&tmp) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        let linked = (|| {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            f.write_all(self.file_text().as_bytes())?;
+            f.sync_all()?;
+            // Fails if `file` exists, however it got there.
+            std::fs::hard_link(&tmp, &file)
+        })();
+        // The link has its own name now; a failed removal leaves a file the next call removes.
+        let _ = std::fs::remove_file(&tmp);
+        linked?;
         std::fs::File::open(dir)?.sync_all()
     }
 
@@ -74,12 +95,18 @@ impl ClusterUid {
             ));
         }
         let hex = rest.strip_suffix('\n').ok_or_else(bad)?;
-        if hex.len() != 32 || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        if hex.len() != 32 {
             return Err(bad());
         }
+        let digit = |b: u8| match b {
+            b'0'..=b'9' => Ok(b - b'0'),
+            b'a'..=b'f' => Ok(b - b'a' + 10),
+            _ => Err(bad()),
+        };
         let mut uid = [0u8; 16];
-        for (i, b) in uid.iter_mut().enumerate() {
-            *b = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).map_err(|_| bad())?;
+        let (pairs, _) = hex.as_bytes().as_chunks::<2>();
+        for (byte, [hi, lo]) in uid.iter_mut().zip(pairs) {
+            *byte = digit(*hi)? << 4 | digit(*lo)?;
         }
         Ok(Self(uid))
     }
@@ -172,5 +199,39 @@ mod tests {
         long.push('\n');
         std::fs::write(dir.path().join(FILE), long).unwrap();
         assert!(ClusterUid::read(dir.path()).is_err());
+    }
+
+    /// A file cut short by a crash (empty, or a prefix of a valid one) is refused by `read` and
+    /// is not replaced by `create`: it needs an operator.
+    #[test]
+    fn a_torn_file_is_refused_and_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        for len in [0, 1, PREFIX.len(), FILE_1.len() - 10, FILE_1.len() - 1] {
+            std::fs::write(dir.path().join(FILE), &FILE_1[..len]).unwrap();
+            let e = ClusterUid::read(dir.path()).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{len}");
+            let e = ClusterUid::from_bytes(UID).create(dir.path()).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::AlreadyExists, "{len}");
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join(FILE)).unwrap(),
+                FILE_1[..len]
+            );
+        }
+    }
+
+    /// The temporary file of a crashed `create` is no obstacle, and is gone afterwards.
+    #[test]
+    fn a_leftover_temporary_file_does_not_prevent_creation() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(TMP), "torngat-cluster 1 0011").unwrap();
+        let uid = ClusterUid::from_bytes(UID);
+        uid.create(dir.path()).unwrap();
+        assert_eq!(ClusterUid::read(dir.path()).unwrap(), Some(uid));
+        assert!(!dir.path().join(TMP).exists());
+        // And a refused creation leaves none either.
+        ClusterUid::from_bytes([1; 16])
+            .create(dir.path())
+            .unwrap_err();
+        assert!(!dir.path().join(TMP).exists());
     }
 }
