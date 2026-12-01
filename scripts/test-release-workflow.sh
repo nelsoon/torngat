@@ -108,6 +108,7 @@ check(not pinned_here("binaries", only_use), "pin rule: the listed action in ano
 check(not pinned_here(only_job, only_use.split("@")[0] + "@" + OTHER_SHA), "pin rule: the listed action at another SHA is refused")
 check(not pinned_here("binaries", "example/action@" + OTHER_SHA), "pin rule: an action at a SHA no other workflow uses is refused")
 check(not any("cache" in str(k).lower() for _, k, _ in walk(w)), "no cache settings anywhere (keys named *cache*)")
+check(not re.search(r"actions/cache|\bcache\s*:", raw, re.I), "no actions/cache and no cache: input anywhere in the text (docs/RELEASING.md: no cache is used)")
 check(not any(k == "continue-on-error" for _, k, _ in walk(w)), "no continue-on-error")
 
 # Expressions: every ${{ }} is one of these, and every if is one of the two triggers. GitHub's
@@ -209,7 +210,7 @@ check(sum(k == "ATTACH_HOST_IMAGE" for _, k, _ in walk(w)) == 1, "ATTACH_HOST_IM
 # removed or changed (a step after signing, a shell: or start-up variable such as SHELLOPTS,
 # BASH_ENV or LD_PRELOAD, services, another upload path or run id) is a difference.
 CHECKOUT = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
-UPLOAD = "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02"
+UPLOAD = "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9"
 TOOLCHAIN = "dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc"
 ATTEST = "actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6"
 # The files publish.sh attaches (not the host image while ATTACH_HOST_IMAGE is no), one per line.
@@ -353,6 +354,8 @@ mutant 'pull_request_target trigger' 's|^  pull_request:$|  pull_request_target:
 mutant 'an action pinned to a tag' 's|dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc|dtolnay/rust-toolchain@v1|'
 mutant 'an action at a SHA not pinned elsewhere' 's|rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc|rust-toolchain@0123456789abcdef0123456789abcdef01234567|'
 mutant 'a cache setting' 's|^          targets: x86_64-unknown-linux-musl$|&\n          cache: true|'
+mutant 'the cache action ci.yml uses' 's|^      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc.*|      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0|'
+mutant 'actions/cache named in a comment' 's|^      - run: scripts/release/build-image.sh .* --dev$|& # actions/cache|'
 mutant 'a wider permission on publish' '/^  publish:$/,/^    steps:$/s|^      actions: read$|      actions: write|'
 mutant 'image job on every event' '0,/^    if: github.event_name == .push. && github.ref_type == .tag.$/s//    if: always()/'
 mutant 'ATTACH_HOST_IMAGE yes' 's|^  ATTACH_HOST_IMAGE: "no"$|  ATTACH_HOST_IMAGE: "yes"|'
