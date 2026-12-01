@@ -9,7 +9,8 @@ recovery. The harness itself is described in [docs/adlc-harness.md](docs/adlc-ha
 - `api/` — public resource API definitions (Apache-2.0; everything else is AGPL-3.0).
 - `crates/agent` node agent · `apiserver` API server · `attest` TPM attestation verification ·
   `boottrust` boot event log replay, PCR 7 prediction, Secure Boot lists, TPM slot policies ·
-  `controller` registry, scheduler, agent control · `keys` key hierarchy (platform, project,
+  `controller` registry, scheduler, agent control · `hostupdate` checks of a host image update
+  bundle (signatures, version, layout) before anything is written · `keys` key hierarchy (platform, project,
   volume keys) · `pki` cluster CA, certificates, join tokens · `proto` controller↔agent
   protocol · `store` replicated KV on openraft · `torngatd` node daemon (init, join, run).
 - `image/` host OS image (mkosi) · `third_party/` vendored crates · `scripts/` CI helpers.
