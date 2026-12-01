@@ -236,7 +236,7 @@ EXPECTED_STEPS = {
     "preflight": [checkout(**{"fetch-depth": 0}), {"id": "preflight", "run": "scripts/release/check.sh"}],
     "binaries": [
         checkout(),
-        {"run": "scripts/release/debian-setup.sh ca-certificates curl gcc libc6-dev pkg-config libtss2-dev binutils"},
+        {"run": "scripts/release/debian-setup.sh ca-certificates curl gcc libc6-dev pkg-config libtss2-dev binutils musl-tools"},
         {"uses": TOOLCHAIN, "with": {"toolchain": "1.98", "targets": "x86_64-unknown-linux-musl"}},
         {"run": "scripts/release/build-binaries.sh dist/binaries"},
         upload("binaries"),
@@ -834,6 +834,7 @@ mkdir -p "$bin"
 cat >"$bin/cargo" <<'STUB'
 #!/usr/bin/env bash
 echo "$*" >>"$STUB_LOG/cargo"
+echo "${CC_x86_64_unknown_linux_musl-unset}" >>"$STUB_LOG/musl-cc"
 case " $* " in
   *" -p torngatd "*) mkdir -p target/release && cp "$STUB_DAEMON" target/release/torngatd ;;
   *" --target x86_64-unknown-linux-musl "*)
@@ -846,13 +847,16 @@ gcc -static -o "$tmp/static" "$tmp/m.c" 2>/dev/null || echo "gcc -static failed"
 bins() { # WANT LABEL MESSAGE-PART CLI
   n=$((n + 1)); l=$tmp/log$n; mkdir "$l"
   rm -rf "$t/target" "$t/out"
-  run "$1" "binaries: $2" "$3" env PATH="$bin:$PATH" STUB_LOG="$l" STUB_DAEMON="$(command -v bash)" STUB_CLI="$4" \
+  run "$1" "binaries: $2" "$3" env -u CC_x86_64_unknown_linux_musl PATH="$bin:$PATH" STUB_LOG="$l" STUB_DAEMON="$(command -v bash)" STUB_CLI="$4" \
     "$t/scripts/release/build-binaries.sh" "$t/out"
 }
 bins pass 'static CLI' '' "$tmp/static"
 ok 'binaries: both built from Cargo.lock as committed (--locked), the CLI for musl' test "$(cat "$l/cargo")" = \
   "build --release --locked -p torngatd
 build --release --locked -p torngat-cli --target x86_64-unknown-linux-musl"
+ok 'binaries: C code for musl compiled with musl-gcc, for the CLI build only' test "$(cat "$l/musl-cc")" = \
+  "unset
+musl-gcc"
 ok 'binaries: the CLI by its release name, and torngatd' \
   test "$(cd "$t/out" && ls)" = "torngat_${version}_x86_64-linux-musl
 torngatd"
