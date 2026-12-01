@@ -302,13 +302,14 @@ rename the counters and so choose which of the signed images on it boots. In a t
   If marking it good fails (the ESP cannot be written), the console and the journal say so
   (`torngat-bless-failed.service`, only when `systemd-bless-boot` ran: not after a failed or late
   check) and the node keeps running the new image, which a later reboot leaves for the previous one:
-  a healthy node is not restarted for it. (Booting an entry with no tries left still starts the check, which fails,
-  so the entry is not marked good; nothing reboots.)
+  a healthy node is not restarted for it. (Booting an entry with no tries left still starts the
+  check, which fails, so the entry is not marked good; nothing reboots.)
 - The waits are bounded (`torngat-trial-generator`, trial boots only): the initrd must reach
   `initrd.target` within 15 minutes, and the system `boot-complete.target` (the check passed) within
   20 minutes of its start, or the node reboots (`JobTimeoutAction=`: the job's time counts from the
-  start of the boot, also while it waits for others, such as `multi-user.target`). Outside a trial boot every wait stays as it is
-  (forever for the root's device and its creation, and the recovery key prompt).
+  start of the boot, also while it waits for others, such as `multi-user.target`). Outside a trial
+  boot every wait stays as it is (forever for the root's device and its creation, and the recovery
+  key prompt).
 - A kernel panic reboots after 30 seconds (`panic=30`), and so does a hung kernel or service manager
   on a machine with a hardware watchdog (`RuntimeWatchdogSec=1min`, in the initrd too, which has the
   watchdog drivers). A power cut during the trial also falls back. A hang without a watchdog (or in the

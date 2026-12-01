@@ -32,8 +32,9 @@ The system disk holds two copies of the operating system: the one that runs, and
 version next to it. A new version is tried once. If it does not come up healthy without asking for
 anything (the disk unlocked by the TPM, the platform running, and on a node that is set up `torngatd`
 running), or has not finished starting in time (15 minutes to unlock the disk, then 20 minutes for
-the rest), the node restarts into the previous version by itself, without the recovery key prompt. A node also restarts by itself 30
-seconds after a kernel crash, and, with a hardware watchdog, when its kernel hangs.
+the rest), the node restarts into the previous version by itself, without the recovery key prompt.
+A node also restarts by itself 30 seconds after a kernel crash, and, with a hardware watchdog, when
+its kernel hangs.
 
 To see whether a new version was kept, check the version that runs ([below](#which-version-runs)): after
 a fallback, the node reports the previous version. Today, a new version can only be installed by
