@@ -34,7 +34,28 @@ fn run(uki: &[u8], sig_json: &[u8]) -> Result<Verified, Refusal> {
 }
 
 #[test]
-fn a_good_bundle_passes() {
+fn a_good_bundle_with_base_relocations_passes() {
+    // The shape the image build writes: a `.reloc` section and its directory (`make_l2.py`).
+    let got = run_with(
+        &l2_certificate(),
+        L2_UKI,
+        L2_VERITY_SIG,
+        &Disk::good(),
+        &Names::good(),
+    )
+    .unwrap();
+    assert_eq!(got.version(), Version::parse(VERSION).unwrap());
+    assert_eq!(got.usrhash(), root_hash());
+    assert_eq!((got.target(), got.replaces()), (Slot::B, None));
+    // The other certificate does not verify it.
+    assert_eq!(
+        run(L2_UKI, L2_VERITY_SIG),
+        Err(Refusal::UntrustedSigner(Signed::Uki))
+    );
+}
+
+#[test]
+fn a_good_bundle_without_base_relocations_passes() {
     let got = run(UKI, VERITY_SIG).unwrap();
     assert_eq!(got.version(), Version::parse(VERSION).unwrap());
     assert_eq!(got.usrhash(), root_hash());
@@ -254,6 +275,27 @@ fn versions_and_names() {
     swapped.usr = format!("torngat_{VERSION}.usr-x86-64.{}.raw", verity.simple());
     swapped.verity = format!("torngat_{VERSION}.usr-x86-64-verity.{}.raw", usr.simple());
     assert_eq!(with_names(&swapped), Err(Refusal::PartitionUuidMismatch));
+}
+
+#[test]
+fn the_nil_and_all_ones_uuids_are_refused_in_every_file_name() {
+    let cert = image_certificate();
+    let (usr, verity) = root_hash().uuids();
+    for reserved in [uuid::Uuid::nil(), uuid::Uuid::max()] {
+        let r = reserved.simple().to_string();
+        let mut names = [Names::good(), Names::good(), Names::good()];
+        names[0].usr = names[0].usr.replace(&usr.simple().to_string(), &r);
+        names[1].verity = names[1].verity.replace(&verity.simple().to_string(), &r);
+        names[2].verity_sig = names[2]
+            .verity_sig
+            .replace(&uuid::Uuid::from_bytes([9; 16]).simple().to_string(), &r);
+        for names in names {
+            assert_eq!(
+                run_with(&cert, UKI, VERITY_SIG, &Disk::good(), &names),
+                Err(Refusal::PartitionUuidReserved)
+            );
+        }
+    }
 }
 
 #[test]
@@ -561,6 +603,8 @@ fn the_booted_root_hash_comes_from_the_running_command_line() {
 
 #[test]
 fn tampered_files_are_refused() {
+    // A change to signed content is refused; the PE checksum is not signed (and a few unsigned
+    // fields of the signature container can change too: see SECURITY-NOTES).
     let at = |offset: usize| {
         let mut f = UKI.to_vec();
         f[offset] ^= 1;

@@ -102,6 +102,9 @@ pub fn partition_file(name: &str, kind: PartitionKind) -> Result<(Version, Uuid)
         return Err(Refusal::FileNameMalformed);
     }
     let uuid = Uuid::try_parse(uuid).map_err(|_| Refusal::FileNameMalformed)?;
+    if uuid.is_nil() || uuid.is_max() {
+        return Err(Refusal::PartitionUuidReserved);
+    }
     Ok((Version::parse(v).ok_or(Refusal::VersionMalformed)?, uuid))
 }
 
@@ -241,6 +244,21 @@ mod tests {
                 partition_file(&name, PartitionKind::Usr),
                 Err(Refusal::FileNameMalformed)
             );
+        }
+        // The nil and the all-ones UUID are no partition's UUID, in every kind of file.
+        for kind in [
+            PartitionKind::Usr,
+            PartitionKind::UsrVerity,
+            PartitionKind::UsrVeritySig,
+        ] {
+            for uuid in ["0".repeat(32), "f".repeat(32)] {
+                let name = format!("torngat_2026.2.0.{}.{uuid}.raw", kind.type_name());
+                assert_eq!(
+                    partition_file(&name, kind),
+                    Err(Refusal::PartitionUuidReserved),
+                    "{name}"
+                );
+            }
         }
         assert_eq!(
             uki_file("torngat_2026.2.0.EFI"),

@@ -120,6 +120,10 @@ fn every_cut_is_refused() {
 
 #[test]
 fn random_changes_are_refused() {
+    // Not every byte is signed: the PE checksum and a few fields of the signature container (the
+    // signer's signature-algorithm identifier form, NULL or absent algorithm parameters) can
+    // change without affecting acceptance. The seeded changes below do not hit the latter; the
+    // checksum is allowed for.
     let mut rng = Rng(0x5EED_0087);
     for _ in 0..3000 {
         let f = rng.mutate(UKI);
@@ -191,10 +195,11 @@ fn each_pe_shape_rule_has_its_refusal() {
         (Box::new(|f| set32(f, COFF + 12, 1)), Refusal::PeSymbolTable),
         (Box::new(|f| set32(f, OPT + 108, 4)), Refusal::UkiUnsigned),
         (Box::new(|f| set32(f, OPT + 108, 17)), Refusal::PeMalformed),
-        // A base relocation directory (index 5) that is not empty.
+        // A base relocation directory (index 5) that is not empty and lies in no section (the
+        // fixture's RVA is 0, the headers).
         (
             Box::new(|f| set32(f, OPT + 112 + 8 * 5 + 4, 8)),
-            Refusal::PeRelocations,
+            Refusal::PeRelocationsMalformed,
         ),
         (Box::new(|f| set16(f, COFF + 16, 232)), Refusal::PeMalformed),
         (
@@ -333,4 +338,100 @@ fn limits_at_the_limit_and_one_over() {
     assert_eq!(check_uki(&f), Err(Refusal::PeTrailingData));
     set32(&mut f, SECURITY + 4, MAX_SIGNATURE_SIZE + 1);
     assert_eq!(check_uki(&f), Err(Refusal::SignatureTooLarge(Signed::Uki)));
+}
+
+/// The relocation-carrying fixture (`make_l2.py`): section 5 is `.reloc`, section 1 `.rodata`.
+mod relocations {
+    use super::*;
+
+    const RELOC: &[u8] = L2_UKI;
+    const DIRECTORY: usize = OPT + 112 + 8 * 5;
+
+    /// File offset of the one block's field `at` (0: page RVA, 4: size, 8 on: entries).
+    fn block(at: usize) -> usize {
+        le32(RELOC, section(5, 20)) + at
+    }
+
+    fn check(change: &dyn Fn(&mut Vec<u8>)) -> Result<torngat_hostupdate::RootHash, Refusal> {
+        let mut f = RELOC.to_vec();
+        change(&mut f);
+        uki::check(&f, &l2_certificate(), PCR, VERSION)
+    }
+
+    #[test]
+    fn the_fixture_passes_every_check() {
+        assert_eq!(check(&|_| {}), Ok(root_hash()));
+        // 0x88 bytes, 64 entries: 63 DIR64 and an ABSOLUTE.
+        assert_eq!(le32(RELOC, DIRECTORY + 4), 0x88);
+        assert_eq!(le32(RELOC, block(4)), 0x88);
+    }
+
+    #[test]
+    fn a_malformed_table_is_refused() {
+        for (what, change) in [
+            (
+                "page not aligned",
+                (|f: &mut Vec<u8>| set32(f, block(0), 0x2001)) as fn(&mut Vec<u8>),
+            ),
+            ("block size 7", |f| set32(f, block(4), 7)),
+            ("block size 6 over", |f| set32(f, block(4), 0x8A)),
+            ("block size not a multiple of 4", |f| {
+                set32(f, block(4), 0x86)
+            }),
+            ("block ends short of the table", |f| {
+                set32(f, block(4), 0x84)
+            }),
+            ("directory outside its section", |f| {
+                set32(f, DIRECTORY + 4, 0x89)
+            }),
+            ("directory in the headers", |f| set32(f, DIRECTORY, 0x100)),
+        ] {
+            assert_eq!(
+                check(&change),
+                Err(Refusal::PeRelocationsMalformed),
+                "{what}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unknown_entry_type_is_refused() {
+        for kind in [1u16, 2, 3, 4, 5, 7, 8, 9, 11, 15] {
+            let change = move |f: &mut Vec<u8>| {
+                f[block(8)..][..2].copy_from_slice(&(kind << 12).to_le_bytes());
+            };
+            assert_eq!(
+                check(&change),
+                Err(Refusal::PeRelocationType),
+                "type {kind}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_fixup_into_a_section_that_is_read_is_refused() {
+        // Section 7 `.cmdline`, 6 `.osrel`, 10 `.pcrpkey`: point the block at each, at its first
+        // byte and at its last 8.
+        for (i, name) in [(7, ".cmdline"), (6, ".osrel"), (10, ".pcrpkey")] {
+            for offset in [0u16, 8] {
+                let change = move |f: &mut Vec<u8>| {
+                    let address = le32(f, section(i, 12));
+                    set32(f, block(0), address);
+                    f[block(8)..][..2].copy_from_slice(&(10u16 << 12 | offset).to_le_bytes());
+                };
+                assert_eq!(
+                    check(&change),
+                    Err(Refusal::PeRelocationIntoReadSection),
+                    "{name} +{offset}"
+                );
+            }
+        }
+        // A fixup in a section that is not read (`.linux`, 11) is accepted at the parse; the
+        // signature no longer matches.
+        let change = |f: &mut Vec<u8>| {
+            let address = le32(f, section(11, 12));
+            set32(f, block(0), address);
+        };
+        assert_eq!(check(&change), Err(Refusal::UkiDigestMismatch));
+    }
 }

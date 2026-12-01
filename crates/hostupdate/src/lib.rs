@@ -49,6 +49,10 @@
 //!   it is newer than the running version). The caller takes the target version from
 //!   authenticated controller state (the exact version, or a floor) and installs only that: a
 //!   bundle whose [`Verified::version`] is not it is not written.
+//! - **Compressed partition files are not accepted:** the file names must end in `.raw` (an
+//!   `.xz` or `.zst` file is refused as a malformed name). A caller that receives compressed
+//!   files decompresses them into its private directory first, then runs [`check`] on those
+//!   names and the UKI and signature bytes there, and writes exactly those bytes.
 //! - **The partition files' sizes:** the `usr` and `usr-verity` files are not read here (only
 //!   their names). The caller checks that they have exactly the layout's slot sizes (3 GiB for
 //!   `usr`, 256 MiB for `usr-verity`; the signature partition file is checked here, 16 KiB), and
@@ -138,6 +142,9 @@ pub enum Section {
 }
 
 impl Section {
+    /// Every section the checks read.
+    pub(crate) const ALL: [Self; 3] = [Self::Cmdline, Self::Osrel, Self::Pcrpkey];
+
     /// The section name as it is in the table, NUL-padded.
     pub(crate) fn name(self) -> [u8; 8] {
         *match self {
@@ -161,6 +168,8 @@ pub enum Refusal {
     VersionNotNewer,
     #[error("a bundle file name is not as the build writes it")]
     FileNameMalformed,
+    #[error("a bundle file name has the nil or the all-ones UUID")]
+    PartitionUuidReserved,
     #[error("the bundle's files are not all of one version")]
     FileVersionsDiffer,
     // Layout.
@@ -204,8 +213,12 @@ pub enum Refusal {
     PeProfileSection,
     #[error("the UKI's section data is not contiguous after its headers")]
     PeSectionsNotContiguous,
-    #[error("the UKI has base relocations")]
-    PeRelocations,
+    #[error("the UKI's base relocation table is not well formed or not in one section")]
+    PeRelocationsMalformed,
+    #[error("the UKI's base relocation table has an entry of a type other than ABSOLUTE or DIR64")]
+    PeRelocationType,
+    #[error("the UKI's base relocation table changes a section the checks read")]
+    PeRelocationIntoReadSection,
     #[error("the UKI's sections overlap in memory")]
     PeSectionsOverlap,
     #[error("a section of the UKI is outside the image in memory")]

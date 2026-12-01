@@ -22,6 +22,10 @@ pub(crate) use vector;
 pub const UKI: &[u8] = vector!("l1-uki.efi");
 pub const IMAGE_CRT: &[u8] = vector!("l1-image.crt");
 pub const DEV_CRT: &[u8] = vector!("l1-dev.crt");
+// The `l2-` vectors: a UKI with base relocations, as the image build writes it.
+pub const L2_UKI: &[u8] = vector!("l2-uki.efi");
+pub const L2_CRT: &[u8] = vector!("l2-image.crt");
+pub const L2_VERITY_SIG: &[u8] = vector!("l2-verity-sig.json");
 pub const PCR: &[u8] = vector!("pcr.pem");
 pub const PCR_OTHER: &[u8] = vector!("pcr-other.pem");
 pub const VERITY_SIG: &[u8] = vector!("l1-verity-sig.json");
@@ -44,6 +48,10 @@ pub fn partition(json: &[u8]) -> Vec<u8> {
     let mut p = json.to_vec();
     p.resize(torngat_hostupdate::verity::VERITY_SIG_SIZE, 0);
     p
+}
+
+pub fn l2_certificate() -> ImageCertificate {
+    ImageCertificate::from_pem(L2_CRT).unwrap()
 }
 
 pub fn image_certificate() -> ImageCertificate {

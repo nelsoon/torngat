@@ -64,6 +64,9 @@ impl ImageCertificate {
             return Err(F);
         }
         let fields = Fields::parse(der, F)?;
+        if !is_rsa_encryption(fields.spki) {
+            return Err(Refusal::CertificateKeyUnsupported);
+        }
         let key = rsa::PublicKey::from_public_key_der(fields.spki)
             .map_err(|_| Refusal::CertificateKeyUnsupported)?;
         if !(MIN_RSA_BITS..=MAX_RSA_BITS).contains(&(key.n().bit_width() as usize)) {
@@ -88,6 +91,18 @@ impl ImageCertificate {
     pub(crate) fn sha256(&self) -> [u8; 32] {
         sha2::Sha256::digest(&self.der).into()
     }
+}
+
+/// rsaEncryption, 1.2.840.113549.1.1.1.
+const RSA_ENCRYPTION: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01];
+
+/// Whether a SubjectPublicKeyInfo's algorithm is exactly rsaEncryption (parameters NULL or
+/// absent), not RSASSA-PSS (whose key carries restrictions this check does not apply) or any
+/// other.
+fn is_rsa_encryption(spki: &[u8]) -> bool {
+    der::only(spki, SEQUENCE, Refusal::CertificateMalformed)
+        .and_then(|body| der::expect(body, SEQUENCE, Refusal::CertificateMalformed))
+        .is_ok_and(|(alg, _)| der::is_algorithm(alg.content, RSA_ENCRYPTION))
 }
 
 /// The parts of a certificate the checks use.
@@ -271,5 +286,40 @@ mod tests {
         assert_eq!(mentions_development(&at_limit, F), Ok(false));
         let over = name(&vec![(0x0C, &b"x"[..]); MAX_NAME_ATTRIBUTES + 1]);
         assert_eq!(mentions_development(&over, F), Err(F));
+    }
+
+    #[test]
+    fn only_rsa_encryption_keys_are_accepted() {
+        let pem = include_bytes!("../tests/vectors-add-only/l1-image.crt");
+        let der = pem::parse(pem).unwrap().into_contents();
+        assert!(ImageCertificate::from_der(&der).is_ok());
+        // The key algorithm's OID (the first rsaEncryption in the certificate is the signature's
+        // sha256WithRSAEncryption, 1.2.840.113549.1.1.11, which has another last byte; the
+        // key's follows the subject) changed to RSASSA-PSS, 1.2.840.113549.1.1.10.
+        let at = der
+            .windows(RSA_ENCRYPTION.len())
+            .rposition(|w| w == RSA_ENCRYPTION)
+            .unwrap();
+        for (last, want) in [
+            (0x0A, Err(Refusal::CertificateKeyUnsupported)),
+            (0x07, Err(Refusal::CertificateKeyUnsupported)),
+            (0x01, Ok(())),
+        ] {
+            let mut other = der.clone();
+            other[at + RSA_ENCRYPTION.len() - 1] = last;
+            assert_eq!(
+                ImageCertificate::from_der(&other).map(|_| ()),
+                want,
+                "{last:#x}"
+            );
+        }
+        assert!(is_rsa_encryption(&crate::der::tlv(
+            SEQUENCE,
+            &[
+                crate::der::tlv(SEQUENCE, &crate::der::tlv(der::OID, RSA_ENCRYPTION)),
+                vec![5, 0]
+            ]
+            .concat()
+        )));
     }
 }
