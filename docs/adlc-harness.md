@@ -145,6 +145,17 @@ findings as advisory and back them with deterministic checks.
 | Release workflow (version tags; dry run on pull requests that change it, `image/` or `scripts/release/`): preflight checks, build, sign with the release keys after the owner's approval, draft release. No caches, every action pinned, the keys named only in the signing step of the `image` job, in the environment `release` (any code that runs in that job can reach them) | `.github/workflows/release.yml`, logic in `scripts/release/`, tested by `scripts/test-release-workflow.sh` (local and CI); how to cut a release and the `image` job's trust boundary: `docs/RELEASING.md` |
 | Owner review on harness, crypto, tests, API | `.github/CODEOWNERS` |
 
+CI build cache: the `check` job of `ci.yml` restores and saves the cargo registry index and
+downloaded crates, the cargo git checkouts and `target/` with `actions/cache` (GitHub's own,
+pinned to a commit SHA). The key is `v1-<runner OS>-check-rust-<toolchain>-<hash of every
+Cargo.lock>`; `restore-keys` falls back to the same prefix without the lock hash, so a changed
+lock file starts from the last build. A pull request can read the default branch's cache but
+saves only its own, which no other branch reads. No executable outside `target/` (not
+`~/.cargo/bin`) is cached, and the `deny`, release, mutation-testing and review workflows have no
+cache. `release.yml` never uses one, and `scripts/test-release-workflow.sh` fails if it contains
+`actions/cache` or a `cache:` input. To invalidate the cache, change the `v1` in the `key` and
+`restore-keys` lines to `v2`.
+
 ### Owner setup (GitHub settings, not in code)
 1. Install the Claude GitHub App (`/install-github-app` in the Claude CLI) and add
    `CLAUDE_CODE_OAUTH_TOKEN` (`claude setup-token`; personal subscription). All three Claude jobs
