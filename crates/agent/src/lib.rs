@@ -10,6 +10,7 @@ pub mod console;
 pub mod dhcp;
 pub mod disks;
 pub mod fetch;
+pub mod host;
 pub mod hub;
 pub mod import;
 pub mod inventory;
@@ -45,6 +46,10 @@ pub use storage::{Disks, Storage};
 pub const HEARTBEAT_EVERY: Duration = Duration::from_secs(2);
 /// How often the inventory (disk health) is looked at again; it is sent again when it changed.
 pub const INVENTORY_EVERY: Duration = Duration::from_secs(30 * 60);
+/// How often the host status (versions, last host update) is looked at again: a trial boot is
+/// marked good about a minute after the agent starts, and the controller should show it soon
+/// after. It is sent again only when it changed.
+pub const HOST_EVERY: Duration = Duration::from_secs(60);
 /// Storage steps that failed or wait are tried again this often, also without a change.
 /// Instances waiting for their disks, or that failed to start, are looked at again as often.
 pub const STORAGE_RETRY: Duration = Duration::from_secs(10);
@@ -705,18 +710,28 @@ impl Drop for Aborting {
 type KnownDisks = std::sync::Arc<std::sync::Mutex<Vec<torngat_api::node::Device>>>;
 
 /// Keeps the controller's copy of the node's inventory current: at once (the session registers
-/// without asking the disks, which can take a while), then every [`INVENTORY_EVERY`].
+/// without asking the disks, which can take a while), then every [`INVENTORY_EVERY`]; and the
+/// host status (`NodeStatus::host`) every [`HOST_EVERY`].
 async fn refresh_inventory(
     mut client: ControlClient<Channel>,
     mut last: torngat_api::node::NodeStatus,
     disks: KnownDisks,
     cfg: AgentConfig,
 ) {
+    let mut full_look = tokio::time::Instant::now();
     loop {
-        let mut now = inventory::collect(env!("CARGO_PKG_VERSION"));
-        now.inventory.devices = disks::collect(&last.inventory.devices).await;
-        // A renewed certificate is reported within one look.
-        now.held_certificate_expire_time = held_expiry(&cfg);
+        let host = host::collect().await;
+        let mut now = if tokio::time::Instant::now() >= full_look {
+            full_look = tokio::time::Instant::now() + INVENTORY_EVERY;
+            let mut now = inventory::collect(env!("CARGO_PKG_VERSION"));
+            now.inventory.devices = disks::collect(&last.inventory.devices).await;
+            // A renewed certificate is reported within one look.
+            now.held_certificate_expire_time = held_expiry(&cfg);
+            now
+        } else {
+            last.clone()
+        };
+        now.host = host;
         if now != last {
             match serde_json::to_vec(&now) {
                 Err(e) => tracing::error!(error = %e, "cannot encode the inventory"),
@@ -740,7 +755,7 @@ async fn refresh_inventory(
                 }
             }
         }
-        tokio::time::sleep(INVENTORY_EVERY).await;
+        tokio::time::sleep(HOST_EVERY).await;
     }
 }
 
@@ -760,6 +775,7 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
     let mut status = inventory::collect(env!("CARGO_PKG_VERSION"));
     status.inventory.devices = disks.lock().map(|d| d.clone()).unwrap_or_default();
     status.held_certificate_expire_time = held_expiry(cfg);
+    status.host = host::collect().await;
     client
         .register(RegisterRequest {
             api_version: API_VERSION.into(),

@@ -39,6 +39,7 @@ uuid.workspace = true
 zeroize = "1.9"
 torngat-api = { path = "../../api" }
 torngat-attest = { path = "../attest", optional = true }
+torngat-hostupdate = { path = "../hostupdate" }
 torngat-pki = { path = "../pki" }
 torngat-proto = { path = "../proto" }
 dhcproto = "0.15.0"
