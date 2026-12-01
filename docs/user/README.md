@@ -4,8 +4,9 @@ Pre-alpha: there is an API and a [command-line client](../admin/cli.md), no web 
 token. Instances can be given networks: private networks (with NAT) and provider networks, which nodes connect.
 
 The API is at the address your administrator gives you (port 8443 by default), over HTTPS only, with a certificate from the cluster's own
-certificate authority: get its CA certificate (`ca.pem`) from them, check its fingerprint with them, and trust only
-that one, never skip the check. With curl: `--cacert ca.pem --connect-to api.torngat:443:<address>:<port>
+certificate authority: get its CA certificate (`ca.pem`) from them, check its fingerprint with them, and never skip
+the check. The server must present a certificate for `api.torngat` issued by that authority; no public authority can
+issue that name. With curl: `--cacert ca.pem --connect-to api.torngat:443:<address>:<port>
 https://api.torngat/...` (the certificate is issued for the name `api.torngat`, whatever the address).
 
 Every request needs the header `Authorization: Bearer <token>`. Keep the token off the command line, for

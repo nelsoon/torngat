@@ -73,6 +73,10 @@ systemctl restart torngatd
 
 Listening on every address exposes the API on every network the controller is on.
 
+If the controller has an address on a network that guests can reach (a provider network, or the host's own network),
+guests can reach port 8443 too, and the lock-outs described below: use `--api-tls <management address>:8443` as above.
+The control and join ports are exposed in the same way.
+
 Both listeners present the API's certificate, `/var/lib/torngat/pki/api.pem` (for `pki/api.key`), made from the
 cluster's CA by `torngatd init`. It is issued for the name `api.torngat`, which clients check whatever address they
 connect to. The controller renews it like its other certificates ([certificates](nodes.md#certificates)). If only one
@@ -103,3 +107,9 @@ the same NAT or in the same /64 share that count, so a stray or hostile one ther
 listener a minute at a time. The way in is then the controller itself: the loopback listener (`torngat` on the
 controller, or an SSH tunnel to `127.0.0.1:8080`) has no such limit. Only programs on the controller and SSH users
 who can open a tunnel to it reach that listener, and they still need the token.
+
+There is no limit per source on connections or on pending handshakes. One address can keep the network listener full
+(256 pending handshakes, renewed every 10 seconds as they time out, or 1024 open silent connections) and so keep every
+other client off it, you included. The refusal limit above does not help, because nothing is refused. A flood from many
+addresses (cheap with IPv6) can do the same. In both cases the way in is the controller itself: `torngat` on the
+controller, or an SSH tunnel to `127.0.0.1:8080`, which has its own budget. A limit per source is planned.
