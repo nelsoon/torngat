@@ -12,7 +12,7 @@ pub enum ApiError {
     InvalidArgument(String),
     #[error("authentication required")]
     Unauthenticated,
-    /// Too many refused authentications from the caller's address ([`crate::auth::RefusalLimit`]).
+    /// Too many refused requests from the caller's address ([`crate::auth::RefusalLimit`]).
     #[error("too many failed authentications from this address: wait a minute")]
     TooManyRefusals,
     #[error("{0} not found")]

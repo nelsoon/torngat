@@ -68,9 +68,17 @@ renews it like its other certificates ([certificates](nodes.md#certificates)). I
 `torngatd` does not start (the log says which file): it never serves the API without TLS on the network. Clients
 connect as in [the command-line client](cli.md#connect).
 
+A controller set up with an earlier version has no API certificate, and `--api-tls` stops `torngatd` there
+(`pki/api.pem: No such file or directory`). Set the controller up again, or [restore it from a
+backup](backup.md#restore): restoring makes a new API certificate.
+
 The API answers anyone who reaches the port, then refuses whoever has no valid token. It bounds what those callers
 can hold: at most 256 TLS handshakes in progress (10 seconds each) and 1024 open connections, a request's headers
-64 KiB at most, sent within 10 seconds (an idle connection is closed after 10 seconds). After 10 refused requests
-within a minute from one address (an IPv6 address counts with its whole /64), that address gets
-`429 RESOURCE_EXHAUSTED` until the minute has passed, even with the right token: other machines behind the same NAT
-share that count. On the controller, the loopback address is counted apart.
+64 KiB at most, sent within 10 seconds (an idle connection is closed after 10 seconds).
+
+On the TLS listener, after 10 refused requests (no token or a wrong one) within a minute from one address (an IPv6
+address counts with its whole /64), that address gets `429 RESOURCE_EXHAUSTED` ("too many failed authentications
+from this address") until the minute has passed, even with the right token. Other machines behind the same NAT or in
+the same /64 share that count, so a stray or hostile one there can keep you out of the network listener a minute at
+a time. The way in is then the controller itself: the loopback listener (`http://127.0.0.1:8080`, on the controller
+or through an SSH tunnel to it) has no such limit.

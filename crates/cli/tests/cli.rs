@@ -620,6 +620,51 @@ async fn over_tls_the_server_is_verified_against_the_cluster_ca() {
     e.store.shutdown().await.unwrap();
 }
 
+/// The CA file holds exactly one certificate: the operator checks the fingerprint of one, so a
+/// second root added to the file (before or after it) would be trusted unchecked. Refused before
+/// anything is sent, the token included.
+#[tokio::test(flavor = "multi_thread")]
+async fn over_tls_a_ca_file_with_two_certificates_is_refused() {
+    use tokio::io::AsyncReadExt;
+    use torngat_pki::{Ca, ServerRole};
+    let e = Env::new().await;
+    let ca = Ca::generate().unwrap();
+    let rogue = Ca::generate().unwrap();
+    // A server of the rogue CA, listening where the client is sent.
+    let issued = rogue.issue_server(ServerRole::Api).unwrap();
+    let key = issued.key_pem.clone().unwrap();
+    let rogue_api = tls_api(&e, issued.chain_pem.as_bytes(), key.as_bytes()).await;
+    // And a bare listener that records whatever reaches it.
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let recorder = format!("https://{}", l.local_addr().unwrap());
+    let got = tokio::spawn(async move {
+        let mut got = Vec::new();
+        while let Ok(Ok((mut c, _))) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), l.accept()).await
+        {
+            let _ = c.read_to_end(&mut got).await;
+        }
+        got
+    });
+    for (name, pems) in [
+        ("first.pem", [ca.cert_pem(), rogue.cert_pem()]),
+        ("second.pem", [rogue.cert_pem(), ca.cert_pem()]),
+    ] {
+        std::fs::write(e.dir.path().join(name), pems.concat()).unwrap();
+        for api in [&rogue_api, &recorder] {
+            let o = e.list_over_tls(api, name).await;
+            assert_eq!(o.code, 1, "{name}: {}", o.stdout);
+            assert!(
+                o.stderr.contains(name) && o.stderr.contains("holds 2 certificates"),
+                "{}",
+                o.stderr
+            );
+        }
+    }
+    assert!(got.await.unwrap().is_empty(), "nothing was sent");
+    e.store.shutdown().await.unwrap();
+}
+
 /// A certificate for the API's name but for client authentication only (as a node's is) is
 /// refused for its extended key usage alone: the same certificate for server authentication
 /// passes.

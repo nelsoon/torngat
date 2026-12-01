@@ -173,6 +173,45 @@ async fn refused_requests_are_limited_per_address() {
     s.store.shutdown().await.unwrap();
 }
 
+/// The plain listener on loopback has no refusal limit: it stays the way in from the controller
+/// itself, and every user of an SSH tunnel arrives there as 127.0.0.1.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_loopback_listener_has_no_refusal_limit() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = testing::open_store(dir.path()).await;
+    let state = testing::state(&store, dir.path());
+    // A free port: `serve` binds it itself.
+    let addr = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap()
+    };
+    tokio::spawn(serve(addr, state));
+    let send = |head: Vec<u8>| async move {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut c = loop {
+            match TcpStream::connect(addr).await {
+                Ok(c) => break c,
+                Err(_) if Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(e) => panic!("{e}"),
+            }
+        };
+        c.write_all(&head).await.unwrap();
+        status_line(&mut c).await
+    };
+    for i in 0..=2 * MAX_REFUSALS {
+        let bad = format!("wrong-token-{i}-wrong-token-wrong-token");
+        assert_eq!(
+            send(get(&bad)).await.unwrap(),
+            "HTTP/1.1 401 Unauthorized",
+            "refusal {i}"
+        );
+    }
+    assert_eq!(send(get(TOKEN)).await.unwrap(), "HTTP/1.1 200 OK");
+    store.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_body_of_a_request_is_not_read_before_it_is_authenticated() {
     let s = server().await;

@@ -214,6 +214,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_api_handshake_bounds_are_pinned() {
+        assert_eq!(API_HANDSHAKES.max, 256);
+        assert_eq!(API_HANDSHAKES.timeout, Duration::from_secs(10));
+    }
+
+    #[test]
     fn slot_needs_a_matching_key_and_shows_no_key() {
         let ca = torngat_pki::Ca::generate().unwrap();
         let a = ca.issue_controller().unwrap();

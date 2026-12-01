@@ -60,7 +60,15 @@ impl ServerCert {
     /// A missing or unreadable file is an error that names it.
     pub fn load(pki: &Path, role: ServerRole, ca: &Ca, now: OffsetDateTime) -> Res<Self> {
         let read = |n: &str| {
-            std::fs::read(pki.join(n)).map_err(|e| format!("{}: {e}", pki.join(n).display()))
+            std::fs::read(pki.join(n)).map_err(|e| {
+                let hint = match (role, e.kind()) {
+                    (ServerRole::Api, std::io::ErrorKind::NotFound) => {
+                        " (a controller set up before the API had TLS has none: set it up again, or restore it from a backup)"
+                    }
+                    _ => "",
+                };
+                format!("{}: {e}{hint}", pki.join(n).display())
+            })
         };
         let (chain, key) = files(role);
         let mut cert = Self {
@@ -441,6 +449,10 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(e.contains("api.pem"), "{e}");
+        assert!(
+            e.contains("set it up again, or restore it") && !e.contains('\n'),
+            "{e}"
+        );
         std::fs::write(dir.path().join("api.pem"), "junk").unwrap();
         std::fs::write(dir.path().join("api.key"), "junk").unwrap();
         let e = ServerCert::load(dir.path(), ServerRole::Api, &ca, now)

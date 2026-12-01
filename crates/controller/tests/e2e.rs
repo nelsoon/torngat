@@ -122,7 +122,6 @@ async fn env() -> Env {
         uploads: None,
         consoles: consoles(links),
         controller_node: None,
-        refusals: Default::default(),
     });
     Env {
         api,

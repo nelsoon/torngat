@@ -112,9 +112,10 @@ pub fn parse_token(text: &str) -> Result<HeaderValue, String> {
     Ok(v)
 }
 
-/// TLS that trusts only the CA certificate(s) in `ca_file` (PEM, nothing else in it) and takes
-/// only a server certificate for the API's name ([`torngat_pki::API_NAME`]) with server
-/// authentication: never a node's or the controller's.
+/// TLS that trusts only the CA certificate in `ca_file` (exactly one PEM certificate, nothing
+/// else in it: the operator checks the fingerprint of one certificate, so a second one added to
+/// the file would be trusted unchecked) and takes only a server certificate for the API's name
+/// ([`torngat_pki::API_NAME`]) with server authentication: never a node's or the controller's.
 pub fn tls_config(ca_file: &Path) -> Result<rustls::ClientConfig, String> {
     let pem = std::fs::read(ca_file)
         .map_err(|e| format!("cannot read the CA file {}: {e}", ca_file.display()))?;
@@ -125,10 +126,15 @@ pub fn tls_config(ca_file: &Path) -> Result<rustls::ClientConfig, String> {
         )
     };
     let certs = torngat_pki::pem_certs(&pem).map_err(|_| bad())?;
+    let [ca] = <[Vec<u8>; 1]>::try_from(certs).map_err(|certs| {
+        format!(
+            "{}: holds {} certificates; it must hold only the cluster CA's",
+            ca_file.display(),
+            certs.len()
+        )
+    })?;
     let mut roots = rustls::RootCertStore::empty();
-    for der in certs {
-        roots.add(CertificateDer::from(der)).map_err(|_| bad())?;
-    }
+    roots.add(CertificateDer::from(ca)).map_err(|_| bad())?;
     let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))

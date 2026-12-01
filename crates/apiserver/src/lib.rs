@@ -13,8 +13,9 @@
 //! own machine), and [`serve_tls`], which takes TLS connections only (on any address, with the
 //! API's certificate from the cluster CA). Both bound what a caller can make the server hold
 //! before it is authenticated: open connections, the size of a request's head and the time to
-//! send it; and [`auth`] limits refused requests per address. A request's body is not read before
-//! it is authenticated.
+//! send it. The TLS listener also limits refused requests per address ([`auth`]); the loopback one
+//! does not, so that it stays the operator's way in. A request's body is not read before it is
+//! authenticated.
 
 #![forbid(unsafe_code)]
 
@@ -38,7 +39,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use axum::extract::{ConnectInfo, DefaultBodyLimit};
+use axum::extract::DefaultBodyLimit;
 use axum::middleware;
 use axum::routing::get;
 use futures_util::{Stream, StreamExt};
@@ -49,7 +50,7 @@ use tokio::sync::Semaphore;
 use torngat_store::Store;
 use tower::ServiceExt;
 
-pub use auth::{AdminToken, RefusalLimit};
+pub use auth::AdminToken;
 pub use backup::Backup;
 pub use console::{ConsoleError, Consoles, Session as ConsoleSession};
 pub use error::ApiError;
@@ -79,8 +80,6 @@ pub struct AppState {
     /// The node this controller runs on: it cannot be removed through the API. Nodes have no
     /// `controller` role yet (#74): once they do, refuse removing a node that holds it instead.
     pub controller_node: Option<torngat_api::Name>,
-    /// Refused requests per caller address, shared by the listeners.
-    pub refusals: RefusalLimit,
 }
 
 async fn not_found() -> ApiError {
@@ -267,7 +266,8 @@ pub async fn serve(addr: SocketAddr, state: AppState) -> Result<(), ServeError> 
         return Err(ServeError::NotLoopback(addr));
     }
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    let conns = Connections::new(router(state), MAX_CONNECTIONS);
+    // No refusal limit here: see `auth`.
+    let conns = Connections::new(router(state), MAX_CONNECTIONS, None);
     loop {
         match listener.accept().await {
             Ok((tcp, peer)) => conns.serve(tcp, peer),
@@ -281,12 +281,14 @@ pub async fn serve(addr: SocketAddr, state: AppState) -> Result<(), ServeError> 
 }
 
 /// Serves the API on TLS connections (handshake done, by the caller) until `incoming` ends: only
-/// TLS streams are taken, so there is no way to fall back to plain HTTP.
+/// TLS streams are taken, so there is no way to fall back to plain HTTP. Refused requests are
+/// limited per address ([`auth::RefusalLimit`]).
 pub async fn serve_tls<S>(incoming: S, state: AppState) -> Result<(), ServeError>
 where
     S: Stream<Item = std::io::Result<tokio_rustls::server::TlsStream<TcpStream>>>,
 {
-    let conns = Connections::new(router(state), MAX_CONNECTIONS);
+    let limit = auth::RefusalLimit::default();
+    let conns = Connections::new(router(state), MAX_CONNECTIONS, Some(limit));
     let mut incoming = std::pin::pin!(incoming);
     while let Some(conn) = incoming.next().await {
         let Ok(tls) = conn else { continue };
@@ -298,22 +300,25 @@ where
     Err(ServeError::Stopped)
 }
 
-/// The connections of one listener, at most a number at once ([`MAX_CONNECTIONS`]).
+/// The connections of one listener, at most a number at once ([`MAX_CONNECTIONS`]), and its limit
+/// on refused requests if it has one.
 struct Connections {
     router: Router,
     open: Arc<Semaphore>,
+    limit: Option<auth::RefusalLimit>,
 }
 
 impl Connections {
-    fn new(router: Router, max: usize) -> Self {
+    fn new(router: Router, max: usize, limit: Option<auth::RefusalLimit>) -> Self {
         Self {
             router,
             open: Arc::new(Semaphore::new(max)),
+            limit,
         }
     }
 
     /// Serves HTTP/1.1 on `io` from `peer` in a task of its own, or closes it if too many are open.
-    /// Requests carry the peer's address (`ConnectInfo`) for [`auth`].
+    /// With a limit, requests carry it and the peer's address for [`auth`].
     fn serve<IO>(&self, io: IO, peer: SocketAddr)
     where
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -322,9 +327,15 @@ impl Connections {
             tracing::debug!(%peer, "too many API connections: connection dropped");
             return;
         };
+        let limited = self.limit.clone().map(|limit| auth::Limited {
+            limit,
+            source: auth::Source::of(peer.ip()),
+        });
         let svc = self.router.clone().map_request(
             move |mut req: axum::extract::Request<hyper::body::Incoming>| {
-                req.extensions_mut().insert(ConnectInfo(peer));
+                if let Some(l) = &limited {
+                    req.extensions_mut().insert(l.clone());
+                }
                 req
             },
         );
@@ -370,9 +381,16 @@ mod tests {
         client
     }
 
+    #[test]
+    fn the_listeners_limits_are_pinned() {
+        assert_eq!(MAX_CONNECTIONS, 1024);
+        assert_eq!(MAX_HEAD, 64 * 1024);
+        assert_eq!(HEAD_TIMEOUT, Duration::from_secs(10));
+    }
+
     #[tokio::test]
     async fn connections_are_bounded_in_number() {
-        let conns = Connections::new(Router::new().route("/", get(|| async { "ok" })), 1);
+        let conns = Connections::new(Router::new().route("/", get(|| async { "ok" })), 1, None);
         let mut first = connect(&conns);
         // Over the bound: closed at once, unanswered.
         let mut second = connect(&conns);

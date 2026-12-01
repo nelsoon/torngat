@@ -30,8 +30,9 @@ An SSH tunnel to the controller's loopback port (`ssh -N -L 8080:127.0.0.1:8080 
 with the default `--api`.
 
 The SHA-256 must be the one `torngatd init` printed as `CA: sha256:...` (on the controller, the same command on
-`/var/lib/torngat/identity/ca.pem` gives it again). The client trusts that certificate and nothing else: no
-system certificate, and there is no option to skip the check.
+`/var/lib/torngat/identity/ca.pem` gives it again). The file must hold that one certificate and nothing else
+(the client refuses a file with two). The client trusts it and nothing else: no system certificate, and there is
+no option to skip the check.
 
 - `--api URL` (`TORNGAT_API`): default `http://127.0.0.1:8080`.
   - `https://HOST:PORT`: any address. The server must present the API's certificate from the cluster's CA

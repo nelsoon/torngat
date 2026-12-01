@@ -226,6 +226,14 @@ fn backup_and_restore() {
     let same = |f: &str| std::fs::read(a.join(f)).unwrap() == std::fs::read(b.join(f)).unwrap();
     assert!(same("pki/ca.pem") && same("pki/ca.key"));
     assert!(!same("identity/node.key") && !same("admin-token"));
+    // The API's key is not in the backup: the restored controller has a new one, and a
+    // certificate for it from the same CA.
+    assert!(!same("pki/api.key") && !same("pki/api.pem"));
+    let api = std::fs::read(b.join("pki/api.pem")).unwrap();
+    let ca = std::fs::read_to_string(b.join("pki/ca.pem")).unwrap();
+    let ca_der = torngat_pki::pem_certs(ca.as_bytes()).unwrap().remove(0);
+    let api_der = torngat_pki::pem_certs(&api).unwrap().remove(0);
+    assert!(torngat_pki::issued_by(&api_der, &ca_der));
 
     let r = run(&b);
     // Not just the record from the backup: the node connected with its new identity.

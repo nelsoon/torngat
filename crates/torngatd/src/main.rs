@@ -904,7 +904,6 @@ async fn run(
     let state = torngat_apiserver::AppState {
         consoles: consoles(links),
         controller_node: Some(cfg.name.clone()),
-        refusals: Default::default(),
         uploads: Some(uploads),
         store: store.clone(),
         token,

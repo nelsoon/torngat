@@ -45,7 +45,9 @@ A backup opens only whole and unchanged. Test restoring from time to time, on a 
 
 If it fails halfway, remove what it made in `/var/lib/torngat` before trying again.
 
-The controller keeps its name, and gets a new identity and a new admin token. Other nodes connect again by themselves.
+The controller keeps its name, and gets a new identity, a new admin token and new certificates for its endpoints and
+its API (the backup holds the cluster's CA, not those keys). Clients keep the same CA file. Other nodes connect again
+by themselves.
 
 The cluster is then as it was at the backup:
 
