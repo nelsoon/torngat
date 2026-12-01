@@ -126,8 +126,8 @@ rm "$work/guest.qcow2"
 for p in "$work"/part.*; do
   n=$((10#${p##*.} + 1))
   c=$(curl -s -m 600 -X PUT -o /dev/null -w '%{http_code}' \
-    --config <(printf 'header = "Authorization: Bearer %s"\n' "$token") \
-    --data-binary "@$p" "http://127.0.0.1:$api_port$project/images/guest/upload/parts/$n") || c="curl: $?"
+    --config <(printf 'header = "Authorization: Bearer %s"\n' "$token") "${api_tls[@]}" \
+    --data-binary "@$p" "$api_url$project/images/guest/upload/parts/$n") || c="curl: $?"
   [ "$c" = 200 ] || fail "part $n: $c"
   rm "$p"
 done

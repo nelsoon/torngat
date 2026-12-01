@@ -30,14 +30,16 @@ On a node with its key in the TPM, `torngatd` runs with a child, `torngatd tpm-h
 TPM and signs with the key, so the programs `torngatd` runs (lvm, cryptsetup, systemctl) cannot reach it. If it
 stops, it is started again at the next connection.
 
-Make a token (API on the controller, through an SSH tunnel). `TOKEN` is the content of
-`/var/lib/torngat/admin-token`; with `node`, only a node of that name can use the token:
+Make a token, here on the controller ([the API](install.md#the-api); from elsewhere, use your CA file and the
+controller's address and port 8443). `TOKEN` is the content of `/var/lib/torngat/admin-token`; with `node`, only a
+node of that name can use the token:
 
 ```sh
 curl -sS --config <(printf 'header = "Authorization: Bearer %s"\n' "$TOKEN") \
+  --cacert /var/lib/torngat/identity/ca.pem --resolve api.torngat:8080:127.0.0.1 \
   -H 'Content-Type: application/json' \
   --data '{"node": "n2", "ttl_seconds": 3600, "ek_sha256": "<pin>"}' \
-  http://127.0.0.1:8080/v1/platform/joinTokens
+  https://api.torngat:8080/v1/platform/joinTokens
 ```
 
 The answer's `token` is what the node needs: write it to a file only root can read, and delete it after joining.
@@ -143,7 +145,7 @@ one year.
 
 - The controller renews its own certificate, for the same key, once two thirds of its lifetime have passed (about
   four months before it expires): when `torngatd run` starts, then every hour while it runs. The API's is renewed
-  the same way while the API listens with TLS, which it does by default (log: `API certificate renewed`). Nodes see the new one
+  the same way (log: `API certificate renewed`); both of the API's listeners present the new one. Nodes see the new one
   at their next connection; connections already open go on, and nothing restarts. The log says `controller
   certificate renewed`. One that has already expired (a controller switched off for a long time) is renewed when it
   starts again.

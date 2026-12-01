@@ -35,6 +35,7 @@ use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 use torngat_agent::storage::Cryptsetup;
 use torngat_api::Name;
+use torngat_apiserver::{Listener, serve_tls};
 use torngat_pki::{Ca, JoinToken, ServerRole, TpmPolicy};
 
 mod backup;
@@ -42,35 +43,31 @@ mod certs;
 mod node_key;
 use node_key::{DEFAULT_TCTI, KeyConfig, TpmMode};
 
-/// Default ports: control (mTLS, agents), join (server-only TLS, enrollment) and the API with TLS.
+/// Default ports: control (mTLS, agents), join (server-only TLS, enrollment) and the API on the
+/// network (TLS).
 const CONTROL_PORT: u16 = 7443;
 const JOIN_PORT: u16 = 7444;
 const API_TLS_PORT: u16 = 8443;
 
-/// `run --api-tls`: where the API listens with TLS, or `off`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ApiTls {
-    Off,
-    At(SocketAddr),
+/// `run --api`: the API's loopback listener, which has no refusal limit; any other address is
+/// refused.
+fn parse_loopback(s: &str) -> Result<SocketAddr, String> {
+    let addr: SocketAddr = s
+        .parse()
+        .map_err(|_| format!("expected ADDRESS:PORT, not {s:?}"))?;
+    if !addr.ip().is_loopback() {
+        return Err(format!(
+            "{addr} is not a loopback address: this listener has no limit on refused requests \
+             (use --api-tls for the network)"
+        ));
+    }
+    Ok(addr)
 }
 
-fn parse_api_tls(s: &str) -> Result<ApiTls, String> {
-    if s == "off" {
-        return Ok(ApiTls::Off);
-    }
-    s.parse()
-        .map(ApiTls::At)
-        .map_err(|_| format!("expected ADDRESS:PORT or off, not {s:?}"))
-}
-
-/// Where the API's TLS listener goes: as given, or by default on the control endpoint's address
-/// (the same reachability as the endpoints nodes use) at [`API_TLS_PORT`]; `None` when off.
-fn api_tls_addr(flag: Option<ApiTls>, control: SocketAddr) -> Option<SocketAddr> {
-    match flag {
-        None => Some(SocketAddr::new(control.ip(), API_TLS_PORT)),
-        Some(ApiTls::Off) => None,
-        Some(ApiTls::At(a)) => Some(a),
-    }
+/// Where the API's network listener goes: as given, or by default on the control endpoint's
+/// address (the same reachability as the endpoints nodes use) at [`API_TLS_PORT`].
+fn api_tls_addr(flag: Option<SocketAddr>, control: SocketAddr) -> SocketAddr {
+    flag.unwrap_or(SocketAddr::new(control.ip(), API_TLS_PORT))
 }
 
 #[derive(Parser)]
@@ -187,14 +184,16 @@ enum Cmd {
     Run {
         #[arg(long, default_value = "/var/lib/torngat")]
         data: PathBuf,
-        /// API server address, plain HTTP: loopback only (controller node only).
-        #[arg(long, default_value = "127.0.0.1:8080")]
+        /// The API's listener on this machine, with TLS: a loopback address only, with no limit
+        /// on refused requests (controller node only).
+        #[arg(long, default_value = "127.0.0.1:8080", value_parser = parse_loopback)]
         api: SocketAddr,
-        /// API server address with TLS, for clients on other machines (controller node only), or
-        /// `off`. Default: the control endpoint's address, port 8443. Its certificate is
-        /// `pki/api.pem`, from the cluster CA, for `api.torngat` (made at start if missing).
-        #[arg(long, value_name = "ADDR|off", value_parser = parse_api_tls)]
-        api_tls: Option<ApiTls>,
+        /// The API's listener for clients on other machines, with TLS (controller node only); it
+        /// cannot be turned off. Default: the control endpoint's address, port 8443. Both
+        /// listeners present `pki/api.pem`, from the cluster CA, for `api.torngat` (made at start
+        /// if missing).
+        #[arg(long, value_name = "ADDR")]
+        api_tls: Option<SocketAddr>,
         /// Control endpoint for agents (controller node only).
         #[arg(long, default_value_t = SocketAddr::from(([0, 0, 0, 0], CONTROL_PORT)))]
         control: SocketAddr,
@@ -534,7 +533,7 @@ async fn init(
     );
     println!(
         "  API:         https://<this host>:{API_TLS_PORT} (clients check the CA above); \
-         http://127.0.0.1:8080 on this machine"
+         https://127.0.0.1:8080 on this machine (torngat's default)"
     );
     println!(
         "Start this node with: torngatd run --data {}",
@@ -802,11 +801,11 @@ fn consoles(links: torngat_controller::links::Links) -> torngat_apiserver::Conso
     )
 }
 
-/// `api`: plain HTTP, on loopback; `api_tls`: with TLS, if given.
+/// The API listens with TLS on `api` (loopback) and on `api_tls` (the network).
 async fn run(
     data: PathBuf,
     api: SocketAddr,
-    api_tls: Option<SocketAddr>,
+    api_tls: SocketAddr,
     control: SocketAddr,
     join_addr: SocketAddr,
     driver: torngat_agent::storage::Builtin,
@@ -871,26 +870,29 @@ async fn run(
         name: cfg.name.clone(),
     });
     // Renewed first if due (or expired): the CA is here. A missing API pair is made; half a pair
-    // or a bad file stops `run`: the API never falls back to plain HTTP.
+    // or a bad file stops `run`: the API has no plain HTTP to fall back to.
     let now = time::OffsetDateTime::now_utc();
     let cert = certs::ServerCert::load(&pki, ServerRole::Controller, &ca, now)?;
     let slot = cert.slot()?;
-    let (api_cert, tls_conns) = match api_tls {
-        Some(addr) => {
-            let c = certs::ServerCert::load_or_issue(&pki, ServerRole::Api, &ca, now)?;
-            let s = c.slot()?;
+    let api_cert = certs::ServerCert::load_or_issue(&pki, ServerRole::Api, &ca, now)?;
+    let api_slot = api_cert.slot()?;
+    // Each listener with handshakes and connections of its own: a flood on the network one does
+    // not hold back the loopback one.
+    let api_listener = |addr: SocketAddr| {
+        let api_slot = api_slot.clone();
+        async move {
             let l = tokio::net::TcpListener::bind(addr)
                 .await
-                .map_err(|e| format!("API (TLS) on {addr}: {e}"))?;
-            let conns = torngat_controller::tls::api_incoming(l, s.clone())?;
-            (Some((c, s)), Some(conns))
+                .map_err(|e| format!("API on {addr}: {e}"))?;
+            Res::Ok(torngat_controller::tls::api_incoming(l, api_slot)?)
         }
-        None => (None, None),
     };
+    let local_conns = api_listener(api).await?;
+    let network_conns = api_listener(api_tls).await?;
     let renewer = certs::Renewer {
         cert,
         slot: slot.clone(),
-        api: api_cert,
+        api: (api_cert, api_slot),
         pki: pki.clone(),
         ident: ident.clone(),
         ca: ca.clone(),
@@ -942,19 +944,14 @@ async fn run(
             }
         }),
     };
-    tracing::info!(node = %cfg.name, %api, ?api_tls, %control, join = %join_addr,
+    tracing::info!(node = %cfg.name, %api, %api_tls, %control, join = %join_addr,
         "torngatd running (controller)");
-    let tls_state = state.clone();
-    let serve_tls = async move {
-        match tls_conns {
-            Some(conns) => torngat_apiserver::serve_tls(conns, tls_state).await,
-            None => std::future::pending().await,
-        }
-    };
     // Any component stopping is fatal: never keep running half-alive.
     let result: Res<()> = tokio::select! {
-        r = torngat_apiserver::serve(api, state) => r.map_err(Into::into),
-        r = serve_tls => r.map_err(|e| format!("API (TLS): {e}").into()),
+        r = serve_tls(local_conns, state.clone(), Listener::Loopback) =>
+            r.map_err(|e| format!("API on {api}: {e}").into()),
+        r = serve_tls(network_conns, state, Listener::Network) =>
+            r.map_err(|e| format!("API on {api_tls}: {e}").into()),
         r = controller => Err(format!("controller stopped: {r:?}").into()),
         r = joiner => Err(format!("join endpoint stopped: {r:?}").into()),
         r = scheduler => Err(format!("scheduler stopped: {r:?}").into()),
@@ -1139,29 +1136,53 @@ mod tests {
         assert!(with_port(":7443", 7444).is_err());
     }
 
-    #[test]
-    fn the_api_listens_with_tls_by_default_where_the_control_endpoint_does() {
-        let control: SocketAddr = "0.0.0.0:7443".parse().unwrap();
-        let every = Some("0.0.0.0:8443".parse().unwrap());
-        assert_eq!(api_tls_addr(None, control), every);
-        let mgmt: SocketAddr = "192.0.2.10:7443".parse().unwrap();
-        assert_eq!(
-            api_tls_addr(None, mgmt),
-            Some("192.0.2.10:8443".parse().unwrap())
-        );
-        let off = parse_api_tls("off").unwrap();
-        assert_eq!(api_tls_addr(Some(off), control), None);
-        let at = parse_api_tls("[fd00::1]:9443").unwrap();
-        assert_eq!(
-            api_tls_addr(Some(at), control),
-            Some("[fd00::1]:9443".parse().unwrap())
-        );
-        assert!(parse_api_tls("OFF").is_err() && parse_api_tls("8443").is_err());
-        // Through the command line, as the unit runs it: no flag.
-        let Cmd::Run { api_tls, .. } = Cli::try_parse_from(["torngatd", "run"]).unwrap().cmd else {
+    /// `torngatd run ARGS`'s API listeners, or the parse error.
+    fn api_listeners(args: &[&str]) -> Result<(SocketAddr, SocketAddr), String> {
+        let cli = Cli::try_parse_from(["torngatd", "run"].iter().chain(args))
+            .map_err(|e| e.to_string())?;
+        let Cmd::Run {
+            api,
+            api_tls,
+            control,
+            ..
+        } = cli.cmd
+        else {
             unreachable!()
         };
-        assert_eq!(api_tls, None);
+        Ok((api, api_tls_addr(api_tls, control)))
+    }
+
+    #[test]
+    fn the_api_listens_with_tls_by_default_where_the_control_endpoint_does() {
+        let addr = |s: &str| s.parse::<SocketAddr>().unwrap();
+        let lo = addr("127.0.0.1:8080");
+        // As the unit runs it: no flag.
+        assert_eq!(api_listeners(&[]), Ok((lo, addr("0.0.0.0:8443"))));
+        assert_eq!(
+            api_listeners(&["--control", "192.0.2.10:7443"]),
+            Ok((lo, addr("192.0.2.10:8443")))
+        );
+        assert_eq!(
+            api_listeners(&["--api-tls", "[fd00::1]:9443"]),
+            Ok((lo, addr("[fd00::1]:9443")))
+        );
+        // The network listener cannot be turned off: an address, nothing else.
+        for v in ["off", "OFF", "8443", ""] {
+            assert!(api_listeners(&["--api-tls", v]).is_err(), "{v:?}");
+        }
+    }
+
+    /// The loopback listener, which has no refusal limit, is refused on any other address (the
+    /// TLS form of the old check that plain HTTP stays on loopback).
+    #[test]
+    fn the_loopback_listener_is_refused_off_loopback() {
+        for a in ["0.0.0.0:0", "192.0.2.1:8080", "[::]:0"] {
+            let e = api_listeners(&["--api", a]).unwrap_err();
+            assert!(e.contains("not a loopback address"), "{a}: {e}");
+        }
+        for a in ["127.0.0.1:8080", "127.0.0.2:9000", "[::1]:8080"] {
+            assert_eq!(api_listeners(&["--api", a]).unwrap().0, a.parse().unwrap());
+        }
     }
 
     #[test]

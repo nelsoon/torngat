@@ -26,8 +26,12 @@ On the controller, as root, while it runs. Use `umask 077`. Copy the file elsewh
 
 ```sh
 curl -fsS --config <(printf 'header = "Authorization: Bearer %s"\n' "$(cat /var/lib/torngat/admin-token)") \
-  -o torngat-backup http://127.0.0.1:8080/v1/platform/backup
+  --cacert /var/lib/torngat/identity/ca.pem --resolve api.torngat:8080:127.0.0.1 \
+  -o torngat-backup https://api.torngat:8080/v1/platform/backup
 ```
+
+The API is served with TLS only, for the name `api.torngat`: `--resolve` sends that name to the controller's
+loopback listener, and `--cacert` checks it against the cluster's CA.
 
 A backup opens only whole and unchanged. Test restoring from time to time, on a machine with no network.
 

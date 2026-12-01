@@ -34,18 +34,25 @@ const PAGE_SIZE: u32 = 100;
     about = "Command-line client for the Torngat API"
 )]
 struct Cli {
-    /// API address: https://HOST:PORT (with --ca-file), or http:// to a loopback host only.
+    /// API address: https://HOST:PORT. The default is the controller's loopback listener, on the
+    /// controller itself.
     #[arg(
         long,
         global = true,
         env = "TORNGAT_API",
-        default_value = "http://127.0.0.1:8080"
+        default_value = "https://127.0.0.1:8080"
     )]
     api: String,
-    /// The cluster CA certificate (PEM) that an https:// API is verified against. Copy it from
-    /// the controller (/var/lib/torngat/identity/ca.pem) and check its fingerprint.
-    #[arg(long, global = true, env = "TORNGAT_CA_FILE")]
-    ca_file: Option<PathBuf>,
+    /// The cluster CA certificate (PEM, that one alone) that the API is verified against, as
+    /// api.torngat whatever its address. The default is this machine's, on a node of the cluster;
+    /// elsewhere, copy it from the controller and check its fingerprint.
+    #[arg(
+        long,
+        global = true,
+        env = "TORNGAT_CA_FILE",
+        default_value = "/var/lib/torngat/identity/ca.pem"
+    )]
+    ca_file: PathBuf,
     /// File holding the admin token.
     #[arg(
         long,
@@ -839,7 +846,7 @@ async fn patch_spec(c: &Client, path: &str, change: impl Fn(&mut Value)) -> Resu
 async fn version(cli: &Cli) {
     use torngat_api::version::{NAME, VERSION, VersionInfo};
     let server = async {
-        let c = Client::new(&cli.api, &cli.token_file, cli.ca_file.as_deref())?;
+        let c = Client::new(&cli.api, &cli.token_file, &cli.ca_file)?;
         let body = c.request("GET", "/v1/version", None).await?;
         serde_json::from_slice::<VersionInfo>(&body).map_err(|e| e.to_string())
     }
@@ -868,7 +875,7 @@ async fn run(cli: &Cli) -> Result<(), String> {
         version(cli).await;
         return Ok(());
     }
-    let client = Client::new(&cli.api, &cli.token_file, cli.ca_file.as_deref())?;
+    let client = Client::new(&cli.api, &cli.token_file, &cli.ca_file)?;
     let c = &client;
     let project = cli.project.as_deref();
     match &cli.command {

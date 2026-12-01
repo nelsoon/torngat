@@ -1,5 +1,6 @@
-//! The API's listeners: TLS only on [`serve_tls`], plain HTTP on loopback only, and the limits on
-//! what a caller that is not authenticated can make the server hold.
+//! The API's listeners: TLS only ([`serve_tls`]), on the network with a limit on refused requests
+//! and on loopback without one, and the limits on what a caller that is not authenticated can make
+//! the server hold.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -12,7 +13,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use torngat_apiserver::auth::MAX_REFUSALS;
-use torngat_apiserver::{HEAD_TIMEOUT, MAX_HEAD, ServeError, serve, serve_tls, testing};
+use torngat_apiserver::{HEAD_TIMEOUT, Listener, MAX_HEAD, serve_tls, testing};
 use torngat_pki::{Ca, ServerRole};
 
 const TOKEN: &str = testing::TOKEN;
@@ -30,9 +31,9 @@ fn certs(pem: &[u8]) -> Vec<CertificateDer<'static>> {
         .unwrap()
 }
 
-/// The API over TLS with the API's certificate from a new cluster CA. Handshakes are done one at
-/// a time here (the daemon bounds them with the controller's TLS listener).
-async fn server() -> Server {
+/// The API's `listener` over TLS with the API's certificate from a new cluster CA. Handshakes are
+/// done one at a time here (the daemon bounds them with the controller's TLS listener).
+async fn server(listener: Listener) -> Server {
     let dir = tempfile::TempDir::new().unwrap();
     let store = testing::open_store(dir.path()).await;
     let state = testing::state(&store, dir.path());
@@ -57,7 +58,7 @@ async fn server() -> Server {
         let tls = a.accept(tcp).await;
         Some((tls, (l, a)))
     });
-    tokio::spawn(serve_tls(incoming, state));
+    tokio::spawn(serve_tls(incoming, state, listener));
     Server {
         addr,
         ca,
@@ -126,7 +127,7 @@ fn get(token: &str) -> Vec<u8> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_api_is_served_over_tls_and_authenticates_every_request() {
-    let s = server().await;
+    let s = server(Listener::Network).await;
     assert_eq!(s.send(&get(TOKEN)).await.unwrap(), "HTTP/1.1 200 OK");
     let no_token = b"GET /v1/platform/nodes HTTP/1.1\r\nHost: api\r\nConnection: close\r\n\r\n";
     assert_eq!(s.send(no_token).await.unwrap(), "HTTP/1.1 401 Unauthorized");
@@ -134,23 +135,8 @@ async fn the_api_is_served_over_tls_and_authenticates_every_request() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn plain_http_is_refused_off_loopback() {
-    let dir = tempfile::TempDir::new().unwrap();
-    let store = testing::open_store(dir.path()).await;
-    let state = testing::state(&store, dir.path());
-    for addr in ["0.0.0.0:0", "192.0.2.1:8080", "[::]:0"] {
-        let r = serve(addr.parse().unwrap(), state.clone()).await;
-        assert!(
-            matches!(r, Err(ServeError::NotLoopback(_))),
-            "{addr}: {r:?}"
-        );
-    }
-    store.shutdown().await.unwrap();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn refused_requests_are_limited_per_address() {
-    let s = server().await;
+    let s = server(Listener::Network).await;
     for i in 0..MAX_REFUSALS {
         let bad = format!("wrong-token-{i}-wrong-token-wrong-token");
         assert_eq!(
@@ -173,52 +159,21 @@ async fn refused_requests_are_limited_per_address() {
     s.store.shutdown().await.unwrap();
 }
 
-/// The plain listener on a free loopback port (`serve` binds it itself), and a way to connect
-/// once it listens.
-async fn loopback(state: torngat_apiserver::AppState) -> SocketAddr {
-    let addr = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap()
-    };
-    tokio::spawn(serve(addr, state));
-    addr
-}
-
-async fn connect_plain(addr: SocketAddr) -> TcpStream {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        match TcpStream::connect(addr).await {
-            Ok(c) => return c,
-            Err(_) if Instant::now() < deadline => {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-            Err(e) => panic!("{e}"),
-        }
-    }
-}
-
-/// The plain listener on loopback has no refusal limit: it stays the way in from the controller
+/// The loopback listener (TLS too) has no refusal limit: it stays the way in from the controller
 /// itself, and every user of an SSH tunnel arrives there as 127.0.0.1.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_loopback_listener_has_no_refusal_limit() {
-    let dir = tempfile::TempDir::new().unwrap();
-    let store = testing::open_store(dir.path()).await;
-    let addr = loopback(testing::state(&store, dir.path())).await;
-    let send = |head: Vec<u8>| async move {
-        let mut c = connect_plain(addr).await;
-        c.write_all(&head).await.unwrap();
-        status_line(&mut c).await
-    };
+    let s = server(Listener::Loopback).await;
     for i in 0..=2 * MAX_REFUSALS {
         let bad = format!("wrong-token-{i}-wrong-token-wrong-token");
         assert_eq!(
-            send(get(&bad)).await.unwrap(),
+            s.send(&get(&bad)).await.unwrap(),
             "HTTP/1.1 401 Unauthorized",
             "refusal {i}"
         );
     }
-    assert_eq!(send(get(TOKEN)).await.unwrap(), "HTTP/1.1 200 OK");
-    store.shutdown().await.unwrap();
+    assert_eq!(s.send(&get(TOKEN)).await.unwrap(), "HTTP/1.1 200 OK");
+    s.store.shutdown().await.unwrap();
 }
 
 /// A request that keeps its connection (no `Connection: close`).
@@ -285,8 +240,8 @@ async fn refused_connections_end(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refused_request_ends_its_connection() {
-    // TLS, with its refusal limit.
-    let s = server().await;
+    // On the network, with its refusal limit.
+    let s = server(Listener::Network).await;
     refused_connections_end(s.connect().await, s.connect().await).await;
     // Past the limit (429) too.
     for i in 0..MAX_REFUSALS {
@@ -298,17 +253,15 @@ async fn a_refused_request_ends_its_connection() {
     assert_eq!(read_answer(&mut c).await, "HTTP/1.1 429 Too Many Requests");
     assert!(ended(&mut c).await);
     s.store.shutdown().await.unwrap();
-    // Plain, on loopback.
-    let dir = tempfile::TempDir::new().unwrap();
-    let store = testing::open_store(dir.path()).await;
-    let addr = loopback(testing::state(&store, dir.path())).await;
-    refused_connections_end(connect_plain(addr).await, connect_plain(addr).await).await;
-    store.shutdown().await.unwrap();
+    // On loopback, without one.
+    let s = server(Listener::Loopback).await;
+    refused_connections_end(s.connect().await, s.connect().await).await;
+    s.store.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_body_of_a_request_is_not_read_before_it_is_authenticated() {
-    let s = server().await;
+    let s = server(Listener::Network).await;
     // Announces 1 GiB and sends none of it: answered at once.
     let head = b"PUT /v1/platform/images/i/upload/parts/1 HTTP/1.1\r\nHost: api\r\nContent-Length: 1073741824\r\n\r\n";
     let t = Instant::now();
@@ -319,7 +272,7 @@ async fn the_body_of_a_request_is_not_read_before_it_is_authenticated() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_request_head_is_bounded_in_size() {
-    let s = server().await;
+    let s = server(Listener::Network).await;
     let big = format!(
         "GET /v1/platform/nodes HTTP/1.1\r\nHost: api\r\nX-Pad: {}\r\n\r\n",
         "a".repeat(MAX_HEAD)
@@ -339,7 +292,7 @@ async fn a_request_head_is_bounded_in_size() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_silent_or_slow_client_is_closed_after_the_head_timeout() {
-    let s = server().await;
+    let s = server(Listener::Network).await;
     let t = Instant::now();
     // Silent after the handshake.
     let mut silent = s.connect().await;

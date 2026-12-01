@@ -2,13 +2,16 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::path::Path;
 use std::process::Command;
 
 use serde_json::{Value, json};
-use torngat_apiserver::{router, testing};
+use torngat_apiserver::{Listener, testing};
 use torngat_store::{Key, Precondition};
 
 const TOKEN: &str = testing::TOKEN;
+/// The file, in the test's directory, of the CA that [`Env`]'s API is verified against.
+const CA: &str = "cluster-ca.pem";
 
 struct Out {
     code: i32,
@@ -29,13 +32,22 @@ struct Env {
 }
 
 impl Env {
+    /// The API as the controller serves it on loopback: TLS, with the API's certificate from a
+    /// new cluster CA, whose certificate is in [`CA`].
     async fn new() -> Env {
         let dir = tempfile::TempDir::new().unwrap();
         let store = testing::open_store(dir.path()).await;
-        let app = router(testing::state(&store, dir.path()));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let api = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(listener, app).await });
+        let ca = torngat_pki::Ca::generate().unwrap();
+        std::fs::write(dir.path().join(CA), ca.cert_pem()).unwrap();
+        let issued = ca.issue_server(torngat_pki::ServerRole::Api).unwrap();
+        let key = issued.key_pem.clone().unwrap();
+        let api = serve_api(
+            testing::state(&store, dir.path()),
+            Listener::Loopback,
+            issued.chain_pem.as_bytes(),
+            key.as_bytes(),
+        )
+        .await;
         std::fs::write(dir.path().join("token"), format!("{TOKEN}\n")).unwrap();
         // As the controller does.
         let node = json!({"metadata": {"name": "n1", "scope": {"kind": "platform"}},
@@ -55,14 +67,23 @@ impl Env {
         self.exec(args, "token", &self.api).await
     }
 
-    /// Runs the binary, set up through the environment.
+    /// Runs the binary, set up through the environment, with the CA of [`Env`]'s API.
     async fn exec(&self, args: &[&str], token_file: &str, api: &str) -> Out {
+        self.exec_ca(args, token_file, api, Some(&self.dir.path().join(CA)))
+            .await
+    }
+
+    /// [`Env::exec`] with the CA file `ca` in the environment, or none (the default).
+    async fn exec_ca(&self, args: &[&str], token_file: &str, api: &str, ca: Option<&Path>) -> Out {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_torngat"));
         cmd.args(args)
             .env("TORNGAT_API", api)
             .env("TORNGAT_TOKEN_FILE", self.dir.path().join(token_file))
-            .env_remove("TORNGAT_PROJECT")
-            .env_remove("TORNGAT_CA_FILE");
+            .env_remove("TORNGAT_PROJECT");
+        match ca {
+            Some(ca) => cmd.env("TORNGAT_CA_FILE", ca),
+            None => cmd.env_remove("TORNGAT_CA_FILE"),
+        };
         let o = tokio::task::spawn_blocking(move || cmd.output().unwrap())
             .await
             .unwrap();
@@ -208,11 +229,39 @@ async fn cli_against_the_api() {
     let o = e.run(&["volume", "list"]).await;
     assert_eq!(o.code, 1);
     assert!(o.stderr.contains("--project"), "{}", o.stderr);
-    let o = e
-        .exec(&["node", "list"], "token", "http://10.1.2.3:8080")
-        .await;
+    // No plain HTTP, also to the API's own loopback address (which it once took).
+    for api in [
+        e.api.replace("https://", "http://"),
+        "http://10.1.2.3:8080".into(),
+    ] {
+        let o = e.exec(&["node", "list"], "token", &api).await;
+        assert_eq!(o.code, 1, "{api}");
+        assert!(o.stderr.contains("https://"), "{api}: {}", o.stderr);
+    }
+}
+
+/// With no option, the client is set up for the controller itself: its loopback listener, over
+/// TLS, verified against the node's own copy of the cluster CA.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_defaults_are_the_controllers_own_listener_and_ca() {
+    let e = Env::new().await;
+    let o = e.ok(&["--help"]).await;
+    for default in [
+        "[default: https://127.0.0.1:8080]",
+        "[default: /var/lib/torngat/identity/ca.pem]",
+    ] {
+        assert!(o.stdout.contains(default), "{default}: {}", o.stdout);
+    }
+    // Without TORNGAT_CA_FILE that file is the one used: here it is absent, or another cluster's
+    // CA, and the token is not sent.
+    let o = e.exec_ca(&["node", "list"], "token", &e.api, None).await;
     assert_eq!(o.code, 1);
-    assert!(o.stderr.contains("loopback"), "{}", o.stderr);
+    assert!(
+        o.stderr.contains("/var/lib/torngat/identity/ca.pem"),
+        "{}",
+        o.stderr
+    );
+    e.store.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -542,24 +591,35 @@ async fn renewal_tokens_go_to_a_new_private_file_never_to_the_screen() {
     assert_eq!(identity().await.unwrap().renewal_token, Some(rec));
 }
 
-/// The API over TLS as `torngatd run --api-tls` serves it (the controller's TLS listener),
+/// `state` served as `torngatd run` serves the API on `listener` (the controller's TLS listener),
 /// presenting `chain` (PEM, leaf first) for `key`. Its URL.
-async fn tls_api(e: &Env, chain: &[u8], key: &[u8]) -> String {
+async fn serve_api(
+    state: torngat_apiserver::AppState,
+    listener: Listener,
+    chain: &[u8],
+    key: &[u8],
+) -> String {
     let slot = std::sync::Arc::new(torngat_controller::CertSlot::from_pem(chain, key).unwrap());
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("https://{}", l.local_addr().unwrap());
     let conns = torngat_controller::tls::api_incoming(l, slot).unwrap();
-    let state = testing::state(&e.store, e.dir.path());
-    tokio::spawn(torngat_apiserver::serve_tls(conns, state));
+    tokio::spawn(torngat_apiserver::serve_tls(conns, state, listener));
     url
 }
 
+/// The API on the network, over TLS as `torngatd run --api-tls` serves it, presenting `chain`
+/// for `key`. Its URL.
+async fn tls_api(e: &Env, chain: &[u8], key: &[u8]) -> String {
+    let state = testing::state(&e.store, e.dir.path());
+    serve_api(state, Listener::Network, chain, key).await
+}
+
 impl Env {
-    /// `torngat --ca-file <ca> node list` against `api`.
+    /// `torngat --ca-file <ca> node list` against `api` (the option, not the environment).
     async fn list_over_tls(&self, api: &str, ca: &str) -> Out {
         let ca = self.dir.path().join(ca);
         let ca = ca.to_str().unwrap();
-        self.exec(&["--ca-file", ca, "node", "list"], "token", api)
+        self.exec_ca(&["--ca-file", ca, "node", "list"], "token", api, None)
             .await
     }
 }
@@ -583,11 +643,21 @@ async fn over_tls_the_server_is_verified_against_the_cluster_ca() {
     let o = e.list_over_tls(&api, "ca.pem").await;
     assert_eq!(o.code, 0, "{}", o.stderr);
     assert!(o.stdout.contains("n1"), "{}", o.stdout);
+    let ca_pem = e.dir.path().join("ca.pem");
+    let o = e
+        .exec_ca(&["node", "list"], "token", &api, Some(&ca_pem))
+        .await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
 
-    // No CA file: refused before anything is sent, never plain HTTP instead.
-    let o = e.exec(&["node", "list"], "token", &api).await;
+    // No CA file given: this machine's (`/var/lib/torngat/identity/ca.pem`), absent here or
+    // another cluster's, so refused before anything is sent, never plain HTTP instead.
+    let o = e.exec_ca(&["node", "list"], "token", &api, None).await;
     assert_eq!(o.code, 1);
-    assert!(o.stderr.contains("--ca-file"), "{}", o.stderr);
+    assert!(
+        o.stderr.contains("/var/lib/torngat/identity/ca.pem"),
+        "{}",
+        o.stderr
+    );
     // A CA file that is missing, or holds something else.
     let o = e.list_over_tls(&api, "nope.pem").await;
     assert_eq!(o.code, 1);

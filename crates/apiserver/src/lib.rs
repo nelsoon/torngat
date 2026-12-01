@@ -9,12 +9,13 @@
 //! - server-set fields in request bodies are ignored;
 //! - all user input is validated at this boundary (names in paths, specs, labels, sizes).
 //!
-//! Two listeners serve the same router: [`serve`], plain HTTP on loopback only (the controller's
-//! own machine), and [`serve_tls`], which takes TLS connections only (on any address, with the
-//! API's certificate from the cluster CA). Both bound what a caller can make the server hold
-//! before it is authenticated: open connections, the size of a request's head and the time to
-//! send it. The TLS listener also limits refused requests per address ([`auth`]); the loopback one
-//! does not, so that it stays the operator's way in. A request's body is not read before it is
+//! The API is served over TLS only ([`serve_tls`]), with the API's certificate from the cluster
+//! CA, on two listeners of the same router ([`Listener`]): one on the network, one on a loopback
+//! address (the controller's own machine). There is no plain HTTP. Both bound what a caller can make
+//! the server hold before it is authenticated: open connections, the size of a request's head and
+//! the time to send it, each listener on its own. The network listener also limits refused
+//! requests per address ([`auth`]); the loopback one does not, so that it stays the operator's way
+//! in, and serves callers from a loopback address only. A request's body is not read before it is
 //! authenticated.
 
 #![forbid(unsafe_code)]
@@ -34,7 +35,7 @@ mod storage;
 #[cfg(feature = "test-util")]
 pub mod testing;
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -253,50 +254,58 @@ pub fn router(state: AppState) -> Router {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ServeError {
-    #[error("refusing to listen on non-loopback address {0} without TLS")]
-    NotLoopback(SocketAddr),
     #[error("the TLS listener stopped")]
     Stopped,
-    #[error(transparent)]
-    Io(#[from] std::io::Error),
 }
 
-/// Serves the API until the process ends. Plain HTTP is only allowed on loopback, because the
-/// bearer token would otherwise cross the network in clear text.
-pub async fn serve(addr: SocketAddr, state: AppState) -> Result<(), ServeError> {
-    if !addr.ip().is_loopback() {
-        return Err(ServeError::NotLoopback(addr));
-    }
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    // No refusal limit here: see `auth`.
-    let conns = Connections::new(router(state), MAX_CONNECTIONS, None);
-    loop {
-        match listener.accept().await {
-            Ok((tcp, peer)) => conns.serve(tcp, peer),
-            Err(e) => {
-                // Such as too many open files: wait instead of spinning.
-                tracing::warn!(error = %e, "cannot accept an API connection");
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
+/// Which of the API's two listeners connections come to. Both take TLS connections only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Listener {
+    /// On the network: refused requests are limited per source ([`auth::RefusalLimit`]).
+    Network,
+    /// On a loopback address, the operator's way in on the controller itself: no refusal limit,
+    /// and a connection from any other address is closed at once.
+    Loopback,
+}
+
+impl Listener {
+    /// Whether a connection from `peer` is served.
+    fn admits(self, peer: IpAddr) -> bool {
+        match self {
+            Self::Network => true,
+            // An IPv4 client of a dual-stack socket is `::ffff:a.b.c.d`.
+            Self::Loopback => peer.to_canonical().is_loopback(),
         }
     }
 }
 
 /// Serves the API on TLS connections (handshake done, by the caller) until `incoming` ends: only
-/// TLS streams are taken, so there is no way to fall back to plain HTTP. Refused requests are
-/// limited per address ([`auth::RefusalLimit`]).
-pub async fn serve_tls<S>(incoming: S, state: AppState) -> Result<(), ServeError>
+/// TLS streams are taken, so there is no way to fall back to plain HTTP. On the [`Network`]
+/// listener refused requests are limited per address ([`auth::RefusalLimit`]); the [`Loopback`]
+/// one serves loopback callers only.
+///
+/// [`Network`]: Listener::Network
+/// [`Loopback`]: Listener::Loopback
+pub async fn serve_tls<S>(
+    incoming: S,
+    state: AppState,
+    listener: Listener,
+) -> Result<(), ServeError>
 where
     S: Stream<Item = std::io::Result<tokio_rustls::server::TlsStream<TcpStream>>>,
 {
-    let limit = auth::RefusalLimit::default();
-    let conns = Connections::new(router(state), MAX_CONNECTIONS, Some(limit));
+    let limit = (listener == Listener::Network).then(auth::RefusalLimit::default);
+    let conns = Connections::new(router(state), MAX_CONNECTIONS, limit);
     let mut incoming = std::pin::pin!(incoming);
     while let Some(conn) = incoming.next().await {
         let Ok(tls) = conn else { continue };
         let Ok(peer) = tls.get_ref().0.peer_addr() else {
             continue;
         };
+        if !listener.admits(peer.ip()) {
+            tracing::warn!(%peer, "API connection from outside on the loopback listener: closed");
+            continue;
+        }
         conns.serve(tls, peer);
     }
     Err(ServeError::Stopped)
@@ -432,6 +441,25 @@ mod tests {
         let (client, server) = tokio::io::duplex(4096);
         conns.serve(server, SocketAddr::from(([192, 0, 2, 1], 1)));
         client
+    }
+
+    #[test]
+    fn the_loopback_listener_admits_loopback_callers_only() {
+        for (peer, admitted) in [
+            ("127.0.0.1", true),
+            ("127.3.2.1", true),
+            ("::1", true),
+            ("::ffff:127.0.0.1", true),
+            ("192.0.2.1", false),
+            ("::ffff:192.0.2.1", false),
+            ("0.0.0.0", false),
+            ("::", false),
+            ("2001:db8::1", false),
+        ] {
+            let ip: IpAddr = peer.parse().unwrap();
+            assert_eq!(Listener::Loopback.admits(ip), admitted, "{peer}");
+            assert!(Listener::Network.admits(ip), "{peer}");
+        }
     }
 
     #[test]

@@ -1,10 +1,10 @@
 //! Bootstrap authentication: a single admin bearer token (M0 only; replaced by OIDC and IAM).
 //!
-//! Every request is authenticated before routing. On a listener that limits refusals (the TLS
-//! one: [`crate::serve_tls`]), a caller whose address had [`MAX_REFUSALS`] requests refused
+//! Every request is authenticated before routing. On a listener that limits refusals (the network
+//! one: [`crate::Listener::Network`]), a caller whose address had [`MAX_REFUSALS`] requests refused
 //! within [`REFUSAL_WINDOW`] is answered `429` without its credentials being looked at, until the
-//! window has passed ([`RefusalLimit`]). The plain loopback listener ([`crate::serve`]) has no such
-//! limit: it is the operator's way in when their network address is held back.
+//! window has passed ([`RefusalLimit`]). The loopback listener ([`crate::Listener::Loopback`]) has
+//! no such limit: it is the operator's way in when their network address is held back.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};

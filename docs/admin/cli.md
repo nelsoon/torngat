@@ -14,9 +14,10 @@ install -m 0755 target/release/torngat /usr/local/bin/torngat
 
 ## Connect
 
-On the controller itself, the client talks to the API on the loopback interface over plain HTTP, which is the
-default. From another machine it uses TLS, on port 8443 by default
-([the API on the network](install.md#the-api-on-the-network)):
+The API is served with TLS only ([the API](install.md#the-api)). On the controller itself, as root, the client works
+with no option: it talks to the loopback listener (`https://127.0.0.1:8080`) and checks it against the controller's
+own copy of the cluster's CA (`/var/lib/torngat/identity/ca.pem`). From another machine, it uses the network listener,
+on port 8443 by default:
 
 ```sh
 # Once: copy the cluster's CA certificate from the controller, and check it.
@@ -27,8 +28,8 @@ export TORNGAT_API=https://<controller>:8443 TORNGAT_CA_FILE=~/.config/torngat/c
 torngat node list
 ```
 
-An SSH tunnel to the controller's loopback port (`ssh -N -L 8080:127.0.0.1:8080 root@<controller>`) works too,
-with the default `--api`.
+An SSH tunnel to the controller's loopback listener (`ssh -N -L 8080:127.0.0.1:8080 root@<controller>`) works too,
+with the default `--api` and the same CA file.
 
 The SHA-256 that the command prints must equal the `CA: sha256:...` line that `torngatd init` printed, which you
 kept when you set the cluster up. If it differs, stop: do not use the file, and find out why. Take the reference
@@ -37,15 +38,16 @@ whoever could change the file on the way could change that answer too. The file 
 (the client refuses a file with two). The client trusts it and nothing else: no system certificate, and there is
 no option to skip the check.
 
-- `--api URL` (`TORNGAT_API`): default `http://127.0.0.1:8080`.
-  - `https://HOST:PORT`: any address. The server must present the API's certificate from the cluster's CA
-    (issued for the name `api.torngat`, whatever address you use); the certificate of a node or of the controller's
-    other endpoints is refused.
-  - `http://`: only to a loopback host (`127.0.0.0/8`, `::1`, `localhost`), since the token is then sent in clear.
-- `--ca-file PATH` (`TORNGAT_CA_FILE`): the cluster's CA certificate, needed for `https://`. Without it, or if the
-  server cannot be verified against it, the client stops before it sends the token.
+- `--api URL` (`TORNGAT_API`): `https://HOST:PORT`, default `https://127.0.0.1:8080` (the controller's loopback
+  listener). Any address: the server must present the API's certificate from the cluster's CA (issued for the name
+  `api.torngat`, whatever address you use); the certificate of a node or of the controller's other endpoints is
+  refused. `http://` is refused: the API has no plain HTTP.
+- `--ca-file PATH` (`TORNGAT_CA_FILE`): the cluster's CA certificate, default `/var/lib/torngat/identity/ca.pem` (on
+  a node of the cluster, readable by root only). If it cannot be read, or the server cannot be verified against it,
+  the client stops before it sends the token.
 - `--token-file PATH` (`TORNGAT_TOKEN_FILE`): default `/var/lib/torngat/admin-token`, which only root can read. Copy the
-  token to a file of your own (mode 0600) to run as another user or on another machine. The token is never taken
+  token to a file of your own (mode 0600) to run as another user or on another machine, with a copy of the CA
+  file. The token is never taken
   on the command line, and never printed.
 - `--project ORG/PROJECT` (`TORNGAT_PROJECT`): for volumes, instances, and the images and networks of a project.
 - `-o table|json`: lists are tables by default. `get` (also `show`) always prints JSON. With `-o json`, a list is a JSON array.

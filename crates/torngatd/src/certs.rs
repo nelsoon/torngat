@@ -1,8 +1,8 @@
 //! The controller's own certificates, which it signs itself (it holds the CA).
 //!
 //! - Its server certificates ([`ServerCert`]): the control and join endpoints' (`pki/controller.pem`,
-//!   for `pki/controller.key`) and, when the API listens with TLS, the API's (`pki/api.pem`, for
-//!   `pki/api.key`). Each is renewed for the same key once two thirds of its lifetime have passed
+//!   for `pki/controller.key`) and the API's, which both of the API's listeners present
+//!   (`pki/api.pem`, for `pki/api.key`). Each is renewed for the same key once two thirds of its lifetime have passed
 //!   (or once expired), when `run` starts and then every [`CHECK_EVERY`] ([`Renewer`]). The
 //!   endpoints present the new one from their next handshake on. At start, a failed renewal is
 //!   fatal only once the certificate has expired.
@@ -191,8 +191,8 @@ pub(crate) struct Renewer {
     /// The control and join endpoints', and the slot they present it from.
     pub cert: ServerCert,
     pub slot: Arc<CertSlot>,
-    /// The API's, when it listens with TLS.
-    pub api: Option<(ServerCert, Arc<CertSlot>)>,
+    /// The API's, and the slot both of its listeners present it from.
+    pub api: (ServerCert, Arc<CertSlot>),
     pub store: torngat_store::Store,
     pub node: torngat_api::Name,
     pub key: torngat_agent::NodeKey,
@@ -237,9 +237,8 @@ impl Renewer {
             }
         };
         renew(&mut self.cert, &self.slot);
-        if let Some((cert, slot)) = &mut self.api {
-            renew(cert, slot);
-        }
+        let (cert, slot) = &mut self.api;
+        renew(cert, slot);
         if let Err(e) = self.node(now).await {
             tracing::warn!(node = %self.node, error = %e, "cannot renew the node certificate");
         }
@@ -356,10 +355,13 @@ mod tests {
             .unwrap();
         std::fs::write(ident.join("node.pem"), &issued.chain_pem).unwrap();
         let cert = load(&pki, &ca, controller.not_before).unwrap();
+        write_server(&pki, &ca, ServerRole::Api, controller);
+        let api = ServerCert::load(&pki, ServerRole::Api, &ca, controller.not_before).unwrap();
+        let api_slot = api.slot().unwrap();
         Renewer {
             slot: cert.slot().unwrap(),
             cert,
-            api: None,
+            api: (api, api_slot),
             pki,
             ident,
             ca,
@@ -444,11 +446,11 @@ mod tests {
         let ca = Arc::new(Ca::generate().unwrap());
         let now = now();
         let mut r = renewer(dir.path(), ca.clone(), late(now), expired(now)).await;
-        // The API's, as `run --api-tls` loads it.
+        // The API's, as `run` loads it.
         let api_spki = write_server(&r.pki, &ca, ServerRole::Api, late(now));
         let api = ServerCert::load(&r.pki, ServerRole::Api, &ca, now - DAY * 2).unwrap();
         let api_slot = api.slot().unwrap();
-        r.api = Some((api, api_slot.clone()));
+        r.api = (api, api_slot.clone());
         let slot = r.slot.clone();
         // The node's certificate cannot be written this time (as after a failure at start).
         let node_pem = r.ident.join("node.pem");
