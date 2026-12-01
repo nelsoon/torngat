@@ -1,0 +1,11 @@
+[Unit]
+Description=Check that the Boot Partition Is the Only One with Its UUID
+Documentation=https://github.com/nelsoon/torngat/blob/main/image/README.md
+# Started before each mount of /efi (efi.mount, from torngat-esp-generator): a disk attached since
+# the boot with a copy of the image (an installation stick) has the same partition UUID, and
+# /dev/disk/by-partuuid could point to it.
+DefaultDependencies=no
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/torngat/esp-check

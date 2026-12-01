@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Checks the /usr of a built image, extracted in DIR, and the UKI's initrd, extracted in INITRD (build.sh
+# runs it once the image is built; it extracts only the initrd's system.conf.d and watchdog drivers).
+#
+#   image/check-usr.sh dev|release DIR INITRD
+#
+# - The runtime watchdog is set (lib/systemd/system.conf.d/80-torngat.conf), in /usr and in the
+#   initrd, and the initrd has the drivers of the usual watchdogs: a hung initrd resets the machine.
+# - No systemd-boot-update.service, systemd-sysupdate.timer or systemd-sysupdate-reboot.timer, under
+#   any path, except as a mask (a link to /dev/null: the root's template in /usr has the masks).
+# - The switch that makes the boot check fail (torngat.test.boot-check=, see build.sh) is in a --dev
+#   image, and in no file at all of a release image's /usr.
+# Tested by scripts/test-image-keys.sh (the "usr check, ..." cases).
+set -euo pipefail
+die() { echo "check-usr.sh: $*" >&2; exit 1; }
+[ $# = 3 ] && [[ $1 == dev || $1 == release ]] || die "usage: check-usr.sh dev|release DIR INITRD"
+mode=$1 dir=$2 initrd=$3
+[ -d "$dir/lib/systemd" ] || die "$dir is not an extracted /usr"
+watchdog() { grep -qx 'RuntimeWatchdogSec=[1-9][0-9]*[a-z]*' "$1/lib/systemd/system.conf.d/80-torngat.conf"; }
+watchdog "$dir" || die "no runtime watchdog in /usr/lib/systemd/system.conf.d/80-torngat.conf"
+watchdog "$initrd/usr" || die "no runtime watchdog in the initrd's /usr/lib/systemd/system.conf.d/80-torngat.conf"
+# Intel's and AMD's chipset watchdogs, the ACPI one of many servers, and QEMU's.
+# Not empty: a stand-in left by an archive entry without data is not a driver.
+for m in iTCO_wdt sp5100_tco wdat_wdt i6300esb; do
+  [ -n "$(find "$initrd/usr/lib/modules" -path "*/kernel/drivers/watchdog/$m.ko*" -type f -size +0 -print -quit 2>/dev/null)" ] ||
+    die "no $m watchdog driver in the initrd"
+done
+# Nothing updates the boot loader or installs into the empty /usr slot by itself: these units are
+# removed (mkosi.conf RemoveFiles=).
+for u in systemd-boot-update.service systemd-sysupdate.timer systemd-sysupdate-reboot.timer; do
+  found=$(find "$dir" -name "$u" ! -lname /dev/null -print -quit) || die "cannot search $dir"
+  [ -z "$found" ] || die "$u is in /usr: ${found#"$dir"}"
+done
+# Every file, whatever its name or kind (links are not followed); 0 found, 1 not found, else an error.
+found=0
+grep -rqaF -- torngat.test.boot-check= "$dir" || found=$?
+case $mode:$found in
+  dev:0 | release:1) ;;
+  dev:1) die "the boot check's test switch is missing from a --dev image" ;;
+  release:0) die "the boot check's test switch is in a release image: $(grep -rlaF -- torngat.test.boot-check= "$dir" | head -3 | xargs)" ;;
+  *) die "cannot search $dir" ;;
+esac
+echo "check-usr.sh: /usr and the initrd are good for a $mode image"
