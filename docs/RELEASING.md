@@ -262,6 +262,12 @@ The owner sets these once, in the repository's settings; the workflow relies on 
 - Actions → General: "Require actions to be pinned to a full-length commit SHA"; workflow token
   read-only by default. If the allowed actions are limited, `actions/attest` must be allowed (one
   of GitHub's own). Build attestations need no other setting in a public repository.
+- Before the first release, the code-review app's permissions: `id-token: write` lets any step of
+  the `publish` job request an OIDC token for this repository, the release workflow and the tag,
+  and present it to anything that trusts this repository's OIDC identity. `claude.yml` and
+  `claude-review.yml` hold `id-token: write` too, for the code-review action they run; what the
+  service behind it accepts from a token of the release workflow has not been checked. Check that
+  the app installed for it can do no more on the repository than those reviews need.
 - Releases: immutable releases on.
 - The ruleset on `main`: "Require review from Code Owners" (`.github/CODEOWNERS` covers the
   workflow, `scripts/` and `image/release/`).

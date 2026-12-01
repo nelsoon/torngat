@@ -87,9 +87,12 @@ uses += [(j, jobs[j]["uses"]) for j in jobs if "uses" in jobs[j]]
 check(uses, "the workflow uses actions (the pin check below is not empty)")
 pinned = "".join(open(os.path.join(others, f)).read() for f in sorted(os.listdir(others))
                  if f.endswith((".yml", ".yaml")) and f != "release.yml")
+# Actions no other workflow uses: each in the one job named, at the one SHA the owner reviewed.
+ONLY_HERE = {("publish", "actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6")}
 for j, u in uses:
     check(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}", u), f"{j}: {u} pinned to a full commit SHA")
-    check(re.search(r"uses: " + re.escape(u) + r"(\s|$)", pinned), f"{j}: {u} pinned at that SHA in another workflow")
+    check((j, u) in ONLY_HERE or re.search(r"uses: " + re.escape(u) + r"(\s|$)", pinned),
+          f"{j}: {u} pinned at that SHA in another workflow, or on the list of actions only this one uses")
     check("cache" not in u.lower(), f"{j}: {u} is no cache action")
 check(not any("cache" in str(k).lower() for _, k, _ in walk(w)), "no cache settings anywhere (keys named *cache*)")
 check(not any(k == "continue-on-error" for _, k, _ in walk(w)), "no continue-on-error")
@@ -290,6 +293,8 @@ check(len(attest) == 1 and attest[0][0] == "publish" and pub and attest[0][1] > 
       "publish: one attestation step, after publish.sh, and none elsewhere")
 check([(steps[j][i].get("with") or {}) for j, i in attest] == [{"subject-path": SUBJECTS}],
       "publish: attests exactly the CLI, the platform extension and SHA256SUMS (not the host image)")
+check(all(set(steps[j][i]) == {"uses", "with"} and set(steps[j][i].get("with") or {}) == {"subject-path"} for j, i in attest),
+      "attestation step: no input but subject-path, no other key")
 PY
 # static FILE: the static checks of FILE, in $static; fails if any check fails or Python stops.
 static() {
@@ -368,6 +373,11 @@ mutant 'a third extra permission on publish' 's|^      attestations: write$|&\n 
 mutant 'the attest step before publish.sh' \
   's|\(      - env:\n[^-]*run: scripts/release/publish.sh dist\n\)\(\(      #[^\n]*\n\)*\)\(      - uses: actions/attest@[^\n]*\n\(        [^\n]*\n\)*\)|\2\4\1|' -z
 mutant 'an extra subject path that takes the host image' 's|^            dist/SHA256SUMS$|&\n            dist/image/*.raw|'
+mutant 'the attest step in the image job' \
+  "s|^        run: scripts/release/build-image.sh --torngatd dist/binaries/torngatd --out dist/image\$|&\n      - uses: $attest\n        with:\n          subject-path: dist/image/*.raw|"
+mutant 'a second attest step in publish' \
+  "s|^            dist/SHA256SUMS\$|&\n      - uses: $attest\n        with:\n          subject-path: dist/image/*.raw|"
+mutant 'an extra input on the attest step' 's|^          subject-path: [|]$|          show-summary: false\n&|'
 
 # inrepo DIR COMMAND...: COMMAND with lib.sh's functions, for the checkout at DIR.
 inrepo() { (repo=$1; shift; . "$repo/scripts/release/lib.sh"; "$@"); }
