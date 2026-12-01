@@ -29,17 +29,20 @@ version whose root hash is already in the other slot (the partition UUIDs would 
 
 The ESP is mounted on `/efi` when something uses it (`torngat-esp-generator`; systemd's own is off
 with `systemd.gpt_auto=no`), `nosuid,nodev,noexec`, readable by root only. systemd-boot itself is
-never updated from `/usr` (`systemd-boot-update.service` is masked): the boot loader has one copy,
-not two like `/usr`, so a new one that fails could not fall back. What writes to the ESP at boot: systemd-boot
-renames a UKI with a boot counter, `systemd-boot-random-seed.service` refreshes `loader/random-seed`,
-and `systemd-bless-boot` renames a UKI it marks good. Instances and `torngatd` never see it (`/efi` is
-inaccessible in their units), and it is unmounted again after 2 minutes unused. The generator takes
-the UUID only from a volatile variable (`loader-var`), and before each mount `torngat-esp-check`
-refuses it when more than one partition has that UUID (a copy of the image attached since the boot,
-such as an installation stick).
+never updated from `/usr` (`systemd-boot-update.service` is removed from `/usr` and masked): the boot
+loader has one copy, not two like `/usr`, so a new one that fails could not fall back. What writes to
+the ESP at boot: systemd-boot renames a UKI with a boot counter, `systemd-boot-random-seed.service`
+refreshes `loader/random-seed`, and `systemd-bless-boot` renames a UKI it marks good. Instances and
+`torngatd` cannot reach it by its path (`/efi` is inaccessible in their units); `torngatd` runs as
+root, though, and could still open the partition's device. It is unmounted again after 2 minutes
+unused. The generator takes the UUID only from a volatile variable (`loader-var`), and before each
+mount `torngat-esp-check` refuses it when more than one partition has that UUID (a copy of the image
+attached since the boot, such as an installation stick).
 
-The systemd-sysupdate timers are masked: `_empty` is systemd-sysupdate's own convention, so a
-definition in `/etc/sysupdate.d` would otherwise install into slot B and reboot by itself.
+The systemd-sysupdate timers are removed from `/usr` and masked (`check-usr.sh` refuses a `/usr` with
+them or with `systemd-boot-update.service`): `_empty` is systemd-sysupdate's own convention, so a
+definition in `/etc/sysupdate.d` would otherwise install into slot B and reboot by itself. The
+`systemd-sysupdate` program stays, for host updates.
 
 The platform itself (`torngatd` and its systemd units) is not part of `/usr`. It ships as the
 **`torngat-platform` system extension**: a separate signed erofs image in
@@ -52,7 +55,7 @@ QEMU comes from trixie-backports (pinned in `mkosi.sandbox/etc/apt/preferences.d
 
 Needs Debian 13 (or newer) with mkosi 25+, systemd-repart 257+, systemd-ukify, erofs-utils
 (systemd-repart makes the erofs `/usr` and extension with it), sbsigntool, efitools, binutils,
-mtools, fdisk, jq and root. Build `torngatd` first on
+mtools, fdisk, jq, zstd, cpio and root. Build `torngatd` first on
 Debian 13, so it links against the image's libraries:
 
 ```sh
@@ -67,7 +70,9 @@ and what an update of the host installs: the UKI, `torngat_<version>.efi`, and t
 `/usr` slot A, `torngat_<version>.<type>.<partition UUID, 32 hex digits>.raw` (types `usr-x86-64`,
 `usr-x86-64-verity`, `usr-x86-64-verity-sig`). `build.sh` checks that these are the image's own,
 the layout above, the 75% limit, the UKI's command line (`check-cmdline.sh`: `panic=30`, nothing found
-by type, no `torngat.test.` switch in a release build) and the runtime watchdog in `/usr`.
+by type, no later value overriding these, no `torngat.test.` switch in a release build), and
+`check-usr.sh`: the runtime watchdog in `/usr` and in the initrd with its drivers, and no unit in `/usr`
+that would update the boot loader or install into the empty slot by itself.
 The disk image is about 7 GiB with its empty slot (a sparse file: it takes less space on disk).
 `--zfs` adds ZFS (see [storage](../docs/admin/storage.md)); it also needs xz-utils and more time.
 `--dev` adds root autologin on the console: never use it outside a lab.
@@ -305,15 +310,23 @@ rename the counters and so choose which of the signed images on it boots. In a t
   a healthy node is not restarted for it. (Booting an entry with no tries left still starts the
   check, which fails, so the entry is not marked good; nothing reboots.)
 - The waits are bounded (`torngat-trial-generator`, trial boots only): the initrd must reach
-  `initrd.target` within 15 minutes, and the system `boot-complete.target` (the check passed) within
-  20 minutes of its start, or the node reboots (`JobTimeoutAction=`: the job's time counts from the
-  start of the boot, also while it waits for others, such as `multi-user.target`). Outside a trial
-  boot every wait stays as it is (forever for the root's device and its creation, and the recovery
-  key prompt).
+  `initrd.target` within 15 minutes of the initrd's start, and the system `boot-complete.target` (the
+  check passed) within 20 minutes of the system's start (after the switch from the initrd), or the
+  node reboots (`JobTimeoutSec=`, `JobTimeoutAction=`: each job is queued when its service manager
+  starts, and its time counts from then, also while it waits for others, such as
+  `multi-user.target`). Between `initrd.target` and the system's start (the switch to the root)
+  nothing is bounded: a hang there falls back only if the service manager itself hangs on a machine
+  with a hardware watchdog, and otherwise needs a power cycle. The bounds can also send a good image
+  back: a root file system check (in the initrd) longer than 15 minutes, or a machine whose start
+  takes longer than 20 minutes (many disks, a slow network). Outside a trial boot every wait stays as
+  it is (forever for the root's device and its creation, and the recovery key prompt).
 - A kernel panic reboots after 30 seconds (`panic=30`), and so does a hung kernel or service manager
   on a machine with a hardware watchdog (`RuntimeWatchdogSec=1min`, in the initrd too, which has the
-  watchdog drivers). A power cut during the trial also falls back. A hang without a watchdog (or in the
-  firmware or boot loader) needs a power cycle.
+  watchdog drivers; `check-usr.sh` checks both on every build). This is not tested with a watchdog
+  device. A power cut during the trial also falls back. A hang without a watchdog (or in the firmware
+  or boot loader) needs a power cycle.
+- In a trial boot, a root that its TPM (or key file) does not unlock is reported on the console
+  (`torngat: trial boot: the root was not unlocked (by tpm)`) before the reboot.
 
 Development images (`--dev`) also have
 `/usr/lib/systemd/system/torngat-boot-check.service.d/50-dev-test.conf` (written by `build.sh`): with

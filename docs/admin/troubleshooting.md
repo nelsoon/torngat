@@ -10,6 +10,8 @@
 | `make-root: two copies of this image are attached` | a stick or second disk has the same image | remove it, reboot |
 | `esp-check: 2 partitions have the boot partition's UUID` | a stick or disk with a copy of the image was attached | remove it |
 | `torngat: this image failed its trial boot: rebooting into the previous one` | a new version did not come up healthy | nothing: the node runs the previous version; find out why before trying it again |
+| `torngat: trial boot: the root was not unlocked`, then the message above | the TPM did not unlock the disk for the new version | nothing: the node runs the previous version; find out why (changed Secure Boot keys, a firmware update) before trying it again |
+| After a new version, the node runs the previous one again, with no "failed its trial boot" message | the new version did not finish starting in time (15 minutes to unlock the disk, 20 minutes for the rest), so the node restarted | on the node, `journalctl -b -1` shows what the new version was waiting for (a job that "timed out"); with no log, it stopped before the disk was unlocked: watch the console on the next try. A long disk check or a slow start can cause this too |
 | `torngat: this image passed its boot check but could not be marked good` | the boot partition could not be written | check the disk; the next reboot starts the previous version |
 | `make-root: cannot tell whether there is a TPM` | firmware problem | check the firmware settings |
 | `make-root: line N failed` | often a TPM that does not work | check the TPM in the firmware |

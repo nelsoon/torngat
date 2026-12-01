@@ -3,8 +3,8 @@ enable systemd-resolved.service
 enable torngat-ssh-keygen.service
 # The TPM policy will be a signed one for the UKI, not one predicted on the machine.
 disable systemd-pcrlock*
-# Masked in mkosi.extra/etc/systemd/system (Debian enables some of them when it installs them, which
-# a preset does not undo):
+# Removed from /usr (mkosi.conf RemoveFiles=, check-usr.sh) and masked in mkosi.extra/etc/systemd/system
+# (Debian enables some of them when it installs them, which a preset does not undo):
 # - systemd-boot-update.service would replace the boot loader on the ESP with a newer /usr's (signed
 #   by the build). The boot loader has one copy, not two like /usr: a new one that fails could not
 #   fall back. It is not updated in place.

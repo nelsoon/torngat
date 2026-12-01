@@ -169,11 +169,15 @@ guest systemctl start torngatd || fail "starting torngatd"
 [ "$(guest cat /proc/sys/kernel/panic)" = 30 ] || fail "no panic=30"
 [ "$(guest systemctl show -P RuntimeWatchdogUSec)" = 1min ] || fail "no runtime watchdog"
 # The boot loader is not updated in place; the sysupdate timers would install into the empty slot
-# (_empty) whatever /etc/sysupdate.d names, and reboot.
+# (_empty) whatever /etc/sysupdate.d names, and reboot. Not in /usr, and masked.
 masked="systemd-boot-update.service systemd-sysupdate.timer systemd-sysupdate-reboot.timer"
 [ "$(guest systemctl is-enabled $masked | xargs)" = "masked masked masked" ] &&
   [ "$(guest systemctl is-active $masked | xargs)" = "inactive inactive inactive" ] ||
   fail "not masked, or active: $(guest systemctl is-enabled $masked | xargs)"
+for u in $masked; do
+  guest test ! -e "/usr/lib/systemd/system/$u" || fail "$u is in /usr"
+  guest systemctl start "$u" 2>&1 | grep -q 'is masked' || fail "$u could be started"
+done
 # torngatd does not see the boot partition (root.key on a node without a TPM).
 guest 'ls /efi/EFI >/dev/null && ! nsenter -t "$(systemctl show -P MainPID torngatd)" -m -- ls /efi/EFI >/dev/null 2>&1' ||
   fail "torngatd can read /efi"
@@ -205,6 +209,9 @@ grep -aq 'failed its trial boot' "$dir/serial.log" || fail "the fallback was not
 sed -n '1,/failed its trial boot/p' "$dir/serial.log" >"$work/until-fallback"
 grep -aq 'initrd.target must be reached' "$work/until-fallback" &&
   ! grep -aq 'boot-complete.target must be reached' "$work/until-fallback" || fail "the root was not refused in the initrd"
+# And what failed there is the TPM's unlock of the root (unlock-root says so before the fallback).
+grep -aqF 'torngat: trial boot: the root was not unlocked (by tpm)' "$work/until-fallback" ||
+  fail "the root was not refused"
 shut_down
 expect_bad "after the TPM refusal"
 
@@ -216,6 +223,7 @@ grep -aq 'failed its trial boot' "$dir/serial.log" || fail "the fallback was not
 guest "journalctl -b -1 -o cat | grep -q 'torngat-boot-check.service: Triggering OnFailure'" ||
   fail "the boot check did not fail"
 not_blessed_report "a failed boot check"
+! grep -aq 'the root was not unlocked' "$dir/serial.log" || fail "a failed boot check: the root was refused"
 shut_down
 expect_bad "after the failed boot check"
 

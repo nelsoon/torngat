@@ -3,7 +3,9 @@
 # forever (the root's device, its creation, a mount) leaves the image neither marked good nor fallen
 # back. In the initrd (which gets this file from here: initrd/mkosi.conf), initrd.target must be
 # reached within 15 minutes; in the system, boot-complete.target (the boot check passed) within 20
-# minutes of its start. Otherwise the node reboots, and systemd-boot starts the previous image.
+# minutes. Each job is queued when its service manager starts (the initrd's, then the system's after
+# the switch to the root), and its time counts from then. Otherwise the node reboots, and
+# systemd-boot starts the previous image. Not bounded: from initrd.target to the system's start.
 # Outside a trial boot nothing is written: the waits and the recovery key prompt stay as they are.
 /usr/lib/torngat/trial-boot || exit 0
 if [ -e /etc/initrd-release ]; then

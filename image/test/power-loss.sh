@@ -41,6 +41,7 @@ ssh_port=${SSH_PORT:-2222}
 api_port=${API_PORT:-18080}
 here=$(cd "$(dirname "$0")" && pwd)
 boot=$here/../boot.sh
+. "$here/console.sh"
 [ -f "$img" ] || { echo "no such image: $img" >&2; exit 2; }
 img=$(realpath "$img")
 work=${WORKDIR:-$(mktemp -d /tmp/torngat-power-loss.XXXXXX)}
@@ -102,12 +103,14 @@ cleanup() {
   swtpm_ioctl -s --unix "$work/swtpm.sock" 2>/dev/null
   local p
   p=$(cat "$work/swtpm.pid" 2>/dev/null) && kill "$p" 2>/dev/null
+  no_ordering_cycle "$work/serial.log" || fail "in the last boot"
   if [ "$ok" = 1 ] && [ -z "${KEEP:-}" ]; then rm -rf "$work"; fi
 }
 trap cleanup EXIT
 
 # Starts (REUSE=1 for a reboot) the VM in the background and waits for SSH.
 boot_vm() {
+  no_ordering_cycle "$work/serial.log" || fail "in the boot before" # QEMU writes over it
   rm -f "$work/qemu.pid"
   REUSE=$1 SERIAL="$work/serial.log" SSH_PORT=$ssh_port \
     "$boot" "$img" "$work" -- -pidfile "$work/qemu.pid" >>"$work/boot.log" 2>&1 &

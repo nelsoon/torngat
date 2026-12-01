@@ -33,6 +33,8 @@ version next to it. A new version is tried once. If it does not come up healthy 
 anything (the disk unlocked by the TPM, the platform running, and on a node that is set up `torngatd`
 running), or has not finished starting in time (15 minutes to unlock the disk, then 20 minutes for
 the rest), the node restarts into the previous version by itself, without the recovery key prompt.
+A good version can also be sent back this way, when a disk check at boot or a slow start (many
+disks, a slow network) takes longer than that.
 A node also restarts by itself 30 seconds after a kernel crash, and, with a hardware watchdog, when
 its kernel hangs.
 

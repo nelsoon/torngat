@@ -363,11 +363,15 @@ ok 'build order, --zfs: certificates and every directory up to / checked first' 
   test "$(checked_first "^stat -c %u %a $d/signing.crt $d/pcr.crt $d .* /\$")" = 1
 
 # check-usr.sh on a made-up /usr: the switch, with the drop-in's own text from build.sh.
-usr=$tmp/usr
+usr=$tmp/usr initrd=$tmp/initrd
+wdt=$initrd/usr/lib/modules/6.12.0-1-amd64/kernel/drivers/watchdog
 usr_tree() {
-  rm -rf "$usr"
-  mkdir -p "$usr/lib/systemd/system.conf.d" "$usr/lib/systemd/system/torngat-boot-check.service.d" "$usr/share"
+  rm -rf "$usr" "$initrd"
+  mkdir -p "$usr/lib/systemd/system.conf.d" "$usr/lib/systemd/system/torngat-boot-check.service.d" "$usr/share" \
+    "$initrd/usr/lib/systemd/system.conf.d" "$wdt"
   printf '[Manager]\nRuntimeWatchdogSec=1min\n' >"$usr/lib/systemd/system.conf.d/80-torngat.conf"
+  cp "$usr/lib/systemd/system.conf.d/80-torngat.conf" "$initrd/usr/lib/systemd/system.conf.d/"
+  touch "$wdt"/{iTCO_wdt,sp5100_tco,wdat_wdt,i6300esb}.ko.xz
 }
 dev_dropin() {
   sed -n '/^  cat >"$extra\/usr\/$dev_hook" <<.EOF.$/,/^EOF$/p' image/build.sh | sed '1d;$d' \
@@ -375,7 +379,7 @@ dev_dropin() {
 }
 usr_check() { # WANT LABEL MODE
   local got=fail
-  ! image/check-usr.sh "$3" "$usr" >/dev/null 2>&1 || got=pass
+  ! image/check-usr.sh "$3" "$usr" "$initrd" >/dev/null 2>&1 || got=pass
   report "$1" "$got" "$2"
 }
 usr_tree; dev_dropin
@@ -390,7 +394,24 @@ printf 'binary\0data torngat.test.boot-check=fail\0' >"$usr/share/other"
 usr_check fail 'usr check, release, the switch in another file: refused' release
 usr_tree; rm "$usr/lib/systemd/system.conf.d/80-torngat.conf"
 usr_check fail 'usr check, no runtime watchdog: refused' release
-rm -rf "$usr"
+usr_tree; rm "$initrd/usr/lib/systemd/system.conf.d/80-torngat.conf"
+usr_check fail 'usr check, no runtime watchdog in the initrd: refused' release
+for m in iTCO_wdt sp5100_tco wdat_wdt i6300esb; do
+  usr_tree; rm "$wdt/$m.ko.xz"
+  usr_check fail "usr check, no $m driver in the initrd: refused" release
+done
+usr_tree; mkdir -p "$usr/lib/torngat/root/etc/systemd/system"
+for u in systemd-boot-update.service systemd-sysupdate.timer systemd-sysupdate-reboot.timer; do
+  ln -s /dev/null "$usr/lib/torngat/root/etc/systemd/system/$u"
+done
+usr_check pass 'usr check, the units masked in the root'"'"'s template' release
+for u in systemd-boot-update.service systemd-sysupdate.timer systemd-sysupdate-reboot.timer; do
+  usr_tree; touch "$usr/lib/systemd/system/$u"
+  usr_check fail "usr check, $u in /usr: refused" release
+  usr_tree; mkdir "$usr/lib/systemd/system/timers.target.wants"; ln -s "../$u" "$usr/lib/systemd/system/timers.target.wants/$u"
+  usr_check fail "usr check, a link named $u in /usr: refused" release
+done
+rm -rf "$usr" "$initrd"
 
 # check-cmdline.sh on made-up command lines, the first one shaped like the image's own.
 base="usrhash=$(printf '0%.0s' {1..64}) root=/dev/mapper/root rootfstype=ext4 rw mount.usr=/dev/mapper/usr"
@@ -411,6 +432,26 @@ cmdline_check fail 'command line, a second panic=: refused' dev "$base panic=0"
 cmdline_check fail 'command line, a second root=: refused' release "$base root=/dev/sda2"
 cmdline_check fail 'command line, no systemd.gpt_auto=no: refused' release "${base/ systemd.gpt_auto=no/}"
 cmdline_check fail 'command line, no systemd.import_credentials=no: refused' release "${base/ systemd.import_credentials=no/}"
+cmdline_check fail 'command line, no rd.fstab=no: refused' release "${base/ rd.fstab=no/}"
+cmdline_check fail 'command line, fstab=no instead of rd.fstab=no: refused' release "${base/ rd.fstab=no/ fstab=no}"
+# The last value wins: a later one, in any spelling, overrides the one required.
+cmdline_check pass 'command line, words split by tabs and newlines' release "${base// /$'\t'}"$'\n'
+cmdline_check fail 'command line, a later systemd.gpt_auto=yes: refused' release "$base systemd.gpt_auto=yes"
+cmdline_check fail 'command line, a later rd.systemd.gpt_auto=yes: refused' release "$base rd.systemd.gpt_auto=yes"
+cmdline_check fail 'command line, a later systemd.gpt-auto=yes: refused' release "$base systemd.gpt-auto=yes"
+cmdline_check fail 'command line, a later systemd.gpt_auto alone (yes): refused' release "$base systemd.gpt_auto"
+cmdline_check fail 'command line, a later systemd.import_credentials=yes: refused' release "$base systemd.import_credentials=yes"
+cmdline_check fail 'command line, a later rd.systemd.import_credentials=1: refused' release "$base rd.systemd.import_credentials=1"
+cmdline_check fail 'command line, a later rd.fstab=yes: refused' release "$base rd.fstab=yes"
+cmdline_check fail 'command line, a later fstab=yes: refused' release "$base fstab=yes"
+cmdline_check fail 'command line, a second root= after a tab: refused' release "$base"$'\t'"root=/dev/sda2"
+cmdline_check fail 'command line, a second panic= after a newline: refused' release "$base"$'\n'"panic=0"
+cmdline_check fail 'command line, the same panic=30 twice: refused' release "$base panic=30"
+cmdline_check fail 'command line, rd.root=: refused' release "$base rd.root=/dev/sda2"
+cmdline_check fail 'command line, release, a torngat.test. option after a tab: refused' release "$base"$'\t'"torngat.test.trial=x"
+cmdline_check fail 'command line, release, torngat.test.boot_check=fail: refused' release "$base torngat.test.boot_check=fail"
+cmdline_check fail 'command line, release, rd.torngat.test.trial=x: refused' release "$base rd.torngat.test.trial=x"
+cmdline_check fail 'command line, a quote: refused' release "$base \"panic=0 x\""
 
 # loader-var and trial-boot on made-up EFI variables (4 bytes of attributes, then UTF-16), in a
 # directory of their own instead of /sys/firmware/efi/efivars.

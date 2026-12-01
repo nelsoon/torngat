@@ -1,19 +1,35 @@
 #!/usr/bin/env bash
-# Checks the /usr of a built image, extracted in DIR (build.sh runs it once the image is built).
+# Checks the /usr of a built image, extracted in DIR, and the UKI's initrd, extracted in INITRD (build.sh
+# runs it once the image is built; it extracts only the initrd's system.conf.d and watchdog drivers).
 #
-#   image/check-usr.sh dev|release DIR
+#   image/check-usr.sh dev|release DIR INITRD
 #
-# - The runtime watchdog is set (lib/systemd/system.conf.d/80-torngat.conf).
+# - The runtime watchdog is set (lib/systemd/system.conf.d/80-torngat.conf), in /usr and in the
+#   initrd, and the initrd has the drivers of the usual watchdogs: a hung initrd resets the machine.
+# - No systemd-boot-update.service, systemd-sysupdate.timer or systemd-sysupdate-reboot.timer, under
+#   any path, except as a mask (a link to /dev/null: the root's template in /usr has the masks).
 # - The switch that makes the boot check fail (torngat.test.boot-check=, see build.sh) is in a --dev
 #   image, and in no file at all of a release image's /usr.
 # Tested by scripts/test-image-keys.sh (the "usr check, ..." cases).
 set -euo pipefail
 die() { echo "check-usr.sh: $*" >&2; exit 1; }
-[ $# = 2 ] && [[ $1 == dev || $1 == release ]] || die "usage: check-usr.sh dev|release DIR"
-mode=$1 dir=$2
+[ $# = 3 ] && [[ $1 == dev || $1 == release ]] || die "usage: check-usr.sh dev|release DIR INITRD"
+mode=$1 dir=$2 initrd=$3
 [ -d "$dir/lib/systemd" ] || die "$dir is not an extracted /usr"
-grep -qx 'RuntimeWatchdogSec=[1-9][0-9]*[a-z]*' "$dir/lib/systemd/system.conf.d/80-torngat.conf" ||
-  die "no runtime watchdog in /usr/lib/systemd/system.conf.d/80-torngat.conf"
+watchdog() { grep -qx 'RuntimeWatchdogSec=[1-9][0-9]*[a-z]*' "$1/lib/systemd/system.conf.d/80-torngat.conf"; }
+watchdog "$dir" || die "no runtime watchdog in /usr/lib/systemd/system.conf.d/80-torngat.conf"
+watchdog "$initrd/usr" || die "no runtime watchdog in the initrd's /usr/lib/systemd/system.conf.d/80-torngat.conf"
+# Intel's and AMD's chipset watchdogs, the ACPI one of many servers, and QEMU's.
+for m in iTCO_wdt sp5100_tco wdat_wdt i6300esb; do
+  compgen -G "$initrd/usr/lib/modules/*/kernel/drivers/watchdog/$m.ko*" >/dev/null ||
+    die "no $m watchdog driver in the initrd"
+done
+# Nothing updates the boot loader or installs into the empty /usr slot by itself: these units are
+# removed (mkosi.conf RemoveFiles=).
+for u in systemd-boot-update.service systemd-sysupdate.timer systemd-sysupdate-reboot.timer; do
+  found=$(find "$dir" -name "$u" ! -lname /dev/null -print -quit) || die "cannot search $dir"
+  [ -z "$found" ] || die "$u is in /usr: ${found#"$dir"}"
+done
 # Every file, whatever its name or kind (links are not followed); 0 found, 1 not found, else an error.
 found=0
 grep -rqaF -- torngat.test.boot-check= "$dir" || found=$?
@@ -23,4 +39,4 @@ case $mode:$found in
   release:0) die "the boot check's test switch is in a release image: $(grep -rlaF -- torngat.test.boot-check= "$dir" | head -3 | xargs)" ;;
   *) die "cannot search $dir" ;;
 esac
-echo "check-usr.sh: /usr is good for a $mode image"
+echo "check-usr.sh: /usr and the initrd are good for a $mode image"
