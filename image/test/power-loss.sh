@@ -60,7 +60,7 @@ ssh_opts=(-i "$SSH_KEY" -p "$ssh_port" -o BatchMode=yes -o ConnectTimeout=3
   -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR)
 guest() { ssh "${ssh_opts[@]}" root@127.0.0.1 "$@"; }
 
-boot_pid= fwd_pid= ok=0 token=
+boot_pid= fwd_pid= ok=0 token= booted= # booted: a VM was started (its console log exists)
 writer_pids=()
 now() { date +%s.%N; }
 elapsed() { awk -v a="$1" -v b="$(now)" 'BEGIN { printf "%.1f", b - a }'; }
@@ -103,18 +103,18 @@ cleanup() {
   swtpm_ioctl -s --unix "$work/swtpm.sock" 2>/dev/null
   local p
   p=$(cat "$work/swtpm.pid" 2>/dev/null) && kill "$p" 2>/dev/null
-  no_ordering_cycle "$work/serial.log" || fail "in the last boot"
+  [ -z "$booted" ] || no_ordering_cycle "$work/serial.log" || fail "in the last boot"
   if [ "$ok" = 1 ] && [ -z "${KEEP:-}" ]; then rm -rf "$work"; fi
 }
 trap cleanup EXIT
 
 # Starts (REUSE=1 for a reboot) the VM in the background and waits for SSH.
 boot_vm() {
-  no_ordering_cycle "$work/serial.log" || fail "in the boot before" # QEMU writes over it
+  [ -z "$booted" ] || no_ordering_cycle "$work/serial.log" || fail "in the boot before" # QEMU writes over it
   rm -f "$work/qemu.pid"
   REUSE=$1 SERIAL="$work/serial.log" SSH_PORT=$ssh_port \
     "$boot" "$img" "$work" -- -pidfile "$work/qemu.pid" >>"$work/boot.log" 2>&1 &
-  boot_pid=$!
+  boot_pid=$! booted=1
   local t0 i
   t0=$(now)
   for i in $(seq 120); do

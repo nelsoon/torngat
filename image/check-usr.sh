@@ -20,8 +20,9 @@ watchdog() { grep -qx 'RuntimeWatchdogSec=[1-9][0-9]*[a-z]*' "$1/lib/systemd/sys
 watchdog "$dir" || die "no runtime watchdog in /usr/lib/systemd/system.conf.d/80-torngat.conf"
 watchdog "$initrd/usr" || die "no runtime watchdog in the initrd's /usr/lib/systemd/system.conf.d/80-torngat.conf"
 # Intel's and AMD's chipset watchdogs, the ACPI one of many servers, and QEMU's.
+# Not empty: a stand-in left by an archive entry without data is not a driver.
 for m in iTCO_wdt sp5100_tco wdat_wdt i6300esb; do
-  compgen -G "$initrd/usr/lib/modules/*/kernel/drivers/watchdog/$m.ko*" >/dev/null ||
+  [ -n "$(find "$initrd/usr/lib/modules" -path "*/kernel/drivers/watchdog/$m.ko*" -type f -size +0 -print -quit 2>/dev/null)" ] ||
     die "no $m watchdog driver in the initrd"
 done
 # Nothing updates the boot loader or installs into the empty /usr slot by itself: these units are

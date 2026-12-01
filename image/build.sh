@@ -295,12 +295,14 @@ for f in "${ukis[@]}"; do
   signed_by_us "$f" || die "no UKI on the ESP, or not signed with $cert: ${f##*/}"
   section() { rm -f "$extra/section"; objcopy -O binary --only-section="$1" "$f" "$extra/section"; tr -d '\0' <"$extra/section"; }
   # The signed command line is what ties the UKI to this image's /usr and to the encrypted root.
-  cmdline=" $(section .cmdline) "
+  # root=, panic=30, nothing found by type, no test switch in a release build; no NUL but one at the
+  # end (the kernel would stop at it), so that section's text is what the kernel reads.
+  objcopy -O binary --only-section=.cmdline "$f" "$extra/cmdline"
+  "$here/check-cmdline.sh" "$mode" "${f##*/}" <"$extra/cmdline"
+  cmdline=" $(tr -d '\0' <"$extra/cmdline") "
   [[ $cmdline =~ \ usrhash=([0-9a-f]{64})\  ]] || die "no usrhash= in the command line of ${f##*/}"
   [ -z "${usrhash:-}" ] || [ "$usrhash" = "${BASH_REMATCH[1]}" ] || die "the UKIs are for different /usr"
   usrhash=${BASH_REMATCH[1]}
-  # root=, panic=30, nothing found by type, no test switch in a release build.
-  "$here/check-cmdline.sh" "$mode" "${f##*/}" <<<"$cmdline"
   # A policy for a later phase would let a substituted root unseal the disk key.
   [ "$(section .pcrsig | jq '[.[] | length] == [1]')" = true ] ||
     die "${f##*/} must have exactly one signed PCR policy"
@@ -367,8 +369,8 @@ done
 # bytes as above; of the UKI's initrd only what check-usr.sh reads is extracted.
 fsck.erofs -d0 --extract="$extra.usr" --no-preserve "$out/torngat_$version.usr-x86-64.${a_uuid[0]//-/}.raw" ||
   die "cannot extract /usr"
-objcopy -O binary --only-section=.initrd "${ukis[0]}" "$extra/initrd"
-"$here/extract-initrd.py" "$extra/initrd" "$extra.initrd/tree" 'usr/lib/systemd/system.conf.d/*' \
+# The one UKI's initrd, as the loop above read it for check-initrd.
+"$here/extract-initrd.py" "$extra/initrd.check" "$extra.initrd/tree" 'usr/lib/systemd/system.conf.d/*' \
   'usr/lib/modules/*/kernel/drivers/watchdog/*' || die "cannot extract the initrd of ${ukis[0]##*/}"
 "$here/check-usr.sh" "$mode" "$extra.usr" "$extra.initrd/tree"
 echo "build.sh: $raw"

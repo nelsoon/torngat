@@ -6,9 +6,12 @@
 INITRD is the UKI's .initrd section: zstd-compressed cpio archives (ours, then the kernel modules
 mkosi adds), each padded with zeros to 4 bytes, and with nothing between them when no padding is
 needed. The zstd frames are read without the padding (RFC 8878 gives their length) and decompressed
-together; the result is cpio archives in the "newc" format, padded with zeros. Regular files whose
-path matches a PATTERN (fnmatch: * also matches /) are written under DIR. Anything else in INITRD, or
-a path that is absolute or has .., stops it.
+together; the result is cpio archives in the "newc" format, padded with zeros, each ending with its
+TRAILER!!! entry. Regular files whose path matches a PATTERN (fnmatch: * also matches /) are written
+under DIR. It stops, with a message, on anything else in INITRD (no archive at all included), an
+entry whose name is not a plain relative path (empty, /, ./, // or a . or .. component), a file to
+extract that is a hard link (its data may be in another entry: an empty stand-in otherwise) or a
+second entry for a path it extracted.
 """
 
 import fnmatch
@@ -32,6 +35,8 @@ while p < len(d):
         continue
     if d[p : p + 4] != b"\x28\xb5\x2f\xfd":
         fail(f"no zstd frame at byte {p}")
+    if p + 5 > len(d):
+        fail("a zstd frame is cut short")
     start = p
     fhd = d[p + 4]
     single = fhd >> 5 & 1
@@ -50,25 +55,43 @@ while p < len(d):
     if p > len(d):
         fail("a zstd frame is cut short")
     frames += d[start:p]
-data = subprocess.run(["zstd", "-dcq"], input=bytes(frames), stdout=subprocess.PIPE, check=True).stdout
+if not frames:
+    fail(f"no zstd frame in {src}")
+z = subprocess.run(["zstd", "-dcq"], input=bytes(frames), stdout=subprocess.PIPE)
+if z.returncode != 0:
+    fail("zstd cannot decompress the initrd")
+data = z.stdout
 
 p = found = 0
+done = set()
+trailer = False  # the last entry read was a TRAILER!!!
 while p < len(data):
     if data[p] == 0:
         p += 1
         continue
-    if data[p : p + 6] != b"070701":
+    if data[p : p + 6] != b"070701" or p + 110 > len(data):
         fail(f"no cpio (newc) header at byte {p} of the decompressed initrd")
-    fields = [int(data[p + 6 + 8 * i : p + 14 + 8 * i], 16) for i in range(13)]
-    mode, size, namesize = fields[1], fields[6], fields[11]
-    name = data[p + 110 : p + 110 + namesize - 1].decode()
+    try:
+        fields = [int(data[p + 6 + 8 * i : p + 14 + 8 * i], 16) for i in range(13)]
+        mode, nlink, size, namesize = fields[1], fields[4], fields[6], fields[11]
+        name = data[p + 110 : p + 110 + namesize - 1].decode()
+    except ValueError:
+        fail(f"a malformed cpio (newc) header at byte {p} of the decompressed initrd")
     p = (p + 110 + namesize + 3) & ~3
     body = data[p : p + size]
     p = (p + size + 3) & ~3
-    if name == "TRAILER!!!" or not stat.S_ISREG(mode) or not any(fnmatch.fnmatch(name, x) for x in patterns):
+    trailer = name == "TRAILER!!!"
+    if trailer:
         continue
-    if name.startswith("/") or ".." in name.split("/"):
-        fail(f"unexpected path {name}")
+    if any(c in ("", ".", "..") for c in name.split("/")):
+        fail(f"unexpected path {name!r}")
+    if not stat.S_ISREG(mode) or not any(fnmatch.fnmatch(name, x) for x in patterns):
+        continue
+    if nlink != 1:
+        fail(f"{name} is a hard link ({nlink} links)")
+    if name in done:
+        fail(f"{name} is in the initrd twice")
+    done.add(name)
     out = os.path.join(dest, name)
     os.makedirs(os.path.dirname(out), exist_ok=True)
     with open(out, "wb") as f:
@@ -76,4 +99,6 @@ while p < len(data):
     found += 1
 if p > len(data):
     fail("a cpio archive is cut short")
+if not trailer:
+    fail("the last cpio archive has no TRAILER!!! entry")
 print(f"extract-initrd.py: {found} files")

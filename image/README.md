@@ -69,10 +69,13 @@ needs the release keys (see [Signing keys](#signing-keys)). It writes
 and what an update of the host installs: the UKI, `torngat_<version>.efi`, and the three partitions of
 `/usr` slot A, `torngat_<version>.<type>.<partition UUID, 32 hex digits>.raw` (types `usr-x86-64`,
 `usr-x86-64-verity`, `usr-x86-64-verity-sig`). `build.sh` checks that these are the image's own,
-the layout above, the 75% limit, the UKI's command line (`check-cmdline.sh`: `panic=30`, nothing found
-by type, no later value overriding these, no `torngat.test.` switch in a release build), and
-`check-usr.sh`: the runtime watchdog in `/usr` and in the initrd with its drivers, and no unit in `/usr`
-that would update the boot loader or install into the empty slot by itself.
+the layout above, the 75% limit, the UKI's command line (`check-cmdline.sh`: `root=`, `panic=30`,
+nothing found by type, no later value overriding these, no `torngat.test.` switch in a release build;
+no quote, backslash, `--` or NUL inside, which would make the kernel or systemd read it otherwise; a
+fixed list of options, not an allowlist: the others, such as `usrhash=`, `mount.usr=`, `init=`, rely
+on the command line being built from `mkosi.conf`, signed in the UKI and measured), and
+`check-usr.sh`: the runtime watchdog in `/usr` and in the initrd with its drivers (not empty files), and
+no unit in `/usr` that would update the boot loader or install into the empty slot by itself.
 The disk image is about 7 GiB with its empty slot (a sparse file: it takes less space on disk).
 `--zfs` adds ZFS (see [storage](../docs/admin/storage.md)); it also needs xz-utils and more time.
 `--dev` adds root autologin on the console: never use it outside a lab.
@@ -315,8 +318,9 @@ rename the counters and so choose which of the signed images on it boots. In a t
   node reboots (`JobTimeoutSec=`, `JobTimeoutAction=`: each job is queued when its service manager
   starts, and its time counts from then, also while it waits for others, such as
   `multi-user.target`). Between `initrd.target` and the system's start (the switch to the root)
-  nothing is bounded: a hang there falls back only if the service manager itself hangs on a machine
-  with a hardware watchdog, and otherwise needs a power cycle. The bounds can also send a good image
+  the trial bounds do not apply: neither a hung job nor anything else there is bounded. Only a
+  service manager that stops running is caught, by the hardware watchdog on a machine with one; any
+  other hang there needs a power cycle. The bounds can also send a good image
   back: a root file system check (in the initrd) longer than 15 minutes, or a machine whose start
   takes longer than 20 minutes (many disks, a slow network). Outside a trial boot every wait stays as
   it is (forever for the root's device and its creation, and the recovery key prompt).
