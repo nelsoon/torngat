@@ -115,7 +115,9 @@ gh release verify-asset v2026.1.0 torngat-platform_2026.1.0.raw --repo nelsoon/t
 ```
 
 It must succeed too. GitHub signs a statement of the release's files when the release is
-published, and the project's releases cannot be changed once published. What this proves: the
+published, and the project publishes its releases as immutable: their files cannot be replaced
+afterwards. If this check fails on a file whose attestation passed, do not install the file:
+it is not the one the project released. What this proves: the
 file is the one attached to the published release of that version.
 
 The platform extension also carries its own signature: a node merges it only if it was signed with
