@@ -176,7 +176,7 @@ masked="systemd-boot-update.service systemd-sysupdate.timer systemd-sysupdate-re
   fail "not masked, or active: $(guest systemctl is-enabled $masked | xargs)"
 for u in $masked; do
   guest test ! -e "/usr/lib/systemd/system/$u" || fail "$u is in /usr"
-  guest systemctl start "$u" 2>&1 | grep -q 'is masked' || fail "$u could be started"
+  if out=$(guest systemctl start "$u" 2>&1) || [[ $out != *" is masked"* ]]; then fail "$u could be started: $out"; fi
 done
 # torngatd does not see the boot partition (root.key on a node without a TPM).
 guest 'ls /efi/EFI >/dev/null && ! nsenter -t "$(systemctl show -P MainPID torngatd)" -m -- ls /efi/EFI >/dev/null 2>&1' ||
