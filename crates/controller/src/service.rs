@@ -19,13 +19,11 @@ use torngat_proto::v1::*;
 use torngat_store::{Precondition, StoreError};
 use uuid::Uuid;
 
-use crate::scheduler::list_all;
 use torngat_api::storage::StorageCapabilities;
 
-use crate::{Controller, identity, images, interfaces, keys, storage, volume_keys};
+use crate::node_index::{NodeIndex, NodeSet, View};
+use crate::{Controller, identity, images, keys, storage, volume_keys};
 
-/// How often an agent's assignment set is recomputed.
-const ASSIGNMENT_POLL: Duration = Duration::from_millis(500);
 /// Retries for compare-and-swap loops.
 const CAS_RETRIES: usize = 8;
 /// Longest status message accepted from an agent.
@@ -41,6 +39,8 @@ pub struct ControlService {
     streams: Arc<Mutex<HashMap<Name, u64>>>,
     /// When each node last asked for a certificate.
     renewals: Arc<RenewalLimit>,
+    /// What reaches each node, from which its streams' sets are built.
+    index: NodeIndex,
 }
 
 /// At most one certificate request per node per [`RENEWAL_INTERVAL`], refused or not: a refused
@@ -62,11 +62,14 @@ impl RenewalLimit {
 }
 
 impl ControlService {
+    /// The service of `ctl`. Starts its node index on the current runtime.
     pub fn new(ctl: Controller) -> Self {
+        let index = NodeIndex::start(ctl.store.clone());
         Self {
             ctl,
             streams: Arc::default(),
             renewals: Arc::default(),
+            index,
         }
     }
 }
@@ -297,10 +300,16 @@ impl Control for ControlService {
                         NodePhase::Provisioning | NodePhase::Joining => NodePhase::Active,
                         p => p,
                     };
-                    node.status = NodeStatus {
+                    let status = NodeStatus {
                         phase,
                         ..reported.clone()
                     };
+                    // Nothing new: nothing is written (nor its update time moved).
+                    if status == node.status {
+                        self.ctl.live.touch(&me);
+                        return Ok(Response::new(RegisterResponse {}));
+                    }
+                    node.status = status;
                     node.metadata.update_time = Some(OffsetDateTime::now_utc());
                     (node, Precondition::Revision(v.revision))
                 }
@@ -345,11 +354,19 @@ impl Control for ControlService {
         &self,
         req: Request<HeartbeatRequest>,
     ) -> Result<Response<HeartbeatResponse>, Status> {
-        let me = identity::authenticate(&self.ctl.store, &req).await?;
-        // Only registered nodes count as live.
-        let key = keys::node(&me).map_err(internal)?;
-        if self.ctl.store.get(&key).await.map_err(store_err)?.is_none() {
-            return Err(Status::failed_precondition("register first"));
+        // The enrollment check of `identity::authenticate`, against the node index's copy of the
+        // identities (as of every write made before this call), and only registered nodes count
+        // as live: no store read. The store is read when the index cannot tell.
+        let (me, der) = identity::presented(&req)?;
+        match self.index.heartbeat(&me, &der).await {
+            Some(checked) => checked?,
+            None => {
+                identity::check_enrolled(&self.ctl.store, &me, &der).await?;
+                let key = keys::node(&me).map_err(internal)?;
+                if self.ctl.store.get(&key).await.map_err(store_err)?.is_none() {
+                    return Err(Status::failed_precondition("register first"));
+                }
+            }
         }
         self.ctl.live.touch(&me);
         Ok(Response::new(HeartbeatResponse {}))
@@ -362,7 +379,7 @@ impl Control for ControlService {
         req: Request<AssignmentsRequest>,
     ) -> Result<Response<Self::AssignmentsStream>, Status> {
         let me = identity::authenticate(&self.ctl.store, &req).await?;
-        // One stream per node: each reads every instance, pool and volume twice a second.
+        // One stream per node.
         let generation = {
             let mut s = self.streams.lock().unwrap_or_else(PoisonError::into_inner);
             let g = s.entry(me.clone()).or_default();
@@ -373,9 +390,28 @@ impl Control for ControlService {
         // Kept to re-check enrollment while the stream is open: revoking a node ends it.
         let cert = client_cert(&req)?;
         let store = self.ctl.store.clone();
+        let index = self.index.clone();
+        let mut wake = index.watch(&me);
+        // The older stream sees it is replaced.
+        index.wake(&me);
+        // Woken once the certificate has expired (it is also checked every ENROLLMENT_CHECK).
+        let expiry = torngat_pki::Validity::of(&cert)
+            .ok()
+            .and_then(|v| Duration::try_from(v.not_after - OffsetDateTime::now_utc()).ok())
+            .map(|d| tokio::time::Instant::now() + d + Duration::from_secs(1));
         let (tx, rx) = tokio::sync::mpsc::channel(4);
         tokio::spawn(async move {
-            let mut last = None;
+            let unavailable = || Status::unavailable("assignments are unavailable, retry");
+            // The first set holds every write made before the stream was asked for.
+            if !index.sync().await {
+                let _ = tx.send(Err(unavailable())).await;
+                return;
+            }
+            let mut last: Option<NodeSet> = None;
+            let mut recheck = tokio::time::interval_at(
+                tokio::time::Instant::now() + ENROLLMENT_CHECK,
+                ENROLLMENT_CHECK,
+            );
             loop {
                 let current = streams
                     .lock()
@@ -388,73 +424,51 @@ impl Control for ControlService {
                         .await;
                     return;
                 }
-                if let Err(e) = identity::check_enrolled(&store, &me, &cert).await {
-                    let _ = tx.send(Err(e)).await;
-                    return;
-                }
-                let set = match assigned_to(&store, &me).await {
-                    Ok(s) => s,
-                    Err(e) => {
+                wake.seen();
+                match index.view(&me, &cert) {
+                    // Being built: nothing is sent until it is ready, never a partial set.
+                    View::Wait => {}
+                    View::Unavailable => {
+                        let _ = tx.send(Err(unavailable())).await;
+                        return;
+                    }
+                    View::Refused(e) => {
                         let _ = tx.send(Err(e)).await;
                         return;
                     }
-                };
-                // Instances keep flowing when storage objects cannot be read: then the node is
-                // told to ignore the storage lists, never given a partial one.
-                let storage = match storage::assigned_storage(&store, &me).await {
-                    Ok(st) => match images::assigned_images(&store, &me).await {
-                        Ok((images, settings)) => Some((st, images, settings)),
-                        Err(e) => {
-                            tracing::error!(node = %me, error = %e, "image assignments unavailable");
-                            None
+                    View::Ready(set) => {
+                        if set.instances.is_err() {
+                            let _ = tx
+                                .send(Err(Status::internal("an instance does not decode")))
+                                .await;
+                            return;
                         }
-                    },
-                    Err(e) => {
-                        tracing::error!(node = %me, error = %e, "storage assignments unavailable");
-                        None
+                        if last.as_ref() != Some(&set) {
+                            if tx.send(Ok(assignment_set(&set))).await.is_err() {
+                                return; // agent went away
+                            }
+                            last = Some(set);
+                        }
                     }
-                };
-                let networks = interfaces::assigned_networks(&store, &me)
-                    .await
-                    .map_err(|e| tracing::error!(node = %me, error = %e, "network assignments unavailable"))
-                    .ok();
-                let set = (set, storage, networks);
-                if last.as_ref() != Some(&set) {
-                    let msg = AssignmentSet {
-                        api_version: API_VERSION.into(),
-                        instances_json: set.0.clone(),
-                        pools_json: set
-                            .1
-                            .as_ref()
-                            .map(|s| s.0.pools.clone())
-                            .unwrap_or_default(),
-                        volumes_json: set
-                            .1
-                            .as_ref()
-                            .map(|s| s.0.volumes.clone())
-                            .unwrap_or_default(),
-                        images_json: set.1.as_ref().map(|s| s.1.clone()).unwrap_or_default(),
-                        image_settings_json: set
-                            .1
-                            .as_ref()
-                            .map(|s| s.2.clone())
-                            .unwrap_or_default(),
-                        volume_types_json: set
-                            .1
-                            .as_ref()
-                            .map(|s| s.0.volume_types.clone())
-                            .unwrap_or_default(),
-                        storage_unavailable: set.1.is_none(),
-                        networks_json: set.2.clone().unwrap_or_default(),
-                        networks_unavailable: set.2.is_none(),
-                    };
-                    if tx.send(Ok(msg)).await.is_err() {
-                        return; // agent went away
-                    }
-                    last = Some(set);
                 }
                 tokio::select! {
-                    _ = tokio::time::sleep(ASSIGNMENT_POLL) => {}
+                    woken = wake.changed() => if !woken {
+                        let _ = tx.send(Err(unavailable())).await;
+                        return;
+                    },
+                    _ = recheck.tick() => {
+                        if let Err(e) = identity::check_enrolled(&store, &me, &cert).await {
+                            let _ = tx.send(Err(e)).await;
+                            return;
+                        }
+                    }
+                    // Checked by `view` once woken.
+                    () = async {
+                        match expiry {
+                            Some(t) => tokio::time::sleep_until(t).await,
+                            None => std::future::pending().await,
+                        }
+                    } => {}
                     _ = tx.closed() => return, // agent disconnected
                 }
             }
@@ -489,12 +503,17 @@ impl Control for ControlService {
         let key = keys::instance(&scope, &name).map_err(internal)?;
 
         for _ in 0..CAS_RETRIES {
-            let (mut inst, revision) = assigned_instance(&self.ctl.store, &key, &me, uid).await?;
+            let (stored, revision) = assigned_instance(&self.ctl.store, &key, &me, uid).await?;
+            let mut inst = stored.clone();
             inst.status.phase = phase;
             inst.status.runtime = runtime;
             inst.status.observed_generation = r.observed_generation.min(inst.metadata.generation);
             inst.status.message = msg.clone();
             inst.metadata.etag = None;
+            // Nothing new: nothing is written.
+            if inst == stored {
+                return Ok(Response::new(ReportResponse {}));
+            }
             match self
                 .ctl
                 .store
@@ -841,13 +860,37 @@ async fn guest_config(
     })
 }
 
-/// Serialized instances currently assigned to `node`, in key order. An instance that does not
-/// decode fails it unless it is plainly on another node: a node is never sent a set without one
-/// of its instances (it would remove its state).
-async fn assigned_to(store: &torngat_store::Store, node: &Name) -> Result<Vec<Vec<u8>>, Status> {
-    let rows = list_all(store, &keys::all_instances().map_err(internal)?)
-        .await
-        .map_err(store_err)?;
+/// What a node is sent of `set` (whose instances are not held).
+fn assignment_set(set: &NodeSet) -> AssignmentSet {
+    let storage = set.storage.as_ref();
+    AssignmentSet {
+        api_version: API_VERSION.into(),
+        instances_json: set.instances.clone().unwrap_or_default(),
+        pools_json: storage.map(|s| s.0.pools.clone()).unwrap_or_default(),
+        volumes_json: storage.map(|s| s.0.volumes.clone()).unwrap_or_default(),
+        images_json: storage.map(|s| s.1.clone()).unwrap_or_default(),
+        image_settings_json: storage.map(|s| s.2.clone()).unwrap_or_default(),
+        volume_types_json: storage
+            .map(|s| s.0.volume_types.clone())
+            .unwrap_or_default(),
+        storage_unavailable: storage.is_none(),
+        networks_json: set.networks.clone().unwrap_or_default(),
+        networks_unavailable: set.networks.is_none(),
+    }
+}
+
+/// Serialized instances currently assigned to `node`, in key order, by a full read: what the
+/// node index ([`crate::node_index`]) must always equal (its tests' oracle). An instance that
+/// does not decode holds it back unless it is plainly on another node: a node is never sent a
+/// set without one of its instances (it would remove its state).
+#[cfg(test)]
+pub(crate) async fn assigned_to(
+    store: &torngat_store::Store,
+    node: &Name,
+) -> Result<Result<Vec<Vec<u8>>, crate::node_index::Held>, torngat_store::StoreError> {
+    let prefix = keys::all_instances()
+        .map_err(|e| torngat_store::StoreError::Raft(format!("prefix: {e}")))?;
+    let rows = crate::scheduler::list_all(store, &prefix).await?;
     let mut out = Vec::new();
     for (k, v) in rows {
         let on = match serde_json::from_slice::<Instance>(&v.value) {
@@ -865,20 +908,20 @@ async fn assigned_to(store: &torngat_store::Store, node: &Name) -> Result<Vec<Ve
                     continue;
                 }
                 tracing::error!(key = ?k, error = %e, "an instance does not decode: this node's assignments are held");
-                return Err(Status::internal("an instance does not decode"));
+                return Ok(Err(crate::node_index::Held));
             }
         };
         if on {
             out.push(for_node(&v.value));
         }
     }
-    Ok(out)
+    Ok(Ok(out))
 }
 
 /// An instance as its node gets it, without what only its guest needs (SSH keys, user data: up
 /// to about 320 KiB per instance, which would push a node's whole assignment past gRPC's message
 /// limit). The node is to fetch those per instance, for its metadata service (M1.5b).
-fn for_node(stored: &[u8]) -> Vec<u8> {
+pub(crate) fn for_node(stored: &[u8]) -> Vec<u8> {
     let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(stored) else {
         return stored.to_vec();
     };

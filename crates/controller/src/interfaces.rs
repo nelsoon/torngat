@@ -293,7 +293,9 @@ pub async fn interfaces_once(ctl: &Controller) -> Result<usize, ScheduleError> {
 }
 
 /// What `node` is told of networks (JSON of [`NodeNetworks`]): deleted ones too, so it can take
-/// them apart.
+/// them apart. By a full read: what the node index ([`crate::node_index`]) must always equal (its
+/// tests' oracle).
+#[cfg(test)]
 pub(crate) async fn assigned_networks(
     store: &Store,
     node: &Name,
@@ -340,13 +342,30 @@ pub(crate) async fn assigned_networks(
         .map(|(h, _)| h)
         .filter(|h| &h.spec.node == node)
         .collect();
-    // Its own NAT address, before the allocations go.
     let me = all::<Node>(store, &keys::nodes()?)
         .await?
         .ok_or_else(unreadable)?
         .into_iter()
         .find(|(n, _)| &n.metadata.name == node)
         .map(|(n, _)| n.metadata.uid);
+    Ok(node_networks(
+        networks,
+        provider_networks,
+        host_networks,
+        me,
+    )?)
+}
+
+/// What a node is told of networks (JSON of [`NodeNetworks`]): its host networks, the networks
+/// its instances are on, the provider networks they name and the egress ones, and its own NAT
+/// address (`me` is its uid), without their statuses.
+pub(crate) fn node_networks(
+    networks: Vec<Network>,
+    provider_networks: Vec<ProviderNetwork>,
+    host_networks: Vec<HostNetwork>,
+    me: Option<Uuid>,
+) -> Result<Vec<u8>, serde_json::Error> {
+    // Its own NAT address, before the allocations go.
     let egress = egress_network(&provider_networks).and_then(|e| {
         let ip = e
             .status
@@ -376,5 +395,5 @@ pub(crate) async fn assigned_networks(
         p.metadata.etag = None;
         p.metadata.update_time = None;
     }
-    Ok(serde_json::to_vec(&out)?)
+    serde_json::to_vec(&out)
 }
