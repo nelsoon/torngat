@@ -308,6 +308,37 @@ impl Store {
         Ok(())
     }
 
+    /// [`Store::confirm_leader`] with a bound on each of its two steps, telling a definite answer
+    /// from a late one: a quorum's acknowledgement within `quorum`, then this replica's apply of
+    /// what was committed before within `apply`. Reads no key.
+    pub async fn confirm_leader_within(
+        &self,
+        quorum: Duration,
+        apply: Duration,
+    ) -> Result<(), Unconfirmed> {
+        let linearizer =
+            tokio::time::timeout(quorum, self.raft.get_read_linearizer(ReadPolicy::ReadIndex))
+                .await
+                .map_err(|_| Unconfirmed::QuorumLate)?
+                .map_err(|e| match e.api_error() {
+                    Some(openraft::error::LinearizableReadError::ForwardToLeader(f)) => {
+                        Unconfirmed::NotLeader {
+                            leader: f.leader_id,
+                        }
+                    }
+                    // Not enough of the cluster answered: no answer, not a negative one.
+                    Some(openraft::error::LinearizableReadError::QuorumNotEnough(_)) => {
+                        Unconfirmed::QuorumLate
+                    }
+                    _ => Unconfirmed::Stopped(e.to_string()),
+                })?;
+        match linearizer.try_await_ready(&self.raft, Some(apply)).await {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(_)) => Err(Unconfirmed::ApplyLate),
+            Err(e) => Err(Unconfirmed::Stopped(e.to_string())),
+        }
+    }
+
     /// Linearizable read of one key.
     pub async fn get(&self, key: &Key) -> Result<Option<Versioned>, StoreError> {
         self.linearize().await?;
@@ -460,6 +491,31 @@ impl Store {
             }
         }
         stopped
+    }
+}
+
+/// Why [`Store::confirm_leader_within`] did not confirm this replica as the leader.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum Unconfirmed {
+    /// Definite: another replica leads, or none is known.
+    #[error("not the leader (leader: {leader:?})")]
+    NotLeader { leader: Option<NodeId> },
+    /// Definite: Raft has stopped on this replica (shut down, or a fatal error).
+    #[error("raft stopped: {0}")]
+    Stopped(String),
+    /// No answer in time: a quorum did not acknowledge, or Raft found too few replicas answering
+    /// (a cut-off or overloaded leader).
+    #[error("no quorum acknowledgement in time")]
+    QuorumLate,
+    /// Confirmed, but what was committed before was not applied here in time (a slow store).
+    #[error("committed entries not applied in time")]
+    ApplyLate,
+}
+
+impl Unconfirmed {
+    /// Whether this replica is known not to lead (rather than only late to confirm it).
+    pub fn is_definite(&self) -> bool {
+        matches!(self, Self::NotLeader { .. } | Self::Stopped(_))
     }
 }
 

@@ -786,7 +786,8 @@ pub(crate) const STREAM_SYNC: Duration = Duration::from_secs(5);
 /// clock, the key enrolled for its name, compared in constant time) and a node record, against
 /// the node index's copy of the identity and node records while it can tell (ready, confirmed as
 /// the leader, holding every write this controller answered before); otherwise against the store,
-/// through `identity::check_enrolled` and a linearizable read of the node record.
+/// through `identity::check_enrolled` and a linearizable read of the node record, refused
+/// (`UNAVAILABLE`) if the store does not answer within [`HEARTBEAT_STORE`].
 pub(crate) async fn heartbeat_check(
     index: &NodeIndex,
     store: &torngat_store::Store,
@@ -796,13 +797,22 @@ pub(crate) async fn heartbeat_check(
     if let Some(checked) = index.heartbeat(me, der).await {
         return checked;
     }
-    identity::check_enrolled(store, me, der).await?;
-    let key = keys::node(me).map_err(internal)?;
-    if store.get(&key).await.map_err(store_err)?.is_none() {
-        return Err(Status::failed_precondition("register first"));
-    }
-    Ok(())
+    // Bounded: a leader cut off from its quorum never answers a linearizable read.
+    let read = async {
+        identity::check_enrolled(store, me, der).await?;
+        let key = keys::node(me).map_err(internal)?;
+        if store.get(&key).await.map_err(store_err)?.is_none() {
+            return Err(Status::failed_precondition("register first"));
+        }
+        Ok(())
+    };
+    tokio::time::timeout(HEARTBEAT_STORE, read)
+        .await
+        .unwrap_or_else(|_| Err(Status::unavailable("retry")))
 }
+
+/// How long a heartbeat that the node index cannot answer waits for the store.
+const HEARTBEAT_STORE: Duration = Duration::from_secs(5);
 
 /// What an assignment stream needs.
 pub(crate) struct Assignments {
@@ -988,44 +998,184 @@ pub(crate) fn for_node(stored: &[u8]) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use super::*;
 
-    /// Every control RPC authenticates its caller with `identity::authenticate`, but `Heartbeat`,
-    /// the one named exception, which makes the same checks through `heartbeat_check` (the node
-    /// index's copy, or the store's `identity::check_enrolled`). A source check: a new handler
-    /// that does neither fails it.
+    /// `src` without its comments (`//` to the end of the line, `/* */`), string and character
+    /// literals kept as they are: what the compiler reads.
+    fn without_comments(src: &str) -> String {
+        let c: Vec<char> = src.chars().collect();
+        let mut out = String::with_capacity(src.len());
+        let mut i = 0;
+        while i < c.len() {
+            match c[i] {
+                '/' if c.get(i + 1) == Some(&'/') => {
+                    while i < c.len() && c[i] != '\n' {
+                        i += 1;
+                    }
+                }
+                '/' if c.get(i + 1) == Some(&'*') => {
+                    i += 2;
+                    while i < c.len() && !(c[i] == '*' && c.get(i + 1) == Some(&'/')) {
+                        i += 1;
+                    }
+                    i += 2;
+                }
+                '"' => {
+                    out.push('"');
+                    i += 1;
+                    while i < c.len() && c[i] != '"' {
+                        if c[i] == '\\' {
+                            out.push(c[i]);
+                            i += 1;
+                        }
+                        if let Some(&ch) = c.get(i) {
+                            out.push(ch);
+                        }
+                        i += 1;
+                    }
+                    out.push('"');
+                    i += 1;
+                }
+                // A character literal (`'x'`, `'\x'`); a lifetime is copied as it is.
+                '\'' if c.get(i + 2) == Some(&'\'') || c.get(i + 1) == Some(&'\\') => {
+                    // The closing quote: right after one character, or after an escape.
+                    let from = if c.get(i + 1) == Some(&'\\') {
+                        i + 3
+                    } else {
+                        i + 2
+                    };
+                    let end = (from..c.len()).find(|j| c[*j] == '\'').unwrap_or(i);
+                    out.extend(&c[i..=end]);
+                    i = end + 1;
+                }
+                ch => {
+                    out.push(ch);
+                    i += 1;
+                }
+            }
+        }
+        out
+    }
+
+    /// `CamelCase` as `snake_case`.
+    fn snake(name: &str) -> String {
+        let mut s = String::new();
+        for (i, ch) in name.chars().enumerate() {
+            if ch.is_ascii_uppercase() {
+                if i > 0 {
+                    s.push('_');
+                }
+                s.push(ch.to_ascii_lowercase());
+            } else {
+                s.push(ch);
+            }
+        }
+        s
+    }
+
+    /// Every control RPC authenticates its caller first, with
+    /// `identity::authenticate(&self.ctl.store, &req).await?`, but `Heartbeat`, the one named
+    /// exception, which makes the same checks through `heartbeat_check(..).await?` (the node
+    /// index's copy, or the store's `identity::check_enrolled`). A source check, on the code
+    /// without its comments: the handlers must be exactly the RPCs of the `Control` service in
+    /// `control.proto` (a new RPC fails it until it is classified here), each a recognised
+    /// `async fn` item of the service's impl whose first statements are these.
     #[test]
     fn every_control_rpc_authenticates_its_caller() {
-        let src = include_str!("service.rs");
+        let proto = without_comments(include_str!("../../proto/proto/control.proto"));
+        let service = &proto[proto
+            .find("service Control {")
+            .expect("the Control service")..];
+        let service = &service[..service.find('}').expect("its end")];
+        let rpcs: BTreeSet<String> = service
+            .split("rpc ")
+            .skip(1)
+            .map(|r| snake(r.split('(').next().unwrap_or_default().trim()))
+            .collect();
+        assert_eq!(rpcs.len(), 13, "the Control service's RPCs: {rpcs:?}");
+
+        let src = without_comments(include_str!("service.rs"));
         let start = src
             .find("impl Control for ControlService {")
             .expect("the service's impl");
         let body = &src[start..];
         let body = &body[..body.find("\n}\n").expect("its end")];
-        let handlers: Vec<(&str, &str)> = body
-            .split("\n    async fn ")
-            .skip(1)
-            .map(|h| (h.split('(').next().unwrap_or_default(), h))
-            .collect();
-        let names: Vec<&str> = handlers.iter().map(|(n, _)| *n).collect();
-        assert!(names.len() >= 13, "handlers found: {names:?}");
-        for (name, handler) in handlers {
-            let checked = if name == "heartbeat" {
-                handler.contains("identity::presented(&req)?")
-                    && handler.contains("heartbeat_check(&self.index, &self.ctl.store, &me, &der)")
-            } else {
-                handler.contains("identity::authenticate(&self.ctl.store, &req).await?")
-            };
-            assert!(checked, "{name} does not authenticate its caller");
+        // Items at the impl's indentation: an `async fn` handler, a `type`, or the closing lines
+        // of a handler's signature and body. Anything else is not recognised.
+        let mut handlers: Vec<(String, Vec<&str>)> = Vec::new();
+        for line in body.lines().skip(1) {
+            let item = line.strip_prefix("    ").filter(|l| !l.starts_with(' '));
+            match item {
+                Some(l) if l.starts_with("async fn ") => {
+                    let name = l["async fn ".len()..].split('(').next().unwrap_or_default();
+                    handlers.push((name.to_owned(), vec![line]));
+                }
+                Some(l) if l.starts_with("type ") => {
+                    handlers.push((String::new(), vec![]));
+                }
+                Some(l) if l.starts_with('}') || l.starts_with(')') => {
+                    if let Some((_, lines)) = handlers.last_mut() {
+                        lines.push(line);
+                    }
+                }
+                Some(l) if !l.trim().is_empty() => {
+                    panic!("an item of the impl is not recognised: {l:?}")
+                }
+                _ => {
+                    if let Some((_, lines)) = handlers.last_mut() {
+                        lines.push(line);
+                    }
+                }
+            }
         }
-        // The exception's checks.
+        handlers.retain(|(name, _)| !name.is_empty());
+        let names: BTreeSet<String> = handlers.iter().map(|(n, _)| n.clone()).collect();
+        assert_eq!(names, rpcs, "the handlers are exactly the RPCs");
+        assert_eq!(names.len(), handlers.len(), "each RPC handled once");
+        for (name, lines) in &handlers {
+            // The statements after the signature (the first line that opens a block).
+            let open = lines
+                .iter()
+                .position(|l| l.trim_end().ends_with('{'))
+                .unwrap_or_else(|| panic!("{name}: no body"));
+            let first: Vec<&str> = lines[open + 1..]
+                .iter()
+                .map(|l| l.trim())
+                // A `use` declaration runs nothing.
+                .filter(|l| !l.is_empty() && !l.starts_with("use "))
+                .take(2)
+                .collect();
+            let want: &[&str] = if name == "heartbeat" {
+                &[
+                    "let (me, der) = identity::presented(&req)?;",
+                    "heartbeat_check(&self.index, &self.ctl.store, &me, &der).await?;",
+                ]
+            } else {
+                &["let me = identity::authenticate(&self.ctl.store, &req).await?;"]
+            };
+            assert_eq!(
+                &first[..want.len()],
+                want,
+                "{name} does not authenticate its caller first"
+            );
+        }
+        // The exception's checks: the index's answer, or the store's, propagated.
         let check = &src[src
-            .find("async fn heartbeat_check(")
+            .find("pub(crate) async fn heartbeat_check(")
             .expect("heartbeat_check")..];
         let check = &check[..check.find("\n}\n").expect("its end")];
-        assert!(check.contains("index.heartbeat(me, der)"));
-        assert!(check.contains("identity::check_enrolled(store, me, der)"));
+        let order = [
+            "if let Some(checked) = index.heartbeat(me, der).await {",
+            "return checked;",
+            "identity::check_enrolled(store, me, der).await?;",
+        ];
+        let mut at = 0;
+        for step in order {
+            at += check[at..]
+                .find(step)
+                .unwrap_or_else(|| panic!("heartbeat_check lacks {step:?}"));
+        }
     }
 
     #[test]

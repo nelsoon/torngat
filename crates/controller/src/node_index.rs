@@ -14,21 +14,25 @@
 //!   other than its allocations) or to an object that does not decode wakes every stream. A
 //!   change that leaves what nodes get of a network, provider network, volume type or the
 //!   settings as it was (their status, etag, update time) wakes none.
-//! - A watch that lagged, or a snapshot installed under it (both [`StoreError::WatchLagged`]),
-//!   rebuilds it all with a new read: while it is rebuilt nothing is served, and no set is ever
-//!   built from what was there before. A store that closes, a read that fails and a task that
-//!   ends or panics make it unavailable: streams that look at it then end (`UNAVAILABLE`).
+//! - Its watch is drained into a queue of its own by a task of its own, also while it reads,
+//!   builds or waits for a confirmation, so that the store's buffer (4,096 changes per watcher)
+//!   does not run over meanwhile; that queue is bounded ([`FEED_CHANGES`], [`FEED_BYTES`]). A
+//!   watch that lagged, a queue that ran over, or a snapshot installed under the watch (all
+//!   [`StoreError::WatchLagged`]) rebuilds it all with a new read: while it is rebuilt nothing is
+//!   served, and no set is ever built from what was there before. Rebuilds that keep failing are
+//!   logged (at the third, then at 8, 16, 32...). A store that closes, a read that fails and a
+//!   task that ends or panics make it unavailable: streams that look at it then end
+//!   (`UNAVAILABLE`). A task that panicked is started again, after 1 s, doubling up to 60 s.
 //! - It answers for this controller only while this replica is confirmed as the leader: the
-//!   task confirms it (ReadIndex: a quorum acknowledges it, and the replica has applied what was
-//!   committed before) for every batch of syncs and every [`CONFIRM_EVERY`]. A confirmation older
-//!   than [`CONFIRMED_FOR`], a failed one, or a replica that knows of another leader makes
-//!   [`NodeIndex::view`] unavailable and heartbeats read the store: a stream ends the next time
-//!   it looks, and a failed confirmation wakes every stream to look.
-//! - [`NodeIndex::sync`] answers after a confirmation started after it was called and once the
-//!   index holds what the watch had queued by then: every write this replica answered before
-//!   the call is in it (the store queues a change for its watchers before it answers its writer,
-//!   and the confirmation waits until what was committed is applied). A stream's first set and
-//!   a heartbeat answered from the index see those writes.
+//!   task confirms it ([`Store::confirm_leader_within`]: ReadIndex, a quorum acknowledges it within
+//!   [`CONFIRM_QUORUM`], and the replica applies what was committed before within
+//!   [`CONFIRM_APPLY`]) for every batch of syncs and every [`CONFIRM_EVERY`]. It serves while the
+//!   last confirmation is younger than [`CONFIRMED_FOR`]. A confirmation that is only late (no
+//!   quorum answer, a slow apply) changes nothing at once: once the last success is older than
+//!   [`CONFIRMED_FOR`], streams are sent nothing and heartbeats read the store, and once it is
+//!   older than [`CONFIRM_GRACE`] streams end. A definite answer (another leader, or the replica
+//!   knows of one; Raft stopped) ends them at once. Every change of what it may do wakes every
+//!   stream.
 //!
 //! The sets it builds equal those of the full read kept as its tests' oracle
 //! (`node_index::oracle`, today's code), which its property test checks over generated store
@@ -50,7 +54,7 @@ use torngat_api::node::Node;
 use torngat_api::settings::ImageSettings;
 use torngat_api::storage::{StoragePool, Volume, VolumePhase, VolumeType};
 use torngat_api::{Name, Object, Scope};
-use torngat_store::{Event, Key, KeyError, Prefix, Store, StoreError, Versioned};
+use torngat_store::{Event, Key, KeyError, Prefix, Store, StoreError, Unconfirmed, Versioned};
 use uuid::Uuid;
 
 use crate::storage::AssignedStorage;
@@ -351,8 +355,9 @@ impl World {
     /// (see [`World::noted`]), so that a rebuild logs nothing new.
     fn build(layout: &Layout, rows: Vec<(Key, Versioned)>, logged: HashMap<Key, u64>) -> Self {
         let mut w = Self::default();
-        // Each raw value is dropped once its row is made (instances keep only what their node
-        // gets, without SSH keys and user data).
+        // Each raw value is dropped once its row is made. Pool, volume and image rows keep a copy
+        // of their stored value (it is what their node gets); instance rows keep only what their
+        // node gets, without SSH keys and user data.
         for (k, v) in rows {
             // Logged before at this revision: not again. Keys gone since are forgotten.
             if let Some(r) = logged.get(&k) {
@@ -877,11 +882,37 @@ const HEARTBEAT_SYNC: Duration = Duration::from_secs(2);
 /// How often the task confirms, while it serves, that this replica is the leader.
 const CONFIRM_EVERY: Duration = Duration::from_secs(1);
 
-/// How long one confirmation may take: a leader cut off from its quorum may wait for it forever.
-const CONFIRM_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long a quorum may take to acknowledge this replica as the leader. Past it the answer is
+/// late, not negative: a leader cut off from its quorum, or an overloaded one, is never told.
+/// About the election timeout (600 to 1200 ms): a healthy quorum answers in milliseconds.
+const CONFIRM_QUORUM: Duration = Duration::from_secs(1);
 
-/// A confirmation older than this is not taken: streams end, heartbeats ask the store.
+/// How long this replica may take to apply what was committed before a confirmation (a slow
+/// disk or a large batch): also late, not negative.
+const CONFIRM_APPLY: Duration = Duration::from_secs(2);
+
+/// A confirmation younger than this lets the index serve.
 const CONFIRMED_FOR: Duration = Duration::from_secs(3);
+
+/// Without a confirmation for this long, but no definite answer either, streams end. Until then
+/// they are sent nothing: a store stall of a few seconds does not make every agent reconnect at
+/// once, and a controller that will never be confirmed again (cut off from its quorum, which
+/// elects another leader within about a second) loses its streams after this. Eight times the
+/// longest election timeout.
+const CONFIRM_GRACE: Duration = Duration::from_secs(10);
+
+/// Most changes the index holds between its watch and itself (its own queue, filled while it
+/// reads, builds or confirms; the store's own buffer is 4,096 per watcher). Past it, or past
+/// [`FEED_BYTES`], it is rebuilt. Sixteen times the store's buffer: a minute of a thousand
+/// writes a second.
+const FEED_CHANGES: usize = 65_536;
+
+/// Most bytes of values (and keys) that queue may hold.
+const FEED_BYTES: usize = 256 << 20;
+
+/// Shortest and longest wait before the task is started again after it panicked.
+const RESTART_MIN: Duration = Duration::from_secs(1);
+const RESTART_MAX: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Status {
@@ -891,17 +922,34 @@ enum Status {
     Unavailable,
 }
 
+/// What the index may do for this replica, as leader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lead {
+    /// Confirmed less than [`CONFIRMED_FOR`] ago: it serves.
+    Serving,
+    /// Not confirmed lately, but not known to have lost: it sends nothing, and heartbeats read
+    /// the store.
+    Waiting,
+    /// Known not to lead (another leader, Raft stopped), or unconfirmed past [`CONFIRM_GRACE`]:
+    /// streams end.
+    Lost,
+}
+
 struct State {
     status: Status,
     world: World,
-    /// When this replica was last confirmed as the leader (a quorum acknowledged it), if the
-    /// last try did; taken before the try started.
+    /// When this replica was last confirmed as the leader (a quorum acknowledged it and what was
+    /// committed before was applied); taken before the try started.
     confirmed: Option<Instant>,
+    /// The last confirmation said definitely that it does not lead.
+    lost: bool,
+    /// What the index may do, as streams were last woken to see.
+    announced: Lead,
 }
 
 struct Shared {
     state: RwLock<State>,
-    /// Changed on every change of status or leadership and for changes that may touch every
+    /// Changed on every change of status or of [`Lead`] and for changes that may touch every
     /// node.
     all: watch::Sender<u64>,
     /// Changed for changes that touch one node, for the nodes that have a stream.
@@ -909,6 +957,8 @@ struct Shared {
     sync: mpsc::Sender<oneshot::Sender<()>>,
     store: Store,
     hooks: Hooks,
+    /// How many times it was built.
+    builds: std::sync::atomic::AtomicU64,
 }
 
 impl Shared {
@@ -929,27 +979,46 @@ impl Shared {
         self.wake_all();
     }
 
-    /// Records a confirmation started at `at`, or (`None`) one that failed; streams are woken
-    /// when it goes from one to the other.
-    fn set_confirmed(&self, at: Option<Instant>) {
-        let was = std::mem::replace(&mut self.write().confirmed, at);
-        if was.is_some() != at.is_some() {
-            if at.is_none() {
-                tracing::warn!(
-                    "this controller is not confirmed as the leader: assignment streams end, heartbeats read the store"
-                );
-            }
-            self.wake_all();
+    fn lead(&self, st: &State) -> Lead {
+        if st.lost || !self.store.believes_leader() {
+            return Lead::Lost;
+        }
+        match st.confirmed.map(|t| t.elapsed()) {
+            Some(age) if age < CONFIRMED_FOR => Lead::Serving,
+            Some(age) if age < CONFIRM_GRACE => Lead::Waiting,
+            _ => Lead::Lost,
         }
     }
 
-    /// Whether the index may answer for this replica now: ready, confirmed as the leader less
-    /// than [`CONFIRMED_FOR`] ago, and not knowing of another leader since.
-    fn serving(&self, st: &State) -> bool {
-        st.status == Status::Ready
-            && st.confirmed.is_some_and(|t| t.elapsed() < CONFIRMED_FOR)
-            && self.store.believes_leader()
-            && !self.hooks.not_leader()
+    /// Records the outcome of a confirmation started at `at`, and wakes every stream when what
+    /// the index may do has changed since they were last woken for it (by this outcome, or by
+    /// the last confirmation growing old).
+    fn confirmed(&self, at: Instant, outcome: Result<(), Unconfirmed>) {
+        let mut st = self.write();
+        match &outcome {
+            Ok(()) => {
+                st.confirmed = Some(at);
+                st.lost = false;
+            }
+            Err(e) if e.is_definite() => st.lost = true,
+            // Late: the last confirmation ages.
+            Err(_) => {}
+        }
+        let after = self.lead(&st);
+        let before = std::mem::replace(&mut st.announced, after);
+        drop(st);
+        if before != after {
+            match (after, outcome) {
+                (Lead::Serving, _) => {
+                    tracing::info!("this controller is confirmed as the leader again")
+                }
+                (_, Err(e)) => {
+                    tracing::warn!(error = %e, lead = ?after, "this controller is not confirmed as the leader: assignment streams wait, then end; heartbeats read the store")
+                }
+                (_, Ok(())) => {}
+            }
+            self.wake_all();
+        }
     }
 
     fn wake(&self, t: Touched) {
@@ -970,8 +1039,8 @@ impl Shared {
     }
 }
 
-/// Ends the index's task when the last handle goes.
-struct Task(tokio::task::AbortHandle);
+/// Aborts a task when dropped.
+struct Task(tokio::task::JoinHandle<()>);
 
 impl Drop for Task {
     fn drop(&mut self) {
@@ -1001,7 +1070,7 @@ impl std::fmt::Debug for NodeIndex {
         let st = self.shared.read();
         f.debug_struct("NodeIndex")
             .field("status", &st.status)
-            .field("confirmed", &st.confirmed)
+            .field("lead", &self.shared.lead(&st))
             .finish_non_exhaustive()
     }
 }
@@ -1042,17 +1111,20 @@ impl NodeIndex {
                 status: Status::Building,
                 world: World::default(),
                 confirmed: None,
+                lost: false,
+                announced: Lead::Lost,
             }),
             all: watch::Sender::new(0),
             nodes: Mutex::default(),
             sync,
             store,
             hooks,
+            builds: Default::default(),
         });
-        let task = tokio::spawn(run(shared.clone(), sync_rx));
+        let task = tokio::spawn(supervise(shared.clone(), sync_rx));
         Self {
             shared,
-            _task: Arc::new(Task(task.abort_handle())),
+            _task: Arc::new(Task(task)),
         }
     }
 
@@ -1083,7 +1155,7 @@ impl NodeIndex {
     /// Waits until the index is ready, this replica is confirmed as the leader by a quorum after
     /// the call, and the index holds every change this replica had committed before that
     /// confirmation (so every write it answered before the call); `false` if it is unavailable
-    /// or not the leader.
+    /// or the confirmation did not succeed (late or negative).
     pub(crate) async fn sync(&self) -> bool {
         let (tx, rx) = oneshot::channel();
         if self.shared.sync.send(tx).await.is_err() {
@@ -1095,11 +1167,10 @@ impl NodeIndex {
     /// What a stream of `node`, whose certificate is `cert`, has now.
     pub(crate) fn view(&self, node: &Name, cert: &[u8]) -> View {
         let st = self.shared.read();
-        match st.status {
-            Status::Building => View::Wait,
-            Status::Unavailable => View::Unavailable,
-            Status::Ready if !self.shared.serving(&st) => View::Unavailable,
-            Status::Ready => match st.world.admits(node, cert) {
+        match (st.status, self.shared.lead(&st)) {
+            (Status::Building, _) | (Status::Ready, Lead::Waiting) => View::Wait,
+            (Status::Unavailable, _) | (Status::Ready, Lead::Lost) => View::Unavailable,
+            (Status::Ready, Lead::Serving) => match st.world.admits(node, cert) {
                 Err(s) => View::Refused(s),
                 Ok(()) => View::Ready(st.world.set_for(node)),
             },
@@ -1122,7 +1193,7 @@ impl NodeIndex {
             return None;
         }
         let st = self.shared.read();
-        if !self.shared.serving(&st) {
+        if st.status != Status::Ready || self.shared.lead(&st) != Lead::Serving {
             return None;
         }
         Some(st.world.admits(node, cert).and_then(|()| {
@@ -1140,6 +1211,12 @@ impl NodeIndex {
         let st = self.shared.read();
         (st.status == Status::Ready).then(|| st.world.set_for(node))
     }
+
+    /// How many times it was built.
+    #[cfg(test)]
+    pub(crate) fn builds(&self) -> u64 {
+        self.shared.builds.load(std::sync::atomic::Ordering::SeqCst)
+    }
 }
 
 /// What the task does next.
@@ -1148,6 +1225,89 @@ enum Next {
     Go,
     Rebuild,
     Stop,
+}
+
+/// What a change holds in the index's queue: its key and value.
+fn held_bytes(e: &Event) -> usize {
+    e.key.as_str().len() + e.value.as_ref().map_or(0, |v| v.len())
+}
+
+/// The index's own queue of changes, filled from its watch by a task of its own, so that the
+/// watch is drained while the index reads, builds or waits for a confirmation. Bounded by
+/// [`FEED_CHANGES`] and [`FEED_BYTES`]: past them it reports a lag, as the watch would.
+struct Feed {
+    rx: mpsc::UnboundedReceiver<Result<Event, StoreError>>,
+    held: Arc<(
+        std::sync::atomic::AtomicUsize,
+        std::sync::atomic::AtomicUsize,
+    )>,
+    _forward: Task,
+}
+
+impl Feed {
+    fn start(mut watch: torngat_store::Watch) -> Self {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (tx, rx) = mpsc::unbounded_channel();
+        let held: Arc<(
+            std::sync::atomic::AtomicUsize,
+            std::sync::atomic::AtomicUsize,
+        )> = Arc::default();
+        let counts = held.clone();
+        let forward = tokio::spawn(async move {
+            loop {
+                let r = watch.next().await;
+                let end = r.is_err();
+                if let Ok(e) = &r {
+                    let size = held_bytes(e);
+                    let changes = counts.0.fetch_add(1, SeqCst) + 1;
+                    let bytes = counts.1.fetch_add(size, SeqCst) + size;
+                    if changes > FEED_CHANGES || bytes > FEED_BYTES {
+                        // Ends the queue: what is in it is taken, then a lag.
+                        return;
+                    }
+                }
+                if tx.send(r).is_err() || end {
+                    return;
+                }
+            }
+        });
+        Self {
+            rx,
+            held,
+            _forward: Task(forward),
+        }
+    }
+
+    fn took(&self, r: &Result<Event, StoreError>) {
+        use std::sync::atomic::Ordering::SeqCst;
+        if let Ok(e) = r {
+            let size = held_bytes(e);
+            self.held.0.fetch_sub(1, SeqCst);
+            self.held.1.fetch_sub(size, SeqCst);
+        }
+    }
+
+    /// The next change if one is queued; a lag once the queue has ended (overflowed).
+    fn try_next(&mut self) -> Option<Result<Event, StoreError>> {
+        match self.rx.try_recv() {
+            Ok(r) => {
+                self.took(&r);
+                Some(r)
+            }
+            Err(mpsc::error::TryRecvError::Empty) => None,
+            Err(mpsc::error::TryRecvError::Disconnected) => Some(Err(StoreError::WatchLagged)),
+        }
+    }
+
+    async fn next(&mut self) -> Result<Event, StoreError> {
+        match self.rx.recv().await {
+            Some(r) => {
+                self.took(&r);
+                r
+            }
+            None => Err(StoreError::WatchLagged),
+        }
+    }
 }
 
 /// Applies a change that the read at `applied` does not hold.
@@ -1165,12 +1325,12 @@ fn apply_event(e: Event, layout: &Layout, applied: u64, shared: &Shared) {
 }
 
 /// Applies the changes already queued.
-fn drain(watch: &mut torngat_store::Watch, layout: &Layout, applied: u64, shared: &Shared) -> Next {
+fn drain(feed: &mut Feed, layout: &Layout, applied: u64, shared: &Shared) -> Next {
     if shared.hooks.lagged() {
         return Next::Rebuild;
     }
     loop {
-        match watch.try_next() {
+        match feed.try_next() {
             None => return Next::Go,
             Some(Ok(e)) => apply_event(e, layout, applied, shared),
             Some(Err(StoreError::Closed)) => return Next::Stop,
@@ -1184,16 +1344,50 @@ fn drain(watch: &mut torngat_store::Watch, layout: &Layout, applied: u64, shared
 
 /// Confirms that this replica is the leader (a quorum acknowledges it) and that it has applied
 /// everything committed before: then what its watch has queued is all there is.
-async fn confirm(shared: &Shared) -> bool {
-    !shared.hooks.not_leader()
-        && matches!(
-            tokio::time::timeout(CONFIRM_TIMEOUT, shared.store.confirm_leader()).await,
-            Ok(Ok(()))
-        )
+async fn confirm(shared: &Shared) -> Result<(), Unconfirmed> {
+    if shared.hooks.not_leader() {
+        return Err(Unconfirmed::NotLeader { leader: None });
+    }
+    if shared.hooks.late() {
+        return Err(Unconfirmed::QuorumLate);
+    }
+    shared
+        .store
+        .confirm_leader_within(CONFIRM_QUORUM, CONFIRM_APPLY)
+        .await
 }
 
-async fn run(shared: Arc<Shared>, mut sync_rx: mpsc::Receiver<oneshot::Sender<()>>) {
+/// Runs the task, and starts it again after it panicked (waiting [`RESTART_MIN`], doubling up to
+/// [`RESTART_MAX`] while it keeps failing within a minute). Meanwhile the index is unavailable:
+/// streams end, heartbeats read the store. A task that ends without a panic (its store closed)
+/// is not started again.
+async fn supervise(shared: Arc<Shared>, sync_rx: mpsc::Receiver<oneshot::Sender<()>>) {
+    let sync_rx = Arc::new(tokio::sync::Mutex::new(sync_rx));
+    let mut wait = RESTART_MIN;
+    loop {
+        let started = Instant::now();
+        let mut task = Task(tokio::spawn(run(shared.clone(), sync_rx.clone())));
+        match (&mut task.0).await {
+            Ok(()) => return,
+            Err(e) if e.is_cancelled() => return,
+            Err(e) => {
+                if started.elapsed() > Duration::from_secs(60) {
+                    wait = RESTART_MIN;
+                }
+                tracing::error!(error = %e, restart_in = ?wait, "the node index task panicked: assignment streams end, heartbeats read the store until it is started again");
+            }
+        }
+        tokio::time::sleep(wait).await;
+        wait = (wait * 2).min(RESTART_MAX);
+    }
+}
+
+async fn run(
+    shared: Arc<Shared>,
+    sync_rx: Arc<tokio::sync::Mutex<mpsc::Receiver<oneshot::Sender<()>>>>,
+) {
     let _gone = Gone(shared.clone());
+    let mut sync_rx = sync_rx.lock_owned().await;
     let layout = match Layout::new() {
         Ok(l) => l,
         Err(e) => {
@@ -1204,10 +1398,16 @@ async fn run(shared: Arc<Shared>, mut sync_rx: mpsc::Receiver<oneshot::Sender<()
     let prefixes = layout.all();
     // Syncs that came while it was being built: answered once it is ready.
     let mut waiting: Vec<oneshot::Sender<()>> = Vec::new();
+    // Rebuilds in a row that never reached ready: logged when they repeat.
+    let mut failed_builds = 0u32;
     loop {
         shared.set_status(Status::Building);
-        // Opened before the read: nothing written after the read is missed.
-        let mut watch = shared.store.watch_any(prefixes.clone());
+        shared
+            .builds
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // Opened before the read, and drained from then on: nothing written after the read is
+        // missed, and the store's buffer does not run over while the index reads and builds.
+        let mut feed = Feed::start(shared.store.watch_any(prefixes.clone()));
         shared.hooks.at(Point::Subscribed).await;
         let read_at = Instant::now();
         let (rows, applied) = match shared.store.read_prefixes(&prefixes).await {
@@ -1235,13 +1435,27 @@ async fn run(shared: Arc<Shared>, mut sync_rx: mpsc::Receiver<oneshot::Sender<()
             }
         }
         shared.hooks.at(Point::Read).await;
-        match drain(&mut watch, &layout, applied, &shared) {
-            Next::Go => {}
-            Next::Rebuild => continue,
+        match drain(&mut feed, &layout, applied, &shared) {
+            Next::Go => failed_builds = 0,
+            Next::Rebuild => {
+                failed_builds += 1;
+                if failed_builds == 3 {
+                    tracing::warn!(
+                        failed_builds,
+                        "the node index keeps lagging behind the store while it is built"
+                    );
+                } else if failed_builds >= 8 && failed_builds.is_power_of_two() {
+                    tracing::error!(
+                        failed_builds,
+                        "the node index cannot catch up with the store: assignment streams wait"
+                    );
+                }
+                continue;
+            }
             Next::Stop => return,
         }
         // The read was linearizable: a confirmation as of its start.
-        shared.set_confirmed(Some(read_at));
+        shared.confirmed(read_at, Ok(()));
         shared.set_status(Status::Ready);
         for w in waiting.drain(..) {
             let _ = w.send(());
@@ -1260,23 +1474,24 @@ async fn run(shared: Arc<Shared>, mut sync_rx: mpsc::Receiver<oneshot::Sender<()
                         batch.push(w);
                     }
                     let at = Instant::now();
-                    if !confirm(&shared).await {
+                    let outcome = confirm(&shared).await;
+                    let ok = outcome.is_ok();
+                    shared.confirmed(at, outcome);
+                    if !ok {
                         // Refused: their callers ask the store, or end.
-                        shared.set_confirmed(None);
                         continue;
                     }
-                    shared.set_confirmed(Some(at));
-                    match drain(&mut watch, &layout, applied, &shared) {
+                    match drain(&mut feed, &layout, applied, &shared) {
                         Next::Go => batch.into_iter().for_each(|w| { let _ = w.send(()); }),
                         next => { waiting.extend(batch); break next; }
                     }
                 }
                 _ = tick.tick() => {
                     let at = Instant::now();
-                    let ok = confirm(&shared).await;
-                    shared.set_confirmed(ok.then_some(at));
+                    let outcome = confirm(&shared).await;
+                    shared.confirmed(at, outcome);
                 }
-                e = watch.next() => match e {
+                e = feed.next() => match e {
                     Ok(e) => apply_event(e, &layout, applied, &shared),
                     Err(StoreError::Closed) => break Next::Stop,
                     Err(e) => {
@@ -1284,8 +1499,11 @@ async fn run(shared: Arc<Shared>, mut sync_rx: mpsc::Receiver<oneshot::Sender<()
                         break Next::Rebuild;
                     }
                 },
-                () = shared.hooks.woken() => if shared.hooks.lagged() {
-                    break Next::Rebuild;
+                () = shared.hooks.woken() => {
+                    shared.hooks.crash();
+                    if shared.hooks.lagged() {
+                        break Next::Rebuild;
+                    }
                 },
             }
         };
@@ -1318,12 +1536,27 @@ pub(crate) struct Faults {
     pub deaf: std::sync::atomic::AtomicBool,
     /// Makes the task behave as if its watch lagged, at the next change it takes (or sync).
     pub lagged: std::sync::atomic::AtomicBool,
-    /// Wakes the task to see `lagged`.
+    /// Wakes the task to see `lagged` or `crash`.
     pub wake: tokio::sync::Notify,
     /// Told at each [`Point`]; the task goes on once answered.
     pub pause: Mutex<Option<Pause>>,
-    /// Makes the index take this replica for one that is not the leader: its confirmations fail.
+    /// Its confirmations say definitely that this replica is not the leader.
     pub not_leader: std::sync::atomic::AtomicBool,
+    /// Its confirmations come too late (no answer, as from a quorum that is cut off).
+    pub late: std::sync::atomic::AtomicBool,
+    /// Makes the task panic once, when woken.
+    pub crash: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(test)]
+impl Faults {
+    /// The panic of [`Faults::crash`].
+    #[allow(clippy::panic)]
+    fn crash_now(&self) {
+        if self.crash.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            panic!("the node index task panics, as a test asked");
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -1370,6 +1603,21 @@ impl Hooks {
             return f.not_leader.load(std::sync::atomic::Ordering::SeqCst);
         }
         false
+    }
+
+    fn late(&self) -> bool {
+        #[cfg(test)]
+        if let Some(f) = &self.0 {
+            return f.late.load(std::sync::atomic::Ordering::SeqCst);
+        }
+        false
+    }
+
+    fn crash(&self) {
+        #[cfg(test)]
+        if let Some(f) = &self.0 {
+            f.crash_now();
+        }
     }
 
     async fn woken(&self) {

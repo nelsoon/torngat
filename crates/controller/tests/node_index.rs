@@ -141,7 +141,8 @@ async fn unchanged_reports_write_nothing() {
     e.store.shutdown().await.unwrap();
 }
 
-/// A heartbeat reads nothing from the store; refusals are as before.
+/// A heartbeat reads no key from the store (it shares a leadership confirmation, which reads
+/// none); refusals are as before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_heartbeat_reads_nothing_from_the_store() {
     let e = env_with(Vec::new(), false, false).await;

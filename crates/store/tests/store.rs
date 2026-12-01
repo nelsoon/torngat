@@ -761,3 +761,41 @@ async fn confirm_leader_only_on_the_leader() {
         s.shutdown().await.unwrap();
     }
 }
+/// `confirm_leader_within` confirms a leader that a quorum acknowledges, refuses a follower
+/// definitely, and does not confirm a leader cut off from its quorum (a real partition): it
+/// answers late, or not the leader, within its bounds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cut_off_leader_is_not_confirmed() {
+    let net = TestNet::default();
+    let dirs: Vec<TempDir> = (0..3).map(|_| TempDir::new().unwrap()).collect();
+    let mut stores = Vec::new();
+    for (i, d) in dirs.iter().enumerate() {
+        stores.push(open(&net, d.path(), i as NodeId + 1).await);
+    }
+    stores[0].initialize(members(&[1, 2, 3])).await.unwrap();
+    let leader_id = wait_leader(&stores.iter().collect::<Vec<_>>(), None).await;
+    let leader = stores.iter().find(|s| s.id() == leader_id).unwrap();
+    let second = Duration::from_secs(1);
+    assert_eq!(leader.confirm_leader_within(second, second).await, Ok(()));
+    for s in stores.iter().filter(|s| s.id() != leader_id) {
+        let r = s.confirm_leader_within(second, second).await;
+        assert!(
+            matches!(&r, Err(e) if e.is_definite()),
+            "follower {}: {r:?}",
+            s.id()
+        );
+    }
+    net.isolate(leader_id);
+    let started = Instant::now();
+    let r = leader.confirm_leader_within(second, second).await;
+    eprintln!("cut-off leader: {r:?} after {:?}", started.elapsed());
+    assert!(r.is_err(), "a cut-off leader is not confirmed");
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "within its bounds"
+    );
+    net.heal();
+    for s in &stores {
+        s.shutdown().await.unwrap();
+    }
+}

@@ -46,7 +46,8 @@ Improvement Proposals ([AIP](https://google.aip.dev)). Mutations that take time 
   its store, read in full at start and again whenever the watch lagged or a snapshot was
   installed. A change wakes only the streams of the nodes it touches, and a set is sent only
   when it differs. The index answers only while its controller is confirmed as the Raft leader.
-  Heartbeats are answered from the same index, and reports that change nothing
+  Heartbeats are answered from the same index (no key read; one leadership confirmation serves
+  the heartbeats queued together), and reports that change nothing
   (`Register`, `ReportInstance`) write nothing, so a reconnecting agent costs no Raft writes.
 - Storage, network and device drivers talk to the agent over versioned gRPC contracts, so drivers
   can live outside this repository.
