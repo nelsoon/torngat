@@ -137,6 +137,10 @@ pub enum HostUpdate {
     /// lowercase token (`not_marked_good`: the trial boot did not mark the new version good,
     /// whatever the cause).
     Failed { version: String, reason: String },
+    /// The node could not tell: what it read contradicted itself, or it could not read how this
+    /// boot went. `reason` is a short lowercase token (`boot_unreadable`, `update_inconsistent`,
+    /// `slots_inconsistent`); what it could read is still reported.
+    Unknown { reason: String },
 }
 
 /// A node's certificate, as node status shows it.
@@ -347,7 +351,8 @@ impl HostStatus {
         if !self.versions().all(version_text) {
             return Err(InventoryError::BadHostVersion);
         }
-        if let HostUpdate::Failed { reason, .. } = &self.last_update
+        if let HostUpdate::Failed { reason, .. } | HostUpdate::Unknown { reason } =
+            &self.last_update
             && !reason_text(reason)
         {
             return Err(InventoryError::BadHostReason);
@@ -400,7 +405,7 @@ impl HostUpdate {
     /// The version this update is of, if any.
     pub fn version(&self) -> Option<&str> {
         match self {
-            Self::None => None,
+            Self::None | Self::Unknown { .. } => None,
             Self::Trial { version }
             | Self::Confirmed { version }
             | Self::Failed { version, .. } => Some(version),
@@ -867,6 +872,47 @@ mod tests {
                 }
             }),
             Ok(())
+        );
+    }
+
+    #[test]
+    fn host_status_unknown_carries_a_reason_token() {
+        let unknown = |reason: &str| {
+            let mut h = host();
+            h.last_update = HostUpdate::Unknown {
+                reason: reason.into(),
+            };
+            h
+        };
+        assert_eq!(with_host(unknown("boot_unreadable")), Ok(()));
+        assert_eq!(
+            serde_json::to_value(unknown("boot_unreadable").last_update).ok(),
+            Some(serde_json::json!({"state": "unknown", "reason": "boot_unreadable"}))
+        );
+        for bad in [
+            "",
+            "Boot",
+            "x\n",
+            "x\u{1b}[2J",
+            &"x".repeat(MAX_REASON_LEN + 1),
+        ] {
+            assert_eq!(
+                with_host(unknown(bad)),
+                Err(InventoryError::BadHostReason),
+                "{bad:?}"
+            );
+        }
+        // With no versions and no slots at all (a node that could read nothing but this).
+        let h = HostStatus {
+            last_update: HostUpdate::Unknown {
+                reason: "boot_unreadable".into(),
+            },
+            ..Default::default()
+        };
+        assert_eq!(with_host(h), Ok(()));
+        assert!(
+            serde_json::from_str::<HostUpdate>(r#"{"state": "unknown"}"#).is_err(),
+            "a reason is required"
         );
     }
 
