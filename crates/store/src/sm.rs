@@ -24,6 +24,7 @@ use serde::de::DeserializeOwned;
 use tokio::sync::{broadcast, oneshot};
 
 use crate::key::{Key, Prefix};
+use crate::snapshot;
 use crate::types::{Command, Precondition, Response, TypeConfig, Versioned};
 
 const LAST_APPLIED_LOG: &str = "last_applied_log";
@@ -181,6 +182,16 @@ impl StateMachine {
         let _ = self.events.send(Signal::Closed);
     }
 
+    /// `key` and the index of the last entry applied, from one view of the local state.
+    pub(crate) fn get_applied(&self, key: &Key) -> io::Result<(Option<Versioned>, Option<u64>)> {
+        let view = self.db.snapshot();
+        let applied: Option<LogIdOf<TypeConfig>> = read(&view, &self.meta, LAST_APPLIED_LOG)?;
+        Ok((
+            read(&view, &self.data, key.as_str())?,
+            applied.map(|l| l.index()),
+        ))
+    }
+
     fn read_applied<R: Readable>(&self, view: &R) -> io::Result<SnapshotMetaOf<TypeConfig>> {
         Ok(SnapshotMetaOf::<TypeConfig> {
             last_log_id: read(view, &self.meta, LAST_APPLIED_LOG)?,
@@ -196,7 +207,7 @@ impl StateMachine {
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
             kvs.insert(k, deserialize(&v)?);
         }
-        serialize(&kvs)
+        snapshot::encode(&kvs)
     }
 
     fn save_built_snapshot(
@@ -220,7 +231,7 @@ impl StateMachine {
     }
 
     fn install(&self, meta: &SnapshotMetaOf<TypeConfig>, data: Vec<u8>) -> io::Result<()> {
-        let kvs: BTreeMap<String, Versioned> = deserialize(&data)?;
+        let kvs = snapshot::decode(&data)?;
         // Snapshot data comes from another voter; still refuse keys that would not validate.
         for k in kvs.keys() {
             Key::try_from(k.clone()).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -407,6 +418,14 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
             .get(&self.snapshot, SNAPSHOT_DATA)
             .map_err(io::Error::other)?
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "snapshot data missing"))?;
+        // The state machine holds everything a snapshot does: one this release cannot send (made
+        // before snapshot format versions, or by a later release) is not served, and openraft
+        // builds a new one from the state machine when it needs one (at start-up already if the
+        // log was purged past it).
+        if let Err(e) = snapshot::body(&data) {
+            tracing::warn!(error = %e, "stored snapshot not used; it is built again");
+            return Ok(None);
+        }
         Ok(Some(SnapshotOf::<TypeConfig, Self::SnapshotData> {
             meta,
             snapshot: Cursor::new(data.to_vec()),
@@ -477,4 +496,63 @@ fn serialize<T: Serialize>(v: &T) -> io::Result<Vec<u8>> {
 
 fn deserialize<T: DeserializeOwned>(b: &[u8]) -> io::Result<T> {
     rmp_serde::from_slice(b).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    fn put_stored_snapshot(sm: &StateMachine, data: &[u8]) {
+        let mut batch = sm.db.batch().durability(Some(PersistMode::SyncAll));
+        batch.insert(
+            &sm.snapshot,
+            SNAPSHOT_META,
+            serialize(&SnapshotMetaOf::<TypeConfig>::default()).unwrap(),
+        );
+        batch.insert(&sm.snapshot, SNAPSHOT_DATA, data);
+        batch.commit().unwrap();
+    }
+
+    fn one_key() -> BTreeMap<String, Versioned> {
+        BTreeMap::from([(
+            "compute/orgs/acme".to_owned(),
+            Versioned {
+                revision: 3,
+                value: b"v".to_vec(),
+            },
+        )])
+    }
+
+    /// A snapshot stored by a release before format versions is not served (openraft builds a
+    /// new one), and one received in that format is not installed.
+    #[tokio::test]
+    async fn unversioned_snapshots_are_neither_served_nor_installed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sm = StateMachine::open(dir.path()).unwrap();
+        let old = rmp_serde::to_vec_named(&one_key()).unwrap();
+
+        put_stored_snapshot(&sm, &old);
+        assert!(sm.get_current_snapshot().await.unwrap().is_none());
+        let mut later = snapshot::encode(&one_key()).unwrap();
+        later[snapshot::MAGIC.len()] = snapshot::VERSION + 1;
+        put_stored_snapshot(&sm, &later);
+        assert!(sm.get_current_snapshot().await.unwrap().is_none());
+        let current = snapshot::encode(&one_key()).unwrap();
+        put_stored_snapshot(&sm, &current);
+        let got = sm.get_current_snapshot().await.unwrap().unwrap();
+        assert_eq!(got.snapshot.into_inner(), current);
+
+        let meta = SnapshotMetaOf::<TypeConfig>::default();
+        let e = sm
+            .install_snapshot(&meta, Cursor::new(old))
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("no format version"), "{e}");
+        assert!(sm.dump().unwrap().is_empty());
+        sm.install_snapshot(&meta, Cursor::new(current))
+            .await
+            .unwrap();
+        assert_eq!(sm.dump().unwrap().len(), 1);
+    }
 }

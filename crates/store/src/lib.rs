@@ -8,9 +8,11 @@
 
 #![forbid(unsafe_code)]
 
+pub mod cluster;
 pub mod key;
 pub mod nonet;
 pub mod sm;
+pub mod snapshot;
 #[cfg(feature = "test-util")]
 pub mod testnet;
 pub mod types;
@@ -25,6 +27,7 @@ use openraft::{Config, RaftNetworkFactory, ReadPolicy};
 use openraft_log_wal::WalLogStore;
 use tokio::sync::{broadcast, oneshot};
 
+pub use cluster::ClusterUid;
 pub use key::{Key, KeyError, Prefix};
 pub use sm::Event;
 pub use types::{
@@ -58,13 +61,38 @@ impl<E: std::fmt::Display> From<RaftError<TypeConfig, E>> for StoreError {
     }
 }
 
-/// Raft timing defaults. Election timeouts are conservative because the state machine fsyncs.
+/// Most log entries in one append sent to a follower: with values of at most [`MAX_VALUE_LEN`]
+/// (1 MiB), an append carries at most about 16 MiB of values (openraft 0.10 has no limit in
+/// bytes: its upgrade guide says to limit the payload with this setting, and its log reader may
+/// return fewer entries than asked, `RaftLogReader::limited_get_log_entries`). openraft's default,
+/// 300, would allow 300 MiB in one message. The peer transport's message limit must take this
+/// bound plus framing.
+const MAX_PAYLOAD_ENTRIES: u64 = 16;
+
+/// How long a snapshot transfer to a follower may wait, in milliseconds. openraft 0.10.1 uses it
+/// only as the `RPCOption` of `full_snapshot` (`replication/snapshot_transmitter.rs`), whose
+/// documentation (`network/rpc_option.rs`) says a streaming transport applies its `soft_ttl` (3/4
+/// of this) to setup and idle time, not to the whole stream. openraft's default, 200 ms, is shorter
+/// than a TLS handshake signed by a TPM (about 100 ms per signature) plus writing out a snapshot.
+const INSTALL_SNAPSHOT_TIMEOUT_MS: u64 = 10_000;
+
+/// Raft settings of every replica. Election timeouts are conservative because the state machine
+/// fsyncs.
+///
+/// Pre-vote is on: a node whose election timer fires first asks whether it would win before it
+/// raises its term, so a node that was cut off, or removed, cannot disrupt a healthy leader when
+/// it comes back (openraft `Config::enable_pre_vote`; `None`, its default, means off). A single
+/// voter skips it (openraft `Engine::elect_if_due`), so a one-controller cluster elects itself as
+/// before.
 pub fn default_config() -> Config {
     Config {
         cluster_name: "torngat".into(),
         heartbeat_interval: 150,
         election_timeout_min: 600,
         election_timeout_max: 1200,
+        install_snapshot_timeout: INSTALL_SNAPSHOT_TIMEOUT_MS,
+        max_payload_entries: MAX_PAYLOAD_ENTRIES,
+        enable_pre_vote: Some(true),
         ..Default::default()
     }
 }
@@ -269,6 +297,25 @@ impl Store {
         Watch { rx, prefix }
     }
 
+    /// **Not linearizable.** `key` as *this replica* has applied it, without asking the leader.
+    ///
+    /// For one use only: authorizing Raft RPCs from peers (the peer transport), which must not
+    /// wait for Raft and runs on followers, where [`Store::get`] fails. Never to answer the API, an
+    /// agent, or anything that decides from the value as if it were current: use [`Store::get`].
+    /// A test fails if it is called anywhere else.
+    ///
+    /// What it can return: the value after every entry this replica applied up to
+    /// [`LocalRead::applied_index`], and after none later. That can be behind the cluster by any
+    /// amount (a lagging or cut-off replica, or one that is no longer a member); it is never ahead
+    /// of what the cluster committed, and on a running replica it never goes back.
+    pub fn local_get(&self, key: &Key) -> Result<LocalRead, StoreError> {
+        let (value, applied_index) = self.sm()?.get_applied(key)?;
+        Ok(LocalRead {
+            value,
+            applied_index,
+        })
+    }
+
     /// Every key in this replica's state machine, without a linearizable read: whatever this
     /// replica has applied so far. For simulation checkers; not part of the production API.
     #[cfg(feature = "test-util")]
@@ -333,6 +380,26 @@ impl Store {
     }
 }
 
+/// What [`Store::local_get`] read: possibly stale, see there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalRead {
+    value: Option<Versioned>,
+    applied_index: Option<u64>,
+}
+
+impl LocalRead {
+    /// The value, as of [`LocalRead::applied_index`]: possibly stale.
+    pub fn into_stale_value(self) -> Option<Versioned> {
+        self.value
+    }
+
+    /// Index of the last log entry this replica had applied when it read (`None` before the
+    /// first). The value reflects every write up to it and none after.
+    pub fn applied_index(&self) -> Option<u64> {
+        self.applied_index
+    }
+}
+
 /// A stream of changes under a prefix.
 #[derive(Debug)]
 pub struct Watch {
@@ -357,5 +424,38 @@ impl Watch {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    /// Pins each setting and its reason (see their documentation).
+    #[test]
+    fn raft_settings() {
+        let c = default_config().validate().unwrap();
+        assert_eq!(c.heartbeat_interval, 150);
+        assert_eq!(
+            (c.election_timeout_min, c.election_timeout_max),
+            (600, 1200)
+        );
+        assert_eq!(c.install_snapshot_timeout, 10_000);
+        assert_eq!(c.max_payload_entries, 16);
+        assert_eq!(c.enable_pre_vote, Some(true));
+        // The bound an append can reach, which the peer transport's message limit must take.
+        let max_entry = MAX_VALUE_LEN + key::MAX_KEY_LEN;
+        assert!(c.max_payload_entries as usize * max_entry <= 17 * 1024 * 1024);
+        // openraft's defaults, which these replace, are still what the comments say.
+        let d = Config::default();
+        assert_eq!(
+            (
+                d.install_snapshot_timeout,
+                d.max_payload_entries,
+                d.enable_pre_vote
+            ),
+            (200, 300, None)
+        );
     }
 }

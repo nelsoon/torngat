@@ -20,7 +20,7 @@
 //!                     (vendor CAs trusted for TPM endorsement certificates) — controller only
 //! keys/               platform.key, which every volume depends on — controller only
 //! admin-token         bootstrap admin token for the API — controller only
-//! store/              replicated store — controller only
+//! store/              replicated store, and its cluster uid (`cluster`) — controller only
 //! instances/          workload runtime state
 //! ```
 
@@ -315,16 +315,33 @@ pub(crate) fn replace_private(path: &Path, data: &[u8]) -> Res<()> {
         .map_err(|e| format!("{}: {e}", path.display()).into())
 }
 
+/// Opens this controller's store, the only voter of its cluster, and makes it a new cluster the
+/// first time. The cluster uid file is checked before anything else, and made before the store
+/// is initialized, so that an initialized store always has one.
 async fn open_store(data: &Path) -> Res<torngat_store::Store> {
-    private_dir(&data.join("store"))?;
+    use torngat_store::ClusterUid;
+    let dir = data.join("store");
+    private_dir(&dir)?;
+    let in_dir =
+        |e: std::io::Error| format!("{}: {e}", dir.join(torngat_store::cluster::FILE).display());
+    let uid = ClusterUid::read(&dir).map_err(in_dir)?;
     let store = torngat_store::Store::open(
-        data.join("store"),
+        &dir,
         1,
         torngat_store::default_config(),
         torngat_store::nonet::NoNetwork,
     )
     .await?;
-    if !store.raft().is_initialized().await? {
+    let initialized = store.raft().is_initialized().await?;
+    if uid.is_none() {
+        // A new cluster; or a store made before cluster uids, which is a cluster of its own.
+        let uid = ClusterUid::from_bytes(torngat_pki::random()?);
+        uid.create(&dir).map_err(in_dir)?;
+        if initialized {
+            tracing::info!(cluster = %uid, "the store had no cluster uid; it was given one");
+        }
+    }
+    if !initialized {
         store
             .initialize(BTreeMap::from([(1, torngat_store::Node::default())]))
             .await?;
@@ -1077,6 +1094,59 @@ mod tests {
         assert_eq!(with_port("[fd00::1]:7443", 7444).unwrap(), "[fd00::1]:7444");
         assert!(with_port("10.0.0.1", 7444).is_err());
         assert!(with_port(":7443", 7444).is_err());
+    }
+
+    /// The cluster uid is made once with the cluster and kept; a store made before cluster uids
+    /// gets one and keeps working; a malformed uid file stops the store from opening.
+    #[tokio::test]
+    async fn the_store_has_a_cluster_uid_from_its_first_opening() {
+        use torngat_store::{ClusterUid, Key, Precondition};
+        let data = tempfile::tempdir().unwrap();
+        let dir = data.path().join("store");
+        let k = Key::new("compute", ["a"]).unwrap();
+        let s = open_store(data.path()).await.unwrap();
+        s.put(k.clone(), b"1".to_vec(), Precondition::Absent)
+            .await
+            .unwrap();
+        s.shutdown().await.unwrap();
+        let uid = ClusterUid::read(&dir).unwrap().unwrap();
+
+        let s = open_store(data.path()).await.unwrap();
+        s.shutdown().await.unwrap();
+        assert_eq!(ClusterUid::read(&dir).unwrap(), Some(uid));
+
+        // Made before cluster uids: given a new one, data intact.
+        std::fs::remove_file(dir.join(torngat_store::cluster::FILE)).unwrap();
+        let s = open_store(data.path()).await.unwrap();
+        assert_eq!(s.get(&k).await.unwrap().unwrap().value, b"1");
+        s.shutdown().await.unwrap();
+        let adopted = ClusterUid::read(&dir).unwrap().unwrap();
+        assert_ne!(adopted, uid);
+
+        std::fs::write(
+            dir.join(torngat_store::cluster::FILE),
+            "torngat-cluster 1 x\n",
+        )
+        .unwrap();
+        let e = open_store(data.path()).await.unwrap_err().to_string();
+        assert!(
+            e.contains("cluster") && e.contains("not a cluster uid file"),
+            "{e}"
+        );
+    }
+
+    /// A uid already written for a store that was never initialized (a crash in between) is kept.
+    #[tokio::test]
+    async fn a_uid_written_before_initialization_is_kept() {
+        use torngat_store::ClusterUid;
+        let data = tempfile::tempdir().unwrap();
+        let dir = data.path().join("store");
+        private_dir(&dir).unwrap();
+        let uid = ClusterUid::from_bytes([9; 16]);
+        uid.create(&dir).unwrap();
+        let s = open_store(data.path()).await.unwrap();
+        s.shutdown().await.unwrap();
+        assert_eq!(ClusterUid::read(&dir).unwrap(), Some(uid));
     }
 
     #[test]
