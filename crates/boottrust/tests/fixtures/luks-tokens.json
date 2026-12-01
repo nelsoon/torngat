@@ -1,0 +1,79 @@
+{
+ "tokens": {
+  "0": {
+   "type": "systemd-tpm2",
+   "keyslots": [
+    "1"
+   ],
+   "tpm2-pcrs": [
+    7,
+    12,
+    13,
+    15
+   ],
+   "tpm2-pcr-bank": "sha256",
+   "tpm2-primary-alg": "ecc",
+   "tpm2-policy-hash": "8c4284cc0edf662967d01859daf302d6cefa4b20310dbbe0f029be78db53148a",
+   "tpm2_pubkey_pcrs": [
+    11
+   ],
+   "tpm2_pubkey": "LS0tLS1CRUdJTiBQVUJMSUMgS0VZLS0tLS0KTUlJQklqQU5CZ2txaGtpRzl3MEJBUUVGQUFPQ0FROEFNSUlCQ2dLQ0FRRUFwYkFaVDR2UXNtdk84SDJnN3YvZAo4UVJXZFBtNVNiaW1tUjVNYnNxMGorWDhLb0tKN3B4NnhGY3R6aGxRb1QreFIvYWhXUGFtZ0hHUzg5aDN4WDRWClVNbDNTN01udU0rK0JEOGMxdkt1eHZsL2wzNE5BWjBGWXlLWWNMNEN6Sko4RHNTYWV4VlNHd2lYZzBnT3BhS1YKYzNhQ0c5ZVFqcytqSUp4a0oyNzNQM1hMcVhBbXVEbzhPLzNQTjNaSitSVmRNclByWnkrUjlqWCs2ZTRQSTAvSQoyVUlibVZ2OFJMckF0dCtUVytGUUJWR29PYWdvSmN5Ukd1cE4rSlprVUJLZ1VRL3lnR1M5VWpic0ljYjF1MnpVCjIzZUJncEtCTVBhMkZvMmRxR3dDUFpFczlPNGVBZlhCbUdNVzZsWFV1UkZ5akIvbCtRckJveC9Dazl2bWkwdGEKdlFJREFRQUIKLS0tLS1FTkQgUFVCTElDIEtFWS0tLS0tCg=="
+  },
+  "1": {
+   "type": "systemd-tpm2",
+   "keyslots": [
+    "2"
+   ],
+   "tpm2-pcrs": [
+    7,
+    12,
+    13,
+    15
+   ],
+   "tpm2-pcr-bank": "sha256",
+   "tpm2-primary-alg": "ecc",
+   "tpm2-policy-hash": "34726080e203b0c29e3adf65a5373aa5e674dc674e9ba63ab2c9d84b1bdd74ab",
+   "tpm2_pubkey_pcrs": [
+    11
+   ],
+   "tpm2_pubkey": "LS0tLS1CRUdJTiBQVUJMSUMgS0VZLS0tLS0KTUlJQklqQU5CZ2txaGtpRzl3MEJBUUVGQUFPQ0FROEFNSUlCQ2dLQ0FRRUF5blVwcytVUS9zbzllaGRlbFFxQgpMbGNRZzc1NEhxWVJtZEhpU2kwK2RGQVR4blBaN0ZMSUt0cE10YjZUa21oOWU0NXdRbVIvYlY4T0lxUHlFbTMvCk5wRlQ3UUtWWXlBUXMrSC83MEx3MEJDZTJ4NHZrTGtINGl2TEYrYWF6YTB0Skg5SkFPRlV6MEhRSjdmMkU0Y28KYnZRclRBTUFtanppU0l3MU5lY0tLV2dVSHNsaUVOTEFmK21ieFdSV2tlU1hWTFJnSXU2elhFWm8yaUVaSzFvbgpRWG1CUE5ZcGdxOXpOUVdYZWpaQkpBWFFUUkVhejFnaGlGUEI5N01KMStHbWJYOHFlakU5MVZDZC9XU211d1BGClNGN25HWTFYTURFeTlZSkcxWVNMalZ1eFBmMXFlZEpOZFlQNTM0cDlyTXA0cktmRmZQUk9kemlWRFJ5L2JpbEEKdVFJREFRQUIKLS0tLS1FTkQgUFVCTElDIEtFWS0tLS0tCg=="
+  },
+  "2": {
+   "type": "systemd-tpm2",
+   "keyslots": [
+    "3"
+   ],
+   "tpm2-pcrs": [
+    7,
+    12,
+    13,
+    15
+   ],
+   "tpm2-pcr-bank": "sha256",
+   "tpm2-primary-alg": "ecc",
+   "tpm2-policy-hash": "5fce2deab9da699809e11abbbd4f95fa718aabcbb6e091786d080b4ac4c54a76",
+   "tpm2_pubkey_pcrs": [
+    11
+   ],
+   "tpm2_pubkey": "LS0tLS1CRUdJTiBQVUJMSUMgS0VZLS0tLS0KTUlJQklqQU5CZ2txaGtpRzl3MEJBUUVGQUFPQ0FROEFNSUlCQ2dLQ0FRRUFwYkFaVDR2UXNtdk84SDJnN3YvZAo4UVJXZFBtNVNiaW1tUjVNYnNxMGorWDhLb0tKN3B4NnhGY3R6aGxRb1QreFIvYWhXUGFtZ0hHUzg5aDN4WDRWClVNbDNTN01udU0rK0JEOGMxdkt1eHZsL2wzNE5BWjBGWXlLWWNMNEN6Sko4RHNTYWV4VlNHd2lYZzBnT3BhS1YKYzNhQ0c5ZVFqcytqSUp4a0oyNzNQM1hMcVhBbXVEbzhPLzNQTjNaSitSVmRNclByWnkrUjlqWCs2ZTRQSTAvSQoyVUlibVZ2OFJMckF0dCtUVytGUUJWR29PYWdvSmN5Ukd1cE4rSlprVUJLZ1VRL3lnR1M5VWpic0ljYjF1MnpVCjIzZUJncEtCTVBhMkZvMmRxR3dDUFpFczlPNGVBZlhCbUdNVzZsWFV1UkZ5akIvbCtRckJveC9Dazl2bWkwdGEKdlFJREFRQUIKLS0tLS1FTkQgUFVCTElDIEtFWS0tLS0tCg=="
+  },
+  "3": {
+   "type": "systemd-tpm2",
+   "keyslots": [
+    "4"
+   ],
+   "tpm2-pcrs": [
+    7
+   ],
+   "tpm2-pcr-bank": "sha256",
+   "tpm2-primary-alg": "ecc",
+   "tpm2-policy-hash": "90a270671862e3fdcc24c8cb7af915107ff61a37dd41a1b9e237153fb54d4af8"
+  },
+  "4": {
+   "type": "systemd-recovery",
+   "keyslots": [
+    "5"
+   ]
+  }
+ }
+}
