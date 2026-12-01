@@ -1,8 +1,6 @@
 #!/bin/bash
-# Exits 0 if this is a trial boot: the first boot of a new image, which systemd-boot counted; 1 if it
-# is not; 2 if the EFI variables cannot be read (loader-var's 2), so it cannot tell. Used by
-# unlock-root, torngat-trial-generator (in the initrd too: initrd/mkosi.conf) and trial-boot-failed,
-# which take anything but 0 as "not a trial", and by torngatd's host status, which does not.
+# Exits 0 if this is a trial boot: the first boot of a new image, which systemd-boot counted. Used by
+# unlock-root, torngat-trial-generator (in the initrd too: initrd/mkosi.conf) and trial-boot-failed.
 #
 # systemd-boot renames a counted UKI on each boot of it (+1 becomes +0-1, then +0-2 when it is booted
 # again with no tries left) and sets LoaderBootCountPath, for this boot only, to its new name. An
@@ -10,8 +8,11 @@
 # tries left) is a trial. Anything else is a normal boot: a variable that persists (set by someone
 # else), a path that is not a counted UKI, or an entry booted again once its try was used (chosen in
 # the boot menu): that one asks for the recovery key as usual.
-path=$(/usr/lib/torngat/loader-var LoaderBootCountPath)
-case $? in 0) ;; 1) exit 1 ;; *) exit 2 ;; esac
+#
+# With TORNGAT_EFI_STRICT=1 (set only by torngatd, for its host status; loader-var inherits it), it
+# exits 2 when loader-var cannot read the variables: it cannot tell. loader-var exits 2 only then, so
+# without it the exit codes are as they were.
+path=$(/usr/lib/torngat/loader-var LoaderBootCountPath) || exit $(($? == 2 ? 2 : 1))
 [[ $path =~ ^\\EFI\\Linux\\[A-Za-z0-9._~-][A-Za-z0-9._+~-]*\+([0-9]{1,4})(-([0-9]{1,4}))?\.efi$ ]] || exit 1
 left=$((10#${BASH_REMATCH[1]})) used=$((10#${BASH_REMATCH[3]:-0}))
 ((left > 0 || used == 1))
