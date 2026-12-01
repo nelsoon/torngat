@@ -152,10 +152,10 @@ struct RunArgs {
     /// How long the sets may take to match the API at the end of a phase.
     #[arg(long, default_value_t = 60)]
     settle_secs: u64,
-    /// The project must hold instances at the end of every phase: a phase that finds none in
-    /// the API fails (use it when the instances are created before the run starts).
+    /// Every phase after the first must find at least one instance in the API, or it fails;
+    /// with this flag an empty project is accepted.
     #[arg(long)]
-    expect_instances: bool,
+    allow_empty: bool,
     /// Memory each node registers: it fits `memory_mib / instance memory` instances.
     #[arg(long, default_value_t = 640 * 1024)]
     memory_mib: u64,
@@ -416,12 +416,13 @@ async fn run(args: RunArgs) -> Res<()> {
     // Each phase is checked against the API once it has ended, in a task of its own, so that
     // signals keep being handled meanwhile; it is reported once checked.
     let mut checks = tokio::task::JoinSet::new();
+    let first = std::cell::Cell::new(true);
     let end_phase = |next: &str, checks: &mut tokio::task::JoinSet<u64>| {
+        let expect = !args.allow_empty && !first.replace(false);
         let ended = stats.rotate(next);
         let (api, views, out) = (api.clone(), views.clone(), args.out.clone());
         let project = args.project.clone().unwrap_or_default();
         let settle = Duration::from_secs(args.settle_secs);
-        let expect = args.expect_instances;
         checks.spawn(async move {
             let mut ended = ended;
             if let Some(api) = api {
@@ -431,10 +432,7 @@ async fn run(args: RunArgs) -> Res<()> {
                 (found.start, found.secs) = (ended.start, 0.0);
                 ended.merge(&found);
             }
-            if let Err(e) = report(&ended, &out) {
-                eprintln!("error: cannot write the report: {e}");
-            }
-            failures(&ended)
+            failures(&ended) + u64::from(!reported(&ended, &out))
         });
     };
     loop {
@@ -455,6 +453,24 @@ async fn run(args: RunArgs) -> Res<()> {
     let mut failed = 0;
     while let Some(n) = checks.join_next().await {
         failed += n?;
+    }
+    // Nodes ran on through the last wait: what they recorded since is a phase of its own.
+    finish(failed, stats.rotate("after the last phase"), &args.out)
+}
+
+/// Reports a phase; false if the report could not be written (the run then fails).
+fn reported(phase: &Phase, out: &Path) -> bool {
+    report(phase, out)
+        .inspect_err(|e| eprintln!("error: cannot write the report: {e}"))
+        .is_ok()
+}
+
+/// The run's result, given the failures of the checked phases and the stats recorded since the
+/// last one ended, which are reported when they hold failures.
+fn finish(checked: u64, rest: Phase, out: &Path) -> Res<()> {
+    let mut failed = checked + failures(&rest);
+    if failures(&rest) > 0 && !reported(&rest, out) {
+        failed += 1;
     }
     verdict(failed)
 }
@@ -668,6 +684,34 @@ mod tests {
         assert_eq!(e, "1 check failures");
         assert!(verdict(0).is_ok());
         assert_eq!(failures(&Phase::default()), 0);
+    }
+
+    #[test]
+    fn a_failure_after_the_last_phase_fails_the_run() {
+        let out = std::env::temp_dir().join(format!("loadtest-test-{}.jsonl", std::process::id()));
+        let stats = Stats::default();
+        stats.rotate("last");
+        let rest = {
+            stats.fail("late".into());
+            stats.rotate("after the last phase")
+        };
+        assert!(finish(0, rest, &out).is_err());
+        let text = std::fs::read_to_string(&out).unwrap();
+        std::fs::remove_file(&out).unwrap();
+        assert!(text.contains("late"));
+        // Nothing recorded: no report, no failure.
+        assert!(finish(0, Phase::default(), &out).is_ok());
+        assert!(!out.exists());
+    }
+
+    #[test]
+    fn an_unwritable_report_fails_the_run() {
+        let out = Path::new("/nonexistent-dir/run.jsonl");
+        let stats = Stats::default();
+        stats.fail("x".into());
+        let rest = stats.rotate("");
+        assert!(finish(0, rest, out).is_err());
+        assert!(!reported(&Phase::default(), out));
     }
 
     #[test]
