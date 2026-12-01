@@ -96,12 +96,13 @@ fn sim_config() -> Config {
 }
 
 /// [`sim_config`] with the production values that matter for how replicas behave toward each
-/// other (`default_config` in the store): pre-vote, and at most 16 entries per append. The
+/// other, taken from the store's `default_config`: pre-vote and the entries per append. The
 /// timing stays the simulation's own.
 fn production_config() -> Config {
+    let production = torngat_store::default_config();
     Config {
-        enable_pre_vote: Some(true),
-        max_payload_entries: 16,
+        enable_pre_vote: production.enable_pre_vote,
+        max_payload_entries: production.max_payload_entries,
         ..sim_config()
     }
 }
@@ -995,19 +996,19 @@ fn panic_message(p: &(dyn std::any::Any + Send)) -> String {
 /// The default configuration of the simulation.
 #[test]
 fn simulation() {
-    run_seeds(sim_config, true);
+    run_seeds(sim_config);
 }
 
 /// The same simulation, with the same invariants, under the production values that matter
 /// (pre-vote on, 16 entries per append).
 #[test]
 fn simulation_with_production_settings() {
-    run_seeds(production_config, false);
+    run_seeds(production_config);
 }
 
-/// Runs the selected seeds under `config`; `determinism` allows the `TORNGAT_SIM_DETERMINISM`
-/// report.
-fn run_seeds(config: fn() -> Config, determinism: bool) {
+/// Runs the selected seeds under `config`, and prints the `TORNGAT_SIM_DETERMINISM` report if
+/// asked.
+fn run_seeds(config: fn() -> Config) {
     let started = Instant::now();
     let seeds = selected_seeds();
     let threads = env_u64("TORNGAT_SIM_THREADS")
@@ -1047,7 +1048,7 @@ fn run_seeds(config: fn() -> Config, determinism: bool) {
         "failed seeds: {failed:?} (rerun with TORNGAT_SIM_SEED=<seed>)"
     );
 
-    if determinism && std::env::var_os("TORNGAT_SIM_DETERMINISM").is_some() && !seeds.is_empty() {
+    if std::env::var_os("TORNGAT_SIM_DETERMINISM").is_some() && !seeds.is_empty() {
         let seed = seeds[0];
         let (a, b) = (run_in_runtime(seed, config), run_in_runtime(seed, config));
         let common = a

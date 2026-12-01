@@ -23,7 +23,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::sync::{broadcast, oneshot};
 
-use crate::key::{Key, Prefix};
+use crate::key::{Key, KeyError, Prefix};
 use crate::snapshot;
 use crate::types::{Command, MAX_VALUE_LEN, Precondition, Response, TypeConfig, Versioned};
 
@@ -234,12 +234,25 @@ impl StateMachine {
         let kvs = snapshot::decode(&data)?;
         // Snapshot data comes from another voter, which is trusted to be a voter and not to be
         // correct: refuse what the state machine would never hold, before anything is written.
-        // (openraft itself only installs a snapshot ahead of the replica's committed, so of its
-        // applied, log id; the engine ignores any other, and one without a log id.)
+        // (openraft ignores a snapshot at or below its committed log, and asserts, so its core
+        // stops, on one whose log id contradicts its vote or its committed log. A snapshot
+        // refused here stops this replica's core too: it is not just skipped.)
         let invalid = |e: String| io::Error::new(io::ErrorKind::InvalidData, e);
         let last_index = meta.last_log_id.as_ref().map(|l| l.index());
-        for (k, v) in &kvs {
-            Key::try_from(k.clone()).map_err(|e| invalid(e.to_string()))?;
+        for (position, (k, v)) in kvs.iter().enumerate() {
+            if let Err(e) = Key::try_from(k.clone()) {
+                // The key is another voter's data: its bytes are not quoted.
+                let rule = match e {
+                    KeyError::Empty => "a segment is empty",
+                    KeyError::BadChar(_) => "a segment has a forbidden character",
+                    KeyError::SegmentTooLong => "a segment is too long",
+                    KeyError::TooLong => "the key is too long",
+                };
+                return Err(invalid(format!(
+                    "snapshot refused: the key of entry {} is not valid: {rule}",
+                    position + 1
+                )));
+            }
             if v.value.len() > MAX_VALUE_LEN {
                 return Err(invalid(format!(
                     "snapshot refused: an entry's value is {} bytes, over the limit of {MAX_VALUE_LEN}",
@@ -610,6 +623,30 @@ mod tests {
         assert!(untouched);
         let (r, _) = install_into_fresh(&BTreeMap::new(), None).await;
         r.unwrap();
+    }
+
+    /// A key that does not validate is refused, with the rule and the entry's position, and
+    /// without the key's own text.
+    #[tokio::test]
+    async fn snapshot_with_an_invalid_key_is_refused_without_quoting_it() {
+        let v = Versioned {
+            revision: 1,
+            value: b"v".to_vec(),
+        };
+        let kvs = BTreeMap::from([
+            ("compute/orgs/acme".to_owned(), v.clone()),
+            ("compute/orgs/acme-SECRET".to_owned(), v),
+        ]);
+        let (r, untouched) = install_into_fresh(&kvs, Some(10)).await;
+        let e = r.unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        let text = e.to_string();
+        assert!(!text.contains("SECRET"), "{text}");
+        assert!(
+            text.contains("entry 2") && text.contains("forbidden character"),
+            "{text}"
+        );
+        assert!(untouched);
     }
 
     fn one_key() -> BTreeMap<String, Versioned> {

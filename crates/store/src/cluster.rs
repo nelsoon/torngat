@@ -38,22 +38,27 @@ impl ClusterUid {
         Self(bytes)
     }
 
-    /// The uid in the store directory `dir`; `None` if it has no file.
+    /// The uid in the store directory `dir`; `None` if it has no file. A file that is not a
+    /// regular file, or whose content is not valid, is `InvalidData`; any other I/O error keeps
+    /// its own kind and text.
     pub fn read(dir: &Path) -> io::Result<Option<Self>> {
-        let file = match std::fs::File::open(dir.join(FILE)) {
-            Ok(f) => f,
+        let path = dir.join(FILE);
+        // Before opening: opening a FIFO for reading would block.
+        match std::fs::metadata(&path) {
+            Ok(m) if !m.is_file() => return Err(bad()),
+            Ok(_) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
-        };
-        let mut text = String::new();
-        file.take(MAX_LEN)
-            .read_to_string(&mut text)
-            .map_err(|_| bad())?;
+        }
+        let text = read_text(std::fs::File::open(path)?)?;
         Self::parse(&text).map(Some)
     }
 
     /// Creates the file in `dir`, whole or not at all (0600, synced, the directory synced);
     /// refuses to replace one (`AlreadyExists`).
+    ///
+    /// The caller must hold the store in `dir` open (its lock): the temporary file has a fixed
+    /// name, so two concurrent calls on one directory would use the same one.
     pub fn create(&self, dir: &Path) -> io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         let (tmp, file) = (dir.join(TMP), dir.join(FILE));
@@ -109,6 +114,17 @@ impl ClusterUid {
             *byte = digit(*hi)? << 4 | digit(*lo)?;
         }
         Ok(Self(uid))
+    }
+}
+
+/// At most [`MAX_LEN`] bytes of `file` as text. Only text that is not UTF-8 is `InvalidData`
+/// (reported as a file that is not a uid file); any other error is passed on as it is.
+fn read_text(file: impl Read) -> io::Result<String> {
+    let mut text = String::new();
+    match file.take(MAX_LEN).read_to_string(&mut text) {
+        Ok(_) => Ok(text),
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => Err(bad()),
+        Err(e) => Err(e),
     }
 }
 
@@ -233,5 +249,40 @@ mod tests {
             .create(dir.path())
             .unwrap_err();
         assert!(!dir.path().join(TMP).exists());
+    }
+
+    #[test]
+    fn a_file_that_is_not_regular_is_refused_without_being_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        // A directory, whose read would fail with another kind of error.
+        std::fs::create_dir(dir.path().join(FILE)).unwrap();
+        let e = ClusterUid::read(dir.path()).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        assert!(e.to_string().contains("not a cluster uid file"), "{e}");
+        // A FIFO: opening it for reading would block for ever.
+        let other = tempfile::tempdir().unwrap();
+        let fifo = other.path().join(FILE);
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        assert!(made.unwrap().success());
+        let e = ClusterUid::read(other.path()).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn io_errors_keep_their_kind_and_only_bad_text_is_not_a_uid_file() {
+        struct Fails(io::ErrorKind);
+        impl Read for Fails {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::new(self.0, "device trouble"))
+            }
+        }
+        let e = read_text(Fails(io::ErrorKind::TimedOut)).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+        assert!(e.to_string().contains("device trouble"), "{e}");
+        // Not UTF-8.
+        let e = read_text(&[0xff, 0xfe][..]).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        assert!(e.to_string().contains("not a cluster uid file"), "{e}");
+        assert_eq!(read_text(&b"ok\n"[..]).unwrap(), "ok\n");
     }
 }

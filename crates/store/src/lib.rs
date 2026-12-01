@@ -62,28 +62,30 @@ impl<E: std::fmt::Display> From<RaftError<TypeConfig, E>> for StoreError {
 }
 
 /// Most log entries in one append sent to a follower: with values of at most [`MAX_VALUE_LEN`]
-/// (1 MiB), an append carries at most about 16 MiB of values (openraft 0.10 has no limit in
-/// bytes: its upgrade guide says to limit the payload with this setting, and its log reader may
-/// return fewer entries than asked, `RaftLogReader::limited_get_log_entries`). openraft's default,
-/// 300, would allow 300 MiB in one message. The peer transport's message limit must take this
-/// bound plus framing.
+/// (1 MiB), an append carries at most about 16 MiB of raw value bytes (openraft 0.10 has no limit
+/// in bytes: its upgrade guide says to limit the payload with this setting, and its log reader
+/// may return fewer entries than asked, `RaftLogReader::limited_get_log_entries`). openraft's
+/// default for this setting is far higher. The encoded message can be about twice the raw bytes,
+/// because a byte vector is encoded as an array of integers: the peer transport must size its
+/// limit on the encoded form, not on this bound.
 const MAX_PAYLOAD_ENTRIES: u64 = 16;
 
 /// How long a snapshot transfer to a follower may wait, in milliseconds. openraft 0.10.1 uses it
 /// only as the `RPCOption` of `full_snapshot` (`replication/snapshot_transmitter.rs`), whose
 /// documentation (`network/rpc_option.rs`) says a streaming transport applies its `soft_ttl` (3/4
-/// of this) to setup and idle time, not to the whole stream. openraft's default, 200 ms, is shorter
-/// than a TLS handshake signed by a TPM (about 100 ms per signature) plus writing out a snapshot.
+/// of this) to setup and idle time, not to the whole stream. openraft's default is, at the
+/// time of writing, shorter than a TLS handshake signed by a TPM (about 100 ms per signature)
+/// plus writing out a snapshot.
 const INSTALL_SNAPSHOT_TIMEOUT_MS: u64 = 10_000;
 
 /// Raft settings of every replica. Election timeouts are conservative because the state machine
 /// fsyncs.
 ///
 /// Pre-vote is on: a node whose election timer fires first asks whether it would win before it
-/// raises its term, so a node that was cut off, or removed, cannot disrupt a healthy leader when
-/// it comes back (openraft `Config::enable_pre_vote`; `None`, its default, means off). A single
-/// voter skips it (openraft `Engine::elect_if_due`), so a one-controller cluster elects itself as
-/// before.
+/// raises its term, so a node that was cut off cannot disrupt a healthy leader when it comes
+/// back (openraft `Config::enable_pre_vote`; `None`, which was its default at the time of
+/// writing, means off). A single voter skips it (openraft `Engine::elect_if_due`), so a
+/// one-controller cluster elects itself as before.
 pub fn default_config() -> Config {
     Config {
         cluster_name: "torngat".into(),
@@ -392,7 +394,7 @@ impl Store {
 }
 
 /// What [`Store::local_get`] read: possibly stale, see there.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct LocalRead {
     value: Option<Versioned>,
     applied_index: Option<u64>,
@@ -408,6 +410,18 @@ impl LocalRead {
     /// first). The value reflects every write up to it and none after.
     pub fn applied_index(&self) -> Option<u64> {
         self.applied_index
+    }
+}
+
+/// Shows whether a value is present and how long it is, never the value: stored values can be
+/// secret, and this may end up in a log.
+impl std::fmt::Debug for LocalRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalRead")
+            .field("value_present", &self.value.is_some())
+            .field("value_len", &self.value.as_ref().map(|v| v.value.len()))
+            .field("applied_index", &self.applied_index)
+            .finish()
     }
 }
 
@@ -458,5 +472,30 @@ mod tests {
         // The bound an append can reach, which the peer transport's message limit must take.
         let max_entry = MAX_VALUE_LEN + key::MAX_KEY_LEN;
         assert!(c.max_payload_entries as usize * max_entry <= 17 * 1024 * 1024);
+    }
+
+    #[test]
+    fn a_local_read_does_not_show_its_value() {
+        let read = LocalRead {
+            value: Some(Versioned {
+                value: b"hunter2-secret".to_vec(),
+                revision: 3,
+            }),
+            applied_index: Some(9),
+        };
+        assert_eq!(
+            format!("{read:?}"),
+            "LocalRead { value_present: true, value_len: Some(14), applied_index: Some(9) }"
+        );
+        let pretty = format!("{read:#?}");
+        assert!(!pretty.contains("hunter2"), "{pretty}");
+        let none = LocalRead {
+            value: None,
+            applied_index: None,
+        };
+        assert_eq!(
+            format!("{none:?}"),
+            "LocalRead { value_present: false, value_len: None, applied_index: None }"
+        );
     }
 }
