@@ -339,7 +339,7 @@ pub async fn run_with<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N:
     let mut importer = import::Importer::new(tool);
     const MIN: Duration = Duration::from_millis(200);
     let mut backoff = MIN;
-    let disks = KnownDisks::default();
+    let kept = Kept::default();
     loop {
         // A certificate replaced on disk is used from this connection on; the current one stays
         // if the new one is unusable.
@@ -361,7 +361,7 @@ pub async fn run_with<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N:
             &mut storage,
             &mut importer,
             &mut network,
-            &disks,
+            &kept,
         )
         .await;
         // What a step found can no longer be reported: the next session starts it again.
@@ -709,51 +709,77 @@ impl Drop for Aborting {
 /// What the node's disks last said, kept across sessions: a disk asleep at reconnect keeps it.
 type KnownDisks = std::sync::Arc<std::sync::Mutex<Vec<torngat_api::node::Device>>>;
 
-/// Keeps the controller's copy of the node's inventory current: at once (the session registers
-/// without asking the disks, which can take a while), then every [`INVENTORY_EVERY`]; and the
-/// host status (`NodeStatus::host`) every [`HOST_EVERY`].
+/// What the agent keeps across its sessions.
+#[derive(Debug, Default)]
+pub struct Kept {
+    disks: KnownDisks,
+    /// The last host status read (`host::Memory`).
+    host: host::Shared,
+}
+
+/// Sends `now` when it differs from what the controller has (`last`), which it then becomes. A
+/// failure is tried again at the next look.
+async fn report(
+    client: &mut ControlClient<Channel>,
+    last: &mut torngat_api::node::NodeStatus,
+    now: torngat_api::node::NodeStatus,
+    disks: &KnownDisks,
+) {
+    if now == *last {
+        return;
+    }
+    match serde_json::to_vec(&now) {
+        Err(e) => tracing::error!(error = %e, "cannot encode the inventory"),
+        Ok(json) => {
+            let r = client
+                .register(RegisterRequest {
+                    api_version: API_VERSION.into(),
+                    node_status_json: json,
+                })
+                .await;
+            match r {
+                Ok(_) => {
+                    if let Ok(mut d) = disks.lock() {
+                        d.clone_from(&now.inventory.devices);
+                    }
+                    *last = now;
+                }
+                Err(e) => tracing::warn!(error = %e, "cannot send the inventory"),
+            }
+        }
+    }
+}
+
+/// Keeps the controller's copy of the node's status current: the host status
+/// (`NodeStatus::host`, which the session registers without) at once and every [`HOST_EVERY`];
+/// the inventory at once (the session registers without asking the disks, which can take a
+/// while), then every [`INVENTORY_EVERY`].
 async fn refresh_inventory(
     mut client: ControlClient<Channel>,
     mut last: torngat_api::node::NodeStatus,
     disks: KnownDisks,
+    host_memory: host::Shared,
     cfg: AgentConfig,
 ) {
     let mut full_look = tokio::time::Instant::now();
     loop {
-        let host = host::collect().await;
-        let mut now = if tokio::time::Instant::now() >= full_look {
+        // First, and alone: it is quick, and a full look waits for the disks.
+        let host = host::collect(&host_memory).await;
+        if host != last.host {
+            let now = torngat_api::node::NodeStatus {
+                host: host.clone(),
+                ..last.clone()
+            };
+            report(&mut client, &mut last, now, &disks).await;
+        }
+        if tokio::time::Instant::now() >= full_look {
             full_look = tokio::time::Instant::now() + INVENTORY_EVERY;
             let mut now = inventory::collect(env!("CARGO_PKG_VERSION"));
             now.inventory.devices = disks::collect(&last.inventory.devices).await;
             // A renewed certificate is reported within one look.
             now.held_certificate_expire_time = held_expiry(&cfg);
-            now
-        } else {
-            last.clone()
-        };
-        now.host = host;
-        if now != last {
-            match serde_json::to_vec(&now) {
-                Err(e) => tracing::error!(error = %e, "cannot encode the inventory"),
-                Ok(json) => {
-                    let r = client
-                        .register(RegisterRequest {
-                            api_version: API_VERSION.into(),
-                            node_status_json: json,
-                        })
-                        .await;
-                    match r {
-                        Ok(_) => {
-                            if let Ok(mut d) = disks.lock() {
-                                d.clone_from(&now.inventory.devices);
-                            }
-                            last = now;
-                        }
-                        // Tried again at the next look.
-                        Err(e) => tracing::warn!(error = %e, "cannot send the inventory"),
-                    }
-                }
-            }
+            now.host = host;
+            report(&mut client, &mut last, now, &disks).await;
         }
         tokio::time::sleep(HOST_EVERY).await;
     }
@@ -767,15 +793,16 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
     storage: &mut Storage<D, C>,
     importer: &mut import::Importer<T>,
     network: &mut N,
-    disks: &KnownDisks,
+    kept: &Kept,
 ) -> Result<(), AgentError> {
     let step_done = importer.notifier();
     storage.new_session();
     let mut client = connector.connect().await?;
     let mut status = inventory::collect(env!("CARGO_PKG_VERSION"));
-    status.inventory.devices = disks.lock().map(|d| d.clone()).unwrap_or_default();
+    status.inventory.devices = kept.disks.lock().map(|d| d.clone()).unwrap_or_default();
     status.held_certificate_expire_time = held_expiry(cfg);
-    status.host = host::collect().await;
+    // Without the host status, which can take seconds to read (the image's programs): the
+    // refresh below sends it right after.
     client
         .register(RegisterRequest {
             api_version: API_VERSION.into(),
@@ -791,7 +818,8 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
     let _inventory = Aborting(tokio::spawn(refresh_inventory(
         client.clone(),
         status,
-        disks.clone(),
+        kept.disks.clone(),
+        kept.host.clone(),
         cfg.clone(),
     )));
 

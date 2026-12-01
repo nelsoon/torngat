@@ -10,21 +10,32 @@
 //! | OS version | `IMAGE_VERSION` of `/usr/lib/os-release` |
 //! | Platform version | `SYSEXT_VERSION_ID` of `/usr/lib/extension-release.d/extension-release.torngat-platform` (only while the extension is merged) |
 //! | Slots | the partitions under the dm-verity device `usr` (`/sys/block/dm-*/dm/name`, `slaves/`), the other partitions of their disk (`/sys/block/<disk>/<part>/{partition,dev,size}`), each one's GPT type, UUID and label from udev (`/run/udev/data/b<major>:<minor>`), and `usrhash=` of `/proc/cmdline`; read with `torngat_hostupdate::layout::slots` |
-//! | Trial boot | `/usr/lib/torngat/trial-boot` (the image's own rule, from the volatile EFI variable `LoaderBootCountPath`) |
-//! | Booted entry counted | `/usr/lib/torngat/loader-var LoaderBootCountPath` |
-//! | Marked good | `systemctl is-active systemd-bless-boot.service` |
+//! | Trial boot | `/usr/lib/torngat/trial-boot` (the image's own rule, from the volatile EFI variable `LoaderBootCountPath`): exit 0 yes, 1 no |
+//! | Booted entry counted | `/usr/lib/torngat/loader-var LoaderBootCountPath`: exit 0 yes, 1 no |
+//! | Marked good | `systemctl is-active systemd-bless-boot.service`: exit 0 yes, 3 no |
+//!
+//! Any other result of a program (exit 2, which the image's programs give when the EFI variables
+//! cannot be read, another code, a timeout, a program that does not start) means this boot's state
+//! is unknown: the last update stays what it was, or is `unknown` (`boot_unreadable`) when nothing
+//! was read yet. It is never taken as a "no", which could report `confirmed` too early.
 //!
 //! The disk is the one under `/dev/mapper/usr`, the device the running `/usr` is mounted from,
 //! never one found by a partition UUID: a guest's disk can carry any UUIDs and labels.
+//!
+//! The status is checked with `torngat_hostupdate::status::check`, the controller's own check,
+//! before it is sent. A part that contradicts the rest is left out and the last update says why
+//! (`unknown`, [`UPDATE_INCONSISTENT`] or [`SLOTS_INCONSISTENT`]): the
+//! controller refuses a `Register` whole, and what could be read is still worth showing.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use torngat_api::node::{HostSlots, HostStatus, HostUpdate, SlotContents, SlotName};
 use torngat_hostupdate::layout::{self, SlotImage, Slots};
-use torngat_hostupdate::{Partition, RootHash, Slot, Version, osrel};
+use torngat_hostupdate::{Partition, RootHash, Slot, Version, osrel, status};
 use uuid::Uuid;
 
 /// Largest file read here (os-release, a udev record, the command line are well under it).
@@ -35,6 +46,12 @@ const PROGRAM_TIMEOUT: Duration = Duration::from_secs(10);
 /// the cause: a failed boot check, a TPM refusal, a timeout, a power cut), so the node booted the
 /// previous one.
 pub const NOT_MARKED_GOOD: &str = "not_marked_good";
+/// Unknown: the image's programs could not say what this boot is, and nothing was read before.
+pub const BOOT_UNREADABLE: &str = "boot_unreadable";
+/// Unknown: the last update contradicted the versions; it is left out.
+pub const UPDATE_INCONSISTENT: &str = "update_inconsistent";
+/// Unknown: the slots contradicted the running version; they are left out.
+pub const SLOTS_INCONSISTENT: &str = "slots_inconsistent";
 
 /// What this boot is, as the image's programs say.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,13 +64,34 @@ pub struct Boot {
     pub blessed: bool,
 }
 
+/// What the host image's files say (the programs aside).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Facts {
+    pub running: Option<Version>,
+    pub platform: Option<Version>,
+    pub slots: Option<Slots>,
+}
+
+/// What the agent remembers between looks, across sessions: the last update read with a known
+/// boot state, and the reason last warned about.
+#[derive(Debug, Default)]
+pub struct Memory {
+    update: Option<HostUpdate>,
+    warned: Option<String>,
+}
+
+/// [`Memory`], shared by the sessions of one agent.
+pub type Shared = Arc<Mutex<Memory>>;
+
 /// This host's status, or `None` on a machine that is not the host image.
-pub async fn collect() -> Option<HostStatus> {
-    let root = Path::new("/");
-    if !is_host_image(root) {
-        return None;
-    }
-    read(root, boot().await)
+pub async fn collect(memory: &Shared) -> Option<HostStatus> {
+    // sysfs, udev and /proc reads block: off the async workers.
+    let facts = tokio::task::spawn_blocking(|| facts(Path::new("/")))
+        .await
+        .ok()??;
+    let boot = boot().await;
+    let mut m = memory.lock().unwrap_or_else(PoisonError::into_inner);
+    Some(m.status(&facts, boot))
 }
 
 fn file(root: &Path, path: impl AsRef<Path>) -> Option<Vec<u8>> {
@@ -70,69 +108,113 @@ fn text(root: &Path, path: impl AsRef<Path>) -> Option<String> {
     String::from_utf8(file(root, path)?).ok()
 }
 
-/// The host image's os-release says so (its build writes `VARIANT_ID=torngat-host`).
-fn is_host_image(root: &Path) -> bool {
-    file(root, "usr/lib/os-release")
-        .is_some_and(|f| osrel::one_value(&f, "VARIANT_ID") == Some("torngat-host"))
-}
-
 /// A version from the key `key` of the file at `path`.
 fn version_in(root: &Path, path: &str, key: &str) -> Option<Version> {
     Version::parse(osrel::one_value(&file(root, path)?, key)?)
 }
 
-/// What the host image under `root` records; `boot` is what its programs said, if they ran.
-/// A status the controller would refuse (parts that contradict each other, such as an
-/// os-release version that is not the booted slot's) is not reported at all: the controller
-/// refuses a `Register` whole, and the node must still register.
-pub fn read(root: &Path, boot: Option<Boot>) -> Option<HostStatus> {
-    if !is_host_image(root) {
+/// What the host image under `root` records in its files, or `None` when it is not the host
+/// image (its os-release does not say `VARIANT_ID=torngat-host`, which its build writes).
+pub fn facts(root: &Path) -> Option<Facts> {
+    let os_release = file(root, "usr/lib/os-release")?;
+    if osrel::one_value(&os_release, "VARIANT_ID") != Some("torngat-host") {
         return None;
     }
-    let running = version_in(root, "usr/lib/os-release", "IMAGE_VERSION");
-    let platform = version_in(
-        root,
-        "usr/lib/extension-release.d/extension-release.torngat-platform",
-        "SYSEXT_VERSION_ID",
-    );
-    let slots = slots(root);
-    let status = HostStatus {
-        os_version: running.map(|v| v.to_string()),
-        platform_version: platform.map(|v| v.to_string()),
-        slots: slots.map(|s| {
-            let contents = |i: SlotImage| match i {
-                SlotImage::Empty => SlotContents::Empty,
-                SlotImage::Image(v) => SlotContents::Image {
-                    version: v.to_string(),
-                },
-                SlotImage::Unknown => SlotContents::Unknown,
-            };
-            HostSlots {
-                booted: match s.booted {
-                    Slot::A => SlotName::A,
-                    Slot::B => SlotName::B,
-                },
-                a: contents(s.a),
-                b: contents(s.b),
+    Some(Facts {
+        running: osrel::one_value(&os_release, "IMAGE_VERSION").and_then(Version::parse),
+        platform: version_in(
+            root,
+            "usr/lib/extension-release.d/extension-release.torngat-platform",
+            "SYSEXT_VERSION_ID",
+        ),
+        slots: slots(root),
+    })
+}
+
+fn unknown(reason: &str) -> HostUpdate {
+    HostUpdate::Unknown {
+        reason: reason.into(),
+    }
+}
+
+impl Memory {
+    /// The status to report from `facts` and this boot's state (`None`: the programs could not
+    /// tell). Only a known boot state changes the last update; without one it stays what it was,
+    /// or is `unknown` ([`BOOT_UNREADABLE`]) when none was read yet. A reason is warned about once,
+    /// when it appears.
+    pub fn status(&mut self, facts: &Facts, boot: Option<Boot>) -> HostStatus {
+        let update = match boot {
+            Some(_) => {
+                let u = last_update(facts.running, facts.slots, boot);
+                self.update = Some(u.clone());
+                u
             }
-        }),
-        last_update: last_update(running, slots, boot),
-    };
-    match status.validate() {
-        Ok(()) => Some(status),
-        Err(e) => {
-            tracing::warn!(error = %e, "the host status is not reported");
-            None
+            None => self
+                .update
+                .clone()
+                .unwrap_or_else(|| unknown(BOOT_UNREADABLE)),
+        };
+        let status = checked(facts, update);
+        let reason = match &status.last_update {
+            HostUpdate::Unknown { reason } => Some(reason),
+            _ => None,
+        };
+        if reason != self.warned.as_ref() {
+            if let Some(r) = reason {
+                tracing::warn!(reason = %r, "host status: the last host update is unknown");
+            }
+            self.warned = reason.cloned();
         }
+        status
+    }
+}
+
+/// The status of `facts` and `update`, as the controller accepts it: whole if it passes its
+/// check, otherwise without the parts that contradict the rest, with an `unknown` last update
+/// that says which were left out.
+fn checked(facts: &Facts, update: HostUpdate) -> HostStatus {
+    let mut s = HostStatus {
+        os_version: facts.running.map(|v| v.to_string()),
+        platform_version: facts.platform.map(|v| v.to_string()),
+        slots: facts.slots.map(api_slots),
+        last_update: update,
+    };
+    if status::check(&s).is_ok() {
+        return s;
+    }
+    s.last_update = unknown(UPDATE_INCONSISTENT);
+    if status::check(&s).is_ok() {
+        return s;
+    }
+    // What is left, the versions, always passes: each is a release version read as one.
+    s.slots = None;
+    s.last_update = unknown(SLOTS_INCONSISTENT);
+    s
+}
+
+fn api_slots(s: Slots) -> HostSlots {
+    let contents = |i: SlotImage| match i {
+        SlotImage::Empty => SlotContents::Empty,
+        SlotImage::Image(v) => SlotContents::Image {
+            version: v.to_string(),
+        },
+        SlotImage::Unknown => SlotContents::Unknown,
+    };
+    HostSlots {
+        booted: match s.booted {
+            Slot::A => SlotName::A,
+            Slot::B => SlotName::B,
+        },
+        a: contents(s.a),
+        b: contents(s.b),
     }
 }
 
 /// How the last update went, from what this boot is and what the slots hold:
 /// - a trial boot: `trial` of the running version, `confirmed` once it was marked good;
 /// - otherwise, the other slot holds a newer version than the running one: that version was
-///   tried and not kept (`failed`, [`NOT_MARKED_GOOD`]); the only way to run the older one of two
-///   images while the newer one is on the disk, until an update can be written and not yet
-///   booted (the next part of the host update, which records that state itself);
+///   tried and not kept (`failed`, [`NOT_MARKED_GOOD`]), the only way to run the older one of two
+///   images while the newer one is on the disk today;
 /// - otherwise, the other slot holds an older version and the booted entry has no boot counter
 ///   (it was marked good): `confirmed`;
 /// - anything else (an empty or unknown other slot, a running version or slots that could not be
@@ -160,6 +242,11 @@ pub fn last_update(
         Slot::B => s.a,
     });
     match other {
+        // TODO(#87, the part that writes a slot): this inference is wrong once a slot can be
+        // written without booting it (an update staged, the reboot later): the newer version is
+        // then waiting, not failed. That part must record the staged update (its version, in
+        // state it writes before the slot) and report `staged` from it here, and keep `failed`
+        // for a newer version that was booted and not kept.
         Some(SlotImage::Image(v)) if v > running => HostUpdate::Failed {
             version: v.to_string(),
             reason: NOT_MARKED_GOOD.into(),
@@ -256,8 +343,10 @@ fn slots(root: &Path) -> Option<Slots> {
     layout::slots(&disk, &booted)
 }
 
-/// Whether one of the image's programs succeeds; `None` when it cannot be run or takes too long.
-async fn succeeds(program: &str, args: &[&str]) -> Option<bool> {
+/// The answer of one of the image's programs: `Some(true)` when it exits 0, `Some(false)` when it
+/// exits `no` (its documented "no"), `None` for anything else (another exit code, a signal, a
+/// timeout, a program that does not start): it could not tell.
+async fn answer(program: &str, args: &[&str], no: i32) -> Option<bool> {
     let mut child = tokio::process::Command::new(program)
         .args(args)
         .stdin(Stdio::null())
@@ -270,17 +359,28 @@ async fn succeeds(program: &str, args: &[&str]) -> Option<bool> {
         .await
         .ok()?
         .ok()?;
-    Some(status.success())
+    exit_answer(status.code(), no)
 }
 
-/// What this boot is, from the image's own programs.
+/// What an exit code says, for a program whose "no" is `no`.
+fn exit_answer(code: Option<i32>, no: i32) -> Option<bool> {
+    match code {
+        Some(0) => Some(true),
+        Some(c) if c == no => Some(false),
+        _ => None,
+    }
+}
+
+/// What this boot is, from the image's own programs; `None` when one of them could not tell.
 async fn boot() -> Option<Boot> {
-    let trial = succeeds("/usr/lib/torngat/trial-boot", &[]).await?;
-    let counted = succeeds("/usr/lib/torngat/loader-var", &["LoaderBootCountPath"]).await?;
+    let trial = answer("/usr/lib/torngat/trial-boot", &[], 1).await?;
+    let counted = answer("/usr/lib/torngat/loader-var", &["LoaderBootCountPath"], 1).await?;
+    // `is-active`: 3 is "not active" (LSB); 1 and others are failures to ask.
     let blessed = trial
-        && succeeds(
+        && answer(
             crate::qemu::SYSTEMCTL,
             &["is-active", "--quiet", "systemd-bless-boot.service"],
+            3,
         )
         .await?;
     Some(Boot {
@@ -294,6 +394,11 @@ async fn boot() -> Option<Boot> {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    /// One look with a fresh memory.
+    fn read(root: &Path, boot: Option<Boot>) -> Option<HostStatus> {
+        Some(Memory::default().status(&facts(root)?, boot))
+    }
 
     const ESP: &str = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b";
     const USR: &str = "8484680c-9521-48c6-9c11-b0720656f69e";
@@ -501,15 +606,117 @@ mod tests {
     }
 
     #[test]
-    fn a_status_the_controller_would_refuse_is_not_reported() {
-        // os-release says another version than the booted slot's labels.
+    fn a_contradiction_drops_only_the_inconsistent_part() {
+        // os-release says another version than the booted slot's labels: the versions stay, the
+        // slots go, and the last update says so.
         let t = node("2026.1.0", empty());
         put(
             t.path(),
             "usr/lib/os-release",
             "VARIANT_ID=torngat-host\nIMAGE_VERSION=2026.3.0\n",
         );
-        assert_eq!(read(t.path(), Some(NORMAL)), None);
+        let h = read(t.path(), Some(NORMAL)).unwrap();
+        assert_eq!(
+            h,
+            HostStatus {
+                os_version: Some("2026.3.0".into()),
+                platform_version: Some("2026.1.1".into()),
+                slots: None,
+                last_update: unknown(SLOTS_INCONSISTENT),
+            }
+        );
+        assert_eq!(status::check(&h), Ok(()));
+        // A last update that contradicts the versions: it alone goes, the slots stay.
+        let f = facts(node("2026.1.0", empty()).path()).unwrap();
+        let h = checked(
+            &f,
+            HostUpdate::Trial {
+                version: "2026.2.0".into(),
+            },
+        );
+        assert_eq!(h.last_update, unknown(UPDATE_INCONSISTENT));
+        assert!(h.slots.is_some() && h.os_version.is_some());
+        assert_eq!(status::check(&h), Ok(()));
+    }
+
+    /// The agent checks with the controller's own function: what only the controller's rules
+    /// refuse (not the API's structural ones) is never sent either.
+    #[test]
+    fn what_the_controller_refuses_the_agent_does_not_send() {
+        use torngat_hostupdate::status::StatusFault;
+        let f = facts(node("2026.1.0", empty()).path()).unwrap();
+        for (update, fault) in [
+            // A failed update older than the running version.
+            (
+                HostUpdate::Failed {
+                    version: "2025.9.0".into(),
+                    reason: NOT_MARKED_GOOD.into(),
+                },
+                StatusFault::FailedNotNewer,
+            ),
+            // Version text that is not a release version.
+            (
+                HostUpdate::Failed {
+                    version: "2026.01.0".into(),
+                    reason: NOT_MARKED_GOOD.into(),
+                },
+                StatusFault::NotARelease,
+            ),
+        ] {
+            let whole = HostStatus {
+                last_update: update.clone(),
+                ..checked(&f, HostUpdate::None)
+            };
+            assert_eq!(
+                whole.validate(),
+                Ok(()),
+                "{update:?}: the API alone accepts it"
+            );
+            assert_eq!(status::check(&whole), Err(fault), "{update:?}");
+            let sent = checked(&f, update.clone());
+            assert_eq!(sent.last_update, unknown(UPDATE_INCONSISTENT), "{update:?}");
+            assert_eq!(status::check(&sent), Ok(()), "{update:?}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_boot_keeps_the_last_update() {
+        let t = node("2026.1.0", labels("2026.2.0"));
+        let f = facts(t.path()).unwrap();
+        let failed = HostUpdate::Failed {
+            version: "2026.2.0".into(),
+            reason: NOT_MARKED_GOOD.into(),
+        };
+        // A program timing out between two good looks: the same status each time, so nothing
+        // is sent again (the refresh sends only a status that changed).
+        let mut m = Memory::default();
+        let first = m.status(&f, Some(NORMAL));
+        assert_eq!(first.last_update, failed);
+        assert_eq!(m.status(&f, None), first);
+        assert_eq!(m.status(&f, Some(NORMAL)), first);
+        assert_eq!(m.warned, None);
+        // Never read yet: unknown, the rest still there; warned about once.
+        let mut m = Memory::default();
+        let h = m.status(&f, None);
+        assert_eq!(h.last_update, unknown(BOOT_UNREADABLE));
+        assert_eq!(h.os_version.as_deref(), Some("2026.1.0"));
+        assert!(h.slots.is_some());
+        assert_eq!(m.warned.as_deref(), Some(BOOT_UNREADABLE));
+        assert_eq!(m.status(&f, None), h);
+        // Read at last: the real state, and nothing left to warn about.
+        assert_eq!(m.status(&f, Some(NORMAL)).last_update, failed);
+        assert_eq!(m.warned, None);
+    }
+
+    #[test]
+    fn only_a_documented_exit_code_is_an_answer() {
+        assert_eq!(exit_answer(Some(0), 1), Some(true));
+        assert_eq!(exit_answer(Some(1), 1), Some(false));
+        assert_eq!(exit_answer(Some(3), 3), Some(false));
+        // The image's "cannot read the EFI variables", systemctl's "cannot ask", a signal.
+        assert_eq!(exit_answer(Some(2), 1), None);
+        assert_eq!(exit_answer(Some(1), 3), None);
+        assert_eq!(exit_answer(None, 1), None);
     }
 
     #[test]
