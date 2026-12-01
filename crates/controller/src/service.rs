@@ -11,9 +11,9 @@ use tonic::{Request, Response, Status};
 use torngat_api::compute::{Instance, InstancePhase, Runtime};
 use torngat_api::image::ImageFormat;
 use torngat_api::meta::Cell;
-use torngat_api::node::{HostStatus, HostUpdate, Node, NodePhase, NodeSpec, NodeStatus, Role};
+use torngat_api::node::{Node, NodePhase, NodeSpec, NodeStatus, Role};
 use torngat_api::{Name, Object, ObjectMeta, Scope};
-use torngat_hostupdate::Version;
+use torngat_hostupdate::status::StatusFault;
 use torngat_proto::API_VERSION;
 use torngat_proto::v1::control_server::Control;
 use torngat_proto::v1::*;
@@ -110,23 +110,15 @@ fn check_version(v: &str) -> Result<(), Status> {
     }
 }
 
-/// The versions in a node's host status (already through [`HostStatus::validate`]), parsed as
-/// release versions (`torngat_hostupdate::Version`, the rule of the release scripts), and a
-/// failed update newer than the version that runs (a fallback goes back to an older one). Only
-/// what passes is stored, to be shown: nothing is decided from it.
-fn host_versions(h: &HostStatus) -> Result<(), &'static str> {
-    if !h.versions().all(|v| Version::parse(v).is_some()) {
-        return Err("host version is not a release version");
-    }
-    if let (HostUpdate::Failed { version, .. }, Some(running)) = (&h.last_update, &h.os_version)
-        && Version::parse(version) <= Version::parse(running)
-    {
-        return Err(
-            "host status contradicts itself: a failed update is not newer than the version that runs",
-        );
-    }
-    Ok(())
+/// A node's host status as the controller stores it: the one check the agent also runs before
+/// it sends it (`torngat_hostupdate::status::check`: the API's structural rules, then release
+/// versions and a failed update newer than the running version). Only what passes is stored, to
+/// be shown: nothing is decided from it.
+// decides-nothing: begin
+fn host_versions(h: &torngat_api::node::HostStatus) -> Result<(), StatusFault> {
+    torngat_hostupdate::status::check(h)
 }
+// decides-nothing: end
 
 /// An agent's message, or `None` if empty.
 fn message(m: String) -> Result<Option<String>, Status> {
@@ -267,9 +259,11 @@ impl Control for ControlService {
         reported
             .validate()
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        // decides-nothing: begin (checked and stored as it is, never read for a decision)
         if let Some(host) = &reported.host {
-            host_versions(host).map_err(Status::invalid_argument)?;
+            host_versions(host).map_err(|e| Status::invalid_argument(e.to_string()))?;
         }
+        // decides-nothing: end
         // Server-set: shown from the node's identity, never taken from the agent.
         reported.certificate = None;
         // Untrusted: a node cannot hold a certificate expiring after the newest one issued.
@@ -915,6 +909,7 @@ fn for_node(stored: &[u8]) -> Vec<u8> {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    use torngat_api::node::{HostStatus, HostUpdate};
 
     #[test]
     fn host_versions_are_release_versions() {
