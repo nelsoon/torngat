@@ -1,6 +1,8 @@
 //! Host image update: the checks an update bundle must pass before anything is written to the
 //! node (issue #87, steps 2 to 5 of "Delivery and verification"). Pure Rust, no I/O: every function
-//! reads only the bytes and values it is given. Nothing calls this crate yet.
+//! reads only the bytes and values it is given. Nothing calls [`check`] yet. The agent uses
+//! [`Version`], [`RootHash::from_cmdline`], [`osrel::one_value`] and [`layout::slots`] to say what
+//! a node runs (node status, shown only: nothing is decided from it).
 //!
 //! [`check`] runs them all, in this order, and stops at the first refusal:
 //! 1. the bundle's version (from its file names, all of one version) is `year.release.revision`
@@ -122,7 +124,7 @@ pub mod verity;
 pub mod version;
 
 pub use cert::ImageCertificate;
-pub use layout::{Partition, Slot};
+pub use layout::{Partition, Slot, SlotImage, Slots};
 pub use pkcs7::{MAX_CERTIFICATES, MAX_SIGNED_ATTRIBUTES};
 pub use version::Version;
 

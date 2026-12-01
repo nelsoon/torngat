@@ -59,6 +59,17 @@ fn find<'a>(
     Ok(found)
 }
 
+/// The value of the one line `key=` of an os-release or extension-release file of the running
+/// system, without its quotes, for showing (node status): `None` when the file is not in the
+/// subset this module accepts, the key is missing, or it is there twice.
+pub fn one_value<'a>(file: &'a [u8], key: &str) -> Option<&'a str> {
+    // The refusal for a second line is not shown: any value is as good as another.
+    find(file, key, Refusal::OsrelMalformed)
+        .ok()
+        .flatten()
+        .map(|(_, v)| v)
+}
+
 /// The one `IMAGE_VERSION` of an os-release file.
 pub fn image_version(section: &[u8]) -> Result<&str, Refusal> {
     find(section, "IMAGE_VERSION", Refusal::OsrelImageVersionTwice)?
@@ -143,6 +154,26 @@ mod tests {
         ] {
             assert_eq!(image_version(text.as_bytes()), Err(want), "{text:?}");
         }
+    }
+
+    #[test]
+    fn one_value_reads_a_running_systems_file() {
+        let ext =
+            "ID=debian\nVERSION_ID=13\nSYSEXT_ID=torngat-platform\nSYSEXT_VERSION_ID=2026.1.0\n";
+        assert_eq!(
+            one_value(ext.as_bytes(), "SYSEXT_VERSION_ID"),
+            Some("2026.1.0")
+        );
+        assert_eq!(
+            one_value(OSREL.as_bytes(), "IMAGE_VERSION"),
+            Some("2026.2.0")
+        );
+        assert_eq!(one_value(OSREL.as_bytes(), "VARIANT"), Some("Host"));
+        assert_eq!(one_value(OSREL.as_bytes(), "SYSEXT_VERSION_ID"), None);
+        // Twice, or a file another reader would split differently: nothing.
+        assert_eq!(one_value(b"A=1\nA=1\n", "A"), None);
+        assert_eq!(one_value(b"B=x\\\nA=1\n", "A"), None);
+        assert_eq!(one_value(b"A=1\x1b[2J\n", "A"), None);
     }
 
     #[test]
