@@ -6,18 +6,29 @@
 //! - It is built by one linearizable read of everything that reaches nodes
 //!   ([`torngat_store::Store::read_prefixes`]), taken after the watch was opened; the events at
 //!   or below that read's applied index are already in it and are skipped, the others applied.
-//! - Each applied change updates the rows it changes and wakes the streams of the nodes it can
-//!   change: an instance's node (before and after), a pool's node, the node of a volume's pool,
-//!   an image's node, a host network's node, every node with an instance on a network. A change
-//!   whose reach is not known that cheaply (a volume type, the image settings, a provider
-//!   network, an object that does not decode) wakes every stream, which builds its set again.
+//! - Each applied change updates the rows it changes and wakes the streams of the nodes whose
+//!   set it can change: an instance's node (before and after), a pool's node, the node of a
+//!   volume's pool, an image's node, a host network's node, every node with an instance on a
+//!   network, the nodes whose own egress address a provider network's allocations change. A
+//!   change to what every node may get (a volume type, the image settings, a provider network
+//!   other than its allocations) or to an object that does not decode wakes every stream. A
+//!   change that leaves what nodes get of a network, provider network, volume type or the
+//!   settings as it was (their status, etag, update time) wakes none.
 //! - A watch that lagged, or a snapshot installed under it (both [`StoreError::WatchLagged`]),
 //!   rebuilds it all with a new read: while it is rebuilt nothing is served, and no set is ever
 //!   built from what was there before. A store that closes, a read that fails and a task that
-//!   ends or panics make it unavailable: streams end (`UNAVAILABLE`), never keep a frozen set.
-//! - [`NodeIndex::sync`] waits until every change written before it was called is in the index
-//!   (the store queues a change for its watchers before it answers its writer), so a stream's
-//!   first set and a heartbeat see every write made before them, as a linearizable read would.
+//!   ends or panics make it unavailable: streams that look at it then end (`UNAVAILABLE`).
+//! - It answers for this controller only while this replica is confirmed as the leader: the
+//!   task confirms it (ReadIndex: a quorum acknowledges it, and the replica has applied what was
+//!   committed before) for every batch of syncs and every [`CONFIRM_EVERY`]. A confirmation older
+//!   than [`CONFIRMED_FOR`], a failed one, or a replica that knows of another leader makes
+//!   [`NodeIndex::view`] unavailable and heartbeats read the store: a stream ends the next time
+//!   it looks, and a failed confirmation wakes every stream to look.
+//! - [`NodeIndex::sync`] answers after a confirmation started after it was called and once the
+//!   index holds what the watch had queued by then: every write this replica answered before
+//!   the call is in it (the store queues a change for its watchers before it answers its writer,
+//!   and the confirmation waits until what was committed is applied). A stream's first set and
+//!   a heartbeat answered from the index see those writes.
 //!
 //! The sets it builds equal those of the full read kept as its tests' oracle
 //! (`node_index::oracle`, today's code), which its property test checks over generated store
@@ -26,17 +37,19 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::Hash;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+use serde_json::error::Category;
 
 use time::OffsetDateTime;
 use tokio::sync::{mpsc, oneshot, watch};
 use torngat_api::compute::Instance;
 use torngat_api::image::{Image, ImagePhase};
-use torngat_api::network::{HostNetwork, Network, NetworkSpec, ProviderNetwork};
+use torngat_api::network::{HostNetwork, Network, NetworkSpec, NetworkStatus, ProviderNetwork};
 use torngat_api::node::Node;
 use torngat_api::settings::ImageSettings;
 use torngat_api::storage::{StoragePool, Volume, VolumePhase, VolumeType};
-use torngat_api::{Name, Scope};
+use torngat_api::{Name, Object, Scope};
 use torngat_store::{Event, Key, KeyError, Prefix, Store, StoreError, Versioned};
 use uuid::Uuid;
 
@@ -51,7 +64,7 @@ const RETRY: Duration = Duration::from_secs(1);
 pub(crate) type NodeStorage = (AssignedStorage, Vec<Vec<u8>>, Vec<u8>);
 
 /// What a node is sent, encoded as it gets it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct NodeSet {
     /// Its instances in key order, or [`Held`] while an instance that may be its own does not
     /// decode: a node is never sent a set without one of its instances (it would stop it).
@@ -61,6 +74,21 @@ pub(crate) struct NodeSet {
     pub storage: Option<NodeStorage>,
     /// `None` likewise, for the networks.
     pub networks: Option<Vec<u8>>,
+}
+
+/// How many of each it holds, never what.
+impl std::fmt::Debug for NodeSet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let storage = self.storage.as_ref();
+        f.debug_struct("NodeSet")
+            .field("instances", &self.instances.as_ref().map(Vec::len))
+            .field("pools", &storage.map(|s| s.0.pools.len()))
+            .field("volumes", &storage.map(|s| s.0.volumes.len()))
+            .field("volume_types", &storage.map(|s| s.0.volume_types.len()))
+            .field("images", &storage.map(|s| s.1.len()))
+            .field("networks", &self.networks.as_ref().map(Vec::len))
+            .finish()
+    }
 }
 
 /// An instance that does not decode holds back the sets of the node it may be on.
@@ -140,7 +168,6 @@ impl Layout {
 }
 
 /// Keys grouped by a value of their rows.
-#[derive(Debug)]
 struct Groups<G>(HashMap<G, BTreeSet<Key>>);
 
 impl<G> Default for Groups<G> {
@@ -171,7 +198,6 @@ impl<G: Hash + Eq> Groups<G> {
 }
 
 /// Rows of one kind, by key: `Err` for a value that does not decode.
-#[derive(Debug)]
 struct Table<T, B = ()> {
     rows: BTreeMap<Key, Result<T, B>>,
     /// How many do not decode.
@@ -209,7 +235,6 @@ impl<T, B> Table<T, B> {
 }
 
 /// An instance, as far as its node's set needs it.
-#[derive(Debug)]
 struct Inst {
     node: Option<Name>,
     /// The networks of its interfaces, in its project.
@@ -229,7 +254,6 @@ enum Hold {
     Everyone,
 }
 
-#[derive(Debug)]
 struct Pool {
     node: Name,
     claimed: bool,
@@ -237,7 +261,6 @@ struct Pool {
     bytes: Vec<u8>,
 }
 
-#[derive(Debug)]
 struct Vol {
     pool: Option<Uuid>,
     /// In a phase in which its node looks after it.
@@ -246,13 +269,11 @@ struct Vol {
     bytes: Vec<u8>,
 }
 
-#[derive(Debug)]
 struct VType {
     name: Name,
     bytes: Option<Vec<u8>>,
 }
 
-#[derive(Debug)]
 struct Img {
     node: Option<Name>,
     importing: bool,
@@ -260,7 +281,7 @@ struct Img {
 }
 
 /// Every object that reaches nodes, decoded once, and the node identities' key hashes.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(crate) struct World {
     instances: Table<Inst, Hold>,
     instances_on: Groups<Name>,
@@ -284,8 +305,11 @@ pub(crate) struct World {
     /// A node record's name and uid.
     nodes: Table<(Name, Uuid)>,
     nodes_named: Groups<Name>,
+    nodes_by_uid: Groups<Uuid>,
     /// An identity's recorded key hash.
     identities: Table<String>,
+    /// The keys whose value does not decode, logged at that revision (see [`World::noted`]).
+    logged: HashMap<Key, u64>,
 }
 
 /// Which nodes' sets a change can change.
@@ -303,46 +327,112 @@ impl Touched {
     }
 }
 
-fn decode<T: serde::de::DeserializeOwned>(key: &Key, value: &[u8]) -> Result<T, ()> {
-    serde_json::from_slice(value).map_err(|e| {
-        tracing::error!(key = key.as_str(), error = %e, "an object does not decode: what depends on it is held or marked unavailable");
-    })
+/// Decodes a stored value; on failure, only serde's class of error (its message can quote a
+/// fragment of the value).
+fn decode<T: serde::de::DeserializeOwned>(value: &[u8]) -> Result<T, Category> {
+    serde_json::from_slice(value).map_err(|e| e.classify())
+}
+
+/// A row of a value that does not decode carries `()` (an instance's, whom it holds back).
+fn unit<T>(r: Result<T, Category>) -> Result<T, ((), Category)> {
+    r.map_err(|c| ((), c))
+}
+
+/// A network or provider network as a node gets it, without what [`interfaces::node_networks`]
+/// strips: two that compare equal send the same thing.
+fn visible<S: Clone>(o: &Object<S, NetworkStatus>) -> Object<S, NetworkStatus> {
+    let mut o = o.clone();
+    interfaces::strip(&mut o);
+    o
 }
 
 impl World {
-    fn build(layout: &Layout, rows: Vec<(Key, Versioned)>) -> Self {
+    /// The index of `rows`, read at one moment. `logged` is what an earlier index had logged
+    /// (see [`World::noted`]), so that a rebuild logs nothing new.
+    fn build(layout: &Layout, rows: Vec<(Key, Versioned)>, logged: HashMap<Key, u64>) -> Self {
         let mut w = Self::default();
+        // Each raw value is dropped once its row is made (instances keep only what their node
+        // gets, without SSH keys and user data).
         for (k, v) in rows {
-            w.apply(layout, &k, Some(&v.value));
+            // Logged before at this revision: not again. Keys gone since are forgotten.
+            if let Some(r) = logged.get(&k) {
+                w.logged.insert(k.clone(), *r);
+            }
+            w.apply(layout, &k, Some(&v.value), v.revision);
         }
         w
     }
 
-    /// Applies the change of `key` to `value` (`None`: deleted).
-    fn apply(&mut self, layout: &Layout, key: &Key, value: Option<&[u8]>) -> Touched {
+    /// `row`, with a value that does not decode logged once (its key and class of error, never
+    /// the value), and not again until the key has another value.
+    fn noted<T, B>(
+        &mut self,
+        key: &Key,
+        revision: u64,
+        row: Option<Result<T, (B, Category)>>,
+    ) -> Option<Result<T, B>> {
+        match row {
+            Some(Err((b, class))) => {
+                if self.logged.insert(key.clone(), revision) != Some(revision) {
+                    tracing::error!(key = key.as_str(), revision, class = ?class,
+                        "an object does not decode: what depends on it is held or marked unavailable");
+                }
+                Some(Err(b))
+            }
+            row => {
+                self.logged.remove(key);
+                row.map(|r| r.map_err(|(b, _)| b))
+            }
+        }
+    }
+
+    /// Applies the change of `key` to `value` (`None`: deleted) at `revision`.
+    fn apply(
+        &mut self,
+        layout: &Layout,
+        key: &Key,
+        value: Option<&[u8]>,
+        revision: u64,
+    ) -> Touched {
         let mut t = Touched::default();
         let Some(kind) = layout.kind(key) else {
             return t;
         };
         match kind {
             Kind::Instance => {
-                let row = value.map(|v| instance_row(key, v));
-                self.swap(key, row, &mut t, |w| &mut w.instances, Self::link_instance);
+                let row = value.map(instance_row);
+                let row = self.noted(key, revision, row);
+                self.swap(
+                    key,
+                    row,
+                    &mut t,
+                    |w| &mut w.instances,
+                    Self::link_instance,
+                    |_, _| false,
+                );
             }
             Kind::Pool => {
                 let row = value.map(|v| {
-                    decode::<StoragePool>(key, v).map(|p| Pool {
+                    unit(decode::<StoragePool>(v).map(|p| Pool {
                         node: p.spec.node,
                         claimed: p.status.claimed,
                         uid: p.metadata.uid,
                         bytes: v.to_vec(),
-                    })
+                    }))
                 });
-                self.swap(key, row, &mut t, |w| &mut w.pools, Self::link_pool);
+                let row = self.noted(key, revision, row);
+                self.swap(
+                    key,
+                    row,
+                    &mut t,
+                    |w| &mut w.pools,
+                    Self::link_pool,
+                    |_, _| false,
+                );
             }
             Kind::Volume => {
                 let row = value.map(|v| {
-                    decode::<Volume>(key, v).map(|vol| Vol {
+                    unit(decode::<Volume>(v).map(|vol| Vol {
                         pool: vol.status.pool.map(|p| p.uid),
                         sent: matches!(
                             vol.status.phase,
@@ -350,59 +440,131 @@ impl World {
                         ),
                         volume_type: vol.spec.volume_type,
                         bytes: v.to_vec(),
-                    })
+                    }))
                 });
-                self.swap(key, row, &mut t, |w| &mut w.volumes, Self::link_volume);
+                let row = self.noted(key, revision, row);
+                self.swap(
+                    key,
+                    row,
+                    &mut t,
+                    |w| &mut w.volumes,
+                    Self::link_volume,
+                    |_, _| false,
+                );
             }
             Kind::VolumeType => {
                 let row = value.map(|v| {
-                    decode::<VolumeType>(key, v).map(|ty| VType {
+                    unit(decode::<VolumeType>(v).map(|ty| VType {
                         name: ty.metadata.name.clone(),
                         bytes: storage::type_for_node(ty),
-                    })
+                    }))
                 });
+                let row = self.noted(key, revision, row);
+                let same = matches!((&row, self.volume_types.rows.get(key)),
+                    (Some(Ok(a)), Some(Ok(b))) if a.name == b.name && a.bytes == b.bytes);
                 self.volume_types.replace(key, row);
-                t.all = true;
+                // What reaches nodes of it changed: every node that may use it builds its set again.
+                t.all = !same;
             }
             Kind::Settings => {
-                self.settings = value.map(|v| {
-                    decode::<ImageSettings>(key, v)
-                        .and_then(|s| serde_json::to_vec(&s).map_err(|_| ()))
+                let row = value.map(|v| {
+                    unit(
+                        decode::<ImageSettings>(v)
+                            .and_then(|s| serde_json::to_vec(&s).map_err(|e| e.classify())),
+                    )
                 });
-                t.all = true;
+                let row = self.noted(key, revision, row);
+                t.all = row != self.settings;
+                self.settings = row;
             }
             Kind::Image => {
                 let row = value.map(|v| {
-                    decode::<Image>(key, v).map(|i| Img {
+                    unit(decode::<Image>(v).map(|i| Img {
                         importing: i.status.phase == ImagePhase::Importing
                             && i.metadata.delete_time.is_none(),
                         node: i.status.node,
                         bytes: v.to_vec(),
-                    })
+                    }))
                 });
-                self.swap(key, row, &mut t, |w| &mut w.images, Self::link_image);
+                let row = self.noted(key, revision, row);
+                self.swap(
+                    key,
+                    row,
+                    &mut t,
+                    |w| &mut w.images,
+                    Self::link_image,
+                    |_, _| false,
+                );
             }
             Kind::Network => {
-                let row = value.map(|v| decode::<Network>(key, v));
-                self.swap(key, row, &mut t, |w| &mut w.networks, Self::link_network);
+                let row = value.map(|v| unit(decode::<Network>(v)));
+                let row = self.noted(key, revision, row);
+                // Its status (addresses given to instances) does not reach nodes.
+                self.swap(
+                    key,
+                    row,
+                    &mut t,
+                    |w| &mut w.networks,
+                    Self::link_network,
+                    |a, b| visible(a) == visible(b),
+                );
             }
             Kind::Provider => {
-                let row = value.map(|v| decode::<ProviderNetwork>(key, v));
-                self.providers.replace(key, row);
-                t.all = true;
+                let row = value.map(|v| unit(decode::<ProviderNetwork>(v)));
+                let row = self.noted(key, revision, row);
+                let old = self.providers.replace(key, row);
+                match (old, self.providers.rows.get(key)) {
+                    (Some(Ok(a)), Some(Ok(b))) if visible(&a) == visible(b) => {
+                        // Only its addresses changed: of those, nodes get their own egress
+                        // address only. The nodes whose entry changed are woken.
+                        let (a, b) = (&a.status.allocations, &b.status.allocations);
+                        let changed: BTreeSet<Uuid> = a
+                            .iter()
+                            .chain(b)
+                            .filter(|(ip, u)| a.get(ip) != Some(u) || b.get(ip) != Some(u))
+                            .map(|(_, u)| *u)
+                            .collect();
+                        for u in changed {
+                            for k in self.nodes_by_uid.get(&u) {
+                                t.node(self.nodes.ok(k).map(|(name, _)| name));
+                            }
+                        }
+                    }
+                    (None, None) => {}
+                    // Made, removed, changed in what nodes get, or not decoding: it can be any
+                    // node's egress network or named by any node's networks.
+                    _ => t.all = true,
+                }
             }
             Kind::Host => {
-                let row = value.map(|v| decode::<HostNetwork>(key, v));
-                self.swap(key, row, &mut t, |w| &mut w.hosts, Self::link_host);
+                let row = value.map(|v| unit(decode::<HostNetwork>(v)));
+                let row = self.noted(key, revision, row);
+                self.swap(
+                    key,
+                    row,
+                    &mut t,
+                    |w| &mut w.hosts,
+                    Self::link_host,
+                    |_, _| false,
+                );
             }
             Kind::Node => {
                 let row = value
-                    .map(|v| decode::<Node>(key, v).map(|n| (n.metadata.name, n.metadata.uid)));
-                self.swap(key, row, &mut t, |w| &mut w.nodes, Self::link_node);
+                    .map(|v| unit(decode::<Node>(v).map(|n| (n.metadata.name, n.metadata.uid))));
+                let row = self.noted(key, revision, row);
+                self.swap(
+                    key,
+                    row,
+                    &mut t,
+                    |w| &mut w.nodes,
+                    Self::link_node,
+                    |_, _| false,
+                );
             }
             Kind::Identity => {
                 let row = value
-                    .map(|v| decode::<torngat_pki::NodeIdentity>(key, v).map(|i| i.spki_sha256));
+                    .map(|v| unit(decode::<torngat_pki::NodeIdentity>(v).map(|i| i.spki_sha256)));
+                let row = self.noted(key, revision, row);
                 self.identities.replace(key, row);
                 // Its node's streams check it again.
                 let name = key.as_str().rsplit('/').next().unwrap_or_default();
@@ -413,7 +575,8 @@ impl World {
     }
 
     /// Replaces `key`'s row in the table `table` picks: the old row is unlinked from its groups
-    /// and the new one linked, each noting the nodes it touches.
+    /// and the new one linked, each noting the nodes it touches, unless both decode and `same`
+    /// says that nothing of it reaches nodes differently (then they are linked again quietly).
     fn swap<T, B>(
         &mut self,
         key: &Key,
@@ -421,8 +584,15 @@ impl World {
         t: &mut Touched,
         table: fn(&mut Self) -> &mut Table<T, B>,
         link: fn(&mut Self, &Key, &Result<T, B>, bool, &mut Touched),
+        same: fn(&T, &T) -> bool,
     ) {
-        if let Some(old) = table(self).replace(key, None) {
+        let old = table(self).replace(key, None);
+        let mut quiet = Touched::default();
+        let t = match (&old, &row) {
+            (Some(Ok(a)), Some(Ok(b))) if same(a, b) => &mut quiet,
+            _ => t,
+        };
+        if let Some(old) = old {
             link(self, key, &old, false, t);
         }
         if let Some(r) = row {
@@ -516,8 +686,9 @@ impl World {
 
     fn link_node(&mut self, key: &Key, row: &Result<(Name, Uuid), ()>, add: bool, t: &mut Touched) {
         match row {
-            Ok((name, _)) => {
+            Ok((name, uid)) => {
                 self.nodes_named.set(name.clone(), key, add);
+                self.nodes_by_uid.set(*uid, key, add);
                 t.node(Some(name));
             }
             Err(()) => t.all = true,
@@ -661,8 +832,11 @@ impl World {
     }
 }
 
-/// An instance's row; one that does not decode holds back the node it may be on.
-fn instance_row(key: &Key, v: &[u8]) -> Result<Inst, Hold> {
+/// An instance's row. It is decoded as the full read decodes it (from the stored bytes, so that
+/// exactly the same values fail), and its node's form is made from those bytes: a second parse,
+/// as a JSON value, because the node gets the stored fields as they are, in their order, less
+/// what only its guest needs.
+fn instance_row(v: &[u8]) -> Result<Inst, (Hold, Category)> {
     match serde_json::from_slice::<Instance>(v) {
         Ok(i) => Ok(Inst {
             networks: i
@@ -687,8 +861,7 @@ fn instance_row(key: &Key, v: &[u8]) -> Result<Inst, Hold> {
                 // A name that is not valid is no node's.
                 Some(Some(n)) => Name::new(n).map_or(Hold::NoOne, Hold::Node),
             };
-            tracing::error!(key = key.as_str(), error = %e, "an instance does not decode: the assignments of the node it may be on are held");
-            Err(hold)
+            Err((hold, e.classify()))
         }
     }
 }
@@ -701,6 +874,15 @@ const SYNC_QUEUE: usize = 4096;
 /// How long a heartbeat waits for the index before it reads the store instead.
 const HEARTBEAT_SYNC: Duration = Duration::from_secs(2);
 
+/// How often the task confirms, while it serves, that this replica is the leader.
+const CONFIRM_EVERY: Duration = Duration::from_secs(1);
+
+/// How long one confirmation may take: a leader cut off from its quorum may wait for it forever.
+const CONFIRM_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// A confirmation older than this is not taken: streams end, heartbeats ask the store.
+const CONFIRMED_FOR: Duration = Duration::from_secs(3);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Status {
     Building,
@@ -709,20 +891,24 @@ enum Status {
     Unavailable,
 }
 
-#[derive(Debug)]
 struct State {
     status: Status,
     world: World,
+    /// When this replica was last confirmed as the leader (a quorum acknowledged it), if the
+    /// last try did; taken before the try started.
+    confirmed: Option<Instant>,
 }
 
-#[derive(Debug)]
 struct Shared {
     state: RwLock<State>,
-    /// Changed on every change of status and for changes that may touch every node.
+    /// Changed on every change of status or leadership and for changes that may touch every
+    /// node.
     all: watch::Sender<u64>,
     /// Changed for changes that touch one node, for the nodes that have a stream.
     nodes: Mutex<HashMap<Name, watch::Sender<u64>>>,
     sync: mpsc::Sender<oneshot::Sender<()>>,
+    store: Store,
+    hooks: Hooks,
 }
 
 impl Shared {
@@ -734,14 +920,41 @@ impl Shared {
         self.state.write().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn wake_all(&self) {
+        self.all.send_modify(|g| *g = g.wrapping_add(1));
+    }
+
     fn set_status(&self, status: Status) {
         self.write().status = status;
-        self.all.send_modify(|g| *g = g.wrapping_add(1));
+        self.wake_all();
+    }
+
+    /// Records a confirmation started at `at`, or (`None`) one that failed; streams are woken
+    /// when it goes from one to the other.
+    fn set_confirmed(&self, at: Option<Instant>) {
+        let was = std::mem::replace(&mut self.write().confirmed, at);
+        if was.is_some() != at.is_some() {
+            if at.is_none() {
+                tracing::warn!(
+                    "this controller is not confirmed as the leader: assignment streams end, heartbeats read the store"
+                );
+            }
+            self.wake_all();
+        }
+    }
+
+    /// Whether the index may answer for this replica now: ready, confirmed as the leader less
+    /// than [`CONFIRMED_FOR`] ago, and not knowing of another leader since.
+    fn serving(&self, st: &State) -> bool {
+        st.status == Status::Ready
+            && st.confirmed.is_some_and(|t| t.elapsed() < CONFIRMED_FOR)
+            && self.store.believes_leader()
+            && !self.hooks.not_leader()
     }
 
     fn wake(&self, t: Touched) {
         if t.all {
-            self.all.send_modify(|g| *g = g.wrapping_add(1));
+            self.wake_all();
             return;
         }
         let mut nodes = self.nodes.lock().unwrap_or_else(PoisonError::into_inner);
@@ -758,7 +971,6 @@ impl Shared {
 }
 
 /// Ends the index's task when the last handle goes.
-#[derive(Debug)]
 struct Task(tokio::task::AbortHandle);
 
 impl Drop for Task {
@@ -777,10 +989,21 @@ impl Drop for Gone {
 }
 
 /// The per-node assignment index of one controller (see the module's documentation).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct NodeIndex {
     shared: Arc<Shared>,
     _task: Arc<Task>,
+}
+
+/// Its state only: never an object, a key hash or a node's set.
+impl std::fmt::Debug for NodeIndex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let st = self.shared.read();
+        f.debug_struct("NodeIndex")
+            .field("status", &st.status)
+            .field("confirmed", &st.confirmed)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Wakes a node's stream when what it is sent may have changed.
@@ -818,12 +1041,15 @@ impl NodeIndex {
             state: RwLock::new(State {
                 status: Status::Building,
                 world: World::default(),
+                confirmed: None,
             }),
             all: watch::Sender::new(0),
             nodes: Mutex::default(),
             sync,
+            store,
+            hooks,
         });
-        let task = tokio::spawn(run(store, shared.clone(), sync_rx, hooks));
+        let task = tokio::spawn(run(shared.clone(), sync_rx));
         Self {
             shared,
             _task: Arc::new(Task(task.abort_handle())),
@@ -854,8 +1080,10 @@ impl NodeIndex {
         });
     }
 
-    /// Waits until the index is ready and holds every change written before this call; `false`
-    /// if it is unavailable.
+    /// Waits until the index is ready, this replica is confirmed as the leader by a quorum after
+    /// the call, and the index holds every change this replica had committed before that
+    /// confirmation (so every write it answered before the call); `false` if it is unavailable
+    /// or not the leader.
     pub(crate) async fn sync(&self) -> bool {
         let (tx, rx) = oneshot::channel();
         if self.shared.sync.send(tx).await.is_err() {
@@ -870,6 +1098,7 @@ impl NodeIndex {
         match st.status {
             Status::Building => View::Wait,
             Status::Unavailable => View::Unavailable,
+            Status::Ready if !self.shared.serving(&st) => View::Unavailable,
             Status::Ready => match st.world.admits(node, cert) {
                 Err(s) => View::Refused(s),
                 Ok(()) => View::Ready(st.world.set_for(node)),
@@ -877,9 +1106,10 @@ impl NodeIndex {
         }
     }
 
-    /// A heartbeat of `node` with `cert`, from the index: the node's identity must admit the
-    /// certificate and the node be registered, as of every change written before it. `None` if
-    /// the index cannot tell now (being built, unavailable): ask the store.
+    /// A heartbeat of `node` with `cert`, from the index: the certificate must be valid, the
+    /// node's identity admit it and the node be registered, as of a [`NodeIndex::sync`] made for
+    /// it. `None` if the index cannot tell now (being built, unavailable, not confirmed as the
+    /// leader, or slower than [`HEARTBEAT_SYNC`]): ask the store.
     pub(crate) async fn heartbeat(
         &self,
         node: &Name,
@@ -892,7 +1122,7 @@ impl NodeIndex {
             return None;
         }
         let st = self.shared.read();
-        if st.status != Status::Ready {
+        if !self.shared.serving(&st) {
             return None;
         }
         Some(st.world.admits(node, cert).and_then(|()| {
@@ -921,32 +1151,28 @@ enum Next {
 }
 
 /// Applies a change that the read at `applied` does not hold.
-fn apply_event(e: Event, layout: &Layout, applied: u64, shared: &Shared, hooks: &Hooks) {
-    if e.revision <= applied || hooks.deaf() {
+fn apply_event(e: Event, layout: &Layout, applied: u64, shared: &Shared) {
+    if e.revision <= applied || shared.hooks.deaf() {
         return;
     }
-    let touched = shared
-        .write()
-        .world
-        .apply(layout, &e.key, e.value.as_deref().map(Vec::as_slice));
+    let touched = shared.write().world.apply(
+        layout,
+        &e.key,
+        e.value.as_deref().map(Vec::as_slice),
+        e.revision,
+    );
     shared.wake(touched);
 }
 
 /// Applies the changes already queued.
-fn drain(
-    watch: &mut torngat_store::Watch,
-    layout: &Layout,
-    applied: u64,
-    shared: &Shared,
-    hooks: &Hooks,
-) -> Next {
-    if hooks.lagged() {
+fn drain(watch: &mut torngat_store::Watch, layout: &Layout, applied: u64, shared: &Shared) -> Next {
+    if shared.hooks.lagged() {
         return Next::Rebuild;
     }
     loop {
         match watch.try_next() {
             None => return Next::Go,
-            Some(Ok(e)) => apply_event(e, layout, applied, shared, hooks),
+            Some(Ok(e)) => apply_event(e, layout, applied, shared),
             Some(Err(StoreError::Closed)) => return Next::Stop,
             Some(Err(e)) => {
                 tracing::info!(error = %e, "the node index is rebuilt");
@@ -956,12 +1182,17 @@ fn drain(
     }
 }
 
-async fn run(
-    store: Store,
-    shared: Arc<Shared>,
-    mut sync_rx: mpsc::Receiver<oneshot::Sender<()>>,
-    hooks: Hooks,
-) {
+/// Confirms that this replica is the leader (a quorum acknowledges it) and that it has applied
+/// everything committed before: then what its watch has queued is all there is.
+async fn confirm(shared: &Shared) -> bool {
+    !shared.hooks.not_leader()
+        && matches!(
+            tokio::time::timeout(CONFIRM_TIMEOUT, shared.store.confirm_leader()).await,
+            Ok(Ok(()))
+        )
+}
+
+async fn run(shared: Arc<Shared>, mut sync_rx: mpsc::Receiver<oneshot::Sender<()>>) {
     let _gone = Gone(shared.clone());
     let layout = match Layout::new() {
         Ok(l) => l,
@@ -976,9 +1207,10 @@ async fn run(
     loop {
         shared.set_status(Status::Building);
         // Opened before the read: nothing written after the read is missed.
-        let mut watch = store.watch_any(prefixes.clone());
-        hooks.at(Point::Subscribed).await;
-        let (rows, applied) = match store.read_prefixes(&prefixes).await {
+        let mut watch = shared.store.watch_any(prefixes.clone());
+        shared.hooks.at(Point::Subscribed).await;
+        let read_at = Instant::now();
+        let (rows, applied) = match shared.store.read_prefixes(&prefixes).await {
             Ok(r) => r,
             Err(StoreError::Closed) => return,
             Err(e) => {
@@ -992,36 +1224,67 @@ async fn run(
             }
         };
         let applied = applied.unwrap_or(0);
-        shared.write().world = World::build(&layout, rows);
-        hooks.at(Point::Read).await;
-        match drain(&mut watch, &layout, applied, &shared, &hooks) {
+        // Built away from the runtime's workers: it decodes every object.
+        let logged = std::mem::take(&mut shared.write().world.logged);
+        let l = layout.clone();
+        match tokio::task::spawn_blocking(move || World::build(&l, rows, logged)).await {
+            Ok(world) => shared.write().world = world,
+            Err(e) => {
+                tracing::error!(error = %e, "the node index could not be built");
+                return;
+            }
+        }
+        shared.hooks.at(Point::Read).await;
+        match drain(&mut watch, &layout, applied, &shared) {
             Next::Go => {}
             Next::Rebuild => continue,
             Next::Stop => return,
         }
+        // The read was linearizable: a confirmation as of its start.
+        shared.set_confirmed(Some(read_at));
         shared.set_status(Status::Ready);
         for w in waiting.drain(..) {
             let _ = w.send(());
         }
+        let mut tick = tokio::time::interval(CONFIRM_EVERY);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        tick.reset();
         let next = loop {
             tokio::select! {
                 biased;
                 w = sync_rx.recv() => {
                     let Some(w) = w else { break Next::Stop };
-                    match drain(&mut watch, &layout, applied, &shared, &hooks) {
-                        Next::Go => { let _ = w.send(()); }
-                        next => { waiting.push(w); break next; }
+                    // One confirmation answers every sync queued by now.
+                    let mut batch = vec![w];
+                    while let Ok(w) = sync_rx.try_recv() {
+                        batch.push(w);
+                    }
+                    let at = Instant::now();
+                    if !confirm(&shared).await {
+                        // Refused: their callers ask the store, or end.
+                        shared.set_confirmed(None);
+                        continue;
+                    }
+                    shared.set_confirmed(Some(at));
+                    match drain(&mut watch, &layout, applied, &shared) {
+                        Next::Go => batch.into_iter().for_each(|w| { let _ = w.send(()); }),
+                        next => { waiting.extend(batch); break next; }
                     }
                 }
+                _ = tick.tick() => {
+                    let at = Instant::now();
+                    let ok = confirm(&shared).await;
+                    shared.set_confirmed(ok.then_some(at));
+                }
                 e = watch.next() => match e {
-                    Ok(e) => apply_event(e, &layout, applied, &shared, &hooks),
+                    Ok(e) => apply_event(e, &layout, applied, &shared),
                     Err(StoreError::Closed) => break Next::Stop,
                     Err(e) => {
                         tracing::info!(error = %e, "the node index is rebuilt");
                         break Next::Rebuild;
                     }
                 },
-                () = hooks.woken() => if hooks.lagged() {
+                () = shared.hooks.woken() => if shared.hooks.lagged() {
                     break Next::Rebuild;
                 },
             }
@@ -1059,9 +1322,11 @@ pub(crate) struct Faults {
     pub wake: tokio::sync::Notify,
     /// Told at each [`Point`]; the task goes on once answered.
     pub pause: Mutex<Option<Pause>>,
+    /// Makes the index take this replica for one that is not the leader: its confirmations fail.
+    pub not_leader: std::sync::atomic::AtomicBool,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 struct Hooks(#[cfg(test)] Option<Arc<Faults>>);
 
 impl Hooks {
@@ -1095,6 +1360,14 @@ impl Hooks {
         #[cfg(test)]
         if let Some(f) = &self.0 {
             return f.lagged.swap(false, std::sync::atomic::Ordering::SeqCst);
+        }
+        false
+    }
+
+    fn not_leader(&self) -> bool {
+        #[cfg(test)]
+        if let Some(f) = &self.0 {
+            return f.not_leader.load(std::sync::atomic::Ordering::SeqCst);
         }
         false
     }

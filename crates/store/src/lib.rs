@@ -202,6 +202,15 @@ impl Store {
         self.id
     }
 
+    /// Whether this replica takes itself for the leader now, from its Raft metrics, without
+    /// asking anyone: `false` is certain (it knows another leader, or none), `true` is not proof
+    /// (a partitioned leader keeps believing it until it hears otherwise). For a cheap check
+    /// between [`Store::confirm_leader`] calls.
+    pub fn believes_leader(&self) -> bool {
+        use openraft::async_runtime::WatchReceiver;
+        self.raft.metrics().borrow_watched().current_leader == Some(self.id)
+    }
+
     /// Access to Raft for membership changes, metrics and RPC handling.
     pub fn raft(&self) -> &Raft {
         &self.raft
@@ -275,6 +284,14 @@ impl Store {
         self.ops
             .reads
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.confirm_leader().await
+    }
+
+    /// Confirms that this replica is the leader (ReadIndex: a quorum acknowledges it, the same
+    /// check as a linearizable read) and waits until it has applied every entry committed before
+    /// the call, so that a watcher draining its queue afterwards holds them all. Reads no key:
+    /// not counted as a read by [`Store::op_counts`].
+    pub async fn confirm_leader(&self) -> Result<(), StoreError> {
         let read = self
             .raft
             .ensure_linearizable(ReadPolicy::ReadIndex)

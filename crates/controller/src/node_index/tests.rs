@@ -245,7 +245,8 @@ fn valid(r: &mut Rng, what: Gen, name: &str, scope: &Scope) -> Value {
             o
         }
         Gen::Pool => json!({
-            "metadata": meta(r, name, scope),
+            // Few uids, so that volumes often name one of them.
+            "metadata": {"name": name, "scope": scope, "uid": uid(r.below(3)), "generation": 1},
             "spec": {"node": r.pick(&NODES), "driver": "lvm", "source": "vg"},
             "status": {"claimed": r.chance(70), "ready": r.chance(50), "capacity_bytes": r.below(9)},
         }),
@@ -255,12 +256,12 @@ fn valid(r: &mut Rng, what: Gen, name: &str, scope: &Scope) -> Value {
             ]);
             let mut o = json!({
                 "metadata": meta(r, name, scope),
-                "spec": {"volume_type": format!("t{}", r.below(4)), "size_gib": 1 + r.below(3)},
+                "spec": {"volume_type": format!("t{}", r.below(3)), "size_gib": 1 + r.below(3)},
                 "status": {"phase": phase},
             });
             if r.chance(80) {
                 o["status"]["pool"] =
-                    json!({"name": format!("p{}", r.below(4)), "uid": uid(r.below(6))});
+                    json!({"name": format!("p{}", r.below(4)), "uid": uid(r.below(3))});
             }
             o
         }
@@ -304,7 +305,9 @@ fn valid(r: &mut Rng, what: Gen, name: &str, scope: &Scope) -> Value {
             "spec": {"physnet": "phys", "egress": r.chance(50),
                      "pool": {"scope": "external", "cidr": "203.0.113.0/24", "gateway": "203.0.113.1",
                               "first": "203.0.113.10", "last": "203.0.113.20"}},
-            "status": {"allocations": {"203.0.113.10": uid(r.below(6))}},
+            "status": {"allocations": (0..r.below(5))
+                .map(|i| (format!("203.0.113.{}", 10 + i), json!(uid(r.below(4)))))
+                .collect::<serde_json::Map<String, Value>>()},
         }),
         Gen::Host => json!({
             "metadata": meta(r, name, scope),
@@ -313,7 +316,8 @@ fn valid(r: &mut Rng, what: Gen, name: &str, scope: &Scope) -> Value {
         Gen::Node => {
             let named = if r.chance(10) { *r.pick(&NODES) } else { name };
             json!({
-                "metadata": meta(r, named, scope),
+                // Few uids, which provider networks' allocations often name (egress addresses).
+                "metadata": {"name": named, "scope": scope, "uid": uid(r.below(3)), "generation": 1},
                 "spec": {"roles": ["compute"]},
                 "status": {"phase": "active"},
             })
@@ -348,7 +352,7 @@ fn decodes(what: Gen, v: &[u8]) -> bool {
 /// A value for `what`: mostly one that decodes, now and then one that does not (with or without
 /// a node an instance's full read can still find).
 fn value(r: &mut Rng, what: Gen, name: &str, scope: &Scope) -> Vec<u8> {
-    if r.chance(6) {
+    if r.chance(3) {
         let broken: &[Value] = &[
             json!({"status": {"node": r.pick(&NODES)}}),
             json!({"status": {"node": null}}),
@@ -359,7 +363,7 @@ fn value(r: &mut Rng, what: Gen, name: &str, scope: &Scope) -> Vec<u8> {
         ];
         return serde_json::to_vec(r.pick(broken)).unwrap();
     }
-    if r.chance(2) {
+    if r.chance(1) {
         return b"{not json".to_vec();
     }
     let v = serde_json::to_vec(&valid(r, what, name, scope)).unwrap();
@@ -374,6 +378,27 @@ fn value(r: &mut Rng, what: Gen, name: &str, scope: &Scope) -> Vec<u8> {
 /// One random write: a put (mostly) or a delete.
 async fn write(r: &mut Rng, store: &Store, universe: &[(Key, Gen, String, Scope)]) {
     let (key, what, name, scope) = r.pick(universe).clone();
+    // Now and then only the addresses of a network or provider network change (what instance
+    // creations do): nothing nodes get changes, but a node's own egress address.
+    if matches!(what, Gen::Network | Gen::Provider) && r.chance(40) {
+        let current = store.get(&key).await.unwrap();
+        if let Some(mut o) = current.and_then(|v| serde_json::from_slice::<Value>(&v.value).ok())
+            && o.is_object()
+        {
+            let ip = if matches!(what, Gen::Provider) {
+                "203.0.113"
+            } else {
+                "10.0.0"
+            };
+            let allocations: serde_json::Map<String, Value> = (0..r.below(4))
+                .map(|i| (format!("{ip}.{}", 10 + i), json!(uid(r.below(4)))))
+                .collect();
+            o["status"] = json!({"allocations": allocations});
+            let v = serde_json::to_vec(&o).unwrap();
+            store.put(key, v, Precondition::None).await.unwrap();
+            return;
+        }
+    }
     if r.chance(20) {
         store.delete(key, Precondition::None).await.unwrap();
     } else {
@@ -394,6 +419,7 @@ struct Seen {
     images: usize,
     storage_unavailable: usize,
     networks: usize,
+    egress: usize,
     networks_unavailable: usize,
 }
 
@@ -416,6 +442,7 @@ impl Seen {
             Some(n) => {
                 let n: torngat_api::network::NodeNetworks = serde_json::from_slice(n).unwrap();
                 self.networks += usize::from(!n.networks.is_empty());
+                self.egress += usize::from(n.egress.is_some());
             }
             None => self.networks_unavailable += 1,
         }
@@ -586,8 +613,12 @@ async fn the_index_equals_a_full_read_after_every_step() {
         images,
         storage_unavailable,
         networks,
+        egress,
         networks_unavailable,
     } = seen;
+    eprintln!(
+        "compared sets with: instances {instances}, held {held}, pools {pools}, volumes {volumes}, volume types {volume_types}, images {images}, storage unavailable {storage_unavailable}, networks {networks}, egress {egress}, networks unavailable {networks_unavailable}"
+    );
     for (what, count) in [
         ("instances", instances),
         ("held instances", held),
@@ -597,6 +628,7 @@ async fn the_index_equals_a_full_read_after_every_step() {
         ("images", images),
         ("unavailable storage", storage_unavailable),
         ("networks", networks),
+        ("an egress address", egress),
         ("unavailable networks", networks_unavailable),
     ] {
         assert!(
@@ -781,8 +813,7 @@ async fn a_stream_waits_for_the_index_to_be_built() {
 }
 
 /// The index fails closed: once its store closes, or its task ends (aborted, as by a panic),
-/// streams are woken and told it is unavailable, and syncs fail; nothing keeps serving a frozen
-/// set.
+/// streams are woken and the index tells them it is unavailable, and syncs fail.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_index_fails_closed_when_its_task_ends() {
     for end in ["store closed", "task aborted"] {
@@ -884,6 +915,389 @@ async fn a_heartbeat_sees_the_identity_written_just_before() {
     assert_eq!(
         code(index.heartbeat(&n("n1"), &other.cert_der).await),
         Err(tonic::Code::PermissionDenied)
+    );
+    store.shutdown().await.unwrap();
+}
+/// A node record for `name` with `uid`.
+fn node_record(name: &str, uid: Uuid) -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "metadata": {"name": name, "scope": Scope::Platform, "uid": uid, "generation": 1},
+        "spec": {"roles": ["compute"]}, "status": {"phase": "active"},
+    }))
+    .unwrap()
+}
+
+/// A provider network with `allocations` (address to uid).
+fn provider(egress: bool, dns: &[&str], allocations: &[(&str, Uuid)]) -> Vec<u8> {
+    let allocations: serde_json::Map<String, Value> = allocations
+        .iter()
+        .map(|(ip, u)| ((*ip).to_owned(), json!(u)))
+        .collect();
+    serde_json::to_vec(&json!({
+        "metadata": {"name": "pr0", "scope": Scope::Platform, "uid": uid(3), "generation": 1},
+        "spec": {"physnet": "phys", "egress": egress, "dns": dns,
+                 "pool": {"scope": "external", "cidr": "203.0.113.0/24", "gateway": "203.0.113.1",
+                          "first": "203.0.113.10", "last": "203.0.113.20"}},
+        "status": {"allocations": allocations},
+    }))
+    .unwrap()
+}
+
+/// A change that leaves what nodes get as it was wakes no one: a network's or provider network's
+/// addresses given to instances, the same volume type or settings written again. A provider
+/// network's allocation of a node's own egress address wakes that node only; a change to what
+/// nodes get of it wakes them all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn changes_nodes_do_not_get_wake_no_one() {
+    let (_dir, store) = store().await;
+    let put = |k: Key, v: Vec<u8>| store.put(k, v, Precondition::None);
+    let nodes = ["n1", "n2", "n3"];
+    for (i, x) in nodes.iter().enumerate() {
+        put(keys::node(&n(x)).unwrap(), node_record(x, uid(10 + i)))
+            .await
+            .unwrap();
+    }
+    put(ikey("a"), instance("a", Some("n1"), &["net0"]))
+        .await
+        .unwrap();
+    let net = |allocated: Uuid| {
+        serde_json::to_vec(&json!({
+            "metadata": {"name": "net0", "scope": projects()[0], "uid": uid(1), "generation": 1},
+            "spec": {"private": {"cidr": "10.1.0.0/24"}},
+            "status": {"allocations": {"10.1.0.2": allocated}},
+        }))
+        .unwrap()
+    };
+    let nkey = keys::network(&projects()[0], &n("net0")).unwrap();
+    let pkey = keys::provider_network(&n("pr0")).unwrap();
+    let tkey = keys::volume_type(&n("t0")).unwrap();
+    let vtype = |pools: &[&str], iops: u64| {
+        serde_json::to_vec(&json!({
+            "metadata": {"name": "t0", "scope": Scope::Platform, "uid": uid(4), "generation": 1},
+            "spec": {"pools": pools, "description": "d", "limits": {"iops": {"value": iops}}},
+        }))
+        .unwrap()
+    };
+    put(nkey.clone(), net(uid(0))).await.unwrap();
+    put(
+        pkey.clone(),
+        provider(true, &[], &[("203.0.113.10", uid(10))]),
+    )
+    .await
+    .unwrap();
+    put(tkey.clone(), vtype(&["p0"], 100)).await.unwrap();
+    put(
+        keys::image_settings().unwrap(),
+        b"{\"max_image_gib\": 3}".to_vec(),
+    )
+    .await
+    .unwrap();
+    let index = NodeIndex::start(store.clone());
+    assert!(index.sync().await);
+    let mut w: Vec<NodeWatch> = nodes.iter().map(|x| index.watch(&n(x))).collect();
+    for x in &mut w {
+        x.seen();
+    }
+    let expect = async |w: &mut Vec<NodeWatch>, want: [bool; 3], what: &str| {
+        assert!(index.sync().await);
+        let mut got = [false; 3];
+        for (i, x) in w.iter_mut().enumerate() {
+            got[i] = woken(x).await;
+        }
+        assert_eq!(got, want, "{what}");
+        for x in nodes {
+            assert_eq!(
+                index.set_for(&n(x)),
+                Some(oracle::set_for(&store, &n(x)).await.unwrap()),
+                "{what}: {x}"
+            );
+        }
+    };
+    put(nkey.clone(), net(uid(5))).await.unwrap();
+    expect(&mut w, [false; 3], "a network's addresses").await;
+    put(
+        pkey.clone(),
+        provider(
+            true,
+            &[],
+            &[("203.0.113.10", uid(10)), ("203.0.113.11", uid(5))],
+        ),
+    )
+    .await
+    .unwrap();
+    expect(
+        &mut w,
+        [false; 3],
+        "an instance's address on a provider network",
+    )
+    .await;
+    put(
+        pkey.clone(),
+        provider(
+            true,
+            &[],
+            &[
+                ("203.0.113.10", uid(10)),
+                ("203.0.113.11", uid(5)),
+                ("203.0.113.12", uid(11)),
+            ],
+        ),
+    )
+    .await
+    .unwrap();
+    expect(&mut w, [false, true, false], "n2's egress address").await;
+    put(
+        pkey.clone(),
+        provider(
+            true,
+            &[],
+            &[("203.0.113.11", uid(5)), ("203.0.113.12", uid(11))],
+        ),
+    )
+    .await
+    .unwrap();
+    expect(&mut w, [true, false, false], "n1's egress address released").await;
+    put(
+        pkey.clone(),
+        provider(
+            true,
+            &["192.0.2.53"],
+            &[("203.0.113.11", uid(5)), ("203.0.113.12", uid(11))],
+        ),
+    )
+    .await
+    .unwrap();
+    expect(&mut w, [true; 3], "what nodes get of the provider network").await;
+    put(tkey.clone(), vtype(&["p0"], 100)).await.unwrap();
+    expect(&mut w, [false; 3], "the same volume type again").await;
+    // Its pools do not reach nodes either.
+    put(tkey.clone(), vtype(&["p1"], 100)).await.unwrap();
+    expect(&mut w, [false; 3], "a volume type's pools").await;
+    put(tkey.clone(), vtype(&["p1"], 200)).await.unwrap();
+    expect(&mut w, [true; 3], "a volume type's limits").await;
+    put(
+        keys::image_settings().unwrap(),
+        b"{\"max_image_gib\": 3}".to_vec(),
+    )
+    .await
+    .unwrap();
+    expect(&mut w, [false; 3], "the same settings again").await;
+    store.shutdown().await.unwrap();
+}
+
+/// The index answers for this controller only while it is confirmed as the leader: once its
+/// confirmation fails (here a test hook stands in for a replica that lost its leadership), a
+/// heartbeat is not answered from it (the caller reads the store), a stream's view is
+/// unavailable, and streams are woken; once confirmed again it answers again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_index_answers_only_while_confirmed_as_leader() {
+    let (_dir, store) = store().await;
+    let ca = torngat_pki::Ca::generate().unwrap();
+    let issued = ca.issue_node(&n("n1")).unwrap();
+    let identity = issued.identity(torngat_pki::KeyStorage::File).unwrap();
+    store
+        .put(
+            keys::node_identity(&n("n1")).unwrap(),
+            serde_json::to_vec(&identity).unwrap(),
+            Precondition::None,
+        )
+        .await
+        .unwrap();
+    store
+        .put(
+            keys::node(&n("n1")).unwrap(),
+            node_record("n1", uid(10)),
+            Precondition::None,
+        )
+        .await
+        .unwrap();
+    let faults = Arc::new(Faults::default());
+    let index = NodeIndex::start_faulty(store.clone(), faults.clone());
+    assert!(index.sync().await);
+    let n1 = n("n1");
+    let beat = || index.heartbeat(&n1, &issued.cert_der);
+    assert!(matches!(beat().await, Some(Ok(()))));
+    assert!(matches!(
+        index.view(&n("n1"), &issued.cert_der),
+        View::Ready(_)
+    ));
+    let mut w = index.watch(&n("n1"));
+    w.seen();
+    faults.not_leader.store(true, SeqCst);
+    // The next confirmation (at most a second away) fails and wakes the streams.
+    let woke = tokio::time::timeout(Duration::from_secs(5), w.changed()).await;
+    assert!(woke.is_ok(), "streams are woken");
+    assert!(matches!(
+        index.view(&n("n1"), &issued.cert_der),
+        View::Unavailable
+    ));
+    assert!(beat().await.is_none(), "not answered from the index");
+    assert!(!index.sync().await);
+    // The service then reads the store, which answers as before.
+    let (reads, _) = store.op_counts();
+    crate::service::heartbeat_check(&index, &store, &n("n1"), &issued.cert_der)
+        .await
+        .unwrap();
+    assert!(store.op_counts().0 > reads, "the store was read");
+    store
+        .delete(keys::node_identity(&n("n1")).unwrap(), Precondition::None)
+        .await
+        .unwrap();
+    let r = crate::service::heartbeat_check(&index, &store, &n("n1"), &issued.cert_der).await;
+    assert_eq!(r.unwrap_err().code(), tonic::Code::PermissionDenied);
+    faults.not_leader.store(false, SeqCst);
+    assert!(index.sync().await, "confirmed again");
+    assert_eq!(
+        beat().await.map(|r| r.map_err(|s| s.code())),
+        Some(Err(tonic::Code::PermissionDenied)),
+        "answered from the index again, revocation included"
+    );
+    store.shutdown().await.unwrap();
+}
+
+/// A heartbeat whose certificate has expired is refused from the index, without a store read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_expired_certificate_is_refused_from_the_index() {
+    let (_dir, store) = store().await;
+    let ca = torngat_pki::Ca::generate().unwrap();
+    let key = torngat_pki::ca::node_key().unwrap();
+    let csr = torngat_pki::ca::node_csr(&key).unwrap();
+    let now = OffsetDateTime::now_utc();
+    let past = torngat_pki::Validity {
+        not_before: now - time::Duration::days(2),
+        not_after: now - time::Duration::days(1),
+    };
+    let issued = ca.sign_node_csr_with(&csr, &n("n1"), past).unwrap();
+    let identity = issued.identity(torngat_pki::KeyStorage::File).unwrap();
+    store
+        .put(
+            keys::node_identity(&n("n1")).unwrap(),
+            serde_json::to_vec(&identity).unwrap(),
+            Precondition::None,
+        )
+        .await
+        .unwrap();
+    store
+        .put(
+            keys::node(&n("n1")).unwrap(),
+            node_record("n1", uid(10)),
+            Precondition::None,
+        )
+        .await
+        .unwrap();
+    let index = NodeIndex::start(store.clone());
+    assert!(index.sync().await);
+    let (reads, _) = store.op_counts();
+    let r = index.heartbeat(&n("n1"), &issued.cert_der).await;
+    assert_eq!(
+        r.map(|r| r.map_err(|s| s.code())),
+        Some(Err(tonic::Code::Unauthenticated))
+    );
+    assert_eq!(store.op_counts().0, reads, "no store read");
+    store.shutdown().await.unwrap();
+}
+
+/// A stream for `node` with `cert`, run on `index`; what it sends.
+fn stream(
+    index: &NodeIndex,
+    store: &Store,
+    node: &str,
+    cert: Vec<u8>,
+    first_sync: Duration,
+) -> mpsc::Receiver<Result<torngat_proto::v1::AssignmentSet, tonic::Status>> {
+    let streams = Arc::new(Mutex::new(HashMap::from([(n(node), 1)])));
+    let (tx, rx) = mpsc::channel(4);
+    tokio::spawn(crate::service::assignment_stream(
+        crate::service::Assignments {
+            index: index.clone(),
+            store: store.clone(),
+            streams,
+            generation: 1,
+            me: n(node),
+            cert,
+            first_sync,
+        },
+        index.watch(&n(node)),
+        tx,
+    ));
+    rx
+}
+
+/// A stream that cannot get its first set from the index in time (here it is still being built)
+/// ends with `UNAVAILABLE`, having sent nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stream_ends_when_the_index_is_not_ready_in_time() {
+    let (_dir, store) = store().await;
+    let faults = Arc::new(Faults::default());
+    let (tx, mut pause) = mpsc::unbounded_channel();
+    *faults.pause.lock().unwrap() = Some(tx);
+    let index = NodeIndex::start_faulty(store.clone(), faults);
+    let (point, _go) = pause.recv().await.unwrap();
+    assert_eq!(point, Point::Subscribed);
+    let mut rx = stream(
+        &index,
+        &store,
+        "n1",
+        b"cert".to_vec(),
+        Duration::from_millis(300),
+    );
+    let first = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("ends")
+        .expect("with a status");
+    assert_eq!(first.unwrap_err().code(), tonic::Code::Unavailable);
+    store.shutdown().await.unwrap();
+}
+
+/// A stream ends once its certificate expires, also while the index is being rebuilt (when it is
+/// not woken), and before the five-second re-check; the timer fires once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stream_ends_when_its_certificate_expires_while_the_index_is_rebuilt() {
+    let (_dir, store) = store().await;
+    let ca = torngat_pki::Ca::generate().unwrap();
+    let key = torngat_pki::ca::node_key().unwrap();
+    let csr = torngat_pki::ca::node_csr(&key).unwrap();
+    // Whole seconds, as X.509 holds them.
+    let now = OffsetDateTime::now_utc();
+    let now = now - time::Duration::nanoseconds(now.nanosecond().into());
+    let v = torngat_pki::Validity::starting(now, time::Duration::seconds(2));
+    let issued = ca.sign_node_csr_with(&csr, &n("n1"), v).unwrap();
+    let identity = issued.identity(torngat_pki::KeyStorage::File).unwrap();
+    store
+        .put(
+            keys::node_identity(&n("n1")).unwrap(),
+            serde_json::to_vec(&identity).unwrap(),
+            Precondition::None,
+        )
+        .await
+        .unwrap();
+    let faults = Arc::new(Faults::default());
+    let index = NodeIndex::start_faulty(store.clone(), faults.clone());
+    assert!(index.sync().await);
+    let started = std::time::Instant::now();
+    let mut rx = stream(
+        &index,
+        &store,
+        "n1",
+        issued.cert_der.clone(),
+        crate::service::STREAM_SYNC,
+    );
+    rx.recv().await.unwrap().unwrap();
+    // Rebuilding, held there: the stream waits and is not woken.
+    let (tx, mut pause) = mpsc::unbounded_channel();
+    *faults.pause.lock().unwrap() = Some(tx);
+    faults.lag();
+    let (point, _go) = pause.recv().await.unwrap();
+    assert_eq!(point, Point::Subscribed);
+    let end = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+        .await
+        .expect("ends")
+        .expect("with a status");
+    assert_eq!(end.unwrap_err().code(), tonic::Code::Unauthenticated);
+    assert!(
+        started.elapsed() < Duration::from_millis(4500),
+        "ended by its expiry, not the re-check: {:?}",
+        started.elapsed()
     );
     store.shutdown().await.unwrap();
 }

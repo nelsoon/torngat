@@ -385,15 +385,15 @@ pub(crate) fn node_networks(
         provider_networks,
         networks,
     };
-    for n in &mut out.networks {
-        n.status = NetworkStatus::default();
-        n.metadata.etag = None;
-        n.metadata.update_time = None;
-    }
-    for p in &mut out.provider_networks {
-        p.status = NetworkStatus::default();
-        p.metadata.etag = None;
-        p.metadata.update_time = None;
-    }
+    out.networks.iter_mut().for_each(strip);
+    out.provider_networks.iter_mut().for_each(strip);
     serde_json::to_vec(&out)
+}
+
+/// What nodes do not get of a network or provider network: its status (allocations name other
+/// instances, and other tenants' on provider networks), etag and update time.
+pub(crate) fn strip<S>(o: &mut Object<S, NetworkStatus>) {
+    o.status = NetworkStatus::default();
+    o.metadata.etag = None;
+    o.metadata.update_time = None;
 }

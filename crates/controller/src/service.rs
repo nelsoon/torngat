@@ -354,20 +354,8 @@ impl Control for ControlService {
         &self,
         req: Request<HeartbeatRequest>,
     ) -> Result<Response<HeartbeatResponse>, Status> {
-        // The enrollment check of `identity::authenticate`, against the node index's copy of the
-        // identities (as of every write made before this call), and only registered nodes count
-        // as live: no store read. The store is read when the index cannot tell.
         let (me, der) = identity::presented(&req)?;
-        match self.index.heartbeat(&me, &der).await {
-            Some(checked) => checked?,
-            None => {
-                identity::check_enrolled(&self.ctl.store, &me, &der).await?;
-                let key = keys::node(&me).map_err(internal)?;
-                if self.ctl.store.get(&key).await.map_err(store_err)?.is_none() {
-                    return Err(Status::failed_precondition("register first"));
-                }
-            }
-        }
+        heartbeat_check(&self.index, &self.ctl.store, &me, &der).await?;
         self.ctl.live.touch(&me);
         Ok(Response::new(HeartbeatResponse {}))
     }
@@ -386,98 +374,29 @@ impl Control for ControlService {
             *g += 1;
             *g
         };
-        let streams = self.streams.clone();
         // Kept to re-check enrollment while the stream is open: revoking a node ends it.
         let cert = client_cert(&req)?;
-        let store = self.ctl.store.clone();
-        let index = self.index.clone();
-        let mut wake = index.watch(&me);
+        let wake = self.index.watch(&me);
         // The older stream sees it is replaced.
-        index.wake(&me);
-        // Woken once the certificate has expired (it is also checked every ENROLLMENT_CHECK).
-        let expiry = torngat_pki::Validity::of(&cert)
-            .ok()
-            .and_then(|v| Duration::try_from(v.not_after - OffsetDateTime::now_utc()).ok())
-            .map(|d| tokio::time::Instant::now() + d + Duration::from_secs(1));
+        self.index.wake(&me);
         let (tx, rx) = tokio::sync::mpsc::channel(4);
-        tokio::spawn(async move {
-            let unavailable = || Status::unavailable("assignments are unavailable, retry");
-            // The first set holds every write made before the stream was asked for.
-            if !index.sync().await {
-                let _ = tx.send(Err(unavailable())).await;
-                return;
-            }
-            let mut last: Option<NodeSet> = None;
-            let mut recheck = tokio::time::interval_at(
-                tokio::time::Instant::now() + ENROLLMENT_CHECK,
-                ENROLLMENT_CHECK,
-            );
-            loop {
-                let current = streams
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .get(&me)
-                    == Some(&generation);
-                if !current {
-                    let _ = tx
-                        .send(Err(Status::aborted("replaced by a newer stream")))
-                        .await;
-                    return;
-                }
-                wake.seen();
-                match index.view(&me, &cert) {
-                    // Being built: nothing is sent until it is ready, never a partial set.
-                    View::Wait => {}
-                    View::Unavailable => {
-                        let _ = tx.send(Err(unavailable())).await;
-                        return;
-                    }
-                    View::Refused(e) => {
-                        let _ = tx.send(Err(e)).await;
-                        return;
-                    }
-                    View::Ready(set) => {
-                        if set.instances.is_err() {
-                            let _ = tx
-                                .send(Err(Status::internal("an instance does not decode")))
-                                .await;
-                            return;
-                        }
-                        if last.as_ref() != Some(&set) {
-                            if tx.send(Ok(assignment_set(&set))).await.is_err() {
-                                return; // agent went away
-                            }
-                            last = Some(set);
-                        }
-                    }
-                }
-                tokio::select! {
-                    woken = wake.changed() => if !woken {
-                        let _ = tx.send(Err(unavailable())).await;
-                        return;
-                    },
-                    _ = recheck.tick() => {
-                        if let Err(e) = identity::check_enrolled(&store, &me, &cert).await {
-                            let _ = tx.send(Err(e)).await;
-                            return;
-                        }
-                    }
-                    // Checked by `view` once woken.
-                    () = async {
-                        match expiry {
-                            Some(t) => tokio::time::sleep_until(t).await,
-                            None => std::future::pending().await,
-                        }
-                    } => {}
-                    _ = tx.closed() => return, // agent disconnected
-                }
-            }
-        });
+        tokio::spawn(assignment_stream(
+            Assignments {
+                index: self.index.clone(),
+                store: self.ctl.store.clone(),
+                streams: self.streams.clone(),
+                generation,
+                me,
+                cert,
+                first_sync: STREAM_SYNC,
+            },
+            wake,
+            tx,
+        ));
         Ok(Response::new(Box::pin(
             tokio_stream::wrappers::ReceiverStream::new(rx),
         )))
     }
-
     async fn report_instance(
         &self,
         req: Request<InstanceReport>,
@@ -860,6 +779,141 @@ async fn guest_config(
     })
 }
 
+/// How long a new assignment stream waits for the node index before it ends (`UNAVAILABLE`).
+pub(crate) const STREAM_SYNC: Duration = Duration::from_secs(5);
+
+/// A heartbeat's checks: those of `identity::authenticate` (certificate valid on the controller's
+/// clock, the key enrolled for its name, compared in constant time) and a node record, against
+/// the node index's copy of the identity and node records while it can tell (ready, confirmed as
+/// the leader, holding every write this controller answered before); otherwise against the store,
+/// through `identity::check_enrolled` and a linearizable read of the node record.
+pub(crate) async fn heartbeat_check(
+    index: &NodeIndex,
+    store: &torngat_store::Store,
+    me: &Name,
+    der: &[u8],
+) -> Result<(), Status> {
+    if let Some(checked) = index.heartbeat(me, der).await {
+        return checked;
+    }
+    identity::check_enrolled(store, me, der).await?;
+    let key = keys::node(me).map_err(internal)?;
+    if store.get(&key).await.map_err(store_err)?.is_none() {
+        return Err(Status::failed_precondition("register first"));
+    }
+    Ok(())
+}
+
+/// What an assignment stream needs.
+pub(crate) struct Assignments {
+    pub index: NodeIndex,
+    pub store: torngat_store::Store,
+    pub streams: Arc<Mutex<HashMap<Name, u64>>>,
+    /// Its place among its node's streams: a newer one ends it.
+    pub generation: u64,
+    pub me: Name,
+    pub cert: Vec<u8>,
+    /// How long it waits for the index before its first set.
+    pub first_sync: Duration,
+}
+
+/// Sends `s.me` its set whenever it changes, until the stream ends: replaced by a newer one, its
+/// node's identity no longer admitting its certificate (checked in the index at each wake, in the
+/// store every [`ENROLLMENT_CHECK`], and when the certificate expires), the index unavailable or
+/// not serving for this controller (not confirmed as the leader), or the agent gone.
+pub(crate) async fn assignment_stream(
+    s: Assignments,
+    mut wake: crate::node_index::NodeWatch,
+    tx: tokio::sync::mpsc::Sender<Result<AssignmentSet, Status>>,
+) {
+    let unavailable = || Status::unavailable("assignments are unavailable, retry");
+    // The first set holds every write this controller answered before the stream was asked for.
+    if !tokio::time::timeout(s.first_sync, s.index.sync())
+        .await
+        .unwrap_or(false)
+    {
+        let _ = tx.send(Err(unavailable())).await;
+        return;
+    }
+    // When the certificate expires (with a second of margin): the stream ends then.
+    let mut expiry = torngat_pki::Validity::of(&s.cert)
+        .ok()
+        .and_then(|v| Duration::try_from(v.not_after - OffsetDateTime::now_utc()).ok())
+        .map(|d| tokio::time::Instant::now() + d + Duration::from_secs(1));
+    let mut last: Option<NodeSet> = None;
+    let mut recheck = tokio::time::interval_at(
+        tokio::time::Instant::now() + ENROLLMENT_CHECK,
+        ENROLLMENT_CHECK,
+    );
+    loop {
+        let current = s
+            .streams
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&s.me)
+            == Some(&s.generation);
+        if !current {
+            let _ = tx
+                .send(Err(Status::aborted("replaced by a newer stream")))
+                .await;
+            return;
+        }
+        wake.seen();
+        match s.index.view(&s.me, &s.cert) {
+            // Being built: nothing is sent until it is ready, never a partial set.
+            View::Wait => {}
+            View::Unavailable => {
+                let _ = tx.send(Err(unavailable())).await;
+                return;
+            }
+            View::Refused(e) => {
+                let _ = tx.send(Err(e)).await;
+                return;
+            }
+            View::Ready(set) => {
+                if set.instances.is_err() {
+                    let _ = tx
+                        .send(Err(Status::internal("an instance does not decode")))
+                        .await;
+                    return;
+                }
+                if last.as_ref() != Some(&set) {
+                    if tx.send(Ok(assignment_set(&set))).await.is_err() {
+                        return; // agent went away
+                    }
+                    last = Some(set);
+                }
+            }
+        }
+        tokio::select! {
+            woken = wake.changed() => if !woken {
+                let _ = tx.send(Err(unavailable())).await;
+                return;
+            },
+            _ = recheck.tick() => {
+                if let Err(e) = identity::check_enrolled(&s.store, &s.me, &s.cert).await {
+                    let _ = tx.send(Err(e)).await;
+                    return;
+                }
+            }
+            // Once: ends the stream, unless the clock says otherwise (then the checks above do).
+            () = async {
+                match expiry {
+                    Some(t) => tokio::time::sleep_until(t).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                expiry = None;
+                if let Err(e) = identity::check_valid(&s.cert, OffsetDateTime::now_utc()) {
+                    let _ = tx.send(Err(e)).await;
+                    return;
+                }
+            }
+            _ = tx.closed() => return, // agent disconnected
+        }
+    }
+}
+
 /// What a node is sent of `set` (whose instances are not held).
 fn assignment_set(set: &NodeSet) -> AssignmentSet {
     let storage = set.storage.as_ref();
@@ -934,8 +988,45 @@ pub(crate) fn for_node(stored: &[u8]) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
+
+    /// Every control RPC authenticates its caller with `identity::authenticate`, but `Heartbeat`,
+    /// the one named exception, which makes the same checks through `heartbeat_check` (the node
+    /// index's copy, or the store's `identity::check_enrolled`). A source check: a new handler
+    /// that does neither fails it.
+    #[test]
+    fn every_control_rpc_authenticates_its_caller() {
+        let src = include_str!("service.rs");
+        let start = src
+            .find("impl Control for ControlService {")
+            .expect("the service's impl");
+        let body = &src[start..];
+        let body = &body[..body.find("\n}\n").expect("its end")];
+        let handlers: Vec<(&str, &str)> = body
+            .split("\n    async fn ")
+            .skip(1)
+            .map(|h| (h.split('(').next().unwrap_or_default(), h))
+            .collect();
+        let names: Vec<&str> = handlers.iter().map(|(n, _)| *n).collect();
+        assert!(names.len() >= 13, "handlers found: {names:?}");
+        for (name, handler) in handlers {
+            let checked = if name == "heartbeat" {
+                handler.contains("identity::presented(&req)?")
+                    && handler.contains("heartbeat_check(&self.index, &self.ctl.store, &me, &der)")
+            } else {
+                handler.contains("identity::authenticate(&self.ctl.store, &req).await?")
+            };
+            assert!(checked, "{name} does not authenticate its caller");
+        }
+        // The exception's checks.
+        let check = &src[src
+            .find("async fn heartbeat_check(")
+            .expect("heartbeat_check")..];
+        let check = &check[..check.find("\n}\n").expect("its end")];
+        assert!(check.contains("index.heartbeat(me, der)"));
+        assert!(check.contains("identity::check_enrolled(store, me, der)"));
+    }
 
     #[test]
     fn one_certificate_request_a_minute_per_node() {

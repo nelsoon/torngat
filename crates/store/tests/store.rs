@@ -728,3 +728,36 @@ async fn read_prefixes_is_one_view_with_its_applied_index() {
     assert_eq!(w.next().await.unwrap().revision, after);
     s.shutdown().await.unwrap();
 }
+/// `confirm_leader` succeeds on the leader only, reads nothing, and leaves the leader's applied
+/// state at least at what was committed; `believes_leader` agrees on each replica.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn confirm_leader_only_on_the_leader() {
+    let net = TestNet::default();
+    let dirs: Vec<TempDir> = (0..3).map(|_| TempDir::new().unwrap()).collect();
+    let mut stores = Vec::new();
+    for (i, d) in dirs.iter().enumerate() {
+        stores.push(open(&net, d.path(), i as NodeId + 1).await);
+    }
+    stores[0].initialize(members(&[1, 2, 3])).await.unwrap();
+    let leader_id = wait_leader(&stores.iter().collect::<Vec<_>>(), None).await;
+    let leader = stores.iter().find(|s| s.id() == leader_id).unwrap();
+    leader
+        .put(key("x"), vec![1], Precondition::None)
+        .await
+        .unwrap();
+    let (reads, _) = leader.op_counts();
+    leader.confirm_leader().await.unwrap();
+    assert_eq!(leader.op_counts().0, reads, "not a read");
+    assert!(leader.believes_leader());
+    for s in stores.iter().filter(|s| s.id() != leader_id) {
+        assert!(!s.believes_leader());
+        assert!(
+            matches!(s.confirm_leader().await, Err(StoreError::NotLeader { .. })),
+            "replica {}",
+            s.id()
+        );
+    }
+    for s in &stores {
+        s.shutdown().await.unwrap();
+    }
+}
