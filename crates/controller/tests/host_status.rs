@@ -94,6 +94,11 @@ async fn a_failed_host_update_is_stored_and_shown() {
     extra["last_update"]["by"] = json!("controller");
     register(&cfg, extra).await.unwrap();
     assert_eq!(api_node(&e, "n1").await["status"]["host"], failed());
+
+    // A node that could not tell how its last update went says so, with the rest.
+    let unknown = host(json!({"state": "unknown", "reason": "boot_unreadable"}));
+    register(&cfg, unknown.clone()).await.unwrap();
+    assert_eq!(api_node(&e, "n1").await["status"]["host"], unknown);
     e.store.shutdown().await.unwrap();
 }
 
@@ -128,6 +133,11 @@ async fn a_bad_host_status_is_refused_whole() {
             json!("ok\nnode n2: update failed"),
         ),
         with(&["last_update", "reason"], json!("x".repeat(33))),
+        with(
+            &["last_update"],
+            json!({"state": "unknown", "reason": "Unknown\u{1b}[2J"}),
+        ),
+        with(&["last_update"], json!({"state": "unknown"})),
         // Contradictions that would mislead an operator: hiding the failure behind the running
         // version, a failed update older than the running one, a booted slot of another version.
         with(&["last_update", "version"], json!("2026.1.0")),
@@ -154,11 +164,14 @@ async fn a_bad_host_status_is_refused_whole() {
     e.store.shutdown().await.unwrap();
 }
 
-/// Nothing in the controller or the API server reads a node's host status but the `Register`
-/// check (`service.rs`, which validates it before storing it): no placement, authorization,
-/// update target or other decision is taken from what a node says it runs. A new use elsewhere
-/// fails here; it needs a reason, and a change to the "node host status" entry of
-/// `docs/SECURITY-NOTES.md`.
+/// Scans every workspace crate but those that make or show the host status (the agent, the CLI,
+/// `api/` itself), outside test code (`tests/` directories, `#[cfg(test)] mod tests` blocks) and
+/// comments: no code names the host status (its types, the `.host` field, `"host"`, the JSON
+/// pointer `/status/host`, `last_update`, `os_version`, `platform_version`, `"slots"` or
+/// `/slots`) except inside the `decides-nothing` regions, which are exactly three: the shared
+/// check (`crates/hostupdate/src/status.rs`), the controller's `host_versions` and its call in
+/// the `Register` handler (`crates/controller/src/service.rs`). A new use fails here; it needs a
+/// reason, and a change to the "node host status" entry of `docs/SECURITY-NOTES.md`.
 #[test]
 fn nothing_decides_from_host_status() {
     let names = [
@@ -168,36 +181,70 @@ fn nothing_decides_from_host_status() {
         "SlotContents",
         "SlotName",
         ".host",
+        "\"host\"",
+        "/status/host",
         "last_update",
         "os_version",
         "platform_version",
+        "\"slots\"",
+        "/slots",
     ];
-    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let skipped = ["api", "crates/agent", "crates/cli"].map(|d| workspace.join(d));
+    let mut dirs: Vec<_> = ["crates", "third_party"]
+        .iter()
+        .flat_map(|d| std::fs::read_dir(workspace.join(d)).unwrap())
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.is_dir() && !skipped.contains(p))
+        .collect();
     let mut files = Vec::new();
-    let mut dirs = vec![crates.join("controller/src"), crates.join("apiserver/src")];
     while let Some(d) = dirs.pop() {
         for e in std::fs::read_dir(&d).unwrap() {
             let p = e.unwrap().path();
-            if p.is_dir() {
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            if p.is_dir() && !matches!(name, "tests" | "target") {
                 dirs.extend([p]);
-            } else if p.extension().is_some_and(|x| x == "rs") {
+            } else if name.ends_with(".rs") {
                 files.extend([p]);
             }
         }
     }
-    assert!(files.len() > 10, "{files:?}");
-    let allowed = crates.join("controller/src/service.rs");
-    for f in files.iter().filter(|f| **f != allowed) {
-        let text = std::fs::read_to_string(f).unwrap();
+    assert!(files.len() > 50, "{} files", files.len());
+    let mut regions = Vec::new();
+    for f in &files {
+        let mut text = std::fs::read_to_string(f).unwrap();
+        if let Some(i) = text.find("#[cfg(test)]\nmod tests {") {
+            text.truncate(i);
+        }
+        // Only what is outside the regions, and not in comments.
+        let mut code = String::new();
+        let mut inside = false;
+        for line in text.lines() {
+            let t = line.trim_start();
+            if t.starts_with("// decides-nothing: begin") {
+                assert!(!inside, "{}: nested region", f.display());
+                inside = true;
+                regions.extend([f.clone()]);
+            } else if t.starts_with("// decides-nothing: end") {
+                assert!(inside, "{}: end without begin", f.display());
+                inside = false;
+            } else if !inside && !t.starts_with("//") {
+                code.extend([line, "\n"]);
+            }
+        }
+        assert!(!inside, "{}: region not closed", f.display());
         for name in names {
             // `.host` as a field, not `.hostname` or `.host_networks`.
-            let used = text.match_indices(name).any(|(i, _)| {
-                !text[i + name.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_')
+            let used = code.match_indices(name).any(|(i, _)| {
+                !code[i + name.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_')
             });
-            assert!(!used, "{} reads {name}", f.display());
+            assert!(!used, "{} names {name}", f.display());
         }
     }
-    // The check in `service.rs` is the one place that names the host status.
-    let service = std::fs::read_to_string(&allowed).unwrap();
-    assert!(service.contains("fn host_versions(h: &HostStatus)"));
+    let service = workspace.join("crates/controller/src/service.rs");
+    let shared = workspace.join("crates/hostupdate/src/status.rs");
+    regions.sort();
+    let mut want = vec![shared, service.clone(), service];
+    want.sort();
+    assert_eq!(regions, want, "the exempt regions");
 }
