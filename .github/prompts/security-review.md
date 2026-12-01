@@ -47,8 +47,8 @@ widened; file operations following symlinks in tenant-owned directories (missing
 command injection in calls to lvm, zfs, cryptsetup, qemu-img, ovs; qcow2 backing/data files.
 
 **Network and fetch:** SSRF in image download (host, address or redirect not re-checked; loopback,
-link-local, metadata reachable); DHCP/ARP/MAC spoofing allowed by datapath rules; plain HTTP off
-loopback.
+link-local, metadata reachable); DHCP/ARP/MAC spoofing allowed by datapath rules; the API served without TLS
+(there is no plain HTTP anywhere; `router()` mounted directly must provide TLS itself).
 
 **Storage safety:** deleting or formatting a device or volume that is not provably ours (marks,
 tags, first 16 MiB zero); tombstones removed.

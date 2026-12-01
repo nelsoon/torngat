@@ -26,7 +26,7 @@
 //! ```
 
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -55,6 +55,15 @@ fn parse_loopback(s: &str) -> Result<SocketAddr, String> {
     let addr: SocketAddr = s
         .parse()
         .map_err(|_| format!("expected ADDRESS:PORT, not {s:?}"))?;
+    if let IpAddr::V6(v6) = addr.ip()
+        && let Some(v4) = v6.to_ipv4_mapped().filter(Ipv4Addr::is_loopback)
+    {
+        return Err(format!(
+            "{addr} is an IPv4-mapped IPv6 address, which this listener does not take as loopback: write \
+             {v4}:{} instead",
+            addr.port()
+        ));
+    }
     if !addr.ip().is_loopback() {
         return Err(format!(
             "{addr} is not a loopback address: this listener has no limit on refused requests \
@@ -1183,6 +1192,14 @@ mod tests {
         for a in ["127.0.0.1:8080", "127.0.0.2:9000", "[::1]:8080"] {
             assert_eq!(api_listeners(&["--api", a]).unwrap().0, a.parse().unwrap());
         }
+    }
+
+    /// The IPv4-mapped form of loopback is refused too, with a message that says what to write.
+    #[test]
+    fn a_mapped_loopback_address_is_refused_with_the_plain_form_named() {
+        let e = api_listeners(&["--api", "[::ffff:127.0.0.1]:8080"]).unwrap_err();
+        assert!(e.contains("IPv4-mapped"), "{e}");
+        assert!(e.contains("127.0.0.1:8080"), "{e}");
     }
 
     #[test]

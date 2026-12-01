@@ -85,17 +85,30 @@ pub fn parse_token(text: &str) -> Result<HeaderValue, String> {
     Ok(v)
 }
 
+/// Where the node keeps its copy of the cluster CA: the default of `--ca-file`.
+pub const DEFAULT_CA_FILE: &str = "/var/lib/torngat/identity/ca.pem";
+
+/// The message for a CA file that cannot be read.
+fn read_error(ca_file: &Path, e: &std::io::Error) -> String {
+    let hint = if e.kind() == std::io::ErrorKind::PermissionDenied
+        && ca_file == Path::new(DEFAULT_CA_FILE)
+    {
+        "this file is readable by root only on a node: run as root there, or give a copy with --ca-file"
+    } else {
+        "the cluster CA: give it with --ca-file or TORNGAT_CA_FILE"
+    };
+    format!(
+        "cannot read the CA file {}: {e} ({hint})",
+        ca_file.display()
+    )
+}
+
 /// TLS that trusts only the CA certificate in `ca_file` (exactly one PEM certificate, nothing
 /// else in it: the operator checks the fingerprint of one certificate, so a second one added to
 /// the file would be trusted unchecked) and takes only a server certificate for the API's name
 /// ([`torngat_pki::API_NAME`]) with server authentication: never a node's or the controller's.
 pub fn tls_config(ca_file: &Path) -> Result<rustls::ClientConfig, String> {
-    let pem = std::fs::read(ca_file).map_err(|e| {
-        format!(
-            "cannot read the CA file {}: {e} (the cluster CA: give it with --ca-file or TORNGAT_CA_FILE)",
-            ca_file.display()
-        )
-    })?;
+    let pem = std::fs::read(ca_file).map_err(|e| read_error(ca_file, &e))?;
     let bad = || {
         format!(
             "{}: expected the cluster CA certificate (PEM)",
@@ -242,6 +255,46 @@ pub fn error_text(http_status: u16, body: &[u8]) -> String {
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    /// A default CA file that is denied to the caller says that it is root's, and what to do.
+    #[test]
+    fn a_denied_default_ca_file_says_it_is_for_root() {
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let e = read_error(Path::new(DEFAULT_CA_FILE), &denied);
+        assert!(e.contains(DEFAULT_CA_FILE), "{e}");
+        assert!(e.contains("readable by root only"), "{e}");
+        assert!(e.contains("--ca-file"), "{e}");
+        // Any other file, or any other failure, gets the general advice.
+        let e = read_error(Path::new("/elsewhere/ca.pem"), &denied);
+        assert!(
+            !e.contains("root only") && e.contains("TORNGAT_CA_FILE"),
+            "{e}"
+        );
+        let e = read_error(
+            Path::new(DEFAULT_CA_FILE),
+            &std::io::Error::from(std::io::ErrorKind::NotFound),
+        );
+        assert!(
+            !e.contains("root only") && e.contains("TORNGAT_CA_FILE"),
+            "{e}"
+        );
+    }
+
+    /// A real file that cannot be read gives the error through `tls_config`.
+    #[test]
+    fn an_unreadable_ca_file_is_an_error_naming_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("ca.pem");
+        std::fs::write(&f, "x").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root reads any file, so there is nothing to refuse as uid 0.
+        if std::fs::read(&f).is_ok() {
+            return;
+        }
+        let e = tls_config(&f).unwrap_err();
+        assert!(e.contains("ca.pem") && e.contains("TORNGAT_CA_FILE"), "{e}");
+    }
 
     /// There is no plain HTTP, also to a loopback address (which it once had): only `https://`.
     #[test]

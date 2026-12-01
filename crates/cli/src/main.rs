@@ -50,7 +50,7 @@ struct Cli {
         long,
         global = true,
         env = "TORNGAT_CA_FILE",
-        default_value = "/var/lib/torngat/identity/ca.pem"
+        default_value = http::DEFAULT_CA_FILE
     )]
     ca_file: PathBuf,
     /// File holding the admin token.

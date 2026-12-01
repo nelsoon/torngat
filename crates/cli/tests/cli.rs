@@ -252,15 +252,29 @@ async fn the_defaults_are_the_controllers_own_listener_and_ca() {
     ] {
         assert!(o.stdout.contains(default), "{default}: {}", o.stdout);
     }
-    // Without TORNGAT_CA_FILE that file is the one used: here it is absent, or another cluster's
-    // CA, and the token is not sent.
-    let o = e.exec_ca(&["node", "list"], "token", &e.api, None).await;
+    // The behaviour does not depend on the default file, which a controller has: the CA that
+    // TORNGAT_CA_FILE names is the one used, and --ca-file beats it. Both are absent files here,
+    // so each error names the one that was used (that the token is not sent when the CA cannot
+    // be used is asserted by `over_tls_the_server_is_verified_against_the_cluster_ca`).
+    let from_env = e.dir.path().join("from-env.pem");
+    let from_flag = e.dir.path().join("from-flag.pem");
+    let o = e
+        .exec_ca(&["node", "list"], "token", &e.api, Some(&from_env))
+        .await;
     assert_eq!(o.code, 1);
-    assert!(
-        o.stderr.contains("/var/lib/torngat/identity/ca.pem"),
-        "{}",
-        o.stderr
-    );
+    assert!(o.stderr.contains("from-env.pem"), "{}", o.stderr);
+    let flag = from_flag.to_str().unwrap();
+    let o = e
+        .exec_ca(
+            &["--ca-file", flag, "node", "list"],
+            "token",
+            &e.api,
+            Some(&from_env),
+        )
+        .await;
+    assert_eq!(o.code, 1);
+    assert!(o.stderr.contains("from-flag.pem"), "{}", o.stderr);
+    assert!(!o.stderr.contains("from-env.pem"), "{}", o.stderr);
     e.store.shutdown().await.unwrap();
 }
 

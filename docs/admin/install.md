@@ -84,7 +84,9 @@ On a controller set up with a version before the API had TLS, the first start of
 - makes the API's certificate with the cluster's CA (the log says `no API certificate: made one with the cluster CA`);
 - opens port 8443 on the network, as above;
 - serves the loopback port 8080 with TLS instead of plain HTTP. Scripts that called `http://127.0.0.1:8080` must
-  change to HTTPS, trusting `/var/lib/torngat/identity/ca.pem`, as in [backup](backup.md#back-up).
+  change to HTTPS, trusting `/var/lib/torngat/identity/ca.pem`, as in [backup](backup.md#back-up). A script still using `http://` to
+  port 8080 sends its token unencrypted to that port (on the controller itself only) before the request fails: change it
+  to `https://` before the upgrade.
 
 If another program holds port 8443 (or 8080) on the controller, `torngatd` does not start, and the log says
 `API on <address>: Address already in use`: free the port, or move the listener with `--api-tls` as above.
