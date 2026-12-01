@@ -248,7 +248,7 @@ certificate one of them issued), and failing that any certificate in `/etc/verit
 and by `torngat-install-extension`), `/usr/lib/torngat/check-extensions` refuses, and nothing is
 merged, unless each extension is an image as `sysext/build.sh` makes it: one GPT for 512-byte
 sectors as `systemd-repart` writes it (no second header that systemd could take for another sector
-size, no file system at the start, a backup copy that says the same as the primary one, no entry
+size, no file system at the start, a backup header and entries that say the same as the primary one's, no entry
 but its three partitions), so that the kernel, which makes the partition devices systemd mounts, and
 systemd, which finds the partitions and reads the signature with blkid, see the same three
 partitions; a root, a verity and a signature partition, which `systemd-dissect --validate` sees too
@@ -263,7 +263,7 @@ it differently makes every extension refused, so run `test/extensions.sh` when t
 configuration extensions (`systemd-confext.service`) and `systemd-sysext`'s service socket are masked
 in the image, and in the initrd every `systemd-sysext*` and `systemd-confext*` unit is masked too
 and the two programs are removed (`build.sh` checks both with `tools/check-initrd`, in mkosi's
-initrd, the first archive of the UKI's initrd section), so extensions
+initrd, the first archive of the UKI's initrd section; it reads no other, and the later ones are expected to hold only kernel modules and firmware), so extensions
 put next to the UKI on the boot partition (`<uki>.efi.extra.d/*.sysext.raw`, `*.confext.raw`, which
 the boot loader passes on to the initrd) are not merged, before the root is opened or after.
 
