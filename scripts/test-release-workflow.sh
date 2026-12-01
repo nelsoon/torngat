@@ -89,11 +89,24 @@ pinned = "".join(open(os.path.join(others, f)).read() for f in sorted(os.listdir
                  if f.endswith((".yml", ".yaml")) and f != "release.yml")
 # Actions no other workflow uses: each in the one job named, at the one SHA the owner reviewed.
 ONLY_HERE = {("publish", "actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6")}
+
+
+def pinned_here(j, u):
+    """Action u in job j: at that SHA in another workflow, or on ONLY_HERE with that job."""
+    return (j, u) in ONLY_HERE or bool(re.search(r"uses: " + re.escape(u) + r"(\s|$)", pinned))
+
+
 for j, u in uses:
     check(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}", u), f"{j}: {u} pinned to a full commit SHA")
-    check((j, u) in ONLY_HERE or re.search(r"uses: " + re.escape(u) + r"(\s|$)", pinned),
-          f"{j}: {u} pinned at that SHA in another workflow, or on the list of actions only this one uses")
+    check(pinned_here(j, u), f"{j}: {u} pinned at that SHA in another workflow, or on the list of actions only this one uses")
     check("cache" not in u.lower(), f"{j}: {u} is no cache action")
+# The rule on its own: the complete step lists below refuse the same mutants, so these show it works by itself.
+(only_job, only_use), = ONLY_HERE
+OTHER_SHA = "0123456789abcdef0123456789abcdef01234567"
+check(pinned_here(only_job, only_use), "pin rule: the listed action, in its job, at its SHA, is accepted")
+check(not pinned_here("binaries", only_use), "pin rule: the listed action in another job is refused")
+check(not pinned_here(only_job, only_use.split("@")[0] + "@" + OTHER_SHA), "pin rule: the listed action at another SHA is refused")
+check(not pinned_here("binaries", "example/action@" + OTHER_SHA), "pin rule: an action at a SHA no other workflow uses is refused")
 check(not any("cache" in str(k).lower() for _, k, _ in walk(w)), "no cache settings anywhere (keys named *cache*)")
 check(not any(k == "continue-on-error" for _, k, _ in walk(w)), "no continue-on-error")
 
@@ -378,6 +391,10 @@ mutant 'the attest step in the image job' \
 mutant 'a second attest step in publish' \
   "s|^            dist/SHA256SUMS\$|&\n      - uses: $attest\n        with:\n          subject-path: dist/image/*.raw|"
 mutant 'an extra input on the attest step' 's|^          subject-path: [|]$|          show-summary: false\n&|'
+mutant 'a subject path removed (the platform extension)' '\|^            dist/image/torngat-platform_\*\.raw$|d'
+mutant 'image removed from publish.needs' 's|^    needs: \[preflight, binaries, image\]$|    needs: [preflight, binaries]|'
+mutant 'id-token write on the image-dry-run job' '/^  image-dry-run:$/,/^    steps:$/s|^      actions: read$|&\n      id-token: write|'
+mutant 'id-token write on the preflight job' '/^  preflight:$/,/^    steps:$/s|^      contents: read$|&\n      id-token: write|'
 
 # inrepo DIR COMMAND...: COMMAND with lib.sh's functions, for the checkout at DIR.
 inrepo() { (repo=$1; shift; . "$repo/scripts/release/lib.sh"; "$@"); }

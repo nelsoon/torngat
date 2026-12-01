@@ -218,15 +218,17 @@ The owner does this; the workflow is `.github/workflows/release.yml`, its logic 
      at a time per tag (a concurrency group, nothing cancelled): a second run for the same tag waits. Rerunning a
      failed run takes the draft it left, only if this workflow made it and it holds no other file;
      any other draft, or a published release, stops it.
-   - Then, in the same job, `actions/attest` (pinned to a full commit SHA) makes a build
-     attestation for each file `publish` attached: the CLI, the platform extension and
-     `SHA256SUMS`, not the host image while it is not attached. It is signed with a short-lived
-     Sigstore certificate issued to the run (the job's `id-token: write` and `attestations: write`
-     permissions): no stored key. If this step fails, the draft is there without attestations:
-     do not publish it; rerun the failed job ("Re-run failed jobs", within the day the artifacts
-     are kept), which takes the draft under the rule above and attests again. "Re-run all jobs"
-     builds again: the files are replaced and attested again, and the first attempt's
-     attestations, if any were made, stay on GitHub for files that were never published.
+   - Then, in the same job, `actions/attest` (pinned to a full commit SHA) makes one build
+     attestation with the files `publish` attached as its subjects: the CLI, the platform
+     extension and `SHA256SUMS`, not the host image while it is not attached. It is signed with a
+     short-lived Sigstore certificate issued to the run (the job's `id-token: write` and
+     `attestations: write` permissions): no stored key. If this step fails, the draft is there
+     without attestations: do not publish it; rerun the failed job ("Re-run failed jobs", within
+     the day the artifacts are kept), which takes the draft under the rule above and attests
+     again. "Re-run all jobs" builds again: the files are replaced and attested again, and the
+     first attempt's attestation, if one was made, stays on GitHub for files that were never
+     published; so does the attestation of a draft you delete instead of publishing. Those files
+     pass `gh attestation verify` for the tag; `gh release verify-asset` refuses them.
 4. Read the draft before you publish it. It must hold exactly these files and nothing else:
    `torngat_<version>_x86_64-linux-musl`, `torngat-platform_<version>.raw` and `SHA256SUMS` (and
    `torngat_<version>.raw` only once `ATTACH_HOST_IMAGE` is `yes`), and its `SHA256SUMS` must match
@@ -234,7 +236,8 @@ The owner does this; the workflow is `.github/workflows/release.yml`, its logic 
    attestation step included. Download the draft's files and check each as an operator would
    ([Verify a download](admin/changes.md#verify-a-download), `gh attestation verify`). Then
    publish it. With immutable releases on,
-   its files and tag cannot change afterwards: a mistake is a new revision.
+   its files and tag cannot change afterwards: a mistake is a new revision. Once it is
+   published, check each file with `gh release verify-asset` (the same section).
 
 The host image is built and signed but not attached (`ATTACH_HOST_IMAGE: "no"` in the workflow):
 it has no way to log in yet (no password, autologin or SSH key) until first-boot setup exists.
@@ -244,8 +247,8 @@ builds as a dry run, with throwaway `--dev` keys, without the environment or the
 publishes nothing.
 
 When `ATTACH_HOST_IMAGE` becomes `yes`, the host image must also join the attestation step's
-`subject-path` (and `scripts/test-release-workflow.sh`'s expected list): the step names its files
-one by one, so it would not attest the host image by itself. How an operator checks a download:
+`subject-path` (and `scripts/test-release-workflow.sh`'s expected list): the step has one pattern
+for each attached file and none that matches the host image, so it would not attest it by itself. How an operator checks a download:
 [Verify a download](admin/changes.md#verify-a-download).
 
 ## GitHub settings for releases
@@ -262,12 +265,14 @@ The owner sets these once, in the repository's settings; the workflow relies on 
 - Actions → General: "Require actions to be pinned to a full-length commit SHA"; workflow token
   read-only by default. If the allowed actions are limited, `actions/attest` must be allowed (one
   of GitHub's own). Build attestations need no other setting in a public repository.
-- Before the first release, the code-review app's permissions: `id-token: write` lets any step of
-  the `publish` job request an OIDC token for this repository, the release workflow and the tag,
-  and present it to anything that trusts this repository's OIDC identity. `claude.yml` and
-  `claude-review.yml` hold `id-token: write` too, for the code-review action they run; what the
-  service behind it accepts from a token of the release workflow has not been checked. Check that
-  the app installed for it can do no more on the repository than those reviews need.
+- Before the first release, OIDC trust: `id-token: write` lets any step of the `publish` job
+  request an OIDC token for this repository, the release workflow and the tag, and present it to
+  anything that trusts this repository's OIDC identity. Check that no OIDC relying party (the
+  code-review service, a cloud account, package-registry trusted publishing) accepts a token from
+  this repository's release workflow or `v*` tags. `claude.yml` and `claude-review.yml` hold
+  `id-token: write` too, for the code-review action they run; what the service behind it accepts
+  from a token of the release workflow has not been checked. Also check that the app installed for
+  it can do no more on the repository than those reviews need.
 - Releases: immutable releases on.
 - The ruleset on `main`: "Require review from Code Owners" (`.github/CODEOWNERS` covers the
   workflow, `scripts/` and `image/release/`).
