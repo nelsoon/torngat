@@ -4,7 +4,7 @@
 #
 #   image/boot.sh IMAGE [WORKDIR] [-- extra qemu args]
 #
-# The image is copied (the original stays pristine) and the copy grown to DISK_SIZE (default 8G)
+# The image is copied (the original stays pristine) and the copy grown to DISK_SIZE (default 16G)
 # for the root. The serial console is on stdio unless SERIAL is set to a
 # file (or to chardev:ID, with that chardev among the extra qemu args).
 # SECURE_BOOT_VARS=FILE uses firmware with Secure Boot and starts from that variable store (see
@@ -32,7 +32,7 @@ fi
 if [ -z "${REUSE:-}" ]; then
   cp "${SECURE_BOOT_VARS:-/usr/share/OVMF/OVMF_VARS_4M.fd}" "$work/vars.fd"
   cp --sparse=always "$img" "$work/disk.raw"
-  truncate -s "${DISK_SIZE:-8G}" "$work/disk.raw"
+  truncate -s "${DISK_SIZE:-16G}" "$work/disk.raw"
 
   rm -rf "$work/tpm" && mkdir -p "$work/tpm"
   # Per-user swtpm CA (creates ~/.config/swtpm* once; never touches system files).

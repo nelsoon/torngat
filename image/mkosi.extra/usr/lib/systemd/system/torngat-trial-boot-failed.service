@@ -1,0 +1,8 @@
+[Unit]
+Description=Reboot into the Previous Image if This One Is Being Tried
+Documentation=https://github.com/nelsoon/torngat/blob/main/docs/admin/changes.md
+DefaultDependencies=no
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/torngat/trial-boot-failed

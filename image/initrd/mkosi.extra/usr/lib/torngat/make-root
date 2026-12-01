@@ -8,7 +8,8 @@
 # it, and it is made anew, with a new volume key, once Secure Boot is on.
 #
 # On a machine without a TPM the root's only key is a file on the boot partition, which protects
-# nothing. It is written only together with a new root, and read only there.
+# nothing. It is written only together with a new root, and read here and, by root, on /efi in the
+# running system (the same partition).
 set -euo pipefail
 # To the kernel log, which is on every console.
 die() { echo "make-root: $*" >/dev/kmsg; exit 1; }

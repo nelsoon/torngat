@@ -86,6 +86,10 @@ of the model from day one.
 
 - Immutable Debian-based image built with mkosi: read-only `/usr` verified by dm-verity, with the
   platform shipped as signed systemd-sysext layers that update without a reboot.
+- Two `/usr` slots: an OS update is written to the one not running, with its signed UKI, and is
+  tried once (systemd-boot boot counting). It is kept only if `torngat-boot-check` passes in that
+  boot (`systemd-bless-boot`); any failure, or a recovery key prompt the TPM would need, reboots into
+  the previous version instead (`image/README.md`, "Trial boots and fallback").
 - Versions are `year.release-of-the-year.revision` (`2026.1.0` is the first), and each release has a
   name. The version is the workspace's in `Cargo.toml`, the name is
   `workspace.metadata.torngat.release-name` there; the CLI, `torngatd`, the API

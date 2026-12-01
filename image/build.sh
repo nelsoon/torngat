@@ -33,8 +33,11 @@
 # (Secure Boot; not the kernel inside the UKI, see tools/ukify), the /usr dm-verity root hash, and the platform extension; the certificate is installed in
 # /usr/lib/verity.d so the host only merges extensions signed with it.
 #
-# Output in out/: torngat_V.raw (write it to a disk or USB stick, or boot it in a VM) and
-# torngat-platform_V.raw (the extension, also preinstalled in the image).
+# Output in out/: torngat_V.raw (write it to a disk or USB stick, or boot it in a VM),
+# torngat-platform_V.raw (the extension, also preinstalled in the image), and what an update of the
+# host writes into the other /usr slot: torngat_V.efi (the UKI) and torngat_V.<type>.<UUID>.raw for
+# the three partitions of /usr (usr-x86-64, usr-x86-64-verity, usr-x86-64-verity-sig; the partition's
+# UUID as 32 hex digits).
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' "$here/../Cargo.toml")
@@ -182,11 +185,24 @@ sysext=$("$here/sysext/build.sh" --torngatd "$bin" --version "$version" --key "$
 
 extra=$(mktemp -d)
 mkdir "$extra.initrd" "$extra.zfs" "$extra.sign"
-trap 'rm -rf "$extra" "$extra.initrd" "$extra.zfs" "$extra.sign"' EXIT
+trap 'rm -rf "$extra" "$extra.initrd" "$extra.zfs" "$extra.sign" "$extra.usr"' EXIT
 # The extra tree's own modes are copied onto the image: / must stay 0755, /root 0700.
 chmod 0755 "$extra"
 install -D -m 0644 "$cert" "$extra/usr/lib/verity.d/torngat.crt"
 install -D -m 0644 "$sysext" "$extra/var/lib/extensions/torngat-platform.raw"
+# A switch that makes the boot check fail, for the fallback test (test/trial-boot.sh): a UKI with
+# torngat.test.boot-check=fail on its signed command line. Never in a release image (check-usr.sh,
+# once it is built).
+dev_hook=lib/systemd/system/torngat-boot-check.service.d/50-dev-test.conf
+if [ -n "$dev" ]; then
+  install -d -m 0755 "$extra/usr/${dev_hook%/*}"
+  cat >"$extra/usr/$dev_hook" <<'EOF'
+# Development images only (image/build.sh --dev).
+[Service]
+ExecStartPre=/bin/sh -c '! grep -qwF torngat.test.boot-check=fail /proc/cmdline'
+EOF
+  chmod 0644 "$extra/usr/$dev_hook"
+fi
 # For torngat-enroll-secure-boot: db and KEK are appended (-a), the platform key is self-signed.
 sb=$extra/usr/lib/torngat/secure-boot
 owner=7a3f2c1e-5d0b-4f6a-9c38-1b2e4d6f8a90 # says who added an entry; any fixed GUID
@@ -247,6 +263,8 @@ if [ -n "$zfs" ]; then
   args+=(--package="zfsutils-linux=$zfs_version")
 fi
 mkosi --directory initrd --output-directory "$extra.initrd" --image-version="$version" -f build
+# The partitions of an earlier build of this version have other UUIDs in their names: mkosi leaves them.
+rm -f "$out/torngat_$version".usr-x86-64*.raw
 mkosi "${args[@]}" -f build
 # The checks below compare the image with these files: they must still be the ones checked, and the
 # certificate installed in the image must be that one.
@@ -271,16 +289,20 @@ for f in EFI/BOOT/BOOTX64.EFI EFI/systemd/systemd-bootx64.efi; do
   signed_by_us "$extra/esp/$f" || die "$f on the ESP is missing or not signed with $cert"
 done
 ukis=("$extra"/esp/EFI/Linux/*.efi)
+mode=release
+[ -z "$dev" ] || mode=dev
 for f in "${ukis[@]}"; do
   signed_by_us "$f" || die "no UKI on the ESP, or not signed with $cert: ${f##*/}"
   section() { rm -f "$extra/section"; objcopy -O binary --only-section="$1" "$f" "$extra/section"; tr -d '\0' <"$extra/section"; }
   # The signed command line is what ties the UKI to this image's /usr and to the encrypted root.
-  cmdline=" $(section .cmdline) "
-  [[ $cmdline =~ \ usrhash=[0-9a-f]{64}\  ]] || die "no usrhash= in the command line of ${f##*/}"
-  [ "$(grep -o ' root=' <<<"$cmdline" | wc -l)" = 1 ] || die "${f##*/} must have one root="
-  for o in root=/dev/mapper/root systemd.gpt_auto=no systemd.import_credentials=no rd.fstab=no; do
-    [[ $cmdline == *" $o "* ]] || die "no $o in the command line of ${f##*/}"
-  done
+  # root=, panic=30, nothing found by type, no test switch in a release build; no NUL but one at the
+  # end (the kernel would stop at it), so that section's text is what the kernel reads.
+  objcopy -O binary --only-section=.cmdline "$f" "$extra/cmdline"
+  "$here/check-cmdline.sh" "$mode" "${f##*/}" <"$extra/cmdline"
+  cmdline=" $(tr -d '\0' <"$extra/cmdline") "
+  [[ $cmdline =~ \ usrhash=([0-9a-f]{64})\  ]] || die "no usrhash= in the command line of ${f##*/}"
+  [ -z "${usrhash:-}" ] || [ "$usrhash" = "${BASH_REMATCH[1]}" ] || die "the UKIs are for different /usr"
+  usrhash=${BASH_REMATCH[1]}
   # A policy for a later phase would let a substituted root unseal the disk key.
   [ "$(section .pcrsig | jq '[.[] | length] == [1]')" = true ] ||
     die "${f##*/} must have exactly one signed PCR policy"
@@ -302,4 +324,58 @@ while IFS= read -r f; do
     *) ! mentions_us "$f" || die "${f#"$extra/esp/"} must not be signed with $cert" ;;
   esac
 done <"$extra/files"
-echo "build.sh: $out/torngat_$version.raw"
+
+# Disk layout 1 (image/README.md), exactly: the ESP (512 MiB), then two /usr slots in this order: A as
+# built (the version in its labels), then B empty, each of usr 3 GiB, usr-verity 256 MiB and
+# usr-verity-sig 16 KiB (sizes in 512-byte sectors). The root comes after them, at first boot.
+raw=$out/torngat_$version.raw
+sfdisk -J "$raw" | jq -r '.partitiontable.partitions[] | "\(.type) \(.start) \(.size) \(.uuid) \(.name)"' \
+  >"$extra/parts"
+mapfile -t parts <"$extra/parts"
+[ "${#parts[@]}" = 7 ] || die "layout 1: the image has ${#parts[@]} partitions, not the ESP and two /usr slots of three"
+usr=8484680C-9521-48C6-9C11-B0720656F69E verity=77FF5F63-E7B6-4633-ACF4-1565B864C0E6
+sig=E7BB33FB-06CF-4E81-8273-E543B413E2E2
+read -r type _ size _ <<<"${parts[0]}"
+[ "$type $size" = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B 1048576" ] ||
+  die "layout 1: partition 1 is '$type', $size sectors, not the ESP of 512 MiB"
+want=("$usr 6291456 torngat_$version" "$verity 524288 torngat_${version}_verity" "$sig 32 torngat_${version}_verity_sig"
+  "$usr 6291456 _empty" "$verity 524288 _empty" "$sig 32 _empty")
+for i in 0 1 2 3 4 5; do
+  read -r type start size uuid label <<<"${parts[i + 1]}"
+  [ "$type $size $label" = "${want[i]}" ] || die "layout 1: partition $((i + 2)) is '$type $size $label', not '${want[i]}'"
+  ((i >= 3)) || a_start[i]=$start a_size[i]=$size a_uuid[i]=${uuid,,}
+done
+# The UKI finds its /usr by the two halves of usrhash= (systemd-veritysetup-generator).
+as_uuid() { echo "${1:0:8}-${1:8:4}-${1:12:4}-${1:16:4}-${1:20:12}"; }
+[ "${a_uuid[0]} ${a_uuid[1]}" = "$(as_uuid "${usrhash:0:32}") $(as_uuid "${usrhash:32:32}")" ] ||
+  die "the /usr partitions are not the ones the UKI's usrhash= names"
+# The slot cannot grow on an installed node: keep room for the next versions.
+read -r blocks bsize < <(dump.erofs -s --offset=$((a_start[0] * 512)) "$raw" |
+  awk -F: '/^Filesystem blocks:/ { b = $2 } /^Filesystem blocksize:/ { s = $2 } END { print b + 0, s + 0 }')
+((blocks * bsize > 0 && blocks * bsize * 4 <= a_size[0] * 512 * 3)) ||
+  die "/usr takes $((blocks * bsize)) bytes, more than 75% of its slot ($((a_size[0] * 512)) bytes)"
+# What an update writes into the other slot: these partitions, and the UKI on the ESP.
+types=(usr-x86-64 usr-x86-64-verity usr-x86-64-verity-sig)
+for i in 0 1 2; do
+  f=$out/torngat_$version.${types[i]}.${a_uuid[i]//-/}.raw
+  [ "$(stat -c %s "$f" 2>/dev/null)" = $((a_size[i] * 512)) ] &&
+    cmp -s -n $((a_size[i] * 512)) -i 0:$((a_start[i] * 512)) "$f" "$raw" ||
+    die "${f##*/} is missing or not partition $((i + 2)) of the image"
+done
+[ "${#ukis[@]}" = 1 ] && cmp -s "$out/torngat_$version.efi" "${ukis[0]}" ||
+  die "$out/torngat_$version.efi is missing or not the UKI on the ESP"
+# What is in /usr and the initrd: the watchdog, no units that update by themselves, and the test
+# switch in a --dev image only (check-usr.sh). /usr is read from the bundle's copy of slot A, the same
+# bytes as above; of the UKI's initrd only what check-usr.sh reads is extracted.
+fsck.erofs -d0 --extract="$extra.usr" --no-preserve "$out/torngat_$version.usr-x86-64.${a_uuid[0]//-/}.raw" ||
+  die "cannot extract /usr"
+# The one UKI's initrd, as the loop above read it for check-initrd, which read only its first archive
+# (mkosi's, with the masks): check-initrd again on all its archives as one, so that no later archive
+# replaces a mask or adds the programs by the names and paths check-initrd knows (extract-initrd.py
+# refuses a path under a link). Code of another name in a later archive is not caught.
+"$here/extract-initrd.py" "$extra/initrd.check" "$extra.initrd/tree" "$extra/initrd.all" \
+  'usr/lib/systemd/system.conf.d/*' 'usr/lib/modules/*/kernel/drivers/watchdog/*' ||
+  die "cannot extract the initrd of ${ukis[0]##*/}"
+"$here/tools/check-initrd" "$extra/initrd.all" || die "${ukis[0]##*/}: its initrd could merge extensions"
+"$here/check-usr.sh" "$mode" "$extra.usr" "$extra.initrd/tree"
+echo "build.sh: $raw"

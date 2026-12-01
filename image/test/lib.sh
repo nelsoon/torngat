@@ -1,5 +1,6 @@
 # Helpers for the tests that boot the image with Secure Boot. Sourced, not run; needs img, here, port
 # and SSH_KEY set.
+. "$here/console.sh"
 work=$(mktemp -d "${TMPDIR:-/var/tmp}/torngat-$(basename "$0" .sh).XXXXXX")
 boot_pid=
 qemu_args=() # more arguments for QEMU
@@ -19,6 +20,7 @@ stop() {
   kill "$(cat "$dir/qemu.pid" 2>/dev/null)" 2>/dev/null || true
   wait "$boot_pid" 2>/dev/null || true
   boot_pid=
+  no_ordering_cycle "$dir/serial.log" || return 1
   # swtpm exits a little after QEMU: the next boot must not race it for the state directory.
   local tpm
   tpm=$(cat "$dir/swtpm.pid" 2>/dev/null) || return 0
@@ -29,8 +31,9 @@ done_with() { stop; rm -f "$dir/disk.raw"; }
 cleanup() {
   local rc=$?
   set +e
-  stop
+  stop || rc=1
   if [ "$rc" = 0 ]; then rm -rf "$work"; else echo "workdir kept: $work" >&2; fi
+  exit "$rc"
 }
 trap cleanup EXIT
 fail() { echo "FAIL: $*" >&2; exit 1; }
@@ -39,6 +42,7 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then fail "port $port is in use"; fi
 
 start() { # NAME VARS [IMAGE]; with REUSE=1 boots NAME again as it is
+  [ -z "${dir:-}" ] || no_ordering_cycle "$dir/serial.log" # the last one, before it is removed
   dir=$work/$1
   mkdir -p "$dir"
   rm -f "$dir/qemu.pid" "$dir/serial.log"

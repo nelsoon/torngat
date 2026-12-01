@@ -1,0 +1,36 @@
+#!/bin/bash
+# Mounts the boot partition this was booted from (LoaderDevicePartUUID, set by systemd-boot) on /efi:
+# systemd-bless-boot renames the UKI being tried there once the boot is good. systemd's own generator
+# would do this, but it is off (systemd.gpt_auto=no: it also picks partitions by their type).
+# Mounted when used and unmounted when idle, as systemd's generator does, so that a power cut seldom
+# finds it mounted. make-root stops the boot if two partitions have that UUID; torngat-esp-check
+# refuses the mount if one with it was attached since.
+set -euo pipefail
+id=$(/usr/lib/torngat/loader-var LoaderDevicePartUUID) || exit 0
+id=${id,,}
+[[ $id =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || exit 0
+cat >"$1/efi.mount" <<EOF
+# Made by $0.
+[Unit]
+Description=EFI System Partition
+Requires=torngat-esp-check.service
+After=torngat-esp-check.service
+
+[Mount]
+What=/dev/disk/by-partuuid/$id
+Where=/efi
+Type=vfat
+Options=nosuid,nodev,noexec,umask=0077
+EOF
+cat >"$1/efi.automount" <<EOF
+# Made by $0.
+[Unit]
+Description=EFI System Partition Automount
+Before=local-fs.target
+
+[Automount]
+Where=/efi
+TimeoutIdleSec=2min
+EOF
+mkdir -p "$1/local-fs.target.wants"
+ln -sf ../efi.automount "$1/local-fs.target.wants/efi.automount"
