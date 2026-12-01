@@ -95,9 +95,10 @@ of the model from day one.
   disk layout 1 (not called by anything yet).
 - Each node reports in its status (`status.host`) the OS and platform versions it runs, what its
   two `/usr` slots hold and which one it booted from, and its last host update (`trial`,
-  `confirmed`, or `failed` after a fallback), read from what the image records (os-release, the
-  partitions under `/dev/mapper/usr`, the boot counter's EFI variable). The controller checks
-  their form and stores them for operators to see (`torngat node list`); nothing decides from them.
+  `confirmed`, `failed` after a fallback, or `unknown` when it cannot tell), read from what the
+  image records (os-release, the partitions under `/dev/mapper/usr`, the boot counter's EFI
+  variable). The agent and the controller run the same check on it (`torngat_hostupdate::status`),
+  and the controller stores it for operators to see (`torngat node list`); nothing decides from it.
 - Versions are `year.release-of-the-year.revision` (`2026.1.0` is the first), and each release has a
   name. The version is the workspace's in `Cargo.toml`, the name is
   `workspace.metadata.torngat.release-name` there; the CLI, `torngatd`, the API
