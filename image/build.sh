@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Builds the Torngat host image (and the platform extension it ships with). Needs root (mkosi),
 # mkosi 25 or later, systemd-repart 257 or later,
-# systemd-ukify, erofs-utils, sbsigntool, efitools, binutils, mtools, fdisk, jq, zstd and cpio (and
-# xz-utils with --zfs).
+# systemd-ukify, erofs-utils, sbsigntool, efitools, binutils, mtools, fdisk, jq and zstd (and xz-utils
+# with --zfs).
 #
 #   sudo image/build.sh --torngatd PATH [--version V] [--authorized-keys FILE] [--zfs] [--dev]
 #                       [--keys DIR]
@@ -362,41 +362,11 @@ done
   die "$out/torngat_$version.efi is missing or not the UKI on the ESP"
 # What is in /usr and the initrd: the watchdog, no units that update by themselves, and the test
 # switch in a --dev image only (check-usr.sh). /usr is read from the bundle's copy of slot A, the same
-# bytes as above. The UKI's initrd is zstd-compressed cpio archives (ours, then the kernel modules
-# mkosi adds), each padded with zeros to 4 bytes: only what check-usr.sh reads is extracted.
+# bytes as above; of the UKI's initrd only what check-usr.sh reads is extracted.
 fsck.erofs -d0 --extract="$extra.usr" --no-preserve "$out/torngat_$version.usr-x86-64.${a_uuid[0]//-/}.raw" ||
   die "cannot extract /usr"
 objcopy -O binary --only-section=.initrd "${ukis[0]}" "$extra/initrd"
-python3 - "$extra/initrd" <<'EOF' || die "the initrd of the UKI is not zstd-compressed archives"
-import sys
-d = open(sys.argv[1], "rb").read()
-p = n = 0
-while p < len(d):
-    if d[p] == 0:  # padding
-        p += 1
-        continue
-    start = p
-    while d[p : p + 4] == b"\x28\xb5\x2f\xfd":  # a zstd frame (RFC 8878)
-        fhd = d[p + 4]
-        single = fhd >> 5 & 1
-        p += 5 + (0 if single else 1) + [0, 1, 2, 4][fhd & 3] + [single, 2, 4, 8][fhd >> 6]
-        last = 0
-        while not last:
-            h = int.from_bytes(d[p : p + 3], "little")
-            last, kind, size = h & 1, h >> 1 & 3, h >> 3
-            if kind == 3 or p + 3 > len(d):
-                sys.exit(1)
-            p += 3 + (1 if kind == 1 else size)
-        p += 4 if fhd & 4 else 0
-    if p == start or p > len(d):
-        sys.exit(1)
-    open(f"{sys.argv[1]}.{n}.zst", "wb").write(d[start:p])
-    n += 1
-EOF
-mkdir "$extra.initrd/tree"
-for f in "$extra"/initrd.*.zst; do
-  zstd -dcq "$f" | (cd "$extra.initrd/tree" && cpio -id --quiet --no-absolute-filenames \
-    'usr/lib/systemd/system.conf.d/*' 'usr/lib/modules/*/kernel/drivers/watchdog/*') || die "cannot extract the initrd"
-done
+"$here/extract-initrd.py" "$extra/initrd" "$extra.initrd/tree" 'usr/lib/systemd/system.conf.d/*' \
+  'usr/lib/modules/*/kernel/drivers/watchdog/*' || die "cannot extract the initrd of ${ukis[0]##*/}"
 "$here/check-usr.sh" "$mode" "$extra.usr" "$extra.initrd/tree"
 echo "build.sh: $raw"

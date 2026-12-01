@@ -4,8 +4,9 @@
 # throwaway one made in a temporary directory, and none is ever printed.
 # Also, without a lab: image/check-usr.sh, which build.sh runs on the built /usr (the boot check's
 # test switch only in a --dev image), image/check-cmdline.sh, which it runs on each UKI's command
-# line, and image/mkosi.extra/usr/lib/torngat/trial-boot (which boots are trial boots) and loader-var,
-# on made-up inputs.
+# line, image/extract-initrd.py, which it runs on the UKI's initrd, and
+# image/mkosi.extra/usr/lib/torngat/trial-boot (which boots are trial boots) and loader-var, on made-up
+# inputs.
 # Usage: scripts/test-image-keys.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -452,6 +453,38 @@ cmdline_check fail 'command line, release, a torngat.test. option after a tab: r
 cmdline_check fail 'command line, release, torngat.test.boot_check=fail: refused' release "$base torngat.test.boot_check=fail"
 cmdline_check fail 'command line, release, rd.torngat.test.trial=x: refused' release "$base rd.torngat.test.trial=x"
 cmdline_check fail 'command line, a quote: refused' release "$base \"panic=0 x\""
+
+# extract-initrd.py on made-up UKI initrds: two zstd-compressed cpio archives (the second in two
+# frames), with or without zeros between them, as ukify joins them. Needs zstd and cpio.
+x=$tmp/initrd-x
+mkdir -p "$x/a/usr/lib/systemd/system.conf.d" "$x/b/usr/lib/modules/6.12/kernel/drivers/watchdog"
+echo RuntimeWatchdogSec=1min >"$x/a/usr/lib/systemd/system.conf.d/80-torngat.conf"
+head -c 100000 /dev/urandom >"$x/b/usr/lib/modules/6.12/kernel/drivers/watchdog/iTCO_wdt.ko.xz"
+echo other >"$x/b/usr/lib/other"
+for a in a b; do (cd "$x/$a" && find usr | cpio -o -H newc --quiet >"$x/$a.cpio"); done
+zstd -q "$x/a.cpio" -o "$x/a.zst"
+head -c 50000 "$x/b.cpio" | zstd -q >"$x/b.zst"
+tail -c +50001 "$x/b.cpio" | zstd -q >>"$x/b.zst"
+extract() { # WANT LABEL INITRD
+  local got=fail
+  rm -rf "$x/out"
+  if image/extract-initrd.py "$3" "$x/out" 'usr/lib/systemd/system.conf.d/*' \
+    'usr/lib/modules/*/kernel/drivers/watchdog/*' >/dev/null 2>&1 &&
+    cmp -s "$x/out/usr/lib/systemd/system.conf.d/80-torngat.conf" "$x/a/usr/lib/systemd/system.conf.d/80-torngat.conf" &&
+    cmp -s "$x/out/usr/lib/modules/6.12/kernel/drivers/watchdog/iTCO_wdt.ko.xz" \
+      "$x/b/usr/lib/modules/6.12/kernel/drivers/watchdog/iTCO_wdt.ko.xz" &&
+    [ ! -e "$x/out/usr/lib/other" ]; then got=pass; fi
+  report "$1" "$got" "$2"
+}
+cat "$x/a.zst" "$x/b.zst" >"$x/joined"
+extract pass 'initrd extract, archives joined without padding' "$x/joined"
+{ cat "$x/a.zst"; head -c $(((4 - $(stat -c %s "$x/a.zst") % 4) % 4 + 4)) /dev/zero; cat "$x/b.zst"; head -c 3 /dev/zero; } >"$x/padded"
+extract pass 'initrd extract, archives padded with zeros' "$x/padded"
+{ cat "$x/a.zst"; echo junk; cat "$x/b.zst"; } >"$x/junk"
+extract fail 'initrd extract, something else between the archives: refused' "$x/junk"
+head -c -10 "$x/joined" >"$x/short"
+extract fail 'initrd extract, cut short: refused' "$x/short"
+rm -rf "$x"
 
 # loader-var and trial-boot on made-up EFI variables (4 bytes of attributes, then UTF-16), in a
 # directory of their own instead of /sys/firmware/efi/efivars.

@@ -55,7 +55,7 @@ QEMU comes from trixie-backports (pinned in `mkosi.sandbox/etc/apt/preferences.d
 
 Needs Debian 13 (or newer) with mkosi 25+, systemd-repart 257+, systemd-ukify, erofs-utils
 (systemd-repart makes the erofs `/usr` and extension with it), sbsigntool, efitools, binutils,
-mtools, fdisk, jq, zstd, cpio and root. Build `torngatd` first on
+mtools, fdisk, jq, zstd and root. Build `torngatd` first on
 Debian 13, so it links against the image's libraries:
 
 ```sh
