@@ -147,10 +147,15 @@ findings as advisory and back them with deterministic checks.
 
 CI build cache: the `check` job of `ci.yml` restores and saves the cargo registry index and
 downloaded crates, the cargo git checkouts and `target/` with `actions/cache` (GitHub's own,
-pinned to a commit SHA). The key is `v1-<runner OS>-check-rust-<toolchain>-<hash of every
-Cargo.lock>`; `restore-keys` falls back to the same prefix without the lock hash, so a changed
-lock file starts from the last build. A pull request can read the default branch's cache but
-saves only its own, which no other branch reads. No executable outside `target/` (not
+pinned to a commit SHA). The key is `v1-<runner OS>-<architecture>-<runner image and
+version>-check-rust-<toolchain>-<hash of every Cargo.lock>`, so a runner image update (other
+system libraries) starts a new cache; `restore-keys` falls back to the same prefix without the
+lock hash, so a changed lock file starts from the last build. The software TPM's test state
+(`target/swtpm-*`) and incremental build data (switched off with `CARGO_INCREMENTAL=0`, and
+excluded from the cache as well) are not cached. A run saves the cache only when the whole job
+succeeds, and GitHub evicts the oldest entries when the repository's cache limit is exceeded.
+A pull request can read the default branch's cache but saves only its own, which no other
+branch reads. No executable outside `target/` (not
 `~/.cargo/bin`) is cached, and the `deny`, release, mutation-testing and review workflows have no
 cache. `release.yml` never uses one, and `scripts/test-release-workflow.sh` fails if it contains
 `actions/cache` or a `cache:` input. To invalidate the cache, change the `v1` in the `key` and
