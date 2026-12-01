@@ -2,6 +2,11 @@
 # Table test for the signing key checks of image/build.sh (--check-keys: no mkosi, no root), and for
 # the full build's order (stub tools: nothing runs before the key checks passed). Every key is a
 # throwaway one made in a temporary directory, and none is ever printed.
+# Also, without a lab: image/check-usr.sh, which build.sh runs on the built /usr (the boot check's
+# test switch only in a --dev image), image/check-cmdline.sh, which it runs on each UKI's command
+# line, image/extract-initrd.py, which it runs on the UKI's initrd, and
+# image/mkosi.extra/usr/lib/torngat/trial-boot (which boots are trial boots) and loader-var, on made-up
+# inputs.
 # Usage: scripts/test-image-keys.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -357,6 +362,353 @@ ok 'build order, --zfs: owners and modes checked before the first other call' \
   test "$(checked_first '^stat -c %u %a ')" = 3
 ok 'build order, --zfs: certificates and every directory up to / checked first' \
   test "$(checked_first "^stat -c %u %a $d/signing.crt $d/pcr.crt $d .* /\$")" = 1
+
+# check-usr.sh on a made-up /usr: the switch, with the drop-in's own text from build.sh.
+usr=$tmp/usr initrd=$tmp/initrd
+wdt=$initrd/usr/lib/modules/6.12.0-1-amd64/kernel/drivers/watchdog
+usr_tree() {
+  rm -rf "$usr" "$initrd"
+  mkdir -p "$usr/lib/systemd/system.conf.d" "$usr/lib/systemd/system/torngat-boot-check.service.d" "$usr/share" \
+    "$initrd/usr/lib/systemd/system.conf.d" "$wdt"
+  printf '[Manager]\nRuntimeWatchdogSec=1min\n' >"$usr/lib/systemd/system.conf.d/80-torngat.conf"
+  cp "$usr/lib/systemd/system.conf.d/80-torngat.conf" "$initrd/usr/lib/systemd/system.conf.d/"
+  for m in iTCO_wdt sp5100_tco wdat_wdt i6300esb; do echo driver >"$wdt/$m.ko.xz"; done
+}
+dev_dropin() {
+  sed -n '/^  cat >"$extra\/usr\/$dev_hook" <<.EOF.$/,/^EOF$/p' image/build.sh | sed '1d;$d' \
+    >"$usr/lib/systemd/system/torngat-boot-check.service.d/50-dev-test.conf"
+}
+usr_check() { # WANT LABEL MODE
+  local got=fail
+  ! image/check-usr.sh "$3" "$usr" "$initrd" >/dev/null 2>&1 || got=pass
+  report "$1" "$got" "$2"
+}
+usr_tree; dev_dropin
+ok 'usr check, the drop-in text found in build.sh' grep -q 'torngat.test.boot-check=fail' \
+  "$usr/lib/systemd/system/torngat-boot-check.service.d/50-dev-test.conf"
+usr_check fail 'usr check, release, the dev drop-in in /usr: refused' release
+usr_check pass 'usr check, dev, the dev drop-in in /usr' dev
+usr_tree
+usr_check pass 'usr check, release, no switch' release
+usr_check fail 'usr check, dev, no switch: refused' dev
+printf 'binary\0data torngat.test.boot-check=fail\0' >"$usr/share/other"
+usr_check fail 'usr check, release, the switch in another file: refused' release
+usr_tree; rm "$usr/lib/systemd/system.conf.d/80-torngat.conf"
+usr_check fail 'usr check, no runtime watchdog: refused' release
+usr_tree; rm "$initrd/usr/lib/systemd/system.conf.d/80-torngat.conf"
+usr_check fail 'usr check, no runtime watchdog in the initrd: refused' release
+for m in iTCO_wdt sp5100_tco wdat_wdt i6300esb; do
+  usr_tree; rm "$wdt/$m.ko.xz"
+  usr_check fail "usr check, no $m driver in the initrd: refused" release
+  usr_tree; : >"$wdt/$m.ko.xz"
+  usr_check fail "usr check, an empty $m driver in the initrd: refused" release
+done
+usr_tree; mkdir -p "$usr/lib/torngat/root/etc/systemd/system"
+for u in systemd-boot-update.service systemd-sysupdate.timer systemd-sysupdate-reboot.timer; do
+  ln -s /dev/null "$usr/lib/torngat/root/etc/systemd/system/$u"
+done
+usr_check pass 'usr check, the units masked in the root'"'"'s template' release
+for u in systemd-boot-update.service systemd-sysupdate.timer systemd-sysupdate-reboot.timer; do
+  usr_tree; touch "$usr/lib/systemd/system/$u"
+  usr_check fail "usr check, $u in /usr: refused" release
+  usr_tree; mkdir "$usr/lib/systemd/system/timers.target.wants"; ln -s "../$u" "$usr/lib/systemd/system/timers.target.wants/$u"
+  usr_check fail "usr check, a link named $u in /usr: refused" release
+done
+rm -rf "$usr" "$initrd"
+
+# check-cmdline.sh on made-up command lines, the first one shaped like the image's own.
+base="usrhash=$(printf '0%.0s' {1..64}) root=/dev/mapper/root rootfstype=ext4 rw mount.usr=/dev/mapper/usr"
+base+=" mount.usrfstype=erofs mount.usrflags=ro systemd.gpt_auto=no rd.fstab=no noresume"
+base+=" systemd.import_credentials=no console=ttyS0 console=tty0 systemd.firstboot=no panic=30"
+cmdline_check() { # WANT LABEL MODE CMDLINE
+  local got=fail
+  ! image/check-cmdline.sh "$3" test.efi <<<"$4" >/dev/null 2>&1 || got=pass
+  report "$1" "$got" "$2"
+}
+cmdline_check pass 'command line, release, as built' release "$base"
+cmdline_check pass 'command line, dev, as built' dev "$base"
+cmdline_check fail 'command line, release, the boot check'"'"'s test switch: refused' release "$base torngat.test.boot-check=fail"
+cmdline_check fail 'command line, release, another torngat.test. option, first: refused' release "torngat.test.trial=x $base"
+cmdline_check pass 'command line, dev, test switches' dev "$base torngat.test.trial=x torngat.test.boot-check=fail"
+cmdline_check fail 'command line, no panic=30: refused' dev "${base/ panic=30/}"
+cmdline_check fail 'command line, a second panic=: refused' dev "$base panic=0"
+cmdline_check fail 'command line, a second root=: refused' release "$base root=/dev/sda2"
+cmdline_check fail 'command line, no systemd.gpt_auto=no: refused' release "${base/ systemd.gpt_auto=no/}"
+cmdline_check fail 'command line, no systemd.import_credentials=no: refused' release "${base/ systemd.import_credentials=no/}"
+cmdline_check fail 'command line, no rd.fstab=no: refused' release "${base/ rd.fstab=no/}"
+cmdline_check fail 'command line, fstab=no instead of rd.fstab=no: refused' release "${base/ rd.fstab=no/ fstab=no}"
+# The last value wins: a later one, in any spelling, overrides the one required.
+cmdline_check fail 'command line, words split by tabs and newlines: refused' release "${base// /$'\t'}"$'\n'
+cmdline_check fail 'command line, a later systemd.gpt_auto=yes: refused' release "$base systemd.gpt_auto=yes"
+cmdline_check fail 'command line, a later rd.systemd.gpt_auto=yes: refused' release "$base rd.systemd.gpt_auto=yes"
+cmdline_check fail 'command line, a later systemd.gpt-auto=yes: refused' release "$base systemd.gpt-auto=yes"
+cmdline_check fail 'command line, a later systemd.gpt_auto alone (yes): refused' release "$base systemd.gpt_auto"
+cmdline_check fail 'command line, a later systemd.import_credentials=yes: refused' release "$base systemd.import_credentials=yes"
+cmdline_check fail 'command line, a later rd.systemd.import_credentials=1: refused' release "$base rd.systemd.import_credentials=1"
+cmdline_check fail 'command line, a later rd.fstab=yes: refused' release "$base rd.fstab=yes"
+cmdline_check fail 'command line, a later fstab=yes: refused' release "$base fstab=yes"
+cmdline_check fail 'command line, a second root= after a tab: refused' release "$base"$'\t'"root=/dev/sda2"
+cmdline_check fail 'command line, a second panic= after a newline: refused' release "$base"$'\n'"panic=0"
+cmdline_check fail 'command line, the same panic=30 twice: refused' release "$base panic=30"
+cmdline_check fail 'command line, rd.root=: refused' release "$base rd.root=/dev/sda2"
+cmdline_check fail 'command line, release, a torngat.test. option after a tab: refused' release "$base"$'\t'"torngat.test.trial=x"
+cmdline_check fail 'command line, release, torngat.test.boot_check=fail: refused' release "$base torngat.test.boot_check=fail"
+cmdline_check fail 'command line, release, rd.torngat.test.trial=x: refused' release "$base rd.torngat.test.trial=x"
+cmdline_check fail 'command line, a quote: refused' release "$base \"panic=0 x\""
+# systemd removes single quotes too (a word may start with one), and the kernel reads no option after --.
+cmdline_check fail "command line, a single-quoted 'systemd.gpt_auto=yes: refused" release "$base 'systemd.gpt_auto=yes"
+cmdline_check fail "command line, a single-quoted 'systemd.import_credentials=yes: refused" release "$base 'systemd.import_credentials=yes"
+cmdline_check fail "command line, a single-quoted 'rd.fstab=yes: refused" release "$base 'rd.fstab=yes"
+cmdline_check fail "command line, a single-quoted 'root=/dev/sda2': refused" release "$base 'root=/dev/sda2'"
+cmdline_check fail "command line, a single-quoted 'panic=0': refused" release "$base 'panic=0'"
+cmdline_check fail 'command line, a backslash inside a key (sys\temd.import_credentials=yes): refused' release "$base sys\\temd.import_credentials=yes"
+cmdline_check fail 'command line, a backslash at the end: refused' release "$base x\\"
+cmdline_check fail 'command line, the required words after --: refused' release "root=/dev/mapper/root -- ${base/root=\/dev\/mapper\/root /}"
+cmdline_check fail 'command line, -- at the end: refused' dev "$base --"
+cmdline_check pass 'command line, words with - and -- inside them, no bare --' release "$base x--y --z"
+# Only printable ASCII words one space apart: systemd 257 does not split on \v or \f (and then ignores
+# the value it cannot read), the kernel splits on 0xA0, bash on neither or both.
+cmdline_check fail 'command line, systemd.gpt_auto=no\vx: refused' release "$base systemd.gpt_auto=no"$'\v'x
+cmdline_check fail 'command line, rd.fstab=no\fx: refused' release "$base rd.fstab=no"$'\f'x
+cmdline_check fail 'command line, systemd.import_credentials=no\vx: refused' release "$base systemd.import_credentials=no"$'\v'x
+cmdline_check fail 'command line, x\xa0panic=0: refused' release "$base x"$'\xc2\xa0'panic=0
+cmdline_check fail 'command line, x\xa0--\xa0 before the required words: refused' release \
+  "x"$'\xc2\xa0'--$'\xc2\xa0'"${base/ panic=30/} panic=30"
+cmdline_check fail 'command line, a carriage return: refused' release "$base"$'\r'
+cmdline_check fail 'command line, a DEL byte: refused' release "$base x"$'\x7f'
+cmdline_check fail 'command line, two spaces: refused' release "${base/ /  }"
+cmdline_check fail 'command line, a space first: refused' release " $base"
+cmdline_check fail 'command line, a space last: refused' release "$base "
+# No sysctl option at all: sysctl.kernel.panic= has more spellings than are worth listing.
+for w in sysctl.kernel.panic=0 sysctl.kernel/panic=0 sysctl/kernel.panic=0 sysctl.kernel..panic=0 \
+  sysctl..kernel.panic=0 sysctl.kernel/./panic=0 sysctl.kernel/../kernel/panic=0 sysctl./proc/sys/kernel/panic=0; do
+  cmdline_check fail "command line, $w: refused" release "$base $w"
+done
+cmdline_check fail 'command line, dev, sysctl.kernel/panic=0: refused' dev "$base sysctl.kernel/panic=0"
+cmdline_check fail 'command line, any sysctl. option (sysctl.kernel.panic_on_oops=1): refused' release "$base sysctl.kernel.panic_on_oops=1"
+# The section as build.sh passes it: a NUL only as its last byte (as the UKI has it).
+cmdline_nul() { # WANT LABEL PRINTF-FORMAT (%s is $base)
+  local got=fail
+  # shellcheck disable=SC2059
+  ! printf "$3" "$base" | image/check-cmdline.sh release test.efi >/dev/null 2>&1 || got=pass
+  report "$1" "$got" "$2"
+}
+cmdline_nul pass 'command line, one NUL at the end (as built)' '%s\0'
+cmdline_nul fail 'command line, a NUL then panic=0: refused' '%s\0panic=0'
+cmdline_nul fail 'command line, the required words after a NUL: refused' 'quiet\0%s'
+cmdline_nul fail 'command line, two NULs at the end: refused' '%s\0\0'
+cmdline_nul fail 'command line, only a NUL: refused' '\0'
+cmdline_nul pass 'command line, a newline then a NUL at the end' '%s\n\0'
+cmdline_nul fail 'command line, a NUL then a newline at the end: refused' '%s\0\n'
+cmdline_nul fail 'command line, two newlines at the end: refused' '%s\n\n'
+
+# extract-initrd.py on made-up UKI initrds: two zstd-compressed cpio archives (the second in two
+# frames), with or without zeros between them, as ukify joins them. Needs zstd and cpio.
+x=$tmp/initrd-x
+mkdir -p "$x/a/usr/lib/systemd/system.conf.d" "$x/b/usr/lib/modules/6.12/kernel/drivers/watchdog"
+echo RuntimeWatchdogSec=1min >"$x/a/usr/lib/systemd/system.conf.d/80-torngat.conf"
+head -c 100000 /dev/urandom >"$x/b/usr/lib/modules/6.12/kernel/drivers/watchdog/iTCO_wdt.ko.xz"
+echo other >"$x/b/usr/lib/other"
+for a in a b; do (cd "$x/$a" && find usr | cpio -o -H newc --quiet >"$x/$a.cpio"); done
+zstd -q "$x/a.cpio" -o "$x/a.zst"
+head -c 50000 "$x/b.cpio" | zstd -q >"$x/b.zst"
+tail -c +50001 "$x/b.cpio" | zstd -q >>"$x/b.zst"
+extract() { # WANT LABEL INITRD
+  local got=fail
+  rm -rf "$x/out"
+  if image/extract-initrd.py "$3" "$x/out" "$x/all.zst" 'usr/lib/systemd/system.conf.d/*' \
+    'usr/lib/modules/*/kernel/drivers/watchdog/*' >/dev/null 2>&1 &&
+    cmp -s "$x/out/usr/lib/systemd/system.conf.d/80-torngat.conf" "$x/a/usr/lib/systemd/system.conf.d/80-torngat.conf" &&
+    cmp -s "$x/out/usr/lib/modules/6.12/kernel/drivers/watchdog/iTCO_wdt.ko.xz" \
+      "$x/b/usr/lib/modules/6.12/kernel/drivers/watchdog/iTCO_wdt.ko.xz" &&
+    [ ! -e "$x/out/usr/lib/other" ]; then got=pass; fi
+  report "$1" "$got" "$2"
+}
+cat "$x/a.zst" "$x/b.zst" >"$x/joined"
+extract pass 'initrd extract, archives joined without padding' "$x/joined"
+{ cat "$x/a.zst"; head -c $(((4 - $(stat -c %s "$x/a.zst") % 4) % 4 + 4)) /dev/zero; cat "$x/b.zst"; head -c 3 /dev/zero; } >"$x/padded"
+extract pass 'initrd extract, archives padded with zeros' "$x/padded"
+{ cat "$x/a.zst"; echo junk; cat "$x/b.zst"; } >"$x/junk"
+extract fail 'initrd extract, something else between the archives: refused' "$x/junk"
+head -c -10 "$x/joined" >"$x/short"
+extract fail 'initrd extract, cut short: refused' "$x/short"
+# Refusals: a non-zero exit with the message, never a Python traceback. newc writes a "newc"
+# archive of NAME:KIND:NLINK:TEXT entries (KIND f, d or l), then TRAILER!!! unless the first argument
+# is -n, compressed by zstd.
+newc() {
+  python3 -I -c '
+import sys
+out = bytearray()
+def entry(name, mode, nlink, data):
+    global out
+    n = name.encode() + b"\0"
+    out += b"070701" + b"".join(b"%08X" % v for v in (0, mode, 0, 0, nlink, 0, len(data), 0, 0, 0, 0, len(n), 0))
+    out += n + b"\0" * (-(110 + len(n)) % 4) + data + b"\0" * (-len(data) % 4)
+args = sys.argv[1:]
+trailer = args[:1] != ["-n"]
+for a in args[1 - trailer:]:
+    name, kind, nlink, text = a.split(":", 3)
+    entry(name, {"f": 0o100644, "d": 0o40755, "l": 0o120777}[kind], int(nlink), text.encode())
+if trailer:
+    entry("TRAILER!!!", 0, 1, b"")
+sys.stdout.buffer.write(out)' "$@" | zstd -q -c
+}
+extract_refused() { # LABEL MESSAGE INITRD
+  local err got=fail
+  rm -rf "$x/out"
+  err=$(image/extract-initrd.py "$3" "$x/out" "$x/all.zst" 'usr/lib/systemd/system.conf.d/*' 2>&1) && got=pass
+  [ "$got" = pass ] || [[ $err == *"$2"* && $err != *Traceback* ]] || got="fail with: $err"
+  report fail "$got" "$1"
+}
+conf=usr/lib/systemd/system.conf.d/80-torngat.conf
+newc usr:d:1: "$conf:f:1:RuntimeWatchdogSec=1min" >"$x/plain"
+rm -rf "$x/out"
+got=fail
+image/extract-initrd.py "$x/plain" "$x/out" "$x/all.zst" 'usr/lib/systemd/system.conf.d/*' >/dev/null 2>&1 &&
+  [ "$(cat "$x/out/$conf")" = RuntimeWatchdogSec=1min ] && got=pass
+report pass "$got" 'initrd extract, a made-up archive as newc writes it (control)'
+newc ./usr:d:1: "./$conf:f:1:x" >"$x/dot"
+extract_refused 'initrd extract, a name starting with ./: refused' 'unexpected path' "$x/dot"
+newc "/$conf:f:1:x" >"$x/abs"
+extract_refused 'initrd extract, an absolute name: refused' 'unexpected path' "$x/abs"
+newc "usr/lib//systemd/x:f:1:x" "$conf:f:1:x" >"$x/slashes"
+extract_refused 'initrd extract, a name with //, not extracted: refused' 'unexpected path' "$x/slashes"
+newc "usr/lib/../lib/x:d:1:" "$conf:f:1:x" >"$x/dotdot"
+extract_refused 'initrd extract, a name with .., a directory: refused' 'unexpected path' "$x/dotdot"
+newc ":d:1:" "$conf:f:1:x" >"$x/noname"
+extract_refused 'initrd extract, an empty name: refused' 'unexpected path' "$x/noname"
+newc "$conf:f:1:RuntimeWatchdogSec=1min" "$conf:f:1:RuntimeWatchdogSec=0" >"$x/twice"
+extract_refused 'initrd extract, a file twice in one archive: refused' 'twice' "$x/twice"
+{ newc "$conf:f:1:RuntimeWatchdogSec=1min"; newc "$conf:f:1:RuntimeWatchdogSec=0"; } >"$x/twice2"
+extract_refused 'initrd extract, a file again in the next archive: refused' 'twice' "$x/twice2"
+# The kernel replaces a file with a later entry of any type.
+{ newc "$conf:f:1:RuntimeWatchdogSec=1min"; newc "$conf:l:1:/dev/null"; } >"$x/linkover"
+extract_refused 'initrd extract, a link over the file in the next archive: refused' 'twice' "$x/linkover"
+newc "$conf:f:1:RuntimeWatchdogSec=1min" "$conf:d:1:" >"$x/dirover"
+extract_refused 'initrd extract, a directory over the file: refused' 'twice' "$x/dirover"
+newc "$conf:l:1:/dev/null" "$conf:f:1:RuntimeWatchdogSec=1min" >"$x/linkfirst"
+extract_refused 'initrd extract, a link then the file: refused' 'twice' "$x/linkfirst"
+# edit OFFSET BYTE: newc's output with that byte (decimal) of the archive changed.
+edit() {
+  zstd -dcq | python3 -I -c '
+import sys
+d = bytearray(sys.stdin.buffer.read())
+d[int(sys.argv[1])] = int(sys.argv[2])
+sys.stdout.buffer.write(d)' "$@" | zstd -q -c
+}
+# The kernel reads the header's fields as hexadecimal digits only; int() also takes a space, +, 0x, _.
+# The file size's field starts at byte 54, with 00.
+for c in '54 32 a space' '54 43 +' '55 120 0x' '55 95 _'; do
+  read -r at byte what <<<"$c"
+  newc "$conf:f:1:RuntimeWatchdogSec=1min" | edit "$at" "$byte" >"$x/hex"
+  extract_refused "initrd extract, a header field with $what: refused" 'malformed cpio' "$x/hex"
+done
+newc "$conf:f:1:RuntimeWatchdogSec=1min" | edit $((110 + 3)) 0 >"$x/nulname"
+extract_refused 'initrd extract, a NUL inside a name: refused' 'NUL' "$x/nulname"
+newc "$conf:f:1:RuntimeWatchdogSec=1min" | edit $((110 + ${#conf})) 120 >"$x/nonul"
+extract_refused 'initrd extract, a name without its final NUL: refused' 'NUL' "$x/nonul"
+newc "$conf:f:1:RuntimeWatchdogSec=1min" | edit 100 48 | edit 101 48 >"$x/nameless" # name size 0
+extract_refused 'initrd extract, a name of size 0: refused' 'NUL' "$x/nameless"
+newc "$conf:f:2:" "usr/lib/other:f:2:RuntimeWatchdogSec=1min" >"$x/hardlink"
+extract_refused 'initrd extract, a hard link (no data in its entry): refused' 'hard link' "$x/hardlink"
+newc -n "$conf:f:1:RuntimeWatchdogSec=1min" >"$x/notrailer"
+extract_refused 'initrd extract, no TRAILER!!!: refused' 'no TRAILER' "$x/notrailer"
+{ newc "$conf:f:1:RuntimeWatchdogSec=1min"; newc -n usr/lib/other:f:1:x; } >"$x/notrailer2"
+extract_refused 'initrd extract, the second archive without TRAILER!!!: refused' 'no TRAILER' "$x/notrailer2"
+: >"$x/empty"
+extract_refused 'initrd extract, an empty file: refused' 'no zstd frame' "$x/empty"
+printf '\x28\xb5\x2f\xfd' >"$x/magic"
+extract_refused 'initrd extract, only the zstd magic: refused' 'cut short' "$x/magic"
+printf '\x28\xb5\x2f\xfd\x00\x00\x15\x00\x00\xff\xff' >"$x/badframe" # one compressed block of garbage
+extract_refused 'initrd extract, a frame zstd cannot decompress: refused' 'cannot decompress' "$x/badframe"
+printf '070701zz' | zstd -q -c >"$x/badheader"
+extract_refused 'initrd extract, a cpio header cut short: refused' 'cpio' "$x/badheader"
+# ALL, every archive as one, as build.sh passes it to tools/check-initrd (which reads one archive):
+# the first archive has the masks (mkosi's), a later one may not unmask a unit or bring the programs.
+masks=()
+for u in systemd-sysext.service systemd-sysext@.service systemd-sysext.socket systemd-sysext-initrd.service \
+  systemd-confext.service systemd-confext-initrd.service; do
+  masks+=("usr/lib/systemd/system/$u:l:1:/dev/null")
+done
+all_check() { # WANT LABEL MESSAGE ENTRY... (of the second archive)
+  local want=$1 label=$2 msg=$3 err got=fail
+  shift 3
+  { newc "${masks[@]}" "$conf:f:1:RuntimeWatchdogSec=1min"; newc "$@"; } >"$x/two"
+  rm -rf "$x/out"
+  err=$(image/extract-initrd.py "$x/two" "$x/out" "$x/all.zst" 'usr/lib/systemd/system.conf.d/*' 2>&1 &&
+    image/tools/check-initrd "$x/all.zst" 2>&1) && got=pass
+  [ "$got" = pass ] || [[ $err == *"$msg"* ]] || got="fail with: $err"
+  report "$want" "$got" "$label"
+}
+all_check pass 'initrd extract, every archive for check-initrd, nothing in the second' '' usr/lib/other:f:1:x
+image/tools/check-initrd "$x/two" >/dev/null 2>&1 && got=pass || got=fail
+report pass "$got" 'initrd extract, the first archive passes check-initrd alone (control)'
+all_check fail 'initrd extract, systemd-sysext in the second archive: refused' 'programs that can merge' \
+  usr/lib/other:f:1:x usr/bin/systemd-sysext:f:1:x
+all_check fail 'initrd extract, systemd-confext (a link) in the second archive: refused' 'programs that can merge' \
+  usr/sbin/systemd-confext:l:1:systemd-sysext
+all_check fail 'initrd extract, a mask replaced in the second archive: refused' 'units that can merge' \
+  "usr/lib/systemd/system/systemd-sysext-initrd.service:f:1:[Unit]"
+all_check fail 'initrd extract, a new confext unit in the second archive: refused' 'units that can merge' \
+  "usr/lib/systemd/system/systemd-confext-x.service:f:1:[Unit]"
+# The kernel follows a link to a directory when it makes an entry under it: check-initrd would read
+# another path. Refused in either order, in any archive.
+all_check pass 'initrd extract, links with nothing under them (control)' '' \
+  bin:l:1:usr/bin usr/lib/z:l:1:/dev/null usr/lib/other:f:1:x
+all_check fail 'initrd extract, a unit under a link to /etc/systemd: refused' 'under a link' \
+  usr/x:l:1:/etc/systemd usr/x/system:d:1: "usr/x/system/systemd-sysext.service:f:1:[Service]"
+all_check fail 'initrd extract, systemd-sysext under a link to /usr/bin: refused' 'under a link' \
+  usr/y:l:1:/usr/bin usr/y/systemd-sysext:f:1:x
+all_check fail 'initrd extract, a unit, then a link over its directory: refused' 'under a link' \
+  "usr/x/system/systemd-sysext.service:f:1:[Service]" usr/x:l:1:/etc/systemd
+all_check fail 'initrd extract, systemd-sysext, then a link over its directory: refused' 'under a link' \
+  usr/y/systemd-sysext:f:1:x usr/y:l:1:/usr/bin
+all_check fail 'initrd extract, a link over the first archive'"'"'s usr/lib/systemd: refused' 'under a link' \
+  usr/lib/systemd:l:1:/etc/systemd
+{ newc "${masks[@]}"; { printf '\0'; newc usr/lib/other:f:1:x | zstd -dcq; } | zstd -q -c; } >"$x/unaligned"
+extract_refused 'initrd extract, an archive not on a 4-byte boundary: refused' '4-byte boundary' "$x/unaligned"
+rm -rf "$x"
+
+# loader-var and trial-boot on made-up EFI variables (4 bytes of attributes, then UTF-16), in a
+# directory of their own instead of /sys/firmware/efi/efivars.
+efivars=$tmp/efivars
+mkdir "$efivars"
+sed "s|^var=/sys/firmware/efi/efivars/|var=$efivars/|" image/mkosi.extra/usr/lib/torngat/loader-var >"$tmp/loader-var"
+sed "s|/usr/lib/torngat/loader-var|bash $tmp/loader-var|" image/mkosi.extra/usr/lib/torngat/trial-boot >"$tmp/trial-boot"
+efivar() { # NAME ATTRIBUTES VALUE (no VALUE: none)
+  local f=$efivars/$1-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f
+  rm -f "$f"
+  [ $# = 2 ] || { printf "$2"; printf '%s' "$3" | sed 's/./&\x00/g'; printf '\0\0'; } >"$f"
+}
+marker() { # WANT LABEL ATTRIBUTES PATH (no PATH: no variable)
+  local got=normal
+  efivar LoaderBootCountPath "${@:3}"
+  ! bash "$tmp/trial-boot" || got=trial
+  report "$1" "$got" "$2"
+}
+loader_var() { # WANT(value|refused) LABEL ATTRIBUTES VALUE
+  local got
+  efivar LoaderDevicePartUUID "$3" "$4"
+  got=$(bash "$tmp/loader-var" LoaderDevicePartUUID) || got=refused
+  [ "$got" = refused ] || [ "$got" != "$4" ] || got=value
+  report "$1" "$got" "$2"
+}
+loader_var value 'loader-var, a volatile partition UUID: read' '\x06\0\0\0' 'a999621d-2ba0-4853-aad5-8123c0bd01be'
+loader_var refused 'loader-var, a non-volatile one: refused' '\x07\0\0\0' 'a999621d-2ba0-4853-aad5-8123c0bd01be'
+printf '\x06\0\0\0\xe9\0\0\0' >"$efivars/LoaderDevicePartUUID-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
+got=refused; ! bash "$tmp/loader-var" LoaderDevicePartUUID >/dev/null || got=value
+report refused "$got" 'loader-var, a value that is not ASCII: refused'
+marker trial 'trial-boot marker, +1 booted (now +0-1): trial' '\x06\0\0\0' '\EFI\Linux\torngat_2026.1.1+0-1.efi'
+marker trial 'trial-boot marker, tries left (+2-1): trial' '\x06\0\0\0' '\EFI\Linux\torngat_2026.1.1+2-1.efi'
+marker trial 'trial-boot marker, a name with + in it (mkosi'"'"'s): trial' '\x06\0\0\0' '\EFI\Linux\torngat-6.12+deb13-amd64+0-1.efi'
+marker trial 'trial-boot marker, a try left after this boot (+1-2): trial' '\x06\0\0\0' '\EFI\Linux\torngat_2026.1.1+1-2.efi'
+marker normal 'trial-boot marker, booted again with no try left (+0-3): normal' '\x06\0\0\0' '\EFI\Linux\torngat_2026.1.1+0-3.efi'
+marker normal 'trial-boot marker, no try left before this boot (+0-2; also the last of two tries: updates use one): normal' '\x06\0\0\0' '\EFI\Linux\torngat_2026.1.1+0-2.efi'
+marker normal 'trial-boot marker, non-volatile variable: normal' '\x07\0\0\0' '\EFI\Linux\torngat_2026.1.1+0-1.efi'
+marker normal 'trial-boot marker, no counter in the name: normal' '\x06\0\0\0' '\EFI\Linux\torngat_2026.1.1.efi'
+marker normal 'trial-boot marker, not under \EFI\Linux: normal' '\x06\0\0\0' '\loader\entries\torngat+0-1.conf'
+marker normal 'trial-boot marker, a path with ..: normal' '\x06\0\0\0' '\EFI\Linux\..\x+0-1.efi'
+marker normal 'trial-boot marker, no variable: normal' '\x06\0\0\0'
 
 # image/tools/check-initrd, which build.sh runs on the initrd of each UKI: initrds made here as mkosi
 # makes them (a zstd-compressed cpio archive), with the masks image/initrd/mkosi.extra ships.

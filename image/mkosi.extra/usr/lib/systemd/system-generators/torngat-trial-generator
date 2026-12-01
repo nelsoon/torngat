@@ -1,0 +1,23 @@
+#!/bin/bash
+# In a trial boot only (trial-boot), bounds how long the boot may wait: otherwise a job that waits
+# forever (the root's device, its creation, a mount) leaves the image neither marked good nor fallen
+# back. In the initrd (which gets this file from here: initrd/mkosi.conf), initrd.target must be
+# reached within 15 minutes; in the system, boot-complete.target (the boot check passed) within 20
+# minutes. Each job is queued when its service manager starts (the initrd's, then the system's after
+# the switch to the root), and its time counts from then. Otherwise the node reboots, and
+# systemd-boot starts the previous image. Not bounded: from initrd.target to the system's start.
+# Outside a trial boot nothing is written: the waits and the recovery key prompt stay as they are.
+/usr/lib/torngat/trial-boot || exit 0
+if [ -e /etc/initrd-release ]; then
+  unit=initrd.target timeout=15min action=reboot-force
+else
+  unit=boot-complete.target timeout=20min action=reboot
+fi
+mkdir -p "$1/$unit.d"
+cat >"$1/$unit.d/50-torngat-trial.conf" <<EOF
+# Made by $0: this is a trial boot.
+[Unit]
+JobTimeoutSec=$timeout
+JobTimeoutAction=$action
+EOF
+echo "torngat: trial boot: $unit must be reached within $timeout, or the node reboots" >/dev/kmsg || true
