@@ -358,5 +358,48 @@ ok 'build order, --zfs: owners and modes checked before the first other call' \
 ok 'build order, --zfs: certificates and every directory up to / checked first' \
   test "$(checked_first "^stat -c %u %a $d/signing.crt $d/pcr.crt $d .* /\$")" = 1
 
+# image/tools/check-initrd, which build.sh runs on the initrd of each UKI: initrds made here as mkosi
+# makes them (a zstd-compressed cpio archive), with the masks image/initrd/mkosi.extra ships.
+initrd() { # LABEL WANT(pass|fail) MESSAGE [SETUP-COMMAND...]
+  local label=$1 want=$2 msg=$3 r=$tmp/initrd u err got
+  shift 3
+  rm -rf "$r" && mkdir -p "$r/usr/lib/systemd/system/sockets.target.wants" "$r/etc/systemd/system/sysinit.target.wants"
+  for u in systemd-sysext.service systemd-sysext@.service systemd-sysext.socket systemd-sysext-initrd.service \
+    systemd-confext.service systemd-confext-initrd.service; do
+    ln -s /dev/null "$r/usr/lib/systemd/system/$u"
+  done
+  ln -s ../systemd-sysext.socket "$r/usr/lib/systemd/system/sockets.target.wants/systemd-sysext.socket"
+  ln -s /usr/lib/systemd/system/systemd-sysext.service "$r/etc/systemd/system/sysinit.target.wants/systemd-sysext.service"
+  : >"$r/usr/lib/systemd/system/systemd-journald.service"
+  (cd "$r" && "$@")
+  (cd "$r" && find . | cpio -o -H newc --quiet | zstd -q -c) >"$tmp/initrd.zst"
+  err=$(image/tools/check-initrd "$tmp/initrd.zst" 2>&1) && got=pass || got=fail
+  if [ "$got" = fail ] && [[ $err != *"$msg"* ]]; then got="fail with: $err"; fi
+  report "$want" "$got" "$label"
+}
+initrd 'initrd: every sysext and confext unit masked' pass '' true
+mkdir -p "$tmp/more/usr/lib/firmware" && : >"$tmp/more/usr/lib/firmware/x.bin"
+(cd "$tmp/more" && find . | cpio -o -H newc --quiet | zstd -q -c) >>"$tmp/initrd.zst"
+err=$(image/tools/check-initrd "$tmp/initrd.zst" 2>&1) && got=pass || got="fail with: $err"
+report pass "$got" 'initrd: followed by another archive, as in a UKI'
+initrd 'initrd: systemd-sysext-initrd.service not masked' fail 'units that can merge extensions' \
+  sh -c 'rm usr/lib/systemd/system/systemd-sysext-initrd.service && : >usr/lib/systemd/system/systemd-sysext-initrd.service'
+initrd 'initrd: a new confext unit, not masked' fail 'units that can merge extensions' \
+  sh -c ': >usr/lib/systemd/system/systemd-confext-global.service'
+initrd 'initrd: a mask linked elsewhere than /dev/null' fail 'units that can merge extensions' \
+  sh -c 'rm usr/lib/systemd/system/systemd-confext.service && ln -s /dev/zero usr/lib/systemd/system/systemd-confext.service'
+initrd 'initrd: a shipped mask missing (another archive?)' fail 'systemd-sysext.socket is not masked' \
+  rm usr/lib/systemd/system/systemd-sysext.socket
+initrd 'initrd: the systemd-sysext program' fail 'programs that can merge extensions' \
+  sh -c 'mkdir -p usr/bin && : >usr/bin/systemd-sysext'
+initrd 'initrd: the systemd-confext program (a link)' fail 'programs that can merge extensions' \
+  sh -c 'mkdir -p usr/bin && ln -s systemd-sysext usr/bin/systemd-confext'
+initrd 'initrd: other systemd programs' pass '' \
+  sh -c 'mkdir -p usr/bin && : >usr/bin/systemd-dissect && : >usr/bin/systemd-sysext.bak'
+printf 'not an archive' >"$tmp/initrd.zst"
+err=$(image/tools/check-initrd "$tmp/initrd.zst" 2>&1) && got=pass || got=fail
+[[ $got == pass || $err == *'cannot read'* ]] || got="fail with: $err"
+report fail "$got" 'initrd: not a zstd-compressed cpio archive'
+
 echo "image-keys: $pass passed, $fail failed"
 ((fail == 0))

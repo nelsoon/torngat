@@ -17,6 +17,8 @@ matters.
 - An immutable, signed host image for the nodes, with the platform as a separate signed extension
   that can be updated without a new image.
 - Disk encryption sealed to the node's TPM and Secure Boot, with a recovery key.
+- A node merges only a platform extension signed with its own image's key, not one signed by any
+  other certificate its firmware trusts, at boot as when installing one.
 - Every part reports the same version and release name (`torngat --version`, `torngatd --version`,
   the API, the image).
 - Downloads: the `torngat` command-line tool for x86_64 Linux and the platform extension, with
