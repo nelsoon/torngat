@@ -1,12 +1,19 @@
 #!/bin/bash
 # loader-var NAME: prints the value of systemd-boot's EFI variable NAME (ASCII text only), if it is set
 # and volatile: systemd-boot sets these for the current boot only, so a persistent one was set by
-# someone else. Exits 1 otherwise. Used by trial-boot and torngat-esp-generator (in the initrd too).
-var=/sys/firmware/efi/efivars/$1-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f
+# someone else. Exits 1 otherwise (not set, persistent, not ASCII), and 2 when the variables cannot be
+# read: systemd-boot's own LoaderInfo is missing (efivarfs not mounted or hidden, a boot not by
+# systemd-boot), or NAME's file cannot be read. Callers that only need a value treat both as "no";
+# torngatd's host status tells them apart. Used by trial-boot, torngat-esp-generator and esp-check
+# (in the initrd too).
+efivars=/sys/firmware/efi/efivars
+var=$efivars/$1-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f
+[ -f "$efivars/LoaderInfo-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f" ] || exit 2
 [ -f "$var" ] || exit 1
 # 4 bytes of attributes (little endian), then the value in UTF-16. (efivarfs files cannot be seeked
 # in: read once.)
-hex=$(od -An -v -tx1 <"$var" | tr -d ' \n')
+hex=$(od -An -v -tx1 <"$var") || exit 2
+hex=$(tr -d ' \n' <<<"$hex")
 # Bit 0 of the attributes: EFI_VARIABLE_NON_VOLATILE.
 [[ $hex =~ ^[0-9a-f]{8}([0-9a-f]{4})*$ ]] && ((16#${hex:0:2} % 2 == 0)) || exit 1
 value= i=8
