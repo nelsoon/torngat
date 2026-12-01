@@ -1,0 +1,587 @@
+//! Load and reliability tool for the controller (test tooling: in no image and no release).
+//!
+//! It plays many nodes against a real `torngatd` controller, over the real control protocol and
+//! mTLS, and checks what they are sent. `docs/TESTING.md` says how to run it.
+//!
+//! - `provision`: joins nodes for real (a join token each, made through the API; a P-256 file
+//!   key each), and keeps their keys and certificates in a directory.
+//! - `run`: plays those nodes ([`node`]) and checks every set they get ([`check`]). Signals mark
+//!   what happens: `SIGUSR2` ends a phase (checked against the API, then reported), `SIGUSR1`
+//!   makes every node reconnect at once, `SIGINT` or `SIGTERM` ends the run.
+//! - `api`: creates or changes instances through the API, timing each call.
+//! - `merge`: adds up the reports of several `run`s (one per load generator).
+
+#![forbid(unsafe_code)]
+
+mod api;
+mod check;
+mod dial;
+mod node;
+mod stats;
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use clap::{Args, Parser, Subcommand};
+use http::Method;
+use tokio::signal::unix::{SignalKind, signal};
+
+use crate::api::{Api, project_path};
+use crate::check::NodeView;
+use crate::node::{FakeNode, Flap, FlapKind, Shared};
+use crate::stats::{Phase, Stats};
+
+type Res<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+#[derive(Parser)]
+#[command(about = "Fake nodes that load and check a real controller (test tooling)")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+/// The API, verified against the cluster CA.
+#[derive(Args, Clone)]
+struct ApiArgs {
+    /// The API's address (`host:port`, its network listener).
+    #[arg(long)]
+    api: String,
+    /// The cluster CA certificate (`identity/ca.pem` of the controller).
+    #[arg(long)]
+    ca_file: PathBuf,
+    /// A file holding the admin token (never printed).
+    #[arg(long)]
+    token_file: PathBuf,
+}
+
+/// Which nodes: `<prefix>-<n>` for n in `from..from+count`.
+#[derive(Args, Clone)]
+struct Nodes {
+    #[arg(long)]
+    prefix: String,
+    #[arg(long, default_value_t = 0)]
+    from: usize,
+    #[arg(long)]
+    count: usize,
+    /// Where their keys and certificates are kept.
+    #[arg(long)]
+    dir: PathBuf,
+}
+
+impl Nodes {
+    fn names(&self) -> impl Iterator<Item = String> + '_ {
+        (self.from..self.from + self.count).map(|i| format!("{}-{i:05}", self.prefix))
+    }
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Join nodes for real: a join token each through the API, then the join protocol.
+    Provision {
+        #[command(flatten)]
+        api: ApiArgs,
+        #[command(flatten)]
+        nodes: Nodes,
+        /// The join endpoint (`host:port`).
+        #[arg(long)]
+        join: String,
+        /// Joins at once (the join endpoint serves 16).
+        #[arg(long, default_value_t = 16)]
+        concurrency: usize,
+    },
+    /// Play the nodes, check their sets, report per phase.
+    Run(RunArgs),
+    /// Create or change instances through the API.
+    Api {
+        #[command(flatten)]
+        api: ApiArgs,
+        /// `org/project`.
+        #[arg(long)]
+        project: String,
+        #[arg(long, default_value_t = 32)]
+        concurrency: usize,
+        /// Where the timings go (JSON), besides standard output.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[command(subcommand)]
+        op: ApiOp,
+    },
+    /// Add up the phases of several reports (JSON lines), by phase name.
+    Merge { files: Vec<PathBuf> },
+}
+
+#[derive(Subcommand, Clone)]
+enum ApiOp {
+    /// Create `<prefix><n>` for n in `from..from+count`.
+    Create {
+        #[arg(long)]
+        prefix: String,
+        #[arg(long, default_value_t = 0)]
+        from: usize,
+        #[arg(long)]
+        count: usize,
+        #[arg(long, default_value_t = 65536)]
+        memory_mib: u64,
+    },
+    /// Change the spec (vcpus 1 <-> 2) of `count` instances spread over the project: a new
+    /// generation each, to time how fast it reaches its node.
+    Touch {
+        #[arg(long)]
+        count: usize,
+    },
+}
+
+#[derive(Args)]
+struct RunArgs {
+    #[command(flatten)]
+    nodes: Nodes,
+    /// The control endpoint (`host:port`).
+    #[arg(long)]
+    control: String,
+    /// The API, to check the sets against (without it, only the checks of each set alone).
+    #[arg(long, requires_all = ["ca_file", "token_file", "project"])]
+    api: Option<String>,
+    #[arg(long)]
+    ca_file: Option<PathBuf>,
+    #[arg(long)]
+    token_file: Option<PathBuf>,
+    /// `org/project` whose instances are checked.
+    #[arg(long)]
+    project: Option<String>,
+    /// How long the sets may take to match the API at the end of a phase.
+    #[arg(long, default_value_t = 60)]
+    settle_secs: u64,
+    /// Memory each node registers: it fits `memory_mib / instance memory` instances.
+    #[arg(long, default_value_t = 640 * 1024)]
+    memory_mib: u64,
+    /// Nodes are started evenly over this many seconds.
+    #[arg(long, default_value_t = 30)]
+    ramp_secs: u64,
+    /// Where each phase's report goes (JSON lines), besides standard output.
+    #[arg(long)]
+    out: PathBuf,
+    /// Read at each `SIGUSR2`: the name of the phase that starts.
+    #[arg(long)]
+    phase_file: PathBuf,
+    /// The node (index among these) that changes its reports as fast as it can.
+    #[arg(long)]
+    flap_node: Option<usize>,
+    #[arg(long, value_enum, default_value_t = FlapKind::Report)]
+    flap_kind: FlapKind,
+    #[arg(long, default_value_t = 1)]
+    flap_concurrency: usize,
+    /// Experiment: set TCP_NODELAY on the nodes' side (the agent does not).
+    #[arg(long)]
+    tcp_nodelay: bool,
+}
+
+fn main() -> std::process::ExitCode {
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()),
+        )
+        .init();
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    match rt.block_on(main_async(Cli::parse())) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+async fn main_async(cli: Cli) -> Res<()> {
+    match cli.cmd {
+        Cmd::Provision {
+            api,
+            nodes,
+            join,
+            concurrency,
+        } => provision(api, nodes, join, concurrency).await,
+        Cmd::Run(args) => run(args).await,
+        Cmd::Api {
+            api,
+            project,
+            concurrency,
+            out,
+            op,
+        } => api_op(api, project, concurrency, out, op).await,
+        Cmd::Merge { files } => merge(&files),
+    }
+}
+
+fn write_private(path: &Path, data: &[u8]) -> Res<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    f.write_all(data)?;
+    Ok(())
+}
+
+/// Runs `f` on each item, `concurrency` at a time.
+async fn each<T, F, Fut>(items: Vec<T>, concurrency: usize, f: F)
+where
+    T: Send + 'static,
+    F: Fn(T) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = ()> + Send,
+{
+    let queue = Arc::new(Mutex::new(items.into_iter()));
+    let f = Arc::new(f);
+    let mut workers = tokio::task::JoinSet::new();
+    for _ in 0..concurrency.max(1) {
+        let (queue, f) = (queue.clone(), f.clone());
+        workers.spawn(async move {
+            loop {
+                let next = queue.lock().unwrap_or_else(PoisonError::into_inner).next();
+                match next {
+                    Some(item) => f(item).await,
+                    None => return,
+                }
+            }
+        });
+    }
+    while workers.join_next().await.is_some() {}
+}
+
+async fn provision(args: ApiArgs, nodes: Nodes, join: String, concurrency: usize) -> Res<()> {
+    let stats = Arc::new(Stats::default());
+    stats.rotate("provision");
+    let api = Api::new(&args.api, &args.ca_file, &args.token_file, stats.clone())?;
+    std::fs::create_dir_all(&nodes.dir)?;
+    let dir = nodes.dir.clone();
+    let todo: Vec<String> = nodes
+        .names()
+        .filter(|n| !dir.join(n).join("node.pem").exists())
+        .collect();
+    let started = Instant::now();
+    let total = todo.len();
+    let s = stats.clone();
+    each(todo, concurrency, move |name| {
+        let (api, dir, join, stats) = (api.clone(), dir.clone(), join.clone(), s.clone());
+        async move {
+            if let Err(e) = provision_one(&api, &dir, &join, &name, &stats).await {
+                stats.fail(format!("{name}: {e}"));
+            }
+        }
+    })
+    .await;
+    let phase = stats.rotate("");
+    println!("{}", phase.text());
+    println!(
+        "{total} nodes joined in {:.1} s",
+        started.elapsed().as_secs_f64()
+    );
+    if phase.failures.is_empty() {
+        Ok(())
+    } else {
+        Err("some joins failed".into())
+    }
+}
+
+/// One real join: a token for this node through the API, a new file key, the join protocol.
+async fn provision_one(api: &Api, dir: &Path, join: &str, name: &str, stats: &Stats) -> Res<()> {
+    let node = torngat_api::Name::new(name.to_owned())?;
+    let body = serde_json::json!({"node": name, "ttl_seconds": 3600, "description": "load test"});
+    let made = api
+        .call(
+            "join_token",
+            Method::POST,
+            "/v1/platform/joinTokens",
+            Some(body.to_string().into_bytes()),
+        )
+        .await?;
+    let made: serde_json::Value = serde_json::from_slice(&made)?;
+    let token = zeroize::Zeroizing::new(
+        made["token"]
+            .as_str()
+            .ok_or("the API gave no token")?
+            .to_owned(),
+    );
+    let pem = torngat_pki::ca::node_key()?.serialize_pem();
+    let key = torngat_agent::NodeKey::File(pem.clone().into_bytes());
+    let started = Instant::now();
+    let enrolled = torngat_agent::join::join(join, &token, &node, &key, false).await?;
+    stats.time("join", started.elapsed());
+    let d = dir.join(name);
+    std::fs::create_dir_all(&d)?;
+    write_private(&d.join("node.key"), pem.as_bytes())?;
+    write_private(&d.join("node.pem"), enrolled.cert_chain_pem.as_bytes())?;
+    let ca = dir.join("ca.pem");
+    if !ca.exists() {
+        write_private(&ca, enrolled.ca_pem.as_bytes())?;
+    }
+    Ok(())
+}
+
+/// When the first certificate in `pem` expires.
+fn not_after(pem: &[u8]) -> Option<time::OffsetDateTime> {
+    use rustls::pki_types::CertificateDer;
+    use rustls::pki_types::pem::PemObject;
+    let der = CertificateDer::pem_slice_iter(pem).next()?.ok()?;
+    torngat_pki::Validity::of(&der).ok().map(|v| v.not_after)
+}
+
+async fn run(args: RunArgs) -> Res<()> {
+    let stats = Arc::new(Stats::default());
+    stats.rotate("start");
+    let api = match (&args.api, &args.ca_file, &args.token_file) {
+        (Some(a), Some(c), Some(t)) => Some(Api::new(a, c, t, stats.clone())?),
+        _ => None,
+    };
+    let ca_pem = std::fs::read(args.nodes.dir.join("ca.pem"))?;
+    let (reconnect_tx, reconnect) = tokio::sync::watch::channel(0u64);
+    let shared = Shared {
+        stats: stats.clone(),
+        reconnect,
+        since: time::OffsetDateTime::now_utc(),
+    };
+    let mut views = Vec::new();
+    let mut fleet = Vec::new();
+    for (i, name) in args.nodes.names().enumerate() {
+        let d = args.nodes.dir.join(&name);
+        let cert_pem = std::fs::read(d.join("node.pem"))?;
+        let key = std::fs::read(d.join("node.key"))?;
+        let cfg = torngat_agent::AgentConfig {
+            controller_url: format!("https://{}", args.control),
+            controller_name: torngat_pki::CONTROLLER_NAME.into(),
+            ca_pem: ca_pem.clone(),
+            cert_pem: cert_pem.clone(),
+            key: torngat_agent::NodeKey::File(key.clone()),
+            cert_path: None,
+        };
+        let view = Arc::new(Mutex::new(NodeView::default()));
+        views.push((name.clone(), view.clone()));
+        fleet.push(FakeNode {
+            name,
+            connector: dial::Dial::new(&cfg, &key, args.tcp_nodelay)?,
+            status: node::status(args.memory_mib, not_after(&cert_pem)),
+            view,
+            shared: shared.clone(),
+            flap: (args.flap_node == Some(i)).then_some(Flap {
+                kind: args.flap_kind,
+                concurrency: args.flap_concurrency,
+            }),
+        });
+    }
+    let n = fleet.len().max(1) as u32;
+    let step = Duration::from_secs(args.ramp_secs) / n;
+    let started = Instant::now();
+    tokio::spawn(async move {
+        for f in fleet {
+            tokio::spawn(f.run());
+            tokio::time::sleep(step).await;
+        }
+    });
+    // Every node got a set: the fleet is up.
+    let up_views = views.clone();
+    let up_stats = stats.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let all = up_views
+                .iter()
+                .all(|(_, v)| v.lock().unwrap_or_else(PoisonError::into_inner).has_set);
+            if all {
+                up_stats.time("fleet.all_first_set", started.elapsed());
+                return;
+            }
+        }
+    });
+
+    let mut usr1 = signal(SignalKind::user_defined1())?;
+    let mut usr2 = signal(SignalKind::user_defined2())?;
+    let mut term = signal(SignalKind::terminate())?;
+    let mut int = signal(SignalKind::interrupt())?;
+    // At the end of each phase, with the API.
+    let check = || async {
+        if let Some(api) = &api {
+            let project = args.project.as_deref().unwrap_or_default();
+            let settle = Duration::from_secs(args.settle_secs);
+            settle_check(api, project, &views, &stats, settle).await;
+        }
+    };
+    loop {
+        tokio::select! {
+            _ = usr1.recv() => {
+                stats.count("signal.reconnect_all");
+                reconnect_tx.send_modify(|g| *g += 1);
+            }
+            _ = usr2.recv() => {
+                check().await;
+                let next = std::fs::read_to_string(&args.phase_file).unwrap_or_default();
+                report(&stats.rotate(next.trim()), &args.out)?;
+            }
+            _ = term.recv() => break,
+            _ = int.recv() => break,
+        }
+    }
+    check().await;
+    report(&stats.rotate(""), &args.out)?;
+    Ok(())
+}
+
+/// Waits until every instance is placed and every node's latest set is the API's set for it (at
+/// most `settle`), and records how long that took, or which nodes did not get there.
+async fn settle_check(
+    api: &Api,
+    project: &str,
+    views: &[(String, Arc<Mutex<NodeView>>)],
+    stats: &Stats,
+    settle: Duration,
+) {
+    let started = Instant::now();
+    loop {
+        let view = match api.instances(project).await {
+            Ok(v) => v,
+            Err(e) => {
+                if started.elapsed() > settle {
+                    stats.fail(format!("check: the API could not be read: {e}"));
+                    return;
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                continue;
+            }
+        };
+        let mut failures = Vec::new();
+        let mut differ = Vec::new();
+        for (name, v) in views {
+            let mut v = v.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Err(d) = v.compare(name, &view, &mut failures) {
+                differ.push(d);
+            }
+        }
+        for f in failures {
+            stats.fail(f);
+        }
+        // Not settled while the scheduler has instances left to place.
+        let unplaced = view.values().filter(|(n, _)| n.is_none()).count() as u64;
+        if differ.is_empty() && unplaced == 0 {
+            stats.time("check.settled", started.elapsed());
+            stats.add("check.api_instances", view.len() as u64);
+            stats.add("check.unplaced", unplaced);
+            return;
+        }
+        if started.elapsed() > settle {
+            // Placement is the scheduler's: counted, not a failure of the sets.
+            stats.add("check.unsettled_nodes", differ.len() as u64);
+            stats.add("check.unplaced", unplaced);
+            for d in differ.iter().take(20) {
+                stats.fail(format!("not settled after {settle:?}: {d}"));
+            }
+            return;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+/// Prints a phase and appends it to `out` as one JSON line.
+fn report(phase: &Phase, out: &Path) -> Res<()> {
+    use std::io::Write;
+    println!("{}", phase.text());
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(out)?;
+    writeln!(f, "{}", serde_json::to_string(phase)?)?;
+    Ok(())
+}
+
+async fn api_op(
+    args: ApiArgs,
+    project: String,
+    concurrency: usize,
+    out: Option<PathBuf>,
+    op: ApiOp,
+) -> Res<()> {
+    let stats = Arc::new(Stats::default());
+    stats.rotate("api");
+    let api = Api::new(&args.api, &args.ca_file, &args.token_file, stats.clone())?;
+    let base = project_path(&project);
+    let started = Instant::now();
+    match op {
+        ApiOp::Create {
+            prefix,
+            from,
+            count,
+            memory_mib,
+        } => {
+            let body = serde_json::json!({"spec": {"vcpus": 1, "memory_mib": memory_mib}})
+                .to_string()
+                .into_bytes();
+            let names: Vec<String> = (from..from + count)
+                .map(|i| format!("{prefix}{i:06}"))
+                .collect();
+            each(names, concurrency, move |n| {
+                let (api, body) = (api.clone(), body.clone());
+                let path = format!("{base}/instances?instance_id={n}");
+                async move {
+                    let _ = api.call("create", Method::POST, &path, Some(body)).await;
+                }
+            })
+            .await;
+        }
+        ApiOp::Touch { count } => {
+            let all = api.instance_objects(&project).await?;
+            let stride = (all.len() / count.max(1)).max(1);
+            let picked: Vec<serde_json::Value> =
+                all.into_iter().step_by(stride).take(count).collect();
+            each(picked, concurrency, move |mut i| {
+                let api = api.clone();
+                let path = format!(
+                    "{base}/instances/{}",
+                    i["metadata"]["name"].as_str().unwrap_or_default()
+                );
+                let vcpus = if i["spec"]["vcpus"] == 1 { 2 } else { 1 };
+                i["spec"]["vcpus"] = vcpus.into();
+                let body = serde_json::json!({"spec": i["spec"]})
+                    .to_string()
+                    .into_bytes();
+                async move {
+                    let _ = api.call("touch", Method::PATCH, &path, Some(body)).await;
+                }
+            })
+            .await;
+        }
+    }
+    stats.time("api.op_total", started.elapsed());
+    let phase = stats.rotate("");
+    match out {
+        Some(out) => report(&phase, &out)?,
+        None => println!("{}", phase.text()),
+    }
+    Ok(())
+}
+
+fn merge(files: &[PathBuf]) -> Res<()> {
+    let mut phases: Vec<Phase> = Vec::new();
+    for f in files {
+        for line in std::fs::read_to_string(f)?.lines() {
+            let p: Phase = serde_json::from_str(line)?;
+            match phases.iter_mut().find(|q| q.name == p.name) {
+                Some(q) => q.merge(&p),
+                None => phases.push(p),
+            }
+        }
+    }
+    for p in &phases {
+        println!("{}", p.text());
+    }
+    Ok(())
+}

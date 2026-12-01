@@ -1,0 +1,481 @@
+//! One fake node: what a real agent does over its connection (`torngat_agent::session`), with
+//! nothing behind it. It connects with its own key and certificate (TLS sessions resumed across
+//! reconnects, as the agent does), registers, sends a heartbeat every
+//! [`torngat_agent::HEARTBEAT_EVERY`], opens the assignment and request streams, reports each
+//! instance it gets as running (or stopped) once per generation and session, and reconnects
+//! after the agent's backoff when its session ends. Every set it gets is checked
+//! ([`crate::check`]), and every call timed.
+
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use time::OffsetDateTime;
+use tokio::sync::watch;
+use tonic::transport::Channel;
+use torngat_api::compute::{Instance, PowerState};
+use torngat_proto::API_VERSION;
+use torngat_proto::v1::control_client::ControlClient;
+use torngat_proto::v1::{
+    AssignmentSet, AssignmentsRequest, Failed, HeartbeatRequest, InstanceReport, NodeAnswer,
+    RegisterRequest, node_answer,
+};
+
+use crate::check::NodeView;
+use crate::stats::Stats;
+
+/// The agent's backoff between sessions (`torngat_agent::run_with`).
+const BACKOFF_MIN: Duration = Duration::from_millis(200);
+const BACKOFF_MAX: Duration = Duration::from_secs(10);
+const HEALTHY: Duration = Duration::from_secs(30);
+
+/// How the node chosen to flap changes its reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum FlapKind {
+    /// `ReportInstance` with a new message each time (one instance write each).
+    Report,
+    /// `Register` with a new agent version each time (one node write each).
+    Register,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Flap {
+    pub kind: FlapKind,
+    /// Calls in flight at once (a connection carries at most 32 streams).
+    pub concurrency: usize,
+}
+
+/// What every fake node shares.
+#[derive(Debug, Clone)]
+pub struct Shared {
+    pub stats: Arc<Stats>,
+    /// Bumped to make every node end its session at once.
+    pub reconnect: watch::Receiver<u64>,
+    /// Changes through the API before this are not timed.
+    pub since: OffsetDateTime,
+}
+
+pub struct FakeNode {
+    pub name: String,
+    pub connector: crate::dial::Dial,
+    /// What it registers with.
+    pub status: serde_json::Value,
+    pub view: Arc<Mutex<NodeView>>,
+    pub shared: Shared,
+    pub flap: Option<Flap>,
+}
+
+impl std::fmt::Debug for FakeNode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FakeNode")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Why a session ended: counted as `session.end.<this>`.
+#[derive(Debug)]
+enum End {
+    Connect,
+    Rpc(&'static str, tonic::Code),
+    Closed(&'static str),
+    Undecodable,
+    Forced,
+}
+
+impl End {
+    fn label(&self) -> String {
+        match self {
+            End::Connect => "connect".into(),
+            End::Rpc(what, code) => format!("{what}.{code:?}"),
+            End::Closed(what) => format!("{what}.closed"),
+            End::Undecodable => "undecodable_set".into(),
+            End::Forced => "forced".into(),
+        }
+    }
+}
+
+/// Aborts a task when dropped.
+struct Aborting(tokio::task::JoinHandle<()>);
+
+impl Drop for Aborting {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Calls of this process in flight (a call dropped with its session leaves too).
+static IN_FLIGHT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+struct InFlight;
+
+impl InFlight {
+    fn enter(stats: &Stats) -> Self {
+        let n = IN_FLIGHT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        stats.in_flight("rpc", n);
+        InFlight
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Times `f` as `what`, or counts its error as `what.err.<code>`.
+async fn timed<T>(
+    stats: &Stats,
+    what: &'static str,
+    f: impl std::future::Future<Output = Result<T, tonic::Status>>,
+) -> Result<T, End> {
+    let started = Instant::now();
+    let r = {
+        let _counted = InFlight::enter(stats);
+        f.await
+    };
+    match r {
+        Ok(v) => {
+            stats.time(what, started.elapsed());
+            Ok(v)
+        }
+        Err(s) => {
+            stats.count(&format!("{what}.err.{:?}", s.code()));
+            Err(End::Rpc(what, s.code()))
+        }
+    }
+}
+
+impl FakeNode {
+    /// Runs sessions forever.
+    pub async fn run(mut self) {
+        let mut backoff = BACKOFF_MIN;
+        let mut down_since: Option<Instant> = None;
+        loop {
+            let started = Instant::now();
+            let end = self.session(&mut down_since).await;
+            self.shared
+                .stats
+                .count(&format!("session.end.{}", end.label()));
+            down_since.get_or_insert_with(Instant::now);
+            if started.elapsed() > HEALTHY {
+                backoff = BACKOFF_MIN;
+            }
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(BACKOFF_MAX);
+        }
+    }
+
+    async fn session(&mut self, down_since: &mut Option<Instant>) -> End {
+        let stats = self.shared.stats.clone();
+        self.shared.reconnect.borrow_and_update();
+        let started = Instant::now();
+        stats.tick("connect.attempt");
+        let mut client = match self.connector.connect().await {
+            Ok(c) => {
+                stats.time("connect", started.elapsed());
+                c
+            }
+            Err(e) => {
+                stats.count(&format!("connect.err.{}", connect_error(&e)));
+                return End::Connect;
+            }
+        };
+        let register = RegisterRequest {
+            api_version: API_VERSION.into(),
+            node_status_json: self.status.to_string().into_bytes(),
+        };
+        if let Err(e) = timed(&stats, "register", client.register(register)).await {
+            return e;
+        }
+        let mut hb = client.clone();
+        let hb_stats = stats.clone();
+        let _heartbeat = Aborting(tokio::spawn(async move {
+            loop {
+                let _ = timed(&hb_stats, "heartbeat", hb.heartbeat(HeartbeatRequest {})).await;
+                tokio::time::sleep(torngat_agent::HEARTBEAT_EVERY).await;
+            }
+        }));
+        let opened = Instant::now();
+        let mut sets = match timed(
+            &stats,
+            "assignments.open",
+            client.assignments(AssignmentsRequest {}),
+        )
+        .await
+        {
+            Ok(r) => r.into_inner(),
+            Err(e) => return e,
+        };
+        let (answers, answers_rx) = tokio::sync::mpsc::channel(4);
+        let mut requests = match timed(
+            &stats,
+            "requests.open",
+            client.requests(tokio_stream::wrappers::ReceiverStream::new(answers_rx)),
+        )
+        .await
+        {
+            Ok(r) => r.into_inner(),
+            Err(e) => return e,
+        };
+        let mut reported = std::collections::HashMap::new();
+        let mut first = true;
+        let mut _flapping = None;
+        loop {
+            tokio::select! {
+                set = sets.message() => {
+                    let set = match set {
+                        Ok(Some(s)) => s,
+                        Ok(None) => return End::Closed("assignments"),
+                        Err(s) => {
+                            stats.count(&format!("assignments.end.{:?}", s.code()));
+                            return End::Rpc("assignments", s.code());
+                        }
+                    };
+                    stats.count("assignments.sets");
+                    if first {
+                        first = false;
+                        stats.time("assignments.first_set", opened.elapsed());
+                        stats.time("session.first_set", started.elapsed());
+                        stats.tick("first_set");
+                        if let Some(d) = down_since.take() {
+                            stats.time("session.gap", d.elapsed());
+                        }
+                    }
+                    let Some(instances) = self.take(&set) else {
+                        return End::Undecodable;
+                    };
+                    if let (Some(flap), None, Some(i)) = (self.flap, &_flapping, instances.first()) {
+                        _flapping = Some(flap_tasks(flap, &client, i, &self.status, &stats));
+                    }
+                    if let Err(e) = report(&mut client, &instances, &mut reported, &stats).await {
+                        return e;
+                    }
+                }
+                r = requests.message() => match r {
+                    // Nothing runs here: every request is answered as failed.
+                    Ok(Some(r)) => {
+                        let a = NodeAnswer { id: r.id, answer: Some(node_answer::Answer::Failed(Failed {})) };
+                        if answers.send(a).await.is_err() {
+                            return End::Closed("requests");
+                        }
+                    }
+                    Ok(None) => return End::Closed("requests"),
+                    Err(s) => {
+                        stats.count(&format!("requests.end.{:?}", s.code()));
+                        return End::Rpc("requests", s.code());
+                    }
+                },
+                _ = self.shared.reconnect.changed() => return End::Forced,
+            }
+        }
+    }
+
+    /// Checks a set and records what it delivered; its instances, or `None` if one does not
+    /// decode (the agent ends its session then).
+    fn take(&self, set: &AssignmentSet) -> Option<Vec<Instance>> {
+        let stats = &self.shared.stats;
+        if set.api_version != API_VERSION {
+            stats.fail(format!(
+                "{}: a set of api_version {:?}",
+                self.name, set.api_version
+            ));
+        }
+        if set.storage_unavailable {
+            stats.count("assignments.storage_unavailable");
+        }
+        if set.networks_unavailable {
+            stats.count("assignments.networks_unavailable");
+        }
+        let instances = match set
+            .instances_json
+            .iter()
+            .map(|b| serde_json::from_slice::<Instance>(b))
+            .collect::<Result<Vec<_>, _>>()
+        {
+            Ok(i) => i,
+            Err(e) => {
+                stats.fail(format!("{}: an instance does not decode: {e}", self.name));
+                return None;
+            }
+        };
+        let now = OffsetDateTime::now_utc();
+        let (delivered, failures) = self
+            .view
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take(&self.name, &instances, now, self.shared.since);
+        for d in delivered {
+            match (d.created, d.after) {
+                (true, Some(t)) => stats.time("delivery.create", t),
+                (false, Some(t)) => stats.time("delivery.update", t),
+                (_, None) => {}
+            }
+        }
+        for f in failures {
+            stats.fail(f);
+        }
+        Some(instances)
+    }
+}
+
+/// Reports each instance once per generation and session, as the agent does after it reconciled
+/// (running if it should run, stopped otherwise). A refused report concerns that instance only;
+/// another error ends the session.
+async fn report(
+    client: &mut ControlClient<Channel>,
+    instances: &[Instance],
+    reported: &mut std::collections::HashMap<uuid::Uuid, (u64, &'static str)>,
+    stats: &Stats,
+) -> Result<(), End> {
+    for i in instances {
+        let phase = match i.spec.power_state {
+            PowerState::Running => "running",
+            PowerState::Stopped => "stopped",
+        };
+        let now = (i.metadata.generation, phase);
+        if reported.get(&i.metadata.uid) == Some(&now) {
+            continue;
+        }
+        let r = timed(
+            stats,
+            "report_instance",
+            client.report_instance(instance_report(i, phase, String::new())),
+        )
+        .await;
+        match r {
+            Ok(_) => {
+                reported.insert(i.metadata.uid, now);
+            }
+            Err(End::Rpc(
+                _,
+                tonic::Code::InvalidArgument
+                | tonic::Code::PermissionDenied
+                | tonic::Code::NotFound,
+            )) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn instance_report(i: &Instance, phase: &str, message: String) -> InstanceReport {
+    let (org, project) = match &i.metadata.scope {
+        torngat_api::Scope::Project { org, project } => (org.to_string(), project.to_string()),
+        _ => Default::default(),
+    };
+    InstanceReport {
+        org,
+        project,
+        name: i.metadata.name.to_string(),
+        uid: i.metadata.uid.to_string(),
+        phase: phase.into(),
+        observed_generation: i.metadata.generation,
+        runtime: "qemu".into(),
+        message,
+    }
+}
+
+/// Starts the flapping: `flap.concurrency` tasks that each change the node's reports as fast as
+/// the controller answers, until the session ends.
+fn flap_tasks(
+    flap: Flap,
+    client: &ControlClient<Channel>,
+    instance: &Instance,
+    status: &serde_json::Value,
+    stats: &Arc<Stats>,
+) -> Vec<Aborting> {
+    let n = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    (0..flap.concurrency)
+        .map(|_| {
+            let (mut client, instance, mut status, stats, n) = (
+                client.clone(),
+                instance.clone(),
+                status.clone(),
+                stats.clone(),
+                n.clone(),
+            );
+            Aborting(tokio::spawn(async move {
+                loop {
+                    let k = n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let r = match flap.kind {
+                        FlapKind::Report => {
+                            let report = instance_report(&instance, "running", format!("flap {k}"));
+                            timed(&stats, "flap.report", client.report_instance(report))
+                                .await
+                                .map(drop)
+                        }
+                        FlapKind::Register => {
+                            status["agent_version"] = format!("loadtest-flap-{k}").into();
+                            let r = RegisterRequest {
+                                api_version: API_VERSION.into(),
+                                node_status_json: status.to_string().into_bytes(),
+                            };
+                            timed(&stats, "flap.register", client.register(r))
+                                .await
+                                .map(drop)
+                        }
+                    };
+                    if r.is_err() {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                }
+            }))
+        })
+        .collect()
+}
+
+/// A connection error's kind, without its text (which can be long).
+fn connect_error(text: &str) -> &'static str {
+    if text.contains("refused") {
+        "refused"
+    } else if text.contains("reset") {
+        "reset"
+    } else if text.contains("timed out") || text.contains("deadline") {
+        "timeout"
+    } else if text.contains("eof") || text.contains("closed") {
+        "closed"
+    } else {
+        "other"
+    }
+}
+
+/// What a fake node registers with: one NUMA node of `memory_mib`, so that it fits exactly
+/// `memory_mib / instance_mib` instances.
+pub fn status(memory_mib: u64, cert_not_after: Option<OffsetDateTime>) -> serde_json::Value {
+    let mut s = serde_json::json!({
+        "agent_version": "loadtest",
+        "inventory": {
+            "arch": "x86_64",
+            "numa_nodes": [{"id": 0, "cpus": (0..64).collect::<Vec<u32>>(), "memory_bytes": memory_mib << 20}],
+        },
+    });
+    if let Some(t) = cert_not_after.and_then(|t| {
+        t.format(&time::format_description::well_known::Rfc3339)
+            .ok()
+    }) {
+        s["held_certificate_expire_time"] = t.into();
+    }
+    s
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_registered_status_is_a_valid_node_status() {
+        let t = OffsetDateTime::now_utc();
+        let s: torngat_api::node::NodeStatus =
+            serde_json::from_value(status(640 * 1024, Some(t))).unwrap();
+        s.validate().unwrap();
+        let mib: u64 = s
+            .inventory
+            .numa_nodes
+            .iter()
+            .map(|n| n.memory_bytes >> 20)
+            .sum();
+        assert_eq!(mib, 640 * 1024);
+        assert!(s.held_certificate_expire_time.is_some());
+    }
+}
