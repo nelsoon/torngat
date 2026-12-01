@@ -78,6 +78,17 @@ fn every_cut_of_every_log_is_a_prefix_or_an_error() {
 #[test]
 fn random_changes_to_logs_never_panic_and_prediction_still_checks_its_events() {
     let mut rng = Rng(0x5EED_0116);
+    // A valid db (the e2-a log's), so that prediction gets past its input checks.
+    let db = eventlog::parse(LOGS[1])
+        .unwrap()
+        .events()
+        .iter()
+        .filter(|e| e.event_type == EV_EFI_VARIABLE_DRIVER_CONFIG)
+        .map(|e| efivar::parse_variable_data(&e.data).unwrap())
+        .find(|v| v.name == "db")
+        .unwrap()
+        .data
+        .to_vec();
     for bytes in LOGS {
         for _ in 0..2000 {
             let m = rng.mutate(bytes);
@@ -85,7 +96,7 @@ fn random_changes_to_logs_never_panic_and_prediction_still_checks_its_events() {
                 log.replay(7);
                 log.replay(0);
                 let changes = Changes {
-                    db: Some(vec![1, 2, 3]),
+                    db: Some(db.clone()),
                     ..Changes::default()
                 };
                 let _ = predict::pcr7(&log, &changes);
@@ -166,18 +177,18 @@ fn ends_a_list(data: &[u8], cut: usize) -> bool {
 #[test]
 fn pe_images_never_panic() {
     for cut in 0..SIGNED_EFI.len() {
-        let _ = pe::signer_certs(&SIGNED_EFI[..cut]);
+        let _ = pe::signer(&SIGNED_EFI[..cut]);
     }
     let mut rng = Rng(0x00E5);
     for _ in 0..5000 {
-        let _ = pe::signer_certs(&rng.mutate(SIGNED_EFI));
+        let _ = pe::signer(&rng.mutate(SIGNED_EFI));
     }
     // A certificate table that runs past the end of the file.
     let mut bad = SIGNED_EFI.to_vec();
     let pe_at = u32::from_le_bytes(bad[0x3C..0x40].try_into().unwrap()) as usize;
     let size_at = pe_at + 24 + 112 + 8 * 4 + 4;
     bad[size_at..size_at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
-    assert!(pe::signer_certs(&bad).is_err());
+    assert!(pe::signer(&bad).is_err());
 }
 
 #[test]
@@ -204,14 +215,50 @@ fn luks_metadata_never_panics() {
     for _ in 0..3000 {
         let _ = policy::match_slots(&rng.mutate(TOKENS), &[PCR_A], &[[0; 32]]);
     }
-    for bad in [
-        &br#"{"tokens":{"0":{"type":"systemd-tpm2","keyslots":[1],"tpm2-policy-hash":""}}}"#[..],
-        br#"{"tokens":{"x":{"type":"systemd-tpm2","keyslots":["1"],"tpm2-policy-hash":"00"}}}"#,
-        br#"{"tokens":{"0":{"type":"systemd-tpm2","keyslots":["1"],"tpm2-policy-hash":"zz"}}}"#,
-        br#"{"tokens":{"0":{"type":"systemd-tpm2","keyslots":["1"],"tpm2-policy-hash":"0000000000000000000000000000000000000000000000000000000000000000","tpm2_pubkey":"not base64!"}}}"#,
-        br#"{"tokens":[]}"#,
-        b"not json",
+    // A malformed token is reported as such and does not stop a good one.
+    let good = r#""9":{"type":"systemd-tpm2","keyslots":["3"],"tpm2-policy-hash":"0000000000000000000000000000000000000000000000000000000000000000"}"#;
+    for (id, bad) in [
+        (
+            "0",
+            r#"{"type":"systemd-tpm2","keyslots":[1],"tpm2-policy-hash":""}"#,
+        ),
+        (
+            "x",
+            r#"{"type":"systemd-tpm2","keyslots":["1"],"tpm2-policy-hash":"00"}"#,
+        ),
+        (
+            "0",
+            r#"{"type":"systemd-tpm2","keyslots":["1"],"tpm2-policy-hash":"zz"}"#,
+        ),
+        (
+            "0",
+            r#"{"type":"systemd-tpm2","keyslots":["one"],"tpm2-policy-hash":"0000000000000000000000000000000000000000000000000000000000000000"}"#,
+        ),
+        (
+            "0",
+            r#"{"type":"systemd-tpm2","keyslots":["1"],"tpm2-policy-hash":"0000000000000000000000000000000000000000000000000000000000000000","tpm2_pubkey":"not base64!"}"#,
+        ),
+        (
+            "0",
+            r#"{"type":"systemd-tpm2","keyslots":["1"],"tpm2-policy-hash":"0000000000000000000000000000000000000000000000000000000000000000","tpm2_pubkey":"aGVsbG8="}"#,
+        ),
     ] {
+        let json = format!(r#"{{"tokens":{{"{id}":{bad},{good}}}}}"#);
+        let tokens = policy::match_slots(json.as_bytes(), &[PCR_A], &[[0; 32]]).unwrap();
+        assert_eq!(tokens.len(), 2, "{bad}");
+        assert!(
+            tokens.contains(&policy::Token::Malformed { id: id.to_string() }),
+            "{bad}"
+        );
+        assert!(
+            tokens
+                .iter()
+                .any(|t| matches!(t, policy::Token::Slot(s) if s.token == 9 && s.keyslots == [3])),
+            "{bad}"
+        );
+    }
+    // A document that is not LUKS2 metadata is an error.
+    for bad in [&br#"{"tokens":[]}"#[..], b"not json", b"{}"] {
         assert!(policy::match_slots(bad, &[PCR_A], &[[0; 32]]).is_err());
     }
     assert!(policy::match_slots(&vec![b' '; policy::MAX_JSON_SIZE + 1], &[], &[]).is_err());

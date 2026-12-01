@@ -27,6 +27,7 @@ const MAX_ALGORITHMS: usize = 16;
 const MAX_DIGEST_SIZE: usize = 64;
 
 pub const EV_NO_ACTION: u32 = 0x0000_0003;
+pub const EV_SEPARATOR: u32 = 0x0000_0004;
 pub const EV_EFI_VARIABLE_DRIVER_CONFIG: u32 = 0x8000_0001;
 pub const EV_EFI_VARIABLE_AUTHORITY: u32 = 0x8000_00E0;
 
@@ -301,6 +302,31 @@ mod tests {
         assert_eq!(
             parse(&log(&sha, &e)),
             Err(Error::TooLarge("event log: event data"))
+        );
+    }
+
+    #[test]
+    fn event_and_algorithm_counts_are_bounded() {
+        let sha = [(TPM_ALG_SHA256, 32)];
+        let e = event2(7, 1, &[(TPM_ALG_SHA256, vec![2; 32])], b"");
+        let at_limit = e.repeat(MAX_EVENTS);
+        assert_eq!(
+            parse(&log(&sha, &at_limit)).unwrap().events().len(),
+            MAX_EVENTS
+        );
+        assert_eq!(
+            parse(&log(&sha, &[at_limit, e].concat())),
+            Err(Error::TooLarge("event log: event count"))
+        );
+        let mut algs: Vec<(u16, u16)> = (0x100..0x100 + MAX_ALGORITHMS as u16 - 1)
+            .map(|a| (a, 20))
+            .collect();
+        algs.push((TPM_ALG_SHA256, 32));
+        assert!(parse(&log(&algs, &[])).is_ok());
+        algs.push((0x200, 20));
+        assert_eq!(
+            parse(&log(&algs, &[])),
+            Err(Error::Malformed("event log: Spec ID algorithm count"))
         );
     }
 

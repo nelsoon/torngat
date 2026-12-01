@@ -1,7 +1,11 @@
 //! The TPM2 policy digest `systemd-cryptenroll` seals a token to, recomputed from public data,
 //! and which LUKS2 token is for which (policy key, PCR 7 value) pair. Ported from the spike's
-//! `policy.py` (issue #116), calibrated against tokens made by systemd 257; the fixture token in
-//! this crate's tests was made by systemd 259.
+//! `policy.py` (issue #116).
+//!
+//! **Calibration:** the policy vector committed in this crate's tests is from systemd 259 (the
+//! workstation's). Agreement with systemd 257, the version the image ships, rests on the spike's
+//! offline calibration of `policy.py` against 257 tokens, which is not in CI. A 257 token vector
+//! must be added before a caller relies on this module.
 //!
 //! The policy, in the order systemd builds it:
 //! 1. `TPM2_PolicyAuthorize` with the name of the RSA PCR policy key and an empty policyRef (the
@@ -15,8 +19,11 @@ use serde::Deserialize;
 use crate::der::{self, BIT_STRING, INTEGER, OID, SEQUENCE};
 use crate::{Error, Result, sha256};
 
-/// Largest LUKS2 JSON metadata accepted (LUKS2 allows at most 4 MiB of metadata).
-pub const MAX_JSON_SIZE: usize = 4 << 20;
+/// Largest LUKS2 JSON metadata accepted: 256 KiB. The root's LUKS2 header has 64 KiB of
+/// metadata (plan for #116), of which 60 KiB is JSON; `cryptsetup luksDump --dump-json-metadata`
+/// prints it indented, which adds up to about twice that. 256 KiB leaves room and still refuses
+/// anything that is not such a header.
+pub const MAX_JSON_SIZE: usize = 256 << 10;
 
 const TPM2_CC_POLICY_AUTHORIZE: u32 = 0x0000_016A;
 const TPM2_CC_POLICY_PCR: u32 = 0x0000_017F;
@@ -95,10 +102,20 @@ fn key_name(rsa_spki_der: &[u8]) -> Result<[u8; 34]> {
 
 /// What [`match_slots`] found for one `systemd-tpm2` token.
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Token {
+    /// A token this crate could read.
+    Slot(Slot),
+    /// A token with a non-numeric id, a field of the wrong type, an unreadable policy hash or an
+    /// unreadable public key. It is reported, not trusted, and does not stop the others.
+    Malformed { id: String },
+}
+
+/// A readable `systemd-tpm2` token.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Slot {
     /// The token's id in the LUKS2 header.
     pub token: u32,
-    /// The keyslots the token opens.
+    /// The keyslots the token claims to open.
     pub keyslots: Vec<u32>,
     /// The index in `keys` of the token's policy key; `None` when the token has no public key,
     /// one that is not RSA, or one not in `keys`.
@@ -132,13 +149,19 @@ struct Tpm2Token {
 /// --dump-json-metadata`; only its `tokens` object is read), its policy key among `keys` (DER
 /// SubjectPublicKeyInfo) and its state among `candidates` (PCR 7 values). Reads only each
 /// token's `type`, `keyslots`, `tpm2-pcrs`, `tpm2-pcr-bank`, `tpm2-policy-hash`, `tpm2_pubkey`
-/// and `tpm2_pubkey_pcrs`; never the sealed blob. Tokens of other types are left out. Sorted by
-/// token id.
+/// and `tpm2_pubkey_pcrs`; never the sealed blob. Tokens of other types are left out; a token
+/// that cannot be read is reported as [`Token::Malformed`]. Sorted by token id. An error means
+/// the document itself (or one of `keys`) could not be read.
 ///
 /// This is what the header's tokens claim. The header is untrusted: a match is no proof that the
 /// keyslot exists or is sealed by the TPM. The caller checks the keyslot as well, and never keeps
-/// or removes a slot on a match or a `None` alone.
-pub fn match_slots(luks_json: &[u8], keys: &[&[u8]], candidates: &[[u8; 32]]) -> Result<Vec<Slot>> {
+/// or removes a slot on a match or a `None` alone. The unlock path must not depend on this
+/// function: it is for enrollment and clean-up, where refusing to act is safe.
+pub fn match_slots(
+    luks_json: &[u8],
+    keys: &[&[u8]],
+    candidates: &[[u8; 32]],
+) -> Result<Vec<Token>> {
     const WHAT: &str = "LUKS2 metadata";
     if luks_json.len() > MAX_JSON_SIZE {
         return Err(Error::TooLarge(WHAT));
@@ -148,43 +171,57 @@ pub fn match_slots(luks_json: &[u8], keys: &[&[u8]], candidates: &[[u8; 32]]) ->
         .iter()
         .map(|k| key_name(k))
         .collect::<Result<Vec<_>>>()?;
-    let mut slots = Vec::new();
-    for (id, value) in meta.tokens {
-        if value.get("type").and_then(|t| t.as_str()) != Some("systemd-tpm2") {
-            continue;
-        }
-        let token = id.parse().map_err(|_| Error::Malformed("LUKS2 token id"))?;
-        let t: Tpm2Token =
-            serde_json::from_value(value).map_err(|_| Error::Malformed("systemd-tpm2 token"))?;
-        let keyslots = t
-            .keyslots
+    let mut tokens: Vec<(String, Token)> = meta
+        .tokens
+        .into_iter()
+        .filter(|(_, value)| value.get("type").and_then(|t| t.as_str()) == Some("systemd-tpm2"))
+        .map(|(id, value)| {
+            let token = match read_token(&id, value, &names, candidates) {
+                Ok(slot) => Token::Slot(slot),
+                Err(_) => Token::Malformed { id: id.clone() },
+            };
+            (id, token)
+        })
+        .collect();
+    tokens.sort_by_key(|(id, _)| (id.parse::<u64>().unwrap_or(u64::MAX), id.clone()));
+    Ok(tokens.into_iter().map(|(_, t)| t).collect())
+}
+
+fn read_token(
+    id: &str,
+    value: serde_json::Value,
+    names: &[[u8; 34]],
+    candidates: &[[u8; 32]],
+) -> Result<Slot> {
+    const WHAT: &str = "systemd-tpm2 token";
+    let token = id.parse().map_err(|_| Error::Malformed(WHAT))?;
+    let t: Tpm2Token = serde_json::from_value(value).map_err(|_| Error::Malformed(WHAT))?;
+    let keyslots = t
+        .keyslots
+        .iter()
+        .map(|k| k.parse())
+        .collect::<std::result::Result<Vec<u32>, _>>()
+        .map_err(|_| Error::Malformed(WHAT))?;
+    let policy_hash = parse_hash(&t.policy_hash)?;
+    let key = match &t.pubkey {
+        Some(b64) => token_key_name(b64)?.and_then(|n| names.iter().position(|k| *k == n)),
+        None => None,
+    };
+    let shape = t.pcrs == SEALED_PCRS
+        && t.bank.as_deref() == Some("sha256")
+        && t.pubkey_pcrs == SIGNED_PCRS;
+    let state = match key {
+        Some(k) if shape => candidates
             .iter()
-            .map(|k| k.parse())
-            .collect::<std::result::Result<Vec<u32>, _>>()
-            .map_err(|_| Error::Malformed("systemd-tpm2 token"))?;
-        let policy_hash = parse_hash(&t.policy_hash)?;
-        let key = match &t.pubkey {
-            Some(b64) => token_key_name(b64)?.and_then(|n| names.iter().position(|k| *k == n)),
-            None => None,
-        };
-        let shape = t.pcrs == SEALED_PCRS
-            && t.bank.as_deref() == Some("sha256")
-            && t.pubkey_pcrs == SIGNED_PCRS;
-        let state = match key {
-            Some(k) if shape => candidates
-                .iter()
-                .position(|c| digest_for_name(&names[k], c) == policy_hash),
-            _ => None,
-        };
-        slots.push(Slot {
-            token,
-            keyslots,
-            key,
-            state,
-        });
-    }
-    slots.sort_by_key(|s| s.token);
-    Ok(slots)
+            .position(|c| digest_for_name(&names[k], c) == policy_hash),
+        _ => None,
+    };
+    Ok(Slot {
+        token,
+        keyslots,
+        key,
+        state,
+    })
 }
 
 /// The name of a token's `tpm2_pubkey` (base64 of a PEM public key); `None` for a key that is not
@@ -298,6 +335,23 @@ mod tests {
         );
         assert_eq!(key_name(&spki(n, &[], &[])), malformed, "empty exponent");
         assert_eq!(key_name(&spki(&[0], &e, &[])), malformed, "modulus zero");
+        let size = Err(Error::Unsupported("public key: RSA size"));
+        let n512 = [&[0][..], &[0x80; MAX_MODULUS]].concat();
+        assert!(
+            key_name(&spki(&n512, &e, &[])).is_ok(),
+            "a 4096-bit modulus"
+        );
+        let n513 = [&[0][..], &[0x80; MAX_MODULUS + 1]].concat();
+        assert_eq!(
+            key_name(&spki(&n513, &e, &[])),
+            size,
+            "a modulus over 512 bytes"
+        );
+        assert_eq!(
+            key_name(&spki(n, &[1, 0, 0, 0, 1], &[])),
+            size,
+            "a 5-byte exponent"
+        );
         let trailing = [PCR_A, &[0]].concat();
         assert!(
             key_name(&trailing).is_err(),

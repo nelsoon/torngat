@@ -128,6 +128,16 @@ pub fn parse_esl(input: &[u8]) -> Result<Vec<SignatureList>> {
     Ok(lists)
 }
 
+/// Splits a file read from efivarfs (`/sys/firmware/efi/efivars/NAME-GUID`) into the variable's
+/// attributes (the first 4 bytes, little-endian) and its contents. Every function of this crate
+/// takes contents only: pass it the second part.
+pub fn strip_efivarfs_attributes(file: &[u8]) -> Result<(u32, &[u8])> {
+    let (attributes, contents) = file
+        .split_first_chunk::<4>()
+        .ok_or(Error::Truncated("efivarfs file"))?;
+    Ok((u32::from_le_bytes(*attributes), contents))
+}
+
 /// `EFI_TIME`, as written in an authenticated variable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EfiTime {
@@ -341,6 +351,27 @@ mod tests {
             assert_eq!(entries, [0, 1, 0], "entry size {entry_size}");
             assert_eq!(lists[0].signature_type, SignatureType::Sha256);
         }
+    }
+
+    #[test]
+    fn efivarfs_attributes_are_split_off() {
+        let file = [0x27, 0, 0, 0, 1, 2, 3];
+        assert_eq!(
+            strip_efivarfs_attributes(&file),
+            Ok((0x27, &[1u8, 2, 3][..]))
+        );
+        assert_eq!(strip_efivarfs_attributes(&file[..4]), Ok((0x27, &[][..])));
+        assert!(strip_efivarfs_attributes(&file[..3]).is_err());
+    }
+
+    #[test]
+    fn inputs_over_the_size_limit_are_refused() {
+        let big = vec![0; MAX_VARIABLE_SIZE + 1];
+        assert_eq!(parse_esl(&big), Err(Error::TooLarge("signature list")));
+        assert_eq!(
+            auth_payload(&big),
+            Err(Error::TooLarge("authenticated variable"))
+        );
     }
 
     fn auth(length: u32, payload: &[u8]) -> Vec<u8> {

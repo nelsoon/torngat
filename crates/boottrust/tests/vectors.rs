@@ -2,7 +2,7 @@
 //! expected PCR 7 values are the ones the TPM reported on the next boot. Only ever add vectors;
 //! never edit or delete one. Fixture provenance: `tests/fixtures/README.md`.
 
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, clippy::panic)]
 
 use torngat_boottrust::efivar::{
     EFI_GLOBAL_VARIABLE, EFI_IMAGE_SECURITY_DATABASE, parse_esl, parse_variable_data,
@@ -10,7 +10,7 @@ use torngat_boottrust::efivar::{
 use torngat_boottrust::eventlog::{
     self, EV_EFI_VARIABLE_AUTHORITY, EV_EFI_VARIABLE_DRIVER_CONFIG, Log,
 };
-use torngat_boottrust::predict::{self, Authority, Changes};
+use torngat_boottrust::predict::{self, Authority, BootChain, Changes};
 use torngat_boottrust::{Guid, pe, policy, trust};
 
 const SEALED: &[u8] = include_bytes!("fixtures/eventlog-sealed.bin");
@@ -81,7 +81,7 @@ fn authorities(log: &Log) -> Vec<Authority> {
             );
             Authority {
                 owner: Guid::from_slice_le(&v.data[..16]).unwrap(),
-                cert: v.data[16..].to_vec(),
+                data: v.data[16..].to_vec(),
             }
         })
         .collect()
@@ -149,7 +149,10 @@ fn predict_signer_changes() {
         (vec![b.clone(), b.clone()], B3), // one image signer measured once
     ] {
         let changes = Changes {
-            authorities: Some(order),
+            boot_chain: Some(BootChain {
+                old: vec![a.clone()],
+                new: order,
+            }),
             ..Changes::default()
         };
         assert_eq!(hex(&predict::pcr7(&before, &changes).unwrap()), want);
@@ -165,13 +168,16 @@ fn predict_dbx_append() {
     let x509_dbx = variable(&log(E3_X509), EFI_IMAGE_SECURITY_DATABASE, "dbx");
     let changes = Changes {
         dbx: Some(x509_dbx),
-        authorities: Some(vec![b]),
+        boot_chain: Some(BootChain {
+            old: vec![a.clone(), b.clone()],
+            new: vec![b],
+        }),
         ..Changes::default()
     };
     assert_eq!(hex(&predict::pcr7(&log(E2_B1), &changes).unwrap()), X509);
 
-    assert_eq!(trust::tbs_sha256(&a.cert).unwrap(), unhex(A_TBS));
-    let mut tbs_entry = trust::tbs_sha256(&a.cert).unwrap().to_vec();
+    assert_eq!(trust::tbs_sha256(&a.data).unwrap(), unhex(A_TBS));
+    let mut tbs_entry = trust::tbs_sha256(&a.data).unwrap().to_vec();
     tbs_entry.extend_from_slice(&[0; 16]); // revocation time zero
     let mut tbs_dbx = variable(&log(SEALED), EFI_IMAGE_SECURITY_DATABASE, "dbx");
     tbs_dbx.extend(esl(EFI_CERT_X509_SHA256, OWNER, &tbs_entry));
@@ -194,7 +200,10 @@ fn predict_pk_and_kek_change_from_another_state() {
         kek: Some(variable(&after, EFI_GLOBAL_VARIABLE, "KEK")),
         db: Some(variable(&after, EFI_IMAGE_SECURITY_DATABASE, "db")),
         dbx: Some(variable(&after, EFI_IMAGE_SECURITY_DATABASE, "dbx")),
-        authorities: Some(authorities(&after)),
+        boot_chain: Some(BootChain {
+            old: authorities(&log(E2_A)),
+            new: authorities(&after),
+        }),
     };
     assert_eq!(hex(&predict::pcr7(&log(E2_A), &changes).unwrap()), PK);
 }
@@ -215,18 +224,31 @@ fn predict_refuses_a_missing_event_or_an_empty_authority_list() {
     );
     let (a, _) = certs_a_b();
     let auth = Changes {
-        authorities: Some(vec![a]),
+        boot_chain: Some(BootChain {
+            old: vec![a.clone()],
+            new: vec![a.clone()],
+        }),
         ..Changes::default()
     };
     assert_eq!(
         predict::pcr7(&bare, &auth),
-        Err(torngat_boottrust::Error::NoEvent("db authority"))
+        Err(torngat_boottrust::Error::Inconsistent(
+            "an old boot chain entry is not logged once"
+        ))
     );
     let empty = Changes {
-        authorities: Some(Vec::new()),
+        boot_chain: Some(BootChain {
+            old: vec![a],
+            new: Vec::new(),
+        }),
         ..Changes::default()
     };
-    assert!(predict::pcr7(&log(SEALED), &empty).is_err());
+    assert_eq!(
+        predict::pcr7(&log(SEALED), &empty),
+        Err(torngat_boottrust::Error::Inconsistent(
+            "a boot chain without authorities"
+        ))
+    );
 }
 
 #[test]
@@ -254,10 +276,21 @@ fn policy_digest_matches_a_systemd_token() {
     );
 }
 
+/// The readable tokens; every fixture token is readable.
+fn readable(tokens: Vec<policy::Token>) -> Vec<policy::Slot> {
+    tokens
+        .into_iter()
+        .map(|t| match t {
+            policy::Token::Slot(s) => s,
+            policy::Token::Malformed { id } => panic!("token {id} malformed"),
+        })
+        .collect()
+}
+
 #[test]
 fn match_slots_finds_each_tokens_key_and_state() {
     let candidates = [unhex(S0), unhex(C777), unhex(B1), unhex(B2)];
-    let slots = policy::match_slots(TOKENS, &[PCR_A, PCR_B], &candidates).unwrap();
+    let slots = readable(policy::match_slots(TOKENS, &[PCR_A, PCR_B], &candidates).unwrap());
     let found: Vec<_> = slots
         .iter()
         .map(|s| (s.token, s.keyslots.clone(), s.key, s.state))
@@ -273,7 +306,7 @@ fn match_slots_finds_each_tokens_key_and_state() {
         "the recovery token (4) is left out"
     );
     // Without key B, token 1 is unknown; without its PCR 7 value, token 2's state is.
-    let slots = policy::match_slots(TOKENS, &[PCR_A], &candidates[..2]).unwrap();
+    let slots = readable(policy::match_slots(TOKENS, &[PCR_A], &candidates[..2]).unwrap());
     let found: Vec<_> = slots.iter().map(|s| (s.token, s.key, s.state)).collect();
     assert_eq!(
         found,
@@ -288,7 +321,7 @@ fn match_slots_finds_each_tokens_key_and_state() {
 
 #[test]
 fn pe_signer_is_the_signing_certificate() {
-    assert_eq!(pe::signer_certs(SIGNED_EFI).unwrap(), [SIGNER.to_vec()]);
+    assert_eq!(pe::signer(SIGNED_EFI).unwrap(), Some(SIGNER.to_vec()));
 }
 
 #[test]
@@ -297,7 +330,7 @@ fn pe_without_a_certificate_table_has_no_signer() {
     let pe = u32::from_le_bytes(unsigned[0x3C..0x40].try_into().unwrap()) as usize;
     let security = pe + 24 + 112 + 8 * 4; // PE32+: the security directory entry
     unsigned[security..security + 8].fill(0);
-    assert_eq!(pe::signer_certs(&unsigned).unwrap(), Vec::<Vec<u8>>::new());
+    assert_eq!(pe::signer(&unsigned).unwrap(), None);
 }
 
 #[test]
@@ -330,10 +363,10 @@ fn firmware_accepts_on_the_spike_lists() {
     let l = log(E3_X509);
     let db = variable(&l, EFI_IMAGE_SECURITY_DATABASE, "db");
     let dbx = variable(&l, EFI_IMAGE_SECURITY_DATABASE, "dbx");
-    assert!(!trust::firmware_accepts(&db, &dbx, &a.cert).unwrap());
-    assert!(trust::firmware_accepts(&db, &dbx, &b.cert).unwrap());
+    assert!(!trust::firmware_accepts(&db, &dbx, &a.data).unwrap());
+    assert!(trust::firmware_accepts(&db, &dbx, &b.data).unwrap());
     let before = variable(&log(E2_A), EFI_IMAGE_SECURITY_DATABASE, "dbx");
-    assert!(trust::firmware_accepts(&db, &before, &a.cert).unwrap());
+    assert!(trust::firmware_accepts(&db, &before, &a.data).unwrap());
 }
 
 #[test]
@@ -345,5 +378,5 @@ fn pe32_signer_is_the_signing_certificate() {
         &[0x0B, 0x01],
         "the fixture is PE32 (0x10B)"
     );
-    assert_eq!(pe::signer_certs(image).unwrap(), [SIGNER.to_vec()]);
+    assert_eq!(pe::signer(image).unwrap(), Some(SIGNER.to_vec()));
 }

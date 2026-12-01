@@ -14,6 +14,9 @@ host name or lab address. Known-answer vectors are only ever added.
 | `pcr-a.pub.der`, `pcr-b.pub.der` | Throwaway RSA 2048 PCR policy public keys (DER SubjectPublicKeyInfo); the private keys were not kept | made for this crate |
 | `signed.efi` | A minimal EFI application, signed with `sbsign` by a throwaway certificate | made for this crate |
 | `signed-pe32.efi` | The same, built for ia32 (PE32, optional header magic 0x10B) | made for this crate |
+| `signed-extra-cert.efi` | `signed.efi`'s image signed again from unsigned, with `extra.der` added to the signature (`sbsign --addcert`) | made for this crate |
+| `signed-twice.efi` | `signed.efi` with a second signature by `extra.der`'s key (two certificate table entries) | made for this crate |
+| `extra.der` | A second throwaway certificate (`OU=development, CN=boottrust test extra certificate`) | made for this crate |
 | `signer.der` | That certificate (`OU=development, CN=boottrust test image signer`) | made for this crate |
 
 The logs contain the OVMF version, the vendor certificates of the virtual firmware's variable
