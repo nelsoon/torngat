@@ -17,8 +17,8 @@ RestartSec=2s
 # It holds keys.
 LimitCORE=0
 # Open files (soft and hard): sockets, the store, instances' disks and consoles. Well above the
-# controller's bounds on TLS handshakes in progress (1024 control + 256 join, + 256 for the API with
-# --api-tls) and on open API connections (1024 per listener), so that silent connections cannot
+# controller's bounds on TLS handshakes in progress (1024 control + 256 join + 256 for the API's TLS
+# listener, on by default) and on open API connections (1024 per listener), so that silent connections cannot
 # use up the descriptors that joins, the API, the store and renewals need.
 LimitNOFILE=65536
 ProtectSystem=full

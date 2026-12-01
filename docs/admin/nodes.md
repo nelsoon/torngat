@@ -143,7 +143,7 @@ one year.
 
 - The controller renews its own certificate, for the same key, once two thirds of its lifetime have passed (about
   four months before it expires): when `torngatd run` starts, then every hour while it runs. The API's is renewed
-  the same way while the API listens with TLS (log: `API certificate renewed`). Nodes see the new one
+  the same way while the API listens with TLS, which it does by default (log: `API certificate renewed`). Nodes see the new one
   at their next connection; connections already open go on, and nothing restarts. The log says `controller
   certificate renewed`. One that has already expired (a controller switched off for a long time) is renewed when it
   starts again.

@@ -3474,6 +3474,7 @@ version = "2026.1.0"
 dependencies = [
  "clap",
  "rmp-serde",
+ "rustls",
  "serde",
  "serde_json",
  "tempfile",

@@ -42,9 +42,36 @@ mod certs;
 mod node_key;
 use node_key::{DEFAULT_TCTI, KeyConfig, TpmMode};
 
-/// Default ports: control (mTLS, agents) and join (server-only TLS, enrollment).
+/// Default ports: control (mTLS, agents), join (server-only TLS, enrollment) and the API with TLS.
 const CONTROL_PORT: u16 = 7443;
 const JOIN_PORT: u16 = 7444;
+const API_TLS_PORT: u16 = 8443;
+
+/// `run --api-tls`: where the API listens with TLS, or `off`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ApiTls {
+    Off,
+    At(SocketAddr),
+}
+
+fn parse_api_tls(s: &str) -> Result<ApiTls, String> {
+    if s == "off" {
+        return Ok(ApiTls::Off);
+    }
+    s.parse()
+        .map(ApiTls::At)
+        .map_err(|_| format!("expected ADDRESS:PORT or off, not {s:?}"))
+}
+
+/// Where the API's TLS listener goes: as given, or by default on the control endpoint's address
+/// (the same reachability as the endpoints nodes use) at [`API_TLS_PORT`]; `None` when off.
+fn api_tls_addr(flag: Option<ApiTls>, control: SocketAddr) -> Option<SocketAddr> {
+    match flag {
+        None => Some(SocketAddr::new(control.ip(), API_TLS_PORT)),
+        Some(ApiTls::Off) => None,
+        Some(ApiTls::At(a)) => Some(a),
+    }
+}
 
 #[derive(Parser)]
 #[command(version = torngat_api::version::LONG, about)]
@@ -163,10 +190,11 @@ enum Cmd {
         /// API server address, plain HTTP: loopback only (controller node only).
         #[arg(long, default_value = "127.0.0.1:8080")]
         api: SocketAddr,
-        /// API server address with TLS, for clients on other machines (controller node only). Its
-        /// certificate is `pki/api.pem`, from the cluster CA, for `api.torngat`. Off unless given.
-        #[arg(long, value_name = "ADDR")]
-        api_tls: Option<SocketAddr>,
+        /// API server address with TLS, for clients on other machines (controller node only), or
+        /// `off`. Default: the control endpoint's address, port 8443. Its certificate is
+        /// `pki/api.pem`, from the cluster CA, for `api.torngat` (made at start if missing).
+        #[arg(long, value_name = "ADDR|off", value_parser = parse_api_tls)]
+        api_tls: Option<ApiTls>,
         /// Control endpoint for agents (controller node only).
         #[arg(long, default_value_t = SocketAddr::from(([0, 0, 0, 0], CONTROL_PORT)))]
         control: SocketAddr,
@@ -378,13 +406,7 @@ fn set_up_controller(
     }
     ca.save(&pki)?;
     for role in [ServerRole::Controller, ServerRole::Api] {
-        let issued = ca.issue_server(role)?;
-        let (chain, key) = certs::files(role);
-        write_private(&pki.join(chain), issued.chain_pem.as_bytes())?;
-        write_private(
-            &pki.join(key),
-            issued.key_pem.as_deref().unwrap_or_default().as_bytes(),
-        )?;
+        certs::issue(&pki, ca, role)?;
     }
     let (key, _) = node_key::create_or_resume(&ident, key_cfg)?;
     let me = ca.sign_node_csr(&key.csr()?, name)?;
@@ -511,8 +533,8 @@ async fn init(
         join_token.display()
     );
     println!(
-        "  API:         http://127.0.0.1:8080 on this machine; on the network with TLS once run with \
-         --api-tls ADDR (clients check the CA above)"
+        "  API:         https://<this host>:{API_TLS_PORT} (clients check the CA above); \
+         http://127.0.0.1:8080 on this machine"
     );
     println!(
         "Start this node with: torngatd run --data {}",
@@ -848,14 +870,14 @@ async fn run(
         data: data.clone(),
         name: cfg.name.clone(),
     });
-    // Renewed first if due (or expired): the CA is here. A missing or bad API certificate stops
-    // `run`: the API never falls back to plain HTTP.
+    // Renewed first if due (or expired): the CA is here. A missing API pair is made; half a pair
+    // or a bad file stops `run`: the API never falls back to plain HTTP.
     let now = time::OffsetDateTime::now_utc();
     let cert = certs::ServerCert::load(&pki, ServerRole::Controller, &ca, now)?;
     let slot = cert.slot()?;
     let (api_cert, tls_conns) = match api_tls {
         Some(addr) => {
-            let c = certs::ServerCert::load(&pki, ServerRole::Api, &ca, now)?;
+            let c = certs::ServerCert::load_or_issue(&pki, ServerRole::Api, &ca, now)?;
             let s = c.slot()?;
             let l = tokio::net::TcpListener::bind(addr)
                 .await
@@ -1097,6 +1119,7 @@ async fn main_async() -> Res<()> {
             fake_storage_gib,
         } => {
             let driver = storage_drivers(fake_storage, fake_storage_gib);
+            let api_tls = api_tls_addr(api_tls, control);
             run(data, api, api_tls, control, join, driver).await
         }
     }
@@ -1114,6 +1137,31 @@ mod tests {
         assert_eq!(with_port("[fd00::1]:7443", 7444).unwrap(), "[fd00::1]:7444");
         assert!(with_port("10.0.0.1", 7444).is_err());
         assert!(with_port(":7443", 7444).is_err());
+    }
+
+    #[test]
+    fn the_api_listens_with_tls_by_default_where_the_control_endpoint_does() {
+        let control: SocketAddr = "0.0.0.0:7443".parse().unwrap();
+        let every = Some("0.0.0.0:8443".parse().unwrap());
+        assert_eq!(api_tls_addr(None, control), every);
+        let mgmt: SocketAddr = "192.0.2.10:7443".parse().unwrap();
+        assert_eq!(
+            api_tls_addr(None, mgmt),
+            Some("192.0.2.10:8443".parse().unwrap())
+        );
+        let off = parse_api_tls("off").unwrap();
+        assert_eq!(api_tls_addr(Some(off), control), None);
+        let at = parse_api_tls("[fd00::1]:9443").unwrap();
+        assert_eq!(
+            api_tls_addr(Some(at), control),
+            Some("[fd00::1]:9443".parse().unwrap())
+        );
+        assert!(parse_api_tls("OFF").is_err() && parse_api_tls("8443").is_err());
+        // Through the command line, as the unit runs it: no flag.
+        let Cmd::Run { api_tls, .. } = Cli::try_parse_from(["torngatd", "run"]).unwrap().cmd else {
+            unreachable!()
+        };
+        assert_eq!(api_tls, None);
     }
 
     #[test]

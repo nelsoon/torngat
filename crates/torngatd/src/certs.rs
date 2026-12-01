@@ -39,11 +39,23 @@ fn validity(chain_pem: &[u8]) -> Res<Validity> {
 }
 
 /// The files of a server certificate in `pki/`: the chain, then the key.
-pub(crate) fn files(role: ServerRole) -> (&'static str, &'static str) {
+fn files(role: ServerRole) -> (&'static str, &'static str) {
     match role {
         ServerRole::Controller => ("controller.pem", "controller.key"),
         ServerRole::Api => ("api.pem", "api.key"),
     }
+}
+
+/// Makes a server certificate for `role` with a new key, and writes both into `pki` (0600; never
+/// over an existing file): by `init`, `restore`, and `run` for a missing API pair.
+pub(crate) fn issue(pki: &Path, ca: &Ca, role: ServerRole) -> Res<()> {
+    let issued = ca.issue_server(role)?;
+    let (chain, key) = files(role);
+    crate::write_private(&pki.join(chain), issued.chain_pem.as_bytes())?;
+    crate::write_private(
+        &pki.join(key),
+        issued.key_pem.as_deref().unwrap_or_default().as_bytes(),
+    )
 }
 
 /// One of the controller's server certificate chains (PEM) as its endpoints present it, and its key
@@ -60,15 +72,7 @@ impl ServerCert {
     /// A missing or unreadable file is an error that names it.
     pub fn load(pki: &Path, role: ServerRole, ca: &Ca, now: OffsetDateTime) -> Res<Self> {
         let read = |n: &str| {
-            std::fs::read(pki.join(n)).map_err(|e| {
-                let hint = match (role, e.kind()) {
-                    (ServerRole::Api, std::io::ErrorKind::NotFound) => {
-                        " (a controller set up before the API had TLS has none: set it up again, or restore it from a backup)"
-                    }
-                    _ => "",
-                };
-                format!("{}: {e}{hint}", pki.join(n).display())
-            })
+            std::fs::read(pki.join(n)).map_err(|e| format!("{}: {e}", pki.join(n).display()))
         };
         let (chain, key) = files(role);
         let mut cert = Self {
@@ -94,6 +98,41 @@ impl ServerCert {
             }
         }
         Ok(cert)
+    }
+
+    /// [`ServerCert::load`], after making the pair with the CA as `init` does if both files are
+    /// absent (a controller set up before the API had TLS). One without the other is an error
+    /// that names both.
+    pub fn load_or_issue(pki: &Path, role: ServerRole, ca: &Ca, now: OffsetDateTime) -> Res<Self> {
+        let (chain, key) = files(role);
+        let there = |n: &str| {
+            pki.join(n)
+                .try_exists()
+                .map_err(|e| format!("{}: {e}", pki.join(n).display()))
+        };
+        match (there(chain)?, there(key)?) {
+            (true, true) => {}
+            (false, false) => {
+                issue(pki, ca, role)?;
+                tracing::info!(
+                    name = role.dns_name(),
+                    "no {} certificate: made one with the cluster CA",
+                    label(role)
+                );
+            }
+            (has_chain, _) => {
+                let (present, missing) = if has_chain {
+                    (chain, key)
+                } else {
+                    (key, chain)
+                };
+                return Err(format!(
+                    "pki/{present} is there without pki/{missing}: remove pki/{present} for a new pair to be made at start"
+                )
+                .into());
+            }
+        }
+        Self::load(pki, role, ca, now)
     }
 
     /// A slot presenting it. Refused if the key is not the certificate's.
@@ -440,6 +479,57 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_api_pair_is_made_at_start_as_init_makes_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let ca = Ca::generate().unwrap();
+        let now = now();
+        let made = ServerCert::load_or_issue(dir.path(), ServerRole::Api, &ca, now).unwrap();
+        let slot = made.slot().unwrap();
+        assert!(slot.validity().contains(now));
+        let leaf_der = leaf(&made.chain_pem).unwrap();
+        // What `init` writes (`issue`, the same function): an `issue_server(Api)` certificate.
+        let reference = ca.issue_server(ServerRole::Api).unwrap().cert_der;
+        assert_eq!(
+            torngat_pki::subject(&leaf_der).unwrap(),
+            torngat_pki::subject(&reference).unwrap()
+        );
+        assert!(torngat_pki::issued_by(&leaf_der, ca.cert_der()));
+        for f in ["api.pem", "api.key"] {
+            let mode = std::fs::metadata(dir.path().join(f))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "{f}");
+        }
+        // Next start: the same pair, not a new one.
+        let again = ServerCert::load_or_issue(dir.path(), ServerRole::Api, &ca, now).unwrap();
+        assert_eq!(again.chain_pem, made.chain_pem);
+    }
+
+    #[test]
+    fn half_an_api_pair_is_refused() {
+        let ca = Ca::generate().unwrap();
+        let now = now();
+        for keep in ["api.pem", "api.key"] {
+            let dir = tempfile::tempdir().unwrap();
+            write_server(dir.path(), &ca, ServerRole::Api, late(now));
+            let gone = if keep == "api.pem" {
+                "api.key"
+            } else {
+                "api.pem"
+            };
+            std::fs::remove_file(dir.path().join(gone)).unwrap();
+            let e = ServerCert::load_or_issue(dir.path(), ServerRole::Api, &ca, now)
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(e.contains(keep) && e.contains(gone), "{e}");
+            assert!(!dir.path().join(gone).exists(), "nothing made");
+        }
+    }
+
+    #[test]
     fn a_missing_or_bad_api_certificate_is_an_error_that_names_the_file() {
         let dir = tempfile::tempdir().unwrap();
         let ca = Ca::generate().unwrap();
@@ -449,10 +539,6 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(e.contains("api.pem"), "{e}");
-        assert!(
-            e.contains("set it up again, or restore it") && !e.contains('\n'),
-            "{e}"
-        );
         std::fs::write(dir.path().join("api.pem"), "junk").unwrap();
         std::fs::write(dir.path().join("api.key"), "junk").unwrap();
         let e = ServerCert::load(dir.path(), ServerRole::Api, &ca, now)

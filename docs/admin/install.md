@@ -41,15 +41,20 @@
 | 7443/tcp | controller | control connections from nodes (mutual TLS) |
 | 7444/tcp | controller | joining |
 | 8080/tcp | controller, loopback only | API, plain HTTP |
-| 8443/tcp | controller, when turned on | API with TLS ([below](#the-api-on-the-network)) |
+| 8443/tcp | controller | API with TLS, on by default ([below](#the-api-on-the-network)) |
 | 22/tcp | every node | SSH |
 
 Put them on a management network.
 
 ## The API on the network
 
-The API listens only on the controller's loopback interface unless you turn on its TLS listener. Add it to the
-daemon's command line with a drop-in, on the controller:
+On the controller, `torngatd` serves the API with TLS on port 8443, by default on the same addresses as the control
+and join endpoints (every IPv4 address of the controller, unless you moved those with `--control`). Clients connect
+as in [the command-line client](cli.md#connect). If the controller has a firewall in front of it, open 8443/tcp
+from the machines you administer from only; the image itself filters no ports.
+
+To move the API to one address, such as the controller's address on the management network, or to turn its TLS
+listener off, change the daemon's command line with a drop-in, on the controller:
 
 ```sh
 mkdir -p /etc/systemd/system/torngatd.service.d
@@ -62,16 +67,15 @@ systemctl daemon-reload
 systemctl restart torngatd
 ```
 
-Use the controller's address on the management network: listening on every address (`0.0.0.0`) exposes the API on
-every network the controller is on. The listener presents the
-API's certificate, `/var/lib/torngat/pki/api.pem`, which `torngatd init` made from the cluster's CA; the controller
-renews it like its other certificates ([certificates](nodes.md#certificates)). If the file is missing or damaged,
-`torngatd` does not start (the log says which file): it never serves the API without TLS on the network. Clients
-connect as in [the command-line client](cli.md#connect).
+`--api-tls off` turns it off: the API is then only on the loopback interface (`http://127.0.0.1:8080`). Listening on
+every address exposes the API on every network the controller is on.
 
-A controller set up with an earlier version has no API certificate, and `--api-tls` stops `torngatd` there
-(`pki/api.pem: No such file or directory`). Set the controller up again, or [restore it from a
-backup](backup.md#restore): restoring makes a new API certificate.
+The listener presents the API's certificate, `/var/lib/torngat/pki/api.pem` (for `pki/api.key`), made from the
+cluster's CA by `torngatd init`, or by `torngatd run` at start on a controller set up with an earlier version (the
+log says `no API certificate: made one with the cluster CA`). The controller renews it like its other certificates
+([certificates](nodes.md#certificates)). If only one of the two files is there, or one is damaged, `torngatd` does not
+start and the log names the file: it never serves the API without TLS on the network. Remove the one that is there
+for a new pair to be made.
 
 The API answers anyone who reaches the port, then refuses whoever has no valid token. It bounds what those callers
 can hold: at most 256 TLS handshakes in progress (10 seconds each) and 1024 open connections, a request's headers

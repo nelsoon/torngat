@@ -59,9 +59,11 @@ fn run(data: &Path) -> Running {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         l.local_addr().unwrap().to_string()
     };
-    let (api, control, join) = (free(), free(), free());
+    // The API's TLS listener is on by default: on a free port, not 8443.
+    let (api, control, join, api_tls) = (free(), free(), free(), free());
     let child = Command::new(env!("CARGO_BIN_EXE_torngatd"))
         .args(["run", "--api", &api, "--control", &control, "--join", &join])
+        .args(["--api-tls", &api_tls])
         .arg("--data")
         .arg(data)
         .stderr(Stdio::null())

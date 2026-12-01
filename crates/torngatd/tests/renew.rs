@@ -129,7 +129,21 @@ fn an_expired_node_comes_back_with_torngatd_renew() {
         "none",
         unsealed,
     ]));
-    let _controller = run(&a, &["--api", &api, "--control", &control, "--join", &join]);
+    // The API's TLS listener is on by default: on a free port, not 8443.
+    let api_tls = free();
+    let _controller = run(
+        &a,
+        &[
+            "--api",
+            &api,
+            "--control",
+            &control,
+            "--join",
+            &join,
+            "--api-tls",
+            &api_tls,
+        ],
+    );
     let api = Api {
         addr: api,
         token: std::fs::read_to_string(a.join("admin-token")).unwrap(),

@@ -15,8 +15,8 @@ install -m 0755 target/release/torngat /usr/local/bin/torngat
 ## Connect
 
 On the controller itself, the client talks to the API on the loopback interface over plain HTTP, which is the
-default. From another machine it uses TLS, once the API listens on the network
-([Listen on the network](install.md#the-api-on-the-network)):
+default. From another machine it uses TLS, on port 8443 by default
+([the API on the network](install.md#the-api-on-the-network)):
 
 ```sh
 # Once: copy the cluster's CA certificate from the controller, and check it.
