@@ -15,6 +15,9 @@ The TPM, by itself, if all of this holds:
 
 Otherwise the console asks for the recovery key. While a new version of the host is being tried, it does
 not ask: the node restarts into the previous version instead ([changes](changes.md#two-copies-of-the-operating-system)).
+When you did not expect the prompt, find out why before you type the key: the system asking may have
+been started with a command line or files on the boot partition that someone else put there, and could
+keep the key.
 
 ## What it protects
 

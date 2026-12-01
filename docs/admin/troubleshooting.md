@@ -27,6 +27,13 @@
 | ... "a factory reset is requested" | | reboot first: it makes the root anew |
 | `torngat-enroll-secure-boot`: "no db entries" | the vendor keys were cleared too | restore the factory keys, then clear only the platform key |
 | ... "already set up" | enrolling would erase the node | reinstall it |
+| `torngat-install-extension`: "is not an extension signed for this image", after `check-extensions: <file>: not signed by a certificate of this image` | the file is not the platform extension for this image: another key (release or development) | get the extension of the same release as the image, and check its [checksum](changes.md#verify-a-download) |
+| ... after `check-extensions: <file>:` "its data does not match its signed root hash", "unexpected signature partition", "not a GPT image, or not only one", "unexpected partition table (not one GPT as systemd-repart writes it)", "not 3 partitions" or another reason | the file is damaged or was changed | download it again and check its [checksum](changes.md#verify-a-download) |
+| `torngat-install-extension`: "is not a regular file" or "is larger than 1 GiB: not an extension" | the name is not the downloaded extension file | give it the `torngat-platform_<version>.raw` file itself |
+| ... "/var/lib/extensions/torngat-platform.<name> next to the extension: remove it first" | a file was put next to the extension by hand (`.roothash`, `.roothash.p7s`, `.usrhash`, `.usrhash.p7s` or `.verity`) | remove that file, then run the command again |
+| `torngatd` missing after a boot; `journalctl -u systemd-sysext` shows `check-extensions: <file>: ...` (one of the reasons above, `check-extensions: <name>: not an image file named after it`, or `<file>: <other file> next to it: only what the image holds is checked`) | a file or directory was put in `/var/lib/extensions`, `/etc/extensions` or `/run/extensions` by hand | remove it, then `torngat-install-extension` the right extension |
+| `journalctl -u systemd-sysext`: "the kernel trusts the firmware's Secure Boot certificates on this boot" | expected on the first boot; later, someone or another system removed `MokIgnoreDB` | nothing: it is set again, extensions are checked anyway. At every boot: the firmware does not keep the variable |
+| ... "cannot set MokIgnoreDB" | the firmware refused the variable | firmware update; extensions are checked anyway |
 | `the TPM refused the node key` | TPM cleared or replaced | join again as the message says, under a new name. A controller: [restore](backup.md) a backup |
 | `node name is already in use` | the name was used before | another `--name` |
 | `platform.key` is missing, malformed, or not this cluster's | the file was lost, damaged or replaced | put the right file back: the volumes depend on it ([storage](storage.md#volume-keys)) |
@@ -34,7 +41,7 @@
 | `there is no recovery code` | the cluster was made before they existed | [make one](backup.md#recovery-code) |
 | `wrong recovery code, or a damaged or forged backup` | | check the file; a code made later does not open earlier backups |
 | `vgs` shows nothing | the disk is not in LVM's list, on purpose | [storage](storage.md#nothing-is-opened-by-itself) |
-| `modprobe zfs`: "Key was rejected" | the module was not signed by this image's key, or the key is not enrolled | rebuild the image; enroll the key |
+| `modprobe zfs`: "Key was rejected" | the module was not signed by this image's key, or the key is not enrolled; or the first boot of an image with ZFS on a machine that ran one without (`journalctl -u systemd-sysext`: "MokIgnoreDB removed") | rebuild the image; enroll the key; after "MokIgnoreDB removed", reboot once more ([storage](storage.md#build-an-image-with-zfs)) |
 | `zpool import`: "in use from another system" | another machine had the pool, or the root was made anew | [storage](storage.md#nothing-is-opened-by-itself) |
 | a pool: `no storage driver on this node` | a ZFS pool on a node whose image was built without ZFS (no `zfs` and `zpool` tools) | use an image built with `--zfs` ([storage](storage.md#build-an-image-with-zfs)) |
 | a pool: `no such volume group` | `source` names no volume group that the node sees | `vgs`; a disk made elsewhere needs `lvmdevices --adddev` ([storage](storage.md#nothing-is-opened-by-itself)) |

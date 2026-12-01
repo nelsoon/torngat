@@ -55,7 +55,7 @@ QEMU comes from trixie-backports (pinned in `mkosi.sandbox/etc/apt/preferences.d
 
 Needs Debian 13 (or newer) with mkosi 25+, systemd-repart 257+, systemd-ukify, erofs-utils
 (systemd-repart makes the erofs `/usr` and extension with it), sbsigntool, efitools, binutils,
-mtools, fdisk, jq, zstd and root. Build `torngatd` first on
+mtools, fdisk, jq, cpio, zstd and root. Build `torngatd` first on
 Debian 13, so it links against the image's libraries:
 
 ```sh
@@ -83,8 +83,7 @@ The disk image is about 7 GiB with its empty slot (a sparse file: it takes less 
 hash and the platform extension. The kernel inside the UKI is deliberately not signed with it: that
 kernel could be booted with any initrd and command line (`tools/ukify`). `build.sh` checks both.
 `keys/pcr.{key,crt}` (RSA 2048) sign the TPM policy that unlocks the root. The certificate is installed as `/usr/lib/verity.d/torngat.crt`; the host only merges extensions
-signed with it (unsigned or unprotected extensions are refused, see
-`mkosi.extra/usr/lib/systemd/system/systemd-sysext.service.d/`). Keep `image/keys/` out of version
+signed with that certificate itself (see [Extension trust](#extension-trust)). Keep `image/keys/` out of version
 control. `--keys DIR` takes the keys from another directory, with the same file names.
 
 Release and development keys are kept apart:
@@ -278,8 +277,9 @@ torngat-install-extension torngat-platform_<new>.raw
 
 It replaces `/var/lib/extensions/torngat-platform.raw`, re-merges the extensions and restarts
 `torngatd`. Running instances are separate processes and keep running while `torngatd` restarts.
-If the new image does not merge (for example, it is not signed with the image's key), the previous
-extension is put back. Do not copy files into `/var/lib/extensions` by hand: `systemd-sysext`
+An image not signed with this image's certificate is refused before anything changes; if the new
+image does not merge for another reason (another OS version, damaged), the previous extension is
+put back. Do not copy files into `/var/lib/extensions` by hand: `systemd-sysext`
 refuses the whole merge when any one image there is bad, which would leave the node without the
 platform until the file is removed.
 
@@ -346,6 +346,64 @@ left that asks for the recovery key as a normal boot; on a machine without a TPM
 and a failed check that falls back; and, with two disks, that `/efi` is the boot partition booted
 from, and that a copy of the image attached later keeps it from being mounted. About 90 minutes.
 
+## Extension trust
+
+`systemd-sysext` alone merges an extension whose dm-verity root hash is signed by any key the kernel
+trusts, and Debian's kernel trusts every certificate in the firmware's Secure Boot `db` (and any
+certificate one of them issued), and failing that any certificate in `/etc/verity.d` or
+`/run/verity.d`. So before every merge (at boot, on a restart or reload of `systemd-sysext.service`,
+and by `torngat-install-extension`), `/usr/lib/torngat/check-extensions` refuses, and nothing is
+merged, unless each extension is an image as `sysext/build.sh` makes it: one GPT for 512-byte
+sectors as `systemd-repart` writes it (no second header that systemd could take for another sector
+size, no file system at the start, a backup header and entries that say the same as the primary one's, no entry
+but its three partitions), so that the kernel, which makes the partition devices systemd mounts, and
+systemd, which finds the partitions and reads the signature with blkid, see the same three
+partitions; a root, a verity and a signature partition, which `systemd-dissect --validate` sees too
+(it mounts nothing); no file next to it that systemd would take a root hash, its signature or a hash
+tree from (`NAME.roothash`, `.verity`, ...); a root hash signed by a certificate in
+`/usr/lib/verity.d` itself (no chain, nothing else trusted); and data that matches that root hash,
+all of it. Directory extensions are refused. The unit also sets `SYSTEMD_DISSECT_VERITY_SIDECAR=0`,
+so that the merge takes nothing from such files or from extended attributes of the image
+(`user.verity.roothash`, ...); `systemd-sysext` run by hand without it takes both. The signature
+partition must hold exactly the JSON that `systemd-repart` writes now: a `systemd-repart` that writes
+it differently makes every extension refused, so run `test/extensions.sh` when the build tools change. Nothing else merges extensions:
+configuration extensions (`systemd-confext.service`) and `systemd-sysext`'s service socket are masked
+in the image, and in the initrd every `systemd-sysext*` and `systemd-confext*` unit is masked too
+and the two programs are removed (`build.sh` checks both with `tools/check-initrd`, in mkosi's
+initrd, the first archive of the UKI's initrd section; it reads no other, and the later ones are expected to hold only kernel modules and firmware), so extensions
+put next to the UKI on the boot partition (`<uki>.efi.extra.d/*.sysext.raw`, `*.confext.raw`, which
+the boot loader passes on to the initrd) are not merged, before the root is opened or after.
+
+It also sets the EFI variable `MokIgnoreDB`, so that from the next boot on the kernel leaves `db` out
+of its keyrings and refuses such signatures itself. The firmware does not measure it (PCR 7 is
+unchanged). The kernel reads it at its start: on the first boot, and on the boot after someone
+removed it, the kernel still trusts `db`, the check alone decides, and a warning in
+`journalctl -u systemd-sysext` says so; the variable is set again. Without `db` the kernel also
+refuses modules signed with the image key, so an image built with `--zfs` removes the variable and
+the check always decides alone. On a machine that ran an image without ZFS before, the variable is
+still there at the first boot of a `--zfs` image: ZFS does not load on that boot
+(`modprobe zfs`: "Key was rejected by service"; the journal says "MokIgnoreDB removed"), and loads
+after one more reboot. Root can still merge anything by hand, or remove the variable: this keeps
+foreign extensions out of the boot and update paths, not out of root's hands.
+
+`image/test/extensions.sh IMAGE`, same environment as the [Secure Boot test](#secure-boot-test) plus
+`systemd-repart`, `erofs-utils`, `gdisk`, `mtools`, `jq` and `python3` on the test host, tests it, with controls showing that `systemd-sysext` alone would take what is refused. At boot: an
+extension signed by a certificate in `db` (on a boot where the kernel trusts `db`) and one signed by a
+certificate in `/etc/verity.d`; extensions on the boot partition (not merged in the initrd); the
+sealed root unlocking with and without the variable. Through a restart of the unit, which runs the
+same check: a certificate issued by an authority in `db`, one in `/run/verity.d`, a directory, a name
+with a space, a versioned directory, another signer's partitions where the kernel reads them, each of
+the five files next to ours that systemd would take a root hash, its signature or a hash tree from;
+through a reload: the first two. Through `torngat-install-extension`: all of those signers, changed
+data, a changed signature partition, a file system in front of the partitions, a second partition
+table for 4096-byte sectors, a backup GPT that differs from the primary one (behind a damaged primary
+GPT, or an intact one), a hybrid MBR, a primary GPT that only the kernel takes (another signer's
+partitions) with ours in the backup, one more entry that only the kernel takes, the five files next to
+it, a file that is not a regular one or is larger than 1 GiB. A root hash in an extended attribute of
+ours is ignored by the merge, and `/var/lib/extensions.mutable` is not used by it.
+`image/test/zfs-db.sh IMAGE` does the `--zfs` case with an image built with `--zfs`. See
+`docs/SECURITY-NOTES.md` for the limits.
+
 ## Power-loss test
 
 `image/test/power-loss.sh IMAGE [CYCLES]` (default 10) checks that an acknowledged write survives a
@@ -374,8 +432,8 @@ are created noDA; a lockout fails the test.
 ## Not done yet
 
 - Secure Boot key enrollment through a BMC.
-- The image certificate in the kernel's trusted keyring, so the kernel itself, not only
-  `systemd-sysext`, decides which signed extensions are trusted.
+- The image certificate as the kernel's only trust for extensions and modules (our own kernel
+  build): the kernel still trusts Debian's own keys, and with `--zfs` the firmware's `db`.
 - Installing an update of the image into the other `/usr` slot, and its checks: the layout, boot
   counting and the fallback are there, the command that writes the slot and the UKI is not.
 - The boot check does not yet wait for `torngatd` to have registered with its controller.

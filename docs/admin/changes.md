@@ -101,13 +101,49 @@ What this proves: the file is the one listed on the release page, not damaged on
 does not prove: who made it. `SHA256SUMS` comes from the same page as the files, so whoever could
 change a file there could change its checksum too.
 
-The platform extension also carries its own signature: a node merges it only if it was signed with
-the key its image trusts; otherwise `torngat-install-extension` refuses it and keeps the previous
-one. The command-line tool has no such signature.
+The three files also have a build attestation: one statement, signed while the project's release
+workflow built the release, that ties each file's SHA-256 to that workflow, the project's
+repository on GitHub and the version's tag. It is signed with a short-lived certificate issued to
+that one run of the workflow, not with a key someone keeps. Check it with the GitHub command-line
+tool, `gh`, version 2.102.0 or later (`gh --version`; earlier versions check `--signer-workflow`
+less strictly), signed in to GitHub (`gh auth login`), since it fetches the attestations from
+GitHub. For each file, with the release's version in place of `2026.1.0`:
 
-**Not available yet:** checking that a file was built by the project's own release workflow
-(signed build attestations). No release has them yet; this page will say how to check them once
-releases carry them.
+```sh
+gh attestation verify torngat-platform_2026.1.0.raw --repo nelsoon/torngat \
+  --signer-workflow nelsoon/torngat/.github/workflows/release.yml \
+  --source-ref refs/tags/v2026.1.0 --deny-self-hosted-runners
+```
+
+It must succeed (exit status 0). If it fails, do not use the file: either it is not what the
+workflow built for that tag, or the check could not be made (no network, not signed in).
+`--repo` alone would accept an attestation from any workflow of the repository;
+`--signer-workflow` and `--source-ref` hold it to the release workflow and the version's tag.
+
+What this proves: the file is byte for byte one that a run of the project's release workflow, on
+GitHub's own runners, built and attested for that tag. It is not necessarily the one released: a
+build of the same tag that was attested but never published passes too. The next check covers
+that. What it does not prove: that the code is good or free of mistakes, or that the workflow and
+the code it built were not changed by someone able to change the repository; it vouches for where
+the file came from, not for what it does.
+
+Then check each file against the published release, with the same version:
+
+```sh
+gh release verify-asset v2026.1.0 torngat-platform_2026.1.0.raw --repo nelsoon/torngat
+```
+
+It must succeed too. GitHub signs a statement of the release's files when the release is
+published, and the project publishes its releases as immutable: their files cannot be replaced
+afterwards. If this check fails on a file whose attestation passed, do not install the file:
+it is not the one the project released. What this proves: the
+file is the one attached to the published release of that version.
+
+The platform extension also carries its own signature: a node merges it only if it was signed with
+its image's own key, whatever other keys the machine's firmware trusts; otherwise
+`torngat-install-extension` refuses it and keeps the previous one, and a file put in place by hand
+is not merged at boot. The command-line tool has no such signature: its build attestation is what
+ties it to the project.
 
 ## Retire a node
 

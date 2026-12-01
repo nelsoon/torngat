@@ -1,0 +1,21 @@
+[package]
+name = "torngat-boottrust"
+description = "Torngat boot trust: TCG2 event log replay, PCR 7 prediction, EFI signature lists, systemd-tpm2 policy hashes (pure Rust, parsing only)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+base64 = "0.22"
+pem = "4"
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.11"
+thiserror.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true
