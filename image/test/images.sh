@@ -149,7 +149,7 @@ sum=$(sha256sum "$work/up.raw" | cut -d' ' -f1)
 image "$project" up "" "{\"sha256\": \"$sum\"}"
 upload() { # PART FILE
   curl -s -m 60 -X PUT -o /dev/null -w '%{http_code}' --config <(printf 'header = "Authorization: Bearer %s"\n' "$token") \
-    --data-binary "@$2" "http://127.0.0.1:$api_port$project/up/upload/parts/$1"
+    "${api_tls[@]}" --data-binary "@$2" "$api_url$project/up/upload/parts/$1"
 }
 head -c 2000000 "$work/up.raw" >"$work/p1"
 tail -c 1000000 "$work/up.raw" >"$work/p2"

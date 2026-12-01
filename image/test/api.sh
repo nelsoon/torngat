@@ -3,7 +3,8 @@
 # set, and `qemu_args` for more QEMU arguments.
 #
 # The admin token is read from the guest into a shell variable and handed to curl through a pipe,
-# never a file or the command line; it is not printed.
+# never a file or the command line; it is not printed. The API is TLS only: curl checks it as
+# api.torngat (which --resolve sends to the forward) against the cluster's CA, copied from the guest.
 ssh_port=${SSH_PORT:-2222}
 api_port=${API_PORT:-18080}
 here=$(cd "$(dirname "$0")" && pwd)
@@ -11,6 +12,8 @@ here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d "${TMPDIR:-/var/tmp}/torngat-$NAME.XXXXXX")
 boot_pid= fwd_pid= token= ok=0
 qemu_args=()
+api_url=https://api.torngat:$api_port
+api_tls=(--cacert "$work/ca.pem" --resolve "api.torngat:$api_port:127.0.0.1")
 
 ssh_opts=(-i "$SSH_KEY" -p "$ssh_port" -o BatchMode=yes -o ConnectTimeout=3
   -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR)
@@ -35,7 +38,7 @@ api() { # METHOD PATH [JSON]; prints the body, then the status code on its own l
   local m=$1 p=$2
   shift 2
   curl -s -m 10 -X "$m" -w '\n%{http_code}' --config <(printf 'header = "Authorization: Bearer %s"\n' "$token") \
-    ${1:+-H 'Content-Type: application/json' --data "$1"} "http://127.0.0.1:$api_port$p"
+    "${api_tls[@]}" ${1:+-H 'Content-Type: application/json' --data "$1"} "$api_url$p"
 }
 body() { printf '%s' "${1%$'\n'*}"; }
 code() { printf '%s' "${1##*$'\n'}"; }
@@ -86,6 +89,7 @@ boot_node() {
     { tail -n 10 "$work/init.log" >&2; fail "torngatd init"; }
   guest systemctl start torngatd
   token=$(guest cat /var/lib/torngat/admin-token)
+  guest cat /var/lib/torngat/identity/ca.pem >"$work/ca.pem"
   open_forward
   node_active() { [ "$(jq -r .status.phase <<<"$(call GET /v1/platform/nodes/n1)")" = active ]; }
   until_true "node active" 60 node_active

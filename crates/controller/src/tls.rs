@@ -133,6 +133,29 @@ pub fn server_config(
     Ok(config)
 }
 
+/// TLS handshakes in progress on each of the API's listeners: at most 256 at once (more connections
+/// are closed), 10 seconds each, as on the join endpoint, which is also open to anyone.
+pub const API_HANDSHAKES: Handshakes = Handshakes {
+    max: 256,
+    timeout: Duration::from_secs(10),
+};
+
+/// The API's TLS connections on `listener` (HTTP/1.1, no client certificate), presenting `cert`:
+/// the same TLS settings as the controller's other endpoints, and [`API_HANDSHAKES`] for this
+/// listener alone, so that a flood of handshakes on one of the API's listeners (the network one)
+/// cannot hold back the other (the loopback one).
+pub fn api_incoming(
+    listener: TcpListener,
+    cert: Arc<CertSlot>,
+) -> Result<
+    impl tokio_stream::Stream<Item = Result<TlsStream<TcpStream>, std::io::Error>> + Send + 'static,
+    TlsError,
+> {
+    let mut config = server_config(cert, None)?;
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(incoming(listener, config, API_HANDSHAKES))
+}
+
 /// The TLS connections made on `listener`, for `Server::serve_with_incoming`.
 pub fn incoming(
     listener: TcpListener,
@@ -191,6 +214,12 @@ pub fn incoming(
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn the_api_handshake_bounds_are_pinned() {
+        assert_eq!(API_HANDSHAKES.max, 256);
+        assert_eq!(API_HANDSHAKES.timeout, Duration::from_secs(10));
+    }
 
     #[test]
     fn slot_needs_a_matching_key_and_shows_no_key() {
@@ -311,6 +340,36 @@ mod tests {
             .unwrap();
         let _third = handshake(addr, ca_pem).await.unwrap();
         tokio::time::timeout(Duration::from_secs(1), conns.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    /// Each listener has its own handshakes: silent clients that fill one do not hold back the
+    /// other (the API's loopback listener when its network one is flooded).
+    #[tokio::test]
+    async fn each_listener_has_handshakes_of_its_own() {
+        use tokio_stream::StreamExt;
+        let (ca, slot) = ca_and_slot();
+        let limits = Handshakes {
+            max: 1,
+            timeout: Duration::from_secs(5),
+        };
+        let listen = || async {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = l.local_addr().unwrap();
+            let conns = incoming(l, server_config(slot.clone(), None).unwrap(), limits);
+            (addr, Box::pin(conns))
+        };
+        let (flooded, _flooded_conns) = listen().await;
+        let (other, mut other_conns) = listen().await;
+        let _silent = TcpStream::connect(flooded).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut shed = TcpStream::connect(flooded).await.unwrap();
+        assert!(closed(&mut shed, Duration::from_secs(1)).await, "full");
+        let _ok = handshake(other, ca.cert_pem().as_bytes()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), other_conns.next())
             .await
             .unwrap()
             .unwrap()

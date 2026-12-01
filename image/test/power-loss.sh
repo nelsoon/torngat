@@ -127,15 +127,17 @@ boot_vm() {
 }
 
 # curl against the API through the forward. The bearer header goes through a process substitution
-# (a pipe), so the token is neither on a command line nor in a file.
+# (a pipe), so the token is neither on a command line nor in a file. The API is TLS only: curl
+# checks it as api.torngat (which --resolve sends to the forward) against the cluster's CA.
 api() { # METHOD PATH [JSON]; prints the body, then the status code on its own line
   local m=$1 p=$2
   shift 2
   curl -s -m 10 -X "$m" -w '\n%{http_code}' --config <(printf 'header = "Authorization: Bearer %s"\n' "$token") \
-    ${1:+-H 'Content-Type: application/json' --data "$1"} "http://127.0.0.1:$api_port$p"
+    --cacert "$work/ca.pem" --resolve "api.torngat:$api_port:127.0.0.1" \
+    ${1:+-H 'Content-Type: application/json' --data "$1"} "https://api.torngat:$api_port$p"
 }
 
-# (Re)opens the API forward and reads the admin token; waits until the API answers.
+# (Re)opens the API forward and reads the admin token and the CA; waits until the API answers.
 connect_api() {
   [ -n "$fwd_pid" ] && { kill "$fwd_pid" 2>/dev/null; wait "$fwd_pid" 2>/dev/null; } || true
   ssh "${ssh_opts[@]}" -N -L "127.0.0.1:$api_port:127.0.0.1:8080" -o ExitOnForwardFailure=yes root@127.0.0.1 2>>"$work/forward.log" &
@@ -146,6 +148,7 @@ connect_api() {
   for _ in $(seq 120); do
     kill -0 "$fwd_pid" 2>/dev/null || fail "the SSH forward to the API exited (is 127.0.0.1:$api_port free? see $work/forward.log)"
     [ -n "$token" ] || token=$(guest cat /var/lib/torngat/admin-token 2>/dev/null) || token=
+    [ -s "$work/ca.pem" ] || guest cat /var/lib/torngat/identity/ca.pem >"$work/ca.pem" 2>/dev/null || rm -f "$work/ca.pem"
     if [ -n "$token" ]; then
       out=$(api GET /v1/platform/nodes 2>/dev/null) || out=
       [ "${out##*$'\n'}" = 200 ] && { t_api=$(elapsed "$t0"); return 0; }

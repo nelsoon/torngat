@@ -42,10 +42,10 @@ grep -q 'made without a TPM' "$work/out" || { cat "$work/out" >&2; fail "unexpec
 guest torngatd init --name n1 --tpm optional --allow-unsealed-root >"$work/out" 2>&1 || { tail -3 "$work/out" >&2; fail "init"; }
 guest systemctl start torngatd
 for _ in $(seq 30); do
-  # The token stays in the guest.
-  guest 'exec 3<>/dev/tcp/127.0.0.1/8080
-    printf "GET /v1/platform/nodes HTTP/1.0\r\nHost: localhost\r\nAuthorization: Bearer %s\r\n\r\n" "$(cat /var/lib/torngat/admin-token)" >&3
-    cat <&3' >"$work/nodes" 2>/dev/null || true
+  # The token stays in the guest. The API is TLS only, checked as api.torngat against the CA.
+  guest 'printf "GET /v1/platform/nodes HTTP/1.0\r\nHost: api.torngat\r\nAuthorization: Bearer %s\r\n\r\n" "$(cat /var/lib/torngat/admin-token)" |
+    openssl s_client -quiet -connect 127.0.0.1:8080 -servername api.torngat -verify_hostname api.torngat \
+      -verify_return_error -no-CApath -no-CAstore -CAfile /var/lib/torngat/identity/ca.pem 2>/dev/null' >"$work/nodes" 2>/dev/null || true
   grep -q disk-not-protected "$work/nodes" && break
   sleep 1
 done

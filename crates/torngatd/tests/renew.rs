@@ -4,13 +4,14 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use time::OffsetDateTime;
+
+mod common;
 
 fn torngatd(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_torngatd"))
@@ -57,24 +58,23 @@ fn run(data: &Path, ports: &[&str]) -> Running {
     )
 }
 
+/// The API on the controller's loopback listener, verified against the controller's own copy of
+/// the CA (`identity/ca.pem`), as the CLI does there by default.
 struct Api {
     addr: String,
+    ca_pem: Vec<u8>,
     token: String,
 }
 
 impl Api {
     fn send(&self, method: &str, path: &str, body: &str) -> (u16, serde_json::Value) {
-        let mut s = TcpStream::connect(&self.addr).unwrap();
-        write!(
-            s,
+        let request = format!(
             "{method} {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\nAuthorization: Bearer {}\r\n\
              Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
             self.token,
             body.len()
-        )
-        .unwrap();
-        let mut b = Vec::new();
-        s.read_to_end(&mut b).unwrap();
+        );
+        let b = common::exchange(&self.addr, &self.ca_pem, request.as_bytes());
         let head = b.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
         let text = std::str::from_utf8(&b[..head]).unwrap();
         let v = serde_json::from_slice(&b[head + 4..]).unwrap_or(serde_json::Value::Null);
@@ -129,9 +129,24 @@ fn an_expired_node_comes_back_with_torngatd_renew() {
         "none",
         unsealed,
     ]));
-    let _controller = run(&a, &["--api", &api, "--control", &control, "--join", &join]);
+    // The API's network listener cannot be turned off: on a free port, not 8443.
+    let api_tls = free();
+    let _controller = run(
+        &a,
+        &[
+            "--api",
+            &api,
+            "--control",
+            &control,
+            "--join",
+            &join,
+            "--api-tls",
+            &api_tls,
+        ],
+    );
     let api = Api {
         addr: api,
+        ca_pem: std::fs::read(a.join("identity/ca.pem")).unwrap(),
         token: std::fs::read_to_string(a.join("admin-token")).unwrap(),
     };
     let end = Instant::now() + Duration::from_secs(30);

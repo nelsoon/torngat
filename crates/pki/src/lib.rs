@@ -3,6 +3,7 @@
 //! - [`ca::Ca`]: the cluster CA. Self-signed, ECDSA P-256, path length 0, and name-constrained to
 //!   the `torngat` DNS subtree, so even a misissued certificate cannot name anything outside it.
 //! - Controller certificates: `controller.torngat`, server authentication only.
+//! - API certificates: `api.torngat`, server authentication only ([`ServerRole`]).
 //! - Node certificates: exactly `<node>.node.torngat`, client authentication only, issued from a
 //!   CSR whose requested names and extensions are ignored. Only its public key is used.
 //! - [`token`]: single-use join tokens. The cluster stores a SHA-256 of the secret, never the
@@ -23,11 +24,14 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 
-pub use ca::{Ca, Issued, LEAF_LIFETIME, Validity, renew_due};
+pub use ca::{Ca, Issued, LEAF_LIFETIME, ServerRole, Validity, renew_due};
 pub use token::{CaHash, JoinToken, JoinTokenRecord, RenewalToken, RenewalTokenRecord};
 
 /// DNS name the controller's certificate is issued for.
 pub const CONTROLLER_NAME: &str = "controller.torngat";
+/// DNS name the API's certificate is issued for; clients verify it whatever address they connect
+/// to. Node names hold no dot, so no node's name (`<node>.node.torngat`) is this one.
+pub const API_NAME: &str = "api.torngat";
 /// Suffix of node certificate names: `<node>.node.torngat`.
 pub const NODE_SAN_SUFFIX: &str = ".node.torngat";
 /// DNS subtree the CA may issue for.

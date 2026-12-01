@@ -26,8 +26,12 @@ On the controller, as root, while it runs. Use `umask 077`. Copy the file elsewh
 
 ```sh
 curl -fsS --config <(printf 'header = "Authorization: Bearer %s"\n' "$(cat /var/lib/torngat/admin-token)") \
-  -o torngat-backup http://127.0.0.1:8080/v1/platform/backup
+  --cacert /var/lib/torngat/identity/ca.pem --resolve api.torngat:8080:127.0.0.1 \
+  -o torngat-backup https://api.torngat:8080/v1/platform/backup
 ```
+
+The API is served with TLS only, for the name `api.torngat`: `--resolve` sends that name to the controller's
+loopback listener, and `--cacert` checks it against the cluster's CA.
 
 A backup opens only whole and unchanged. Test restoring from time to time, on a machine with no network.
 
@@ -45,7 +49,10 @@ A backup opens only whole and unchanged. Test restoring from time to time, on a 
 
 If it fails halfway, remove what it made in `/var/lib/torngat` before trying again.
 
-The controller keeps its name, and gets a new identity and a new admin token. Other nodes connect again by themselves. A restored controller is a new cluster: its store gets a new cluster identity, which the controller keeps for good. The nodes connect again because the cluster's certificate authority is the backup's.
+The controller keeps its name, and gets a new identity, a new admin token and new certificates for its endpoints and
+its API (the backup holds the cluster's CA, not those keys). Clients keep the same CA file. Other nodes connect again
+by themselves, because the cluster's certificate authority is the backup's. A restored controller is a new cluster:
+its store gets a new cluster identity, which the controller keeps for good.
 
 The cluster is then as it was at the backup:
 

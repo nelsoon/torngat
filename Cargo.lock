@@ -3300,6 +3300,9 @@ dependencies = [
  "axum",
  "futures-util",
  "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.11.1",
@@ -3308,6 +3311,7 @@ dependencies = [
  "thiserror 2.0.21",
  "time",
  "tokio",
+ "tokio-rustls",
  "tokio-util",
  "torngat-api",
  "torngat-apiserver",
@@ -3355,18 +3359,21 @@ dependencies = [
 name = "torngat-cli"
 version = "2026.1.0"
 dependencies = [
- "axum",
  "clap",
  "http",
  "http-body-util",
  "hyper",
  "hyper-util",
+ "rcgen",
+ "rustls",
  "serde_json",
  "tempfile",
  "time",
  "tokio",
+ "tokio-rustls",
  "torngat-api",
  "torngat-apiserver",
+ "torngat-controller",
  "torngat-pki",
  "torngat-store",
 ]
@@ -3501,6 +3508,7 @@ version = "2026.1.0"
 dependencies = [
  "clap",
  "rmp-serde",
+ "rustls",
  "serde",
  "serde_json",
  "tempfile",

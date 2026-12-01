@@ -193,6 +193,8 @@ The owner does this; the workflow is `.github/workflows/release.yml`, its logic 
    - `binaries` builds the `torngat` CLI (static, musl, x86_64) and `torngatd` for the image, from
      `Cargo.lock` as committed, in a Debian 13 container pinned by digest, with packages from the
      Debian snapshot archive at a pinned date (`scripts/release/debian.env`). No cache is used.
+     The C and assembly in the CLI's dependencies (`ring`, the crypto behind its TLS) are compiled
+     with Debian's `musl-gcc` (package `musl-tools`, from the same snapshot).
    - `image` waits for your approval (environment `release`). **Approving it is what releases
      signed bits**: the job signs the host image and the platform extension with the release keys
      (pinned certificates, no `--dev`, no ZFS), and uploads the extension as the run artifact

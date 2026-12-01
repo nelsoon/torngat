@@ -1,6 +1,9 @@
-//! A small HTTP/1.1 client for the API: plain HTTP, to a loopback address only.
+//! A small HTTP/1.1 client for the API, over TLS only, verified against the cluster CA as
+//! `api.torngat` whatever the address: the token is never sent over anything else. The API has no
+//! plain HTTP.
 
-use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use http::header::{AUTHORIZATION, CONTENT_TYPE, HOST};
@@ -8,6 +11,7 @@ use http::{HeaderValue, Method, Request, Uri};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Bytes;
 use hyper_util::rt::TokioIo;
+use rustls::pki_types::{CertificateDer, ServerName};
 use serde_json::Value;
 use tokio::net::TcpStream;
 
@@ -45,16 +49,18 @@ pub struct Client {
     port: u16,
     authority: String,
     auth: HeaderValue,
+    /// TLS that trusts only the cluster CA, and the file it is from.
+    tls: Arc<rustls::ClientConfig>,
+    ca_file: PathBuf,
 }
 
-/// The host and port of an API URL, if it is `http://` to a loopback address: the token goes in
-/// clear, so it must not leave the machine. Reach a remote controller through an SSH tunnel.
+/// The host and port of an API URL: `https://` to any host.
 pub fn parse_api_url(url: &str) -> Result<(String, u16), String> {
     let uri: Uri = url
         .parse()
         .map_err(|_| "the API URL is not valid".to_string())?;
-    if uri.scheme_str() != Some("http") {
-        return Err("the API URL must start with http:// (the token is sent in clear: use an SSH tunnel to a loopback address)".into());
+    if uri.scheme_str() != Some("https") {
+        return Err("the API URL must start with https:// (the API has no plain HTTP)".into());
     }
     if uri.authority().is_some_and(|a| a.as_str().contains('@')) {
         return Err("the API URL must not hold a user name".into());
@@ -64,14 +70,7 @@ pub fn parse_api_url(url: &str) -> Result<(String, u16), String> {
     }
     let host = uri.host().ok_or("the API URL has no host")?;
     let bare = host.trim_start_matches('[').trim_end_matches(']');
-    let loopback = bare.eq_ignore_ascii_case("localhost")
-        || bare.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
-    if !loopback {
-        return Err(format!(
-            "refusing {bare}: the API URL must be a loopback address (127.0.0.0/8, ::1, localhost), since the token is sent in clear; use an SSH tunnel"
-        ));
-    }
-    Ok((bare.to_string(), uri.port_u16().unwrap_or(80)))
+    Ok((bare.to_string(), uri.port_u16().unwrap_or(443)))
 }
 
 /// Trims a token read from a file and checks that it can be a header value.
@@ -86,9 +85,63 @@ pub fn parse_token(text: &str) -> Result<HeaderValue, String> {
     Ok(v)
 }
 
+/// Where the node keeps its copy of the cluster CA: the default of `--ca-file`.
+pub const DEFAULT_CA_FILE: &str = "/var/lib/torngat/identity/ca.pem";
+
+/// The message for a CA file that cannot be read.
+fn read_error(ca_file: &Path, e: &std::io::Error) -> String {
+    let hint = if e.kind() == std::io::ErrorKind::PermissionDenied
+        && ca_file == Path::new(DEFAULT_CA_FILE)
+    {
+        "this file is readable by root only on a node: run as root there, or give a copy with --ca-file"
+    } else {
+        "the cluster CA: give it with --ca-file or TORNGAT_CA_FILE"
+    };
+    format!(
+        "cannot read the CA file {}: {e} ({hint})",
+        ca_file.display()
+    )
+}
+
+/// TLS that trusts only the CA certificate in `ca_file` (exactly one PEM certificate, nothing
+/// else in it: the operator checks the fingerprint of one certificate, so a second one added to
+/// the file would be trusted unchecked) and takes only a server certificate for the API's name
+/// ([`torngat_pki::API_NAME`]) with server authentication: never a node's or the controller's.
+pub fn tls_config(ca_file: &Path) -> Result<rustls::ClientConfig, String> {
+    let pem = std::fs::read(ca_file).map_err(|e| read_error(ca_file, &e))?;
+    let bad = || {
+        format!(
+            "{}: expected the cluster CA certificate (PEM)",
+            ca_file.display()
+        )
+    };
+    let certs = torngat_pki::pem_certs(&pem).map_err(|_| bad())?;
+    let [ca] = <[Vec<u8>; 1]>::try_from(certs).map_err(|certs| {
+        format!(
+            "{}: holds {} certificates; it must hold only the cluster CA's",
+            ca_file.display(),
+            certs.len()
+        )
+    })?;
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(CertificateDer::from(ca)).map_err(|_| bad())?;
+    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|e| format!("TLS: {e}"))?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(config)
+}
+
 impl Client {
-    pub fn new(api: &str, token_file: &std::path::Path) -> Result<Self, String> {
+    /// For the API at `api`, verified against the CA in `ca_file`.
+    pub fn new(api: &str, token_file: &Path, ca_file: &Path) -> Result<Self, String> {
         let (host, port) = parse_api_url(api)?;
+        // Before the token is read: no token without a way to send it safely.
+        let tls = Arc::new(tls_config(ca_file)?);
         let text = std::fs::read_to_string(token_file).map_err(|e| {
             format!(
                 "cannot read the token file {}: {e} (it is readable by root only by default)",
@@ -105,6 +158,8 @@ impl Client {
             port,
             authority,
             auth: parse_token(&text)?,
+            tls,
+            ca_file: ca_file.to_path_buf(),
         })
     }
 
@@ -140,10 +195,23 @@ impl Client {
             .body(Full::new(Bytes::from(body.unwrap_or_default())))
             .map_err(|e| local(format!("bad request: {e}")))?;
 
-        let stream = TcpStream::connect((self.host.as_str(), self.port))
+        let tcp = TcpStream::connect((self.host.as_str(), self.port))
             .await
             .map_err(|e| local(format!("cannot connect to {}: {e}", self.authority)))?;
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        let name =
+            ServerName::try_from(torngat_pki::API_NAME).map_err(|e| local(format!("TLS: {e}")))?;
+        let tls = tokio_rustls::TlsConnector::from(self.tls.clone())
+            .connect(name, tcp)
+            .await
+            .map_err(|e| {
+                local(format!(
+                    "TLS with {} failed, verified as {} against the CA in {} (the token was not sent): {e}",
+                    self.authority,
+                    torngat_pki::API_NAME,
+                    self.ca_file.display()
+                ))
+            })?;
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
             .await
             .map_err(|e| local(format!("cannot talk to {}: {e}", self.authority)))?;
         tokio::spawn(conn);
@@ -188,13 +256,72 @@ pub fn error_text(http_status: u16, body: &[u8]) -> String {
 mod tests {
     use super::*;
 
+    /// A default CA file that is denied to the caller says that it is root's, and what to do.
     #[test]
-    fn loopback_urls_are_accepted() {
+    fn a_denied_default_ca_file_says_it_is_for_root() {
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let e = read_error(Path::new(DEFAULT_CA_FILE), &denied);
+        assert!(e.contains(DEFAULT_CA_FILE), "{e}");
+        assert!(e.contains("readable by root only"), "{e}");
+        assert!(e.contains("--ca-file"), "{e}");
+        // Any other file, or any other failure, gets the general advice.
+        let e = read_error(Path::new("/elsewhere/ca.pem"), &denied);
+        assert!(
+            !e.contains("root only") && e.contains("TORNGAT_CA_FILE"),
+            "{e}"
+        );
+        let e = read_error(
+            Path::new(DEFAULT_CA_FILE),
+            &std::io::Error::from(std::io::ErrorKind::NotFound),
+        );
+        assert!(
+            !e.contains("root only") && e.contains("TORNGAT_CA_FILE"),
+            "{e}"
+        );
+    }
+
+    /// A real file that cannot be read gives the error through `tls_config`.
+    #[test]
+    fn an_unreadable_ca_file_is_an_error_naming_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("ca.pem");
+        std::fs::write(&f, "x").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root reads any file, so there is nothing to refuse as uid 0.
+        if std::fs::read(&f).is_ok() {
+            return;
+        }
+        let e = tls_config(&f).unwrap_err();
+        assert!(e.contains("ca.pem") && e.contains("TORNGAT_CA_FILE"), "{e}");
+    }
+
+    /// There is no plain HTTP, also to a loopback address (which it once had): only `https://`.
+    #[test]
+    fn plain_http_is_refused_also_to_loopback() {
         for (u, h, p) in [
-            ("http://127.0.0.1:8080", "127.0.0.1", 8080),
-            ("http://127.1.2.3", "127.1.2.3", 80),
-            ("http://localhost:9000/", "localhost", 9000),
-            ("http://[::1]:8080", "::1", 8080),
+            ("127.0.0.1:8080", "127.0.0.1", 8080),
+            ("127.1.2.3", "127.1.2.3", 443),
+            ("localhost:9000/", "localhost", 9000),
+            ("[::1]:8080", "::1", 8080),
+        ] {
+            let e = parse_api_url(&format!("http://{u}")).unwrap_err();
+            assert!(e.contains("https://"), "{u}: {e}");
+            assert_eq!(
+                parse_api_url(&format!("https://{u}")),
+                Ok((h.to_string(), p)),
+                "{u}"
+            );
+        }
+    }
+
+    #[test]
+    fn https_urls_to_any_host_are_accepted() {
+        for (u, h, p) in [
+            ("https://10.0.0.1:8443", "10.0.0.1", 8443),
+            ("https://ctl.example", "ctl.example", 443),
+            ("https://[fd00::1]:8443/", "fd00::1", 8443),
+            ("https://127.0.0.1:8443", "127.0.0.1", 8443),
         ] {
             assert_eq!(parse_api_url(u), Ok((h.to_string(), p)), "{u}");
         }
@@ -203,7 +330,9 @@ mod tests {
     #[test]
     fn other_urls_are_refused() {
         for u in [
-            "https://127.0.0.1:8080",
+            "https://user@10.0.0.1",
+            "https://10.0.0.1/v1",
+            "https://127.0.0.1:8080?x=1",
             "http://10.0.0.1:8080",
             "http://example.com",
             "http://127.0.0.1.example.com",

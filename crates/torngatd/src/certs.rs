@@ -1,9 +1,11 @@
 //! The controller's own certificates, which it signs itself (it holds the CA).
 //!
-//! - Its server certificate (`pki/controller.pem`, for `pki/controller.key`): renewed for the same
-//!   key once two thirds of its lifetime have passed (or once expired), when `run` starts and then
-//!   every [`CHECK_EVERY`] ([`Renewer`]). The endpoints present the new one from their next
-//!   handshake on. At start, a failed renewal is fatal only once the certificate has expired.
+//! - Its server certificates ([`ServerCert`]): the control and join endpoints' (`pki/controller.pem`,
+//!   for `pki/controller.key`) and the API's, which both of the API's listeners present
+//!   (`pki/api.pem`, for `pki/api.key`). Each is renewed for the same key once two thirds of its lifetime have passed
+//!   (or once expired), when `run` starts and then every [`CHECK_EVERY`] ([`Renewer`]). The
+//!   endpoints present the new one from their next handshake on. At start, a failed renewal is
+//!   fatal only once the certificate has expired.
 //! - Its node's certificate (`identity/node.pem`): its agent renews it over its connection like
 //!   any node's (`RenewCertificate`). Here too, for the key the node is enrolled with, when it is
 //!   due or has expired, at start and at each check: an expired certificate cannot ask over the
@@ -15,7 +17,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use time::OffsetDateTime;
-use torngat_pki::{Ca, LEAF_LIFETIME, Validity, renew_due};
+use torngat_controller::CertSlot;
+use torngat_pki::{Ca, LEAF_LIFETIME, ServerRole, Validity, renew_due};
 use zeroize::Zeroizing;
 
 use crate::{Res, replace_private};
@@ -35,76 +38,167 @@ fn validity(chain_pem: &[u8]) -> Res<Validity> {
     Ok(Validity::of(&leaf(chain_pem)?)?)
 }
 
-/// The controller's server certificate chain (PEM) as its endpoints present it, and its key (PEM).
-pub(crate) struct ControllerCert {
+/// The files of a server certificate in `pki/`: the chain, then the key.
+fn files(role: ServerRole) -> (&'static str, &'static str) {
+    match role {
+        ServerRole::Controller => ("controller.pem", "controller.key"),
+        ServerRole::Api => ("api.pem", "api.key"),
+    }
+}
+
+/// Makes a server certificate for `role` with a new key, and writes both into `pki` (0600; never
+/// over an existing file): by `init`, `restore`, and `run` for a missing API pair.
+pub(crate) fn issue(pki: &Path, ca: &Ca, role: ServerRole) -> Res<()> {
+    let issued = ca.issue_server(role)?;
+    let (chain, key) = files(role);
+    crate::write_private(&pki.join(chain), issued.chain_pem.as_bytes())?;
+    crate::write_private(
+        &pki.join(key),
+        issued.key_pem.as_deref().unwrap_or_default().as_bytes(),
+    )
+}
+
+/// One of the controller's server certificate chains (PEM) as its endpoints present it, and its key
+/// (PEM).
+pub(crate) struct ServerCert {
+    pub role: ServerRole,
     pub chain_pem: Vec<u8>,
     pub key_pem: Zeroizing<String>,
 }
 
-impl ControllerCert {
+impl ServerCert {
     /// Reads it from `pki` and renews it first if it is due. A renewal that fails leaves the
     /// current certificate in use while it is valid (with a warning), and fails once it expired.
-    pub fn load(pki: &Path, ca: &Ca, now: OffsetDateTime) -> Res<Self> {
+    /// A missing or unreadable file is an error that names it.
+    pub fn load(pki: &Path, role: ServerRole, ca: &Ca, now: OffsetDateTime) -> Res<Self> {
         let read = |n: &str| {
             std::fs::read(pki.join(n)).map_err(|e| format!("{}: {e}", pki.join(n).display()))
         };
+        let (chain, key) = files(role);
         let mut cert = Self {
-            chain_pem: read("controller.pem")?,
-            key_pem: Zeroizing::new(String::from_utf8(read("controller.key")?)?),
+            role,
+            chain_pem: read(chain)?,
+            key_pem: Zeroizing::new(
+                String::from_utf8(read(key)?)
+                    .map_err(|_| format!("{}: not a PEM key", pki.join(key).display()))?,
+            ),
         };
-        let current = validity(&cert.chain_pem)?;
+        let current =
+            validity(&cert.chain_pem).map_err(|e| format!("{}: {e}", pki.join(chain).display()))?;
         if renew_due(&current, now) {
             match cert.renewed(pki, ca, now) {
                 Ok(chain) => cert.chain_pem = chain,
                 Err(e) if current.contains(now) => {
                     tracing::warn!(error = %e, not_after = %current.not_after,
-                        "cannot renew the controller certificate: the current one stays in use");
+                        "cannot renew the {} certificate: the current one stays in use", label(role));
                 }
-                Err(e) => return Err(format!("the controller certificate expired: {e}").into()),
+                Err(e) => {
+                    return Err(format!("the {} certificate expired: {e}", label(role)).into());
+                }
             }
         }
         Ok(cert)
     }
 
+    /// [`ServerCert::load`], after making the pair with the CA as `init` does if both files are
+    /// absent (a controller set up before the API had TLS). One without the other is an error
+    /// that names both.
+    pub fn load_or_issue(pki: &Path, role: ServerRole, ca: &Ca, now: OffsetDateTime) -> Res<Self> {
+        let (chain, key) = files(role);
+        let there = |n: &str| {
+            pki.join(n)
+                .try_exists()
+                .map_err(|e| format!("{}: {e}", pki.join(n).display()))
+        };
+        match (there(chain)?, there(key)?) {
+            (true, true) => {}
+            (false, false) => {
+                issue(pki, ca, role)?;
+                tracing::info!(
+                    name = role.dns_name(),
+                    "no {} certificate: made one with the cluster CA",
+                    label(role)
+                );
+            }
+            (has_chain, _) => {
+                let (present, missing) = if has_chain {
+                    (chain, key)
+                } else {
+                    (key, chain)
+                };
+                return Err(format!(
+                    "pki/{present} is there without pki/{missing}: remove pki/{present} for a new pair to be made at start"
+                )
+                .into());
+            }
+        }
+        Self::load(pki, role, ca, now)
+    }
+
+    /// A slot presenting it. Refused if the key is not the certificate's.
+    pub fn slot(&self) -> Res<Arc<CertSlot>> {
+        let slot = CertSlot::from_pem(&self.chain_pem, self.key_pem.as_bytes()).map_err(|e| {
+            let (chain, key) = files(self.role);
+            format!("pki/{chain}, pki/{key}: {e}")
+        })?;
+        Ok(Arc::new(slot))
+    }
+
     /// A new certificate for the same key from `now`, written to `pki`.
     fn renewed(&self, pki: &Path, ca: &Ca, now: OffsetDateTime) -> Res<Vec<u8>> {
-        let issued =
-            ca.reissue_controller(&self.key_pem, Validity::starting(now, LEAF_LIFETIME))?;
-        replace_private(&pki.join("controller.pem"), issued.chain_pem.as_bytes())?;
-        tracing::info!(not_after = %issued.not_after, "controller certificate renewed");
+        let issued = ca.reissue_server(
+            self.role,
+            &self.key_pem,
+            Validity::starting(now, LEAF_LIFETIME),
+        )?;
+        replace_private(&pki.join(files(self.role).0), issued.chain_pem.as_bytes())?;
+        tracing::info!(not_after = %issued.not_after, "{} certificate renewed", label(self.role));
         Ok(issued.chain_pem.into_bytes())
+    }
+
+    /// Renews it if it is due at `now`, and hands it to `present`. It counts as current only once
+    /// `present` took it: a failure is tried again at the next check. Whether it renewed it.
+    pub fn renew(
+        &mut self,
+        pki: &Path,
+        ca: &Ca,
+        now: OffsetDateTime,
+        present: impl FnOnce(&[u8], &[u8]) -> Res<()>,
+    ) -> Res<bool> {
+        if !renew_due(&validity(&self.chain_pem)?, now) {
+            return Ok(false);
+        }
+        let chain = self.renewed(pki, ca, now)?;
+        present(&chain, self.key_pem.as_bytes())?;
+        self.chain_pem = chain;
+        Ok(true)
     }
 }
 
-/// Keeps the controller's certificate and its node's renewed.
+/// How the logs name a server certificate.
+fn label(role: ServerRole) -> &'static str {
+    match role {
+        ServerRole::Controller => "controller",
+        ServerRole::Api => "API",
+    }
+}
+
+/// Keeps the controller's certificates and its node's renewed.
 pub(crate) struct Renewer {
     pub pki: PathBuf,
     pub ident: PathBuf,
     pub ca: Arc<Ca>,
-    pub cert: ControllerCert,
+    /// The control and join endpoints', and the slot they present it from.
+    pub cert: ServerCert,
+    pub slot: Arc<CertSlot>,
+    /// The API's, and the slot both of its listeners present it from.
+    pub api: (ServerCert, Arc<CertSlot>),
     pub store: torngat_store::Store,
     pub node: torngat_api::Name,
     pub key: torngat_agent::NodeKey,
 }
 
 impl Renewer {
-    /// Renews the server certificate if it is due at `now`, and hands it to `present`. It counts
-    /// as current only once `present` took it: a failure is tried again at the next check.
-    /// Whether it renewed it.
-    pub fn controller(
-        &mut self,
-        now: OffsetDateTime,
-        present: impl FnOnce(&[u8], &[u8]) -> Res<()>,
-    ) -> Res<bool> {
-        if !renew_due(&validity(&self.cert.chain_pem)?, now) {
-            return Ok(false);
-        }
-        let chain = self.cert.renewed(&self.pki, &self.ca, now)?;
-        present(&chain, self.cert.key_pem.as_bytes())?;
-        self.cert.chain_pem = chain;
-        Ok(true)
-    }
-
     /// Re-signs this node's certificate (`node.pem`) if it is due at `now` (or expired), for the
     /// key it is enrolled with. Whether it did.
     pub async fn node(&self, now: OffsetDateTime) -> Res<bool> {
@@ -134,22 +228,27 @@ impl Renewer {
         Ok(written)
     }
 
-    /// Both at `now`; failures are logged, and tried again at the next check.
-    pub async fn check(&mut self, now: OffsetDateTime, slot: &torngat_controller::CertSlot) {
-        let present = |chain: &[u8], key: &[u8]| Ok(slot.replace(chain, key)?);
-        if let Err(e) = self.controller(now, present) {
-            tracing::warn!(error = %e, "cannot renew the controller certificate");
-        }
+    /// All of them at `now`; failures are logged, and tried again at the next check.
+    pub async fn check(&mut self, now: OffsetDateTime) {
+        let renew = |cert: &mut ServerCert, slot: &CertSlot| {
+            let present = |chain: &[u8], key: &[u8]| Ok(slot.replace(chain, key)?);
+            if let Err(e) = cert.renew(&self.pki, &self.ca, now, present) {
+                tracing::warn!(error = %e, "cannot renew the {} certificate", label(cert.role));
+            }
+        };
+        renew(&mut self.cert, &self.slot);
+        let (cert, slot) = &mut self.api;
+        renew(cert, slot);
         if let Err(e) = self.node(now).await {
             tracing::warn!(node = %self.node, error = %e, "cannot renew the node certificate");
         }
     }
 
     /// Checks every [`CHECK_EVERY`], forever.
-    pub async fn run(mut self, slot: Arc<torngat_controller::CertSlot>) {
+    pub async fn run(mut self) {
         loop {
             tokio::time::sleep(CHECK_EVERY).await;
-            self.check(OffsetDateTime::now_utc(), &slot).await;
+            self.check(OffsetDateTime::now_utc()).await;
         }
     }
 }
@@ -161,12 +260,21 @@ mod tests {
     use torngat_api::Name;
 
     fn write(pki: &Path, ca: &Ca, v: Validity) -> String {
-        let first = ca.issue_controller().unwrap();
+        write_server(pki, ca, ServerRole::Controller, v)
+    }
+
+    fn write_server(pki: &Path, ca: &Ca, role: ServerRole, v: Validity) -> String {
+        let first = ca.issue_server(role).unwrap();
         let key = first.key_pem.unwrap();
-        let issued = ca.reissue_controller(&key, v).unwrap();
-        std::fs::write(pki.join("controller.pem"), &issued.chain_pem).unwrap();
-        std::fs::write(pki.join("controller.key"), &key).unwrap();
+        let issued = ca.reissue_server(role, &key, v).unwrap();
+        let (chain, key_file) = files(role);
+        std::fs::write(pki.join(chain), &issued.chain_pem).unwrap();
+        std::fs::write(pki.join(key_file), &key).unwrap();
         torngat_pki::spki_sha256(&issued.cert_der).unwrap()
+    }
+
+    fn load(pki: &Path, ca: &Ca, now: OffsetDateTime) -> Res<ServerCert> {
+        ServerCert::load(pki, ServerRole::Controller, ca, now)
     }
 
     /// Makes writing `controller.pem` fail (its temp file cannot be made).
@@ -202,7 +310,7 @@ mod tests {
         let ca = Ca::generate().unwrap();
         let now = now();
         let spki = write(dir.path(), &ca, expired(now));
-        let cert = ControllerCert::load(dir.path(), &ca, now).unwrap();
+        let cert = load(dir.path(), &ca, now).unwrap();
         let l = leaf(&cert.chain_pem).unwrap();
         assert!(Validity::of(&l).unwrap().contains(now));
         assert_eq!(torngat_pki::spki_sha256(&l).unwrap(), spki, "same key");
@@ -221,13 +329,13 @@ mod tests {
         write(dir.path(), &ca, late(now));
         let before = std::fs::read(dir.path().join("controller.pem")).unwrap();
         block_writes(dir.path());
-        let cert = ControllerCert::load(dir.path(), &ca, now).unwrap();
+        let cert = load(dir.path(), &ca, now).unwrap();
         assert_eq!(cert.chain_pem, before);
         // Expired: refused.
         let dir = tempfile::tempdir().unwrap();
         write(dir.path(), &ca, expired(now));
         block_writes(dir.path());
-        assert!(ControllerCert::load(dir.path(), &ca, now).is_err());
+        assert!(load(dir.path(), &ca, now).is_err());
     }
 
     async fn renewer(dir: &Path, ca: Arc<Ca>, controller: Validity, node: Validity) -> Renewer {
@@ -246,8 +354,14 @@ mod tests {
             .await
             .unwrap();
         std::fs::write(ident.join("node.pem"), &issued.chain_pem).unwrap();
+        let cert = load(&pki, &ca, controller.not_before).unwrap();
+        write_server(&pki, &ca, ServerRole::Api, controller);
+        let api = ServerCert::load(&pki, ServerRole::Api, &ca, controller.not_before).unwrap();
+        let api_slot = api.slot().unwrap();
         Renewer {
-            cert: ControllerCert::load(&pki, &ca, controller.not_before).unwrap(),
+            slot: cert.slot().unwrap(),
+            cert,
+            api: (api, api_slot),
             pki,
             ident,
             ca,
@@ -255,6 +369,14 @@ mod tests {
             node: name,
             key: torngat_agent::NodeKey::File(key.serialize_pem().into_bytes()),
         }
+    }
+
+    fn renew_controller(
+        r: &mut Renewer,
+        now: OffsetDateTime,
+        present: impl FnOnce(&[u8], &[u8]) -> Res<()>,
+    ) -> Res<bool> {
+        r.cert.renew(&r.pki, &r.ca, now, present)
     }
 
     #[tokio::test]
@@ -266,25 +388,25 @@ mod tests {
         let mut r = renewer(dir.path(), ca, v, v).await;
         let before = r.cert.chain_pem.clone();
         let ok = |_: &[u8], _: &[u8]| Ok(());
-        assert!(!r.controller(start + LEAF_LIFETIME / 2, ok).unwrap());
+        assert!(!renew_controller(&mut r, start + LEAF_LIFETIME / 2, ok).unwrap());
         assert_eq!(r.cert.chain_pem, before, "not due");
         let due = start + LEAF_LIFETIME * 2 / 3;
         // Presenting it fails: not taken as current, so tried again.
         let refused = |_: &[u8], _: &[u8]| Err("refused".into());
-        assert!(r.controller(due, refused).is_err());
+        assert!(renew_controller(&mut r, due, refused).is_err());
         assert_eq!(r.cert.chain_pem, before);
         let presented = std::cell::RefCell::new(Vec::new());
         let take = |c: &[u8], _: &[u8]| {
             presented.replace(c.to_vec());
             Ok(())
         };
-        assert!(r.controller(due, take).unwrap());
+        assert!(renew_controller(&mut r, due, take).unwrap());
         assert_eq!(*presented.borrow(), r.cert.chain_pem);
         assert_eq!(
             validity(&r.cert.chain_pem).unwrap(),
             Validity::starting(due, LEAF_LIFETIME)
         );
-        assert!(!r.controller(due, ok).unwrap(), "once");
+        assert!(!renew_controller(&mut r, due, ok).unwrap(), "once");
         r.store.shutdown().await.unwrap();
     }
 
@@ -319,30 +441,119 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn each_check_renews_both_and_retries_a_failed_node_re_sign() {
+    async fn each_check_renews_all_and_retries_a_failed_node_re_sign() {
         let dir = tempfile::tempdir().unwrap();
         let ca = Arc::new(Ca::generate().unwrap());
         let now = now();
-        let mut r = renewer(dir.path(), ca, late(now), expired(now)).await;
-        let slot =
-            torngat_controller::CertSlot::from_pem(&r.cert.chain_pem, r.cert.key_pem.as_bytes())
-                .unwrap();
+        let mut r = renewer(dir.path(), ca.clone(), late(now), expired(now)).await;
+        // The API's, as `run` loads it.
+        let api_spki = write_server(&r.pki, &ca, ServerRole::Api, late(now));
+        let api = ServerCert::load(&r.pki, ServerRole::Api, &ca, now - DAY * 2).unwrap();
+        let api_slot = api.slot().unwrap();
+        r.api = (api, api_slot.clone());
+        let slot = r.slot.clone();
         // The node's certificate cannot be written this time (as after a failure at start).
         let node_pem = r.ident.join("node.pem");
         let blocked = r.ident.join("node.pem.tmp");
         std::fs::create_dir(&blocked).unwrap();
-        r.check(now, &slot).await;
+        r.check(now).await;
         assert!(
             slot.validity().contains(now + DAY * 2),
             "controller renewed"
+        );
+        assert!(api_slot.validity().contains(now + DAY * 2), "API renewed");
+        // For its own key, under its own name, written where `run` reads it.
+        let api_leaf = leaf(&std::fs::read(r.pki.join("api.pem")).unwrap()).unwrap();
+        assert_eq!(Validity::of(&api_leaf).unwrap(), api_slot.validity());
+        assert_eq!(torngat_pki::spki_sha256(&api_leaf).unwrap(), api_spki);
+        assert_eq!(
+            torngat_pki::subject(&api_leaf).unwrap(),
+            torngat_pki::subject(&ca.issue_server(ServerRole::Api).unwrap().cert_der).unwrap()
         );
         let held = leaf(&std::fs::read(&node_pem).unwrap()).unwrap();
         assert!(!Validity::of(&held).unwrap().contains(now), "not yet");
         // The next check tries again, without a restart.
         std::fs::remove_dir(&blocked).unwrap();
-        r.check(now, &slot).await;
+        r.check(now).await;
         let held = leaf(&std::fs::read(&node_pem).unwrap()).unwrap();
         assert!(Validity::of(&held).unwrap().contains(now), "node re-signed");
         r.store.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn a_missing_api_pair_is_made_at_start_as_init_makes_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let ca = Ca::generate().unwrap();
+        let now = now();
+        let made = ServerCert::load_or_issue(dir.path(), ServerRole::Api, &ca, now).unwrap();
+        let slot = made.slot().unwrap();
+        assert!(slot.validity().contains(now));
+        let leaf_der = leaf(&made.chain_pem).unwrap();
+        // What `init` writes (`issue`, the same function): an `issue_server(Api)` certificate.
+        let reference = ca.issue_server(ServerRole::Api).unwrap().cert_der;
+        assert_eq!(
+            torngat_pki::subject(&leaf_der).unwrap(),
+            torngat_pki::subject(&reference).unwrap()
+        );
+        assert!(torngat_pki::issued_by(&leaf_der, ca.cert_der()));
+        for f in ["api.pem", "api.key"] {
+            let mode = std::fs::metadata(dir.path().join(f))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "{f}");
+        }
+        // Next start: the same pair, not a new one.
+        let again = ServerCert::load_or_issue(dir.path(), ServerRole::Api, &ca, now).unwrap();
+        assert_eq!(again.chain_pem, made.chain_pem);
+    }
+
+    #[test]
+    fn half_an_api_pair_is_refused() {
+        let ca = Ca::generate().unwrap();
+        let now = now();
+        for keep in ["api.pem", "api.key"] {
+            let dir = tempfile::tempdir().unwrap();
+            write_server(dir.path(), &ca, ServerRole::Api, late(now));
+            let gone = if keep == "api.pem" {
+                "api.key"
+            } else {
+                "api.pem"
+            };
+            std::fs::remove_file(dir.path().join(gone)).unwrap();
+            let e = ServerCert::load_or_issue(dir.path(), ServerRole::Api, &ca, now)
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(e.contains(keep) && e.contains(gone), "{e}");
+            assert!(!dir.path().join(gone).exists(), "nothing made");
+        }
+    }
+
+    #[test]
+    fn a_missing_or_bad_api_certificate_is_an_error_that_names_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca = Ca::generate().unwrap();
+        let now = now();
+        let e = ServerCert::load(dir.path(), ServerRole::Api, &ca, now)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(e.contains("api.pem"), "{e}");
+        std::fs::write(dir.path().join("api.pem"), "junk").unwrap();
+        std::fs::write(dir.path().join("api.key"), "junk").unwrap();
+        let e = ServerCert::load(dir.path(), ServerRole::Api, &ca, now)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(e.contains("api.pem"), "{e}");
+        // A key that is not the certificate's.
+        write_server(dir.path(), &ca, ServerRole::Api, late(now));
+        let other = ca.issue_server(ServerRole::Api).unwrap().key_pem.unwrap();
+        std::fs::write(dir.path().join("api.key"), other).unwrap();
+        let cert = ServerCert::load(dir.path(), ServerRole::Api, &ca, now - DAY * 2).unwrap();
+        let e = cert.slot().err().unwrap().to_string();
+        assert!(e.contains("api.pem") && !e.contains("PRIVATE"), "{e}");
     }
 }

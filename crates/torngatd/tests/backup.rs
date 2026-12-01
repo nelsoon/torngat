@@ -2,11 +2,13 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::io::{Read, Write};
+use std::io::Write;
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
+
+mod common;
 
 fn torngatd(args: &[&str], data: &Path, input: &str) -> Output {
     let mut c = Command::new(env!("CARGO_BIN_EXE_torngatd"))
@@ -43,7 +45,9 @@ fn code(out: &str) -> String {
 
 struct Running {
     child: Child,
+    /// The API's loopback listener, and the CA it is verified against (the node's copy).
     api: String,
+    ca_pem: Vec<u8>,
     token: String,
 }
 
@@ -59,9 +63,11 @@ fn run(data: &Path) -> Running {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         l.local_addr().unwrap().to_string()
     };
-    let (api, control, join) = (free(), free(), free());
+    // The API's network listener cannot be turned off: on a free port, not 8443.
+    let (api, control, join, api_tls) = (free(), free(), free(), free());
     let child = Command::new(env!("CARGO_BIN_EXE_torngatd"))
         .args(["run", "--api", &api, "--control", &control, "--join", &join])
+        .args(["--api-tls", &api_tls])
         .arg("--data")
         .arg(data)
         .stderr(Stdio::null())
@@ -70,6 +76,7 @@ fn run(data: &Path) -> Running {
     let r = Running {
         child,
         api,
+        ca_pem: std::fs::read(data.join("identity/ca.pem")).unwrap(),
         token: std::fs::read_to_string(data.join("admin-token")).unwrap(),
     };
     let end = Instant::now() + Duration::from_secs(30);
@@ -82,16 +89,12 @@ fn run(data: &Path) -> Running {
 
 impl Running {
     fn send(&self, token: &str, method: &str, path: &str, body: &str) -> (u16, Vec<u8>) {
-        let mut s = TcpStream::connect(&self.api).unwrap();
-        write!(
-            s,
+        let request = format!(
             "{method} {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\nAuthorization: Bearer {token}\r\n\
              Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
-        )
-        .unwrap();
-        let mut b = Vec::new();
-        s.read_to_end(&mut b).unwrap();
+        );
+        let b = common::exchange(&self.api, &self.ca_pem, request.as_bytes());
         let head = b.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
         let text = std::str::from_utf8(&b[..head]).unwrap();
         (text[9..12].parse().unwrap(), b[head + 4..].to_vec())
@@ -226,6 +229,14 @@ fn backup_and_restore() {
     let same = |f: &str| std::fs::read(a.join(f)).unwrap() == std::fs::read(b.join(f)).unwrap();
     assert!(same("pki/ca.pem") && same("pki/ca.key"));
     assert!(!same("identity/node.key") && !same("admin-token"));
+    // The API's key is not in the backup: the restored controller has a new one, and a
+    // certificate for it from the same CA.
+    assert!(!same("pki/api.key") && !same("pki/api.pem"));
+    let api = std::fs::read(b.join("pki/api.pem")).unwrap();
+    let ca = std::fs::read_to_string(b.join("pki/ca.pem")).unwrap();
+    let ca_der = torngat_pki::pem_certs(ca.as_bytes()).unwrap().remove(0);
+    let api_der = torngat_pki::pem_certs(&api).unwrap().remove(0);
+    assert!(torngat_pki::issued_by(&api_der, &ca_der));
 
     let r = run(&b);
     // Not just the record from the backup: the node connected with its new identity.

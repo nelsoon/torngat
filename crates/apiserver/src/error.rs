@@ -12,6 +12,9 @@ pub enum ApiError {
     InvalidArgument(String),
     #[error("authentication required")]
     Unauthenticated,
+    /// Too many refused requests from the caller's address ([`crate::auth::RefusalLimit`]).
+    #[error("too many failed authentications from this address: wait a minute")]
+    TooManyRefusals,
     #[error("{0} not found")]
     NotFound(String),
     #[error("{0} already exists")]
@@ -32,6 +35,7 @@ impl ApiError {
         match self {
             ApiError::InvalidArgument(_) => (StatusCode::BAD_REQUEST, "INVALID_ARGUMENT"),
             ApiError::Unauthenticated => (StatusCode::UNAUTHORIZED, "UNAUTHENTICATED"),
+            ApiError::TooManyRefusals => (StatusCode::TOO_MANY_REQUESTS, "RESOURCE_EXHAUSTED"),
             ApiError::NotFound(_) => (StatusCode::NOT_FOUND, "NOT_FOUND"),
             ApiError::AlreadyExists(_) => (StatusCode::CONFLICT, "ALREADY_EXISTS"),
             ApiError::Aborted(_) => (StatusCode::CONFLICT, "ABORTED"),
@@ -79,6 +83,15 @@ impl IntoResponse for ApiError {
         }
         let (code, status) = self.parts();
         let body = json!({"error": {"code": code.as_u16(), "status": status, "message": self.to_string()}});
-        (code, Json(body)).into_response()
+        let mut resp = (code, Json(body)).into_response();
+        // A refused caller does not keep its connection: hyper closes it after this answer, so
+        // that refused requests cannot hold connections open.
+        if matches!(self, ApiError::Unauthenticated | ApiError::TooManyRefusals) {
+            resp.headers_mut().insert(
+                axum::http::header::CONNECTION,
+                axum::http::HeaderValue::from_static("close"),
+            );
+        }
+        resp
     }
 }
