@@ -118,14 +118,18 @@ pub const NODES: Columns = Columns {
     },
 };
 
-/// A node's last host update: `-` when there is none to show, otherwise its state and version,
-/// with a failed one in capitals (`FAILED 2026.2.0`) so that it stands out.
+/// A node's last host update: `-` without host status (not the host image), `none`, `unknown:
+/// <reason>` when the node could not tell, otherwise its state and version, with a failed one in
+/// capitals (`FAILED 2026.2.0`) so that it stands out.
 fn host_update(v: &Value) -> String {
     let state = field(v, "/status/host/last_update/state");
     let version = field(v, "/status/host/last_update/version");
     match state.as_str() {
-        "-" | "none" => "-".into(),
+        // No host status: not the host image (or a node that has not said yet).
+        "-" => "-".into(),
+        "none" => "none".into(),
         "failed" => format!("FAILED {version}"),
+        "unknown" => format!("unknown: {}", field(v, "/status/host/last_update/reason")),
         _ => format!("{state} {version}"),
     }
 }
@@ -361,12 +365,20 @@ mod tests {
         );
         let trial = node("n2", json!({"state": "trial", "version": "2026.1.0"}));
         let none = node("n3", json!({"state": "none"}));
+        let unknown = node(
+            "n4",
+            json!({"state": "unknown", "reason": "slots_inconsistent"}),
+        );
+        let not_host = json!({"metadata": {"name": "n5"}, "spec": {"roles": []},
+            "status": {"phase": "active", "agent_version": "2026.1.1"}});
         assert_eq!(
-            render(&NODES, &[failed, trial, none]),
-            "NAME  PHASE   AGENT VERSION  OS        PLATFORM  HOST UPDATE      SCHEDULABLE  CERTIFICATE EXPIRES\n\
-             n1    active  2026.1.1       2026.1.0  2026.1.1  FAILED 2026.2.0  yes          -\n\
-             n2    active  2026.1.1       2026.1.0  2026.1.1  trial 2026.1.0   yes          -\n\
-             n3    active  2026.1.1       2026.1.0  2026.1.1  -                yes          -\n"
+            render(&NODES, &[failed, trial, none, unknown, not_host]),
+            "NAME  PHASE   AGENT VERSION  OS        PLATFORM  HOST UPDATE                  SCHEDULABLE  CERTIFICATE EXPIRES\n\
+             n1    active  2026.1.1       2026.1.0  2026.1.1  FAILED 2026.2.0              yes          -\n\
+             n2    active  2026.1.1       2026.1.0  2026.1.1  trial 2026.1.0               yes          -\n\
+             n3    active  2026.1.1       2026.1.0  2026.1.1  none                         yes          -\n\
+             n4    active  2026.1.1       2026.1.0  2026.1.1  unknown: slots_inconsistent  yes          -\n\
+             n5    active  2026.1.1       -         -         -                            yes          -\n"
         );
         // What a server says cannot drive the terminal, whatever it is.
         let mut bad = node(
