@@ -121,9 +121,10 @@ it is not the one the project released. What this proves: the
 file is the one attached to the published release of that version.
 
 The platform extension also carries its own signature: a node merges it only if it was signed with
-the key its image trusts; otherwise `torngat-install-extension` refuses it and keeps the previous
-one. The command-line tool has no such signature: its build attestation is what ties it to the
-project.
+its image's own key, whatever other keys the machine's firmware trusts; otherwise
+`torngat-install-extension` refuses it and keeps the previous one, and a file put in place by hand
+is not merged at boot. The command-line tool has no such signature: its build attestation is what
+ties it to the project.
 
 ## Retire a node
 

@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# check-initrd INITRD: the initrd of a UKI (a zstd-compressed cpio archive) cannot merge system or
+# configuration extensions. The boot loader passes on extensions found next to the UKI on the boot
+# partition, which nothing authenticates, and the initrd would merge them before the root is opened.
+# So every systemd unit named *sysext* or *confext* in it must be masked (a link to /dev/null), the
+# masks image/initrd/mkosi.extra ships must all be there (which also shows that this is that initrd),
+# and the programs systemd-sysext and systemd-confext must not be there.
+# Called by build.sh; tested by scripts/test-image-keys.sh.
+set -euo pipefail
+export LC_ALL=C # cpio -tv's columns, whatever the caller's locale
+die() { echo "check-initrd: $*" >&2; exit 1; }
+[ $# -eq 1 ] || die "usage: check-initrd INITRD"
+# The UKI's initrd section is mkosi's initrd (this one, first) and then its firmware and kernel
+# modules, in more archives (on the lab: a second zstd frame, then an uncompressed archive); cpio stops
+# at the end of the first archive: this lists the first, mkosi's, where the units and programs are.
+# The others are not read: walking them takes finding where each zstd frame ends.
+list=$({ zstd -dcq -- "$1" 2>/dev/null || true; } | cpio -itv --quiet 2>/dev/null) && [ -n "$list" ] ||
+  die "cannot read $1 as a zstd-compressed cpio archive"
+# cpio -tv: MODE LINKS OWNER GROUP SIZE MONTH DAY TIME-OR-YEAR PATH [-> TARGET]. Paths have no spaces.
+units=$(awk '{ p = $9; sub(/^\.?\//, "", p) } p ~ /(^|\/)systemd\/system\/[^\/]*(sysext|confext)[^\/]*$/ {
+  print p, (substr($1, 1, 1) == "l" && $10 == "->" && $11 == "/dev/null" && NF == 11) ? "masked" : "NOT-MASKED" }' <<<"$list")
+bad=$(grep ' NOT-MASKED$' <<<"$units" | cut -d' ' -f1 | paste -sd' ') || true
+[ -z "$bad" ] || die "units that can merge extensions in $1: $bad"
+bad=$(awk '{ p = $9; sub(/^\.?\//, "", p) } p ~ /^(usr\/)?s?bin\/systemd-(sysext|confext)$/ { print p }' <<<"$list" | paste -sd' ')
+[ -z "$bad" ] || die "programs that can merge extensions in $1: $bad"
+for u in systemd-sysext.service systemd-sysext@.service systemd-sysext.socket systemd-sysext-initrd.service \
+  systemd-confext.service systemd-confext-initrd.service; do
+  grep -qx "usr/lib/systemd/system/$u masked" <<<"$units" || die "$u is not masked in $1"
+done

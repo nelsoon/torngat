@@ -13,7 +13,9 @@ The TPM, by itself, if all of this holds:
 - nothing was added to the command line, nor credentials or extensions (PCR 12, 13);
 - no root was opened yet (PCR 15).
 
-Otherwise the console asks for the recovery key.
+Otherwise the console asks for the recovery key. When you did not expect that, find out why before you
+type it: the system asking may have been started with a command line or files on the boot partition
+that someone else put there, and could keep the key.
 
 ## What it protects
 
