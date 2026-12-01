@@ -212,7 +212,7 @@ impl Store {
     }
 
     /// This replica's last log index, last applied index and last snapshot's index (0 for
-    /// none), from its Raft metrics: for measurements in debug logs.
+    /// none), from its Raft metrics: for diagnostics only (measurements in debug logs): nothing may decide behaviour from it.
     pub fn progress(&self) -> (u64, u64, u64) {
         use openraft::async_runtime::WatchReceiver;
         let m = self.raft.metrics();

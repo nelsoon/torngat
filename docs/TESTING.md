@@ -60,6 +60,19 @@ tool's scenarios do (instances placed once and never moved, uids never reused). 
 page by page, not as one view: an instance it still shows unplaced is not held against a node
 that already has it.
 
+`run` exits non-zero when any check failed in any phase (the report is written as before; the last
+line says how many failures there were). A failure is any line of the report's failures list:
+the checks above, a node whose latest set still differs from the API's after the settle time,
+instances the API still shows unplaced after the settle time (`unplaced after ...`), the API
+unreadable at the end of the settle time and, with `--expect-instances`, a phase at the end of
+which the API lists no instance at all. `provision` exits non-zero if a node fails to join.
+
+The fake nodes are not the agent. They do not renew their certificate, refresh their inventory
+periodically, or send storage, volume-key, image, network or disk reports; the assignment set is
+checked but never acted on; every request the controller sends is answered as failed; the
+inventory is synthetic. Their traffic therefore understates the controller's write load from
+those reports, and results should be read as a lower bound on it.
+
 `run --tcp-nodelay` is an experiment: the nodes dial with the same TLS but set `TCP_NODELAY` on
 their side, which the agent's connector does not.
 

@@ -152,6 +152,10 @@ struct RunArgs {
     /// How long the sets may take to match the API at the end of a phase.
     #[arg(long, default_value_t = 60)]
     settle_secs: u64,
+    /// The project must hold instances at the end of every phase: a phase that finds none in
+    /// the API fails (use it when the instances are created before the run starts).
+    #[arg(long)]
+    expect_instances: bool,
     /// Memory each node registers: it fits `memory_mib / instance memory` instances.
     #[arg(long, default_value_t = 640 * 1024)]
     memory_mib: u64,
@@ -412,16 +416,17 @@ async fn run(args: RunArgs) -> Res<()> {
     // Each phase is checked against the API once it has ended, in a task of its own, so that
     // signals keep being handled meanwhile; it is reported once checked.
     let mut checks = tokio::task::JoinSet::new();
-    let end_phase = |next: &str, checks: &mut tokio::task::JoinSet<()>| {
+    let end_phase = |next: &str, checks: &mut tokio::task::JoinSet<u64>| {
         let ended = stats.rotate(next);
         let (api, views, out) = (api.clone(), views.clone(), args.out.clone());
         let project = args.project.clone().unwrap_or_default();
         let settle = Duration::from_secs(args.settle_secs);
+        let expect = args.expect_instances;
         checks.spawn(async move {
             let mut ended = ended;
             if let Some(api) = api {
                 let found = Stats::default();
-                settle_check(&api, &project, &views, &found, settle).await;
+                settle_check(&api, &project, &views, &found, settle, expect).await;
                 let mut found = found.rotate("");
                 (found.start, found.secs) = (ended.start, 0.0);
                 ended.merge(&found);
@@ -429,6 +434,7 @@ async fn run(args: RunArgs) -> Res<()> {
             if let Err(e) = report(&ended, &out) {
                 eprintln!("error: cannot write the report: {e}");
             }
+            failures(&ended)
         });
     };
     loop {
@@ -446,8 +452,53 @@ async fn run(args: RunArgs) -> Res<()> {
         }
     }
     end_phase("", &mut checks);
-    while checks.join_next().await.is_some() {}
-    Ok(())
+    let mut failed = 0;
+    while let Some(n) = checks.join_next().await {
+        failed += n?;
+    }
+    verdict(failed)
+}
+
+/// How many check failures a phase recorded.
+fn failures(phase: &Phase) -> u64 {
+    phase.counts.get("failures").copied().unwrap_or(0)
+}
+
+/// The run's result: an error when any phase recorded a check failure.
+fn verdict(failed: u64) -> Res<()> {
+    if failed == 0 {
+        Ok(())
+    } else {
+        Err(format!("{failed} check failures").into())
+    }
+}
+
+/// What is wrong at the end of the settle time (nothing if the list is empty): instances the
+/// scheduler has not placed, a project the phase expects to hold instances but whose list is
+/// empty, and the nodes whose set differs from the API's.
+fn unsettled_failures(
+    listed: usize,
+    unplaced: u64,
+    expect: bool,
+    differ: &[String],
+    settle: Duration,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    if unplaced > 0 {
+        out.push(format!(
+            "unplaced after {settle:?}: {unplaced} instances still have no node"
+        ));
+    }
+    if expect && listed == 0 {
+        out.push("no instances: the API lists none, but the phase expects some".into());
+    }
+    out.extend(
+        differ
+            .iter()
+            .take(20)
+            .map(|d| format!("not settled after {settle:?}: {d}")),
+    );
+    out
 }
 
 /// Waits until every instance is placed and every node's latest set is the API's set for it (at
@@ -458,6 +509,7 @@ async fn settle_check(
     views: &[(String, Arc<Mutex<NodeView>>)],
     stats: &Stats,
     settle: Duration,
+    expect: bool,
 ) {
     let started = Instant::now();
     loop {
@@ -485,18 +537,17 @@ async fn settle_check(
         }
         // Not settled while the scheduler has instances left to place.
         let unplaced = view.values().filter(|(n, _)| n.is_none()).count() as u64;
-        if differ.is_empty() && unplaced == 0 {
+        if differ.is_empty() && unplaced == 0 && !(expect && view.is_empty()) {
             stats.time("check.settled", started.elapsed());
             stats.add("check.api_instances", view.len() as u64);
             stats.add("check.unplaced", unplaced);
             return;
         }
         if started.elapsed() > settle {
-            // Placement is the scheduler's: counted, not a failure of the sets.
             stats.add("check.unsettled_nodes", differ.len() as u64);
             stats.add("check.unplaced", unplaced);
-            for d in differ.iter().take(20) {
-                stats.fail(format!("not settled after {settle:?}: {d}"));
+            for f in unsettled_failures(view.len(), unplaced, expect, &differ, settle) {
+                stats.fail(f);
             }
             return;
         }
@@ -597,4 +648,49 @@ fn merge(files: &[PathBuf]) -> Res<()> {
         println!("{}", p.text());
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    const SETTLE: Duration = Duration::from_secs(60);
+
+    #[test]
+    fn a_recorded_failure_makes_the_run_fail() {
+        let stats = Stats::default();
+        stats.rotate("p");
+        stats.fail("x".into());
+        let p = stats.rotate("");
+        assert_eq!(failures(&p), 1);
+        let e = verdict(failures(&p)).unwrap_err().to_string();
+        assert_eq!(e, "1 check failures");
+        assert!(verdict(0).is_ok());
+        assert_eq!(failures(&Phase::default()), 0);
+    }
+
+    #[test]
+    fn unplaced_at_the_timeout_is_a_failure() {
+        let f = unsettled_failures(5, 2, false, &[], SETTLE);
+        assert_eq!(f.len(), 1);
+        assert!(f[0].starts_with("unplaced after"), "{f:?}");
+        assert!(f[0].contains("2 instances still have no node"));
+    }
+
+    #[test]
+    fn none_listed_when_some_are_expected_is_a_failure() {
+        let f = unsettled_failures(0, 0, true, &[], SETTLE);
+        assert_eq!(f.len(), 1);
+        assert!(f[0].starts_with("no instances"), "{f:?}");
+        assert!(unsettled_failures(0, 0, false, &[], SETTLE).is_empty());
+    }
+
+    #[test]
+    fn passing_cases_and_node_differences() {
+        assert!(unsettled_failures(3, 0, true, &[], SETTLE).is_empty());
+        let f = unsettled_failures(3, 0, true, &["n1: missing 2".into()], SETTLE);
+        assert_eq!(f.len(), 1);
+        assert!(f[0].starts_with("not settled after"));
+    }
 }
