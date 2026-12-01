@@ -133,6 +133,27 @@ pub fn server_config(
     Ok(config)
 }
 
+/// TLS handshakes in progress on the API's endpoint: at most 256 at once (more connections are
+/// closed), 10 seconds each, as on the join endpoint, which is also open to anyone.
+pub const API_HANDSHAKES: Handshakes = Handshakes {
+    max: 256,
+    timeout: Duration::from_secs(10),
+};
+
+/// The API's TLS connections on `listener` (HTTP/1.1, no client certificate), presenting `cert`:
+/// the same TLS settings and handshake bounds as the controller's other endpoints.
+pub fn api_incoming(
+    listener: TcpListener,
+    cert: Arc<CertSlot>,
+) -> Result<
+    impl tokio_stream::Stream<Item = Result<TlsStream<TcpStream>, std::io::Error>> + Send + 'static,
+    TlsError,
+> {
+    let mut config = server_config(cert, None)?;
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(incoming(listener, config, API_HANDSHAKES))
+}
+
 /// The TLS connections made on `listener`, for `Server::serve_with_incoming`.
 pub fn incoming(
     listener: TcpListener,

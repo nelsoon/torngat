@@ -61,7 +61,8 @@ impl Env {
         cmd.args(args)
             .env("TORNGAT_API", api)
             .env("TORNGAT_TOKEN_FILE", self.dir.path().join(token_file))
-            .env_remove("TORNGAT_PROJECT");
+            .env_remove("TORNGAT_PROJECT")
+            .env_remove("TORNGAT_CA_FILE");
         let o = tokio::task::spawn_blocking(move || cmd.output().unwrap())
             .await
             .unwrap();
@@ -539,4 +540,151 @@ async fn renewal_tokens_go_to_a_new_private_file_never_to_the_screen() {
     assert!(o.stderr.contains("exists"), "{}", o.stderr);
     assert_eq!(std::fs::read_to_string(&out).unwrap(), text);
     assert_eq!(identity().await.unwrap().renewal_token, Some(rec));
+}
+
+/// The API over TLS as `torngatd run --api-tls` serves it (the controller's TLS listener),
+/// presenting `chain` (PEM, leaf first) for `key`. Its URL.
+async fn tls_api(e: &Env, chain: &[u8], key: &[u8]) -> String {
+    let slot = std::sync::Arc::new(torngat_controller::CertSlot::from_pem(chain, key).unwrap());
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("https://{}", l.local_addr().unwrap());
+    let conns = torngat_controller::tls::api_incoming(l, slot).unwrap();
+    let state = testing::state(&e.store, e.dir.path());
+    tokio::spawn(torngat_apiserver::serve_tls(conns, state));
+    url
+}
+
+impl Env {
+    /// `torngat --ca-file <ca> node list` against `api`.
+    async fn list_over_tls(&self, api: &str, ca: &str) -> Out {
+        let ca = self.dir.path().join(ca);
+        let ca = ca.to_str().unwrap();
+        self.exec(&["--ca-file", ca, "node", "list"], "token", api)
+            .await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn over_tls_the_server_is_verified_against_the_cluster_ca() {
+    use torngat_pki::{Ca, ServerRole};
+    let e = Env::new().await;
+    let ca = Ca::generate().unwrap();
+    std::fs::write(e.dir.path().join("ca.pem"), ca.cert_pem()).unwrap();
+    let serve = |issued: torngat_pki::Issued| {
+        let e = &e;
+        async move {
+            let key = issued.key_pem.clone().unwrap();
+            tls_api(e, issued.chain_pem.as_bytes(), key.as_bytes()).await
+        }
+    };
+    let api = serve(ca.issue_server(ServerRole::Api).unwrap()).await;
+
+    // Verified against the CA file: it works, also through the environment.
+    let o = e.list_over_tls(&api, "ca.pem").await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(o.stdout.contains("n1"), "{}", o.stdout);
+
+    // No CA file: refused before anything is sent, never plain HTTP instead.
+    let o = e.exec(&["node", "list"], "token", &api).await;
+    assert_eq!(o.code, 1);
+    assert!(o.stderr.contains("--ca-file"), "{}", o.stderr);
+    // A CA file that is missing, or holds something else.
+    let o = e.list_over_tls(&api, "nope.pem").await;
+    assert_eq!(o.code, 1);
+    assert!(o.stderr.contains("nope.pem"), "{}", o.stderr);
+    std::fs::write(e.dir.path().join("junk.pem"), "junk").unwrap();
+    let o = e.list_over_tls(&api, "junk.pem").await;
+    assert_eq!(o.code, 1);
+    assert!(o.stderr.contains("junk.pem"), "{}", o.stderr);
+
+    // Another cluster's CA: refused in TLS.
+    let other = Ca::generate().unwrap();
+    std::fs::write(e.dir.path().join("other.pem"), other.cert_pem()).unwrap();
+    let o = e.list_over_tls(&api, "other.pem").await;
+    assert_eq!(o.code, 1);
+    assert!(o.stderr.contains("the token was not sent"), "{}", o.stderr);
+
+    // The cluster's other certificates are not the API's: a node's (client authentication only,
+    // `<node>.node.torngat`) and the controller's (`controller.torngat`).
+    let node = serve(
+        ca.issue_node(&torngat_api::Name::new("api").unwrap())
+            .unwrap(),
+    )
+    .await;
+    let controller = serve(ca.issue_controller().unwrap()).await;
+    for url in [node, controller] {
+        let o = e.list_over_tls(&url, "ca.pem").await;
+        assert_eq!(o.code, 1, "{url}");
+        assert!(o.stderr.contains("the token was not sent"), "{}", o.stderr);
+    }
+    e.store.shutdown().await.unwrap();
+}
+
+/// A certificate for the API's name but for client authentication only (as a node's is) is
+/// refused for its extended key usage alone: the same certificate for server authentication
+/// passes.
+#[tokio::test(flavor = "multi_thread")]
+async fn over_tls_a_certificate_without_server_authentication_is_refused() {
+    use rcgen::{
+        BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
+        KeyUsagePurpose,
+    };
+    let e = Env::new().await;
+    let ca_key = KeyPair::generate().unwrap();
+    let mut p = CertificateParams::new(Vec::<String>::new()).unwrap();
+    p.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+    p.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+    let ca_pem = p.self_signed(&ca_key).unwrap().pem();
+    std::fs::write(e.dir.path().join("ca.pem"), &ca_pem).unwrap();
+    let issuer = Issuer::new(p, ca_key);
+    for (eku, works) in [
+        (ExtendedKeyUsagePurpose::ClientAuth, false),
+        (ExtendedKeyUsagePurpose::ServerAuth, true),
+    ] {
+        let key = KeyPair::generate().unwrap();
+        let mut leaf = CertificateParams::new(vec![torngat_pki::API_NAME.to_owned()]).unwrap();
+        leaf.extended_key_usages = vec![eku.clone()];
+        let chain = leaf.signed_by(&key, &issuer).unwrap().pem() + &ca_pem;
+        let api = tls_api(&e, chain.as_bytes(), key.serialize_pem().as_bytes()).await;
+        let o = e.list_over_tls(&api, "ca.pem").await;
+        assert_eq!(o.code == 0, works, "{eku:?}: {}", o.stderr);
+    }
+    e.store.shutdown().await.unwrap();
+}
+
+/// An https:// URL to a server that does not speak TLS: refused, and the token never crosses
+/// the connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn over_tls_the_token_is_never_sent_without_a_verified_handshake() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let e = Env::new().await;
+    let ca = torngat_pki::Ca::generate().unwrap();
+    std::fs::write(e.dir.path().join("ca.pem"), ca.cert_pem()).unwrap();
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = format!("https://{}", l.local_addr().unwrap());
+    let got = tokio::spawn(async move {
+        let (mut c, _) = l.accept().await.unwrap();
+        let mut got = vec![0u8; 4096];
+        let n = c.read(&mut got).await.unwrap_or(0);
+        got.truncate(n);
+        let _ = c
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+            .await;
+        // Whatever comes until the client gives up.
+        let mut rest = Vec::new();
+        let _ =
+            tokio::time::timeout(std::time::Duration::from_secs(5), c.read_to_end(&mut rest)).await;
+        got.extend_from_slice(&rest);
+        got
+    });
+    let o = e.list_over_tls(&api, "ca.pem").await;
+    assert_eq!(o.code, 1);
+    assert!(o.stderr.contains("the token was not sent"), "{}", o.stderr);
+    let got = got.await.unwrap();
+    assert!(!got.is_empty(), "the client spoke TLS");
+    assert!(
+        !got.windows(TOKEN.len()).any(|w| w == TOKEN.as_bytes()),
+        "the token crossed the connection"
+    );
+    e.store.shutdown().await.unwrap();
 }

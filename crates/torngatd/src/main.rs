@@ -16,8 +16,9 @@
 //! ```text
 //! node.json           role, node name, controller address (written last: marks setup done)
 //! identity/           ca.pem, node.pem (chain), and node.key or node.tpmkey (TPM-wrapped blob)
-//! pki/                ca.pem, ca.key, controller.pem (chain), controller.key, tpm-roots/*.pem
-//!                     (vendor CAs trusted for TPM endorsement certificates) — controller only
+//! pki/                ca.pem, ca.key, controller.pem (chain), controller.key, api.pem (chain),
+//!                     api.key, tpm-roots/*.pem (vendor CAs trusted for TPM endorsement
+//!                     certificates) — controller only
 //! keys/               platform.key, which every volume depends on — controller only
 //! admin-token         bootstrap admin token for the API — controller only
 //! store/              replicated store — controller only
@@ -34,7 +35,7 @@ use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 use torngat_agent::storage::Cryptsetup;
 use torngat_api::Name;
-use torngat_pki::{Ca, JoinToken, TpmPolicy};
+use torngat_pki::{Ca, JoinToken, ServerRole, TpmPolicy};
 
 mod backup;
 mod certs;
@@ -159,9 +160,13 @@ enum Cmd {
     Run {
         #[arg(long, default_value = "/var/lib/torngat")]
         data: PathBuf,
-        /// API server address (plain HTTP: loopback only until the API gets TLS).
+        /// API server address, plain HTTP: loopback only (controller node only).
         #[arg(long, default_value = "127.0.0.1:8080")]
         api: SocketAddr,
+        /// API server address with TLS, for clients on other machines (controller node only). Its
+        /// certificate is `pki/api.pem`, from the cluster CA, for `api.torngat`. Off unless given.
+        #[arg(long, value_name = "ADDR")]
+        api_tls: Option<SocketAddr>,
         /// Control endpoint for agents (controller node only).
         #[arg(long, default_value_t = SocketAddr::from(([0, 0, 0, 0], CONTROL_PORT)))]
         control: SocketAddr,
@@ -353,8 +358,8 @@ async fn load_platform_key(
 /// Directories of a controller, besides the `node.json` that marks it complete.
 const CONTROLLER_STATE: [&str; 4] = ["pki", "store", "identity", "keys"];
 
-/// Writes the CA, the controller's certificate, the TPM roots, this node's identity and an admin
-/// token. The operator is the trust root, so this node is enrolled without attestation.
+/// Writes the CA, the controller's and the API's certificates, the TPM roots, this node's identity
+/// and an admin token. The operator is the trust root, so this node is enrolled without attestation.
 fn set_up_controller(
     data: &Path,
     ca: &Ca,
@@ -372,12 +377,15 @@ fn set_up_controller(
         write_private(&tpm_roots.join(format!("{i}.pem")), pem)?;
     }
     ca.save(&pki)?;
-    let ctl = ca.issue_controller()?;
-    write_private(&pki.join("controller.pem"), ctl.chain_pem.as_bytes())?;
-    write_private(
-        &pki.join("controller.key"),
-        ctl.key_pem.as_deref().unwrap_or_default().as_bytes(),
-    )?;
+    for role in [ServerRole::Controller, ServerRole::Api] {
+        let issued = ca.issue_server(role)?;
+        let (chain, key) = certs::files(role);
+        write_private(&pki.join(chain), issued.chain_pem.as_bytes())?;
+        write_private(
+            &pki.join(key),
+            issued.key_pem.as_deref().unwrap_or_default().as_bytes(),
+        )?;
+    }
     let (key, _) = node_key::create_or_resume(&ident, key_cfg)?;
     let me = ca.sign_node_csr(&key.csr()?, name)?;
     let mut identity = me.identity(key.storage())?;
@@ -501,6 +509,10 @@ async fn init(
     println!(
         "  Join token:  {} (single use, expires in 24 h)",
         join_token.display()
+    );
+    println!(
+        "  API:         http://127.0.0.1:8080 on this machine; on the network with TLS once run with \
+         --api-tls ADDR (clients check the CA above)"
     );
     println!(
         "Start this node with: torngatd run --data {}",
@@ -768,9 +780,11 @@ fn consoles(links: torngat_controller::links::Links) -> torngat_apiserver::Conso
     )
 }
 
+/// `api`: plain HTTP, on loopback; `api_tls`: with TLS, if given.
 async fn run(
     data: PathBuf,
     api: SocketAddr,
+    api_tls: Option<SocketAddr>,
     control: SocketAddr,
     join_addr: SocketAddr,
     driver: torngat_agent::storage::Builtin,
@@ -834,10 +848,27 @@ async fn run(
         data: data.clone(),
         name: cfg.name.clone(),
     });
-    // Both renewed first if due (or expired): the CA is here.
+    // Renewed first if due (or expired): the CA is here. A missing or bad API certificate stops
+    // `run`: the API never falls back to plain HTTP.
     let now = time::OffsetDateTime::now_utc();
+    let cert = certs::ServerCert::load(&pki, ServerRole::Controller, &ca, now)?;
+    let slot = cert.slot()?;
+    let (api_cert, tls_conns) = match api_tls {
+        Some(addr) => {
+            let c = certs::ServerCert::load(&pki, ServerRole::Api, &ca, now)?;
+            let s = c.slot()?;
+            let l = tokio::net::TcpListener::bind(addr)
+                .await
+                .map_err(|e| format!("API (TLS) on {addr}: {e}"))?;
+            let conns = torngat_controller::tls::api_incoming(l, s.clone())?;
+            (Some((c, s)), Some(conns))
+        }
+        None => (None, None),
+    };
     let renewer = certs::Renewer {
-        cert: certs::ControllerCert::load(&pki, &ca, now)?,
+        cert,
+        slot: slot.clone(),
+        api: api_cert,
         pki: pki.clone(),
         ident: ident.clone(),
         ca: ca.clone(),
@@ -845,10 +876,6 @@ async fn run(
         node: cfg.name.clone(),
         key: agent_cfg.key.clone(),
     };
-    let slot = Arc::new(torngat_controller::CertSlot::from_pem(
-        &renewer.cert.chain_pem,
-        renewer.cert.key_pem.as_bytes(),
-    )?);
     // The API and the other nodes need not wait for this one: tried again at the next check. A
     // renewed `node.pem` is read by the agent before it connects (`cert_path`).
     if let Err(e) = renewer.node(now).await {
@@ -870,13 +897,14 @@ async fn run(
         join_l,
         slot.clone(),
     ));
-    let renewer = tokio::spawn(renewer.run(slot));
+    let renewer = tokio::spawn(renewer.run());
     let links = ctl.links.clone();
     let scheduler = tokio::spawn(ctl.run_scheduler(Duration::from_millis(500)));
     let agent = tokio::spawn(agent(agent_cfg, runtime, driver));
     let state = torngat_apiserver::AppState {
         consoles: consoles(links),
         controller_node: Some(cfg.name.clone()),
+        refusals: Default::default(),
         uploads: Some(uploads),
         store: store.clone(),
         token,
@@ -893,10 +921,19 @@ async fn run(
             }
         }),
     };
-    tracing::info!(node = %cfg.name, %api, %control, join = %join_addr, "torngatd running (controller)");
+    tracing::info!(node = %cfg.name, %api, ?api_tls, %control, join = %join_addr,
+        "torngatd running (controller)");
+    let tls_state = state.clone();
+    let serve_tls = async move {
+        match tls_conns {
+            Some(conns) => torngat_apiserver::serve_tls(conns, tls_state).await,
+            None => std::future::pending().await,
+        }
+    };
     // Any component stopping is fatal: never keep running half-alive.
     let result: Res<()> = tokio::select! {
         r = torngat_apiserver::serve(api, state) => r.map_err(Into::into),
+        r = serve_tls => r.map_err(|e| format!("API (TLS): {e}").into()),
         r = controller => Err(format!("controller stopped: {r:?}").into()),
         r = joiner => Err(format!("join endpoint stopped: {r:?}").into()),
         r = scheduler => Err(format!("scheduler stopped: {r:?}").into()),
@@ -1054,13 +1091,14 @@ async fn main_async() -> Res<()> {
         Cmd::Run {
             data,
             api,
+            api_tls,
             control,
             join,
             fake_storage,
             fake_storage_gib,
         } => {
             let driver = storage_drivers(fake_storage, fake_storage_gib);
-            run(data, api, control, join, driver).await
+            run(data, api, api_tls, control, join, driver).await
         }
     }
 }

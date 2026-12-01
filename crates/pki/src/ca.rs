@@ -11,8 +11,8 @@ use time::{Duration, OffsetDateTime};
 use torngat_api::Name;
 
 use crate::{
-    CONTROLLER_NAME, CaHash, DNS_ROOT, KeyStorage, NODE_SAN_SUFFIX, NodeIdentity, PkiError, random,
-    sha256, spki_sha256,
+    API_NAME, CONTROLLER_NAME, CaHash, DNS_ROOT, KeyStorage, NODE_SAN_SUFFIX, NodeIdentity,
+    PkiError, random, sha256, spki_sha256,
 };
 
 /// Lifetime of the CA certificate.
@@ -72,6 +72,27 @@ impl Issued {
             ek_sha256: None,
             renewal_token: None,
         })
+    }
+}
+
+/// The server certificates the CA issues. Each has one DNS name and server authentication only,
+/// so that none is a node's (`<node>.node.torngat`, client authentication only) or another
+/// server's: TLS refuses it for the wrong use by its extended key usage, and by its name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerRole {
+    /// The controller's control and join endpoints ([`CONTROLLER_NAME`]).
+    Controller,
+    /// The API ([`API_NAME`]).
+    Api,
+}
+
+impl ServerRole {
+    /// The name the certificate is issued for, and that clients verify.
+    pub const fn dns_name(self) -> &'static str {
+        match self {
+            Self::Controller => CONTROLLER_NAME,
+            Self::Api => API_NAME,
+        }
     }
 }
 
@@ -268,17 +289,27 @@ impl Ca {
 
     /// Issues the controller's server certificate with a new key.
     pub fn issue_controller(&self) -> Result<Issued, PkiError> {
+        self.issue_server(ServerRole::Controller)
+    }
+
+    /// Issues a server certificate for `role` with a new key.
+    pub fn issue_server(&self, role: ServerRole) -> Result<Issued, PkiError> {
         let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
-        let mut p = leaf_params(CONTROLLER_NAME, ExtendedKeyUsagePurpose::ServerAuth)?;
+        let mut p = leaf_params(role.dns_name(), ExtendedKeyUsagePurpose::ServerAuth)?;
         let na = validity(&mut p, now_for(LEAF_LIFETIME));
         self.sign(&p, &key, Some(key.serialize_pem()), na)
     }
 
-    /// Issues the controller's server certificate again for its existing key (PEM, P-256): the
-    /// renewal of the controller's own certificate. The key is not returned.
-    pub fn reissue_controller(&self, key_pem: &str, v: Validity) -> Result<Issued, PkiError> {
+    /// Issues a server certificate for `role` again for its existing key (PEM, P-256): the
+    /// renewal of the controller's own certificates. The key is not returned.
+    pub fn reissue_server(
+        &self,
+        role: ServerRole,
+        key_pem: &str,
+        v: Validity,
+    ) -> Result<Issued, PkiError> {
         let key = parse_node_key(key_pem)?;
-        let mut p = leaf_params(CONTROLLER_NAME, ExtendedKeyUsagePurpose::ServerAuth)?;
+        let mut p = leaf_params(role.dns_name(), ExtendedKeyUsagePurpose::ServerAuth)?;
         let na = validity(&mut p, v);
         self.sign(&p, &key, None, na)
     }
@@ -559,7 +590,9 @@ mod tests {
         let first = ca.issue_controller().unwrap();
         let key_pem = first.key_pem.clone().unwrap();
         let v = Validity::starting(at(1_700_000_000), LEAF_LIFETIME);
-        let again = ca.reissue_controller(&key_pem, v).unwrap();
+        let again = ca
+            .reissue_server(ServerRole::Controller, &key_pem, v)
+            .unwrap();
         assert!(again.key_pem.is_none(), "the key is not handed out again");
         assert_eq!(
             spki_sha256(&again.cert_der).unwrap(),
@@ -581,8 +614,46 @@ mod tests {
         );
         // Only P-256 keys.
         let ed = KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
-        assert!(ca.reissue_controller(&ed.serialize_pem(), v).is_err());
-        assert!(ca.reissue_controller("junk", v).is_err());
+        assert!(
+            ca.reissue_server(ServerRole::Controller, &ed.serialize_pem(), v)
+                .is_err()
+        );
+        assert!(
+            ca.reissue_server(ServerRole::Controller, "junk", v)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn the_api_certificate_is_a_server_certificate_apart_from_nodes_and_the_controller() {
+        let ca = Ca::generate().unwrap();
+        let api = ca.issue_server(ServerRole::Api).unwrap();
+        let key_pem = api.key_pem.clone().unwrap();
+        let v = Validity::starting(at(1_700_000_000), LEAF_LIFETIME);
+        let again = ca.reissue_server(ServerRole::Api, &key_pem, v).unwrap();
+        assert!(again.key_pem.is_none(), "the key is not handed out again");
+        assert_eq!(
+            spki_sha256(&again.cert_der).unwrap(),
+            spki_sha256(&api.cert_der).unwrap(),
+            "renewed for the same key"
+        );
+        for der in [&api.cert_der, &again.cert_der] {
+            let c = parse(der);
+            // One name, which no node's name and not the controller's is.
+            assert_eq!(dns_sans(&c), vec![API_NAME.to_owned()]);
+            assert!(!API_NAME.ends_with(NODE_SAN_SUFFIX) && API_NAME != CONTROLLER_NAME);
+            // Server authentication only: never a client (node) certificate.
+            let eku = c.extended_key_usage().unwrap().unwrap().value;
+            assert!(eku.server_auth && !eku.client_auth && !eku.any);
+            assert!(!c.is_ca());
+            assert!(crate::issued_by(der, ca.cert_der()));
+        }
+        // A node certificate is for client authentication only, under its own name.
+        let node = ca.issue_node(&Name::new("api").unwrap()).unwrap();
+        let c = parse(&node.cert_der);
+        assert_eq!(dns_sans(&c), vec!["api.node.torngat".to_owned()]);
+        let eku = c.extended_key_usage().unwrap().unwrap().value;
+        assert!(eku.client_auth && !eku.server_auth);
     }
 
     #[test]

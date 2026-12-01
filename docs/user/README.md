@@ -3,15 +3,14 @@
 Pre-alpha: there is an API and a [command-line client](../admin/cli.md), no web interface yet, and a single administrator
 token. Instances can be given networks: private networks (with NAT) and provider networks, which nodes connect.
 
-The API listens on the controller's loopback interface. Through a tunnel:
-
-```sh
-ssh -N -L 8080:127.0.0.1:8080 root@<controller>
-```
+The API is at the address your administrator gives you, over HTTPS, with a certificate from the cluster's own
+certificate authority: get its CA certificate (`ca.pem`) from them, check its fingerprint with them, and trust only
+that one, never skip the check. With curl: `--cacert ca.pem --connect-to api.torngat:443:<address>:<port>
+https://api.torngat/...` (the certificate is issued for the name `api.torngat`, whatever the address).
 
 Every request needs the header `Authorization: Bearer <token>`. Keep the token off the command line, for
-example with curl's `--config`. The command-line client reads the token from a file and only talks to a
-loopback address. `torngat version` shows which version the server runs.
+example with curl's `--config`. The command-line client reads the token from a file and sends it only over a
+verified connection ([connect](../admin/cli.md#connect)). `torngat version` shows which version the server runs.
 
 ## Instances
 

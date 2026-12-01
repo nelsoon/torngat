@@ -12,6 +12,9 @@ pub enum ApiError {
     InvalidArgument(String),
     #[error("authentication required")]
     Unauthenticated,
+    /// Too many refused authentications from the caller's address ([`crate::auth::RefusalLimit`]).
+    #[error("too many failed authentications from this address: wait a minute")]
+    TooManyRefusals,
     #[error("{0} not found")]
     NotFound(String),
     #[error("{0} already exists")]
@@ -32,6 +35,7 @@ impl ApiError {
         match self {
             ApiError::InvalidArgument(_) => (StatusCode::BAD_REQUEST, "INVALID_ARGUMENT"),
             ApiError::Unauthenticated => (StatusCode::UNAUTHORIZED, "UNAUTHENTICATED"),
+            ApiError::TooManyRefusals => (StatusCode::TOO_MANY_REQUESTS, "RESOURCE_EXHAUSTED"),
             ApiError::NotFound(_) => (StatusCode::NOT_FOUND, "NOT_FOUND"),
             ApiError::AlreadyExists(_) => (StatusCode::CONFLICT, "ALREADY_EXISTS"),
             ApiError::Aborted(_) => (StatusCode::CONFLICT, "ABORTED"),

@@ -88,26 +88,40 @@ async fn the_controller_certificate_is_replaced_while_serving() {
     e.store.shutdown().await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_client_without_a_certificate_is_refused_on_the_control_port() {
+/// Whether the control port at `addr` refuses, in TLS, a client presenting `client` (chain and
+/// key, PEM) or no certificate.
+async fn refused_on_the_control_port(
+    addr: &str,
+    ca_pem: &[u8],
+    client: Option<(&[u8], &[u8])>,
+) -> bool {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let e = env(Vec::new(), false).await;
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut roots = rustls::RootCertStore::empty();
-    for c in CertificateDer::pem_slice_iter(e.ca.cert_pem().as_bytes()) {
+    for c in CertificateDer::pem_slice_iter(ca_pem) {
         roots.add(c.unwrap()).unwrap();
     }
-    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+    let b = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+        .with_root_certificates(roots);
+    let mut config = match client {
+        Some((chain, key)) => b
+            .with_client_auth_cert(
+                CertificateDer::pem_slice_iter(chain)
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap(),
+                PrivateKeyDer::from_pem_slice(key).unwrap(),
+            )
+            .unwrap(),
+        None => b.with_no_client_auth(),
+    };
     config.alpn_protocols = vec![b"h2".to_vec()];
-    let tcp = tokio::net::TcpStream::connect(&e.control).await.unwrap();
+    let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
     let name = ServerName::try_from(torngat_pki::CONTROLLER_NAME).unwrap();
     // In TLS 1.3 the client may finish its side before the server refuses: then the refusal is
     // what it reads next.
-    let refused = match tokio_rustls::TlsConnector::from(Arc::new(config))
+    match tokio_rustls::TlsConnector::from(Arc::new(config))
         .connect(name, tcp)
         .await
     {
@@ -120,9 +134,14 @@ async fn a_client_without_a_certificate_is_refused_on_the_control_port() {
                 Ok(Ok(_)) | Err(_) => false,
             }
         }
-    };
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_without_a_certificate_is_refused_on_the_control_port() {
+    let e = env(Vec::new(), false).await;
     assert!(
-        refused,
+        refused_on_the_control_port(&e.control, e.ca.cert_pem().as_bytes(), None).await,
         "the control port must refuse a client without a certificate"
     );
     // The same port takes a client with one.
@@ -133,5 +152,40 @@ async fn a_client_without_a_certificate_is_refused_on_the_control_port() {
         .heartbeat(HeartbeatRequest {})
         .await
         .unwrap();
+    e.store.shutdown().await.unwrap();
+}
+
+/// The API's certificate is no node identity: issued by the cluster's CA, but for server
+/// authentication only, the control port's TLS refuses it as a client certificate (before any
+/// name check), while a node's certificate from the same CA passes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_api_certificate_is_refused_as_a_client_on_the_control_port() {
+    let e = env(Vec::new(), false).await;
+    let ca_pem = e.ca.cert_pem().as_bytes();
+    let api = e.ca.issue_server(torngat_pki::ServerRole::Api).unwrap();
+    let api_key = api.key_pem.clone().unwrap();
+    assert!(
+        refused_on_the_control_port(
+            &e.control,
+            ca_pem,
+            Some((api.chain_pem.as_bytes(), api_key.as_bytes()))
+        )
+        .await,
+        "the API's certificate must not be a client certificate"
+    );
+    // The same handshake with a node's certificate goes through.
+    let cfg = node_cfg(&e, "n1", "active").await;
+    #[allow(irrefutable_let_patterns)]
+    let torngat_agent::NodeKey::File(node_key) = &cfg.key else {
+        unreachable!()
+    };
+    assert!(
+        !refused_on_the_control_port(
+            &e.control,
+            ca_pem,
+            Some((cfg.cert_pem.as_slice(), node_key.as_slice()))
+        )
+        .await
+    );
     e.store.shutdown().await.unwrap();
 }

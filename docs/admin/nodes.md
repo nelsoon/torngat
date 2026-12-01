@@ -138,10 +138,12 @@ DELETE /v1/platform/nodes/<name>
 ## Certificates
 
 Each node has a certificate for its key (`identity/node.pem`), and the controller one of its own for its endpoints
-(`pki/controller.pem`, for `pki/controller.key`). They last one year.
+(`pki/controller.pem`, for `pki/controller.key`) and one for the API (`pki/api.pem`, for `pki/api.key`). They last
+one year.
 
 - The controller renews its own certificate, for the same key, once two thirds of its lifetime have passed (about
-  four months before it expires): when `torngatd run` starts, then every hour while it runs. Nodes see the new one
+  four months before it expires): when `torngatd run` starts, then every hour while it runs. The API's is renewed
+  the same way while the API listens with TLS (log: `API certificate renewed`). Nodes see the new one
   at their next connection; connections already open go on, and nothing restarts. The log says `controller
   certificate renewed`. One that has already expired (a controller switched off for a long time) is renewed when it
   starts again.

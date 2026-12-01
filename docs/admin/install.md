@@ -40,7 +40,37 @@
 |---|---|---|
 | 7443/tcp | controller | control connections from nodes (mutual TLS) |
 | 7444/tcp | controller | joining |
-| 8080/tcp | controller, loopback only | API (no TLS yet: use an SSH tunnel) |
+| 8080/tcp | controller, loopback only | API, plain HTTP |
+| 8443/tcp | controller, when turned on | API with TLS ([below](#the-api-on-the-network)) |
 | 22/tcp | every node | SSH |
 
 Put them on a management network.
+
+## The API on the network
+
+The API listens only on the controller's loopback interface unless you turn on its TLS listener. Add it to the
+daemon's command line with a drop-in, on the controller:
+
+```sh
+mkdir -p /etc/systemd/system/torngatd.service.d
+cat > /etc/systemd/system/torngatd.service.d/api.conf <<'CONF'
+[Service]
+ExecStart=
+ExecStart=/usr/bin/torngatd run --api-tls 0.0.0.0:8443
+CONF
+systemctl daemon-reload
+systemctl restart torngatd
+```
+
+Use the address of the management network rather than `0.0.0.0` to listen there only. The listener presents the
+API's certificate, `/var/lib/torngat/pki/api.pem`, which `torngatd init` made from the cluster's CA; the controller
+renews it like its other certificates ([certificates](nodes.md#certificates)). If the file is missing or damaged,
+`torngatd` does not start (the log says which file): it never serves the API without TLS on the network. Clients
+connect as in [the command-line client](cli.md#connect).
+
+The API answers anyone who reaches the port, then refuses whoever has no valid token. It bounds what those callers
+can hold: at most 256 TLS handshakes in progress (10 seconds each) and 1024 open connections, a request's headers
+64 KiB at most, sent within 10 seconds (an idle connection is closed after 10 seconds). After 10 refused requests
+within a minute from one address (an IPv6 address counts with its whole /64), that address gets
+`429 RESOURCE_EXHAUSTED` until the minute has passed, even with the right token: other machines behind the same NAT
+share that count. On the controller, the loopback address is counted apart.

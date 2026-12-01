@@ -9,7 +9,12 @@
 //! - server-set fields in request bodies are ignored;
 //! - all user input is validated at this boundary (names in paths, specs, labels, sizes).
 //!
-//! M0 serves plain HTTP on loopback only; TLS comes with the internal CA.
+//! Two listeners serve the same router: [`serve`], plain HTTP on loopback only (the controller's
+//! own machine), and [`serve_tls`], which takes TLS connections only (on any address, with the
+//! API's certificate from the cluster CA). Both bound what a caller can make the server hold
+//! before it is authenticated: open connections, the size of a request's head and the time to
+//! send it; and [`auth`] limits refused requests per address. A request's body is not read before
+//! it is authenticated.
 
 #![forbid(unsafe_code)]
 
@@ -29,20 +34,36 @@ mod storage;
 pub mod testing;
 
 use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
-use axum::extract::DefaultBodyLimit;
+use axum::extract::{ConnectInfo, DefaultBodyLimit};
 use axum::middleware;
 use axum::routing::get;
+use futures_util::{Stream, StreamExt};
+use hyper_util::rt::{TokioIo, TokioTimer};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpStream;
+use tokio::sync::Semaphore;
 use torngat_store::Store;
+use tower::ServiceExt;
 
-pub use auth::AdminToken;
+pub use auth::{AdminToken, RefusalLimit};
 pub use backup::Backup;
 pub use console::{ConsoleError, Consoles, Session as ConsoleSession};
 pub use error::ApiError;
 
 /// Largest accepted request body.
 pub const MAX_BODY: usize = 256 * 1024;
+/// Connections open at once on one listener; more are closed at once.
+pub const MAX_CONNECTIONS: usize = 1024;
+/// Largest request line and headers, in bytes; larger ones are answered `431` and the connection
+/// closed.
+pub const MAX_HEAD: usize = 64 * 1024;
+/// Time a client has to send a request's line and headers, the first and each one after it on
+/// the same connection; a connection idle for longer is closed.
+pub const HEAD_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug)]
 pub struct AppState {
@@ -58,6 +79,8 @@ pub struct AppState {
     /// The node this controller runs on: it cannot be removed through the API. Nodes have no
     /// `controller` role yet (#74): once they do, refuse removing a node that holds it instead.
     pub controller_node: Option<torngat_api::Name>,
+    /// Refused requests per caller address, shared by the listeners.
+    pub refusals: RefusalLimit,
 }
 
 async fn not_found() -> ApiError {
@@ -231,6 +254,8 @@ pub fn router(state: AppState) -> Router {
 pub enum ServeError {
     #[error("refusing to listen on non-loopback address {0} without TLS")]
     NotLoopback(SocketAddr),
+    #[error("the TLS listener stopped")]
+    Stopped,
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }
@@ -242,6 +267,132 @@ pub async fn serve(addr: SocketAddr, state: AppState) -> Result<(), ServeError> 
         return Err(ServeError::NotLoopback(addr));
     }
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, router(state)).await?;
-    Ok(())
+    let conns = Connections::new(router(state), MAX_CONNECTIONS);
+    loop {
+        match listener.accept().await {
+            Ok((tcp, peer)) => conns.serve(tcp, peer),
+            Err(e) => {
+                // Such as too many open files: wait instead of spinning.
+                tracing::warn!(error = %e, "cannot accept an API connection");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+}
+
+/// Serves the API on TLS connections (handshake done, by the caller) until `incoming` ends: only
+/// TLS streams are taken, so there is no way to fall back to plain HTTP.
+pub async fn serve_tls<S>(incoming: S, state: AppState) -> Result<(), ServeError>
+where
+    S: Stream<Item = std::io::Result<tokio_rustls::server::TlsStream<TcpStream>>>,
+{
+    let conns = Connections::new(router(state), MAX_CONNECTIONS);
+    let mut incoming = std::pin::pin!(incoming);
+    while let Some(conn) = incoming.next().await {
+        let Ok(tls) = conn else { continue };
+        let Ok(peer) = tls.get_ref().0.peer_addr() else {
+            continue;
+        };
+        conns.serve(tls, peer);
+    }
+    Err(ServeError::Stopped)
+}
+
+/// The connections of one listener, at most a number at once ([`MAX_CONNECTIONS`]).
+struct Connections {
+    router: Router,
+    open: Arc<Semaphore>,
+}
+
+impl Connections {
+    fn new(router: Router, max: usize) -> Self {
+        Self {
+            router,
+            open: Arc::new(Semaphore::new(max)),
+        }
+    }
+
+    /// Serves HTTP/1.1 on `io` from `peer` in a task of its own, or closes it if too many are open.
+    /// Requests carry the peer's address (`ConnectInfo`) for [`auth`].
+    fn serve<IO>(&self, io: IO, peer: SocketAddr)
+    where
+        IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let Ok(permit) = self.open.clone().try_acquire_owned() else {
+            tracing::debug!(%peer, "too many API connections: connection dropped");
+            return;
+        };
+        let svc = self.router.clone().map_request(
+            move |mut req: axum::extract::Request<hyper::body::Incoming>| {
+                req.extensions_mut().insert(ConnectInfo(peer));
+                req
+            },
+        );
+        tokio::spawn(async move {
+            let conn = hyper::server::conn::http1::Builder::new()
+                .timer(TokioTimer::new())
+                .header_read_timeout(HEAD_TIMEOUT)
+                .max_header_size(MAX_HEAD)
+                .serve_connection(
+                    TokioIo::new(io),
+                    hyper_util::service::TowerToHyperService::new(svc),
+                )
+                // WebSocket consoles.
+                .with_upgrades();
+            if let Err(e) = conn.await {
+                tracing::debug!(%peer, error = %e, "API connection ended");
+            }
+            drop(permit);
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+
+    /// What the server answers on `c` until it closes it.
+    async fn answer(c: &mut DuplexStream) -> String {
+        let mut got = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), c.read_to_end(&mut got))
+            .await
+            .unwrap()
+            .unwrap();
+        String::from_utf8_lossy(&got).into_owned()
+    }
+
+    /// A connection to `conns`, from the client's end.
+    fn connect(conns: &Connections) -> DuplexStream {
+        let (client, server) = tokio::io::duplex(4096);
+        conns.serve(server, SocketAddr::from(([192, 0, 2, 1], 1)));
+        client
+    }
+
+    #[tokio::test]
+    async fn connections_are_bounded_in_number() {
+        let conns = Connections::new(Router::new().route("/", get(|| async { "ok" })), 1);
+        let mut first = connect(&conns);
+        // Over the bound: closed at once, unanswered.
+        let mut second = connect(&conns);
+        assert_eq!(answer(&mut second).await, "");
+        first
+            .write_all(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        assert!(answer(&mut first).await.starts_with("HTTP/1.1 200 OK"));
+        // Once it is closed, the next one is served.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while conns.open.available_permits() == 0 {
+            assert!(tokio::time::Instant::now() < deadline, "still counted");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let mut third = connect(&conns);
+        third
+            .write_all(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        assert!(answer(&mut third).await.starts_with("HTTP/1.1 200 OK"));
+    }
 }

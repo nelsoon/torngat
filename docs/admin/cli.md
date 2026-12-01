@@ -14,18 +14,35 @@ install -m 0755 target/release/torngat /usr/local/bin/torngat
 
 ## Connect
 
-The API listens on the controller's loopback interface, over plain HTTP. For a remote controller, open a
-tunnel and keep it running:
+On the controller itself, the client talks to the API on the loopback interface over plain HTTP, which is the
+default. From another machine it uses TLS, once the API listens on the network
+([Listen on the network](install.md#the-api-on-the-network)):
 
 ```sh
-ssh -N -L 8080:127.0.0.1:8080 root@<controller>
+# Once: copy the cluster's CA certificate from the controller, and check it.
+scp root@<controller>:/var/lib/torngat/identity/ca.pem ~/.config/torngat/ca.pem
+openssl x509 -in ~/.config/torngat/ca.pem -outform DER | sha256sum
+export TORNGAT_API=https://<controller>:8443 TORNGAT_CA_FILE=~/.config/torngat/ca.pem
+torngat node list
 ```
 
-- `--api URL` (`TORNGAT_API`): default `http://127.0.0.1:8080`. The client refuses any URL that is not `http://`
-  with a loopback host (`127.0.0.0/8`, `::1`, `localhost`): the token is sent in clear and must not leave the machine.
+An SSH tunnel to the controller's loopback port (`ssh -N -L 8080:127.0.0.1:8080 root@<controller>`) works too,
+with the default `--api`.
+
+The SHA-256 must be the one `torngatd init` printed as `CA: sha256:...` (on the controller, the same command on
+`/var/lib/torngat/identity/ca.pem` gives it again). The client trusts that certificate and nothing else: no
+system certificate, and there is no option to skip the check.
+
+- `--api URL` (`TORNGAT_API`): default `http://127.0.0.1:8080`.
+  - `https://HOST:PORT`: any address. The server must present the API's certificate from the cluster's CA
+    (issued for the name `api.torngat`, whatever address you use); the certificate of a node or of the controller's
+    other endpoints is refused.
+  - `http://`: only to a loopback host (`127.0.0.0/8`, `::1`, `localhost`), since the token is then sent in clear.
+- `--ca-file PATH` (`TORNGAT_CA_FILE`): the cluster's CA certificate, needed for `https://`. Without it, or if the
+  server cannot be verified against it, the client stops before it sends the token.
 - `--token-file PATH` (`TORNGAT_TOKEN_FILE`): default `/var/lib/torngat/admin-token`, which only root can read. Copy the
-  token to a file of your own (mode 0600) to run as another user. The token is never taken on the command line,
-  and never printed.
+  token to a file of your own (mode 0600) to run as another user or on another machine. The token is never taken
+  on the command line, and never printed.
 - `--project ORG/PROJECT` (`TORNGAT_PROJECT`): for volumes, instances, and the images and networks of a project.
 - `-o table|json`: lists are tables by default. `get` (also `show`) always prints JSON. With `-o json`, a list is a JSON array.
 

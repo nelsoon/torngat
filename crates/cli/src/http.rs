@@ -1,6 +1,9 @@
-//! A small HTTP/1.1 client for the API: plain HTTP, to a loopback address only.
+//! A small HTTP/1.1 client for the API: TLS verified against the cluster CA, or plain HTTP to a
+//! loopback address only. The token is sent only over one of those two.
 
 use std::net::IpAddr;
+use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use http::header::{AUTHORIZATION, CONTENT_TYPE, HOST};
@@ -8,7 +11,9 @@ use http::{HeaderValue, Method, Request, Uri};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Bytes;
 use hyper_util::rt::TokioIo;
+use rustls::pki_types::{CertificateDer, ServerName};
 use serde_json::Value;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 
 /// Largest response that is read.
@@ -39,23 +44,40 @@ fn local(text: String) -> ApiError {
     ApiError { status: 0, text }
 }
 
+/// How the client reaches the API, from its URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Scheme {
+    /// `http://` to a loopback address: the token goes in clear, so it must not leave the machine.
+    Loopback,
+    /// `https://` to any address, the server verified against the cluster CA.
+    Tls,
+}
+
 #[derive(Debug)]
 pub struct Client {
     host: String,
     port: u16,
     authority: String,
     auth: HeaderValue,
+    /// With TLS: the configuration that trusts only the cluster CA.
+    tls: Option<Arc<rustls::ClientConfig>>,
 }
 
-/// The host and port of an API URL, if it is `http://` to a loopback address: the token goes in
-/// clear, so it must not leave the machine. Reach a remote controller through an SSH tunnel.
-pub fn parse_api_url(url: &str) -> Result<(String, u16), String> {
+/// The scheme, host and port of an API URL: `https://` to any host, or `http://` to a loopback
+/// address only.
+pub fn parse_api_url(url: &str) -> Result<(Scheme, String, u16), String> {
     let uri: Uri = url
         .parse()
         .map_err(|_| "the API URL is not valid".to_string())?;
-    if uri.scheme_str() != Some("http") {
-        return Err("the API URL must start with http:// (the token is sent in clear: use an SSH tunnel to a loopback address)".into());
-    }
+    let scheme = match uri.scheme_str() {
+        Some("https") => Scheme::Tls,
+        Some("http") => Scheme::Loopback,
+        _ => {
+            return Err(
+                "the API URL must start with https:// (or http:// to a loopback address)".into(),
+            );
+        }
+    };
     if uri.authority().is_some_and(|a| a.as_str().contains('@')) {
         return Err("the API URL must not hold a user name".into());
     }
@@ -66,12 +88,16 @@ pub fn parse_api_url(url: &str) -> Result<(String, u16), String> {
     let bare = host.trim_start_matches('[').trim_end_matches(']');
     let loopback = bare.eq_ignore_ascii_case("localhost")
         || bare.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
-    if !loopback {
+    if scheme == Scheme::Loopback && !loopback {
         return Err(format!(
-            "refusing {bare}: the API URL must be a loopback address (127.0.0.0/8, ::1, localhost), since the token is sent in clear; use an SSH tunnel"
+            "refusing http://{bare}: plain HTTP is only for a loopback address (127.0.0.0/8, ::1, localhost), since the token is sent in clear; use https:// with --ca-file"
         ));
     }
-    Ok((bare.to_string(), uri.port_u16().unwrap_or(80)))
+    let port = uri.port_u16().unwrap_or(match scheme {
+        Scheme::Tls => 443,
+        Scheme::Loopback => 80,
+    });
+    Ok((scheme, bare.to_string(), port))
 }
 
 /// Trims a token read from a file and checks that it can be a header value.
@@ -86,9 +112,48 @@ pub fn parse_token(text: &str) -> Result<HeaderValue, String> {
     Ok(v)
 }
 
+/// TLS that trusts only the CA certificate(s) in `ca_file` (PEM, nothing else in it) and takes
+/// only a server certificate for the API's name ([`torngat_pki::API_NAME`]) with server
+/// authentication: never a node's or the controller's.
+pub fn tls_config(ca_file: &Path) -> Result<rustls::ClientConfig, String> {
+    let pem = std::fs::read(ca_file)
+        .map_err(|e| format!("cannot read the CA file {}: {e}", ca_file.display()))?;
+    let bad = || {
+        format!(
+            "{}: expected the cluster CA certificate (PEM)",
+            ca_file.display()
+        )
+    };
+    let certs = torngat_pki::pem_certs(&pem).map_err(|_| bad())?;
+    let mut roots = rustls::RootCertStore::empty();
+    for der in certs {
+        roots.add(CertificateDer::from(der)).map_err(|_| bad())?;
+    }
+    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|e| format!("TLS: {e}"))?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(config)
+}
+
 impl Client {
-    pub fn new(api: &str, token_file: &std::path::Path) -> Result<Self, String> {
-        let (host, port) = parse_api_url(api)?;
+    /// For the API at `api`; `ca_file` is needed for `https://` (and not read for `http://`).
+    pub fn new(api: &str, token_file: &Path, ca_file: Option<&Path>) -> Result<Self, String> {
+        let (scheme, host, port) = parse_api_url(api)?;
+        // Before the token is read: no token without a way to send it safely.
+        let tls = match scheme {
+            Scheme::Loopback => None,
+            Scheme::Tls => {
+                let ca = ca_file.ok_or(
+                    "an https:// API URL needs --ca-file: the cluster CA (identity/ca.pem on the controller), copied there and its fingerprint checked",
+                )?;
+                Some(Arc::new(tls_config(ca)?))
+            }
+        };
         let text = std::fs::read_to_string(token_file).map_err(|e| {
             format!(
                 "cannot read the token file {}: {e} (it is readable by root only by default)",
@@ -105,6 +170,7 @@ impl Client {
             port,
             authority,
             auth: parse_token(&text)?,
+            tls,
         })
     }
 
@@ -140,10 +206,34 @@ impl Client {
             .body(Full::new(Bytes::from(body.unwrap_or_default())))
             .map_err(|e| local(format!("bad request: {e}")))?;
 
-        let stream = TcpStream::connect((self.host.as_str(), self.port))
+        let tcp = TcpStream::connect((self.host.as_str(), self.port))
             .await
             .map_err(|e| local(format!("cannot connect to {}: {e}", self.authority)))?;
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        match &self.tls {
+            None => self.exchange(tcp, req).await,
+            Some(config) => {
+                let name = ServerName::try_from(torngat_pki::API_NAME)
+                    .map_err(|e| local(format!("TLS: {e}")))?;
+                let tls = tokio_rustls::TlsConnector::from(config.clone())
+                    .connect(name, tcp)
+                    .await
+                    .map_err(|e| {
+                        local(format!(
+                            "TLS with {} failed (the token was not sent): {e}",
+                            self.authority
+                        ))
+                    })?;
+                self.exchange(tls, req).await
+            }
+        }
+    }
+
+    /// Sends `req` on `io`, a connection the token may go over.
+    async fn exchange<IO>(&self, io: IO, req: Request<Full<Bytes>>) -> Result<Vec<u8>, ApiError>
+    where
+        IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(io))
             .await
             .map_err(|e| local(format!("cannot talk to {}: {e}", self.authority)))?;
         tokio::spawn(conn);
@@ -196,14 +286,31 @@ mod tests {
             ("http://localhost:9000/", "localhost", 9000),
             ("http://[::1]:8080", "::1", 8080),
         ] {
-            assert_eq!(parse_api_url(u), Ok((h.to_string(), p)), "{u}");
+            assert_eq!(
+                parse_api_url(u),
+                Ok((Scheme::Loopback, h.to_string(), p)),
+                "{u}"
+            );
+        }
+    }
+
+    #[test]
+    fn https_urls_to_any_host_are_accepted() {
+        for (u, h, p) in [
+            ("https://10.0.0.1:8443", "10.0.0.1", 8443),
+            ("https://ctl.example", "ctl.example", 443),
+            ("https://[fd00::1]:8443/", "fd00::1", 8443),
+            ("https://127.0.0.1:8443", "127.0.0.1", 8443),
+        ] {
+            assert_eq!(parse_api_url(u), Ok((Scheme::Tls, h.to_string(), p)), "{u}");
         }
     }
 
     #[test]
     fn other_urls_are_refused() {
         for u in [
-            "https://127.0.0.1:8080",
+            "https://user@10.0.0.1",
+            "https://10.0.0.1/v1",
             "http://10.0.0.1:8080",
             "http://example.com",
             "http://127.0.0.1.example.com",

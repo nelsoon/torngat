@@ -34,7 +34,7 @@ const PAGE_SIZE: u32 = 100;
     about = "Command-line client for the Torngat API"
 )]
 struct Cli {
-    /// API address: http://, to a loopback host (use an SSH tunnel for a remote controller).
+    /// API address: https://HOST:PORT (with --ca-file), or http:// to a loopback host only.
     #[arg(
         long,
         global = true,
@@ -42,6 +42,10 @@ struct Cli {
         default_value = "http://127.0.0.1:8080"
     )]
     api: String,
+    /// The cluster CA certificate (PEM) that an https:// API is verified against. Copy it from
+    /// the controller (/var/lib/torngat/identity/ca.pem) and check its fingerprint.
+    #[arg(long, global = true, env = "TORNGAT_CA_FILE")]
+    ca_file: Option<PathBuf>,
     /// File holding the admin token.
     #[arg(
         long,
@@ -835,7 +839,7 @@ async fn patch_spec(c: &Client, path: &str, change: impl Fn(&mut Value)) -> Resu
 async fn version(cli: &Cli) {
     use torngat_api::version::{NAME, VERSION, VersionInfo};
     let server = async {
-        let c = Client::new(&cli.api, &cli.token_file)?;
+        let c = Client::new(&cli.api, &cli.token_file, cli.ca_file.as_deref())?;
         let body = c.request("GET", "/v1/version", None).await?;
         serde_json::from_slice::<VersionInfo>(&body).map_err(|e| e.to_string())
     }
@@ -864,7 +868,7 @@ async fn run(cli: &Cli) -> Result<(), String> {
         version(cli).await;
         return Ok(());
     }
-    let client = Client::new(&cli.api, &cli.token_file)?;
+    let client = Client::new(&cli.api, &cli.token_file, cli.ca_file.as_deref())?;
     let c = &client;
     let project = cli.project.as_deref();
     match &cli.command {
