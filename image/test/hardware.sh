@@ -6,6 +6,7 @@
 # 1. With Secure Boot, each disk controller and network card, and an IOMMU.
 # 2. A passphrase for the root typed on a USB keyboard, the only one.
 # 3. Firmware files for cards that cannot be emulated are there, and the microcode is in the UKI.
+# 4. The kernel settings of 80-torngat.conf hold (terminal drivers, listeners' queues).
 #
 # Same environment as secure-boot.sh, plus python3 and cpio.
 set -euo pipefail
@@ -93,6 +94,7 @@ for m in firewire-ohci thunderbolt bluetooth cfg80211 sctp; do
   if guest "modinfo -n $m" >/dev/null 2>&1; then fail "driver $m is there"; fi
 done
 [ "$(guest sysctl -n dev.tty.ldisc_autoload)" = 0 ] || fail "terminal drivers load by themselves"
+[ "$(guest sysctl -n net.core.somaxconn)" = 8192 ] || fail "listeners' pending-connection queues are capped below 8192"
 guest 'ls /usr/share/doc/firmware-bnx2x/copyright /usr/share/doc/intel-microcode/copyright' >/dev/null || fail "licenses"
 done_with
 echo "ok: USB keyboard, firmware files"

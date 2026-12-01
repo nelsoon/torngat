@@ -932,8 +932,7 @@ async fn run(
     let api_listener = |addr: SocketAddr| {
         let api_slot = api_slot.clone();
         async move {
-            let l = tokio::net::TcpListener::bind(addr)
-                .await
+            let l = torngat_controller::tls::listen(addr, torngat_controller::tls::API_BACKLOG)
                 .map_err(|e| format!("API on {addr}: {e}"))?;
             Res::Ok(torngat_controller::tls::api_incoming(l, api_slot)?)
         }
@@ -960,8 +959,9 @@ async fn run(
         cert: slot.clone(),
         client_ca_pem: ca.cert_pem().as_bytes().to_vec(),
     };
-    let control_l = tokio::net::TcpListener::bind(control).await?;
-    let join_l = tokio::net::TcpListener::bind(join_addr).await?;
+    let control_l = torngat_controller::tls::listen(control, torngat_controller::CONTROL_BACKLOG)?;
+    let join_l =
+        torngat_controller::tls::listen(join_addr, torngat_controller::join::JOIN_BACKLOG)?;
     let controller = tokio::spawn(torngat_controller::serve(
         ctl.clone(),
         control_l,

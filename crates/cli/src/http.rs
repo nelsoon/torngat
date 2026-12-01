@@ -195,7 +195,7 @@ impl Client {
             .body(Full::new(Bytes::from(body.unwrap_or_default())))
             .map_err(|e| local(format!("bad request: {e}")))?;
 
-        let tcp = TcpStream::connect((self.host.as_str(), self.port))
+        let tcp = dial(&self.host, self.port)
             .await
             .map_err(|e| local(format!("cannot connect to {}: {e}", self.authority)))?;
         let name =
@@ -236,6 +236,14 @@ impl Client {
     }
 }
 
+/// A TCP connection to `host:port` without Nagle's algorithm: a request's head and body, written
+/// one after the other, are not held back waiting for an acknowledgement.
+async fn dial(host: &str, port: u16) -> std::io::Result<TcpStream> {
+    let tcp = TcpStream::connect((host, port)).await?;
+    tcp.set_nodelay(true)?;
+    Ok(tcp)
+}
+
 /// `<status>: <message>` from an API error body, or from the HTTP status if there is none.
 pub fn error_text(http_status: u16, body: &[u8]) -> String {
     let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
@@ -255,6 +263,14 @@ pub fn error_text(http_status: u16, body: &[u8]) -> String {
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn connections_to_the_api_do_not_wait_for_acknowledgements() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let tcp = dial("127.0.0.1", port).await.unwrap();
+        assert!(tcp.nodelay().unwrap());
+    }
 
     /// A default CA file that is denied to the caller says that it is root's, and what to do.
     #[test]

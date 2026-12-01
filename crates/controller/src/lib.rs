@@ -174,6 +174,14 @@ pub struct TlsConfig {
     pub client_ca_pem: Vec<u8>,
 }
 
+/// Pending connections on the control endpoint ([`tls::listen`]): every node of a cluster of
+/// 5,000 can come back at once (after a controller restart or a network cut) and still find room,
+/// with headroom; the accept loop takes them as fast as the runtime lets it, but handshakes keep
+/// the runtime busy while a fleet reconnects. With the 128 that `TcpListener::bind` gives, the
+/// kernel dropped SYNs and nodes came back in waves. The kernel caps it at `net.core.somaxconn`
+/// (4096 by default), which the image raises to this value (`80-torngat.conf`).
+pub const CONTROL_BACKLOG: u32 = 8192;
+
 /// TLS handshakes in progress on the control endpoint: at most 1024 at once (more connections
 /// are closed, and their nodes try again), 10 seconds each.
 pub const CONTROL_HANDSHAKES: tls::Handshakes = tls::Handshakes {
