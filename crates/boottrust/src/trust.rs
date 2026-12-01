@@ -13,7 +13,10 @@ pub fn tbs_sha256(cert_der: &[u8]) -> Result<[u8; 32]> {
 /// True when `db` (the variable's contents) holds `cert_der` itself as an X.509 entry, and `dbx`
 /// holds neither the certificate nor the SHA-256, SHA-384 or SHA-512 of its TBSCertificate. A CA
 /// in db that issued the certificate does not count (the answer is then `false`, the safe
-/// side); image hashes in db and dbx and dbx revocation times are not looked at.
+/// side); image hashes in db and dbx and dbx revocation times are not looked at. Only the
+/// signer certificate is checked: a dbx entry for an intermediate CA in its chain is not seen.
+///
+/// An `Err` (malformed lists or certificate) means "cannot tell": treat it as "not accepted".
 pub fn firmware_accepts(db: &[u8], dbx: &[u8], cert_der: &[u8]) -> Result<bool> {
     let tbs = der::tbs_certificate(cert_der)?;
     let in_db = parse_esl(db)?

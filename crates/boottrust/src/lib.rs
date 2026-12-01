@@ -25,11 +25,39 @@
 //!   variables in the same order, and one db authority event per distinct db entry used, in the
 //!   order first used. Firmware that measures differently is predicted wrongly; only virtual
 //!   firmware (OVMF) has been checked.
-//! - [`trust::firmware_accepts`] matches a certificate in db only by exact bytes (a CA in db that
-//!   issued the signer is not recognised, so the answer is "no"), and does not look at image
-//!   hashes in db or dbx, nor at revocation times in dbx (any listed TBS hash counts as revoked).
+//! - **Prediction needs trusted inputs**: the [`predict::Changes`] must come from trusted content
+//!   (the signed image's manifest), never from the ESP or the running system, and the log's
+//!   replay must equal the TPM's real PCR 7 before [`predict::pcr7`] is called.
+//! - [`trust::firmware_accepts`] checks only the signer certificate: it matches it in db by exact
+//!   bytes (a CA in db that issued the signer is not recognised, so the answer is "no"), and a
+//!   dbx entry for an intermediate CA in the signer's chain is not seen. It does not look at
+//!   image hashes in db or dbx, nor at revocation times in dbx (any listed TBS hash counts as
+//!   revoked). An `Err` from it must be treated as "not accepted".
+//! - [`policy::match_slots`] reports what the header's tokens claim. The LUKS2 header is
+//!   untrusted: a match is no proof that the keyslot is sealed by the TPM, or that it exists. The
+//!   caller checks the keyslot too, and never keeps or removes a slot on a match or a `None`
+//!   alone.
 //! - [`policy`] knows one policy shape (RSA policy key, PCRs 7, 12, 13, 15, SHA-256 bank), as
 //!   calibrated against systemd 257 and 259. A token of any other shape is reported as unknown.
+//! - [`pe`] is tested on PE32+ (x86-64) and PE32 (ia32) images signed by `sbsign` only.
+//!
+//! # Limits
+//!
+//! Every parser checks each size and count against what is left of its input and against these
+//! limits, and returns an error, never a panic or an allocation of an input-declared size:
+//!
+//! | Input | Limit | Why |
+//! |---|---|---|
+//! | Event log | [`eventlog::MAX_LOG_SIZE`] 8 MiB | four Secure Boot variables at their limit, and the rest |
+//! | Events in a log | [`eventlog::MAX_EVENTS`] 10 000 | logs seen: ~100; grub logs a few thousand |
+//! | Event data | [`eventlog::MAX_EVENT_DATA`] 1 MiB + 2080 B | a whole variable with its name |
+//! | Digest algorithms; digest size | 16; 64 bytes | the TCG registry has fewer; SHA-512 |
+//! | Variable, `.auth` file | [`efivar::MAX_VARIABLE_SIZE`] 1 MiB | variable stores are 64–256 KiB |
+//! | Variable name | [`efivar::MAX_NAME_LEN`] 1024 UTF-16 units | Secure Boot names are 2–10 |
+//! | LUKS2 JSON | [`policy::MAX_JSON_SIZE`] 4 MiB | the LUKS2 metadata maximum |
+//! | RSA modulus; exponent | 512 bytes; 4 bytes | TPM2B_PUBLIC_KEY_RSA; TPMT_PUBLIC |
+//! | PE image | [`pe::MAX_IMAGE_SIZE`] 1 GiB | a UKI is ~90 MiB (no copy is made) |
+//! | Signatures in a PE; certificates in one | 16; 64 | sbsign writes one, with one certificate |
 
 #![forbid(unsafe_code)]
 

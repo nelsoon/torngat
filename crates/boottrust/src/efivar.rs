@@ -5,10 +5,12 @@
 use crate::read::Reader;
 use crate::{Error, Guid, Result};
 
-/// Largest variable or `.auth` file accepted (a full vendor dbx is about 30 KiB).
+/// Largest variable or `.auth` file accepted: 1 MiB. The vendor dbx is about 30 KiB today and
+/// grows with each revocation; firmware variable stores are typically 64–256 KiB in all, so no
+/// real variable reaches this, and it still bounds what one parse holds in memory.
 pub const MAX_VARIABLE_SIZE: usize = 1 << 20;
-/// Longest variable name accepted, in UTF-16 code units.
-const MAX_NAME_LEN: u64 = 1024;
+/// Longest variable name accepted, in UTF-16 code units (Secure Boot names are 2 to 10).
+pub const MAX_NAME_LEN: usize = 1024;
 
 /// `EFI_GLOBAL_VARIABLE`: PK, KEK, SecureBoot.
 pub const EFI_GLOBAL_VARIABLE: Guid = uuid::uuid!("8be4df61-93ca-11d2-aa0d-00e098032b8c");
@@ -81,7 +83,7 @@ pub struct SignatureList {
 }
 
 /// Parses a variable's contents (PK, KEK, db, dbx: no attribute bytes) as signature lists.
-/// Empty contents are no lists.
+/// Empty contents (an empty or absent variable) are no lists; a list may have no entries.
 pub fn parse_esl(input: &[u8]) -> Result<Vec<SignatureList>> {
     const WHAT: &str = "signature list";
     if input.len() > MAX_VARIABLE_SIZE {
@@ -100,23 +102,22 @@ pub fn parse_esl(input: &[u8]) -> Result<Vec<SignatureList>> {
             .ok_or(Error::Malformed(WHAT))?;
         let header = r.take(header_size)?.to_vec();
         let mut b = Reader::new(r.take(body)?, WHAT);
-        let data_size = entry_size.checked_sub(16).ok_or(Error::Malformed(WHAT))?;
-        let fixed = signature_type.data_size();
-        if data_size == 0
-            || body == 0
-            || body % entry_size != 0
-            || fixed.is_some_and(|n| n != data_size)
-        {
-            return Err(Error::Malformed(WHAT));
-        }
         if signature_type == SignatureType::X509 && !header.is_empty() {
             return Err(Error::Malformed(WHAT));
         }
+        // A list without entries is valid, whatever its entry size says.
         let mut entries = Vec::new();
-        while !b.is_empty() {
-            let owner = b.guid()?;
-            let data = b.take(data_size)?.to_vec();
-            entries.push(SignatureData { owner, data });
+        if body > 0 {
+            let data_size = entry_size.checked_sub(16).ok_or(Error::Malformed(WHAT))?;
+            let fixed = signature_type.data_size();
+            if data_size == 0 || body % entry_size != 0 || fixed.is_some_and(|n| n != data_size) {
+                return Err(Error::Malformed(WHAT));
+            }
+            while !b.is_empty() {
+                let owner = b.guid()?;
+                let data = b.take(data_size)?.to_vec();
+                entries.push(SignatureData { owner, data });
+            }
         }
         lists.push(SignatureList {
             signature_type,
@@ -208,7 +209,7 @@ pub fn parse_variable_data(input: &[u8]) -> Result<VariableData<'_>> {
     let guid = r.guid()?;
     let name_len = r.u64()?;
     let data_len = r.u64()?;
-    if name_len > MAX_NAME_LEN {
+    if name_len > MAX_NAME_LEN as u64 {
         return Err(Error::TooLarge(WHAT));
     }
     let units = r
@@ -314,7 +315,6 @@ mod tests {
             (set(24, 0), "entry size 0"),
             (set(24, 16), "entry without data"),
             (set(24, 47), "list not a multiple of the entry size"),
-            (set(16, 28), "list without entries"),
             (good[..good.len() - 1].to_vec(), "truncated"),
         ] {
             assert!(parse_esl(&bad).is_err(), "{why}");
@@ -323,6 +323,24 @@ mod tests {
         assert!(parse_esl(&esl(EFI_CERT_SHA256, &[], &[(OWNER, &[1; 31])])).is_err());
         // An X.509 list with a header.
         assert!(parse_esl(&esl(EFI_CERT_X509, &[1], &[(OWNER, &[1; 31])])).is_err());
+    }
+
+    #[test]
+    fn an_empty_variable_and_a_list_without_entries_parse() {
+        assert_eq!(parse_esl(&[]).unwrap(), []);
+        for entry_size in [0u32, 48, 1000] {
+            let mut empty = EFI_CERT_SHA256.to_bytes_le().to_vec();
+            empty.extend_from_slice(&28u32.to_le_bytes());
+            empty.extend_from_slice(&0u32.to_le_bytes());
+            empty.extend_from_slice(&entry_size.to_le_bytes());
+            let mut bytes = empty.clone();
+            bytes.extend(esl(EFI_CERT_X509, &[], &[(OWNER, b"cert")]));
+            bytes.extend(empty);
+            let lists = parse_esl(&bytes).unwrap();
+            let entries: Vec<_> = lists.iter().map(|l| l.entries.len()).collect();
+            assert_eq!(entries, [0, 1, 0], "entry size {entry_size}");
+            assert_eq!(lists[0].signature_type, SignatureType::Sha256);
+        }
     }
 
     fn auth(length: u32, payload: &[u8]) -> Vec<u8> {

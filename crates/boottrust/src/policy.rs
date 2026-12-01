@@ -54,12 +54,12 @@ fn key_name(rsa_spki_der: &[u8]) -> Result<[u8; 34]> {
     const WHAT: &str = "public key";
     let spki = der::only(rsa_spki_der, SEQUENCE, WHAT)?;
     let (alg, rest) = der::expect(spki, SEQUENCE, WHAT)?;
-    let (bits, _) = der::expect(rest, BIT_STRING, WHAT)?;
+    let bits = der::only(rest, BIT_STRING, WHAT)?;
     let (oid, _) = der::expect(alg.content, OID, WHAT)?;
     if oid.content != RSA_ENCRYPTION {
         return Err(Error::Unsupported("public key: not RSA"));
     }
-    let key = match bits.content {
+    let key = match bits {
         [0, key @ ..] => key,
         _ => return Err(Error::Malformed(WHAT)),
     };
@@ -68,7 +68,10 @@ fn key_name(rsa_spki_der: &[u8]) -> Result<[u8; 34]> {
     let e = der::only(rest, INTEGER, WHAT)?;
     let n = der::unsigned(n.content, WHAT)?;
     let e = der::unsigned(e, WHAT)?;
-    if n.is_empty() || n.len() > MAX_MODULUS || e.len() > 4 {
+    if n.is_empty() || e.is_empty() {
+        return Err(Error::Malformed(WHAT)); // a zero modulus or exponent
+    }
+    if n.len() > MAX_MODULUS || e.len() > 4 {
         return Err(Error::Unsupported("public key: RSA size"));
     }
     let exponent = e.iter().fold(0u32, |acc, &b| (acc << 8) | u32::from(b));
@@ -131,6 +134,10 @@ struct Tpm2Token {
 /// token's `type`, `keyslots`, `tpm2-pcrs`, `tpm2-pcr-bank`, `tpm2-policy-hash`, `tpm2_pubkey`
 /// and `tpm2_pubkey_pcrs`; never the sealed blob. Tokens of other types are left out. Sorted by
 /// token id.
+///
+/// This is what the header's tokens claim. The header is untrusted: a match is no proof that the
+/// keyslot exists or is sealed by the TPM. The caller checks the keyslot as well, and never keeps
+/// or removes a slot on a match or a `None` alone.
 pub fn match_slots(luks_json: &[u8], keys: &[&[u8]], candidates: &[[u8; 32]]) -> Result<Vec<Slot>> {
     const WHAT: &str = "LUKS2 metadata";
     if luks_json.len() > MAX_JSON_SIZE {
@@ -243,6 +250,58 @@ mod tests {
         assert_eq!(
             key_name(&ec),
             Err(Error::Unsupported("public key: not RSA"))
+        );
+    }
+
+    const PCR_A: &[u8] = include_bytes!("../tests/fixtures/pcr-a.pub.der");
+
+    fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+        let len = match content.len() {
+            n @ 0..=0x7F => vec![n as u8],
+            n @ 0x80..=0xFF => vec![0x81, n as u8],
+            n => vec![0x82, (n >> 8) as u8, n as u8],
+        };
+        [&[tag][..], &len, content].concat()
+    }
+
+    /// An RSA SubjectPublicKeyInfo with INTEGER contents `n` and `e`, and `extra` after the
+    /// BIT STRING.
+    fn spki(n: &[u8], e: &[u8], extra: &[u8]) -> Vec<u8> {
+        let alg = [tlv(OID, RSA_ENCRYPTION), vec![0x05, 0x00]].concat();
+        let rsa = tlv(SEQUENCE, &[tlv(INTEGER, n), tlv(INTEGER, e)].concat());
+        let bits = tlv(BIT_STRING, &[&[0][..], &rsa].concat());
+        tlv(
+            SEQUENCE,
+            &[tlv(SEQUENCE, &alg), bits, extra.to_vec()].concat(),
+        )
+    }
+
+    #[test]
+    fn key_name_is_strict_about_the_encoding() {
+        // The fixture key, rebuilt from its modulus and exponent: the builder is faithful.
+        let n = &PCR_A[PCR_A.len() - 5 - 257..PCR_A.len() - 5];
+        assert_eq!(n[0], 0, "the modulus INTEGER has its sign byte");
+        let e = [1, 0, 1];
+        assert_eq!(spki(n, &e, &[]), PCR_A);
+        assert!(key_name(PCR_A).is_ok());
+        let malformed = Err(Error::Malformed("public key"));
+        assert_eq!(
+            key_name(&spki(n, &e, &[0x05, 0x00])),
+            malformed,
+            "bytes after the BIT STRING"
+        );
+        assert_eq!(key_name(&spki(n, &[0], &[])), malformed, "exponent zero");
+        assert_eq!(
+            key_name(&spki(n, &[0, 0], &[])),
+            malformed,
+            "exponent zero, padded"
+        );
+        assert_eq!(key_name(&spki(n, &[], &[])), malformed, "empty exponent");
+        assert_eq!(key_name(&spki(&[0], &e, &[])), malformed, "modulus zero");
+        let trailing = [PCR_A, &[0]].concat();
+        assert!(
+            key_name(&trailing).is_err(),
+            "bytes after the SubjectPublicKeyInfo"
         );
     }
 }

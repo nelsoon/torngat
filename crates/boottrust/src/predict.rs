@@ -44,6 +44,11 @@ pub struct Changes {
 
 /// The SHA-256 PCR 7 value the firmware will reach with `changes` applied to the state `log`
 /// was measured in.
+///
+/// Before calling it, the caller compares `log.replay(7)` with the TPM's real PCR 7 and stops on
+/// a difference. `changes` must come from trusted content (the signed image's manifest), never
+/// from the ESP or the running system: a slot enrolled for a prediction made from untrusted
+/// changes unlocks the disk in a state nobody approved.
 pub fn pcr7(log: &Log, changes: &Changes) -> Result<[u8; 32]> {
     let variables = [
         (EFI_GLOBAL_VARIABLE, "PK", &changes.pk),

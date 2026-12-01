@@ -13,6 +13,7 @@ host name or lab address. Known-answer vectors are only ever added.
 | `luks-tokens.json` | The `tokens` of a LUKS2 header (throwaway image file), `tpm2-blob` and `tpm2_srk` removed: tokens 0–2 sealed by `systemd-cryptenroll` 259 (swtpm) to `pcr-a`/`pcr-b` and literal PCR 7 values `78B692CB…`, `C77787D9…`, `2115E1D6…`; token 3 to PCR 7 only; token 4 a recovery key | made for this crate |
 | `pcr-a.pub.der`, `pcr-b.pub.der` | Throwaway RSA 2048 PCR policy public keys (DER SubjectPublicKeyInfo); the private keys were not kept | made for this crate |
 | `signed.efi` | A minimal EFI application, signed with `sbsign` by a throwaway certificate | made for this crate |
+| `signed-pe32.efi` | The same, built for ia32 (PE32, optional header magic 0x10B) | made for this crate |
 | `signer.der` | That certificate (`OU=development, CN=boottrust test image signer`) | made for this crate |
 
 The logs contain the OVMF version, the vendor certificates of the virtual firmware's variable

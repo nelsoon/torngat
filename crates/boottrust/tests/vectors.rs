@@ -335,3 +335,15 @@ fn firmware_accepts_on_the_spike_lists() {
     let before = variable(&log(E2_A), EFI_IMAGE_SECURITY_DATABASE, "dbx");
     assert!(trust::firmware_accepts(&db, &before, &a.cert).unwrap());
 }
+
+#[test]
+fn pe32_signer_is_the_signing_certificate() {
+    let image = include_bytes!("fixtures/signed-pe32.efi");
+    let pe = u32::from_le_bytes(image[0x3C..0x40].try_into().unwrap()) as usize;
+    assert_eq!(
+        &image[pe + 24..pe + 26],
+        &[0x0B, 0x01],
+        "the fixture is PE32 (0x10B)"
+    );
+    assert_eq!(pe::signer_certs(image).unwrap(), [SIGNER.to_vec()]);
+}

@@ -7,14 +7,19 @@
 //! count is checked against what is left of the input and against the limits below; malformed
 //! input is an error, never a panic or an allocation of an input-declared size.
 
+use crate::efivar::{MAX_NAME_LEN, MAX_VARIABLE_SIZE};
 use crate::read::Reader;
 use crate::{Error, Result};
 
-/// Largest log accepted. A typical log is 10–60 KiB.
-pub const MAX_LOG_SIZE: usize = 1 << 20;
-/// Largest event data accepted.
-pub const MAX_EVENT_DATA: usize = 64 << 10;
-/// Most events accepted.
+/// Largest log accepted: 8 MiB. Logs seen are 10–60 KiB, but one log carries PK, KEK, db and
+/// dbx whole, so it must hold four variables at [`MAX_VARIABLE_SIZE`] with room for the rest.
+/// Parsing keeps one copy of the event data, so this also bounds the memory used.
+pub const MAX_LOG_SIZE: usize = 8 << 20;
+/// Largest event data accepted: a `UEFI_VARIABLE_DATA` of the largest variable accepted with the
+/// longest name accepted (a variable event carries the whole variable).
+pub const MAX_EVENT_DATA: usize = MAX_VARIABLE_SIZE + 32 + 2 * MAX_NAME_LEN;
+/// Most events accepted. Logs seen have about 100; a boot loader that measures each of its
+/// commands (grub) logs a few thousand.
 pub const MAX_EVENTS: usize = 10_000;
 /// Most digest algorithms in the Spec ID event (the TCG registry has fewer).
 const MAX_ALGORITHMS: usize = 16;
@@ -270,6 +275,33 @@ mod tests {
         let mut start = [0; 32];
         start[31] = 3;
         assert_eq!(log.replay(0), crate::sha256(&[&start, &[9; 32]]));
+    }
+
+    #[test]
+    fn an_event_may_carry_a_large_variable() {
+        let sha = [(TPM_ALG_SHA256, 32)];
+        let big = vec![7; 300 << 10]; // ten times today's vendor dbx
+        let e = event2(
+            7,
+            EV_EFI_VARIABLE_DRIVER_CONFIG,
+            &[(TPM_ALG_SHA256, vec![2; 32])],
+            &big,
+        );
+        assert_eq!(
+            parse(&log(&sha, &e)).unwrap().events()[0].data.len(),
+            big.len()
+        );
+        let over = vec![7; MAX_EVENT_DATA + 1];
+        let e = event2(
+            7,
+            EV_EFI_VARIABLE_DRIVER_CONFIG,
+            &[(TPM_ALG_SHA256, vec![2; 32])],
+            &over,
+        );
+        assert_eq!(
+            parse(&log(&sha, &e)),
+            Err(Error::TooLarge("event log: event data"))
+        );
     }
 
     #[test]
