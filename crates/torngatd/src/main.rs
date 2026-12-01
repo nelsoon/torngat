@@ -216,6 +216,10 @@ enum Cmd {
         /// Room for volumes in each pool of --fake-storage.
         #[arg(long, default_value_t = 64, requires = "fake_storage")]
         fake_storage_gib: u64,
+        /// Tests only: the longest wait, in seconds, before the agent tries to connect again.
+        #[arg(long, hide = true, default_value_t = torngat_agent::backoff::Policy::AGENT.max.as_secs(),
+              value_parser = clap::value_parser!(u64).range(1..))]
+        reconnect_max_secs: u64,
     },
     /// Holds the node key for `run`, which starts it: requests on standard input, answers on
     /// standard output.
@@ -700,6 +704,7 @@ fn agent_config(
         cert_pem: read(ident.join("node.pem"))?,
         key: node_key::load(ident, &cfg.key)?,
         cert_path: Some(ident.join("node.pem")),
+        reconnect: torngat_agent::backoff::Policy::AGENT,
     })
 }
 
@@ -860,6 +865,7 @@ async fn run(
     control: SocketAddr,
     join_addr: SocketAddr,
     driver: torngat_agent::storage::Builtin,
+    reconnect_max: Duration,
 ) -> Res<()> {
     let cfg = node_config(&data)?;
     let ident = data.join("identity");
@@ -883,7 +889,8 @@ async fn run(
         (Role::Agent, Some(c)) => format!("https://{c}"),
         (Role::Agent, None) => return Err("node.json: missing controller address".into()),
     };
-    let agent_cfg = agent_config(&ident, &cfg, controller_url)?;
+    let mut agent_cfg = agent_config(&ident, &cfg, controller_url)?;
+    agent_cfg.reconnect.max = reconnect_max;
 
     if cfg.role == Role::Agent {
         tracing::info!(node = %cfg.name, "torngatd running (agent)");
@@ -1165,10 +1172,12 @@ async fn main_async() -> Res<()> {
             join,
             fake_storage,
             fake_storage_gib,
+            reconnect_max_secs,
         } => {
             let driver = storage_drivers(fake_storage, fake_storage_gib);
             let api_tls = api_tls_addr(api_tls, control);
-            run(data, api, api_tls, control, join, driver).await
+            let reconnect_max = Duration::from_secs(reconnect_max_secs);
+            run(data, api, api_tls, control, join, driver, reconnect_max).await
         }
     }
 }

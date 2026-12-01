@@ -2,10 +2,12 @@
 //!
 //! Connects out to a controller over mTLS (its client certificate is its identity), registers
 //! the node's inventory, sends heartbeats, and reconciles the instances assigned to it against
-//! the local runtime. Reconnects with backoff; running workloads are untouched by disconnects.
+//! the local runtime. Reconnects with a randomized backoff ([`backoff`]); running workloads are
+//! untouched by disconnects.
 
 #![forbid(unsafe_code)]
 
+pub mod backoff;
 pub mod console;
 pub mod dhcp;
 pub mod disks;
@@ -42,8 +44,10 @@ pub use runtime::{Disk, FakeRuntime, Runtime};
 use storage::{Crypt, Drivers};
 pub use storage::{Disks, Storage};
 
+/// How often a session sends a heartbeat; the first one at a random point of the first period.
 pub const HEARTBEAT_EVERY: Duration = Duration::from_secs(2);
 /// How often the inventory (disk health) is looked at again; it is sent again when it changed.
+/// The second look comes at a random point of the first period.
 pub const INVENTORY_EVERY: Duration = Duration::from_secs(30 * 60);
 /// Storage steps that failed or wait are tried again this often, also without a change.
 /// Instances waiting for their disks, or that failed to start, are looked at again as often.
@@ -180,6 +184,8 @@ pub struct AgentConfig {
     /// Where `cert_pem` is kept, if it can be replaced there (a renewed certificate): read again
     /// before each connection to the controller.
     pub cert_path: Option<std::path::PathBuf>,
+    /// How long to wait before each connection attempt ([`backoff::Policy::AGENT`]).
+    pub reconnect: backoff::Policy,
 }
 
 impl std::fmt::Debug for AgentConfig {
@@ -268,7 +274,7 @@ impl Connector {
         let connector = tower::service_fn(move |_: tonic::codegen::http::Uri| {
             let this = this.clone();
             async move {
-                let tcp = tokio::net::TcpStream::connect(&this.addr).await?;
+                let tcp = dial(&this.addr).await?;
                 let handshake = this.tls.connect(this.name, tcp);
                 let stream = if this.slow_key && multi_thread() {
                     // A TPM signs synchronously (~100 ms) inside the handshake: tell the runtime,
@@ -289,12 +295,22 @@ impl Connector {
     }
 }
 
+/// A TCP connection to `addr` for small requests and answers: without Nagle's algorithm, which
+/// would hold a small write back until the previous one is acknowledged (about 40 ms with delayed
+/// acknowledgements).
+pub(crate) async fn dial(addr: &str) -> std::io::Result<tokio::net::TcpStream> {
+    let tcp = tokio::net::TcpStream::connect(addr).await?;
+    tcp.set_nodelay(true)?;
+    Ok(tcp)
+}
+
 /// Opens the mTLS control channel to the controller (one-off; [`run`] keeps a [`Connector`]).
 pub async fn connect(cfg: &AgentConfig) -> Result<ControlClient<Channel>, AgentError> {
     Connector::new(cfg)?.connect().await
 }
 
-/// Runs the agent forever, reconnecting on errors.
+/// Runs the agent forever, reconnecting on errors after a wait of [`AgentConfig::reconnect`]; the
+/// first connection waits too.
 pub async fn run<R: Runtime, D: Drivers, C: Crypt>(
     cfg: AgentConfig,
     runtime: R,
@@ -332,10 +348,14 @@ pub async fn run_with<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N:
     };
     let mut storage = Storage::new(drivers, crypt, cluster);
     let mut importer = import::Importer::new(tool);
-    const MIN: Duration = Duration::from_millis(200);
-    let mut backoff = MIN;
+    let mut waits = backoff::Backoff::new(cfg.reconnect);
+    // How long the last session lasted after its first assignment set.
+    let mut held = None;
     let disks = KnownDisks::default();
     loop {
+        let wait = waits.next(held, backoff::random());
+        tracing::debug!(?wait, "connecting to the controller after a wait");
+        tokio::time::sleep(wait).await;
         // A certificate replaced on disk is used from this connection on; the current one stays
         // if the new one is unusable.
         if let Some(next) = renewed_cert(&cfg) {
@@ -348,7 +368,7 @@ pub async fn run_with<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N:
                 Err(e) => tracing::warn!(error = %e, "the new node certificate cannot be used"),
             }
         }
-        let started = std::time::Instant::now();
+        let mut first_set = None;
         let r = session(
             &connector,
             &cfg,
@@ -357,19 +377,15 @@ pub async fn run_with<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N:
             &mut importer,
             &mut network,
             &disks,
+            &mut first_set,
         )
         .await;
+        held = first_set.map(|t| t.elapsed());
         // What a step found can no longer be reported: the next session starts it again.
         importer.stop_all().await;
         if let Err(e) = r {
             tracing::warn!(error = %e, "controller session ended");
         }
-        // A session that ran for a while was healthy: start backing off from scratch.
-        if started.elapsed() > Duration::from_secs(30) {
-            backoff = MIN;
-        }
-        tokio::time::sleep(backoff).await;
-        backoff = (backoff * 2).min(Duration::from_secs(10));
     }
 }
 
@@ -712,6 +728,9 @@ async fn refresh_inventory(
     disks: KnownDisks,
     cfg: AgentConfig,
 ) {
+    // The first look at once; the next at a random point of the period, so that nodes that
+    // connected together do not look (and call) together.
+    let mut wait = backoff::phase(INVENTORY_EVERY, backoff::random());
     loop {
         let mut now = inventory::collect(env!("CARGO_PKG_VERSION"));
         now.inventory.devices = disks::collect(&last.inventory.devices).await;
@@ -740,11 +759,14 @@ async fn refresh_inventory(
                 }
             }
         }
-        tokio::time::sleep(INVENTORY_EVERY).await;
+        tokio::time::sleep(wait).await;
+        wait = INVENTORY_EVERY;
     }
 }
 
-/// One connected session: register, heartbeat, follow assignments.
+/// One connected session: register, heartbeat, follow assignments. `first_set` is set when the
+/// first assignment set arrives.
+#[allow(clippy::too_many_arguments)]
 pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: net::Network>(
     connector: &Connector,
     cfg: &AgentConfig,
@@ -753,6 +775,7 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
     importer: &mut import::Importer<T>,
     network: &mut N,
     disks: &KnownDisks,
+    first_set: &mut Option<std::time::Instant>,
 ) -> Result<(), AgentError> {
     let step_done = importer.notifier();
     storage.new_session();
@@ -781,7 +804,11 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
 
     let mut hb = client.clone();
     // Heartbeats keep going through transient errors (e.g. a controller leader change).
+    // The first at a random point of the period (the registration counts as one), so that nodes
+    // that connected together do not send them together.
+    let phase = backoff::phase(HEARTBEAT_EVERY, backoff::random());
     let _heartbeat = Aborting(tokio::spawn(async move {
+        tokio::time::sleep(phase).await;
         loop {
             if let Err(e) = hb.heartbeat(HeartbeatRequest {}).await {
                 tracing::warn!(error = %e, "heartbeat failed");
@@ -841,6 +868,8 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                         .map(|b| serde_json::from_slice::<Instance>(b))
                         .collect::<Result<Vec<_>, _>>()?;
                     changed = true;
+                    // A set the node can use: the session counts as healthy from here.
+                    first_set.get_or_insert_with(std::time::Instant::now);
                     assigned = storage::Assigned::decode(
                         &set,
                         storage::Assigned::instances(&instances),
@@ -1218,6 +1247,15 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
 
+    /// The connections to the controller (the control endpoint, and the join endpoint when its CA
+    /// is looked up) do not wait for acknowledgements before sending small messages.
+    #[tokio::test]
+    async fn connections_to_the_controller_do_not_wait_for_acknowledgements() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp = dial(&l.local_addr().unwrap().to_string()).await.unwrap();
+        assert!(tcp.nodelay().unwrap());
+    }
+
     #[test]
     fn a_certificate_replaced_on_disk_is_picked_up_only_if_usable() {
         use torngat_pki::{LEAF_LIFETIME, Validity};
@@ -1244,6 +1282,7 @@ mod tests {
             cert_pem: first.clone(),
             key: NodeKey::File(key.serialize_pem().into_bytes()),
             cert_path: None,
+            reconnect: backoff::Policy::AGENT,
         };
         assert!(renewed_cert(&cfg).is_none(), "no file to look at");
         cfg.cert_path = Some(path.clone());

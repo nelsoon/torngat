@@ -157,7 +157,7 @@ pub async fn discover_ca(addr: &str, pin: CaHash) -> Result<CertificateDer<'stat
         .with_no_client_auth();
     let name = ServerName::try_from(CONTROLLER_NAME).map_err(|_| JoinError::BadCertificate)?;
     let handshake = async {
-        let tcp = tokio::net::TcpStream::connect(addr).await?;
+        let tcp = crate::dial(addr).await?;
         tokio_rustls::TlsConnector::from(Arc::new(config))
             .connect(name, tcp)
             .await

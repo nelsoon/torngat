@@ -58,6 +58,7 @@ async fn tpm_join_and_mtls_with_the_tpm_key() {
             cert_pem: creds.cert_chain_pem.into_bytes(),
             key: key.clone(),
             cert_path: None,
+            reconnect: torngat_agent::backoff::Policy::AGENT,
         },
         FakeRuntime::default(),
         torngat_agent::storage::NoDriver,

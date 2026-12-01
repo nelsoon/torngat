@@ -1,0 +1,244 @@
+//! When the agent connects to its controller again, and where in their period its periodic calls
+//! start, so that a fleet of nodes does not call the controller in step.
+//!
+//! - Before each connection attempt the agent waits a random time between zero and a cap ("full
+//!   jitter"): the cap starts at [`Policy::first`], doubles after each attempt up to
+//!   [`Policy::max`], and goes back to [`Policy::first`] only after a session that received its
+//!   first assignment set and then lasted [`Policy::healthy`]. The daemon's first attempt waits
+//!   too, so that nodes started together do not arrive together.
+//! - Periodic calls (the heartbeat, the inventory) start at a random point of their period
+//!   ([`phase`]); the period itself does not change.
+//!
+//! The functions here are pure: the random value is an argument, [`random`] gives one.
+
+use std::time::Duration;
+
+/// How the agent waits between connection attempts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Policy {
+    /// The cap at start and after a healthy session.
+    pub first: Duration,
+    /// The largest cap.
+    pub max: Duration,
+    /// A session that received its first assignment set and then lasted this long was healthy.
+    pub healthy: Duration,
+}
+
+impl Policy {
+    /// The agent's: 1 s doubling to 60 s, reset after a session that got its set and lasted 2
+    /// minutes. At 5,000 nodes against a controller that is down, the cap of 60 s keeps the
+    /// attempts to about 170 a second; the reset rule keeps a controller that fails again soon
+    /// after it starts from bringing every node back at the shortest wait.
+    pub const AGENT: Policy = Policy {
+        first: Duration::from_secs(1),
+        max: Duration::from_secs(60),
+        healthy: Duration::from_secs(120),
+    };
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Self::AGENT
+    }
+}
+
+/// The waits of one agent: the state the policy keeps between connection attempts.
+#[derive(Debug, Clone)]
+pub struct Backoff {
+    policy: Policy,
+    cap: Duration,
+}
+
+impl Backoff {
+    pub fn new(policy: Policy) -> Self {
+        Self {
+            policy,
+            cap: policy.first,
+        }
+    }
+
+    /// The cap the next wait is drawn under.
+    pub fn cap(&self) -> Duration {
+        self.cap
+    }
+
+    /// The wait before the next connection attempt, drawn from `random`. `held` is how long the
+    /// session that just ended lasted after it received its first assignment set (`None`: it
+    /// received none, or this is the first attempt).
+    pub fn next(&mut self, held: Option<Duration>, random: u64) -> Duration {
+        if held.is_some_and(|h| h >= self.policy.healthy) {
+            self.cap = self.policy.first;
+        }
+        let wait = phase(self.cap, random);
+        self.cap = self.cap.saturating_mul(2).min(self.policy.max);
+        wait
+    }
+}
+
+/// A point within `period` chosen by `random`: uniform over `[0, period)` for a uniform `random`.
+pub fn phase(period: Duration, random: u64) -> Duration {
+    // period × random / 2^64, which is below `period`; periods beyond 584 years count as that.
+    let period = u128::from(u64::try_from(period.as_nanos()).unwrap_or(u64::MAX));
+    let nanos = (period * u128::from(random)) >> 64;
+    Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX))
+}
+
+/// A random value from the operating system. Spreading nodes needs no secret: if the system
+/// cannot give one (not expected on Linux), the clock and process id stand in, which still
+/// differ between nodes.
+pub fn random() -> u64 {
+    getrandom::u64().unwrap_or_else(|_| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        splitmix64(now.as_nanos() as u64 ^ (u64::from(std::process::id()) << 32))
+    })
+}
+
+/// A bijective mix of `x` (SplitMix64's finalizer), so that close inputs give distant outputs.
+fn splitmix64(x: u64) -> u64 {
+    let mut z = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    const S: fn(u64) -> Duration = Duration::from_secs;
+
+    #[test]
+    fn the_agents_policy_is_pinned() {
+        assert_eq!(
+            Policy::AGENT,
+            Policy {
+                first: S(1),
+                max: S(60),
+                healthy: S(120)
+            }
+        );
+        assert_eq!(Policy::default(), Policy::AGENT);
+    }
+
+    #[test]
+    fn a_phase_stays_within_its_period() {
+        assert_eq!(phase(S(2), 0), Duration::ZERO);
+        assert_eq!(phase(S(2), u64::MAX / 2 + 1), S(1));
+        assert!(phase(S(2), u64::MAX) < S(2));
+        assert!(phase(S(2), u64::MAX) > S(2) - Duration::from_nanos(2));
+        assert_eq!(phase(Duration::ZERO, u64::MAX), Duration::ZERO);
+        // The largest periods do not overflow.
+        assert!(phase(Duration::MAX, u64::MAX) <= Duration::MAX);
+    }
+
+    /// The caps the waits are drawn under, from the first attempt on, with no healthy session.
+    #[test]
+    fn the_cap_starts_at_one_second_and_doubles_to_a_minute() {
+        let mut b = Backoff::new(Policy::AGENT);
+        let mut caps = vec![];
+        for _ in 0..9 {
+            caps.push(b.cap().as_secs());
+            // The largest draw is just below the cap it was drawn under.
+            let cap = b.cap();
+            let w = b.next(None, u64::MAX);
+            assert!(
+                w < cap && w > cap - Duration::from_millis(1),
+                "{w:?} {cap:?}"
+            );
+        }
+        assert_eq!(caps, [1, 2, 4, 8, 16, 32, 60, 60, 60]);
+    }
+
+    #[test]
+    fn only_a_session_that_got_its_set_and_lasted_resets_the_cap() {
+        let grown = || {
+            let mut b = Backoff::new(Policy::AGENT);
+            for _ in 0..8 {
+                b.next(None, 0);
+            }
+            assert_eq!(b.cap(), S(60));
+            b
+        };
+        // Dropped at once, or without a set however long it lasted: still backing off.
+        let mut b = grown();
+        b.next(None, 0);
+        assert_eq!(b.cap(), S(60));
+        let mut b = grown();
+        b.next(Some(Duration::ZERO), 0);
+        assert_eq!(b.cap(), S(60));
+        // Lasted just less than two minutes after its set: not yet healthy.
+        let mut b = grown();
+        b.next(Some(S(120) - Duration::from_millis(1)), 0);
+        assert_eq!(b.cap(), S(60));
+        // Healthy: this wait is drawn under the first cap again, and the next under twice that.
+        let mut b = grown();
+        let w = b.next(Some(S(120)), u64::MAX);
+        assert!(w < S(1), "{w:?}");
+        assert_eq!(b.cap(), S(2));
+        let mut b = grown();
+        b.next(Some(S(3600)), 0);
+        assert_eq!(b.cap(), S(2));
+    }
+
+    #[test]
+    fn another_policy_can_be_given() {
+        let p = Policy {
+            first: Duration::from_millis(100),
+            max: Duration::from_millis(300),
+            healthy: S(1),
+        };
+        let mut b = Backoff::new(p);
+        let caps: Vec<_> = (0..4)
+            .map(|_| {
+                let c = b.cap();
+                b.next(None, 0);
+                c.as_millis()
+            })
+            .collect();
+        assert_eq!(caps, [100, 200, 300, 300]);
+        b.next(Some(S(1)), 0);
+        assert_eq!(b.cap(), Duration::from_millis(200));
+    }
+
+    /// Evenly spaced random values give evenly spaced waits: the mapping does not bunch them.
+    #[test]
+    fn waits_are_spread_evenly_over_the_cap() {
+        const N: u64 = 1000;
+        let mut buckets = [0u32; 10];
+        for i in 0..N {
+            // The middle of the i-th of N equal slices of the values.
+            let w = phase(S(10), i * (u64::MAX / N) + u64::MAX / N / 2);
+            buckets[usize::try_from(w.as_secs()).unwrap()] += 1;
+        }
+        assert_eq!(buckets, [100; 10]);
+    }
+
+    /// The system's values spread the waits: every tenth of the cap gets some, and the mean is
+    /// close to half the cap (bounds far outside what chance gives for 10,000 draws).
+    #[test]
+    fn random_waits_are_spread_over_the_cap() {
+        const N: u32 = 10_000;
+        let mut buckets = [0u32; 10];
+        let mut total = Duration::ZERO;
+        for _ in 0..N {
+            let w = phase(S(10), random());
+            assert!(w < S(10));
+            buckets[usize::try_from(w.as_secs()).unwrap()] += 1;
+            total += w;
+        }
+        for b in buckets {
+            assert!((800..1200).contains(&b), "{buckets:?}");
+        }
+        let mean = total / N;
+        assert!(mean > Duration::from_millis(4800) && mean < S(5) + Duration::from_millis(200));
+    }
+
+    #[test]
+    fn the_stand_in_mix_spreads_close_inputs() {
+        assert_ne!(splitmix64(1), splitmix64(2));
+        assert!((splitmix64(1) ^ splitmix64(2)).count_ones() > 16);
+    }
+}

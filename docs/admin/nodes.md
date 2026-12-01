@@ -137,6 +137,28 @@ DELETE /v1/platform/nodes/<name>
 - Restoring a backup made before the removal brings its identity back: remove it again.
 - A lost node (dead, its pools and instances cannot be emptied) cannot be removed yet.
 
+## Connection to the controller
+
+Every node, the controller's own included, keeps one connection to the controller. Instances keep running while it
+is down; only changes (new instances, keys, disks) wait for it.
+
+- When `torngatd` starts, it waits a random time of up to a second before it connects, so that nodes started
+  together (after a power cut) do not all arrive at once.
+- When the connection ends or cannot be made, the node waits a random time before it tries again: up to 1 second
+  the first time, then up to 2, 4, 8 and so on, at most a minute. It goes back to waiting at most a second only after
+  a connection that worked (the node got its work from the controller) for 2 minutes; a controller that comes back
+  and drops the nodes again soon does not bring them all back at once.
+- So after the controller restarts, the nodes come back spread over up to a minute (more often within seconds, when
+  the controller was down for a short time). New instances are placed on a node only while it is connected. A node
+  that was cut off for a few minutes can take up to a minute to come back after the network is back.
+- Each node's calls that come back at a fixed interval (its heartbeat every 2 seconds, its inventory every half hour)
+  start at a random point of that interval, so that nodes that connected together do not call together.
+- The controller's control endpoint (port 7443) has room for 8192 connections waiting to be taken, enough for a large cluster coming back at once.
+  The kernel allows a listener no more than `net.core.somaxconn` (4096 by default); the image sets it to 8192. If you
+  run `torngatd` as controller outside the image, set it there too, for example in `/etc/sysctl.d/`:
+  `net.core.somaxconn = 8192`. Without it, the kernel drops connections past 4096 waiting ones, and their nodes try
+  again later.
+
 ## Certificates
 
 Each node has a certificate for its key (`identity/node.pem`), and the controller one of its own for its endpoints
@@ -212,7 +234,7 @@ key it already has:
    It reaches the controller host of `node.json` on the join port (`--join-port`, default 7444), which needs no
    client certificate. It checks the answer as the agent does (its key, its name, the cluster's CA, valid now, later
    than the one it has) and writes `identity/node.pem`. A running `torngatd` uses it from its next connection on,
-   within seconds: no restart. If `torngatd` is not running, start it.
+   within a minute ([connection to the controller](#connection-to-the-controller)): no restart. If `torngatd` is not running, start it.
 3. Delete the token file: the token is used up.
 
 A refused attempt does not use the token up, but the controller takes one attempt a minute from each address (for
