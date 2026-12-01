@@ -97,7 +97,7 @@ n4    active  2026.1.1       2026.1.0  2026.1.1  none                      yes  
   - `confirmed <version>`: that version came up healthy and was kept.
   - `FAILED <version>`: that version was tried and not kept, and the node runs the previous one.
   - `unknown: <reason>`: the node could not tell. `boot_unreadable`: it could not read how this start went (the boot
-    loader's variables) and had nothing from before; `slots_inconsistent`: what the two copies on its disk say does
+    loader's variables) for five minutes, or since it started; `slots_inconsistent`: what the two copies on its disk say does
     not match the version it runs, so they are left out; `update_inconsistent`: its last update did not match the
     versions, so it is left out. The versions it could read are still shown. Look at the node itself
     (`journalctl -u torngatd` says which, once).
@@ -132,7 +132,8 @@ without starting it.
 - A node shows `confirmed` again after later restarts as long as the other copy holds an older version. It shows
   `none` when the other copy is empty, and also when the new version was started again by hand from the boot menu
   after its try was used (it was never kept).
-- When the node cannot read how this start went for a moment, it keeps showing what it last read.
+- When the node cannot read how this start went for a moment, it keeps showing what it last read; after five
+  minutes of it, it shows `unknown: boot_unreadable` until it can read it again.
 - A part the node cannot read is left out rather than guessed: an image whose version is not
   `year.release.revision`, for example, shows no `OS`.
 - The node looks at this every minute and sends it when it changed, so a version that was just kept shows

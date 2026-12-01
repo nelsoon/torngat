@@ -99,6 +99,8 @@ of the model from day one.
   image records (os-release, the partitions under `/dev/mapper/usr`, the boot counter's EFI
   variable). The agent and the controller run the same check on it (`torngat_hostupdate::status`),
   and the controller stores it for operators to see (`torngat node list`); nothing decides from it.
+  The agent sends it in each session's first `Register` as it last reported it, and again only
+  when it changes.
 - Versions are `year.release-of-the-year.revision` (`2026.1.0` is the first), and each release has a
   name. The version is the workspace's in `Cargo.toml`, the name is
   `workspace.metadata.torngat.release-name` there; the CLI, `torngatd`, the API
