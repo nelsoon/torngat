@@ -38,9 +38,11 @@ fn stated_digest(spc: &[u8]) -> Result<&[u8], Refusal> {
 /// - one Authenticode signature (SHA-256, RSA PKCS#1 v1.5) by `trusted` itself, carrying that
 ///   certificate only, over this file's Authenticode digest; a development signer on a node whose
 ///   certificate is not one is refused before the signer is compared;
-/// - `.cmdline`: `image/check-cmdline.sh`'s release rules, at most 2048 bytes, one `usrhash=`;
+/// - `.cmdline`: `image/check-cmdline.sh`'s release rules, a line of at most 2047 bytes, one `usrhash=`;
 /// - `.osrel`: `IMAGE_VERSION` is `version`;
 /// - `.pcrpkey`: byte for byte `pcr_public_key`, the running PCR policy key.
+///
+/// One part of [`crate::check`], public for tests: only that gives a [`crate::Verified`].
 pub fn check(
     uki: &[u8],
     trusted: &ImageCertificate,

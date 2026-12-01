@@ -61,22 +61,18 @@ fn slot_version<'a>(slot: &[Partition<'a>]) -> Result<Option<&'a str>, Refusal> 
     }
 }
 
-/// Checks that the bundle's stated layout is layout 1, that `disk` is layout 1 on an installed
-/// node (eight partitions), and that the bundle can go into the slot the node did not boot from:
+/// Checks that `disk` is layout 1 on an installed node (eight partitions), and that the bundle
+/// (which [`crate::check`] has found to state layout 1) can go into the slot the node did not boot from:
 /// the booted slot is the one whose data and hash partitions have the UUIDs of `booted`'s halves;
 /// the other one must be empty (all three labelled `_empty`); the booted one must not be labelled
 /// with `version`; and no partition may already have the UUID of a half of `new`. Returns the
 /// slot to write.
-pub fn check(
-    stated: &str,
+pub(crate) fn check(
     disk: &[Partition<'_>],
     booted: &RootHash,
     new: &RootHash,
     version: &str,
 ) -> Result<Slot, Refusal> {
-    if stated != LAYOUT {
-        return Err(Refusal::LayoutUnsupported);
-    }
     let [esp, a @ .., root] = disk else {
         return Err(Refusal::DiskNotLayout1);
     };

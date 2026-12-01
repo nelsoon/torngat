@@ -35,20 +35,20 @@ fn run(uki: &[u8], sig_json: &[u8]) -> Result<Verified, Refusal> {
 
 #[test]
 fn a_good_bundle_passes() {
-    assert_eq!(
-        run(UKI, VERITY_SIG),
-        Ok(Verified {
-            version: Version::parse(VERSION).unwrap(),
-            usrhash: root_hash(),
-            target: Slot::B,
-        })
-    );
+    let got = run(UKI, VERITY_SIG).unwrap();
+    assert_eq!(got.version(), Version::parse(VERSION).unwrap());
+    assert_eq!(got.usrhash(), root_hash());
+    assert_eq!(got.target(), Slot::B);
+    // The three UUIDs to write: the halves of the root hash, and the signature partition's own.
+    let (usr, verity) = root_hash().uuids();
+    assert_eq!((got.usr_uuid(), got.verity_uuid()), (usr, verity));
+    assert_eq!(got.verity_sig_uuid(), uuid::Uuid::from_bytes([9; 16]));
     // From slot B, the target is A.
     let mut disk = Disk::new(empty(), labels(RUNNING));
     disk.uuids.swap(1, 4);
     disk.uuids.swap(2, 5);
     let got = run_with(&image_certificate(), UKI, VERITY_SIG, &disk, &Names::good());
-    assert_eq!(got.map(|v| v.target), Ok(Slot::A));
+    assert_eq!(got.map(|v| v.target()), Ok(Slot::A));
 }
 
 #[test]
@@ -176,9 +176,37 @@ fn versions_and_names() {
 }
 
 #[test]
+fn the_signature_partition_uuid_must_be_its_own() {
+    let cert = image_certificate();
+    let (usr, verity) = root_hash().uuids();
+    let with = |uuid: uuid::Uuid, disk: &Disk| {
+        let mut names = Names::good();
+        names.verity_sig = format!(
+            "torngat_{VERSION}.usr-x86-64-verity-sig.{}.raw",
+            uuid.simple()
+        );
+        run_with(&cert, UKI, VERITY_SIG, disk, &names).map(|_| ())
+    };
+    let disk = Disk::good();
+    assert_eq!(with(uuid::Uuid::from_bytes([9; 16]), &disk), Ok(()));
+    // The new data or hash partition's UUID.
+    assert_eq!(with(usr, &disk), Err(Refusal::VeritySigUuidNotFresh));
+    assert_eq!(with(verity, &disk), Err(Refusal::VeritySigUuidNotFresh));
+    // The UUID of a partition on the disk: the booted slot's, the target's, the ESP's.
+    for i in [1, 4, 0] {
+        assert_eq!(
+            with(disk.uuids[i], &disk),
+            Err(Refusal::VeritySigUuidNotFresh),
+            "partition {i}"
+        );
+    }
+}
+
+#[test]
 fn the_disk_must_be_layout_1_with_an_empty_target() {
     let cert = image_certificate();
-    let on = |disk: &Disk| run_with(&cert, UKI, VERITY_SIG, disk, &Names::good()).map(|v| v.target);
+    let on =
+        |disk: &Disk| run_with(&cert, UKI, VERITY_SIG, disk, &Names::good()).map(|v| v.target());
     assert_eq!(on(&Disk::good()), Ok(Slot::B));
     // The slot not booted from holds a version: the next update needs it emptied first.
     assert_eq!(
@@ -367,6 +395,23 @@ fn image_certificates() {
         ImageCertificate::from_pem(&two).map(|_| ()),
         Err(Refusal::CertificateMalformed)
     );
+    // Text before or after the one block is refused; white space around it is not.
+    for (before, after) in [
+        (&b"junk\n"[..], &b""[..]),
+        (b"", b"junk\n"),
+        (b"# note\n", b""),
+        (b"", b"-----BEGIN PUBLIC KEY-----\n"),
+        (b"x", b"x"),
+    ] {
+        let pem = [before, IMAGE_CRT, after].concat();
+        assert_eq!(
+            ImageCertificate::from_pem(&pem).map(|_| ()),
+            Err(Refusal::CertificateMalformed),
+            "{pem:?}"
+        );
+    }
+    let pem = [&b"\n \t"[..], IMAGE_CRT, b"\n\n "].concat();
+    assert!(ImageCertificate::from_pem(&pem).is_ok());
     // The size limit, with the certificate padded by whitespace.
     let mut pem = IMAGE_CRT.to_vec();
     pem.resize(MAX_CERTIFICATE_SIZE, b'\n');

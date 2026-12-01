@@ -1,6 +1,7 @@
 //! Malformed input is refused and never panics: every cut point, deterministic random changes
 //! (a fixed seed, so a failure reproduces), each PE shape rule on a patched header, and each
-//! limit at the limit and one over.
+//! limit's gate at the limit and one over (that a valid input at the limit is accepted is tested
+//! in the unit tests of `pe`, `cmdline`, `osrel`, `uki` and `cert`, except for the section count).
 
 #![allow(clippy::unwrap_used)]
 
@@ -190,6 +191,11 @@ fn each_pe_shape_rule_has_its_refusal() {
         (Box::new(|f| set32(f, COFF + 12, 1)), Refusal::PeSymbolTable),
         (Box::new(|f| set32(f, OPT + 108, 4)), Refusal::UkiUnsigned),
         (Box::new(|f| set32(f, OPT + 108, 17)), Refusal::PeMalformed),
+        // A base relocation directory (index 5) that is not empty.
+        (
+            Box::new(|f| set32(f, OPT + 112 + 8 * 5 + 4, 8)),
+            Refusal::PeRelocations,
+        ),
         (Box::new(|f| set16(f, COFF + 16, 232)), Refusal::PeMalformed),
         (
             Box::new(|f| set32(f, OPT + 60, 0x180)),
@@ -306,6 +312,9 @@ fn each_pe_shape_rule_has_its_refusal() {
 
 #[test]
 fn limits_at_the_limit_and_one_over() {
+    // Each gate lets the input at the limit through to the next check (which then refuses these
+    // inputs for another reason) and refuses one over; `pe::tests` has the UKI size and the
+    // certificate table entry at the limit accepted. Only the section count has no such test.
     // UKI size.
     let at = vec![0; MAX_UKI_SIZE];
     assert_eq!(check_uki(&at), Err(Refusal::PeMalformed));

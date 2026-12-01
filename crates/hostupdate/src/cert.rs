@@ -38,12 +38,20 @@ impl std::fmt::Debug for ImageCertificate {
 }
 
 impl ImageCertificate {
-    /// From the certificate file as `image/build.sh` installs it: exactly one PEM `CERTIFICATE`.
+    /// From the certificate file as `image/build.sh` installs it: exactly one PEM `CERTIFICATE`
+    /// and nothing else but white space before and after it.
     pub fn from_pem(pem: &[u8]) -> Result<Self, Refusal> {
         if pem.len() > MAX_CERTIFICATE_SIZE {
             return Err(Refusal::CertificateMalformed);
         }
-        match pem::parse_many(pem).as_deref() {
+        // `pem` skips any text around its blocks: only whitespace may surround the one block.
+        let text = pem.trim_ascii();
+        if !(text.starts_with(b"-----BEGIN CERTIFICATE-----")
+            && text.ends_with(b"-----END CERTIFICATE-----"))
+        {
+            return Err(Refusal::CertificateMalformed);
+        }
+        match pem::parse_many(text).as_deref() {
             Ok([one]) if one.tag() == "CERTIFICATE" => Self::from_der(one.contents()),
             _ => Err(Refusal::CertificateMalformed),
         }

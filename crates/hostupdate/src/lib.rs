@@ -8,15 +8,17 @@
 //!    ([`version`]);
 //! 2. the UKI ([`uki::check`]): one Authenticode signature by the node's own image certificate,
 //!    verified (digest of the PE as Authenticode defines it, PKCS#7 SignedData, signer certificate
-//!    equal to the trusted one, RSA signature); a PE shape that the firmware, systemd-stub and the
-//!    loader read exactly as this crate does ([`pe`] rules); its `.cmdline` passes
+//!    equal to the trusted one, RSA signature); a PE shape in which the sections this crate reads
+//!    are read as systemd-stub reads them, for the shape the image build writes ([`pe`] rules; see
+//!    "what is not checked" below); its `.cmdline` passes
 //!    `image/check-cmdline.sh`'s release rules and names one `usrhash=`; its `.osrel` has the
 //!    bundle's `IMAGE_VERSION`; its `.pcrpkey` is the running PCR policy key;
 //! 3. the verity signature partition ([`verity::check`]): the root hash signed (PKCS#7) by the same
 //!    certificate is the UKI's `usrhash=`;
 //! 4. the partition files' UUIDs are the halves of that root hash, as the build makes them;
 //! 5. the disk is layout 1, the slot not booted from is empty, and neither this version nor this
-//!    root hash is already on the disk ([`layout::check`]).
+//!    root hash is already on the disk; the verity signature partition's UUID (from its file
+//!    name) is not another UUID of the new slot or of the disk.
 //!
 //! A development-signed UKI or verity signature on a node whose certificate is not a development
 //! one is refused explicitly ([`Refusal::DevelopmentSigner`]), before the signer is compared with
@@ -30,6 +32,16 @@
 //!   the booted UKI's stub), the running version from the booted `/usr/lib/os-release`, the booted
 //!   root hash from `/proc/cmdline` ([`RootHash::from_cmdline`]). Never anything shipped with the
 //!   update.
+//! - **The target version comes from authenticated state:** the check has no protection against
+//!   replay of an older, genuinely signed release that is still newer than the running one, and
+//!   no revocation of old signed images (a release with a known flaw stays installable as long as
+//!   it is newer than the running version). The caller takes the target version from
+//!   authenticated controller state (the exact version, or a floor) and installs only that: a
+//!   bundle whose [`Verified::version`] is not it is not written.
+//! - **The partition files' sizes:** the `usr` and `usr-verity` files are not read here (only
+//!   their names). The caller checks that they have exactly the layout's slot sizes (3 GiB for
+//!   `usr`, 256 MiB for `usr-verity`; the signature partition file is checked here, 16 KiB), and
+//!   takes the three partition UUIDs from [`Verified`], never from a file name.
 //! - **One copy, checked and then written:** copy the bundle into a private directory first and
 //!   pass these bytes and names; write exactly those files, under those names, after [`check`]
 //!   passed, and nothing that was not checked. The GPT description is read right before the
@@ -41,6 +53,16 @@
 //!   before writing the boot entry, with `torngat-boottrust`); the `.pcrsig` section (a bad
 //!   policy signature makes the trial boot fall back); `.linux`, `.initrd` and the other sections
 //!   beyond the signature over them; that the UKI's `.osrel` is the `/usr`'s own os-release.
+//! - **Not covered by the PE rules:** the rules show only that the sections this crate reads
+//!   (`.cmdline`, `.osrel`, `.pcrpkey`) are read from the file as systemd-stub reads them, for
+//!   the shape the image build writes. They do not cover boot add-ons (files on the boot
+//!   partition that systemd-boot passes to the stub, which can add to the command line), nor
+//!   command-line sources used at runtime when Secure Boot is off.
+//! - **The command-line rules are the build script's fixed list** (`image/check-cmdline.sh`),
+//!   not a security boundary against the holder of the signing key: that holder signs any UKI.
+//! - **Certificate validity dates are not checked, on purpose:** the signer must be the
+//!   byte-identical trusted certificate (so an expired one that the node trusts still verifies;
+//!   the node's own `/usr` decides when to replace it).
 //! - Every input is held in memory: read files with a size cap ([`pe::MAX_UKI_SIZE`],
 //!   [`verity::VERITY_SIG_SIZE`], [`cert::MAX_CERTIFICATE_SIZE`]).
 //!
@@ -57,7 +79,7 @@
 //! | Signatures in the UKI | 1 | `sbsign` writes one |
 //! | Certificates in a signature | [`MAX_CERTIFICATES`] 1 | the signer's own |
 //! | Signed attributes | [`MAX_SIGNED_ATTRIBUTES`] 16 | OpenSSL writes 4 |
-//! | `.cmdline` | [`cmdline::MAX_CMDLINE_SIZE`] 2048 B | the kernel's `COMMAND_LINE_SIZE` |
+//! | `.cmdline` | [`cmdline::MAX_CMDLINE_LEN`] 2047 B | the kernel keeps 2047 characters |
 //! | `.osrel` | [`osrel::MAX_OSREL_SIZE`] 16 KiB | ~600 B today |
 //! | `.pcrpkey` | [`uki::MAX_PCRPKEY_SIZE`] 4 KiB | a PEM RSA 4096 key is ~800 B |
 //! | Verity signature partition | exactly [`verity::VERITY_SIG_SIZE`] 16 KiB | layout 1 |
@@ -65,6 +87,10 @@
 //! | Attributes in a certificate name | [`cert::MAX_NAME_ATTRIBUTES`] 64 | ours have 1 or 2 |
 
 #![forbid(unsafe_code)]
+
+// Sizes and offsets read from the input are `u32`, converted with `as usize`.
+#[cfg(not(target_pointer_width = "64"))]
+compile_error!("torngat-hostupdate needs a 64-bit target (u32 sizes are converted to usize)");
 
 pub mod cert;
 pub mod cmdline;
@@ -162,6 +188,8 @@ pub enum Refusal {
     PeProfileSection,
     #[error("the UKI's section data is not contiguous after its headers")]
     PeSectionsNotContiguous,
+    #[error("the UKI has base relocations")]
+    PeRelocations,
     #[error("the UKI's sections overlap in memory")]
     PeSectionsOverlap,
     #[error("a section of the UKI is outside the image in memory")]
@@ -227,6 +255,8 @@ pub enum Refusal {
     VerityFingerprintMismatch,
     #[error("the partition UUIDs are not the halves of the root hash")]
     PartitionUuidMismatch,
+    #[error("the verity signature partition's UUID is another partition's")]
+    VeritySigUuidNotFresh,
 }
 
 /// The dm-verity root hash of a `/usr` (SHA-256), as `usrhash=` and the signature name it.
@@ -330,14 +360,50 @@ impl std::fmt::Debug for Bundle<'_> {
     }
 }
 
-/// A bundle that passed every check.
+/// A bundle that passed every check. Only [`check`] makes one (the checks in [`uki`], [`verity`]
+/// and [`layout`] are parts of it: none of them gives a `Verified`). The caller takes the UUIDs
+/// of the partitions to write from here, never from a file name of the bundle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Verified {
-    pub version: Version,
+    version: Version,
+    usrhash: RootHash,
+    target: Slot,
+    usr_uuid: uuid::Uuid,
+    verity_uuid: uuid::Uuid,
+    verity_sig_uuid: uuid::Uuid,
+}
+
+impl Verified {
+    /// The bundle's version.
+    pub fn version(&self) -> Version {
+        self.version
+    }
+
     /// The root hash of the new `/usr`: what `veritysetup verify` checks the written slot against.
-    pub usrhash: RootHash,
+    pub fn usrhash(&self) -> RootHash {
+        self.usrhash
+    }
+
     /// The slot to write (the one not booted from).
-    pub target: Slot,
+    pub fn target(&self) -> Slot {
+        self.target
+    }
+
+    /// The UUID of the `usr` partition to write: the first half of [`Self::usrhash`].
+    pub fn usr_uuid(&self) -> uuid::Uuid {
+        self.usr_uuid
+    }
+
+    /// The UUID of the `usr-verity` partition to write: the second half of [`Self::usrhash`].
+    pub fn verity_uuid(&self) -> uuid::Uuid {
+        self.verity_uuid
+    }
+
+    /// The UUID of the `usr-verity-sig` partition to write: the one in the bundle's file name,
+    /// which differs from every other UUID of the new slot and of the disk.
+    pub fn verity_sig_uuid(&self) -> uuid::Uuid {
+        self.verity_sig_uuid
+    }
 }
 
 /// Every check, in the order of the crate documentation.
@@ -349,7 +415,7 @@ pub fn check(node: &Node<'_>, bundle: &Bundle<'_>) -> Result<Verified, Refusal> 
     let v = version::uki_file(bundle.uki_name)?;
     let (usr_v, usr_uuid) = version::partition_file(bundle.usr_name, Usr)?;
     let (verity_v, verity_uuid) = version::partition_file(bundle.verity_name, UsrVerity)?;
-    let (sig_v, _) = version::partition_file(bundle.verity_sig_name, UsrVeritySig)?;
+    let (sig_v, sig_uuid) = version::partition_file(bundle.verity_sig_name, UsrVeritySig)?;
     if [usr_v, verity_v, sig_v] != [v; 3] {
         return Err(Refusal::FileVersionsDiffer);
     }
@@ -361,16 +427,20 @@ pub fn check(node: &Node<'_>, bundle: &Bundle<'_>) -> Result<Verified, Refusal> 
     if (usr_uuid, verity_uuid) != usrhash.uuids() {
         return Err(Refusal::PartitionUuidMismatch);
     }
-    let target = layout::check(
-        bundle.layout,
-        node.disk,
-        &node.booted_usrhash,
-        &usrhash,
-        &text,
-    )?;
+    let target = layout::check(node.disk, &node.booted_usrhash, &usrhash, &text)?;
+    // Nothing else on the disk or in the new slot may carry the signature partition's UUID.
+    if sig_uuid == usr_uuid
+        || sig_uuid == verity_uuid
+        || node.disk.iter().any(|p| p.uuid == sig_uuid)
+    {
+        return Err(Refusal::VeritySigUuidNotFresh);
+    }
     Ok(Verified {
         version,
         usrhash,
         target,
+        usr_uuid,
+        verity_uuid,
+        verity_sig_uuid: sig_uuid,
     })
 }

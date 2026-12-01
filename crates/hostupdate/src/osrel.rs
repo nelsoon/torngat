@@ -21,7 +21,7 @@ fn value(v: &str) -> Option<&str> {
             return (!inner.contains(q) && !inner.contains(special)).then_some(inner);
         }
     }
-    (!v.contains(|c: char| c == ' ' || special(c))).then_some(v)
+    (!v.contains(|c: char| matches!(c, ' ' | '"' | '\'') || special(c))).then_some(v)
 }
 
 /// The one `IMAGE_VERSION` of an os-release file.
@@ -88,6 +88,17 @@ mod tests {
             ("IMAGE_VERSION=2026.2.0\0", Refusal::OsrelMalformed),
             ("IMAGE_VERSION=\"2026.2.0'", Refusal::OsrelMalformed),
             ("IMAGE_VERSION=\"20\"26\"", Refusal::OsrelMalformed),
+            // A quote anywhere in a bare value.
+            (
+                "PRETTY_NAME=a\"b\nIMAGE_VERSION=2026.2.0\n",
+                Refusal::OsrelMalformed,
+            ),
+            (
+                "PRETTY_NAME=a'b\nIMAGE_VERSION=2026.2.0\n",
+                Refusal::OsrelMalformed,
+            ),
+            ("IMAGE_VERSION=2026.2.0\"", Refusal::OsrelMalformed),
+            ("IMAGE_VERSION=2026.2.0'", Refusal::OsrelMalformed),
             ("IMAGE_VERSION=$V", Refusal::OsrelMalformed),
             ("IMAGE_VERSION=`v`", Refusal::OsrelMalformed),
             (";IMAGE_VERSION=2026.2.0", Refusal::OsrelMalformed),

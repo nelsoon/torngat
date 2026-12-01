@@ -4,14 +4,17 @@
 //! runs the script on every UKI it makes, and an update must not install a UKI the build would have
 //! refused. `tests/scripts.rs` runs both on the same list of lines and requires the same answer,
 //! so that a change to one without the other fails CI. The update check adds two rules of its
-//! own, outside the script: the section is at most [`MAX_CMDLINE_SIZE`] bytes, and it carries
+//! own, outside the script: the line is at most [`MAX_CMDLINE_LEN`] bytes, and it carries
 //! exactly one `usrhash=`.
 
 use crate::{Refusal, RootHash};
 
-/// Largest `.cmdline` section: x86's `COMMAND_LINE_SIZE` (2048, its NUL included). The kernel
-/// cuts a longer line, and would then not read the words after the cut that this check read.
-pub const MAX_CMDLINE_SIZE: usize = 2048;
+/// Longest command line: the kernel keeps at most 2047 characters (x86's `COMMAND_LINE_SIZE` is
+/// 2048, its NUL included) and cuts a longer line, so it would not read the words after the cut
+/// that this check read. Counted without the one allowed final NUL and newline.
+pub const MAX_CMDLINE_LEN: usize = 2047;
+/// Largest `.cmdline` section: the longest line, a newline and a NUL.
+pub const MAX_CMDLINE_SIZE: usize = MAX_CMDLINE_LEN + 2;
 
 /// Which build's rules: a development image may carry `torngat.test.` switches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,12 +136,16 @@ pub fn script_rules(mode: Mode, section: &[u8]) -> Result<(), CmdlineFault> {
     Ok(())
 }
 
-/// The update's check of a UKI's `.cmdline`: at most [`MAX_CMDLINE_SIZE`] bytes, the script's
+/// The update's check of a UKI's `.cmdline`: a line of at most [`MAX_CMDLINE_LEN`] bytes, the script's
 /// release rules, and exactly one `usrhash=` (in any spelling the initrd reads: `rd.usrhash=`
 /// counts too), written `usrhash=` and 64 lowercase hex digits. Returns that root hash.
 pub fn check(section: &[u8]) -> Result<RootHash, Refusal> {
+    let too_large = Refusal::SectionTooLarge(crate::Section::Cmdline);
     if section.len() > MAX_CMDLINE_SIZE {
-        return Err(Refusal::SectionTooLarge(crate::Section::Cmdline));
+        return Err(too_large);
+    }
+    if line(section).map_err(Refusal::Cmdline)?.len() > MAX_CMDLINE_LEN {
+        return Err(too_large);
     }
     script_rules(Mode::Release, section).map_err(Refusal::Cmdline)?;
     // The script passed: words() cannot fail.
@@ -253,16 +260,35 @@ mod tests {
         );
     }
 
+    /// `BASE usrhash=HASH x...x` of `len` bytes.
+    fn padded(len: usize) -> String {
+        let mut line = format!("{BASE} usrhash={HASH} ");
+        line.extend(std::iter::repeat_n('x', len - line.len()));
+        line
+    }
+
+    #[test]
+    fn the_line_is_at_most_what_the_kernel_keeps() {
+        let too_large = Err(Refusal::SectionTooLarge(crate::Section::Cmdline));
+        let at = padded(MAX_CMDLINE_LEN);
+        assert!(check(at.as_bytes()).is_ok());
+        // The allowed final newline and NUL are not part of the line.
+        assert!(check(format!("{at}\n\0").as_bytes()).is_ok());
+        assert!(check(format!("{at}\n").as_bytes()).is_ok());
+        let over = padded(MAX_CMDLINE_LEN + 1);
+        assert_eq!(check(over.as_bytes()), too_large);
+        assert_eq!(check(format!("{over}\n\0").as_bytes()), too_large);
+    }
+
     #[test]
     fn the_section_size_is_bounded() {
-        let mut line = format!("{BASE} usrhash={HASH} ");
-        line.push_str(&"x".repeat(MAX_CMDLINE_SIZE - line.len()));
-        assert_eq!(line.len(), MAX_CMDLINE_SIZE);
-        assert!(check(line.as_bytes()).is_ok());
-        line.push('x');
-        assert_eq!(
-            check(line.as_bytes()),
-            Err(Refusal::SectionTooLarge(crate::Section::Cmdline))
-        );
+        let too_large = Err(Refusal::SectionTooLarge(crate::Section::Cmdline));
+        let mut section = padded(MAX_CMDLINE_LEN).into_bytes();
+        section.extend_from_slice(b"\n\0");
+        assert_eq!(section.len(), MAX_CMDLINE_SIZE);
+        assert!(check(&section).is_ok());
+        // One byte more is over the section bound, whatever it is.
+        section.extend_from_slice(b"x");
+        assert_eq!(check(&section), too_large);
     }
 }

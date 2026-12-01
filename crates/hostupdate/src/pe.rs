@@ -10,6 +10,8 @@
 //!   between, to its 8-byte alignment), to the end of the file: no trailing data;
 //! - no COFF symbol table, no two sections with one name as systemd-stub compares names (up to
 //!   the first NUL), no `.profile` section (a multi-profile UKI can carry another command line);
+//! - no base relocations (the data directory is empty), so that the loader does not rewrite the
+//!   sections;
 //! - sections at increasing addresses in memory that do not overlap the headers, each other or
 //!   the end of the image, so that what the loader puts in memory at a section is that section's
 //!   file data.
@@ -26,6 +28,7 @@ pub const MAX_SIGNATURE_SIZE: usize = 64 * 1024;
 const MACHINE_X86_64: u16 = 0x8664;
 const PE32_PLUS: u16 = 0x20B;
 const SECURITY_DIRECTORY: usize = 4;
+const BASE_RELOCATION_DIRECTORY: usize = 5;
 const WIN_CERT_REVISION_2_0: u16 = 0x0200;
 const WIN_CERT_TYPE_PKCS_SIGNED_DATA: u16 = 0x0002;
 
@@ -102,6 +105,13 @@ impl<'a> Pe<'a> {
         }
         if directories > 16 || optional_size != 112 + 8 * directories {
             return Err(Refusal::PeMalformed);
+        }
+        // The loader would rewrite addresses in the sections of an image with relocations: what
+        // is in memory would no longer be the file's data.
+        if directories > BASE_RELOCATION_DIRECTORY
+            && u32_at(image, opt + 112 + 8 * BASE_RELOCATION_DIRECTORY + 4)? != 0
+        {
+            return Err(Refusal::PeRelocations);
         }
         let security = opt + 112 + 8 * SECURITY_DIRECTORY;
         let table = opt + optional_size;
@@ -256,6 +266,76 @@ mod tests {
                 .starts_with(b"-----BEGIN PUBLIC KEY-----")
         );
         assert_eq!(pe.sections.len(), 6);
+    }
+
+    fn set32(f: &mut [u8], at: usize, v: usize) {
+        f[at..at + 4].copy_from_slice(&(v as u32).to_le_bytes());
+    }
+
+    #[test]
+    fn a_base_relocation_directory_is_refused() {
+        // The fixture's optional header is at 0x98; directory 5 is 112 + 40 bytes in, its size 4 on.
+        let size = 0x98 + 112 + 8 * BASE_RELOCATION_DIRECTORY + 4;
+        assert_eq!(&UKI[size - 4..size + 4], &[0; 8]);
+        let mut f = UKI.to_vec();
+        set32(&mut f, size, 8);
+        assert_eq!(Pe::parse(&f).err(), Some(Refusal::PeRelocations));
+        // Only its size says it is empty, as the loader reads it.
+        let mut f = UKI.to_vec();
+        set32(&mut f, size - 4, 0x1000);
+        assert!(Pe::parse(&f).is_ok());
+    }
+
+    /// The fixture with its last section (`.linux`, which ends where the signature starts) grown
+    /// by `grow` bytes of zeros and every size and offset moved with it, and the signature entry
+    /// (without its padding) replaced by `entry`.
+    fn grown(grow: usize, entry: &[u8]) -> Vec<u8> {
+        let last = header(5);
+        let table = u32::from_le_bytes(UKI[0x128..0x12C].try_into().unwrap()) as usize;
+        let get = |f: &[u8], at: usize| u32::from_le_bytes(f[at..at + 4].try_into().unwrap());
+        let mut f = UKI[..table].to_vec();
+        f.resize(table + grow, 0);
+        f.extend_from_slice(entry);
+        // VirtualSize and SizeOfRawData of the section, SizeOfImage.
+        for at in [last + 8, last + 16, 0x98 + 56] {
+            let v = get(&f, at) as usize + grow;
+            set32(&mut f, at, v);
+        }
+        set32(&mut f, 0x128, table + grow);
+        set32(&mut f, 0x12C, entry.len());
+        f
+    }
+
+    /// An entry (WIN_CERTIFICATE, PKCS#7) of `len` bytes, 8-aligned.
+    fn entry(len: usize) -> Vec<u8> {
+        let mut e = vec![0; len];
+        e[..4].copy_from_slice(&(len as u32).to_le_bytes());
+        e[4..8].copy_from_slice(&[0x00, 0x02, 0x02, 0x00]);
+        e
+    }
+
+    #[test]
+    fn a_signature_entry_at_the_size_limit_is_read() {
+        let f = grown(0, &entry(MAX_SIGNATURE_SIZE));
+        let pe = Pe::parse(&f).unwrap();
+        assert_eq!(pe.signature.len(), MAX_SIGNATURE_SIZE - 8);
+        let f = grown(0, &entry(MAX_SIGNATURE_SIZE + 8));
+        assert_eq!(
+            Pe::parse(&f).err(),
+            Some(Refusal::SignatureTooLarge(Signed::Uki))
+        );
+    }
+
+    #[test]
+    fn a_uki_of_the_size_limit_is_read() {
+        let e = entry(0x800);
+        let base = grown(0, &e).len();
+        assert_eq!(base % 8, 0);
+        let f = grown(MAX_UKI_SIZE - base, &e);
+        assert_eq!(f.len(), MAX_UKI_SIZE);
+        assert!(Pe::parse(&f).is_ok());
+        let f = grown(MAX_UKI_SIZE - base + 8, &e);
+        assert_eq!(Pe::parse(&f).err(), Some(Refusal::UkiTooLarge));
     }
 
     #[test]

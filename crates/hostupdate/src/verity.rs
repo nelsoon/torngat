@@ -23,7 +23,8 @@ fn field<'a>(rest: &'a [u8], key: &str) -> Option<(&'a [u8], &'a [u8])> {
 }
 
 /// Checks a signature partition's contents against the UKI's `usrhash=` and the image
-/// certificate.
+/// certificate. One part of [`crate::check`], public for tests: only that gives a
+/// [`crate::Verified`].
 pub fn check(
     partition: &[u8],
     trusted: &ImageCertificate,
