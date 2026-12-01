@@ -371,7 +371,8 @@ fsck.erofs -d0 --extract="$extra.usr" --no-preserve "$out/torngat_$version.usr-x
   die "cannot extract /usr"
 # The one UKI's initrd, as the loop above read it for check-initrd, which read only its first archive
 # (mkosi's, with the masks): check-initrd again on all its archives as one, so that no later archive
-# unmasks an extension unit or adds the programs.
+# replaces a mask or adds the programs by the names and paths check-initrd knows (extract-initrd.py
+# refuses a path under a link). Code of another name in a later archive is not caught.
 "$here/extract-initrd.py" "$extra/initrd.check" "$extra.initrd/tree" "$extra/initrd.all" \
   'usr/lib/systemd/system.conf.d/*' 'usr/lib/modules/*/kernel/drivers/watchdog/*' ||
   die "cannot extract the initrd of ${ukis[0]##*/}"

@@ -70,7 +70,7 @@ and what an update of the host installs: the UKI, `torngat_<version>.efi`, and t
 `/usr` slot A, `torngat_<version>.<type>.<partition UUID, 32 hex digits>.raw` (types `usr-x86-64`,
 `usr-x86-64-verity`, `usr-x86-64-verity-sig`). `build.sh` checks that these are the image's own,
 the layout above, the 75% limit, the UKI's command line (`check-cmdline.sh`: `root=`, `panic=30`,
-nothing found by type, no later value overriding these, no `sysctl.kernel.panic=`, no `torngat.test.`
+nothing found by type, no later value overriding these, no `sysctl.` option, no `torngat.test.`
 switch in a release build; only words of printable ASCII one space apart, as mkosi and ukify write
 them, then at most a newline and the one NUL at the end: no tab, other whitespace, control byte or
 byte from 0x7F up, which the kernel, systemd and the check would split differently; no quote,
@@ -81,9 +81,9 @@ watchdog in `/usr` and in the initrd with its drivers (not empty files), and no 
 would update the boot loader or install into the empty slot by itself. The initrd is read by
 `extract-initrd.py`, which accepts only what mkosi and ukify make now: zstd-compressed cpio archives
 in the `newc` format, one after the other, with only zeros between them. An initrd with an
-uncompressed archive (or one compressed otherwise) is refused at build time: `tools/check-initrd`
-mentions such an archive at the end of an initrd built on the lab (possibly with `--zfs`, which has
-not been built with this check yet).
+uncompressed archive (or one compressed otherwise) is refused at build time. Images built without
+ZFS have two zstd-compressed archives and pass; a `--zfs` build has not been through this check yet,
+and would be refused at build time if its initrd ends with an uncompressed archive.
 The disk image is about 7 GiB with its empty slot (a sparse file: it takes less space on disk).
 `--zfs` adds ZFS (see [storage](../docs/admin/storage.md)); it also needs xz-utils and more time.
 `--dev` adds root autologin on the console: never use it outside a lab.
@@ -383,7 +383,12 @@ configuration extensions (`systemd-confext.service`) and `systemd-sysext`'s serv
 in the image, and in the initrd every `systemd-sysext*` and `systemd-confext*` unit is masked too
 and the two programs are removed (`build.sh` checks both with `tools/check-initrd`, in mkosi's
 initrd, the first archive of the UKI's initrd section, and then in all its archives as one, which
-`extract-initrd.py` writes: a later archive can neither unmask a unit nor add a program), so extensions
+`extract-initrd.py` writes, refusing any path under a link: a later archive can neither replace a mask
+nor add a `systemd-sysext*` or `systemd-confext*` unit under a `systemd/system/` directory, nor the two
+programs under `bin` or `sbin`). `check-initrd` knows these names and paths only: a later archive could
+still bring code that merges extensions under another name (a program, a unit or drop-in, a
+generator), which nothing here refuses; the later archives are mkosi's kernel modules and firmware,
+signed in the UKI with the rest. So extensions
 put next to the UKI on the boot partition (`<uki>.efi.extra.d/*.sysext.raw`, `*.confext.raw`, which
 the boot loader passes on to the initrd) are not merged, before the root is opened or after.
 

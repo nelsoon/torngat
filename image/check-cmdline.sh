@@ -7,7 +7,8 @@
 #   imported (systemd.gpt_auto=no, systemd.import_credentials=no, rd.fstab=no).
 # - One panic=, and it is panic=30: a kernel that panics reboots, and a trial boot falls back.
 # - No test switch (torngat.test.*) in a release build: they are for --dev images only.
-# - No sysctl.kernel.panic= (or sysctl.kernel/panic=, any mix of . and /): it sets what panic= does.
+# - No sysctl. or sysctl/ option at all (the image has none): sysctl.kernel.panic= sets what panic=
+#   does, in more spellings than are worth listing (.. or /./ in the path, /proc/sys/...).
 # Only these options are checked: this is not an allowlist of the command line. The others (usrhash=,
 # mount.usr=, systemd.verity=, systemd.unit=, init=, rdinit= and the like) rely on the command line
 # being the one built from mkosi.conf, signed in the UKI and measured in PCR 12.
@@ -50,7 +51,7 @@ for w in "${words[@]}"; do
   seen[$w]=1
   k=$(norm "${w%%=*}")
   [ "$mode" = dev ] || [[ $k != torngat.test.* ]] || die "a torngat.test. option in the command line of $name: $w"
-  [[ $k != sysctl[./]kernel[./]panic ]] || die "$w in the command line of $name: it would change panic=30"
+  [[ $k != sysctl[./]* ]] || die "$w in the command line of $name: no sysctl option is allowed"
   [ -n "$k" ] && [ -n "${want[$k]+set}" ] || continue
   # A word without = is a boolean's yes.
   [[ $w == *=* ]] && [ "${w#*=}" = "${want[$k]}" ] || die "$w in the command line of $name: only ${want[$k]} is allowed"

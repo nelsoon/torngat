@@ -479,10 +479,13 @@ cmdline_check fail 'command line, a DEL byte: refused' release "$base x"$'\x7f'
 cmdline_check fail 'command line, two spaces: refused' release "${base/ /  }"
 cmdline_check fail 'command line, a space first: refused' release " $base"
 cmdline_check fail 'command line, a space last: refused' release "$base "
-cmdline_check fail 'command line, sysctl.kernel.panic=0: refused' release "$base sysctl.kernel.panic=0"
-cmdline_check fail 'command line, sysctl.kernel/panic=0: refused' dev "$base sysctl.kernel/panic=0"
-cmdline_check fail 'command line, sysctl/kernel.panic=0: refused' release "$base sysctl/kernel.panic=0"
-cmdline_check pass 'command line, another sysctl.kernel. option' release "$base sysctl.kernel.panic_on_oops=1"
+# No sysctl option at all: sysctl.kernel.panic= has more spellings than are worth listing.
+for w in sysctl.kernel.panic=0 sysctl.kernel/panic=0 sysctl/kernel.panic=0 sysctl.kernel..panic=0 \
+  sysctl..kernel.panic=0 sysctl.kernel/./panic=0 sysctl.kernel/../kernel/panic=0 sysctl./proc/sys/kernel/panic=0; do
+  cmdline_check fail "command line, $w: refused" release "$base $w"
+done
+cmdline_check fail 'command line, dev, sysctl.kernel/panic=0: refused' dev "$base sysctl.kernel/panic=0"
+cmdline_check fail 'command line, any sysctl. option (sysctl.kernel.panic_on_oops=1): refused' release "$base sysctl.kernel.panic_on_oops=1"
 # The section as build.sh passes it: a NUL only as its last byte (as the UKI has it).
 cmdline_nul() { # WANT LABEL PRINTF-FORMAT (%s is $base)
   local got=fail
@@ -648,6 +651,22 @@ all_check fail 'initrd extract, a mask replaced in the second archive: refused' 
   "usr/lib/systemd/system/systemd-sysext-initrd.service:f:1:[Unit]"
 all_check fail 'initrd extract, a new confext unit in the second archive: refused' 'units that can merge' \
   "usr/lib/systemd/system/systemd-confext-x.service:f:1:[Unit]"
+# The kernel follows a link to a directory when it makes an entry under it: check-initrd would read
+# another path. Refused in either order, in any archive.
+all_check pass 'initrd extract, links with nothing under them (control)' '' \
+  bin:l:1:usr/bin usr/lib/z:l:1:/dev/null usr/lib/other:f:1:x
+all_check fail 'initrd extract, a unit under a link to /etc/systemd: refused' 'under a link' \
+  usr/x:l:1:/etc/systemd usr/x/system:d:1: "usr/x/system/systemd-sysext.service:f:1:[Service]"
+all_check fail 'initrd extract, systemd-sysext under a link to /usr/bin: refused' 'under a link' \
+  usr/y:l:1:/usr/bin usr/y/systemd-sysext:f:1:x
+all_check fail 'initrd extract, a unit, then a link over its directory: refused' 'under a link' \
+  "usr/x/system/systemd-sysext.service:f:1:[Service]" usr/x:l:1:/etc/systemd
+all_check fail 'initrd extract, systemd-sysext, then a link over its directory: refused' 'under a link' \
+  usr/y/systemd-sysext:f:1:x usr/y:l:1:/usr/bin
+all_check fail 'initrd extract, a link over the first archive'"'"'s usr/lib/systemd: refused' 'under a link' \
+  usr/lib/systemd:l:1:/etc/systemd
+{ newc "${masks[@]}"; { printf '\0'; newc usr/lib/other:f:1:x | zstd -dcq; } | zstd -q -c; } >"$x/unaligned"
+extract_refused 'initrd extract, an archive not on a 4-byte boundary: refused' '4-byte boundary' "$x/unaligned"
 rm -rf "$x"
 
 # loader-var and trial-boot on made-up EFI variables (4 bytes of attributes, then UTF-16), in a
