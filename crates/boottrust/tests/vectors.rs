@@ -222,16 +222,19 @@ fn predict_refuses_a_missing_event_or_an_empty_authority_list() {
         predict::pcr7(&bare, &db),
         Err(torngat_boottrust::Error::NoEvent("db"))
     );
-    let (a, _) = certs_a_b();
+    // A boot chain entry the log does not show (B: the sealed boot used only A). The bare log
+    // is refused earlier, for having no SecureBoot, PK, KEK, db, dbx or separator event.
+    let (a, b) = certs_a_b();
     let auth = Changes {
         boot_chain: Some(BootChain {
-            old: vec![a.clone()],
+            old: vec![b],
             new: vec![a.clone()],
         }),
         ..Changes::default()
     };
+    assert!(predict::pcr7(&bare, &auth).is_err());
     assert_eq!(
-        predict::pcr7(&bare, &auth),
+        predict::pcr7(&log(SEALED), &auth),
         Err(torngat_boottrust::Error::Inconsistent(
             "an old boot chain entry is not logged once"
         ))
@@ -282,7 +285,7 @@ fn readable(tokens: Vec<policy::Token>) -> Vec<policy::Slot> {
         .into_iter()
         .map(|t| match t {
             policy::Token::Slot(s) => s,
-            policy::Token::Malformed { id } => panic!("token {id} malformed"),
+            policy::Token::Malformed { id, .. } => panic!("token {id} malformed"),
         })
         .collect()
 }

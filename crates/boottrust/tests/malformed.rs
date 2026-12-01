@@ -247,7 +247,15 @@ fn luks_metadata_never_panics() {
         let tokens = policy::match_slots(json.as_bytes(), &[PCR_A], &[[0; 32]]).unwrap();
         assert_eq!(tokens.len(), 2, "{bad}");
         assert!(
-            tokens.contains(&policy::Token::Malformed { id: id.to_string() }),
+            tokens.contains(&policy::Token::Malformed {
+                id: id.to_string(),
+                // The keyslots are reported when they can be read: [1] and ["one"] cannot.
+                keyslots: if bad.contains(r#""keyslots":["1"]"#) {
+                    vec![1]
+                } else {
+                    Vec::new()
+                },
+            }),
             "{bad}"
         );
         assert!(

@@ -106,8 +106,10 @@ pub enum Token {
     /// A token this crate could read.
     Slot(Slot),
     /// A token with a non-numeric id, a field of the wrong type, an unreadable policy hash or an
-    /// unreadable public key. It is reported, not trusted, and does not stop the others.
-    Malformed { id: String },
+    /// unreadable public key, with its keyslots when they can be read (empty otherwise). It is
+    /// reported, not trusted, and does not stop the others. If any token is malformed, the
+    /// caller removes nothing at all.
+    Malformed { id: String, keyslots: Vec<u32> },
 }
 
 /// A readable `systemd-tpm2` token.
@@ -132,7 +134,6 @@ struct Metadata {
 
 #[derive(Deserialize)]
 struct Tpm2Token {
-    keyslots: Vec<String>,
     #[serde(rename = "tpm2-pcrs", default)]
     pcrs: Vec<u32>,
     #[serde(rename = "tpm2-pcr-bank", default)]
@@ -155,8 +156,9 @@ struct Tpm2Token {
 ///
 /// This is what the header's tokens claim. The header is untrusted: a match is no proof that the
 /// keyslot exists or is sealed by the TPM. The caller checks the keyslot as well, and never keeps
-/// or removes a slot on a match or a `None` alone. The unlock path must not depend on this
-/// function: it is for enrollment and clean-up, where refusing to act is safe.
+/// or removes a slot on a match or a `None` alone. If any token is [`Token::Malformed`], the
+/// caller removes nothing at all. The unlock path must not depend on this function: it is for
+/// enrollment and clean-up, where refusing to act is safe.
 pub fn match_slots(
     luks_json: &[u8],
     keys: &[&[u8]],
@@ -176,9 +178,13 @@ pub fn match_slots(
         .into_iter()
         .filter(|(_, value)| value.get("type").and_then(|t| t.as_str()) == Some("systemd-tpm2"))
         .map(|(id, value)| {
-            let token = match read_token(&id, value, &names, candidates) {
+            let keyslots = keyslots(&value);
+            let token = match read_token(&id, value, keyslots.clone(), &names, candidates) {
                 Ok(slot) => Token::Slot(slot),
-                Err(_) => Token::Malformed { id: id.clone() },
+                Err(_) => Token::Malformed {
+                    id: id.clone(),
+                    keyslots: keyslots.unwrap_or_default(),
+                },
             };
             (id, token)
         })
@@ -187,21 +193,27 @@ pub fn match_slots(
     Ok(tokens.into_iter().map(|(_, t)| t).collect())
 }
 
+/// A token's `keyslots` (an array of decimal strings), if they can be read.
+fn keyslots(value: &serde_json::Value) -> Option<Vec<u32>> {
+    value
+        .get("keyslots")?
+        .as_array()?
+        .iter()
+        .map(|k| k.as_str()?.parse().ok())
+        .collect()
+}
+
 fn read_token(
     id: &str,
     value: serde_json::Value,
+    keyslots: Option<Vec<u32>>,
     names: &[[u8; 34]],
     candidates: &[[u8; 32]],
 ) -> Result<Slot> {
     const WHAT: &str = "systemd-tpm2 token";
     let token = id.parse().map_err(|_| Error::Malformed(WHAT))?;
     let t: Tpm2Token = serde_json::from_value(value).map_err(|_| Error::Malformed(WHAT))?;
-    let keyslots = t
-        .keyslots
-        .iter()
-        .map(|k| k.parse())
-        .collect::<std::result::Result<Vec<u32>, _>>()
-        .map_err(|_| Error::Malformed(WHAT))?;
+    let keyslots = keyslots.ok_or(Error::Malformed(WHAT))?;
     let policy_hash = parse_hash(&t.policy_hash)?;
     let key = match &t.pubkey {
         Some(b64) => token_key_name(b64)?.and_then(|n| names.iter().position(|k| *k == n)),

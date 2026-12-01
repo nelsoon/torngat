@@ -21,8 +21,10 @@
 //! - **Before enrolling a slot for a prediction**, the caller ensures: the log's replay equals the
 //!   TPM's real PCR 7; this boot's root was opened by a TPM slot whose literal PCR 7 equals that
 //!   value (never after a recovery-key unlock, which would approve an unapproved starting state);
-//!   and the [`predict::Changes`] come from trusted content (the signed image's manifest), never
-//!   from the ESP or the running system.
+//!   and the [`predict::Changes`], `BootChain.old` included, come from trusted content (the
+//!   running image's verified manifest), never from the ESP or the running system.
+//! - **Clean-up:** an old slot is removed only after the new state has unlocked with the new
+//!   slot, and nothing is removed at all if any token is [`policy::Token::Malformed`].
 //! - **Prediction follows a model** (see [`predict`]): only known PCR 7 events, the firmware
 //!   measuring each variable as the SHA-256 of its whole `UEFI_VARIABLE_DATA`, and EDK2's
 //!   once-per-entry authority events in the order images are verified. Firmware that measures
@@ -33,13 +35,16 @@
 //!   not recognised (the answer is "no"); a dbx entry for an intermediate CA in its chain, or for
 //!   another certificate the signature carries, is not seen. It does not look at image hashes in
 //!   db or dbx, nor at revocation times in dbx (any listed TBS hash counts as revoked). An `Err`
-//!   from it must be treated as "not accepted".
+//!   from it must be treated as "not accepted". A `true` is no proof the firmware boots the
+//!   image: EDK2 also checks every certificate in the signature and the image hash against dbx.
+//!   The caller refuses an image whose signature carries more than the signer, or treats the
+//!   answer as a necessary check only.
 //! - [`pe::signer`] accepts only one PKCS#7 signature with one SignerInfo, as `sbsign` writes it,
 //!   and is tested on PE32+ (x86-64) and PE32 (ia32) images signed by `sbsign` only.
 //! - [`policy::match_slots`] reports what the header's tokens claim. The LUKS2 header is
 //!   untrusted: a match is no proof that the keyslot is sealed by the TPM, or that it exists. The
 //!   caller checks the keyslot too, never keeps or removes a slot on a match or a `None` alone,
-//!   and does not make the unlock path depend on it.
+//!   removes nothing if any token is malformed, and does not make the unlock path depend on it.
 //! - [`policy`] knows one policy shape (RSA policy key, PCRs 7, 12, 13, 15, SHA-256 bank). The
 //!   vector in CI is from systemd 259; agreement with 257 (the shipped version) rests on an
 //!   offline calibration not in CI, and a 257 vector must be added before a caller relies on it.

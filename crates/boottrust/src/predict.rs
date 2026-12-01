@@ -13,6 +13,8 @@
 //!   image;
 //! - `EV_NO_ACTION`, which is not extended.
 //!
+//! SecureBoot, PK, KEK, db, dbx and the separator must each be logged exactly once.
+//!
 //! A replaced variable's event becomes the SHA-256 of its `UEFI_VARIABLE_DATA` with the new
 //! contents. For the boot chain, the caller names the db entries that verify it now (`old`) and
 //! after the change (`new`). The events of the old entries are replaced by the new entries, in
@@ -24,6 +26,11 @@
 //! kept before them. What does not fit this model is an error: an old entry not in the log, old
 //! entries out of order or with a kept event between them, a new entry equal to a kept event that
 //! comes after the boot chain.
+//!
+//! It also assumes that no image verified after the boot chain (an add-on, a driver) is signed by
+//! an old boot chain entry: the firmware would then measure that entry again at that image's
+//! place, and the prediction would be wrong. That fails as an unlock that needs the recovery key,
+//! not as a bypass.
 //!
 //! Inputs are checked: new variable contents must be signature lists (no `.auth` header, no
 //! efivarfs attribute bytes), a new PK must not be empty, and every authority measured after the
@@ -129,6 +136,20 @@ pub fn pcr7(log: &Log, changes: &Changes) -> Result<[u8; 32]> {
     let mut replaced = [false; 4];
     let mut logged_db = None;
     let mut logged_dbx = None;
+    // How often SecureBoot, PK, KEK, db, dbx and the separator are logged: each exactly once.
+    let mut once = [
+        ("SecureBoot", 0),
+        ("PK", 0),
+        ("KEK", 0),
+        ("db", 0),
+        ("dbx", 0),
+        ("separator", 0),
+    ];
+    let mut count = |what: &str| {
+        if let Some((_, n)) = once.iter_mut().find(|(w, _)| *w == what) {
+            *n += 1;
+        }
+    };
     for e in log.events().iter().filter(|e| e.pcr == 7) {
         match e.event_type {
             EV_NO_ACTION => {}
@@ -137,6 +158,7 @@ pub fn pcr7(log: &Log, changes: &Changes) -> Result<[u8; 32]> {
                     return Err(Error::Unsupported("PCR 7 separator other than 00000000"));
                 }
                 check_digest_form(e, "separator")?;
+                count("separator");
                 steps.push(Step::Logged(e.sha256));
             }
             EV_EFI_VARIABLE_DRIVER_CONFIG => {
@@ -148,6 +170,7 @@ pub fn pcr7(log: &Log, changes: &Changes) -> Result<[u8; 32]> {
                     return Err(Error::Unsupported("PCR 7 variable event"));
                 };
                 check_digest_form(e, name)?;
+                count(name);
                 if name == "SecureBoot" && v.data != [1] {
                     return Err(Error::Unsupported("Secure Boot not enabled"));
                 }
@@ -180,6 +203,11 @@ pub fn pcr7(log: &Log, changes: &Changes) -> Result<[u8; 32]> {
     }
     if let Some(i) = (0..4).find(|&i| variables[i].2.is_some() && !replaced[i]) {
         return Err(Error::NoEvent(variables[i].1));
+    }
+    if once.iter().any(|&(_, n)| n != 1) {
+        return Err(Error::Inconsistent(
+            "PCR 7: SecureBoot, PK, KEK, db, dbx and the separator must each be logged once",
+        ));
     }
 
     // The authorities measured after the change, in log order, and where the new ones go.

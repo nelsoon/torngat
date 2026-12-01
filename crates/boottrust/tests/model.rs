@@ -353,3 +353,41 @@ fn a_token_with_an_ec_key_matches_no_key() {
         })]
     );
 }
+
+/// SecureBoot, PK, KEK, db, dbx and the separator are each logged exactly once.
+#[test]
+fn duplicate_or_missing_key_events_are_refused() {
+    let (a, _) = certs_a_b();
+    let all = db(&[&a]);
+    let once = Err(Error::Inconsistent(
+        "PCR 7: SecureBoot, PK, KEK, db, dbx and the separator must each be logged once",
+    ));
+    for i in 0..6 {
+        let base = boot(&all, &[], &[&a]);
+        let mut doubled = base.clone();
+        doubled.insert(i, base[i].clone());
+        assert_eq!(
+            predict::pcr7(&log(&doubled), &Changes::default()),
+            once,
+            "event {i} twice"
+        );
+        let mut missing = base;
+        missing.remove(i);
+        assert_eq!(
+            predict::pcr7(&log(&missing), &Changes::default()),
+            once,
+            "event {i} missing"
+        );
+    }
+    // A replaced variable that is not logged is still reported by name.
+    let mut no_db = boot(&all, &[], &[&a]);
+    no_db.remove(3);
+    let changes = Changes {
+        db: Some(all),
+        ..Changes::default()
+    };
+    assert_eq!(
+        predict::pcr7(&log(&no_db), &changes),
+        Err(Error::NoEvent("db"))
+    );
+}
