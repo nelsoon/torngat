@@ -47,7 +47,7 @@ tokio-tun = "1"
 
 [dev-dependencies]
 tempfile = "3.4"
-tokio = { version = "1.35", features = ["rt-multi-thread", "macros"] }
+tokio = { version = "1.35", features = ["rt-multi-thread", "macros", "test-util"] }
 
 [lints]
 workspace = true

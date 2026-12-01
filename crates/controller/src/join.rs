@@ -54,9 +54,11 @@ pub const MAX_JOIN_REQUEST: usize = 16 * 1024;
 pub const RETRY_WINDOW: time::Duration = time::Duration::hours(1);
 /// Join requests handled at once across all callers; more are shed.
 pub const MAX_CONCURRENT_JOINS: usize = 16;
-/// Pending connections on the join endpoint ([`crate::tls::listen`]): nodes join one by one or a
-/// rack at a time, not all together, so the length `TcpListener::bind` used to give.
-pub const JOIN_BACKLOG: u32 = 1024;
+/// Pending connections on the join endpoint ([`crate::tls::listen`]): 128, what `TcpListener::bind`
+/// gave before, now set rather than left to the library. Nodes join one by one or a rack at a time,
+/// not as a fleet, and anyone can connect here: a longer queue would only let a flood hold more
+/// connections for the accept loop to take and shed ([`JOIN_HANDSHAKES`]).
+pub const JOIN_BACKLOG: u32 = 128;
 /// TLS handshakes in progress on the join endpoint: at most 256 at once (more connections are
 /// closed), 10 seconds each.
 pub const JOIN_HANDSHAKES: crate::tls::Handshakes = crate::tls::Handshakes {

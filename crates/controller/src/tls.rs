@@ -153,9 +153,11 @@ pub fn listen(addr: std::net::SocketAddr, backlog: u32) -> std::io::Result<TcpLi
     socket.listen(backlog)
 }
 
-/// Pending connections on each of the API's listeners ([`listen`]): its clients are people and
-/// tools, not the nodes, so the length `TcpListener::bind` used to give.
-pub const API_BACKLOG: u32 = 1024;
+/// Pending connections on each of the API's listeners ([`listen`]): 128, what `TcpListener::bind`
+/// gave before, now set rather than left to the library. Its clients are people and tools, not the
+/// nodes, and anyone who can reach it can connect: a longer queue would only let a flood hold more
+/// connections for the accept loop to take and shed ([`API_HANDSHAKES`]).
+pub const API_BACKLOG: u32 = 128;
 
 /// TLS handshakes in progress on each of the API's listeners: at most 256 at once (more connections
 /// are closed), 10 seconds each, as on the join endpoint, which is also open to anyone.
@@ -252,28 +254,32 @@ mod tests {
     #[test]
     fn the_pending_connection_queues_are_pinned() {
         assert_eq!(crate::CONTROL_BACKLOG, 8192);
-        assert_eq!(crate::join::JOIN_BACKLOG, 1024);
-        assert_eq!(API_BACKLOG, 1024);
+        assert_eq!(crate::join::JOIN_BACKLOG, 128);
+        assert_eq!(API_BACKLOG, 128);
     }
 
     /// The queue is the one asked for: with room for one, the kernel takes two connections
     /// nobody accepts (it allows one more than asked) and drops the SYN of a third, whose
-    /// connect then waits for a retransmission; with room for eight, a third goes through.
+    /// connect then waits for a retransmission, a second later at the earliest: it has not gone
+    /// through after half a second. With room for eight, a third goes through (given seconds, for
+    /// a loaded machine).
     #[tokio::test]
     async fn a_listener_has_the_pending_connection_queue_it_was_given() {
-        let connects = |addr, n: usize| async move {
+        let connects = |addr, n: usize, within| async move {
             let mut held = vec![];
             for _ in 0..n {
                 held.push(TcpStream::connect(addr).await.unwrap());
             }
-            let third = tokio::time::timeout(Duration::from_millis(500), TcpStream::connect(addr));
+            let third = tokio::time::timeout(within, TcpStream::connect(addr));
             (held, third.await.is_ok())
         };
         let small = listen("127.0.0.1:0".parse().unwrap(), 1).unwrap();
-        let (_held, through) = connects(small.local_addr().unwrap(), 2).await;
+        let before_retransmit = Duration::from_millis(500);
+        let (_held, through) = connects(small.local_addr().unwrap(), 2, before_retransmit).await;
         assert!(!through, "a third connection found room in a queue of one");
         let large = listen("127.0.0.1:0".parse().unwrap(), 8).unwrap();
-        let (_held, through) = connects(large.local_addr().unwrap(), 2).await;
+        let (_held, through) =
+            connects(large.local_addr().unwrap(), 2, Duration::from_secs(5)).await;
         assert!(
             through,
             "no room for a third connection in a queue of eight"

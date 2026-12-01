@@ -196,10 +196,7 @@ fn an_expired_node_comes_back_with_torngatd_renew() {
         )
         .unwrap();
     std::fs::write(&node_pem, &old.chain_pem).unwrap();
-    // It fails to connect until it is renewed, so its waits grow meanwhile: capped at 10 s here,
-    // it is back well within the 60 s below whatever its draws (the agent's cap of 60 s could
-    // make it miss them).
-    let _n2 = run(&b, &["--reconnect-max-secs", "10"]);
+    let _n2 = run(&b, &[]);
 
     // The controller's node renews itself: `renew` is not for it.
     let token_file = dir.path().join("renewal-token");

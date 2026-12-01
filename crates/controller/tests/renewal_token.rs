@@ -166,10 +166,6 @@ async fn an_expired_node_comes_back_with_a_renewal_token() {
     let path = dir.path().join("node.pem");
     std::fs::write(&path, &cfg.cert_pem).unwrap();
     cfg.cert_path = Some(path.clone());
-    // It fails to connect until it has its new certificate, so its waits grow meanwhile: capped
-    // at 10 s here, it is back well within the 30 s below whatever its draws (the agent's cap of
-    // 60 s could make it miss them).
-    cfg.reconnect.max = Duration::from_secs(10);
     let before = e.identity("n1").await;
     tokio::spawn(torngat_agent::run(
         cfg.clone(),

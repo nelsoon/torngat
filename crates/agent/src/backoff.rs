@@ -9,7 +9,7 @@
 //! - Periodic calls (the heartbeat, the inventory) start at a random point of their period
 //!   ([`phase`]); the period itself does not change.
 //!
-//! The functions here are pure: the random value is an argument, [`random`] gives one.
+//! The functions here are pure: the random value is an argument, [`spread_seed`] gives one.
 
 use std::time::Duration;
 
@@ -83,10 +83,12 @@ pub fn phase(period: Duration, random: u64) -> Duration {
     Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX))
 }
 
-/// A random value from the operating system. Spreading nodes needs no secret: if the system
-/// cannot give one (not expected on Linux), the clock and process id stand in, which still
-/// differ between nodes.
-pub fn random() -> u64 {
+/// A value that differs from node to node and from call to call, to spread nodes' waits and
+/// phases ([`Backoff::next`], [`phase`]). **Not for secrets**: it comes from the operating system,
+/// but when the system cannot give one (not expected on Linux) the clock and process id stand in,
+/// which anyone can guess. Keys, tokens and anything else secret come from the operating system's
+/// source through the crates that already do it (`torngat-keys`, `torngat-pki`), never from here.
+pub fn spread_seed() -> u64 {
     getrandom::u64().unwrap_or_else(|_| {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -224,7 +226,7 @@ mod tests {
         let mut buckets = [0u32; 10];
         let mut total = Duration::ZERO;
         for _ in 0..N {
-            let w = phase(S(10), random());
+            let w = phase(S(10), spread_seed());
             assert!(w < S(10));
             buckets[usize::try_from(w.as_secs()).unwrap()] += 1;
             total += w;

@@ -237,10 +237,11 @@ impl Client {
 }
 
 /// A TCP connection to `host:port` without Nagle's algorithm: a request's head and body, written
-/// one after the other, are not held back waiting for an acknowledgement.
+/// one after the other, are not held back waiting for an acknowledgement. If the option cannot be
+/// set, the connection is used as it is: it is only slower.
 async fn dial(host: &str, port: u16) -> std::io::Result<TcpStream> {
     let tcp = TcpStream::connect((host, port)).await?;
-    tcp.set_nodelay(true)?;
+    let _ = tcp.set_nodelay(true);
     Ok(tcp)
 }
 

@@ -297,10 +297,13 @@ impl Connector {
 
 /// A TCP connection to `addr` for small requests and answers: without Nagle's algorithm, which
 /// would hold a small write back until the previous one is acknowledged (about 40 ms with delayed
-/// acknowledgements).
+/// acknowledgements). If the option cannot be set, the connection is used as it is: it is only
+/// slower.
 pub(crate) async fn dial(addr: &str) -> std::io::Result<tokio::net::TcpStream> {
     let tcp = tokio::net::TcpStream::connect(addr).await?;
-    tcp.set_nodelay(true)?;
+    if let Err(e) = tcp.set_nodelay(true) {
+        tracing::debug!(error = %e, "cannot turn off Nagle's algorithm");
+    }
     Ok(tcp)
 }
 
@@ -353,12 +356,11 @@ pub async fn run_with<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N:
     let mut held = None;
     let disks = KnownDisks::default();
     loop {
-        let wait = waits.next(held, backoff::random());
+        let wait = waits.next(held, backoff::spread_seed());
         tracing::debug!(?wait, "connecting to the controller after a wait");
-        tokio::time::sleep(wait).await;
-        // A certificate replaced on disk is used from this connection on; the current one stays
-        // if the new one is unusable.
-        if let Some(next) = renewed_cert(&cfg) {
+        // A certificate replaced on disk is used from this connection on, and ends the wait early;
+        // the current one stays if the new one is unusable.
+        if let Some(next) = wait_for_attempt(&cfg, wait).await {
             match Connector::new(&next) {
                 Ok(c) => {
                     connector = c;
@@ -368,8 +370,7 @@ pub async fn run_with<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N:
                 Err(e) => tracing::warn!(error = %e, "the new node certificate cannot be used"),
             }
         }
-        let mut first_set = None;
-        let r = session(
+        let ended = session(
             &connector,
             &cfg,
             &runtime,
@@ -377,16 +378,58 @@ pub async fn run_with<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N:
             &mut importer,
             &mut network,
             &disks,
-            &mut first_set,
         )
         .await;
-        held = first_set.map(|t| t.elapsed());
+        held = ended.first_set.map(|t| t.elapsed());
         // What a step found can no longer be reported: the next session starts it again.
         importer.stop_all().await;
-        if let Err(e) = r {
+        if let Err(e) = ended.result {
             tracing::warn!(error = %e, "controller session ended");
         }
     }
+}
+
+/// How often [`wait_for_attempt`] looks at the certificate file's metadata.
+const CERT_POLL: Duration = Duration::from_secs(1);
+
+/// Waits `wait` before a connection attempt, then gives `cfg` with the certificate on disk if it
+/// is a new one this node can use ([`renewed_cert`]). The wait ends early, within [`CERT_POLL`],
+/// when the file changes into such a certificate (`torngatd renew`, a renewal token): a node whose
+/// certificate expired, and whose waits grew meanwhile, comes back at once.
+///
+/// The file is only read when its metadata ([`stamp`]) changed since the last look, and a change
+/// ends the wait only if the file then holds a usable certificate other than the one in use, which
+/// the caller then uses. So each change wakes at most once: the same certificate written again, an
+/// older or unusable one, or a file going back and forth (a usable one must expire later than the
+/// one in use) let the wait run its course. Writers replace the file by rename
+/// ([`replace_certificate`], [`replace_private`]), so it is never seen half-written; one that was
+/// would be unusable, and its completion another change.
+async fn wait_for_attempt(cfg: &AgentConfig, wait: Duration) -> Option<AgentConfig> {
+    let deadline = tokio::time::Instant::now() + wait;
+    if let Some(path) = cfg.cert_path.as_deref() {
+        let mut seen = stamp(path);
+        while tokio::time::Instant::now() < deadline {
+            tokio::time::sleep_until(deadline.min(tokio::time::Instant::now() + CERT_POLL)).await;
+            let current = stamp(path);
+            if current != seen {
+                seen = current;
+                if let Some(next) = renewed_cert(cfg) {
+                    tracing::info!("new node certificate on disk: connecting now");
+                    return Some(next);
+                }
+            }
+        }
+    }
+    tokio::time::sleep_until(deadline).await;
+    renewed_cert(cfg)
+}
+
+/// What tells that a file changed without reading it: its device and inode (a rename gives a new
+/// one), size and modification time. `None` if it cannot be read.
+fn stamp(path: &std::path::Path) -> Option<(u64, u64, u64, i64, i64)> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.dev(), m.ino(), m.size(), m.mtime(), m.mtime_nsec()))
 }
 
 /// `cfg` with the certificate in `cfg.cert_path`, if that is another one than `cfg.cert_pem` and
@@ -730,7 +773,7 @@ async fn refresh_inventory(
 ) {
     // The first look at once; the next at a random point of the period, so that nodes that
     // connected together do not look (and call) together.
-    let mut wait = backoff::phase(INVENTORY_EVERY, backoff::random());
+    let mut wait = backoff::phase(INVENTORY_EVERY, backoff::spread_seed());
     loop {
         let mut now = inventory::collect(env!("CARGO_PKG_VERSION"));
         now.inventory.devices = disks::collect(&last.inventory.devices).await;
@@ -764,9 +807,16 @@ async fn refresh_inventory(
     }
 }
 
-/// One connected session: register, heartbeat, follow assignments. `first_set` is set when the
-/// first assignment set arrives.
-#[allow(clippy::too_many_arguments)]
+/// How a [`session`] ended.
+#[derive(Debug)]
+pub struct Ended {
+    /// When the session received its first assignment set; `None` if it received none.
+    pub first_set: Option<std::time::Instant>,
+    /// Why it ended: `Ok` when the controller ended the assignments.
+    pub result: Result<(), AgentError>,
+}
+
+/// One connected session: register, heartbeat, follow assignments.
 pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: net::Network>(
     connector: &Connector,
     cfg: &AgentConfig,
@@ -775,157 +825,160 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
     importer: &mut import::Importer<T>,
     network: &mut N,
     disks: &KnownDisks,
-    first_set: &mut Option<std::time::Instant>,
-) -> Result<(), AgentError> {
-    let step_done = importer.notifier();
-    storage.new_session();
-    let mut client = connector.connect().await?;
-    let mut status = inventory::collect(env!("CARGO_PKG_VERSION"));
-    status.inventory.devices = disks.lock().map(|d| d.clone()).unwrap_or_default();
-    status.held_certificate_expire_time = held_expiry(cfg);
-    client
-        .register(RegisterRequest {
-            api_version: API_VERSION.into(),
-            node_status_json: serde_json::to_vec(&status)?,
-        })
-        .await?;
-    // Renewed over this connection; used from the next one on.
-    let _renewal = Aborting(tokio::spawn(keep_certificate_renewed(
-        client.clone(),
-        cfg.clone(),
-    )));
-    // Disks wear and fail while the node runs.
-    let _inventory = Aborting(tokio::spawn(refresh_inventory(
-        client.clone(),
-        status,
-        disks.clone(),
-        cfg.clone(),
-    )));
-
-    let mut hb = client.clone();
-    // Heartbeats keep going through transient errors (e.g. a controller leader change).
-    // The first at a random point of the period (the registration counts as one), so that nodes
-    // that connected together do not send them together.
-    let phase = backoff::phase(HEARTBEAT_EVERY, backoff::random());
-    let _heartbeat = Aborting(tokio::spawn(async move {
-        tokio::time::sleep(phase).await;
-        loop {
-            if let Err(e) = hb.heartbeat(HeartbeatRequest {}).await {
-                tracing::warn!(error = %e, "heartbeat failed");
-            }
-            tokio::time::sleep(HEARTBEAT_EVERY).await;
-        }
-    }));
-
-    let mut stream = client
-        .assignments(AssignmentsRequest {})
-        .await?
-        .into_inner();
-    // What the controller asks: answered alongside the assignments.
-    let (answers, answers_rx) = tokio::sync::mpsc::channel(4);
-    let client_for_requests = client.clone();
-    // A controller without them (older) still gets the node's work done.
-    let mut requests = match client
-        .requests(tokio_stream::wrappers::ReceiverStream::new(answers_rx))
-        .await
-    {
-        Ok(r) => Some(r.into_inner()),
-        Err(s) if s.code() == tonic::Code::Unimplemented => {
-            tracing::warn!("the controller asks nothing of nodes: no console output");
-            None
-        }
-        Err(s) => return Err(s.into()),
-    };
-    let mut reported = Reported::new();
-    let mut retry =
-        tokio::time::interval_at(tokio::time::Instant::now() + STORAGE_RETRY, STORAGE_RETRY);
-    retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    // What the controller last assigned: instances, and storage (`None` if it could not be read).
-    let mut instances: Vec<Instance> = vec![];
-    let mut assigned: Option<storage::Assigned> = None;
-    // The node's networks; `None` until told, or while the controller cannot read them.
-    let mut networks: Option<torngat_api::network::NodeNetworks> = None;
-    // Some instance waits for its disks or failed to start: tried again.
-    let mut waiting = false;
-    // What their guests get from the metadata service.
-    let mut guests = metadata::Guests::default();
+) -> Ended {
+    let mut first_set = None;
     let result = async {
-        loop {
-            let mut changed = false;
-            tokio::select! {
-                // Assignments first: retries can take a while.
-                biased;
-                set = stream.message() => {
-                    let Some(set) = set? else { return Ok(()) };
-                    if set.api_version != API_VERSION {
-                        return Err(tonic::Status::failed_precondition("api_version mismatch").into());
-                    }
-                    // An undecodable entry (e.g. a newer controller) must not look "unassigned", or
-                    // its workload would be stopped: give up on this session instead.
-                    instances = set
-                        .instances_json
-                        .iter()
-                        .map(|b| serde_json::from_slice::<Instance>(b))
-                        .collect::<Result<Vec<_>, _>>()?;
-                    changed = true;
-                    // A set the node can use: the session counts as healthy from here.
-                    first_set.get_or_insert_with(std::time::Instant::now);
-                    assigned = storage::Assigned::decode(
-                        &set,
-                        storage::Assigned::instances(&instances),
-                    );
-                    // Unreadable or undecodable: the networks stay as they are.
-                    if !set.networks_unavailable {
-                        match serde_json::from_slice(&set.networks_json) {
-                            Ok(n) => networks = Some(n),
-                            Err(e) => tracing::error!(error = %e, "undecodable networks: left as they are"),
+        let step_done = importer.notifier();
+        storage.new_session();
+        let mut client = connector.connect().await?;
+        let mut status = inventory::collect(env!("CARGO_PKG_VERSION"));
+        status.inventory.devices = disks.lock().map(|d| d.clone()).unwrap_or_default();
+        status.held_certificate_expire_time = held_expiry(cfg);
+        client
+            .register(RegisterRequest {
+                api_version: API_VERSION.into(),
+                node_status_json: serde_json::to_vec(&status)?,
+            })
+            .await?;
+        // Renewed over this connection; used from the next one on.
+        let _renewal = Aborting(tokio::spawn(keep_certificate_renewed(
+            client.clone(),
+            cfg.clone(),
+        )));
+        // Disks wear and fail while the node runs.
+        let _inventory = Aborting(tokio::spawn(refresh_inventory(
+            client.clone(),
+            status,
+            disks.clone(),
+            cfg.clone(),
+        )));
+
+        let mut hb = client.clone();
+        // Heartbeats keep going through transient errors (e.g. a controller leader change).
+        // The first at a random point of the period (the registration counts as one), so that nodes
+        // that connected together do not send them together.
+        let phase = backoff::phase(HEARTBEAT_EVERY, backoff::spread_seed());
+        let _heartbeat = Aborting(tokio::spawn(async move {
+            tokio::time::sleep(phase).await;
+            loop {
+                if let Err(e) = hb.heartbeat(HeartbeatRequest {}).await {
+                    tracing::warn!(error = %e, "heartbeat failed");
+                }
+                tokio::time::sleep(HEARTBEAT_EVERY).await;
+            }
+        }));
+
+        let mut stream = client
+            .assignments(AssignmentsRequest {})
+            .await?
+            .into_inner();
+        // What the controller asks: answered alongside the assignments.
+        let (answers, answers_rx) = tokio::sync::mpsc::channel(4);
+        let client_for_requests = client.clone();
+        // A controller without them (older) still gets the node's work done.
+        let mut requests = match client
+            .requests(tokio_stream::wrappers::ReceiverStream::new(answers_rx))
+            .await
+        {
+            Ok(r) => Some(r.into_inner()),
+            Err(s) if s.code() == tonic::Code::Unimplemented => {
+                tracing::warn!("the controller asks nothing of nodes: no console output");
+                None
+            }
+            Err(s) => return Err(s.into()),
+        };
+        let mut reported = Reported::new();
+        let mut retry =
+            tokio::time::interval_at(tokio::time::Instant::now() + STORAGE_RETRY, STORAGE_RETRY);
+        retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // What the controller last assigned: instances, and storage (`None` if it could not be read).
+        let mut instances: Vec<Instance> = vec![];
+        let mut assigned: Option<storage::Assigned> = None;
+        // The node's networks; `None` until told, or while the controller cannot read them.
+        let mut networks: Option<torngat_api::network::NodeNetworks> = None;
+        // Some instance waits for its disks or failed to start: tried again.
+        let mut waiting = false;
+        // What their guests get from the metadata service.
+        let mut guests = metadata::Guests::default();
+        let result = async {
+            loop {
+                let mut changed = false;
+                tokio::select! {
+                    // Assignments first: retries can take a while.
+                    biased;
+                    set = stream.message() => {
+                        let Some(set) = set? else { return Ok(()) };
+                        if set.api_version != API_VERSION {
+                            return Err(tonic::Status::failed_precondition("api_version mismatch").into());
+                        }
+                        // An undecodable entry (e.g. a newer controller) must not look "unassigned", or
+                        // its workload would be stopped: give up on this session instead.
+                        instances = set
+                            .instances_json
+                            .iter()
+                            .map(|b| serde_json::from_slice::<Instance>(b))
+                            .collect::<Result<Vec<_>, _>>()?;
+                        changed = true;
+                        // A set the node can use: the session counts as healthy from here.
+                        first_set.get_or_insert_with(std::time::Instant::now);
+                        assigned = storage::Assigned::decode(
+                            &set,
+                            storage::Assigned::instances(&instances),
+                        );
+                        // Unreadable or undecodable: the networks stay as they are.
+                        if !set.networks_unavailable {
+                            match serde_json::from_slice(&set.networks_json) {
+                                Ok(n) => networks = Some(n),
+                                Err(e) => tracing::error!(error = %e, "undecodable networks: left as they are"),
+                            }
                         }
                     }
+                    _ = retry.tick(), if assigned.is_some() || waiting => {}
+                    () = step_done.notified() => {}
                 }
-                _ = retry.tick(), if assigned.is_some() || waiting => {}
-                () = step_done.notified() => {}
-            }
-            // Storage first: it opens the disks that instances start with.
-            // A volume opened or grown since: running instances get it.
-            let mut disks_changed = false;
-            if let Some(a) = &assigned {
-                // Copies first: one that ended is reported in this pass.
-                importer.fill(storage.fills(a)).await;
-                let errors = |u| importer.fill_error(u).map(str::to_owned);
-                disks_changed = storage
-                    .reconcile(&mut client, a, importer.filled(), errors)
-                    .await?;
-                let opened = |image: &Image, staging: bool| {
-                    let n = &image.metadata.name;
-                    let name = if staging {
-                        staging_volume(n)
-                    } else {
-                        image_volume(n)
+                // Storage first: it opens the disks that instances start with.
+                // A volume opened or grown since: running instances get it.
+                let mut disks_changed = false;
+                if let Some(a) = &assigned {
+                    // Copies first: one that ended is reported in this pass.
+                    importer.fill(storage.fills(a)).await;
+                    let errors = |u| importer.fill_error(u).map(str::to_owned);
+                    disks_changed = storage
+                        .reconcile(&mut client, a, importer.filled(), errors)
+                        .await?;
+                    let opened = |image: &Image, staging: bool| {
+                        let n = &image.metadata.name;
+                        let name = if staging {
+                            staging_volume(n)
+                        } else {
+                            image_volume(n)
+                        };
+                        storage.image_volume(a, image, &name.ok()?)
                     };
-                    storage.image_volume(a, image, &name.ok()?)
-                };
-                importer
-                    .reconcile(&mut client, &a.images, &a.image_settings, opened)
-                    .await;
+                    importer
+                        .reconcile(&mut client, &a.images, &a.image_settings, opened)
+                        .await;
+                }
+                if changed || waiting || disks_changed {
+                    let disks = |i: &Instance| storage.disks(assigned.as_ref(), i);
+                    waiting = reconcile(&mut client, runtime, &instances, disks, &mut reported).await?;
+                }
+                // After the instances: their interfaces exist once they run.
+                if let Some(n) = &networks {
+                    guests.refresh(&mut client, &instances).await;
+                    network.apply(&instances, n, &guests).await;
+                }
+                // The next retry comes a full interval after this pass, however long it took.
+                retry.reset();
             }
-            if changed || waiting || disks_changed {
-                let disks = |i: &Instance| storage.disks(assigned.as_ref(), i);
-                waiting = reconcile(&mut client, runtime, &instances, disks, &mut reported).await?;
-            }
-            // After the instances: their interfaces exist once they run.
-            if let Some(n) = &networks {
-                guests.refresh(&mut client, &instances).await;
-                network.apply(&instances, n, &guests).await;
-            }
-            // The next retry comes a full interval after this pass, however long it took.
-            retry.reset();
+        };
+        tokio::select! {
+            r = result => r,
+            r = answer_requests(runtime, &client_for_requests, requests.as_mut(), &answers) => r,
         }
-    };
-    let result = tokio::select! {
-        r = result => r,
-        r = answer_requests(runtime, &client_for_requests, requests.as_mut(), &answers) => r,
-    };
-    result
+    }
+    .await;
+    Ended { first_set, result }
 }
 
 /// Answers the controller's requests, one at a time, until the stream ends (which ends the
@@ -1355,6 +1408,149 @@ mod tests {
                     .not_after
             )
         );
+    }
+
+    /// A node with its certificate in a file, and the certificates its CA would renew it with.
+    struct Renewing {
+        cfg: AgentConfig,
+        path: std::path::PathBuf,
+        ca: torngat_pki::Ca,
+        csr: Vec<u8>,
+        now: time::OffsetDateTime,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Renewing {
+        fn new() -> Self {
+            let ca = torngat_pki::Ca::generate().unwrap();
+            let key = torngat_pki::ca::node_key().unwrap();
+            let csr = torngat_pki::ca::node_csr(&key).unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("node.pem");
+            let mut r = Self {
+                cfg: AgentConfig {
+                    controller_url: "https://127.0.0.1:1".into(),
+                    controller_name: "controller.torngat".into(),
+                    ca_pem: ca.cert_pem().as_bytes().to_vec(),
+                    cert_pem: vec![],
+                    key: NodeKey::File(key.serialize_pem().into_bytes()),
+                    cert_path: Some(path.clone()),
+                    reconnect: backoff::Policy::AGENT,
+                },
+                path,
+                ca,
+                csr,
+                now: time::OffsetDateTime::now_utc(),
+                _dir: dir,
+            };
+            r.cfg.cert_pem = r.issued(0);
+            replace_private(&r.path, &r.cfg.cert_pem).unwrap();
+            r
+        }
+
+        /// Issued `secs` seconds from now: a later one expires later.
+        fn issued(&self, secs: i64) -> Vec<u8> {
+            let n1 = torngat_api::Name::new("n1").unwrap();
+            let v = torngat_pki::Validity::starting(
+                self.now + time::Duration::seconds(secs),
+                torngat_pki::LEAF_LIFETIME,
+            );
+            self.ca
+                .sign_node_csr_with(&self.csr, &n1, v)
+                .unwrap()
+                .chain_pem
+                .into_bytes()
+        }
+
+        /// Writes `pem` to the file as the renewal does, after `after`.
+        fn write_after(&self, after: Duration, pem: Vec<u8>) -> tokio::task::JoinHandle<()> {
+            let path = self.path.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(after).await;
+                replace_private(&path, &pem).unwrap();
+            })
+        }
+    }
+
+    /// `wait_for_attempt(cfg, wait)`, and how long it took.
+    async fn timed_wait(cfg: &AgentConfig, wait: Duration) -> (Option<AgentConfig>, Duration) {
+        let start = tokio::time::Instant::now();
+        let next = wait_for_attempt(cfg, wait).await;
+        (next, start.elapsed())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_new_certificate_on_disk_ends_the_wait_within_a_second() {
+        let r = Renewing::new();
+        let renewed = r.issued(2);
+        let writer = r.write_after(Duration::from_millis(2500), renewed.clone());
+        let (next, took) = timed_wait(&r.cfg, Duration::from_secs(60)).await;
+        writer.await.unwrap();
+        assert_eq!(next.unwrap().cert_pem, renewed);
+        // Seen at the first look after it was written.
+        assert_eq!(took, Duration::from_secs(3));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn without_a_new_certificate_the_wait_runs_its_course() {
+        let r = Renewing::new();
+        let wait = Duration::from_secs(10);
+        // Nothing written.
+        let (next, took) = timed_wait(&r.cfg, wait).await;
+        assert!(next.is_none());
+        assert_eq!(took, wait);
+        // Written again the same (a new file: another inode, another time), then an unusable one.
+        let other_ca = torngat_pki::Ca::generate().unwrap();
+        let unusable = other_ca
+            .sign_node_csr_with(&r.csr, &torngat_api::Name::new("n1").unwrap(), {
+                torngat_pki::Validity::starting(r.now, torngat_pki::LEAF_LIFETIME)
+            })
+            .unwrap()
+            .chain_pem
+            .into_bytes();
+        let same = r.write_after(Duration::from_millis(2500), r.cfg.cert_pem.clone());
+        let bad = r.write_after(Duration::from_millis(5500), unusable);
+        let (next, took) = timed_wait(&r.cfg, wait).await;
+        same.await.unwrap();
+        bad.await.unwrap();
+        assert!(next.is_none());
+        assert_eq!(took, wait);
+        // No file to look at: a plain wait.
+        let mut cfg = r.cfg.clone();
+        cfg.cert_path = None;
+        let (next, took) = timed_wait(&cfg, wait).await;
+        assert!(next.is_none());
+        assert_eq!(took, wait);
+    }
+
+    /// Once the new certificate is in use, the file wakes the wait again only for one that expires
+    /// later still: one going back to the old one, or written again, does not.
+    #[tokio::test(start_paused = true)]
+    async fn a_certificate_wakes_the_wait_once() {
+        let r = Renewing::new();
+        let first = r.cfg.cert_pem.clone();
+        let second = r.issued(2);
+        let writer = r.write_after(Duration::from_millis(500), second.clone());
+        let (next, _) = timed_wait(&r.cfg, Duration::from_secs(60)).await;
+        writer.await.unwrap();
+        let cfg = next.unwrap();
+        assert_eq!(cfg.cert_pem, second);
+        // In use now: the next wait runs its course, though the file changes back and forth.
+        let wait = Duration::from_secs(10);
+        let back = r.write_after(Duration::from_millis(2500), first);
+        let again = r.write_after(Duration::from_millis(5500), second.clone());
+        let (next, took) = timed_wait(&cfg, wait).await;
+        back.await.unwrap();
+        again.await.unwrap();
+        assert!(next.is_none());
+        assert_eq!(took, wait);
+        // A later one wakes it again.
+        let third = r.issued(4);
+        let writer = r.write_after(Duration::from_millis(1500), third.clone());
+        let (next, took) = timed_wait(&cfg, wait).await;
+        writer.await.unwrap();
+        assert_eq!(next.unwrap().cert_pem, third);
+        assert_eq!(took, Duration::from_secs(2));
     }
 
     #[test]
