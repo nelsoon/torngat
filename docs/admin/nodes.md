@@ -118,6 +118,13 @@ looked at right after it connects and every 30 minutes; the node sends them agai
 - Loop, device-mapper, md, zvol and removable devices, eMMC boot areas and the hidden paths of multipath NVMe
   namespaces are not listed. `smartd` is not running: watch the inventory.
 
+## Versions on a node
+
+`torngat node list` shows the operating system and platform versions each node runs (`OS`, `PLATFORM`) and how its
+last update of the operating system went (`HOST UPDATE`); `torngat node get NAME` shows them in `status.host`. See
+[A node's host image and last update](changes.md#a-nodes-host-image-and-last-update). These are what the node reports:
+the controller checks their form and shows them, and never acts on them.
+
 ## Remove a node
 
 ```

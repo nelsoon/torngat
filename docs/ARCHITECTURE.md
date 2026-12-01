@@ -93,6 +93,11 @@ of the model from day one.
   writes anything, `crates/hostupdate` checks it against the running image: signatures by the
   image's own certificate, a newer version, the same PCR policy key and command-line rules, and
   disk layout 1 (not called by anything yet).
+- Each node reports in its status (`status.host`) the OS and platform versions it runs, what its
+  two `/usr` slots hold and which one it booted from, and its last host update (`trial`,
+  `confirmed`, or `failed` after a fallback), read from what the image records (os-release, the
+  partitions under `/dev/mapper/usr`, the boot counter's EFI variable). The controller checks
+  their form and stores them for operators to see (`torngat node list`); nothing decides from them.
 - Versions are `year.release-of-the-year.revision` (`2026.1.0` is the first), and each release has a
   name. The version is the workspace's in `Cargo.toml`, the name is
   `workspace.metadata.torngat.release-name` there; the CLI, `torngatd`, the API

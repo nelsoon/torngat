@@ -68,6 +68,9 @@ torngat node renewal-token n2 --out n2.renewal-token [--ttl-seconds 3600]
 
 `node list` shows when each node's certificate expires, with `WARNING` when its renewal has not succeeded and
 expiry is near; `node get` shows it in `status.certificate` (see [Certificates](nodes.md#certificates)).
+It also shows the operating system and platform versions each node runs (`OS`, `PLATFORM`) and its last update of
+the operating system (`HOST UPDATE`, `FAILED <version>` when a new version was tried and not kept); `node get` shows
+them in `status.host` (see [A node's host image and last update](changes.md#a-nodes-host-image-and-last-update)).
 `node renewal-token` makes a one-time token that gives a node whose certificate has expired a new one (`torngatd
 renew` on that node, see [A node whose certificate has expired](nodes.md#a-node-whose-certificate-has-expired)). It
 writes the token to `--out`, a file it makes with mode 0600 (it refuses one that exists), and never prints it. It is
