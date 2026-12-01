@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Builds the Torngat host image (and the platform extension it ships with). Needs root (mkosi),
 # mkosi 25 or later, systemd-repart 257 or later,
-# systemd-ukify, erofs-utils, sbsigntool, efitools, binutils, mtools, fdisk and jq (and xz-utils with
-# --zfs).
+# systemd-ukify, erofs-utils, sbsigntool, efitools, binutils, mtools, fdisk, jq, cpio and zstd (and
+# xz-utils with --zfs).
 #
 #   sudo image/build.sh --torngatd PATH [--version V] [--authorized-keys FILE] [--zfs] [--dev]
 #                       [--keys DIR]
@@ -286,6 +286,8 @@ for f in "${ukis[@]}"; do
     die "${f##*/} must have exactly one signed PCR policy"
   [ "$(section .pcrpkey)" = "$(openssl x509 -in "$pcr_cert" -noout -pubkey)" ] ||
     die "the PCR policy key in ${f##*/} is not $pcr_cert"
+  objcopy -O binary --only-section=.initrd "$f" "$extra/initrd.check"
+  "$here/tools/check-initrd" "$extra/initrd.check" || die "${f##*/}: its initrd could merge extensions"
   objcopy -O binary --only-section=.linux "$f" "$extra/linux"
   [ -s "$extra/linux" ] || die "no kernel in ${f##*/}"
   [ -z "$zfs" ] || [ "$(section .uname)" = "$zfs_kernel" ] ||

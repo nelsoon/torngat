@@ -1,0 +1,167 @@
+#!/bin/bash
+# Decides whether system extensions may be merged over /usr. systemd-sysext alone does not: it takes
+# an extension whose dm-verity root hash is signed by any key the kernel trusts, and Debian's kernel
+# trusts every certificate in the firmware's Secure Boot db (and any certificate one of them issued);
+# failing that, any certificate in /etc/verity.d or /run/verity.d. Here an extension passes only if
+#   - it is a GPT image with 512-byte sectors (one partition table, which the kernel, blkid and
+#     systemd all read the same: no other header systemd could take, no file system at its start, a
+#     backup GPT that says the same as the primary one) with exactly a root partition, its verity
+#     hash partition and its signature, as systemd-dissect sees it too (without mounting anything),
+#   - its root hash is signed by a certificate in /usr/lib/verity.d itself (no chain, no db), and
+#   - its data partition is what that root hash describes, all of it, and systemd takes its root hash
+#     from nowhere else (no side file; the unit ignores them and extended attributes).
+#
+#   check-extensions          every extension systemd-sysext would merge (before each merge)
+#   check-extensions FILE     one extension image (torngat-install-extension, before installing it)
+#
+# Exits non-zero, saying why, when one is refused. Without FILE it also asks the kernel to stop
+# trusting the firmware's db from the next boot on (the EFI variable MokIgnoreDB), and warns while it
+# still does: on the first boot, and on the boot after the variable was removed. Not on an image with
+# kernel modules of its own (ZFS): their signature is checked against db. Root can still merge by
+# hand, and remove the variable: this keeps foreign extensions from being merged by accident or by a
+# signature from the firmware's keys, not root from doing so.
+set -euo pipefail
+export LC_ALL=C # lengths in bytes
+p=
+[ -z "${JOURNAL_STREAM:-}" ] || p='<4>' # a warning in the journal
+warn() { echo "${p}check-extensions: $*" >&2; }
+refuse() { echo "check-extensions: $*" >&2; exit 1; }
+t=$(mktemp -d)
+loop=
+trap '[ -z "$loop" ] || losetup -d "$loop" || true; rm -rf "$t"' EXIT
+
+# Partition types (x86-64): root, its verity hash and its verity signature.
+data=4f68bce3-e8cd-4db1-96e7-fbcaf984b709
+hash=2c7357ed-ebd2-46d9-aec1-23d437ec2bf5
+sig=41092b05-9fc8-4523-994f-2def0408b176
+certs=(/usr/lib/verity.d/*.crt)
+[ -e "${certs[0]}" ] || refuse "no certificate in /usr/lib/verity.d"
+at() { dd if="$img" iflag=skip_bytes,count_bytes skip="$1" count="$2" bs=64K status=none; } # OFFSET LENGTH of $img
+hex() { od -An -v -tx1 | tr -d ' \n'; }
+le32() { printf %08x "$1" | sed -E 's/(..)(..)(..)(..)/\4\3\2\1/'; } # as hex(), little-endian
+crc() { gzip -c | tail -c 8 | head -c 4 | hex; } # CRC32 as GPT has it (gzip's own, at its end)
+
+check() { # IMAGE
+  local img=$1 last b my alt fu lu probe parts start size type ds= dn= hs= ss= sn= json root c signer= dump off side
+  # systemd takes a root hash, its signature or a hash tree from these files next to the image before
+  # what the image holds, unless SYSTEMD_DISSECT_VERITY_SIDECAR=0 (which the unit sets, but not root
+  # running systemd-sysext by hand). Only what the image holds is checked here.
+  for side in roothash roothash.p7s usrhash usrhash.p7s verity; do
+    [ ! -e "${img%.raw}.$side" ] || refuse "$img: ${img%.raw}.$side next to it: only what the image holds is checked"
+  done
+  # The partition table as systemd finds it is the one checked here. systemd takes the sector size
+  # whose header (at 512, 1024, 2048 or 4096 bytes) says "EFI PART" with revision 1.0; blkid and partx
+  # read the one at 512 whatever its revision. So: that one, with revision 1.0 (and 92 bytes long), and
+  # no other.
+  [ "$(at 512 16 | hex)" = 4546492050415254000001005c000000 ] || refuse "$img: not a GPT image, or not only one"
+  for off in 1024 2048 4096; do
+    [ "$(at "$off" 8 | hex)" != 4546492050415254 ] || refuse "$img: not a GPT image, or not only one"
+  done
+  # A file system at the start too would let systemd take the file as that file system.
+  probe=$(blkid -p -o export -- "$img" 2>/dev/null) && grep -qx PTTYPE=gpt <<<"$probe" &&
+    ! grep -q '^TYPE=' <<<"$probe" || refuse "$img: not a GPT image, or not only one"
+  # And every reader takes the same partitions from it. The kernel takes the primary GPT when the
+  # protective MBR and the primary header and entries are valid for it, CRCs included, and otherwise
+  # tries other formats of partition table; blkid (and so partx and systemd) takes the primary GPT or,
+  # when its own rules (not the kernel's: a header inside its own usable range, for one) find it not
+  # valid, the backup at the last sector. So: the protective MBR and the primary GPT as systemd-repart
+  # writes them (header at sector 1, 128 entries of 128 bytes at sector 2), valid; the backup header at
+  # the last sector with its entries just before it, the same but for where each is; both entry arrays
+  # byte for byte the same; and in them entries 1 to 3 (the partitions below) and nothing else.
+  last=$(($(stat -c %s -- "$img") / 512 - 1))
+  b=$((last * 512))
+  read -r my alt fu lu <<<"$(at 536 32 | od -An -v -tu8 | xargs)"
+  [ "$(at 446 66 | hex)" = "00000200eeffffff01000000$(le32 $((last < 0xffffffff ? last : 0xffffffff)))$(printf %096d 0)55aa" ] &&
+    [ "$my $alt $(at 584 8 | od -An -tu8 | xargs) $(at 592 8 | od -An -tu4 | xargs)" = "1 $last 2 128 128" ] &&
+    ((34 <= fu && fu <= lu && lu <= last - 33)) &&
+    [ "$({ at 512 16; printf '\0\0\0\0'; at 532 72; } | crc)" = "$(at 528 4 | hex)" ] &&
+    [ "$(at 1024 16384 | crc)" = "$(at 600 4 | hex)" ] &&
+    [ "$(at $((b + 24)) 16 | od -An -v -tu8 | xargs) $(at $((b + 72)) 8 | od -An -tu8 | xargs)" = "$last 1 $((last - 32))" ] &&
+    cmp -s -n 16 -i 512:$b -- "$img" "$img" && cmp -s -n 32 -i 552:$((b + 40)) -- "$img" "$img" &&
+    cmp -s -n 12 -i 592:$((b + 80)) -- "$img" "$img" && cmp -s -n 16384 -i 1024:$((b - 16384)) -- "$img" "$img" &&
+    cmp -s -n $((125 * 128)) -i $((1024 + 3 * 128)):0 -- "$img" /dev/zero ||
+    refuse "$img: unexpected partition table (not one GPT as systemd-repart writes it)"
+  parts=$(partx -g -r -o START,SECTORS,TYPE -- "$img" 2>/dev/null) || refuse "$img: no partition table"
+  [ "$(wc -l <<<"$parts")" = 3 ] || refuse "$img: not 3 partitions"
+  while read -r start size type; do
+    case ${type,,} in
+      "$data") ds=$start dn=$size ;;
+      "$hash") hs=$start ;;
+      "$sig") ss=$start sn=$size ;;
+    esac
+  done <<<"$parts"
+  [ -n "$ds" ] && [ -n "$hs" ] && [ -n "$ss" ] || refuse "$img: not a root, verity and signature partition"
+  # systemd's own reading of the file (no loop device, nothing mounted): a signed root partition and
+  # nothing else it would use.
+  SYSTEMD_DISSECT_VERITY_SIDECAR=0 systemd-dissect --validate --image-policy=root=signed:=absent -- "$img" >/dev/null 2>&1 ||
+    refuse "$img: systemd does not see the partitions checked here"
+  # As systemd-repart writes it (16 KiB): this JSON, then NULs to the end. Anything else (another key,
+  # escapes, a key twice, a newline, a NUL within) is refused.
+  ((sn <= 32)) || refuse "$img: unexpected signature partition"
+  at $((ss * 512)) $((sn * 512)) >"$t/part"
+  json=$(tr -d '\0' <"$t/part")
+  [[ $json =~ ^\{\"rootHash\":\"([0-9a-f]{64})\",\"certificateFingerprint\":\"[0-9a-f]{64}\",\"signature\":\"([A-Za-z0-9+/]+={0,2})\"\}$ ]] &&
+    cmp -s "$t/part" <(printf %s "$json"; head -c $((sn * 512 - ${#json})) /dev/zero) ||
+    refuse "$img: unexpected signature partition"
+  root=${BASH_REMATCH[1]}
+  printf %s "$root" >"$t/root"
+  base64 -d <<<"${BASH_REMATCH[2]}" >"$t/sig" || refuse "$img: unreadable signature"
+  # -nointern: the signer must be the given certificate; -noverify: nothing is trusted beyond it.
+  for c in "${certs[@]}"; do
+    openssl smime -verify -binary -inform DER -in "$t/sig" -content "$t/root" -certfile "$c" -nointern \
+      -noverify -out /dev/null 2>/dev/null && signer=$c && break
+  done
+  [ -n "$signer" ] || refuse "$img: not signed by a certificate of this image (/usr/lib/verity.d)"
+  # The hash tree must cover the whole data partition, not a part of it (compared first: it is cheap).
+  dump=$(veritysetup dump "$img" --hash-offset=$((hs * 512)) 2>/dev/null) &&
+    [ "$(awk -F: '/^Data blocks:/ { b = $2 } /^Data block size:/ { s = $2 } END { print b * s }' <<<"$dump")" = $((dn * 512)) ] ||
+    refuse "$img: its signed root hash does not cover all its data"
+  loop=$(losetup --find --show --read-only --offset $((ds * 512)) --sizelimit $((dn * 512)) -- "$img") ||
+    refuse "$img: cannot read its data"
+  veritysetup verify "$loop" "$img" "$root" --hash-offset=$((hs * 512)) >/dev/null 2>&1 ||
+    refuse "$img: its data does not match its signed root hash"
+  losetup -d "$loop"
+  loop=
+}
+
+if [ $# -gt 0 ]; then
+  [ $# -eq 1 ] && [ -f "$1" ] || refuse "usage: check-extensions [FILE]"
+  check "$(realpath -- "$1")" # an absolute path: no argument below can look like an option
+  exit 0
+fi
+
+# The kernel reads MokIgnoreDB at its start: a change takes effect at the next boot.
+mok=/sys/firmware/efi/efivars/MokIgnoreDB-605dab50-e046-4300-abb6-3dd810dd8b23
+unset_mok() { if [ -e "$mok" ]; then chattr -i "$mok" && rm "$mok"; fi; } 2>/dev/null
+if compgen -G '/usr/lib/modules/*/updates/*.ko' >/dev/null; then
+  # This image's own kernel modules (ZFS) are signed with its key, which the kernel trusts for modules
+  # only through db: here the kernel keeps trusting db, and this check alone decides.
+  if [ -e "$mok" ]; then
+    unset_mok && warn "MokIgnoreDB removed: this image's kernel modules load again from the next boot on" ||
+      warn "cannot remove MokIgnoreDB: this image's kernel modules do not load"
+  fi
+else
+  # 4 bytes of attributes (non-volatile, boot and runtime access), then any value.
+  if [ "$(od -An -tx1 "$mok" 2>/dev/null | xargs)" != "07 00 00 00 01" ]; then
+    { unset_mok && printf '\007\000\000\000\001' >"$mok"; } 2>/dev/null &&
+      warn "MokIgnoreDB was missing: set; the kernel stops trusting the firmware's db at the next boot" ||
+      warn "cannot set MokIgnoreDB: the kernel keeps trusting the firmware's db"
+  fi
+  # db (and MokListRT) go to .platform, MokListRT with MokListTrustedRT to .machine: both count.
+  keys=$(awk '$8 == "keyring" && ($9 == ".platform:" || $9 == ".machine:") { print $9, $10 }' /proc/keys)
+  if ! grep -qx '.platform: empty' <<<"$keys" || grep -qv ': empty$' <<<"$keys"; then
+    warn "the kernel trusts the firmware's Secure Boot certificates on this boot (${keys//$'\n'/, }); only extensions signed by this image's certificate are merged"
+  fi
+fi
+for d in /etc/verity.d /run/verity.d; do
+  ! compgen -G "$d/*" >/dev/null || warn "$d is not empty: ignored here, but systemd-sysext run by hand trusts it"
+done
+
+list=$(systemd-sysext list --no-legend) || refuse "systemd-sysext list failed"
+# NAME TYPE PATH TIME. No jq in the image: a name with a space shifts the columns and is refused.
+while read -r name type path _; do
+  [ -n "$name" ] || continue
+  [ "$type" = raw ] && [[ $path == /* ]] && [ -f "$path" ] && [ "${path##*/}" = "$name.raw" ] ||
+    refuse "$name: not an image file named after it ($type $path)"
+  check "$path"
+done <<<"$list"

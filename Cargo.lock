@@ -3316,6 +3316,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "torngat-boottrust"
+version = "2026.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "pem",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "thiserror 2.0.21",
+ "uuid",
+]
+
+[[package]]
 name = "torngat-cli"
 version = "2026.1.0"
 dependencies = [
