@@ -50,8 +50,11 @@ Improvement Proposals ([AIP](https://google.aip.dev)). Mutations that take time 
   (`CONTROL_BACKLOG`, capped by the kernel at `net.core.somaxconn`, which the image raises).
 - `torngatd run` stops (SIGINT or SIGTERM) in this order: the API listeners, then the control and
   join endpoints (`Stop`: listening sockets closed at once, calls in progress given `STOP_GRACE`),
-  then the store. A call that meets the stopping store answers `UNAVAILABLE`
-  (`StoreError::Closed`, which openraft's "stopped" maps to).
+  then the store, within `STOP_LIMIT` or until a second signal; then it exits without dropping
+  its runtime (`exit_now`), so the agent's tasks and the tools they run are left to systemd as
+  before. A call that meets the stopping store answers `UNAVAILABLE` (`StoreError::Closed`:
+  Raft's "stopped" after `Store::shutdown` was called; Raft stopping by itself stays an internal
+  error). The agent role exits at once on a stop signal.
 - Controllers use the same resource API as external clients, never the store directly.
 - Storage, network and device drivers talk to the agent over versioned gRPC contracts, so drivers
   can live outside this repository.

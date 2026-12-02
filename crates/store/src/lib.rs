@@ -19,6 +19,7 @@ pub mod types;
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -47,7 +48,8 @@ pub enum StoreError {
     NotLeader { leader: Option<NodeId> },
     #[error("watch fell behind; re-list and watch again")]
     WatchLagged,
-    /// Shut down, or shutting down ([`Store::shutdown`]).
+    /// Shut down, or shutting down: [`Store::shutdown`] was called. Raft stopping for any other
+    /// reason (a panic, a storage error) is [`StoreError::Raft`].
     #[error("store closed")]
     Closed,
     #[error("raft: {0}")]
@@ -58,11 +60,7 @@ pub enum StoreError {
 
 impl<E: std::fmt::Display> From<RaftError<TypeConfig, E>> for StoreError {
     fn from(e: RaftError<TypeConfig, E>) -> Self {
-        match e {
-            // Stopping or stopped by `shutdown`: what the store answers once it has.
-            RaftError::Fatal(openraft::error::Fatal::Stopped) => StoreError::Closed,
-            e => StoreError::Raft(e.to_string()),
-        }
+        StoreError::Raft(e.to_string())
     }
 }
 
@@ -121,6 +119,8 @@ pub struct Store {
     sm: Arc<Mutex<Option<sm::StateMachine>>>,
     /// Held by `shutdown` for its whole duration, so concurrent and repeated calls all wait.
     released: Arc<tokio::sync::Mutex<Option<Released>>>,
+    /// Set by `shutdown` before it stops Raft: Raft's "stopped" is then this store's own stop.
+    stopping: Arc<AtomicBool>,
     id: NodeId,
 }
 
@@ -174,8 +174,34 @@ impl Store {
             raft,
             sm: Arc::new(Mutex::new(Some(local))),
             released: Arc::new(tokio::sync::Mutex::new(Some(released))),
+            stopping: Arc::default(),
             id,
         })
+    }
+
+    /// `e` as this store reports it: Raft's "stopped" is [`StoreError::Closed`] once
+    /// [`Store::shutdown`] was called, and [`StoreError::Raft`] otherwise (Raft stopped by itself:
+    /// a fault, not a stop).
+    fn raft_err<E: std::fmt::Display>(&self, e: RaftError<TypeConfig, E>) -> StoreError {
+        match e {
+            RaftError::Fatal(openraft::error::Fatal::Stopped)
+                if self.stopping.load(Ordering::SeqCst) =>
+            {
+                StoreError::Closed
+            }
+            e => StoreError::from(e),
+        }
+    }
+
+    /// Stops Raft as [`Store::shutdown`] does first, and no more: the state calls meet while the
+    /// store stops. For tests.
+    #[cfg(feature = "test-util")]
+    pub async fn stop_raft_as_shutdown_does(&self) -> Result<(), StoreError> {
+        self.stopping.store(true, Ordering::SeqCst);
+        self.raft
+            .shutdown()
+            .await
+            .map_err(|e| StoreError::Raft(e.to_string()))
     }
 
     /// The state machine for local reads, or [`StoreError::Closed`] after [`Store::shutdown`].
@@ -198,7 +224,10 @@ impl Store {
 
     /// Creates a new cluster whose voters are `members`. Call once, on one node.
     pub async fn initialize(&self, members: BTreeMap<NodeId, Node>) -> Result<(), StoreError> {
-        Ok(self.raft.initialize(members).await?)
+        self.raft
+            .initialize(members)
+            .await
+            .map_err(|e| self.raft_err(e))
     }
 
     async fn write(&self, cmd: Command) -> Result<u64, StoreError> {
@@ -210,7 +239,7 @@ impl Store {
                 Some(ClientWriteError::ForwardToLeader(f)) => StoreError::NotLeader {
                     leader: f.leader_id,
                 },
-                _ => StoreError::from(e),
+                _ => self.raft_err(e),
             })?;
         match res.data {
             Response::Applied { revision } => Ok(revision),
@@ -258,7 +287,7 @@ impl Store {
                         leader: f.leader_id,
                     }
                 }
-                _ => StoreError::from(e),
+                _ => self.raft_err(e),
             })?;
         let _ = read;
         Ok(())
@@ -346,6 +375,7 @@ impl Store {
     /// this `Store` has finished its calls (a read in flight keeps the database open until it
     /// returns). The store answers [`StoreError::Closed`] afterwards.
     pub async fn shutdown(&self) -> Result<(), StoreError> {
+        self.stopping.store(true, Ordering::SeqCst);
         let mut released = self.released.lock().await;
         let stopped = self
             .raft

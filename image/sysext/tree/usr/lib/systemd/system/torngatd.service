@@ -12,6 +12,7 @@ After=network-online.target systemd-sysext.service
 ExecStart=/usr/bin/torngatd run
 Restart=on-failure
 RestartSec=2s
+TimeoutStopSec=120s
 # Instances run in units of their own (torngat-vm-<uid>.service): stopping or restarting the daemon
 # (an update, a crash) does not touch them.
 # It holds keys.

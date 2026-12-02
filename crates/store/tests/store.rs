@@ -171,8 +171,8 @@ async fn shutdown_releases_directory() {
     }
 }
 
-/// Writes while Raft stops, and after the store has shut down, answer `Closed` (what callers
-/// treat as "try again"), not a Raft error.
+/// Writes while the store stops (Raft stopped by `shutdown`, the store not released yet) and
+/// after it has shut down answer `Closed` (what callers treat as "try again"), not a Raft error.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn writes_to_a_stopping_or_stopped_store_answer_closed() {
     let dir = TempDir::new().unwrap();
@@ -180,13 +180,27 @@ async fn writes_to_a_stopping_or_stopped_store_answer_closed() {
     let s = open(&net, dir.path(), 1).await;
     s.initialize(members(&[1])).await.unwrap();
     wait_leader(&[&s], None).await;
-    // Raft stopped, the store not shut down yet: the state `shutdown` goes through.
-    s.raft().shutdown().await.unwrap();
+    s.stop_raft_as_shutdown_does().await.unwrap();
     let r = s.put(key("w"), vec![1], Precondition::None).await;
     assert!(matches!(r, Err(StoreError::Closed)), "{r:?}");
     s.shutdown().await.unwrap();
     let r = s.put(key("w"), vec![2], Precondition::None).await;
     assert!(matches!(r, Err(StoreError::Closed)), "{r:?}");
+}
+
+/// Raft stopped without `Store::shutdown` (as after a panic or a storage error): a fault, so
+/// writes answer a Raft error, not `Closed`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_raft_stop_the_store_did_not_ask_for_stays_a_raft_error() {
+    let dir = TempDir::new().unwrap();
+    let net = TestNet::default();
+    let s = open(&net, dir.path(), 1).await;
+    s.initialize(members(&[1])).await.unwrap();
+    wait_leader(&[&s], None).await;
+    s.raft().shutdown().await.unwrap();
+    let r = s.put(key("w"), vec![1], Precondition::None).await;
+    assert!(matches!(r, Err(StoreError::Raft(_))), "{r:?}");
+    s.shutdown().await.unwrap();
 }
 
 /// Concurrent and repeated shutdowns all wait for the release.

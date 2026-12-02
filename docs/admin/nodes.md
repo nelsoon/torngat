@@ -153,8 +153,14 @@ is down; only changes (new instances, keys, disks) wait for it.
   it is connected.
 - When the controller stops (`systemctl stop` or `restart`, or Ctrl-C), it first closes its control, join and API
   ports, so that nodes trying to connect are refused at once, gives the calls in progress a second, and then stops its
-  store. A node whose call meets the stopping store is told to try again (`UNAVAILABLE`), and the controller's log
-  does not count it as an error.
+  store. A node whose call meets the stopping store is told to try again (`UNAVAILABLE`); `torngatd` logs no error of
+  its own for it, but the Raft library may log a few error lines about calls that reached its stopped core: during a
+  stop, those are expected. The stop takes a few seconds and at most a minute; a second Ctrl-C or SIGTERM ends it at
+  once (the store is made to survive that, as it survives a power loss). Instances keep running, and their volumes
+  stay open: they run in units of their own. A storage or network tool the node was running when it stopped gets the
+  same treatment from systemd as before: a request to stop, and two minutes before it is killed.
+- If a node's join is interrupted by a controller stop after its join token was used, `torngatd join` says the join
+  was interrupted: make a new join token and join again (the old one is used up).
 - A node cut off from the controller is usually back within two minutes of the network coming back: its connection
   survives a cut of up to about a quarter of an hour and recovers on its own. If the connection was lost meanwhile (a
   longer cut, or the controller restarted), the node's next attempt comes within 20 seconds of the network coming back.

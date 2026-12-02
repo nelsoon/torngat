@@ -1483,6 +1483,96 @@ mod tests {
         );
     }
 
+    /// Nothing the agent drops runs a tool: a daemon stop never stops an instance or closes a
+    /// storage mapping, and `torngatd run` ends without dropping the agent at all (`exit_now`).
+    /// Every `Drop` in the agent is listed here once reviewed; none starts a process, and none
+    /// names a storage or unit tool.
+    #[test]
+    fn no_drop_in_the_agent_runs_a_tool() {
+        const REVIEWED: [&str; 6] = [
+            "Aborting",    // aborts a task of this process
+            "Attached",    // counts a console session
+            "Attestation", // flushes TPM handles
+            "Conn",        // ends this process's own tpm-helper child
+            "Counted",     // counts metadata requests
+            "Hub",         // aborts its console tasks
+        ];
+        const TOOLS: [&str; 9] = [
+            "Command::new",
+            "cryptsetup",
+            "systemctl",
+            "systemd-run",
+            "dmsetup",
+            "lvchange",
+            "lvremove",
+            "zfs",
+            "qemu",
+        ];
+        fn files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for e in std::fs::read_dir(dir).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    files(&p, out);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    out.push(p);
+                }
+            }
+        }
+        let mut all = vec![];
+        files(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut all,
+        );
+        let mut found = vec![];
+        for f in all {
+            let src = std::fs::read_to_string(&f).unwrap();
+            let mut rest = src.as_str();
+            while let Some(at) = rest.find(" Drop for ") {
+                let after = &rest[at + " Drop for ".len()..];
+                // Only `impl ... Drop for` lines (not this test's own strings).
+                let line = &rest[rest[..at].rfind('\n').map_or(0, |n| n + 1)..at];
+                if !line.trim_start().starts_with("impl") {
+                    rest = after;
+                    continue;
+                }
+                let name: String = after
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect();
+                // The impl's body: up to the closing brace at its own depth.
+                let open = after.find('{').unwrap();
+                let mut depth = 0;
+                let mut end = open;
+                for (i, c) in after[open..].char_indices() {
+                    match c {
+                        '{' => depth += 1,
+                        '}' => depth -= 1,
+                        _ => {}
+                    }
+                    if depth == 0 {
+                        end = open + i;
+                        break;
+                    }
+                }
+                let body = &after[open..=end];
+                for tool in TOOLS {
+                    assert!(
+                        !body.contains(tool),
+                        "{}: Drop for {name} names {tool}",
+                        f.display()
+                    );
+                }
+                found.push(name);
+                rest = &after[end..];
+            }
+        }
+        found.sort();
+        assert_eq!(
+            found, REVIEWED,
+            "a new Drop in the agent: review it, then list it"
+        );
+    }
+
     /// A node with its certificate in a file, and the certificates its CA would renew it with.
     struct Renewing {
         cfg: AgentConfig,

@@ -271,8 +271,9 @@ impl JoinService {
                 }
                 Err(Status::already_exists("node name is already in use"))
             }
-            Err(EnrollError::Store(e)) => Err(store_err(e)),
-            Err(e) => Err(internal(e)),
+            // The token is spent and nothing enrolled (the controller stopped, or the store failed,
+            // in between): a retry with it is refused, so say what to do instead.
+            Err(e) => Err(interrupted(token_id, node, &e)),
         }
     }
 
@@ -281,6 +282,18 @@ impl JoinService {
             .sign_node_csr(csr_der, node)
             .map_err(|e| Status::invalid_argument(e.to_string()))
     }
+}
+
+/// A join whose token was spent but whose node was not enrolled: logged with the token's id
+/// (never the token), and answered with what the operator must do. Not a code that looks worth
+/// retrying: the same token is refused from now on.
+fn interrupted(token_id: &str, node: &Name, e: &EnrollError) -> Status {
+    tracing::warn!(error = %e, token = %token_id, %node,
+        "join interrupted after its token was used: the node is not enrolled and needs a new token");
+    Status::failed_precondition(
+        "join interrupted after the join token was used: the node is not enrolled; make a new join \
+         token and join again",
+    )
 }
 
 /// One answer for every token problem (unknown, wrong secret, expired, other node, already used),
@@ -583,6 +596,27 @@ pub async fn expire_join_tokens_once(store: &Store) -> Result<usize, StoreError>
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    /// A join whose token was spent without enrolling its node (the controller stopped between
+    /// the two writes) is answered with what to do: not a code that looks retryable, and the
+    /// message says a new token is needed.
+    #[test]
+    fn an_interrupted_join_asks_for_a_new_token() {
+        let node = Name::new("n1").unwrap();
+        for e in [
+            EnrollError::Store(StoreError::Closed),
+            EnrollError::Store(StoreError::Raft("raft stopped".into())),
+        ] {
+            let s = interrupted("tok-1", &node, &e);
+            assert_eq!(s.code(), tonic::Code::FailedPrecondition, "{e}");
+            assert!(
+                s.message().contains("make a new join token"),
+                "{}",
+                s.message()
+            );
+            assert!(!s.message().contains("retry"), "{}", s.message());
+        }
+    }
 
     fn ip(s: &str) -> Source {
         Source::of(s.parse().unwrap())

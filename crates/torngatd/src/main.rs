@@ -888,13 +888,14 @@ async fn run(
 
     if cfg.role == Role::Agent {
         tracing::info!(node = %cfg.name, "torngatd running (agent)");
+        // A task of its own: on a stop signal it is not dropped (which would kill its tools), the
+        // process ends around it (`exit_now`).
+        let agent = tokio::spawn(agent(agent_cfg, runtime, driver));
         tokio::select! {
-            () = agent(agent_cfg, runtime, driver) => {
-                return Err("agent stopped".into());
-            }
+            r = agent => return Err(format!("agent stopped: {r:?}").into()),
             () = stop_signal() => {
                 tracing::info!("shutting down");
-                return Ok(());
+                exit_now(Ok(()));
             }
         }
     }
@@ -1023,16 +1024,76 @@ async fn run(
     // The listeners first: the API's closed as their servers were dropped above; the control and
     // join endpoints close theirs now and give the calls in progress `STOP_GRACE`. Nodes that try
     // again meanwhile are refused by the kernel at once, instead of being served by a controller
-    // whose store is stopping. The store last.
-    let _ = stop_servers.send(true);
-    for server in [controller, joiner] {
-        // One that ended has been awaited above.
-        if !server.is_finished() {
-            let _ = server.await;
+    // whose store is stopping. The store last. The agent's task goes on meanwhile, untouched.
+    let stopping = async {
+        let _ = stop_servers.send(true);
+        for server in [controller, joiner] {
+            // One that ended has been awaited above.
+            if !server.is_finished() {
+                let _ = server.await;
+            }
         }
+        store.shutdown().await
+    };
+    let result = match race_stop(stopping, stop_signal(), STOP_LIMIT).await {
+        Stopped::Done(Ok(())) => result,
+        Stopped::Done(Err(e)) => Err(e.into()),
+        Stopped::Signalled => {
+            tracing::warn!("second stop signal: ending at once, before the store has stopped");
+            Err("stopped by a second signal".into())
+        }
+        Stopped::TimedOut => {
+            tracing::warn!(limit = ?STOP_LIMIT, "the stop took too long: ending at once");
+            Err("the stop took too long".into())
+        }
+    };
+    exit_now(result)
+}
+
+/// How long the controller's stop may take before `torngatd run` ends anyway: the servers' grace
+/// (`STOP_GRACE`, 1 s), Raft's stop and the store's wait for its files to be released (30 s at
+/// most), with room. Within the unit's `TimeoutStopSec`. The store survives an abrupt end by
+/// design (as after a power loss).
+const STOP_LIMIT: Duration = Duration::from_secs(60);
+
+/// How a stop sequence ended ([`race_stop`]).
+#[derive(Debug, PartialEq)]
+enum Stopped<T> {
+    Done(T),
+    /// A second stop signal came first.
+    Signalled,
+    /// It took longer than its limit.
+    TimedOut,
+}
+
+/// Runs `stop` until it ends, a second stop signal (`signal`), or `limit`, whichever comes first.
+async fn race_stop<T>(
+    stop: impl std::future::Future<Output = T>,
+    signal: impl std::future::Future<Output = ()>,
+    limit: Duration,
+) -> Stopped<T> {
+    tokio::select! {
+        r = stop => Stopped::Done(r),
+        () = signal => Stopped::Signalled,
+        () = tokio::time::sleep(limit) => Stopped::TimedOut,
     }
-    store.shutdown().await?;
-    result
+}
+
+/// Ends `torngatd run` with `result` at once, without dropping the runtime: the agent's tasks
+/// are not dropped, so the tools they run (cryptsetup, the storage and network tools, the
+/// `systemd-run` client of an image import) are not killed by this process (`kill_on_drop`), and
+/// blocking tasks are not waited for. Those tools get what they got before this process caught
+/// stop signals: systemd's SIGTERM to the whole unit, then SIGKILL at its `TimeoutStopSec`.
+/// Instances run in units of their own and are not touched.
+fn exit_now(result: Res<()>) -> ! {
+    let code = match result {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("error: {e}");
+            1
+        }
+    };
+    std::process::exit(code)
 }
 
 /// SIGINT (Ctrl-C) or SIGTERM (`systemctl stop`).
@@ -1217,6 +1278,43 @@ mod tests {
         assert_eq!(with_port("[fd00::1]:7443", 7444).unwrap(), "[fd00::1]:7444");
         assert!(with_port("10.0.0.1", 7444).is_err());
         assert!(with_port(":7443", 7444).is_err());
+    }
+
+    /// The stop sequence ends with its own result, unless a second stop signal or the limit
+    /// comes first, also when the sequence hangs.
+    #[tokio::test]
+    async fn a_second_signal_or_the_limit_ends_a_hanging_stop() {
+        let limit = Duration::from_millis(400);
+        let never = std::future::pending::<()>;
+        assert_eq!(
+            race_stop(async { 7 }, never(), limit).await,
+            Stopped::Done(7)
+        );
+        // A stop that hangs: the second signal ends it, before the limit...
+        let signal = tokio::time::sleep(Duration::from_millis(50));
+        let start = std::time::Instant::now();
+        let r = race_stop(never(), signal, limit).await;
+        assert_eq!(r, Stopped::<()>::Signalled);
+        assert!(start.elapsed() < limit, "{:?}", start.elapsed());
+        // ...or, without one, the limit.
+        let start = std::time::Instant::now();
+        let r = race_stop(never(), never(), limit).await;
+        assert_eq!(r, Stopped::<()>::TimedOut);
+        assert!(start.elapsed() >= limit, "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn the_stop_fits_in_the_units_stop_timeout() {
+        let unit =
+            include_str!("../../../image/sysext/tree/usr/lib/systemd/system/torngatd.service");
+        let timeout = unit
+            .lines()
+            .find_map(|l| l.strip_prefix("TimeoutStopSec="))
+            .and_then(|v| v.strip_suffix('s'))
+            .and_then(|v| v.parse::<u64>().ok());
+        assert!(timeout.is_some(), "an explicit TimeoutStopSec in seconds");
+        let timeout = timeout.unwrap();
+        assert!(STOP_LIMIT + torngat_controller::STOP_GRACE < Duration::from_secs(timeout));
     }
 
     /// `torngatd run ARGS`'s API listeners, or the parse error.
