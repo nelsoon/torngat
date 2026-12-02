@@ -547,6 +547,34 @@ fn interval_and_retry_hint_are_clamped() {
 }
 
 #[test]
+fn a_removal_goes_on_when_the_comparison_sends_nothing_or_unknown() {
+    let mut s = SyncState::new();
+    feed(&mut s, vec![put(Kind::Instance, "a", 5), compared(5)]).unwrap();
+    feed(&mut s, vec![remove(Kind::Instance, "a", 7)]).unwrap();
+    s.begin_stream();
+    feed(&mut s, vec![put(Kind::Instance, "b", 6)]).unwrap();
+    s.begin_stream();
+    // The inventory says which one is being removed.
+    let held = s.inventory_pages().concat();
+    assert_eq!(
+        held.iter()
+            .map(|h| (h.id.as_str(), h.removing))
+            .collect::<Vec<_>>(),
+        vec![("a", true), ("b", false)]
+    );
+    // Unknown (or nothing at all) for it: the removal continues, it is not unclaimed.
+    let a = feed(&mut s, vec![unknown(Kind::Instance, "a"), compared(9)]).unwrap();
+    assert!(a.is_empty());
+    let standing = Standing::Removing {
+        reason: Reason::Deleted,
+        revision: 7,
+    };
+    assert_eq!(s.get(Kind::Instance, "a").unwrap().standing, standing);
+    assert_eq!(s.digest(), s.recompute_digest());
+    assert!(s.removed(Kind::Instance, "a"));
+}
+
+#[test]
 fn unclaimed_does_not_stick_across_streams() {
     let mut s = SyncState::new();
     feed(
@@ -874,6 +902,8 @@ struct Sim {
     forgotten: BTreeSet<Key>,
     /// What the last comparison found the node holding that nobody wants, with no record.
     orphans: BTreeSet<Key>,
+    /// What the node was removing in the last comparison, that the controller does not know.
+    lingering: BTreeSet<Key>,
     /// A message was lost or refused since the last comparison: the node may differ.
     diverged: bool,
     /// Messages of an unknown kind the node accepted.
@@ -900,6 +930,7 @@ impl Sim {
             records: BTreeMap::new(),
             forgotten: BTreeSet::new(),
             orphans: BTreeSet::new(),
+            lingering: BTreeSet::new(),
             diverged: false,
             skipped: 0,
             last_cursor: 0,
@@ -1077,19 +1108,24 @@ impl Sim {
         let mut msgs = Vec::new();
         let mut listed = BTreeSet::new();
         self.orphans.clear();
+        self.lingering.clear();
         for h in pages.concat() {
             let kind = Kind::try_from(h.kind).expect("a known kind");
             let key = (kind, h.id.clone());
             if let Some((rev, json)) = self.wanted.get(&key) {
                 // After a restore the controller's revisions are lower: any difference counts.
-                if *rev > h.revision || (rebase && *rev != h.revision) {
+                if *rev > h.revision || (rebase && *rev != h.revision) || h.removing {
                     msgs.push(put_raw(h.kind, &h.id, *rev, json));
                 }
             } else if let Some((rev, reason)) = self.records.get(&key) {
                 msgs.push(remove_raw(h.kind, &h.id, *rev, *reason));
             } else {
                 msgs.push(unknown(kind, &h.id));
-                self.orphans.insert(key.clone());
+                if h.removing {
+                    self.lingering.insert(key.clone());
+                } else {
+                    self.orphans.insert(key.clone());
+                }
             }
             listed.insert(key);
         }
@@ -1132,14 +1168,11 @@ impl Sim {
     }
 
     /// The store is restored from an older backup: its revisions are lower and its epoch new.
-    /// It happens while the node is idle (no removal pending), then the node compares again.
+    /// Removals may be pending on the node; then the node compares again.
     fn restore(&mut self) {
         let Some((rev, wanted, records)) = self.snapshot.clone() else {
             return;
         };
-        for key in self.marked() {
-            assert!(self.node.removed(key.0, &key.1));
-        }
         self.rev = rev;
         self.wanted = wanted;
         self.records = records;
@@ -1313,13 +1346,10 @@ impl Sim {
             if self.wanted.contains_key(key) {
                 continue;
             }
-            if let Some((rev, reason)) = self.records.get(key) {
+            if self.records.contains_key(key) || self.lingering.contains(key) {
+                // Being removed: by a record, or from before a restore that has no record of it.
                 assert!(!settled, "{key:?} still held after its removal");
-                let standing = Standing::Removing {
-                    reason: *reason,
-                    revision: *rev,
-                };
-                assert_eq!(o.standing, standing, "{key:?}");
+                assert!(matches!(o.standing, Standing::Removing { .. }), "{key:?}");
             } else if self.forgotten.contains(key) {
                 // Not told yet.
                 assert_eq!(o.standing, Standing::Wanted, "{key:?}");

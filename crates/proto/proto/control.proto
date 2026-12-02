@@ -108,6 +108,9 @@ message Held {
   string id = 2;
   // The store revision of the copy the node holds.
   uint64 revision = 3;
+  // The node is removing this object (a Remove it received earlier). A controller that wants the
+  // object again, whatever its revision, answers with a Put, which cancels the removal.
+  bool removing = 4;
 }
 
 // Controller to node.

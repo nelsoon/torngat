@@ -34,6 +34,11 @@
 //! - **Unknown kinds are skipped.** A message whose kind this node does not know (a newer
 //!   controller), and a `Remove` whose reason is not one of the known ones, move `seq` on, change
 //!   nothing else, and are counted ([`SyncState::skipped`]). Such a `Remove` never removes.
+//! - **A removal goes on until a `Put` cancels it.** An object the node is removing is listed in
+//!   the inventory with `removing` set. If the comparison sends nothing for it, or says `Unknown`
+//!   (a restored controller with no record), the removal continues and the object is not marked
+//!   unclaimed: the removal came from a real `Remove`. Only a newer `Put` (any `Put` in a
+//!   rebase) cancels it.
 //! - **Unclaimed lasts one stream.** An `Unknown` marks the object unclaimed; the next
 //!   [`SyncState::begin_stream`] makes it wanted again, and the new comparison says `Unknown`
 //!   again if it is still true.
@@ -259,6 +264,7 @@ impl SyncState {
                 kind: kind as i32,
                 id: id.to_owned(),
                 revision: o.revision,
+                removing: matches!(o.standing, Standing::Removing { .. }),
             })
             .collect();
         if all.is_empty() {
