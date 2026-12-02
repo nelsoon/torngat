@@ -25,7 +25,9 @@ open-file limit (`ulimit -n 65536`) on both sides: each fake node holds one conn
    (0600); nodes already there are skipped, so it can be run again.
 2. `torngat-loadtest run --prefix ld --count 2500 --dir nodes --control HOST:7443 --api HOST:8443
    --ca-file ca.pem --token-file admin-token --project load/p1 --out run.jsonl
-   --phase-file phase` plays them, as `torngat_agent::session` does: connect (TLS sessions resumed
+   --phase-file phase` plays them (`--api`, `--ca-file` and `--token-file` also give each node the role
+   `compute` through the API once it registers; without them the nodes have no role, a warning says so,
+   and nothing is placed on them), as `torngat_agent::session` does: connect (TLS sessions resumed
    across reconnects), `Register` with an inventory of `--memory-mib` (640 GiB by default: ten
    instances of 64 GiB fit, and none fit a real controller node), a heartbeat every 2 s, the
    `Assignments` and `Requests` streams, `ReportInstance` once per instance, generation and

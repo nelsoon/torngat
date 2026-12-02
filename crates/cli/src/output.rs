@@ -97,6 +97,7 @@ pub const NODES: Columns = Columns {
     headers: &[
         "NAME",
         "PHASE",
+        "ROLES",
         "AGENT VERSION",
         "OS",
         "PLATFORM",
@@ -108,6 +109,7 @@ pub const NODES: Columns = Columns {
         vec![
             field(v, "/metadata/name"),
             field(v, "/status/phase"),
+            roles(v),
             field(v, "/status/agent_version"),
             field(v, "/status/host/os_version"),
             field(v, "/status/host/platform_version"),
@@ -117,6 +119,14 @@ pub const NODES: Columns = Columns {
         ]
     },
 };
+
+/// A node's roles, `-` for none.
+fn roles(v: &Value) -> String {
+    match list(v, "/spec/roles") {
+        r if r.is_empty() => "-".into(),
+        r => r,
+    }
+}
 
 /// The reasons of an `unknown` host update this version defines: the agent's (`boot_unreadable`,
 /// `update_inconsistent`, `slots_inconsistent`) and the controller's (`not_accepted`).
@@ -347,9 +357,13 @@ mod tests {
             "status": {"phase": "active", "agent_version": "2026.1.0"}});
         assert_eq!(
             render(&NODES, &[node]),
-            "NAME  PHASE   AGENT VERSION  OS  PLATFORM  HOST UPDATE  SCHEDULABLE  CERTIFICATE EXPIRES\n\
-             n1    active  2026.1.0       -   -         -            yes          -\n"
+            "NAME  PHASE   ROLES  AGENT VERSION  OS  PLATFORM  HOST UPDATE  SCHEDULABLE  CERTIFICATE EXPIRES\n\
+             n1    active  -      2026.1.0       -   -         -            yes          -\n"
         );
+        // Roles, comma-separated; `-` for none.
+        let two = json!({"spec": {"roles": ["controller", "compute"]}});
+        assert_eq!(roles(&two), "controller,compute");
+        assert_eq!(roles(&json!({"spec": {"roles": []}})), "-");
         let cert = |warning| {
             json!({"metadata": {"name": "n1"}, "status": {"certificate": {
                 "expire_time": "2027-11-30T05:23:51Z", "renew_time": "2027-08-01T05:23:51Z",
@@ -389,12 +403,12 @@ mod tests {
             "status": {"phase": "active", "agent_version": "2026.1.1"}});
         assert_eq!(
             render(&NODES, &[failed, trial, none, unknown, not_host]),
-            "NAME  PHASE   AGENT VERSION  OS        PLATFORM  HOST UPDATE                  SCHEDULABLE  CERTIFICATE EXPIRES\n\
-             n1    active  2026.1.1       2026.1.0  2026.1.1  FAILED 2026.2.0              yes          -\n\
-             n2    active  2026.1.1       2026.1.0  2026.1.1  trial 2026.1.0               yes          -\n\
-             n3    active  2026.1.1       2026.1.0  2026.1.1  none                         yes          -\n\
-             n4    active  2026.1.1       2026.1.0  2026.1.1  unknown: slots_inconsistent  yes          -\n\
-             n5    active  2026.1.1       -         -         -                            yes          -\n"
+            "NAME  PHASE   ROLES  AGENT VERSION  OS        PLATFORM  HOST UPDATE                  SCHEDULABLE  CERTIFICATE EXPIRES\n\
+             n1    active  -      2026.1.1       2026.1.0  2026.1.1  FAILED 2026.2.0              yes          -\n\
+             n2    active  -      2026.1.1       2026.1.0  2026.1.1  trial 2026.1.0               yes          -\n\
+             n3    active  -      2026.1.1       2026.1.0  2026.1.1  none                         yes          -\n\
+             n4    active  -      2026.1.1       2026.1.0  2026.1.1  unknown: slots_inconsistent  yes          -\n\
+             n5    active  -      2026.1.1       -         -         -                            yes          -\n"
         );
         // A reason this version does not define is not shown as given.
         for reason in ["verified_by_tpm", "boot_unreadable_\u{1b}"] {

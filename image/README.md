@@ -278,7 +278,8 @@ systemctl start torngatd
 ```
 
 On the others, the same two, then `torngatd join --name <name> --controller <host> --token-file <file>` then
-`systemctl start torngatd`. From then on `torngatd.service` starts at every boot.
+`systemctl start torngatd`. A joined node has no role: give it `compute` with `torngat node set-roles <name> compute`
+to run instances. From then on `torngatd.service` starts at every boot.
 
 ## Update the platform
 

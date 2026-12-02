@@ -376,6 +376,47 @@ type RequestStream = Pin<Box<dyn Stream<Item = Result<NodeRequest, Status>> + Se
 /// How often an open `Requests` stream re-checks that its node is still enrolled.
 const ENROLLMENT_CHECK: Duration = Duration::from_secs(5);
 
+/// A new node record. `roles` come from an administrator (through the API, or `torngatd init` for
+/// the first node), never from what a node reports.
+fn new_node(name: &Name, roles: BTreeSet<Role>, status: NodeStatus) -> Node {
+    let now = OffsetDateTime::now_utc();
+    Object {
+        metadata: ObjectMeta {
+            name: name.clone(),
+            scope: Scope::Platform,
+            uid: Uuid::now_v7(),
+            cell: Some(Cell::default_cell()),
+            labels: Default::default(),
+            generation: 1,
+            etag: None,
+            create_time: Some(now),
+            update_time: Some(now),
+            delete_time: None,
+        },
+        spec: NodeSpec {
+            roles,
+            ..Default::default()
+        },
+        status,
+    }
+}
+
+/// Records the first node of a cluster (the controller's own machine) with the roles the
+/// operator chose at `torngatd init`. Its agent's registration then finds the record and keeps
+/// its spec.
+pub async fn create_first_node(
+    store: &torngat_store::Store,
+    name: &Name,
+    roles: BTreeSet<Role>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let node = new_node(name, roles, NodeStatus::default());
+    let value = serde_json::to_vec(&node)?;
+    store
+        .put(keys::node(name)?, value, Precondition::Absent)
+        .await?;
+    Ok(())
+}
+
 #[tonic::async_trait]
 impl Control for ControlService {
     async fn register(
@@ -420,26 +461,8 @@ impl Control for ControlService {
                 None => {
                     // Lifecycle phase is server-set, never taken from the agent.
                     reported.phase = NodePhase::Active;
-                    let now = OffsetDateTime::now_utc();
-                    let node: Node = Object {
-                        metadata: ObjectMeta {
-                            name: me.clone(),
-                            scope: Scope::Platform,
-                            uid: Uuid::now_v7(),
-                            cell: Some(Cell::default_cell()),
-                            labels: Default::default(),
-                            generation: 1,
-                            etag: None,
-                            create_time: Some(now),
-                            update_time: Some(now),
-                            delete_time: None,
-                        },
-                        spec: NodeSpec {
-                            roles: BTreeSet::from([Role::Compute]),
-                            ..Default::default()
-                        },
-                        status: reported.clone(),
-                    };
+                    // No role: roles are set by an administrator through the API, never by a node.
+                    let node = new_node(&me, BTreeSet::new(), reported.clone());
                     (node, Precondition::Absent)
                 }
                 Some(v) => {

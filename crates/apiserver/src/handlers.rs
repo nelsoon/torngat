@@ -9,12 +9,13 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use torngat_api::compute::{Instance, InstanceSpec, InstanceStatus};
 use torngat_api::meta::Cell;
-use torngat_api::node::{Node, NodePhase, NodeSpec, NodeStatus};
+use torngat_api::node::{Node, NodePhase, NodeSpec, NodeStatus, Role};
 use torngat_api::operation::Operation;
 use torngat_api::{Etag, Name, Object, ObjectMeta, Scope};
 use torngat_store::{Key, Precondition, Prefix, StoreError, Versioned};
 use uuid::Uuid;
 
+use crate::crud::{Kind, Update};
 use crate::{ApiError, AppState};
 
 const DEFAULT_PAGE: usize = 100;
@@ -491,6 +492,68 @@ pub async fn get_operation(
 
 pub(crate) fn node_key(n: &Name) -> Result<Key, ApiError> {
     store_key("platform", &["nodes", n.as_str()])
+}
+
+const NODES: Kind = Kind {
+    keyspace: "platform",
+    segment: "nodes",
+    path: "nodes",
+};
+
+/// Changes a node's roles, the only part of its spec that an administrator sets here. A node's
+/// roles come from this call alone, never from what the node reports.
+pub async fn update_node(
+    State(st): State<AppState>,
+    Path(node): Path<String>,
+    b: Result<Json<Update<NodeSpec>>, JsonRejection>,
+) -> Result<Json<Node>, ApiError> {
+    let n = name("node", &node)?;
+    let upd = body(b)?;
+    if upd.sets_labels() {
+        return Err(ApiError::InvalidArgument(
+            "only the roles of a node can change".into(),
+        ));
+    }
+    let check = async |old: Node, new: NodeSpec| {
+        if old.status.phase == NodePhase::Decommissioned {
+            return Err(ApiError::FailedPrecondition(format!(
+                "node {} is being removed",
+                old.metadata.name
+            )));
+        }
+        if (&old.spec.profile, old.spec.unschedulable) != (&new.profile, new.unschedulable) {
+            return Err(ApiError::InvalidArgument(
+                "only the roles of a node can change".into(),
+            ));
+        }
+        // Taking `compute` away means draining the node, which does not exist yet: refused while
+        // an instance is on it. The check runs before the write, which is conditional on the
+        // node's record alone: an instance the scheduler places in between is not seen, and
+        // stays on the node (it keeps running, as it would after a drain that missed it).
+        if old.spec.roles.contains(&Role::Compute) && !new.roles.contains(&Role::Compute) {
+            let node = &old.metadata.name;
+            let count = std::sync::atomic::AtomicUsize::new(0);
+            let instances =
+                Prefix::new("compute", ["orgs"]).map_err(|e| ApiError::Internal(e.to_string()))?;
+            crate::crud::any(&st, &instances, |i: &Instance| {
+                if i.status.node.as_ref() == Some(node) {
+                    count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                false
+            })
+            .await?;
+            let count = count.into_inner();
+            if count > 0 {
+                return Err(ApiError::FailedPrecondition(format!(
+                    "node {node} still has {} instance(s): moving work away is not implemented yet; \
+                     delete them or wait for drain",
+                    count
+                )));
+            }
+        }
+        Ok(())
+    };
+    NODES.update(&st, &Scope::Platform, &n, upd, check).await
 }
 
 pub async fn get_node(
