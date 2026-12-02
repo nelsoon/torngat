@@ -928,16 +928,13 @@ async fn run(cli: &Cli) -> Result<(), String> {
         }
         Command::Node(NodeCmd::SetHostVersion { name, version }) => {
             let path = NODE.item_path(project, name)?;
-            patch_spec(c, &path, |spec| {
-                if version == "none" {
-                    if let Some(o) = spec.as_object_mut() {
-                        o.remove("host_version");
-                    }
-                } else {
-                    spec["host_version"] = json!(version);
-                }
-            })
-            .await
+            // The API clears the target on an explicit empty string, never on a missing key; an
+            // empty argument is not that request.
+            if version.is_empty() {
+                return Err("the version is empty: give a release version, or `none`".into());
+            }
+            let version = if version == "none" { "" } else { version };
+            patch_spec(c, &path, |spec| spec["host_version"] = json!(version)).await
         }
         Command::Pool(PoolCmd::Crud(k)) => crud(c, &POOL, cli, k).await,
         Command::Pool(PoolCmd::Create {

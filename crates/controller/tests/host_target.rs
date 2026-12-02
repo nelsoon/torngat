@@ -49,12 +49,8 @@ async fn set_target(api: &axum::Router, node: &str, version: Option<&str>) {
     let (s, cur) = call(api, "GET", &uri, None).await;
     assert_eq!(s, StatusCode::OK);
     let mut spec = cur["spec"].clone();
-    match version {
-        Some(v) => spec["host_version"] = json!(v),
-        None => {
-            spec.as_object_mut().unwrap().remove("host_version");
-        }
-    }
+    // The explicit clear is the empty string.
+    spec["host_version"] = json!(version.unwrap_or(""));
     let body = json!({"etag": cur["metadata"]["etag"], "spec": spec});
     let (s, v) = call(api, "PATCH", &uri, Some(body)).await;
     assert_eq!(s, StatusCode::OK, "{v}");

@@ -42,7 +42,8 @@ instances on its first node under the previous version.
 ## A node's target host version
 
 A node's spec has a new optional field, `host_version`: the host image version the node is meant to run, set with
-`torngat node set-host-version <node> <version>` (`none` clears it; see [Target host version](nodes.md#target-host-version)).
+`torngat node set-host-version <node> <version>` (`none` clears it; see [Target host version](nodes.md#target-host-version)). In the API, a `PATCH` of a node that has a
+target and leaves `host_version` out is refused; `"host_version": ""` (with the etag) clears it.
 `torngat node list` has a new column, `TARGET`, beside `OS`. **In this version it has no effect beyond being shown:**
 nothing installs it, and the command that writes a new image to a node and will accept only this version comes next.
 

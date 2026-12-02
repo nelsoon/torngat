@@ -509,11 +509,20 @@ pub async fn update_node(
     b: Result<Json<Update<NodeSpec>>, JsonRejection>,
 ) -> Result<Json<Node>, ApiError> {
     let n = name("node", &node)?;
-    let upd = body(b)?;
+    let mut upd = body(b)?;
     if upd.sets_labels() {
         return Err(ApiError::InvalidArgument(
             "only the roles and the host version of a node can change".into(),
         ));
+    }
+    // The explicit clear is `"host_version": ""` (`null` stays refused as an unknown field by the
+    // strict reader): it is read here, once, and the spec checked and stored has no target.
+    let mut clears = false;
+    if let Some(spec) = upd.spec_mut()
+        && spec.host_version.as_deref() == Some("")
+    {
+        spec.host_version = None;
+        clears = true;
     }
     let has_etag = upd.has_etag();
     // The target before and after, when a check let a change of it through; logged once the
@@ -529,6 +538,15 @@ pub async fn update_node(
         if (&old.spec.profile, old.spec.unschedulable) != (&new.profile, new.unschedulable) {
             return Err(ApiError::InvalidArgument(
                 "only the roles and the host version of a node can change".into(),
+            ));
+        }
+        // Leaving the target out never clears it: a request that sets only the roles must not
+        // drop a setting it did not mean to touch.
+        if old.spec.host_version.is_some() && new.host_version.is_none() && !clears {
+            return Err(ApiError::InvalidArgument(
+                "host_version is set on this node: send it back to keep it, or send \
+                 \"host_version\": \"\" (with the etag) to clear it"
+                    .into(),
             ));
         }
         // The syntax `api/` can check, then the release grammar its callers share.

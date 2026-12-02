@@ -76,9 +76,10 @@ torngat node set-roles n2 none                 # no role
 ```
 
 `set-roles` is `PATCH /v1/platform/nodes/{node}` with `{"etag": ..., "spec": {"roles": ["compute"], "host_version":
-"2026.2.0"}}` (the same update as for other objects: send back the whole spec and its etag). The request body must carry
-the whole spec: what it leaves out is cleared, so a request that sets only the roles also clears the node's
-[target host version](#target-host-version). An unknown role name is refused, and the other
+"2026.2.0"}}` (the same update as for other objects: send back the whole spec and its etag). A node with no
+[target host version](#target-host-version) takes a body with the roles only. A node that has one **refuses** a body
+that leaves `host_version` out (it does not clear it): send the version back with the roles, which is what `set-roles`
+does. An unknown role name is refused, and the other
 fields of the node's spec (`profile`, `unschedulable`) cannot be changed with this call; the only other one it takes is
 the [target host version](#target-host-version).
 
@@ -104,8 +105,9 @@ torngat node list                           # TARGET, beside OS (the version the
 ```
 
 `set-host-version` is `PATCH /v1/platform/nodes/{node}` with `{"etag": ..., "spec": {"roles": [...], "host_version":
-"2026.2.0"}}`, the same call as `set-roles`: send back the whole spec and its etag, leave `host_version` out to clear
-it. Changing the target (setting, replacing or clearing it) needs the etag you read with the node: a request without
+"2026.2.0"}}`, the same call as `set-roles`: send back the whole spec and its etag. Leaving `host_version` out while the node has a target is refused
+(`INVALID_ARGUMENT`); to clear the target send `"host_version": ""` (`set-host-version <node> none` does), with the
+etag. `"host_version": null` is refused as an unknown field. Changing the target (setting, replacing or clearing it) needs the etag you read with the node: a request without
 one is refused (`FAILED_PRECONDITION`), and one with an old etag fails with a conflict (409), so that a setting someone
 else made in between is not overwritten; read the node again and retry. A version that is not `year.release.revision` (a four-digit year, the release from 1, the revision from 0, no
 leading zeros) is refused, and so is any change to a node that is being removed. Only an administrator sets it: a node
