@@ -112,9 +112,11 @@ message Held {
 
 // Controller to node.
 message SyncDown {
-  // 1, 2, 3... on this stream. A gap makes the node open a new stream.
+  // 1, 2, 3... on this stream. A gap makes the node open a new stream. The first message of
+  // every stream is a Start (seq 1), and only the first.
   uint64 seq = 1;
   oneof msg {
+    Start start = 6;
     Put put = 2;
     Remove remove = 3;
     // Only in the answer to the inventory.
@@ -122,6 +124,13 @@ message SyncDown {
     // Ends the answer to the inventory.
     Compared compared = 5;
   }
+}
+// Opens every stream, once. Names the controller's store history: a controller restored from an
+// older backup sends another epoch, and the node then takes revisions that are lower than the ones
+// it holds (for this comparison only).
+message Start {
+  // 1 to 32 bytes, the same for every stream of one store history.
+  bytes epoch = 1;
 }
 message Put {
   Kind kind = 1;
@@ -133,7 +142,8 @@ message Put {
 }
 message Remove {
   enum Reason {
-    // Unknown (e.g. from a newer controller): still a removal.
+    // Not a reason: a Remove with this value, or with a value the node does not know (a newer
+    // controller), is skipped and counted. It never removes anything.
     REASON_UNSPECIFIED = 0;
     DELETED = 1;
     MOVED = 2;
@@ -146,11 +156,13 @@ message Remove {
   uint64 revision = 3;
   Reason reason = 4;
 }
-// The controller has no record of this object: the node keeps it and marks it unclaimed.
+// The controller has no record of this object: the node keeps it and marks it unclaimed, until
+// its next stream (which says so again if it is still true). Only before Compared.
 message Unknown {
   Kind kind = 1;
   string id = 2;
 }
+// Once per stream.
 message Compared {
   // Node and controller agree as of this store revision.
   uint64 revision = 1;

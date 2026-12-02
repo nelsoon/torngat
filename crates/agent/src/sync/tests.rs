@@ -4,7 +4,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use torngat_proto::v1::sync_down::Msg;
-use torngat_proto::v1::{Compared, Held, Kind, Put, Remove, SyncDown, Unknown, remove::Reason};
+use torngat_proto::v1::{
+    Compared, Held, Kind, Put, Remove, Start, SyncDown, Unknown, remove::Reason,
+};
 
 use super::*;
 
@@ -54,10 +56,22 @@ fn compared(revision: u64) -> Msg {
     Msg::Compared(Compared { revision })
 }
 
-/// Applies `msgs` as the next seq numbers and returns the last result (or the first error).
+fn start(epoch: &[u8]) -> Msg {
+    Msg::Start(Start {
+        epoch: epoch.to_vec(),
+    })
+}
+
+/// Applies `msgs` as the next seq numbers and returns the last result (or the first error). A
+/// stream's first message, `Start` with epoch 1, is added when the stream has none yet.
 fn feed(s: &mut SyncState, msgs: Vec<Msg>) -> Result<Vec<Action>, SyncError> {
+    feed_epoch(s, b"\x01", msgs)
+}
+
+fn feed_epoch(s: &mut SyncState, epoch: &[u8], msgs: Vec<Msg>) -> Result<Vec<Action>, SyncError> {
     let mut last = Vec::new();
-    for m in msgs {
+    let first = (s.seq() == 0).then(|| start(epoch));
+    for m in first.into_iter().chain(msgs) {
         let seq = s.seq() + 1;
         last = s.apply(down(seq, m))?;
     }
@@ -85,12 +99,12 @@ fn a_gap_or_a_repeat_applies_nothing() {
     let mut s = SyncState::new();
     feed(&mut s, vec![put(Kind::Instance, "a", 5)]).unwrap();
     let before = s.clone();
-    for seq in [0, 1, 3, 100] {
+    for seq in [0, 1, 2, 4, 100] {
         let e = s.apply(down(seq, put(Kind::Instance, "b", 6))).unwrap_err();
         assert_eq!(
             e,
             SyncError::CompareAgain {
-                expected: 2,
+                expected: 3,
                 got: seq
             }
         );
@@ -98,11 +112,12 @@ fn a_gap_or_a_repeat_applies_nothing() {
     }
     // The first message of a stream must be 1.
     let mut fresh = SyncState::new();
-    assert!(fresh.apply(down(2, compared(1))).is_err());
-    assert!(fresh.apply(down(1, compared(1))).is_ok());
+    assert!(fresh.apply(down(2, start(b"e"))).is_err());
+    assert!(fresh.apply(down(1, start(b"e"))).is_ok());
+    assert!(fresh.apply(down(2, compared(1))).is_ok());
     // A new stream starts again at 1.
     fresh.begin_stream();
-    assert!(fresh.apply(down(1, compared(1))).is_ok());
+    assert!(fresh.apply(down(1, start(b"e"))).is_ok());
 }
 
 #[test]
@@ -110,11 +125,11 @@ fn a_lower_revision_is_refused_and_changes_nothing() {
     let mut s = SyncState::new();
     feed(&mut s, vec![put(Kind::Instance, "a", 5), compared(5)]).unwrap();
     let before = s.clone();
-    let e = s.apply(down(3, put(Kind::Instance, "a", 4))).unwrap_err();
+    let e = s.apply(down(4, put(Kind::Instance, "a", 4))).unwrap_err();
     assert_eq!(e, SyncError::Stale { held: 5, got: 4 });
     assert_eq!(s, before, "not even seq moves");
     let e = s
-        .apply(down(3, remove(Kind::Instance, "a", 4)))
+        .apply(down(4, remove(Kind::Instance, "a", 4)))
         .unwrap_err();
     assert_eq!(e, SyncError::Stale { held: 5, got: 4 });
     assert_eq!(s, before);
@@ -265,25 +280,27 @@ fn unknown_keeps_and_marks_unclaimed() {
     );
 }
 
+// Replaces `an_unknown_removal_reason_is_still_a_removal`: the agreed behaviour changed. A
+// removal whose reason the node does not know is not a removal.
 #[test]
-fn an_unknown_removal_reason_is_still_a_removal() {
+fn a_removal_with_an_unspecified_or_unknown_reason_is_skipped() {
     let mut s = SyncState::new();
-    feed(&mut s, vec![put(Kind::Instance, "a", 5)]).unwrap();
-    let m = Msg::Remove(Remove {
-        kind: Kind::Instance as i32,
-        id: "a".into(),
-        revision: 6,
-        reason: 77,
-    });
-    let a = feed(&mut s, vec![m]).unwrap();
-    assert_eq!(
-        a,
-        vec![Action::StartRemoval(
-            Kind::Instance,
-            "a".into(),
-            Reason::Unspecified
-        )]
-    );
+    feed(&mut s, vec![put(Kind::Instance, "a", 5), compared(5)]).unwrap();
+    let before = s.clone();
+    for (i, reason) in [0, 77, -1].into_iter().enumerate() {
+        let m = Msg::Remove(Remove {
+            kind: Kind::Instance as i32,
+            id: "a".into(),
+            revision: 9,
+            reason,
+        });
+        assert!(feed(&mut s, vec![m]).unwrap().is_empty());
+        assert_eq!(s.skipped(), i as u64 + 1);
+    }
+    assert_eq!(s.seq(), before.seq() + 3, "seq moves on");
+    assert_eq!(s.cursor(), 5, "the cursor does not move for it");
+    assert!(s.iter().eq(before.iter()), "nothing is removed");
+    assert_eq!(s.digest(), before.digest());
 }
 
 #[test]
@@ -291,11 +308,7 @@ fn a_kind_the_node_does_not_know_is_skipped() {
     let mut s = SyncState::new();
     feed(
         &mut s,
-        vec![
-            put(Kind::Instance, "a", 1),
-            put(Kind::Volume, "v", 2),
-            compared(2),
-        ],
+        vec![put(Kind::Instance, "a", 1), put(Kind::Volume, "v", 2)],
     )
     .unwrap();
     let before = s.clone();
@@ -402,7 +415,27 @@ fn cursor_moves_only_as_defined() {
     // A skipped message of an unknown kind counts; an Unknown has no revision.
     feed(&mut s, vec![put_raw(FUTURE_KIND, "x", 120, b"")]).unwrap();
     assert_eq!(s.cursor(), 120);
-    feed(&mut s, vec![unknown(Kind::Volume, "w")]).unwrap();
+    // An Unknown is only for the comparison.
+    assert_eq!(
+        feed(&mut s, vec![unknown(Kind::Volume, "w")]).unwrap_err(),
+        SyncError::Protocol("Unknown after Compared")
+    );
+    // A skipped removal does not move it.
+    feed(
+        &mut s,
+        vec![remove_raw(FUTURE_KIND, "x", 130, Reason::Deleted)],
+    )
+    .unwrap();
+    feed(
+        &mut s,
+        vec![remove_raw(
+            Kind::Volume as i32,
+            "v",
+            131,
+            Reason::Unspecified,
+        )],
+    )
+    .unwrap();
     assert_eq!(s.cursor(), 120);
     // A refused message does not move it: a gap, and a revision below the held one.
     assert!(
@@ -476,7 +509,7 @@ fn limits_refuse_a_put_with_their_own_errors() {
         SyncError::TooLarge
     );
     assert!(s.is_empty());
-    assert_eq!(s.seq(), 0);
+    assert_eq!(s.seq(), 1, "only the Start was applied");
     let ok = vec![0u8; MAX_OBJECT_BYTES];
     feed(&mut s, vec![put_raw(Kind::Instance as i32, "a", 1, &ok)]).unwrap();
     // Fill one kind to its bound.
@@ -513,6 +546,296 @@ fn interval_and_retry_hint_are_clamped() {
     assert_eq!(accepted_retry_hint(u64::MAX), Duration::from_secs(60));
 }
 
+#[test]
+fn unclaimed_does_not_stick_across_streams() {
+    let mut s = SyncState::new();
+    feed(
+        &mut s,
+        vec![
+            put(Kind::Instance, "a", 5),
+            put(Kind::Instance, "b", 6),
+            compared(6),
+        ],
+    )
+    .unwrap();
+    let wanted_both = s.digest();
+    // Stream 2: the controller does not know "a".
+    s.begin_stream();
+    feed(&mut s, vec![unknown(Kind::Instance, "a"), compared(6)]).unwrap();
+    assert_eq!(
+        s.get(Kind::Instance, "a").unwrap().standing,
+        Standing::Unclaimed
+    );
+    assert_ne!(s.digest(), wanted_both);
+    // Stream 3: it knows it again at the same revision and sends nothing for it.
+    s.begin_stream();
+    assert_eq!(
+        s.get(Kind::Instance, "a").unwrap().standing,
+        Standing::Wanted
+    );
+    assert_eq!(s.digest(), wanted_both, "back in the digest, no action");
+    feed(&mut s, vec![compared(6)]).unwrap();
+    let o = s.get(Kind::Instance, "a").unwrap();
+    assert_eq!((o.revision, o.standing), (5, Standing::Wanted));
+    assert_eq!(s.digest(), s.recompute_digest());
+    // Removing is not reset by a new stream.
+    feed(&mut s, vec![remove(Kind::Instance, "b", 7)]).unwrap();
+    s.begin_stream();
+    assert!(matches!(
+        s.get(Kind::Instance, "b").unwrap().standing,
+        Standing::Removing { .. }
+    ));
+}
+
+#[test]
+fn a_message_malformed_for_the_stream_is_a_protocol_error() {
+    let mut s = SyncState::new();
+    // The first message must be Start, also before any begin_stream.
+    for m in [
+        put(Kind::Instance, "a", 1),
+        compared(1),
+        unknown(Kind::Instance, "a"),
+    ] {
+        assert!(matches!(s.apply(down(1, m)), Err(SyncError::Protocol(_))));
+    }
+    assert!(matches!(
+        s.apply(SyncDown { seq: 1, msg: None }),
+        Err(SyncError::Protocol(_))
+    ));
+    assert_eq!(s, SyncState::new(), "nothing changed, seq not used");
+    // A bad epoch.
+    assert!(matches!(
+        s.apply(down(1, start(b""))),
+        Err(SyncError::Protocol(_))
+    ));
+    assert!(matches!(
+        s.apply(down(1, start(&[7; MAX_EPOCH_BYTES + 1]))),
+        Err(SyncError::Protocol(_))
+    ));
+    assert_eq!(s, SyncState::new());
+    s.apply(down(1, start(&[7; MAX_EPOCH_BYTES]))).unwrap();
+    // A second Start.
+    let before = s.clone();
+    assert!(matches!(
+        s.apply(down(2, start(b"x"))),
+        Err(SyncError::Protocol(_))
+    ));
+    assert_eq!(s, before);
+    // A second Compared, and an Unknown after Compared.
+    s.apply(down(2, compared(5))).unwrap();
+    let before = s.clone();
+    assert!(matches!(
+        s.apply(down(3, compared(6))),
+        Err(SyncError::Protocol(_))
+    ));
+    assert!(matches!(
+        s.apply(down(3, unknown(Kind::Instance, "a"))),
+        Err(SyncError::Protocol(_))
+    ));
+    assert_eq!(s, before, "nothing changed, seq not used");
+    // A new stream may do each once more.
+    s.begin_stream();
+    feed(&mut s, vec![compared(5)]).unwrap();
+}
+
+#[test]
+fn edge_inputs() {
+    let mut s = SyncState::new();
+    // Revision 0 is a revision.
+    feed(&mut s, vec![put(Kind::Instance, "a", 0), compared(0)]).unwrap();
+    assert_eq!(s.get(Kind::Instance, "a").unwrap().revision, 0);
+    feed(&mut s, vec![remove(Kind::Instance, "a", 0)]).unwrap();
+    assert_eq!(s.cursor(), 0);
+    // u64::MAX is out of range in every message, also for a kind the node does not know.
+    let before = s.clone();
+    for m in [
+        put(Kind::Instance, "b", u64::MAX),
+        put_raw(FUTURE_KIND, "b", u64::MAX, b""),
+        remove(Kind::Instance, "a", u64::MAX),
+        remove_raw(FUTURE_KIND, "a", u64::MAX, Reason::Deleted),
+    ] {
+        let seq = s.seq() + 1;
+        assert!(matches!(s.apply(down(seq, m)), Err(SyncError::Protocol(_))));
+    }
+    let mut c = SyncState::new();
+    feed(&mut c, vec![]).unwrap();
+    assert!(matches!(
+        c.apply(down(2, compared(u64::MAX))),
+        Err(SyncError::Protocol(_))
+    ));
+    assert_eq!(s, before);
+    // The highest allowed one.
+    feed(
+        &mut c,
+        vec![
+            put(Kind::Instance, "b", u64::MAX - 1),
+            compared(u64::MAX - 1),
+        ],
+    )
+    .unwrap();
+    assert_eq!(c.cursor(), u64::MAX - 1);
+    // An empty id is refused for a normal kind, and an id is refused for a kind of one object.
+    for m in [
+        put(Kind::Instance, "", 1),
+        remove(Kind::Volume, "", 1),
+        put(Kind::Networks, "x", 1),
+        put(Kind::ImageSettings, "x", 1),
+        remove(Kind::Networks, "x", 1),
+    ] {
+        let seq = c.seq() + 1;
+        let before = c.clone();
+        assert!(matches!(c.apply(down(seq, m)), Err(SyncError::Protocol(_))));
+        assert_eq!(c, before);
+    }
+    // The same for an Unknown, which is only valid in a comparison.
+    c.begin_stream();
+    feed(&mut c, vec![]).unwrap();
+    assert!(matches!(
+        c.apply(down(2, unknown(Kind::Pool, ""))),
+        Err(SyncError::Protocol(_))
+    ));
+    // Ids: 256 bytes are fine, 257 are not. One object per node for the others.
+    let mut d = SyncState::new();
+    feed(
+        &mut d,
+        vec![put(Kind::Instance, &"x".repeat(MAX_ID_BYTES), 1)],
+    )
+    .unwrap();
+    let seq = d.seq() + 1;
+    assert!(matches!(
+        d.apply(down(
+            seq,
+            put(Kind::Instance, &"x".repeat(MAX_ID_BYTES + 1), 1)
+        )),
+        Err(SyncError::Protocol(_))
+    ));
+    let a = feed(
+        &mut d,
+        vec![put(Kind::Networks, "", 1), put(Kind::ImageSettings, "", 1)],
+    )
+    .unwrap();
+    assert_eq!(a, vec![Action::Apply(Kind::ImageSettings, String::new())]);
+    assert_eq!(d.len(), 3);
+    // A second Put replaces the one object; there is never a second.
+    feed(&mut d, vec![put(Kind::Networks, "", 2)]).unwrap();
+    assert_eq!(d.len(), 3);
+}
+
+#[test]
+fn removing_and_unclaimed_objects_count_toward_the_limits() {
+    let mut s = SyncState::new();
+    for i in 0..MAX_OBJECTS_PER_KIND {
+        feed(
+            &mut s,
+            vec![put_raw(Kind::Pool as i32, &i.to_string(), 1, b"")],
+        )
+        .unwrap();
+    }
+    feed(
+        &mut s,
+        vec![unknown(Kind::Pool, "0"), remove(Kind::Pool, "1", 2)],
+    )
+    .unwrap();
+    let extra = put_raw(Kind::Pool as i32, "extra", 3, b"");
+    assert_eq!(
+        feed(&mut s, vec![extra.clone()]).unwrap_err(),
+        SyncError::TooManyObjects
+    );
+    assert!(s.removed(Kind::Pool, "1"));
+    feed(&mut s, vec![extra]).unwrap();
+    // Bytes: the total counts every standing, and `removed` gives it back.
+    let mut s = SyncState::new();
+    let big = vec![0u8; MAX_OBJECT_BYTES];
+    let n = MAX_TOTAL_BYTES / MAX_OBJECT_BYTES;
+    for i in 0..n {
+        feed(
+            &mut s,
+            vec![put_raw(Kind::Volume as i32, &i.to_string(), 1, &big)],
+        )
+        .unwrap();
+    }
+    feed(
+        &mut s,
+        vec![unknown(Kind::Volume, "0"), remove(Kind::Volume, "1", 2)],
+    )
+    .unwrap();
+    let more = put_raw(Kind::Image as i32, "i", 3, b"x");
+    let before = s.clone();
+    assert_eq!(
+        feed(&mut s, vec![more.clone()]).unwrap_err(),
+        SyncError::TooMuchData
+    );
+    assert!(s == before, "a refused Put changed the state");
+    // Replacing an object by a smaller one is fine.
+    feed(&mut s, vec![put_raw(Kind::Volume as i32, "2", 3, b"")]).unwrap();
+    feed(&mut s, vec![more]).unwrap();
+}
+
+#[test]
+fn a_rebase_takes_lower_revisions_and_resets_the_cursor() {
+    let (e1, e2) = (b"epoch-1".as_slice(), b"epoch-2".as_slice());
+    let mut s = SyncState::new();
+    feed_epoch(
+        &mut s,
+        e1,
+        vec![
+            put(Kind::Instance, "a", 50),
+            put(Kind::Instance, "b", 60),
+            put(Kind::Instance, "c", 70),
+            compared(100),
+        ],
+    )
+    .unwrap();
+    assert_eq!(s.cursor(), 100);
+    // The same sequence in the same epoch is refused.
+    let mut same = s.clone();
+    same.begin_stream();
+    assert_eq!(
+        feed_epoch(&mut same, e1, vec![put(Kind::Instance, "a", 10)]).unwrap_err(),
+        SyncError::Stale { held: 50, got: 10 }
+    );
+    assert_eq!(
+        feed_epoch(&mut same, e1, vec![remove(Kind::Instance, "b", 5)]).unwrap_err(),
+        SyncError::Stale { held: 60, got: 5 }
+    );
+    // A stream of another epoch that ends before Compared changes nothing about the epoch.
+    let mut cut = s.clone();
+    cut.begin_stream();
+    feed_epoch(&mut cut, e2, vec![put(Kind::Instance, "a", 10)]).unwrap();
+    assert_eq!(cut.cursor(), 100, "the cursor waits for Compared");
+    cut.begin_stream();
+    assert!(feed_epoch(&mut cut, e1, vec![put(Kind::Instance, "a", 5)]).is_err());
+    // The rebase: lower revisions in, the cursor goes down at Compared.
+    s.begin_stream();
+    feed_epoch(
+        &mut s,
+        e2,
+        vec![
+            put(Kind::Instance, "a", 10),
+            remove(Kind::Instance, "b", 5),
+            unknown(Kind::Instance, "c"),
+        ],
+    )
+    .unwrap();
+    assert_eq!(s.cursor(), 100);
+    feed_epoch(&mut s, e2, vec![compared(20)]).unwrap();
+    assert_eq!(s.cursor(), 20);
+    assert_eq!(s.get(Kind::Instance, "a").unwrap().revision, 10);
+    // Nothing was removed but what a Remove marked.
+    assert_eq!(s.len(), 3);
+    assert!(matches!(
+        s.get(Kind::Instance, "b").unwrap().standing,
+        Standing::Removing { .. }
+    ));
+    assert_eq!(s.digest(), s.recompute_digest());
+    // Afterwards the normal rules apply again, and e2 is the epoch.
+    assert!(feed_epoch(&mut s, e2, vec![put(Kind::Instance, "a", 9)]).is_err());
+    feed_epoch(&mut s, e2, vec![put(Kind::Instance, "a", 21)]).unwrap();
+    assert_eq!(s.cursor(), 21);
+    s.begin_stream();
+    assert!(feed_epoch(&mut s, e2, vec![put(Kind::Instance, "a", 5)]).is_err());
+}
+
 // ---- random operations ----
 
 struct Rng(u64);
@@ -531,8 +854,10 @@ impl Rng {
 }
 
 type Key = (Kind, String);
+type Wanted = BTreeMap<Key, (u64, Vec<u8>)>;
+type Records = BTreeMap<Key, (u64, Reason)>;
 
-const KINDS: [Kind; 4] = [Kind::Instance, Kind::Volume, Kind::Pool, Kind::Networks];
+const KINDS: [Kind; 4] = [Kind::Instance, Kind::Volume, Kind::Pool, Kind::Image];
 
 /// A model controller for one node, and the node it talks to.
 struct Sim {
@@ -542,9 +867,9 @@ struct Sim {
     rev: u64,
     /// The last `seq` the controller numbered on this stream.
     seq: u64,
-    wanted: BTreeMap<Key, (u64, Vec<u8>)>,
+    wanted: Wanted,
     /// Removal records, kept until the node no longer holds the object.
-    records: BTreeMap<Key, (u64, Reason)>,
+    records: Records,
     /// Objects the controller lost its record of without a message, since the last comparison.
     forgotten: BTreeSet<Key>,
     /// What the last comparison found the node holding that nobody wants, with no record.
@@ -554,6 +879,14 @@ struct Sim {
     /// Messages of an unknown kind the node accepted.
     skipped: u64,
     last_cursor: u64,
+    /// The epoch of the controller's store history; a restore changes it.
+    epoch: u8,
+    /// The epoch of the last comparison the node completed.
+    compared_epoch: Option<u8>,
+    /// A rebase comparison is running: revisions and the cursor may go down.
+    rebasing: bool,
+    /// An older state of the store, for a restore.
+    snapshot: Option<(u64, Wanted, Records)>,
 }
 
 impl Sim {
@@ -570,6 +903,10 @@ impl Sim {
             diverged: false,
             skipped: 0,
             last_cursor: 0,
+            epoch: 1,
+            compared_epoch: None,
+            rebasing: false,
+            snapshot: None,
         }
     }
 
@@ -645,16 +982,21 @@ impl Sim {
             let n = after
                 .get(k)
                 .unwrap_or_else(|| panic!("{k:?} left the state without `removed`"));
-            assert!(n.revision >= o.revision, "revision of {k:?} went back");
+            assert!(
+                self.rebasing || n.revision >= o.revision,
+                "revision of {k:?} went back"
+            );
         }
         assert_eq!(
             self.node.digest(),
             self.node.recompute_digest(),
             "digest drifted"
         );
-        assert!(self.node.cursor() >= self.last_cursor, "cursor went back");
+        if !self.rebasing {
+            assert!(self.node.cursor() >= self.last_cursor, "cursor went back");
+            self.check_cursor();
+        }
         self.last_cursor = self.node.cursor();
-        self.check_cursor();
         r
     }
 
@@ -728,6 +1070,8 @@ impl Sim {
         self.seq = 0;
         self.diverged = false;
         self.forgotten.clear();
+        let rebase = self.compared_epoch.is_some_and(|e| e != self.epoch);
+        self.rebasing = rebase;
         let pages = self.node.inventory_pages();
         assert!(pages.iter().all(|p| p.len() <= INVENTORY_PAGE));
         let mut msgs = Vec::new();
@@ -737,7 +1081,8 @@ impl Sim {
             let kind = Kind::try_from(h.kind).expect("a known kind");
             let key = (kind, h.id.clone());
             if let Some((rev, json)) = self.wanted.get(&key) {
-                if *rev > h.revision {
+                // After a restore the controller's revisions are lower: any difference counts.
+                if *rev > h.revision || (rebase && *rev != h.revision) {
                     msgs.push(put_raw(h.kind, &h.id, *rev, json));
                 }
             } else if let Some((rev, reason)) = self.records.get(&key) {
@@ -765,15 +1110,53 @@ impl Sim {
             msgs.insert(at, put_raw(FUTURE_KIND, "x", self.rev, b"{}"));
         }
         msgs.push(compared(self.rev));
+        msgs.insert(0, start(&[self.epoch]));
         for m in msgs {
             let future = matches!(&m, Msg::Put(p) if p.kind == FUTURE_KIND);
             let seq = self.next_seq();
-            self.deliver(down(seq, m))
-                .expect("the answer to an inventory is accepted");
+            let shown = format!("{m:?} (rebase: {rebase})");
+            self.deliver(down(seq, m)).unwrap_or_else(|e| {
+                panic!("the answer to an inventory is accepted: {e:?} on {shown}")
+            });
             self.skipped += u64::from(future);
         }
         assert!(self.node.compared());
-        assert!(self.node.cursor() >= self.rev, "Compared moves the cursor");
+        if rebase {
+            assert_eq!(self.node.cursor(), self.rev, "a rebase sets the cursor");
+        } else {
+            assert!(self.node.cursor() >= self.rev, "Compared moves the cursor");
+        }
+        self.rebasing = false;
+        self.compared_epoch = Some(self.epoch);
+        self.check_cursor();
+    }
+
+    /// The store is restored from an older backup: its revisions are lower and its epoch new.
+    /// It happens while the node is idle (no removal pending), then the node compares again.
+    fn restore(&mut self) {
+        let Some((rev, wanted, records)) = self.snapshot.clone() else {
+            return;
+        };
+        for key in self.marked() {
+            assert!(self.node.removed(key.0, &key.1));
+        }
+        self.rev = rev;
+        self.wanted = wanted;
+        self.records = records;
+        self.epoch += 1;
+        self.reconnect();
+    }
+
+    /// Can the controller send a message at the next revision for this key: nothing the node
+    /// holds for it is newer (after a restore, orphans can be).
+    fn fresh(&self, key: &Key) -> bool {
+        self.node.get(key.0, &key.1).is_none_or(|o| {
+            let floor = match o.standing {
+                Standing::Removing { revision, .. } => revision.max(o.revision),
+                _ => o.revision,
+            };
+            floor <= self.rev
+        })
     }
 
     fn step(&mut self) {
@@ -782,7 +1165,10 @@ impl Sim {
             0..=29 => {
                 let kind = KINDS[self.rng.below(KINDS.len())];
                 let key = (kind, format!("o{}", self.rng.below(16)));
-                if self.wanted.contains_key(&key) || self.records.contains_key(&key) {
+                if self.wanted.contains_key(&key)
+                    || self.records.contains_key(&key)
+                    || !self.fresh(&key)
+                {
                     return;
                 }
                 self.rev += 1;
@@ -793,7 +1179,7 @@ impl Sim {
             }
             // Change.
             30..=49 => {
-                if let Some(key) = self.wanted_key() {
+                if let Some(key) = self.wanted_key().filter(|k| self.fresh(k)) {
                     self.rev += 1;
                     let json = self.bytes();
                     self.wanted.insert(key.clone(), (self.rev, json.clone()));
@@ -802,7 +1188,7 @@ impl Sim {
             }
             // Delete or move.
             50..=64 => {
-                if let Some(key) = self.wanted_key() {
+                if let Some(key) = self.wanted_key().filter(|k| self.fresh(k)) {
                     self.rev += 1;
                     let reason =
                         [Reason::Deleted, Reason::Moved, Reason::Operator][self.rng.below(3)];
@@ -828,7 +1214,26 @@ impl Sim {
                 }
             }
             // `removed` for an object that nothing marked does nothing.
-            85..=87 => {
+            // An object the controller did not know is known again, at the revision the node holds.
+            87 => {
+                let orphans: Vec<Key> = self
+                    .orphans
+                    .iter()
+                    .filter(|k| !self.wanted.contains_key(*k) && !self.records.contains_key(*k))
+                    .cloned()
+                    .collect();
+                if let Some(key) = self.pick(&orphans)
+                    && let Some(o) = self.node.get(key.0, &key.1)
+                {
+                    self.wanted
+                        .insert(key.clone(), (o.revision, o.json.clone()));
+                    // No message: the next stream starts with it wanted again.
+                    self.reconnect();
+                    let o = self.node.get(key.0, &key.1).expect("still held");
+                    assert_eq!(o.standing, Standing::Wanted);
+                }
+            }
+            85..=86 => {
                 let kind = KINDS[self.rng.below(KINDS.len())];
                 let id = format!("o{}", self.rng.below(16));
                 if !self.marked().contains(&(kind, id.clone())) {
@@ -880,7 +1285,7 @@ impl Sim {
             // An object being removed is wanted again, at a newer revision.
             95..=97 => {
                 let marked = self.marked();
-                if let Some(key) = self.pick(&marked) {
+                if let Some(key) = self.pick(&marked).filter(|k| self.fresh(k)) {
                     self.rev += 1;
                     let json = self.bytes();
                     self.records.remove(&key);
@@ -888,7 +1293,8 @@ impl Sim {
                     self.send(put_raw(key.0 as i32, &key.1, self.rev, &json));
                 }
             }
-            // The connection drops and comes back.
+            // The connection drops and comes back, or the store is restored from a backup.
+            98 => self.restore(),
             _ => self.reconnect(),
         }
     }
@@ -957,6 +1363,9 @@ fn run_seed(seed: u64) {
     sim.reconnect();
     for i in 0..600 {
         sim.step();
+        if i % 40 == 20 {
+            sim.snapshot = Some((sim.rev, sim.wanted.clone(), sim.records.clone()));
+        }
         if i % 40 == 39 {
             sim.quiet();
         }
