@@ -15,6 +15,10 @@ service Control {
   rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
   // Stream of the full set of instances assigned to the caller, sent on every change.
   rpc Assignments(AssignmentsRequest) returns (stream AssignmentSet);
+  // The node lists what it holds (id and revision, no content), the controller answers with the
+  // differences only, then sends changes as they happen. Opening a new stream is how either side
+  // asks for a new comparison. Replaces Assignments (not served yet: UNIMPLEMENTED).
+  rpc Sync(stream SyncUp) returns (stream SyncDown);
   // Observed state of one instance assigned to the caller.
   rpc ReportInstance(InstanceReport) returns (ReportResponse);
   // Key of a volume that is on the caller. The node keeps it in memory only, and asks again after a
@@ -58,8 +62,99 @@ message RegisterRequest {
 }
 message RegisterResponse {}
 
-message HeartbeatRequest {}
-message HeartbeatResponse {}
+message HeartbeatRequest {
+  // Everything the controller sent up to this store revision is recorded on the node (taken into
+  // its wanted state). Not "finished": work behind it may still run. 0: nothing yet.
+  uint64 cursor = 1;
+  // The last SyncDown applied on the node's current stream (0: none).
+  uint64 seq = 2;
+  // 16 bytes over what the node holds: the XOR of the first 16 bytes of SHA-256 of each held
+  // object's (kind, id, revision). A drift check between two honest parties, not a security
+  // control. Empty: not sent.
+  bytes digest = 3;
+}
+message HeartbeatResponse {
+  // The interval the controller wants between heartbeats. 0: keep the current one. The node
+  // accepts 1,000 to 30,000 and keeps its own otherwise.
+  uint32 interval_ms = 1;
+}
+
+// What an object is. Each kind has its own handler on each side. A node skips a kind it does not
+// know, and never takes that as a removal.
+enum Kind {
+  KIND_UNSPECIFIED = 0;
+  INSTANCE = 1;
+  POOL = 2;
+  VOLUME = 3;
+  VOLUME_TYPE = 4;
+  IMAGE = 5;
+  // One object per node, id "".
+  IMAGE_SETTINGS = 6;
+  // One object per node, id "".
+  NETWORKS = 7;
+}
+
+// Node to controller, at the start of a stream only: the inventory, in pages.
+message SyncUp {
+  string api_version = 1;
+  // At most 1,000 per message.
+  repeated Held held = 2;
+  // The inventory is complete.
+  bool last = 3;
+}
+message Held {
+  Kind kind = 1;
+  // The object's metadata.uid, or its name for kinds without one.
+  string id = 2;
+  // The store revision of the copy the node holds.
+  uint64 revision = 3;
+}
+
+// Controller to node.
+message SyncDown {
+  // 1, 2, 3... on this stream. A gap makes the node open a new stream.
+  uint64 seq = 1;
+  oneof msg {
+    Put put = 2;
+    Remove remove = 3;
+    // Only in the answer to the inventory.
+    Unknown unknown = 4;
+    // Ends the answer to the inventory.
+    Compared compared = 5;
+  }
+}
+message Put {
+  Kind kind = 1;
+  string id = 2;
+  // Never lower than the one the node holds for this id.
+  uint64 revision = 3;
+  // The torngat_api type of that kind, as JSON.
+  bytes json = 4;
+}
+message Remove {
+  enum Reason {
+    // Unknown (e.g. from a newer controller): still a removal.
+    REASON_UNSPECIFIED = 0;
+    DELETED = 1;
+    MOVED = 2;
+    // An operator asked for it (stopping an unclaimed instance).
+    OPERATOR = 3;
+  }
+  Kind kind = 1;
+  string id = 2;
+  // The revision of the removal record.
+  uint64 revision = 3;
+  Reason reason = 4;
+}
+// The controller has no record of this object: the node keeps it and marks it unclaimed.
+message Unknown {
+  Kind kind = 1;
+  string id = 2;
+}
+message Compared {
+  // Node and controller agree as of this store revision.
+  uint64 revision = 1;
+}
 
 message AssignmentsRequest {}
 message AssignmentSet {

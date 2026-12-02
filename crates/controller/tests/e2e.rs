@@ -202,7 +202,10 @@ async fn heartbeat_code(cfg: &AgentConfig) -> Option<tonic::Code> {
     match control_client(cfg).await {
         Err(_) => None, // handshake refused
         Ok(mut c) => Some(
-            match c.heartbeat(torngat_proto::v1::HeartbeatRequest {}).await {
+            match c
+                .heartbeat(torngat_proto::v1::HeartbeatRequest::default())
+                .await
+            {
                 Ok(_) => tonic::Code::Ok,
                 Err(s) => s.code(),
             },

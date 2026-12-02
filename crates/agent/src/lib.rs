@@ -24,6 +24,7 @@ pub mod qmp;
 pub mod router;
 pub mod runtime;
 pub mod storage;
+pub mod sync;
 #[cfg(feature = "tpm")]
 pub mod tpm;
 #[cfg(feature = "tpm")]
@@ -1043,7 +1044,7 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
         let _heartbeat = Aborting(tokio::spawn(async move {
             tokio::time::sleep(phase).await;
             loop {
-                if let Err(e) = hb.heartbeat(HeartbeatRequest {}).await {
+                if let Err(e) = hb.heartbeat(HeartbeatRequest::default()).await {
                     tracing::warn!(error = %e, "heartbeat failed");
                 }
                 tokio::time::sleep(HEARTBEAT_EVERY).await;

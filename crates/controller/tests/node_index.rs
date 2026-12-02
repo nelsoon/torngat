@@ -97,7 +97,7 @@ async fn unchanged_reports_write_nothing() {
     let w = writes(&e, async { c.register(register(&b)).await.unwrap() }).await;
     assert_eq!(w, 1, "a changed status is written");
     // Registered and heartbeating as before.
-    c.heartbeat(HeartbeatRequest {}).await.unwrap();
+    c.heartbeat(HeartbeatRequest::default()).await.unwrap();
 
     let uid = Uuid::now_v7();
     instance(&e, "vm-1", uid, Some("n1")).await;
@@ -149,10 +149,10 @@ async fn a_heartbeat_reads_nothing_from_the_store() {
     let cfg = node_cfg(&e, "n1", "active").await;
     let mut c = torngat_agent::connect(&cfg).await.unwrap();
     // Once the index is built (until then a heartbeat reads the store).
-    c.heartbeat(HeartbeatRequest {}).await.unwrap();
+    c.heartbeat(HeartbeatRequest::default()).await.unwrap();
     let (reads, _) = e.store.op_counts();
     for _ in 0..20 {
-        c.heartbeat(HeartbeatRequest {}).await.unwrap();
+        c.heartbeat(HeartbeatRequest::default()).await.unwrap();
     }
     assert_eq!(e.store.op_counts().0, reads, "no store read per heartbeat");
     // Not registered: refused, still without a read.
@@ -161,7 +161,7 @@ async fn a_heartbeat_reads_nothing_from_the_store() {
         .await
         .unwrap();
     let (reads, _) = e.store.op_counts();
-    let r = c.heartbeat(HeartbeatRequest {}).await;
+    let r = c.heartbeat(HeartbeatRequest::default()).await;
     assert_eq!(r.unwrap_err().code(), tonic::Code::FailedPrecondition);
     assert_eq!(e.store.op_counts().0, reads);
     e.store.shutdown().await.unwrap();

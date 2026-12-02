@@ -1,0 +1,443 @@
+//! The node's side of the `Sync` protocol, as a state machine with no I/O and no async: the
+//! session feeds it what arrives and acts on what it returns.
+//!
+//! What it keeps is, for each `(kind, id)` the node holds, the revision and the object's bytes
+//! (JSON of the `torngat_api` type of that kind; it never looks inside), plus a small standing:
+//! wanted, unclaimed, or to be removed. From that it answers four questions:
+//!
+//! - what to list to the controller when a stream opens ([`SyncState::inventory_pages`]);
+//! - what each message from the controller changes, and what a kind's handler must then do
+//!   ([`SyncState::apply`] and [`Action`]);
+//! - what to put in a heartbeat ([`SyncState::cursor`], [`SyncState::seq`],
+//!   [`SyncState::digest`]);
+//! - which values from the controller to accept ([`accepted_interval`], [`accepted_retry_hint`]).
+//!
+//! Rules it enforces:
+//!
+//! - **Order.** A message is applied only if its `seq` is the previous one plus one. Otherwise
+//!   nothing is applied and [`SyncError::CompareAgain`] tells the caller to open a new stream.
+//! - **Revisions never go back.** A `Put` below the held revision, and a `Remove` below it, are
+//!   refused ([`SyncError::Stale`]).
+//! - **Nothing leaves by itself.** An object is dropped from the state only by
+//!   [`SyncState::removed`], which the caller calls once the work of a `Remove` is done, and only
+//!   for an object a `Remove` marked. Absence from the controller's answer, an `Unknown`, a kind
+//!   this node does not know: none of them removes anything.
+//! - **Unknown kinds are skipped.** A message whose kind this node does not know (a newer
+//!   controller) moves `seq` on, changes nothing else, and is counted ([`SyncState::skipped`]).
+//!
+//! A refused message (any [`SyncError`]) changes nothing, not even `seq`: the caller is expected
+//! to open a new stream, which compares again.
+//!
+//! # The cursor
+//!
+//! [`SyncState::cursor`] is the highest store revision `R` such that every message the controller
+//! sent with a revision up to `R` has been recorded here (taken into the state; the work behind
+//! it may still run). Messages of one stream are applied one at a time, in order, so received
+//! means recorded. What follows from that:
+//!
+//! - In the answer to the inventory the controller sends differences in any order, so a message's
+//!   revision says nothing about the ones still to come. The cursor therefore does not move
+//!   during the comparison. [`Compared`](torngat_proto::v1::Compared)`{ revision }` says that
+//!   node and controller agree as of that revision: on it the cursor goes up to that revision.
+//!   A stream that ends before `Compared` leaves the cursor where it was.
+//! - After `Compared`, changes arrive in store order. Each `Put`, `Remove` (and each skipped
+//!   message that carries a revision) raises the cursor to its revision once applied. `Unknown`
+//!   carries none.
+//! - The cursor never goes down, also not on a new stream: records the controller dropped
+//!   because of it must not come back.
+//! - A message refused for any reason does not move it.
+//!
+//! # The digest
+//!
+//! [`SyncState::digest`] is the XOR of the first 16 bytes of SHA-256 over an unambiguous encoding
+//! of `(kind, id, revision)` of each held object (standing and bytes are not part of it). Each
+//! change updates it with two XORs, whatever the number of objects. It is a drift check between
+//! two honest parties, not a security control: a node can only misreport itself.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use sha2::{Digest, Sha256};
+use torngat_proto::v1::sync_down::Msg;
+use torngat_proto::v1::{Held, Kind, SyncDown, remove::Reason};
+
+/// Most objects held per kind; a `Put` of a new object beyond it is refused. To set from
+/// measurements.
+pub const MAX_OBJECTS_PER_KIND: usize = 20_000;
+
+/// Largest object (its JSON), in bytes: the store's value limit, which every object that the
+/// controller sends has passed through. To set from measurements.
+pub const MAX_OBJECT_BYTES: usize = 1 << 20;
+
+/// Most `Held` entries in one inventory page.
+pub const INVENTORY_PAGE: usize = 1_000;
+
+/// Bounds of the heartbeat interval the controller may set, in milliseconds.
+pub const INTERVAL_MS: std::ops::RangeInclusive<u32> = 1_000..=30_000;
+
+/// Longest retry hint accepted, in milliseconds.
+pub const MAX_RETRY_HINT_MS: u64 = 60_000;
+
+/// The heartbeat interval to use: `sent_ms` from the controller if it is within [`INTERVAL_MS`],
+/// otherwise (0 means "keep" too) the `current` one.
+pub fn accepted_interval(current: Duration, sent_ms: u32) -> Duration {
+    if INTERVAL_MS.contains(&sent_ms) {
+        Duration::from_millis(u64::from(sent_ms))
+    } else {
+        current
+    }
+}
+
+/// How long the controller asked the node to wait before coming back, cut to
+/// [`MAX_RETRY_HINT_MS`]. The caller still adds its own randomness.
+pub fn accepted_retry_hint(sent_ms: u64) -> Duration {
+    Duration::from_millis(sent_ms.min(MAX_RETRY_HINT_MS))
+}
+
+/// Why a message was refused. Nothing was applied.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SyncError {
+    /// `seq` is not the previous one plus one: open a new stream (compare again).
+    #[error("message {got} where {expected} was due: compare again")]
+    CompareAgain { expected: u64, got: u64 },
+    /// The message's revision is lower than the held object's.
+    #[error("revision {got} is lower than the held {held}")]
+    Stale { held: u64, got: u64 },
+    /// A `Put` for an object that a `Remove` already marked.
+    #[error("the object is being removed")]
+    BeingRemoved,
+    /// A `Put` of a new object beyond [`MAX_OBJECTS_PER_KIND`].
+    #[error("too many objects of this kind")]
+    TooManyObjects,
+    /// A `Put` of more than [`MAX_OBJECT_BYTES`].
+    #[error("the object is too large")]
+    TooLarge,
+}
+
+/// What the node should do about an applied message, for the handler of the object's kind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    /// The object is new or changed: take it from [`SyncState::get`].
+    Apply(Kind, String),
+    /// Start taking the object away. When it is gone, call [`SyncState::removed`].
+    StartRemoval(Kind, String, Reason),
+    /// The controller has no record of the object: keep it, show it as unclaimed.
+    MarkUnclaimed(Kind, String),
+}
+
+/// How the controller stands towards a held object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Standing {
+    /// Assigned by the controller.
+    Wanted,
+    /// The controller said it has no record of it.
+    Unclaimed,
+    /// To be taken away, as a `Remove` asked; held until [`SyncState::removed`].
+    Removing { reason: Reason, revision: u64 },
+}
+
+/// One held object.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Object {
+    /// The store revision of the held copy.
+    pub revision: u64,
+    /// The object, as sent (JSON).
+    pub json: Vec<u8>,
+    pub standing: Standing,
+}
+
+/// What the node holds, and where it is in the current stream. See the module docs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncState {
+    objects: BTreeMap<Kind, BTreeMap<String, Object>>,
+    /// The last `seq` applied on the current stream.
+    seq: u64,
+    /// Between the start of a stream and its `Compared`.
+    comparing: bool,
+    cursor: u64,
+    digest: [u8; 16],
+    skipped: u64,
+}
+
+impl Default for SyncState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SyncState {
+    /// A node that holds nothing, before its first stream.
+    pub fn new() -> Self {
+        Self {
+            objects: BTreeMap::new(),
+            seq: 0,
+            comparing: true,
+            cursor: 0,
+            digest: [0; 16],
+            skipped: 0,
+        }
+    }
+
+    /// A new stream is opened: numbering starts again and the comparison phase begins. What is
+    /// held, the cursor and the digest stay.
+    pub fn begin_stream(&mut self) {
+        self.seq = 0;
+        self.comparing = true;
+    }
+
+    /// The inventory for a new stream, in pages of at most [`INVENTORY_PAGE`], ordered by kind
+    /// and id. Everything held is listed, including objects to be removed and unclaimed ones.
+    /// Never empty: a node that holds nothing gets one empty page, so the caller can still mark
+    /// a last page. The caller sets `last` on the final one.
+    pub fn inventory_pages(&self) -> Vec<Vec<Held>> {
+        let all: Vec<Held> = self
+            .iter()
+            .map(|(kind, id, o)| Held {
+                kind: kind as i32,
+                id: id.to_owned(),
+                revision: o.revision,
+            })
+            .collect();
+        if all.is_empty() {
+            return vec![Vec::new()];
+        }
+        all.chunks(INVENTORY_PAGE).map(<[Held]>::to_vec).collect()
+    }
+
+    /// Applies one message from the controller. See the module docs for the rules; on error
+    /// nothing changed.
+    pub fn apply(&mut self, down: SyncDown) -> Result<Vec<Action>, SyncError> {
+        let expected = self.seq.saturating_add(1);
+        if down.seq != expected {
+            return Err(SyncError::CompareAgain {
+                expected,
+                got: down.seq,
+            });
+        }
+        // The revision the message carries, if any, and what the handlers must do.
+        let (actions, revision) = match down.msg {
+            Some(Msg::Put(p)) => match known(p.kind) {
+                Some(kind) => (self.put(kind, p.id, p.revision, p.json)?, Some(p.revision)),
+                None => (self.skip(), Some(p.revision)),
+            },
+            Some(Msg::Remove(r)) => match known(r.kind) {
+                Some(kind) => {
+                    let reason = Reason::try_from(r.reason).unwrap_or(Reason::Unspecified);
+                    (
+                        self.remove(kind, r.id, r.revision, reason)?,
+                        Some(r.revision),
+                    )
+                }
+                None => (self.skip(), Some(r.revision)),
+            },
+            Some(Msg::Unknown(u)) => match known(u.kind) {
+                Some(kind) => (self.unclaim(kind, u.id), None),
+                None => (self.skip(), None),
+            },
+            Some(Msg::Compared(c)) => {
+                self.comparing = false;
+                (Vec::new(), Some(c.revision))
+            }
+            // A message of a kind the node does not know how to read.
+            None => (self.skip(), None),
+        };
+        self.seq = expected;
+        if let (false, Some(r)) = (self.comparing, revision) {
+            self.cursor = self.cursor.max(r);
+        }
+        Ok(actions)
+    }
+
+    /// The work of a `Remove` for this object is done: drops it from the state. Does nothing and
+    /// returns false unless the object is held and marked by a `Remove`.
+    pub fn removed(&mut self, kind: Kind, id: &str) -> bool {
+        let Some(map) = self.objects.get_mut(&kind) else {
+            return false;
+        };
+        match map.get(id) {
+            Some(o) if matches!(o.standing, Standing::Removing { .. }) => {
+                if let Some(o) = map.remove(id) {
+                    xor(&mut self.digest, &leaf(kind, id, o.revision));
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The held object, if any.
+    pub fn get(&self, kind: Kind, id: &str) -> Option<&Object> {
+        self.objects.get(&kind)?.get(id)
+    }
+
+    /// Everything held, ordered by kind and id.
+    pub fn iter(&self) -> impl Iterator<Item = (Kind, &str, &Object)> {
+        self.objects
+            .iter()
+            .flat_map(|(k, m)| m.iter().map(move |(id, o)| (*k, id.as_str(), o)))
+    }
+
+    /// How many objects are held.
+    pub fn len(&self) -> usize {
+        self.objects.values().map(BTreeMap::len).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The highest store revision up to which everything sent is recorded here. See the module
+    /// docs.
+    pub fn cursor(&self) -> u64 {
+        self.cursor
+    }
+
+    /// The last `seq` applied on the current stream (0: none), for the heartbeat.
+    pub fn seq(&self) -> u64 {
+        self.seq
+    }
+
+    /// The digest of what is held, for the heartbeat. See the module docs.
+    pub fn digest(&self) -> [u8; 16] {
+        self.digest
+    }
+
+    /// The digest computed again from what is held: for tests of [`SyncState::digest`].
+    pub fn recompute_digest(&self) -> [u8; 16] {
+        let mut d = [0; 16];
+        for (kind, id, o) in self.iter() {
+            xor(&mut d, &leaf(kind, id, o.revision));
+        }
+        d
+    }
+
+    /// Messages skipped so far because of a kind (or message type) this node does not know.
+    pub fn skipped(&self) -> u64 {
+        self.skipped
+    }
+
+    /// The comparison phase of the current stream is over.
+    pub fn compared(&self) -> bool {
+        !self.comparing
+    }
+
+    fn skip(&mut self) -> Vec<Action> {
+        self.skipped += 1;
+        Vec::new()
+    }
+
+    fn put(
+        &mut self,
+        kind: Kind,
+        id: String,
+        revision: u64,
+        json: Vec<u8>,
+    ) -> Result<Vec<Action>, SyncError> {
+        if json.len() > MAX_OBJECT_BYTES {
+            return Err(SyncError::TooLarge);
+        }
+        let map = self.objects.entry(kind).or_default();
+        match map.get_mut(&id) {
+            Some(held) => {
+                if matches!(held.standing, Standing::Removing { .. }) {
+                    return Err(SyncError::BeingRemoved);
+                }
+                if revision < held.revision {
+                    return Err(SyncError::Stale {
+                        held: held.revision,
+                        got: revision,
+                    });
+                }
+                xor(&mut self.digest, &leaf(kind, &id, held.revision));
+                xor(&mut self.digest, &leaf(kind, &id, revision));
+                *held = Object {
+                    revision,
+                    json,
+                    standing: Standing::Wanted,
+                };
+            }
+            None => {
+                if map.len() >= MAX_OBJECTS_PER_KIND {
+                    return Err(SyncError::TooManyObjects);
+                }
+                xor(&mut self.digest, &leaf(kind, &id, revision));
+                map.insert(
+                    id.clone(),
+                    Object {
+                        revision,
+                        json,
+                        standing: Standing::Wanted,
+                    },
+                );
+            }
+        }
+        Ok(vec![Action::Apply(kind, id)])
+    }
+
+    fn remove(
+        &mut self,
+        kind: Kind,
+        id: String,
+        revision: u64,
+        reason: Reason,
+    ) -> Result<Vec<Action>, SyncError> {
+        let Some(held) = self.objects.get_mut(&kind).and_then(|m| m.get_mut(&id)) else {
+            // Nothing held: nothing to take away.
+            return Ok(Vec::new());
+        };
+        if revision < held.revision {
+            return Err(SyncError::Stale {
+                held: held.revision,
+                got: revision,
+            });
+        }
+        if matches!(held.standing, Standing::Removing { .. }) {
+            // Already on its way (the comparison of a new stream asks again).
+            return Ok(Vec::new());
+        }
+        held.standing = Standing::Removing { reason, revision };
+        Ok(vec![Action::StartRemoval(kind, id, reason)])
+    }
+
+    fn unclaim(&mut self, kind: Kind, id: String) -> Vec<Action> {
+        match self.objects.get_mut(&kind).and_then(|m| m.get_mut(&id)) {
+            Some(held) if held.standing == Standing::Wanted => {
+                held.standing = Standing::Unclaimed;
+                vec![Action::MarkUnclaimed(kind, id)]
+            }
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// The kind, if this node knows it (the unspecified one is not a kind).
+fn known(kind: i32) -> Option<Kind> {
+    Kind::try_from(kind)
+        .ok()
+        .filter(|k| *k != Kind::Unspecified)
+}
+
+/// First 16 bytes of SHA-256 over `(kind, id, revision)`: the kind as 4 bytes and the revision as
+/// 8, big-endian, and the id after its length as 8, so two triples never share an encoding.
+fn leaf(kind: Kind, id: &str, revision: u64) -> [u8; 16] {
+    let mut h = Sha256::new();
+    h.update((kind as i32).to_be_bytes());
+    h.update((id.len() as u64).to_be_bytes());
+    h.update(id.as_bytes());
+    h.update(revision.to_be_bytes());
+    let full = h.finalize();
+    let mut out = [0; 16];
+    for (o, b) in out.iter_mut().zip(full.iter()) {
+        *o = *b;
+    }
+    out
+}
+
+fn xor(into: &mut [u8; 16], with: &[u8; 16]) {
+    for (a, b) in into.iter_mut().zip(with) {
+        *a ^= b;
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -195,7 +195,12 @@ impl FakeNode {
         let hb_stats = stats.clone();
         let _heartbeat = Aborting(tokio::spawn(async move {
             loop {
-                let _ = timed(&hb_stats, "heartbeat", hb.heartbeat(HeartbeatRequest {})).await;
+                let _ = timed(
+                    &hb_stats,
+                    "heartbeat",
+                    hb.heartbeat(HeartbeatRequest::default()),
+                )
+                .await;
                 tokio::time::sleep(torngat_agent::HEARTBEAT_EVERY).await;
             }
         }));

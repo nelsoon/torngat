@@ -370,6 +370,7 @@ async fn revoked(store: &torngat_store::Store, me: &Name, cert: &[u8]) -> Status
 
 type UploadStream = Pin<Box<dyn Stream<Item = Result<UploadChunk, Status>> + Send>>;
 type AssignmentStream = Pin<Box<dyn Stream<Item = Result<AssignmentSet, Status>> + Send>>;
+type SyncDownStream = Pin<Box<dyn Stream<Item = Result<SyncDown, Status>> + Send>>;
 type ConsoleStream = Pin<Box<dyn Stream<Item = Result<ConsoleDown, Status>> + Send>>;
 type RequestStream = Pin<Box<dyn Stream<Item = Result<NodeRequest, Status>> + Send>>;
 
@@ -505,7 +506,19 @@ impl Control for ControlService {
         let (me, der) = identity::presented(&req)?;
         heartbeat_check(&self.index, &self.ctl.store, &me, &der).await?;
         self.ctl.live.touch(&me);
-        Ok(Response::new(HeartbeatResponse {}))
+        // Cursor, seq and digest are not used yet; no interval to impose.
+        Ok(Response::new(HeartbeatResponse { interval_ms: 0 }))
+    }
+
+    type SyncStream = SyncDownStream;
+
+    async fn sync(
+        &self,
+        req: Request<tonic::Streaming<SyncUp>>,
+    ) -> Result<Response<Self::SyncStream>, Status> {
+        let me = identity::authenticate(&self.ctl.store, &req).await?;
+        tracing::debug!(node = %me, "sync asked, not served yet");
+        Err(Status::unimplemented("sync is not served yet"))
     }
 
     type AssignmentsStream = AssignmentStream;
@@ -1438,7 +1451,7 @@ mod tests {
             .skip(1)
             .map(|r| snake(r.split('(').next().unwrap_or_default().trim()))
             .collect();
-        assert_eq!(rpcs.len(), 13, "the Control service's RPCs: {rpcs:?}");
+        assert_eq!(rpcs.len(), 14, "the Control service's RPCs: {rpcs:?}");
 
         let src = without_comments(include_str!("service.rs"));
         let start = src

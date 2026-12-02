@@ -66,7 +66,7 @@ async fn node(e: &Env, name: &str) -> Client {
         .await
         .unwrap();
     // Images go only to live nodes.
-    c.heartbeat(torngat_proto::v1::HeartbeatRequest {})
+    c.heartbeat(torngat_proto::v1::HeartbeatRequest::default())
         .await
         .unwrap();
     c

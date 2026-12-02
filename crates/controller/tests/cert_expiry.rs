@@ -35,7 +35,7 @@ fn until(t: OffsetDateTime) -> Duration {
 
 async fn heartbeat(c: &Connector) -> Result<tonic::Code, String> {
     let mut client = c.connect().await.map_err(|e| e.to_string())?;
-    Ok(match client.heartbeat(HeartbeatRequest {}).await {
+    Ok(match client.heartbeat(HeartbeatRequest::default()).await {
         Ok(_) => tonic::Code::Ok,
         Err(s) => s.code(),
     })
@@ -160,7 +160,7 @@ async fn the_controller_node_re_signs_its_due_or_expired_certificate_for_its_key
         torngat_agent::connect(&cfg)
             .await
             .unwrap()
-            .heartbeat(HeartbeatRequest {})
+            .heartbeat(HeartbeatRequest::default())
             .await
             .is_err()
     );
@@ -184,7 +184,7 @@ async fn the_controller_node_re_signs_its_due_or_expired_certificate_for_its_key
     torngat_agent::connect(&cfg)
         .await
         .unwrap()
-        .heartbeat(HeartbeatRequest {})
+        .heartbeat(HeartbeatRequest::default())
         .await
         .unwrap();
 
