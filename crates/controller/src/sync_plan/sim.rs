@@ -123,7 +123,7 @@ impl Link {
     fn new() -> Self {
         Self {
             node: SyncState::new(),
-            out: Outgoing::new(6),
+            out: Outgoing::new(6, 3),
             up: false,
             trusted: false,
             compared_epoch: None,
@@ -352,7 +352,6 @@ impl Sim {
         }
         if l.node.seq() == l.out.seq() {
             assert_eq!(l.node.digest(), l.out.digest(), "node {n}: digests");
-            assert_eq!(l.out.check(l.node.seq(), &l.node.digest()), Verdict::Agree);
         }
     }
 
@@ -626,7 +625,8 @@ impl Sim {
             .map(|(k, (r, _))| (k, r))
             .collect();
         let same_seq = l.node.seq() == l.out.seq();
-        match l.out.check(l.node.seq(), &l.node.digest()) {
+        let digest = l.node.digest();
+        match l.out.check(l.node.seq(), &digest) {
             Verdict::Agree => {
                 assert!(same_seq);
                 assert_eq!(truth, l.sent_wanted, "node {n}: agreed but differs");
@@ -634,6 +634,13 @@ impl Sim {
             Verdict::Differ => {
                 assert!(same_seq);
                 assert_ne!(truth, l.sent_wanted, "node {n}: differed but agrees");
+                self.connect(n);
+            }
+            Verdict::Stalled => {
+                assert!(
+                    l.node.seq() < l.out.seq(),
+                    "node {n}: stalled but caught up"
+                );
                 self.connect(n);
             }
             Verdict::NotYet => assert!(!same_seq, "node {n}: no verdict at equal seq"),
@@ -684,24 +691,18 @@ impl Sim {
     /// changes, with no faults.
     fn settle(&mut self) {
         self.faults = false;
-        for _ in 0..8 {
+        for _ in 0..12 {
             self.connected = false;
             for n in 0..NODES {
                 if !self.links[n].up {
                     self.connect(n);
                 }
                 self.pump(n, usize::MAX);
-                // A last message that was lost leaves the node behind for good: a digest gives
-                // no verdict about a node that is behind, so the caller must time that out. A
-                // heartbeat that still finds the node behind after the queue is empty stands for
-                // that timeout.
-                let l = &self.links[n];
-                if l.up && l.node.seq() < l.out.seq() {
-                    self.connect(n);
-                }
                 self.heartbeat(n);
             }
-            if !self.connected {
+            // A last message that was lost shows as `Stalled` after a few heartbeats.
+            let caught_up = self.links.iter().all(|l| l.node.seq() == l.out.seq());
+            if !self.connected && caught_up {
                 return;
             }
         }

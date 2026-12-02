@@ -398,7 +398,7 @@ fn remove_change(kind: Kind, id: &str, revision: u64) -> Change {
 
 #[test]
 fn numbering_starts_with_start_at_one() {
-    let mut o = Outgoing::new(8);
+    let mut o = Outgoing::new(8, 3);
     let s = o.begin(&[1], [(key(Kind::Instance, "a"), 3)]).unwrap();
     assert_eq!(s.seq, 1);
     assert!(matches!(msg(&s), Msg::Start(st) if st.epoch == [1]));
@@ -426,7 +426,7 @@ fn numbering_starts_with_start_at_one() {
 
 #[test]
 fn the_epoch_must_be_one_to_thirty_two_bytes() {
-    let mut o = Outgoing::new(8);
+    let mut o = Outgoing::new(8, 3);
     assert_eq!(o.begin(&[], []).unwrap_err(), BadEpoch);
     assert_eq!(o.begin(&[7; 33], []).unwrap_err(), BadEpoch);
     assert!(o.begin(&[7; 32], []).is_ok());
@@ -434,7 +434,7 @@ fn the_epoch_must_be_one_to_thirty_two_bytes() {
 
 #[test]
 fn nothing_goes_out_before_the_answer() {
-    let mut o = Outgoing::new(8);
+    let mut o = Outgoing::new(8, 3);
     o.begin(&[1], []).unwrap();
     o.enqueue(put_change(Kind::Instance, "a", 5));
     assert!(o.take_next().is_none());
@@ -444,7 +444,7 @@ fn nothing_goes_out_before_the_answer() {
 
 #[test]
 fn the_digest_follows_the_messages_sent() {
-    let mut o = Outgoing::new(8);
+    let mut o = Outgoing::new(8, 3);
     o.begin(
         &[1],
         [(key(Kind::Instance, "a"), 3), (key(Kind::Pool, "p"), 4)],
@@ -486,7 +486,7 @@ fn the_digest_follows_the_messages_sent() {
 
 #[test]
 fn the_queue_is_bounded_and_overflow_clears_it() {
-    let mut o = Outgoing::new(2);
+    let mut o = Outgoing::new(2, 3);
     o.begin(&[1], []).unwrap();
     o.answer(vec![], 1);
     assert_eq!(o.enqueue(put_change(Kind::Pool, "a", 2)), Enqueued::Queued);
@@ -502,7 +502,7 @@ fn the_queue_is_bounded_and_overflow_clears_it() {
 
 #[test]
 fn heartbeats_agree_differ_or_say_not_yet() {
-    let mut o = Outgoing::new(8);
+    let mut o = Outgoing::new(8, 3);
     // No stream yet.
     assert_eq!(o.check(0, &[0; 16]), Verdict::NotYet);
     o.begin(&[1], [(key(Kind::Instance, "a"), 3)]).unwrap();
@@ -521,7 +521,8 @@ fn heartbeats_agree_differ_or_say_not_yet() {
     assert_eq!(o.check(2, &d), Verdict::NotYet);
     assert_eq!(o.check(1, &d), Verdict::NotYet);
     assert_eq!(o.check(4, &d), Verdict::NotYet);
-    assert_eq!(o.check(3, &o.digest()), Verdict::Agree);
+    let now = o.digest();
+    assert_eq!(o.check(3, &now), Verdict::Agree);
     assert_eq!(o.check(3, &d), Verdict::Differ);
 }
 
@@ -577,7 +578,7 @@ fn a_record_is_pruned_only_past_a_trusted_cursor_and_with_the_node_done() {
 fn the_node_accepts_what_a_plan_sends() {
     use torngat_agent::sync::{Action, SyncState};
     let mut node = SyncState::new();
-    let mut o = Outgoing::new(8);
+    let mut o = Outgoing::new(8, 3);
     let w = wanted(&[(Kind::Instance, "a", 5), (Kind::Pool, "p", 6)]);
     let start = o
         .begin(&[1], w.iter().map(|(k, v)| (k.clone(), v.revision)))
@@ -596,4 +597,117 @@ fn the_node_accepts_what_a_plan_sends() {
     let actions = node.apply(o.take_next().unwrap()).unwrap();
     assert!(matches!(actions.as_slice(), [Action::StartRemoval(Kind::Pool, id, _)] if id == "p"));
     assert_eq!(node.digest(), o.digest());
+}
+
+// ---- faults, stalls and spacing ----
+
+#[test]
+fn a_record_below_the_held_revision_is_a_fault_in_the_same_epoch_and_a_remove_in_a_rebase() {
+    let r = records(&[(Kind::Instance, "a", 5, Reason::Deleted)]);
+    let inv = [held(Kind::Instance, "a", 9)];
+    let p = run(&WantedSet::new(), &r, &inv, false);
+    assert!(p.messages.is_empty());
+    assert!(p.gone.is_empty() && p.unclaimed.is_empty());
+    assert_eq!(
+        p.faults,
+        vec![Fault::RecordBelowHeld {
+            kind: Kind::Instance,
+            id: "a".into(),
+            held: 9,
+            record: 5
+        }]
+    );
+    let p = run(&WantedSet::new(), &r, &inv, true);
+    assert_eq!(
+        p.messages,
+        vec![remove(Kind::Instance, "a", 5, Reason::Deleted)]
+    );
+    assert!(p.faults.is_empty());
+    // Already removing: the node treats the repeat as a no-op, so it is sent.
+    let inv = [removing(Kind::Instance, "a", 9)];
+    let p = run(&WantedSet::new(), &r, &inv, false);
+    assert_eq!(
+        p.messages,
+        vec![remove(Kind::Instance, "a", 5, Reason::Deleted)]
+    );
+    assert!(p.faults.is_empty());
+    // The same revision is not below.
+    let inv = [held(Kind::Instance, "a", 5)];
+    assert_eq!(run(&WantedSet::new(), &r, &inv, false).messages.len(), 1);
+}
+
+fn answered(limit: u32) -> Outgoing {
+    let mut o = Outgoing::new(8, limit);
+    o.begin(&[1], []).unwrap();
+    o.answer(vec![], 1);
+    for i in 0..3 {
+        o.enqueue(put_change(Kind::Pool, &format!("p{i}"), 2 + i));
+        o.take_next().unwrap();
+    }
+    assert_eq!(o.seq(), 5);
+    o
+}
+
+#[test]
+fn a_node_that_stays_behind_is_stalled_after_the_limit() {
+    let mut o = answered(3);
+    let d = [0; 16];
+    assert_eq!(o.check(3, &d), Verdict::NotYet);
+    assert_eq!(o.check(3, &d), Verdict::NotYet);
+    assert_eq!(o.check(3, &d), Verdict::Stalled);
+    // The count starts again afterwards.
+    assert_eq!(o.check(3, &d), Verdict::NotYet);
+}
+
+#[test]
+fn a_node_that_advances_or_has_work_queued_or_is_ahead_is_never_stalled() {
+    let d = [0; 16];
+    let mut o = answered(3);
+    for seq in [2, 3, 3, 4, 4, 3, 3, 2, 2, 4, 4] {
+        assert_eq!(o.check(seq, &d), Verdict::NotYet, "at {seq}");
+    }
+    // Queued work: the node is behind for a good reason.
+    let mut o = answered(3);
+    o.enqueue(put_change(Kind::Pool, "q", 9));
+    for _ in 0..10 {
+        assert_eq!(o.check(3, &d), Verdict::NotYet);
+    }
+    // Ahead does not count and does not reset.
+    let mut o = answered(3);
+    assert_eq!(o.check(3, &d), Verdict::NotYet);
+    assert_eq!(o.check(3, &d), Verdict::NotYet);
+    assert_eq!(o.check(9, &d), Verdict::NotYet);
+    assert_eq!(o.check(3, &d), Verdict::Stalled);
+    // A caught-up heartbeat resets the count.
+    let mut o = answered(3);
+    assert_eq!(o.check(3, &d), Verdict::NotYet);
+    assert_eq!(o.check(3, &d), Verdict::NotYet);
+    let now = o.digest();
+    assert_eq!(o.check(5, &now), Verdict::Agree);
+    assert_eq!(o.check(3, &d), Verdict::NotYet);
+    // Before the answer nothing is judged.
+    let mut o = Outgoing::new(8, 1);
+    o.begin(&[1], []).unwrap();
+    assert_eq!(o.check(0, &d), Verdict::NotYet);
+}
+
+#[test]
+fn comparisons_ordered_by_the_controller_are_spaced_and_reset_on_agreement() {
+    let s = Duration::from_secs;
+    let mut c = CompareSpacing::new();
+    let mut at = s(100);
+    assert!(c.allow(at), "the first is allowed at once");
+    assert!(!c.allow(at));
+    // The wait doubles from 5 s up to 10 minutes and stays there.
+    for wait in [5, 10, 20, 40, 80, 160, 320, 600, 600, 600] {
+        assert!(!c.allow(at + s(wait) - s(1)), "too early for {wait} s");
+        at += s(wait);
+        assert!(c.allow(at), "allowed after {wait} s");
+    }
+    c.agreed();
+    assert!(c.allow(at + s(1)), "reset: at once");
+    assert!(!c.allow(at + s(5)));
+    assert!(c.allow(at + s(6)), "and the wait starts from 5 s again");
+    assert!(!c.allow(at + s(15)));
+    assert!(c.allow(at + s(16)));
 }

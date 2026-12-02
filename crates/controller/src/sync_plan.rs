@@ -24,7 +24,8 @@
 //! | yes | same revision, not removing | nothing |
 //! | yes | a higher revision, in a rebase | `Put` (a rebase sends a `Put` wherever revisions differ) |
 //! | yes | a higher revision, same epoch | nothing; [`Fault::HigherOnNode`], the object is left alone |
-//! | no, with a record | any | `Remove` with the record's revision and reason, also if already removing |
+//! | no, with a record | not above the record, or removing | `Remove` with the record's revision and reason, also if already removing |
+//! | no, with a record | above the record, same epoch, not removing | nothing; [`Fault::RecordBelowHeld`], the object is left alone (in a rebase: `Remove`) |
 //! | no, no record | removing | `Unknown`; not in [`Plan::unclaimed`] (a real `Remove` started it) |
 //! | no, no record | not removing | `Unknown`, and in [`Plan::unclaimed`] |
 //!
@@ -43,6 +44,7 @@
 //! because an unclaimed object is never one the controller wants.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::time::Duration;
 
 use torngat_proto::sync::{
     MAX_EPOCH_BYTES, MAX_ID_BYTES, MAX_OBJECTS_PER_KIND, is_single_object, known_kind, leaf, xor,
@@ -98,6 +100,14 @@ pub enum Fault {
         id: String,
         held: u64,
         wanted: u64,
+    },
+    /// In the same epoch the node holds a higher revision than the record of its removal, so the
+    /// node would refuse the `Remove` (stale). Nothing is sent; the object is left alone.
+    RecordBelowHeld {
+        kind: Kind,
+        id: String,
+        held: u64,
+        record: u64,
     },
 }
 
@@ -164,7 +174,20 @@ fn put_msg<J: AsRef<[u8]>>(key: &ObjectKey, w: &Wanted<J>) -> Msg {
 }
 
 /// The comparison of a node's inventory with what the controller wants. See the module docs for
-/// the rules. `rebase` is true when the node's epoch differs from the controller's (the caller
+/// the rules.
+///
+/// What the caller must do with the result:
+/// - [`Plan::faults`]: log each at error level and count it; never retry the comparison faster
+///   than [`CompareSpacing`] allows (a fault leaves the digests different for good, so every
+///   heartbeat would say [`Verdict::Differ`]).
+/// - [`Plan::unclaimed`]: record each object as unclaimed on that node (until the next stream).
+/// - [`Plan::gone`]: the inventory confirms those removals; pass `absent_from_inventory` to
+///   [`may_prune`] for them.
+/// - [`Plan::unknown_kinds`]: count it.
+/// - An `Err` is a refusal of the stream; nothing was planned.
+///
+/// The plan and the wanted revisions given to [`Outgoing::begin`] must come from the same
+/// snapshot of the store. `rebase` is true when the node's epoch differs from the controller's (the caller
 /// knows from the node's last compared epoch). The `Compared` revision is the caller's.
 pub fn plan<J: AsRef<[u8]>>(
     wanted: &BTreeMap<ObjectKey, Wanted<J>>,
@@ -190,6 +213,16 @@ pub fn plan<J: AsRef<[u8]>>(
                 });
             }
         } else if let Some(r) = records.get(key) {
+            // The node refuses a stale `Remove` unless it is already removing the object.
+            if !rebase && !h.removing && r.revision < h.revision {
+                plan.faults.push(Fault::RecordBelowHeld {
+                    kind: key.0,
+                    id: key.1.clone(),
+                    held: h.revision,
+                    record: r.revision,
+                });
+                continue;
+            }
             plan.messages.push(Msg::Remove(Remove {
                 kind: key.0 as i32,
                 id: key.1.clone(),
@@ -255,6 +288,9 @@ pub enum Verdict {
     /// No verdict: the node is behind (or this is a heartbeat of another stream), the comparison
     /// is not finished, or no digest was sent.
     NotYet,
+    /// The node is behind, has not advanced over the last `stall_limit` heartbeats, and nothing is
+    /// queued for it: a message was lost. Order a comparison (subject to [`CompareSpacing`]).
+    Stalled,
 }
 
 /// The epoch of a stream is not 1 to 32 bytes.
@@ -266,6 +302,14 @@ pub struct BadEpoch;
 ///
 /// The order of use: `begin` (the `Start`), `answer` (the comparison and `Compared`), then
 /// `enqueue` as the store changes and `take_next` to take the messages out for sending.
+///
+/// What the caller must do:
+/// - [`Enqueued::CompareAgain`]: end the stream with `ABORTED` and "compare again"; log and count.
+/// - [`Verdict::Differ`] and [`Verdict::Stalled`]: order a comparison (end the stream as above),
+///   but only if [`CompareSpacing::allow`] says so; on [`Verdict::Agree`] call
+///   [`CompareSpacing::agreed`]. Comparisons the node asks for itself (it opens a stream) are
+///   never limited.
+/// - On [`Verdict::NotYet`] do nothing.
 #[derive(Debug, Clone)]
 pub struct Outgoing {
     seq: u64,
@@ -275,11 +319,17 @@ pub struct Outgoing {
     pending: VecDeque<Change>,
     max_pending: usize,
     compared: bool,
+    stall_limit: u32,
+    /// The last `node_seq` seen behind with nothing pending, and how many heartbeats in a row
+    /// reported it.
+    stalled_at: Option<(u64, u32)>,
 }
 
 impl Outgoing {
-    /// A node with no stream yet. `max_pending` bounds the queue of changes.
-    pub fn new(max_pending: usize) -> Self {
+    /// A node with no stream yet. `max_pending` bounds the queue of changes; `stall_limit` is how
+    /// many consecutive heartbeats may report the same `seq` of a node that is behind, with
+    /// nothing queued, before [`Outgoing::check`] says [`Verdict::Stalled`] (the caller uses 3).
+    pub fn new(max_pending: usize, stall_limit: u32) -> Self {
         Self {
             seq: 0,
             digest: [0; 16],
@@ -287,6 +337,8 @@ impl Outgoing {
             pending: VecDeque::new(),
             max_pending,
             compared: false,
+            stall_limit,
+            stalled_at: None,
         }
     }
 
@@ -303,6 +355,7 @@ impl Outgoing {
         }
         self.seq = 0;
         self.compared = false;
+        self.stalled_at = None;
         self.pending.clear();
         self.wanted = wanted.into_iter().collect();
         self.digest = [0; 16];
@@ -380,8 +433,32 @@ impl Outgoing {
     }
 
     /// Checks a heartbeat's `seq` and `digest` (as the node sent them) against this stream.
-    pub fn check(&self, node_seq: u64, node_digest: &[u8]) -> Verdict {
-        if node_digest.is_empty() || !self.compared || node_seq != self.seq {
+    ///
+    /// A node that is behind gives no digest verdict ([`Verdict::NotYet`]), but one that stays at
+    /// the same `seq` for `stall_limit` heartbeats while nothing is queued is
+    /// [`Verdict::Stalled`]. A node that is behind but advancing, or has work queued, never is;
+    /// one that is "ahead" (a heartbeat of another stream) is `NotYet` and does not count.
+    pub fn check(&mut self, node_seq: u64, node_digest: &[u8]) -> Verdict {
+        if !self.compared {
+            return Verdict::NotYet;
+        }
+        if node_seq > self.seq {
+            return Verdict::NotYet;
+        }
+        if node_seq < self.seq && self.pending.is_empty() {
+            let n = match self.stalled_at {
+                Some((s, n)) if s == node_seq => n + 1,
+                _ => 1,
+            };
+            self.stalled_at = Some((node_seq, n));
+            if n >= self.stall_limit {
+                self.stalled_at = None;
+                return Verdict::Stalled;
+            }
+            return Verdict::NotYet;
+        }
+        self.stalled_at = None;
+        if node_digest.is_empty() || node_seq != self.seq {
             return Verdict::NotYet;
         }
         if node_digest == self.digest {
@@ -415,13 +492,63 @@ impl Outgoing {
     }
 }
 
+/// The first wait between two comparisons the controller orders for one node.
+pub const SPACING_START: Duration = Duration::from_secs(5);
+
+/// The longest wait between two comparisons the controller orders for one node.
+pub const SPACING_MAX: Duration = Duration::from_secs(600);
+
+/// Spaces the comparisons the controller orders for one node (after [`Verdict::Differ`] or
+/// [`Verdict::Stalled`]), so a fault that keeps the digests different does not repeat one on
+/// every heartbeat. The first is allowed at once, then the wait doubles from [`SPACING_START`]
+/// to [`SPACING_MAX`]; [`CompareSpacing::agreed`] resets it. No clock inside: the caller passes
+/// the time as a duration since any fixed start. Comparisons the node opens itself are not
+/// limited by it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompareSpacing {
+    not_before: Option<Duration>,
+    wait: Duration,
+}
+
+impl Default for CompareSpacing {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CompareSpacing {
+    pub fn new() -> Self {
+        Self {
+            not_before: None,
+            wait: SPACING_START,
+        }
+    }
+
+    /// Whether a comparison may be ordered at `now`. If so, it counts as ordered: the next one
+    /// is allowed after the current wait, and the wait doubles.
+    pub fn allow(&mut self, now: Duration) -> bool {
+        if self.not_before.is_some_and(|t| now < t) {
+            return false;
+        }
+        self.not_before = Some(now.saturating_add(self.wait));
+        self.wait = self.wait.saturating_mul(2).min(SPACING_MAX);
+        true
+    }
+
+    /// The node and the controller agree ([`Verdict::Agree`]): start again from the first wait.
+    pub fn agreed(&mut self) {
+        *self = Self::new();
+    }
+}
+
 /// What the controller knows about whether a node still holds an object it has a removal record
 /// for. Any one of these confirms the node holds nothing to remove.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Settled {
     /// The node never held the object.
     pub never_held: bool,
-    /// The object's own report says it is gone.
+    /// The object's own report says it is gone. It must be a report received in the current
+    /// epoch (drop reports on a restore).
     pub reported_gone: bool,
     /// A comparison's inventory did not list it.
     pub absent_from_inventory: bool,
