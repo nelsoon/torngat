@@ -1460,12 +1460,17 @@ async fn run(
             }
         };
         let applied = applied.unwrap_or(0);
+        let (read_time, read_rows) = (read_at.elapsed(), rows.len());
         // Built away from the runtime's workers: it decodes every object.
         let logged = std::mem::take(&mut shared.write().world.logged);
         let l = layout.clone();
         let built = tokio::task::spawn_blocking(move || World::build(&l, rows, logged));
         match feed.during(built).await {
-            Ok(world) => shared.write().world = world,
+            Ok(world) => {
+                shared.write().world = world;
+                tracing::debug!(rows = read_rows, ?read_time, total = ?read_at.elapsed(),
+                    queued = feed.queue.len(), "node index built");
+            }
             Err(e) => {
                 tracing::error!(error = %e, "the node index could not be built");
                 return;
@@ -1513,6 +1518,7 @@ async fn run(
                     let at = Instant::now();
                     let outcome = feed.during(confirm(&shared)).await;
                     let ok = outcome.is_ok();
+                    tracing::debug!(took = ?at.elapsed(), ok, syncs = batch.len(), "leadership confirmed for syncs");
                     shared.confirmed(at, outcome);
                     if !ok {
                         // Refused: their callers ask the store, or end.
@@ -1526,6 +1532,9 @@ async fn run(
                 _ = tick.tick() => {
                     let at = Instant::now();
                     let outcome = feed.during(confirm(&shared)).await;
+                    // Measurements (`docs/TESTING.md`, load tool): the store's progress once a second.
+                    tracing::debug!(took = ?at.elapsed(), ok = outcome.is_ok(), queued = feed.queue.len(),
+                        store = ?shared.store.progress(), "leadership confirmed on tick");
                     shared.confirmed(at, outcome);
                 }
                 e = feed.next(), if !shared.hooks.hold_pump() => match e {
