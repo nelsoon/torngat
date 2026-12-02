@@ -204,6 +204,15 @@ impl Store {
             .map_err(|e| StoreError::Raft(e.to_string()))
     }
 
+    /// [`StoreError::Closed`] once [`Store::shutdown`] was called, so a call that has not reached
+    /// Raft yet never makes it log an error for our own stop.
+    fn check_open(&self) -> Result<(), StoreError> {
+        if self.stopping.load(Ordering::SeqCst) {
+            return Err(StoreError::Closed);
+        }
+        Ok(())
+    }
+
     /// The state machine for local reads, or [`StoreError::Closed`] after [`Store::shutdown`].
     fn sm(&self) -> Result<sm::StateMachine, StoreError> {
         self.sm
@@ -224,6 +233,7 @@ impl Store {
 
     /// Creates a new cluster whose voters are `members`. Call once, on one node.
     pub async fn initialize(&self, members: BTreeMap<NodeId, Node>) -> Result<(), StoreError> {
+        self.check_open()?;
         self.raft
             .initialize(members)
             .await
@@ -231,6 +241,7 @@ impl Store {
     }
 
     async fn write(&self, cmd: Command) -> Result<u64, StoreError> {
+        self.check_open()?;
         let res = self
             .raft
             .client_write(cmd)
@@ -277,6 +288,7 @@ impl Store {
     /// Waits until this node may serve a linearizable read (it is the leader and has applied
     /// everything committed before the read began).
     async fn linearize(&self) -> Result<(), StoreError> {
+        self.check_open()?;
         let read = self
             .raft
             .ensure_linearizable(ReadPolicy::ReadIndex)

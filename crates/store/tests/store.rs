@@ -188,6 +188,36 @@ async fn writes_to_a_stopping_or_stopped_store_answer_closed() {
     assert!(matches!(r, Err(StoreError::Closed)), "{r:?}");
 }
 
+/// After `shutdown`, every entry into Raft answers `Closed` without calling it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_call_after_shutdown_answers_closed() {
+    let dir = TempDir::new().unwrap();
+    let net = TestNet::default();
+    let s = open(&net, dir.path(), 1).await;
+    s.initialize(members(&[1])).await.unwrap();
+    wait_leader(&[&s], None).await;
+    s.shutdown().await.unwrap();
+    let prefix = Prefix::new("compute", []).unwrap();
+    assert!(matches!(
+        s.put(key("w"), vec![1], Precondition::None).await,
+        Err(StoreError::Closed)
+    ));
+    assert!(matches!(
+        s.delete(key("w"), Precondition::None).await,
+        Err(StoreError::Closed)
+    ));
+    assert!(matches!(s.get(&key("w")).await, Err(StoreError::Closed)));
+    assert!(matches!(
+        s.list(&prefix, None, 10).await,
+        Err(StoreError::Closed)
+    ));
+    assert!(matches!(s.export().await, Err(StoreError::Closed)));
+    assert!(matches!(
+        s.initialize(members(&[1])).await,
+        Err(StoreError::Closed)
+    ));
+}
+
 /// Raft stopped without `Store::shutdown` (as after a panic or a storage error): a fault, so
 /// writes answer a Raft error, not `Closed`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

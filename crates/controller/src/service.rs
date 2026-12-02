@@ -19,7 +19,7 @@ use torngat_proto::v1::*;
 use torngat_store::{Precondition, StoreError};
 use uuid::Uuid;
 
-use crate::scheduler::list_all;
+use crate::scheduler::{ScheduleError, list_all};
 use torngat_api::storage::StorageCapabilities;
 
 use crate::{Controller, identity, images, interfaces, keys, storage, volume_keys};
@@ -90,6 +90,16 @@ fn resign_status(e: identity::ResignError) -> Status {
 pub(crate) fn internal(e: impl std::fmt::Display) -> Status {
     tracing::error!(error = %e, "control service internal error");
     Status::internal("internal error")
+}
+
+/// Logs why one kind of assignments could not be read: debug while the controller stops (the
+/// store is closed), error otherwise.
+fn assignments_unavailable(node: &Name, kind: &str, e: &ScheduleError) {
+    if matches!(e, ScheduleError::Store(StoreError::Closed)) {
+        tracing::debug!(%node, kind, "assignments unavailable: the controller is stopping");
+    } else {
+        tracing::error!(%node, error = %e, "{kind} assignments unavailable");
+    }
 }
 
 pub(crate) fn store_err(e: StoreError) -> Status {
@@ -411,18 +421,18 @@ impl Control for ControlService {
                     Ok(st) => match images::assigned_images(&store, &me).await {
                         Ok((images, settings)) => Some((st, images, settings)),
                         Err(e) => {
-                            tracing::error!(node = %me, error = %e, "image assignments unavailable");
+                            assignments_unavailable(&me, "image", &e);
                             None
                         }
                     },
                     Err(e) => {
-                        tracing::error!(node = %me, error = %e, "storage assignments unavailable");
+                        assignments_unavailable(&me, "storage", &e);
                         None
                     }
                 };
                 let networks = interfaces::assigned_networks(&store, &me)
                     .await
-                    .map_err(|e| tracing::error!(node = %me, error = %e, "network assignments unavailable"))
+                    .map_err(|e| assignments_unavailable(&me, "network", &e))
                     .ok();
                 let set = (set, storage, networks);
                 if last.as_ref() != Some(&set) {
