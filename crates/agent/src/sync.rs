@@ -85,23 +85,23 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use sha2::{Digest, Sha256};
+use torngat_proto::sync::{is_single_object, known_kind as known, leaf, xor};
 use torngat_proto::v1::sync_down::Msg;
 use torngat_proto::v1::{Held, Kind, SyncDown, remove::Reason};
 
 /// Most objects held per kind, whatever their standing; a `Put` of a new object beyond it is
-/// refused. To set from measurements.
-pub const MAX_OBJECTS_PER_KIND: usize = 20_000;
+/// refused. Shared with the controller, which refuses an inventory beyond it.
+pub use torngat_proto::sync::MAX_OBJECTS_PER_KIND;
 
 /// Longest id, in bytes.
-pub const MAX_ID_BYTES: usize = 256;
+pub use torngat_proto::sync::MAX_ID_BYTES;
 
 /// Most bytes of JSON held in all, whatever the standing of the objects. To set from
 /// measurements.
 pub const MAX_TOTAL_BYTES: usize = 256 << 20;
 
 /// Longest epoch, in bytes.
-pub const MAX_EPOCH_BYTES: usize = 32;
+pub use torngat_proto::sync::MAX_EPOCH_BYTES;
 
 /// Largest object (its JSON), in bytes: the store's value limit, which every object that the
 /// controller sends has passed through. To set from measurements.
@@ -579,7 +579,7 @@ fn validate(msg: &Msg) -> Result<(), SyncError> {
             return Err(SyncError::Protocol("id too long"));
         }
         // One object per node for these kinds, with no id; every other kind needs one.
-        let single = matches!(kind, Kind::ImageSettings | Kind::Networks);
+        let single = is_single_object(kind);
         if single != id.is_empty() {
             return Err(SyncError::Protocol(if single {
                 "an id for a kind of one object"
@@ -589,35 +589,6 @@ fn validate(msg: &Msg) -> Result<(), SyncError> {
         }
     }
     Ok(())
-}
-
-/// The kind, if this node knows it (the unspecified one is not a kind).
-fn known(kind: i32) -> Option<Kind> {
-    Kind::try_from(kind)
-        .ok()
-        .filter(|k| *k != Kind::Unspecified)
-}
-
-/// First 16 bytes of SHA-256 over `(kind, id, revision)`: the kind as 4 bytes and the revision as
-/// 8, big-endian, and the id after its length as 8, so two triples never share an encoding.
-fn leaf(kind: Kind, id: &str, revision: u64) -> [u8; 16] {
-    let mut h = Sha256::new();
-    h.update((kind as i32).to_be_bytes());
-    h.update((id.len() as u64).to_be_bytes());
-    h.update(id.as_bytes());
-    h.update(revision.to_be_bytes());
-    let full = h.finalize();
-    let mut out = [0; 16];
-    for (o, b) in out.iter_mut().zip(full.iter()) {
-        *o = *b;
-    }
-    out
-}
-
-fn xor(into: &mut [u8; 16], with: &[u8; 16]) {
-    for (a, b) in into.iter_mut().zip(with) {
-        *a ^= b;
-    }
 }
 
 #[cfg(test)]
