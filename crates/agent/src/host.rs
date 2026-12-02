@@ -226,8 +226,8 @@ fn api_slots(s: Slots) -> HostSlots {
 /// How the last update went, from what this boot is and what the slots hold:
 /// - a trial boot: `trial` of the running version, `confirmed` once it was marked good;
 /// - otherwise, the other slot holds a newer version than the running one: that version was
-///   tried and not kept (`failed`, [`NOT_MARKED_GOOD`]), the only way to run the older one of two
-///   images while the newer one is on the disk today;
+///   tried and not kept (`failed`, [`NOT_MARKED_GOOD`]). Not exact: an operator who starts the
+///   older image by hand from the boot menu after a kept update gets `failed` too;
 /// - otherwise, the other slot holds an older version and the booted entry has no boot counter
 ///   (it was marked good): `confirmed`;
 /// - anything else (an empty or unknown other slot, a running version or slots that could not be
@@ -255,6 +255,8 @@ pub fn last_update(
         Slot::B => s.a,
     });
     match other {
+        // Also shown, wrongly, when an operator starts the older image by hand from the boot
+        // menu after a kept update (the older signed image stays on the boot partition).
         // TODO(#87, the part that writes a slot): this inference is wrong once a slot can be
         // written without booting it (an update staged, the reboot later): the newer version is
         // then waiting, not failed. That part must record the staged update (its version, in
@@ -359,22 +361,34 @@ fn slots(root: &Path) -> Option<Slots> {
 /// The answer of one of the image's programs: `Some(true)` when it exits 0, `Some(false)` when it
 /// exits `no` (its documented "no"), `None` for anything else (another exit code, a signal, a
 /// timeout, a program that does not start): it could not tell. `TORNGAT_EFI_STRICT=1` asks the
-/// image's `loader-var` and `trial-boot` to exit 2 when they cannot read the EFI variables.
-async fn answer(program: &Path, args: &[&str], no: i32) -> Option<bool> {
+/// image's `loader-var` and `trial-boot` to exit 2 when they cannot read the EFI variables. The
+/// program runs in a process group of its own, killed whole when it takes longer than `timeout`:
+/// what it started (`loader-var`, `od`) does not outlive it.
+async fn answer(program: &Path, args: &[&str], no: i32, timeout: Duration) -> Option<bool> {
     let mut child = tokio::process::Command::new(program)
         .args(args)
         .env("TORNGAT_EFI_STRICT", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
+        .process_group(0)
         .kill_on_drop(true)
         .spawn()
         .ok()?;
-    let status = tokio::time::timeout(PROGRAM_TIMEOUT, child.wait())
-        .await
-        .ok()?
-        .ok()?;
-    exit_answer(status.code(), no)
+    let Ok(status) = tokio::time::timeout(timeout, child.wait()).await else {
+        // Its group's id is its own pid (`process_group(0)`); never 0 or 1 (every process).
+        if let Some(group) = child
+            .id()
+            .and_then(|id| i32::try_from(id).ok())
+            .filter(|&id| id > 1)
+            .and_then(rustix::process::Pid::from_raw)
+        {
+            let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+        }
+        let _ = child.wait().await;
+        return None;
+    };
+    exit_answer(status.ok()?.code(), no)
 }
 
 /// What an exit code says, for a program whose "no" is `no`.
@@ -389,14 +403,21 @@ fn exit_answer(code: Option<i32>, no: i32) -> Option<bool> {
 /// What this boot is, from the image's own programs; `None` when one of them could not tell.
 async fn boot(root: &Path) -> Option<Boot> {
     let program = |name: &str| root.join("usr/lib/torngat").join(name);
-    let trial = answer(&program("trial-boot"), &[], 1).await?;
-    let counted = answer(&program("loader-var"), &["LoaderBootCountPath"], 1).await?;
+    let trial = answer(&program("trial-boot"), &[], 1, PROGRAM_TIMEOUT).await?;
+    let counted = answer(
+        &program("loader-var"),
+        &["LoaderBootCountPath"],
+        1,
+        PROGRAM_TIMEOUT,
+    )
+    .await?;
     // `is-active`: 3 is "not active" (LSB); 1 and others are failures to ask.
     let blessed = trial
         && answer(
             Path::new(crate::qemu::SYSTEMCTL),
             &["is-active", "--quiet", "systemd-bless-boot.service"],
             3,
+            PROGRAM_TIMEOUT,
         )
         .await?;
     Some(Boot {
@@ -760,6 +781,51 @@ mod tests {
         for _ in 1..UNREADABLE_LOOKS {
             assert_eq!(m.status(&f, None), on_trial);
         }
+    }
+
+    /// A program that hangs, with a child of its own that hangs too: both are gone after the
+    /// timeout, not only the program.
+    #[tokio::test]
+    async fn a_hung_program_is_killed_with_what_it_started() {
+        let t = tempfile::tempdir().unwrap();
+        let pidfile = t.path().join("grandchild");
+        let script = t.path().join("hangs");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nsleep 300 &\necho $! >{}\nsleep 300\n",
+                pidfile.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let got = answer(&script, &[], 1, Duration::from_millis(500)).await;
+        assert_eq!(got, None);
+        let pid = std::fs::read_to_string(&pidfile).unwrap();
+        let stat = std::path::PathBuf::from(format!("/proc/{}/stat", pid.trim()));
+        // Gone, or a zombie waiting for its new parent to reap it.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let state = std::fs::read_to_string(&stat).ok();
+            let alive = state.as_deref().is_some_and(|s| {
+                s.rsplit_once(')')
+                    .is_some_and(|(_, rest)| !rest.trim_start().starts_with('Z'))
+            });
+            if !alive {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the grandchild still runs"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // An answer in time is read as before.
+        assert_eq!(
+            answer(Path::new("/bin/true"), &[], 1, Duration::from_secs(5)).await,
+            Some(true)
+        );
     }
 
     #[test]
