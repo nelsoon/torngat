@@ -720,6 +720,68 @@ async fn only_an_admin_sets_roles_and_unknown_roles_are_refused() {
     let (s, v) = call(&e.app, "PATCH", uri, Some(none), true).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["spec"]["roles"], json!([]));
+    // Not the profile either; and a node being removed takes no change.
+    let put = async |spec: Value| {
+        let (_, cur) = call(&e.app, "GET", uri, None, true).await;
+        let b = json!({"etag": cur["metadata"]["etag"], "spec": spec});
+        call(&e.app, "PATCH", uri, Some(b), true).await
+    };
+    let (s, v) = put(json!({"roles": [], "profile": "other"})).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["error"]["status"], "INVALID_ARGUMENT");
+    let phase = async |p: &str| {
+        edit(&e.store, &["nodes", "n1"], "platform", |v| {
+            v["status"]["phase"] = json!(p);
+        })
+        .await
+    };
+    phase("decommissioned").await;
+    let (s, v) = put(json!({"roles": ["storage"]})).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["error"]["status"], "FAILED_PRECONDITION");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("is being removed"),
+        "{v}"
+    );
+    phase("active").await;
+
+    // `compute` is not taken away while an instance is on the node (draining does not exist
+    // yet); other roles are, and adding roles is never refused.
+    let (s, v) = put(json!({"roles": ["compute"]})).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let inst = json!({"spec": spec()});
+    let (s, _) = call(
+        &e.app,
+        "POST",
+        &format!("{BASE}?instance_id=vm"),
+        Some(inst),
+        true,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let path = ["orgs", "acme", "projects", "web", "instances", "vm"];
+    edit(&e.store, &path, "compute", |v| {
+        v["status"]["node"] = json!("n1")
+    })
+    .await;
+    let (s, v) = put(json!({"roles": []})).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["error"]["status"], "FAILED_PRECONDITION");
+    let msg = v["error"]["message"].as_str().unwrap();
+    assert!(msg.contains("n1 still has 1 instance(s)"), "{msg}");
+    let (s, v) = put(json!({"roles": ["compute", "storage"]})).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, v) = put(json!({"roles": ["compute"]})).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    edit(&e.store, &path, "compute", |v| {
+        v["status"]["node"] = Value::Null
+    })
+    .await;
+    let (s, v) = put(json!({"roles": []})).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
     let (s, _) = call(
         &e.app,
         "PATCH",

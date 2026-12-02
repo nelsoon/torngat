@@ -29,10 +29,15 @@ node; without them no update can be made.
 ## A node that joins has no role (breaking)
 
 Until now every node that joined got the role `compute` and instances were placed on it at once. Now a node that
-joins has no role, and nothing is placed on it until you run `torngat node set-roles <node> compute` (see
+joins has no role, and no instance is placed on it (it still receives image imports, and volumes and their keys on a
+storage pool you created on it) until you run `torngat node set-roles <node> compute` (see
 [Roles](nodes.md#roles)). Nodes already in the cluster keep their roles. `torngatd init` gives the first node
 `controller` and `compute` unless you choose with `--roles`. Removing `compute` from a node is refused while
 instances are assigned to it (draining does not exist yet).
+
+Going back to the previous version: nodes that joined under this one keep no role, and that version has no command to
+give one (remove and join them again, or upgrade again); a cluster made with `init --roles controller` cannot run
+instances on its first node under the previous version.
 
 ## Two copies of the operating system
 

@@ -63,11 +63,11 @@ A node does what its roles say; its roles are set by an administrator alone, nev
 | Role | Effect |
 |---|---|
 | `compute` | instances are placed on the node |
-| `controller` | names the machine that runs the controller (the first node) |
-| `storage`, `gateway` | can be set, but have no effect yet |
+| `controller`, `storage`, `gateway` | names with no effect today: which machine runs the controller is decided at `torngatd init` and in its local configuration, not by this role |
 
-**A node that joins has no role.** It shows in `torngat node list` once it has connected, and nothing is placed on it
-until you give it `compute`:
+**A node that joins has no role.** It shows in `torngat node list` once it has connected, and no instance is placed on it
+until you give it `compute`. A node without `compute` still receives image imports, and volumes and their keys on a
+storage pool that an administrator created on it:
 
 ```sh
 torngat node set-roles n2 compute
@@ -82,9 +82,10 @@ fields of the node's spec (`profile`, `unschedulable`) cannot be changed with th
 Removing a role means the node stops doing that role's work. For `compute` that will drain the node once draining
 exists; until then `set-roles` is **refused while any instance is assigned to the node** (whatever its state): delete
 the instances first, or wait for draining. Removing `compute` from a node with no instance, adding roles and
-removing the other roles are not refused. An instance that the scheduler was already placing when the roles
-changed (it decides from the roles it read at the start of a pass, a few seconds at most) is not seen by the check
-and stays there: look at the node's instances again after the command.
+removing the other roles are not refused. The scheduler reads the roles once per pass and places every pending instance of that pass from that reading, and
+a pass is not bounded in time. So after you remove `compute`, the pass that was running can still place **any number**
+of instances (with their volumes) on the node; the check does not see them. Nothing is lost: look at the node's
+instances again after the command.
 
 ## Instances on a node
 

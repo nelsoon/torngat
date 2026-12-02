@@ -515,6 +515,17 @@ pub async fn update_node(
         ));
     }
     let check = async |old: Node, new: NodeSpec| {
+        if old.status.phase == NodePhase::Decommissioned {
+            return Err(ApiError::FailedPrecondition(format!(
+                "node {} is being removed",
+                old.metadata.name
+            )));
+        }
+        if (&old.spec.profile, old.spec.unschedulable) != (&new.profile, new.unschedulable) {
+            return Err(ApiError::InvalidArgument(
+                "only the roles of a node can change".into(),
+            ));
+        }
         // Taking `compute` away means draining the node, which does not exist yet: refused while
         // an instance is on it. The check runs before the write, which is conditional on the
         // node's record alone: an instance the scheduler places in between is not seen, and
@@ -539,17 +550,6 @@ pub async fn update_node(
                     count
                 )));
             }
-        }
-        if old.status.phase == NodePhase::Decommissioned {
-            return Err(ApiError::FailedPrecondition(format!(
-                "node {} is being removed",
-                old.metadata.name
-            )));
-        }
-        if (&old.spec.profile, old.spec.unschedulable) != (&new.profile, new.unschedulable) {
-            return Err(ApiError::InvalidArgument(
-                "only the roles of a node can change".into(),
-            ));
         }
         Ok(())
     };
