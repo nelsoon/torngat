@@ -26,6 +26,13 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## A node that joins has no role (breaking)
+
+Until now every node that joined got the role `compute` and instances were placed on it at once. Now a node that
+joins has no role, and nothing is placed on it until you run `torngat node set-roles <node> compute` (see
+[Roles](nodes.md#roles)). Nodes already in the cluster keep their roles. `torngatd init` gives the first node
+`controller` and `compute` unless you choose with `--roles`.
+
 ## Two copies of the operating system
 
 The system disk holds two copies of the operating system: the one that runs, and room for another

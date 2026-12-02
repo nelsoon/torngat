@@ -5,6 +5,10 @@
 - `admin-token`: full access to the API;
 - `join-token`: for one node, for 24 hours.
 
+`torngatd init` gives this first node the roles `controller` and `compute`, so that a single machine runs
+instances at once. `--roles controller` (or any comma-separated list of the [roles below](#roles)) chooses
+otherwise.
+
 ## Names
 
 Every node needs its own name: lowercase letters, digits and `-`, starting with a letter. A name can be used again once
@@ -47,9 +51,36 @@ The answer's `token` is what the node needs: write it to a file only root can re
 | Operation | Request |
 |---|---|
 | List nodes | `GET /v1/platform/nodes` |
+| Set a node's roles | `PATCH /v1/platform/nodes/{node}` ([Roles](#roles)) |
 | List, revoke tokens | `GET /v1/platform/joinTokens`, `DELETE /v1/platform/joinTokens/{id}` |
 | Renewal token for a node whose certificate expired | `POST /v1/platform/nodes/{node}:renewalToken` ([below](#a-node-whose-certificate-has-expired)) |
 | Allow nodes without a TPM | `PUT /v1/platform/settings/tpm` with `{"required": false}` (weaker) |
+
+## Roles
+
+A node does what its roles say; its roles are set by an administrator alone, never by the node:
+
+| Role | Effect |
+|---|---|
+| `compute` | instances are placed on the node |
+| `controller` | names the machine that runs the controller (the first node) |
+| `storage`, `gateway` | can be set, but have no effect yet |
+
+**A node that joins has no role.** It shows in `torngat node list` once it has connected, and nothing is placed on it
+until you give it `compute`:
+
+```sh
+torngat node set-roles n2 compute
+torngat node set-roles n2 controller,compute   # replaces the roles it had
+torngat node set-roles n2 none                 # no role
+```
+
+`set-roles` is `PATCH /v1/platform/nodes/{node}` with `{"etag": ..., "spec": {"roles": ["compute"]}}` (the same
+update as for other objects: send back the whole spec and its etag). An unknown role name is refused, and the other
+fields of the node's spec (`profile`, `unschedulable`) cannot be changed with this call.
+
+Taking `compute` away places nothing new on the node; the instances already running there keep running (they are not
+moved or stopped), and a pending instance stays pending if no other node has `compute`.
 
 ## Instances on a node
 

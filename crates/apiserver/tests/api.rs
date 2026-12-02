@@ -676,6 +676,53 @@ async fn storage_needs_authentication() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_an_admin_sets_roles_and_unknown_roles_are_refused() {
+    let e = env().await;
+    add_node(&e.store, "n1").await;
+    let uri = "/v1/platform/nodes/n1";
+    let (_, cur) = call(&e.app, "GET", uri, None, true).await;
+    let body = |roles: Value| json!({"etag": cur["metadata"]["etag"], "spec": {"roles": roles}});
+
+    // Not without the admin token.
+    let (s, _) = call(&e.app, "PATCH", uri, Some(body(json!([]))), false).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    // An unknown role name is refused, and the node is as it was.
+    for roles in [json!(["worker"]), json!(["Compute"]), json!("compute")] {
+        let (s, v) = call(&e.app, "PATCH", uri, Some(body(roles.clone())), true).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{roles}: {v}");
+    }
+    // Only roles change here.
+    let other =
+        json!({"etag": cur["metadata"]["etag"], "spec": {"roles": [], "unschedulable": true}});
+    let (s, _) = call(&e.app, "PATCH", uri, Some(other), true).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (_, v) = call(&e.app, "GET", uri, None, true).await;
+    assert_eq!(v["spec"]["roles"], json!(["compute"]));
+
+    // A stale etag is refused; the right one changes the roles, also to none.
+    let (s, v) = call(&e.app, "PATCH", uri, Some(body(json!(["storage"]))), true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["spec"]["roles"], json!(["storage"]));
+    let (s, _) = call(&e.app, "PATCH", uri, Some(body(json!([]))), true).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let (_, cur) = call(&e.app, "GET", uri, None, true).await;
+    let none = json!({"etag": cur["metadata"]["etag"], "spec": {"roles": []}});
+    let (s, v) = call(&e.app, "PATCH", uri, Some(none), true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["spec"]["roles"], json!([]));
+    let (s, _) = call(
+        &e.app,
+        "PATCH",
+        "/v1/platform/nodes/nope",
+        Some(body(json!([]))),
+        true,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    e.store.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn storage_pools() {
     let e = storage_env().await;
     let post = async |id: &str, spec: Value| {

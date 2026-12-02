@@ -38,7 +38,7 @@ pub use images::images_once;
 pub use join::{JoinService, expire_join_tokens_once, serve_join};
 pub use ops::complete_operations_once;
 pub use scheduler::schedule_once;
-pub use service::ControlService;
+pub use service::{ControlService, create_first_node};
 pub use tls::CertSlot;
 pub use volume_keys::destroy_volume_keys_once;
 

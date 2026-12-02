@@ -115,6 +115,30 @@ async fn cli_against_the_api() {
     assert_eq!(o.code, 1);
     assert!(o.stderr.starts_with("error: NOT_FOUND"), "{}", o.stderr);
 
+    // Roles: replaced as given (duplicates once), `none` removes them, unknown names are refused.
+    for (arg, want) in [
+        (
+            "controller,compute,compute",
+            json!(["controller", "compute"]),
+        ),
+        ("storage", json!(["storage"])),
+        ("none", json!([])),
+    ] {
+        e.ok(&["node", "set-roles", "n1", arg]).await;
+        let o = e.ok(&["node", "get", "n1"]).await;
+        assert_eq!(o.json()["spec"]["roles"], want, "{arg}");
+    }
+    let o = e.ok(&["node", "list"]).await;
+    assert!(o.stdout.contains("ROLES"), "{}", o.stdout);
+    for bad in ["worker", "compute,", "Compute", ""] {
+        let o = e.run(&["node", "set-roles", "n1", bad]).await;
+        assert_ne!(o.code, 0, "{bad:?}");
+    }
+    let o = e.run(&["node", "set-roles", "nope", "compute"]).await;
+    assert!(o.stderr.starts_with("error: NOT_FOUND"), "{}", o.stderr);
+    let o = e.ok(&["node", "get", "n1"]).await;
+    assert_eq!(o.json()["spec"]["roles"], json!([]));
+
     // Pools and volume types.
     e.ok(&[
         "pool", "create", "n1-data", "--node", "n1", "--driver", "lvm", "--source", "data",

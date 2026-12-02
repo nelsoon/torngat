@@ -385,6 +385,20 @@ async fn run(args: RunArgs) -> Res<()> {
             }),
         });
     }
+    // A node that registers has no role: each gets `compute` through the API once it exists.
+    if let Some(api) = api.clone() {
+        let (names, stats) = (
+            fleet.iter().map(|f| f.name.clone()).collect::<Vec<_>>(),
+            stats.clone(),
+        );
+        tokio::spawn(async move {
+            for name in names {
+                if let Err(e) = api.give_compute(&name, Duration::from_secs(120)).await {
+                    stats.fail(format!("{name}: compute role: {e}"));
+                }
+            }
+        });
+    }
     let n = fleet.len().max(1) as u32;
     let step = Duration::from_secs(args.ramp_secs) / n;
     let started = Instant::now();

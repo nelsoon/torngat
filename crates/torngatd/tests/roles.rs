@@ -1,0 +1,132 @@
+//! The roles of the first node: `torngatd init` records them, the agent's registration keeps them.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::net::{TcpListener, TcpStream};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+mod common;
+
+/// `torngatd init` on `data` with `extra` arguments: its output.
+fn init(data: &Path, extra: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_torngatd"))
+        .args([
+            "init",
+            "--name",
+            "n1",
+            "--tpm",
+            "optional",
+            "--tpm-device",
+            "none",
+        ])
+        .arg("--allow-unsealed-root")
+        .args(extra)
+        .arg("--data")
+        .arg(data)
+        .output()
+        .unwrap()
+}
+
+struct Running {
+    child: Child,
+    api: String,
+    ca_pem: Vec<u8>,
+    token: String,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn run(data: &Path) -> Running {
+    let free = || {
+        TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .to_string()
+    };
+    let (api, control, join, api_tls) = (free(), free(), free(), free());
+    let child = Command::new(env!("CARGO_BIN_EXE_torngatd"))
+        .args(["run", "--api", &api, "--control", &control, "--join", &join])
+        .args(["--api-tls", &api_tls])
+        .arg("--data")
+        .arg(data)
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let r = Running {
+        child,
+        api,
+        ca_pem: std::fs::read(data.join("identity/ca.pem")).unwrap(),
+        token: std::fs::read_to_string(data.join("admin-token")).unwrap(),
+    };
+    let end = Instant::now() + Duration::from_secs(30);
+    while TcpStream::connect(&r.api).is_err() {
+        assert!(Instant::now() < end, "the API never came up");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    r
+}
+
+impl Running {
+    /// The first node, once its agent registered (so that the registration has been through).
+    fn node(&self) -> serde_json::Value {
+        let end = Instant::now() + Duration::from_secs(30);
+        loop {
+            let request = format!(
+                "GET /v1/platform/nodes/n1 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\
+                 Authorization: Bearer {}\r\n\r\n",
+                self.token
+            );
+            let b = common::exchange(&self.api, &self.ca_pem, request.as_bytes());
+            let head = b.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&b[head + 4..])
+                && v["status"]["phase"] == "active"
+            {
+                return v;
+            }
+            assert!(Instant::now() < end, "n1 never registered");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+fn roles_of(node: &serde_json::Value) -> Vec<String> {
+    let mut r: Vec<String> = node["spec"]["roles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r.as_str().unwrap().to_owned())
+        .collect();
+    r.sort();
+    r
+}
+
+#[test]
+fn init_gives_the_first_node_its_roles() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // By default the controller's own machine is a controller and a compute node.
+    let a = dir.path().join("a");
+    let o = init(&a, &[]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(roles_of(&run(&a).node()), ["compute", "controller"]);
+
+    // As chosen.
+    let b = dir.path().join("b");
+    let o = init(&b, &["--roles", "controller"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(roles_of(&run(&b).node()), ["controller"]);
+
+    // An unknown role is refused before anything is made.
+    let c = dir.path().join("c");
+    let o = init(&c, &["--roles", "controller,worker"]);
+    assert!(!o.status.success());
+    assert!(!c.exists());
+}

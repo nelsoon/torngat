@@ -109,6 +109,11 @@ enum Cmd {
         /// stolen disk gives everything on it away (see `torngat-seal-root`).
         #[arg(long)]
         allow_unsealed_root: bool,
+        /// Roles of this node, comma-separated: `controller`, `compute`, `storage`, `gateway`.
+        /// Without `compute` no instance runs on this machine. An administrator changes them
+        /// later with `torngat node set-roles`.
+        #[arg(long, value_enum, value_delimiter = ',', default_values_t = [NodeRole::Controller, NodeRole::Compute])]
+        roles: Vec<NodeRole>,
     },
     /// Enroll this node into an existing cluster.
     Join {
@@ -235,6 +240,26 @@ enum Cmd {
 }
 
 type Res<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+/// `init --roles`: the roles of the cluster's first node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum NodeRole {
+    Controller,
+    Compute,
+    Storage,
+    Gateway,
+}
+
+impl From<NodeRole> for torngat_api::node::Role {
+    fn from(r: NodeRole) -> Self {
+        match r {
+            NodeRole::Controller => Self::Controller,
+            NodeRole::Compute => Self::Compute,
+            NodeRole::Storage => Self::Storage,
+            NodeRole::Gateway => Self::Gateway,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 enum TpmRequirement {
@@ -498,6 +523,7 @@ async fn init(
     tpm: TpmRequirement,
     tpm_device: String,
     tpm_ca: Vec<PathBuf>,
+    roles: Vec<NodeRole>,
 ) -> Res<()> {
     let name = node_name(&name)?;
     fresh_controller(&data)?;
@@ -528,6 +554,13 @@ async fn init(
             )
             .await?;
         torngat_controller::identity::enroll(&store, &name, &my_identity).await?;
+        // Server-side, so that the agent's registration only finds it and keeps its roles.
+        torngat_controller::create_first_node(
+            &store,
+            &name,
+            roles.iter().copied().map(Into::into).collect(),
+        )
+        .await?;
         let token = JoinToken::generate()?;
         let rec = token.record(
             None,
@@ -561,6 +594,14 @@ async fn init(
     println!("Cluster created; this node is {name}.");
     println!("  CA:          {}", ca.hash());
     println!("  Node key:    {key_cfg}");
+    println!(
+        "  Roles:       {}",
+        roles
+            .iter()
+            .filter_map(|r| clap::ValueEnum::to_possible_value(r).map(|v| v.get_name().to_owned()))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
     println!(
         "  TPM policy:  {}",
         if required {
@@ -1211,9 +1252,10 @@ async fn main_async() -> Res<()> {
             tpm_device,
             tpm_ca,
             allow_unsealed_root,
+            roles,
         } => {
             check_root_sealed(allow_unsealed_root)?;
-            init(data, name, tpm, tpm_device, tpm_ca).await
+            init(data, name, tpm, tpm_device, tpm_ca, roles).await
         }
         Cmd::NewRecoveryCode { data } => new_recovery_code(data).await,
         Cmd::Restore {

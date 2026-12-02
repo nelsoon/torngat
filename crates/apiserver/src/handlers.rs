@@ -15,6 +15,7 @@ use torngat_api::{Etag, Name, Object, ObjectMeta, Scope};
 use torngat_store::{Key, Precondition, Prefix, StoreError, Versioned};
 use uuid::Uuid;
 
+use crate::crud::{Kind, Update};
 use crate::{ApiError, AppState};
 
 const DEFAULT_PAGE: usize = 100;
@@ -491,6 +492,39 @@ pub async fn get_operation(
 
 pub(crate) fn node_key(n: &Name) -> Result<Key, ApiError> {
     store_key("platform", &["nodes", n.as_str()])
+}
+
+const NODES: Kind = Kind {
+    keyspace: "platform",
+    segment: "nodes",
+    path: "nodes",
+};
+
+/// Changes a node's roles, the only part of its spec that an administrator sets here. A node's
+/// roles come from this call alone, never from what the node reports.
+pub async fn update_node(
+    State(st): State<AppState>,
+    Path(node): Path<String>,
+    b: Result<Json<Update<NodeSpec>>, JsonRejection>,
+) -> Result<Json<Node>, ApiError> {
+    let n = name("node", &node)?;
+    let check = async |old: Node, new: NodeSpec| {
+        if old.status.phase == NodePhase::Decommissioned {
+            return Err(ApiError::FailedPrecondition(format!(
+                "node {} is being removed",
+                old.metadata.name
+            )));
+        }
+        if (&old.spec.profile, old.spec.unschedulable) != (&new.profile, new.unschedulable) {
+            return Err(ApiError::InvalidArgument(
+                "only the roles of a node can change".into(),
+            ));
+        }
+        Ok(())
+    };
+    NODES
+        .update(&st, &Scope::Platform, &n, body(b)?, check)
+        .await
 }
 
 pub async fn get_node(

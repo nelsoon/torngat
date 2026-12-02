@@ -172,6 +172,33 @@ impl Api {
         }
     }
 
+    /// Gives node `name` the role `compute`, once it exists (a node that joined has no role): the
+    /// controller places nothing on a node before. Waits up to `wait` for the node to register.
+    pub async fn give_compute(&self, name: &str, wait: Duration) -> Result<(), ApiError> {
+        let path = format!("/v1/platform/nodes/{name}");
+        let deadline = Instant::now() + wait;
+        let node: serde_json::Value = loop {
+            match self.call("get_node", Method::GET, &path, None).await {
+                Ok(b) => break serde_json::from_slice(&b).map_err(local)?,
+                Err(e) if e.0 == 404 && Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        let mut spec = node["spec"].clone();
+        spec["roles"] = serde_json::json!(["compute"]);
+        let body = serde_json::json!({"etag": node["metadata"]["etag"], "spec": spec});
+        self.call(
+            "set_roles",
+            Method::PATCH,
+            &path,
+            Some(body.to_string().into_bytes()),
+        )
+        .await
+        .map(drop)
+    }
+
     /// Every instance of `project` (`org/project`): its node and generation, read page by page
     /// (not one view: the checks allow for that).
     pub async fn instances(&self, project: &str) -> Result<ApiView, ApiError> {

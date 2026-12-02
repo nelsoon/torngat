@@ -143,6 +143,34 @@ enum NodeCmd {
         #[arg(long)]
         ttl_seconds: Option<u64>,
     },
+    /// Set the roles of a node (controller, compute, storage, gateway), replacing its roles: a
+    /// node that joined has none and gets no instance until it has `compute`. `none` removes all
+    /// roles. Removing `compute` stops new placements; what runs there keeps running
+    SetRoles {
+        #[arg(value_parser = parse_name)]
+        name: Name,
+        /// Comma-separated role names, or `none`
+        #[arg(value_parser = parse_roles)]
+        roles: Roles,
+    },
+}
+
+/// The roles of `node set-roles`, checked against the names the API knows.
+#[derive(Clone, Debug)]
+struct Roles(Vec<torngat_api::node::Role>);
+
+fn parse_roles(s: &str) -> Result<Roles, String> {
+    if s == "none" {
+        return Ok(Roles(Vec::new()));
+    }
+    s.split(',')
+        .map(|r| {
+            serde_json::from_value(json!(r)).map_err(|_| {
+                format!("unknown role {r:?}: controller, compute, storage, gateway, or none")
+            })
+        })
+        .collect::<Result<_, _>>()
+        .map(Roles)
 }
 
 #[derive(Subcommand, Debug)]
@@ -885,6 +913,11 @@ async fn run(cli: &Cli) -> Result<(), String> {
             out,
             ttl_seconds,
         }) => renewal_token(c, name, out, *ttl_seconds).await,
+        Command::Node(NodeCmd::SetRoles { name, roles }) => {
+            let path = NODE.item_path(project, name)?;
+            let roles: std::collections::BTreeSet<_> = roles.0.iter().collect();
+            patch_spec(c, &path, |spec| spec["roles"] = json!(roles)).await
+        }
         Command::Pool(PoolCmd::Crud(k)) => crud(c, &POOL, cli, k).await,
         Command::Pool(PoolCmd::Create {
             name,
