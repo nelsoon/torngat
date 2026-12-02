@@ -83,7 +83,7 @@ fn records(items: &[(Kind, &str, u64, Reason)]) -> Records {
 }
 
 fn run(w: &WantedSet, r: &Records, inv: &[Held], rebase: bool) -> Plan {
-    plan(w, r, inv, rebase).unwrap()
+    plan(w, r, inv, &Declared::all_kinds(rebase)).unwrap()
 }
 
 #[test]
@@ -130,18 +130,36 @@ fn wanted_and_listed_as_removing_is_put_whatever_the_revisions() {
         removing(Kind::Instance, "same", 5),
         removing(Kind::Instance, "higher", 9),
     ];
-    for rebase in [false, true] {
-        let p = run(&w, &Records::new(), &inv, rebase);
-        assert_eq!(
-            p.messages,
-            vec![
-                put(Kind::Instance, "higher", 5),
-                put(Kind::Instance, "lower", 5),
-                put(Kind::Instance, "same", 5),
-            ]
-        );
-        assert!(p.faults.is_empty(), "removing is not a fault");
-    }
+    // In a rebase every difference is a Put, removing or not.
+    let p = run(&w, &Records::new(), &inv, true);
+    assert_eq!(
+        p.messages,
+        vec![
+            put(Kind::Instance, "higher", 5),
+            put(Kind::Instance, "lower", 5),
+            put(Kind::Instance, "same", 5),
+        ]
+    );
+    assert!(p.faults.is_empty());
+    // In the same epoch a removing object held above the wanted revision is a fault, not a Put
+    // the node would refuse.
+    let p = run(&w, &Records::new(), &inv, false);
+    assert_eq!(
+        p.messages,
+        vec![
+            put(Kind::Instance, "lower", 5),
+            put(Kind::Instance, "same", 5)
+        ]
+    );
+    assert_eq!(
+        p.faults,
+        vec![Fault::HigherOnNode {
+            kind: Kind::Instance,
+            id: "higher".into(),
+            held: 9,
+            wanted: 5
+        }]
+    );
 }
 
 #[test]
@@ -165,9 +183,14 @@ fn a_higher_revision_on_the_node_is_a_put_in_a_rebase_and_a_fault_otherwise() {
         vec![put(Kind::Volume, "v", 5), put(Kind::Volume, "w", 5)]
     );
     assert!(p.faults.is_empty());
-    // In a rebase the same revision still sends nothing.
+    // In a rebase the same revision is sent again too: the two histories may differ.
     let same = [held(Kind::Volume, "v", 5), held(Kind::Volume, "w", 5)];
-    assert!(run(&w, &Records::new(), &same, true).messages.is_empty());
+    assert_eq!(
+        run(&w, &Records::new(), &same, true).messages,
+        vec![put(Kind::Volume, "v", 5), put(Kind::Volume, "w", 5)]
+    );
+    // Not in the same epoch.
+    assert!(run(&w, &Records::new(), &same, false).messages.is_empty());
 }
 
 #[test]
@@ -228,12 +251,12 @@ fn a_record_for_an_object_the_node_does_not_list_is_gone_and_sends_nothing() {
     ]);
     let inv = [held(Kind::Pool, "p", 1)];
     let p = run(&WantedSet::new(), &r, &inv, false);
-    assert_eq!(p.gone, vec![key(Kind::Instance, "a")]);
+    assert_eq!(p.gone, vec![(key(Kind::Instance, "a"), 8)]);
     assert_eq!(p.messages, vec![remove(Kind::Pool, "p", 9, Reason::Moved)]);
     // A wanted object is not "gone" for a record that is still lying around.
     let w = wanted(&[(Kind::Instance, "a", 12)]);
     let p = run(&w, &r, &[], false);
-    assert_eq!(p.gone, vec![key(Kind::Pool, "p")]);
+    assert_eq!(p.gone, vec![(key(Kind::Pool, "p"), 9)]);
     assert_eq!(p.messages, vec![put(Kind::Instance, "a", 12)]);
 }
 
@@ -290,7 +313,7 @@ fn the_order_is_the_inventory_by_kind_and_id_then_what_the_node_lacks() {
 fn refused(inv: &[Held]) -> InventoryError {
     // Whatever is wanted, a bad inventory plans nothing.
     let w = wanted(&[(Kind::Instance, "a", 1)]);
-    plan(&w, &Records::new(), inv, false).unwrap_err()
+    plan(&w, &Records::new(), inv, &Declared::all_kinds(false)).unwrap_err()
 }
 
 #[test]
@@ -366,6 +389,32 @@ fn more_than_the_bound_of_one_kind_is_refused() {
 
 // ---- Outgoing ----
 
+fn begin(
+    o: &mut Outgoing,
+    epoch: &[u8],
+    items: impl IntoIterator<Item = (ObjectKey, u64)>,
+) -> Result<SyncDown, BadStart> {
+    let w: WantedSet = items
+        .into_iter()
+        .map(|(k, revision)| {
+            (
+                k,
+                Wanted {
+                    revision,
+                    json: Vec::new(),
+                },
+            )
+        })
+        .collect();
+    let stream = epoch.first().copied().map_or(1, u64::from);
+    o.begin(epoch, stream, &w, &Declared::all_kinds(false))
+}
+
+/// The next queued message, the stream not being broken.
+fn tn(o: &mut Outgoing) -> Option<SyncDown> {
+    o.take_next().unwrap()
+}
+
 fn msg(d: &SyncDown) -> &Msg {
     d.msg.as_ref().unwrap()
 }
@@ -398,8 +447,8 @@ fn remove_change(kind: Kind, id: &str, revision: u64) -> Change {
 
 #[test]
 fn numbering_starts_with_start_at_one() {
-    let mut o = Outgoing::new(8, 3);
-    let s = o.begin(&[1], [(key(Kind::Instance, "a"), 3)]).unwrap();
+    let mut o = Outgoing::new(8, 1 << 20, 3);
+    let s = begin(&mut o, &[1], [(key(Kind::Instance, "a"), 3)]).unwrap();
     assert_eq!(s.seq, 1);
     assert!(matches!(msg(&s), Msg::Start(st) if st.epoch == [1]));
     let answer = o.answer(
@@ -415,37 +464,38 @@ fn numbering_starts_with_start_at_one() {
         o.enqueue(put_change(Kind::Instance, "a", 5)),
         Enqueued::Queued
     );
-    assert_eq!(o.take_next().unwrap().seq, 5);
+    assert_eq!(tn(&mut o).unwrap().seq, 5);
     assert_eq!(o.seq(), 5);
-    assert!(o.take_next().is_none());
+    assert!(tn(&mut o).is_none());
     // A new stream starts again, and drops the queue.
     o.enqueue(put_change(Kind::Instance, "a", 6));
-    let s = o.begin(&[2], []).unwrap();
+    let s = begin(&mut o, &[2], []).unwrap();
     assert_eq!((s.seq, o.pending(), o.digest()), (1, 0, [0; 16]));
 }
 
 #[test]
 fn the_epoch_must_be_one_to_thirty_two_bytes() {
-    let mut o = Outgoing::new(8, 3);
-    assert_eq!(o.begin(&[], []).unwrap_err(), BadEpoch);
-    assert_eq!(o.begin(&[7; 33], []).unwrap_err(), BadEpoch);
-    assert!(o.begin(&[7; 32], []).is_ok());
+    let mut o = Outgoing::new(8, 1 << 20, 3);
+    assert_eq!(begin(&mut o, &[], []).unwrap_err(), BadStart::Epoch);
+    assert_eq!(begin(&mut o, &[7; 33], []).unwrap_err(), BadStart::Epoch);
+    assert!(begin(&mut o, &[7; 32], []).is_ok());
 }
 
 #[test]
 fn nothing_goes_out_before_the_answer() {
-    let mut o = Outgoing::new(8, 3);
-    o.begin(&[1], []).unwrap();
+    let mut o = Outgoing::new(8, 1 << 20, 3);
+    begin(&mut o, &[1], []).unwrap();
     o.enqueue(put_change(Kind::Instance, "a", 5));
-    assert!(o.take_next().is_none());
+    assert!(tn(&mut o).is_none());
     o.answer(vec![], 1);
-    assert!(o.take_next().is_some());
+    assert!(tn(&mut o).is_some());
 }
 
 #[test]
 fn the_digest_follows_the_messages_sent() {
-    let mut o = Outgoing::new(8, 3);
-    o.begin(
+    let mut o = Outgoing::new(8, 1 << 20, 3);
+    begin(
+        &mut o,
         &[1],
         [(key(Kind::Instance, "a"), 3), (key(Kind::Pool, "p"), 4)],
     )
@@ -469,15 +519,15 @@ fn the_digest_follows_the_messages_sent() {
         o.digest(),
         recompute(&[(Kind::Instance, "a", 3), (Kind::Pool, "p", 4)])
     );
-    o.take_next().unwrap();
+    tn(&mut o).unwrap();
     assert_eq!(
         o.digest(),
         recompute(&[(Kind::Instance, "a", 6), (Kind::Pool, "p", 4)])
     );
-    o.take_next().unwrap();
+    tn(&mut o).unwrap();
     assert_eq!(o.digest(), recompute(&[(Kind::Instance, "a", 6)]));
-    o.take_next().unwrap();
-    o.take_next().unwrap();
+    tn(&mut o).unwrap();
+    tn(&mut o).unwrap();
     assert_eq!(
         o.digest(),
         recompute(&[(Kind::Instance, "a", 6), (Kind::Volume, "v", 8)])
@@ -486,8 +536,8 @@ fn the_digest_follows_the_messages_sent() {
 
 #[test]
 fn the_queue_is_bounded_and_overflow_clears_it() {
-    let mut o = Outgoing::new(2, 3);
-    o.begin(&[1], []).unwrap();
+    let mut o = Outgoing::new(2, 1 << 20, 3);
+    begin(&mut o, &[1], []).unwrap();
     o.answer(vec![], 1);
     assert_eq!(o.enqueue(put_change(Kind::Pool, "a", 2)), Enqueued::Queued);
     assert_eq!(o.enqueue(put_change(Kind::Pool, "b", 3)), Enqueued::Queued);
@@ -497,41 +547,41 @@ fn the_queue_is_bounded_and_overflow_clears_it() {
         Enqueued::CompareAgain
     );
     assert_eq!(o.pending(), 0);
-    assert!(o.take_next().is_none());
+    assert_eq!(o.take_next().unwrap_err(), Broken);
 }
 
 #[test]
 fn heartbeats_agree_differ_or_say_not_yet() {
-    let mut o = Outgoing::new(8, 3);
+    let mut o = Outgoing::new(8, 1 << 20, 3);
     // No stream yet.
-    assert_eq!(o.check(0, &[0; 16]), Verdict::NotYet);
-    o.begin(&[1], [(key(Kind::Instance, "a"), 3)]).unwrap();
+    assert_eq!(o.check(1, 0, &[0; 16]), Verdict::NotYet);
+    begin(&mut o, &[1], [(key(Kind::Instance, "a"), 3)]).unwrap();
     let d = o.digest();
     // The comparison is not answered: no verdict, even at the same seq.
-    assert_eq!(o.check(1, &d), Verdict::NotYet);
+    assert_eq!(o.check(1, 1, &d), Verdict::NotYet);
     o.answer(vec![], 3);
     assert_eq!(o.seq(), 2);
-    assert_eq!(o.check(2, &d), Verdict::Agree);
-    assert_eq!(o.check(2, &[0; 16]), Verdict::Differ);
-    assert_eq!(o.check(2, &d[..8]), Verdict::Differ);
-    assert_eq!(o.check(2, &[]), Verdict::NotYet, "no digest sent");
+    assert_eq!(o.check(1, 2, &d), Verdict::Agree);
+    assert_eq!(o.check(1, 2, &[0; 16]), Verdict::Differ);
+    assert_eq!(o.check(1, 2, &d[..8]), Verdict::Differ);
+    assert_eq!(o.check(1, 2, &[]), Verdict::NotYet, "no digest sent");
     // The node is behind, or ahead (a heartbeat of another stream): no verdict.
     o.enqueue(put_change(Kind::Instance, "a", 5));
-    o.take_next().unwrap();
-    assert_eq!(o.check(2, &d), Verdict::NotYet);
-    assert_eq!(o.check(1, &d), Verdict::NotYet);
-    assert_eq!(o.check(4, &d), Verdict::NotYet);
+    tn(&mut o).unwrap();
+    assert_eq!(o.check(1, 2, &d), Verdict::NotYet);
+    assert_eq!(o.check(1, 1, &d), Verdict::NotYet);
+    assert_eq!(o.check(1, 4, &d), Verdict::NotYet);
     let now = o.digest();
-    assert_eq!(o.check(3, &now), Verdict::Agree);
-    assert_eq!(o.check(3, &d), Verdict::Differ);
+    assert_eq!(o.check(1, 3, &now), Verdict::Agree);
+    assert_eq!(o.check(1, 3, &d), Verdict::Differ);
 }
 
 // ---- pruning ----
 
 const GONE: Settled = Settled {
     never_held: false,
-    reported_gone: true,
-    absent_from_inventory: false,
+    reported_gone: Some(12),
+    absent_from_inventory: None,
 };
 
 #[test]
@@ -548,8 +598,8 @@ fn a_record_is_pruned_only_past_a_trusted_cursor_and_with_the_node_done() {
     );
     let nothing = Settled {
         never_held: false,
-        reported_gone: false,
-        absent_from_inventory: false,
+        reported_gone: None,
+        absent_from_inventory: None,
     };
     assert!(
         !may_prune(10, 99, true, nothing),
@@ -561,7 +611,7 @@ fn a_record_is_pruned_only_past_a_trusted_cursor_and_with_the_node_done() {
             ..nothing
         },
         Settled {
-            absent_from_inventory: true,
+            absent_from_inventory: Some(10),
             ..nothing
         },
     ] {
@@ -578,11 +628,9 @@ fn a_record_is_pruned_only_past_a_trusted_cursor_and_with_the_node_done() {
 fn the_node_accepts_what_a_plan_sends() {
     use torngat_agent::sync::{Action, SyncState};
     let mut node = SyncState::new();
-    let mut o = Outgoing::new(8, 3);
+    let mut o = Outgoing::new(8, 1 << 20, 3);
     let w = wanted(&[(Kind::Instance, "a", 5), (Kind::Pool, "p", 6)]);
-    let start = o
-        .begin(&[1], w.iter().map(|(k, v)| (k.clone(), v.revision)))
-        .unwrap();
+    let start = o.begin(&[1], 1, &w, &Declared::all_kinds(false)).unwrap();
     let p = run(&w, &Records::new(), &[], false);
     let mut all = vec![start];
     all.extend(o.answer(p.messages, 6));
@@ -592,9 +640,9 @@ fn the_node_accepts_what_a_plan_sends() {
     assert!(node.compared());
     assert_eq!(node.digest(), o.digest());
     assert_eq!(node.seq(), o.seq());
-    assert_eq!(o.check(node.seq(), &node.digest()), Verdict::Agree);
+    assert_eq!(o.check(1, node.seq(), &node.digest()), Verdict::Agree);
     o.enqueue(remove_change(Kind::Pool, "p", 7));
-    let actions = node.apply(o.take_next().unwrap()).unwrap();
+    let actions = node.apply(tn(&mut o).unwrap()).unwrap();
     assert!(matches!(actions.as_slice(), [Action::StartRemoval(Kind::Pool, id, _)] if id == "p"));
     assert_eq!(node.digest(), o.digest());
 }
@@ -637,12 +685,12 @@ fn a_record_below_the_held_revision_is_a_fault_in_the_same_epoch_and_a_remove_in
 }
 
 fn answered(limit: u32) -> Outgoing {
-    let mut o = Outgoing::new(8, limit);
-    o.begin(&[1], []).unwrap();
+    let mut o = Outgoing::new(8, 1 << 20, limit);
+    begin(&mut o, &[1], []).unwrap();
     o.answer(vec![], 1);
     for i in 0..3 {
         o.enqueue(put_change(Kind::Pool, &format!("p{i}"), 2 + i));
-        o.take_next().unwrap();
+        tn(&mut o).unwrap();
     }
     assert_eq!(o.seq(), 5);
     o
@@ -652,11 +700,11 @@ fn answered(limit: u32) -> Outgoing {
 fn a_node_that_stays_behind_is_stalled_after_the_limit() {
     let mut o = answered(3);
     let d = [0; 16];
-    assert_eq!(o.check(3, &d), Verdict::NotYet);
-    assert_eq!(o.check(3, &d), Verdict::NotYet);
-    assert_eq!(o.check(3, &d), Verdict::Stalled);
+    assert_eq!(o.check(1, 3, &d), Verdict::NotYet);
+    assert_eq!(o.check(1, 3, &d), Verdict::NotYet);
+    assert_eq!(o.check(1, 3, &d), Verdict::Stalled);
     // The count starts again afterwards.
-    assert_eq!(o.check(3, &d), Verdict::NotYet);
+    assert_eq!(o.check(1, 3, &d), Verdict::NotYet);
 }
 
 #[test]
@@ -664,31 +712,31 @@ fn a_node_that_advances_or_has_work_queued_or_is_ahead_is_never_stalled() {
     let d = [0; 16];
     let mut o = answered(3);
     for seq in [2, 3, 3, 4, 4, 3, 3, 2, 2, 4, 4] {
-        assert_eq!(o.check(seq, &d), Verdict::NotYet, "at {seq}");
+        assert_eq!(o.check(1, seq, &d), Verdict::NotYet, "at {seq}");
     }
     // Queued work: the node is behind for a good reason.
     let mut o = answered(3);
     o.enqueue(put_change(Kind::Pool, "q", 9));
     for _ in 0..10 {
-        assert_eq!(o.check(3, &d), Verdict::NotYet);
+        assert_eq!(o.check(1, 3, &d), Verdict::NotYet);
     }
     // Ahead does not count and does not reset.
     let mut o = answered(3);
-    assert_eq!(o.check(3, &d), Verdict::NotYet);
-    assert_eq!(o.check(3, &d), Verdict::NotYet);
-    assert_eq!(o.check(9, &d), Verdict::NotYet);
-    assert_eq!(o.check(3, &d), Verdict::Stalled);
+    assert_eq!(o.check(1, 3, &d), Verdict::NotYet);
+    assert_eq!(o.check(1, 3, &d), Verdict::NotYet);
+    assert_eq!(o.check(1, 9, &d), Verdict::NotYet);
+    assert_eq!(o.check(1, 3, &d), Verdict::Stalled);
     // A caught-up heartbeat resets the count.
     let mut o = answered(3);
-    assert_eq!(o.check(3, &d), Verdict::NotYet);
-    assert_eq!(o.check(3, &d), Verdict::NotYet);
+    assert_eq!(o.check(1, 3, &d), Verdict::NotYet);
+    assert_eq!(o.check(1, 3, &d), Verdict::NotYet);
     let now = o.digest();
-    assert_eq!(o.check(5, &now), Verdict::Agree);
-    assert_eq!(o.check(3, &d), Verdict::NotYet);
+    assert_eq!(o.check(1, 5, &now), Verdict::Agree);
+    assert_eq!(o.check(1, 3, &d), Verdict::NotYet);
     // Before the answer nothing is judged.
-    let mut o = Outgoing::new(8, 1);
-    o.begin(&[1], []).unwrap();
-    assert_eq!(o.check(0, &d), Verdict::NotYet);
+    let mut o = Outgoing::new(8, 1 << 20, 1);
+    begin(&mut o, &[1], []).unwrap();
+    assert_eq!(o.check(1, 0, &d), Verdict::NotYet);
 }
 
 #[test]
@@ -710,4 +758,408 @@ fn comparisons_ordered_by_the_controller_are_spaced_and_reset_on_agreement() {
     assert!(c.allow(at + s(6)), "and the wait starts from 5 s again");
     assert!(!c.allow(at + s(15)));
     assert!(c.allow(at + s(16)));
+}
+
+#[test]
+fn evidence_counts_only_for_the_record_it_was_made_for() {
+    let none = Settled {
+        never_held: false,
+        reported_gone: None,
+        absent_from_inventory: None,
+    };
+    // A report accepted below the record's revision, or an absence for another record: no.
+    assert!(!may_prune(
+        40,
+        99,
+        true,
+        Settled {
+            reported_gone: Some(39),
+            ..none
+        }
+    ));
+    assert!(may_prune(
+        40,
+        99,
+        true,
+        Settled {
+            reported_gone: Some(40),
+            ..none
+        }
+    ));
+    for absent in [20, 39, 41] {
+        assert!(!may_prune(
+            40,
+            99,
+            true,
+            Settled {
+                absent_from_inventory: Some(absent),
+                ..none
+            }
+        ));
+    }
+    assert!(may_prune(
+        40,
+        99,
+        true,
+        Settled {
+            absent_from_inventory: Some(40),
+            ..none
+        }
+    ));
+}
+
+/// Moved away at 20 and reported gone (accepted at 25), moved back at 30, deleted at 40: the old
+/// report must not prune the record of 40, whose removal the node has not done.
+#[test]
+fn an_old_report_does_not_prune_a_later_record() {
+    let old_report = Settled {
+        never_held: false,
+        reported_gone: Some(25),
+        absent_from_inventory: None,
+    };
+    assert!(may_prune(20, 99, true, old_report), "it was good for 20");
+    assert!(!may_prune(40, 99, true, old_report), "but not for 40");
+}
+
+// ---- what the node declared, and what it can take ----
+
+fn first_page(epoch: &[u8], kinds: &[i32]) -> SyncUp {
+    SyncUp {
+        api_version: "v".into(),
+        held: Vec::new(),
+        last: true,
+        epoch: epoch.to_vec(),
+        kinds: kinds.to_vec(),
+    }
+}
+
+#[test]
+fn the_rebase_and_the_kinds_come_from_the_first_page() {
+    let cur = b"cur".as_slice();
+    let k = [Kind::Instance as i32, 99];
+    for (epoch, rebase) in [
+        (b"".as_slice(), false),
+        (cur, false),
+        (b"old".as_slice(), true),
+    ] {
+        let d = Declared::from_first_page(&first_page(epoch, &k), cur);
+        assert_eq!(d.rebase, rebase, "{epoch:?}");
+        assert_eq!(d.kinds, BTreeSet::from([Kind::Instance]), "unknown dropped");
+    }
+}
+
+fn declared(kinds: &[Kind]) -> Declared {
+    Declared {
+        rebase: false,
+        kinds: kinds.iter().copied().collect(),
+    }
+}
+
+#[test]
+fn kinds_the_node_did_not_declare_are_left_out_of_the_plan_and_the_digest() {
+    let w = wanted(&[(Kind::Instance, "a", 5), (Kind::Pool, "p", 6)]);
+    let r = records(&[(Kind::Pool, "q", 7, Reason::Deleted)]);
+    let d = declared(&[Kind::Instance]);
+    let p = plan(&w, &r, &[], &d).unwrap();
+    assert_eq!(p.messages, vec![put(Kind::Instance, "a", 5)]);
+    assert_eq!(p.undeclared, 2, "an object and a record");
+    assert!(p.gone.is_empty());
+    // An entry of an undeclared kind in the inventory is not decided on; it is counted.
+    let p = plan(&w, &r, &[held(Kind::Pool, "p", 1)], &d).unwrap();
+    assert_eq!(p.unknown_kinds, 1);
+    assert_eq!(p.messages, vec![put(Kind::Instance, "a", 5)]);
+    // The digest is that of the declared kinds only, and changes of the others are ignored.
+    let mut o = Outgoing::new(8, 1 << 20, 3);
+    o.begin(b"e", 1, &w, &d).unwrap();
+    assert_eq!(o.digest(), recompute(&[(Kind::Instance, "a", 5)]));
+    o.answer(vec![], 9);
+    assert_eq!(o.enqueue(put_change(Kind::Pool, "p", 8)), Enqueued::Ignored);
+    assert_eq!(o.pending(), 0);
+}
+
+fn faults_of(w: &WantedSet, r: &Records) -> Vec<(Kind, String, Undeliverable)> {
+    plan(w, r, &[], &Declared::all_kinds(false))
+        .unwrap()
+        .faults
+        .into_iter()
+        .map(|f| match f {
+            Fault::Undeliverable { kind, id, why } => (kind, id, why),
+            other => panic!("{other:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn what_the_node_would_refuse_is_not_sent_and_not_in_the_digest() {
+    let mut w = wanted(&[
+        (Kind::Instance, "ok", 5),
+        (Kind::Instance, "max", u64::MAX),
+        (Kind::Networks, "n", 5),
+        (Kind::Pool, "", 5),
+    ]);
+    w.insert(
+        key(Kind::Volume, &"x".repeat(MAX_ID_BYTES + 1)),
+        Wanted {
+            revision: 5,
+            json: Vec::new(),
+        },
+    );
+    w.insert(
+        key(Kind::Image, "big"),
+        Wanted {
+            revision: 5,
+            json: vec![0; MAX_OBJECT_BYTES + 1],
+        },
+    );
+    let r = records(&[
+        (Kind::Instance, "noreason", 8, Reason::Unspecified),
+        (Kind::Instance, "fine", 8, Reason::Deleted),
+    ]);
+    let mut f = faults_of(&w, &r);
+    f.sort_by_key(|(k, id, _)| (*k as i32, id.clone()));
+    assert_eq!(
+        f,
+        vec![
+            (
+                Kind::Instance,
+                "max".into(),
+                Undeliverable::RevisionOutOfRange
+            ),
+            (
+                Kind::Instance,
+                "noreason".into(),
+                Undeliverable::UnspecifiedReason
+            ),
+            (Kind::Pool, "".into(), Undeliverable::EmptyId),
+            (
+                Kind::Volume,
+                "x".repeat(MAX_ID_BYTES + 1),
+                Undeliverable::IdTooLong
+            ),
+            (Kind::Image, "big".into(), Undeliverable::TooLarge),
+            (Kind::Networks, "n".into(), Undeliverable::IdForSingleObject),
+        ]
+    );
+    let p = plan(&w, &r, &[], &Declared::all_kinds(false)).unwrap();
+    assert_eq!(p.messages, vec![put(Kind::Instance, "ok", 5)]);
+    assert_eq!(p.gone, vec![(key(Kind::Instance, "fine"), 8)]);
+    let mut o = Outgoing::new(8, 1 << 20, 3);
+    o.begin(b"e", 1, &w, &Declared::all_kinds(false)).unwrap();
+    assert_eq!(o.digest(), recompute(&[(Kind::Instance, "ok", 5)]));
+    // A refused object the node holds is left alone: not even `Unknown`.
+    let inv = [
+        held(Kind::Instance, "max", 3),
+        held(Kind::Instance, "noreason", 2),
+    ];
+    let p = plan(&w, &r, &inv, &Declared::all_kinds(false)).unwrap();
+    assert_eq!(p.messages, vec![put(Kind::Instance, "ok", 5)]);
+    assert!(p.unclaimed.is_empty());
+}
+
+#[test]
+fn over_the_count_or_the_total_the_highest_keys_are_refused() {
+    let mut w = WantedSet::new();
+    for i in 0..MAX_OBJECTS_PER_KIND + 3 {
+        w.insert(
+            key(Kind::Volume, &format!("v{i:06}")),
+            Wanted {
+                revision: 1,
+                json: Vec::new(),
+            },
+        );
+    }
+    let f = faults_of(&w, &Records::new());
+    let ids: Vec<&str> = f.iter().map(|(_, id, _)| id.as_str()).collect();
+    assert_eq!(ids, ["v020000", "v020001", "v020002"]);
+    assert!(
+        f.iter()
+            .all(|(_, _, why)| *why == Undeliverable::TooManyOfKind)
+    );
+    // The total: objects of 1 MiB until the bound.
+    let mut w = WantedSet::new();
+    let fit = MAX_TOTAL_BYTES / MAX_OBJECT_BYTES;
+    for i in 0..fit + 2 {
+        w.insert(
+            key(Kind::Image, &format!("i{i:04}")),
+            Wanted {
+                revision: 1,
+                json: vec![0; MAX_OBJECT_BYTES],
+            },
+        );
+    }
+    let f = faults_of(&w, &Records::new());
+    assert_eq!(f.len(), 2);
+    assert_eq!(f[0].1, format!("i{fit:04}"));
+    assert!(
+        f.iter()
+            .all(|(_, _, why)| *why == Undeliverable::TooMuchData)
+    );
+}
+
+#[test]
+fn an_inventory_over_the_total_bound_is_refused() {
+    // 1,000 entries of unknown kinds are accepted, 1,001 are not.
+    let unknown_entries = |n: usize| -> Vec<Held> {
+        (0..n)
+            .map(|i| Held {
+                kind: 99,
+                id: i.to_string(),
+                revision: 1,
+                removing: false,
+            })
+            .collect()
+    };
+    let ok = plan(
+        &WantedSet::new(),
+        &Records::new(),
+        &unknown_entries(MAX_UNKNOWN_ENTRIES),
+        &Declared::all_kinds(false),
+    )
+    .unwrap();
+    assert_eq!(ok.unknown_kinds, MAX_UNKNOWN_ENTRIES as u64);
+    assert_eq!(
+        refused(&unknown_entries(MAX_UNKNOWN_ENTRIES + 1)),
+        InventoryError::TooMany
+    );
+    // Entries of known kinds that make up more than the sum of the bounds.
+    let too_many: Vec<Held> =
+        (0..KNOWN_KINDS.len() * MAX_OBJECTS_PER_KIND + MAX_UNKNOWN_ENTRIES + 1)
+            .map(|i| held(Kind::Volume, &i.to_string(), 1))
+            .collect();
+    assert_eq!(refused(&too_many), InventoryError::TooMany);
+}
+
+// ---- streams, trust and a broken stream ----
+
+fn compared_stream(stream: u64) -> Outgoing {
+    let mut o = Outgoing::new(4, 1 << 20, 3);
+    o.begin(b"e", stream, &WantedSet::new(), &Declared::all_kinds(false))
+        .unwrap();
+    o.answer(vec![unknown(Kind::Pool, "p")], 9);
+    o
+}
+
+#[test]
+fn a_stream_starts_with_its_number_and_never_0() {
+    let mut o = Outgoing::new(4, 1 << 20, 3);
+    let none = WantedSet::new();
+    let all = Declared::all_kinds(false);
+    assert_eq!(o.begin(b"e", 0, &none, &all).unwrap_err(), BadStart::Stream);
+    let s = o.begin(b"e", 77, &none, &all).unwrap();
+    assert!(matches!(msg(&s), Msg::Start(st) if st.stream == 77 && st.epoch == b"e"));
+    assert_eq!(o.stream(), 77);
+}
+
+#[test]
+fn a_heartbeat_of_another_stream_says_nothing_and_counts_for_nothing() {
+    let mut o = compared_stream(5);
+    // seq: Start 1, Unknown 2, Compared 3.
+    let d = o.digest();
+    for stream in [0, 4, 6] {
+        assert_eq!(o.check(stream, 3, &d), Verdict::NotYet);
+        assert_eq!(o.check(stream, 3, &[9; 16]), Verdict::NotYet);
+    }
+    assert_eq!(o.check(5, 3, &d), Verdict::Agree);
+    // And they do not count towards a stall: two of this stream, many of another, one more.
+    assert_eq!(o.check(5, 1, &d), Verdict::NotYet);
+    for _ in 0..10 {
+        assert_eq!(o.check(4, 1, &d), Verdict::NotYet);
+    }
+    assert_eq!(o.check(5, 1, &d), Verdict::NotYet);
+    assert_eq!(o.check(5, 1, &d), Verdict::Stalled);
+}
+
+#[test]
+fn the_cursor_is_trusted_only_for_this_stream_at_or_past_compared() {
+    let mut o = Outgoing::new(4, 1 << 20, 3);
+    assert!(!o.cursor_trusted(0, 0));
+    o.begin(b"e", 5, &WantedSet::new(), &Declared::all_kinds(false))
+        .unwrap();
+    assert!(!o.cursor_trusted(5, 99), "no Compared yet");
+    o.answer(vec![unknown(Kind::Pool, "p")], 9);
+    // Compared is seq 3.
+    assert!(!o.cursor_trusted(5, 2));
+    assert!(o.cursor_trusted(5, 3));
+    assert!(o.cursor_trusted(5, 8));
+    assert!(!o.cursor_trusted(4, 8), "another stream");
+    assert!(!o.cursor_trusted(0, 8));
+}
+
+#[test]
+fn an_overflow_breaks_the_stream_until_the_next_begin() {
+    let mut o = compared_stream(5);
+    for i in 0..4 {
+        assert_eq!(
+            o.enqueue(put_change(Kind::Pool, &format!("p{i}"), 10 + i)),
+            Enqueued::Queued
+        );
+    }
+    assert_eq!(
+        o.enqueue(put_change(Kind::Pool, "x", 20)),
+        Enqueued::CompareAgain
+    );
+    assert!(o.is_broken());
+    assert_eq!(o.pending(), 0);
+    assert_eq!(o.enqueue(put_change(Kind::Pool, "y", 21)), Enqueued::Broken);
+    assert_eq!(o.take_next().unwrap_err(), Broken);
+    let d = o.digest();
+    assert_eq!(o.check(5, o.seq(), &d), Verdict::NotYet);
+    assert_eq!(o.check(5, o.seq() - 1, &d), Verdict::NotYet);
+    // The next stream is whole again.
+    o.begin(b"e", 6, &WantedSet::new(), &Declared::all_kinds(false))
+        .unwrap();
+    o.answer(vec![], 1);
+    assert!(!o.is_broken());
+    assert_eq!(o.enqueue(put_change(Kind::Pool, "z", 22)), Enqueued::Queued);
+    assert!(o.take_next().unwrap().is_some());
+}
+
+#[test]
+fn the_queue_has_a_byte_bound_too() {
+    let mut o = Outgoing::new(100, 1_000, 3);
+    o.begin(b"e", 1, &WantedSet::new(), &Declared::all_kinds(false))
+        .unwrap();
+    o.answer(vec![], 1);
+    let big = |id: &str, n: usize| Change::Put {
+        kind: Kind::Pool,
+        id: id.into(),
+        revision: 2,
+        json: vec![0; n],
+    };
+    assert_eq!(o.enqueue(big("a", 600)), Enqueued::Queued);
+    assert_eq!(o.enqueue(big("b", 600)), Enqueued::CompareAgain);
+    assert!(o.is_broken());
+    // Taking messages out frees the bytes.
+    let mut o = Outgoing::new(100, 1_000, 3);
+    o.begin(b"e", 1, &WantedSet::new(), &Declared::all_kinds(false))
+        .unwrap();
+    o.answer(vec![], 1);
+    for _ in 0..5 {
+        assert_eq!(o.enqueue(big("a", 600)), Enqueued::Queued);
+        assert!(o.take_next().unwrap().is_some());
+    }
+}
+
+#[test]
+fn a_change_the_node_would_refuse_is_not_queued() {
+    let mut o = compared_stream(5);
+    assert_eq!(
+        o.enqueue(put_change(Kind::Pool, &"x".repeat(MAX_ID_BYTES + 1), 10)),
+        Enqueued::Undeliverable(Undeliverable::IdTooLong)
+    );
+    assert_eq!(
+        o.enqueue(put_change(Kind::Pool, "a", u64::MAX)),
+        Enqueued::Undeliverable(Undeliverable::RevisionOutOfRange)
+    );
+    assert_eq!(
+        o.enqueue(Change::Remove {
+            kind: Kind::Pool,
+            id: "a".into(),
+            revision: 10,
+            reason: Reason::Unspecified
+        }),
+        Enqueued::Undeliverable(Undeliverable::UnspecifiedReason)
+    );
+    assert_eq!(o.pending(), 0);
+    assert!(!o.is_broken());
 }

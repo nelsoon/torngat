@@ -4,18 +4,27 @@
 //! store's revision and epoch. The controller side is the code under test: [`plan`],
 //! [`Outgoing`] and [`may_prune`]. Per node, connections drop at random points (also before
 //! `Compared`), messages are lost or replaced by a message the node skips, removals finish long
-//! after they began, the store is restored to an older snapshot under a new epoch, and records
-//! are pruned by the rule from the node's cursor.
+//! after they began, the store is restored to an older snapshot under a new epoch, records are
+//! pruned by the rule from the node's cursor, late heartbeats of an earlier stream arrive, and a
+//! node sometimes lies in its inventory about what it is removing. One node may not declare a
+//! kind the store has objects of, and some objects have ids the node would refuse.
+//!
+//! The controller learns about the node only from what a `SyncUp` carries (its epoch, its kinds,
+//! its inventory) and what a heartbeat carries (stream, seq, cursor, digest).
 //!
 //! What is checked, after each comparison and at quiet points:
-//! - the node's wanted objects are exactly what the store wants on it;
+//! - the node's wanted objects are exactly what the store wants on it, of the kinds it declared
+//!   and that it can take;
 //! - both digests agree at equal `seq`, and a heartbeat verdict tells the truth;
 //! - a `Remove` is only ever planned or queued while a record for it exists, and the node starts
 //!   a removal only for one of those;
 //! - an object the store wants is never left in removal after a comparison;
 //! - a record is never pruned while the node holds the object, and after pruning and
 //!   reconnecting the node holds nothing a pruned record should have removed except as
-//!   unclaimed (shown by `Unknown`) or already on its way out.
+//!   unclaimed (shown by `Unknown`) or already on its way out;
+//! - the faults of a comparison are exactly the ones the model expects;
+//! - a node that lies about `removing` only affects itself, and the next honest comparison
+//!   repairs it.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::BTreeSet;
@@ -60,8 +69,9 @@ struct Store {
     epoch: u8,
     objects: BTreeMap<SKey, (u64, Vec<u8>)>,
     records: BTreeMap<SKey, RemovalRecord>,
-    /// Objects whose own report says gone (a report of the current epoch).
-    gone_reports: BTreeSet<SKey>,
+    /// The store revision at which an object's own "gone" report was accepted (a report of the
+    /// current epoch).
+    gone_reports: BTreeMap<SKey, u64>,
 }
 
 impl Store {
@@ -90,21 +100,28 @@ impl Store {
     }
 }
 
+/// What a heartbeat carried: stream, seq, cursor.
+type Heartbeat = (u64, u64, u64);
+
 /// One node and the controller's stream to it.
 struct Link {
     node: SyncState,
     out: Outgoing,
+    /// The kind this node leaves out of its declaration, though the store has objects of it.
+    omit: Option<Kind>,
     /// A stream that reached `Compared` is open.
     up: bool,
-    /// The current stream reached `Compared` in the current epoch.
-    trusted: bool,
-    compared_epoch: Option<u8>,
-    /// The cursor of the last heartbeat.
-    hb_cursor: u64,
-    /// What the last comparison found: the keys the node listed, the records it found absent, the
-    /// objects it was to hold unclaimed, and the ones it was removing without a record.
+    /// The number the next stream gets.
+    next_stream: u64,
+    /// The last heartbeat received, and the one before the current stream (a late one can still
+    /// arrive).
+    hb: Heartbeat,
+    old_hb: Option<Heartbeat>,
+    /// What the last comparison found: the keys the node listed, the records it found absent
+    /// (with their revision), the objects it was to hold unclaimed, and the ones it was removing
+    /// without a record.
     listed: BTreeSet<ObjectKey>,
-    absent: BTreeSet<ObjectKey>,
+    absent: BTreeMap<ObjectKey, u64>,
     unclaimed: BTreeSet<ObjectKey>,
     lingering: BTreeSet<ObjectKey>,
     /// Keys a `Put` was emitted for since that comparison.
@@ -117,19 +134,22 @@ struct Link {
     pending_reports: BTreeSet<ObjectKey>,
     /// Records pruned since the last comparison.
     pruned: Vec<ObjectKey>,
+    /// The last comparison was made from a lying inventory.
+    lied: bool,
 }
 
 impl Link {
-    fn new() -> Self {
+    fn new(omit: Option<Kind>) -> Self {
         Self {
             node: SyncState::new(),
-            out: Outgoing::new(6, 3),
+            out: Outgoing::new(6, 500, 3),
+            omit,
             up: false,
-            trusted: false,
-            compared_epoch: None,
-            hb_cursor: 0,
+            next_stream: 1,
+            hb: (0, 0, 0),
+            old_hb: None,
             listed: BTreeSet::new(),
-            absent: BTreeSet::new(),
+            absent: BTreeMap::new(),
             unclaimed: BTreeSet::new(),
             lingering: BTreeSet::new(),
             put_since: BTreeSet::new(),
@@ -137,6 +157,7 @@ impl Link {
             planned_removes: BTreeSet::new(),
             pending_reports: BTreeSet::new(),
             pruned: Vec::new(),
+            lied: false,
         }
     }
 
@@ -155,6 +176,22 @@ impl Link {
             .map(|(k, id, _)| (k, id.to_owned()))
             .collect()
     }
+
+    /// The kinds the node puts in its `SyncUp`: what it handles, less `omit`, and one this
+    /// controller does not know.
+    fn declared_kinds(&self) -> Vec<i32> {
+        SyncState::handled_kinds()
+            .iter()
+            .filter(|k| Some(**k) != self.omit)
+            .map(|k| *k as i32)
+            .chain([FUTURE_KIND])
+            .collect()
+    }
+}
+
+/// An id the node would refuse.
+fn too_long(id: &str) -> bool {
+    id.len() > MAX_ID_BYTES
 }
 
 struct Sim {
@@ -162,7 +199,7 @@ struct Sim {
     store: Store,
     links: Vec<Link>,
     snapshot: Option<Store>,
-    /// Faults (drops, lost and replaced messages) are off while settling.
+    /// Faults (drops, lost and replaced messages, lies, late heartbeats) are off while settling.
     faults: bool,
     /// A connection was opened since the flag was last cleared.
     connected: bool,
@@ -170,6 +207,7 @@ struct Sim {
 
 impl Sim {
     fn new(seed: u64) -> Self {
+        let omit = seed.is_multiple_of(2).then_some(Kind::Pool);
         Self {
             rng: Rng(seed),
             store: Store {
@@ -177,9 +215,9 @@ impl Sim {
                 epoch: 1,
                 objects: BTreeMap::new(),
                 records: BTreeMap::new(),
-                gone_reports: BTreeSet::new(),
+                gone_reports: BTreeMap::new(),
             },
-            links: (0..NODES).map(|_| Link::new()).collect(),
+            links: vec![Link::new(None), Link::new(omit)],
             snapshot: None,
             faults: true,
             connected: false,
@@ -193,6 +231,29 @@ impl Sim {
 
     fn fault(&mut self, one_in: usize) -> bool {
         self.faults && self.rng.below(one_in) == 0
+    }
+
+    /// Does the node get objects of this kind.
+    fn declares(&self, n: usize, kind: Kind) -> bool {
+        Some(kind) != self.links[n].omit
+    }
+
+    /// What the store wants on node `n` that the node declared and can take.
+    fn eff_wanted(&self, n: usize) -> BTreeMap<ObjectKey, Wanted<Vec<u8>>> {
+        let mut w = self.store.wanted_for(n);
+        w.retain(|k, _| self.declares(n, k.0) && !too_long(&k.1));
+        w
+    }
+
+    /// The objects and records of node `n` the model expects a fault for.
+    fn expected_faults(&self, n: usize) -> BTreeSet<ObjectKey> {
+        self.store
+            .objects
+            .keys()
+            .chain(self.store.records.keys())
+            .filter(|(m, (kind, id))| *m == n && self.declares(n, *kind) && too_long(id))
+            .map(|(_, k)| k.clone())
+            .collect()
     }
 
     /// Delivers one message to the node and checks what must hold after any delivery.
@@ -217,13 +278,16 @@ impl Sim {
     fn connect(&mut self, n: usize) {
         self.connected = true;
         let store = self.store.clone();
+        let lie = self.fault(8);
+        let drop_at = self.fault(3).then(|| self.rng.below(12));
+        let extra_kind = self.fault(4);
         let l = &mut self.links[n];
         l.up = false;
-        l.trusted = false;
+        l.old_hb = Some(l.hb);
         l.node.begin_stream();
+        // The first page of the node's `SyncUp`: all the controller learns about the node.
         let mut inventory: Vec<Held> = l.node.inventory_pages().concat();
-        let expect_unknown_kinds = u64::from(self.faults && self.rng.below(4) == 0);
-        if expect_unknown_kinds == 1 {
+        if extra_kind {
             inventory.push(Held {
                 kind: FUTURE_KIND,
                 id: "future".into(),
@@ -231,12 +295,44 @@ impl Sim {
                 removing: false,
             });
         }
+        let epoch_bytes = [store.epoch];
+        let first = SyncUp {
+            api_version: "v1alpha1".into(),
+            held: inventory.clone(),
+            last: true,
+            epoch: l.node.epoch().to_vec(),
+            kinds: l.declared_kinds(),
+        };
+        let honest_inventory = inventory.clone();
+        let mut lied = false;
+        if lie && !inventory.is_empty() {
+            let i = self.rng.below(inventory.len());
+            inventory[i].removing = !inventory[i].removing;
+            lied = true;
+        }
+        let declared = Declared::from_first_page(&first, &epoch_bytes);
         let wanted = store.wanted_for(n);
         let records = store.records_for(n);
-        let rebase = l.compared_epoch.is_some_and(|e| e != store.epoch);
-        let p = plan(&wanted, &records, &inventory, rebase).expect("the node's inventory is good");
-        assert!(p.faults.is_empty(), "fault: {:?}", p.faults);
-        assert_eq!(p.unknown_kinds, expect_unknown_kinds);
+        let p =
+            plan(&wanted, &records, &inventory, &declared).expect("the node's inventory is good");
+        // The faults are the ones the model expects, and nothing else.
+        let faulted: BTreeSet<ObjectKey> = p
+            .faults
+            .iter()
+            .map(|f| match f {
+                Fault::Undeliverable {
+                    kind,
+                    id,
+                    why: Undeliverable::IdTooLong,
+                } => (*kind, id.clone()),
+                other => panic!("an unexpected fault: {other:?}"),
+            })
+            .collect();
+        assert_eq!(faulted, self.expected_faults(n), "node {n}: faults");
+        assert_eq!(
+            p.unknown_kinds,
+            u64::from(extra_kind) + self.unknown_listed(n, &inventory)
+        );
         for m in &p.messages {
             if let Msg::Remove(r) = m {
                 let k = (known_kind(r.kind).unwrap(), r.id.clone());
@@ -244,15 +340,15 @@ impl Sim {
                     .get(&k)
                     .unwrap_or_else(|| panic!("Remove for {k:?} planned with no record"));
                 assert_eq!((rec.revision, rec.reason as i32), (r.revision, r.reason));
-                l.planned_removes.insert(k);
+                self.links[n].planned_removes.insert(k);
             }
         }
+        let l = &mut self.links[n];
+        let stream = l.next_stream;
+        l.next_stream += 1;
         let start = l
             .out
-            .begin(
-                &[store.epoch],
-                wanted.iter().map(|(k, w)| (k.clone(), w.revision)),
-            )
+            .begin(&epoch_bytes, stream, &wanted, &declared)
             .unwrap();
         let mut bodies = p.messages.clone();
         for i in (1..bodies.len()).rev() {
@@ -264,22 +360,22 @@ impl Sim {
         let last = msgs.len() - 1;
         for (i, m) in msgs.into_iter().enumerate() {
             // The connection drops before this message, possibly before `Compared`.
-            if i > 0 && self.fault(16) {
+            if i > 0 && drop_at == Some(i) {
                 return;
             }
             if let Err(e) = self.deliver(n, m) {
                 panic!("the answer to an inventory is refused: {e:?} (message {i} of {last})");
             }
         }
+        let eff = self.eff_wanted(n);
         let l = &mut self.links[n];
         l.up = true;
-        l.trusted = true;
-        l.compared_epoch = Some(store.epoch);
-        l.listed = inventory
+        l.lied = lied;
+        l.listed = honest_inventory
             .iter()
             .filter_map(|h| known_kind(h.kind).map(|k| (k, h.id.clone())))
             .collect();
-        l.lingering = inventory
+        l.lingering = honest_inventory
             .iter()
             .filter(|h| h.removing)
             .filter_map(|h| known_kind(h.kind).map(|k| (k, h.id.clone())))
@@ -287,11 +383,16 @@ impl Sim {
             .collect();
         l.absent = p.gone.iter().cloned().collect();
         l.unclaimed = p.unclaimed.iter().cloned().collect();
-        l.put_since.clear();
-        l.sent_wanted = wanted
+        // What the comparison itself sent counts as sent.
+        l.put_since = p
+            .messages
             .iter()
-            .map(|(k, w)| (k.clone(), w.revision))
+            .filter_map(|m| match m {
+                Msg::Put(p) => Some((known_kind(p.kind)?, p.id.clone())),
+                _ => None,
+            })
             .collect();
+        l.sent_wanted = eff.iter().map(|(k, w)| (k.clone(), w.revision)).collect();
         // Everything pruned is gone from the node or on its way out, or shown as unknown.
         for k in std::mem::take(&mut l.pruned) {
             if wanted.contains_key(&k) {
@@ -304,15 +405,28 @@ impl Sim {
                 );
             }
         }
-        self.check_compared(n, true);
+        // A lying node is only checked for not breaking anything else; the next honest
+        // comparison repairs it.
+        if !lied {
+            self.check_compared(n, true);
+        }
+    }
+
+    /// Inventory entries the controller counts as unknown: kinds it does not know (but not the
+    /// extra one, counted by the caller) or that the node did not declare.
+    fn unknown_listed(&self, n: usize, inventory: &[Held]) -> u64 {
+        inventory
+            .iter()
+            .filter(|h| h.kind != FUTURE_KIND)
+            .filter(|h| known_kind(h.kind).is_none_or(|k| !self.declares(n, k)))
+            .count() as u64
     }
 
     /// The node and the store agree on what is wanted, and the digests agree.
     fn check_compared(&self, n: usize, just_compared: bool) {
         let l = &self.links[n];
         let store_wanted: BTreeMap<ObjectKey, (u64, Vec<u8>)> = self
-            .store
-            .wanted_for(n)
+            .eff_wanted(n)
             .into_iter()
             .map(|(k, w)| (k, (w.revision, w.json)))
             .collect();
@@ -355,22 +469,11 @@ impl Sim {
         }
     }
 
-    fn fresh(&self, n: usize, k: &ObjectKey) -> bool {
-        self.links[n].node.get(k.0, &k.1).is_none_or(|o| {
-            let floor = match o.standing {
-                Standing::Removing { revision, .. } => revision.max(o.revision),
-                _ => o.revision,
-            };
-            floor <= self.store.rev
-        })
-    }
-
     /// Queues a change for node `n` if its stream is up; a comparison covers it otherwise.
     fn emit(&mut self, n: usize, change: Change) {
         match &change {
             Change::Put { kind, id, .. } => {
                 let k = (*kind, id.clone());
-                self.store.gone_reports.remove(&(n, k.clone()));
                 self.links[n].pending_reports.remove(&k);
                 self.links[n].put_since.insert(k);
             }
@@ -386,8 +489,20 @@ impl Sim {
                 self.links[n].planned_removes.insert(k);
             }
         }
-        if self.links[n].up && self.links[n].out.enqueue(change) == Enqueued::CompareAgain {
-            self.connect(n);
+        if !self.links[n].up {
+            return;
+        }
+        let (kind, id) = match &change {
+            Change::Put { kind, id, .. } | Change::Remove { kind, id, .. } => (*kind, id.clone()),
+        };
+        match self.links[n].out.enqueue(change) {
+            Enqueued::Queued => assert!(self.declares(n, kind) && !too_long(&id)),
+            Enqueued::Ignored => assert!(!self.declares(n, kind)),
+            Enqueued::Undeliverable(why) => {
+                assert!(self.declares(n, kind));
+                assert_eq!((why, too_long(&id)), (Undeliverable::IdTooLong, true));
+            }
+            Enqueued::CompareAgain | Enqueued::Broken => self.connect(n),
         }
     }
 
@@ -396,6 +511,8 @@ impl Sim {
         let kind = KINDS[self.rng.below(KINDS.len())];
         let id = if is_single_object(kind) {
             String::new()
+        } else if self.rng.below(12) == 0 {
+            format!("{}{}", "x".repeat(MAX_ID_BYTES), self.rng.below(2))
         } else {
             format!("o{}", self.rng.below(8))
         };
@@ -408,10 +525,7 @@ impl Sim {
 
     fn create(&mut self, n: usize, k: ObjectKey) -> bool {
         let sk = (n, k.clone());
-        if self.store.objects.contains_key(&sk)
-            || self.store.records.contains_key(&sk)
-            || !self.fresh(n, &k)
-        {
+        if self.store.objects.contains_key(&sk) || self.store.records.contains_key(&sk) {
             return false;
         }
         self.store.rev += 1;
@@ -450,6 +564,7 @@ impl Sim {
     }
 
     fn step(&mut self) {
+        let n = self.rng.below(NODES);
         match self.rng.below(100) {
             0..=19 => {
                 let (n, k) = self.random_key();
@@ -457,7 +572,7 @@ impl Sim {
             }
             20..=34 => {
                 let keys: Vec<SKey> = self.store.objects.keys().cloned().collect();
-                if let Some(sk) = self.pick(keys).filter(|(n, k)| self.fresh(*n, k)) {
+                if let Some(sk) = self.pick(keys) {
                     self.store.rev += 1;
                     let json = self.bytes();
                     self.store
@@ -476,7 +591,7 @@ impl Sim {
             }
             35..=44 => {
                 let keys: Vec<SKey> = self.store.objects.keys().cloned().collect();
-                if let Some(sk) = self.pick(keys).filter(|(n, k)| self.fresh(*n, k)) {
+                if let Some(sk) = self.pick(keys) {
                     let reason = [Reason::Deleted, Reason::Operator][self.rng.below(2)];
                     self.delete(sk, reason);
                 }
@@ -484,13 +599,12 @@ impl Sim {
             // Moved away: a record on one node, the object on the other.
             45..=49 => {
                 let keys: Vec<SKey> = self.store.objects.keys().cloned().collect();
-                if let Some(sk) = self.pick(keys).filter(|(n, k)| self.fresh(*n, k)) {
+                if let Some(sk) = self.pick(keys) {
                     let to = 1 - sk.0;
                     let k = sk.1.clone();
                     let target = (to, k.clone());
                     if !self.store.objects.contains_key(&target)
                         && !self.store.records.contains_key(&target)
-                        && self.fresh(to, &k)
                     {
                         self.delete(sk, Reason::Moved);
                         self.create(to, k);
@@ -502,19 +616,17 @@ impl Sim {
                 let marked: Vec<SKey> = (0..NODES)
                     .flat_map(|n| self.links[n].marked().into_iter().map(move |k| (n, k)))
                     .collect();
-                if let Some((n, k)) = self.pick(marked).filter(|(n, k)| self.fresh(*n, k)) {
+                if let Some((n, k)) = self.pick(marked) {
                     self.store.records.remove(&(n, k.clone()));
                     self.create(n, k);
                 }
             }
             55..=69 => {
-                let n = self.rng.below(NODES);
                 let count = 1 + self.rng.below(4);
                 self.pump(n, count);
             }
             // A removal finishes on the node, long after it began.
             70..=76 => {
-                let n = self.rng.below(NODES);
                 let marked = self.links[n].marked();
                 if let Some(k) = self.pick(marked) {
                     assert!(self.links[n].node.removed(k.0, &k.1));
@@ -523,30 +635,16 @@ impl Sim {
                     assert_eq!(l.node.digest(), l.node.recompute_digest());
                 }
             }
-            77..=81 => {
-                let n = self.rng.below(NODES);
-                self.flush_reports(n);
-            }
-            82..=88 => {
-                let n = self.rng.below(NODES);
-                self.heartbeat(n);
-            }
-            89..=93 => {
-                let n = self.rng.below(NODES);
-                self.prune(n);
-            }
+            77..=81 => self.flush_reports(n),
+            82..=88 => self.heartbeat(n),
+            89..=93 => self.prune(n),
             94 => self.snapshot = Some(self.store.clone()),
             95 => self.restore(),
             96..=97 => {
                 // The connection drops.
-                let n = self.rng.below(NODES);
                 self.links[n].up = false;
-                self.links[n].trusted = false;
             }
-            _ => {
-                let n = self.rng.below(NODES);
-                self.connect(n);
-            }
+            _ => self.connect(n),
         }
         for n in 0..NODES {
             if !self.links[n].up && self.rng.below(8) == 0 {
@@ -562,7 +660,12 @@ impl Sim {
             if !self.links[n].up {
                 return;
             }
-            let Some(mut d) = self.links[n].out.take_next() else {
+            let Ok(next) = self.links[n].out.take_next() else {
+                // The stream is broken: end it, the node compares again.
+                self.connect(n);
+                return;
+            };
+            let Some(mut d) = next else {
                 return;
             };
             match d.msg.as_ref().unwrap() {
@@ -608,17 +711,29 @@ impl Sim {
         // A report says what the node holds now: nothing, or it is not a report of "gone".
         for k in std::mem::take(&mut self.links[n].pending_reports) {
             if self.links[n].node.get(k.0, &k.1).is_none() {
-                self.store.gone_reports.insert((n, k));
+                self.store.gone_reports.insert((n, k), self.store.rev);
             }
         }
     }
 
     fn heartbeat(&mut self, n: usize) {
+        // A late heartbeat of an earlier stream arrives: it says nothing and is not trusted.
+        if self.fault(4)
+            && let Some(old) = self.links[n].old_hb.filter(|h| h.0 != 0)
+        {
+            let l = &mut self.links[n];
+            assert_ne!(old.0, l.out.stream());
+            let digest = l.node.digest();
+            assert_eq!(l.out.check(old.0, old.1, &digest), Verdict::NotYet);
+            assert!(!l.out.cursor_trusted(old.0, old.1));
+            l.hb = old;
+            return;
+        }
         let l = &mut self.links[n];
         if !l.up {
             return;
         }
-        l.hb_cursor = l.node.cursor();
+        l.hb = (l.node.stream(), l.node.seq(), l.node.cursor());
         let truth: BTreeMap<ObjectKey, u64> = l
             .node_wanted()
             .into_iter()
@@ -626,7 +741,7 @@ impl Sim {
             .collect();
         let same_seq = l.node.seq() == l.out.seq();
         let digest = l.node.digest();
-        match l.out.check(l.node.seq(), &digest) {
+        match l.out.check(l.hb.0, l.hb.1, &digest) {
             Verdict::Agree => {
                 assert!(same_seq);
                 assert_eq!(truth, l.sent_wanted, "node {n}: agreed but differs");
@@ -655,16 +770,20 @@ impl Sim {
             let l = &self.links[n];
             let rec = self.store.records[&(n, k.clone())];
             let sk = (n, k.clone());
-            let put = l.put_since.contains(&k);
             let settled = Settled {
-                never_held: l.up && !l.listed.contains(&k) && !put,
-                reported_gone: self.store.gone_reports.contains(&sk),
-                absent_from_inventory: l.absent.contains(&k) && !put,
+                never_held: l.up && !l.listed.contains(&k) && !l.put_since.contains(&k),
+                reported_gone: self.store.gone_reports.get(&sk).copied(),
+                absent_from_inventory: l.absent.get(&k).copied(),
             };
-            if may_prune(rec.revision, l.hb_cursor, l.trusted, settled) {
+            let trusted = l.out.cursor_trusted(l.hb.0, l.hb.1);
+            if may_prune(rec.revision, l.hb.2, trusted, settled) {
                 assert!(
                     l.node.get(k.0, &k.1).is_none(),
-                    "node {n}: the record of {k:?} was pruned while the node holds it"
+                    "node {n}: the record of {k:?} was pruned while the node holds it: {rec:?} {settled:?} hb {:?} store rev {} node {:?} up {}",
+                    l.hb,
+                    self.store.rev,
+                    l.node.get(k.0, &k.1),
+                    l.up
                 );
                 self.store.records.remove(&sk);
                 self.links[n].pruned.push(k);
@@ -672,7 +791,8 @@ impl Sim {
         }
     }
 
-    /// The store is restored from an older snapshot under a new epoch; every stream ends.
+    /// The store is restored from an older snapshot under a new epoch. The controller restarts:
+    /// every stream ends and its memory of them is gone.
     fn restore(&mut self) {
         let Some(mut s) = self.snapshot.clone() else {
             return;
@@ -683,7 +803,10 @@ impl Sim {
         self.store = s;
         for l in &mut self.links {
             l.up = false;
-            l.trusted = false;
+            l.out = Outgoing::new(6, 500, 3);
+            l.absent.clear();
+            l.listed.clear();
+            l.put_since.clear();
         }
     }
 
@@ -694,7 +817,7 @@ impl Sim {
         for _ in 0..12 {
             self.connected = false;
             for n in 0..NODES {
-                if !self.links[n].up {
+                if !self.links[n].up || self.links[n].lied {
                     self.connect(n);
                 }
                 self.pump(n, usize::MAX);
@@ -729,11 +852,14 @@ impl Sim {
             self.flush_reports(n);
             self.heartbeat(n);
             self.prune(n);
-            assert!(
-                self.store.records_for(n).is_empty(),
-                "node {n}: records left: {:?}",
-                self.store.records_for(n)
-            );
+            // What is left is a record the node cannot be told about: a kind it did not
+            // declare, or an id it would refuse.
+            for ((_, (kind, id)), rec) in self.store.records.iter().filter(|((m, _), _)| *m == n) {
+                assert!(
+                    !self.declares(n, *kind) || too_long(id),
+                    "node {n}: a record left: {kind:?} {id} {rec:?}"
+                );
+            }
         }
         // Reconnecting after the prune changes nothing but the unclaimed.
         for n in 0..NODES {
