@@ -75,6 +75,13 @@ pub struct Update<S> {
     spec: Option<S>,
 }
 
+impl<S> Update<S> {
+    /// Whether the body sets labels.
+    pub(crate) fn sets_labels(&self) -> bool {
+        self.labels.is_some()
+    }
+}
+
 /// Where a kind of object lives.
 pub(crate) struct Kind {
     pub(crate) keyspace: &'static str,

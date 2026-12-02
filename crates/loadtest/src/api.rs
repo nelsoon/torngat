@@ -20,6 +20,8 @@ use crate::check::ApiView;
 use crate::stats::Stats;
 
 const TIMEOUT: Duration = Duration::from_secs(60);
+/// Most reads and writes of an object that changed in between (as the CLI's `RMW_TRIES`).
+const RMW_TRIES: u32 = 4;
 
 #[derive(Clone)]
 pub struct Api {
@@ -173,30 +175,39 @@ impl Api {
     }
 
     /// Gives node `name` the role `compute`, once it exists (a node that joined has no role): the
-    /// controller places nothing on a node before. Waits up to `wait` for the node to register.
+    /// controller places nothing on a node before. Waits up to `wait` for the node to register;
+    /// reads and writes again if the node changed in between (its registrations change it).
     pub async fn give_compute(&self, name: &str, wait: Duration) -> Result<(), ApiError> {
         let path = format!("/v1/platform/nodes/{name}");
         let deadline = Instant::now() + wait;
-        let node: serde_json::Value = loop {
-            match self.call("get_node", Method::GET, &path, None).await {
-                Ok(b) => break serde_json::from_slice(&b).map_err(local)?,
-                Err(e) if e.0 == 404 && Instant::now() < deadline => {
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                }
-                Err(e) => return Err(e),
+        let mut tries = 0;
+        loop {
+            let node: serde_json::Value =
+                match self.call("get_node", Method::GET, &path, None).await {
+                    Ok(b) => serde_json::from_slice(&b).map_err(local)?,
+                    Err(e) if e.0 == 404 && Instant::now() < deadline => {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
+            let mut spec = node["spec"].clone();
+            spec["roles"] = serde_json::json!(["compute"]);
+            let body = serde_json::json!({"etag": node["metadata"]["etag"], "spec": spec});
+            let sent = self
+                .call(
+                    "set_roles",
+                    Method::PATCH,
+                    &path,
+                    Some(body.to_string().into_bytes()),
+                )
+                .await;
+            tries += 1;
+            match sent {
+                Err(e) if e.0 == 409 && tries < RMW_TRIES => {}
+                r => return r.map(drop),
             }
-        };
-        let mut spec = node["spec"].clone();
-        spec["roles"] = serde_json::json!(["compute"]);
-        let body = serde_json::json!({"etag": node["metadata"]["etag"], "spec": spec});
-        self.call(
-            "set_roles",
-            Method::PATCH,
-            &path,
-            Some(body.to_string().into_bytes()),
-        )
-        .await
-        .map(drop)
+        }
     }
 
     /// Every instance of `project` (`org/project`): its node and generation, read page by page

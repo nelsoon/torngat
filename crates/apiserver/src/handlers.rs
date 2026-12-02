@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use torngat_api::compute::{Instance, InstanceSpec, InstanceStatus};
 use torngat_api::meta::Cell;
-use torngat_api::node::{Node, NodePhase, NodeSpec, NodeStatus};
+use torngat_api::node::{Node, NodePhase, NodeSpec, NodeStatus, Role};
 use torngat_api::operation::Operation;
 use torngat_api::{Etag, Name, Object, ObjectMeta, Scope};
 use torngat_store::{Key, Precondition, Prefix, StoreError, Versioned};
@@ -508,7 +508,38 @@ pub async fn update_node(
     b: Result<Json<Update<NodeSpec>>, JsonRejection>,
 ) -> Result<Json<Node>, ApiError> {
     let n = name("node", &node)?;
+    let upd = body(b)?;
+    if upd.sets_labels() {
+        return Err(ApiError::InvalidArgument(
+            "only the roles of a node can change".into(),
+        ));
+    }
     let check = async |old: Node, new: NodeSpec| {
+        // Taking `compute` away means draining the node, which does not exist yet: refused while
+        // an instance is on it. The check runs before the write, which is conditional on the
+        // node's record alone: an instance the scheduler places in between is not seen, and
+        // stays on the node (it keeps running, as it would after a drain that missed it).
+        if old.spec.roles.contains(&Role::Compute) && !new.roles.contains(&Role::Compute) {
+            let node = &old.metadata.name;
+            let count = std::sync::atomic::AtomicUsize::new(0);
+            let instances =
+                Prefix::new("compute", ["orgs"]).map_err(|e| ApiError::Internal(e.to_string()))?;
+            crate::crud::any(&st, &instances, |i: &Instance| {
+                if i.status.node.as_ref() == Some(node) {
+                    count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                false
+            })
+            .await?;
+            let count = count.into_inner();
+            if count > 0 {
+                return Err(ApiError::FailedPrecondition(format!(
+                    "node {node} still has {} instance(s): moving work away is not implemented yet; \
+                     delete them or wait for drain",
+                    count
+                )));
+            }
+        }
         if old.status.phase == NodePhase::Decommissioned {
             return Err(ApiError::FailedPrecondition(format!(
                 "node {} is being removed",
@@ -522,9 +553,7 @@ pub async fn update_node(
         }
         Ok(())
     };
-    NODES
-        .update(&st, &Scope::Platform, &n, body(b)?, check)
-        .await
+    NODES.update(&st, &Scope::Platform, &n, upd, check).await
 }
 
 pub async fn get_node(

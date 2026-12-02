@@ -399,6 +399,11 @@ async fn run(args: RunArgs) -> Res<()> {
             }
         });
     }
+    if api.is_none() {
+        tracing::warn!(
+            "no --api, --ca-file and --token-file: the fake nodes have no role, nothing will be placed on them"
+        );
+    }
     let n = fleet.len().max(1) as u32;
     let step = Duration::from_secs(args.ramp_secs) / n;
     let started = Instant::now();

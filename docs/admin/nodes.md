@@ -79,8 +79,11 @@ torngat node set-roles n2 none                 # no role
 update as for other objects: send back the whole spec and its etag). An unknown role name is refused, and the other
 fields of the node's spec (`profile`, `unschedulable`) cannot be changed with this call.
 
-Taking `compute` away places nothing new on the node; the instances already running there keep running (they are not
-moved or stopped), and a pending instance stays pending if no other node has `compute`.
+Removing a role means the node stops doing that role's work. For `compute` that will drain the node once draining
+exists; until then `set-roles` is **refused while any instance is assigned to the node** (whatever its state): delete
+the instances first, or wait for draining. Removing `compute` from a node with no instance, adding roles and
+removing the other roles are not refused. An instance placed on the node at the very moment the roles are changed
+is not seen by the check and stays there.
 
 ## Instances on a node
 

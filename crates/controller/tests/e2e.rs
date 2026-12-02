@@ -272,12 +272,19 @@ async fn eventually(
 /// registers has no role, and nothing is placed on it before.
 async fn give_compute(e: &Env, node: &str) {
     let uri = format!("/v1/platform/nodes/{node}");
-    let cur = eventually(&e.api, &uri, node, |v| v["status"]["phase"] == "active").await;
-    let mut spec = cur["spec"].clone();
-    spec["roles"] = json!(["compute"]);
-    let body = json!({"etag": cur["metadata"]["etag"], "spec": spec});
-    let (s, v) = call(&e.api, "PATCH", &uri, Some(body)).await;
-    assert_eq!(s, StatusCode::OK, "{v}");
+    // Read again if a registration changed the node in between (409).
+    for _ in 0..4 {
+        let cur = eventually(&e.api, &uri, node, |v| v["status"]["phase"] == "active").await;
+        let mut spec = cur["spec"].clone();
+        spec["roles"] = json!(["compute"]);
+        let body = json!({"etag": cur["metadata"]["etag"], "spec": spec});
+        let (s, v) = call(&e.api, "PATCH", &uri, Some(body)).await;
+        if s != StatusCode::CONFLICT {
+            assert_eq!(s, StatusCode::OK, "{v}");
+            return;
+        }
+    }
+    panic!("{node}: the roles were never set: it kept changing");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

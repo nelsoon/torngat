@@ -696,6 +696,16 @@ async fn only_an_admin_sets_roles_and_unknown_roles_are_refused() {
         json!({"etag": cur["metadata"]["etag"], "spec": {"roles": [], "unschedulable": true}});
     let (s, _) = call(&e.app, "PATCH", uri, Some(other), true).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
+    // Nor labels, with or without a spec; a body with neither changes nothing.
+    for b in [
+        json!({"etag": cur["metadata"]["etag"], "labels": {"a": "b"}}),
+        json!({"labels": {}, "spec": {"roles": ["compute"]}}),
+    ] {
+        let (s, _) = call(&e.app, "PATCH", uri, Some(b), true).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+    }
+    let (s, v) = call(&e.app, "PATCH", uri, Some(json!({})), true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
     let (_, v) = call(&e.app, "GET", uri, None, true).await;
     assert_eq!(v["spec"]["roles"], json!(["compute"]));
 

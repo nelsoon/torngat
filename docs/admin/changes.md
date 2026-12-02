@@ -31,7 +31,8 @@ node; without them no update can be made.
 Until now every node that joined got the role `compute` and instances were placed on it at once. Now a node that
 joins has no role, and nothing is placed on it until you run `torngat node set-roles <node> compute` (see
 [Roles](nodes.md#roles)). Nodes already in the cluster keep their roles. `torngatd init` gives the first node
-`controller` and `compute` unless you choose with `--roles`.
+`controller` and `compute` unless you choose with `--roles`. Removing `compute` from a node is refused while
+instances are assigned to it (draining does not exist yet).
 
 ## Two copies of the operating system
 

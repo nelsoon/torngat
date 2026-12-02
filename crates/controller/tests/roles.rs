@@ -90,20 +90,23 @@ async fn stored(e: &Env, node: &str) -> Node {
     serde_json::from_slice(&v.value).unwrap()
 }
 
-/// Sets `node`'s roles through the API, as `torngat node set-roles` does.
+/// Sets `node`'s roles through the API, as `torngat node set-roles` does: read again if a
+/// registration changed the node in between (409).
 async fn set_roles(api: &axum::Router, node: &str, roles: Value) -> (StatusCode, Value) {
     let uri = format!("/v1/platform/nodes/{node}");
-    let (s, cur) = call(api, "GET", &uri, None).await;
-    assert_eq!(s, StatusCode::OK);
-    let mut spec = cur["spec"].clone();
-    spec["roles"] = roles;
-    call(
-        api,
-        "PATCH",
-        &uri,
-        Some(json!({"etag": cur["metadata"]["etag"], "spec": spec})),
-    )
-    .await
+    let mut last = (StatusCode::CONFLICT, Value::Null);
+    for _ in 0..4 {
+        let (s, cur) = call(api, "GET", &uri, None).await;
+        assert_eq!(s, StatusCode::OK);
+        let mut spec = cur["spec"].clone();
+        spec["roles"] = roles.clone();
+        let body = json!({"etag": cur["metadata"]["etag"], "spec": spec});
+        last = call(api, "PATCH", &uri, Some(body)).await;
+        if last.0 != StatusCode::CONFLICT {
+            break;
+        }
+    }
+    last
 }
 
 async fn register(c: &mut ControlClient<Channel>, status: Value) -> Result<(), tonic::Status> {
@@ -165,14 +168,33 @@ async fn a_joined_node_has_no_role_until_an_administrator_gives_compute() {
     assert_eq!(s, StatusCode::OK, "{v}");
     placed_on(&api, "vm-1", "n2").await;
 
-    // Without it, nothing new is placed, and what runs stays.
+    // `compute` is not taken away while the instance is on the node: it keeps running. (Taking
+    // `compute` away with an instance running used to be allowed here; the agreed behaviour is
+    // now that it means draining the node, which does not exist yet.)
+    let (s, v) = set_roles(&api, "n2", json!([])).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["error"]["status"], "FAILED_PRECONDITION", "{v}");
+    assert_eq!(on_node(&api, "vm-1").await.as_deref(), Some("n2"));
+    several_passes().await;
+    assert_eq!(runtime.running().await.len(), 1);
+
+    // Once the instance is deleted and gone, it is allowed, and a new instance stays pending.
+    let (s, v) = call(&api, "DELETE", &format!("{BASE}/vm-1"), None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let (s, _) = call(&api, "GET", &format!("{BASE}/vm-1"), None).await;
+        if s == StatusCode::NOT_FOUND {
+            break;
+        }
+        assert!(Instant::now() < deadline, "vm-1 was never removed");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     let (s, v) = set_roles(&api, "n2", json!([])).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     create_instance(&api, "vm-2").await;
     several_passes().await;
     assert_eq!(on_node(&api, "vm-2").await, None);
-    assert_eq!(on_node(&api, "vm-1").await.as_deref(), Some("n2"));
-    assert_eq!(runtime.running().await.len(), 1);
     e.store.shutdown().await.unwrap();
 }
 

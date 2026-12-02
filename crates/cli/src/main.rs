@@ -145,7 +145,7 @@ enum NodeCmd {
     },
     /// Set the roles of a node (controller, compute, storage, gateway), replacing its roles: a
     /// node that joined has none and gets no instance until it has `compute`. `none` removes all
-    /// roles. Removing `compute` stops new placements; what runs there keeps running
+    /// roles. Removing `compute` is refused while an instance is assigned to the node
     SetRoles {
         #[arg(value_parser = parse_name)]
         name: Name,

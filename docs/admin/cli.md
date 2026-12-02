@@ -68,7 +68,8 @@ torngat node set-roles n2 compute        # or controller,compute; none removes a
 ```
 
 `node list` shows each node's roles (`ROLES`, `-` for none). `node set-roles` replaces a node's roles: a node that joined
-has none and gets no instance until it has `compute` (see [Roles](nodes.md#roles)). Unknown role names are refused.
+has none and gets no instance until it has `compute` (see [Roles](nodes.md#roles)). Unknown role names are refused, and so is removing `compute` while an instance is assigned to the node (see
+[Roles](nodes.md#roles)).
 `node list` also shows when each node's certificate expires, with `WARNING` when its renewal has not succeeded and
 expiry is near; `node get` shows it in `status.certificate` (see [Certificates](nodes.md#certificates)).
 It also shows the operating system and platform versions each node runs (`OS`, `PLATFORM`) and its last update of
