@@ -50,9 +50,14 @@
 //! # The digest
 //!
 //! [`SyncState::digest`] is the XOR of the first 16 bytes of SHA-256 over an unambiguous encoding
-//! of `(kind, id, revision)` of each held object (standing and bytes are not part of it). Each
-//! change updates it with two XORs, whatever the number of objects. It is a drift check between
-//! two honest parties, not a security control: a node can only misreport itself.
+//! of `(kind, id, revision)` of each held object whose standing is [`Standing::Wanted`] (bytes are
+//! not part of it). The controller computes the same digest from what it wants on the node, at
+//! the same `seq`: it has no unclaimed objects, and it stops wanting an object at its `Remove`,
+//! not when the work ends. So a `Remove` that marks an object and an `Unknown` take it out at that
+//! message, [`SyncState::removed`] does not change the digest, and a `Put` that makes an object
+//! wanted again puts it back. Each change updates the digest with at most two XORs, whatever the
+//! number of objects. It is a drift check between two honest parties, not a security control: a
+//! node can only misreport itself.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -103,9 +108,6 @@ pub enum SyncError {
     /// The message's revision is lower than the held object's.
     #[error("revision {got} is lower than the held {held}")]
     Stale { held: u64, got: u64 },
-    /// A `Put` for an object that a `Remove` already marked.
-    #[error("the object is being removed")]
-    BeingRemoved,
     /// A `Put` of a new object beyond [`MAX_OBJECTS_PER_KIND`].
     #[error("too many objects of this kind")]
     TooManyObjects,
@@ -119,6 +121,9 @@ pub enum SyncError {
 pub enum Action {
     /// The object is new or changed: take it from [`SyncState::get`].
     Apply(Kind, String),
+    /// The object was being removed and is wanted again (a newer `Put`): the handler decides what
+    /// to do with the work in progress. Always followed by `Apply` for the same object.
+    CancelRemoval(Kind, String),
     /// Start taking the object away. When it is gone, call [`SyncState::removed`].
     StartRemoval(Kind, String, Reason),
     /// The controller has no record of the object: keep it, show it as unclaimed.
@@ -256,9 +261,8 @@ impl SyncState {
         };
         match map.get(id) {
             Some(o) if matches!(o.standing, Standing::Removing { .. }) => {
-                if let Some(o) = map.remove(id) {
-                    xor(&mut self.digest, &leaf(kind, id, o.revision));
-                }
+                // Already out of the digest since its `Remove`.
+                map.remove(id);
                 true
             }
             _ => false,
@@ -297,15 +301,18 @@ impl SyncState {
         self.seq
     }
 
-    /// The digest of what is held, for the heartbeat. See the module docs.
+    /// The digest of the wanted objects, for the heartbeat. See the module docs.
     pub fn digest(&self) -> [u8; 16] {
         self.digest
     }
 
-    /// The digest computed again from what is held: for tests of [`SyncState::digest`].
+    /// The digest computed again from the wanted objects: for tests of [`SyncState::digest`].
     pub fn recompute_digest(&self) -> [u8; 16] {
         let mut d = [0; 16];
-        for (kind, id, o) in self.iter() {
+        for (kind, id, o) in self
+            .iter()
+            .filter(|(_, _, o)| o.standing == Standing::Wanted)
+        {
             xor(&mut d, &leaf(kind, id, o.revision));
         }
         d
@@ -339,22 +346,32 @@ impl SyncState {
         let map = self.objects.entry(kind).or_default();
         match map.get_mut(&id) {
             Some(held) => {
-                if matches!(held.standing, Standing::Removing { .. }) {
-                    return Err(SyncError::BeingRemoved);
-                }
-                if revision < held.revision {
+                // Against a removal, the removal's revision counts: a `Put` must be newer.
+                let (floor, cancels) = match held.standing {
+                    Standing::Removing { revision, .. } => (revision.saturating_add(1), true),
+                    _ => (held.revision, false),
+                };
+                if revision < floor {
                     return Err(SyncError::Stale {
-                        held: held.revision,
+                        held: floor,
                         got: revision,
                     });
                 }
-                xor(&mut self.digest, &leaf(kind, &id, held.revision));
+                if held.standing == Standing::Wanted {
+                    xor(&mut self.digest, &leaf(kind, &id, held.revision));
+                }
                 xor(&mut self.digest, &leaf(kind, &id, revision));
                 *held = Object {
                     revision,
                     json,
                     standing: Standing::Wanted,
                 };
+                if cancels {
+                    return Ok(vec![
+                        Action::CancelRemoval(kind, id.clone()),
+                        Action::Apply(kind, id),
+                    ]);
+                }
             }
             None => {
                 if map.len() >= MAX_OBJECTS_PER_KIND {
@@ -395,6 +412,9 @@ impl SyncState {
             // Already on its way (the comparison of a new stream asks again).
             return Ok(Vec::new());
         }
+        if held.standing == Standing::Wanted {
+            xor(&mut self.digest, &leaf(kind, &id, held.revision));
+        }
         held.standing = Standing::Removing { reason, revision };
         Ok(vec![Action::StartRemoval(kind, id, reason)])
     }
@@ -402,6 +422,7 @@ impl SyncState {
     fn unclaim(&mut self, kind: Kind, id: String) -> Vec<Action> {
         match self.objects.get_mut(&kind).and_then(|m| m.get_mut(&id)) {
             Some(held) if held.standing == Standing::Wanted => {
+                xor(&mut self.digest, &leaf(kind, &id, held.revision));
                 held.standing = Standing::Unclaimed;
                 vec![Action::MarkUnclaimed(kind, id)]
             }

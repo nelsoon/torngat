@@ -124,7 +124,7 @@ fn a_lower_revision_is_refused_and_changes_nothing() {
 fn remove_marks_and_holds_until_removed() {
     let mut s = SyncState::new();
     feed(&mut s, vec![put(Kind::Instance, "a", 5)]).unwrap();
-    let digest = s.digest();
+    assert_ne!(s.digest(), [0; 16]);
     let a = feed(
         &mut s,
         vec![remove_raw(Kind::Instance as i32, "a", 7, Reason::Moved)],
@@ -147,7 +147,7 @@ fn remove_marks_and_holds_until_removed() {
         }
     );
     assert_eq!(o.revision, 5, "the held revision is the object's");
-    assert_eq!(s.digest(), digest, "still held");
+    assert_eq!(s.digest(), [0; 16], "out of the digest at the Remove");
     assert_eq!(s.inventory_pages()[0].len(), 1, "still listed");
     // A second Remove (the comparison of a new stream) starts nothing again.
     assert!(
@@ -155,15 +155,48 @@ fn remove_marks_and_holds_until_removed() {
             .unwrap()
             .is_empty()
     );
-    // A Put for it is refused.
-    assert_eq!(
-        feed(&mut s, vec![put(Kind::Instance, "a", 8)]).unwrap_err(),
-        SyncError::BeingRemoved
-    );
+    // A Put that is not newer than the removal is refused.
+    for rev in [5, 6, 7] {
+        assert_eq!(
+            feed(&mut s, vec![put(Kind::Instance, "a", rev)]).unwrap_err(),
+            SyncError::Stale { held: 8, got: rev }
+        );
+    }
+    assert_eq!(s.digest(), s.recompute_digest());
     assert!(s.removed(Kind::Instance, "a"));
     assert!(s.get(Kind::Instance, "a").is_none());
-    assert_eq!(s.digest(), [0; 16]);
+    assert_eq!(s.digest(), [0; 16], "`removed` changes nothing in it");
     assert!(!s.removed(Kind::Instance, "a"));
+}
+
+#[test]
+fn a_newer_put_cancels_a_removal() {
+    let mut s = SyncState::new();
+    feed(&mut s, vec![put(Kind::Instance, "a", 5)]).unwrap();
+    let wanted = s.digest();
+    feed(&mut s, vec![remove(Kind::Instance, "a", 7)]).unwrap();
+    let a = feed(&mut s, vec![put(Kind::Instance, "a", 8)]).unwrap();
+    assert_eq!(
+        a,
+        vec![
+            Action::CancelRemoval(Kind::Instance, "a".into()),
+            Action::Apply(Kind::Instance, "a".into())
+        ]
+    );
+    let o = s.get(Kind::Instance, "a").unwrap();
+    assert_eq!((o.revision, o.standing), (8, Standing::Wanted));
+    assert_ne!(s.digest(), [0; 16], "back in the digest");
+    assert_ne!(s.digest(), wanted, "at its new revision");
+    assert_eq!(s.digest(), s.recompute_digest());
+    // Nothing is left to finish.
+    assert!(!s.removed(Kind::Instance, "a"));
+    // The same from unclaimed is a plain Apply.
+    feed(&mut s, vec![unknown(Kind::Instance, "a")]).unwrap();
+    assert_eq!(s.digest(), [0; 16], "unclaimed is out of the digest");
+    let a = feed(&mut s, vec![put(Kind::Instance, "a", 9)]).unwrap();
+    assert_eq!(a, vec![Action::Apply(Kind::Instance, "a".into())]);
+    assert_eq!(s.digest(), s.recompute_digest());
+    assert_ne!(s.digest(), [0; 16]);
 }
 
 #[test]
@@ -405,7 +438,9 @@ fn the_digest_follows_each_change_and_is_unambiguous() {
         feed(&mut s, vec![m]).unwrap();
         assert_eq!(s.digest(), s.recompute_digest());
     }
+    let before = s.digest();
     assert!(s.removed(Kind::Instance, "b"));
+    assert_eq!(s.digest(), before, "`removed` does not change it");
     assert_eq!(s.digest(), s.recompute_digest());
     assert_ne!(s.digest(), [0; 16]);
     // Revision, kind and id each matter, and so does where an id ends.
@@ -414,6 +449,14 @@ fn the_digest_follows_each_change_and_is_unambiguous() {
     assert_ne!(d(Kind::Instance, "a", 1), d(Kind::Volume, "a", 1));
     assert_ne!(d(Kind::Instance, "a", 1), d(Kind::Instance, "b", 1));
     assert_ne!(d(Kind::Instance, "ab", 1), d(Kind::Instance, "a", 1));
+    // Only wanted objects count: "b" is gone from it, "a" is in it.
+    let mut only_a = SyncState::new();
+    feed(
+        &mut only_a,
+        vec![put(Kind::Instance, "a", 4), put(Kind::Volume, "a", 3)],
+    )
+    .unwrap();
+    assert_eq!(s.digest(), only_a.digest());
     // Two nodes that hold the same set agree, whatever the order.
     let mut t = SyncState::new();
     feed(
@@ -575,6 +618,16 @@ impl Sim {
             }
             Ok(actions) => {
                 for a in actions {
+                    if let Action::CancelRemoval(k, id) = a {
+                        assert!(
+                            matches!(
+                                self.node.get(*k, id).map(|o| o.standing),
+                                Some(Standing::Wanted)
+                            ),
+                            "CancelRemoval for something not wanted again"
+                        );
+                        assert!(actions.contains(&Action::Apply(*k, id.clone())));
+                    }
                     if let Action::StartRemoval(k, id, _) = a {
                         assert!(
                             matches!(
@@ -817,13 +870,22 @@ impl Sim {
                     assert!(
                         matches!(
                             e,
-                            Err(SyncError::Stale { .. }
-                                | SyncError::BeingRemoved
-                                | SyncError::CompareAgain { .. })
+                            Err(SyncError::Stale { .. } | SyncError::CompareAgain { .. })
                         ),
                         "{e:?}"
                     );
                     self.reconnect();
+                }
+            }
+            // An object being removed is wanted again, at a newer revision.
+            95..=97 => {
+                let marked = self.marked();
+                if let Some(key) = self.pick(&marked) {
+                    self.rev += 1;
+                    let json = self.bytes();
+                    self.records.remove(&key);
+                    self.wanted.insert(key.clone(), (self.rev, json.clone()));
+                    self.send(put_raw(key.0 as i32, &key.1, self.rev, &json));
                 }
             }
             // The connection drops and comes back.
@@ -862,6 +924,15 @@ impl Sim {
         }
         assert_eq!(self.node.skipped(), self.skipped);
         assert_eq!(self.node.digest(), self.node.recompute_digest());
+        // The controller's own digest: what it wants, whatever the node is still finishing or
+        // holds unclaimed. Before the first comparison after a silent loss it cannot agree.
+        if self.forgotten.is_empty() {
+            let mut d = [0; 16];
+            for ((kind, id), (rev, _)) in &self.wanted {
+                xor(&mut d, &leaf(*kind, id, *rev));
+            }
+            assert_eq!(self.node.digest(), d, "the model's digest");
+        }
     }
 
     /// A quiet point: where nothing was lost the node already agrees; after a comparison it
