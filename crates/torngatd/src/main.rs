@@ -1035,20 +1035,29 @@ async fn run(
         }
         store.shutdown().await
     };
-    let result = match race_stop(stopping, stop_signal(), STOP_LIMIT).await {
-        Stopped::Done(Ok(())) => result,
+    let stopped = race_stop(stopping, stop_signal(), STOP_LIMIT).await;
+    exit_now(stop_result(result, stopped))
+}
+
+/// The result of `run` once its stop sequence ended as `stopped`; `earlier` is what made it stop.
+fn stop_result<E: Into<Box<dyn std::error::Error + Send + Sync>>>(
+    earlier: Res<()>,
+    stopped: Stopped<Result<(), E>>,
+) -> Res<()> {
+    match stopped {
+        Stopped::Done(Ok(())) => earlier,
         Stopped::Done(Err(e)) => Err(e.into()),
         Stopped::Signalled => {
             tracing::warn!("second stop signal: ending at once, before the store has stopped");
-            // The operator asked for the stop: not a failure for `Restart=on-failure`.
-            Ok(())
+            // A stop the operator asked for ends with 0; one that began with a fault stays a
+            // failure, so that `Restart=on-failure` restarts the daemon.
+            earlier
         }
         Stopped::TimedOut => {
             tracing::warn!(limit = ?STOP_LIMIT, "the stop took too long: ending at once");
             Err("the stop took too long".into())
         }
-    };
-    exit_now(result)
+    }
 }
 
 /// How long the controller's stop may take before `torngatd run` ends anyway: the servers' grace
@@ -1302,6 +1311,16 @@ mod tests {
         let r = race_stop(never(), never(), limit).await;
         assert_eq!(r, Stopped::<()>::TimedOut);
         assert_eq!(start.elapsed(), limit);
+    }
+
+    /// A second stop signal keeps what made the daemon stop: 0 for a requested stop, a failure
+    /// (so `Restart=on-failure` restarts it) for a fault.
+    #[test]
+    fn a_second_signal_keeps_the_earlier_result() {
+        let signalled = || Stopped::<Result<(), String>>::Signalled;
+        assert!(stop_result(Ok(()), signalled()).is_ok());
+        let err = stop_result(Err("agent stopped".into()), signalled()).unwrap_err();
+        assert_eq!(err.to_string(), "agent stopped");
     }
 
     #[test]

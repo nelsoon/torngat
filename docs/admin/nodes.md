@@ -157,7 +157,7 @@ is down; only changes (new instances, keys, disks) wait for it.
   its own for it. Calls that arrive after the store began to stop are refused before they reach Raft. A call already
   inside Raft at that moment can still make the Raft library log an error line (`failed to send RaftMsg to RaftCore`,
   `raft stopped`): during a stop, those are expected and harmless. The stop takes a few seconds and at most a minute; a second Ctrl-C or SIGTERM ends it at
-  once, with exit status 0 (the store is made to survive that, as it survives a power loss); a stop that runs past
+  once, with exit status 0 unless the daemon was stopping because of a fault (the store is made to survive that, as it survives a power loss); a stop that runs past
   the minute ends with status 1. If the daemon is hung so badly that it cannot handle the stop request,
   `systemctl stop` waits for the unit's stop timeout (two minutes) before the kernel ends it. Instances keep running, and their volumes
   stay open: they run in units of their own. A storage or network tool the node was running when it stopped gets the

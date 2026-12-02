@@ -260,7 +260,7 @@ impl JoinService {
             Ok(_) => {}
             // Someone else used it in the meantime.
             Err(StoreError::PreconditionFailed { .. }) => return Err(denied()),
-            Err(e) => return Err(store_err(e)),
+            Err(e) => return Err(delete_failed(token_id, node, e)),
         }
         match identity::enroll(&self.store, node, ident).await {
             Ok(_) => Ok(()),
@@ -271,9 +271,7 @@ impl JoinService {
                 }
                 Err(Status::already_exists("node name is already in use"))
             }
-            // The token is spent and the enrolment may not be recorded (the controller stopped, or
-            // the store failed, in between; the write may still have been committed): say what to do.
-            Err(e) => Err(interrupted(token_id, node, &e)),
+            Err(e) => Err(enroll_failed(token_id, node, e)),
         }
     }
 
@@ -284,12 +282,45 @@ impl JoinService {
     }
 }
 
+/// The answer when deleting the token failed with `e`: if the delete may have been committed the
+/// token may be spent ([`interrupted`]), otherwise the usual answer for a store error.
+fn delete_failed(token_id: &str, node: &Name, e: StoreError) -> Status {
+    if may_have_committed(&e) {
+        interrupted(token_id, node, &e)
+    } else {
+        store_err(e)
+    }
+}
+
+/// The answer when recording the identity failed after the token was spent. An encoding error
+/// wrote nothing: internal, as before. A store error may have left the node enrolled or not (the
+/// controller stopped, or the store failed, in between; the write may still have been
+/// committed): say what to do.
+fn enroll_failed(token_id: &str, node: &Name, e: EnrollError) -> Status {
+    match e {
+        EnrollError::Encoding(e) => internal(e),
+        EnrollError::Store(e) => interrupted(token_id, node, &e),
+        EnrollError::AlreadyEnrolled => Status::already_exists("node name is already in use"),
+    }
+}
+
+/// Whether a write that answered `e` may nevertheless have been committed. `Closed`, `Raft` and
+/// `Io` are ambiguous: the stop or the failure can come after the entry was committed, or the
+/// answer be lost. `NotLeader`, `PreconditionFailed`, `ValueTooLarge` and `WatchLagged` are
+/// answered before anything is proposed (or are not write errors): nothing was written.
+fn may_have_committed(e: &StoreError) -> bool {
+    matches!(
+        e,
+        StoreError::Closed | StoreError::Raft(_) | StoreError::Io(_)
+    )
+}
+
 /// A join interrupted after its token was spent: the node may or may not be enrolled (the write
 /// may have been committed although the store answered an error). Logged with the token's id
 /// (never the token), and answered with what the operator must do. Not a code that looks worth
 /// retrying by itself: joining again resumes the join if the identity was recorded, and a token
 /// that is refused then needs a new one.
-fn interrupted(token_id: &str, node: &Name, e: &EnrollError) -> Status {
+fn interrupted(token_id: &str, node: &Name, e: &StoreError) -> Status {
     tracing::warn!(error = %e, token = %token_id, %node,
         "join interrupted after its token was used: the node may not be enrolled");
     Status::failed_precondition(
@@ -605,10 +636,7 @@ mod tests {
     #[test]
     fn an_interrupted_join_says_to_join_again_and_maybe_make_a_new_token() {
         let node = Name::new("n1").unwrap();
-        for e in [
-            EnrollError::Store(StoreError::Closed),
-            EnrollError::Store(StoreError::Raft("raft stopped".into())),
-        ] {
+        for e in [StoreError::Closed, StoreError::Raft("raft stopped".into())] {
             let s = interrupted("tok-1", &node, &e);
             assert_eq!(s.code(), tonic::Code::FailedPrecondition, "{e}");
             assert!(
@@ -620,6 +648,30 @@ mod tests {
             assert!(!s.message().contains("is not enrolled"), "{}", s.message());
             assert!(!s.message().contains("tok-1"), "{}", s.message());
         }
+    }
+
+    /// An error that proves nothing was written keeps its usual answer; one that may have come
+    /// after the commit says what to do, without the token. An encoding failure is internal.
+    #[test]
+    fn a_failed_token_delete_or_enrolment_is_answered_by_whether_it_may_have_been_committed() {
+        let node = Name::new("n1").unwrap();
+        for e in [
+            StoreError::Closed,
+            StoreError::Raft("raft stopped".into()),
+            StoreError::Io(std::io::Error::other("disk")),
+        ] {
+            let s = delete_failed("tok-1", &node, e);
+            assert_eq!(s.code(), tonic::Code::FailedPrecondition);
+            assert!(s.message().contains("run `torngatd join` again"));
+            assert!(!s.message().contains("tok-1"), "{}", s.message());
+        }
+        let s = delete_failed("tok-1", &node, StoreError::NotLeader { leader: None });
+        assert_eq!(s.code(), tonic::Code::Unavailable);
+        let s = enroll_failed("tok-1", &node, EnrollError::Encoding("bad".into()));
+        assert_eq!(s.code(), tonic::Code::Internal);
+        assert_eq!(s.message(), "internal error");
+        let s = enroll_failed("tok-1", &node, EnrollError::Store(StoreError::Closed));
+        assert_eq!(s.code(), tonic::Code::FailedPrecondition);
     }
 
     fn ip(s: &str) -> Source {
