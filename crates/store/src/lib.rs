@@ -47,6 +47,7 @@ pub enum StoreError {
     NotLeader { leader: Option<NodeId> },
     #[error("watch fell behind; re-list and watch again")]
     WatchLagged,
+    /// Shut down, or shutting down ([`Store::shutdown`]).
     #[error("store closed")]
     Closed,
     #[error("raft: {0}")]
@@ -57,7 +58,11 @@ pub enum StoreError {
 
 impl<E: std::fmt::Display> From<RaftError<TypeConfig, E>> for StoreError {
     fn from(e: RaftError<TypeConfig, E>) -> Self {
-        StoreError::Raft(e.to_string())
+        match e {
+            // Stopping or stopped by `shutdown`: what the store answers once it has.
+            RaftError::Fatal(openraft::error::Fatal::Stopped) => StoreError::Closed,
+            e => StoreError::Raft(e.to_string()),
+        }
     }
 }
 

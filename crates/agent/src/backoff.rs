@@ -25,13 +25,17 @@ pub struct Policy {
 }
 
 impl Policy {
-    /// The agent's: 1 s doubling to 60 s, reset after a session that got its set and lasted 2
-    /// minutes. At 5,000 nodes against a controller that is down, the cap of 60 s keeps the
-    /// attempts to about 170 a second; the reset rule keeps a controller that fails again soon
-    /// after it starts from bringing every node back at the shortest wait.
+    /// The agent's: 1 s doubling to 20 s, reset after a session that got its set and lasted 2
+    /// minutes. The largest cap keeps a node's worst wait about what it was with the fixed waits
+    /// this replaced (10 s at most, about 19 s from a restart to the last node back), while the
+    /// randomness spreads the nodes instead of sending them back in waves; at 5,000 nodes against a
+    /// controller that is down it still keeps the attempts to about 500 a second, which the
+    /// control endpoint's queue absorbs. A longer cap belongs with admission on the controller and
+    /// a retry hint, which do not exist yet. The reset rule keeps a controller that fails again
+    /// soon after it starts from bringing every node back at the shortest wait.
     pub const AGENT: Policy = Policy {
         first: Duration::from_secs(1),
-        max: Duration::from_secs(60),
+        max: Duration::from_secs(20),
         healthy: Duration::from_secs(120),
     };
 }
@@ -138,7 +142,7 @@ mod tests {
             Policy::AGENT,
             Policy {
                 first: S(1),
-                max: S(60),
+                max: S(20),
                 healthy: S(120)
             }
         );
@@ -158,7 +162,7 @@ mod tests {
 
     /// The caps the waits are drawn under, from the first attempt on, with no healthy session.
     #[test]
-    fn the_cap_starts_at_one_second_and_doubles_to_a_minute() {
+    fn the_cap_starts_at_one_second_and_doubles_to_twenty_seconds() {
         let mut b = Backoff::new(Policy::AGENT);
         let mut caps = vec![];
         for _ in 0..9 {
@@ -171,7 +175,7 @@ mod tests {
                 "{w:?} {cap:?}"
             );
         }
-        assert_eq!(caps, [1, 2, 4, 8, 16, 32, 60, 60, 60]);
+        assert_eq!(caps, [1, 2, 4, 8, 16, 20, 20, 20, 20]);
     }
 
     #[test]
@@ -181,20 +185,20 @@ mod tests {
             for _ in 0..8 {
                 b.next(None, 0);
             }
-            assert_eq!(b.cap(), S(60));
+            assert_eq!(b.cap(), S(20));
             b
         };
         // Dropped at once, or without a set however long it lasted: still backing off.
         let mut b = grown();
         b.next(None, 0);
-        assert_eq!(b.cap(), S(60));
+        assert_eq!(b.cap(), S(20));
         let mut b = grown();
         b.next(Some(Duration::ZERO), 0);
-        assert_eq!(b.cap(), S(60));
+        assert_eq!(b.cap(), S(20));
         // Lasted just less than two minutes after its set: not yet healthy.
         let mut b = grown();
         b.next(Some(S(120) - Duration::from_millis(1)), 0);
-        assert_eq!(b.cap(), S(60));
+        assert_eq!(b.cap(), S(20));
         // Healthy: this wait is drawn under the first cap again, and the next under twice that.
         let mut b = grown();
         let w = b.next(Some(S(120)), u64::MAX);

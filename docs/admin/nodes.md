@@ -145,14 +145,19 @@ is down; only changes (new instances, keys, disks) wait for it.
 - When `torngatd` starts, it waits a random time of up to a second before it connects, so that nodes started
   together (after a power cut) do not all arrive at once.
 - When the connection ends or cannot be made, the node waits a random time before it tries again: up to 1 second
-  the first time, then up to 2, 4, 8 and so on, at most a minute. It goes back to waiting at most a second only after
+  the first time, then up to 2, 4, 8 and 16, at most 20 seconds. It goes back to waiting at most a second only after
   a connection that worked (the node got its work from the controller) for 2 minutes; a controller that comes back
   and drops the nodes again soon does not bring them all back at once.
-- So after the controller restarts, the nodes come back spread over up to a minute (more often within seconds, when
-  the controller was down for a short time). New instances are placed on a node only while it is connected.
+- So after the controller restarts, the nodes come back spread over up to about 20 seconds after it is back (more
+  often within seconds, when the controller was down for a short time). New instances are placed on a node only while
+  it is connected.
+- When the controller stops (`systemctl stop` or `restart`, or Ctrl-C), it first closes its control, join and API
+  ports, so that nodes trying to connect are refused at once, gives the calls in progress a second, and then stops its
+  store. A node whose call meets the stopping store is told to try again (`UNAVAILABLE`), and the controller's log
+  does not count it as an error.
 - A node cut off from the controller is usually back within two minutes of the network coming back: its connection
   survives a cut of up to about a quarter of an hour and recovers on its own. If the connection was lost meanwhile (a
-  longer cut, or the controller restarted), the node's next attempt comes within a minute of the network coming back.
+  longer cut, or the controller restarted), the node's next attempt comes within 20 seconds of the network coming back.
 - While it waits, the node looks at its certificate file (`identity/node.pem`) about once a second. When a new
   certificate it can use appears there (after [`torngatd renew`](#a-node-whose-certificate-has-expired)), it connects
   at once instead of finishing its wait: within a second of the file being written, or, if the node was trying to

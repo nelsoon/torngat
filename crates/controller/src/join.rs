@@ -529,15 +529,18 @@ impl Join for JoinService {
     }
 }
 
-/// Serves enrollment on `listener` with server-only TLS, presenting the controller's certificate.
+/// Serves enrollment on `listener` with server-only TLS, presenting the controller's certificate,
+/// until `stop` ([`crate::Stop`]).
 pub async fn serve_join(
     svc: JoinService,
     listener: tokio::net::TcpListener,
     cert: Arc<crate::tls::CertSlot>,
+    stop: crate::Stop,
 ) -> Result<(), crate::ServeError> {
     let config = crate::tls::server_config(cert, None)?;
+    let incoming = crate::tls::incoming(listener, config, JOIN_HANDSHAKES);
     // Unauthenticated endpoint: bound the work any caller can create.
-    tonic::transport::Server::builder()
+    let server = tonic::transport::Server::builder()
         .timeout(std::time::Duration::from_secs(30))
         .concurrency_limit_per_connection(2)
         .max_concurrent_streams(2)
@@ -550,9 +553,8 @@ pub async fn serve_join(
             torngat_proto::v1::join_server::JoinServer::new(svc)
                 .max_decoding_message_size(MAX_JOIN_REQUEST),
         )
-        .serve_with_incoming(crate::tls::incoming(listener, config, JOIN_HANDSHAKES))
-        .await?;
-    Ok(())
+        .serve_with_incoming_shutdown(incoming, stop.clone().requested());
+    stop.bound(server).await
 }
 
 /// Deletes expired join tokens. Returns how many were removed.

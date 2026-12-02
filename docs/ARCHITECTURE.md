@@ -41,13 +41,17 @@ Improvement Proposals ([AIP](https://google.aip.dev)). Mutations that take time 
 - Desired state and durable status go through Raft (3 or 5 voters; 1 on a single node). Liveness
   and metrics are soft state kept in memory.
 - Agents connect out to the controller and keep one connection. They connect again after a random
-  wait under a cap that starts at 1 s and doubles to 60 s, reset only by a session that received its
+  wait under a cap that starts at 1 s and doubles to 20 s, reset only by a session that received its
   assignments and lasted 2 minutes (a wait ends early when a usable renewed certificate appears in
   the node's certificate file), and their periodic calls start at a random point of their period
   (`crates/agent/src/backoff.rs`), so that a fleet does not come back, or call, in step after a
   controller restart. Control, join and API connections set `TCP_NODELAY` on both sides; the
   control endpoint's pending-connection queue is sized for every node coming back at once
   (`CONTROL_BACKLOG`, capped by the kernel at `net.core.somaxconn`, which the image raises).
+- `torngatd run` stops (SIGINT or SIGTERM) in this order: the API listeners, then the control and
+  join endpoints (`Stop`: listening sockets closed at once, calls in progress given `STOP_GRACE`),
+  then the store. A call that meets the stopping store answers `UNAVAILABLE`
+  (`StoreError::Closed`, which openraft's "stopped" maps to).
 - Controllers use the same resource API as external clients, never the store directly.
 - Storage, network and device drivers talk to the agent over versioned gRPC contracts, so drivers
   can live outside this repository.

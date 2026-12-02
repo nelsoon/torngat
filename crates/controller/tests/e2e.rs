@@ -111,6 +111,7 @@ async fn env() -> Env {
             cert: std::sync::Arc::new(torngat_controller::CertSlot::from_pem(&cert, &key).unwrap()),
             client_ca_pem: pki.ca_pem(),
         },
+        torngat_controller::Stop::never(),
     ));
     let links = ctl.links.clone();
     tokio::spawn(ctl.run_scheduler(Duration::from_millis(100)));

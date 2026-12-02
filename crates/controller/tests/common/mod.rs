@@ -92,11 +92,17 @@ async fn env_full(
     let control = cl.local_addr().unwrap().to_string();
     let join = jl.local_addr().unwrap().to_string();
     let links = ctl.links.clone();
-    tokio::spawn(torngat_controller::serve(ctl.clone(), cl, tls.clone()));
+    tokio::spawn(torngat_controller::serve(
+        ctl.clone(),
+        cl,
+        tls.clone(),
+        torngat_controller::Stop::never(),
+    ));
     tokio::spawn(torngat_controller::serve_join(
         JoinService::new(store.clone(), ca.clone(), tpm_anchors),
         jl,
         tls.cert,
+        torngat_controller::Stop::never(),
     ));
     if passes {
         tokio::spawn(ctl.clone().run_scheduler(Duration::from_millis(100)));

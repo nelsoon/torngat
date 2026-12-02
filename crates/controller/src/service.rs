@@ -94,7 +94,13 @@ pub(crate) fn internal(e: impl std::fmt::Display) -> Status {
 
 pub(crate) fn store_err(e: StoreError) -> Status {
     match e {
-        StoreError::NotLeader { .. } | StoreError::Closed => Status::unavailable("retry"),
+        StoreError::NotLeader { .. } => Status::unavailable("retry"),
+        // The controller is stopping (`torngatd run` stops the store last): the node tries again,
+        // and a stop is no error worth a line per call.
+        StoreError::Closed => {
+            tracing::debug!("store closed: the controller is stopping");
+            Status::unavailable("controller stopping, retry")
+        }
         e => internal(e),
     }
 }

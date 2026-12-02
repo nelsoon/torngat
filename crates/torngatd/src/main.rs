@@ -892,7 +892,7 @@ async fn run(
             () = agent(agent_cfg, runtime, driver) => {
                 return Err("agent stopped".into());
             }
-            _ = tokio::signal::ctrl_c() => {
+            () = stop_signal() => {
                 tracing::info!("shutting down");
                 return Ok(());
             }
@@ -963,15 +963,18 @@ async fn run(
     let control_l = torngat_controller::tls::listen(control, torngat_controller::CONTROL_BACKLOG)?;
     let join_l =
         torngat_controller::tls::listen(join_addr, torngat_controller::join::JOIN_BACKLOG)?;
-    let controller = tokio::spawn(torngat_controller::serve(
+    let (stop_servers, stop) = torngat_controller::Stop::new();
+    let mut controller = tokio::spawn(torngat_controller::serve(
         ctl.clone(),
         control_l,
         tls.clone(),
+        stop.clone(),
     ));
-    let joiner = tokio::spawn(torngat_controller::serve_join(
+    let mut joiner = tokio::spawn(torngat_controller::serve_join(
         torngat_controller::JoinService::new(store.clone(), ca.clone(), anchors),
         join_l,
         slot.clone(),
+        stop,
     ));
     let renewer = tokio::spawn(renewer.run());
     let links = ctl.links.clone();
@@ -1004,12 +1007,12 @@ async fn run(
             r.map_err(|e| format!("API on {api}: {e}").into()),
         r = serve_tls(network_conns, state, Listener::Network) =>
             r.map_err(|e| format!("API on {api_tls}: {e}").into()),
-        r = controller => Err(format!("controller stopped: {r:?}").into()),
-        r = joiner => Err(format!("join endpoint stopped: {r:?}").into()),
+        r = &mut controller => Err(format!("controller stopped: {r:?}").into()),
+        r = &mut joiner => Err(format!("join endpoint stopped: {r:?}").into()),
         r = scheduler => Err(format!("scheduler stopped: {r:?}").into()),
         r = renewer => Err(format!("certificate renewal stopped: {r:?}").into()),
         r = agent => Err(format!("agent stopped: {r:?}").into()),
-        _ = tokio::signal::ctrl_c() => {
+        () = stop_signal() => {
             tracing::info!("shutting down");
             Ok(())
         }
@@ -1017,8 +1020,36 @@ async fn run(
     if let Err(e) = &result {
         tracing::error!(error = %e, "torngatd stopping");
     }
+    // The listeners first: the API's closed as their servers were dropped above; the control and
+    // join endpoints close theirs now and give the calls in progress `STOP_GRACE`. Nodes that try
+    // again meanwhile are refused by the kernel at once, instead of being served by a controller
+    // whose store is stopping. The store last.
+    let _ = stop_servers.send(true);
+    for server in [controller, joiner] {
+        // One that ended has been awaited above.
+        if !server.is_finished() {
+            let _ = server.await;
+        }
+    }
     store.shutdown().await?;
     result
+}
+
+/// SIGINT (Ctrl-C) or SIGTERM (`systemctl stop`).
+async fn stop_signal() {
+    use tokio::signal::unix::{SignalKind, signal};
+    match signal(SignalKind::terminate()) {
+        Ok(mut term) => {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = term.recv() => {}
+            }
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "cannot catch SIGTERM: stopping on SIGINT only");
+            let _ = tokio::signal::ctrl_c().await;
+        }
+    }
 }
 
 /// The agent, with the node's real datapath.
