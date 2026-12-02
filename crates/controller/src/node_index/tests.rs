@@ -1677,6 +1677,9 @@ impl Noise {
                         Precondition::None,
                     )
                     .await;
+                // A stopped store refuses the write without ever waiting, and a task that
+                // never waits cannot be aborted: the runtime's drop would then wait for good.
+                tokio::task::yield_now().await;
             }
         }))
     }
