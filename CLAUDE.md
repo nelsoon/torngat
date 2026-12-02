@@ -86,7 +86,8 @@ without the owner's explicit approval in the PR.
   make a key again for a formatted volume or a destroyed uid; format a device whose first
   16 MiB are not zero.
 - **Trust boundaries:** agent-reported data is untrusted and passes `validate()`; every control
-  RPC goes through `identity::authenticate`; the API strips server-set metadata and runs every
+  RPC goes through `identity::authenticate` (`Heartbeat` makes the same checks against the node
+  index, see docs/SECURITY-NOTES.md); the API strips server-set metadata and runs every
   `validate()`; image URLs are checked again on the node at each address and redirect.
 - **Compatibility:** `proto/` and `api/` changes stay readable by the previous controller/agent
   version, or the PR's risk block says otherwise (Deploy coupling ≥ Medium).

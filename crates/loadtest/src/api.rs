@@ -1,0 +1,247 @@
+//! A small client of the real API: HTTP/1.1 over TLS, the server verified as `api.torngat`
+//! against the cluster CA, the admin token read from its file and sent as a header marked
+//! sensitive (never printed). Connections are kept open and reused.
+
+use std::path::Path;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use http::header::{AUTHORIZATION, CONTENT_TYPE, HOST};
+use http::{HeaderValue, Method, Request};
+use http_body_util::{BodyExt, Full};
+use hyper::body::Bytes;
+use hyper::client::conn::http1::SendRequest;
+use hyper_util::rt::TokioIo;
+use rustls::pki_types::{CertificateDer, ServerName};
+use serde::Deserialize;
+use uuid::Uuid;
+
+use crate::check::ApiView;
+use crate::stats::Stats;
+
+const TIMEOUT: Duration = Duration::from_secs(60);
+
+#[derive(Clone)]
+pub struct Api {
+    addr: String,
+    auth: HeaderValue,
+    tls: tokio_rustls::TlsConnector,
+    idle: Arc<Mutex<Vec<SendRequest<Full<Bytes>>>>>,
+    stats: Arc<Stats>,
+}
+
+/// Its address only: never the token.
+impl std::fmt::Debug for Api {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Api")
+            .field("addr", &self.addr)
+            .finish_non_exhaustive()
+    }
+}
+
+/// An API answer that is not a success: its status (0 without one) and text.
+#[derive(Debug)]
+pub struct ApiError(pub u16, pub String);
+
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.0, self.1)
+    }
+}
+
+impl std::error::Error for ApiError {}
+
+fn local(e: impl std::fmt::Display) -> ApiError {
+    ApiError(0, e.to_string())
+}
+
+impl Api {
+    /// The API at `addr` (`host:port`), trusting only the CA certificate in `ca_file`.
+    pub fn new(
+        addr: &str,
+        ca_file: &Path,
+        token_file: &Path,
+        stats: Arc<Stats>,
+    ) -> Result<Self, String> {
+        let read = |p: &Path| std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()));
+        let ca = torngat_pki::pem_certs(&read(ca_file)?)
+            .map_err(|_| format!("{}: expected PEM certificates", ca_file.display()))?;
+        let mut roots = rustls::RootCertStore::empty();
+        for c in ca {
+            roots
+                .add(CertificateDer::from(c))
+                .map_err(|e| format!("{}: {e}", ca_file.display()))?;
+        }
+        let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let token = zeroize::Zeroizing::new(read(token_file)?);
+        let token = std::str::from_utf8(&token).map_err(|_| "the token file is not text")?;
+        let mut auth = HeaderValue::from_str(&format!("Bearer {}", token.trim()))
+            .map_err(|_| "the token file holds characters a token cannot have")?;
+        auth.set_sensitive(true);
+        Ok(Self {
+            addr: addr.to_owned(),
+            auth,
+            tls: tokio_rustls::TlsConnector::from(Arc::new(config)),
+            idle: Arc::default(),
+            stats,
+        })
+    }
+
+    async fn connect(&self) -> Result<SendRequest<Full<Bytes>>, ApiError> {
+        let tcp = tokio::net::TcpStream::connect(&self.addr)
+            .await
+            .map_err(local)?;
+        let name = ServerName::try_from(torngat_pki::API_NAME).map_err(local)?;
+        let tls = self.tls.connect(name, tcp).await.map_err(local)?;
+        let (sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+            .await
+            .map_err(local)?;
+        tokio::spawn(conn);
+        Ok(sender)
+    }
+
+    /// Sends a request and times it as `api.<what>`; the body of a success.
+    pub async fn call(
+        &self,
+        what: &str,
+        method: Method,
+        path: &str,
+        body: Option<Vec<u8>>,
+    ) -> Result<Vec<u8>, ApiError> {
+        let started = Instant::now();
+        let r = tokio::time::timeout(TIMEOUT, self.send(method, path, body))
+            .await
+            .unwrap_or_else(|_| Err(local("timed out")));
+        match &r {
+            Ok(_) => self.stats.time(&format!("api.{what}"), started.elapsed()),
+            Err(e) => self.stats.count(&format!("api.{what}.err.{}", e.0)),
+        }
+        r
+    }
+
+    async fn send(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Vec<u8>>,
+    ) -> Result<Vec<u8>, ApiError> {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(HOST, "api.torngat")
+            .header(AUTHORIZATION, self.auth.clone());
+        if body.is_some() {
+            req = req.header(CONTENT_TYPE, "application/json");
+        }
+        let req = req
+            .body(Full::new(Bytes::from(body.unwrap_or_default())))
+            .map_err(local)?;
+        let idle = self
+            .idle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop();
+        let mut sender = match idle {
+            Some(s) if !s.is_closed() => s,
+            _ => self.connect().await?,
+        };
+        sender.ready().await.map_err(local)?;
+        let resp = sender.send_request(req).await.map_err(local)?;
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.map_err(local)?.to_bytes();
+        if !sender.is_closed() {
+            self.idle
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(sender);
+        }
+        if status.is_success() {
+            Ok(bytes.to_vec())
+        } else {
+            Err(ApiError(
+                status.as_u16(),
+                String::from_utf8_lossy(&bytes).chars().take(300).collect(),
+            ))
+        }
+    }
+
+    /// Every instance of `project` (`org/project`): its node and generation, read page by page
+    /// (not one view: the checks allow for that).
+    pub async fn instances(&self, project: &str) -> Result<ApiView, ApiError> {
+        let started = Instant::now();
+        let view = self
+            .all::<Item>(project)
+            .await?
+            .into_iter()
+            .map(|i| (i.metadata.uid, (i.status.node, i.metadata.generation)))
+            .collect();
+        self.stats.time("api.list_all", started.elapsed());
+        Ok(view)
+    }
+
+    /// Every instance of `project` as the API gives it (JSON).
+    pub async fn instance_objects(
+        &self,
+        project: &str,
+    ) -> Result<Vec<serde_json::Value>, ApiError> {
+        self.all(project).await
+    }
+
+    /// Every instance of `project`, page by page, decoded as `T`.
+    async fn all<T: serde::de::DeserializeOwned>(&self, project: &str) -> Result<Vec<T>, ApiError> {
+        let mut out = Vec::new();
+        let first = format!("{}/instances?page_size=1000", project_path(project));
+        let mut token: Option<String> = None;
+        loop {
+            let path = match &token {
+                Some(t) => format!("{first}&page_token={t}"),
+                None => first.clone(),
+            };
+            let page: Page<T> =
+                serde_json::from_slice(&self.call("list_page", Method::GET, &path, None).await?)
+                    .map_err(local)?;
+            out.extend(page.items);
+            match page.next_page_token {
+                Some(t) => token = Some(t),
+                None => return Ok(out),
+            }
+        }
+    }
+}
+
+/// The API path of a project given as `org/project`.
+pub fn project_path(project: &str) -> String {
+    let (org, p) = project.split_once('/').unwrap_or((project, ""));
+    format!("/v1/orgs/{org}/projects/{p}")
+}
+
+#[derive(Deserialize)]
+struct Page<T> {
+    items: Vec<T>,
+    next_page_token: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Item {
+    metadata: Meta,
+    #[serde(default)]
+    status: Status,
+}
+
+#[derive(Deserialize)]
+struct Meta {
+    uid: Uuid,
+    generation: u64,
+}
+
+#[derive(Deserialize, Default)]
+struct Status {
+    node: Option<String>,
+}

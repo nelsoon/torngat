@@ -8,6 +8,82 @@
 The store's write-budget measurement (writes/s of a single fsyncing replica) is an example, not a
 test: `cargo run -p torngat-store --example write_budget --release` (optional `STORM_WRITES=n`).
 
+## Load tool (fake nodes)
+
+`crates/loadtest` (`torngat-loadtest`, test tooling: in no image and no release) plays many nodes
+against a real `torngatd` controller, over the real control protocol and mTLS, and checks what
+they are sent. Build it with `cargo build --release -p torngat-loadtest`; it needs only the
+controller's addresses, its CA certificate (`identity/ca.pem`) and a copy of its admin token
+(`admin-token`, read from the file, never printed). The controller must allow file keys
+(`torngatd init --tpm optional`). Run it on machines other than the controller's, and raise the
+open-file limit (`ulimit -n 65536`) on both sides: each fake node holds one connection.
+
+1. `torngat-loadtest provision --api HOST:8443 --ca-file ca.pem --token-file admin-token
+   --join HOST:7444 --prefix ld --count 2500 --dir nodes` joins the nodes `ld-00000` to
+   `ld-02499` for real: a join token for each through the API, a new P-256 file key, the join
+   protocol (16 at once, the join endpoint's limit). Keys and certificates stay in `nodes/`
+   (0600); nodes already there are skipped, so it can be run again.
+2. `torngat-loadtest run --prefix ld --count 2500 --dir nodes --control HOST:7443 --api HOST:8443
+   --ca-file ca.pem --token-file admin-token --project load/p1 --out run.jsonl
+   --phase-file phase` plays them, as `torngat_agent::session` does: connect (TLS sessions resumed
+   across reconnects), `Register` with an inventory of `--memory-mib` (640 GiB by default: ten
+   instances of 64 GiB fit, and none fit a real controller node), a heartbeat every 2 s, the
+   `Assignments` and `Requests` streams, `ReportInstance` once per instance, generation and
+   session, and the agent's backoff between sessions (200 ms doubling to 10 s, no jitter, reset
+   after a session of 30 s). Nodes start evenly over `--ramp-secs`.
+3. `torngat-loadtest api --api HOST:8443 --ca-file ca.pem --token-file admin-token --project
+   load/p1 create --prefix i- --count 25000` creates instances (64 GiB, one vCPU) through the
+   API, 32 at once; `api ... touch --count 1000` gives 1,000 of them a new generation (vCPUs 1 and
+   2 in turn).
+
+Signals to `run` mark what happens: `SIGUSR2` ends a phase (the next one is named by the content
+of `--phase-file`), `SIGUSR1` makes every node end its session and reconnect at once,
+`SIGINT`/`SIGTERM` end the run. Once a phase has ended, every node's latest set is compared with
+the API's list of instances (in a task of its own, so that signals are still handled; for up to
+`--settle-secs`, 60 by default, and until the scheduler has placed every instance), then the phase
+is printed and appended to `--out` as a JSON line; `torngat-loadtest merge a.jsonl b.jsonl` adds up the reports of
+several generators by phase.
+
+What it reports, per phase: latency (count, median, 99th and 99.9th percentiles, maximum) of
+connecting, each RPC, the first set (from the stream's opening and from the session's start), the
+gap without a set after a session ended, the delivery of a change made through the API (from the
+instance's `update_time`, so the generators' clocks must be synchronized with the controller's),
+and the API's own calls; errors per RPC and status code; why sessions ended; connection attempts
+and first sets per second (waves); the most calls in flight at once.
+
+What it checks (failures are printed and counted, `failures` in the report): a set never holds an
+instance whose status names another node, the same uid twice or an older generation than one the
+node had; a node never gets an instance the API places on another node; a set never leaves out
+an instance the API still places on its node; and once the system has settled, each node's
+latest set is the API's. The first three hold in any history; the last two rely on what the
+tool's scenarios do (instances placed once and never moved, uids never reused). The API is read
+page by page, not as one view: an instance it still shows unplaced is not held against a node
+that already has it.
+
+`run` exits non-zero when any check failed in any phase (the report is written as before; the last
+line says how many failures there were). A failure is any line of the report's failures list:
+the checks above, a node whose latest set still differs from the API's after the settle time,
+instances the API still shows unplaced after the settle time (`unplaced after ...`), the API
+unreadable at the end of the settle time, a phase after the first at the end of which the API
+lists no instance at all (unless `--allow-empty` is given), anything recorded after the last
+phase ended, and a report file that cannot be written. `provision` exits non-zero if a node fails to join.
+
+The fake nodes are not the agent. They do not renew their certificate, refresh their inventory
+periodically, or send storage, volume-key, image, network or disk reports; the assignment set is
+checked but never acted on; every request the controller sends is answered as failed; the
+inventory is synthetic. Their traffic therefore understates the controller's write load from
+those reports, and results should be read as a lower bound on it.
+
+`run --tcp-nodelay` is an experiment: the nodes dial with the same TLS but set `TCP_NODELAY` on
+their side, which the agent's connector does not.
+
+The controller's side is read from its debug log
+(`RUST_LOG=...,torngat_controller::node_index=debug,torngat_store::sm=debug`): `node index
+built` (rows, read and total time), `leadership confirmed on tick` (once a second: how long the
+confirmation took and the store's last log, applied and snapshot indexes, from which the write
+rate follows), `leadership confirmed for syncs` (each batch) and `snapshot built` (size and
+time); CPU, memory and file descriptors from `/proc`.
+
 ## Store simulation
 
 `crates/store/tests/sim.rs` is a seeded simulation of the replicated store. Upstream openraft is

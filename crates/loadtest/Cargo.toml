@@ -1,0 +1,37 @@
+[package]
+name = "torngat-loadtest"
+description = "Test tooling: fake nodes that load and check a real controller over the control protocol. In no image and no release."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+clap = { version = "4.5", features = ["derive"] }
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+serde.workspace = true
+serde_json.workspace = true
+time.workspace = true
+tokio = { version = "1.35", features = ["rt-multi-thread", "macros", "net", "time", "signal", "sync", "fs"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+tokio-stream = "0.1"
+tower = { version = "0.5", features = ["util"] }
+tonic = { version = "0.14", default-features = false, features = ["transport", "channel"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid.workspace = true
+zeroize = "1.9"
+# Without its `tpm` feature: fake nodes hold file keys.
+torngat-agent = { path = "../agent" }
+torngat-api = { path = "../../api" }
+torngat-pki = { path = "../pki" }
+torngat-proto = { path = "../proto" }
+
+[lints]
+workspace = true
