@@ -22,6 +22,7 @@ mod ops;
 mod scheduler;
 mod service;
 pub mod storage;
+pub mod sync_plan;
 pub mod tls;
 pub mod volume_keys;
 
