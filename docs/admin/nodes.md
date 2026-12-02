@@ -82,8 +82,9 @@ fields of the node's spec (`profile`, `unschedulable`) cannot be changed with th
 Removing a role means the node stops doing that role's work. For `compute` that will drain the node once draining
 exists; until then `set-roles` is **refused while any instance is assigned to the node** (whatever its state): delete
 the instances first, or wait for draining. Removing `compute` from a node with no instance, adding roles and
-removing the other roles are not refused. An instance placed on the node at the very moment the roles are changed
-is not seen by the check and stays there.
+removing the other roles are not refused. An instance that the scheduler was already placing when the roles
+changed (it decides from the roles it read at the start of a pass, a few seconds at most) is not seen by the check
+and stays there: look at the node's instances again after the command.
 
 ## Instances on a node
 
