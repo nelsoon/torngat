@@ -118,6 +118,19 @@ looked at right after it connects and every 30 minutes; the node sends them agai
 - Loop, device-mapper, md, zvol and removable devices, eMMC boot areas and the hidden paths of multipath NVMe
   namespaces are not listed. `smartd` is not running: watch the inventory.
 
+## Versions on a node
+
+`torngat node list` shows the operating system and platform versions each node reports running (`OS`, `PLATFORM`)
+and how its last update of the operating system went (`HOST UPDATE`: `FAILED <version>` when a new version was tried
+and not kept, `unknown: <reason>` when the node could not tell); `torngat node get NAME` shows them in `status.host`.
+See [A node's host image and last update](changes.md#a-nodes-host-image-and-last-update).
+
+They help you notice a failed update. They are what the node says about itself and prove nothing about what it runs:
+do not use them to decide that a node is patched or trustworthy (nothing establishes that today: the TPM attestation at
+join proves the node's key, not its version). The controller checks their form, shows them, and never acts on them; a
+host status it cannot accept shows as `unknown: not_accepted`. `FAILED` is inferred from what the two copies of the
+operating system on the node's disk hold.
+
 ## Remove a node
 
 ```

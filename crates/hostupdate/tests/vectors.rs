@@ -864,3 +864,61 @@ fn the_pcr_policy_key_must_be_the_running_one_byte_for_byte() {
         Err(Refusal::PcrKeyMismatch)
     );
 }
+
+/// What node status shows: the labels of each slot and the slot booted from, with the shape rules
+/// of the check, and nothing that is not layout 1.
+#[test]
+fn slots_say_what_the_labels_say() {
+    use torngat_hostupdate::layout::slots;
+    use torngat_hostupdate::{SlotImage, Slots};
+    let v = |s: &str| SlotImage::Image(Version::parse(s).unwrap());
+    let read = |d: &Disk| slots(&d.partitions(), &booted());
+    assert_eq!(
+        read(&Disk::good()),
+        Some(Slots {
+            booted: Slot::A,
+            a: v(RUNNING),
+            b: SlotImage::Empty
+        })
+    );
+    assert_eq!(
+        read(&Disk::new(labels(RUNNING), labels(VERSION))).map(|s| s.b),
+        Some(v(VERSION))
+    );
+    // Booted from B: the halves of the booted root hash are B's.
+    let mut d = Disk::new(labels(VERSION), labels(RUNNING));
+    d.uuids.swap(1, 4);
+    d.uuids.swap(2, 5);
+    assert_eq!(
+        read(&d),
+        Some(Slots {
+            booted: Slot::B,
+            a: v(VERSION),
+            b: v(RUNNING)
+        })
+    );
+    // Labels that are not one version's three, or not a version: unknown, never guessed.
+    for b in [
+        [labels(VERSION)[0].clone(), "_empty".into(), "_empty".into()],
+        labels("2026.01.0"),
+        labels("x\u{1b}[2J"),
+        labels(""),
+    ] {
+        assert_eq!(
+            read(&Disk::new(labels(RUNNING), b.clone())).map(|s| s.b),
+            Some(SlotImage::Unknown),
+            "{b:?}"
+        );
+    }
+    // Not layout 1, a UUID twice, or no slot booted from: nothing.
+    let mut d = Disk::good();
+    d.sizes[4] += 1 << 20;
+    assert_eq!(read(&d), None);
+    let mut d = Disk::good();
+    d.uuids[6] = d.uuids[0];
+    assert_eq!(read(&d), None);
+    let mut d = Disk::good();
+    d.uuids[2] = uuid::Uuid::from_bytes([3; 16]);
+    assert_eq!(read(&d), None);
+    assert_eq!(slots(&Disk::good().partitions()[..7], &booted()), None);
+}

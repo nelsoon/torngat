@@ -159,6 +159,8 @@ pub fn collect(agent_version: &str) -> NodeStatus {
         certificate: None,
         // Filled by the session, which knows the certificate.
         held_certificate_expire_time: None,
+        // Filled by the session (`host::collect`), which can wait for the programs it runs.
+        host: None,
     }
 }
 

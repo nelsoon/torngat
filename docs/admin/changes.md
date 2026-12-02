@@ -38,8 +38,9 @@ disks, a slow network) takes longer than that.
 A node also restarts by itself 30 seconds after a kernel crash, and, with a hardware watchdog, when
 its kernel hangs.
 
-To see whether a new version was kept, check the version that runs ([below](#which-version-runs)): after
-a fallback, the node reports the previous version. Today, a new version can only be installed by
+To see whether a new version was kept, look at the node's last host update ([below](#a-nodes-host-image-and-last-update)):
+after a fallback, `torngat node list` shows `FAILED <version>` in its `HOST UPDATE` column, and the node reports the
+previous version as its `OS`. Today, a new version can only be installed by
 writing a new image to the disk, which erases the node (see the table above).
 
 A node installed from an image of an earlier version has one copy only. Reinstall it once, which
@@ -56,6 +57,7 @@ part of one build reports the same two values:
 | The controller's API | `torngat version`, or `torngat api GET /v1/version` | `{"version": "2026.1.0", "name": "..."}` |
 | A node's daemon | `torngatd --version` on the node | `2026.1.0 (unnamed)` |
 | A node's agent, as the controller knows it | `torngat node list` (`AGENT VERSION`), `torngat node get NAME` | the bare version |
+| A node's image and platform extension, as the controller knows them | `torngat node list` (`OS`, `PLATFORM`), `torngat node get NAME` (`status.host`) | the bare version (see [below](#a-nodes-host-image-and-last-update)) |
 | A node's image | `hostnamectl`, or `/etc/os-release` on the node | `PRETTY_NAME="Torngat 2026.1.0 unnamed (Debian ...)"`, and `TORNGAT_RELEASE_NAME=` |
 
 The release name is 1 to 32 ASCII characters: letters, digits, `.`, `_` or `-`, the first a letter or a digit
@@ -63,6 +65,84 @@ The release name is 1 to 32 ASCII characters: letters, digits, `.`, `_` or `-`, 
 
 The image's version is also in the name of its file, `torngat_<version>.raw`. A node whose agent version differs
 from the controller's has not been updated with it.
+
+### A node's host image and last update
+
+Each node reports what its system disk holds and how its last update of the operating system went. The controller
+checks the form of what the node says and shows it; it never acts on it.
+
+**What you may conclude from it.** These columns help you notice a node whose update failed, or one that runs another
+version than its neighbours. They are what the node says about itself: they prove nothing about what it runs. Do not
+use them to decide that a node is patched, up to date or trustworthy. Nothing establishes today which version a node
+runs: its sealed root disk unlocks by itself only for an image signed with your keys (any such version), and the TPM
+attestation done when it joins proves its key, not what it runs.
+
+```sh
+torngat node list
+```
+
+```
+NAME  PHASE   AGENT VERSION  OS        PLATFORM  HOST UPDATE               SCHEDULABLE  CERTIFICATE EXPIRES
+n1    active  2026.1.1       2026.1.0  2026.1.1  FAILED 2026.2.0           yes          2027-11-30
+n2    active  2026.1.1       2026.2.0  2026.1.1  confirmed 2026.2.0        yes          2027-11-30
+n3    active  2026.1.1       2026.1.0  2026.1.1  unknown: boot_unreadable  yes          2027-11-30
+n4    active  2026.1.1       2026.1.0  2026.1.1  none                      yes          2027-11-30
+```
+
+- `OS`: the version of the operating system image the node reports running.
+- `PLATFORM`: the version of the platform extension merged on it (`-` while none is merged).
+- `HOST UPDATE`:
+  - `-`: the node reports no host status: it is not on the host image (a development machine), or has not said yet.
+  - `none`: nothing to say: no other version on the disk, or nothing that tells how the last one went.
+  - `trial <version>`: a new version runs for the first time and is not kept yet.
+  - `confirmed <version>`: the node reports that this version passed its boot check and was kept.
+  - `FAILED <version>`: the node runs an older version while this newer one is on its other copy: it was tried and
+    not kept (or the older one was started by hand, see below).
+  - `unknown: <reason>`: the node could not tell. `boot_unreadable`: it could not read how this start went (the boot
+    loader's variables) for five minutes, or since it started; `slots_inconsistent`: what the two copies on its disk say does
+    not match the version it runs, so they are left out; `update_inconsistent`: its last update did not match the
+    versions, so it is left out; `not_accepted`: the controller could not accept the host status the node sent (too large, or a
+    newer node's, for instance), so it keeps none of it (the controller's log says why, once per node). The
+    versions the node could read are still shown, except with `not_accepted`. Look at the node itself
+    (`journalctl -u torngatd` says which, once). A reason this version of `torngat` does not know is shown as
+    `unknown: other`; `torngat node get NAME` shows it as the node sent it.
+
+`FAILED` is not a record kept by the node: it is inferred from what the two copies hold, a newer version on the other
+copy while the node runs the older one, outside a first start. It is also shown when someone starts the older version
+by hand from the boot menu after the newer one was kept.
+
+`torngat node get NAME` shows the details in `status.host`:
+
+```json
+"host": {
+  "os_version": "2026.1.0",
+  "platform_version": "2026.1.1",
+  "slots": {
+    "booted": "a",
+    "a": {"contents": "image", "version": "2026.1.0"},
+    "b": {"contents": "image", "version": "2026.2.0"}
+  },
+  "last_update": {"state": "failed", "version": "2026.2.0", "reason": "not_marked_good"}
+}
+```
+
+- `slots`: the two copies of the operating system on the system disk (`a` and `b`), which one the node started from
+  (`booted`), and what each holds: `empty`, an `image` of a version, or `unknown` (labels that are not one image's,
+  such as a copy being written).
+- `last_update.state`: `none`, `trial`, `confirmed`, `failed` or `unknown`. `failed` and `unknown` have a `reason`.
+  A failed one's is today always `not_marked_good`: the new version did not pass its first start (the disk not
+  unlocked by the TPM, the platform or `torngatd` not running, too slow), whatever the cause. The node's journal of
+  that start says which (`journalctl -b -1 -u torngat-boot-check` on the node, when the journal of the previous start
+  was kept).
+- A node shows `confirmed` again after later restarts as long as the other copy holds an older version. It shows
+  `none` when the other copy is empty, and also when the new version was started again by hand from the boot menu
+  after its try was used (it was never kept).
+- When the node cannot read how this start went for a moment, it keeps showing what it last read; after five looks
+  in a row (about five minutes), it shows `unknown: boot_unreadable` until it can read it again.
+- A part the node cannot read is left out rather than guessed: an image whose version is not
+  `year.release.revision`, for example, shows no `OS`.
+- The node looks at this every minute and sends it when it changed, so a version that was just kept shows
+  `confirmed` within a minute or two.
 
 ## Release signing keys
 

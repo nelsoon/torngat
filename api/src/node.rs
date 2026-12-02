@@ -66,6 +66,81 @@ pub struct NodeStatus {
         with = "time::serde::rfc3339::option"
     )]
     pub held_certificate_expire_time: Option<time::OffsetDateTime>,
+    /// The host image and platform the node runs, and its last host update, as the node reports
+    /// them (untrusted: shown, never used to decide anything). Absent on a machine that is not the
+    /// host image.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<HostStatus>,
+}
+
+/// What a node runs, as it reports it. Each part is absent when the node could not read it. Every
+/// version is `year.release.revision` text: [`HostStatus::validate`] bounds its length and
+/// characters, and the controller parses it as a version before it stores it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostStatus {
+    /// The host OS image's version: `IMAGE_VERSION` of the running `/usr`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os_version: Option<String>,
+    /// The platform extension's version (`torngat-platform`, merged over `/usr`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform_version: Option<String>,
+    /// The two `/usr` slots of the system disk, and which one the node booted from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slots: Option<HostSlots>,
+    /// The last update of the host OS image.
+    #[serde(default)]
+    pub last_update: HostUpdate,
+}
+
+/// A `/usr` slot of the system disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SlotName {
+    A,
+    B,
+}
+
+/// The two `/usr` slots: one holds the running version, the other is empty or holds another.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostSlots {
+    /// The slot the running `/usr` is from.
+    pub booted: SlotName,
+    pub a: SlotContents,
+    pub b: SlotContents,
+}
+
+/// What a slot holds, as its partition labels say.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "contents", rename_all = "snake_case")]
+pub enum SlotContents {
+    /// Nothing (labelled `_empty`).
+    Empty,
+    /// One complete image of this version.
+    Image { version: String },
+    /// Labels that are not one image's: being written, or not written by the host's tools.
+    Unknown,
+}
+
+/// The state of the last update of the host OS image.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum HostUpdate {
+    /// None known: no other version on the disk, or nothing that says how the last one went.
+    #[default]
+    None,
+    /// The node runs `version` on trial (its first boot): it is kept only if it comes up
+    /// healthy, otherwise the node boots the previous version by itself.
+    Trial { version: String },
+    /// The node runs `version`, which came up healthy and was kept.
+    Confirmed { version: String },
+    /// `version` was tried and not kept: the node runs the previous one. `reason` is a short
+    /// lowercase token (`not_marked_good`: the trial boot did not mark the new version good,
+    /// whatever the cause).
+    Failed { version: String, reason: String },
+    /// The node could not tell: what it read contradicted itself, or it could not read how this
+    /// boot went. `reason` is a short lowercase token (`boot_unreadable`, `update_inconsistent`,
+    /// `slots_inconsistent`); what it could read is still reported.
+    Unknown { reason: String },
 }
 
 /// A node's certificate, as node status shows it.
@@ -181,6 +256,10 @@ pub const MAX_HUGEPAGE_SIZES: usize = 8;
 pub const MAX_ATTRS_PER_DEVICE: usize = 64;
 pub const MAX_TRAITS: usize = 1024;
 pub const MAX_STR_LEN: usize = 256;
+/// Longest version text in host status (`9999.999.9999` is 13).
+pub const MAX_VERSION_LEN: usize = 16;
+/// Longest reason of a failed host update.
+pub const MAX_REASON_LEN: usize = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum InventoryError {
@@ -200,6 +279,14 @@ pub enum InventoryError {
     BadString,
     #[error("device parent chain of {0:?} contains a cycle")]
     ParentCycle(String),
+    #[error("host version is not year.release.revision text of at most {MAX_VERSION_LEN} bytes")]
+    BadHostVersion,
+    #[error(
+        "host update reason is not a lowercase token of at most {MAX_REASON_LEN} letters, digits or '_'"
+    )]
+    BadHostReason,
+    #[error("host status contradicts itself: {0}")]
+    HostInconsistent(&'static str),
 }
 
 /// True if `s` is short and free of control characters (safe to store, index and log).
@@ -215,7 +302,124 @@ impl NodeStatus {
         {
             return Err(InventoryError::BadString);
         }
+        if let Some(h) = &self.host {
+            h.validate()?;
+        }
         self.inventory.validate()
+    }
+}
+
+/// Text that can only be a version: at most [`MAX_VERSION_LEN`] ASCII digits and dots, three
+/// non-empty parts. The grammar itself (`year.release.revision`, no leading zeros) is the
+/// version type's, outside this crate: the controller parses every version with it.
+fn version_text(s: &str) -> bool {
+    s.len() <= MAX_VERSION_LEN
+        && s.split('.').count() == 3
+        && s.split('.')
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// A lowercase token: a letter, then letters, digits or `_`, at most [`MAX_REASON_LEN`] bytes.
+fn reason_text(s: &str) -> bool {
+    s.len() <= MAX_REASON_LEN
+        && s.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+impl HostStatus {
+    /// Nothing but an `unknown` last update, for `reason`.
+    pub fn unknown(reason: &str) -> Self {
+        Self {
+            last_update: HostUpdate::Unknown {
+                reason: reason.into(),
+            },
+            ..Default::default()
+        }
+    }
+
+    /// Every version this status names, for a caller that parses them.
+    pub fn versions(&self) -> impl Iterator<Item = &str> {
+        let slots = self.slots.as_ref();
+        [
+            self.os_version.as_deref(),
+            self.platform_version.as_deref(),
+            slots.and_then(|s| s.a.version()),
+            slots.and_then(|s| s.b.version()),
+            self.last_update.version(),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    /// Validates what the node reports: every version is version text, the reason a short
+    /// token, and the parts agree with each other (the booted slot is not empty and holds the
+    /// running version, a trial or a kept update is of the running version, a failed one is
+    /// not). An agent cannot pass more than a few bytes, a control character, or a version that
+    /// contradicts another one it reports.
+    pub fn validate(&self) -> Result<(), InventoryError> {
+        if !self.versions().all(version_text) {
+            return Err(InventoryError::BadHostVersion);
+        }
+        if let HostUpdate::Failed { reason, .. } | HostUpdate::Unknown { reason } =
+            &self.last_update
+            && !reason_text(reason)
+        {
+            return Err(InventoryError::BadHostReason);
+        }
+        let running = self.os_version.as_deref();
+        if let Some(s) = &self.slots {
+            let booted = match s.booted {
+                SlotName::A => &s.a,
+                SlotName::B => &s.b,
+            };
+            match booted {
+                SlotContents::Empty => {
+                    return Err(InventoryError::HostInconsistent("the booted slot is empty"));
+                }
+                SlotContents::Image { version } if running.is_some_and(|r| r != version) => {
+                    return Err(InventoryError::HostInconsistent(
+                        "the booted slot holds another version than the one that runs",
+                    ));
+                }
+                _ => {}
+            }
+        }
+        match (&self.last_update, running) {
+            (HostUpdate::Trial { version } | HostUpdate::Confirmed { version }, r)
+                if r != Some(version.as_str()) =>
+            {
+                Err(InventoryError::HostInconsistent(
+                    "a trial or a kept update is not of the version that runs",
+                ))
+            }
+            (HostUpdate::Failed { version, .. }, Some(r)) if r == version => Err(
+                InventoryError::HostInconsistent("a failed update is of the version that runs"),
+            ),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl SlotContents {
+    /// The version of the image the slot holds, if any.
+    pub fn version(&self) -> Option<&str> {
+        match self {
+            Self::Image { version } => Some(version),
+            Self::Empty | Self::Unknown => None,
+        }
+    }
+}
+
+impl HostUpdate {
+    /// The version this update is of, if any.
+    pub fn version(&self) -> Option<&str> {
+        match self {
+            Self::None | Self::Unknown { .. } => None,
+            Self::Trial { version }
+            | Self::Confirmed { version }
+            | Self::Failed { version, .. } => Some(version),
+        }
     }
 }
 
@@ -451,6 +655,288 @@ mod tests {
         assert_eq!(v.get("c"), Some(&AttrValue::UInt(u64::MAX)));
         assert_eq!(v.get("d"), Some(&AttrValue::Float(2.4)));
         assert!(serde_json::from_str::<AttrValue>("null").is_err());
+    }
+
+    fn host() -> HostStatus {
+        HostStatus {
+            os_version: Some("2026.1.0".into()),
+            platform_version: Some("2026.1.1".into()),
+            slots: Some(HostSlots {
+                booted: SlotName::A,
+                a: SlotContents::Image {
+                    version: "2026.1.0".into(),
+                },
+                b: SlotContents::Image {
+                    version: "2026.2.0".into(),
+                },
+            }),
+            last_update: HostUpdate::Failed {
+                version: "2026.2.0".into(),
+                reason: "not_marked_good".into(),
+            },
+        }
+    }
+
+    fn with_host(h: HostStatus) -> Result<(), InventoryError> {
+        NodeStatus {
+            host: Some(h),
+            ..Default::default()
+        }
+        .validate()
+    }
+
+    #[test]
+    fn host_status_shape() {
+        let v = serde_json::to_value(host()).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(
+            v,
+            serde_json::json!({
+                "os_version": "2026.1.0",
+                "platform_version": "2026.1.1",
+                "slots": {
+                    "booted": "a",
+                    "a": {"contents": "image", "version": "2026.1.0"},
+                    "b": {"contents": "image", "version": "2026.2.0"}
+                },
+                "last_update": {"state": "failed", "version": "2026.2.0",
+                                "reason": "not_marked_good"}
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<HostStatus>(v).ok(),
+            Some(host()),
+            "round trip"
+        );
+        // Everything may be missing (a node that could read nothing of it): no update known.
+        let empty: HostStatus = serde_json::from_str("{}").unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(empty, HostStatus::default());
+        assert_eq!(
+            serde_json::to_value(&empty).ok(),
+            Some(serde_json::json!({"last_update": {"state": "none"}}))
+        );
+        let empty_slot: SlotContents = serde_json::from_str(r#"{"contents": "empty"}"#)
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(empty_slot, SlotContents::Empty);
+        // A status without it (a machine that is not the host image) has no `host` at all.
+        let st =
+            serde_json::to_value(NodeStatus::default()).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(st.get("host").is_none());
+        assert_eq!(with_host(host()), Ok(()));
+        assert_eq!(with_host(HostStatus::default()), Ok(()));
+    }
+
+    #[test]
+    fn host_status_refuses_bad_versions() {
+        for bad in [
+            "",
+            "2026",
+            "2026.1",
+            "2026..0",
+            "2026.1.0.0",
+            "2026.1.0\n",
+            "2026.1.0 ",
+            "v2026.1.0",
+            "2026.1.0-rc1",
+            "\u{1b}[2J2026.1.0",
+            "2026.1.\u{202e}0",
+            "2026.1.\u{0663}",
+            "1111111111111.1.1",
+            &"9".repeat(4096),
+        ] {
+            let set: [fn(&mut HostStatus, String); 5] = [
+                |h, v| h.os_version = Some(v),
+                |h, v| h.platform_version = Some(v),
+                |h, v| {
+                    if let Some(s) = &mut h.slots {
+                        s.b = SlotContents::Image { version: v };
+                    }
+                },
+                |h, v| {
+                    h.last_update = HostUpdate::Failed {
+                        version: v,
+                        reason: "not_marked_good".into(),
+                    }
+                },
+                |h, v| {
+                    h.os_version = None;
+                    if let Some(s) = &mut h.slots {
+                        s.a = SlotContents::Image { version: v };
+                    }
+                },
+            ];
+            for (i, f) in set.iter().enumerate() {
+                let mut h = host();
+                f(&mut h, bad.into());
+                assert_eq!(
+                    with_host(h),
+                    Err(InventoryError::BadHostVersion),
+                    "{i} {bad:?}"
+                );
+            }
+        }
+        // The longest version text there is, and one past the bound.
+        let mut h = host();
+        h.platform_version = Some("9999.999.9999".into());
+        assert_eq!(with_host(h), Ok(()));
+        let mut h = host();
+        h.platform_version = Some("999999.9999.9999".into());
+        assert_eq!(
+            h.platform_version.as_ref().map(String::len),
+            Some(MAX_VERSION_LEN)
+        );
+        assert_eq!(with_host(h), Ok(()), "text only: the controller parses it");
+        let mut h = host();
+        h.platform_version = Some("9999999.9999.9999".into());
+        assert_eq!(with_host(h), Err(InventoryError::BadHostVersion));
+    }
+
+    #[test]
+    fn host_status_refuses_bad_reasons() {
+        for bad in [
+            "",
+            "Not_marked_good",
+            "_x",
+            "1x",
+            "not marked good",
+            "not-marked-good",
+            "x\n",
+            "x\u{1b}[31m",
+            "x\u{200b}",
+            "\u{e9}",
+            &"x".repeat(MAX_REASON_LEN + 1),
+        ] {
+            let mut h = host();
+            h.last_update = HostUpdate::Failed {
+                version: "2026.2.0".into(),
+                reason: bad.into(),
+            };
+            assert_eq!(with_host(h), Err(InventoryError::BadHostReason), "{bad:?}");
+        }
+        let mut h = host();
+        h.last_update = HostUpdate::Failed {
+            version: "2026.2.0".into(),
+            reason: "x".repeat(MAX_REASON_LEN),
+        };
+        assert_eq!(with_host(h), Ok(()));
+    }
+
+    #[test]
+    fn host_status_refuses_contradictions() {
+        let bad = |f: fn(&mut HostStatus)| {
+            let mut h = host();
+            f(&mut h);
+            with_host(h)
+        };
+        let inconsistent =
+            |r: Result<(), InventoryError>| matches!(r, Err(InventoryError::HostInconsistent(_)));
+        // The booted slot is empty, or holds another version than the running one.
+        assert!(inconsistent(bad(|h| {
+            if let Some(s) = &mut h.slots {
+                s.a = SlotContents::Empty;
+            }
+        })));
+        assert!(inconsistent(bad(|h| {
+            if let Some(s) = &mut h.slots {
+                s.booted = SlotName::B;
+            }
+        })));
+        // Hiding a failure: a failed update of the running version, a trial or a kept update of
+        // another version than the running one, or with no running version.
+        assert!(inconsistent(bad(|h| {
+            h.last_update = HostUpdate::Failed {
+                version: "2026.1.0".into(),
+                reason: "not_marked_good".into(),
+            }
+        })));
+        for (version, running) in [("2026.2.0", Some("2026.1.0")), ("2026.1.0", None)] {
+            for update in [
+                HostUpdate::Trial {
+                    version: version.into(),
+                },
+                HostUpdate::Confirmed {
+                    version: version.into(),
+                },
+            ] {
+                let mut h = host();
+                h.slots = None;
+                h.os_version = running.map(Into::into);
+                h.last_update = update.clone();
+                assert!(inconsistent(with_host(h)), "{update:?} {running:?}");
+            }
+        }
+        // What agrees is accepted: a slot whose labels are not an image's, an unknown running
+        // version, a trial of the running version.
+        assert_eq!(
+            bad(|h| {
+                if let Some(s) = &mut h.slots {
+                    s.a = SlotContents::Unknown;
+                }
+            }),
+            Ok(())
+        );
+        assert_eq!(bad(|h| h.os_version = None), Ok(()));
+        assert_eq!(
+            bad(|h| {
+                h.last_update = HostUpdate::Trial {
+                    version: "2026.1.0".into(),
+                }
+            }),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn host_status_unknown_carries_a_reason_token() {
+        let unknown = |reason: &str| {
+            let mut h = host();
+            h.last_update = HostUpdate::Unknown {
+                reason: reason.into(),
+            };
+            h
+        };
+        assert_eq!(with_host(unknown("boot_unreadable")), Ok(()));
+        assert_eq!(
+            serde_json::to_value(unknown("boot_unreadable").last_update).ok(),
+            Some(serde_json::json!({"state": "unknown", "reason": "boot_unreadable"}))
+        );
+        for bad in [
+            "",
+            "Boot",
+            "x\n",
+            "x\u{1b}[2J",
+            &"x".repeat(MAX_REASON_LEN + 1),
+        ] {
+            assert_eq!(
+                with_host(unknown(bad)),
+                Err(InventoryError::BadHostReason),
+                "{bad:?}"
+            );
+        }
+        // With no versions and no slots at all (a node that could read nothing but this).
+        let h = HostStatus {
+            last_update: HostUpdate::Unknown {
+                reason: "boot_unreadable".into(),
+            },
+            ..Default::default()
+        };
+        assert_eq!(with_host(h), Ok(()));
+        assert!(
+            serde_json::from_str::<HostUpdate>(r#"{"state": "unknown"}"#).is_err(),
+            "a reason is required"
+        );
+    }
+
+    #[test]
+    fn host_status_refuses_unknown_states() {
+        for bad in [
+            r#"{"last_update": {"state": "succeeded", "version": "2026.1.0"}}"#,
+            r#"{"last_update": {"state": "failed", "version": "2026.2.0"}}"#,
+            r#"{"slots": {"booted": "c", "a": {"contents": "empty"}, "b": {"contents": "empty"}}}"#,
+            r#"{"slots": {"booted": "a", "a": {"contents": "image"}, "b": {"contents": "empty"}}}"#,
+            r#"{"os_version": 2026}"#,
+        ] {
+            assert!(serde_json::from_str::<HostStatus>(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

@@ -69,25 +69,14 @@ fn slot_labels<'a>(slot: &[Partition<'a>]) -> Labels<'a> {
     }
 }
 
-/// Checks that `disk` is layout 1 on an installed node (eight partitions), and that the bundle
-/// (which [`crate::check`] has found to state layout 1) can go into the slot the node did not boot
-/// from. The booted slot is the one whose data and hash partitions have the UUIDs of `booted`'s
-/// halves; it is the running image, so its three labels must be this layout's forms of the
-/// `running` version: mixed or malformed labels are [`Refusal::DiskNotLayout1`], `_empty` labels
-/// or another version's (the bundle's: [`Refusal::VersionInOtherSlot`]) are
-/// [`Refusal::BootedSlotNotRunning`]. The target is the other one, accepted when it is empty (all
-/// three labelled `_empty`) or holds one complete image of another version: its three labels are
-/// those of one version that is neither `running` nor `new` (it may be newer than either, an
-/// image that failed its trial boot). A target with any other labels is refused. No partition
-/// anywhere may already have the UUID of a half of `new_hash`. Returns the slot to write and the
-/// version it holds, if any (whose boot file the caller removes before writing).
-pub(crate) fn check(
-    disk: &[Partition<'_>],
+/// The slot the node booted from and the other one, on a disk of layout 1 on an installed node
+/// (eight partitions, the types and sizes of this layout, no UUID twice). The booted slot is the
+/// one whose data and hash partitions have the UUIDs of `booted`'s halves. Returns the slot that
+/// was not booted from (the one an update writes), its partitions, then the booted slot's.
+fn split<'d, 'a>(
+    disk: &'d [Partition<'a>],
     booted: &RootHash,
-    new_hash: &RootHash,
-    running: Version,
-    new: Version,
-) -> Result<(Slot, Option<Version>), Refusal> {
+) -> Result<(Slot, &'d [Partition<'a>], &'d [Partition<'a>]), Refusal> {
     let [esp, a @ .., root] = disk else {
         return Err(Refusal::DiskNotLayout1);
     };
@@ -113,13 +102,75 @@ pub(crate) fn check(
         let (usr, verity) = hash.uuids();
         slot[0].uuid == usr && slot[1].uuid == verity
     };
-    let (target, target_slot, booted_slot) = if is(slot_a, booted) {
-        (Slot::B, slot_b, slot_a)
+    if is(slot_a, booted) {
+        Ok((Slot::B, slot_b, slot_a))
     } else if is(slot_b, booted) {
-        (Slot::A, slot_a, slot_b)
+        Ok((Slot::A, slot_a, slot_b))
     } else {
-        return Err(Refusal::BootedSlotNotFound);
+        Err(Refusal::BootedSlotNotFound)
+    }
+}
+
+/// What a slot holds, as its three labels say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlotImage {
+    /// All three labelled `_empty`.
+    Empty,
+    /// One complete image: the three labels of this version.
+    Image(Version),
+    /// Anything else: mixed labels, forms that are not this layout's, a label that is not a
+    /// version (a slot being written, or not written by this layout's tools).
+    Unknown,
+}
+
+/// The two `/usr` slots of a node, as [`slots`] reads them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Slots {
+    /// The slot the running `/usr` is from.
+    pub booted: Slot,
+    pub a: SlotImage,
+    pub b: SlotImage,
+}
+
+/// What each slot of the node's disk holds and which one the node booted from, for showing (node
+/// status): `None` when the disk is not layout 1, a partition UUID is there twice, or no slot has
+/// the UUIDs of `booted`'s halves. The same rules as [`check`] for the shape and the booted slot;
+/// nothing here is checked against a version, and nothing may be decided from it: it says what
+/// the labels say.
+pub fn slots(disk: &[Partition<'_>], booted: &RootHash) -> Option<Slots> {
+    let (target, other, this) = split(disk, booted).ok()?;
+    let image = |slot: &[Partition<'_>]| match slot_labels(slot) {
+        Labels::Empty => SlotImage::Empty,
+        Labels::Version(v) => Version::parse(v).map_or(SlotImage::Unknown, SlotImage::Image),
+        Labels::Other => SlotImage::Unknown,
     };
+    let (booted, a, b) = match target {
+        Slot::B => (Slot::A, image(this), image(other)),
+        Slot::A => (Slot::B, image(other), image(this)),
+    };
+    Some(Slots { booted, a, b })
+}
+
+/// Checks that `disk` is layout 1 on an installed node (eight partitions), and that the bundle
+/// (which [`crate::check`] has found to state layout 1) can go into the slot the node did not boot
+/// from. The booted slot is the one whose data and hash partitions have the UUIDs of `booted`'s
+/// halves; it is the running image, so its three labels must be this layout's forms of the
+/// `running` version: mixed or malformed labels are [`Refusal::DiskNotLayout1`], `_empty` labels
+/// or another version's (the bundle's: [`Refusal::VersionInOtherSlot`]) are
+/// [`Refusal::BootedSlotNotRunning`]. The target is the other one, accepted when it is empty (all
+/// three labelled `_empty`) or holds one complete image of another version: its three labels are
+/// those of one version that is neither `running` nor `new` (it may be newer than either, an
+/// image that failed its trial boot). A target with any other labels is refused. No partition
+/// anywhere may already have the UUID of a half of `new_hash`. Returns the slot to write and the
+/// version it holds, if any (whose boot file the caller removes before writing).
+pub(crate) fn check(
+    disk: &[Partition<'_>],
+    booted: &RootHash,
+    new_hash: &RootHash,
+    running: Version,
+    new: Version,
+) -> Result<(Slot, Option<Version>), Refusal> {
+    let (target, target_slot, booted_slot) = split(disk, booted)?;
     let booted_version = match slot_labels(booted_slot) {
         Labels::Other => return Err(Refusal::DiskNotLayout1),
         Labels::Empty => None,

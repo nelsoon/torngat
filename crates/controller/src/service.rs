@@ -13,6 +13,7 @@ use torngat_api::image::ImageFormat;
 use torngat_api::meta::Cell;
 use torngat_api::node::{Node, NodePhase, NodeSpec, NodeStatus, Role};
 use torngat_api::{Name, Object, ObjectMeta, Scope};
+use torngat_hostupdate::status::StatusFault;
 use torngat_proto::API_VERSION;
 use torngat_proto::v1::control_server::Control;
 use torngat_proto::v1::*;
@@ -39,8 +40,97 @@ pub struct ControlService {
     streams: Arc<Mutex<HashMap<Name, u64>>>,
     /// When each node last asked for a certificate.
     renewals: Arc<RenewalLimit>,
+    /// Why each node's host status was last not accepted, to warn once per cause.
+    host_faults: Arc<HostFaults>,
     /// What reaches each node, from which its streams' sets are built.
     index: NodeIndex,
+}
+
+/// Nodes whose last host-status fault [`HostFaults`] remembers at most.
+const MAX_HOST_FAULTS: usize = 4096;
+
+/// The last reason each node's host status was not accepted: a warning is logged when it
+/// changes, not at every `Register`. Bounded: past [`MAX_HOST_FAULTS`] nodes an arbitrary one is
+/// forgotten (it may be warned about again), so deleted nodes cannot pile up.
+#[derive(Debug)]
+pub(crate) struct HostFaults {
+    max: usize,
+    last: Mutex<HashMap<Name, &'static str>>,
+}
+
+impl Default for HostFaults {
+    fn default() -> Self {
+        Self::with_max(MAX_HOST_FAULTS)
+    }
+}
+
+impl HostFaults {
+    pub(crate) fn with_max(max: usize) -> Self {
+        Self {
+            max: max.max(1),
+            last: Mutex::default(),
+        }
+    }
+
+    /// Records `fault` (`None`: accepted) for `node`; true when it is a new one to warn about.
+    pub(crate) fn note(&self, node: &Name, fault: Option<&'static str>) -> bool {
+        let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+        match fault {
+            None => {
+                last.remove(node);
+                false
+            }
+            Some(f) => {
+                if last.len() >= self.max && !last.contains_key(node) {
+                    let evict = last.keys().next().cloned();
+                    if let Some(k) = evict {
+                        last.remove(&k);
+                    }
+                }
+                last.insert(node.clone(), f) != Some(f)
+            }
+        }
+    }
+}
+
+/// A node's report as `Register` decodes it: [`NodeStatus`]'s fields, the host status as raw
+/// JSON text (never built into a tree: its size is checked first). Every other field is decoded (and refused) exactly as [`NodeStatus`] decodes it; the host
+/// status is decoded on its own (`accept_host`), so that one this controller cannot accept (a
+/// newer agent's state, a stricter rule) never refuses the rest of the report.
+#[derive(serde::Deserialize)]
+struct Report {
+    #[serde(default)]
+    phase: NodePhase,
+    #[serde(default)]
+    agent_version: Option<String>,
+    #[serde(default)]
+    inventory: torngat_api::node::Inventory,
+    #[serde(default)]
+    certificate: Option<torngat_api::node::NodeCertificate>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    held_certificate_expire_time: Option<time::OffsetDateTime>,
+    // decides-nothing: begin
+    #[serde(default)]
+    host: Option<Box<serde_json::value::RawValue>>,
+    // decides-nothing: end
+}
+
+impl Report {
+    /// The status without the host status, and the host status as sent. Every field is named: a
+    /// field added to [`NodeStatus`] does not compile here until it is decoded.
+    fn split(self) -> (NodeStatus, Option<Box<serde_json::value::RawValue>>) {
+        let status = NodeStatus {
+            phase: self.phase,
+            agent_version: self.agent_version,
+            inventory: self.inventory,
+            certificate: self.certificate,
+            held_certificate_expire_time: self.held_certificate_expire_time,
+            // decides-nothing: begin
+            host: None,
+        };
+        (status, self.host)
+        // decides-nothing: end
+    }
 }
 
 /// At most one certificate request per node per [`RENEWAL_INTERVAL`], refused or not: a refused
@@ -69,6 +159,7 @@ impl ControlService {
             ctl,
             streams: Arc::default(),
             renewals: Arc::default(),
+            host_faults: Arc::default(),
             index,
         }
     }
@@ -117,6 +208,48 @@ fn check_version(v: &str) -> Result<(), Status> {
         )))
     }
 }
+
+/// A node's host status as the controller stores it: the one check the agent also runs before
+/// it sends it (`torngat_hostupdate::status::check`: the API's structural rules, then release
+/// versions and a failed update newer than the running version). Only what passes is stored, to
+/// be shown: nothing is decided from it.
+// decides-nothing: begin
+fn host_versions(h: &torngat_api::node::HostStatus) -> Result<(), StatusFault> {
+    torngat_hostupdate::status::check(h)
+}
+// decides-nothing: end
+
+/// What the controller stores, as the last update, in place of a host status it does not accept.
+pub const HOST_NOT_ACCEPTED: &str = "not_accepted";
+
+/// The longest host status text the controller parses, in bytes. The largest valid one is about
+/// 400 bytes in compact JSON (see `the_largest_valid_host_status_is_under_the_cap`).
+const MAX_HOST_LEN: usize = 4096;
+
+/// The host status to store from what a node sent (`None`: it sent none), and why what it sent
+/// was not accepted: it is longer than [`MAX_HOST_LEN`] (`too_large`, not parsed), does not
+/// decode (a state or a shape this controller does not know) or does not pass [`host_versions`].
+/// Then the controller stores only `unknown`, [`HOST_NOT_ACCEPTED`].
+// decides-nothing: begin
+fn accept_host(
+    sent: Option<Box<serde_json::value::RawValue>>,
+) -> (Option<torngat_api::node::HostStatus>, Option<&'static str>) {
+    use torngat_api::node::HostStatus;
+    let fault = match sent.as_deref().map(serde_json::value::RawValue::get) {
+        None => return (None, None),
+        Some(raw) if raw.len() > MAX_HOST_LEN => "too_large",
+        Some(raw) => match serde_json::from_str::<Option<HostStatus>>(raw) {
+            Ok(None) => return (None, None),
+            Err(_) => "does_not_decode",
+            Ok(Some(h)) => match host_versions(&h) {
+                Ok(()) => return (Some(h), None),
+                Err(e) => e.class(),
+            },
+        },
+    };
+    (Some(HostStatus::unknown(HOST_NOT_ACCEPTED)), Some(fault))
+}
+// decides-nothing: end
 
 /// An agent's message, or `None` if empty.
 fn message(m: String) -> Result<Option<String>, Status> {
@@ -252,11 +385,20 @@ impl Control for ControlService {
         let me = identity::authenticate(&self.ctl.store, &req).await?;
         let req = req.into_inner();
         check_version(&req.api_version)?;
-        let mut reported: NodeStatus = serde_json::from_slice(&req.node_status_json)
-            .map_err(|_| Status::invalid_argument("malformed node status"))?;
+        let (mut reported, sent_host) = serde_json::from_slice::<Report>(&req.node_status_json)
+            .map_err(|_| Status::invalid_argument("malformed node status"))?
+            .split();
         reported
             .validate()
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        // decides-nothing: begin (checked and stored as it is, never read for a decision)
+        let (host, fault) = accept_host(sent_host);
+        reported.host = host;
+        if self.host_faults.note(&me, fault) {
+            tracing::warn!(node = %me, cause = fault.unwrap_or_default(),
+                "host status not accepted: stored as unknown (not_accepted)");
+        }
+        // decides-nothing: end
         // Server-set: shown from the node's identity, never taken from the agent.
         reported.certificate = None;
         // Untrusted: a node cannot hold a certificate expiring after the newest one issued.
@@ -1006,6 +1148,199 @@ pub(crate) fn for_node(stored: &[u8]) -> Vec<u8> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use super::*;
+    use torngat_api::node::{HostStatus, HostUpdate};
+
+    #[test]
+    fn host_versions_are_release_versions() {
+        let host = |os: &str, failed: &str| HostStatus {
+            os_version: Some(os.into()),
+            last_update: HostUpdate::Failed {
+                version: failed.into(),
+                reason: "not_marked_good".into(),
+            },
+            ..Default::default()
+        };
+        assert_eq!(host_versions(&host("2026.1.0", "2026.2.0")), Ok(()));
+        assert_eq!(host_versions(&host("2026.1.9", "2026.1.10")), Ok(()));
+        // Version text the API accepts, but not a release version: leading zeros, release 0, a
+        // year of three digits, parts out of range.
+        for bad in [
+            "2026.01.0",
+            "2026.0.0",
+            "2026.1.00",
+            "202.1.0",
+            "2026.1000.0",
+            "2026.1.10000",
+        ] {
+            assert!(host_versions(&host(bad, "2027.1.0")).is_err(), "{bad}");
+            assert!(host_versions(&host("2026.1.0", bad)).is_err(), "{bad}");
+            let h = HostStatus {
+                platform_version: Some(bad.into()),
+                ..Default::default()
+            };
+            assert_eq!(
+                h.validate(),
+                Ok(()),
+                "{bad}: only the controller refuses it"
+            );
+            assert!(host_versions(&h).is_err(), "{bad}");
+        }
+        // A failed update older than the running version (an operator told the update failed
+        // when it is the old one that runs), or of the running one.
+        assert!(host_versions(&host("2026.2.0", "2026.1.0")).is_err());
+        assert!(host_versions(&host("2026.2.0", "2026.2.0")).is_err());
+        // Without a running version, a failed update is shown as it is.
+        let h = HostStatus {
+            last_update: HostUpdate::Failed {
+                version: "2026.2.0".into(),
+                reason: "not_marked_good".into(),
+            },
+            ..Default::default()
+        };
+        assert_eq!(host_versions(&h), Ok(()));
+    }
+
+    #[test]
+    fn a_host_fault_is_warned_once_per_cause() {
+        let f = HostFaults::default();
+        let n1 = Name::new("n1").unwrap();
+        let n2 = Name::new("n2").unwrap();
+        assert!(f.note(&n1, Some("form")));
+        assert!(!f.note(&n1, Some("form")), "the same cause again");
+        assert!(f.note(&n2, Some("form")), "per node");
+        assert!(f.note(&n1, Some("does_not_decode")), "another cause");
+        assert!(!f.note(&n1, None));
+        assert!(
+            f.note(&n1, Some("does_not_decode")),
+            "after an accepted one"
+        );
+    }
+
+    #[test]
+    fn a_host_status_that_is_not_accepted_becomes_unknown() {
+        let not_accepted = HostStatus::unknown(HOST_NOT_ACCEPTED);
+        for (sent, fault) in [
+            (
+                serde_json::json!({"last_update": {"state": "staged", "version": "2026.2.0"}}),
+                "does_not_decode",
+            ),
+            (serde_json::json!([1, 2]), "does_not_decode"),
+            (
+                serde_json::json!({"os_version": "2026.01.0"}),
+                "not_a_release",
+            ),
+            (serde_json::json!({"os_version": "x\u{1b}"}), "form"),
+        ] {
+            assert_eq!(
+                accept_host(Some(raw(&sent))),
+                (Some(not_accepted.clone()), Some(fault)),
+                "{sent}"
+            );
+        }
+        assert_eq!(accept_host(None), (None, None));
+        assert_eq!(
+            accept_host(Some(raw(&serde_json::Value::Null))),
+            (None, None)
+        );
+        let good = serde_json::json!({"os_version": "2026.1.0"});
+        assert_eq!(
+            accept_host(Some(raw(&good))).0.and_then(|h| h.os_version),
+            Some("2026.1.0".into())
+        );
+        // A key twice inside the host status is refused by the typed decode (a tree would keep
+        // the last one).
+        let twice = r#"{"os_version": "2026.1.0", "os_version": "2026.1.1"}"#;
+        assert_eq!(
+            accept_host(Some(text(twice))),
+            (
+                Some(HostStatus::unknown(HOST_NOT_ACCEPTED)),
+                Some("does_not_decode")
+            )
+        );
+    }
+
+    fn text(t: &str) -> Box<serde_json::value::RawValue> {
+        serde_json::value::RawValue::from_string(t.into()).unwrap()
+    }
+
+    fn raw(v: &serde_json::Value) -> Box<serde_json::value::RawValue> {
+        text(&v.to_string())
+    }
+
+    /// A host status of `len` bytes of valid JSON (a padded version string), or as near as it gets.
+    fn padded(len: usize) -> Box<serde_json::value::RawValue> {
+        let fixed = r#"{"os_version":""}"#.len();
+        text(&format!(
+            r#"{{"os_version":"{}"}}"#,
+            "9".repeat(len - fixed)
+        ))
+    }
+
+    #[test]
+    fn an_oversized_host_status_is_not_parsed_and_not_accepted() {
+        let not_accepted = (
+            Some(HostStatus::unknown(HOST_NOT_ACCEPTED)),
+            Some("too_large"),
+        );
+        assert_eq!(accept_host(Some(padded(MAX_HOST_LEN + 1))), not_accepted);
+        // A huge array is not parsed: the length decides.
+        let junk = format!("[{}1]", "1,".repeat(MAX_HOST_LEN));
+        assert_eq!(accept_host(Some(text(&junk))), not_accepted);
+        // Exactly the cap is parsed (here: refused by the check, not by the size).
+        assert_eq!(
+            accept_host(Some(padded(MAX_HOST_LEN))),
+            (Some(HostStatus::unknown(HOST_NOT_ACCEPTED)), Some("form"))
+        );
+        // A valid one of the largest size is accepted.
+        let big = largest_valid_host_status();
+        let len = serde_json::to_string(&big).unwrap().len();
+        assert!(len < MAX_HOST_LEN / 4, "{len} bytes");
+        assert_eq!(
+            accept_host(Some(raw(&serde_json::to_value(&big).unwrap()))).1,
+            None
+        );
+    }
+
+    /// The largest host status that passes the check: every version at its longest, a reason at
+    /// its longest (32 bytes).
+    fn largest_valid_host_status() -> HostStatus {
+        use torngat_api::node::{HostSlots, HostUpdate, SlotContents, SlotName};
+        let running = "2026.999.9998"; // the longest release version is 13 bytes
+        let failed = "2026.999.9999";
+        HostStatus {
+            os_version: Some(running.into()),
+            platform_version: Some(running.into()),
+            slots: Some(HostSlots {
+                booted: SlotName::A,
+                a: SlotContents::Image {
+                    version: running.into(),
+                },
+                b: SlotContents::Image {
+                    version: failed.into(),
+                },
+            }),
+            last_update: HostUpdate::Failed {
+                version: failed.into(),
+                reason: format!("a{}", "b".repeat(31)),
+            },
+        }
+    }
+
+    #[test]
+    fn host_faults_are_bounded() {
+        let f = HostFaults::with_max(2);
+        let names: Vec<_> = (0..5)
+            .map(|i| Name::new(format!("n{i}")).unwrap())
+            .collect();
+        for n in &names {
+            assert!(f.note(n, Some("form")));
+        }
+        assert_eq!(f.last.lock().unwrap().len(), 2);
+        // One already held is not a newcomer: nothing is evicted for it.
+        let held: Vec<_> = f.last.lock().unwrap().keys().cloned().collect();
+        assert!(!f.note(&held[0], Some("form")));
+        assert_eq!(f.last.lock().unwrap().len(), 2);
+    }
 
     /// `src` without its comments (`//` to the end of the line, `/* */`), string and character
     /// literals kept as they are: what the compiler reads.

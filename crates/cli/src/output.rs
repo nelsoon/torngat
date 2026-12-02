@@ -98,6 +98,9 @@ pub const NODES: Columns = Columns {
         "NAME",
         "PHASE",
         "AGENT VERSION",
+        "OS",
+        "PLATFORM",
+        "HOST UPDATE",
         "SCHEDULABLE",
         "CERTIFICATE EXPIRES",
     ],
@@ -106,11 +109,46 @@ pub const NODES: Columns = Columns {
             field(v, "/metadata/name"),
             field(v, "/status/phase"),
             field(v, "/status/agent_version"),
+            field(v, "/status/host/os_version"),
+            field(v, "/status/host/platform_version"),
+            host_update(v),
             yes_no(v.pointer("/spec/unschedulable") != Some(&Value::Bool(true))),
             certificate(v),
         ]
     },
 };
+
+/// The reasons of an `unknown` host update this version defines: the agent's (`boot_unreadable`,
+/// `update_inconsistent`, `slots_inconsistent`) and the controller's (`not_accepted`).
+const KNOWN_UNKNOWN_REASONS: [&str; 4] = [
+    "boot_unreadable",
+    "update_inconsistent",
+    "slots_inconsistent",
+    "not_accepted",
+];
+
+/// A node's last host update: `-` without host status (not the host image), `none`, `unknown:
+/// <reason>` when the node could not tell, otherwise its state and version, with a failed one in
+/// capitals (`FAILED 2026.2.0`) so that it stands out.
+fn host_update(v: &Value) -> String {
+    let state = field(v, "/status/host/last_update/state");
+    let version = field(v, "/status/host/last_update/version");
+    match state.as_str() {
+        // No host status: not the host image (or a node that has not said yet).
+        "-" => "-".into(),
+        "none" => "none".into(),
+        "failed" => format!("FAILED {version}"),
+        "unknown" => {
+            // The node (or a controller) chooses the token: only those this version defines are
+            // shown as given, so that a node cannot put words of its choice in the table (the
+            // JSON output stays exact).
+            let reason = field(v, "/status/host/last_update/reason");
+            let known = KNOWN_UNKNOWN_REASONS.contains(&reason.as_str());
+            format!("unknown: {}", if known { &reason } else { "other" })
+        }
+        _ => format!("{state} {version}"),
+    }
+}
 
 /// A node's certificate expiry (its day), with `WARNING` when its renewal has not succeeded.
 fn certificate(v: &Value) -> String {
@@ -309,8 +347,8 @@ mod tests {
             "status": {"phase": "active", "agent_version": "2026.1.0"}});
         assert_eq!(
             render(&NODES, &[node]),
-            "NAME  PHASE   AGENT VERSION  SCHEDULABLE  CERTIFICATE EXPIRES\n\
-             n1    active  2026.1.0       yes          -\n"
+            "NAME  PHASE   AGENT VERSION  OS  PLATFORM  HOST UPDATE  SCHEDULABLE  CERTIFICATE EXPIRES\n\
+             n1    active  2026.1.0       -   -         -            yes          -\n"
         );
         let cert = |warning| {
             json!({"metadata": {"name": "n1"}, "status": {"certificate": {
@@ -324,6 +362,60 @@ mod tests {
         assert_eq!(
             render(&POOLS, &[pool]),
             "NAME  NODE  DRIVER  HEALTH   CAPACITY GIB\np     n1    lvm     healthy  3.0\n"
+        );
+    }
+
+    #[test]
+    fn nodes_show_the_host_and_a_failed_update() {
+        let node = |name: &str, update: Value| {
+            json!({"metadata": {"name": name}, "spec": {"roles": []},
+                "status": {"phase": "active", "agent_version": "2026.1.1", "host": {
+                    "os_version": "2026.1.0", "platform_version": "2026.1.1",
+                    "slots": {"booted": "a", "a": {"contents": "image", "version": "2026.1.0"},
+                              "b": {"contents": "image", "version": "2026.2.0"}},
+                    "last_update": update}}})
+        };
+        let failed = node(
+            "n1",
+            json!({"state": "failed", "version": "2026.2.0", "reason": "not_marked_good"}),
+        );
+        let trial = node("n2", json!({"state": "trial", "version": "2026.1.0"}));
+        let none = node("n3", json!({"state": "none"}));
+        let unknown = node(
+            "n4",
+            json!({"state": "unknown", "reason": "slots_inconsistent"}),
+        );
+        let not_host = json!({"metadata": {"name": "n5"}, "spec": {"roles": []},
+            "status": {"phase": "active", "agent_version": "2026.1.1"}});
+        assert_eq!(
+            render(&NODES, &[failed, trial, none, unknown, not_host]),
+            "NAME  PHASE   AGENT VERSION  OS        PLATFORM  HOST UPDATE                  SCHEDULABLE  CERTIFICATE EXPIRES\n\
+             n1    active  2026.1.1       2026.1.0  2026.1.1  FAILED 2026.2.0              yes          -\n\
+             n2    active  2026.1.1       2026.1.0  2026.1.1  trial 2026.1.0               yes          -\n\
+             n3    active  2026.1.1       2026.1.0  2026.1.1  none                         yes          -\n\
+             n4    active  2026.1.1       2026.1.0  2026.1.1  unknown: slots_inconsistent  yes          -\n\
+             n5    active  2026.1.1       -         -         -                            yes          -\n"
+        );
+        // A reason this version does not define is not shown as given.
+        for reason in ["verified_by_tpm", "boot_unreadable_\u{1b}"] {
+            let n = node("n6", json!({"state": "unknown", "reason": reason}));
+            assert_eq!(host_update(&n), "unknown: other", "{reason}");
+        }
+        for reason in KNOWN_UNKNOWN_REASONS {
+            let n = node("n6", json!({"state": "unknown", "reason": reason}));
+            assert_eq!(host_update(&n), format!("unknown: {reason}"));
+        }
+        // What a server says cannot drive the terminal, whatever it is.
+        let mut bad = node(
+            "n4",
+            json!({"state": "\u{1b}[2J", "version": "2026.2.0\u{202e}"}),
+        );
+        bad["status"]["host"]["os_version"] = json!("\u{1b}]0;x\u{7}");
+        let t = render(&NODES, &[bad]);
+        assert!(!t.contains('\u{1b}') && !t.contains('\u{202e}'), "{t}");
+        assert!(
+            t.contains("^[]0;x^G") && t.contains("^[[2J 2026.2.0\\u{202E}"),
+            "{t}"
         );
     }
 

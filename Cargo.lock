@@ -3273,6 +3273,7 @@ dependencies = [
  "tonic",
  "torngat-api",
  "torngat-attest",
+ "torngat-hostupdate",
  "torngat-pki",
  "torngat-proto",
  "tower",
@@ -3403,6 +3404,7 @@ dependencies = [
  "torngat-api",
  "torngat-apiserver",
  "torngat-attest",
+ "torngat-hostupdate",
  "torngat-keys",
  "torngat-pki",
  "torngat-proto",
@@ -3424,6 +3426,7 @@ dependencies = [
  "rsa",
  "sha2 0.11.1",
  "thiserror 2.0.21",
+ "torngat-api",
  "uuid",
 ]
 
