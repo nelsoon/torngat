@@ -1,6 +1,7 @@
-//! The reconnect waits of a running agent (`torngat_agent::run`), read from its log: a session
-//! that got its set and lasted brings the next wait back under the first cap. Alone in its test
-//! program, because it installs the process's subscriber.
+//! The reconnect caps of a running agent (`torngat_agent::run`), read from its log: a session that
+//! got its set and lasted brings the next wait back under the first cap; a shorter one does not.
+//! The caps are asserted, not the random waits drawn under them. Alone in its test program,
+//! because it installs the process's subscriber.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -9,17 +10,17 @@ mod common;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use common::{env, n, node_cfg_valid};
+use common::{Env, env, n, node_cfg_valid};
 use time::OffsetDateTime;
 use torngat_agent::backoff::Policy;
 use torngat_pki::Validity;
 
-/// The waits the agent logs before its connection attempts, in order.
+/// The caps (in milliseconds) the agent logs before its connection attempts, in order.
 #[derive(Clone, Default)]
-struct Waits(Arc<Mutex<Vec<Duration>>>);
+struct Waits(Arc<Mutex<Vec<u64>>>);
 
 impl Waits {
-    fn all(&self) -> Vec<Duration> {
+    fn all(&self) -> Vec<u64> {
         self.0.lock().unwrap().clone()
     }
 }
@@ -28,14 +29,14 @@ impl Waits {
 #[derive(Default)]
 struct Fields {
     message: String,
-    wait: Option<String>,
+    cap: Option<String>,
 }
 
 impl tracing::field::Visit for Fields {
     fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
         match field.name() {
             "message" => self.message = format!("{value:?}"),
-            "wait" => self.wait = Some(format!("{value:?}")),
+            "cap" => self.cap = Some(format!("{value:?}")),
             _ => {}
         }
     }
@@ -64,64 +65,106 @@ impl tracing::Subscriber for Waits {
         let mut f = Fields::default();
         e.record(&mut f);
         if f.message == "connecting to the controller after a wait"
-            && let Some(w) = f.wait
+            && let Some(c) = f.cap
         {
-            self.0.lock().unwrap().push(parse_duration(&w));
+            let ms = (parse_duration(&c).as_secs_f64() * 1000.0).round();
+            self.0.lock().unwrap().push(ms as u64);
         }
     }
     fn enter(&self, _: &tracing::span::Id) {}
     fn exit(&self, _: &tracing::span::Id) {}
 }
 
-/// A node whose certificate becomes valid only some seconds from now fails its first attempts,
-/// so its cap grows; it then connects, gets its set and keeps the session past `healthy`, until
-/// the certificate expires and the controller ends it. The wait after that session is drawn
-/// under the first cap again.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_session_that_got_its_set_and_lasted_resets_the_reconnect_cap() {
-    let waits = Waits::default();
-    tracing::subscriber::set_global_default(waits.clone()).unwrap();
-    let e = env(Vec::new(), false).await;
+/// The cap in milliseconds of attempt `i` (from 0) of a policy that never resets.
+fn doubled(policy: Policy, i: usize) -> u64 {
+    let ms = policy.first.as_millis() << i.min(20);
+    ms.min(policy.max.as_millis()) as u64
+}
+
+/// Runs an agent for node `name` whose certificate is valid from 4 s on, so that its first
+/// attempts fail and its cap grows. Once it is connected it stays `hold`, then its identity is
+/// removed, which the controller notices at its next check (within 5 s) and ends the stream.
+/// Returns how many attempts were logged up to the one that connected, and the cap logged for the
+/// attempt after the session.
+async fn one_session(
+    e: &Env,
+    waits: &Waits,
+    name: &str,
+    policy: Policy,
+    hold: Duration,
+) -> (usize, u64) {
+    waits.0.lock().unwrap().clear();
     let now = OffsetDateTime::now_utc();
     let now = now - time::Duration::nanoseconds(now.nanosecond().into());
     let v = Validity {
-        not_before: now + time::Duration::seconds(5),
-        not_after: now + time::Duration::seconds(13),
+        not_before: now + time::Duration::seconds(4),
+        not_after: now + time::Duration::hours(1),
     };
-    let mut cfg = node_cfg_valid(&e, "n1", "active", v).await;
-    let policy = Policy {
-        first: Duration::from_millis(100),
-        max: Duration::from_secs(30),
-        healthy: Duration::from_secs(2),
-    };
+    let mut cfg = node_cfg_valid(e, name, "active", v).await;
     cfg.reconnect = policy;
-    tokio::spawn(torngat_agent::run(
+    let agent = tokio::spawn(torngat_agent::run(
         cfg,
         torngat_agent::FakeRuntime::default(),
         torngat_agent::storage::NoDriver,
         torngat_agent::storage::FakeCrypt::default(),
     ));
-    let n1 = n("n1");
+    let node = n(name);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    while e.links.stream_of(&n1).is_none() {
+    while e.links.stream_of(&node).is_none() {
         assert!(tokio::time::Instant::now() < deadline, "never connected");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    // The attempts before the certificate was valid: their caps (0.1, 0.2, 0.4, 0.8 s...) add up
-    // to less than the few seconds they had, so there were at least five, and without a reset the
-    // next cap would be 3.2 s or more.
-    let before = waits.all().len();
-    assert!(before >= 5, "{:?}", waits.all());
-    // Ended by the controller once the certificate expires (re-checked every 5 seconds).
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
-    while waits.all().len() == before {
+    // The attempts up to the one that connected: each cap doubled the one before, no reset. The
+    // first four waits add up to under 1.5 s, so there were at least four.
+    let attempts = waits.all();
+    assert!(attempts.len() >= 4, "{attempts:?}");
+    for (i, cap) in attempts.iter().enumerate() {
+        assert_eq!(*cap, doubled(policy, i), "{attempts:?}");
+    }
+    tokio::time::sleep(hold).await;
+    let ikey = torngat_controller::keys::node_identity(&node).unwrap();
+    e.store
+        .delete(ikey, torngat_store::Precondition::None)
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while waits.all().len() == attempts.len() {
         assert!(
             tokio::time::Instant::now() < deadline,
             "the session never ended"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    let after = waits.all()[before];
-    assert!(after < policy.first, "{after:?} after a healthy session");
+    agent.abort();
+    (attempts.len(), waits.all()[attempts.len()])
+}
+
+/// A session that received its first set and lasted `healthy` brings the next cap back to the
+/// first one; one that ended before `healthy` leaves it where the doubling had brought it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_reconnect_cap_resets_only_after_a_session_that_got_its_set_and_lasted() {
+    let waits = Waits::default();
+    tracing::subscriber::set_global_default(waits.clone()).unwrap();
+    let e = env(Vec::new(), false).await;
+    let policy = Policy {
+        first: Duration::from_millis(100),
+        max: Duration::from_secs(2),
+        healthy: Duration::from_secs(2),
+    };
+    // Held for `healthy` and a second more: healthy.
+    let (_, cap) = one_session(&e, &waits, "n1", policy, Duration::from_secs(3)).await;
+    assert_eq!(cap, 100, "the cap after a healthy session");
+
+    // Ended by the controller within 5 s of the removal, well before `healthy` (10 s).
+    let short = Policy {
+        healthy: Duration::from_secs(10),
+        ..policy
+    };
+    let (attempts, cap) = one_session(&e, &waits, "n2", short, Duration::ZERO).await;
+    assert_eq!(
+        cap,
+        doubled(short, attempts),
+        "the cap after a short session"
+    );
     e.store.shutdown().await.unwrap();
 }

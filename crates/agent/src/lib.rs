@@ -372,7 +372,11 @@ pub async fn run_with<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N:
     let mut before = cert_stamp(&cfg);
     loop {
         let wait = waits.next(held, backoff::spread_seed());
-        tracing::debug!(?wait, "connecting to the controller after a wait");
+        tracing::debug!(
+            ?wait,
+            cap = ?waits.drawn_under(),
+            "connecting to the controller after a wait"
+        );
         // A certificate replaced on disk is used from this connection on, and ends the wait early;
         // the current one stays if the new one is unusable.
         if let Some(next) = wait_for_attempt(&cfg, wait, before).await {

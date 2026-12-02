@@ -47,6 +47,7 @@ impl Default for Policy {
 pub struct Backoff {
     policy: Policy,
     cap: Duration,
+    drawn_under: Duration,
 }
 
 /// The smallest first cap: a policy asking for less gets this, so that a zero cap, which doubling
@@ -63,12 +64,21 @@ impl Backoff {
             max: policy.max.max(first),
             ..policy
         };
-        Self { policy, cap: first }
+        Self {
+            policy,
+            cap: first,
+            drawn_under: first,
+        }
     }
 
     /// The cap the next wait is drawn under.
     pub fn cap(&self) -> Duration {
         self.cap
+    }
+
+    /// The cap the last wait from [`Backoff::next`] was drawn under (the first cap before any).
+    pub fn drawn_under(&self) -> Duration {
+        self.drawn_under
     }
 
     /// The wait before the next connection attempt, drawn from `random`. `held` is how long the
@@ -78,6 +88,7 @@ impl Backoff {
         if held.is_some_and(|h| h >= self.policy.healthy) {
             self.cap = self.policy.first;
         }
+        self.drawn_under = self.cap;
         let wait = phase(self.cap, random);
         self.cap = self.cap.saturating_mul(2).min(self.policy.max);
         wait

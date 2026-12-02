@@ -157,6 +157,8 @@ is down; only changes (new instances, keys, disks) wait for it.
   certificate it can use appears there (after [`torngatd renew`](#a-node-whose-certificate-has-expired)), it connects
   at once instead of finishing its wait: within a second of the file being written, or, if the node was trying to
   connect at that moment, as soon as that attempt fails (at most about ten seconds).
+  The ten seconds bound the connection and the TLS handshake; a controller that accepts the connection and then
+  never answers is not bounded yet, so the node may keep waiting on it.
 - Each node's calls that come back at a fixed interval (its heartbeat every 2 seconds, its inventory every half hour)
   start at a random point of that interval, so that nodes that connected together do not call together.
 - The controller's control endpoint (port 7443) has room for 8192 connections waiting to be taken, enough for a large
