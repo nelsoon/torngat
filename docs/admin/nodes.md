@@ -5,6 +5,10 @@
 - `admin-token`: full access to the API;
 - `join-token`: for one node, for 24 hours.
 
+`torngatd init` gives this first node the roles `controller` and `compute`, so that a single machine runs
+instances at once. `--roles controller` (or any comma-separated list of the [roles below](#roles)) chooses
+otherwise.
+
 ## Names
 
 Every node needs its own name: lowercase letters, digits and `-`, starting with a letter. A name can be used again once
@@ -47,9 +51,41 @@ The answer's `token` is what the node needs: write it to a file only root can re
 | Operation | Request |
 |---|---|
 | List nodes | `GET /v1/platform/nodes` |
+| Set a node's roles | `PATCH /v1/platform/nodes/{node}` ([Roles](#roles)) |
 | List, revoke tokens | `GET /v1/platform/joinTokens`, `DELETE /v1/platform/joinTokens/{id}` |
 | Renewal token for a node whose certificate expired | `POST /v1/platform/nodes/{node}:renewalToken` ([below](#a-node-whose-certificate-has-expired)) |
 | Allow nodes without a TPM | `PUT /v1/platform/settings/tpm` with `{"required": false}` (weaker) |
+
+## Roles
+
+A node does what its roles say; its roles are set by an administrator alone, never by the node:
+
+| Role | Effect |
+|---|---|
+| `compute` | instances are placed on the node |
+| `controller`, `storage`, `gateway` | names with no effect today: which machine runs the controller is decided at `torngatd init` and in its local configuration, not by this role |
+
+**A node that joins has no role.** It shows in `torngat node list` once it has connected, and no instance is placed on it
+until you give it `compute`. A node without `compute` still receives image imports, and volumes and their keys on a
+storage pool that an administrator created on it:
+
+```sh
+torngat node set-roles n2 compute
+torngat node set-roles n2 controller,compute   # replaces the roles it had
+torngat node set-roles n2 none                 # no role
+```
+
+`set-roles` is `PATCH /v1/platform/nodes/{node}` with `{"etag": ..., "spec": {"roles": ["compute"]}}` (the same
+update as for other objects: send back the whole spec and its etag). An unknown role name is refused, and the other
+fields of the node's spec (`profile`, `unschedulable`) cannot be changed with this call.
+
+Removing a role means the node stops doing that role's work. For `compute` that will drain the node once draining
+exists; until then `set-roles` is **refused while any instance is assigned to the node** (whatever its state): delete
+the instances first, or wait for draining. Removing `compute` from a node with no instance, adding roles and
+removing the other roles are not refused. The scheduler reads the roles once per pass and places every pending instance of that pass from that reading, and
+a pass is not bounded in time. So after you remove `compute`, the pass that was running can still place **any number**
+of instances (with their volumes) on the node; the check does not see them. Nothing is lost: look at the node's
+instances again after the command.
 
 ## Instances on a node
 
