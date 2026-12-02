@@ -47,8 +47,9 @@ target and leaves `host_version` out is refused; `"host_version": ""` (with the 
 `torngat node list` has a new column, `TARGET`, beside `OS`. **In this version it has no effect beyond being shown:**
 nothing installs it, and the command that writes a new image to a node and will accept only this version comes next.
 
-Going back to the previous version: an older controller ignores the field, and nothing acts on the target in this
-version, so there is nothing to undo.
+Going back to the previous version: an older controller does not know the field and drops it from a node's record
+the next time that node registers, so a target set under this version is lost and must be set again after the
+return. Nothing acts on the target in this version, so there is nothing else to undo.
 
 ## Two copies of the operating system
 
