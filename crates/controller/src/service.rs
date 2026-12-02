@@ -874,10 +874,11 @@ impl Control for ControlService {
         };
         // As for a volume key: a node that is not registered, or not in service, gets nothing.
         let node = node
-            .filter(|n| volume_keys::is_active(n.status.phase))
+            .filter(|n| identity::in_service(n.status.phase))
             .ok_or_else(|| Status::failed_precondition("node is not active"))?;
         Ok(Response::new(HostTarget {
             version: node.spec.host_version.unwrap_or_default(),
+            generation: node.metadata.generation,
         }))
     }
 

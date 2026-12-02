@@ -75,8 +75,10 @@ torngat node set-roles n2 controller,compute   # replaces the roles it had
 torngat node set-roles n2 none                 # no role
 ```
 
-`set-roles` is `PATCH /v1/platform/nodes/{node}` with `{"etag": ..., "spec": {"roles": ["compute"]}}` (the same
-update as for other objects: send back the whole spec and its etag). An unknown role name is refused, and the other
+`set-roles` is `PATCH /v1/platform/nodes/{node}` with `{"etag": ..., "spec": {"roles": ["compute"], "host_version":
+"2026.2.0"}}` (the same update as for other objects: send back the whole spec and its etag). The request body must carry
+the whole spec: what it leaves out is cleared, so a request that sets only the roles also clears the node's
+[target host version](#target-host-version). An unknown role name is refused, and the other
 fields of the node's spec (`profile`, `unschedulable`) cannot be changed with this call; the only other one it takes is
 the [target host version](#target-host-version).
 
@@ -103,11 +105,14 @@ torngat node list                           # TARGET, beside OS (the version the
 
 `set-host-version` is `PATCH /v1/platform/nodes/{node}` with `{"etag": ..., "spec": {"roles": [...], "host_version":
 "2026.2.0"}}`, the same call as `set-roles`: send back the whole spec and its etag, leave `host_version` out to clear
-it. A version that is not `year.release.revision` (a four-digit year, the release from 1, the revision from 0, no
+it. Changing the target (setting, replacing or clearing it) needs the etag you read with the node: a request without
+one is refused (`FAILED_PRECONDITION`), and one with an old etag fails with a conflict (409), so that a setting someone
+else made in between is not overwritten; read the node again and retry. A version that is not `year.release.revision` (a four-digit year, the release from 1, the revision from 0, no
 leading zeros) is refused, and so is any change to a node that is being removed. Only an administrator sets it: a node
-cannot set, change or clear its own target or another's, whatever it reports. A node can ask the controller for its
-own target and only its own (`GetHostTarget` on the control port, answered for the node whose certificate it
-presents, as for every control call); a node that is not registered yet, or is being removed or failed, gets no answer.
+cannot set, change or clear its own target or another's, whatever it reports. A node can only read its own target,
+never another's; a node that is not registered yet, or is being removed or failed, gets no answer. Each change of the
+target is written to the controller's log with the node's name, the old and the new version (`none` for no target);
+the log does not say who made it, because the API has one administrator token.
 
 ## Instances on a node
 

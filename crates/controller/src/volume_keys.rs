@@ -4,7 +4,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use tonic::Status;
-use torngat_api::node::{Node, NodePhase};
+use torngat_api::node::Node;
 use torngat_api::storage::{StoragePool, Volume, VolumePhase};
 use torngat_api::{Name, Scope};
 use torngat_keys::{PlatformKey, Purpose, Secret, Wrapped};
@@ -147,18 +147,6 @@ pub(crate) async fn volume_key(
     res
 }
 
-/// Whether a node in `phase` is served what a node asks of the controller (a volume key, its host
-/// target). Every phase is listed, so that a new one gets a decision.
-pub(crate) fn is_active(phase: NodePhase) -> bool {
-    match phase {
-        NodePhase::Active | NodePhase::Maintenance | NodePhase::Draining => true,
-        NodePhase::Provisioning
-        | NodePhase::Joining
-        | NodePhase::Decommissioned
-        | NodePhase::Failed => false,
-    }
-}
-
 /// The same refusal whether the volume is missing or another node's.
 async fn check_and_get(
     ctl: &Controller,
@@ -184,7 +172,7 @@ async fn check_and_get(
     }
     let usable = get::<Node>(store, &keys::node(node).map_err(internal)?)
         .await?
-        .is_some_and(|n| is_active(n.status.phase));
+        .is_some_and(|n| crate::identity::in_service(n.status.phase));
     if !usable {
         return Err(Status::failed_precondition("node is not active"));
     }

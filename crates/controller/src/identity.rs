@@ -31,6 +31,19 @@ pub enum IdentityError {
     BadName,
 }
 
+/// Whether a node in `phase` is served what a node asks of the controller (a volume key, its host
+/// target). Every phase is listed, so that a new one gets a decision.
+pub(crate) fn in_service(phase: torngat_api::node::NodePhase) -> bool {
+    use torngat_api::node::NodePhase;
+    match phase {
+        NodePhase::Active | NodePhase::Maintenance | NodePhase::Draining => true,
+        NodePhase::Provisioning
+        | NodePhase::Joining
+        | NodePhase::Decommissioned
+        | NodePhase::Failed => false,
+    }
+}
+
 /// Extracts the node name from a DER-encoded leaf certificate.
 pub fn node_name(leaf_der: &[u8]) -> Result<Name, IdentityError> {
     let (_, cert) = X509Certificate::from_der(leaf_der).map_err(|_| IdentityError::Unparsable)?;
@@ -418,6 +431,22 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
     use rcgen::{CertificateParams, KeyPair};
+
+    #[test]
+    fn a_node_is_in_service_only_in_three_phases() {
+        use torngat_api::node::NodePhase::*;
+        for (phase, served) in [
+            (Active, true),
+            (Maintenance, true),
+            (Draining, true),
+            (Provisioning, false),
+            (Joining, false),
+            (Decommissioned, false),
+            (Failed, false),
+        ] {
+            assert_eq!(in_service(phase), served, "{phase:?}");
+        }
+    }
 
     fn cert(sans: &[&str]) -> Vec<u8> {
         let p =

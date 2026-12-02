@@ -427,25 +427,38 @@ async fn boot(root: &Path) -> Option<Boot> {
     })
 }
 
+/// What `GetHostTarget` answers: the version an administrator set for this node, and the
+/// generation of the node record it was read at (which setting the node acted on).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Target {
+    /// `None`: no target.
+    pub version: Option<Version>,
+    pub generation: u64,
+}
+
 /// The host image version an administrator set for this node (`GetHostTarget`), over a control
-/// channel opened with the node's own identity: `None` when there is no target. The controller
-/// answers only from the node's own record; the text it sends must be a release version, or the
-/// answer is refused.
+/// channel opened with the node's own identity. The controller answers only from the node's own
+/// record; the text it sends must be a release version, or the answer is refused.
 ///
 /// Nothing calls this outside tests yet: the command that stages a host image will, and will
 /// install only this exact version (issue 87).
 pub async fn target(
     client: &mut torngat_proto::v1::control_client::ControlClient<tonic::transport::Channel>,
-) -> Result<Option<Version>, crate::AgentError> {
+) -> Result<Target, crate::AgentError> {
     let t = client
         .get_host_target(torngat_proto::v1::HostTargetRequest {})
         .await?
         .into_inner();
-    if t.version.is_empty() {
-        return Ok(None);
-    }
-    Version::parse(&t.version).map(Some).ok_or_else(|| {
-        tonic::Status::invalid_argument("the host target is not a release version").into()
+    let version = if t.version.is_empty() {
+        None
+    } else {
+        Some(Version::parse(&t.version).ok_or_else(|| {
+            tonic::Status::invalid_argument("the host target is not a release version")
+        })?)
+    };
+    Ok(Target {
+        version,
+        generation: t.generation,
     })
 }
 

@@ -46,6 +46,9 @@ A node's spec has a new optional field, `host_version`: the host image version t
 `torngat node list` has a new column, `TARGET`, beside `OS`. **In this version it has no effect beyond being shown:**
 nothing installs it, and the command that writes a new image to a node and will accept only this version comes next.
 
+Going back to the previous version: an older controller ignores the field, and nothing acts on the target in this
+version, so there is nothing to undo.
+
 ## Two copies of the operating system
 
 The system disk holds two copies of the operating system: the one that runs, and room for another

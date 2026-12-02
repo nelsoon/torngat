@@ -71,21 +71,22 @@ async fn stored(e: &common::Env, node: &str) -> Node {
 }
 
 /// What the node sees, as the agent's client function returns it.
-async fn target(cfg: &torngat_agent::AgentConfig) -> Option<String> {
+async fn answer(cfg: &torngat_agent::AgentConfig) -> torngat_agent::host::Target {
     let mut c = torngat_agent::connect(cfg).await.unwrap();
-    torngat_agent::host::target(&mut c)
-        .await
-        .unwrap()
-        .map(|v| v.to_string())
+    torngat_agent::host::target(&mut c).await.unwrap()
 }
 
-async fn register(c: &mut ControlClient<Channel>, status: Value) {
-    let _ = c
-        .register(RegisterRequest {
-            api_version: API_VERSION.into(),
-            node_status_json: serde_json::to_vec(&status).unwrap(),
-        })
-        .await;
+async fn target(cfg: &torngat_agent::AgentConfig) -> Option<String> {
+    answer(cfg).await.version.map(|v| v.to_string())
+}
+
+async fn register(c: &mut ControlClient<Channel>, status: &Value) -> Result<(), tonic::Status> {
+    c.register(RegisterRequest {
+        api_version: API_VERSION.into(),
+        node_status_json: serde_json::to_vec(status).unwrap(),
+    })
+    .await
+    .map(|_| ())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -116,6 +117,30 @@ async fn a_node_reads_its_own_target_and_no_other() {
     set_target(&api, "n1", None).await;
     assert_eq!(target(&n1).await, None);
     assert_eq!(target(&n2).await.as_deref(), Some("2026.3.1"));
+    e.store.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_answer_carries_the_generation_of_the_record() {
+    let e = env(Vec::new(), false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let api = torngat_apiserver::router(state(&e.store, dir.path()));
+    let n1 = node_cfg(&e, "n1", "active").await;
+    let g0 = answer(&n1).await.generation;
+    assert_eq!(g0, stored(&e, "n1").await.metadata.generation);
+    // Each change of the setting (set, replace, clear) moves it, and the answer says which
+    // record it was read at.
+    let mut seen = vec![g0];
+    for v in [Some("2026.2.0"), Some("2026.2.1"), None] {
+        set_target(&api, "n1", v).await;
+        let a = answer(&n1).await;
+        assert_eq!(a.version.map(|v| v.to_string()).as_deref(), v);
+        assert_eq!(a.generation, stored(&e, "n1").await.metadata.generation);
+        assert!(a.generation > *seen.last().unwrap(), "{seen:?} {a:?}");
+        seen.push(a.generation);
+    }
+    // Asking again changes nothing.
+    assert_eq!(answer(&n1).await.generation, *seen.last().unwrap());
     e.store.shutdown().await.unwrap();
 }
 
@@ -198,22 +223,34 @@ async fn register_cannot_set_change_or_clear_the_target() {
     let cfg = node_cfg(&e, "n1", "active").await;
     let mut c = torngat_agent::connect(&cfg).await.unwrap();
     // Whether a report is refused or its extra fields ignored, a node without a target has none
-    // afterwards, and one with a target keeps exactly it.
+    // afterwards, and one with a target keeps exactly it. Register must not refuse them all (or
+    // the test would pass for nothing): a body it accepts changes what it does write, the
+    // reported agent version.
     let tries = [
         json!({"agent_version": "9.9.1", "host_version": "2026.9.0"}),
         json!({"agent_version": "9.9.2", "spec": {"host_version": "2026.9.0"}}),
         json!({"agent_version": "9.9.3", "host": {"os_version": "2026.9.0"}}),
         json!({"agent_version": "9.9.4", "host_version": null, "spec": {}}),
     ];
-    for t in &tries {
-        register(&mut c, t.clone()).await;
-        assert_eq!(stored(&e, "n1").await.spec.host_version, None, "{t}");
-    }
-    set_target(&api, "n1", Some("2026.2.0")).await;
-    for t in &tries {
-        register(&mut c, t.clone()).await;
-        let node = stored(&e, "n1").await;
-        assert_eq!(node.spec.host_version.as_deref(), Some("2026.2.0"), "{t}");
+    for round in 0..2 {
+        let mut accepted = 0;
+        for t in &tries {
+            if register(&mut c, t).await.is_ok() {
+                accepted += 1;
+                let node = stored(&e, "n1").await;
+                assert_eq!(
+                    node.status.agent_version,
+                    t["agent_version"].as_str().map(Into::into)
+                );
+            }
+            let node = stored(&e, "n1").await;
+            let want = (round == 1).then_some("2026.2.0");
+            assert_eq!(node.spec.host_version.as_deref(), want, "{t}");
+        }
+        assert!(accepted > 0, "Register refused every body");
+        if round == 0 {
+            set_target(&api, "n1", Some("2026.2.0")).await;
+        }
     }
     assert_eq!(target(&cfg).await.as_deref(), Some("2026.2.0"));
     e.store.shutdown().await.unwrap();

@@ -80,6 +80,11 @@ impl<S> Update<S> {
     pub(crate) fn sets_labels(&self) -> bool {
         self.labels.is_some()
     }
+
+    /// Whether the body carries an etag.
+    pub(crate) fn has_etag(&self) -> bool {
+        self.etag.is_some()
+    }
 }
 
 /// Where a kind of object lives.

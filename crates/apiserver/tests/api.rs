@@ -819,6 +819,9 @@ async fn only_an_admin_sets_the_target_host_version() {
         json!("9999999.9999.9999"),
         json!("9".repeat(4096)),
         json!(2026),
+        json!(null),
+        json!(["2026.1.0"]),
+        json!({"a": 1}),
     ] {
         let spec = json!({"roles": ["compute"], "host_version": bad});
         let (s, v) = call(&e.app, "PATCH", uri, Some(body(spec)), true).await;
@@ -836,6 +839,28 @@ async fn only_an_admin_sets_the_target_host_version() {
     let labels = json!({"etag": cur["metadata"]["etag"], "labels": {"a": "b"}, "spec": ok});
     let (s, _) = call(&e.app, "PATCH", uri, Some(labels), true).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (_, v) = call(&e.app, "GET", uri, None, true).await;
+    assert!(v["spec"].get("host_version").is_none(), "{v}");
+
+    // `null` is not "clear": the strict reader refuses the key as unknown (to clear, leave the
+    // key out).
+    let spec = json!({"roles": ["compute"], "host_version": null});
+    let (s, v) = call(&e.app, "PATCH", uri, Some(body(spec)), true).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["error"]["status"], "INVALID_ARGUMENT");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("unknown field \"host_version\""),
+        "{v}"
+    );
+    // Without an etag a change of the target is refused, and the node is as it was.
+    let no_etag = |spec: Value| json!({"spec": spec});
+    let (s, v) = call(&e.app, "PATCH", uri, Some(no_etag(ok.clone())), true).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["error"]["status"], "FAILED_PRECONDITION");
+    assert!(v["error"]["message"].as_str().unwrap().contains("etag"));
     let (_, v) = call(&e.app, "GET", uri, None, true).await;
     assert!(v["spec"].get("host_version").is_none(), "{v}");
 
@@ -883,7 +908,26 @@ async fn only_an_admin_sets_the_target_host_version() {
     let (_, v) = call(&e.app, "GET", uri, None, true).await;
     assert_eq!(v["spec"]["host_version"], "2026.2.1");
 
-    // Clear it.
+    // Clearing it without an etag is refused too, also with the same roles; a change of the
+    // roles alone needs none.
+    let (s, v) = call(
+        &e.app,
+        "PATCH",
+        uri,
+        Some(no_etag(json!({"roles": ["compute"]}))),
+        true,
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["error"]["status"], "FAILED_PRECONDITION");
+    let keep = json!({"roles": ["compute", "storage"], "host_version": "2026.2.1"});
+    let (s, v) = call(&e.app, "PATCH", uri, Some(no_etag(keep)), true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["spec"]["host_version"], "2026.2.1");
+    let (_, v) = call(&e.app, "GET", uri, None, true).await;
+    assert_eq!(v["spec"]["host_version"], "2026.2.1", "{v}");
+
+    // Clear it (with the current etag).
     let (s, v) = put(json!({"roles": ["compute"]})).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert!(v["spec"].get("host_version").is_none(), "{v}");

@@ -1,6 +1,7 @@
 //! Request handlers.
 
 use std::collections::BTreeMap;
+use std::sync::PoisonError;
 
 use axum::Json;
 use axum::extract::rejection::{JsonRejection, QueryRejection};
@@ -514,6 +515,10 @@ pub async fn update_node(
             "only the roles and the host version of a node can change".into(),
         ));
     }
+    let has_etag = upd.has_etag();
+    // The target before and after, when a check let a change of it through; logged once the
+    // write has succeeded.
+    let changed = std::sync::Mutex::new(None::<(Option<String>, Option<String>)>);
     let check = async |old: Node, new: NodeSpec| {
         if old.status.phase == NodePhase::Decommissioned {
             return Err(ApiError::FailedPrecondition(format!(
@@ -535,6 +540,18 @@ pub async fn update_node(
             return Err(ApiError::InvalidArgument(
                 "host_version is not a release version (year.release.revision)".into(),
             ));
+        }
+        // A change of the target is made on what the administrator saw: an etag is required, so
+        // that a stale view cannot replace or clear a newer setting.
+        if old.spec.host_version != new.host_version {
+            if !has_etag {
+                return Err(ApiError::FailedPrecondition(
+                    "changing the host version needs the etag of the node (read it first)".into(),
+                ));
+            }
+            if let Ok(mut c) = changed.lock() {
+                *c = Some((old.spec.host_version.clone(), new.host_version.clone()));
+            }
         }
         // Taking `compute` away means draining the node, which does not exist yet: refused while
         // an instance is on it. The check runs before the write, which is conditional on the
@@ -563,7 +580,13 @@ pub async fn update_node(
         }
         Ok(())
     };
-    NODES.update(&st, &Scope::Platform, &n, upd, check).await
+    let node = NODES.update(&st, &Scope::Platform, &n, upd, check).await?;
+    let change = changed.into_inner().unwrap_or_else(PoisonError::into_inner);
+    if let Some((old, new)) = change {
+        let text = |v: Option<String>| v.unwrap_or_else(|| "none".into());
+        tracing::info!(node = %n, old = %text(old), new = %text(new), "host target changed");
+    }
+    Ok(node)
 }
 
 pub async fn get_node(
