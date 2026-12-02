@@ -208,20 +208,6 @@ async fn the_controller_node_re_signs_its_due_or_expired_certificate_for_its_key
     e.store.shutdown().await.unwrap();
 }
 
-/// When the node's record was last written by a registration (never: the epoch).
-async fn updated(e: &common::Env, node: &str) -> OffsetDateTime {
-    let v = e
-        .store
-        .get(&torngat_controller::keys::node(&common::n(node)).unwrap())
-        .await
-        .unwrap()
-        .unwrap();
-    let node: torngat_api::node::Node = serde_json::from_slice(&v.value).unwrap();
-    node.metadata
-        .update_time
-        .unwrap_or(OffsetDateTime::UNIX_EPOCH)
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_running_agent_moves_to_its_renewed_certificate() {
     let e = env(Vec::new(), false).await;
@@ -238,22 +224,38 @@ async fn a_running_agent_moves_to_its_renewed_certificate() {
         torngat_agent::storage::NoDriver,
         torngat_agent::storage::FakeCrypt::default(),
     ));
-    // Connected and registered with the first certificate...
+    // Connected and registered with the first certificate: its session has a stream, one id per
+    // session (opened after the session's registration)...
+    let n1 = common::n("n1");
     let deadline = tokio::time::Instant::now() + until(v.not_after);
-    while updated(&e, "n1").await == OffsetDateTime::UNIX_EPOCH {
+    let first = loop {
+        if let Some(s) = e.links.stream_of(&n1) {
+            break s;
+        }
         assert!(tokio::time::Instant::now() < deadline, "never registered");
         tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    };
     // ...then renewed (same key) while the agent runs, as the controller's renewer writes it.
     let renewed = Validity::starting(OffsetDateTime::now_utc(), time::Duration::days(1));
-    let issued =
-        e.ca.sign_node_csr_with(&csr, &common::n("n1"), renewed)
-            .unwrap();
+    let issued = e.ca.sign_node_csr_with(&csr, &n1, renewed).unwrap();
     std::fs::write(&path, issued.chain_pem.as_bytes()).unwrap();
     // Its connection ends once the old certificate expires; it connects again with the new one
-    // and registers.
+    // and registers: a new session, whose stream follows its registration. Not the node record's
+    // update time: a registration that reports nothing new writes nothing, and the renewed
+    // certificate may already have been reported by the first session's inventory.
     let deadline = tokio::time::Instant::now() + until(v.not_after) + Duration::from_secs(30);
-    while updated(&e, "n1").await <= v.not_after {
+    loop {
+        let stream = e.links.stream_of(&n1);
+        // Read after the stream: a new one seen before the old certificate expired was opened
+        // before then.
+        let now = OffsetDateTime::now_utc();
+        if stream.is_some_and(|s| s != first) {
+            assert!(
+                now > v.not_after,
+                "a new session before the old certificate expired"
+            );
+            break;
+        }
         assert!(
             tokio::time::Instant::now() < deadline,
             "the agent never came back with its renewed certificate"
