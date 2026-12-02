@@ -51,7 +51,7 @@ The answer's `token` is what the node needs: write it to a file only root can re
 | Operation | Request |
 |---|---|
 | List nodes | `GET /v1/platform/nodes` |
-| Set a node's roles | `PATCH /v1/platform/nodes/{node}` ([Roles](#roles)) |
+| Set a node's roles or target host version | `PATCH /v1/platform/nodes/{node}` ([Roles](#roles), [Target host version](#target-host-version)) |
 | List, revoke tokens | `GET /v1/platform/joinTokens`, `DELETE /v1/platform/joinTokens/{id}` |
 | Renewal token for a node whose certificate expired | `POST /v1/platform/nodes/{node}:renewalToken` ([below](#a-node-whose-certificate-has-expired)) |
 | Allow nodes without a TPM | `PUT /v1/platform/settings/tpm` with `{"required": false}` (weaker) |
@@ -77,7 +77,8 @@ torngat node set-roles n2 none                 # no role
 
 `set-roles` is `PATCH /v1/platform/nodes/{node}` with `{"etag": ..., "spec": {"roles": ["compute"]}}` (the same
 update as for other objects: send back the whole spec and its etag). An unknown role name is refused, and the other
-fields of the node's spec (`profile`, `unschedulable`) cannot be changed with this call.
+fields of the node's spec (`profile`, `unschedulable`) cannot be changed with this call; the only other one it takes is
+the [target host version](#target-host-version).
 
 Removing a role means the node stops doing that role's work. For `compute` that will drain the node once draining
 exists; until then `set-roles` is **refused while any instance is assigned to the node** (whatever its state): delete
@@ -86,6 +87,27 @@ removing the other roles are not refused. The scheduler reads the roles once per
 a pass is not bounded in time. So after you remove `compute`, the pass that was running can still place **any number**
 of instances (with their volumes) on the node; the check does not see them. Nothing is lost: look at the node's
 instances again after the command.
+
+## Target host version
+
+An administrator can record, for each node, the version of the host operating system image it is meant to run. **In this
+version that is all it does: the target is stored and shown, and nothing installs it, reboots a node or compares it with
+what the node runs.** The command that writes a new image to a node, which will accept only the version recorded here,
+comes next; until it exists, setting a target changes nothing on the node.
+
+```sh
+torngat node set-host-version n2 2026.2.0   # a release version, year.release.revision
+torngat node set-host-version n2 none       # no target
+torngat node list                           # TARGET, beside OS (the version the node reports running)
+```
+
+`set-host-version` is `PATCH /v1/platform/nodes/{node}` with `{"etag": ..., "spec": {"roles": [...], "host_version":
+"2026.2.0"}}`, the same call as `set-roles`: send back the whole spec and its etag, leave `host_version` out to clear
+it. A version that is not `year.release.revision` (a four-digit year, the release from 1, the revision from 0, no
+leading zeros) is refused, and so is any change to a node that is being removed. Only an administrator sets it: a node
+cannot set, change or clear its own target or another's, whatever it reports. A node can ask the controller for its
+own target and only its own (`GetHostTarget` on the control port, answered for the node whose certificate it
+presents, as for every control call); a node that is not registered yet, or is being removed or failed, gets no answer.
 
 ## Instances on a node
 

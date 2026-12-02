@@ -100,6 +100,7 @@ pub const NODES: Columns = Columns {
         "ROLES",
         "AGENT VERSION",
         "OS",
+        "TARGET",
         "PLATFORM",
         "HOST UPDATE",
         "SCHEDULABLE",
@@ -112,6 +113,7 @@ pub const NODES: Columns = Columns {
             roles(v),
             field(v, "/status/agent_version"),
             field(v, "/status/host/os_version"),
+            field(v, "/spec/host_version"),
             field(v, "/status/host/platform_version"),
             host_update(v),
             yes_no(v.pointer("/spec/unschedulable") != Some(&Value::Bool(true))),
@@ -357,8 +359,8 @@ mod tests {
             "status": {"phase": "active", "agent_version": "2026.1.0"}});
         assert_eq!(
             render(&NODES, &[node]),
-            "NAME  PHASE   ROLES  AGENT VERSION  OS  PLATFORM  HOST UPDATE  SCHEDULABLE  CERTIFICATE EXPIRES\n\
-             n1    active  -      2026.1.0       -   -         -            yes          -\n"
+            "NAME  PHASE   ROLES  AGENT VERSION  OS  TARGET  PLATFORM  HOST UPDATE  SCHEDULABLE  CERTIFICATE EXPIRES\n\
+             n1    active  -      2026.1.0       -   -       -         -            yes          -\n"
         );
         // Roles, comma-separated; `-` for none.
         let two = json!({"spec": {"roles": ["controller", "compute"]}});
@@ -403,12 +405,20 @@ mod tests {
             "status": {"phase": "active", "agent_version": "2026.1.1"}});
         assert_eq!(
             render(&NODES, &[failed, trial, none, unknown, not_host]),
-            "NAME  PHASE   ROLES  AGENT VERSION  OS        PLATFORM  HOST UPDATE                  SCHEDULABLE  CERTIFICATE EXPIRES\n\
-             n1    active  -      2026.1.1       2026.1.0  2026.1.1  FAILED 2026.2.0              yes          -\n\
-             n2    active  -      2026.1.1       2026.1.0  2026.1.1  trial 2026.1.0               yes          -\n\
-             n3    active  -      2026.1.1       2026.1.0  2026.1.1  none                         yes          -\n\
-             n4    active  -      2026.1.1       2026.1.0  2026.1.1  unknown: slots_inconsistent  yes          -\n\
-             n5    active  -      2026.1.1       -         -         -                            yes          -\n"
+            "NAME  PHASE   ROLES  AGENT VERSION  OS        TARGET  PLATFORM  HOST UPDATE                  SCHEDULABLE  CERTIFICATE EXPIRES\n\
+             n1    active  -      2026.1.1       2026.1.0  -       2026.1.1  FAILED 2026.2.0              yes          -\n\
+             n2    active  -      2026.1.1       2026.1.0  -       2026.1.1  trial 2026.1.0               yes          -\n\
+             n3    active  -      2026.1.1       2026.1.0  -       2026.1.1  none                         yes          -\n\
+             n4    active  -      2026.1.1       2026.1.0  -       2026.1.1  unknown: slots_inconsistent  yes          -\n\
+             n5    active  -      2026.1.1       -         -       -         -                            yes          -\n"
+        );
+        // The target host version, set by an administrator, shows beside the running one.
+        let mut targeted = node("n7", json!({"state": "none"}));
+        targeted["spec"]["host_version"] = json!("2026.2.0");
+        assert_eq!(
+            render(&NODES, &[targeted]),
+            "NAME  PHASE   ROLES  AGENT VERSION  OS        TARGET    PLATFORM  HOST UPDATE  SCHEDULABLE  CERTIFICATE EXPIRES\n\
+             n7    active  -      2026.1.1       2026.1.0  2026.2.0  2026.1.1  none         yes          -\n"
         );
         // A reason this version does not define is not shown as given.
         for reason in ["verified_by_tpm", "boot_unreadable_\u{1b}"] {

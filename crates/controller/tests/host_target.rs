@@ -1,0 +1,220 @@
+//! A node's target host version is set only by an administrator, through the API; a node reads
+//! its own through `GetHostTarget` and nothing it sends changes it.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod common;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use common::{env, n, node_cfg};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use tonic::Code;
+use tonic::transport::Channel;
+use torngat_api::node::Node;
+use torngat_apiserver::testing::{TOKEN, state};
+use torngat_proto::API_VERSION;
+use torngat_proto::v1::control_client::ControlClient;
+use torngat_proto::v1::{HostTargetRequest, RegisterRequest};
+use tower::ServiceExt;
+
+async fn call(
+    api: &axum::Router,
+    method: &str,
+    uri: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut b = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("authorization", format!("Bearer {TOKEN}"));
+    let req = match body {
+        Some(v) => {
+            b = b.header("content-type", "application/json");
+            b.body(Body::from(v.to_string())).unwrap()
+        }
+        None => b.body(Body::empty()).unwrap(),
+    };
+    let r = api.clone().oneshot(req).await.unwrap();
+    let s = r.status();
+    let bytes = r.into_body().collect().await.unwrap().to_bytes();
+    (s, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
+/// Sets (`Some`) or clears (`None`) `node`'s target through the API, as `torngat node
+/// set-host-version` does.
+async fn set_target(api: &axum::Router, node: &str, version: Option<&str>) {
+    let uri = format!("/v1/platform/nodes/{node}");
+    let (s, cur) = call(api, "GET", &uri, None).await;
+    assert_eq!(s, StatusCode::OK);
+    let mut spec = cur["spec"].clone();
+    match version {
+        Some(v) => spec["host_version"] = json!(v),
+        None => {
+            spec.as_object_mut().unwrap().remove("host_version");
+        }
+    }
+    let body = json!({"etag": cur["metadata"]["etag"], "spec": spec});
+    let (s, v) = call(api, "PATCH", &uri, Some(body)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+}
+
+async fn stored(e: &common::Env, node: &str) -> Node {
+    let v = e
+        .store
+        .get(&torngat_controller::keys::node(&n(node)).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    serde_json::from_slice(&v.value).unwrap()
+}
+
+/// What the node sees, as the agent's client function returns it.
+async fn target(cfg: &torngat_agent::AgentConfig) -> Option<String> {
+    let mut c = torngat_agent::connect(cfg).await.unwrap();
+    torngat_agent::host::target(&mut c)
+        .await
+        .unwrap()
+        .map(|v| v.to_string())
+}
+
+async fn register(c: &mut ControlClient<Channel>, status: Value) {
+    let _ = c
+        .register(RegisterRequest {
+            api_version: API_VERSION.into(),
+            node_status_json: serde_json::to_vec(&status).unwrap(),
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_reads_its_own_target_and_no_other() {
+    let e = env(Vec::new(), false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let api = torngat_apiserver::router(state(&e.store, dir.path()));
+    let n1 = node_cfg(&e, "n1", "active").await;
+    let n2 = node_cfg(&e, "n2", "active").await;
+
+    // No target: the answer is empty on the wire, `None` for the agent.
+    let mut c1 = torngat_agent::connect(&n1).await.unwrap();
+    let r = c1.get_host_target(HostTargetRequest {}).await.unwrap();
+    assert_eq!(r.into_inner().version, "");
+    assert_eq!(target(&n1).await, None);
+
+    // Each node gets its own, and the other's change does not reach it.
+    set_target(&api, "n1", Some("2026.2.0")).await;
+    assert_eq!(target(&n1).await.as_deref(), Some("2026.2.0"));
+    assert_eq!(target(&n2).await, None);
+    set_target(&api, "n2", Some("2026.3.1")).await;
+    assert_eq!(target(&n1).await.as_deref(), Some("2026.2.0"));
+    assert_eq!(target(&n2).await.as_deref(), Some("2026.3.1"));
+    let r = c1.get_host_target(HostTargetRequest {}).await.unwrap();
+    assert_eq!(r.into_inner().version, "2026.2.0");
+
+    // Cleared, it is gone for that node only.
+    set_target(&api, "n1", None).await;
+    assert_eq!(target(&n1).await, None);
+    assert_eq!(target(&n2).await.as_deref(), Some("2026.3.1"));
+    e.store.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_target_is_refused_to_a_caller_that_is_not_a_node_in_service() {
+    let e = env(Vec::new(), false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let api = torngat_apiserver::router(state(&e.store, dir.path()));
+
+    // A certificate of the cluster's CA for a key no node was enrolled with: as for every
+    // control call, refused.
+    let issued = e.ca.issue_node(&n("ghost")).unwrap();
+    let ghost = torngat_agent::AgentConfig {
+        controller_url: format!("https://{}", e.control),
+        controller_name: torngat_pki::CONTROLLER_NAME.into(),
+        ca_pem: e.ca.cert_pem().as_bytes().to_vec(),
+        cert_pem: issued.chain_pem.into_bytes(),
+        key: torngat_agent::NodeKey::File(issued.key_pem.unwrap().into_bytes()),
+        cert_path: None,
+        reconnect: torngat_agent::backoff::Policy::AGENT,
+    };
+    let mut c = torngat_agent::connect(&ghost).await.unwrap();
+    let denied = c.get_host_target(HostTargetRequest {}).await.unwrap_err();
+    assert_eq!(denied.code(), Code::PermissionDenied, "{denied}");
+
+    // Enrolled, but no record yet (it has not registered), or being removed or failed: the
+    // same refusal as a volume key's.
+    for (name, phase) in [
+        ("n1", "decommissioned"),
+        ("n2", "failed"),
+        ("n3", "joining"),
+    ] {
+        let cfg = node_cfg(&e, name, phase).await;
+        let mut c = torngat_agent::connect(&cfg).await.unwrap();
+        let denied = c.get_host_target(HostTargetRequest {}).await.unwrap_err();
+        assert_eq!(denied.code(), Code::FailedPrecondition, "{phase}: {denied}");
+    }
+    let issued = e.ca.issue_node(&n("n4")).unwrap();
+    torngat_controller::identity::enroll(
+        &e.store,
+        &n("n4"),
+        &issued.identity(torngat_pki::KeyStorage::File).unwrap(),
+    )
+    .await
+    .unwrap();
+    let unregistered = torngat_agent::AgentConfig {
+        cert_pem: issued.chain_pem.into_bytes(),
+        key: torngat_agent::NodeKey::File(issued.key_pem.unwrap().into_bytes()),
+        ..ghost
+    };
+    let mut c = torngat_agent::connect(&unregistered).await.unwrap();
+    let denied = c.get_host_target(HostTargetRequest {}).await.unwrap_err();
+    assert_eq!(denied.code(), Code::FailedPrecondition, "{denied}");
+
+    // The agent takes only a release version from the answer.
+    let cfg = node_cfg(&e, "n5", "active").await;
+    set_target(&api, "n5", Some("2026.2.0")).await;
+    let key = torngat_controller::keys::node(&n("n5")).unwrap();
+    let cur = e.store.get(&key).await.unwrap().unwrap();
+    let mut v: Value = serde_json::from_slice(&cur.value).unwrap();
+    v["spec"]["host_version"] = json!("2026.02.0");
+    e.store
+        .put(
+            key,
+            serde_json::to_vec(&v).unwrap(),
+            torngat_store::Precondition::Revision(cur.revision),
+        )
+        .await
+        .unwrap();
+    let mut c = torngat_agent::connect(&cfg).await.unwrap();
+    assert!(torngat_agent::host::target(&mut c).await.is_err());
+    e.store.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn register_cannot_set_change_or_clear_the_target() {
+    let e = env(Vec::new(), false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let api = torngat_apiserver::router(state(&e.store, dir.path()));
+    let cfg = node_cfg(&e, "n1", "active").await;
+    let mut c = torngat_agent::connect(&cfg).await.unwrap();
+    // Whether a report is refused or its extra fields ignored, a node without a target has none
+    // afterwards, and one with a target keeps exactly it.
+    let tries = [
+        json!({"agent_version": "9.9.1", "host_version": "2026.9.0"}),
+        json!({"agent_version": "9.9.2", "spec": {"host_version": "2026.9.0"}}),
+        json!({"agent_version": "9.9.3", "host": {"os_version": "2026.9.0"}}),
+        json!({"agent_version": "9.9.4", "host_version": null, "spec": {}}),
+    ];
+    for t in &tries {
+        register(&mut c, t.clone()).await;
+        assert_eq!(stored(&e, "n1").await.spec.host_version, None, "{t}");
+    }
+    set_target(&api, "n1", Some("2026.2.0")).await;
+    for t in &tries {
+        register(&mut c, t.clone()).await;
+        let node = stored(&e, "n1").await;
+        assert_eq!(node.spec.host_version.as_deref(), Some("2026.2.0"), "{t}");
+    }
+    assert_eq!(target(&cfg).await.as_deref(), Some("2026.2.0"));
+    e.store.shutdown().await.unwrap();
+}

@@ -139,6 +139,34 @@ async fn cli_against_the_api() {
     let o = e.ok(&["node", "get", "n1"]).await;
     assert_eq!(o.json()["spec"]["roles"], json!([]));
 
+    // The target host version: set, shown beside the running one, cleared with `none`; bad
+    // syntax and unknown nodes are refused, and the roles stay as they were.
+    e.ok(&["node", "set-host-version", "n1", "2026.2.0"]).await;
+    let o = e.ok(&["node", "get", "n1"]).await;
+    assert_eq!(o.json()["spec"]["host_version"], "2026.2.0");
+    let o = e.ok(&["node", "list"]).await;
+    assert!(o.stdout.contains("TARGET"), "{}", o.stdout);
+    assert!(o.stdout.contains("2026.2.0"), "{}", o.stdout);
+    for bad in ["2026.1", "v2026.2.0", "2026.01.0", "None", ""] {
+        let o = e.run(&["node", "set-host-version", "n1", bad]).await;
+        assert_ne!(o.code, 0, "{bad:?}");
+    }
+    let o = e
+        .run(&["node", "set-host-version", "nope", "2026.2.0"])
+        .await;
+    assert!(o.stderr.starts_with("error: NOT_FOUND"), "{}", o.stderr);
+    let o = e.ok(&["node", "get", "n1"]).await;
+    assert_eq!(o.json()["spec"]["host_version"], "2026.2.0");
+    assert_eq!(o.json()["spec"]["roles"], json!([]));
+    // Roles keep the target; the target keeps the roles.
+    e.ok(&["node", "set-roles", "n1", "storage"]).await;
+    e.ok(&["node", "set-roles", "n1", "none"]).await;
+    let o = e.ok(&["node", "get", "n1"]).await;
+    assert_eq!(o.json()["spec"]["host_version"], "2026.2.0");
+    e.ok(&["node", "set-host-version", "n1", "none"]).await;
+    let o = e.ok(&["node", "get", "n1"]).await;
+    assert!(o.json()["spec"].get("host_version").is_none());
+
     // Pools and volume types.
     e.ok(&[
         "pool", "create", "n1-data", "--node", "n1", "--driver", "lvm", "--source", "data",

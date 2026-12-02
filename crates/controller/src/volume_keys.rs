@@ -147,6 +147,18 @@ pub(crate) async fn volume_key(
     res
 }
 
+/// Whether a node in `phase` is served what a node asks of the controller (a volume key, its host
+/// target). Every phase is listed, so that a new one gets a decision.
+pub(crate) fn is_active(phase: NodePhase) -> bool {
+    match phase {
+        NodePhase::Active | NodePhase::Maintenance | NodePhase::Draining => true,
+        NodePhase::Provisioning
+        | NodePhase::Joining
+        | NodePhase::Decommissioned
+        | NodePhase::Failed => false,
+    }
+}
+
 /// The same refusal whether the volume is missing or another node's.
 async fn check_and_get(
     ctl: &Controller,
@@ -170,17 +182,9 @@ async fn check_and_get(
     if volume.metadata.uid != uid || !on_node {
         return Err(denied());
     }
-    let usable = match get::<Node>(store, &keys::node(node).map_err(internal)?).await? {
-        // Every phase is listed, so that a new one gets a decision.
-        Some(n) => match n.status.phase {
-            NodePhase::Active | NodePhase::Maintenance | NodePhase::Draining => true,
-            NodePhase::Provisioning
-            | NodePhase::Joining
-            | NodePhase::Decommissioned
-            | NodePhase::Failed => false,
-        },
-        None => false,
-    };
+    let usable = get::<Node>(store, &keys::node(node).map_err(internal)?)
+        .await?
+        .is_some_and(|n| is_active(n.status.phase));
     if !usable {
         return Err(Status::failed_precondition("node is not active"));
     }

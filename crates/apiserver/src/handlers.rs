@@ -500,8 +500,8 @@ const NODES: Kind = Kind {
     path: "nodes",
 };
 
-/// Changes a node's roles, the only part of its spec that an administrator sets here. A node's
-/// roles come from this call alone, never from what the node reports.
+/// Changes a node's roles and target host version, the only parts of its spec that an
+/// administrator sets here. They come from this call alone, never from what the node reports.
 pub async fn update_node(
     State(st): State<AppState>,
     Path(node): Path<String>,
@@ -511,7 +511,7 @@ pub async fn update_node(
     let upd = body(b)?;
     if upd.sets_labels() {
         return Err(ApiError::InvalidArgument(
-            "only the roles of a node can change".into(),
+            "only the roles and the host version of a node can change".into(),
         ));
     }
     let check = async |old: Node, new: NodeSpec| {
@@ -523,7 +523,17 @@ pub async fn update_node(
         }
         if (&old.spec.profile, old.spec.unschedulable) != (&new.profile, new.unschedulable) {
             return Err(ApiError::InvalidArgument(
-                "only the roles of a node can change".into(),
+                "only the roles and the host version of a node can change".into(),
+            ));
+        }
+        // The syntax `api/` can check, then the release grammar its callers share.
+        new.validate()
+            .map_err(|e| ApiError::InvalidArgument(e.to_string()))?;
+        if let Some(v) = &new.host_version
+            && torngat_hostupdate::Version::parse(v).is_none()
+        {
+            return Err(ApiError::InvalidArgument(
+                "host_version is not a release version (year.release.revision)".into(),
             ));
         }
         // Taking `compute` away means draining the node, which does not exist yet: refused while

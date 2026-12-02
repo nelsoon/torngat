@@ -124,6 +124,10 @@ of the model from day one.
   and the controller stores it for operators to see (`torngat node list`); nothing decides from it.
   The agent sends it in each session's first `Register` as it last reported it, and again only
   when it changes.
+- An administrator can set a target host version per node (`spec.host_version`, `torngat node set-host-version`,
+  `PATCH /v1/platform/nodes/{node}`). A node reads its own, and only its own, with the control call `GetHostTarget`
+  (authenticated like every control call). Nothing acts on it yet; the update command will install only that exact
+  version (issue 87).
 - Versions are `year.release-of-the-year.revision` (`2026.1.0` is the first), and each release has a
   name. The version is the workspace's in `Cargo.toml`, the name is
   `workspace.metadata.torngat.release-name` there; the CLI, `torngatd`, the API

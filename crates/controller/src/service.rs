@@ -861,6 +861,26 @@ impl Control for ControlService {
         Ok(Response::new(g?))
     }
 
+    async fn get_host_target(
+        &self,
+        req: Request<HostTargetRequest>,
+    ) -> Result<Response<HostTarget>, Status> {
+        // Only the caller's own record: the request carries nothing that names a node.
+        let me = identity::authenticate(&self.ctl.store, &req).await?;
+        let key = keys::node(&me).map_err(internal)?;
+        let node: Option<Node> = match self.ctl.store.get(&key).await.map_err(store_err)? {
+            Some(v) => Some(serde_json::from_slice(&v.value).map_err(internal)?),
+            None => None,
+        };
+        // As for a volume key: a node that is not registered, or not in service, gets nothing.
+        let node = node
+            .filter(|n| volume_keys::is_active(n.status.phase))
+            .ok_or_else(|| Status::failed_precondition("node is not active"))?;
+        Ok(Response::new(HostTarget {
+            version: node.spec.host_version.unwrap_or_default(),
+        }))
+    }
+
     async fn renew_certificate(
         &self,
         req: Request<RenewCertificateRequest>,
@@ -1461,7 +1481,7 @@ mod tests {
             .skip(1)
             .map(|r| snake(r.split('(').next().unwrap_or_default().trim()))
             .collect();
-        assert_eq!(rpcs.len(), 13, "the Control service's RPCs: {rpcs:?}");
+        assert_eq!(rpcs.len(), 14, "the Control service's RPCs: {rpcs:?}");
 
         let src = without_comments(include_str!("service.rs"));
         let start = src
