@@ -149,18 +149,22 @@ is down; only changes (new instances, keys, disks) wait for it.
   a connection that worked (the node got its work from the controller) for 2 minutes; a controller that comes back
   and drops the nodes again soon does not bring them all back at once.
 - So after the controller restarts, the nodes come back spread over up to a minute (more often within seconds, when
-  the controller was down for a short time). New instances are placed on a node only while it is connected. A node
-  that was cut off for a few minutes can take up to a minute to come back after the network is back.
+  the controller was down for a short time). New instances are placed on a node only while it is connected.
+- A node cut off from the controller is usually back within two minutes of the network coming back: its connection
+  survives a cut of up to about a quarter of an hour and recovers on its own. If the connection was lost meanwhile (a
+  longer cut, or the controller restarted), the node's next attempt comes within a minute of the network coming back.
 - While it waits, the node looks at its certificate file (`identity/node.pem`) about once a second. When a new
   certificate it can use appears there (after [`torngatd renew`](#a-node-whose-certificate-has-expired)), it connects
-  at once instead of finishing its wait.
+  at once instead of finishing its wait: within a second of the file being written, or, if the node was trying to
+  connect at that moment, as soon as that attempt fails (at most about ten seconds).
 - Each node's calls that come back at a fixed interval (its heartbeat every 2 seconds, its inventory every half hour)
   start at a random point of that interval, so that nodes that connected together do not call together.
 - The controller's control endpoint (port 7443) has room for 8192 connections waiting to be taken, enough for a large
   cluster coming back at once. The kernel allows a listener no more than `net.core.somaxconn` (4096 by default); the
   image sets it to 8192. If you run `torngatd` as controller outside the image, set it there too, for example in
   `/etc/sysctl.d/`: `net.core.somaxconn = 8192`. Without it, the kernel drops connections past 4096 waiting ones, and
-  their nodes try again later.
+  their nodes try again later. When the kernel's value is lower than the queue a listener asks for, `torngatd` logs a
+  warning when it starts that names `net.core.somaxconn`.
 - Connections still being opened wait in a second kernel queue, limited by `net.ipv4.tcp_max_syn_backlog`, which
   this setting does not raise. With SYN cookies on (`net.ipv4.tcp_syncookies = 1`, the default, which the image
   does not change) the kernel still accepts connections past that limit; if you turned them off, raise it to 8192 too.
@@ -240,7 +244,7 @@ key it already has:
    It reaches the controller host of `node.json` on the join port (`--join-port`, default 7444), which needs no
    client certificate. It checks the answer as the agent does (its key, its name, the cluster's CA, valid now, later
    than the one it has) and writes `identity/node.pem`. A running `torngatd` uses it from its next connection on,
-   within seconds: no restart. If `torngatd` is not running, start it.
+   within seconds ([connection to the controller](#connection-to-the-controller)): no restart. If `torngatd` is not running, start it.
 3. Delete the token file: the token is used up.
 
 A refused attempt does not use the token up, but the controller takes one attempt a minute from each address (for

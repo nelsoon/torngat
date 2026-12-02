@@ -275,15 +275,23 @@ impl Connector {
             let this = this.clone();
             async move {
                 let tcp = dial(&this.addr).await?;
-                let handshake = this.tls.connect(this.name, tcp);
-                let stream = if this.slow_key && multi_thread() {
+                // Bounded here: tonic's connect timeout cannot end the blocking section below.
+                let handshake =
+                    tokio::time::timeout(HANDSHAKE_TIMEOUT, this.tls.connect(this.name, tcp));
+                let done = if this.slow_key && multi_thread() {
                     // A TPM signs synchronously (~100 ms) inside the handshake: tell the runtime,
                     // so other tasks (heartbeats) move to other workers meanwhile.
                     let rt = tokio::runtime::Handle::current();
-                    tokio::task::block_in_place(|| rt.block_on(handshake))?
+                    tokio::task::block_in_place(|| rt.block_on(handshake))
                 } else {
-                    handshake.await?
+                    handshake.await
                 };
+                let stream = done.map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "TLS handshake with the controller timed out",
+                    )
+                })??;
                 Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(stream))
             }
         });
@@ -294,6 +302,11 @@ impl Connector {
         Ok(ControlClient::new(channel))
     }
 }
+
+/// How long the TLS handshake with the controller may take: a controller that accepted the
+/// connection (its kernel did) but does not answer would otherwise hold the attempt until TCP gives
+/// up, minutes later.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A TCP connection to `addr` for small requests and answers: without Nagle's algorithm, which
 /// would hold a small write back until the previous one is acknowledged (about 40 ms with delayed
@@ -355,12 +368,14 @@ pub async fn run_with<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N:
     // How long the last session lasted after its first assignment set.
     let mut held = None;
     let disks = KnownDisks::default();
+    // The certificate file as it was before the last attempt.
+    let mut before = cert_stamp(&cfg);
     loop {
         let wait = waits.next(held, backoff::spread_seed());
         tracing::debug!(?wait, "connecting to the controller after a wait");
         // A certificate replaced on disk is used from this connection on, and ends the wait early;
         // the current one stays if the new one is unusable.
-        if let Some(next) = wait_for_attempt(&cfg, wait).await {
+        if let Some(next) = wait_for_attempt(&cfg, wait, before).await {
             match Connector::new(&next) {
                 Ok(c) => {
                     connector = c;
@@ -370,6 +385,7 @@ pub async fn run_with<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N:
                 Err(e) => tracing::warn!(error = %e, "the new node certificate cannot be used"),
             }
         }
+        before = cert_stamp(&cfg);
         let ended = session(
             &connector,
             &cfg,
@@ -393,43 +409,77 @@ pub async fn run_with<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N:
 const CERT_POLL: Duration = Duration::from_secs(1);
 
 /// Waits `wait` before a connection attempt, then gives `cfg` with the certificate on disk if it
-/// is a new one this node can use ([`renewed_cert`]). The wait ends early, within [`CERT_POLL`],
-/// when the file changes into such a certificate (`torngatd renew`, a renewal token): a node whose
-/// certificate expired, and whose waits grew meanwhile, comes back at once.
+/// is a new one this node can use ([`renewed_cert`]). The wait ends early when the file has
+/// changed since `before` (its [`stamp`] before the last attempt) into such a certificate
+/// (`torngatd renew`, a renewal token): at once for a change made during that attempt, within
+/// [`CERT_POLL`] for one made during the wait. A node whose certificate expired, and whose waits
+/// grew meanwhile, so comes back at once.
 ///
-/// The file is only read when its metadata ([`stamp`]) changed since the last look, and a change
-/// ends the wait only if the file then holds a usable certificate other than the one in use, which
-/// the caller then uses. So each change wakes at most once: the same certificate written again, an
-/// older or unusable one, or a file going back and forth (a usable one must expire later than the
-/// one in use) let the wait run its course. Writers replace the file by rename
-/// ([`replace_certificate`], [`replace_private`]), so it is never seen half-written; one that was
-/// would be unusable, and its completion another change.
-async fn wait_for_attempt(cfg: &AgentConfig, wait: Duration) -> Option<AgentConfig> {
+/// The file is only read when its metadata changed since the last look, and a change ends the wait
+/// only if the file then holds a usable certificate other than the one in use, which the caller
+/// then uses. So each change wakes at most once: the same certificate written again, an older or
+/// unusable one, or a file going back and forth (a usable one must expire later than the one in
+/// use) let the wait run its course. A file read during the wait is not read again at its end
+/// unless it changed again, so it costs at most one warning a change. Writers replace the file by
+/// rename ([`replace_certificate`], [`replace_private`]), so it is never seen half-written; one
+/// that was would be unusable, and its completion another change.
+async fn wait_for_attempt(
+    cfg: &AgentConfig,
+    wait: Duration,
+    before: Option<Stamp>,
+) -> Option<AgentConfig> {
+    wait_reading(cfg.cert_path.as_deref(), wait, before, || renewed_cert(cfg)).await
+}
+
+/// [`wait_for_attempt`], with `read` to read the file at `path` (each read warns at most once
+/// when the file cannot be used).
+async fn wait_reading<T>(
+    path: Option<&std::path::Path>,
+    wait: Duration,
+    before: Option<Stamp>,
+    mut read: impl FnMut() -> Option<T>,
+) -> Option<T> {
     let deadline = tokio::time::Instant::now() + wait;
-    if let Some(path) = cfg.cert_path.as_deref() {
-        let mut seen = stamp(path);
-        while tokio::time::Instant::now() < deadline {
-            tokio::time::sleep_until(deadline.min(tokio::time::Instant::now() + CERT_POLL)).await;
-            let current = stamp(path);
-            if current != seen {
-                seen = current;
-                if let Some(next) = renewed_cert(cfg) {
-                    tracing::info!("new node certificate on disk: connecting now");
-                    return Some(next);
-                }
+    let Some(path) = path else {
+        tokio::time::sleep_until(deadline).await;
+        return None;
+    };
+    let mut seen = before;
+    // Whether the file, as `seen`, was read during this wait.
+    let mut was_read = false;
+    loop {
+        let current = stamp(path);
+        if current != seen {
+            seen = current;
+            was_read = true;
+            if let Some(next) = read() {
+                tracing::info!("new node certificate on disk: connecting now");
+                return Some(next);
             }
         }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        tokio::time::sleep_until(deadline.min(now + CERT_POLL)).await;
     }
-    tokio::time::sleep_until(deadline).await;
-    renewed_cert(cfg)
+    if was_read { None } else { read() }
 }
 
 /// What tells that a file changed without reading it: its device and inode (a rename gives a new
-/// one), size and modification time. `None` if it cannot be read.
-fn stamp(path: &std::path::Path) -> Option<(u64, u64, u64, i64, i64)> {
+/// one), size and modification time.
+type Stamp = (u64, u64, u64, i64, i64);
+
+/// The [`Stamp`] of `path`; `None` if it cannot be read.
+fn stamp(path: &std::path::Path) -> Option<Stamp> {
     use std::os::unix::fs::MetadataExt;
     let m = std::fs::metadata(path).ok()?;
     Some((m.dev(), m.ino(), m.size(), m.mtime(), m.mtime_nsec()))
+}
+
+/// The [`Stamp`] of `cfg`'s certificate file, if it has one.
+fn cert_stamp(cfg: &AgentConfig) -> Option<Stamp> {
+    cfg.cert_path.as_deref().and_then(stamp)
 }
 
 /// `cfg` with the certificate in `cfg.cert_path`, if that is another one than `cfg.cert_pem` and
@@ -447,13 +497,32 @@ fn on_disk(cfg: &AgentConfig, current: &[u8]) -> Result<Option<Vec<u8>>, String>
     let Some(path) = cfg.cert_path.as_ref() else {
         return Ok(None);
     };
-    let pem = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let pem = read_bounded(path).map_err(|e| format!("{}: {e}", path.display()))?;
     if pem == current {
         return Ok(None);
     }
     usable(cfg, current, &pem, time::OffsetDateTime::now_utc())
         .map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(Some(pem))
+}
+
+/// The largest certificate file read: a chain of a few certificates is a few KiB.
+const MAX_CERT_FILE: u64 = 64 * 1024;
+
+/// The contents of the certificate file `path`, refused if larger than [`MAX_CERT_FILE`] (read no
+/// further than that).
+fn read_bounded(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut data = vec![];
+    std::fs::File::open(path)?
+        .take(MAX_CERT_FILE + 1)
+        .read_to_end(&mut data)?;
+    if u64::try_from(data.len()).unwrap_or(u64::MAX) > MAX_CERT_FILE {
+        return Err(std::io::Error::other(format!(
+            "larger than {MAX_CERT_FILE} bytes"
+        )));
+    }
+    Ok(data)
 }
 
 /// [`on_disk`], with a warning when the file cannot be used.
@@ -1472,11 +1541,141 @@ mod tests {
         }
     }
 
-    /// `wait_for_attempt(cfg, wait)`, and how long it took.
+    /// `wait_for_attempt` for `wait`, from the file as it is now, and how long it took.
     async fn timed_wait(cfg: &AgentConfig, wait: Duration) -> (Option<AgentConfig>, Duration) {
+        timed_wait_since(cfg, wait, cert_stamp(cfg)).await
+    }
+
+    /// `wait_for_attempt` for `wait`, from the file as it was at `before`, and how long it took.
+    async fn timed_wait_since(
+        cfg: &AgentConfig,
+        wait: Duration,
+        before: Option<Stamp>,
+    ) -> (Option<AgentConfig>, Duration) {
         let start = tokio::time::Instant::now();
-        let next = wait_for_attempt(cfg, wait).await;
+        let next = wait_for_attempt(cfg, wait, before).await;
         (next, start.elapsed())
+    }
+
+    /// Written while the node was trying to connect: the next wait ends at its start.
+    #[tokio::test(start_paused = true)]
+    async fn a_certificate_written_during_an_attempt_ends_the_next_wait_at_once() {
+        let r = Renewing::new();
+        let before = cert_stamp(&r.cfg);
+        let renewed = r.issued(2);
+        replace_private(&r.path, &renewed).unwrap();
+        let (next, took) = timed_wait_since(&r.cfg, Duration::from_secs(60), before).await;
+        assert_eq!(next.unwrap().cert_pem, renewed);
+        assert_eq!(took, Duration::ZERO);
+    }
+
+    /// A file whose metadata did not change is not read during the wait, only at its end: here
+    /// one rewritten in place with a new certificate of the same size and its old modification
+    /// time.
+    #[tokio::test(start_paused = true)]
+    async fn a_file_whose_metadata_did_not_change_is_read_only_at_the_end_of_the_wait() {
+        let r = Renewing::new();
+        let len = r.cfg.cert_pem.len();
+        let renewed = (2..200)
+            .map(|secs| r.issued(secs))
+            .find(|c| c.len() == len)
+            .unwrap();
+        let before = cert_stamp(&r.cfg);
+        let modified = std::fs::metadata(&r.path).unwrap().modified().unwrap();
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&r.path)
+            .unwrap();
+        std::io::Write::write_all(&mut f, &renewed).unwrap();
+        f.set_modified(modified).unwrap();
+        drop(f);
+        assert_eq!(cert_stamp(&r.cfg), before, "the same metadata");
+        let wait = Duration::from_secs(10);
+        let (next, took) = timed_wait_since(&r.cfg, wait, before).await;
+        assert_eq!(took, wait, "not read during the wait");
+        assert_eq!(next.unwrap().cert_pem, renewed, "read at its end");
+    }
+
+    /// A certificate file removed, or replaced by a directory, during a wait: the wait runs its
+    /// course and reads the file once, so warns once (`from_disk`).
+    #[tokio::test(start_paused = true)]
+    async fn a_certificate_file_gone_during_a_wait_is_read_once() {
+        let r = Renewing::new();
+        let wait = Duration::from_secs(10);
+        let gone: [fn(&std::path::Path); 2] = [
+            |p| std::fs::remove_file(p).unwrap(),
+            |p| std::fs::create_dir(p).unwrap(),
+        ];
+        for go in gone {
+            let path = r.path.clone();
+            let change = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(2500)).await;
+                go(&path);
+            });
+            let mut reads = 0;
+            let start = tokio::time::Instant::now();
+            let next = wait_reading(Some(&r.path), wait, stamp(&r.path), || {
+                reads += 1;
+                renewed_cert(&r.cfg)
+            })
+            .await;
+            change.await.unwrap();
+            assert!(next.is_none());
+            assert_eq!(start.elapsed(), wait);
+            assert_eq!(reads, 1);
+            let _ = std::fs::remove_dir(&r.path);
+        }
+        // Unchanged through a wait: read once, at its end, as before each attempt.
+        let mut reads = 0;
+        let next = wait_reading(Some(&r.path), wait, stamp(&r.path), || {
+            reads += 1;
+            renewed_cert(&r.cfg)
+        })
+        .await;
+        assert!(next.is_none());
+        assert_eq!(reads, 1);
+    }
+
+    #[test]
+    fn a_certificate_file_is_read_up_to_64_kib() {
+        let r = Renewing::new();
+        let mut big = r.issued(2);
+        assert_eq!(read_bounded(&r.path).unwrap(), r.cfg.cert_pem);
+        big.resize(64 * 1024, b'\n');
+        replace_private(&r.path, &big).unwrap();
+        assert_eq!(read_bounded(&r.path).unwrap(), big);
+        big.push(b'\n');
+        replace_private(&r.path, &big).unwrap();
+        assert!(read_bounded(&r.path).is_err());
+        assert!(renewed_cert(&r.cfg).is_none());
+    }
+
+    /// A controller whose kernel accepted the connection but that never answers the handshake:
+    /// the attempt fails within the handshake's bound, with the key signing in the async task
+    /// (a file) and in a blocking section (as a TPM key does; flagged here, with a file key).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_controller_that_never_answers_the_handshake_fails_the_attempt_in_time() {
+        let r = Renewing::new();
+        // Never accepted: the kernel completes the TCP handshake, nobody reads.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut cfg = r.cfg.clone();
+        cfg.controller_url = format!("https://{}", silent.local_addr().unwrap());
+        for slow_key in [false, true] {
+            let mut c = Connector::new(&cfg).unwrap();
+            c.slow_key = slow_key;
+            let start = std::time::Instant::now();
+            let attempt = tokio::spawn(async move { c.connect().await.map(|_| ()) });
+            let ended = tokio::time::timeout(Duration::from_secs(30), attempt).await;
+            let took = start.elapsed();
+            assert!(
+                matches!(ended, Ok(Ok(Err(_)))),
+                "slow key {slow_key}: the attempt did not fail in time"
+            );
+            assert!(
+                took < HANDSHAKE_TIMEOUT + Duration::from_secs(5),
+                "slow key {slow_key}: {took:?}"
+            );
+        }
     }
 
     #[tokio::test(start_paused = true)]

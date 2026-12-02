@@ -140,9 +140,15 @@ pub fn server_config(
 /// Binds `addr` (`SO_REUSEADDR`, as `TcpListener::bind`) with room for `backlog` connections
 /// that the kernel completed and the accept loop has not taken yet; beyond that the kernel drops
 /// new connections' SYNs and their clients retry after a second or more. The kernel caps
-/// `backlog` at `net.core.somaxconn` without saying so. `TcpListener::bind` gives no say over it
-/// (128 with the tokio of this workspace, through mio).
+/// `backlog` at `net.core.somaxconn` without saying so: this warns, when it binds, if the kernel
+/// caps the queue asked for (what an operator running the controller outside the image must
+/// raise). `TcpListener::bind` gives no say over the queue (128 with the tokio of this workspace,
+/// through mio).
 pub fn listen(addr: std::net::SocketAddr, backlog: u32) -> std::io::Result<TcpListener> {
+    if let Some(cap) = capped(backlog, somaxconn()) {
+        tracing::warn!(%addr, asked = backlog, cap,
+            "net.core.somaxconn caps this listener's pending-connection queue: raise it to {backlog}");
+    }
     let socket = if addr.is_ipv4() {
         tokio::net::TcpSocket::new_v4()?
     } else {
@@ -151,6 +157,21 @@ pub fn listen(addr: std::net::SocketAddr, backlog: u32) -> std::io::Result<TcpLi
     socket.set_reuseaddr(true)?;
     socket.bind(addr)?;
     socket.listen(backlog)
+}
+
+/// The kernel's cap on pending-connection queues, `net.core.somaxconn`; `None` if it cannot be
+/// read.
+fn somaxconn() -> Option<u32> {
+    std::fs::read_to_string("/proc/sys/net/core/somaxconn")
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// The kernel's cap `somaxconn`, when it is below the queue `asked` for.
+fn capped(asked: u32, somaxconn: Option<u32>) -> Option<u32> {
+    somaxconn.filter(|&cap| cap < asked)
 }
 
 /// Pending connections on each of the API's listeners ([`listen`]): 128, what `TcpListener::bind`
@@ -209,15 +230,15 @@ pub fn incoming(
                     continue;
                 }
             };
-            // Small requests and answers: not held back by Nagle's algorithm.
-            if let Err(e) = tcp.set_nodelay(true) {
-                tracing::debug!(%peer, error = %e, "cannot set TCP_NODELAY");
-            }
             // Too many handshakes at once: shed this one.
             let Ok(permit) = permits.clone().try_acquire_owned() else {
                 tracing::debug!(%peer, "too many TLS handshakes in progress: connection dropped");
                 continue;
             };
+            // Small requests and answers: not held back by Nagle's algorithm.
+            if let Err(e) = tcp.set_nodelay(true) {
+                tracing::debug!(%peer, error = %e, "cannot set TCP_NODELAY");
+            }
             let acceptor = acceptor.clone();
             let tx = tx.clone();
             tokio::spawn(async move {
@@ -256,6 +277,18 @@ mod tests {
         assert_eq!(crate::CONTROL_BACKLOG, 8192);
         assert_eq!(crate::join::JOIN_BACKLOG, 128);
         assert_eq!(API_BACKLOG, 128);
+    }
+
+    #[test]
+    fn a_queue_capped_by_the_kernel_is_noticed() {
+        assert_eq!(capped(8192, Some(4096)), Some(4096));
+        assert_eq!(capped(8192, Some(8191)), Some(8191));
+        assert_eq!(capped(8192, Some(8192)), None);
+        assert_eq!(capped(128, Some(4096)), None);
+        // Unreadable: nothing said.
+        assert_eq!(capped(8192, None), None);
+        // This host's value is read (Linux).
+        assert!(somaxconn().is_some_and(|m| m > 0));
     }
 
     /// The queue is the one asked for: with room for one, the kernel takes two connections

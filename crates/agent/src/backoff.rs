@@ -49,12 +49,21 @@ pub struct Backoff {
     cap: Duration,
 }
 
+/// The smallest first cap: a policy asking for less gets this, so that a zero cap, which doubling
+/// keeps at zero, cannot make the agent reconnect in a loop with no wait.
+pub const MIN_FIRST: Duration = Duration::from_millis(100);
+
 impl Backoff {
+    /// The waits of `policy`, with its first cap at least [`MIN_FIRST`] and its largest cap at
+    /// least its first.
     pub fn new(policy: Policy) -> Self {
-        Self {
-            policy,
-            cap: policy.first,
-        }
+        let first = policy.first.max(MIN_FIRST);
+        let policy = Policy {
+            first,
+            max: policy.max.max(first),
+            ..policy
+        };
+        Self { policy, cap: first }
     }
 
     /// The cap the next wait is drawn under.
@@ -203,6 +212,29 @@ mod tests {
         assert_eq!(caps, [100, 200, 300, 300]);
         b.next(Some(S(1)), 0);
         assert_eq!(b.cap(), Duration::from_millis(200));
+    }
+
+    #[test]
+    fn a_zero_policy_still_waits() {
+        let zero = Policy {
+            first: Duration::ZERO,
+            max: Duration::ZERO,
+            healthy: Duration::ZERO,
+        };
+        let mut b = Backoff::new(zero);
+        for held in [None, Some(Duration::ZERO), Some(S(1)), None] {
+            assert_eq!(b.cap(), MIN_FIRST);
+            let w = b.next(held, u64::MAX);
+            assert!(w > MIN_FIRST - Duration::from_millis(1), "{w:?}");
+        }
+        // A first cap above the largest: the largest is raised to it.
+        let mut b = Backoff::new(Policy {
+            first: S(2),
+            max: S(1),
+            healthy: S(1),
+        });
+        b.next(None, 0);
+        assert_eq!(b.cap(), S(2));
     }
 
     /// Evenly spaced random values give evenly spaced waits: the mapping does not bunch them.
