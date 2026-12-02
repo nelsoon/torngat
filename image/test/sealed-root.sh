@@ -225,6 +225,8 @@ for delay in $(seq 5 3 59); do
   guest test -s "$prov" || fail "no provisional key after a power cut"
   done_with
   rm -rf "$work/cut"
+  # Its boots were checked by stop; start would look for the log of the last one in the directory just removed.
+  dir=
   [ "$after" -lt 2 ] || break
 done
 [ "$before" -gt 0 ] && [ "$after" -gt 1 ] || fail "the cuts were not spread around the creation of the root"
