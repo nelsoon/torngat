@@ -141,7 +141,7 @@ fn wanted_and_listed_as_removing_is_put_whatever_the_revisions() {
         ]
     );
     assert!(p.faults.is_empty());
-    // In the same epoch a removing object held above the wanted revision is a fault, not a Put
+    // In the same history a removing object held above the wanted revision is a fault, not a Put
     // the node would refuse.
     let p = run(&w, &Records::new(), &inv, false);
     assert_eq!(
@@ -189,7 +189,7 @@ fn a_higher_revision_on_the_node_is_a_put_in_a_rebase_and_a_fault_otherwise() {
         run(&w, &Records::new(), &same, true).messages,
         vec![put(Kind::Volume, "v", 5), put(Kind::Volume, "w", 5)]
     );
-    // Not in the same epoch.
+    // Not in the same history.
     assert!(run(&w, &Records::new(), &same, false).messages.is_empty());
 }
 
@@ -391,7 +391,7 @@ fn more_than_the_bound_of_one_kind_is_refused() {
 
 fn begin(
     o: &mut Outgoing,
-    epoch: &[u8],
+    history: &[u8],
     items: impl IntoIterator<Item = (ObjectKey, u64)>,
 ) -> Result<SyncDown, BadStart> {
     let w: WantedSet = items
@@ -406,8 +406,8 @@ fn begin(
             )
         })
         .collect();
-    let stream = epoch.first().copied().map_or(1, u64::from);
-    o.begin(epoch, stream, &w, &Declared::all_kinds(false))
+    let stream = history.first().copied().map_or(1, u64::from);
+    o.begin(history, stream, &w, &Declared::all_kinds(false))
 }
 
 /// The next queued message, the stream not being broken.
@@ -450,7 +450,7 @@ fn numbering_starts_with_start_at_one() {
     let mut o = Outgoing::new(8, 1 << 20, 3);
     let s = begin(&mut o, &[1], [(key(Kind::Instance, "a"), 3)]).unwrap();
     assert_eq!(s.seq, 1);
-    assert!(matches!(msg(&s), Msg::Start(st) if st.epoch == [1]));
+    assert!(matches!(msg(&s), Msg::Start(st) if st.history == [1]));
     let answer = o.answer(
         vec![put(Kind::Instance, "b", 4), unknown(Kind::Pool, "p")],
         9,
@@ -474,10 +474,10 @@ fn numbering_starts_with_start_at_one() {
 }
 
 #[test]
-fn the_epoch_must_be_one_to_thirty_two_bytes() {
+fn the_history_must_be_one_to_thirty_two_bytes() {
     let mut o = Outgoing::new(8, 1 << 20, 3);
-    assert_eq!(begin(&mut o, &[], []).unwrap_err(), BadStart::Epoch);
-    assert_eq!(begin(&mut o, &[7; 33], []).unwrap_err(), BadStart::Epoch);
+    assert_eq!(begin(&mut o, &[], []).unwrap_err(), BadStart::History);
+    assert_eq!(begin(&mut o, &[7; 33], []).unwrap_err(), BadStart::History);
     assert!(begin(&mut o, &[7; 32], []).is_ok());
 }
 
@@ -666,7 +666,7 @@ fn the_node_accepts_what_a_plan_sends() {
 // ---- faults, stalls and spacing ----
 
 #[test]
-fn a_record_below_the_held_revision_is_a_fault_in_the_same_epoch_and_a_remove_in_a_rebase() {
+fn a_record_below_the_held_revision_is_a_fault_in_the_same_history_and_a_remove_in_a_rebase() {
     let r = records(&[(Kind::Instance, "a", 5, Reason::Deleted)]);
     let inv = [held(Kind::Instance, "a", 9)];
     let p = run(&WantedSet::new(), &r, &inv, false);
@@ -839,12 +839,12 @@ fn an_old_report_does_not_prune_a_later_record() {
 
 // ---- what the node declared, and what it can take ----
 
-fn first_page(epoch: &[u8], kinds: &[i32]) -> SyncUp {
+fn first_page(history: &[u8], kinds: &[i32]) -> SyncUp {
     SyncUp {
         api_version: "v".into(),
         held: Vec::new(),
         last: true,
-        epoch: epoch.to_vec(),
+        history: history.to_vec(),
         kinds: kinds.to_vec(),
     }
 }
@@ -853,13 +853,13 @@ fn first_page(epoch: &[u8], kinds: &[i32]) -> SyncUp {
 fn the_rebase_and_the_kinds_come_from_the_first_page() {
     let cur = b"cur".as_slice();
     let k = [Kind::Instance as i32, 99];
-    for (epoch, rebase) in [
+    for (history, rebase) in [
         (b"".as_slice(), false),
         (cur, false),
         (b"old".as_slice(), true),
     ] {
-        let d = Declared::from_first_page(&first_page(epoch, &k), cur);
-        assert_eq!(d.rebase, rebase, "{epoch:?}");
+        let d = Declared::from_first_page(&first_page(history, &k), cur);
+        assert_eq!(d.rebase, rebase, "{history:?}");
         assert_eq!(d.kinds, BTreeSet::from([Kind::Instance]), "unknown dropped");
     }
 }
@@ -1093,7 +1093,7 @@ fn a_stream_starts_with_its_number_and_never_0() {
     let all = Declared::all_kinds(false);
     assert_eq!(o.begin(b"e", 0, &none, &all).unwrap_err(), BadStart::Stream);
     let s = o.begin(b"e", 77, &none, &all).unwrap();
-    assert!(matches!(msg(&s), Msg::Start(st) if st.stream == 77 && st.epoch == b"e"));
+    assert!(matches!(msg(&s), Msg::Start(st) if st.stream == 77 && st.history == b"e"));
     assert_eq!(o.stream(), 77);
 }
 

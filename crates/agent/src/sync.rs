@@ -16,13 +16,13 @@
 //!
 //! - **Order.** A message is applied only if its `seq` is the previous one plus one. Otherwise
 //!   nothing is applied and [`SyncError::CompareAgain`] tells the caller to open a new stream.
-//! - **Every stream starts with `Start`** (seq 1, once), which carries the epoch of the
-//!   controller's store history. A message that is malformed for where the stream is (a second
+//! - **Every stream starts with `Start`** (seq 1, once), which carries the identifier of the
+//!   controller's store history (random, not a time). A message that is malformed for where the stream is (a second
 //!   `Start` or `Compared`, an `Unknown` after `Compared`, an id that is too long, empty for a
-//!   normal kind or not empty for a one-object kind, a revision of `u64::MAX`, an epoch of 0 or
-//!   more than 32 bytes) is refused with [`SyncError::Protocol`].
-//! - **Revisions never go back within one epoch.** A `Put` below the held revision, and a
-//!   `Remove` below it, are refused ([`SyncError::Stale`]). When a stream's epoch differs from the
+//!   normal kind or not empty for a one-object kind, a revision of `u64::MAX`, a history identifier
+//!   of 0 or more than 32 bytes) is refused with [`SyncError::Protocol`].
+//! - **Revisions never go back within one history.** A `Put` below the held revision, and a
+//!   `Remove` below it, are refused ([`SyncError::Stale`]). When a stream's history differs from the
 //!   one of the last stream that reached `Compared` (a controller restored from an older backup,
 //!   whose revisions are lower), that stream is a *rebase*: during its comparison a `Put` and a
 //!   `Remove` are taken whatever their revision, and `Compared` sets the cursor to its revision,
@@ -65,7 +65,7 @@
 //!   record only as long as the cursor is below it. A later message with a higher revision still
 //!   carries the cursor past it; the object then stays held, and the next comparison finds it
 //!   without a record: unclaimed, never removed.
-//! - The cursor never goes down within one epoch, also not on a new stream: records the
+//! - The cursor never goes down within one history, also not on a new stream: records the
 //!   controller dropped because of it must not come back. Only the `Compared` of a rebase stream
 //!   sets it, to the revision of the restored history.
 //! - A message refused for any reason does not move it.
@@ -109,8 +109,8 @@ pub use torngat_proto::sync::MAX_ID_BYTES;
 /// controller, which keeps what it sends within it.
 pub use torngat_proto::sync::MAX_TOTAL_BYTES;
 
-/// Longest epoch, in bytes.
-pub use torngat_proto::sync::MAX_EPOCH_BYTES;
+/// Longest history identifier, in bytes.
+pub use torngat_proto::sync::MAX_HISTORY_BYTES;
 
 /// Largest object (its JSON), in bytes. Shared with the controller.
 pub use torngat_proto::sync::MAX_OBJECT_BYTES;
@@ -206,13 +206,13 @@ pub struct SyncState {
     seq: u64,
     /// Between the start of a stream and its `Compared`.
     comparing: bool,
-    /// The epoch the current stream announced in its `Start`.
-    stream_epoch: Option<Vec<u8>>,
+    /// The history the current stream announced in its `Start`.
+    stream_history: Option<Vec<u8>>,
     /// The number the controller gave the current stream in its `Start` (0: none yet).
     stream: u64,
-    /// The epoch of the last stream that reached `Compared`.
-    epoch: Option<Vec<u8>>,
-    /// The current stream's epoch differs from `epoch`, and its `Compared` is not here yet.
+    /// The history of the last stream that reached `Compared`.
+    history: Option<Vec<u8>>,
+    /// The current stream's history differs from `history`, and its `Compared` is not here yet.
     rebase: bool,
     /// Bytes of JSON held.
     total_bytes: usize,
@@ -234,9 +234,9 @@ impl SyncState {
             objects: BTreeMap::new(),
             seq: 0,
             comparing: true,
-            stream_epoch: None,
+            stream_history: None,
             stream: 0,
-            epoch: None,
+            history: None,
             rebase: false,
             total_bytes: 0,
             cursor: 0,
@@ -246,12 +246,12 @@ impl SyncState {
     }
 
     /// A new stream is opened: numbering starts again and the comparison phase begins. What is
-    /// held, the cursor and the remembered epoch stay. Unclaimed objects become wanted again (the
+    /// held, the cursor and the remembered history stay. Unclaimed objects become wanted again (the
     /// comparison says `Unknown` again if it is still true); no action is emitted for that.
     pub fn begin_stream(&mut self) {
         self.seq = 0;
         self.comparing = true;
-        self.stream_epoch = None;
+        self.stream_history = None;
         self.stream = 0;
         self.rebase = false;
         for (kind, map) in &mut self.objects {
@@ -308,14 +308,14 @@ impl SyncState {
         // The revision the message carries, if any, and what the handlers must do.
         let (actions, revision) = match down.msg {
             Some(Msg::Start(st)) => {
-                if st.epoch.is_empty() || st.epoch.len() > MAX_EPOCH_BYTES {
-                    return Err(SyncError::Protocol("an epoch of 1 to 32 bytes"));
+                if st.history.is_empty() || st.history.len() > MAX_HISTORY_BYTES {
+                    return Err(SyncError::Protocol("a history of 1 to 32 bytes"));
                 }
                 if st.stream == 0 {
                     return Err(SyncError::Protocol("a stream number of 0"));
                 }
-                self.rebase = self.epoch.as_ref().is_some_and(|e| *e != st.epoch);
-                self.stream_epoch = Some(st.epoch);
+                self.rebase = self.history.as_ref().is_some_and(|e| *e != st.history);
+                self.stream_history = Some(st.history);
                 self.stream = st.stream;
                 (Vec::new(), None)
             }
@@ -359,7 +359,7 @@ impl SyncState {
                         }
                     }
                 }
-                self.epoch = self.stream_epoch.clone();
+                self.history = self.stream_history.clone();
                 (Vec::new(), Some(c.revision))
             }
             // A message of a type the node does not know how to read.
@@ -417,10 +417,10 @@ impl SyncState {
         self.cursor
     }
 
-    /// The epoch of the last stream that reached `Compared`, for the first page of `SyncUp`
+    /// The history of the last stream that reached `Compared`, for the first page of `SyncUp`
     /// (empty: none yet).
-    pub fn epoch(&self) -> &[u8] {
-        self.epoch.as_deref().unwrap_or_default()
+    pub fn history(&self) -> &[u8] {
+        self.history.as_deref().unwrap_or_default()
     }
 
     /// The kinds this node handles, for the first page of `SyncUp`.

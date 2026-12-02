@@ -103,9 +103,10 @@ message SyncUp {
   repeated Held held = 2;
   // The inventory is complete.
   bool last = 3;
-  // First page only. The epoch of the node's last stream that reached Compared (empty: none yet).
+  // First page only. The history identifier of the node's last stream that reached Compared (empty:
+  // none yet). A random identifier of the store's history, not a time.
   // The controller treats the stream as a rebase when this is not empty and differs from its own.
-  bytes epoch = 4;
+  bytes history = 4;
   // First page only. The kinds this node handles. The controller plans, sends and digests only
   // objects of these kinds.
   repeated Kind kinds = 5;
@@ -137,11 +138,12 @@ message SyncDown {
   }
 }
 // Opens every stream, once. Names the controller's store history: a controller restored from an
-// older backup sends another epoch, and the node then takes revisions that are lower than the ones
+// older backup sends another history, and the node then takes revisions that are lower than the ones
 // it holds (for this comparison only).
 message Start {
-  // 1 to 32 bytes, the same for every stream of one store history.
-  bytes epoch = 1;
+  // 1 to 32 bytes, the same for every stream of one store history. A random identifier of the
+  // store's history, not a time.
+  bytes history = 1;
   // A number the controller gives this stream, never 0. The node repeats it in its heartbeats, so
   // a late heartbeat of an earlier stream is not taken for this one.
   uint64 stream = 2;

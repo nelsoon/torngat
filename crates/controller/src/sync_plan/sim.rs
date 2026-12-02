@@ -1,15 +1,15 @@
 //! Random operations against the node's real state machine (`torngat_agent::sync::SyncState`).
 //!
 //! A model store holds objects (assigned to one of two nodes), removal records and the
-//! store's revision and epoch. The controller side is the code under test: [`plan`],
+//! store's revision and history. The controller side is the code under test: [`plan`],
 //! [`Outgoing`] and [`may_prune`]. Per node, connections drop at random points (also before
 //! `Compared`), messages are lost or replaced by a message the node skips, removals finish long
-//! after they began, the store is restored to an older snapshot under a new epoch, records are
+//! after they began, the store is restored to an older snapshot under a new history, records are
 //! pruned by the rule from the node's cursor, late heartbeats of an earlier stream arrive, and a
 //! node sometimes lies in its inventory about what it is removing. One node may not declare a
 //! kind the store has objects of, and some objects have ids the node would refuse.
 //!
-//! The controller learns about the node only from what a `SyncUp` carries (its epoch, its kinds,
+//! The controller learns about the node only from what a `SyncUp` carries (its history, its kinds,
 //! its inventory) and what a heartbeat carries (stream, seq, cursor, digest).
 //!
 //! What is checked, after each comparison and at quiet points:
@@ -66,11 +66,11 @@ type SKey = (usize, ObjectKey);
 #[derive(Clone)]
 struct Store {
     rev: u64,
-    epoch: u8,
+    history: u8,
     objects: BTreeMap<SKey, (u64, Vec<u8>)>,
     records: BTreeMap<SKey, RemovalRecord>,
     /// The store revision at which an object's own "gone" report was accepted (a report of the
-    /// current epoch).
+    /// current history).
     gone_reports: BTreeMap<SKey, u64>,
 }
 
@@ -212,7 +212,7 @@ impl Sim {
             rng: Rng(seed),
             store: Store {
                 rev: 1,
-                epoch: 1,
+                history: 1,
                 objects: BTreeMap::new(),
                 records: BTreeMap::new(),
                 gone_reports: BTreeMap::new(),
@@ -295,12 +295,12 @@ impl Sim {
                 removing: false,
             });
         }
-        let epoch_bytes = [store.epoch];
+        let history_bytes = [store.history];
         let first = SyncUp {
             api_version: "v1alpha1".into(),
             held: inventory.clone(),
             last: true,
-            epoch: l.node.epoch().to_vec(),
+            history: l.node.history().to_vec(),
             kinds: l.declared_kinds(),
         };
         let honest_inventory = inventory.clone();
@@ -310,7 +310,7 @@ impl Sim {
             inventory[i].removing = !inventory[i].removing;
             lied = true;
         }
-        let declared = Declared::from_first_page(&first, &epoch_bytes);
+        let declared = Declared::from_first_page(&first, &history_bytes);
         let wanted = store.wanted_for(n);
         let records = store.records_for(n);
         let p =
@@ -348,7 +348,7 @@ impl Sim {
         l.next_stream += 1;
         let start = l
             .out
-            .begin(&epoch_bytes, stream, &wanted, &declared)
+            .begin(&history_bytes, stream, &wanted, &declared)
             .unwrap();
         let mut bodies = p.messages.clone();
         for i in (1..bodies.len()).rev() {
@@ -791,14 +791,14 @@ impl Sim {
         }
     }
 
-    /// The store is restored from an older snapshot under a new epoch. The controller restarts:
+    /// The store is restored from an older snapshot under a new history. The controller restarts:
     /// every stream ends and its memory of them is gone.
     fn restore(&mut self) {
         let Some(mut s) = self.snapshot.clone() else {
             return;
         };
-        s.epoch = self.store.epoch + 1;
-        // Reports are the nodes' word, of the current epoch: none yet.
+        s.history = self.store.history + 1;
+        // Reports are the nodes' word, of the current history: none yet.
         s.gone_reports.clear();
         self.store = s;
         for l in &mut self.links {

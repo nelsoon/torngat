@@ -56,22 +56,26 @@ fn compared(revision: u64) -> Msg {
     Msg::Compared(Compared { revision })
 }
 
-fn start(epoch: &[u8]) -> Msg {
+fn start(history: &[u8]) -> Msg {
     Msg::Start(Start {
-        epoch: epoch.to_vec(),
+        history: history.to_vec(),
         stream: 1,
     })
 }
 
 /// Applies `msgs` as the next seq numbers and returns the last result (or the first error). A
-/// stream's first message, `Start` with epoch 1, is added when the stream has none yet.
+/// stream's first message, `Start` with history 1, is added when the stream has none yet.
 fn feed(s: &mut SyncState, msgs: Vec<Msg>) -> Result<Vec<Action>, SyncError> {
-    feed_epoch(s, b"\x01", msgs)
+    feed_history(s, b"\x01", msgs)
 }
 
-fn feed_epoch(s: &mut SyncState, epoch: &[u8], msgs: Vec<Msg>) -> Result<Vec<Action>, SyncError> {
+fn feed_history(
+    s: &mut SyncState,
+    history: &[u8],
+    msgs: Vec<Msg>,
+) -> Result<Vec<Action>, SyncError> {
     let mut last = Vec::new();
-    let first = (s.seq() == 0).then(|| start(epoch));
+    let first = (s.seq() == 0).then(|| start(history));
     for m in first.into_iter().chain(msgs) {
         let seq = s.seq() + 1;
         last = s.apply(down(seq, m))?;
@@ -632,17 +636,17 @@ fn a_message_malformed_for_the_stream_is_a_protocol_error() {
         Err(SyncError::Protocol(_))
     ));
     assert_eq!(s, SyncState::new(), "nothing changed, seq not used");
-    // A bad epoch.
+    // A bad history.
     assert!(matches!(
         s.apply(down(1, start(b""))),
         Err(SyncError::Protocol(_))
     ));
     assert!(matches!(
-        s.apply(down(1, start(&[7; MAX_EPOCH_BYTES + 1]))),
+        s.apply(down(1, start(&[7; MAX_HISTORY_BYTES + 1]))),
         Err(SyncError::Protocol(_))
     ));
     assert_eq!(s, SyncState::new());
-    s.apply(down(1, start(&[7; MAX_EPOCH_BYTES]))).unwrap();
+    s.apply(down(1, start(&[7; MAX_HISTORY_BYTES]))).unwrap();
     // A second Start.
     let before = s.clone();
     assert!(matches!(
@@ -802,9 +806,9 @@ fn removing_and_unclaimed_objects_count_toward_the_limits() {
 
 #[test]
 fn a_rebase_takes_lower_revisions_and_resets_the_cursor() {
-    let (e1, e2) = (b"epoch-1".as_slice(), b"epoch-2".as_slice());
+    let (e1, e2) = (b"history-1".as_slice(), b"history-2".as_slice());
     let mut s = SyncState::new();
-    feed_epoch(
+    feed_history(
         &mut s,
         e1,
         vec![
@@ -816,27 +820,27 @@ fn a_rebase_takes_lower_revisions_and_resets_the_cursor() {
     )
     .unwrap();
     assert_eq!(s.cursor(), 100);
-    // The same sequence in the same epoch is refused.
+    // The same sequence in the same history is refused.
     let mut same = s.clone();
     same.begin_stream();
     assert_eq!(
-        feed_epoch(&mut same, e1, vec![put(Kind::Instance, "a", 10)]).unwrap_err(),
+        feed_history(&mut same, e1, vec![put(Kind::Instance, "a", 10)]).unwrap_err(),
         SyncError::Stale { held: 50, got: 10 }
     );
     assert_eq!(
-        feed_epoch(&mut same, e1, vec![remove(Kind::Instance, "b", 5)]).unwrap_err(),
+        feed_history(&mut same, e1, vec![remove(Kind::Instance, "b", 5)]).unwrap_err(),
         SyncError::Stale { held: 60, got: 5 }
     );
-    // A stream of another epoch that ends before Compared changes nothing about the epoch.
+    // A stream of another history that ends before Compared changes nothing about the history.
     let mut cut = s.clone();
     cut.begin_stream();
-    feed_epoch(&mut cut, e2, vec![put(Kind::Instance, "a", 10)]).unwrap();
+    feed_history(&mut cut, e2, vec![put(Kind::Instance, "a", 10)]).unwrap();
     assert_eq!(cut.cursor(), 100, "the cursor waits for Compared");
     cut.begin_stream();
-    assert!(feed_epoch(&mut cut, e1, vec![put(Kind::Instance, "a", 5)]).is_err());
+    assert!(feed_history(&mut cut, e1, vec![put(Kind::Instance, "a", 5)]).is_err());
     // The rebase: lower revisions in, the cursor goes down at Compared.
     s.begin_stream();
-    feed_epoch(
+    feed_history(
         &mut s,
         e2,
         vec![
@@ -847,7 +851,7 @@ fn a_rebase_takes_lower_revisions_and_resets_the_cursor() {
     )
     .unwrap();
     assert_eq!(s.cursor(), 100);
-    feed_epoch(&mut s, e2, vec![compared(20)]).unwrap();
+    feed_history(&mut s, e2, vec![compared(20)]).unwrap();
     assert_eq!(s.cursor(), 20);
     assert_eq!(s.get(Kind::Instance, "a").unwrap().revision, 10);
     // Nothing was removed but what a Remove marked.
@@ -857,19 +861,19 @@ fn a_rebase_takes_lower_revisions_and_resets_the_cursor() {
         Standing::Removing { .. }
     ));
     assert_eq!(s.digest(), s.recompute_digest());
-    // Afterwards the normal rules apply again, and e2 is the epoch.
-    assert!(feed_epoch(&mut s, e2, vec![put(Kind::Instance, "a", 9)]).is_err());
-    feed_epoch(&mut s, e2, vec![put(Kind::Instance, "a", 21)]).unwrap();
+    // Afterwards the normal rules apply again, and e2 is the history.
+    assert!(feed_history(&mut s, e2, vec![put(Kind::Instance, "a", 9)]).is_err());
+    feed_history(&mut s, e2, vec![put(Kind::Instance, "a", 21)]).unwrap();
     assert_eq!(s.cursor(), 21);
     s.begin_stream();
-    assert!(feed_epoch(&mut s, e2, vec![put(Kind::Instance, "a", 5)]).is_err());
+    assert!(feed_history(&mut s, e2, vec![put(Kind::Instance, "a", 5)]).is_err());
 }
 
 #[test]
 fn a_rebase_zeroes_the_revisions_of_what_is_not_wanted() {
-    let (e1, e2) = (b"epoch-1".as_slice(), b"epoch-2".as_slice());
+    let (e1, e2) = (b"history-1".as_slice(), b"history-2".as_slice());
     let mut s = SyncState::new();
-    feed_epoch(
+    feed_history(
         &mut s,
         e1,
         vec![
@@ -881,7 +885,7 @@ fn a_rebase_zeroes_the_revisions_of_what_is_not_wanted() {
     )
     .unwrap();
     s.begin_stream();
-    feed_epoch(
+    feed_history(
         &mut s,
         e2,
         vec![
@@ -912,10 +916,10 @@ fn a_rebase_zeroes_the_revisions_of_what_is_not_wanted() {
     // without the zeroing.
     s.begin_stream();
     assert_eq!(s.digest(), s.recompute_digest());
-    feed_epoch(&mut s, e2, vec![put(Kind::Instance, "u", 600)]).unwrap();
+    feed_history(&mut s, e2, vec![put(Kind::Instance, "u", 600)]).unwrap();
     assert_eq!(s.get(Kind::Instance, "u").unwrap().revision, 600);
     // The same for an object that was being removed: a Put above the removal (revision 0).
-    feed_epoch(&mut s, e2, vec![put(Kind::Instance, "r", 7)]).unwrap();
+    feed_history(&mut s, e2, vec![put(Kind::Instance, "r", 7)]).unwrap();
     assert_eq!(
         s.get(Kind::Instance, "r").unwrap().standing,
         Standing::Wanted
@@ -923,14 +927,14 @@ fn a_rebase_zeroes_the_revisions_of_what_is_not_wanted() {
     assert_eq!(s.digest(), s.recompute_digest());
     // Without a rebase nothing is zeroed.
     let mut t = SyncState::new();
-    feed_epoch(
+    feed_history(
         &mut t,
         e1,
         vec![put(Kind::Instance, "u", 1000), compared(1000)],
     )
     .unwrap();
     t.begin_stream();
-    feed_epoch(
+    feed_history(
         &mut t,
         e1,
         vec![unknown(Kind::Instance, "u"), compared(1000)],
@@ -940,14 +944,14 @@ fn a_rebase_zeroes_the_revisions_of_what_is_not_wanted() {
 }
 
 #[test]
-fn the_stream_number_the_epoch_and_the_kinds_are_exposed() {
+fn the_stream_number_the_history_and_the_kinds_are_exposed() {
     let mut s = SyncState::new();
-    assert_eq!((s.stream(), s.epoch()), (0, b"".as_slice()));
+    assert_eq!((s.stream(), s.history()), (0, b"".as_slice()));
     assert_eq!(SyncState::handled_kinds().len(), 7);
     assert!(SyncState::handled_kinds().contains(&Kind::Networks));
     // A stream number of 0 is refused, and nothing changes.
     let zero = Msg::Start(Start {
-        epoch: b"e".to_vec(),
+        history: b"e".to_vec(),
         stream: 0,
     });
     let before = s.clone();
@@ -957,21 +961,21 @@ fn the_stream_number_the_epoch_and_the_kinds_are_exposed() {
     ));
     assert_eq!(s, before);
     let ok = Msg::Start(Start {
-        epoch: b"e".to_vec(),
+        history: b"e".to_vec(),
         stream: 41,
     });
     s.apply(down(1, ok)).unwrap();
     assert_eq!(s.stream(), 41);
     assert_eq!(
-        s.epoch(),
+        s.history(),
         b"".as_slice(),
-        "the epoch is of the last Compared"
+        "the history is of the last Compared"
     );
     s.apply(down(2, compared(3))).unwrap();
-    assert_eq!(s.epoch(), b"e".as_slice());
+    assert_eq!(s.history(), b"e".as_slice());
     s.begin_stream();
     assert_eq!(s.stream(), 0);
-    assert_eq!(s.epoch(), b"e".as_slice());
+    assert_eq!(s.history(), b"e".as_slice());
 }
 
 // ---- random operations ----
@@ -1019,10 +1023,10 @@ struct Sim {
     /// Messages of an unknown kind the node accepted.
     skipped: u64,
     last_cursor: u64,
-    /// The epoch of the controller's store history; a restore changes it.
-    epoch: u8,
-    /// The epoch of the last comparison the node completed.
-    compared_epoch: Option<u8>,
+    /// The identifier of the controller's store history; a restore changes it.
+    history: u8,
+    /// The history of the last comparison the node completed.
+    compared_history: Option<u8>,
     /// A rebase comparison is running: revisions and the cursor may go down.
     rebasing: bool,
     /// An older state of the store, for a restore.
@@ -1044,8 +1048,8 @@ impl Sim {
             diverged: false,
             skipped: 0,
             last_cursor: 0,
-            epoch: 1,
-            compared_epoch: None,
+            history: 1,
+            compared_history: None,
             rebasing: false,
             snapshot: None,
         }
@@ -1211,7 +1215,7 @@ impl Sim {
         self.seq = 0;
         self.diverged = false;
         self.forgotten.clear();
-        let rebase = self.compared_epoch.is_some_and(|e| e != self.epoch);
+        let rebase = self.compared_history.is_some_and(|e| e != self.history);
         self.rebasing = rebase;
         let pages = self.node.inventory_pages();
         assert!(pages.iter().all(|p| p.len() <= INVENTORY_PAGE));
@@ -1256,7 +1260,7 @@ impl Sim {
             msgs.insert(at, put_raw(FUTURE_KIND, "x", self.rev, b"{}"));
         }
         msgs.push(compared(self.rev));
-        msgs.insert(0, start(&[self.epoch]));
+        msgs.insert(0, start(&[self.history]));
         for m in msgs {
             let future = matches!(&m, Msg::Put(p) if p.kind == FUTURE_KIND);
             let seq = self.next_seq();
@@ -1273,11 +1277,11 @@ impl Sim {
             assert!(self.node.cursor() >= self.rev, "Compared moves the cursor");
         }
         self.rebasing = false;
-        self.compared_epoch = Some(self.epoch);
+        self.compared_history = Some(self.history);
         self.check_cursor();
     }
 
-    /// The store is restored from an older backup: its revisions are lower and its epoch new.
+    /// The store is restored from an older backup: its revisions are lower and its history new.
     /// Removals may be pending on the node; then the node compares again.
     fn restore(&mut self) {
         let Some((rev, wanted, records)) = self.snapshot.clone() else {
@@ -1286,7 +1290,7 @@ impl Sim {
         self.rev = rev;
         self.wanted = wanted;
         self.records = records;
-        self.epoch += 1;
+        self.history += 1;
         self.reconnect();
     }
 

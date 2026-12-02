@@ -34,8 +34,8 @@ pub const KNOWN_KINDS: [Kind; 7] = [
     Kind::Networks,
 ];
 
-/// Longest epoch, in bytes.
-pub const MAX_EPOCH_BYTES: usize = 32;
+/// Longest history identifier, in bytes.
+pub const MAX_HISTORY_BYTES: usize = 32;
 
 /// The kind, if it is one this code knows (the unspecified one is not a kind).
 pub fn known_kind(kind: i32) -> Option<Kind> {

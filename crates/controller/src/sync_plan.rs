@@ -41,9 +41,9 @@
 //! | yes | missing, or an older revision, or listed as removing (and not above the wanted one) | `Put` |
 //! | yes | same revision, not removing | nothing |
 //! | yes | any revision, in a rebase | `Put` (revisions of two histories prove nothing, not even when equal) |
-//! | yes | a higher revision, same epoch, removing or not | nothing; [`Fault::HigherOnNode`], the object is left alone |
+//! | yes | a higher revision, same history, removing or not | nothing; [`Fault::HigherOnNode`], the object is left alone |
 //! | no, with a record | not above the record, or removing | `Remove` with the record's revision and reason, also if already removing |
-//! | no, with a record | above the record, same epoch, not removing | nothing; [`Fault::RecordBelowHeld`], the object is left alone (in a rebase: `Remove`) |
+//! | no, with a record | above the record, same history, not removing | nothing; [`Fault::RecordBelowHeld`], the object is left alone (in a rebase: `Remove`) |
 //! | no, no record | removing | `Unknown`; not in [`Plan::unclaimed`] (a real `Remove` started it) |
 //! | no, no record | not removing | `Unknown`, and in [`Plan::unclaimed`] |
 //!
@@ -66,7 +66,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Duration;
 
 use torngat_proto::sync::{
-    KNOWN_KINDS, MAX_EPOCH_BYTES, MAX_ID_BYTES, MAX_OBJECT_BYTES, MAX_OBJECTS_PER_KIND,
+    KNOWN_KINDS, MAX_HISTORY_BYTES, MAX_ID_BYTES, MAX_OBJECT_BYTES, MAX_OBJECTS_PER_KIND,
     MAX_TOTAL_BYTES, is_single_object, known_kind, leaf, xor,
 };
 use torngat_proto::v1::sync_down::Msg;
@@ -102,7 +102,7 @@ pub struct RemovalRecord {
 /// needs it. Only this, never the node's internals, decides what is planned.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Declared {
-    /// The node's epoch is not empty and differs from the controller's: the comparison is a
+    /// The node's history is not empty and differs from the controller's: the comparison is a
     /// rebase.
     pub rebase: bool,
     /// The kinds the node handles (kinds this controller does not know are dropped).
@@ -110,15 +110,15 @@ pub struct Declared {
 }
 
 impl Declared {
-    /// From the first page of a node's `SyncUp` and the controller's current epoch.
-    pub fn from_first_page(first: &SyncUp, current_epoch: &[u8]) -> Self {
+    /// From the first page of a node's `SyncUp` and the controller's current history.
+    pub fn from_first_page(first: &SyncUp, current_history: &[u8]) -> Self {
         Self {
-            rebase: !first.epoch.is_empty() && first.epoch != current_epoch,
+            rebase: !first.history.is_empty() && first.history != current_history,
             kinds: first.kinds.iter().filter_map(|k| known_kind(*k)).collect(),
         }
     }
 
-    /// A node of the current epoch that declares every kind this controller knows.
+    /// A node of the current history that declares every kind this controller knows.
     pub fn all_kinds(rebase: bool) -> Self {
         Self {
             rebase,
@@ -165,14 +165,14 @@ pub enum Undeliverable {
 /// alone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Fault {
-    /// In the same epoch the node holds a higher revision than the controller wants.
+    /// In the same history the node holds a higher revision than the controller wants.
     HigherOnNode {
         kind: Kind,
         id: String,
         held: u64,
         wanted: u64,
     },
-    /// In the same epoch the node holds a higher revision than the record of its removal, so the
+    /// In the same history the node holds a higher revision than the record of its removal, so the
     /// node would refuse the `Remove` (stale). Nothing is sent; the object is left alone.
     RecordBelowHeld {
         kind: Kind,
@@ -343,7 +343,7 @@ fn put_msg<J: AsRef<[u8]>>(key: &ObjectKey, w: &Wanted<J>) -> Msg {
 
 /// The comparison of a node's inventory with what the controller wants. See the module docs for
 /// the rules. `declared` comes from the node's first `SyncUp` page ([`Declared::from_first_page`]);
-/// its `rebase` is true when the node's epoch differs from the controller's. The `Compared`
+/// its `rebase` is true when the node's history differs from the controller's. The `Compared`
 /// revision is the caller's.
 ///
 /// What the caller must do with the result:
@@ -542,11 +542,11 @@ pub enum Verdict {
     Stalled,
 }
 
-/// A stream cannot start: its epoch is not 1 to 32 bytes, or its number is 0.
+/// A stream cannot start: its history is not 1 to 32 bytes, or its number is 0.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum BadStart {
-    #[error("an epoch of 1 to {MAX_EPOCH_BYTES} bytes")]
-    Epoch,
+    #[error("a history of 1 to {MAX_HISTORY_BYTES} bytes")]
+    History,
     #[error("a stream number of 0")]
     Stream,
 }
@@ -625,13 +625,13 @@ impl Outgoing {
     /// Returns the `Start` (`seq` 1).
     pub fn begin<J: AsRef<[u8]>>(
         &mut self,
-        epoch: &[u8],
+        history: &[u8],
         stream: u64,
         wanted: &BTreeMap<ObjectKey, Wanted<J>>,
         declared: &Declared,
     ) -> Result<SyncDown, BadStart> {
-        if epoch.is_empty() || epoch.len() > MAX_EPOCH_BYTES {
-            return Err(BadStart::Epoch);
+        if history.is_empty() || history.len() > MAX_HISTORY_BYTES {
+            return Err(BadStart::History);
         }
         if stream == 0 {
             return Err(BadStart::Stream);
@@ -654,7 +654,7 @@ impl Outgoing {
             xor(&mut self.digest, &leaf(*kind, id, *rev));
         }
         Ok(self.number(Msg::Start(Start {
-            epoch: epoch.to_vec(),
+            history: history.to_vec(),
             stream,
         })))
     }
@@ -790,7 +790,7 @@ impl Outgoing {
     /// Whether a heartbeat's cursor belongs to this stream's history and may be used for
     /// [`may_prune`]: the heartbeat is of this stream and the node's `seq` is at or past the
     /// `seq` of this stream's `Compared` (so the node's current stream reached `Compared` in the
-    /// current epoch).
+    /// current history).
     pub fn cursor_trusted(&self, stream: u64, node_seq: u64) -> bool {
         stream == self.stream && self.compared_seq.is_some_and(|c| node_seq >= c)
     }
@@ -889,7 +889,7 @@ pub struct Settled {
     pub never_held: bool,
     /// The store revision at which the object's own "gone" report was accepted, if one was. It
     /// counts only if it is not below the record's revision, and it must be a report received in
-    /// the current epoch (drop reports on a restore).
+    /// the current history (drop reports on a restore).
     pub reported_gone: Option<u64>,
     /// The revision of the record a comparison's inventory did not list the object for (the
     /// revision in [`Plan::gone`]). It counts only if it equals the record's revision.
