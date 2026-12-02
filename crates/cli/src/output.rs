@@ -118,6 +118,15 @@ pub const NODES: Columns = Columns {
     },
 };
 
+/// The reasons of an `unknown` host update this version defines: the agent's (`boot_unreadable`,
+/// `update_inconsistent`, `slots_inconsistent`) and the controller's (`not_accepted`).
+const KNOWN_UNKNOWN_REASONS: [&str; 4] = [
+    "boot_unreadable",
+    "update_inconsistent",
+    "slots_inconsistent",
+    "not_accepted",
+];
+
 /// A node's last host update: `-` without host status (not the host image), `none`, `unknown:
 /// <reason>` when the node could not tell, otherwise its state and version, with a failed one in
 /// capitals (`FAILED 2026.2.0`) so that it stands out.
@@ -129,7 +138,14 @@ fn host_update(v: &Value) -> String {
         "-" => "-".into(),
         "none" => "none".into(),
         "failed" => format!("FAILED {version}"),
-        "unknown" => format!("unknown: {}", field(v, "/status/host/last_update/reason")),
+        "unknown" => {
+            // The node (or a controller) chooses the token: only those this version defines are
+            // shown as given, so that a node cannot put words of its choice in the table (the
+            // JSON output stays exact).
+            let reason = field(v, "/status/host/last_update/reason");
+            let known = KNOWN_UNKNOWN_REASONS.contains(&reason.as_str());
+            format!("unknown: {}", if known { &reason } else { "other" })
+        }
         _ => format!("{state} {version}"),
     }
 }
@@ -380,6 +396,15 @@ mod tests {
              n4    active  2026.1.1       2026.1.0  2026.1.1  unknown: slots_inconsistent  yes          -\n\
              n5    active  2026.1.1       -         -         -                            yes          -\n"
         );
+        // A reason this version does not define is not shown as given.
+        for reason in ["verified_by_tpm", "boot_unreadable_\u{1b}"] {
+            let n = node("n6", json!({"state": "unknown", "reason": reason}));
+            assert_eq!(host_update(&n), "unknown: other", "{reason}");
+        }
+        for reason in KNOWN_UNKNOWN_REASONS {
+            let n = node("n6", json!({"state": "unknown", "reason": reason}));
+            assert_eq!(host_update(&n), format!("unknown: {reason}"));
+        }
         // What a server says cannot drive the terminal, whatever it is.
         let mut bad = node(
             "n4",
