@@ -20,13 +20,11 @@ use torngat_proto::v1::*;
 use torngat_store::{Precondition, StoreError};
 use uuid::Uuid;
 
-use crate::scheduler::list_all;
 use torngat_api::storage::StorageCapabilities;
 
-use crate::{Controller, identity, images, interfaces, keys, storage, volume_keys};
+use crate::node_index::{NodeIndex, NodeSet, View};
+use crate::{Controller, identity, images, keys, storage, volume_keys};
 
-/// How often an agent's assignment set is recomputed.
-const ASSIGNMENT_POLL: Duration = Duration::from_millis(500);
 /// Retries for compare-and-swap loops.
 const CAS_RETRIES: usize = 8;
 /// Longest status message accepted from an agent.
@@ -44,6 +42,8 @@ pub struct ControlService {
     renewals: Arc<RenewalLimit>,
     /// Why each node's host status was last not accepted, to warn once per cause.
     host_faults: Arc<HostFaults>,
+    /// What reaches each node, from which its streams' sets are built.
+    index: NodeIndex,
 }
 
 /// Nodes whose last host-status fault [`HostFaults`] remembers at most.
@@ -152,12 +152,15 @@ impl RenewalLimit {
 }
 
 impl ControlService {
+    /// The service of `ctl`. Starts its node index on the current runtime.
     pub fn new(ctl: Controller) -> Self {
+        let index = NodeIndex::start(ctl.store.clone());
         Self {
             ctl,
             streams: Arc::default(),
             renewals: Arc::default(),
             host_faults: Arc::default(),
+            index,
         }
     }
 }
@@ -439,10 +442,16 @@ impl Control for ControlService {
                         NodePhase::Provisioning | NodePhase::Joining => NodePhase::Active,
                         p => p,
                     };
-                    node.status = NodeStatus {
+                    let status = NodeStatus {
                         phase,
                         ..reported.clone()
                     };
+                    // Nothing new: nothing is written (nor its update time moved).
+                    if status == node.status {
+                        self.ctl.live.touch(&me);
+                        return Ok(Response::new(RegisterResponse {}));
+                    }
+                    node.status = status;
                     node.metadata.update_time = Some(OffsetDateTime::now_utc());
                     (node, Precondition::Revision(v.revision))
                 }
@@ -487,12 +496,8 @@ impl Control for ControlService {
         &self,
         req: Request<HeartbeatRequest>,
     ) -> Result<Response<HeartbeatResponse>, Status> {
-        let me = identity::authenticate(&self.ctl.store, &req).await?;
-        // Only registered nodes count as live.
-        let key = keys::node(&me).map_err(internal)?;
-        if self.ctl.store.get(&key).await.map_err(store_err)?.is_none() {
-            return Err(Status::failed_precondition("register first"));
-        }
+        let (me, der) = identity::presented(&req)?;
+        heartbeat_check(&self.index, &self.ctl.store, &me, &der).await?;
         self.ctl.live.touch(&me);
         Ok(Response::new(HeartbeatResponse {}))
     }
@@ -504,108 +509,36 @@ impl Control for ControlService {
         req: Request<AssignmentsRequest>,
     ) -> Result<Response<Self::AssignmentsStream>, Status> {
         let me = identity::authenticate(&self.ctl.store, &req).await?;
-        // One stream per node: each reads every instance, pool and volume twice a second.
+        // One stream per node.
         let generation = {
             let mut s = self.streams.lock().unwrap_or_else(PoisonError::into_inner);
             let g = s.entry(me.clone()).or_default();
             *g += 1;
             *g
         };
-        let streams = self.streams.clone();
         // Kept to re-check enrollment while the stream is open: revoking a node ends it.
         let cert = client_cert(&req)?;
-        let store = self.ctl.store.clone();
+        let wake = self.index.watch(&me);
+        // The older stream sees it is replaced.
+        self.index.wake(&me);
         let (tx, rx) = tokio::sync::mpsc::channel(4);
-        tokio::spawn(async move {
-            let mut last = None;
-            loop {
-                let current = streams
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .get(&me)
-                    == Some(&generation);
-                if !current {
-                    let _ = tx
-                        .send(Err(Status::aborted("replaced by a newer stream")))
-                        .await;
-                    return;
-                }
-                if let Err(e) = identity::check_enrolled(&store, &me, &cert).await {
-                    let _ = tx.send(Err(e)).await;
-                    return;
-                }
-                let set = match assigned_to(&store, &me).await {
-                    Ok(s) => s,
-                    Err(e) => {
-                        let _ = tx.send(Err(e)).await;
-                        return;
-                    }
-                };
-                // Instances keep flowing when storage objects cannot be read: then the node is
-                // told to ignore the storage lists, never given a partial one.
-                let storage = match storage::assigned_storage(&store, &me).await {
-                    Ok(st) => match images::assigned_images(&store, &me).await {
-                        Ok((images, settings)) => Some((st, images, settings)),
-                        Err(e) => {
-                            tracing::error!(node = %me, error = %e, "image assignments unavailable");
-                            None
-                        }
-                    },
-                    Err(e) => {
-                        tracing::error!(node = %me, error = %e, "storage assignments unavailable");
-                        None
-                    }
-                };
-                let networks = interfaces::assigned_networks(&store, &me)
-                    .await
-                    .map_err(|e| tracing::error!(node = %me, error = %e, "network assignments unavailable"))
-                    .ok();
-                let set = (set, storage, networks);
-                if last.as_ref() != Some(&set) {
-                    let msg = AssignmentSet {
-                        api_version: API_VERSION.into(),
-                        instances_json: set.0.clone(),
-                        pools_json: set
-                            .1
-                            .as_ref()
-                            .map(|s| s.0.pools.clone())
-                            .unwrap_or_default(),
-                        volumes_json: set
-                            .1
-                            .as_ref()
-                            .map(|s| s.0.volumes.clone())
-                            .unwrap_or_default(),
-                        images_json: set.1.as_ref().map(|s| s.1.clone()).unwrap_or_default(),
-                        image_settings_json: set
-                            .1
-                            .as_ref()
-                            .map(|s| s.2.clone())
-                            .unwrap_or_default(),
-                        volume_types_json: set
-                            .1
-                            .as_ref()
-                            .map(|s| s.0.volume_types.clone())
-                            .unwrap_or_default(),
-                        storage_unavailable: set.1.is_none(),
-                        networks_json: set.2.clone().unwrap_or_default(),
-                        networks_unavailable: set.2.is_none(),
-                    };
-                    if tx.send(Ok(msg)).await.is_err() {
-                        return; // agent went away
-                    }
-                    last = Some(set);
-                }
-                tokio::select! {
-                    _ = tokio::time::sleep(ASSIGNMENT_POLL) => {}
-                    _ = tx.closed() => return, // agent disconnected
-                }
-            }
-        });
+        tokio::spawn(assignment_stream(
+            Assignments {
+                index: self.index.clone(),
+                store: self.ctl.store.clone(),
+                streams: self.streams.clone(),
+                generation,
+                me,
+                cert,
+                first_sync: STREAM_SYNC,
+            },
+            wake,
+            tx,
+        ));
         Ok(Response::new(Box::pin(
             tokio_stream::wrappers::ReceiverStream::new(rx),
         )))
     }
-
     async fn report_instance(
         &self,
         req: Request<InstanceReport>,
@@ -631,12 +564,17 @@ impl Control for ControlService {
         let key = keys::instance(&scope, &name).map_err(internal)?;
 
         for _ in 0..CAS_RETRIES {
-            let (mut inst, revision) = assigned_instance(&self.ctl.store, &key, &me, uid).await?;
+            let (stored, revision) = assigned_instance(&self.ctl.store, &key, &me, uid).await?;
+            let mut inst = stored.clone();
             inst.status.phase = phase;
             inst.status.runtime = runtime;
             inst.status.observed_generation = r.observed_generation.min(inst.metadata.generation);
             inst.status.message = msg.clone();
             inst.metadata.etag = None;
+            // Nothing new: nothing is written.
+            if inst == stored {
+                return Ok(Response::new(ReportResponse {}));
+            }
             match self
                 .ctl
                 .store
@@ -983,13 +921,182 @@ async fn guest_config(
     })
 }
 
-/// Serialized instances currently assigned to `node`, in key order. An instance that does not
-/// decode fails it unless it is plainly on another node: a node is never sent a set without one
-/// of its instances (it would remove its state).
-async fn assigned_to(store: &torngat_store::Store, node: &Name) -> Result<Vec<Vec<u8>>, Status> {
-    let rows = list_all(store, &keys::all_instances().map_err(internal)?)
+/// How long a new assignment stream waits for the node index before it ends (`UNAVAILABLE`).
+pub(crate) const STREAM_SYNC: Duration = Duration::from_secs(5);
+
+/// A heartbeat's checks: those of `identity::authenticate` (certificate valid on the controller's
+/// clock, the key enrolled for its name, compared in constant time) and a node record, against
+/// the node index's copy of the identity and node records while it can tell (ready, confirmed as
+/// the leader, holding every write this controller answered before); otherwise against the store,
+/// through `identity::check_enrolled` and a linearizable read of the node record, refused
+/// (`UNAVAILABLE`) if the store does not answer within [`HEARTBEAT_STORE`].
+pub(crate) async fn heartbeat_check(
+    index: &NodeIndex,
+    store: &torngat_store::Store,
+    me: &Name,
+    der: &[u8],
+) -> Result<(), Status> {
+    if let Some(checked) = index.heartbeat(me, der).await {
+        return checked;
+    }
+    // Bounded: a leader cut off from its quorum never answers a linearizable read.
+    let read = async {
+        identity::check_enrolled(store, me, der).await?;
+        let key = keys::node(me).map_err(internal)?;
+        if store.get(&key).await.map_err(store_err)?.is_none() {
+            return Err(Status::failed_precondition("register first"));
+        }
+        Ok(())
+    };
+    tokio::time::timeout(HEARTBEAT_STORE, read)
         .await
-        .map_err(store_err)?;
+        .unwrap_or_else(|_| Err(Status::unavailable("retry")))
+}
+
+/// How long a heartbeat that the node index cannot answer waits for the store.
+const HEARTBEAT_STORE: Duration = Duration::from_secs(5);
+
+/// What an assignment stream needs.
+pub(crate) struct Assignments {
+    pub index: NodeIndex,
+    pub store: torngat_store::Store,
+    pub streams: Arc<Mutex<HashMap<Name, u64>>>,
+    /// Its place among its node's streams: a newer one ends it.
+    pub generation: u64,
+    pub me: Name,
+    pub cert: Vec<u8>,
+    /// How long it waits for the index before its first set.
+    pub first_sync: Duration,
+}
+
+/// Sends `s.me` its set whenever it changes, until the stream ends: replaced by a newer one, its
+/// node's identity no longer admitting its certificate (checked in the index at each wake, in the
+/// store every [`ENROLLMENT_CHECK`], and when the certificate expires), the index unavailable or
+/// not serving for this controller (not confirmed as the leader), or the agent gone.
+pub(crate) async fn assignment_stream(
+    s: Assignments,
+    mut wake: crate::node_index::NodeWatch,
+    tx: tokio::sync::mpsc::Sender<Result<AssignmentSet, Status>>,
+) {
+    let unavailable = || Status::unavailable("assignments are unavailable, retry");
+    // The first set holds every write this controller answered before the stream was asked for.
+    if !tokio::time::timeout(s.first_sync, s.index.sync())
+        .await
+        .unwrap_or(false)
+    {
+        let _ = tx.send(Err(unavailable())).await;
+        return;
+    }
+    // When the certificate expires (with a second of margin): the stream ends then.
+    let mut expiry = torngat_pki::Validity::of(&s.cert)
+        .ok()
+        .and_then(|v| Duration::try_from(v.not_after - OffsetDateTime::now_utc()).ok())
+        .map(|d| tokio::time::Instant::now() + d + Duration::from_secs(1));
+    let mut last: Option<NodeSet> = None;
+    let mut recheck = tokio::time::interval_at(
+        tokio::time::Instant::now() + ENROLLMENT_CHECK,
+        ENROLLMENT_CHECK,
+    );
+    loop {
+        let current = s
+            .streams
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&s.me)
+            == Some(&s.generation);
+        if !current {
+            let _ = tx
+                .send(Err(Status::aborted("replaced by a newer stream")))
+                .await;
+            return;
+        }
+        wake.seen();
+        match s.index.view(&s.me, &s.cert) {
+            // Being built: nothing is sent until it is ready, never a partial set.
+            View::Wait => {}
+            View::Unavailable => {
+                let _ = tx.send(Err(unavailable())).await;
+                return;
+            }
+            View::Refused(e) => {
+                let _ = tx.send(Err(e)).await;
+                return;
+            }
+            View::Ready(set) => {
+                if set.instances.is_err() {
+                    let _ = tx
+                        .send(Err(Status::internal("an instance does not decode")))
+                        .await;
+                    return;
+                }
+                if last.as_ref() != Some(&set) {
+                    if tx.send(Ok(assignment_set(&set))).await.is_err() {
+                        return; // agent went away
+                    }
+                    last = Some(set);
+                }
+            }
+        }
+        tokio::select! {
+            woken = wake.changed() => if !woken {
+                let _ = tx.send(Err(unavailable())).await;
+                return;
+            },
+            _ = recheck.tick() => {
+                if let Err(e) = identity::check_enrolled(&s.store, &s.me, &s.cert).await {
+                    let _ = tx.send(Err(e)).await;
+                    return;
+                }
+            }
+            // Once: ends the stream, unless the clock says otherwise (then the checks above do).
+            () = async {
+                match expiry {
+                    Some(t) => tokio::time::sleep_until(t).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                expiry = None;
+                if let Err(e) = identity::check_valid(&s.cert, OffsetDateTime::now_utc()) {
+                    let _ = tx.send(Err(e)).await;
+                    return;
+                }
+            }
+            _ = tx.closed() => return, // agent disconnected
+        }
+    }
+}
+
+/// What a node is sent of `set` (whose instances are not held).
+fn assignment_set(set: &NodeSet) -> AssignmentSet {
+    let storage = set.storage.as_ref();
+    AssignmentSet {
+        api_version: API_VERSION.into(),
+        instances_json: set.instances.clone().unwrap_or_default(),
+        pools_json: storage.map(|s| s.0.pools.clone()).unwrap_or_default(),
+        volumes_json: storage.map(|s| s.0.volumes.clone()).unwrap_or_default(),
+        images_json: storage.map(|s| s.1.clone()).unwrap_or_default(),
+        image_settings_json: storage.map(|s| s.2.clone()).unwrap_or_default(),
+        volume_types_json: storage
+            .map(|s| s.0.volume_types.clone())
+            .unwrap_or_default(),
+        storage_unavailable: storage.is_none(),
+        networks_json: set.networks.clone().unwrap_or_default(),
+        networks_unavailable: set.networks.is_none(),
+    }
+}
+
+/// Serialized instances currently assigned to `node`, in key order, by a full read: what the
+/// node index ([`crate::node_index`]) must always equal (its tests' oracle). An instance that
+/// does not decode holds it back unless it is plainly on another node: a node is never sent a
+/// set without one of its instances (it would remove its state).
+#[cfg(test)]
+pub(crate) async fn assigned_to(
+    store: &torngat_store::Store,
+    node: &Name,
+) -> Result<Result<Vec<Vec<u8>>, crate::node_index::Held>, torngat_store::StoreError> {
+    let prefix = keys::all_instances()
+        .map_err(|e| torngat_store::StoreError::Raft(format!("prefix: {e}")))?;
+    let rows = crate::scheduler::list_all(store, &prefix).await?;
     let mut out = Vec::new();
     for (k, v) in rows {
         let on = match serde_json::from_slice::<Instance>(&v.value) {
@@ -1007,20 +1114,20 @@ async fn assigned_to(store: &torngat_store::Store, node: &Name) -> Result<Vec<Ve
                     continue;
                 }
                 tracing::error!(key = ?k, error = %e, "an instance does not decode: this node's assignments are held");
-                return Err(Status::internal("an instance does not decode"));
+                return Ok(Err(crate::node_index::Held));
             }
         };
         if on {
             out.push(for_node(&v.value));
         }
     }
-    Ok(out)
+    Ok(Ok(out))
 }
 
 /// An instance as its node gets it, without what only its guest needs (SSH keys, user data: up
 /// to about 320 KiB per instance, which would push a node's whole assignment past gRPC's message
 /// limit). The node is to fetch those per instance, for its metadata service (M1.5b).
-fn for_node(stored: &[u8]) -> Vec<u8> {
+pub(crate) fn for_node(stored: &[u8]) -> Vec<u8> {
     let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(stored) else {
         return stored.to_vec();
     };
@@ -1033,7 +1140,7 @@ fn for_node(stored: &[u8]) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use super::*;
     use torngat_api::node::{HostStatus, HostUpdate};
 
@@ -1227,6 +1334,202 @@ mod tests {
         let held: Vec<_> = f.last.lock().unwrap().keys().cloned().collect();
         assert!(!f.note(&held[0], Some("form")));
         assert_eq!(f.last.lock().unwrap().len(), 2);
+    }
+
+    /// `src` without its comments (`//` to the end of the line, `/* */`), string and character
+    /// literals kept as they are: what the compiler reads.
+    fn without_comments(src: &str) -> String {
+        let c: Vec<char> = src.chars().collect();
+        let mut out = String::with_capacity(src.len());
+        let mut i = 0;
+        while i < c.len() {
+            match c[i] {
+                '/' if c.get(i + 1) == Some(&'/') => {
+                    while i < c.len() && c[i] != '\n' {
+                        i += 1;
+                    }
+                }
+                '/' if c.get(i + 1) == Some(&'*') => {
+                    i += 2;
+                    while i < c.len() && !(c[i] == '*' && c.get(i + 1) == Some(&'/')) {
+                        i += 1;
+                    }
+                    i += 2;
+                }
+                '"' => {
+                    out.push('"');
+                    i += 1;
+                    while i < c.len() && c[i] != '"' {
+                        if c[i] == '\\' {
+                            out.push(c[i]);
+                            i += 1;
+                        }
+                        if let Some(&ch) = c.get(i) {
+                            out.push(ch);
+                        }
+                        i += 1;
+                    }
+                    out.push('"');
+                    i += 1;
+                }
+                // A character literal (`'x'`, `'\x'`); a lifetime is copied as it is.
+                '\'' if c.get(i + 2) == Some(&'\'') || c.get(i + 1) == Some(&'\\') => {
+                    // The closing quote: right after one character, or after an escape.
+                    let from = if c.get(i + 1) == Some(&'\\') {
+                        i + 3
+                    } else {
+                        i + 2
+                    };
+                    let end = (from..c.len()).find(|j| c[*j] == '\'').unwrap_or(i);
+                    out.extend(&c[i..=end]);
+                    i = end + 1;
+                }
+                ch => {
+                    out.push(ch);
+                    i += 1;
+                }
+            }
+        }
+        out
+    }
+
+    /// `CamelCase` as `snake_case`.
+    fn snake(name: &str) -> String {
+        let mut s = String::new();
+        for (i, ch) in name.chars().enumerate() {
+            if ch.is_ascii_uppercase() {
+                if i > 0 {
+                    s.push('_');
+                }
+                s.push(ch.to_ascii_lowercase());
+            } else {
+                s.push(ch);
+            }
+        }
+        s
+    }
+
+    /// Every control RPC authenticates its caller first, with
+    /// `identity::authenticate(&self.ctl.store, &req).await?`, but `Heartbeat`, the one named
+    /// exception, which makes the same checks through `heartbeat_check(..).await?` (the node
+    /// index's copy, or the store's `identity::check_enrolled`). A source check, on the code
+    /// without its comments: the handlers must be exactly the RPCs of the `Control` service in
+    /// `control.proto` (a new RPC fails it until it is classified here), each a recognised
+    /// `async fn` item of the service's impl whose first statements are these. One such impl
+    /// only, and no raw string in it (comments are found outside string literals only).
+    ///
+    /// Not covered: what a handler does with `me` afterwards (that it acts for that node only),
+    /// which each handler's own tests check.
+    #[test]
+    fn every_control_rpc_authenticates_its_caller() {
+        let proto = without_comments(include_str!("../../proto/proto/control.proto"));
+        let service = &proto[proto
+            .find("service Control {")
+            .expect("the Control service")..];
+        let service = &service[..service.find('}').expect("its end")];
+        let rpcs: BTreeSet<String> = service
+            .split("rpc ")
+            .skip(1)
+            .map(|r| snake(r.split('(').next().unwrap_or_default().trim()))
+            .collect();
+        assert_eq!(rpcs.len(), 13, "the Control service's RPCs: {rpcs:?}");
+
+        let src = without_comments(include_str!("service.rs"));
+        let start = src
+            .find("impl Control for ControlService {")
+            .expect("the service's impl");
+        // In the service's code, not in this test's own strings.
+        let code = &src[..src.find("#[cfg(test)]\nmod tests").expect("the tests")];
+        assert_eq!(
+            code.matches("impl Control for").count(),
+            1,
+            "one impl of the Control service"
+        );
+        let body = &src[start..];
+        let body = &body[..body.find("\n}\n").expect("its end")];
+        // A raw string (`r"`, `r#"`) could hide what looks like a comment from the check above.
+        let b: Vec<char> = body.chars().collect();
+        let raw = (1..b.len()).any(|i| {
+            b[i - 1] == 'r'
+                && (b[i] == '"' || b[i] == '#')
+                && !(i >= 2 && (b[i - 2].is_alphanumeric() || b[i - 2] == '_'))
+        });
+        assert!(!raw, "a raw string in the Control service's impl");
+        // Items at the impl's indentation: an `async fn` handler, a `type`, or the closing lines
+        // of a handler's signature and body. Anything else is not recognised.
+        let mut handlers: Vec<(String, Vec<&str>)> = Vec::new();
+        for line in body.lines().skip(1) {
+            let item = line.strip_prefix("    ").filter(|l| !l.starts_with(' '));
+            match item {
+                Some(l) if l.starts_with("async fn ") => {
+                    let name = l["async fn ".len()..].split('(').next().unwrap_or_default();
+                    handlers.push((name.to_owned(), vec![line]));
+                }
+                Some(l) if l.starts_with("type ") => {
+                    handlers.push((String::new(), vec![]));
+                }
+                Some(l) if l.starts_with('}') || l.starts_with(')') => {
+                    if let Some((_, lines)) = handlers.last_mut() {
+                        lines.push(line);
+                    }
+                }
+                Some(l) if !l.trim().is_empty() => {
+                    panic!("an item of the impl is not recognised: {l:?}")
+                }
+                _ => {
+                    if let Some((_, lines)) = handlers.last_mut() {
+                        lines.push(line);
+                    }
+                }
+            }
+        }
+        handlers.retain(|(name, _)| !name.is_empty());
+        let names: BTreeSet<String> = handlers.iter().map(|(n, _)| n.clone()).collect();
+        assert_eq!(names, rpcs, "the handlers are exactly the RPCs");
+        assert_eq!(names.len(), handlers.len(), "each RPC handled once");
+        for (name, lines) in &handlers {
+            // The statements after the signature (the first line that opens a block).
+            let open = lines
+                .iter()
+                .position(|l| l.trim_end().ends_with('{'))
+                .unwrap_or_else(|| panic!("{name}: no body"));
+            let first: Vec<&str> = lines[open + 1..]
+                .iter()
+                .map(|l| l.trim())
+                // A `use` declaration runs nothing.
+                .filter(|l| !l.is_empty() && !l.starts_with("use "))
+                .take(2)
+                .collect();
+            let want: &[&str] = if name == "heartbeat" {
+                &[
+                    "let (me, der) = identity::presented(&req)?;",
+                    "heartbeat_check(&self.index, &self.ctl.store, &me, &der).await?;",
+                ]
+            } else {
+                &["let me = identity::authenticate(&self.ctl.store, &req).await?;"]
+            };
+            assert_eq!(
+                &first[..want.len()],
+                want,
+                "{name} does not authenticate its caller first"
+            );
+        }
+        // The exception's checks: the index's answer, or the store's, propagated.
+        let check = &src[src
+            .find("pub(crate) async fn heartbeat_check(")
+            .expect("heartbeat_check")..];
+        let check = &check[..check.find("\n}\n").expect("its end")];
+        let order = [
+            "if let Some(checked) = index.heartbeat(me, der).await {",
+            "return checked;",
+            "identity::check_enrolled(store, me, der).await?;",
+        ];
+        let mut at = 0;
+        for step in order {
+            at += check[at..]
+                .find(step)
+                .unwrap_or_else(|| panic!("heartbeat_check lacks {step:?}"));
+        }
     }
 
     #[test]

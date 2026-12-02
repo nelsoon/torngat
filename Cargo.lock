@@ -3446,6 +3446,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "torngat-loadtest"
+version = "2026.1.0"
+dependencies = [
+ "clap",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rustls",
+ "serde",
+ "serde_json",
+ "time",
+ "tokio",
+ "tokio-rustls",
+ "tokio-stream",
+ "tonic",
+ "torngat-agent",
+ "torngat-api",
+ "torngat-pki",
+ "torngat-proto",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "torngat-pki"
 version = "2026.1.0"
 dependencies = [

@@ -194,14 +194,15 @@ async fn a_host_status_that_is_not_accepted_is_stored_as_unknown() {
             "{host}"
         );
     }
-    // One write per `Register`, no more.
+    // Only the first `Register` writes: the others set the same thing aside, so what would be
+    // stored is what is stored, and nothing is written.
     let mut writes = 0;
     while let Ok(Ok(ev)) =
         tokio::time::timeout(std::time::Duration::from_millis(500), watch.next()).await
     {
         writes += usize::from(ev.key == key);
     }
-    assert_eq!(writes, bad.len());
+    assert_eq!(writes, 1);
 
     // A valid host status is stored as before, and replaces the unknown one.
     register(&cfg, failed()).await.unwrap();
@@ -382,13 +383,12 @@ async fn a_reconnect_sends_the_host_status_once() {
         "host never missing"
     );
 
-    // A reconnect, nothing changed: exactly one write, with the same host.
+    // A reconnect, nothing changed: its `Register` carries the same host and writes nothing.
     let again = writes_in_one_session(&e, &cfg, &kept).await;
-    assert_eq!(again.len(), 1, "{again:?}");
-    assert_eq!(again[0].status.host, host);
+    assert!(again.is_empty(), "{again:?}");
 
     // A reconnect after the platform changed: the first `Register` still says what was
-    // reported, then the refresh sends the new one.
+    // reported (nothing written), then the refresh sends the new one (one write).
     std::fs::write(
         tree.path()
             .join("usr/lib/extension-release.d/extension-release.torngat-platform"),
@@ -396,10 +396,9 @@ async fn a_reconnect_sends_the_host_status_once() {
     )
     .unwrap();
     let changed = writes_in_one_session(&e, &cfg, &kept).await;
-    assert_eq!(changed.len(), 2, "{changed:?}");
-    assert_eq!(changed[0].status.host, host);
+    assert_eq!(changed.len(), 1, "{changed:?}");
     assert_eq!(
-        changed[1]
+        changed[0]
             .status
             .host
             .as_ref()

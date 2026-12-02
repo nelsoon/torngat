@@ -706,7 +706,18 @@ pub(crate) struct AssignedStorage {
     pub volume_types: Vec<Vec<u8>>,
 }
 
-/// The pools of `node` that it should look after, the volumes on them, and their types.
+/// A volume type as a node gets it: only its name and limits (the other nodes' pools are not this
+/// node's business). `None` if it cannot be encoded (cannot happen): its volumes wait, as for a
+/// type not sent.
+pub(crate) fn type_for_node(mut t: VolumeType) -> Option<Vec<u8>> {
+    t.spec.pools.clear();
+    t.spec.description.clear();
+    serde_json::to_vec(&t).ok()
+}
+
+/// The pools of `node` that it should look after, the volumes on them, and their types, by a
+/// full read: what the node index ([`crate::node_index`]) must always equal (its tests' oracle).
+#[cfg(test)]
 pub(crate) async fn assigned_storage(
     store: &Store,
     node: &Name,
@@ -742,12 +753,7 @@ pub(crate) async fn assigned_storage(
         .ok_or_else(unreadable)?
         .into_iter()
         .filter(|(t, _)| used.contains(&t.metadata.name))
-        .filter_map(|(mut t, _)| {
-            t.spec.pools.clear();
-            t.spec.description.clear();
-            // Not encodable (cannot happen): its volumes wait, as for a type not sent.
-            serde_json::to_vec(&t).ok()
-        })
+        .filter_map(|(t, _)| type_for_node(t))
         .collect();
     let volumes = volumes.into_iter().map(|(_, v)| v.value).collect();
     Ok(AssignedStorage {
