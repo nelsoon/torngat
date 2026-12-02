@@ -1046,6 +1046,10 @@ impl Shared {
                 (Lead::Serving, _) => {
                     tracing::info!("this controller is confirmed as the leader again")
                 }
+                // Our own stop: no warning for it.
+                (_, Err(Unconfirmed::Closed)) => {
+                    tracing::debug!("the store is closed: the controller is stopping")
+                }
                 (_, Err(e)) => {
                     tracing::warn!(error = %e, lead = ?after, "this controller is not confirmed as the leader: assignment streams wait, then end; heartbeats read the store")
                 }

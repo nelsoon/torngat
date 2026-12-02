@@ -111,6 +111,7 @@ async fn env() -> Env {
             cert: std::sync::Arc::new(torngat_controller::CertSlot::from_pem(&cert, &key).unwrap()),
             client_ca_pem: pki.ca_pem(),
         },
+        torngat_controller::Stop::never(),
     ));
     let links = ctl.links.clone();
     tokio::spawn(ctl.run_scheduler(Duration::from_millis(100)));
@@ -187,6 +188,7 @@ fn unenrolled_cfg(e: &Env, cert_pem: Vec<u8>, key_pem: Vec<u8>) -> AgentConfig {
         cert_pem,
         key: torngat_agent::NodeKey::File(key_pem),
         cert_path: None,
+        reconnect: torngat_agent::backoff::Policy::AGENT,
     }
 }
 

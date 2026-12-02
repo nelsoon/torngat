@@ -54,6 +54,11 @@ pub const MAX_JOIN_REQUEST: usize = 16 * 1024;
 pub const RETRY_WINDOW: time::Duration = time::Duration::hours(1);
 /// Join requests handled at once across all callers; more are shed.
 pub const MAX_CONCURRENT_JOINS: usize = 16;
+/// Pending connections on the join endpoint ([`crate::tls::listen`]): 128, what `TcpListener::bind`
+/// gave before, now set rather than left to the library. Nodes join one by one or a rack at a time,
+/// not as a fleet, and anyone can connect here: a longer queue would only let a flood hold more
+/// connections for the accept loop to take and shed ([`JOIN_HANDSHAKES`]).
+pub const JOIN_BACKLOG: u32 = 128;
 /// TLS handshakes in progress on the join endpoint: at most 256 at once (more connections are
 /// closed), 10 seconds each.
 pub const JOIN_HANDSHAKES: crate::tls::Handshakes = crate::tls::Handshakes {
@@ -255,7 +260,7 @@ impl JoinService {
             Ok(_) => {}
             // Someone else used it in the meantime.
             Err(StoreError::PreconditionFailed { .. }) => return Err(denied()),
-            Err(e) => return Err(store_err(e)),
+            Err(e) => return Err(delete_failed(token_id, node, e)),
         }
         match identity::enroll(&self.store, node, ident).await {
             Ok(_) => Ok(()),
@@ -266,8 +271,7 @@ impl JoinService {
                 }
                 Err(Status::already_exists("node name is already in use"))
             }
-            Err(EnrollError::Store(e)) => Err(store_err(e)),
-            Err(e) => Err(internal(e)),
+            Err(e) => Err(enroll_failed(token_id, node, e)),
         }
     }
 
@@ -276,6 +280,53 @@ impl JoinService {
             .sign_node_csr(csr_der, node)
             .map_err(|e| Status::invalid_argument(e.to_string()))
     }
+}
+
+/// The answer when deleting the token failed with `e`: if the delete may have been committed the
+/// token may be spent ([`interrupted`]), otherwise the usual answer for a store error.
+fn delete_failed(token_id: &str, node: &Name, e: StoreError) -> Status {
+    if may_have_committed(&e) {
+        interrupted(token_id, node, &e)
+    } else {
+        store_err(e)
+    }
+}
+
+/// The answer when recording the identity failed after the token was spent. An encoding error
+/// wrote nothing: internal, as before. A store error may have left the node enrolled or not (the
+/// controller stopped, or the store failed, in between; the write may still have been
+/// committed): say what to do.
+fn enroll_failed(token_id: &str, node: &Name, e: EnrollError) -> Status {
+    match e {
+        EnrollError::Encoding(e) => internal(e),
+        EnrollError::Store(e) => interrupted(token_id, node, &e),
+        EnrollError::AlreadyEnrolled => Status::already_exists("node name is already in use"),
+    }
+}
+
+/// Whether a write that answered `e` may nevertheless have been committed. `Closed`, `Raft` and
+/// `Io` are ambiguous: the stop or the failure can come after the entry was committed, or the
+/// answer be lost. `NotLeader`, `PreconditionFailed`, `ValueTooLarge` and `WatchLagged` are
+/// answered before anything is proposed (or are not write errors): nothing was written.
+fn may_have_committed(e: &StoreError) -> bool {
+    matches!(
+        e,
+        StoreError::Closed | StoreError::Raft(_) | StoreError::Io(_)
+    )
+}
+
+/// A join interrupted after its token was spent: the node may or may not be enrolled (the write
+/// may have been committed although the store answered an error). Logged with the token's id
+/// (never the token), and answered with what the operator must do. Not a code that looks worth
+/// retrying by itself: joining again resumes the join if the identity was recorded, and a token
+/// that is refused then needs a new one.
+fn interrupted(token_id: &str, node: &Name, e: &StoreError) -> Status {
+    tracing::warn!(error = %e, token = %token_id, %node,
+        "join interrupted after its token was used: the node may not be enrolled");
+    Status::failed_precondition(
+        "join interrupted after the join token was used; the node may not be enrolled: run \
+         `torngatd join` again on it, and if the token is refused, make a new join token",
+    )
 }
 
 /// One answer for every token problem (unknown, wrong secret, expired, other node, already used),
@@ -524,15 +575,18 @@ impl Join for JoinService {
     }
 }
 
-/// Serves enrollment on `listener` with server-only TLS, presenting the controller's certificate.
+/// Serves enrollment on `listener` with server-only TLS, presenting the controller's certificate,
+/// until `stop` ([`crate::Stop`]).
 pub async fn serve_join(
     svc: JoinService,
     listener: tokio::net::TcpListener,
     cert: Arc<crate::tls::CertSlot>,
+    stop: crate::Stop,
 ) -> Result<(), crate::ServeError> {
     let config = crate::tls::server_config(cert, None)?;
+    let incoming = crate::tls::incoming(listener, config, JOIN_HANDSHAKES);
     // Unauthenticated endpoint: bound the work any caller can create.
-    tonic::transport::Server::builder()
+    let server = tonic::transport::Server::builder()
         .timeout(std::time::Duration::from_secs(30))
         .concurrency_limit_per_connection(2)
         .max_concurrent_streams(2)
@@ -545,9 +599,8 @@ pub async fn serve_join(
             torngat_proto::v1::join_server::JoinServer::new(svc)
                 .max_decoding_message_size(MAX_JOIN_REQUEST),
         )
-        .serve_with_incoming(crate::tls::incoming(listener, config, JOIN_HANDSHAKES))
-        .await?;
-    Ok(())
+        .serve_with_incoming_shutdown(incoming, stop.clone().requested());
+    stop.bound(server).await
 }
 
 /// Deletes expired join tokens. Returns how many were removed.
@@ -576,6 +629,50 @@ pub async fn expire_join_tokens_once(store: &Store) -> Result<usize, StoreError>
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    /// A join interrupted after its token was spent (the controller stopped between the two
+    /// writes) is answered with what to do: run `torngatd join` again, and make a new token if it
+    /// is refused. It does not claim the node is not enrolled, and never holds the token.
+    #[test]
+    fn an_interrupted_join_says_to_join_again_and_maybe_make_a_new_token() {
+        let node = Name::new("n1").unwrap();
+        for e in [StoreError::Closed, StoreError::Raft("raft stopped".into())] {
+            let s = interrupted("tok-1", &node, &e);
+            assert_eq!(s.code(), tonic::Code::FailedPrecondition, "{e}");
+            assert!(
+                s.message().contains("run `torngatd join` again")
+                    && s.message().contains("make a new join token"),
+                "{}",
+                s.message()
+            );
+            assert!(!s.message().contains("is not enrolled"), "{}", s.message());
+            assert!(!s.message().contains("tok-1"), "{}", s.message());
+        }
+    }
+
+    /// An error that proves nothing was written keeps its usual answer; one that may have come
+    /// after the commit says what to do, without the token. An encoding failure is internal.
+    #[test]
+    fn a_failed_token_delete_or_enrolment_is_answered_by_whether_it_may_have_been_committed() {
+        let node = Name::new("n1").unwrap();
+        for e in [
+            StoreError::Closed,
+            StoreError::Raft("raft stopped".into()),
+            StoreError::Io(std::io::Error::other("disk")),
+        ] {
+            let s = delete_failed("tok-1", &node, e);
+            assert_eq!(s.code(), tonic::Code::FailedPrecondition);
+            assert!(s.message().contains("run `torngatd join` again"));
+            assert!(!s.message().contains("tok-1"), "{}", s.message());
+        }
+        let s = delete_failed("tok-1", &node, StoreError::NotLeader { leader: None });
+        assert_eq!(s.code(), tonic::Code::Unavailable);
+        let s = enroll_failed("tok-1", &node, EnrollError::Encoding("bad".into()));
+        assert_eq!(s.code(), tonic::Code::Internal);
+        assert_eq!(s.message(), "internal error");
+        let s = enroll_failed("tok-1", &node, EnrollError::Store(StoreError::Closed));
+        assert_eq!(s.code(), tonic::Code::FailedPrecondition);
+    }
 
     fn ip(s: &str) -> Source {
         Source::of(s.parse().unwrap())

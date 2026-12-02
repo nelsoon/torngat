@@ -150,6 +150,54 @@ DELETE /v1/platform/nodes/<name>
 - Restoring a backup made before the removal brings its identity back: remove it again.
 - A lost node (dead, its pools and instances cannot be emptied) cannot be removed yet.
 
+## Connection to the controller
+
+Every node, the controller's own included, keeps one connection to the controller. Instances keep running while it
+is down; only changes (new instances, keys, disks) wait for it.
+
+- When `torngatd` starts, it waits a random time of up to a second before it connects, so that nodes started
+  together (after a power cut) do not all arrive at once.
+- When the connection ends or cannot be made, the node waits a random time before it tries again: up to 1 second
+  the first time, then up to 2, 4, 8 and 16, at most 20 seconds. It goes back to waiting at most a second only after
+  a connection that worked (the node got its work from the controller) for 2 minutes; a controller that comes back
+  and drops the nodes again soon does not bring them all back at once.
+- So after the controller restarts, the nodes come back spread over up to about 20 seconds after it is back (more
+  often within seconds, when the controller was down for a short time). New instances are placed on a node only while
+  it is connected.
+- When the controller stops (`systemctl stop` or `restart`, or Ctrl-C), it first closes its control, join and API
+  ports, so that nodes trying to connect are refused at once, gives the calls in progress a second, and then stops its
+  store. A node whose call meets the stopping store is told to try again (`UNAVAILABLE`); `torngatd` logs no error of
+  its own for it. Calls that arrive after the store began to stop are refused before they reach Raft. A call already
+  inside Raft at that moment can still make the Raft library log an error line (`failed to send RaftMsg to RaftCore`,
+  `raft stopped`): during a stop, those are expected and harmless. The stop takes a few seconds and at most a minute; a second Ctrl-C or SIGTERM ends it at
+  once, with exit status 0 unless the daemon was stopping because of a fault (the store is made to survive that, as it survives a power loss); a stop that runs past
+  the minute ends with status 1. If the daemon is hung so badly that it cannot handle the stop request,
+  `systemctl stop` waits for the unit's stop timeout (two minutes) before the kernel ends it. Instances keep running, and their volumes
+  stay open: they run in units of their own. A storage or network tool the node was running when it stopped gets the
+  same treatment from systemd as before: a request to stop, and two minutes before it is killed.
+- If a node's join is interrupted by a controller stop after its join token was used, `torngatd join` says so: the
+  node may not be enrolled. Run `torngatd join` again on it; if the token is refused, make a new join token.
+- A node cut off from the controller is usually back within two minutes of the network coming back: its connection
+  survives a cut of up to about a quarter of an hour and recovers on its own. If the connection was lost meanwhile (a
+  longer cut, or the controller restarted), the node's next attempt comes within 20 seconds of the network coming back.
+- While it waits, the node looks at its certificate file (`identity/node.pem`) about once a second. When a new
+  certificate it can use appears there (after [`torngatd renew`](#a-node-whose-certificate-has-expired)), it connects
+  at once instead of finishing its wait: within a second of the file being written, or, if the node was trying to
+  connect at that moment, as soon as that attempt fails (at most about ten seconds).
+  The ten seconds bound the connection and the TLS handshake; a controller that accepts the connection and then
+  never answers is not bounded yet, so the node may keep waiting on it.
+- Each node's calls that come back at a fixed interval (its heartbeat every 2 seconds, its inventory every half hour)
+  start at a random point of that interval, so that nodes that connected together do not call together.
+- The controller's control endpoint (port 7443) has room for 8192 connections waiting to be taken, enough for a large
+  cluster coming back at once. The kernel allows a listener no more than `net.core.somaxconn` (4096 by default); the
+  image sets it to 8192. If you run `torngatd` as controller outside the image, set it there too, for example in
+  `/etc/sysctl.d/`: `net.core.somaxconn = 8192`. Without it, the kernel drops connections past 4096 waiting ones, and
+  their nodes try again later. When the kernel's value is lower than the queue a listener asks for, `torngatd` logs a
+  warning when it starts that names `net.core.somaxconn`.
+- Connections still being opened wait in a second kernel queue, limited by `net.ipv4.tcp_max_syn_backlog`, which
+  this setting does not raise. With SYN cookies on (`net.ipv4.tcp_syncookies = 1`, the default, which the image
+  does not change) the kernel still accepts connections past that limit; if you turned them off, raise it to 8192 too.
+
 ## Certificates
 
 Each node has a certificate for its key (`identity/node.pem`), and the controller one of its own for its endpoints
@@ -225,7 +273,7 @@ key it already has:
    It reaches the controller host of `node.json` on the join port (`--join-port`, default 7444), which needs no
    client certificate. It checks the answer as the agent does (its key, its name, the cluster's CA, valid now, later
    than the one it has) and writes `identity/node.pem`. A running `torngatd` uses it from its next connection on,
-   within seconds: no restart. If `torngatd` is not running, start it.
+   within seconds ([connection to the controller](#connection-to-the-controller)): no restart. If `torngatd` is not running, start it.
 3. Delete the token file: the token is used up.
 
 A refused attempt does not use the token up, but the controller takes one attempt a minute from each address (for

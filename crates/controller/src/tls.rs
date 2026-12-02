@@ -9,6 +9,10 @@
 //!   [`Handshakes::timeout`], so that slow or silent clients cannot hold back the others. tonic
 //!   gets the TLS streams; their peer certificates reach `Request::peer_certs` as with tonic's own
 //!   TLS.
+//! - [`listen`]: binds a listener with a pending-connection queue of a given length.
+//!
+//! Every accepted connection has `TCP_NODELAY`: the endpoints answer small requests, which Nagle's
+//! algorithm would otherwise hold back about 40 ms when the peer delays its acknowledgements.
 
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
@@ -133,6 +137,49 @@ pub fn server_config(
     Ok(config)
 }
 
+/// Binds `addr` (`SO_REUSEADDR`, as `TcpListener::bind`) with room for `backlog` connections
+/// that the kernel completed and the accept loop has not taken yet; beyond that the kernel drops
+/// new connections' SYNs and their clients retry after a second or more. The kernel caps
+/// `backlog` at `net.core.somaxconn` without saying so: this warns, when it binds, if the kernel
+/// caps the queue asked for (what an operator running the controller outside the image must
+/// raise). `TcpListener::bind` gives no say over the queue (128 with the tokio of this workspace,
+/// through mio).
+pub fn listen(addr: std::net::SocketAddr, backlog: u32) -> std::io::Result<TcpListener> {
+    if let Some(cap) = capped(backlog, somaxconn()) {
+        tracing::warn!(%addr, asked = backlog, cap,
+            "net.core.somaxconn caps this listener's pending-connection queue: raise it to {backlog}");
+    }
+    let socket = if addr.is_ipv4() {
+        tokio::net::TcpSocket::new_v4()?
+    } else {
+        tokio::net::TcpSocket::new_v6()?
+    };
+    socket.set_reuseaddr(true)?;
+    socket.bind(addr)?;
+    socket.listen(backlog)
+}
+
+/// The kernel's cap on pending-connection queues, `net.core.somaxconn`; `None` if it cannot be
+/// read.
+fn somaxconn() -> Option<u32> {
+    std::fs::read_to_string("/proc/sys/net/core/somaxconn")
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// The kernel's cap `somaxconn`, when it is below the queue `asked` for.
+fn capped(asked: u32, somaxconn: Option<u32>) -> Option<u32> {
+    somaxconn.filter(|&cap| cap < asked)
+}
+
+/// Pending connections on each of the API's listeners ([`listen`]): 128, what `TcpListener::bind`
+/// gave before, now set rather than left to the library. Its clients are people and tools, not the
+/// nodes, and anyone who can reach it can connect: a longer queue would only let a flood hold more
+/// connections for the accept loop to take and shed ([`API_HANDSHAKES`]).
+pub const API_BACKLOG: u32 = 128;
+
 /// TLS handshakes in progress on each of the API's listeners: at most 256 at once (more connections
 /// are closed), 10 seconds each, as on the join endpoint, which is also open to anyone.
 pub const API_HANDSHAKES: Handshakes = Handshakes {
@@ -188,6 +235,10 @@ pub fn incoming(
                 tracing::debug!(%peer, "too many TLS handshakes in progress: connection dropped");
                 continue;
             };
+            // Small requests and answers: not held back by Nagle's algorithm.
+            if let Err(e) = tcp.set_nodelay(true) {
+                tracing::debug!(%peer, error = %e, "cannot set TCP_NODELAY");
+            }
             let acceptor = acceptor.clone();
             let tx = tx.clone();
             tokio::spawn(async move {
@@ -219,6 +270,80 @@ mod tests {
     fn the_api_handshake_bounds_are_pinned() {
         assert_eq!(API_HANDSHAKES.max, 256);
         assert_eq!(API_HANDSHAKES.timeout, Duration::from_secs(10));
+    }
+
+    #[test]
+    fn the_pending_connection_queues_are_pinned() {
+        assert_eq!(crate::CONTROL_BACKLOG, 8192);
+        assert_eq!(crate::join::JOIN_BACKLOG, 128);
+        assert_eq!(API_BACKLOG, 128);
+    }
+
+    #[test]
+    fn a_queue_capped_by_the_kernel_is_noticed() {
+        assert_eq!(capped(8192, Some(4096)), Some(4096));
+        assert_eq!(capped(8192, Some(8191)), Some(8191));
+        assert_eq!(capped(8192, Some(8192)), None);
+        assert_eq!(capped(128, Some(4096)), None);
+        // Unreadable: nothing said.
+        assert_eq!(capped(8192, None), None);
+        // This host's value is read (Linux).
+        assert!(somaxconn().is_some_and(|m| m > 0));
+    }
+
+    /// The queue is the one asked for: with room for one, the kernel takes two connections
+    /// nobody accepts (it allows one more than asked) and drops the SYN of a third, whose
+    /// connect then waits for a retransmission, a second later at the earliest: it has not gone
+    /// through after half a second. With room for eight, a third goes through (given seconds, for
+    /// a loaded machine).
+    #[tokio::test]
+    async fn a_listener_has_the_pending_connection_queue_it_was_given() {
+        let connects = |addr, n: usize, within| async move {
+            let mut held = vec![];
+            for _ in 0..n {
+                held.push(TcpStream::connect(addr).await.unwrap());
+            }
+            let third = tokio::time::timeout(within, TcpStream::connect(addr));
+            (held, third.await.is_ok())
+        };
+        let small = listen("127.0.0.1:0".parse().unwrap(), 1).unwrap();
+        let before_retransmit = Duration::from_millis(500);
+        let (_held, through) = connects(small.local_addr().unwrap(), 2, before_retransmit).await;
+        assert!(!through, "a third connection found room in a queue of one");
+        let large = listen("127.0.0.1:0".parse().unwrap(), 8).unwrap();
+        let (_held, through) =
+            connects(large.local_addr().unwrap(), 2, Duration::from_secs(5)).await;
+        assert!(
+            through,
+            "no room for a third connection in a queue of eight"
+        );
+        // IPv6 too, where the host has it.
+        if let Ok(l) = listen("[::1]:0".parse().unwrap(), 8) {
+            assert!(l.local_addr().unwrap().is_ipv6());
+        }
+    }
+
+    /// Accepted connections, on every endpoint, do not wait for acknowledgements before sending
+    /// small answers.
+    #[tokio::test]
+    async fn accepted_connections_do_not_wait_for_acknowledgements() {
+        use tokio_stream::StreamExt;
+        let (ca, slot) = ca_and_slot();
+        let l = listen("127.0.0.1:0".parse().unwrap(), 8).unwrap();
+        let addr = l.local_addr().unwrap();
+        let limits = Handshakes {
+            max: 4,
+            timeout: Duration::from_secs(5),
+        };
+        let conns = incoming(l, server_config(slot, None).unwrap(), limits);
+        tokio::pin!(conns);
+        let _client = handshake(addr, ca.cert_pem().as_bytes()).await.unwrap();
+        let accepted = tokio::time::timeout(Duration::from_secs(5), conns.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(accepted.get_ref().0.nodelay().unwrap());
     }
 
     #[test]

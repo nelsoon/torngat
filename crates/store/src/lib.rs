@@ -19,6 +19,7 @@ pub mod types;
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -50,6 +51,8 @@ pub enum StoreError {
     NotLeader { leader: Option<NodeId> },
     #[error("watch fell behind; re-list and watch again")]
     WatchLagged,
+    /// Shut down, or shutting down: [`Store::shutdown`] was called. Raft stopping for any other
+    /// reason (a panic, a storage error) is [`StoreError::Raft`].
     #[error("store closed")]
     Closed,
     #[error("raft: {0}")]
@@ -119,6 +122,8 @@ pub struct Store {
     sm: Arc<Mutex<Option<sm::StateMachine>>>,
     /// Held by `shutdown` for its whole duration, so concurrent and repeated calls all wait.
     released: Arc<tokio::sync::Mutex<Option<Released>>>,
+    /// Set by `shutdown` before it stops Raft: Raft's "stopped" is then this store's own stop.
+    stopping: Arc<AtomicBool>,
     id: NodeId,
     /// Reads and writes asked of this store (all its clones), for tests.
     #[cfg(feature = "test-util")]
@@ -183,10 +188,45 @@ impl Store {
             raft,
             sm: Arc::new(Mutex::new(Some(local))),
             released: Arc::new(tokio::sync::Mutex::new(Some(released))),
+            stopping: Arc::default(),
             id,
             #[cfg(feature = "test-util")]
             ops: Arc::default(),
         })
+    }
+
+    /// `e` as this store reports it: Raft's "stopped" is [`StoreError::Closed`] once
+    /// [`Store::shutdown`] was called, and [`StoreError::Raft`] otherwise (Raft stopped by itself:
+    /// a fault, not a stop).
+    fn raft_err<E: std::fmt::Display>(&self, e: RaftError<TypeConfig, E>) -> StoreError {
+        match e {
+            RaftError::Fatal(openraft::error::Fatal::Stopped)
+                if self.stopping.load(Ordering::SeqCst) =>
+            {
+                StoreError::Closed
+            }
+            e => StoreError::from(e),
+        }
+    }
+
+    /// Stops Raft as [`Store::shutdown`] does first, and no more: the state calls meet while the
+    /// store stops. For tests.
+    #[cfg(feature = "test-util")]
+    pub async fn stop_raft_as_shutdown_does(&self) -> Result<(), StoreError> {
+        self.stopping.store(true, Ordering::SeqCst);
+        self.raft
+            .shutdown()
+            .await
+            .map_err(|e| StoreError::Raft(e.to_string()))
+    }
+
+    /// [`StoreError::Closed`] once [`Store::shutdown`] was called, so a call that has not reached
+    /// Raft yet never makes it log an error for our own stop.
+    fn check_open(&self) -> Result<(), StoreError> {
+        if self.stopping.load(Ordering::SeqCst) {
+            return Err(StoreError::Closed);
+        }
+        Ok(())
     }
 
     /// The state machine for local reads, or [`StoreError::Closed`] after [`Store::shutdown`].
@@ -232,7 +272,11 @@ impl Store {
 
     /// Creates a new cluster whose voters are `members`. Call once, on one node.
     pub async fn initialize(&self, members: BTreeMap<NodeId, Node>) -> Result<(), StoreError> {
-        Ok(self.raft.initialize(members).await?)
+        self.check_open()?;
+        self.raft
+            .initialize(members)
+            .await
+            .map_err(|e| self.raft_err(e))
     }
 
     /// Reads (linearizable `get`, `list`, `export`, `read_prefixes`) and writes (`put`,
@@ -244,6 +288,7 @@ impl Store {
     }
 
     async fn write(&self, cmd: Command) -> Result<u64, StoreError> {
+        self.check_open()?;
         #[cfg(feature = "test-util")]
         self.ops
             .writes
@@ -256,7 +301,7 @@ impl Store {
                 Some(ClientWriteError::ForwardToLeader(f)) => StoreError::NotLeader {
                     leader: f.leader_id,
                 },
-                _ => StoreError::from(e),
+                _ => self.raft_err(e),
             })?;
         match res.data {
             Response::Applied { revision } => Ok(revision),
@@ -294,6 +339,7 @@ impl Store {
     /// Waits until this node may serve a linearizable read (it is the leader and has applied
     /// everything committed before the read began).
     async fn linearize(&self) -> Result<(), StoreError> {
+        self.check_open()?;
         #[cfg(feature = "test-util")]
         self.ops
             .reads
@@ -306,6 +352,7 @@ impl Store {
     /// the call, so that a watcher draining its queue afterwards holds them all. Reads no key:
     /// not counted as a read by [`Store::op_counts`].
     pub async fn confirm_leader(&self) -> Result<(), StoreError> {
+        self.check_open()?;
         let read = self
             .raft
             .ensure_linearizable(ReadPolicy::ReadIndex)
@@ -316,7 +363,7 @@ impl Store {
                         leader: f.leader_id,
                     }
                 }
-                _ => StoreError::from(e),
+                _ => self.raft_err(e),
             })?;
         let _ = read;
         Ok(())
@@ -330,6 +377,9 @@ impl Store {
         quorum: Duration,
         apply: Duration,
     ) -> Result<(), Unconfirmed> {
+        if self.check_open().is_err() {
+            return Err(Unconfirmed::Closed);
+        }
         let linearizer =
             tokio::time::timeout(quorum, self.raft.get_read_linearizer(ReadPolicy::ReadIndex))
                 .await
@@ -344,12 +394,22 @@ impl Store {
                     Some(openraft::error::LinearizableReadError::QuorumNotEnough(_)) => {
                         Unconfirmed::QuorumLate
                     }
-                    _ => Unconfirmed::Stopped(e.to_string()),
+                    _ => self.unconfirmed_stop(e),
                 })?;
         match linearizer.try_await_ready(&self.raft, Some(apply)).await {
             Ok(Ok(_)) => Ok(()),
             Ok(Err(_)) => Err(Unconfirmed::ApplyLate),
-            Err(e) => Err(Unconfirmed::Stopped(e.to_string())),
+            Err(e) => Err(self.unconfirmed_stop(e)),
+        }
+    }
+
+    /// Raft stopped under [`Store::confirm_leader_within`]: [`Unconfirmed::Closed`] for our own
+    /// [`Store::shutdown`], [`Unconfirmed::Stopped`] otherwise (a fault).
+    fn unconfirmed_stop(&self, e: impl std::fmt::Display) -> Unconfirmed {
+        if self.stopping.load(Ordering::SeqCst) {
+            Unconfirmed::Closed
+        } else {
+            Unconfirmed::Stopped(e.to_string())
         }
     }
 
@@ -456,6 +516,7 @@ impl Store {
     /// this `Store` has finished its calls (a read in flight keeps the database open until it
     /// returns). The store answers [`StoreError::Closed`] afterwards.
     pub async fn shutdown(&self) -> Result<(), StoreError> {
+        self.stopping.store(true, Ordering::SeqCst);
         let mut released = self.released.lock().await;
         let stopped = self
             .raft
@@ -514,9 +575,12 @@ pub enum Unconfirmed {
     /// Definite: another replica leads, or none is known.
     #[error("not the leader (leader: {leader:?})")]
     NotLeader { leader: Option<NodeId> },
-    /// Definite: Raft has stopped on this replica (shut down, or a fatal error).
+    /// Definite: Raft has stopped on this replica by a fatal error, not by [`Store::shutdown`].
     #[error("raft stopped: {0}")]
     Stopped(String),
+    /// Definite: [`Store::shutdown`] was called (our own stop).
+    #[error("store closed")]
+    Closed,
     /// No answer in time: a quorum did not acknowledge, or Raft found too few replicas answering
     /// (a cut-off or overloaded leader).
     #[error("no quorum acknowledgement in time")]
@@ -529,7 +593,10 @@ pub enum Unconfirmed {
 impl Unconfirmed {
     /// Whether this replica is known not to lead (rather than only late to confirm it).
     pub fn is_definite(&self) -> bool {
-        matches!(self, Self::NotLeader { .. } | Self::Stopped(_))
+        matches!(
+            self,
+            Self::NotLeader { .. } | Self::Stopped(_) | Self::Closed
+        )
     }
 }
 

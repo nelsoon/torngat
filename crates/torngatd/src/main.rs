@@ -700,6 +700,7 @@ fn agent_config(
         cert_pem: read(ident.join("node.pem"))?,
         key: node_key::load(ident, &cfg.key)?,
         cert_path: Some(ident.join("node.pem")),
+        reconnect: torngat_agent::backoff::Policy::AGENT,
     })
 }
 
@@ -887,13 +888,14 @@ async fn run(
 
     if cfg.role == Role::Agent {
         tracing::info!(node = %cfg.name, "torngatd running (agent)");
+        // A task of its own: on a stop signal it is not dropped (which would kill its tools), the
+        // process ends around it (`exit_now`).
+        let agent = tokio::spawn(agent(agent_cfg, runtime, driver));
         tokio::select! {
-            () = agent(agent_cfg, runtime, driver) => {
-                return Err("agent stopped".into());
-            }
-            _ = tokio::signal::ctrl_c() => {
+            r = agent => return Err(format!("agent stopped: {r:?}").into()),
+            () = stop_signal() => {
                 tracing::info!("shutting down");
-                return Ok(());
+                exit_now(Ok(()));
             }
         }
     }
@@ -932,8 +934,7 @@ async fn run(
     let api_listener = |addr: SocketAddr| {
         let api_slot = api_slot.clone();
         async move {
-            let l = tokio::net::TcpListener::bind(addr)
-                .await
+            let l = torngat_controller::tls::listen(addr, torngat_controller::tls::API_BACKLOG)
                 .map_err(|e| format!("API on {addr}: {e}"))?;
             Res::Ok(torngat_controller::tls::api_incoming(l, api_slot)?)
         }
@@ -960,17 +961,21 @@ async fn run(
         cert: slot.clone(),
         client_ca_pem: ca.cert_pem().as_bytes().to_vec(),
     };
-    let control_l = tokio::net::TcpListener::bind(control).await?;
-    let join_l = tokio::net::TcpListener::bind(join_addr).await?;
-    let controller = tokio::spawn(torngat_controller::serve(
+    let control_l = torngat_controller::tls::listen(control, torngat_controller::CONTROL_BACKLOG)?;
+    let join_l =
+        torngat_controller::tls::listen(join_addr, torngat_controller::join::JOIN_BACKLOG)?;
+    let (stop_servers, stop) = torngat_controller::Stop::new();
+    let mut controller = tokio::spawn(torngat_controller::serve(
         ctl.clone(),
         control_l,
         tls.clone(),
+        stop.clone(),
     ));
-    let joiner = tokio::spawn(torngat_controller::serve_join(
+    let mut joiner = tokio::spawn(torngat_controller::serve_join(
         torngat_controller::JoinService::new(store.clone(), ca.clone(), anchors),
         join_l,
         slot.clone(),
+        stop,
     ));
     let renewer = tokio::spawn(renewer.run());
     let links = ctl.links.clone();
@@ -1003,12 +1008,12 @@ async fn run(
             r.map_err(|e| format!("API on {api}: {e}").into()),
         r = serve_tls(network_conns, state, Listener::Network) =>
             r.map_err(|e| format!("API on {api_tls}: {e}").into()),
-        r = controller => Err(format!("controller stopped: {r:?}").into()),
-        r = joiner => Err(format!("join endpoint stopped: {r:?}").into()),
+        r = &mut controller => Err(format!("controller stopped: {r:?}").into()),
+        r = &mut joiner => Err(format!("join endpoint stopped: {r:?}").into()),
         r = scheduler => Err(format!("scheduler stopped: {r:?}").into()),
         r = renewer => Err(format!("certificate renewal stopped: {r:?}").into()),
         r = agent => Err(format!("agent stopped: {r:?}").into()),
-        _ = tokio::signal::ctrl_c() => {
+        () = stop_signal() => {
             tracing::info!("shutting down");
             Ok(())
         }
@@ -1016,8 +1021,106 @@ async fn run(
     if let Err(e) = &result {
         tracing::error!(error = %e, "torngatd stopping");
     }
-    store.shutdown().await?;
-    result
+    // The listeners first: the API's closed as their servers were dropped above; the control and
+    // join endpoints close theirs now and give the calls in progress `STOP_GRACE`. Nodes that try
+    // again meanwhile are refused by the kernel at once, instead of being served by a controller
+    // whose store is stopping. The store last. The agent's task goes on meanwhile, untouched.
+    let stopping = async {
+        let _ = stop_servers.send(true);
+        for server in [controller, joiner] {
+            // One that ended has been awaited above.
+            if !server.is_finished() {
+                let _ = server.await;
+            }
+        }
+        store.shutdown().await
+    };
+    let stopped = race_stop(stopping, stop_signal(), STOP_LIMIT).await;
+    exit_now(stop_result(result, stopped))
+}
+
+/// The result of `run` once its stop sequence ended as `stopped`; `earlier` is what made it stop.
+fn stop_result<E: Into<Box<dyn std::error::Error + Send + Sync>>>(
+    earlier: Res<()>,
+    stopped: Stopped<Result<(), E>>,
+) -> Res<()> {
+    match stopped {
+        Stopped::Done(Ok(())) => earlier,
+        Stopped::Done(Err(e)) => Err(e.into()),
+        Stopped::Signalled => {
+            tracing::warn!("second stop signal: ending at once, before the store has stopped");
+            // A stop the operator asked for ends with 0; one that began with a fault stays a
+            // failure, so that `Restart=on-failure` restarts the daemon.
+            earlier
+        }
+        Stopped::TimedOut => {
+            tracing::warn!(limit = ?STOP_LIMIT, "the stop took too long: ending at once");
+            Err("the stop took too long".into())
+        }
+    }
+}
+
+/// How long the controller's stop may take before `torngatd run` ends anyway: the servers' grace
+/// (`STOP_GRACE`, 1 s), Raft's stop and the store's wait for its files to be released (30 s at
+/// most), with room. Within the unit's `TimeoutStopSec`. The store survives an abrupt end by
+/// design (as after a power loss).
+const STOP_LIMIT: Duration = Duration::from_secs(60);
+
+/// How a stop sequence ended ([`race_stop`]).
+#[derive(Debug, PartialEq)]
+enum Stopped<T> {
+    Done(T),
+    /// A second stop signal came first.
+    Signalled,
+    /// It took longer than its limit.
+    TimedOut,
+}
+
+/// Runs `stop` until it ends, a second stop signal (`signal`), or `limit`, whichever comes first.
+async fn race_stop<T>(
+    stop: impl std::future::Future<Output = T>,
+    signal: impl std::future::Future<Output = ()>,
+    limit: Duration,
+) -> Stopped<T> {
+    tokio::select! {
+        r = stop => Stopped::Done(r),
+        () = signal => Stopped::Signalled,
+        () = tokio::time::sleep(limit) => Stopped::TimedOut,
+    }
+}
+
+/// Ends `torngatd run` with `result` at once, without dropping the runtime: the agent's tasks
+/// are not dropped, so the tools they run (cryptsetup, the storage and network tools, the
+/// `systemd-run` client of an image import) are not killed by this process (`kill_on_drop`), and
+/// blocking tasks are not waited for. Those tools get what they got before this process caught
+/// stop signals: systemd's SIGTERM to the whole unit, then SIGKILL at its `TimeoutStopSec`.
+/// Instances run in units of their own and are not touched.
+fn exit_now(result: Res<()>) -> ! {
+    let code = match result {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("error: {e}");
+            1
+        }
+    };
+    std::process::exit(code)
+}
+
+/// SIGINT (Ctrl-C) or SIGTERM (`systemctl stop`).
+async fn stop_signal() {
+    use tokio::signal::unix::{SignalKind, signal};
+    match signal(SignalKind::terminate()) {
+        Ok(mut term) => {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = term.recv() => {}
+            }
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "cannot catch SIGTERM: stopping on SIGINT only");
+            let _ = tokio::signal::ctrl_c().await;
+        }
+    }
 }
 
 /// The agent, with the node's real datapath.
@@ -1185,6 +1288,53 @@ mod tests {
         assert_eq!(with_port("[fd00::1]:7443", 7444).unwrap(), "[fd00::1]:7444");
         assert!(with_port("10.0.0.1", 7444).is_err());
         assert!(with_port(":7443", 7444).is_err());
+    }
+
+    /// The stop sequence ends with its own result, unless a second stop signal or the limit
+    /// comes first, also when the sequence hangs.
+    #[tokio::test(start_paused = true)]
+    async fn a_second_signal_or_the_limit_ends_a_hanging_stop() {
+        let limit = Duration::from_millis(400);
+        let never = std::future::pending::<()>;
+        assert_eq!(
+            race_stop(async { 7 }, never(), limit).await,
+            Stopped::Done(7)
+        );
+        // A stop that hangs: the second signal ends it, before the limit...
+        let signal = tokio::time::sleep(Duration::from_millis(50));
+        let start = tokio::time::Instant::now();
+        let r = race_stop(never(), signal, limit).await;
+        assert_eq!(r, Stopped::<()>::Signalled);
+        assert_eq!(start.elapsed(), Duration::from_millis(50));
+        // ...or, without one, the limit.
+        let start = tokio::time::Instant::now();
+        let r = race_stop(never(), never(), limit).await;
+        assert_eq!(r, Stopped::<()>::TimedOut);
+        assert_eq!(start.elapsed(), limit);
+    }
+
+    /// A second stop signal keeps what made the daemon stop: 0 for a requested stop, a failure
+    /// (so `Restart=on-failure` restarts it) for a fault.
+    #[test]
+    fn a_second_signal_keeps_the_earlier_result() {
+        let signalled = || Stopped::<Result<(), String>>::Signalled;
+        assert!(stop_result(Ok(()), signalled()).is_ok());
+        let err = stop_result(Err("agent stopped".into()), signalled()).unwrap_err();
+        assert_eq!(err.to_string(), "agent stopped");
+    }
+
+    #[test]
+    fn the_stop_fits_in_the_units_stop_timeout() {
+        let unit =
+            include_str!("../../../image/sysext/tree/usr/lib/systemd/system/torngatd.service");
+        let timeout = unit
+            .lines()
+            .find_map(|l| l.strip_prefix("TimeoutStopSec="))
+            .and_then(|v| v.strip_suffix('s'))
+            .and_then(|v| v.parse::<u64>().ok());
+        assert!(timeout.is_some(), "an explicit TimeoutStopSec in seconds");
+        let timeout = timeout.unwrap();
+        assert!(STOP_LIMIT + torngat_controller::STOP_GRACE < Duration::from_secs(timeout));
     }
 
     /// `torngatd run ARGS`'s API listeners, or the parse error.

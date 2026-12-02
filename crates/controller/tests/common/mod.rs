@@ -92,11 +92,17 @@ async fn env_full(
     let control = cl.local_addr().unwrap().to_string();
     let join = jl.local_addr().unwrap().to_string();
     let links = ctl.links.clone();
-    tokio::spawn(torngat_controller::serve(ctl.clone(), cl, tls.clone()));
+    tokio::spawn(torngat_controller::serve(
+        ctl.clone(),
+        cl,
+        tls.clone(),
+        torngat_controller::Stop::never(),
+    ));
     tokio::spawn(torngat_controller::serve_join(
         JoinService::new(store.clone(), ca.clone(), tpm_anchors),
         jl,
         tls.cert,
+        torngat_controller::Stop::never(),
     ));
     if passes {
         tokio::spawn(ctl.clone().run_scheduler(Duration::from_millis(100)));
@@ -228,6 +234,7 @@ pub async fn node_cfg(e: &Env, name: &str, phase: &str) -> torngat_agent::AgentC
         cert_pem: issued.chain_pem.into_bytes(),
         key: torngat_agent::NodeKey::File(issued.key_pem.unwrap().into_bytes()),
         cert_path: None,
+        reconnect: torngat_agent::backoff::Policy::AGENT,
     }
 }
 
@@ -256,5 +263,6 @@ pub async fn node_cfg_valid(
         cert_pem: issued.chain_pem.into_bytes(),
         key: torngat_agent::NodeKey::File(key.serialize_pem().into_bytes()),
         cert_path: None,
+        reconnect: torngat_agent::backoff::Policy::AGENT,
     }
 }

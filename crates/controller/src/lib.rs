@@ -175,6 +175,14 @@ pub struct TlsConfig {
     pub client_ca_pem: Vec<u8>,
 }
 
+/// Pending connections on the control endpoint ([`tls::listen`]): every node of a cluster of
+/// 5,000 can come back at once (after a controller restart or a network cut) and still find room,
+/// with headroom; the accept loop takes them as fast as the runtime lets it, but handshakes keep
+/// the runtime busy while a fleet reconnects. With the 128 that `TcpListener::bind` gives, the
+/// kernel dropped SYNs and nodes came back in waves. The kernel caps it at `net.core.somaxconn`
+/// (4096 by default), which the image raises to this value (`80-torngat.conf`).
+pub const CONTROL_BACKLOG: u32 = 8192;
+
 /// TLS handshakes in progress on the control endpoint: at most 1024 at once (more connections
 /// are closed, and their nodes try again), 10 seconds each.
 pub const CONTROL_HANDSHAKES: tls::Handshakes = tls::Handshakes {
@@ -190,21 +198,68 @@ pub enum ServeError {
     Transport(#[from] tonic::transport::Error),
 }
 
+/// When a server stops ([`serve`], [`join::serve_join`]): at once it stops accepting (its
+/// listening socket is closed, so new connections are refused by the kernel), then it ends once its
+/// connections have closed, or [`STOP_GRACE`] after the stop at the latest. Calls still running
+/// then (a node's assignment stream) go on with the process, and end with the store.
+#[derive(Debug, Clone)]
+pub struct Stop(tokio::sync::watch::Receiver<bool>);
+
+/// How long a stopping server lets its calls in progress finish.
+pub const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
+
+impl Stop {
+    /// A stop, and what requests it (`send(true)`). Dropping the sender never requests it.
+    pub fn new() -> (tokio::sync::watch::Sender<bool>, Self) {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        (tx, Self(rx))
+    }
+
+    /// A stop that is never requested.
+    pub fn never() -> Self {
+        Self::new().1
+    }
+
+    /// Returns once the stop is requested.
+    async fn requested(mut self) {
+        if self.0.wait_for(|stop| *stop).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    /// Runs `server` (which stops accepting on this stop) until it ends, or [`STOP_GRACE`] after
+    /// the stop.
+    async fn bound(
+        self,
+        server: impl std::future::Future<Output = Result<(), tonic::transport::Error>>,
+    ) -> Result<(), ServeError> {
+        tokio::select! {
+            r = server => Ok(r?),
+            () = async {
+                self.requested().await;
+                tokio::time::sleep(STOP_GRACE).await;
+            } => Ok(()),
+        }
+    }
+}
+
 /// Serves the control protocol on a bound listener, with mandatory client certificates signed
-/// by `tls.client_ca_pem`. Callers must also be enrolled (see [`identity::authenticate`]).
+/// by `tls.client_ca_pem`, until `stop` ([`Stop`]). Callers must also be enrolled (see
+/// [`identity::authenticate`]).
 pub async fn serve(
     ctl: Controller,
     listener: tokio::net::TcpListener,
     tls: TlsConfig,
+    stop: Stop,
 ) -> Result<(), ServeError> {
     let config = tls::server_config(tls.cert, Some(&tls.client_ca_pem))?;
-    tonic::transport::Server::builder()
+    let incoming = tls::incoming(listener, config, CONTROL_HANDSHAKES);
+    let server = tonic::transport::Server::builder()
         // Per connection; a node has one assignment stream at a time.
         .max_concurrent_streams(32)
         .add_service(torngat_proto::v1::control_server::ControlServer::new(
             ControlService::new(ctl),
         ))
-        .serve_with_incoming(tls::incoming(listener, config, CONTROL_HANDSHAKES))
-        .await?;
-    Ok(())
+        .serve_with_incoming_shutdown(incoming, stop.clone().requested());
+    stop.bound(server).await
 }

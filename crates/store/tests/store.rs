@@ -171,6 +171,78 @@ async fn shutdown_releases_directory() {
     }
 }
 
+/// Writes while the store stops (Raft stopped by `shutdown`, the store not released yet) and
+/// after it has shut down answer `Closed` (what callers treat as "try again"), not a Raft error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn writes_to_a_stopping_or_stopped_store_answer_closed() {
+    let dir = TempDir::new().unwrap();
+    let net = TestNet::default();
+    let s = open(&net, dir.path(), 1).await;
+    s.initialize(members(&[1])).await.unwrap();
+    wait_leader(&[&s], None).await;
+    s.stop_raft_as_shutdown_does().await.unwrap();
+    let r = s.put(key("w"), vec![1], Precondition::None).await;
+    assert!(matches!(r, Err(StoreError::Closed)), "{r:?}");
+    s.shutdown().await.unwrap();
+    let r = s.put(key("w"), vec![2], Precondition::None).await;
+    assert!(matches!(r, Err(StoreError::Closed)), "{r:?}");
+}
+
+/// After `shutdown`, every entry into Raft answers `Closed` without calling it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_call_after_shutdown_answers_closed() {
+    let dir = TempDir::new().unwrap();
+    let net = TestNet::default();
+    let s = open(&net, dir.path(), 1).await;
+    s.initialize(members(&[1])).await.unwrap();
+    wait_leader(&[&s], None).await;
+    s.shutdown().await.unwrap();
+    let prefix = Prefix::new("compute", []).unwrap();
+    assert!(matches!(
+        s.put(key("w"), vec![1], Precondition::None).await,
+        Err(StoreError::Closed)
+    ));
+    assert!(matches!(
+        s.delete(key("w"), Precondition::None).await,
+        Err(StoreError::Closed)
+    ));
+    assert!(matches!(s.get(&key("w")).await, Err(StoreError::Closed)));
+    assert!(matches!(
+        s.list(&prefix, None, 10).await,
+        Err(StoreError::Closed)
+    ));
+    assert!(matches!(s.export().await, Err(StoreError::Closed)));
+    assert!(matches!(
+        s.initialize(members(&[1])).await,
+        Err(StoreError::Closed)
+    ));
+    assert!(matches!(
+        s.read_prefixes(std::slice::from_ref(&prefix)).await,
+        Err(StoreError::Closed)
+    ));
+    assert!(matches!(s.confirm_leader().await, Err(StoreError::Closed)));
+    let within = s
+        .confirm_leader_within(Duration::from_secs(1), Duration::from_secs(1))
+        .await;
+    assert_eq!(within, Err(torngat_store::Unconfirmed::Closed));
+    assert!(within.unwrap_err().is_definite());
+}
+
+/// Raft stopped without `Store::shutdown` (as after a panic or a storage error): a fault, so
+/// writes answer a Raft error, not `Closed`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_raft_stop_the_store_did_not_ask_for_stays_a_raft_error() {
+    let dir = TempDir::new().unwrap();
+    let net = TestNet::default();
+    let s = open(&net, dir.path(), 1).await;
+    s.initialize(members(&[1])).await.unwrap();
+    wait_leader(&[&s], None).await;
+    s.raft().shutdown().await.unwrap();
+    let r = s.put(key("w"), vec![1], Precondition::None).await;
+    assert!(matches!(r, Err(StoreError::Raft(_))), "{r:?}");
+    s.shutdown().await.unwrap();
+}
+
 /// Concurrent and repeated shutdowns all wait for the release.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_shutdowns_all_wait() {
