@@ -674,6 +674,7 @@ rm -rf "$x"
 efivars=$tmp/efivars
 mkdir "$efivars"
 sed "s|^var=/sys/firmware/efi/efivars/|var=$efivars/|" image/mkosi.extra/usr/lib/torngat/loader-var >"$tmp/loader-var"
+grep -q "^var=$efivars/" "$tmp/loader-var" || { echo "FAIL: loader-var's var= line not replaced" >&2; exit 1; }
 sed "s|/usr/lib/torngat/loader-var|bash $tmp/loader-var|" image/mkosi.extra/usr/lib/torngat/trial-boot >"$tmp/trial-boot"
 efivar() { # NAME ATTRIBUTES VALUE (no VALUE: none)
   local f=$efivars/$1-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f
@@ -709,6 +710,61 @@ marker normal 'trial-boot marker, no counter in the name: normal' '\x06\0\0\0' '
 marker normal 'trial-boot marker, not under \EFI\Linux: normal' '\x06\0\0\0' '\loader\entries\torngat+0-1.conf'
 marker normal 'trial-boot marker, a path with ..: normal' '\x06\0\0\0' '\EFI\Linux\..\x+0-1.efi'
 marker normal 'trial-boot marker, no variable: normal' '\x06\0\0\0'
+
+# Exit codes, in both modes. By default (every caller but torngatd) they are as they always were:
+# 0 or 1, also when nothing can be read. With TORNGAT_EFI_STRICT=1 (torngatd's host status), 2 means
+# "cannot tell": systemd-boot's LoaderInfo is missing, or the variable cannot be read. The cases
+# above ran without LoaderInfo, in the default mode.
+exit_code() { # WANT LABEL COMMAND...
+  local got=0
+  "${@:3}" >/dev/null 2>&1 || got=$?
+  report "$1" "$got" "$2"
+}
+strict() { TORNGAT_EFI_STRICT=1 "$@"; }
+# An `od` that fails: a read error as the scripts see it, whoever runs this (root reads any file).
+mkdir "$tmp/od-fails"
+printf '#!/bin/sh\nexit 1\n' >"$tmp/od-fails/od"
+chmod 755 "$tmp/od-fails/od"
+od_fails() { PATH="$tmp/od-fails:$PATH" "$@"; }
+counted='\EFI\Linux\torngat_2026.1.1+0-1.efi'
+for mode in default strict; do
+  run=env
+  [ $mode = default ] || run=strict
+  for info in without with; do
+    if [ $info = with ]; then efivar LoaderInfo '\x06\0\0\0' 'systemd-boot 257'; else efivar LoaderInfo '\x06\0\0\0'; fi
+    # Without LoaderInfo, strict mode cannot tell; the default mode reads what is there.
+    want0=0 want1=1
+    [ "$mode-$info" != strict-without ] || want0=2 want1=2
+    efivar LoaderBootCountPath '\x06\0\0\0' "$counted"
+    exit_code $want0 "trial-boot exit code, $mode, $info LoaderInfo, a trial: $want0" $run bash "$tmp/trial-boot"
+    exit_code $want0 "loader-var exit code, $mode, $info LoaderInfo, set: $want0" $run bash "$tmp/loader-var" LoaderBootCountPath
+    efivar LoaderBootCountPath '\x06\0\0\0' '\EFI\Linux\torngat_2026.1.1.efi'
+    exit_code $want1 "trial-boot exit code, $mode, $info LoaderInfo, not a trial: $want1" $run bash "$tmp/trial-boot"
+    efivar LoaderBootCountPath '\x07\0\0\0' "$counted"
+    exit_code $want1 "loader-var exit code, $mode, $info LoaderInfo, persistent: $want1" $run bash "$tmp/loader-var" LoaderBootCountPath
+    efivar LoaderBootCountPath '\x06\0\0\0'
+    exit_code $want1 "loader-var exit code, $mode, $info LoaderInfo, not set: $want1" $run bash "$tmp/loader-var" LoaderBootCountPath
+    exit_code $want1 "trial-boot exit code, $mode, $info LoaderInfo, no variable: $want1" $run bash "$tmp/trial-boot"
+  done
+  # LoaderInfo is there; the variable cannot be read.
+  [ $mode = default ] && want=1 || want=2
+  efivar LoaderBootCountPath '\x06\0\0\0' "$counted"
+  exit_code $want "loader-var exit code, $mode, a read error: $want" od_fails $run bash "$tmp/loader-var" LoaderBootCountPath
+  exit_code $want "trial-boot exit code, $mode, a read error: $want" od_fails $run bash "$tmp/trial-boot"
+  if [ "$(id -u)" != 0 ]; then
+    chmod 000 "$efivars/LoaderBootCountPath-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
+    exit_code $want "loader-var exit code, $mode, a variable without read permission: $want" $run bash "$tmp/loader-var" LoaderBootCountPath
+    exit_code $want "trial-boot exit code, $mode, a variable without read permission: $want" $run bash "$tmp/trial-boot"
+    chmod 644 "$efivars/LoaderBootCountPath-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
+  else
+    printf 'skip  %s\n' "loader-var and trial-boot exit codes, $mode, a variable without read permission: run as root, which reads it anyway (the read error cases above cover it)"
+  fi
+done
+# The machine started without systemd-boot (the firmware runs the image's stub, which sets
+# LoaderDevicePartUUID): the boot partition is still found, by every caller but torngatd.
+efivar LoaderInfo '\x06\0\0\0'
+loader_var value 'loader-var, no LoaderInfo (no systemd-boot), default mode: read' '\x06\0\0\0' 'a999621d-2ba0-4853-aad5-8123c0bd01be'
+efivar LoaderBootCountPath '\x06\0\0\0'
 
 # image/tools/check-initrd, which build.sh runs on the initrd of each UKI: initrds made here as mkosi
 # makes them (a zstd-compressed cpio archive), with the masks image/initrd/mkosi.extra ships.

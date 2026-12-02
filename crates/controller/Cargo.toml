@@ -33,6 +33,7 @@ x509-parser = "0.18"
 zeroize = "1.9"
 torngat-api = { path = "../../api" }
 torngat-attest = { path = "../attest" }
+torngat-hostupdate = { path = "../hostupdate" }
 torngat-keys = { path = "../keys" }
 torngat-pki = { path = "../pki" }
 torngat-proto = { path = "../proto" }

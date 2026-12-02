@@ -20,6 +20,9 @@ matters.
 - Room for two copies of the host's operating system (the system disk needs 16 GiB at least), and
   a new version that does not come up healthy falls back to the previous one by itself. Installing
   a new version in place is not there yet.
+- `torngat node list` shows the operating system and platform versions each node runs, and a new
+  version that was tried and not kept (`FAILED <version>`); `torngat node get` shows the details
+  ([a node's host image and last update](docs/admin/changes.md#a-nodes-host-image-and-last-update)).
 - A node merges only a platform extension signed with its own image's key, not one signed by any
   other certificate its firmware trusts, at boot as when installing one.
 - Every part reports the same version and release name (`torngat --version`, `torngatd --version`,

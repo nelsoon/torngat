@@ -14,6 +14,7 @@ pem = "4"
 rsa = { version = "0.10", default-features = false, features = ["std", "encoding", "pkcs1v15"] }
 sha2 = "0.11"
 thiserror.workspace = true
+torngat-api = { path = "../../api" }
 uuid.workspace = true
 
 [lints]

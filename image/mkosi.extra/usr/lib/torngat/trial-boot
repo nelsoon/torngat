@@ -8,7 +8,11 @@
 # tries left) is a trial. Anything else is a normal boot: a variable that persists (set by someone
 # else), a path that is not a counted UKI, or an entry booted again once its try was used (chosen in
 # the boot menu): that one asks for the recovery key as usual.
-path=$(/usr/lib/torngat/loader-var LoaderBootCountPath) || exit 1
+#
+# With TORNGAT_EFI_STRICT=1 (set only by torngatd, for its host status; loader-var inherits it), it
+# exits 2 when loader-var cannot read the variables: it cannot tell. loader-var exits 2 only then, so
+# without it the exit codes are as they were.
+path=$(/usr/lib/torngat/loader-var LoaderBootCountPath) || exit $(($? == 2 ? 2 : 1))
 [[ $path =~ ^\\EFI\\Linux\\[A-Za-z0-9._~-][A-Za-z0-9._+~-]*\+([0-9]{1,4})(-([0-9]{1,4}))?\.efi$ ]] || exit 1
 left=$((10#${BASH_REMATCH[1]})) used=$((10#${BASH_REMATCH[3]:-0}))
 ((left > 0 || used == 1))
