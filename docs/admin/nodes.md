@@ -126,8 +126,10 @@ and not kept, `unknown: <reason>` when the node could not tell); `torngat node g
 See [A node's host image and last update](changes.md#a-nodes-host-image-and-last-update).
 
 They help you notice a failed update. They are what the node says about itself and prove nothing about what it runs:
-do not use them to decide that a node is patched or trustworthy. The controller checks their form, shows them, and
-never acts on them. `FAILED` is inferred from what the two copies of the operating system on the node's disk hold.
+do not use them to decide that a node is patched or trustworthy (nothing establishes that today: the TPM attestation at
+join proves the node's key, not its version). The controller checks their form, shows them, and never acts on them; a
+host status it cannot accept shows as `unknown: not_accepted`. `FAILED` is inferred from what the two copies of the
+operating system on the node's disk hold.
 
 ## Remove a node
 

@@ -73,8 +73,9 @@ checks the form of what the node says and shows it; it never acts on it.
 
 **What you may conclude from it.** These columns help you notice a node whose update failed, or one that runs another
 version than its neighbours. They are what the node says about itself: they prove nothing about what it runs. Do not
-use them to decide that a node is patched, up to date or trustworthy. What a node runs is established by its sealed
-root disk and, once there, by attestation, not by this status.
+use them to decide that a node is patched, up to date or trustworthy. Nothing establishes today which version a node
+runs: its sealed root disk unlocks by itself only for an image signed with your keys (any such version), and the TPM
+attestation done when it joins proves its key, not what it runs.
 
 ```sh
 torngat node list
@@ -94,17 +95,21 @@ n4    active  2026.1.1       2026.1.0  2026.1.1  none                      yes  
   - `-`: the node reports no host status: it is not on the host image (a development machine), or has not said yet.
   - `none`: nothing to say: no other version on the disk, or nothing that tells how the last one went.
   - `trial <version>`: a new version runs for the first time and is not kept yet.
-  - `confirmed <version>`: that version came up healthy and was kept.
-  - `FAILED <version>`: that version was tried and not kept, and the node runs the previous one.
+  - `confirmed <version>`: the node reports that this version passed its boot check and was kept.
+  - `FAILED <version>`: the node runs an older version while this newer one is on its other copy: it was tried and
+    not kept (or the older one was started by hand, see below).
   - `unknown: <reason>`: the node could not tell. `boot_unreadable`: it could not read how this start went (the boot
     loader's variables) for five minutes, or since it started; `slots_inconsistent`: what the two copies on its disk say does
     not match the version it runs, so they are left out; `update_inconsistent`: its last update did not match the
-    versions, so it is left out. The versions it could read are still shown. Look at the node itself
-    (`journalctl -u torngatd` says which, once).
+    versions, so it is left out; `not_accepted`: the controller could not accept the host status the node sent (a
+    newer node's, for instance), so it keeps none of it (the controller's log says why, once per node). The
+    versions the node could read are still shown, except with `not_accepted`. Look at the node itself
+    (`journalctl -u torngatd` says which, once). A reason this version of `torngat` does not know is shown as
+    `unknown: other`; `torngat node get NAME` shows it as the node sent it.
 
-`FAILED` is not a record kept by the node: it is inferred from what the two copies hold. A newer version on the other
-copy while the node runs the older one means the newer one was tried and not kept, since today nothing writes a copy
-without starting it.
+`FAILED` is not a record kept by the node: it is inferred from what the two copies hold, a newer version on the other
+copy while the node runs the older one, outside a first start. It is also shown when someone starts the older version
+by hand from the boot menu after the newer one was kept.
 
 `torngat node get NAME` shows the details in `status.host`:
 
@@ -132,8 +137,8 @@ without starting it.
 - A node shows `confirmed` again after later restarts as long as the other copy holds an older version. It shows
   `none` when the other copy is empty, and also when the new version was started again by hand from the boot menu
   after its try was used (it was never kept).
-- When the node cannot read how this start went for a moment, it keeps showing what it last read; after five
-  minutes of it, it shows `unknown: boot_unreadable` until it can read it again.
+- When the node cannot read how this start went for a moment, it keeps showing what it last read; after five looks
+  in a row (about five minutes), it shows `unknown: boot_unreadable` until it can read it again.
 - A part the node cannot read is left out rather than guessed: an image whose version is not
   `year.release.revision`, for example, shows no `OS`.
 - The node looks at this every minute and sends it when it changed, so a version that was just kept shows
