@@ -59,6 +59,7 @@ fn compared(revision: u64) -> Msg {
 fn start(epoch: &[u8]) -> Msg {
     Msg::Start(Start {
         epoch: epoch.to_vec(),
+        stream: 1,
     })
 }
 
@@ -862,6 +863,115 @@ fn a_rebase_takes_lower_revisions_and_resets_the_cursor() {
     assert_eq!(s.cursor(), 21);
     s.begin_stream();
     assert!(feed_epoch(&mut s, e2, vec![put(Kind::Instance, "a", 5)]).is_err());
+}
+
+#[test]
+fn a_rebase_zeroes_the_revisions_of_what_is_not_wanted() {
+    let (e1, e2) = (b"epoch-1".as_slice(), b"epoch-2".as_slice());
+    let mut s = SyncState::new();
+    feed_epoch(
+        &mut s,
+        e1,
+        vec![
+            put(Kind::Instance, "u", 1000),
+            put(Kind::Instance, "r", 900),
+            put(Kind::Instance, "w", 800),
+            compared(1000),
+        ],
+    )
+    .unwrap();
+    s.begin_stream();
+    feed_epoch(
+        &mut s,
+        e2,
+        vec![
+            unknown(Kind::Instance, "u"),
+            remove(Kind::Instance, "r", 5),
+            put(Kind::Instance, "w", 10),
+            compared(20),
+        ],
+    )
+    .unwrap();
+    let u = s.get(Kind::Instance, "u").unwrap();
+    assert_eq!((u.revision, u.standing), (0, Standing::Unclaimed));
+    let r = s.get(Kind::Instance, "r").unwrap();
+    assert_eq!(r.revision, 0);
+    assert!(matches!(r.standing, Standing::Removing { revision: 0, .. }));
+    assert_eq!(s.get(Kind::Instance, "w").unwrap().revision, 10);
+    assert_eq!(s.digest(), s.recompute_digest());
+    // The inventory of the next stream lists what the node holds, revision 0 included.
+    let listed: Vec<u64> = s
+        .inventory_pages()
+        .concat()
+        .iter()
+        .map(|h| h.revision)
+        .collect();
+    assert_eq!(listed, vec![0, 0, 10]);
+    // The next stream makes the unclaimed object wanted again at 0 (the digest follows), and a
+    // Put of the new history at 600, below the old 1000, is accepted. It would be refused
+    // without the zeroing.
+    s.begin_stream();
+    assert_eq!(s.digest(), s.recompute_digest());
+    feed_epoch(&mut s, e2, vec![put(Kind::Instance, "u", 600)]).unwrap();
+    assert_eq!(s.get(Kind::Instance, "u").unwrap().revision, 600);
+    // The same for an object that was being removed: a Put above the removal (revision 0).
+    feed_epoch(&mut s, e2, vec![put(Kind::Instance, "r", 7)]).unwrap();
+    assert_eq!(
+        s.get(Kind::Instance, "r").unwrap().standing,
+        Standing::Wanted
+    );
+    assert_eq!(s.digest(), s.recompute_digest());
+    // Without a rebase nothing is zeroed.
+    let mut t = SyncState::new();
+    feed_epoch(
+        &mut t,
+        e1,
+        vec![put(Kind::Instance, "u", 1000), compared(1000)],
+    )
+    .unwrap();
+    t.begin_stream();
+    feed_epoch(
+        &mut t,
+        e1,
+        vec![unknown(Kind::Instance, "u"), compared(1000)],
+    )
+    .unwrap();
+    assert_eq!(t.get(Kind::Instance, "u").unwrap().revision, 1000);
+}
+
+#[test]
+fn the_stream_number_the_epoch_and_the_kinds_are_exposed() {
+    let mut s = SyncState::new();
+    assert_eq!((s.stream(), s.epoch()), (0, b"".as_slice()));
+    assert_eq!(SyncState::handled_kinds().len(), 7);
+    assert!(SyncState::handled_kinds().contains(&Kind::Networks));
+    // A stream number of 0 is refused, and nothing changes.
+    let zero = Msg::Start(Start {
+        epoch: b"e".to_vec(),
+        stream: 0,
+    });
+    let before = s.clone();
+    assert!(matches!(
+        s.apply(down(1, zero)),
+        Err(SyncError::Protocol(_))
+    ));
+    assert_eq!(s, before);
+    let ok = Msg::Start(Start {
+        epoch: b"e".to_vec(),
+        stream: 41,
+    });
+    s.apply(down(1, ok)).unwrap();
+    assert_eq!(s.stream(), 41);
+    assert_eq!(
+        s.epoch(),
+        b"".as_slice(),
+        "the epoch is of the last Compared"
+    );
+    s.apply(down(2, compared(3))).unwrap();
+    assert_eq!(s.epoch(), b"e".as_slice());
+    s.begin_stream();
+    assert_eq!(s.stream(), 0);
+    assert_eq!(s.epoch(), b"e".as_slice());
 }
 
 // ---- random operations ----

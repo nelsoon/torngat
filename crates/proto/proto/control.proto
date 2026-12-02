@@ -72,6 +72,8 @@ message HeartbeatRequest {
   // object's (kind, id, revision). A drift check between two honest parties, not a security
   // control. Empty: not sent.
   bytes digest = 3;
+  // The stream (Start.stream) the seq, cursor and digest belong to. 0: none.
+  uint64 stream = 4;
 }
 message HeartbeatResponse {
   // The interval the controller wants between heartbeats. 0: keep the current one. The node
@@ -101,6 +103,12 @@ message SyncUp {
   repeated Held held = 2;
   // The inventory is complete.
   bool last = 3;
+  // First page only. The epoch of the node's last stream that reached Compared (empty: none yet).
+  // The controller treats the stream as a rebase when this is not empty and differs from its own.
+  bytes epoch = 4;
+  // First page only. The kinds this node handles. The controller plans, sends and digests only
+  // objects of these kinds.
+  repeated Kind kinds = 5;
 }
 message Held {
   Kind kind = 1;
@@ -134,6 +142,9 @@ message SyncDown {
 message Start {
   // 1 to 32 bytes, the same for every stream of one store history.
   bytes epoch = 1;
+  // A number the controller gives this stream, never 0. The node repeats it in its heartbeats, so
+  // a late heartbeat of an earlier stream is not taken for this one.
+  uint64 stream = 2;
 }
 message Put {
   Kind kind = 1;

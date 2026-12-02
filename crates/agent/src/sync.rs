@@ -70,6 +70,15 @@
 //!   sets it, to the revision of the restored history.
 //! - A message refused for any reason does not move it.
 //!
+//! # Revisions of the old history
+//!
+//! At the `Compared` of a rebase stream, every held object that is not wanted (unclaimed, or
+//! being removed) gets revision 0, and the revision of a removal becomes 0 too: those revisions
+//! belong to the history that was replaced, and keeping them would make the node refuse for ever
+//! an object that is created later in the new history at a lower revision. Wanted objects keep
+//! theirs (they were put in this stream or match). The digest is not touched: only wanted
+//! objects are in it.
+//!
 //! # The digest
 //!
 //! [`SyncState::digest`] is the XOR of the first 16 bytes of SHA-256 over an unambiguous encoding
@@ -85,7 +94,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use torngat_proto::sync::{is_single_object, known_kind as known, leaf, xor};
+use torngat_proto::sync::{KNOWN_KINDS, is_single_object, known_kind as known, leaf, xor};
 use torngat_proto::v1::sync_down::Msg;
 use torngat_proto::v1::{Held, Kind, SyncDown, remove::Reason};
 
@@ -96,16 +105,15 @@ pub use torngat_proto::sync::MAX_OBJECTS_PER_KIND;
 /// Longest id, in bytes.
 pub use torngat_proto::sync::MAX_ID_BYTES;
 
-/// Most bytes of JSON held in all, whatever the standing of the objects. To set from
-/// measurements.
-pub const MAX_TOTAL_BYTES: usize = 256 << 20;
+/// Most bytes of JSON held in all, whatever the standing of the objects. Shared with the
+/// controller, which keeps what it sends within it.
+pub use torngat_proto::sync::MAX_TOTAL_BYTES;
 
 /// Longest epoch, in bytes.
 pub use torngat_proto::sync::MAX_EPOCH_BYTES;
 
-/// Largest object (its JSON), in bytes: the store's value limit, which every object that the
-/// controller sends has passed through. To set from measurements.
-pub const MAX_OBJECT_BYTES: usize = 1 << 20;
+/// Largest object (its JSON), in bytes. Shared with the controller.
+pub use torngat_proto::sync::MAX_OBJECT_BYTES;
 
 /// Most `Held` entries in one inventory page.
 pub const INVENTORY_PAGE: usize = 1_000;
@@ -200,6 +208,8 @@ pub struct SyncState {
     comparing: bool,
     /// The epoch the current stream announced in its `Start`.
     stream_epoch: Option<Vec<u8>>,
+    /// The number the controller gave the current stream in its `Start` (0: none yet).
+    stream: u64,
     /// The epoch of the last stream that reached `Compared`.
     epoch: Option<Vec<u8>>,
     /// The current stream's epoch differs from `epoch`, and its `Compared` is not here yet.
@@ -225,6 +235,7 @@ impl SyncState {
             seq: 0,
             comparing: true,
             stream_epoch: None,
+            stream: 0,
             epoch: None,
             rebase: false,
             total_bytes: 0,
@@ -241,6 +252,7 @@ impl SyncState {
         self.seq = 0;
         self.comparing = true;
         self.stream_epoch = None;
+        self.stream = 0;
         self.rebase = false;
         for (kind, map) in &mut self.objects {
             for (id, o) in map
@@ -299,8 +311,12 @@ impl SyncState {
                 if st.epoch.is_empty() || st.epoch.len() > MAX_EPOCH_BYTES {
                     return Err(SyncError::Protocol("an epoch of 1 to 32 bytes"));
                 }
+                if st.stream == 0 {
+                    return Err(SyncError::Protocol("a stream number of 0"));
+                }
                 self.rebase = self.epoch.as_ref().is_some_and(|e| *e != st.epoch);
                 self.stream_epoch = Some(st.epoch);
+                self.stream = st.stream;
                 (Vec::new(), None)
             }
             Some(Msg::Put(p)) => match known(p.kind) {
@@ -331,6 +347,17 @@ impl SyncState {
                 self.comparing = false;
                 if std::mem::take(&mut self.rebase) {
                     self.cursor = c.revision;
+                    // The revisions of what is not wanted belong to the old history: a later
+                    // `Put` of the new history, at a lower revision, must not be refused as
+                    // stale for ever. They are not in the digest.
+                    for o in self.objects.values_mut().flat_map(BTreeMap::values_mut) {
+                        if o.standing != Standing::Wanted {
+                            o.revision = 0;
+                            if let Standing::Removing { revision, .. } = &mut o.standing {
+                                *revision = 0;
+                            }
+                        }
+                    }
                 }
                 self.epoch = self.stream_epoch.clone();
                 (Vec::new(), Some(c.revision))
@@ -388,6 +415,22 @@ impl SyncState {
     /// docs.
     pub fn cursor(&self) -> u64 {
         self.cursor
+    }
+
+    /// The epoch of the last stream that reached `Compared`, for the first page of `SyncUp`
+    /// (empty: none yet).
+    pub fn epoch(&self) -> &[u8] {
+        self.epoch.as_deref().unwrap_or_default()
+    }
+
+    /// The kinds this node handles, for the first page of `SyncUp`.
+    pub fn handled_kinds() -> &'static [Kind] {
+        &KNOWN_KINDS
+    }
+
+    /// The number the controller gave the current stream (0: none yet), for the heartbeat.
+    pub fn stream(&self) -> u64 {
+        self.stream
     }
 
     /// The last `seq` applied on the current stream (0: none), for the heartbeat.

@@ -15,6 +15,25 @@ pub const MAX_OBJECTS_PER_KIND: usize = 20_000;
 /// Longest id, in bytes.
 pub const MAX_ID_BYTES: usize = 256;
 
+/// Most bytes of JSON a node holds in all, whatever the standing of the objects. To set from
+/// measurements.
+pub const MAX_TOTAL_BYTES: usize = 256 << 20;
+
+/// Largest object (its JSON), in bytes: the store's value limit, which every object that the
+/// controller sends has passed through. To set from measurements.
+pub const MAX_OBJECT_BYTES: usize = 1 << 20;
+
+/// Every kind this code knows, in order. A node declares them in `SyncUp.kinds`.
+pub const KNOWN_KINDS: [Kind; 7] = [
+    Kind::Instance,
+    Kind::Pool,
+    Kind::Volume,
+    Kind::VolumeType,
+    Kind::Image,
+    Kind::ImageSettings,
+    Kind::Networks,
+];
+
 /// Longest epoch, in bytes.
 pub const MAX_EPOCH_BYTES: usize = 32;
 
