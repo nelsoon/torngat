@@ -56,6 +56,14 @@ Improvement Proposals ([AIP](https://google.aip.dev)). Mutations that take time 
   Raft's "stopped" after `Store::shutdown` was called; Raft stopping by itself stays an internal
   error). The agent role exits at once on a stop signal.
 - Controllers use the same resource API as external clients, never the store directly.
+- Each agent holds a stream of what is assigned to its node (instances, storage, images,
+  networks). The controller builds these sets from a per-node index kept in memory: one watch on
+  its store, read in full at start and again whenever the watch lagged or a snapshot was
+  installed. A change wakes only the streams of the nodes it touches, and a set is sent only
+  when it differs. The index answers only while its controller is confirmed as the Raft leader.
+  Heartbeats are answered from the same index (no key read; one leadership confirmation serves
+  the heartbeats queued together), and reports that change nothing
+  (`Register`, `ReportInstance`) write nothing, so a reconnecting agent costs no Raft writes.
 - Storage, network and device drivers talk to the agent over versioned gRPC contracts, so drivers
   can live outside this repository.
 

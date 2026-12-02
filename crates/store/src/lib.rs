@@ -35,6 +35,9 @@ pub use types::{
     Command, MAX_VALUE_LEN, Node, NodeId, Precondition, Raft, Response, TypeConfig, Versioned,
 };
 
+/// Keys with their values, in key order.
+pub type Rows = Vec<(Key, Versioned)>;
+
 /// Maximum number of keys returned by one [`Store::list`] call.
 pub const MAX_LIST: usize = 1000;
 
@@ -122,6 +125,17 @@ pub struct Store {
     /// Set by `shutdown` before it stops Raft: Raft's "stopped" is then this store's own stop.
     stopping: Arc<AtomicBool>,
     id: NodeId,
+    /// Reads and writes asked of this store (all its clones), for tests.
+    #[cfg(feature = "test-util")]
+    ops: Arc<OpCounts>,
+}
+
+/// How many reads and writes a [`Store`] was asked for ([`Store::op_counts`]).
+#[cfg(feature = "test-util")]
+#[derive(Debug, Default)]
+struct OpCounts {
+    reads: std::sync::atomic::AtomicU64,
+    writes: std::sync::atomic::AtomicU64,
 }
 
 impl std::fmt::Debug for Store {
@@ -176,6 +190,8 @@ impl Store {
             released: Arc::new(tokio::sync::Mutex::new(Some(released))),
             stopping: Arc::default(),
             id,
+            #[cfg(feature = "test-util")]
+            ops: Arc::default(),
         })
     }
 
@@ -226,6 +242,29 @@ impl Store {
         self.id
     }
 
+    /// Whether this replica takes itself for the leader now, from its Raft metrics, without
+    /// asking anyone: `false` is certain (it knows another leader, or none), `true` is not proof
+    /// (a partitioned leader keeps believing it until it hears otherwise). For a cheap check
+    /// between [`Store::confirm_leader`] calls.
+    pub fn believes_leader(&self) -> bool {
+        use openraft::async_runtime::WatchReceiver;
+        self.raft.metrics().borrow_watched().current_leader == Some(self.id)
+    }
+
+    /// This replica's last log index, last applied index and last snapshot's index (0 for
+    /// none), from its Raft metrics: for diagnostics only (measurements in debug logs); nothing may decide behaviour from it.
+    pub fn progress(&self) -> (u64, u64, u64) {
+        use openraft::async_runtime::WatchReceiver;
+        let m = self.raft.metrics();
+        let m = m.borrow_watched();
+        let index = |l: Option<&openraft::alias::LogIdOf<TypeConfig>>| l.map_or(0, |l| l.index);
+        (
+            m.last_log_index.unwrap_or(0),
+            index(m.last_applied.as_ref()),
+            index(m.snapshot.as_ref()),
+        )
+    }
+
     /// Access to Raft for membership changes, metrics and RPC handling.
     pub fn raft(&self) -> &Raft {
         &self.raft
@@ -240,8 +279,20 @@ impl Store {
             .map_err(|e| self.raft_err(e))
     }
 
+    /// Reads (linearizable `get`, `list`, `export`, `read_prefixes`) and writes (`put`,
+    /// `delete`, refused ones included) asked of this store and its clones so far. Tests only.
+    #[cfg(feature = "test-util")]
+    pub fn op_counts(&self) -> (u64, u64) {
+        use std::sync::atomic::Ordering::SeqCst;
+        (self.ops.reads.load(SeqCst), self.ops.writes.load(SeqCst))
+    }
+
     async fn write(&self, cmd: Command) -> Result<u64, StoreError> {
         self.check_open()?;
+        #[cfg(feature = "test-util")]
+        self.ops
+            .writes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let res = self
             .raft
             .client_write(cmd)
@@ -289,6 +340,19 @@ impl Store {
     /// everything committed before the read began).
     async fn linearize(&self) -> Result<(), StoreError> {
         self.check_open()?;
+        #[cfg(feature = "test-util")]
+        self.ops
+            .reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.confirm_leader().await
+    }
+
+    /// Confirms that this replica is the leader (ReadIndex: a quorum acknowledges it, the same
+    /// check as a linearizable read) and waits until it has applied every entry committed before
+    /// the call, so that a watcher draining its queue afterwards holds them all. Reads no key:
+    /// not counted as a read by [`Store::op_counts`].
+    pub async fn confirm_leader(&self) -> Result<(), StoreError> {
+        self.check_open()?;
         let read = self
             .raft
             .ensure_linearizable(ReadPolicy::ReadIndex)
@@ -303,6 +367,50 @@ impl Store {
             })?;
         let _ = read;
         Ok(())
+    }
+
+    /// [`Store::confirm_leader`] with a bound on each of its two steps, telling a definite answer
+    /// from a late one: a quorum's acknowledgement within `quorum`, then this replica's apply of
+    /// what was committed before within `apply`. Reads no key.
+    pub async fn confirm_leader_within(
+        &self,
+        quorum: Duration,
+        apply: Duration,
+    ) -> Result<(), Unconfirmed> {
+        if self.check_open().is_err() {
+            return Err(Unconfirmed::Closed);
+        }
+        let linearizer =
+            tokio::time::timeout(quorum, self.raft.get_read_linearizer(ReadPolicy::ReadIndex))
+                .await
+                .map_err(|_| Unconfirmed::QuorumLate)?
+                .map_err(|e| match e.api_error() {
+                    Some(openraft::error::LinearizableReadError::ForwardToLeader(f)) => {
+                        Unconfirmed::NotLeader {
+                            leader: f.leader_id,
+                        }
+                    }
+                    // Not enough of the cluster answered: no answer, not a negative one.
+                    Some(openraft::error::LinearizableReadError::QuorumNotEnough(_)) => {
+                        Unconfirmed::QuorumLate
+                    }
+                    _ => self.unconfirmed_stop(e),
+                })?;
+        match linearizer.try_await_ready(&self.raft, Some(apply)).await {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(_)) => Err(Unconfirmed::ApplyLate),
+            Err(e) => Err(self.unconfirmed_stop(e)),
+        }
+    }
+
+    /// Raft stopped under [`Store::confirm_leader_within`]: [`Unconfirmed::Closed`] for our own
+    /// [`Store::shutdown`], [`Unconfirmed::Stopped`] otherwise (a fault).
+    fn unconfirmed_stop(&self, e: impl std::fmt::Display) -> Unconfirmed {
+        if self.stopping.load(Ordering::SeqCst) {
+            Unconfirmed::Closed
+        } else {
+            Unconfirmed::Stopped(e.to_string())
+        }
     }
 
     /// Linearizable read of one key.
@@ -329,10 +437,31 @@ impl Store {
         Ok(self.sm()?.dump()?)
     }
 
+    /// Linearizable read of every key under each of `prefixes` (in the order given, each in key
+    /// order), all from one view of the state, with the index of the last log entry applied in
+    /// that view (`None` before the first). The view reflects every entry up to that index and
+    /// none after it, so a watch subscribed before this read misses nothing by ignoring the
+    /// events whose revision is at or below it. Unbounded: for prefixes whose whole content is
+    /// wanted in memory anyway.
+    pub async fn read_prefixes(
+        &self,
+        prefixes: &[Prefix],
+    ) -> Result<(Rows, Option<u64>), StoreError> {
+        self.linearize().await?;
+        Ok(self.sm()?.list_applied(prefixes)?)
+    }
+
     /// Subscribes to changes under `prefix`, as they are applied on *this* replica. To watch
     /// without missing events: subscribe, then list, then ignore events at or below the listed
-    /// revisions.
+    /// revisions (or, with [`Store::read_prefixes`], at or below the index it gives).
+    ///
+    /// A change is in the watch's queue before its writer's `put` or `delete` returns.
     pub fn watch(&self, prefix: Prefix) -> Watch {
+        self.watch_any(vec![prefix])
+    }
+
+    /// [`Store::watch`] for the changes under any of `prefixes`, in the order they are applied.
+    pub fn watch_any(&self, prefixes: Vec<Prefix>) -> Watch {
         // After shutdown there is nothing to watch: hand out a watch that reports `Closed`.
         let (tx, rx) = broadcast::channel(1);
         let rx = match self.sm() {
@@ -342,7 +471,7 @@ impl Store {
                 rx
             }
         };
-        Watch { rx, prefix }
+        Watch { rx, prefixes }
     }
 
     /// **Not linearizable.** `key` as *this replica* has applied it, without asking the leader.
@@ -440,6 +569,37 @@ impl Store {
     }
 }
 
+/// Why [`Store::confirm_leader_within`] did not confirm this replica as the leader.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum Unconfirmed {
+    /// Definite: another replica leads, or none is known.
+    #[error("not the leader (leader: {leader:?})")]
+    NotLeader { leader: Option<NodeId> },
+    /// Definite: Raft has stopped on this replica by a fatal error, not by [`Store::shutdown`].
+    #[error("raft stopped: {0}")]
+    Stopped(String),
+    /// Definite: [`Store::shutdown`] was called (our own stop).
+    #[error("store closed")]
+    Closed,
+    /// No answer in time: a quorum did not acknowledge, or Raft found too few replicas answering
+    /// (a cut-off or overloaded leader).
+    #[error("no quorum acknowledgement in time")]
+    QuorumLate,
+    /// Confirmed, but what was committed before was not applied here in time (a slow store).
+    #[error("committed entries not applied in time")]
+    ApplyLate,
+}
+
+impl Unconfirmed {
+    /// Whether this replica is known not to lead (rather than only late to confirm it).
+    pub fn is_definite(&self) -> bool {
+        matches!(
+            self,
+            Self::NotLeader { .. } | Self::Stopped(_) | Self::Closed
+        )
+    }
+}
+
 /// What [`Store::local_get`] read: possibly stale, see there.
 #[derive(Clone, PartialEq, Eq)]
 pub struct LocalRead {
@@ -476,7 +636,7 @@ impl std::fmt::Debug for LocalRead {
 #[derive(Debug)]
 pub struct Watch {
     rx: broadcast::Receiver<sm::Signal>,
-    prefix: Prefix,
+    prefixes: Vec<Prefix>,
 }
 
 impl Watch {
@@ -485,15 +645,48 @@ impl Watch {
     /// Returns [`StoreError::Closed`] once the store shuts down.
     pub async fn next(&mut self) -> Result<Event, StoreError> {
         loop {
-            match self.rx.recv().await {
-                Ok(sm::Signal::Change(e)) if e.key.has_prefix(&self.prefix) => return Ok(e),
-                Ok(sm::Signal::Change(_)) => continue,
-                Ok(sm::Signal::Reset) | Err(broadcast::error::RecvError::Lagged(_)) => {
-                    return Err(StoreError::WatchLagged);
+            let signal = self.rx.recv().await;
+            if let Some(r) = self.filter(signal) {
+                return r;
+            }
+        }
+    }
+
+    /// [`Watch::next`] if one is already queued, without waiting: `None` once the queue is
+    /// empty.
+    pub fn try_next(&mut self) -> Option<Result<Event, StoreError>> {
+        loop {
+            let r = match self.rx.try_recv() {
+                Err(broadcast::error::TryRecvError::Empty) => return None,
+                Ok(s) => Ok(s),
+                Err(broadcast::error::TryRecvError::Lagged(n)) => {
+                    Err(broadcast::error::RecvError::Lagged(n))
                 }
-                Ok(sm::Signal::Closed) | Err(broadcast::error::RecvError::Closed) => {
-                    return Err(StoreError::Closed);
+                Err(broadcast::error::TryRecvError::Closed) => {
+                    Err(broadcast::error::RecvError::Closed)
                 }
+            };
+            if let Some(r) = self.filter(r) {
+                return Some(r);
+            }
+        }
+    }
+
+    /// What a signal is to this watch: `None` for a change under none of its prefixes.
+    fn filter(
+        &self,
+        signal: Result<sm::Signal, broadcast::error::RecvError>,
+    ) -> Option<Result<Event, StoreError>> {
+        match signal {
+            Ok(sm::Signal::Change(e)) if self.prefixes.iter().any(|p| e.key.has_prefix(p)) => {
+                Some(Ok(e))
+            }
+            Ok(sm::Signal::Change(_)) => None,
+            Ok(sm::Signal::Reset) | Err(broadcast::error::RecvError::Lagged(_)) => {
+                Some(Err(StoreError::WatchLagged))
+            }
+            Ok(sm::Signal::Closed) | Err(broadcast::error::RecvError::Closed) => {
+                Some(Err(StoreError::Closed))
             }
         }
     }

@@ -68,10 +68,18 @@ pub async fn authenticate<T>(
     store: &Store,
     req: &tonic::Request<T>,
 ) -> Result<Name, tonic::Status> {
-    let der = leaf(req)?;
-    let name = node_name(&der).map_err(|e| tonic::Status::permission_denied(e.to_string()))?;
+    let (name, der) = presented(req)?;
     check_enrolled(store, &name, &der).await?;
     Ok(name)
+}
+
+/// The node name and the certificate (DER) the caller presented, without checking enrollment:
+/// for [`authenticate`], or for the same check against the node index's copy of the identities
+/// (heartbeats).
+pub(crate) fn presented<T>(req: &tonic::Request<T>) -> Result<(Name, Vec<u8>), tonic::Status> {
+    let der = leaf(req)?;
+    let name = node_name(&der).map_err(|e| tonic::Status::permission_denied(e.to_string()))?;
+    Ok((name, der))
 }
 
 /// Checks that `cert_der` is valid now and carries the public key recorded for `name`.
@@ -81,18 +89,36 @@ pub async fn check_enrolled(
     cert_der: &[u8],
 ) -> Result<(), tonic::Status> {
     check_valid(cert_der, OffsetDateTime::now_utc())?;
-    let denied = || tonic::Status::permission_denied("node is not enrolled with this key");
-    let key = crate::keys::node_identity(name).map_err(|_| denied())?;
+    let key = crate::keys::node_identity(name).map_err(|_| not_enrolled())?;
     let rec = store.get(&key).await.map_err(crate::service::store_err)?;
-    let Some(rec) = rec else {
-        return Err(denied());
+    let rec = rec
+        .map(|r| serde_json::from_slice::<NodeIdentity>(&r.value))
+        .transpose()
+        .map_err(crate::service::internal)?;
+    admits(cert_der, rec.as_ref().map(|r| Ok(r.spki_sha256.as_str())))
+}
+
+fn not_enrolled() -> tonic::Status {
+    tonic::Status::permission_denied("node is not enrolled with this key")
+}
+
+/// Whether `cert_der` carries the key recorded in a node's identity (`recorded`: its
+/// `spki_sha256`, `Err` if the identity does not decode, `None` if there is none). Compared in
+/// constant time. Its validity is checked apart ([`check_valid`]).
+pub(crate) fn admits(
+    cert_der: &[u8],
+    recorded: Option<Result<&str, ()>>,
+) -> Result<(), tonic::Status> {
+    let Some(recorded) = recorded else {
+        return Err(not_enrolled());
     };
-    let rec: NodeIdentity = serde_json::from_slice(&rec.value).map_err(crate::service::internal)?;
-    let spki = torngat_pki::spki_sha256(cert_der).map_err(|_| denied())?;
-    if torngat_pki::digest_eq(&rec.spki_sha256, &spki) {
+    let recorded =
+        recorded.map_err(|()| crate::service::internal("a node identity does not decode"))?;
+    let spki = torngat_pki::spki_sha256(cert_der).map_err(|_| not_enrolled())?;
+    if torngat_pki::digest_eq(recorded, &spki) {
         Ok(())
     } else {
-        Err(denied())
+        Err(not_enrolled())
     }
 }
 

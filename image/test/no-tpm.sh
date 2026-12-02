@@ -6,6 +6,7 @@
 # 1. First boot: the root is encrypted with a key on the boot partition. A node can only be set up with
 #    that accepted, and it shows.
 # 2. It boots again by itself. It cannot be sealed, also with Secure Boot on.
+#    Its API answers with TLS on loopback (8080) and on the network (8443), not in plain HTTP.
 # 3. Without the key file the root stays locked, and the image does not make another one.
 # 4. A TPM added later changes nothing to an existing root: it does not use the key file.
 # 5. Enrollment makes the root anew. Two attached copies of the image are refused.
@@ -41,15 +42,61 @@ if guest torngat-seal-root >"$work/out" 2>&1; then fail "sealed without a TPM"; 
 grep -q 'made without a TPM' "$work/out" || { cat "$work/out" >&2; fail "unexpected seal refusal"; }
 guest torngatd init --name n1 --tpm optional --allow-unsealed-root >"$work/out" 2>&1 || { tail -3 "$work/out" >&2; fail "init"; }
 guest systemctl start torngatd
-for _ in $(seq 30); do
-  # The token stays in the guest. The API is TLS only, checked as api.torngat against the CA.
+# The API is TLS only, checked as api.torngat against the cluster CA. The token stays in the guest and
+# only goes to openssl through a pipe.
+ca_file=/var/lib/torngat/identity/ca.pem
+tls_opts="-servername api.torngat -verify_hostname api.torngat -verify_return_error -no-CApath -no-CAstore -CAfile $ca_file"
+nodes_over() { # HOST:PORT; prints the response to an authenticated GET
   guest 'printf "GET /v1/platform/nodes HTTP/1.0\r\nHost: api.torngat\r\nAuthorization: Bearer %s\r\n\r\n" "$(cat /var/lib/torngat/admin-token)" |
-    openssl s_client -quiet -connect 127.0.0.1:8080 -servername api.torngat -verify_hostname api.torngat \
-      -verify_return_error -no-CApath -no-CAstore -CAfile /var/lib/torngat/identity/ca.pem 2>/dev/null' >"$work/nodes" 2>/dev/null || true
+    openssl s_client -quiet -connect '"$1 $tls_opts"' 2>/dev/null'
+}
+for _ in $(seq 30); do
+  nodes_over 127.0.0.1:8080 >"$work/nodes" 2>/dev/null || true
   grep -q disk-not-protected "$work/nodes" && break
   sleep 1
 done
 grep -q disk-not-protected "$work/nodes" || fail "the node does not show that its disk is not protected"
+
+# The network listener (8443, every IPv4 address by default) answers like the loopback one on an address
+# of the guest that is not loopback; neither listener speaks plain HTTP.
+addr=$(guest "ip -4 -o addr show scope global | awk '{ split(\$4, a, \"/\"); print a[1]; exit }'")
+[ -n "$addr" ] || fail "the guest has no address but loopback"
+# -brief keeps the session's secrets out of the output; only the verification lines are kept.
+guest "openssl s_client -brief -connect $addr:8443 $tls_opts </dev/null 2>&1 |
+  grep -E '^(Verification|Verified peername|verify error)'" >"$work/handshake" || true
+{ grep -qx 'Verification: OK' "$work/handshake" && grep -qx 'Verified peername: api.torngat' "$work/handshake"; } ||
+  { cat "$work/handshake" >&2; fail "8443 on $addr: the handshake does not verify against the cluster CA as api.torngat"; }
+echo "ok: 8443 on $addr: TLS verified against the cluster CA for api.torngat"
+# HOST PORT: sends a plain request. Prints "connected" once the connection is made, then the reply.
+# bash, for /dev/tcp. The reply ends with the server closing (cat's 0) or after 5 s (timeout's 124).
+plain_probe() {
+  guest bash -s -- "$1" "$2" <<'EOF'
+exec 3<>/dev/tcp/$1/$2 || exit 3
+echo connected
+printf 'GET /v1/platform/nodes HTTP/1.0\r\n\r\n' >&3 || exit 4
+timeout 5 cat <&3
+rc=$?
+[ "$rc" = 0 ] || [ "$rc" = 124 ] || exit 5
+EOF
+}
+for target in 127.0.0.1:8080 "$addr:8443"; do
+  rc=0
+  plain_probe "${target%:*}" "${target#*:}" >"$work/plain" 2>"$work/plain.err" || rc=$?
+  [ "$(head -n 1 "$work/plain")" = connected ] || { cat "$work/plain.err" >&2; fail "$target: no connection for a plain request"; }
+  [ "$rc" = 0 ] || fail "$target: the plain request or its reply failed (status $rc)"
+  # Not a pipeline: under pipefail, tail killed by grep's early exit would read as "no HTTP".
+  if grep -aq 'HTTP/' <(tail -n +2 "$work/plain"); then fail "$target answered plain HTTP"; fi
+done
+echo "ok: plain HTTP gets no response on 127.0.0.1:8080 and 8443"
+# s_client may close on the end of its input before the response comes: a few tries, same assertions.
+for _ in $(seq 5); do
+  nodes_over "$addr:8443" >"$work/nodes" 2>/dev/null || true
+  { grep -aq '^HTTP/1.[01] 200' "$work/nodes" && grep -q disk-not-protected "$work/nodes"; } && break
+  sleep 1
+done
+{ grep -aq '^HTTP/1.[01] 200' "$work/nodes" && grep -q disk-not-protected "$work/nodes"; } ||
+  { head -c 300 "$work/nodes" >&2; fail "the authenticated call over 8443 on $addr failed"; }
+echo "ok: authenticated API call over 8443 on $addr"
 shut_down
 echo "ok: runs without a TPM, accepted explicitly and shown"
 

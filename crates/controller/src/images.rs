@@ -411,7 +411,9 @@ async fn tell(store: &Store, image: &Image, problem: &str) -> Result<usize, Sche
     )
 }
 
-/// The images that `node` imports now, and the settings for them.
+/// The images that `node` imports now, and the settings for them, by a full read: what the node
+/// index ([`crate::node_index`]) must always equal (its tests' oracle).
+#[cfg(test)]
 pub(crate) async fn assigned_images(
     store: &Store,
     node: &Name,
