@@ -792,17 +792,33 @@ mod tests {
         let script = t.path().join("hangs");
         std::fs::write(
             &script,
-            format!(
-                "#!/bin/sh\nsleep 300 &\necho $! >{}\nsleep 300\n",
-                pidfile.display()
-            ),
+            format!("sleep 300 &\necho $! >{}\nsleep 300\n", pidfile.display()),
         )
         .unwrap();
-        std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-            .unwrap();
-        let got = answer(&script, &[], 1, Duration::from_millis(500)).await;
+        // Run by `sh`, not executed itself: a script just written by a multi-threaded process
+        // can fail to exec with "text file busy".
+        let got = answer(
+            Path::new("/bin/sh"),
+            &[script.to_str().unwrap()],
+            1,
+            Duration::from_secs(2),
+        )
+        .await;
         assert_eq!(got, None);
-        let pid = std::fs::read_to_string(&pidfile).unwrap();
+        // The grandchild's pid, once the script has written it (bounded wait: a loaded machine).
+        let started = std::time::Instant::now();
+        let pid = loop {
+            match std::fs::read_to_string(&pidfile) {
+                Ok(p) if p.ends_with('\n') => break p,
+                _ => {
+                    assert!(
+                        started.elapsed() < Duration::from_secs(10),
+                        "the script never wrote its pid file"
+                    );
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+        };
         let stat = std::path::PathBuf::from(format!("/proc/{}/stat", pid.trim()));
         // Gone, or a zombie waiting for its new parent to reap it.
         let deadline = std::time::Instant::now() + Duration::from_secs(5);

@@ -101,7 +101,7 @@ n4    active  2026.1.1       2026.1.0  2026.1.1  none                      yes  
   - `unknown: <reason>`: the node could not tell. `boot_unreadable`: it could not read how this start went (the boot
     loader's variables) for five minutes, or since it started; `slots_inconsistent`: what the two copies on its disk say does
     not match the version it runs, so they are left out; `update_inconsistent`: its last update did not match the
-    versions, so it is left out; `not_accepted`: the controller could not accept the host status the node sent (a
+    versions, so it is left out; `not_accepted`: the controller could not accept the host status the node sent (too large, or a
     newer node's, for instance), so it keeps none of it (the controller's log says why, once per node). The
     versions the node could read are still shown, except with `not_accepted`. Look at the node itself
     (`journalctl -u torngatd` says which, once). A reason this version of `torngat` does not know is shown as

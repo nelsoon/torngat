@@ -209,6 +209,48 @@ async fn a_host_status_that_is_not_accepted_is_stored_as_unknown() {
     e.store.shutdown().await.unwrap();
 }
 
+/// The host status text the controller parses is at most this long (`MAX_HOST_LEN` in
+/// `service.rs`); a longer one is not parsed at all.
+const HOST_CAP: usize = 4096;
+
+/// The valid host status as `len` bytes of JSON text, the rest spaces inside it (spaces around a
+/// value are not part of its text).
+fn spaced(len: usize) -> String {
+    let h = failed().to_string();
+    format!("{{{}{}", " ".repeat(len - h.len()), &h[1..])
+}
+
+/// A host status over the cap is stored as `unknown` (`not_accepted`) and the rest of the report is
+/// kept; nothing of it is stored. One exactly at the cap is parsed and accepted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_oversized_host_status_is_stored_as_unknown_without_its_content() {
+    let e = env(Vec::new(), false).await;
+    let cfg = node_cfg(&e, "n1", "active").await;
+    let report = |host: &str| format!(r#"{{"agent_version": "2026.1.1", "host": {host}}}"#);
+
+    // A huge array, and a valid host status padded past the cap with spaces.
+    let marker = "MARKER-4f1c";
+    let huge = format!("[{}]", format!("\"{marker}\",").repeat(HOST_CAP) + "1");
+    let padded = spaced(HOST_CAP + 1);
+    for host in [huge, padded] {
+        assert!(host.len() > HOST_CAP);
+        register_raw(&cfg, report(&host).as_bytes()).await.unwrap();
+        let (node, _) = stored(&e, "n1").await;
+        assert_eq!(node.status.agent_version.as_deref(), Some("2026.1.1"));
+        assert_eq!(node.status.host, Some(HostStatus::unknown("not_accepted")));
+        let shown = api_node(&e, "n1").await.to_string();
+        assert!(!shown.contains(marker), "{shown}");
+        assert!(!shown.contains("not_marked_good"), "{shown}");
+    }
+
+    // Exactly at the cap: parsed, accepted.
+    let exact = spaced(HOST_CAP);
+    assert_eq!(exact.len(), HOST_CAP);
+    register_raw(&cfg, report(&exact).as_bytes()).await.unwrap();
+    assert_eq!(api_node(&e, "n1").await["status"]["host"], failed());
+    e.store.shutdown().await.unwrap();
+}
+
 /// Every other field is checked as before: a bad one refuses the whole report, whatever the host
 /// status, and nothing is written.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -223,7 +265,8 @@ async fn another_bad_field_still_refuses_the_whole_report() {
         json!({"held_certificate_expire_time": "yesterday", "host": failed()}).to_string(),
         json!({"inventory": {"cpu_model": "x\u{1b}[31m"}, "host": failed()}).to_string(),
         json!({"phase": "flying", "host": failed()}).to_string(),
-        // A field twice: refused as before (a JSON value would keep the last one).
+        // A top-level field twice: refused as before (a JSON value would keep the last one; a
+        // key twice inside `host` is refused by its typed decode: `does_not_decode`).
         format!(
             r#"{{"agent_version": "a", "agent_version": "b", "host": {}}}"#,
             failed()
