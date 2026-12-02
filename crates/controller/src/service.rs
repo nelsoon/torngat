@@ -42,6 +42,67 @@ pub struct ControlService {
     streams: Arc<Mutex<HashMap<Name, u64>>>,
     /// When each node last asked for a certificate.
     renewals: Arc<RenewalLimit>,
+    /// Why each node's host status was last not accepted, to warn once per cause.
+    host_faults: Arc<HostFaults>,
+}
+
+/// The last reason each node's host status was not accepted: a warning is logged when it
+/// changes, not at every `Register`.
+#[derive(Debug, Default)]
+pub(crate) struct HostFaults(Mutex<HashMap<Name, &'static str>>);
+
+impl HostFaults {
+    /// Records `fault` (`None`: accepted) for `node`; true when it is a new one to warn about.
+    pub(crate) fn note(&self, node: &Name, fault: Option<&'static str>) -> bool {
+        let mut last = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        match fault {
+            None => {
+                last.remove(node);
+                false
+            }
+            Some(f) => last.insert(node.clone(), f) != Some(f),
+        }
+    }
+}
+
+/// A node's report as `Register` decodes it: [`NodeStatus`]'s fields, the host status as plain
+/// JSON. Every other field is decoded (and refused) exactly as [`NodeStatus`] decodes it; the host
+/// status is decoded on its own (`accept_host`), so that one this controller cannot accept (a
+/// newer agent's state, a stricter rule) never refuses the rest of the report.
+#[derive(serde::Deserialize)]
+struct Report {
+    #[serde(default)]
+    phase: NodePhase,
+    #[serde(default)]
+    agent_version: Option<String>,
+    #[serde(default)]
+    inventory: torngat_api::node::Inventory,
+    #[serde(default)]
+    certificate: Option<torngat_api::node::NodeCertificate>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    held_certificate_expire_time: Option<time::OffsetDateTime>,
+    // decides-nothing: begin
+    #[serde(default)]
+    host: Option<serde_json::Value>,
+    // decides-nothing: end
+}
+
+impl Report {
+    /// The status without the host status, and the host status as sent. Every field is named: a
+    /// field added to [`NodeStatus`] does not compile here until it is decoded.
+    fn split(self) -> (NodeStatus, Option<serde_json::Value>) {
+        let status = NodeStatus {
+            phase: self.phase,
+            agent_version: self.agent_version,
+            inventory: self.inventory,
+            certificate: self.certificate,
+            held_certificate_expire_time: self.held_certificate_expire_time,
+            // decides-nothing: begin
+            host: None,
+        };
+        (status, self.host)
+        // decides-nothing: end
+    }
 }
 
 /// At most one certificate request per node per [`RENEWAL_INTERVAL`], refused or not: a refused
@@ -68,6 +129,7 @@ impl ControlService {
             ctl,
             streams: Arc::default(),
             renewals: Arc::default(),
+            host_faults: Arc::default(),
         }
     }
 }
@@ -117,6 +179,29 @@ fn check_version(v: &str) -> Result<(), Status> {
 // decides-nothing: begin
 fn host_versions(h: &torngat_api::node::HostStatus) -> Result<(), StatusFault> {
     torngat_hostupdate::status::check(h)
+}
+// decides-nothing: end
+
+/// What the controller stores, as the last update, in place of a host status it does not accept.
+pub const HOST_NOT_ACCEPTED: &str = "not_accepted";
+
+/// The host status to store from what a node sent (`None`: it sent none), and why what it sent
+/// was not accepted: it does not decode (a state or a shape this controller does not know) or does
+/// not pass [`host_versions`]. Then the controller stores only `unknown`, [`HOST_NOT_ACCEPTED`].
+// decides-nothing: begin
+fn accept_host(
+    sent: Option<serde_json::Value>,
+) -> (Option<torngat_api::node::HostStatus>, Option<&'static str>) {
+    use torngat_api::node::HostStatus;
+    let fault = match sent.map(serde_json::from_value::<Option<HostStatus>>) {
+        None | Some(Ok(None)) => return (None, None),
+        Some(Err(_)) => "does_not_decode",
+        Some(Ok(Some(h))) => match host_versions(&h) {
+            Ok(()) => return (Some(h), None),
+            Err(e) => e.class(),
+        },
+    };
+    (Some(HostStatus::unknown(HOST_NOT_ACCEPTED)), Some(fault))
 }
 // decides-nothing: end
 
@@ -254,14 +339,18 @@ impl Control for ControlService {
         let me = identity::authenticate(&self.ctl.store, &req).await?;
         let req = req.into_inner();
         check_version(&req.api_version)?;
-        let mut reported: NodeStatus = serde_json::from_slice(&req.node_status_json)
-            .map_err(|_| Status::invalid_argument("malformed node status"))?;
+        let (mut reported, sent_host) = serde_json::from_slice::<Report>(&req.node_status_json)
+            .map_err(|_| Status::invalid_argument("malformed node status"))?
+            .split();
         reported
             .validate()
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
         // decides-nothing: begin (checked and stored as it is, never read for a decision)
-        if let Some(host) = &reported.host {
-            host_versions(host).map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let (host, fault) = accept_host(sent_host);
+        reported.host = host;
+        if self.host_faults.note(&me, fault) {
+            tracing::warn!(node = %me, cause = fault.unwrap_or_default(),
+                "host status not accepted: stored as unknown (not_accepted)");
         }
         // decides-nothing: end
         // Server-set: shown from the node's identity, never taken from the agent.
@@ -959,6 +1048,52 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(host_versions(&h), Ok(()));
+    }
+
+    #[test]
+    fn a_host_fault_is_warned_once_per_cause() {
+        let f = HostFaults::default();
+        let n1 = Name::new("n1").unwrap();
+        let n2 = Name::new("n2").unwrap();
+        assert!(f.note(&n1, Some("form")));
+        assert!(!f.note(&n1, Some("form")), "the same cause again");
+        assert!(f.note(&n2, Some("form")), "per node");
+        assert!(f.note(&n1, Some("does_not_decode")), "another cause");
+        assert!(!f.note(&n1, None));
+        assert!(
+            f.note(&n1, Some("does_not_decode")),
+            "after an accepted one"
+        );
+    }
+
+    #[test]
+    fn a_host_status_that_is_not_accepted_becomes_unknown() {
+        let not_accepted = HostStatus::unknown(HOST_NOT_ACCEPTED);
+        for (sent, fault) in [
+            (
+                serde_json::json!({"last_update": {"state": "staged", "version": "2026.2.0"}}),
+                "does_not_decode",
+            ),
+            (serde_json::json!([1, 2]), "does_not_decode"),
+            (
+                serde_json::json!({"os_version": "2026.01.0"}),
+                "not_a_release",
+            ),
+            (serde_json::json!({"os_version": "x\u{1b}"}), "form"),
+        ] {
+            assert_eq!(
+                accept_host(Some(sent.clone())),
+                (Some(not_accepted.clone()), Some(fault)),
+                "{sent}"
+            );
+        }
+        assert_eq!(accept_host(None), (None, None));
+        assert_eq!(accept_host(Some(serde_json::Value::Null)), (None, None));
+        let good = serde_json::json!({"os_version": "2026.1.0"});
+        assert_eq!(
+            accept_host(Some(good)).0.and_then(|h| h.os_version),
+            Some("2026.1.0".into())
+        );
     }
 
     #[test]

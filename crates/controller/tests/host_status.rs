@@ -12,7 +12,7 @@ use common::{Env, env, n, node_cfg};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use torngat_agent::{AgentConfig, Kept};
-use torngat_api::node::{HostUpdate, Node};
+use torngat_api::node::{HostStatus, HostUpdate, Node};
 use torngat_proto::API_VERSION;
 use torngat_proto::v1::RegisterRequest;
 use tower::ServiceExt;
@@ -102,12 +102,26 @@ async fn a_failed_host_update_is_stored_and_shown() {
     e.store.shutdown().await.unwrap();
 }
 
+/// `Register` with `body` as the node status, as bytes.
+async fn register_raw(cfg: &AgentConfig, body: &[u8]) -> Result<(), tonic::Status> {
+    let mut c = torngat_agent::connect(cfg).await.unwrap();
+    c.register(RegisterRequest {
+        api_version: API_VERSION.into(),
+        node_status_json: body.to_vec(),
+    })
+    .await
+    .map(|_| ())
+}
+
+/// A host status the controller does not accept (a state or shape it does not know, or one its
+/// check refuses) does not refuse the report: the rest is stored, and the host status is stored as
+/// `unknown` (`not_accepted`). One write per `Register`, as for any other.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_bad_host_status_is_refused_whole() {
+async fn a_host_status_that_is_not_accepted_is_stored_as_unknown() {
     let e = env(Vec::new(), false).await;
     let cfg = node_cfg(&e, "n1", "active").await;
-    register(&cfg, failed()).await.unwrap();
-    let (before, rev) = stored(&e, "n1").await;
+    let key = torngat_controller::keys::node(&n("n1")).unwrap();
+    let not_accepted = Some(HostStatus::unknown("not_accepted"));
 
     let with = |path: &[&str], v: Value| {
         let mut h = failed();
@@ -118,13 +132,13 @@ async fn a_bad_host_status_is_refused_whole() {
         at[path[path.len() - 1]] = v;
         h
     };
-    for bad in [
+    let bad = [
         // Not version text: control characters, a bidi override, too long, another form.
         with(&["os_version"], json!("2026.1.0\u{1b}[2J")),
         with(&["platform_version"], json!("2026.1.\u{202e}1")),
         with(&["platform_version"], json!("9".repeat(100_000))),
         with(&["platform_version"], json!("2026.1.1-rc1")),
-        // Version text, but not a release version (only the controller's parse refuses these).
+        // Version text, but not a release version (only the shared check's parse refuses these).
         with(&["platform_version"], json!("2026.01.1")),
         with(&["slots", "b", "version"], json!("2026.0.0")),
         // A reason that is not a short token.
@@ -147,19 +161,82 @@ async fn a_bad_host_status_is_refused_whole() {
             &["last_update"],
             json!({"state": "confirmed", "version": "2026.2.0"}),
         ),
-        // Not the shape at all.
+        // A state, a slot or a shape this controller does not know (a newer agent's).
         with(
             &["last_update"],
-            json!({"state": "succeeded", "version": "2026.2.0"}),
+            json!({"state": "staged", "version": "2026.2.0"}),
         ),
+        with(&["slots", "b"], json!({"contents": "partial"})),
         with(&["slots", "booted"], json!("c")),
+        json!("2026.1.0"),
+        json!(42),
+        json!([failed()]),
+    ];
+    let mut watch = e
+        .store
+        .watch(torngat_store::Prefix::new("platform", ["nodes"]).unwrap());
+    for host in &bad {
+        let body = json!({"agent_version": "2026.1.1", "host": host});
+        register_raw(&cfg, &serde_json::to_vec(&body).unwrap())
+            .await
+            .unwrap_or_else(|s| panic!("{host}: {s}"));
+        let (node, _) = stored(&e, "n1").await;
+        assert_eq!(
+            node.status.agent_version.as_deref(),
+            Some("2026.1.1"),
+            "{host}"
+        );
+        assert_eq!(node.status.host, not_accepted, "{host}");
+        // The API shows it as stored.
+        assert_eq!(
+            api_node(&e, "n1").await["status"]["host"],
+            json!({"last_update": {"state": "unknown", "reason": "not_accepted"}}),
+            "{host}"
+        );
+    }
+    // One write per `Register`, no more.
+    let mut writes = 0;
+    while let Ok(Ok(ev)) =
+        tokio::time::timeout(std::time::Duration::from_millis(500), watch.next()).await
+    {
+        writes += usize::from(ev.key == key);
+    }
+    assert_eq!(writes, bad.len());
+
+    // A valid host status is stored as before, and replaces the unknown one.
+    register(&cfg, failed()).await.unwrap();
+    assert_eq!(api_node(&e, "n1").await["status"]["host"], failed());
+    e.store.shutdown().await.unwrap();
+}
+
+/// Every other field is checked as before: a bad one refuses the whole report, whatever the host
+/// status, and nothing is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_bad_field_still_refuses_the_whole_report() {
+    let e = env(Vec::new(), false).await;
+    let cfg = node_cfg(&e, "n1", "active").await;
+    register(&cfg, failed()).await.unwrap();
+    let (before, rev) = stored(&e, "n1").await;
+    for body in [
+        json!({"agent_version": "v\n", "host": failed()}).to_string(),
+        json!({"agent_version": 5, "host": failed()}).to_string(),
+        json!({"held_certificate_expire_time": "yesterday", "host": failed()}).to_string(),
+        json!({"inventory": {"cpu_model": "x\u{1b}[31m"}, "host": failed()}).to_string(),
+        json!({"phase": "flying", "host": failed()}).to_string(),
+        // A field twice: refused as before (a JSON value would keep the last one).
+        format!(
+            r#"{{"agent_version": "a", "agent_version": "b", "host": {}}}"#,
+            failed()
+        ),
+        "not json".into(),
     ] {
-        let s = register(&cfg, bad.clone()).await.unwrap_err();
-        assert_eq!(s.code(), tonic::Code::InvalidArgument, "{bad}: {s}");
-        // Nothing was written: not the host status, not the rest.
+        let Err(s) = register_raw(&cfg, body.as_bytes()).await else {
+            panic!("accepted: {body}");
+        };
+        assert_eq!(s.code(), tonic::Code::InvalidArgument, "{body}: {s}");
         let (after, after_rev) = stored(&e, "n1").await;
-        assert_eq!(after_rev, rev, "{bad}");
-        assert_eq!(after.status, before.status, "{bad}");
+        assert_eq!(after_rev, rev, "{body}");
+        assert_eq!(after.status, before.status, "{body}");
     }
     e.store.shutdown().await.unwrap();
 }
@@ -288,6 +365,37 @@ async fn a_reconnect_sends_the_host_status_once() {
     );
     e.store.shutdown().await.unwrap();
 }
+/// The agent's very first session waits at most `FIRST_HOST_WAIT` (5 s) for the host status:
+/// with an image program slower than that, it registers without it, and the refresh sends it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_first_host_status_does_not_delay_the_first_register() {
+    let e = env(Vec::new(), false).await;
+    let cfg = node_cfg(&e, "n1", "active").await;
+    let tree = host_tree("2026.1.1");
+    let program = |name: &str, text: &str| {
+        let p = tree.path().join("usr/lib/torngat").join(name);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, text).unwrap();
+        std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    };
+    // Slower than the first wait, within the programs' own timeout (10 s): not a trial.
+    program("trial-boot", "#!/bin/sh\nsleep 7\nexit 1\n");
+    program("loader-var", "#!/bin/sh\nexit 1\n");
+    let kept = Kept::with_host_root(tree.path().to_path_buf());
+    let started = std::time::Instant::now();
+    let writes = writes_in_one_session(&e, &cfg, &kept).await;
+    assert!(writes.len() >= 2, "{writes:?}");
+    assert_eq!(writes[0].status.host, None, "registered without it");
+    let last = writes.last().unwrap().status.host.as_ref();
+    assert_eq!(
+        last.and_then(|h| h.platform_version.as_deref()),
+        Some("2026.1.1")
+    );
+    assert_eq!(last.map(|h| &h.last_update), Some(&HostUpdate::None));
+    assert!(started.elapsed() >= std::time::Duration::from_secs(7));
+    e.store.shutdown().await.unwrap();
+}
+
 /// Longest `decides-nothing` region, in lines between its markers: a marker cannot be moved to
 /// exempt more than a small check.
 const MAX_REGION_LINES: usize = 20;
@@ -338,9 +446,10 @@ fn destructures_host(code: &str) -> bool {
 /// host status (`HostStatus`, `HostUpdate`, `HostSlots`, `SlotContents`, `SlotName`, the field
 /// `.host`, `"host"`, `/status/host`, `last_update`, `os_version`, `platform_version`, `"slots"`,
 /// `/slots`, or `host` inside a `NodeStatus { … }`) except inside `decides-nothing` regions, which
-/// are exactly three, each at most [`MAX_REGION_LINES`] lines: the shared check
-/// (`crates/hostupdate/src/status.rs`), the controller's `host_versions` and its call in the
-/// `Register` handler (`crates/controller/src/service.rs`). A new use fails here; it needs a
+/// are exactly six, each at most [`MAX_REGION_LINES`] lines: the shared check
+/// (`crates/hostupdate/src/status.rs`) and, in `crates/controller/src/service.rs`,
+/// `host_versions`, `accept_host`, the `host` field of `Report` and its line in `Report::split`,
+/// and their use in the `Register` handler. A new use fails here; it needs a
 /// reason, and a change to the "node host status" entry of `docs/SECURITY-NOTES.md`.
 #[test]
 fn nothing_decides_from_host_status() {
@@ -427,7 +536,8 @@ fn nothing_decides_from_host_status() {
     let service = workspace.join("crates/controller/src/service.rs");
     let shared = workspace.join("crates/hostupdate/src/status.rs");
     regions.sort();
-    let mut want = vec![shared, service.clone(), service];
+    let mut want = vec![shared];
+    want.extend(std::iter::repeat_n(service, 5));
     want.sort();
     assert_eq!(regions, want, "the exempt regions");
 }

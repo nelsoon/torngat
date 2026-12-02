@@ -23,6 +23,17 @@ pub enum StatusFault {
     FailedNotNewer,
 }
 
+impl StatusFault {
+    /// The rule that refused it, as a fixed word for logs (never the value).
+    pub fn class(&self) -> &'static str {
+        match self {
+            Self::Form(_) => "form",
+            Self::NotARelease => "not_a_release",
+            Self::FailedNotNewer => "failed_not_newer",
+        }
+    }
+}
+
 /// Checks a node's host status, as the agent sends it and the controller stores it. Only what
 /// passes is stored, to be shown: nothing is decided from it. (The only code outside the agent,
 /// the CLI and `api/` that reads these fields: `crates/controller/tests/host_status.rs` holds it to

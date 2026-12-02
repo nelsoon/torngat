@@ -328,6 +328,16 @@ fn reason_text(s: &str) -> bool {
 }
 
 impl HostStatus {
+    /// Nothing but an `unknown` last update, for `reason`.
+    pub fn unknown(reason: &str) -> Self {
+        Self {
+            last_update: HostUpdate::Unknown {
+                reason: reason.into(),
+            },
+            ..Default::default()
+        }
+    }
+
     /// Every version this status names, for a caller that parses them.
     pub fn versions(&self) -> impl Iterator<Item = &str> {
         let slots = self.slots.as_ref();
