@@ -156,11 +156,13 @@ is down; only changes (new instances, keys, disks) wait for it.
   store. A node whose call meets the stopping store is told to try again (`UNAVAILABLE`); `torngatd` logs no error of
   its own for it, but the Raft library may log a few error lines about calls that reached its stopped core: during a
   stop, those are expected. The stop takes a few seconds and at most a minute; a second Ctrl-C or SIGTERM ends it at
-  once (the store is made to survive that, as it survives a power loss). Instances keep running, and their volumes
+  once, with exit status 0 (the store is made to survive that, as it survives a power loss); a stop that runs past
+  the minute ends with status 1. If the daemon is hung so badly that it cannot handle the stop request,
+  `systemctl stop` waits for the unit's stop timeout (two minutes) before the kernel ends it. Instances keep running, and their volumes
   stay open: they run in units of their own. A storage or network tool the node was running when it stopped gets the
   same treatment from systemd as before: a request to stop, and two minutes before it is killed.
-- If a node's join is interrupted by a controller stop after its join token was used, `torngatd join` says the join
-  was interrupted: make a new join token and join again (the old one is used up).
+- If a node's join is interrupted by a controller stop after its join token was used, `torngatd join` says so: the
+  node may not be enrolled. Run `torngatd join` again on it; if the token is refused, make a new join token.
 - A node cut off from the controller is usually back within two minutes of the network coming back: its connection
   survives a cut of up to about a quarter of an hour and recovers on its own. If the connection was lost meanwhile (a
   longer cut, or the controller restarted), the node's next attempt comes within 20 seconds of the network coming back.

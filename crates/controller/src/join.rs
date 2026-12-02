@@ -271,8 +271,8 @@ impl JoinService {
                 }
                 Err(Status::already_exists("node name is already in use"))
             }
-            // The token is spent and nothing enrolled (the controller stopped, or the store failed,
-            // in between): a retry with it is refused, so say what to do instead.
+            // The token is spent and the enrolment may not be recorded (the controller stopped, or
+            // the store failed, in between; the write may still have been committed): say what to do.
             Err(e) => Err(interrupted(token_id, node, &e)),
         }
     }
@@ -284,15 +284,17 @@ impl JoinService {
     }
 }
 
-/// A join whose token was spent but whose node was not enrolled: logged with the token's id
+/// A join interrupted after its token was spent: the node may or may not be enrolled (the write
+/// may have been committed although the store answered an error). Logged with the token's id
 /// (never the token), and answered with what the operator must do. Not a code that looks worth
-/// retrying: the same token is refused from now on.
+/// retrying by itself: joining again resumes the join if the identity was recorded, and a token
+/// that is refused then needs a new one.
 fn interrupted(token_id: &str, node: &Name, e: &EnrollError) -> Status {
     tracing::warn!(error = %e, token = %token_id, %node,
-        "join interrupted after its token was used: the node is not enrolled and needs a new token");
+        "join interrupted after its token was used: the node may not be enrolled");
     Status::failed_precondition(
-        "join interrupted after the join token was used: the node is not enrolled; make a new join \
-         token and join again",
+        "join interrupted after the join token was used; the node may not be enrolled: run \
+         `torngatd join` again on it, and if the token is refused, make a new join token",
     )
 }
 
@@ -597,11 +599,11 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
 
-    /// A join whose token was spent without enrolling its node (the controller stopped between
-    /// the two writes) is answered with what to do: not a code that looks retryable, and the
-    /// message says a new token is needed.
+    /// A join interrupted after its token was spent (the controller stopped between the two
+    /// writes) is answered with what to do: run `torngatd join` again, and make a new token if it
+    /// is refused. It does not claim the node is not enrolled, and never holds the token.
     #[test]
-    fn an_interrupted_join_asks_for_a_new_token() {
+    fn an_interrupted_join_says_to_join_again_and_maybe_make_a_new_token() {
         let node = Name::new("n1").unwrap();
         for e in [
             EnrollError::Store(StoreError::Closed),
@@ -610,11 +612,13 @@ mod tests {
             let s = interrupted("tok-1", &node, &e);
             assert_eq!(s.code(), tonic::Code::FailedPrecondition, "{e}");
             assert!(
-                s.message().contains("make a new join token"),
+                s.message().contains("run `torngatd join` again")
+                    && s.message().contains("make a new join token"),
                 "{}",
                 s.message()
             );
-            assert!(!s.message().contains("retry"), "{}", s.message());
+            assert!(!s.message().contains("is not enrolled"), "{}", s.message());
+            assert!(!s.message().contains("tok-1"), "{}", s.message());
         }
     }
 

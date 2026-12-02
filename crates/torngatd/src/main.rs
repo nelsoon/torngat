@@ -1040,7 +1040,8 @@ async fn run(
         Stopped::Done(Err(e)) => Err(e.into()),
         Stopped::Signalled => {
             tracing::warn!("second stop signal: ending at once, before the store has stopped");
-            Err("stopped by a second signal".into())
+            // The operator asked for the stop: not a failure for `Restart=on-failure`.
+            Ok(())
         }
         Stopped::TimedOut => {
             tracing::warn!(limit = ?STOP_LIMIT, "the stop took too long: ending at once");
@@ -1282,7 +1283,7 @@ mod tests {
 
     /// The stop sequence ends with its own result, unless a second stop signal or the limit
     /// comes first, also when the sequence hangs.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_second_signal_or_the_limit_ends_a_hanging_stop() {
         let limit = Duration::from_millis(400);
         let never = std::future::pending::<()>;
@@ -1292,15 +1293,15 @@ mod tests {
         );
         // A stop that hangs: the second signal ends it, before the limit...
         let signal = tokio::time::sleep(Duration::from_millis(50));
-        let start = std::time::Instant::now();
+        let start = tokio::time::Instant::now();
         let r = race_stop(never(), signal, limit).await;
         assert_eq!(r, Stopped::<()>::Signalled);
-        assert!(start.elapsed() < limit, "{:?}", start.elapsed());
+        assert_eq!(start.elapsed(), Duration::from_millis(50));
         // ...or, without one, the limit.
-        let start = std::time::Instant::now();
+        let start = tokio::time::Instant::now();
         let r = race_stop(never(), never(), limit).await;
         assert_eq!(r, Stopped::<()>::TimedOut);
-        assert!(start.elapsed() >= limit, "{:?}", start.elapsed());
+        assert_eq!(start.elapsed(), limit);
     }
 
     #[test]
