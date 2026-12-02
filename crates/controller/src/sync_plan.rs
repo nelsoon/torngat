@@ -379,8 +379,7 @@ pub fn plan<J: AsRef<[u8]>>(
         if !declared.kinds.contains(&key.0) {
             plan.undeclared += 1;
         } else if let Some(why) = shape_error(key.0, &key.1, r.revision)
-            .or((r.reason == Reason::Unspecified || r.revision == u64::MAX)
-                .then_some(Undeliverable::UnspecifiedReason))
+            .or((r.reason == Reason::Unspecified).then_some(Undeliverable::UnspecifiedReason))
         {
             plan.faults.push(undeliverable(key, why));
         } else {
@@ -393,8 +392,8 @@ pub fn plan<J: AsRef<[u8]>>(
             && !records_ok.contains_key(key)
     };
     for (key, h) in &held {
-        // Refused objects and records are left alone.
-        if d.refused.contains(key) || refused_record(key) {
+        // Refused objects are left alone.
+        if d.refused.contains(key) {
             continue;
         }
         if let Some(w) = d.wanted.get(key) {
@@ -410,6 +409,8 @@ pub fn plan<J: AsRef<[u8]>>(
                 // every object the node lists is sent again.
                 plan.messages.push(put_msg(key, w));
             }
+        } else if refused_record(key) {
+            // A record the node would refuse is left alone (its fault is already reported).
         } else if let Some(r) = records_ok.get(key) {
             // The node refuses a stale `Remove` unless it is already removing the object.
             if !rebase && !h.removing && r.revision < h.revision {
@@ -589,11 +590,17 @@ pub struct Outgoing {
     stalled_at: Option<(u64, u32)>,
 }
 
+/// What the largest legitimate change costs in the queue (see `Change::size`): the fixed cost,
+/// the longest id and the largest object.
+pub const MIN_PENDING_BYTES: usize = 64 + MAX_ID_BYTES + MAX_OBJECT_BYTES;
+
 impl Outgoing {
     /// A node with no stream yet. The queue holds at most `max_pending` changes and
     /// `max_pending_bytes` bytes; `stall_limit` is how many consecutive heartbeats may report the
     /// same `seq` of a node that is behind, with nothing queued, before [`Outgoing::check`] says
-    /// [`Verdict::Stalled`] (the caller uses 3).
+    /// [`Verdict::Stalled`] (the caller uses 3). `max_pending_bytes` is raised to
+    /// [`MIN_PENDING_BYTES`], the cost of one largest legitimate change, so that a single change
+    /// never breaks the stream by itself.
     pub fn new(max_pending: usize, max_pending_bytes: usize, stall_limit: u32) -> Self {
         Self {
             stream: 0,
@@ -605,7 +612,7 @@ impl Outgoing {
             pending: VecDeque::new(),
             pending_bytes: 0,
             max_pending,
-            max_pending_bytes,
+            max_pending_bytes: max_pending_bytes.max(MIN_PENDING_BYTES),
             broken: false,
             stall_limit,
             stalled_at: None,

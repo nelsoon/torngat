@@ -535,6 +535,22 @@ fn the_digest_follows_the_messages_sent() {
 }
 
 #[test]
+fn the_byte_bound_is_at_least_one_largest_change() {
+    let mut o = Outgoing::new(8, 10, 3);
+    begin(&mut o, &[1], []).unwrap();
+    o.answer(vec![], 1);
+    let big = Change::Put {
+        kind: Kind::Image,
+        id: "x".repeat(MAX_ID_BYTES),
+        revision: 2,
+        json: vec![0; MAX_OBJECT_BYTES],
+    };
+    assert_eq!(big.size(), MIN_PENDING_BYTES);
+    assert_eq!(o.enqueue(big), Enqueued::Queued);
+    assert!(o.take_next().is_ok());
+}
+
+#[test]
 fn the_queue_is_bounded_and_overflow_clears_it() {
     let mut o = Outgoing::new(2, 1 << 20, 3);
     begin(&mut o, &[1], []).unwrap();
@@ -957,6 +973,37 @@ fn what_the_node_would_refuse_is_not_sent_and_not_in_the_digest() {
 }
 
 #[test]
+fn a_record_at_the_largest_revision_is_out_of_range() {
+    let r = records(&[(Kind::Instance, "max", u64::MAX, Reason::Deleted)]);
+    assert_eq!(
+        faults_of(&WantedSet::new(), &r),
+        vec![(
+            Kind::Instance,
+            "max".into(),
+            Undeliverable::RevisionOutOfRange
+        )]
+    );
+}
+
+#[test]
+fn a_bad_record_does_not_hide_a_wanted_object() {
+    let w = wanted(&[(Kind::Instance, "a", 5)]);
+    let r = records(&[(Kind::Instance, "a", 4, Reason::Unspecified)]);
+    for inv in [vec![held(Kind::Instance, "a", 3)], vec![]] {
+        let p = run(&w, &r, &inv, false);
+        assert_eq!(p.messages, vec![put(Kind::Instance, "a", 5)]);
+        assert_eq!(
+            p.faults,
+            vec![Fault::Undeliverable {
+                kind: Kind::Instance,
+                id: "a".into(),
+                why: Undeliverable::UnspecifiedReason
+            }]
+        );
+    }
+}
+
+#[test]
 fn over_the_count_or_the_total_the_highest_keys_are_refused() {
     let mut w = WantedSet::new();
     for i in 0..MAX_OBJECTS_PER_KIND + 3 {
@@ -1116,26 +1163,28 @@ fn an_overflow_breaks_the_stream_until_the_next_begin() {
 
 #[test]
 fn the_queue_has_a_byte_bound_too() {
-    let mut o = Outgoing::new(100, 1_000, 3);
+    let mut o = Outgoing::new(100, MIN_PENDING_BYTES, 3);
     o.begin(b"e", 1, &WantedSet::new(), &Declared::all_kinds(false))
         .unwrap();
     o.answer(vec![], 1);
+    // Each change is 60% of the bound: one fits, two do not.
+    const SIX_TENTHS: usize = MIN_PENDING_BYTES * 6 / 10;
     let big = |id: &str, n: usize| Change::Put {
         kind: Kind::Pool,
         id: id.into(),
         revision: 2,
         json: vec![0; n],
     };
-    assert_eq!(o.enqueue(big("a", 600)), Enqueued::Queued);
-    assert_eq!(o.enqueue(big("b", 600)), Enqueued::CompareAgain);
+    assert_eq!(o.enqueue(big("a", SIX_TENTHS)), Enqueued::Queued);
+    assert_eq!(o.enqueue(big("b", SIX_TENTHS)), Enqueued::CompareAgain);
     assert!(o.is_broken());
     // Taking messages out frees the bytes.
-    let mut o = Outgoing::new(100, 1_000, 3);
+    let mut o = Outgoing::new(100, MIN_PENDING_BYTES, 3);
     o.begin(b"e", 1, &WantedSet::new(), &Declared::all_kinds(false))
         .unwrap();
     o.answer(vec![], 1);
     for _ in 0..5 {
-        assert_eq!(o.enqueue(big("a", 600)), Enqueued::Queued);
+        assert_eq!(o.enqueue(big("a", SIX_TENTHS)), Enqueued::Queued);
         assert!(o.take_next().unwrap().is_some());
     }
 }
