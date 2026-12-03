@@ -5,7 +5,7 @@ Does a sealed node still boot by itself afterwards?
 | Change | Boots by itself |
 |---|---|
 | Platform extension (`torngat-install-extension FILE`), no reboot needed | yes |
-| New kernel, initrd, command line or boot loader signed with the same keys | yes (but there is no tool to update the image in place yet: writing a new image to the disk **erases the node**) |
+| New kernel, initrd, command line or boot loader signed with the same keys | yes, when the new image is signed with the same Secure Boot key and PCR policy key and written with [`torngatd host-update stage`](#updating-a-nodes-operating-system) (writing a whole new image to the disk instead **erases the node**) |
 | Firmware update | usually |
 | Instances, networks, disks other than the system disk | yes |
 | Revocation list (`dbx`) or other Secure Boot key update, from the firmware or a tool | **no** |
@@ -51,6 +51,20 @@ Going back to the previous version: an older controller does not know the field 
 the next time that node registers, so a target set under this version is lost and must be set again after the
 return. Nothing acts on the target in this version, so there is nothing else to undo.
 
+## Writing a new host image to a node
+
+`torngatd host-update stage <directory>` writes a signed host image to the copy of the operating system the node did not
+start from, and makes it the next start, once; `torngatd host-update status` and `cancel` show and undo it. It writes
+only the version an administrator set as the node's target. `torngat node list` shows a new `HOST UPDATE` state,
+`staged <version>`, and a new reason for `FAILED`, `write_interrupted`. See
+[Updating a node's operating system](#updating-a-nodes-operating-system). A controller must be updated before its
+nodes are: an older controller does not know `staged` and shows such a node's host status as `unknown: not_accepted`.
+The image build now includes `sfdisk` (package `fdisk`); a node installed from an earlier image does not have it, and
+`stage` fails there (the command says what is missing) until it runs an image built with it.
+
+Going back to the previous version: the command is gone, a staged version stays in its copy (and is tried at the next
+start), and the record `/var/lib/torngat/host-update.json` is ignored.
+
 ## Two copies of the operating system
 
 The system disk holds two copies of the operating system: the one that runs, and room for another
@@ -65,11 +79,65 @@ its kernel hangs.
 
 To see whether a new version was kept, look at the node's last host update ([below](#a-nodes-host-image-and-last-update)):
 after a fallback, `torngat node list` shows `FAILED <version>` in its `HOST UPDATE` column, and the node reports the
-previous version as its `OS`. Today, a new version can only be installed by
-writing a new image to the disk, which erases the node (see the table above).
+previous version as its `OS`. A new version is written to the other copy without erasing the node: see
+[Updating a node's operating system](#updating-a-nodes-operating-system).
 
 A node installed from an image of an earlier version has one copy only. Reinstall it once, which
 erases it: back up first, and on a controller see [backups](backup.md).
+
+## Updating a node's operating system
+
+A node is updated one at a time, with these steps. You need the files of one version as the image build writes them
+(the boot image `torngat_<version>.efi` and the three partition files `torngat_<version>.usr-x86-64.<uuid>.raw`,
+`...usr-x86-64-verity.<uuid>.raw` and `...usr-x86-64-verity-sig.<uuid>.raw`), signed with the same keys as the image the
+node runs: the same Secure Boot key and the same PCR policy key. An image signed with another PCR policy key is
+refused, because the TPM would not unlock the node's disk for it.
+
+1. Set the version the node is to get, with the CLI (see [Target host version](nodes.md#target-host-version)):
+   `torngat node set-host-version n2 2026.2.0`.
+2. Copy the files of that version into one directory on the node, for instance `/root/update`.
+3. On the node, as root: `torngatd host-update stage /root/update`.
+4. When it says the version is staged, restart the node when you choose: `systemctl reboot`. The command never restarts
+   the node.
+
+`torngatd host-update stage` refuses, and writes nothing, when:
+
+- it cannot ask the controller what this node's target is (the controller does not answer, is too old to know targets,
+  or the node is not in service), or no target is set;
+- the version the files are signed for is not exactly the target. Only the version an administrator set is ever written;
+  the version is asked again just before the new version is made the next boot, and if it changed meanwhile the write is
+  abandoned;
+- the files are not signed by the image key of the node's own image, are not all of one version, or do not pass the
+  other checks (for instance the PCR policy key above);
+- the version is older than the one the node runs. If it is the version the node runs, the command says so and does
+  nothing (and succeeds);
+- the other copy holds something that is not an image written by this command (see below).
+
+It writes to the copy the node did not start from, never to the one that runs. That copy may be empty, hold the previous
+version, or hold a newer version that was staged or failed: **all of these are overwritten**. After an update there is
+no copy of the version before the one that runs, to go back to by hand; the automatic fallback of a failed new version
+goes back to the version that was running, which is never touched. Writing takes a few minutes: the command prints
+nothing until it ends, then `Staged <version>`. If it is interrupted (a power cut, `Ctrl-C`, an error), run it again
+with the same files: the node keeps running as before, no boot entry points at a copy that was not completely
+written, and `torngat node list` shows `FAILED <version>` (reason `write_interrupted`) until it is staged again.
+
+What `HOST UPDATE` shows through an update (`torngatd host-update status`, run as root on the node, shows the same):
+
+| Shows | Meaning |
+|---|---|
+| `staged <version>` | written and checked, waiting: the next start tries it once. It shows until the node starts again: after that start it is `trial`, `confirmed` or `FAILED` |
+| `trial <version>` | the node runs it for the first time and has not kept it yet |
+| `confirmed <version>` | it came up healthy and was kept |
+| `FAILED <version>` | it was not kept. Reason `not_marked_good`: it was tried and did not come up healthy, and the node runs the previous version again. Reason `write_interrupted`: writing it did not finish, so it was never tried |
+
+To undo a staged version before restarting, run `torngatd host-update cancel` on the node. It removes the boot entry and
+empties that copy, and refuses in any other state (a version that was already tried, or one whose write did not
+finish: stage it again). Cancelling does not change the node's target: clear it with `torngat node set-host-version n2
+none` if the version is no longer wanted.
+
+The command needs `sfdisk` (package `fdisk`) and `veritysetup`, which the host image has. It logs, with the node's
+name, each version it staged or refused (never the contents of the files). A node runs on the old version until it is
+restarted: instances keep running while the files are written.
 
 ## Which version runs
 
@@ -116,17 +184,19 @@ n4    active  compute  2026.1.1       2026.1.0  -         2026.1.1  none        
 
 - `OS`: the version of the operating system image the node reports running.
 - `TARGET`: the version an administrator set for the node with `torngat node set-host-version` (`-`: none). It is what
-  will be installed, not what the node runs: **in this version it has no effect beyond being shown**, and the command
-  that writes a new image to a node, which will take only this version, comes next. See
-  [Target host version](nodes.md#target-host-version).
+  will be installed, not what the node runs: `torngatd host-update stage` on the node writes only this exact version.
+  See [Target host version](nodes.md#target-host-version) and
+  [Updating a node's operating system](#updating-a-nodes-operating-system).
 - `PLATFORM`: the version of the platform extension merged on it (`-` while none is merged).
 - `HOST UPDATE`:
   - `-`: the node reports no host status: it is not on the host image (a development machine), or has not said yet.
   - `none`: nothing to say: no other version on the disk, or nothing that tells how the last one went.
+  - `staged <version>`: a new version is written to the other copy and waits for the next start, which tries it once
+    ([Updating a node's operating system](#updating-a-nodes-operating-system)).
   - `trial <version>`: a new version runs for the first time and is not kept yet.
   - `confirmed <version>`: the node reports that this version passed its boot check and was kept.
   - `FAILED <version>`: the node runs an older version while this newer one is on its other copy: it was tried and
-    not kept (or the older one was started by hand, see below).
+    not kept (or the older one was started by hand, see below), or writing it did not finish (`write_interrupted`).
   - `unknown: <reason>`: the node could not tell. `boot_unreadable`: it could not read how this start went (the boot
     loader's variables) for five minutes, or since it started; `slots_inconsistent`: what the two copies on its disk say does
     not match the version it runs, so they are left out; `update_inconsistent`: its last update did not match the
@@ -136,9 +206,11 @@ n4    active  compute  2026.1.1       2026.1.0  -         2026.1.1  none        
     (`journalctl -u torngatd` says which, once). A reason this version of `torngat` does not know is shown as
     `unknown: other`; `torngat node get NAME` shows it as the node sent it.
 
-`FAILED` is not a record kept by the node: it is inferred from what the two copies hold, a newer version on the other
-copy while the node runs the older one, outside a first start. It is also shown when someone starts the older version
-by hand from the boot menu after the newer one was kept.
+`FAILED` with `not_marked_good` is not a record kept by the node: it is inferred from what the two copies hold, a newer
+version on the other copy that was started and is not the one that runs, outside a first start. It is also shown when
+someone starts the older version by hand from the boot menu after the newer one was kept. `staged` and `write_interrupted`
+come from a small record that `torngatd host-update stage` writes on the node before it touches the other copy and
+deletes once the version is confirmed (or cancelled).
 
 `torngat node get NAME` shows the details in `status.host`:
 
@@ -158,11 +230,11 @@ by hand from the boot menu after the newer one was kept.
 - `slots`: the two copies of the operating system on the system disk (`a` and `b`), which one the node started from
   (`booted`), and what each holds: `empty`, an `image` of a version, or `unknown` (labels that are not one image's,
   such as a copy being written).
-- `last_update.state`: `none`, `trial`, `confirmed`, `failed` or `unknown`. `failed` and `unknown` have a `reason`.
-  A failed one's is today always `not_marked_good`: the new version did not pass its first start (the disk not
+- `last_update.state`: `none`, `staged`, `trial`, `confirmed`, `failed` or `unknown`. `failed` and `unknown` have a
+  `reason`. A failed one's is `not_marked_good`: the new version did not pass its first start (the disk not
   unlocked by the TPM, the platform or `torngatd` not running, too slow), whatever the cause. The node's journal of
   that start says which (`journalctl -b -1 -u torngat-boot-check` on the node, when the journal of the previous start
-  was kept).
+  was kept). Or it is `write_interrupted`: writing the version to the other copy did not finish.
 - A node shows `confirmed` again after later restarts as long as the other copy holds an older version. It shows
   `none` when the other copy is empty, and also when the new version was started again by hand from the boot menu
   after its try was used (it was never kept).

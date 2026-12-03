@@ -93,10 +93,10 @@ instances again after the command.
 
 ## Target host version
 
-An administrator can record, for each node, the version of the host operating system image it is meant to run. **In this
-version that is all it does: the target is stored and shown, and nothing installs it, reboots a node or compares it with
-what the node runs.** The command that writes a new image to a node, which will accept only the version recorded here,
-comes next; until it exists, setting a target changes nothing on the node.
+An administrator can record, for each node, the version of the host operating system image it is meant to run. The
+target is stored and shown, and the node reads it when you run `torngatd host-update stage` on it: that command writes
+only exactly this version (see [Updating a node's operating system](changes.md#updating-a-nodes-operating-system)).
+Setting a target does not install anything, restart a node, or compare it with what the node runs.
 
 ```sh
 torngat node set-host-version n2 2026.2.0   # a release version, year.release.revision

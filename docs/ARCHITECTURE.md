@@ -115,10 +115,15 @@ of the model from day one.
   the previous version instead (`image/README.md`, "Trial boots and fallback"). Before an update
   writes anything, `crates/hostupdate` checks it against the running image: signatures by the
   image's own certificate, a newer version, the same PCR policy key and command-line rules, and
-  disk layout 1 (not called by anything yet).
+  disk layout 1. `torngatd host-update stage <dir>` (`crates/agent/src/stage`) is what calls it: it asks
+  the controller for the node's target, checks the files, writes the record
+  `/var/lib/torngat/host-update.json`, then the other slot, reads it back (`veritysetup verify`), asks the
+  target again and only then labels the slot and installs the UKI with one try. All disk, boot partition
+  and record operations go through one trait (`stage::Disk`), so the whole sequence is tested on files.
+  It never reboots, and nothing re-seals or touches the TPM.
 - Each node reports in its status (`status.host`) the OS and platform versions it runs, what its
   two `/usr` slots hold and which one it booted from, and its last host update (`trial`,
-  `confirmed`, `failed` after a fallback, or `unknown` when it cannot tell), read from what the
+  `confirmed`, `staged`, `failed` after a fallback or an interrupted write, or `unknown` when it cannot tell), read from what the
   image records (os-release, the partitions under `/dev/mapper/usr`, the boot counter's EFI
   variable). The agent and the controller run the same check on it (`torngat_hostupdate::status`),
   and the controller stores it for operators to see (`torngat node list`); nothing decides from it.
@@ -126,8 +131,9 @@ of the model from day one.
   when it changes.
 - An administrator can set a target host version per node (`spec.host_version`, `torngat node set-host-version`,
   `PATCH /v1/platform/nodes/{node}`). A node reads its own, and only its own, with the control call `GetHostTarget`
-  (authenticated like every control call). Nothing acts on it yet; the update command will install only that exact
-  version (issue 87).
+  (authenticated like every control call). `torngatd host-update stage` installs only that exact version, read
+  again before the boot entry is installed (issue 87); the controller never compares it with what the node
+  reports.
 - Versions are `year.release-of-the-year.revision` (`2026.1.0` is the first), and each release has a
   name. The version is the workspace's in `Cargo.toml`, the name is
   `workspace.metadata.torngat.release-name` there; the CLI, `torngatd`, the API
