@@ -1,6 +1,6 @@
 //! Host image update: the checks an update bundle must pass before anything is written to the
 //! node (issue #87, steps 2 to 5 of "Delivery and verification"). Pure Rust, no I/O: every function
-//! reads only the bytes and values it is given. Nothing calls [`check`] yet. The agent uses
+//! reads only the bytes and values it is given. The agent's stage command calls [`check`]. The agent uses
 //! [`Version`], [`RootHash::from_cmdline`], [`osrel::one_value`] and [`layout::slots`] to say what
 //! a node runs (node status, shown only: nothing is decided from it), and the agent and the
 //! controller both check that status with [`status::check`].
