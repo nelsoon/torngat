@@ -251,3 +251,34 @@ async fn register_cannot_set_change_or_clear_the_target() {
     assert_eq!(target(&cfg).await.as_deref(), Some("2026.2.0"));
     e.store.shutdown().await.unwrap();
 }
+
+/// The stage command's own client of the target, `ControllerTargets`, as it reaches a controller:
+/// the target an administrator set, none, and a controller it cannot reach (a failure, not "an old
+/// controller": that mapping of `UNIMPLEMENTED` is tested with the code, `system::tests`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_stage_commands_client_reads_the_target() {
+    use torngat_agent::stage::TargetSource;
+    use torngat_agent::stage::system::ControllerTargets;
+    let e = env(Vec::new(), false).await;
+    let cfg = node_cfg(&e, "n1", "active").await;
+    let dir = tempfile::tempdir().unwrap();
+    let api = torngat_apiserver::router(state(&e.store, dir.path()));
+    let mut client = ControllerTargets(cfg.clone());
+    let none = client.fetch().await.unwrap();
+    assert_eq!(none.version, None);
+    set_target(&api, "n1", Some("2026.2.0")).await;
+    let set = client.fetch().await.unwrap();
+    assert_eq!(
+        set.version.map(|v| v.to_string()).as_deref(),
+        Some("2026.2.0")
+    );
+    // A controller that does not answer is a failure to learn the target, not an old controller.
+    let mut gone = cfg.clone();
+    gone.controller_url = "https://127.0.0.1:1".into();
+    let r = ControllerTargets(gone).fetch().await;
+    assert!(
+        matches!(r, Err(torngat_agent::stage::TargetError::Failed(_))),
+        "{r:?}"
+    );
+    e.store.shutdown().await.unwrap();
+}

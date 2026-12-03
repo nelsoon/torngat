@@ -102,6 +102,67 @@ async fn a_failed_host_update_is_stored_and_shown() {
     e.store.shutdown().await.unwrap();
 }
 
+fn staged(version: &str) -> Value {
+    host(json!({"state": "staged", "version": version}))
+}
+
+/// A staged update (`torngatd host-update stage` wrote it and the node waits for its restart) is
+/// stored and shown as the node sent it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_staged_host_update_is_stored_and_shown() {
+    let e = env(Vec::new(), false).await;
+    let cfg = node_cfg(&e, "n1", "active").await;
+    register(&cfg, staged("2026.2.0")).await.unwrap();
+    let (node, _) = stored(&e, "n1").await;
+    assert_eq!(
+        node.status.host.unwrap().last_update,
+        HostUpdate::Staged {
+            version: "2026.2.0".into()
+        }
+    );
+    assert_eq!(
+        api_node(&e, "n1").await["status"]["host"],
+        staged("2026.2.0")
+    );
+    // A write that did not finish is the failed state, with its reason.
+    let interrupted =
+        host(json!({"state": "failed", "version": "2026.2.0", "reason": "write_interrupted"}));
+    register(&cfg, interrupted.clone()).await.unwrap();
+    assert_eq!(api_node(&e, "n1").await["status"]["host"], interrupted);
+    e.store.shutdown().await.unwrap();
+}
+
+/// A staged version that is not newer than the one the node runs contradicts itself: it is
+/// stored as `unknown` (`not_accepted`), never as `staged`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_staged_update_not_newer_than_the_running_version_is_not_accepted() {
+    let e = env(Vec::new(), false).await;
+    let cfg = node_cfg(&e, "n1", "active").await;
+    register(&cfg, staged("2026.2.0")).await.unwrap();
+    for version in ["2026.1.0", "2025.9.0"] {
+        // The node runs 2026.1.0: the same version (which the API refuses) and an older one (which
+        // the shared check refuses) are both kept out.
+        register(&cfg, staged(version)).await.unwrap();
+        let (node, _) = stored(&e, "n1").await;
+        assert_eq!(
+            node.status.host,
+            Some(HostStatus::unknown("not_accepted")),
+            "{version}"
+        );
+        assert_eq!(
+            api_node(&e, "n1").await["status"]["host"],
+            json!({"last_update": {"state": "unknown", "reason": "not_accepted"}}),
+            "{version}"
+        );
+        register(&cfg, staged("2026.2.0")).await.unwrap();
+        assert_eq!(
+            api_node(&e, "n1").await["status"]["host"],
+            staged("2026.2.0")
+        );
+    }
+    e.store.shutdown().await.unwrap();
+}
+
 /// `Register` with `body` as the node status, as bytes.
 async fn register_raw(cfg: &AgentConfig, body: &[u8]) -> Result<(), tonic::Status> {
     let mut c = torngat_agent::connect(cfg).await.unwrap();
@@ -164,7 +225,7 @@ async fn a_host_status_that_is_not_accepted_is_stored_as_unknown() {
         // A state, a slot or a shape this controller does not know (a newer agent's).
         with(
             &["last_update"],
-            json!({"state": "staged", "version": "2026.2.0"}),
+            json!({"state": "rebooting", "version": "2026.2.0"}),
         ),
         with(&["slots", "b"], json!({"contents": "partial"})),
         with(&["slots", "booted"], json!("c")),

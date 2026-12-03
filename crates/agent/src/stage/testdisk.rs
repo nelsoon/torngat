@@ -2,7 +2,10 @@
 //! (small files; the table says what layout 1 says), a boot partition directory and the record
 //! live in one directory. Every call is an operation that is counted and logged, and can be made
 //! to fail or to be cut by a power loss: after that every call fails, and what is on the files
-//! stays as it was left (a new `FileDisk` on the directory is the node after the reboot).
+//! stays as it was left (a new `FileDisk` on the directory is the node after the reboot). A cut
+//! during `install_boot_image` leaves a truncated temporary file (never a file ending in `.efi`),
+//! one during `write_record` a truncated temporary file beside the old record (never a
+//! half-written record).
 
 #![allow(clippy::unwrap_used)]
 
@@ -55,9 +58,15 @@ pub struct FileDisk {
     writes: usize,
     tables: usize,
     dead: bool,
+    lock: Option<std::fs::File>,
     /// What the data and hash partitions must hold for [`Disk::verify_usr`] to pass (a stand-in
     /// for `veritysetup`, which needs a real hash tree).
     pub good_usr: Option<(Vec<u8>, Vec<u8>)>,
+    /// The root hash [`Disk::verify_usr`] must be given to pass (what `veritysetup verify` would
+    /// compare the hash tree's root with); `None`: any.
+    pub good_root: Option<RootHash>,
+    /// The root hash of every `verify_usr` call.
+    pub verified: Vec<RootHash>,
     /// Every call, by name, in order.
     pub log: Vec<String>,
 }
@@ -155,7 +164,10 @@ impl FileDisk {
             writes: 0,
             tables: 0,
             dead: false,
+            lock: None,
             good_usr: None,
+            good_root: None,
+            verified: Vec::new(),
             log: Vec::new(),
         }
     }
@@ -208,6 +220,11 @@ impl FileDisk {
 
     pub fn peek_record(&self) -> Option<Vec<u8>> {
         std::fs::read(self.dir.join("record")).ok()
+    }
+
+    /// A temporary file of the record (what a cut during its write leaves) exists.
+    pub fn has_record_temp(&self) -> bool {
+        self.dir.join("record.tmp").exists()
     }
 
     pub fn put_record(&self, bytes: &[u8]) {
@@ -271,6 +288,50 @@ impl FileDisk {
 }
 
 impl Disk for FileDisk {
+    fn lock(&mut self) -> Result<bool, DiskError> {
+        if self.call("lock")? {
+            return Err(self.cut());
+        }
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.dir.join("lock"))
+            .unwrap();
+        match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => {
+                self.lock = Some(file);
+                Ok(true)
+            }
+            Err(rustix::io::Errno::WOULDBLOCK) => Ok(false),
+            Err(e) => Err(DiskError(format!("flock: {e}"))),
+        }
+    }
+
+    fn unlock(&mut self) {
+        self.lock = None;
+    }
+
+    fn preflight(&mut self) -> Result<(), DiskError> {
+        if self.call("preflight")? {
+            return Err(self.cut());
+        }
+        Ok(())
+    }
+
+    fn clean_temps(&mut self) -> Result<(), DiskError> {
+        if self.call("clean_temps")? {
+            return Err(self.cut());
+        }
+        let _ = std::fs::remove_file(self.dir.join("record.tmp"));
+        for name in self.peek_boot_images() {
+            if name.starts_with(TEMP_PREFIX) {
+                std::fs::remove_file(self.dir.join("esp").join(name)).unwrap();
+            }
+        }
+        Ok(())
+    }
+
     fn booted(&mut self) -> Result<Booted, DiskError> {
         if self.call("booted")? {
             return Err(self.cut());
@@ -305,8 +366,8 @@ impl Disk for FileDisk {
     fn write_record(&mut self, bytes: &[u8]) -> Result<(), DiskError> {
         let cut = self.call("write_record")?;
         if cut {
-            // The temporary file, not renamed.
-            std::fs::write(self.dir.join("record.tmp"), bytes).unwrap();
+            // A truncated temporary file, not renamed: the record is the old one, or none.
+            std::fs::write(self.dir.join("record.tmp"), &bytes[..bytes.len() / 2]).unwrap();
             return Err(self.cut());
         }
         std::fs::write(self.dir.join("record"), bytes).unwrap();
@@ -332,8 +393,9 @@ impl Disk for FileDisk {
         let cut = self.call("install_boot_image")?;
         let esp = self.dir.join("esp");
         if cut {
-            // Written beside, not yet renamed.
-            std::fs::write(esp.join(format!("{TEMP_PREFIX}{name}")), bytes).unwrap();
+            // Written beside, truncated, not renamed, and not named like a boot image.
+            let temp = format!("{TEMP_PREFIX}{name}.tmp");
+            std::fs::write(esp.join(temp), &bytes[..bytes.len() / 2]).unwrap();
             return Err(self.cut());
         }
         std::fs::write(esp.join(name), bytes).unwrap();
@@ -402,9 +464,15 @@ impl Disk for FileDisk {
         Ok(bytes == self.peek_partition(part))
     }
 
-    fn verify_usr(&mut self, data: usize, hash: usize, _root: &RootHash) -> Result<(), DiskError> {
+    fn verify_usr(&mut self, data: usize, hash: usize, root: &RootHash) -> Result<(), DiskError> {
         if self.call("verify_usr")? {
             return Err(self.cut());
+        }
+        self.verified.extend([*root]);
+        if self.good_root.is_some_and(|good| good != *root) {
+            return Err(DiskError(
+                "the hash tree's root is not the root hash given".into(),
+            ));
         }
         match &self.good_usr {
             Some((d, h)) if *d != self.peek_partition(data) || *h != self.peek_partition(hash) => {

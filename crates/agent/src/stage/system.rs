@@ -2,6 +2,9 @@
 //! `/efi` (by `torngat-esp-generator`, on first use), the record in `/var/lib/torngat`, and the
 //! controller over the node's own identity.
 //!
+//! Two commands never run at once: a lock file beside the record is held (`flock`, exclusive, not
+//! waiting) while one runs (and released if the process ends, whichever way).
+//!
 //! Tools used, all in the host image: `sfdisk` (package `fdisk`) to read the GPT and to change a
 //! partition's label or UUID (a change to that one entry, written to both copies of the table),
 //! and `veritysetup` (`cryptsetup-bin`) to verify the written `/usr`. A partition is opened with
@@ -18,14 +21,14 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use rustix::fs::{Advice, OFlags};
+use rustix::fs::{Access, Advice, FlockOperation, OFlags};
 use serde::Deserialize;
 use torngat_hostupdate::cert::MAX_CERTIFICATE_SIZE;
 use torngat_hostupdate::uki::MAX_PCRPKEY_SIZE;
-use torngat_hostupdate::{RootHash, osrel};
+use torngat_hostupdate::{BOOTED_PCR_PUBLIC_KEY, RootHash, osrel};
 use uuid::Uuid;
 
-use super::record::{BOOT_IMAGES, RECORD_PATH};
+use super::record::{BOOT_IMAGES, LOCK_PATH, RECORD_PATH};
 use super::{Booted, Disk, DiskError, PartInfo, Source, TEMP_PREFIX, TargetError, TargetSource};
 use crate::AgentConfig;
 use crate::host::Target;
@@ -34,7 +37,6 @@ const SFDISK: &str = "/usr/sbin/sfdisk";
 const VERITYSETUP: &str = "/usr/sbin/veritysetup";
 const OS_RELEASE: &str = "/usr/lib/os-release";
 const CMDLINE: &str = "/proc/cmdline";
-const PCR_KEY: &str = "/run/systemd/tpm2-pcr-public-key.pem";
 const CERTIFICATE: &str = "/usr/lib/verity.d/torngat.crt";
 /// Bytes copied at a time.
 const CHUNK: usize = 1 << 20;
@@ -78,7 +80,8 @@ fn sync_dir(dir: &Path) -> Result<(), DiskError> {
         .map_err(|e| DiskError::io(dir.display(), &e))
 }
 
-/// `dir/name` with `bytes`: written to `dir/tmp`, synced, renamed, the directory synced.
+/// `dir/name` with `bytes`: written to `dir/tmp`, synced, renamed, the directory synced. The
+/// temporary file is removed again when the write fails.
 fn replace_file(dir: &Path, tmp: &str, name: &str, bytes: &[u8]) -> Result<(), DiskError> {
     let write = || -> std::io::Result<()> {
         let mut f = OpenOptions::new()
@@ -91,7 +94,10 @@ fn replace_file(dir: &Path, tmp: &str, name: &str, bytes: &[u8]) -> Result<(), D
         f.sync_all()?;
         std::fs::rename(dir.join(tmp), dir.join(name))
     };
-    write().map_err(|e| DiskError::io(name, &e))?;
+    if let Err(e) = write() {
+        let _ = std::fs::remove_file(dir.join(tmp));
+        return Err(DiskError::io(name, &e));
+    }
     sync_dir(dir)
 }
 
@@ -143,6 +149,8 @@ pub struct SystemDisk {
     device: PathBuf,
     /// The device of each partition of the table, as of the last read.
     nodes: Vec<PathBuf>,
+    /// The lock of the host-update commands, held until `unlock` or until this is dropped.
+    lock: Option<File>,
 }
 
 impl SystemDisk {
@@ -153,6 +161,7 @@ impl SystemDisk {
         Ok(Self {
             device: Path::new("/dev").join(name),
             nodes: Vec::new(),
+            lock: None,
         })
     }
 
@@ -162,6 +171,15 @@ impl SystemDisk {
 
     fn record_path() -> PathBuf {
         Path::new("/").join(RECORD_PATH)
+    }
+
+    /// The record's directory and file name.
+    fn record_parts() -> Result<(PathBuf, String), DiskError> {
+        let path = Self::record_path();
+        match (path.parent(), path.file_name().and_then(|n| n.to_str())) {
+            (Some(dir), Some(name)) => Ok((dir.to_owned(), name.to_owned())),
+            _ => Err(DiskError("the record's path".into())),
+        }
     }
 
     /// The device node of partition `part` of the table, as of the last [`Disk::partitions`]; never
@@ -194,6 +212,14 @@ impl SystemDisk {
     }
 }
 
+/// The number a device node name ends in (`/dev/sda2`: 2, `/dev/nvme0n1p11`: 11).
+fn trailing_number(node: &str) -> Option<usize> {
+    let start = node
+        .rfind(|c: char| !c.is_ascii_digit())
+        .map_or(0, |i| i + 1);
+    node[start..].parse().ok()
+}
+
 /// The names of the partitions (`sda2`) the dm-verity device `usr` is built on.
 fn usr_partitions() -> Result<Vec<String>, DiskError> {
     let err = |e: std::io::Error| DiskError::io("/sys/block", &e);
@@ -217,6 +243,52 @@ fn usr_partitions() -> Result<Vec<String>, DiskError> {
 }
 
 impl Disk for SystemDisk {
+    fn lock(&mut self) -> Result<bool, DiskError> {
+        let path = Path::new("/").join(LOCK_PATH);
+        let file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|e| DiskError::io(path.display(), &e))?;
+        match rustix::fs::flock(&file, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => {
+                self.lock = Some(file);
+                Ok(true)
+            }
+            Err(rustix::io::Errno::WOULDBLOCK) => Ok(false),
+            Err(e) => Err(DiskError(format!("{}: {e}", path.display()))),
+        }
+    }
+
+    fn unlock(&mut self) {
+        self.lock = None;
+    }
+
+    fn preflight(&mut self) -> Result<(), DiskError> {
+        for part in 1..=6 {
+            self.node(part)?;
+        }
+        let (record_dir, _) = Self::record_parts()?;
+        for dir in [Self::dir(), record_dir] {
+            rustix::fs::access(&dir, Access::WRITE_OK)
+                .map_err(|e| DiskError(format!("{} is not writable: {e}", dir.display())))?;
+        }
+        Ok(())
+    }
+
+    fn clean_temps(&mut self) -> Result<(), DiskError> {
+        let (dir, name) = Self::record_parts()?;
+        remove(&dir, &format!("{TEMP_PREFIX}{name}"))?;
+        for n in self.boot_images()? {
+            if n.starts_with(TEMP_PREFIX) {
+                remove(&Self::dir(), &n)?;
+            }
+        }
+        Ok(())
+    }
+
     fn booted(&mut self) -> Result<Booted, DiskError> {
         let os_release = read_capped(OS_RELEASE, 16 * 1024)?;
         let running_version = osrel::one_value(&os_release, "IMAGE_VERSION")
@@ -228,10 +300,10 @@ impl Disk for SystemDisk {
         Ok(Booted {
             running_version,
             usrhash,
-            pcr_public_key: read_capped(PCR_KEY, MAX_PCRPKEY_SIZE)?,
+            pcr_public_key: read_capped(BOOTED_PCR_PUBLIC_KEY, MAX_PCRPKEY_SIZE)?,
             certificate: read_capped(CERTIFICATE, MAX_CERTIFICATE_SIZE)?,
-            boot_time: crate::host::boot_time(Path::new("/"))
-                .ok_or_else(|| DiskError("cannot read when this boot started".into()))?,
+            boot_id: crate::host::boot_id(Path::new("/"))
+                .ok_or_else(|| DiskError("cannot read this boot's id".into()))?,
         })
     }
 
@@ -250,7 +322,7 @@ impl Disk for SystemDisk {
             // The table's order is the partitions' numbers (layout 1 has no gaps).
             let number = i + 1;
             let node = PathBuf::from(&e.node);
-            if !node.starts_with("/dev") || !e.node.ends_with(&number.to_string()) {
+            if !node.starts_with("/dev") || trailing_number(&e.node) != Some(number) {
                 return Err(DiskError(format!(
                     "partition {number} is not where it is expected"
                 )));
@@ -280,20 +352,13 @@ impl Disk for SystemDisk {
     }
 
     fn write_record(&mut self, bytes: &[u8]) -> Result<(), DiskError> {
-        let path = Self::record_path();
-        let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str()))
-        else {
-            return Err(DiskError("the record's path".into()));
-        };
-        replace_file(dir, &format!("{TEMP_PREFIX}{name}"), name, bytes)
+        let (dir, name) = Self::record_parts()?;
+        replace_file(&dir, &format!("{TEMP_PREFIX}{name}"), &name, bytes)
     }
 
     fn clear_record(&mut self) -> Result<(), DiskError> {
-        let path = Self::record_path();
-        match (path.parent(), path.file_name().and_then(|n| n.to_str())) {
-            (Some(dir), Some(name)) => remove(dir, name),
-            _ => Err(DiskError("the record's path".into())),
-        }
+        let (dir, name) = Self::record_parts()?;
+        remove(&dir, &name)
     }
 
     fn boot_images(&mut self) -> Result<Vec<String>, DiskError> {
@@ -311,7 +376,13 @@ impl Disk for SystemDisk {
 
     fn install_boot_image(&mut self, name: &str, bytes: &[u8]) -> Result<(), DiskError> {
         plain_name(name)?;
-        replace_file(&Self::dir(), &format!("{TEMP_PREFIX}{name}"), name, bytes)
+        // Not ending in `.efi`: a half-written file is never a boot entry.
+        replace_file(
+            &Self::dir(),
+            &format!("{TEMP_PREFIX}{name}.tmp"),
+            name,
+            bytes,
+        )
     }
 
     fn remove_boot_image(&mut self, name: &str) -> Result<(), DiskError> {
@@ -330,11 +401,14 @@ impl Disk for SystemDisk {
     fn write_partition(&mut self, part: usize, src: &mut dyn Source) -> Result<(), DiskError> {
         let node = self.node(part)?;
         let err = |e: std::io::Error| DiskError::io(node.display(), &e);
-        // O_EXCL on a block device: refused when it is mounted or held by another device.
+        // O_EXCL on a block device: refused when it is mounted or held by another device. A flag
+        // that cannot be passed is an error, never a write without it.
+        let excl = i32::try_from(OFlags::EXCL.bits())
+            .map_err(|_| DiskError("cannot open a partition exclusively".into()))?;
         let mut dev = OpenOptions::new()
             .read(true)
             .write(true)
-            .custom_flags(i32::try_from(OFlags::EXCL.bits()).unwrap_or(0))
+            .custom_flags(excl)
             .open(node)
             .map_err(err)?;
         let size = dev.seek(SeekFrom::End(0)).map_err(err)?;
@@ -410,13 +484,69 @@ pub struct ControllerTargets(pub AgentConfig);
 
 impl TargetSource for ControllerTargets {
     async fn fetch(&mut self) -> Result<Target, TargetError> {
-        let failed = |e: crate::AgentError| match e {
-            crate::AgentError::Rpc(s) if s.code() == tonic::Code::Unimplemented => {
-                TargetError::Unimplemented
-            }
-            e => TargetError::Failed(crate::sanitize_to(&e.to_string(), 300)),
+        let mut client = crate::connect(&self.0).await.map_err(target_error)?;
+        crate::host::target(&mut client).await.map_err(target_error)
+    }
+}
+
+/// An answer of the controller that is not a target: `UNIMPLEMENTED` is an old controller, which
+/// does not know host targets; anything else is a failure with a short message.
+fn target_error(e: crate::AgentError) -> TargetError {
+    match e {
+        crate::AgentError::Rpc(s) if s.code() == tonic::Code::Unimplemented => {
+            TargetError::Unimplemented
+        }
+        e => TargetError::Failed(crate::sanitize_to(&e.to_string(), 300)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::panic, clippy::unwrap_used)]
+    use super::{TargetError, replace_file, target_error, trailing_number};
+
+    #[test]
+    fn an_old_controller_is_told_from_a_failure() {
+        let rpc = |s: tonic::Status| target_error(crate::AgentError::Rpc(s));
+        assert_eq!(
+            rpc(tonic::Status::unimplemented("no such method")),
+            TargetError::Unimplemented
+        );
+        for other in [
+            tonic::Status::unavailable("down"),
+            tonic::Status::permission_denied("no"),
+            tonic::Status::invalid_argument("the host target is not a release version"),
+        ] {
+            assert!(matches!(rpc(other), TargetError::Failed(_)));
+        }
+        // What it says is shown without hidden characters.
+        let TargetError::Failed(said) = rpc(tonic::Status::unavailable("a\u{1b}[2Jb")) else {
+            panic!("not a failure");
         };
-        let mut client = crate::connect(&self.0).await.map_err(failed)?;
-        crate::host::target(&mut client).await.map_err(failed)
+        assert!(!said.contains('\u{1b}'), "{said:?}");
+    }
+
+    #[test]
+    fn a_node_is_known_by_its_number_not_by_how_its_name_ends() {
+        assert_eq!(trailing_number("/dev/sda1"), Some(1));
+        assert_eq!(trailing_number("/dev/sda11"), Some(11));
+        assert_eq!(trailing_number("/dev/nvme0n1p2"), Some(2));
+        assert_eq!(trailing_number("/dev/vda"), None);
+        assert_ne!(trailing_number("/dev/sda11"), Some(1));
+    }
+
+    #[test]
+    fn a_failed_write_leaves_no_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        replace_file(dir.path(), ".stage-x.tmp", "x", b"one").unwrap();
+        assert_eq!(std::fs::read(dir.path().join("x")).unwrap(), b"one");
+        assert!(!dir.path().join(".stage-x.tmp").exists());
+        // The rename fails (the name is a directory that holds something): the temporary file is
+        // removed again, and what was there is as it was.
+        std::fs::create_dir(dir.path().join("y")).unwrap();
+        std::fs::write(dir.path().join("y/keep"), b"k").unwrap();
+        assert!(replace_file(dir.path(), ".stage-y.tmp", "y", b"two").is_err());
+        assert!(!dir.path().join(".stage-y.tmp").exists());
+        assert!(dir.path().join("y/keep").exists());
     }
 }

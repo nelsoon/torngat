@@ -4,12 +4,17 @@
 //!
 //! The boot image and the signature partition are read into memory (with their size limits): the
 //! checks run on these bytes and exactly these bytes are installed. The two big partition files
-//! are opened once and read through the open files; what reaches the disk is verified against the
-//! signed root hash afterwards, so a file that changes meanwhile is caught there.
+//! are opened once, without following links, checked on the open file and read through it; they
+//! are read from the operator's directory, not copied, so what reaches the disk is verified against
+//! the signed root hash afterwards (and the hash and signature partitions read back and compared):
+//! a file that changes meanwhile is caught there.
 
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+
+use rustix::fs::OFlags;
 
 use torngat_hostupdate::pe::MAX_UKI_SIZE;
 use torngat_hostupdate::verity::VERITY_SIG_SIZE;
@@ -36,19 +41,28 @@ fn bad(what: impl std::fmt::Display) -> StageError {
     StageError::Bundle(what.to_string())
 }
 
+/// A name from the directory, as it may be shown: the operator's directory can hold any name, and
+/// the message goes to a terminal and a log.
+fn shown(name: &str) -> String {
+    crate::sanitize_to(name, 100)
+}
+
+/// The regular file `name` of `dir`, opened without following a link (and without waiting on a
+/// pipe), and its size from the open file: what is checked is what is read.
 fn open(dir: &Path, name: &str) -> Result<(File, u64), StageError> {
-    let path = dir.join(name);
-    // Not a link, not a directory: the file itself.
-    let meta = std::fs::symlink_metadata(&path).map_err(|e| bad(format!("{name}: {e}")))?;
+    let shown = shown(name);
+    let flags = i32::try_from((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits())
+        .map_err(|_| bad("cannot open a file without following links"))?;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(dir.join(name))
+        .map_err(|e| bad(format!("{shown}: {e}")))?;
+    let meta = file.metadata().map_err(|e| bad(format!("{shown}: {e}")))?;
     if !meta.is_file() {
-        return Err(bad(format!("{name} is not a regular file")));
+        return Err(bad(format!("{shown} is not a regular file")));
     }
-    let file = File::open(&path).map_err(|e| bad(format!("{name}: {e}")))?;
-    let len = file
-        .metadata()
-        .map_err(|e| bad(format!("{name}: {e}")))?
-        .len();
-    Ok((file, len))
+    Ok((file, meta.len()))
 }
 
 fn read_capped(dir: &Path, name: &str, cap: usize) -> Result<Vec<u8>, StageError> {
@@ -56,9 +70,9 @@ fn read_capped(dir: &Path, name: &str, cap: usize) -> Result<Vec<u8>, StageError
     let mut out = Vec::new();
     file.take(cap as u64 + 1)
         .read_to_end(&mut out)
-        .map_err(|e| bad(format!("{name}: {e}")))?;
+        .map_err(|e| bad(format!("{}: {e}", shown(name))))?;
     if out.len() > cap {
-        return Err(bad(format!("{name} is larger than {cap} bytes")));
+        return Err(bad(format!("{} is larger than {cap} bytes", shown(name))));
     }
     Ok(out)
 }
@@ -86,7 +100,8 @@ pub fn load(dir: &Path) -> Result<Files, StageError> {
             let k = kinds
                 .iter()
                 .position(|&k| version::partition_file(&name, k).is_ok());
-            let k = k.ok_or_else(|| bad(format!("{name} is not a file the build writes")))?;
+            let k =
+                k.ok_or_else(|| bad(format!("{} is not a file the build writes", shown(&name))))?;
             &mut parts[k]
         } else {
             continue;

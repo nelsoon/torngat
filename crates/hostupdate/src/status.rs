@@ -45,29 +45,21 @@ impl StatusFault {
 /// that.)
 // decides-nothing: begin
 pub fn check(h: &torngat_api::node::HostStatus) -> Result<(), StatusFault> {
-    use torngat_api::node::HostUpdate;
+    use torngat_api::node::HostUpdate::{Failed, Staged};
     h.validate()?;
     if !h.versions().all(|v| Version::parse(v).is_some()) {
         return Err(StatusFault::NotARelease);
     }
-    // A staged or failed update is newer than the running version, which `Version::parse` has
-    // already shown to be one.
-    if let Some(running) = &h.os_version {
-        match &h.last_update {
-            HostUpdate::Failed { version, .. }
-                if Version::parse(version) <= Version::parse(running) =>
-            {
-                return Err(StatusFault::FailedNotNewer);
-            }
-            HostUpdate::Staged { version }
-                if Version::parse(version) <= Version::parse(running) =>
-            {
-                return Err(StatusFault::StagedNotNewer);
-            }
-            _ => {}
-        }
+    // A staged or failed update is newer than the running version (all parse: checked above).
+    let (update, fault) = match &h.last_update {
+        Failed { version, .. } => (version, StatusFault::FailedNotNewer),
+        Staged { version } => (version, StatusFault::StagedNotNewer),
+        _ => return Ok(()),
+    };
+    match &h.os_version {
+        Some(running) if Version::parse(update) <= Version::parse(running) => Err(fault),
+        _ => Ok(()),
     }
-    Ok(())
 }
 // decides-nothing: end
 

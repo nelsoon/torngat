@@ -263,7 +263,8 @@ enum HostUpdateCmd {
     },
     /// Show the versions this node runs and holds, and how the last update went.
     Status,
-    /// Remove a staged version that was not booted yet: its boot image and its slot's contents.
+    /// Cancel the version of the last stage that this machine has not started since: remove its
+    /// boot image, empty its slot and delete the record. Also cleans a stage that was cut short.
     Cancel,
 }
 
@@ -799,7 +800,7 @@ async fn host_update(cmd: HostUpdateCmd) -> Res<()> {
         }
         HostUpdateCmd::Cancel => {
             let v = stage::cancel(&mut SystemDisk::open()?)?;
-            println!("Cancelled {v}: its boot image is removed and its slot is empty.");
+            println!("Cancelled {v}: its boot image is removed and it will not be tried.");
         }
     }
     Ok(())

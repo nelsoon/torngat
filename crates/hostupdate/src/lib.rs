@@ -43,10 +43,14 @@
 //! # What the caller must do
 //!
 //! - **Inputs from the running, verified image only:** the image certificate from
-//!   `/usr/lib/verity.d/torngat.crt` of the booted `/usr` (not the merged view: an extension could
-//!   add a file there), the PCR policy key from `/run/systemd/tpm2-pcr-public-key.pem` (written by
-//!   the booted UKI's stub), the running version from the booted `/usr/lib/os-release`, the booted
-//!   root hash from `/proc/cmdline` ([`RootHash::from_cmdline`]). Never anything shipped with the
+//!   `/usr/lib/verity.d/torngat.crt`, the running version from `/usr/lib/os-release` (both read from
+//!   the merged `/usr`, the view that holds the extensions), the PCR policy key from
+//!   [`BOOTED_PCR_PUBLIC_KEY`] (written by the booted UKI's stub), the booted root hash from
+//!   `/proc/cmdline` ([`RootHash::from_cmdline`]), and the slot booted from must be labelled with
+//!   the running version (step 5). Reading the certificate and os-release from the merged `/usr`
+//!   is safe only while the image's extension check holds: an extension must be signed by a
+//!   certificate of the image itself, so it cannot add a file of its own there. Root, by hand, can
+//!   bypass that check, but root can write the disk anyway. Never anything shipped with the
 //!   update.
 //! - **The target version comes from authenticated state:** the check has no protection against
 //!   replay of an older, genuinely signed release that is still newer than the running one, and
@@ -56,18 +60,22 @@
 //!   bundle whose [`Verified::version`] is not it is not written.
 //! - **Compressed partition files are not accepted:** the file names must end in `.raw` (an
 //!   `.xz` or `.zst` file is refused as a malformed name). A caller that receives compressed
-//!   files decompresses them into its private directory first, then runs [`check`] on those
-//!   names and the UKI and signature bytes there, and writes exactly those bytes.
+//!   files decompresses them into a directory only it can write first, then runs [`check`] on
+//!   those names and the UKI and signature bytes there, and writes exactly those bytes.
 //! - **The partition files' sizes:** the `usr` and `usr-verity` files are not read here (only
 //!   their names). The caller checks that they have exactly the layout's slot sizes (3 GiB for
 //!   `usr`, 256 MiB for `usr-verity`; the signature partition file is checked here, 16 KiB), and
 //!   takes the three partition UUIDs from [`Verified`], never from a file name.
-//! - **One copy, checked and then written:** copy the bundle into a private directory first and
-//!   pass these bytes and names; write exactly those files, under those names, after [`check`]
-//!   passed, and nothing that was not checked. The GPT description is read right before the
-//!   check, and the write must go to the slot [`Verified::target`] names (sysupdate chooses by
-//!   itself: confirm it chose that one). When [`Verified::replaces`] is a version, the target
-//!   still holds that image: remove that version's boot file before writing the slot.
+//! - **Checked, then written:** pass the bytes and names that are then written, and write
+//!   nothing that was not checked. The stage command reads the boot image and the signature
+//!   partition into memory (the bytes checked are the bytes installed). It does not copy the two
+//!   large partition files: it reads them from the operator's directory, so they could change
+//!   between the check and the write; what reaches the disk is verified after it was written
+//!   (`veritysetup verify` against [`Verified::usrhash`], and the hash and signature partitions
+//!   read back and compared with the files). The GPT description is read right before the check,
+//!   and the write must go to the slot [`Verified::target`] names. When [`Verified::replaces`] is
+//!   a version, the target still holds that image: remove that version's boot file before
+//!   writing the slot.
 //! - **What is not checked here:** the contents of the `usr` and `usr-verity` partition files
 //!   (run `veritysetup verify` on the written slot against [`Verified::usrhash`] before the boot
 //!   entry is written); that the firmware's `db` trusts the signer (§31.1 of the design: check
@@ -108,6 +116,10 @@
 //! | Attributes in a certificate name | [`cert::MAX_NAME_ATTRIBUTES`] 64 | ours have 1 or 2 |
 
 #![forbid(unsafe_code)]
+
+/// Where the booted UKI's stub leaves the PCR policy public key the node booted with, which
+/// [`check`] compares with the bundle's `.pcrpkey` ([`Node::pcr_public_key`]). Read by the caller.
+pub const BOOTED_PCR_PUBLIC_KEY: &str = "/run/systemd/tpm2-pcr-public-key.pem";
 
 // Sizes and offsets read from the input are `u32`, converted with `as usize`.
 #[cfg(not(target_pointer_width = "64"))]

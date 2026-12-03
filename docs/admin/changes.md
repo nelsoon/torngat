@@ -44,12 +44,13 @@ instances on its first node under the previous version.
 A node's spec has a new optional field, `host_version`: the host image version the node is meant to run, set with
 `torngat node set-host-version <node> <version>` (`none` clears it; see [Target host version](nodes.md#target-host-version)). In the API, a `PATCH` of a node that has a
 target and leaves `host_version` out is refused; `"host_version": ""` (with the etag) clears it.
-`torngat node list` has a new column, `TARGET`, beside `OS`. **In this version it has no effect beyond being shown:**
-nothing installs it, and the command that writes a new image to a node and will accept only this version comes next.
+`torngat node list` has a new column, `TARGET`, beside `OS`. **In the version that added it, it had no effect beyond
+being shown.** The command that writes a new image to a node and accepts only this version is described in the next
+section.
 
 Going back to the previous version: an older controller does not know the field and drops it from a node's record
 the next time that node registers, so a target set under this version is lost and must be set again after the
-return. Nothing acts on the target in this version, so there is nothing else to undo. The same happens while a
+return. Nothing acted on the target in that version, so there was nothing else to undo. The same happens while a
 cluster is being updated: until every controller and API server runs this version, an older one can clear a target
 without saying so. Set targets after the update is complete, and check them with `torngat node list`.
 
@@ -97,10 +98,18 @@ refused, because the TPM would not unlock the node's disk for it.
 
 1. Set the version the node is to get, with the CLI (see [Target host version](nodes.md#target-host-version)):
    `torngat node set-host-version n2 2026.2.0`.
-2. Copy the files of that version into one directory on the node, for instance `/root/update`.
+2. Copy the files of that version into one directory on the node, for instance `/root/update`. The files need about
+   3.5 GiB of free space on the node (the data partition file is 3 GiB, the hash file 256 MiB, the boot image about
+   100 MB). The directory must be owned by root and not writable by anyone else (`chmod 700 /root/update`): the
+   command reads the two large files straight from it, not from a copy, so whoever can change them while it runs
+   could feed it other bytes. What it writes is read back and checked against the signed root hash, which catches a
+   changed file, but keep the directory closed anyway.
 3. On the node, as root: `torngatd host-update stage /root/update`.
 4. When it says the version is staged, restart the node when you choose: `systemctl reboot`. The command never restarts
    the node.
+5. After the restart, check with `torngat node list` (from a machine with the CLI): the node's `OS` is the new version
+   and `HOST UPDATE` is `trial <version>`, then `confirmed <version>` once it was kept; `FAILED <version>` means it was
+   tried and not kept, and the node runs the previous version again.
 
 `torngatd host-update stage` refuses, and writes nothing, when:
 
@@ -113,7 +122,11 @@ refused, because the TPM would not unlock the node's disk for it.
   other checks (for instance the PCR policy key above);
 - the version is older than the one the node runs. If it is the version the node runs, the command says so and does
   nothing (and succeeds);
-- the other copy holds something that is not an image written by this command (see below).
+- the other copy holds something that is not an image written by this command (see below);
+- another `torngatd host-update stage` or `cancel` is running on the node ("another host-update command is running"):
+  wait for it to end;
+- the node cannot be written to: a partition of the other copy cannot be found, or the boot partition is read-only.
+  Nothing was changed (the checks run before the first write).
 
 It writes to the copy the node did not start from, never to the one that runs. That copy may be empty, hold the previous
 version, or hold a newer version that was staged or failed: **all of these are overwritten**. After an update there is
@@ -132,10 +145,14 @@ What `HOST UPDATE` shows through an update (`torngatd host-update status`, run a
 | `confirmed <version>` | it came up healthy and was kept |
 | `FAILED <version>` | it was not kept. Reason `not_marked_good`: it was tried and did not come up healthy, and the node runs the previous version again. Reason `write_interrupted`: writing it did not finish, so it was never tried |
 
-To undo a staged version before restarting, run `torngatd host-update cancel` on the node. It removes the boot entry and
-empties that copy, and refuses in any other state (a version that was already tried, or one whose write did not
-finish: stage it again). Cancelling does not change the node's target: clear it with `torngat node set-host-version n2
-none` if the version is no longer wanted.
+To undo a staged version before restarting, run `torngatd host-update cancel` on the node. It removes the boot entry
+and any half-written file, empties that copy and deletes the record. It also cleans up a `stage` that was cut short
+(a power cut, an error), whatever state it left, so that nothing of that version can be started; it needs no answer
+from the controller. It refuses once the node has been restarted since the version was staged: that version was started
+(it may have been kept, or failed), and `HOST UPDATE` says how it went. Cancelling does not change the node's target:
+clear it with `torngat node set-host-version n2 none` if the version is no longer wanted.
+
+`torngatd host-update status` only reads and prints; it changes nothing on the node.
 
 The command needs `sfdisk` (package `fdisk`) and `veritysetup`, which the host image has. It logs, with the node's
 name, each version it staged or refused (never the contents of the files). A node runs on the old version until it is
