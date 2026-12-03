@@ -634,7 +634,8 @@ power_cut() { # NAME COND [EXTRA-SLEEP-SECONDS]
   old=$(boot_id)
   pid=$(guest "rm -f /root/stage.out; nohup torngatd host-update stage /root/update-$W >/root/stage.out 2>&1 </dev/null & echo \$!")
   [ -n "$pid" ] || fail "$1: stage did not start"
-  watcher=$(guest "while ! ( $2 ); do kill -0 $pid 2>/dev/null || { echo ended; exit 0; }; sleep 0.05; done; sleep ${3:-0}; echo hit")
+  # The command is stopped (SIGSTOP) at the point, so that it cannot run on while the reset is sent.
+  watcher=$(guest "while ! ( $2 ); do kill -0 $pid 2>/dev/null || { echo ended; exit 0; }; sleep 0.01; done; sleep ${3:-0}; kill -STOP $pid 2>/dev/null; echo hit")
   if [ "$watcher" != hit ]; then
     check "$1: the stage ended before the point was reached: $(guest cat /root/stage.out)"
     return 1
