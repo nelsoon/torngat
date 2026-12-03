@@ -220,6 +220,9 @@ cleanup() {
   fi
   guest "rm -f $fail_dropin" >/dev/null 2>&1 || true
   unblock
+  # unblock hides its errors. A unit left behind keeps the node away from its controller for good.
+  guest "! test -e $block_dir/$block_unit && ! test -e $block_nft" >/dev/null 2>&1 ||
+    echo "FAIL: cannot confirm the firewall rule of scenario 10 is gone: ON THE NODE, BY HAND: systemctl disable --now $block_unit; rm -f $block_dir/$block_unit $block_nft" >&2
 }
 # The root hash of a bundle, from its boot image's command line.
 root_hash() {
@@ -430,7 +433,16 @@ scenario_3() {
   p=$booted
   keep=$(labels | sed -n "/^$p /s/^[0-9]* //p;/^$((p + 1)) /s/^[0-9]* //p;/^$((p + 2)) /s/^[0-9]* //p")
   [ "$(wc -l <<<"$keep")" = 3 ] && ! grep -q '^$' <<<"$keep" || fail "cannot read the three labels of the booted slot: $keep"
-  restore() { local i=0 l; while read -r l; do guest "sfdisk --part-label $(disk) $((p + i)) '$l'" >/dev/null || return 1; i=$((i + 1)); done <<<"$keep"; }
+  # </dev/null: ssh would otherwise read the rest of the labels from the loop's input, and the loop
+  # would end after the first one. The count is checked, so a short loop cannot look like success.
+  restore() {
+    local i=0 l
+    while read -r l; do
+      guest "sfdisk --part-label $(disk) $((p + i)) '$l'" </dev/null >/dev/null || return 1
+      i=$((i + 1))
+    done <<<"$keep"
+    [ "$i" = 3 ]
+  }
   # Leaving the labels _empty damages the node: the exit trap (every exit path, a failed check
   # included) puts them back until the restore below has done it.
   on_exit_restore=restore
@@ -663,7 +675,9 @@ WantedBy=multi-user.target"
   # For three minutes (the check polls every 5 seconds, torngatd retries with a backoff).
   local n
   for n in $(seq 36); do
-    if guest test -e /run/torngat/ready; then fail "10: /run/torngat/ready appeared with the controller unreachable"; fi
+    # One answer per look, so a lost connection is not read as "no marker".
+    [ "$(guest "test -e /run/torngat/ready && echo there || echo absent")" = absent ] ||
+      fail "10: /run/torngat/ready appeared with the controller unreachable, or the node did not answer"
     sleep 5
   done
   ok "/run/torngat/ready never appeared in three minutes of the trial"
