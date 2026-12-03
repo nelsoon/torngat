@@ -9,9 +9,12 @@
 //!    nothing.
 //! 1. The controller names this node's target version ([`TargetSource`], `GetHostTarget`): no
 //!    answer, an error, an old controller or no target is a refusal, and nothing is written.
-//! 2. A node whose running version is itself on a trial boot that is not yet marked good is
-//!    refused ([`Disk::unconfirmed_trial`]; unreadable is refused too): the other slot holds the
-//!    fallback, and it is not overwritten before the running version is kept. Then the bundle
+//! 2. A node whose running boot is from a counted boot entry that was not marked good (a trial
+//!    not yet confirmed, or an entry with no tries left chosen by hand) is refused
+//!    ([`Disk::running_not_marked_good`]; unreadable is refused too): the other slot holds the
+//!    fallback, and it is not overwritten before the running version is kept. A boot image of
+//!    any version other than the running one, the one in the other slot and the one staged is
+//!    refused too, and left in place. Then the bundle
 //!    ([`bundle`]) is checked with `torngat_hostupdate::check` (the boot image is
 //!    signed by the node's own image certificate, the verity signature matches, all files name one
 //!    version, the PCR policy key in the boot image is the one this node booted with, the version
@@ -135,9 +138,10 @@ pub trait Disk {
     /// booted slot's partitions always are: they are only looked up, never passed through that
     /// guard), and the boot partition is writable.
     fn preflight(&mut self, target: Slot) -> Result<(), DiskError>;
-    /// Whether the running version is on a trial boot that was not marked good yet (what node
-    /// status calls `trial`, not `confirmed`). An error when that cannot be told.
-    async fn unconfirmed_trial(&mut self) -> Result<bool, DiskError>;
+    /// Whether the running boot is from a boot entry with a counter that was not marked good: a
+    /// trial boot not yet confirmed, or an entry with no tries left chosen by hand. An error when
+    /// that cannot be told.
+    async fn running_not_marked_good(&mut self) -> Result<bool, DiskError>;
     /// Removes the temporary files an earlier run may have left (the record's and the boot
     /// partition's).
     fn clean_temps(&mut self) -> Result<(), DiskError>;
@@ -216,8 +220,14 @@ pub enum StageError {
     Busy,
     #[error("nothing is staged")]
     NothingStaged,
-    #[error("the running version is still on trial; wait until it is confirmed")]
-    OnTrial,
+    #[error(
+        "the running version was never confirmed (its boot entry was not marked good): restart into a confirmed version, or wait until this one is confirmed"
+    )]
+    NotMarkedGood,
+    #[error(
+        "the boot partition holds {0}, a boot image of a version this command does not expect: remove it, then stage again"
+    )]
+    UnexpectedBootImage(String),
     #[error("cannot cancel: {0}")]
     CannotCancel(&'static str),
 }
@@ -499,10 +509,10 @@ async fn stage_steps(
         std::cmp::Ordering::Greater => {}
     }
 
-    // The running version is not the only copy that boots: while it is on trial, the other slot
-    // is the fallback.
-    if disk.unconfirmed_trial().await? {
-        return Err(StageError::OnTrial);
+    // The running version is not the only copy that boots: while it is not marked good, the other
+    // slot is the fallback.
+    if disk.running_not_marked_good().await? {
+        return Err(StageError::NotMarkedGood);
     }
 
     // 2. The checks, on the table as it is and the slot as the rule allows it.
@@ -548,6 +558,19 @@ async fn stage_steps(
         ));
     }
 
+    // Boot images of other versions would sort before the try-once entry, or point at a slot that
+    // no longer exists: refused, never deleted.
+    let names = disk.boot_images()?;
+    let expected = |v: Version| v == running || v == named || Some(v) == plan.overwritten;
+    if let Some(name) = names
+        .iter()
+        .find(|n| state::parse_uki_name(n).is_some_and(|(v, _)| !expected(v)))
+    {
+        return Err(StageError::UnexpectedBootImage(crate::sanitize_to(
+            name, 128,
+        )));
+    }
+
     // The slot is found again before the record, and before the first write.
     if target_slot(disk, &booted.usrhash)? != slot {
         return Err(StageError::Slot("the slots changed while checking".into()));
@@ -566,7 +589,6 @@ async fn stage_steps(
     disk.write_record(&record.to_bytes())?;
 
     // 4. No boot image for what is overwritten, then the slot is empty.
-    let names = disk.boot_images()?;
     for v in plan.overwritten.into_iter().chain([verified.version()]) {
         remove_boot_images(disk, &names, running, v)?;
     }

@@ -125,8 +125,14 @@ refused, because the TPM would not unlock the node's disk for it.
 - the other copy holds something that is not an image written by this command (see below);
 - another `torngatd host-update stage` or `cancel` is running on the node ("another host-update command is running"):
   wait for it to end;
-- the running version is still on trial and not confirmed (`HOST UPDATE` shows `trial`): wait until it shows
-  `confirmed`, then run the command again;
+- the running version was never confirmed ("the running version was never confirmed"): the node runs a new version
+  that is still on trial (`HOST UPDATE` shows `trial`), or it was started by hand from the boot menu from an entry
+  that had no tries left. Wait until it shows `confirmed`, or restart the node into a confirmed version, then run the
+  command again;
+- the boot partition holds a boot image of another version ("a boot image of a version this command does not
+  expect"): one that is not of the running version, of the version in the other copy or of the one being staged. It
+  is named in the message and is not deleted: remove that file from the boot partition (`/efi/EFI/Linux/`), then run
+  the command again;
 - the node cannot be written to: a partition of the other copy cannot be found, or the boot partition is read-only.
   Nothing was changed (the checks run before the first write).
 
@@ -162,9 +168,12 @@ If the other copy holds a complete older image whose boot entry is gone, `cancel
 no longer be started; one that still has its boot entry stays. Cancelling does not change the node's target: clear it
 with `torngat node set-host-version n2 none` if the version is no longer wanted.
 
-`stage` refuses while the version the node runs is itself on trial and not yet confirmed ("the running version is still
-on trial; wait until it is confirmed"): the other copy is then the only known-good image, and it is not overwritten
-until the running version is kept. It also refuses when that state cannot be read. Nothing is written.
+`stage` refuses while the version the node runs was never confirmed, that is, it is on trial and not yet kept, or it was
+started by hand from an entry with no tries left ("the running version was never confirmed ... restart into a
+confirmed version, or wait until this one is confirmed"): the other copy is then the only known-good image, and it is
+not overwritten until the running version is kept. It also refuses when that state cannot be read. A node that runs a
+version it has kept is never blocked by this. `stage` also refuses when the boot partition holds a boot image of a
+version it does not expect, and names the file; remove it yourself. Nothing is written in either case.
 
 `torngatd host-update status` only reads and prints; it changes nothing on the node.
 

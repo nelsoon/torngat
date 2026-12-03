@@ -1786,26 +1786,29 @@ fn snapshot_without_record(s: &Snapshot) -> Snapshot {
     }
 }
 
-/// While the running version is on a trial boot that is not marked good, the other slot holds
-/// the fallback: `stage` refuses and writes nothing. Confirmed, or not a trial, it goes on; when
-/// the state cannot be read, it refuses.
+/// While the running boot is from a counted boot entry that was not marked good (a trial not yet
+/// confirmed, or an entry with no tries left chosen by hand), the other slot holds the fallback:
+/// `stage` refuses and writes nothing. A counted entry marked good, or no counter at all, it goes
+/// on; when the state cannot be read, it refuses. The seam's answer from `Boot` is
+/// `counted && !blessed`.
 #[tokio::test]
-async fn stage_is_refused_while_the_running_version_is_on_trial() {
+async fn stage_is_refused_while_the_running_version_was_never_confirmed() {
     let w = World::new(Scenario::ReplacesOlder);
     let before = snapshot(&w.disk(RUNNING));
+    // (what the seam says, refused with NotMarkedGood, refused with a disk error)
     for (state, refused) in [
         (Some(true), Some(true)),
         (None, Some(false)),
         (Some(false), None),
     ] {
         let mut d = w.disk(RUNNING);
-        d.unconfirmed_trial = state;
+        d.not_marked_good = state;
         let r = run(&mut d, &w.bundle, &mut Targets::exactly(NEW)).await;
         match refused {
-            Some(on_trial) => {
+            Some(not_good) => {
                 assert!(
-                    matches!(&r, Err(StageError::OnTrial)) == on_trial
-                        && matches!(&r, Err(StageError::Disk(_))) != on_trial,
+                    matches!(&r, Err(StageError::NotMarkedGood)) == not_good
+                        && matches!(&r, Err(StageError::Disk(_))) != not_good,
                     "{state:?}: {r:?}"
                 );
                 untouched(&d, &before);
@@ -1813,10 +1816,60 @@ async fn stage_is_refused_while_the_running_version_is_on_trial() {
             None => assert!(matches!(r, Ok(Outcome::Staged(_))), "{r:?}"),
         }
     }
-    assert_eq!(
-        StageError::OnTrial.to_string(),
-        "the running version is still on trial; wait until it is confirmed"
+    // What the real disk derives from the boot loader's and the image's answers.
+    let boot = |trial, counted, blessed| Boot {
+        trial,
+        counted,
+        blessed,
+    };
+    for (b, refused) in [
+        (boot(false, true, false), true),   // no tries left, chosen by hand
+        (boot(true, true, false), true),    // a trial not yet confirmed
+        (boot(true, true, true), false),    // a trial that was marked good
+        (boot(false, false, false), false), // an entry marked good, booted again
+    ] {
+        assert_eq!(super::system::not_marked_good(b), refused, "{b:?}");
+    }
+    assert!(
+        StageError::NotMarkedGood
+            .to_string()
+            .contains("restart into a confirmed version, or wait until this one is confirmed")
     );
+}
+
+/// `stage` refuses when the boot partition holds a boot image of a version that is not the
+/// running one, the one in the other slot or the one staged: it is named, not deleted, and
+/// nothing is written. Those three, and files that are not boot images, go on.
+#[tokio::test]
+async fn stage_is_refused_for_a_boot_image_of_another_version() {
+    let w = World::new(Scenario::ReplacesOlder);
+    for name in [
+        "torngat_2026.1.5.efi",
+        "torngat_2026.1.5+1.efi",
+        "torngat_2026.1.5+0-2.efi",
+    ] {
+        let mut d = w.disk(RUNNING);
+        d.put_boot_image(name, b"left by hand");
+        let before = snapshot(&d);
+        let r = run(&mut d, &w.bundle, &mut Targets::exactly(NEW)).await;
+        assert!(
+            matches!(&r, Err(StageError::UnexpectedBootImage(n)) if n == name),
+            "{name}: {r:?}"
+        );
+        assert!(r.unwrap_err().to_string().contains(name));
+        untouched(&d, &before);
+        assert!(d.peek_boot_images().iter().any(|n| n == name));
+    }
+    // The allowed versions (the running one and the slot's are there already), the new one left
+    // by an earlier try, and names that are not boot images (a fresh node: `w` keeps the files
+    // above).
+    let w = World::new(Scenario::ReplacesOlder);
+    let mut d = w.disk(RUNNING);
+    d.put_boot_image(&format!("torngat_{NEW}+0-1.efi"), b"an earlier try");
+    d.put_boot_image("torngat_2026.1.5.efi.part", b"not a boot image");
+    d.put_boot_image("notes.txt", b"not a boot image");
+    let r = run(&mut d, &w.bundle, &mut Targets::exactly(NEW)).await;
+    assert!(matches!(r, Ok(Outcome::Staged(_))), "{r:?}");
 }
 
 /// `cancel` does not need the trial state, but it checks the booted slot as `stage` does through

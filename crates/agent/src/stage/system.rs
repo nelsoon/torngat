@@ -245,6 +245,13 @@ fn usr_partitions() -> Result<Vec<String>, DiskError> {
     ))
 }
 
+/// Whether the boot is from a counted entry that was not marked good. `counted` is the boot
+/// loader's counter for this boot only (a trial, or an entry chosen by hand with no tries left);
+/// an entry marked good and booted again has no counter. `blessed` is only asked of a trial.
+pub(crate) fn not_marked_good(boot: crate::host::Boot) -> bool {
+    boot.counted && !boot.blessed
+}
+
 impl Disk for SystemDisk {
     fn lock(&mut self) -> Result<bool, DiskError> {
         let path = Path::new("/").join(LOCK_PATH);
@@ -289,11 +296,11 @@ impl Disk for SystemDisk {
         Ok(())
     }
 
-    async fn unconfirmed_trial(&mut self) -> Result<bool, DiskError> {
+    async fn running_not_marked_good(&mut self) -> Result<bool, DiskError> {
         let boot = crate::host::boot(Path::new("/")).await.ok_or_else(|| {
-            DiskError("cannot tell whether the running version is on trial".into())
+            DiskError("cannot tell whether the running version was marked good".into())
         })?;
-        Ok(boot.trial && !boot.blessed)
+        Ok(not_marked_good(boot))
     }
 
     fn clean_temps(&mut self) -> Result<(), DiskError> {

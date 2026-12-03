@@ -65,10 +65,10 @@ pub struct FileDisk {
     /// The root hash [`Disk::verify_usr`] must be given to pass (what `veritysetup verify` would
     /// compare the hash tree's root with); `None`: any.
     pub good_root: Option<RootHash>,
-    /// What `trial-boot` and `systemd-bless-boot` say, as [`Disk::unconfirmed_trial`] answers it:
-    /// `Some(true)` the running version is on a trial boot not yet marked good, `None` that it
-    /// cannot be told.
-    pub unconfirmed_trial: Option<bool>,
+    /// What the boot loader and `systemd-bless-boot` say, as [`Disk::running_not_marked_good`]
+    /// answers it: `Some(true)` the running boot is from a counted entry not marked good, `None`
+    /// that it cannot be told.
+    pub not_marked_good: Option<bool>,
     /// The root hash of every `verify_usr` call.
     pub verified: Vec<RootHash>,
     /// Every call, by name, in order.
@@ -171,7 +171,7 @@ impl FileDisk {
             lock: None,
             good_usr: None,
             good_root: None,
-            unconfirmed_trial: Some(false),
+            not_marked_good: Some(false),
             verified: Vec::new(),
             log: Vec::new(),
         }
@@ -346,12 +346,13 @@ impl Disk for FileDisk {
         Ok(())
     }
 
-    async fn unconfirmed_trial(&mut self) -> Result<bool, DiskError> {
-        if self.call("unconfirmed_trial")? {
+    async fn running_not_marked_good(&mut self) -> Result<bool, DiskError> {
+        if self.call("running_not_marked_good")? {
             return Err(self.cut());
         }
-        self.unconfirmed_trial
-            .ok_or_else(|| DiskError("cannot tell whether the running version is on trial".into()))
+        self.not_marked_good.ok_or_else(|| {
+            DiskError("cannot tell whether the running version was marked good".into())
+        })
     }
 
     fn clean_temps(&mut self) -> Result<(), DiskError> {
