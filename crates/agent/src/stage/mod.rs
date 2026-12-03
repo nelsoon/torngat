@@ -14,7 +14,9 @@
 //!    ([`Disk::running_not_marked_good`]; unreadable is refused too): the other slot holds the
 //!    fallback, and it is not overwritten before the running version is kept. A boot image of
 //!    any version other than the running one, the one in the other slot and the one staged is
-//!    refused too, and left in place. Then the bundle
+//!    refused too, and left in place (a file of size 0 is not a boot image of a version: see
+//!    [`BootFile`]). The boot partition must have room for the new boot image and
+//!    [`BOOT_SPACE_MARGIN`], counting what is removed first: a refusal, nothing changed. Then the bundle
 //!    ([`bundle`]) is checked with `torngat_hostupdate::check` (the boot image is
 //!    signed by the node's own image certificate, the verity signature matches, all files name one
 //!    version, the PCR policy key in the boot image is the one this node booted with, the version
@@ -23,8 +25,9 @@
 //!    (`IMAGE_VERSION` of the booted `/usr`, and the label of the booted slot), never the reported
 //!    host status. The version already running is "already running", nothing is written.
 //! 3. [`Disk::preflight`] (the device node of each of the three partitions of the slot to write
-//!    resolves and is not one the running `/usr` is built on; the booted slot's three are only
-//!    looked up; the boot partition is writable) and the removal of what an earlier run left (temporary files): a
+//!    resolves, is not one the running `/usr` is built on and can be opened exclusively for
+//!    writing, as the write does (a busy partition is a refusal that changes nothing; a check, not
+//!    a guarantee); the booted slot's three are only looked up; the boot partition is writable) and the removal of what an earlier run left (temporary files): a
 //!    failure here leaves the disk as it was. Then the record ([`record`], with the kernel's
 //!    boot id) is written, synced, before the slot is touched.
 //! 4. The boot image of the version in the target slot is removed (never one of the running
@@ -44,7 +47,10 @@
 //! labelled) slot, shown as `failed` with `write_interrupted`; the record and a complete slot with
 //! no boot image or with a record not yet marked installed, the same. Never a file ending in
 //! `.efi` for a slot that was not fully written, verified and labelled, and never a write to the
-//! slot that is booted. [`cancel`] cleans each of these states: after the machine has started
+//! slot that is booted. On a vfat boot partition the rename of the boot image is not atomic: a cut
+//! right after it can leave the final name with size 0 for a slot that is complete and labelled
+//! (the record is then not marked installed, so status says `write_interrupted`; the boot loader
+//! ignores the file; `stage` and `cancel` remove it). [`cancel`] cleans each of these states: after the machine has started
 //! since (the boot id is not the one in the record) only when the slot does not hold the record's
 //! version complete, which therefore cannot have been tried. Everything that touches the disk, the
 //! boot partition or the record goes through [`Disk`], so that the whole sequence runs on plain
@@ -109,12 +115,31 @@ pub struct Booted {
     pub boot_id: String,
 }
 
+/// The boot partition must have this much room left over the new boot image: file system
+/// rounding (a file takes whole clusters, up to 32 KiB each) and the directory growing. Taken
+/// from the free space the partition reports, never a guarantee.
+pub const BOOT_SPACE_MARGIN: u64 = 8 << 20;
+
+/// A file of the boot partition's directory of boot images.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BootFile {
+    pub name: String,
+    pub size: u64,
+}
+
 /// A failure of the disk, the boot partition or the record: a message, never contents.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{0}")]
 pub struct DiskError(pub String);
 
 impl DiskError {
+    /// A partition that cannot be opened exclusively: mounted, or open elsewhere.
+    pub fn in_use(partition: impl std::fmt::Display) -> Self {
+        Self(format!(
+            "{partition} is in use (mounted, or open in another program): nothing was changed"
+        ))
+    }
+
     pub fn io(what: impl std::fmt::Display, e: &std::io::Error) -> Self {
         Self(format!("{what}: {e}"))
     }
@@ -136,8 +161,12 @@ pub trait Disk {
     /// Checks, before anything is written, what the writes need: the device node of each of the
     /// three partitions of `target` resolves and is not one the running `/usr` is built on (the
     /// booted slot's partitions always are: they are only looked up, never passed through that
-    /// guard), and the boot partition is writable.
+    /// guard), each of the three can be opened exclusively for writing (the open the write makes:
+    /// a check, not a guarantee, as the partition can be taken between this and the write, which
+    /// then fails the same way), and the boot partition is writable.
     fn preflight(&mut self, target: Slot) -> Result<(), DiskError>;
+    /// The bytes free on the boot partition.
+    fn boot_free_space(&mut self) -> Result<u64, DiskError>;
     /// Whether the running boot is from a boot entry with a counter that was not marked good: a
     /// trial boot not yet confirmed, or an entry with no tries left chosen by hand. An error when
     /// that cannot be told.
@@ -153,8 +182,10 @@ pub trait Disk {
     /// Writes the record to a temporary file, syncs it, renames it, syncs the directory.
     fn write_record(&mut self, bytes: &[u8]) -> Result<(), DiskError>;
     fn clear_record(&mut self) -> Result<(), DiskError>;
-    /// The file names in the boot partition's directory of boot images.
-    fn boot_images(&mut self) -> Result<Vec<String>, DiskError>;
+    /// The files in the boot partition's directory of boot images, with their sizes. A file of
+    /// size 0 is never a boot image (after a power cut a vfat rename can leave one under the
+    /// entry's name): see [`BootFile`] and `live`.
+    fn boot_images(&mut self) -> Result<Vec<BootFile>, DiskError>;
     /// Writes `bytes` to a temporary file in the directory, syncs it, renames it to `name`, syncs
     /// the directory.
     fn install_boot_image(&mut self, name: &str, bytes: &[u8]) -> Result<(), DiskError>;
@@ -228,6 +259,10 @@ pub enum StageError {
         "the boot partition holds {0}, a boot image of a version this command does not expect: remove it, then stage again"
     )]
     UnexpectedBootImage(String),
+    #[error(
+        "the boot partition is short of space: {need_mib} MiB are needed for the new boot image and {have_mib} MiB are free; nothing was changed"
+    )]
+    BootSpace { need_mib: u64, have_mib: u64 },
     #[error("cannot cancel: {0}")]
     CannotCancel(&'static str),
 }
@@ -422,6 +457,12 @@ fn relabel_empty(
     Ok(())
 }
 
+/// The names of the files that are boot images: a file of size 0 is not (it cannot boot, and the
+/// boot loader ignores it), so no decision about versions is taken from it.
+fn live(files: &[BootFile]) -> impl Iterator<Item = &str> {
+    files.iter().filter(|f| f.size > 0).map(|f| f.name.as_str())
+}
+
 /// Removes every boot image of `version` from the boot partition. Never one of `running`,
 /// whatever the caller says: that is the image this node booted from.
 fn remove_boot_images(
@@ -559,16 +600,37 @@ async fn stage_steps(
     }
 
     // Boot images of other versions would sort before the try-once entry, or point at a slot that
-    // no longer exists: refused, never deleted.
-    let names = disk.boot_images()?;
+    // no longer exists: refused, never deleted. An empty file is not a boot image.
+    let on_boot = disk.boot_images()?;
+    let names: Vec<String> = on_boot.iter().map(|f| f.name.clone()).collect();
     let expected = |v: Version| v == running || v == named || Some(v) == plan.overwritten;
-    if let Some(name) = names
-        .iter()
-        .find(|n| state::parse_uki_name(n).is_some_and(|(v, _)| !expected(v)))
+    if let Some(name) =
+        live(&on_boot).find(|n| state::parse_uki_name(n).is_some_and(|(v, _)| !expected(v)))
     {
         return Err(StageError::UnexpectedBootImage(crate::sanitize_to(
             name, 128,
         )));
+    }
+
+    // The boot partition has room for the new boot image, counting what is removed first. A file
+    // system with lost clusters reports them as used: this refuses before anything is changed,
+    // not at the write with the old boot image already gone.
+    let reclaimed: u64 = on_boot
+        .iter()
+        .filter(|f| {
+            state::parse_uki_name(&f.name)
+                .is_some_and(|(v, _)| v == named || Some(v) == plan.overwritten)
+        })
+        .map(|f| f.size)
+        .sum();
+    let have = disk.boot_free_space()?.saturating_add(reclaimed);
+    let need = (files.uki.len() as u64).saturating_add(BOOT_SPACE_MARGIN);
+    if have < need {
+        const MIB: u64 = 1 << 20;
+        return Err(StageError::BootSpace {
+            need_mib: need.div_ceil(MIB),
+            have_mib: have / MIB,
+        });
     }
 
     // The slot is found again before the record, and before the first write.
@@ -698,22 +760,31 @@ fn cancel_steps(disk: &mut impl Disk) -> Result<Version, StageError> {
             "the other slot holds the running version",
         ));
     }
-    if record.boot_id != booted.boot_id && held.version == Some(record.version) && !held.partial {
+    let on_boot = disk.boot_images()?;
+    let names: Vec<String> = on_boot.iter().map(|f| f.name.clone()).collect();
+    // A boot image of the record's version that is a file of size 0 (a vfat rename cut by a power
+    // loss) cannot boot: the version was never tried when that is all there is and the record
+    // does not say the boot image was installed.
+    let never_booted = !record.installed
+        && ukis_of(live(&on_boot), record.version).next().is_none()
+        && ukis_of(names.iter().map(String::as_str), record.version)
+            .next()
+            .is_some();
+    if record.boot_id != booted.boot_id
+        && held.version == Some(record.version)
+        && !held.partial
+        && !never_booted
+    {
         return Err(StageError::CannotCancel(
             "the machine has started since, and that version may have been tried",
         ));
     }
     disk.preflight(slot)?;
     disk.clean_temps()?;
-    let names = disk.boot_images()?;
     // What is emptied: a slot that holds the record's version, or part of an image, or a complete
     // image that has no boot image.
     let empty = held.version.filter(|v| {
-        held.partial
-            || *v == record.version
-            || ukis_of(names.iter().map(String::as_str), *v)
-                .next()
-                .is_none()
+        held.partial || *v == record.version || ukis_of(live(&on_boot), *v).next().is_none()
     });
     for v in [Some(record.version), empty].into_iter().flatten() {
         remove_boot_images(disk, &names, running, v)?;

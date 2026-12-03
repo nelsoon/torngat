@@ -30,8 +30,8 @@ use uuid::Uuid;
 
 use super::record::{BOOT_IMAGES, LOCK_PATH, RECORD_PATH};
 use super::{
-    Booted, Disk, DiskError, PartInfo, Source, TEMP_PREFIX, TargetError, TargetSource, other,
-    slot_parts,
+    BootFile, Booted, Disk, DiskError, PartInfo, Source, TEMP_PREFIX, TargetError, TargetSource,
+    other, slot_parts,
 };
 use crate::AgentConfig;
 use crate::host::Target;
@@ -83,8 +83,16 @@ fn sync_dir(dir: &Path) -> Result<(), DiskError> {
         .map_err(|e| DiskError::io(dir.display(), &e))
 }
 
-/// `dir/name` with `bytes`: written to `dir/tmp`, synced, renamed, the directory synced. The
-/// temporary file is removed again when the write fails.
+/// `dir/name` with `bytes`: written to `dir/tmp`, synced, renamed, the new name synced, the
+/// directory synced. The temporary file is removed again when the write fails.
+///
+/// The second sync is for a vfat boot partition: the kernel's vfat rename makes the new directory
+/// entry with size 0 and no data, and only writing the file's inode gives the entry its start
+/// cluster and size; syncing the directory does not write that inode. Without it a power cut
+/// right after the rename can leave an empty file under the final name, the data clusters
+/// belonging to no entry. Syncing the file under its new name writes that inode. A vfat rename is
+/// not atomic, so this narrows the window (to the time between the rename and that sync), it
+/// does not close it: users of the boot partition must not take an empty file for a boot image.
 fn replace_file(dir: &Path, tmp: &str, name: &str, bytes: &[u8]) -> Result<(), DiskError> {
     let write = || -> std::io::Result<()> {
         let mut f = OpenOptions::new()
@@ -101,6 +109,9 @@ fn replace_file(dir: &Path, tmp: &str, name: &str, bytes: &[u8]) -> Result<(), D
         let _ = std::fs::remove_file(dir.join(tmp));
         return Err(DiskError::io(name, &e));
     }
+    File::open(dir.join(name))
+        .and_then(|f| f.sync_all())
+        .map_err(|e| DiskError::io(name, &e))?;
     sync_dir(dir)
 }
 
@@ -111,6 +122,24 @@ fn remove(dir: &Path, name: &str) -> Result<(), DiskError> {
         Err(e) => return Err(DiskError::io(name, &e)),
     }
     sync_dir(dir)
+}
+
+/// Opens a partition for writing, exclusively: the kernel refuses (`EBUSY`) one that is mounted or
+/// held by another device. A flag that cannot be passed is an error, never a write without it.
+fn open_exclusive(node: &Path) -> Result<File, DiskError> {
+    let excl = i32::try_from(OFlags::EXCL.bits())
+        .map_err(|_| DiskError("cannot open a partition exclusively".into()))?;
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(excl)
+        .open(node)
+        .map_err(|e| match e.raw_os_error() {
+            Some(code) if code == rustix::io::Errno::BUSY.raw_os_error() => {
+                DiskError::in_use(node.display())
+            }
+            _ => DiskError::io(node.display(), &e),
+        })
 }
 
 /// A name that is one file of the directory.
@@ -280,8 +309,10 @@ impl Disk for SystemDisk {
         // The target slot's partitions are the ones written: they pass the guard. The booted
         // slot's are always the ones the running /usr is built on, which the guard refuses by
         // design: they are only looked up.
+        // The write opens each of them exclusively: a busy one is refused here, before anything is
+        // changed. A check only: it can be taken between now and the write, which then fails.
         for part in slot_parts(target) {
-            self.node(part)?;
+            open_exclusive(self.node(part)?)?;
         }
         for part in slot_parts(other(target)) {
             self.nodes
@@ -296,6 +327,13 @@ impl Disk for SystemDisk {
         Ok(())
     }
 
+    fn boot_free_space(&mut self) -> Result<u64, DiskError> {
+        let dir = Self::dir();
+        let stat =
+            rustix::fs::statvfs(&dir).map_err(|e| DiskError(format!("{}: {e}", dir.display())))?;
+        Ok(stat.f_bavail.saturating_mul(stat.f_frsize))
+    }
+
     async fn running_not_marked_good(&mut self) -> Result<bool, DiskError> {
         let boot = crate::host::boot(Path::new("/")).await.ok_or_else(|| {
             DiskError("cannot tell whether the running version was marked good".into())
@@ -306,9 +344,9 @@ impl Disk for SystemDisk {
     fn clean_temps(&mut self) -> Result<(), DiskError> {
         let (dir, name) = Self::record_parts()?;
         remove(&dir, &format!("{TEMP_PREFIX}{name}"))?;
-        for n in self.boot_images()? {
-            if n.starts_with(TEMP_PREFIX) {
-                remove(&Self::dir(), &n)?;
+        for f in self.boot_images()? {
+            if f.name.starts_with(TEMP_PREFIX) {
+                remove(&Self::dir(), &f.name)?;
             }
         }
         Ok(())
@@ -386,15 +424,20 @@ impl Disk for SystemDisk {
         remove(&dir, &name)
     }
 
-    fn boot_images(&mut self) -> Result<Vec<String>, DiskError> {
+    fn boot_images(&mut self) -> Result<Vec<BootFile>, DiskError> {
         let dir = Self::dir();
+        let err = |e: std::io::Error| DiskError::io(dir.display(), &e);
         std::fs::read_dir(&dir)
-            .map_err(|e| DiskError::io(dir.display(), &e))?
+            .map_err(err)?
             .map(|e| {
-                e.map_err(|e| DiskError::io(dir.display(), &e))?
-                    .file_name()
-                    .into_string()
-                    .map_err(|_| DiskError("a boot image with an odd name".into()))
+                let entry = e.map_err(err)?;
+                Ok(BootFile {
+                    name: entry
+                        .file_name()
+                        .into_string()
+                        .map_err(|_| DiskError("a boot image with an odd name".into()))?,
+                    size: entry.metadata().map_err(err)?.len(),
+                })
             })
             .collect()
     }
@@ -426,16 +469,7 @@ impl Disk for SystemDisk {
     fn write_partition(&mut self, part: usize, src: &mut dyn Source) -> Result<(), DiskError> {
         let node = self.node(part)?;
         let err = |e: std::io::Error| DiskError::io(node.display(), &e);
-        // O_EXCL on a block device: refused when it is mounted or held by another device. A flag
-        // that cannot be passed is an error, never a write without it.
-        let excl = i32::try_from(OFlags::EXCL.bits())
-            .map_err(|_| DiskError("cannot open a partition exclusively".into()))?;
-        let mut dev = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(excl)
-            .open(node)
-            .map_err(err)?;
+        let mut dev = open_exclusive(node)?;
         let size = dev.seek(SeekFrom::End(0)).map_err(err)?;
         let want = src.seek(SeekFrom::End(0)).map_err(err)?;
         if size != want {

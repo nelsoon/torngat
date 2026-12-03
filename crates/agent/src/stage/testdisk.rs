@@ -5,7 +5,9 @@
 //! stays as it was left (a new `FileDisk` on the directory is the node after the reboot). A cut
 //! during `install_boot_image` leaves a truncated temporary file (never a file ending in `.efi`),
 //! one during `write_record` a truncated temporary file beside the old record (never a
-//! half-written record).
+//! half-written record). With [`Faults::cut_empty`] a cut during `install_boot_image` is the one
+//! of a vfat rename that reached the disk without the file's inode: the final name exists and is
+//! empty, the temporary file is gone.
 
 #![allow(clippy::unwrap_used)]
 
@@ -16,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use torngat_hostupdate::{RootHash, Slot};
 use uuid::{Uuid, uuid};
 
-use super::{Booted, Disk, DiskError, PartInfo, Source, TEMP_PREFIX, slot_parts};
+use super::{BootFile, Booted, Disk, DiskError, PartInfo, Source, TEMP_PREFIX, slot_parts};
 
 const ESP: Uuid = uuid!("c12a7328-f81f-11d2-ba4b-00a0c93ec93b");
 const USR: Uuid = uuid!("8484680c-9521-48c6-9c11-b0720656f69e");
@@ -38,6 +40,9 @@ pub struct Faults {
     pub cut_at: Option<usize>,
     /// The `write_partition` call with this number (from 1) writes a changed byte.
     pub corrupt_write: Option<usize>,
+    /// A power cut during `install_boot_image` leaves the final name present and empty (a vfat
+    /// rename whose inode was not written), not a truncated temporary file.
+    pub cut_empty: bool,
     /// From the `partitions` call with this number on, the booted slot is the other one.
     pub swap_from: Option<usize>,
 }
@@ -71,6 +76,10 @@ pub struct FileDisk {
     pub not_marked_good: Option<bool>,
     /// The root hash of every `verify_usr` call.
     pub verified: Vec<RootHash>,
+    /// Partitions (table positions) that cannot be opened exclusively: mounted, or held open.
+    pub busy: Vec<usize>,
+    /// The bytes free on the boot partition.
+    pub boot_free: u64,
     /// Every call, by name, in order.
     pub log: Vec<String>,
 }
@@ -173,6 +182,8 @@ impl FileDisk {
             good_root: None,
             not_marked_good: Some(false),
             verified: Vec::new(),
+            busy: Vec::new(),
+            boot_free: 1 << 30,
             log: Vec::new(),
         }
     }
@@ -217,6 +228,11 @@ impl FileDisk {
 
     pub fn peek_boot_image(&self, name: &str) -> Vec<u8> {
         std::fs::read(self.dir.join("esp").join(name)).unwrap()
+    }
+
+    /// A boot image whose file the disk lost the contents of: the name stays, with size 0.
+    pub fn empty_boot_image(&self, name: &str) {
+        self.put_boot_image(name, b"");
     }
 
     pub fn put_boot_image(&self, name: &str, bytes: &[u8]) {
@@ -342,8 +358,18 @@ impl Disk for FileDisk {
         // Only the target slot's partitions go through the guard of the write paths.
         for part in slot_parts(target) {
             self.part_path(part)?;
+            if self.busy.contains(&part) {
+                return Err(DiskError::in_use(format!("partition {part}")));
+            }
         }
         Ok(())
+    }
+
+    fn boot_free_space(&mut self) -> Result<u64, DiskError> {
+        if self.call("boot_free_space")? {
+            return Err(self.cut());
+        }
+        Ok(self.boot_free)
     }
 
     async fn running_not_marked_good(&mut self) -> Result<bool, DiskError> {
@@ -418,16 +444,28 @@ impl Disk for FileDisk {
         Ok(())
     }
 
-    fn boot_images(&mut self) -> Result<Vec<String>, DiskError> {
+    fn boot_images(&mut self) -> Result<Vec<BootFile>, DiskError> {
         if self.call("boot_images")? {
             return Err(self.cut());
         }
-        Ok(self.peek_boot_images())
+        Ok(self
+            .peek_boot_images()
+            .into_iter()
+            .map(|name| BootFile {
+                size: self.peek_boot_image(&name).len() as u64,
+                name,
+            })
+            .collect())
     }
 
     fn install_boot_image(&mut self, name: &str, bytes: &[u8]) -> Result<(), DiskError> {
         let cut = self.call("install_boot_image")?;
         let esp = self.dir.join("esp");
+        if cut && self.faults.cut_empty {
+            // Renamed, and the disk has the new entry without its size and clusters.
+            std::fs::write(esp.join(name), b"").unwrap();
+            return Err(self.cut());
+        }
         if cut {
             // Written beside, truncated, not renamed, and not named like a boot image.
             let temp = format!("{TEMP_PREFIX}{name}.tmp");
@@ -468,6 +506,9 @@ impl Disk for FileDisk {
         let cut = self.call("write_partition")?;
         self.writes += 1;
         let path = self.part_path(part)?;
+        if self.busy.contains(&part) {
+            return Err(DiskError("Device or resource busy (os error 16)".into()));
+        }
         let mut bytes = Vec::new();
         src.rewind().unwrap();
         src.read_to_end(&mut bytes).unwrap();

@@ -1938,3 +1938,189 @@ async fn the_preflight_resolves_only_the_slot_to_write() {
         assert_eq!(cancel(&mut w.disk(RUNNING)).unwrap(), v(NEW));
     }
 }
+
+/// A target partition that is mounted or held open elsewhere is refused by the preflight, before
+/// the record, the removal of the old boot image and the labels: the disk is as it was, byte for
+/// byte, and the message names the partition and says nothing was changed.
+#[tokio::test]
+async fn a_busy_target_partition_is_refused_before_anything_changes() {
+    for scenario in [Scenario::Empty, Scenario::ReplacesOlder] {
+        for busy in [4, 5, 6] {
+            let w = World::new(scenario);
+            let before = snapshot(&w.disk(RUNNING));
+            let mut d = w.disk(RUNNING);
+            d.busy = vec![busy];
+            let r = run(&mut d, &w.bundle, &mut Targets::exactly(NEW)).await;
+            let Err(StageError::Disk(e)) = r else {
+                panic!("{scenario:?}, partition {busy}: {r:?}");
+            };
+            assert!(
+                e.0.contains(&format!("partition {busy}")) && e.0.contains("nothing was changed"),
+                "{e}"
+            );
+            untouched(&d, &before);
+            assert!(d.log.iter().any(|n| n == "preflight"));
+        }
+    }
+}
+
+/// The boot partition must have room for the new boot image and a margin, counting the old boot
+/// image that is removed first: short of it, nothing is changed and the message says how much is
+/// needed.
+#[tokio::test]
+async fn a_boot_partition_short_of_space_is_refused_before_anything_changes() {
+    let need = UKI.len() as u64 + BOOT_SPACE_MARGIN;
+    let old = b"an older boot image".len() as u64;
+    for (scenario, reclaimed) in [(Scenario::Empty, 0), (Scenario::ReplacesOlder, old)] {
+        let w = World::new(scenario);
+        let before = snapshot(&w.disk(RUNNING));
+        let mut d = w.disk(RUNNING);
+        d.boot_free = need - reclaimed - 1;
+        let r = run(&mut d, &w.bundle, &mut Targets::exactly(NEW)).await;
+        let Err(e @ StageError::BootSpace { need_mib, .. }) = r else {
+            panic!("{scenario:?}: {r:?}");
+        };
+        assert_eq!(need_mib, need.div_ceil(1 << 20));
+        let text = e.to_string();
+        assert!(
+            text.contains("short of space")
+                && text.contains(&format!("{need_mib} MiB"))
+                && text.contains("nothing was changed"),
+            "{text}"
+        );
+        untouched(&d, &before);
+        // One byte more and it goes on.
+        let mut d = w.disk(RUNNING);
+        d.boot_free = need - reclaimed;
+        let r = run(&mut d, &w.bundle, &mut Targets::exactly(NEW)).await;
+        assert!(matches!(r, Ok(Outcome::Staged(_))), "{scenario:?}: {r:?}");
+    }
+}
+
+/// A power cut at the boot image's rename, as a vfat boot partition can leave it: the final name
+/// is there, empty, the temporary file is gone, the record does not say the boot image is
+/// installed. (The assertion of `invariants` that a boot image of a version has the verified bytes
+/// cannot hold here, so this state has assertions of its own.)
+async fn cut_at_the_rename(scenario: Scenario) -> (World, Snapshot, FileDisk) {
+    let (_, install) = call_numbers(scenario).await;
+    let w = World::new(scenario);
+    let before = snapshot(&w.disk(RUNNING));
+    let mut d = w.disk(RUNNING);
+    d.faults.cut_at = Some(install);
+    d.faults.cut_empty = true;
+    run(&mut d, &w.bundle, &mut Targets::exactly(NEW))
+        .await
+        .unwrap_err();
+    let name = format!("torngat_{NEW}+1.efi");
+    assert_eq!(d.peek_boot_image(&name), b"");
+    assert!(
+        !d.peek_boot_images()
+            .iter()
+            .any(|n| n.starts_with(TEMP_PREFIX))
+    );
+    assert!(!Record::parse(&d.peek_record().unwrap()).unwrap().installed);
+    (w, before, d)
+}
+
+#[tokio::test]
+async fn an_empty_boot_image_after_a_cut_is_an_interrupted_write() {
+    for scenario in [Scenario::Empty, Scenario::ReplacesOlder] {
+        let (w, before, d) = cut_at_the_rename(scenario).await;
+        // The slot is complete and labelled; the running slot and its boot image are untouched.
+        let after = snapshot(&d);
+        assert_eq!(after.table[..4], before.table[..4]);
+        assert_eq!(after.parts[..3], before.parts[..3]);
+        assert_eq!(after.parts[3..], [usr_bytes(), verity_bytes(), sig_bytes()]);
+        let running_uki = format!("torngat_{RUNNING}.efi");
+        assert_eq!(after.esp[&running_uki], RUNNING_UKI);
+        // Status, in the same boot and after the machine started again.
+        assert_eq!(status_of(&d, RUNNING), failed_interrupted());
+        assert_eq!(
+            status_of(&after_power_cut(&w), RUNNING),
+            failed_interrupted()
+        );
+    }
+}
+
+#[tokio::test]
+async fn cancel_removes_an_empty_boot_image_left_by_a_cut() {
+    for scenario in [Scenario::Empty, Scenario::ReplacesOlder] {
+        for boot_id in [BOOT, LATER_BOOT] {
+            let (w, before, _) = cut_at_the_rename(scenario).await;
+            let mut d = w.disk(RUNNING);
+            d.booted.boot_id = boot_id.into();
+            assert_eq!(cancel(&mut d).unwrap(), v(NEW), "{scenario:?} {boot_id}");
+            assert_cancelled(&d, &before, "cancel after a cut at the rename");
+            run_again(&w).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_new_stage_replaces_an_empty_boot_image_left_by_a_cut() {
+    for scenario in [Scenario::Empty, Scenario::ReplacesOlder] {
+        let (w, before, _) = cut_at_the_rename(scenario).await;
+        let mut d = after_power_cut(&w);
+        let r = run(&mut d, &w.bundle, &mut Targets::exactly(NEW)).await;
+        assert!(matches!(r, Ok(Outcome::Staged(_))), "{scenario:?}: {r:?}");
+        let after = snapshot(&d);
+        assert_eq!(after.esp[&format!("torngat_{NEW}+1.efi")], UKI);
+        assert!(!after.esp.keys().any(|n| n.starts_with(TEMP_PREFIX)));
+        let running_uki = format!("torngat_{RUNNING}.efi");
+        assert_eq!(after.esp[&running_uki], RUNNING_UKI);
+        assert_eq!(after.parts[..3], before.parts[..3]);
+        invariants(&before, &d, "a stage after a cut at the rename");
+    }
+}
+
+/// An empty file never counts as a boot image of a version: not for the refusal of a boot image
+/// of another version, not for the slot rule of `cancel`; and a complete boot image of the
+/// record's version that has not been marked installed, with the machine started since, may have
+/// been tried, so `cancel` still refuses it.
+#[tokio::test]
+async fn an_empty_file_is_no_boot_image_of_a_version() {
+    // Stage: an empty `torngat_2026.1.5+1.efi` does not stop it, and is left where it is.
+    let w = World::new(Scenario::ReplacesOlder);
+    let mut d = w.disk(RUNNING);
+    d.empty_boot_image("torngat_2026.1.5+1.efi");
+    let r = run(&mut d, &w.bundle, &mut Targets::exactly(NEW)).await;
+    assert!(matches!(r, Ok(Outcome::Staged(_))), "{r:?}");
+    assert!(
+        d.peek_boot_images()
+            .contains(&"torngat_2026.1.5+1.efi".to_owned())
+    );
+
+    // Cancel: the other slot holds another version complete and only an empty file stands for
+    // its boot image: the slot is emptied, as for a slot with no boot image, the file removed.
+    let w = World::new(Scenario::ReplacesOlder);
+    let old_uki = format!("torngat_{OLD}.efi");
+    w.disk(RUNNING).empty_boot_image(&old_uki);
+    w.disk(RUNNING)
+        .put_record(&record_of(NEW, false).to_bytes());
+    let mut d = w.disk(RUNNING);
+    assert_eq!(cancel(&mut d).unwrap(), v(NEW));
+    assert!((4..7).all(|i| d.peek_table()[i].label == layout::EMPTY));
+    assert!(!d.peek_boot_images().contains(&old_uki));
+
+    // Cancel after a restart: a complete boot image, the record not marked installed.
+    let w = World::new(Scenario::ReplacesOlder);
+    let mut probe = w.disk(RUNNING);
+    run(&mut probe, &w.bundle, &mut Targets::exactly(NEW))
+        .await
+        .unwrap();
+    // The last call is the record marked installed.
+    let w = World::new(Scenario::ReplacesOlder);
+    let mut d = w.disk(RUNNING);
+    d.faults.cut_at = Some(probe.calls());
+    run(&mut d, &w.bundle, &mut Targets::exactly(NEW))
+        .await
+        .unwrap_err();
+    assert_eq!(d.peek_boot_image(&format!("torngat_{NEW}+1.efi")), UKI);
+    let mut later = after_power_cut(&w);
+    let before = snapshot(&later);
+    assert!(matches!(
+        cancel(&mut later),
+        Err(StageError::CannotCancel(_))
+    ));
+    untouched(&later, &before);
+}
