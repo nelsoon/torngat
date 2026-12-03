@@ -286,3 +286,34 @@ fn versions_agree_with_the_release_scripts() {
     }
     assert!(passed > 10, "{passed} of {}", cases.len());
 }
+
+/// The os-release the image build writes (`image/mkosi.postinst.chroot`, plus the two lines mkosi
+/// adds) states the layout `check` requires, in the form it accepts: if the build stops writing
+/// `TORNGAT_LAYOUT=1` (or writes it quoted, twice, or with another value), no real image can be
+/// staged and this fails. The heredoc is expanded by bash itself.
+#[test]
+fn the_image_build_writes_the_layout_line_check_requires() {
+    let script = std::fs::read_to_string(repo("image/mkosi.postinst.chroot")).unwrap();
+    let start = script.find("cat >/usr/lib/os-release.new <<EOR\n").unwrap();
+    let end = start + script[start..].find("\nEOR\n").unwrap() + "\nEOR\n".len();
+    let heredoc = script[start..end].replace("/usr/lib/os-release.new", "/dev/stdout");
+    let program = format!(
+        "version=2026.9.0 name=test VERSION_ID=13 VERSION='13 (trixie)' VERSION_CODENAME=trixie\n{heredoc}"
+    );
+    let out = Command::new("bash")
+        .args(["-c", &program])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    // What mkosi appends.
+    let mut osrel = out.stdout;
+    osrel.extend_from_slice(b"IMAGE_ID=torngat\nIMAGE_VERSION=2026.9.0\n");
+    assert_eq!(
+        torngat_hostupdate::osrel::layout(&osrel),
+        Ok(torngat_hostupdate::layout::LAYOUT)
+    );
+    assert_eq!(
+        torngat_hostupdate::osrel::image_version(&osrel),
+        Ok("2026.9.0")
+    );
+}
