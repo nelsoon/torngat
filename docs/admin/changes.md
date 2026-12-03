@@ -49,7 +49,9 @@ nothing installs it, and the command that writes a new image to a node and will 
 
 Going back to the previous version: an older controller does not know the field and drops it from a node's record
 the next time that node registers, so a target set under this version is lost and must be set again after the
-return. Nothing acts on the target in this version, so there is nothing else to undo.
+return. Nothing acts on the target in this version, so there is nothing else to undo. The same happens while a
+cluster is being updated: until every controller and API server runs this version, an older one can clear a target
+without saying so. Set targets after the update is complete, and check them with `torngat node list`.
 
 ## Writing a new host image to a node
 
