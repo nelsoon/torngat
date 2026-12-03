@@ -314,7 +314,7 @@ rename the counters and so choose which of the signed images on it boots. In a t
   starts) waits until the root was unlocked by the TPM (or, on a machine without one, by its key
   file), the platform extension is merged, systemd-networkd and Open vSwitch are active, and on a
   node that is set up `torngatd` too, and `/run/torngat/ready` (which `torngatd` writes once it has
-  registered with its controller, and removes when it starts; empty, under `/run`), all for 30
+  registered with its controller, and removes as the first thing `torngatd run` does and again when the agent starts; empty, under `/run`), all for 30
   seconds in a row without `torngatd` restarting. A node that is not set up needs neither. Then
   `systemd-bless-boot` marks the entry good (it loses its counter). A failure of the check, or 15
   minutes of it without success, reboots; a shutdown or reboot asked for meanwhile stays what it was.

@@ -290,7 +290,9 @@ fn versions_agree_with_the_release_scripts() {
 /// The os-release the image build writes (`image/mkosi.postinst.chroot`, plus the two lines mkosi
 /// adds) states the layout `check` requires, in the form it accepts: if the build stops writing
 /// `TORNGAT_LAYOUT=1` (or writes it quoted, twice, or with another value), no real image can be
-/// staged and this fails. The heredoc is expanded by bash itself.
+/// staged and this fails. The heredoc is expanded by bash itself. This covers the build script's
+/// text, not the built image: that the line reaches the signed `.osrel` is checked only by the lab
+/// script `image/test/host-update.sh` (scenario 1).
 #[test]
 fn the_image_build_writes_the_layout_line_check_requires() {
     let script = std::fs::read_to_string(repo("image/mkosi.postinst.chroot")).unwrap();

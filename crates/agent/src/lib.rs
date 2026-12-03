@@ -363,6 +363,10 @@ pub async fn run_with<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N:
     mut network: N,
     ready_file: Option<std::path::PathBuf>,
 ) {
+    // Before anything else, so no early return leaves a marker of an earlier run: it says nothing
+    // about this one.
+    let kept = Kept::new("/".into(), ready_file);
+    kept.clear_ready();
     let setup = Connector::new(&cfg).and_then(|c| Ok((c, cluster_uid(&cfg.ca_pem)?)));
     let (mut connector, cluster) = match setup {
         Ok(c) => c,
@@ -377,9 +381,6 @@ pub async fn run_with<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N:
     let mut waits = backoff::Backoff::new(cfg.reconnect);
     // How long the last session lasted after its first assignment set.
     let mut held = None;
-    // Before the first registration: a marker of an earlier run says nothing about this one.
-    let kept = Kept::new("/".into(), ready_file);
-    kept.clear_ready();
     // The certificate file as it was before the last attempt.
     let mut before = cert_stamp(&cfg);
     loop {
@@ -1530,6 +1531,39 @@ mod tests {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let tcp = dial(&l.local_addr().unwrap().to_string()).await.unwrap();
         assert!(tcp.nodelay().unwrap());
+    }
+
+    /// `run_with` removes a marker of an earlier run before any early return: with credentials it
+    /// cannot use it returns at once, and the stale marker must be gone.
+    #[tokio::test]
+    async fn run_with_clears_a_stale_ready_marker_before_it_returns_early() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("ready");
+        ready::mark(&marker).unwrap();
+        let cfg = AgentConfig {
+            controller_url: "https://127.0.0.1:1".into(),
+            controller_name: "controller.torngat".into(),
+            ca_pem: Vec::new(),
+            cert_pem: Vec::new(),
+            key: NodeKey::File(Vec::new()),
+            cert_path: None,
+            reconnect: backoff::Policy::AGENT,
+        };
+        let root = tempfile::tempdir().unwrap();
+        run_with(
+            cfg,
+            FakeRuntime::default(),
+            storage::FileDriver::new(root.path(), 1 << 30, false),
+            storage::FakeCrypt::default(),
+            import::FakeImageTool::default(),
+            net::Off,
+            Some(marker.clone()),
+        )
+        .await;
+        assert!(
+            !marker.exists(),
+            "the stale marker survived an early return"
+        );
     }
 
     #[test]
