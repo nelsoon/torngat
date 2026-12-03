@@ -31,6 +31,10 @@ service Control {
   // What the guest of an instance assigned to the caller gets at its first boot (SSH keys, user
   // data), for the node's metadata service. Not in Assignments: it can be large.
   rpc GetGuestConfig(GuestConfigRequest) returns (GuestConfig);
+  // The host OS image version an administrator set for the caller (`spec.host_version` of its own
+  // node record, never another node's). Empty: no target. Read only: no field of a request
+  // changes it. Nothing acts on it yet (issue 87).
+  rpc GetHostTarget(HostTargetRequest) returns (HostTarget);
   // What the controller asks of the caller (such as an instance's console output): nodes only
   // connect out, so the node keeps this stream open and answers each request by its id. A newer
   // stream from the same node replaces the older one.
@@ -195,6 +199,15 @@ message GuestConfig {
   optional string user_data = 2;
   // The instance's metadata.generation these come from.
   uint64 generation = 3;
+}
+message HostTargetRequest {}
+message HostTarget {
+  // `year.release.revision`, or empty for no target.
+  string version = 1;
+  // The node record's metadata.generation at the time of the answer. A hint to read again, not
+  // an identity of the setting: a change of the node's roles moves it too, and it starts again
+  // when the record is made again. The node decides on the version text.
+  uint64 generation = 2;
 }
 message NodeRequest {
   uint64 id = 1;

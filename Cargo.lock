@@ -3317,6 +3317,7 @@ dependencies = [
  "tokio-util",
  "torngat-api",
  "torngat-apiserver",
+ "torngat-hostupdate",
  "torngat-pki",
  "torngat-store",
  "torngat-uploads",

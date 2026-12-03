@@ -153,6 +153,14 @@ enum NodeCmd {
         #[arg(value_parser = parse_roles)]
         roles: Roles,
     },
+    /// Set the host OS image version a node is meant to run (`year.release.revision`), or `none`
+    /// to clear it. Only the target is recorded and shown: nothing installs it yet
+    SetHostVersion {
+        #[arg(value_parser = parse_name)]
+        name: Name,
+        /// A release version such as 2026.2.0, or `none`
+        version: String,
+    },
 }
 
 /// The roles of `node set-roles`, checked against the names the API knows.
@@ -917,6 +925,16 @@ async fn run(cli: &Cli) -> Result<(), String> {
             let path = NODE.item_path(project, name)?;
             let roles: std::collections::BTreeSet<_> = roles.0.iter().collect();
             patch_spec(c, &path, |spec| spec["roles"] = json!(roles)).await
+        }
+        Command::Node(NodeCmd::SetHostVersion { name, version }) => {
+            let path = NODE.item_path(project, name)?;
+            // The API clears the target on an explicit empty string, never on a missing key; an
+            // empty argument is not that request.
+            if version.is_empty() {
+                return Err("the version is empty: give a release version, or `none`".into());
+            }
+            let version = if version == "none" { "" } else { version };
+            patch_spec(c, &path, |spec| spec["host_version"] = json!(version)).await
         }
         Command::Pool(PoolCmd::Crud(k)) => crud(c, &POOL, cli, k).await,
         Command::Pool(PoolCmd::Create {

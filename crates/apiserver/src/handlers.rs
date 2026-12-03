@@ -1,6 +1,7 @@
 //! Request handlers.
 
 use std::collections::BTreeMap;
+use std::sync::PoisonError;
 
 use axum::Json;
 use axum::extract::rejection::{JsonRejection, QueryRejection};
@@ -500,20 +501,33 @@ const NODES: Kind = Kind {
     path: "nodes",
 };
 
-/// Changes a node's roles, the only part of its spec that an administrator sets here. A node's
-/// roles come from this call alone, never from what the node reports.
+/// Changes a node's roles and target host version, the only parts of its spec that an
+/// administrator sets here. They come from this call alone, never from what the node reports.
 pub async fn update_node(
     State(st): State<AppState>,
     Path(node): Path<String>,
     b: Result<Json<Update<NodeSpec>>, JsonRejection>,
 ) -> Result<Json<Node>, ApiError> {
     let n = name("node", &node)?;
-    let upd = body(b)?;
+    let mut upd = body(b)?;
     if upd.sets_labels() {
         return Err(ApiError::InvalidArgument(
-            "only the roles of a node can change".into(),
+            "only the roles and the host version of a node can change".into(),
         ));
     }
+    // The explicit clear is `"host_version": ""` (`null` stays refused as an unknown field by the
+    // strict reader): it is read here, once, and the spec checked and stored has no target.
+    let mut clears = false;
+    if let Some(spec) = upd.spec_mut()
+        && spec.host_version.as_deref() == Some("")
+    {
+        spec.host_version = None;
+        clears = true;
+    }
+    let has_etag = upd.has_etag();
+    // The target before and after, when a check let a change of it through; logged once the
+    // write has succeeded.
+    let changed = std::sync::Mutex::new(None::<(Option<String>, Option<String>)>);
     let check = async |old: Node, new: NodeSpec| {
         if old.status.phase == NodePhase::Decommissioned {
             return Err(ApiError::FailedPrecondition(format!(
@@ -523,8 +537,39 @@ pub async fn update_node(
         }
         if (&old.spec.profile, old.spec.unschedulable) != (&new.profile, new.unschedulable) {
             return Err(ApiError::InvalidArgument(
-                "only the roles of a node can change".into(),
+                "only the roles and the host version of a node can change".into(),
             ));
+        }
+        // Leaving the target out never clears it: a request that sets only the roles must not
+        // drop a setting it did not mean to touch.
+        if old.spec.host_version.is_some() && new.host_version.is_none() && !clears {
+            return Err(ApiError::InvalidArgument(
+                "host_version is set on this node: send it back to keep it, or send \
+                 \"host_version\": \"\" (with the etag) to clear it"
+                    .into(),
+            ));
+        }
+        // The syntax `api/` can check, then the release grammar its callers share.
+        new.validate()
+            .map_err(|e| ApiError::InvalidArgument(e.to_string()))?;
+        if let Some(v) = &new.host_version
+            && torngat_hostupdate::Version::parse(v).is_none()
+        {
+            return Err(ApiError::InvalidArgument(
+                "host_version is not a release version (year.release.revision)".into(),
+            ));
+        }
+        // A change of the target is made on what the administrator saw: an etag is required, so
+        // that a stale view cannot replace or clear a newer setting.
+        if old.spec.host_version != new.host_version {
+            if !has_etag {
+                return Err(ApiError::FailedPrecondition(
+                    "changing the host version needs the etag of the node (read it first)".into(),
+                ));
+            }
+            if let Ok(mut c) = changed.lock() {
+                *c = Some((old.spec.host_version.clone(), new.host_version.clone()));
+            }
         }
         // Taking `compute` away means draining the node, which does not exist yet: refused while
         // an instance is on it. The check runs before the write, which is conditional on the
@@ -553,7 +598,13 @@ pub async fn update_node(
         }
         Ok(())
     };
-    NODES.update(&st, &Scope::Platform, &n, upd, check).await
+    let node = NODES.update(&st, &Scope::Platform, &n, upd, check).await?;
+    let change = changed.into_inner().unwrap_or_else(PoisonError::into_inner);
+    if let Some((old, new)) = change {
+        let text = |v: Option<String>| v.unwrap_or_else(|| "none".into());
+        tracing::info!(node = %n, old = %text(old), new = %text(new), "host target changed");
+    }
+    Ok(node)
 }
 
 pub async fn get_node(

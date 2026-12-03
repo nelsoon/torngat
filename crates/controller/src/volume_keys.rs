@@ -4,7 +4,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use tonic::Status;
-use torngat_api::node::{Node, NodePhase};
+use torngat_api::node::Node;
 use torngat_api::storage::{StoragePool, Volume, VolumePhase};
 use torngat_api::{Name, Scope};
 use torngat_keys::{PlatformKey, Purpose, Secret, Wrapped};
@@ -170,17 +170,9 @@ async fn check_and_get(
     if volume.metadata.uid != uid || !on_node {
         return Err(denied());
     }
-    let usable = match get::<Node>(store, &keys::node(node).map_err(internal)?).await? {
-        // Every phase is listed, so that a new one gets a decision.
-        Some(n) => match n.status.phase {
-            NodePhase::Active | NodePhase::Maintenance | NodePhase::Draining => true,
-            NodePhase::Provisioning
-            | NodePhase::Joining
-            | NodePhase::Decommissioned
-            | NodePhase::Failed => false,
-        },
-        None => false,
-    };
+    let usable = get::<Node>(store, &keys::node(node).map_err(internal)?)
+        .await?
+        .is_some_and(|n| crate::identity::in_service(n.status.phase));
     if !usable {
         return Err(Status::failed_precondition("node is not active"));
     }

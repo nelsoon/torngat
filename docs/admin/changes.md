@@ -39,6 +39,20 @@ Going back to the previous version: nodes that joined under this one keep no rol
 give one (remove and join them again, or upgrade again); a cluster made with `init --roles controller` cannot run
 instances on its first node under the previous version.
 
+## A node's target host version
+
+A node's spec has a new optional field, `host_version`: the host image version the node is meant to run, set with
+`torngat node set-host-version <node> <version>` (`none` clears it; see [Target host version](nodes.md#target-host-version)). In the API, a `PATCH` of a node that has a
+target and leaves `host_version` out is refused; `"host_version": ""` (with the etag) clears it.
+`torngat node list` has a new column, `TARGET`, beside `OS`. **In this version it has no effect beyond being shown:**
+nothing installs it, and the command that writes a new image to a node and will accept only this version comes next.
+
+Going back to the previous version: an older controller does not know the field and drops it from a node's record
+the next time that node registers, so a target set under this version is lost and must be set again after the
+return. Nothing acts on the target in this version, so there is nothing else to undo. The same happens while a
+cluster is being updated: until every controller and API server runs this version, an older one can clear a target
+without saying so. Set targets after the update is complete, and check them with `torngat node list`.
+
 ## Two copies of the operating system
 
 The system disk holds two copies of the operating system: the one that runs, and room for another
@@ -95,14 +109,18 @@ torngat node list
 ```
 
 ```
-NAME  PHASE   AGENT VERSION  OS        PLATFORM  HOST UPDATE               SCHEDULABLE  CERTIFICATE EXPIRES
-n1    active  2026.1.1       2026.1.0  2026.1.1  FAILED 2026.2.0           yes          2027-11-30
-n2    active  2026.1.1       2026.2.0  2026.1.1  confirmed 2026.2.0        yes          2027-11-30
-n3    active  2026.1.1       2026.1.0  2026.1.1  unknown: boot_unreadable  yes          2027-11-30
-n4    active  2026.1.1       2026.1.0  2026.1.1  none                      yes          2027-11-30
+NAME  PHASE   ROLES    AGENT VERSION  OS        TARGET    PLATFORM  HOST UPDATE               SCHEDULABLE  CERTIFICATE EXPIRES
+n1    active  compute  2026.1.1       2026.1.0  -         2026.1.1  FAILED 2026.2.0           yes          2027-11-30
+n2    active  compute  2026.1.1       2026.2.0  2026.2.0  2026.1.1  confirmed 2026.2.0        yes          2027-11-30
+n3    active  compute  2026.1.1       2026.1.0  -         2026.1.1  unknown: boot_unreadable  yes          2027-11-30
+n4    active  compute  2026.1.1       2026.1.0  -         2026.1.1  none                      yes          2027-11-30
 ```
 
 - `OS`: the version of the operating system image the node reports running.
+- `TARGET`: the version an administrator set for the node with `torngat node set-host-version` (`-`: none). It is what
+  will be installed, not what the node runs: **in this version it has no effect beyond being shown**, and the command
+  that writes a new image to a node, which will take only this version, comes next. See
+  [Target host version](nodes.md#target-host-version).
 - `PLATFORM`: the version of the platform extension merged on it (`-` while none is merged).
 - `HOST UPDATE`:
   - `-`: the node reports no host status: it is not on the host image (a development machine), or has not said yet.

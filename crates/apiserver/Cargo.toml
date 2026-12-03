@@ -30,6 +30,7 @@ tower = { version = "0.5", features = ["util"] }
 tracing = "0.1"
 uuid.workspace = true
 torngat-api = { path = "../../api" }
+torngat-hostupdate = { path = "../hostupdate" }
 torngat-pki = { path = "../pki" }
 torngat-store = { path = "../store" }
 torngat-uploads = { path = "../uploads" }

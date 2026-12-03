@@ -30,6 +30,22 @@ pub struct NodeSpec {
     /// When true, no new workloads are placed here (maintenance / drain).
     #[serde(default)]
     pub unschedulable: bool,
+    /// The host OS image version this node is meant to run (`year.release.revision`), set by an
+    /// administrator only: a node reads its own through the control call `GetHostTarget` and
+    /// nothing a node sends changes it. `None` = no target. Nothing acts on it yet (issue 87).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_version: Option<String>,
+}
+
+impl NodeSpec {
+    /// Validates what an administrator sets: the target host version is version text, bounded.
+    /// The release grammar itself is the version type's, outside this crate.
+    pub fn validate(&self) -> Result<(), InventoryError> {
+        match &self.host_version {
+            Some(v) if !version_text(v) => Err(InventoryError::BadHostVersion),
+            _ => Ok(()),
+        }
+    }
 }
 
 /// Lifecycle states of a node.
@@ -788,6 +804,40 @@ mod tests {
         let mut h = host();
         h.platform_version = Some("9999999.9999.9999".into());
         assert_eq!(with_host(h), Err(InventoryError::BadHostVersion));
+    }
+
+    #[test]
+    fn a_target_host_version_is_bounded_version_text() {
+        let spec = |v: Option<&str>| NodeSpec {
+            host_version: v.map(Into::into),
+            ..Default::default()
+        };
+        assert_eq!(spec(None).validate(), Ok(()));
+        assert_eq!(spec(Some("2026.1.0")).validate(), Ok(()));
+        assert_eq!(spec(Some("9999.999.9999")).validate(), Ok(()));
+        for bad in [
+            "",
+            "2026.1",
+            "2026.1.0.0",
+            "2026.1.0\n",
+            "v2026.1.0",
+            "2026.1.0-rc1",
+            "2026.1.\u{202e}0",
+            "9999999.9999.9999",
+            &"9".repeat(4096),
+        ] {
+            assert_eq!(
+                spec(Some(bad)).validate(),
+                Err(InventoryError::BadHostVersion),
+                "{bad:?}"
+            );
+        }
+        // Absent is not serialized: a spec without a target reads as before.
+        let v = serde_json::to_value(spec(None)).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(v.get("host_version").is_none());
+        let back: NodeSpec = serde_json::from_value(serde_json::json!({"roles": []}))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(back.host_version, None);
     }
 
     #[test]

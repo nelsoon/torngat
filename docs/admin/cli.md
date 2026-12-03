@@ -65,11 +65,16 @@ torngat node get n2
 torngat node delete n2
 torngat node renewal-token n2 --out n2.renewal-token [--ttl-seconds 3600]
 torngat node set-roles n2 compute        # or controller,compute; none removes all roles
+torngat node set-host-version n2 2026.2.0   # none clears it
 ```
 
 `node list` shows each node's roles (`ROLES`, `-` for none). `node set-roles` replaces a node's roles: a node that joined
 has none and gets no instance until it has `compute` (see [Roles](nodes.md#roles)). Unknown role names are refused, and so is removing `compute` while an instance is assigned to the node (see
 [Roles](nodes.md#roles)).
+`node set-roles` keeps a node's target host version; `node set-host-version <node> none` clears it.
+`node set-host-version` records the host image version a node is meant to run, beside the version it reports (`TARGET`, `-`
+for none; see [Target host version](nodes.md#target-host-version)). In this version nothing installs it yet: it is
+only stored and shown, and the update command comes next. A version that is not `year.release.revision` is refused.
 `node list` also shows when each node's certificate expires, with `WARNING` when its renewal has not succeeded and
 expiry is near; `node get` shows it in `status.certificate` (see [Certificates](nodes.md#certificates)).
 It also shows the operating system and platform versions each node runs (`OS`, `PLATFORM`) and its last update of
