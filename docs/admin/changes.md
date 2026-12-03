@@ -151,11 +151,12 @@ To undo a staged version before restarting, run `torngatd host-update cancel` on
 and any half-written file, empties that copy and deletes the record; it needs no answer from the controller. It also
 cleans up a `stage` that was cut short, whatever state it left, so that nothing of that version can be started:
 
-- after an error or Ctrl-C at any point of `stage`, whether or not the node restarted since;
-- after a power cut while the image was being written (the copy was not complete: it was never started), also after the
-  node has restarted;
-- not when the new version was fully installed and the node has restarted since: it may have been started (and kept, or
-  failed), `HOST UPDATE` says how it went, and the command refuses and changes nothing.
+- after an error or Ctrl-C at any point of `stage`, as long as the node has not restarted since;
+- after the node has restarted (a power cut, for example), when the copy had not been completely written and marked
+  with its version: it was never started;
+- not when the copy was completely written and the node has restarted since: the new version may have been started
+  (and kept, or failed), `HOST UPDATE` says how it went, and the command refuses and changes nothing. If `stage` was
+  cut just before it added the boot entry, the copy is complete but cannot start: run `stage` again to finish it.
 
 If the other copy holds a complete older image whose boot entry is gone, `cancel` empties that copy too, because it can
 no longer be started; one that still has its boot entry stays. Cancelling does not change the node's target: clear it
