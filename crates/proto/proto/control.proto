@@ -204,8 +204,9 @@ message HostTargetRequest {}
 message HostTarget {
   // `year.release.revision`, or empty for no target.
   string version = 1;
-  // The node record's metadata.generation at the time of the answer: lets the node tell which
-  // setting it acted on.
+  // The node record's metadata.generation at the time of the answer. A hint to read again, not
+  // an identity of the setting: a change of the node's roles moves it too, and it starts again
+  // when the record is made again. The node decides on the version text.
   uint64 generation = 2;
 }
 message NodeRequest {

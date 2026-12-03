@@ -428,7 +428,8 @@ async fn boot(root: &Path) -> Option<Boot> {
 }
 
 /// What `GetHostTarget` answers: the version an administrator set for this node, and the
-/// generation of the node record it was read at (which setting the node acted on).
+/// generation of the node record it was read at (a hint that something changed, which a change
+/// of roles moves too: decide on the version, never on the generation alone).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target {
     /// `None`: no target.
