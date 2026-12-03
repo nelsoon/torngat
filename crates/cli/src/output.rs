@@ -382,6 +382,17 @@ mod tests {
     }
 
     #[test]
+    fn a_staged_update_shows_as_staged() {
+        let node = json!({"metadata": {"name": "n1"}, "spec": {"roles": []},
+            "status": {"phase": "active", "host": {"os_version": "2026.1.0",
+                "last_update": {"state": "staged", "version": "2026.2.0"}}}});
+        assert_eq!(host_update(&node), "staged 2026.2.0");
+        let interrupted = json!({"status": {"host": {"last_update":
+            {"state": "failed", "version": "2026.2.0", "reason": "write_interrupted"}}}});
+        assert_eq!(host_update(&interrupted), "FAILED 2026.2.0");
+    }
+
+    #[test]
     fn nodes_show_the_host_and_a_failed_update() {
         let node = |name: &str, update: Value| {
             json!({"metadata": {"name": name}, "spec": {"roles": []},

@@ -23,6 +23,7 @@ pub mod qemu;
 pub mod qmp;
 pub mod router;
 pub mod runtime;
+pub mod stage;
 pub mod storage;
 #[cfg(feature = "tpm")]
 pub mod tpm;

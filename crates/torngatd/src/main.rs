@@ -222,6 +222,13 @@ enum Cmd {
         #[arg(long, default_value_t = 64, requires = "fake_storage")]
         fake_storage_gib: u64,
     },
+    /// Write a new host image to this node's other slot, show how an update went, or cancel a
+    /// staged one (root only).
+    #[command(name = "host-update")]
+    HostImage {
+        #[command(subcommand)]
+        cmd: HostUpdateCmd,
+    },
     /// Holds the node key for `run`, which starts it: requests on standard input, answers on
     /// standard output.
     #[command(hide = true)]
@@ -237,6 +244,27 @@ enum Cmd {
         #[arg(long, default_value_t = 90)]
         timeout_secs: u64,
     },
+}
+
+#[derive(Subcommand)]
+enum HostUpdateCmd {
+    /// Write the signed host image in DIR (the files of one version, as the build makes them) to
+    /// the slot this node did not boot from, and make it the next boot, once. The version must be
+    /// the one an administrator set for this node (`torngat node set-host-version`). Does not
+    /// reboot.
+    Stage {
+        /// The directory with the boot image and the three partition files.
+        dir: PathBuf,
+        #[arg(long, default_value = "/var/lib/torngat")]
+        data: PathBuf,
+        /// Control endpoint of this node, if it is a controller node and not the default.
+        #[arg(long, default_value_t = SocketAddr::from(([0, 0, 0, 0], CONTROL_PORT)))]
+        control: SocketAddr,
+    },
+    /// Show the versions this node runs and holds, and how the last update went.
+    Status,
+    /// Remove a staged version that was not booted yet: its boot image and its slot's contents.
+    Cancel,
 }
 
 type Res<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -719,6 +747,64 @@ fn with_port(addr: &str, port: u16) -> Res<String> {
     Ok(format!("{host}:{port}"))
 }
 
+/// Where this node's agent dials the control endpoint: a controller node's own, on loopback if it
+/// listens on all addresses, otherwise its controller's.
+fn controller_url(cfg: &NodeConfig, control: SocketAddr) -> Res<String> {
+    Ok(match (&cfg.role, &cfg.controller) {
+        // The local agent dials the control endpoint where it listens (loopback if on all).
+        (Role::Controller, _) if control.ip().is_unspecified() => {
+            let lo = if control.is_ipv6() {
+                "[::1]"
+            } else {
+                "127.0.0.1"
+            };
+            format!("https://{lo}:{}", control.port())
+        }
+        (Role::Controller, _) => format!("https://{control}"),
+        (Role::Agent, Some(c)) => format!("https://{c}"),
+        (Role::Agent, None) => return Err("node.json: missing controller address".into()),
+    })
+}
+
+/// `torngatd host-update`: root only, whatever the subcommand.
+async fn host_update(cmd: HostUpdateCmd) -> Res<()> {
+    use torngat_agent::stage::{
+        self, Outcome, Params,
+        system::{ControllerTargets, SystemDisk},
+    };
+    stage::require_root()?;
+    match cmd {
+        HostUpdateCmd::Stage { dir, data, control } => {
+            let cfg = node_config(&data)?;
+            let agent_cfg =
+                agent_config(&data.join("identity"), &cfg, controller_url(&cfg, control)?)?;
+            let files = stage::bundle::load(&dir)?;
+            let node = cfg.name.to_string();
+            let params = Params::new(&node, time::OffsetDateTime::now_utc());
+            let mut disk = SystemDisk::open()?;
+            match stage::stage(&mut disk, &mut ControllerTargets(agent_cfg), files, &params).await?
+            {
+                Outcome::Staged(v) => println!(
+                    "Staged {v}: the next boot tries it once, and the node falls back to the \
+                     version it runs now if it does not come up healthy. Reboot when you are \
+                     ready (systemctl reboot); this command does not."
+                ),
+                Outcome::AlreadyRunning(v) => {
+                    println!("{v} is the version this node runs: nothing was written.")
+                }
+            }
+        }
+        HostUpdateCmd::Status => {
+            print!("{}", torngat_agent::host::describe(Path::new("/")).await);
+        }
+        HostUpdateCmd::Cancel => {
+            let v = stage::cancel(&mut SystemDisk::open()?)?;
+            println!("Cancelled {v}: its boot image is removed and its slot is empty.");
+        }
+    }
+    Ok(())
+}
+
 /// Reads `node.json` from `data`.
 fn node_config(data: &Path) -> Res<NodeConfig> {
     let raw = std::fs::read(data.join("node.json"))
@@ -911,21 +997,7 @@ async fn run(
 
     let runtime = torngat_agent::qemu::QemuRuntime::new(Default::default());
     tokio::spawn(torngat_agent::qemu::trim_console_logs());
-    let controller_url = match (&cfg.role, &cfg.controller) {
-        // The local agent dials the control endpoint where it listens (loopback if on all).
-        (Role::Controller, _) if control.ip().is_unspecified() => {
-            let lo = if control.is_ipv6() {
-                "[::1]"
-            } else {
-                "127.0.0.1"
-            };
-            format!("https://{lo}:{}", control.port())
-        }
-        (Role::Controller, _) => format!("https://{control}"),
-        (Role::Agent, Some(c)) => format!("https://{c}"),
-        (Role::Agent, None) => return Err("node.json: missing controller address".into()),
-    };
-    let agent_cfg = agent_config(&ident, &cfg, controller_url)?;
+    let agent_cfg = agent_config(&ident, &cfg, controller_url(&cfg, control)?)?;
 
     if cfg.role == Role::Agent {
         tracing::info!(node = %cfg.name, "torngatd running (agent)");
@@ -1267,6 +1339,7 @@ async fn main_async() -> Res<()> {
             check_root_sealed(allow_unsealed_root)?;
             backup::restore(data, backup, tpm_device).await
         }
+        Cmd::HostImage { cmd } => host_update(cmd).await,
         Cmd::DhcpServer { tap, leases } => Ok(torngat_agent::dhcp::serve(&tap, &leases).await?),
         Cmd::MetadataServer { listen, table } => {
             Ok(torngat_agent::metadata::serve(listen, &table).await?)
