@@ -313,7 +313,9 @@ rename the counters and so choose which of the signed images on it boots. In a t
 - `torngat-boot-check.service` (in `/usr`, required by `boot-complete.target`, which only a trial boot
   starts) waits until the root was unlocked by the TPM (or, on a machine without one, by its key
   file), the platform extension is merged, systemd-networkd and Open vSwitch are active, and on a
-  node that is set up `torngatd` too, all for 30 seconds in a row without `torngatd` restarting. Then
+  node that is set up `torngatd` too, and `/run/torngat/ready` (which `torngatd` writes once it has
+  registered with its controller, and removes when it starts; empty, under `/run`), all for 30
+  seconds in a row without `torngatd` restarting. A node that is not set up needs neither. Then
   `systemd-bless-boot` marks the entry good (it loses its counter). A failure of the check, or 15
   minutes of it without success, reboots; a shutdown or reboot asked for meanwhile stays what it was.
   If marking it good fails (the ESP cannot be written), the console and the journal say so
@@ -358,6 +360,11 @@ a power cut; a failed mark-good; waits forever in the system and in the initrd; 
 left that asks for the recovery key as a normal boot; on a machine without a TPM, a UKI marked good
 and a failed check that falls back; and, with two disks, that `/efi` is the boot partition booted
 from, and that a copy of the image attached later keeps it from being mounted. About 90 minutes.
+
+`image/test/host-update.sh` is the lab test of `torngatd host-update` on a real machine that runs the
+image (not a VM it starts): a trial that succeeds and one that fails, both slot directions, power cuts
+during `stage`, the table and the written slot checked. Its header says how to build the three versions it
+needs from the same tree (`build.sh --version`) and what it reads from the environment.
 
 ## Extension trust
 
@@ -458,7 +465,6 @@ are created noDA; a lockout fails the test.
 - Secure Boot key enrollment through a BMC.
 - The image certificate as the kernel's only trust for extensions and modules (our own kernel
   build): the kernel still trusts Debian's own keys, and with `--zfs` the firmware's `db`.
-- The boot check does not yet wait for `torngatd` to have registered with its controller.
 - `torngatd host-update stage` (writes an update into the other `/usr` slot and installs its UKI
   with one try) is tested on files only. It has not run on a real disk: that is the lab test.
   It needs `sfdisk` (package `fdisk`, in `mkosi.conf` for it) and `veritysetup`.

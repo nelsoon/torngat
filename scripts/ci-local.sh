@@ -11,6 +11,7 @@ scripts/test-push-guard.sh | grep -v '^ok'
 scripts/test-simplify-gate.sh | grep -v '^ok'
 scripts/test-image-keys.sh | grep -v '^ok'
 scripts/test-release-name.sh | grep -v '^ok'
+scripts/test-boot-check.sh | grep -v "^ok"
 scripts/test-release-workflow.sh | grep -v '^ok'
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
