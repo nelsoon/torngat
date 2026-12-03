@@ -1265,7 +1265,7 @@ mod tests {
         let not_accepted = HostStatus::unknown(HOST_NOT_ACCEPTED);
         for (sent, fault) in [
             (
-                serde_json::json!({"last_update": {"state": "staged", "version": "2026.2.0"}}),
+                serde_json::json!({"last_update": {"state": "rebooting", "version": "2026.2.0"}}),
                 "does_not_decode",
             ),
             (serde_json::json!([1, 2]), "does_not_decode"),
