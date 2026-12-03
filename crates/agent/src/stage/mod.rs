@@ -9,15 +9,19 @@
 //!    nothing.
 //! 1. The controller names this node's target version ([`TargetSource`], `GetHostTarget`): no
 //!    answer, an error, an old controller or no target is a refusal, and nothing is written.
-//! 2. The bundle ([`bundle`]) is checked with `torngat_hostupdate::check` (the boot image is
+//! 2. A node whose running version is itself on a trial boot that is not yet marked good is
+//!    refused ([`Disk::unconfirmed_trial`]; unreadable is refused too): the other slot holds the
+//!    fallback, and it is not overwritten before the running version is kept. Then the bundle
+//!    ([`bundle`]) is checked with `torngat_hostupdate::check` (the boot image is
 //!    signed by the node's own image certificate, the verity signature matches, all files name one
 //!    version, the PCR policy key in the boot image is the one this node booted with, the version
 //!    is newer than the running one, the disk is layout 1, the other slot can take it). The
 //!    version it signs must be exactly the target. "Running" is what the node measures itself
 //!    (`IMAGE_VERSION` of the booted `/usr`, and the label of the booted slot), never the reported
 //!    host status. The version already running is "already running", nothing is written.
-//! 3. [`Disk::preflight`] (the device node of each of the six slot partitions resolves, the boot
-//!    partition is writable) and the removal of what an earlier run left (temporary files): a
+//! 3. [`Disk::preflight`] (the device node of each of the three partitions of the slot to write
+//!    resolves and is not one the running `/usr` is built on; the booted slot's three are only
+//!    looked up; the boot partition is writable) and the removal of what an earlier run left (temporary files): a
 //!    failure here leaves the disk as it was. Then the record ([`record`], with the kernel's
 //!    boot id) is written, synced, before the slot is touched.
 //! 4. The boot image of the version in the target slot is removed (never one of the running
@@ -37,8 +41,9 @@
 //! labelled) slot, shown as `failed` with `write_interrupted`; the record and a complete slot with
 //! no boot image or with a record not yet marked installed, the same. Never a file ending in
 //! `.efi` for a slot that was not fully written, verified and labelled, and never a write to the
-//! slot that is booted. [`cancel`] cleans each of these states, as long as the machine has not
-//! started since (the boot id is the one in the record). Everything that touches the disk, the
+//! slot that is booted. [`cancel`] cleans each of these states: after the machine has started
+//! since (the boot id is not the one in the record) only when the slot does not hold the record's
+//! version complete, which therefore cannot have been tried. Everything that touches the disk, the
 //! boot partition or the record goes through [`Disk`], so that the whole sequence runs on plain
 //! files in the tests.
 //!
@@ -58,7 +63,7 @@ mod tests;
 use std::io::{Read, Seek};
 
 use time::OffsetDateTime;
-use torngat_hostupdate::layout::{self, Slots};
+use torngat_hostupdate::layout::{self, SlotImage, Slots};
 use torngat_hostupdate::{
     ImageCertificate, Node, Partition, Refusal, RootHash, Slot, Version, check,
 };
@@ -118,6 +123,7 @@ impl<T: Read + Seek> Source for T {}
 
 /// Everything the stage command does to the machine, in one place: the tests give it a disk made
 /// of plain files. Partitions are numbered by their place in the table (0 is the boot partition).
+#[allow(async_fn_in_trait, reason = "used with one concrete type, on one task")]
 pub trait Disk {
     /// Takes the lock of the host-update commands, exclusive and without waiting: `Ok(false)` when
     /// another command holds it. [`stage`] and [`cancel`] release it ([`Disk::unlock`]) when they
@@ -125,9 +131,13 @@ pub trait Disk {
     fn lock(&mut self) -> Result<bool, DiskError>;
     fn unlock(&mut self);
     /// Checks, before anything is written, what the writes need: the device node of each of the
-    /// six slot partitions resolves (and is not one the running `/usr` is built on), and the boot
-    /// partition is writable.
-    fn preflight(&mut self) -> Result<(), DiskError>;
+    /// three partitions of `target` resolves and is not one the running `/usr` is built on (the
+    /// booted slot's partitions always are: they are only looked up, never passed through that
+    /// guard), and the boot partition is writable.
+    fn preflight(&mut self, target: Slot) -> Result<(), DiskError>;
+    /// Whether the running version is on a trial boot that was not marked good yet (what node
+    /// status calls `trial`, not `confirmed`). An error when that cannot be told.
+    async fn unconfirmed_trial(&mut self) -> Result<bool, DiskError>;
     /// Removes the temporary files an earlier run may have left (the record's and the boot
     /// partition's).
     fn clean_temps(&mut self) -> Result<(), DiskError>;
@@ -206,6 +216,8 @@ pub enum StageError {
     Busy,
     #[error("nothing is staged")]
     NothingStaged,
+    #[error("the running version is still on trial; wait until it is confirmed")]
+    OnTrial,
     #[error("cannot cancel: {0}")]
     CannotCancel(&'static str),
 }
@@ -487,6 +499,12 @@ async fn stage_steps(
         std::cmp::Ordering::Greater => {}
     }
 
+    // The running version is not the only copy that boots: while it is on trial, the other slot
+    // is the fallback.
+    if disk.unconfirmed_trial().await? {
+        return Err(StageError::OnTrial);
+    }
+
     // 2. The checks, on the table as it is and the slot as the rule allows it.
     let table = disk.partitions()?;
     let slots = slots_of(&table, &booted.usrhash)?;
@@ -536,7 +554,7 @@ async fn stage_steps(
     }
 
     // 3. Everything the writes need is there, then the record, before the slot is touched.
-    disk.preflight()?;
+    disk.preflight(slot)?;
     disk.clean_temps()?;
     let mut record = Record {
         version: verified.version(),
@@ -606,15 +624,21 @@ fn take_lock(disk: &mut impl Disk) -> Result<(), StageError> {
     disk.lock()?.then_some(()).ok_or(StageError::Busy)
 }
 
-/// Cancels the version of the record, which the machine has not started since (the boot id is the
-/// one the record was written in): removes its boot image and any temporary file, empties its
+/// Cancels the version of the record: removes its boot image and any temporary file, empties its
 /// slot, deletes the record, in this order, whatever the record says of the boot image. It cleans
-/// a staged version and a write that did not finish alike, and needs no controller. Refused when
-/// the machine has started since (the version was booted or tried), when the record's version is
-/// not newer than the running one, and when the other slot holds the running version.
+/// a staged version and a write that did not finish alike, and needs no controller.
+///
+/// Refused when the record's version is not newer than the running one, when the booted slot's
+/// labels do not name the running version, when the other slot holds the running version, and
+/// when the machine has started since the record was written (the boot id differs) and the other
+/// slot holds the record's version complete: that version may have been tried. A slot that does
+/// not hold it complete (empty, half emptied, half labelled, half written) never had a boot image
+/// for it, so it cannot have been tried, and is cleaned whatever the boot id says.
 ///
 /// The slot is emptied when it holds, whole or in part, the record's version, or is half emptied
-/// or half labelled; a complete image of another version stays (the write had not reached it).
+/// or half labelled, or holds a complete image of another version that has no boot image (it
+/// cannot be started, and status would show it as a failed update that was never tried); a
+/// complete image of another version with its boot image stays (the write had not reached it).
 /// Returns the version.
 pub fn cancel(disk: &mut impl Disk) -> Result<Version, StageError> {
     take_lock(disk)?;
@@ -628,26 +652,47 @@ fn cancel_steps(disk: &mut impl Disk) -> Result<Version, StageError> {
     let record = Record::parse(&bytes)?;
     let booted = disk.booted()?;
     let running = Version::parse(&booted.running_version).ok_or(StageError::RunningVersion)?;
-    if record.version <= running || record.boot_id != booted.boot_id {
+    if record.version <= running {
         return Err(StageError::CannotCancel(
-            "that version was booted or tried, or is not newer than the running one",
+            "that version is not newer than the running one",
         ));
     }
     let table = disk.partitions()?;
     let slots = slots_of(&table, &booted.usrhash)?;
-    let parts = slot_parts(other(slots.booted));
+    let slot = other(slots.booted);
+    let parts = slot_parts(slot);
+    let booted_image = match slots.booted {
+        Slot::A => slots.a,
+        Slot::B => slots.b,
+    };
+    if booted_image != SlotImage::Image(running) {
+        return Err(StageError::CannotCancel(
+            "the booted slot does not hold the running version",
+        ));
+    }
     let held = held(&table, parts)?;
     if held.version == Some(running) {
         return Err(StageError::CannotCancel(
             "the other slot holds the running version",
         ));
     }
-    let empty = held
-        .version
-        .filter(|v| held.partial || *v == record.version);
-    disk.preflight()?;
+    if record.boot_id != booted.boot_id && held.version == Some(record.version) && !held.partial {
+        return Err(StageError::CannotCancel(
+            "the machine has started since, and that version may have been tried",
+        ));
+    }
+    disk.preflight(slot)?;
     disk.clean_temps()?;
     let names = disk.boot_images()?;
+    // What is emptied: a slot that holds the record's version, or part of an image, or a complete
+    // image that has no boot image.
+    let empty = held.version.filter(|v| {
+        held.partial
+            || *v == record.version
+            || ukis_of(names.iter().map(String::as_str), *v)
+                .next()
+                .is_none()
+    });
     for v in [Some(record.version), empty].into_iter().flatten() {
         remove_boot_images(disk, &names, running, v)?;
     }

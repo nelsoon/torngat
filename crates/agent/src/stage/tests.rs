@@ -1283,8 +1283,8 @@ async fn cancel_is_cut_at_every_call_and_can_be_run_again() {
                     "{what}"
                 );
             }
-            // The record goes last: it is still there, and cancel, run again after the reboot
-            // (the same boot id), reaches the cancelled state.
+            // The record goes last: it is still there, and cancel, run again in the same boot
+            // (after an error or Ctrl-C), reaches the cancelled state.
             assert!(after.record.is_some(), "{what}");
             let mut again = w.disk(RUNNING);
             assert_eq!(cancel(&mut again).unwrap(), v(NEW), "{what}");
@@ -1295,8 +1295,8 @@ async fn cancel_is_cut_at_every_call_and_can_be_run_again() {
     }
 }
 
-/// A cut or a failure at every call of a stage, then `cancel` (after the reboot, the same boot
-/// id): wherever the record exists it works, and nothing of the new version remains; the
+/// A cut or a failure at every call of a stage, then `cancel` in the same boot (a process that
+/// ended, not a power cut; `cancel_after_a_power_cut_*` covers the reboot): wherever the record exists it works, and nothing of the new version remains; the
 /// previous version stays when the write had not reached it.
 #[tokio::test]
 async fn cancel_cleans_what_a_stage_left_at_every_call() {
@@ -1380,9 +1380,10 @@ async fn cancel_after_a_cut_around_the_boot_image() {
         );
         let record = Record::parse(&d.peek_record().unwrap()).unwrap();
         assert!(!record.installed);
-        let mut after_reboot = w.disk(RUNNING);
-        assert_eq!(cancel(&mut after_reboot).unwrap(), v(NEW));
-        assert_cancelled(&after_reboot, &before, &format!("cut at call {k}"));
+        // The process ended, the machine did not restart: the same boot id.
+        let mut again = w.disk(RUNNING);
+        assert_eq!(cancel(&mut again).unwrap(), v(NEW));
+        assert_cancelled(&again, &before, &format!("cut at call {k}"));
     }
 }
 
@@ -1641,5 +1642,246 @@ fn nothing_here_touches_the_tpm() {
                 assert!(!line.contains(word), "{file}: {word} in: {line}");
             }
         }
+    }
+}
+
+/// A node after the power came back: the same files, another boot id.
+fn after_power_cut(w: &World) -> FileDisk {
+    let mut d = w.disk(RUNNING);
+    d.booted.boot_id = LATER_BOOT.into();
+    d
+}
+
+/// The call numbers of a whole stage on `scenario`: those of the last `set_label` and of
+/// `install_boot_image`.
+async fn call_numbers(scenario: Scenario) -> (usize, usize) {
+    let w = World::new(scenario);
+    let mut probe = w.disk(RUNNING);
+    run(&mut probe, &w.bundle, &mut Targets::exactly(NEW))
+        .await
+        .unwrap();
+    let last_label = probe.log.iter().rposition(|n| n == "set_label").unwrap() + 1;
+    let install = probe
+        .log
+        .iter()
+        .position(|n| n == "install_boot_image")
+        .unwrap()
+        + 1;
+    (last_label, install)
+}
+
+/// The machine restarted after a stage that was cut, or failed, at any call up to and including
+/// the final label: the slot does not hold the version complete, so it was never booted, and
+/// `cancel` cleans it whatever the boot id says. The status says the write was interrupted before
+/// and nothing of the version is left after.
+#[tokio::test]
+async fn cancel_after_a_power_cut_cleans_every_incomplete_slot() {
+    for scenario in [Scenario::Empty, Scenario::ReplacesOlder] {
+        let (last_label, _) = call_numbers(scenario).await;
+        let mut cancelled = 0;
+        for k in 1..=last_label {
+            for cut in [false, true] {
+                let what = format!(
+                    "{scenario:?}, {} at call {k}",
+                    if cut { "cut" } else { "failure" }
+                );
+                let w = World::new(scenario);
+                let before = snapshot(&w.disk(RUNNING));
+                let mut d = w.disk(RUNNING);
+                if cut {
+                    d.faults.cut_at = Some(k);
+                } else {
+                    d.faults.fail_at = Some(k);
+                }
+                run(&mut d, &w.bundle, &mut Targets::exactly(NEW))
+                    .await
+                    .unwrap_err();
+                if d.peek_record().is_none() {
+                    continue;
+                }
+                let mut later = after_power_cut(&w);
+                assert_eq!(status_of(&later, RUNNING), failed_interrupted(), "{what}");
+                assert_eq!(cancel(&mut later).unwrap(), v(NEW), "{what}");
+                let after = snapshot(&later);
+                assert_eq!(after.record, None, "{what}");
+                assert!(!after.esp.keys().any(|n| n.contains(NEW)), "{what}");
+                invariants(&before, &later, &what);
+                let emptied = (4..7).all(|i| after.table[i].label == layout::EMPTY);
+                let previous = (0..3).all(|k| after.table[4 + k].label == labels(OLD)[k]);
+                assert!(emptied || previous, "{what}: {:?}", after.table);
+                // The same state as after a cancel in the same boot: nothing is left to stage over.
+                run_again(&w).await;
+                cancelled += 1;
+            }
+        }
+        assert!(cancelled >= last_label, "{scenario:?}: {cancelled}");
+    }
+}
+
+/// The machine restarted and the slot holds the record's version complete (the labels were all
+/// set, with or without the boot image): it may have been tried, and `cancel` refuses and
+/// changes nothing.
+#[tokio::test]
+async fn cancel_after_a_restart_refuses_a_complete_slot_of_the_version() {
+    let (_, install) = call_numbers(Scenario::ReplacesOlder).await;
+    // Cut when the boot image is installed (labels complete, no boot image), and a whole stage
+    // (a staged version, then the machine started).
+    for cut in [Some(install), None] {
+        let w = World::new(Scenario::ReplacesOlder);
+        let mut d = w.disk(RUNNING);
+        d.faults.cut_at = cut;
+        let r = run(&mut d, &w.bundle, &mut Targets::exactly(NEW)).await;
+        assert_eq!(r.is_err(), cut.is_some());
+        let mut later = after_power_cut(&w);
+        let before = snapshot(&later);
+        assert!(
+            matches!(cancel(&mut later), Err(StageError::CannotCancel(_))),
+            "{cut:?}"
+        );
+        untouched(&later, &before);
+    }
+}
+
+/// `cancel` also empties a complete image of another version that has no boot image: it cannot
+/// be started, and status would show it as an update that failed. With its boot image it stays.
+#[tokio::test]
+async fn cancel_empties_a_complete_image_without_a_boot_image_only() {
+    for boot_id in [BOOT, LATER_BOOT] {
+        for has_boot_image in [true, false] {
+            let what = format!("{boot_id}, boot image {has_boot_image}");
+            let w = World::new(Scenario::ReplacesOlder);
+            let old_uki = format!("torngat_{OLD}.efi");
+            if !has_boot_image {
+                w.disk(RUNNING).remove_boot_image(&old_uki).unwrap();
+            }
+            w.disk(RUNNING)
+                .put_record(&record_of(NEW, false).to_bytes());
+            let before = snapshot(&w.disk(RUNNING));
+            let mut d = w.disk(RUNNING);
+            d.booted.boot_id = boot_id.into();
+            assert_eq!(cancel(&mut d).unwrap(), v(NEW), "{what}");
+            let after = snapshot(&d);
+            assert_eq!(after.record, None, "{what}");
+            assert_eq!(after.parts, before.parts, "{what}: no partition is written");
+            assert_eq!(after.table[..4], before.table[..4], "{what}");
+            let slot_labels: Vec<_> = (4..7).map(|i| after.table[i].label.clone()).collect();
+            if has_boot_image {
+                assert_eq!(slot_labels, labels(OLD), "{what}");
+                assert_eq!(after.esp, snapshot_without_record(&before).esp, "{what}");
+                assert!(after.esp.contains_key(&old_uki), "{what}");
+            } else {
+                assert_eq!(slot_labels, ["_empty"; 3], "{what}");
+                assert!(!after.esp.keys().any(|n| n.contains(OLD)), "{what}");
+                assert_eq!(after.esp, before.esp, "{what}");
+                assert_eq!(status_of(&d, RUNNING), HostUpdate::None, "{what}");
+            }
+        }
+    }
+}
+
+fn snapshot_without_record(s: &Snapshot) -> Snapshot {
+    Snapshot {
+        record: None,
+        ..s.clone()
+    }
+}
+
+/// While the running version is on a trial boot that is not marked good, the other slot holds
+/// the fallback: `stage` refuses and writes nothing. Confirmed, or not a trial, it goes on; when
+/// the state cannot be read, it refuses.
+#[tokio::test]
+async fn stage_is_refused_while_the_running_version_is_on_trial() {
+    let w = World::new(Scenario::ReplacesOlder);
+    let before = snapshot(&w.disk(RUNNING));
+    for (state, refused) in [
+        (Some(true), Some(true)),
+        (None, Some(false)),
+        (Some(false), None),
+    ] {
+        let mut d = w.disk(RUNNING);
+        d.unconfirmed_trial = state;
+        let r = run(&mut d, &w.bundle, &mut Targets::exactly(NEW)).await;
+        match refused {
+            Some(on_trial) => {
+                assert!(
+                    matches!(&r, Err(StageError::OnTrial)) == on_trial
+                        && matches!(&r, Err(StageError::Disk(_))) != on_trial,
+                    "{state:?}: {r:?}"
+                );
+                untouched(&d, &before);
+            }
+            None => assert!(matches!(r, Ok(Outcome::Staged(_))), "{r:?}"),
+        }
+    }
+    assert_eq!(
+        StageError::OnTrial.to_string(),
+        "the running version is still on trial; wait until it is confirmed"
+    );
+}
+
+/// `cancel` does not need the trial state, but it checks the booted slot as `stage` does through
+/// `check`: its labels must name the running version.
+#[tokio::test]
+async fn cancel_checks_the_booted_slot() {
+    type Change = fn(&FileDisk);
+    let kinds: [(&str, Change); 2] = [
+        ("booted slot of another version", |d| {
+            for (i, l) in labels("2026.1.1").iter().enumerate() {
+                d.set_entry(i + 1, Some(l), None);
+            }
+        }),
+        ("booted slot empty", |d| {
+            for i in 1..=3 {
+                d.set_entry(i, Some("_empty"), None);
+            }
+        }),
+    ];
+    for (what, change) in kinds {
+        let w = World::new(Scenario::ReplacesOlder);
+        run_ok(&w).await;
+        change(&w.disk(RUNNING));
+        let before = snapshot(&w.disk(RUNNING));
+        let mut d = w.disk(RUNNING);
+        assert!(
+            matches!(cancel(&mut d), Err(StageError::CannotCancel(_))),
+            "{what}"
+        );
+        untouched(&d, &before);
+    }
+}
+
+/// The preflight resolves only the three partitions of the slot to write: the partitions of the
+/// booted slot, which the running `/usr` is built on, are refused by the guard of the write
+/// paths (as the real disk refuses them), so a preflight that asked for one that way would fail
+/// on every real node.
+#[tokio::test]
+async fn the_preflight_resolves_only_the_slot_to_write() {
+    for booted_slot in [Slot::A, Slot::B] {
+        let w = World::with(RUNNING, booted_slot, &labels(OLD));
+        let before = snapshot(&w.disk(RUNNING));
+        let mut d = w.disk(RUNNING);
+        let target = other(booted_slot);
+        d.preflight(target).unwrap();
+        // The guard is the real one's: the booted slot's partitions are refused on every write
+        // path, and so is a preflight for the booted slot.
+        d.preflight(booted_slot).unwrap_err();
+        // (The signature partition is not one the `usr` device is built on.)
+        for part in &slot_parts(booted_slot)[..2] {
+            let part = *part;
+            assert!(d.set_label(part, "_empty").is_err(), "{part}");
+            assert!(
+                d.set_uuid(part, Uuid::from_bytes([3; 16])).is_err(),
+                "{part}"
+            );
+        }
+        assert_eq!(snapshot(&d), before);
+        // The whole commands work with the guard in place, in either slot.
+        let mut d = w.disk(RUNNING);
+        let r = run(&mut d, &w.bundle, &mut Targets::exactly(NEW)).await;
+        assert!(
+            matches!(r, Ok(Outcome::Staged(_))),
+            "{booted_slot:?}: {r:?}"
+        );
+        assert_eq!(cancel(&mut w.disk(RUNNING)).unwrap(), v(NEW));
     }
 }

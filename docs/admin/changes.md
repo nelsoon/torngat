@@ -125,6 +125,8 @@ refused, because the TPM would not unlock the node's disk for it.
 - the other copy holds something that is not an image written by this command (see below);
 - another `torngatd host-update stage` or `cancel` is running on the node ("another host-update command is running"):
   wait for it to end;
+- the running version is still on trial and not confirmed (`HOST UPDATE` shows `trial`): wait until it shows
+  `confirmed`, then run the command again;
 - the node cannot be written to: a partition of the other copy cannot be found, or the boot partition is read-only.
   Nothing was changed (the checks run before the first write).
 
@@ -146,11 +148,22 @@ What `HOST UPDATE` shows through an update (`torngatd host-update status`, run a
 | `FAILED <version>` | it was not kept. Reason `not_marked_good`: it was tried and did not come up healthy, and the node runs the previous version again. Reason `write_interrupted`: writing it did not finish, so it was never tried |
 
 To undo a staged version before restarting, run `torngatd host-update cancel` on the node. It removes the boot entry
-and any half-written file, empties that copy and deletes the record. It also cleans up a `stage` that was cut short
-(a power cut, an error), whatever state it left, so that nothing of that version can be started; it needs no answer
-from the controller. It refuses once the node has been restarted since the version was staged: that version was started
-(it may have been kept, or failed), and `HOST UPDATE` says how it went. Cancelling does not change the node's target:
-clear it with `torngat node set-host-version n2 none` if the version is no longer wanted.
+and any half-written file, empties that copy and deletes the record; it needs no answer from the controller. It also
+cleans up a `stage` that was cut short, whatever state it left, so that nothing of that version can be started:
+
+- after an error or Ctrl-C at any point of `stage`, whether or not the node restarted since;
+- after a power cut while the image was being written (the copy was not complete: it was never started), also after the
+  node has restarted;
+- not when the new version was fully installed and the node has restarted since: it may have been started (and kept, or
+  failed), `HOST UPDATE` says how it went, and the command refuses and changes nothing.
+
+If the other copy holds a complete older image whose boot entry is gone, `cancel` empties that copy too, because it can
+no longer be started; one that still has its boot entry stays. Cancelling does not change the node's target: clear it
+with `torngat node set-host-version n2 none` if the version is no longer wanted.
+
+`stage` refuses while the version the node runs is itself on trial and not yet confirmed ("the running version is still
+on trial; wait until it is confirmed"): the other copy is then the only known-good image, and it is not overwritten
+until the running version is kept. It also refuses when that state cannot be read. Nothing is written.
 
 `torngatd host-update status` only reads and prints; it changes nothing on the node.
 

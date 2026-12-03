@@ -25,11 +25,14 @@ use rustix::fs::{Access, Advice, FlockOperation, OFlags};
 use serde::Deserialize;
 use torngat_hostupdate::cert::MAX_CERTIFICATE_SIZE;
 use torngat_hostupdate::uki::MAX_PCRPKEY_SIZE;
-use torngat_hostupdate::{BOOTED_PCR_PUBLIC_KEY, RootHash, osrel};
+use torngat_hostupdate::{BOOTED_PCR_PUBLIC_KEY, RootHash, Slot, osrel};
 use uuid::Uuid;
 
 use super::record::{BOOT_IMAGES, LOCK_PATH, RECORD_PATH};
-use super::{Booted, Disk, DiskError, PartInfo, Source, TEMP_PREFIX, TargetError, TargetSource};
+use super::{
+    Booted, Disk, DiskError, PartInfo, Source, TEMP_PREFIX, TargetError, TargetSource, other,
+    slot_parts,
+};
 use crate::AgentConfig;
 use crate::host::Target;
 
@@ -182,8 +185,8 @@ impl SystemDisk {
         }
     }
 
-    /// The device node of partition `part` of the table, as of the last [`Disk::partitions`]; never
-    /// one the running `/usr` is built on.
+    /// The device node of partition `part` of the table, as of the last [`Disk::partitions`], for
+    /// a write path (labels, UUIDs, contents): never one the running `/usr` is built on.
     fn node(&self, part: usize) -> Result<&Path, DiskError> {
         let node = self
             .nodes
@@ -266,9 +269,17 @@ impl Disk for SystemDisk {
         self.lock = None;
     }
 
-    fn preflight(&mut self) -> Result<(), DiskError> {
-        for part in 1..=6 {
+    fn preflight(&mut self, target: Slot) -> Result<(), DiskError> {
+        // The target slot's partitions are the ones written: they pass the guard. The booted
+        // slot's are always the ones the running /usr is built on, which the guard refuses by
+        // design: they are only looked up.
+        for part in slot_parts(target) {
             self.node(part)?;
+        }
+        for part in slot_parts(other(target)) {
+            self.nodes
+                .get(part)
+                .ok_or_else(|| DiskError(format!("no partition {part} in a slot")))?;
         }
         let (record_dir, _) = Self::record_parts()?;
         for dir in [Self::dir(), record_dir] {
@@ -276,6 +287,13 @@ impl Disk for SystemDisk {
                 .map_err(|e| DiskError(format!("{} is not writable: {e}", dir.display())))?;
         }
         Ok(())
+    }
+
+    async fn unconfirmed_trial(&mut self) -> Result<bool, DiskError> {
+        let boot = crate::host::boot(Path::new("/")).await.ok_or_else(|| {
+            DiskError("cannot tell whether the running version is on trial".into())
+        })?;
+        Ok(boot.trial && !boot.blessed)
     }
 
     fn clean_temps(&mut self) -> Result<(), DiskError> {

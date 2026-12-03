@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use torngat_hostupdate::{RootHash, Slot};
 use uuid::{Uuid, uuid};
 
-use super::{Booted, Disk, DiskError, PartInfo, Source, TEMP_PREFIX};
+use super::{Booted, Disk, DiskError, PartInfo, Source, TEMP_PREFIX, slot_parts};
 
 const ESP: Uuid = uuid!("c12a7328-f81f-11d2-ba4b-00a0c93ec93b");
 const USR: Uuid = uuid!("8484680c-9521-48c6-9c11-b0720656f69e");
@@ -65,6 +65,10 @@ pub struct FileDisk {
     /// The root hash [`Disk::verify_usr`] must be given to pass (what `veritysetup verify` would
     /// compare the hash tree's root with); `None`: any.
     pub good_root: Option<RootHash>,
+    /// What `trial-boot` and `systemd-bless-boot` say, as [`Disk::unconfirmed_trial`] answers it:
+    /// `Some(true)` the running version is on a trial boot not yet marked good, `None` that it
+    /// cannot be told.
+    pub unconfirmed_trial: Option<bool>,
     /// The root hash of every `verify_usr` call.
     pub verified: Vec<RootHash>,
     /// Every call, by name, in order.
@@ -167,6 +171,7 @@ impl FileDisk {
             lock: None,
             good_usr: None,
             good_root: None,
+            unconfirmed_trial: Some(false),
             verified: Vec::new(),
             log: Vec::new(),
         }
@@ -281,9 +286,27 @@ impl FileDisk {
         DiskError("power cut".into())
     }
 
-    fn part_path(&self, part: usize) -> PathBuf {
-        assert!((1..=6).contains(&part), "partition {part} is not a slot's");
-        self.dir.join(format!("p{part}"))
+    /// The partitions (of a slot) the running `/usr` is built on: the ones that have the UUIDs of
+    /// the halves of the booted root hash, whatever the table's order says.
+    fn usr_built_on(&self) -> Vec<usize> {
+        let (usr, verity) = self.booted.usrhash.uuids();
+        let table = self.peek_table();
+        (1..=6)
+            .filter(|&i| table[i].uuid == usr || table[i].uuid == verity)
+            .collect()
+    }
+
+    /// The file of partition `part` for a write path, as [`SystemDisk`]'s `node` gives it: a slot
+    /// partition, and never one the running `/usr` is built on.
+    ///
+    /// [`SystemDisk`]: super::system::SystemDisk
+    fn part_path(&self, part: usize) -> Result<PathBuf, DiskError> {
+        if !(1..=6).contains(&part) || self.usr_built_on().contains(&part) {
+            return Err(DiskError(format!(
+                "refusing to write partition {part}: not a slot's, or the running /usr is built on it"
+            )));
+        }
+        Ok(self.dir.join(format!("p{part}")))
     }
 }
 
@@ -312,11 +335,23 @@ impl Disk for FileDisk {
         self.lock = None;
     }
 
-    fn preflight(&mut self) -> Result<(), DiskError> {
+    fn preflight(&mut self, target: Slot) -> Result<(), DiskError> {
         if self.call("preflight")? {
             return Err(self.cut());
         }
+        // Only the target slot's partitions go through the guard of the write paths.
+        for part in slot_parts(target) {
+            self.part_path(part)?;
+        }
         Ok(())
+    }
+
+    async fn unconfirmed_trial(&mut self) -> Result<bool, DiskError> {
+        if self.call("unconfirmed_trial")? {
+            return Err(self.cut());
+        }
+        self.unconfirmed_trial
+            .ok_or_else(|| DiskError("cannot tell whether the running version is on trial".into()))
     }
 
     fn clean_temps(&mut self) -> Result<(), DiskError> {
@@ -414,7 +449,7 @@ impl Disk for FileDisk {
         if self.call("set_label")? {
             return Err(self.cut());
         }
-        self.part_path(part);
+        self.part_path(part)?;
         self.set_entry(part, Some(label), None);
         Ok(())
     }
@@ -423,7 +458,7 @@ impl Disk for FileDisk {
         if self.call("set_uuid")? {
             return Err(self.cut());
         }
-        self.part_path(part);
+        self.part_path(part)?;
         self.set_entry(part, None, Some(uuid));
         Ok(())
     }
@@ -431,7 +466,7 @@ impl Disk for FileDisk {
     fn write_partition(&mut self, part: usize, src: &mut dyn Source) -> Result<(), DiskError> {
         let cut = self.call("write_partition")?;
         self.writes += 1;
-        let path = self.part_path(part);
+        let path = self.part_path(part)?;
         let mut bytes = Vec::new();
         src.rewind().unwrap();
         src.read_to_end(&mut bytes).unwrap();
@@ -458,6 +493,7 @@ impl Disk for FileDisk {
         if self.call("partition_matches")? {
             return Err(self.cut());
         }
+        self.part_path(part)?;
         let mut bytes = Vec::new();
         src.seek(SeekFrom::Start(0)).unwrap();
         src.read_to_end(&mut bytes).unwrap();
@@ -468,6 +504,8 @@ impl Disk for FileDisk {
         if self.call("verify_usr")? {
             return Err(self.cut());
         }
+        self.part_path(data)?;
+        self.part_path(hash)?;
         self.verified.extend([*root]);
         if self.good_root.is_some_and(|good| good != *root) {
             return Err(DiskError(

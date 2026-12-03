@@ -525,7 +525,7 @@ fn exit_answer(code: Option<i32>, no: i32) -> Option<bool> {
 }
 
 /// What this boot is, from the image's own programs; `None` when one of them could not tell.
-async fn boot(root: &Path) -> Option<Boot> {
+pub(crate) async fn boot(root: &Path) -> Option<Boot> {
     let program = |name: &str| root.join("usr/lib/torngat").join(name);
     let trial = answer(&program("trial-boot"), &[], 1, PROGRAM_TIMEOUT).await?;
     let counted = answer(
