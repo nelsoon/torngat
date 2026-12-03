@@ -1252,6 +1252,7 @@ async fn agent<R: torngat_agent::Runtime, D: torngat_agent::storage::Drivers>(
         Cryptsetup,
         torngat_agent::import::QemuImg::default(),
         network,
+        Some(torngat_agent::ready::READY_FILE.into()),
     )
     .await;
 }
