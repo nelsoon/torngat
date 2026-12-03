@@ -1,0 +1,525 @@
+#!/usr/bin/env bash
+# Lab test of the in-place host image update (`torngatd host-update stage|status|cancel`) on a real
+# machine or VM that runs a built image, with a cluster whose controller it reports to.
+#
+#   NODE=ADDRESS SSH_KEY=KEY NODE_NAME=NAME VERSIONS="R V W" BUNDLES=DIR \
+#     image/test/host-update.sh [SCENARIO...]       (no argument: every scenario, in order)
+#   image/test/host-update.sh list                   (the scenarios and what each needs)
+#
+# Unlike the other tests in this directory it does not start the VM: it reaches one that is already
+# running, over SSH as root, the way the other tests reach theirs (`guest`: BatchMode, no host key
+# check, since a reinstalled VM has a new key), and reads the node's state from its controller with
+# the `torngat` command on the machine that runs this script. Each scenario is one function; run
+# one at a time and read what it prints. A line `ok: ...` is a check that passed; `CHECK: ...` is
+# something observed that the reader must judge (the script cannot); `NOTE: ...` is information; the
+# first failed check prints `FAIL: ...` and stops the script (exit status 1).
+#
+# Environment (nothing about any particular lab is in this file):
+#   NODE       address of the test machine (required)       SSH_PORT  its SSH port (default 22)
+#   SSH_KEY    private key of its root user (required)
+#   NODE_NAME  the node's name in the cluster (required)
+#   CLI        the client command that reaches the cluster's API (default: torngat); give it what
+#              it needs with the environment it reads (TORNGAT_API, TORNGAT_CA_FILE,
+#              TORNGAT_TOKEN_FILE: docs/admin/cli.md). It must be allowed to set a node's target.
+#   VERSIONS   "R V W": the versions, three, each newer than the one before (default
+#              "2026.1.0 2026.1.1 2026.1.2"). The machine starts on R, booted from slot A.
+#   BUNDLES    a directory with one subdirectory per version, named by it (BUNDLES/V/...): the files
+#              that build.sh writes for that version (the .efi and the three .raw partition files).
+#              BUNDLES/other-W is W built with other signing keys (scenario 9 only).
+#   VM_RESET   a command that resets the machine as a power cut would (a hard reset, not a shutdown),
+#              for scenario 5 only. The machine must come back by itself.
+#   BOOT_WAIT  seconds to wait for a boot, also one that falls back (default 1500)
+#   ATTEMPTS   how many cuts to try at each point of scenario 5 (default 3)
+#
+# Needs on this machine: ssh, scp, jq, objcopy (binutils). On the node: the image's own tools.
+# Each scenario starts with checks of the state it needs and says what to do when they fail.
+#
+# Making the images (one build per version, the same tree, the same keys; about 15 minutes each):
+#
+#   for v in 2026.1.0 2026.1.1 2026.1.2; do
+#     sudo image/build.sh --dev --keys KEYS --torngatd PATH --authorized-keys KEY.pub --version $v
+#     mkdir -p BUNDLES/$v && sudo cp image/out/torngat_$v.efi image/out/torngat_$v.usr-x86-64*.raw \
+#       BUNDLES/$v/
+#   done
+#   # W again, signed with other keys (an empty directory: --dev makes development ones there):
+#   sudo image/build.sh --dev --keys OTHER-KEYS --torngatd PATH --authorized-keys KEY.pub \
+#     --version 2026.1.2   # then copy its files to BUNDLES/other-W
+#
+# Write torngat_R.raw (the first build) to the machine's disk and join it to the cluster: that is
+# the starting state, saved as a snapshot if the lab can (the scenarios change the disk).
+#
+# The order that needs no restore in between (what `all` runs): 2, 8, 1, 3, 4, 6, 7, 9, 5.
+#   2 and 8 from R (they leave R running and slot B holding a failed version);
+#   1 from R: V is kept and runs from slot B; then 3, 4, 6, 7, 9, 5 run on V from slot B, writing
+#   slot A, which holds R. A failed trial is made without touching the images: a drop-in in /etc
+#   (the writable root, shared by both slots) makes the boot check of a trial boot fail at once.
+#
+# Not scenarios, only notes the reader should check by hand: a default boot entry made persistent
+# from the boot menu (bootctl set-default) makes the loader ignore the try-once entry, so a staged
+# version is not tried (status then shows it failed): run `bootctl set-default` on the node, stage,
+# reboot, and look. And how often `stage` rewrites the partition table: see the note in scenario 4.
+set -euo pipefail
+
+: "${NODE:?set NODE to the address of the test machine}"
+: "${SSH_KEY:?set SSH_KEY to the private key of the machine's root user}"
+: "${NODE_NAME:?set NODE_NAME to the node's name in the cluster}"
+: "${BUNDLES:?set BUNDLES to the directory with the bundles}"
+port=${SSH_PORT:-22}
+cli=${CLI:-torngat}
+read -r R V W <<<"${VERSIONS:-2026.1.0 2026.1.1 2026.1.2}"
+wait_boot=${BOOT_WAIT:-1500}
+attempts=${ATTEMPTS:-3}
+fail_dropin=/etc/systemd/system/torngat-boot-check.service.d/10-lab-fail.conf
+esp=/efi/EFI/Linux
+
+guest() {
+  ssh -i "$SSH_KEY" -p "$port" -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=no \
+    -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR "root@$NODE" "$@"
+}
+fail() { echo "FAIL: $*" >&2; exit 1; }
+ok() { echo "ok: $*"; }
+note() { echo "NOTE: $*"; }
+check() { echo "CHECK: $*"; }
+
+# --- the machine --------------------------------------------------------------------------------
+boot_id() { guest cat /proc/sys/kernel/random/boot_id 2>/dev/null; }
+running() { guest "sed -n 's/^IMAGE_VERSION=//p' /usr/lib/os-release | tr -d '\"'"; }
+# The node's disk and the numbers of its partitions: 1 boot, 2-4 slot A, 5-7 slot B, 8 root.
+disk() { guest 'lsblk -no PKNAME "$(findmnt -no SOURCE /efi)"' | sed 's|^|/dev/|'; }
+labels() { # the labels, one per line with the partition's number: "N label"
+  guest "sfdisk -d $(disk) | sed -n 's|^[^ ]*[^0-9]\\([0-9]*\\) :.*name=\"\\(.*\\)\".*|\\1 \\2|p'"
+}
+# The device node of partition N of the node's disk (nvme and mmc names have a p before the number).
+pdev() { local d; d=$(disk); case $d in *[0-9]) echo "${d}p$1" ;; *) echo "$d$1" ;; esac; }
+booted_slot() { # a or b: the slot the running /usr is built on (the partitions of the dm-verity device)
+  local n
+  n=$(guest 'for d in /sys/block/dm-*; do [ "$(cat $d/dm/name 2>/dev/null)" = usr ] && ls $d/slaves | head -1; done' |
+    sed 's/[^0-9]*\([0-9]*\)$/\1/')
+  [ -n "$n" ] || fail "cannot tell which slot the node booted from"
+  if [ "$n" -le 4 ]; then echo a; else echo b; fi
+}
+other_slot() { if [ "$(booted_slot)" = a ]; then echo b; else echo a; fi; }
+first_part() { if [ "$1" = a ]; then echo 2; else echo 5; fi; }
+# The boot menu, "id default=bool" per entry (the boot partition is mounted on first use).
+entries() { guest "ls /efi/EFI >/dev/null; bootctl --esp-path=/efi list --json=short" | jq -r '.[] | "\(.id) default=\(.isDefault)"'; }
+has_entry() { local e; e=$(entries); [[ $e == *"$1"* ]]; } # not a pipe into grep -q: pipefail
+files() { guest "ls /efi/EFI >/dev/null; ls $esp"; }
+wait_up() { # SECONDS WHAT: until the node answers
+  local _
+  for _ in $(seq $(($1 / 5))); do guest true 2>/dev/null && return 0; sleep 5; done
+  fail "$2: the node does not answer after $1 seconds"
+}
+# Waits for a boot other than OLD (an id) on VERSION, through whatever falls back in between.
+wait_boot_of() { # OLD VERSION WHAT
+  local _ id
+  for _ in $(seq $((wait_boot / 5))); do
+    id=$(boot_id) || id=
+    if [ -n "$id" ] && [ "$id" != "$1" ] && [ "$(running)" = "$2" ]; then return 0; fi
+    sleep 5
+  done
+  fail "$3: no boot of $2 within $wait_boot seconds"
+}
+reboot_to() { # VERSION WHAT: reboots now and waits for a boot of VERSION
+  local old
+  old=$(boot_id)
+  guest systemctl reboot >/dev/null 2>&1 || true
+  sleep 10
+  wait_boot_of "$old" "$1" "$2"
+}
+upload() { # VERSION [DIR]: the bundle on the node, in /root/update-DIR
+  local dir=${2:-$1}
+  [ -d "$BUNDLES/$dir" ] || fail "no bundle $BUNDLES/$dir"
+  if guest "test \"\$(ls /root/update-$dir 2>/dev/null | wc -l)\" = 4"; then return 0; fi
+  guest "rm -rf /root/update-$dir && install -d -m 700 /root/update-$dir"
+  scp -q -i "$SSH_KEY" -P "$port" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+    -o LogLevel=ERROR "$BUNDLES/$dir"/* "root@$NODE:/root/update-$dir/"
+  guest "chmod 600 /root/update-$dir/*"
+  note "uploaded $dir"
+}
+target() { "$cli" node set-host-version "$NODE_NAME" "$1" >/dev/null || fail "setting the target $1"; }
+stage() { guest "torngatd host-update stage /root/update-${1:-}" 2>&1; } # DIR
+node_status() { guest torngatd host-update status; }
+# What the controller shows: "state version reason".
+last_update() {
+  "$cli" node get "$NODE_NAME" | jq -r '.status.host.last_update | "\(.state) \(.version // "-") \(.reason // "-")"'
+}
+expect_last() { # WANT WHAT [SECONDS]: until the controller shows it
+  local _ got=
+  for _ in $(seq $((${3:-300} / 10))); do
+    got=$(last_update)
+    [ "$got" = "$1" ] && { ok "$2: the controller shows '$1'"; return; }
+    sleep 10
+  done
+  fail "$2: the controller shows '$got', not '$1'"
+}
+# The node on a version it keeps (no counter on its entry): what stage needs to start from.
+need_running() { # VERSION SCENARIO
+  [ "$(running)" = "$1" ] ||
+    fail "$2 needs the node running $1 (it runs $(running)): see the order in the header"
+}
+no_dropin() { guest "rm -f $fail_dropin; rmdir --ignore-fail-on-non-empty $(dirname $fail_dropin); systemctl daemon-reload"; }
+fail_trials() {
+  guest "install -d $(dirname $fail_dropin) && printf '[Service]\nExecStartPre=/bin/false\n' >$fail_dropin && systemctl daemon-reload"
+}
+settle() { # leaves nothing of an earlier scenario: no drop-in, nothing staged
+  no_dropin
+  guest "torngatd host-update cancel" >/dev/null 2>&1 || true
+}
+trap 'guest "rm -f $fail_dropin" >/dev/null 2>&1 || true' EXIT
+# The boot image of VERSION in the boot menu, as "id default=bool" or nothing.
+entry_of() { entries | grep -F "torngat_$1" || true; }
+# The first boot-menu entry (the loader's default), "id".
+default_entry() { entries | sed -n 's/^\(.*\) default=true$/\1/p'; }
+# The root hash of a bundle, from its boot image's command line.
+root_hash() {
+  local efi tmp
+  efi=$(ls "$BUNDLES/$1"/*.efi)
+  tmp=$(mktemp)
+  objcopy -O binary --only-section=.cmdline "$efi" "$tmp"
+  tr -d '\0' <"$tmp" | grep -oE 'usrhash=[0-9a-f]+' | head -1 | cut -d= -f2
+  rm -f "$tmp"
+}
+# The tables: the entries array and the entries' CRC of the primary and of the backup GPT must agree.
+gpt_copies() {
+  guest "d=$(disk); n=\$(blockdev --getsz \$d)
+    a=\$(dd if=\$d bs=512 skip=2 count=32 2>/dev/null | sha256sum | cut -c1-16)
+    b=\$(dd if=\$d bs=512 skip=\$((n-33)) count=32 2>/dev/null | sha256sum | cut -c1-16)
+    ca=\$(dd if=\$d bs=1 skip=\$((512+88)) count=4 2>/dev/null | od -An -tx1 | tr -d ' ')
+    cb=\$(dd if=\$d bs=1 skip=\$((512*(n-1)+88)) count=4 2>/dev/null | od -An -tx1 | tr -d ' ')
+    echo \"\$a \$b \$ca \$cb\""
+}
+both_copies_agree() { # WHAT
+  local a b ca cb
+  read -r a b ca cb <<<"$(gpt_copies)"
+  [ "$a" = "$b" ] && [ "$ca" = "$cb" ] || fail "$1: the two copies of the partition table differ ($a $b, crc $ca $cb)"
+  ok "$1: both copies of the partition table agree"
+}
+esp_check() { # WHAT: the boot partition's file system
+  guest 'ls /efi/EFI >/dev/null; fsck.vfat -n "$(findmnt -no SOURCE /efi)"' 2>&1 | tail -4
+  guest 'fsck.vfat -n "$(findmnt -no SOURCE /efi)" >/dev/null 2>&1' || check "$1: fsck.vfat -n found something on the boot partition (above)"
+}
+
+# --- scenarios ----------------------------------------------------------------------------------
+# One failed trial of VERSION (staged from DIR first) from the version running: the node comes back
+# on that version by itself, with nobody at the console (this script sends nothing to it).
+failed_trial() { # VERSION WHAT
+  local from=$running_at
+  fail_trials
+  reboot_to "$from" "$2: the fallback"
+  guest "journalctl -b -1 -o cat | grep -q 'failed its trial boot'" ||
+    check "$2: the previous boot's journal does not say 'failed its trial boot'"
+  [ "$(running)" = "$from" ] || fail "$2: runs $(running), not $from"
+  ok "$2: back on $from by itself"
+  has_entry "torngat_$1+0-1" || fail "$2: the entry of $1 is not at +0-1: $(entries | xargs)"
+  ok "$2: $1 is left at +0-1"
+  expect_last "failed $1 not_marked_good" "$2"
+}
+
+scenario_2() {
+  echo "== 2. a failed trial: back on $R by itself; stage again; another version over it"
+  need_running "$R" 2
+  settle
+  running_at=$R
+  upload "$V"; upload "$W"
+  target "$V"
+  out=$(stage "$V") || fail "stage $V: $out"
+  ok "stage $V: $out"
+  entries | head -3 | sed 's/^/NOTE: bootctl: /'
+  [ "$(default_entry | sed 's/\.efi$//')" = "torngat_$V+1" ] || fail "the default entry is not torngat_$V+1: $(entries | xargs)"
+  ok "bootctl list: torngat_$V+1 is the default, ahead of the running entry"
+  failed_trial "$V" "the first try"
+  last=$(node_status | sed -n 's/^Last update: //p')
+  [ "$last" = "FAILED $V (not_marked_good)" ] || fail "status on the node says '$last'"
+  ok "status on the node: $last"
+  out=$(stage "$V") || fail "stage $V again over the failed one: $out"
+  ok "stage $V again, over the failed $V: $out"
+  failed_trial "$V" "the second try"
+  target "$W"
+  out=$(stage "$W") || fail "stage $W over the failed $V: $out"
+  ok "stage $W over the failed $V: $out"
+  expect_last "staged $W -" "$W staged" 120
+  guest torngatd host-update cancel
+  [ -z "$(entry_of "$W")" ] || fail "the boot entry of $W is still there after cancel"
+  ok "cancel removed $W's entry"
+  no_dropin
+}
+
+scenario_8() {
+  echo "== 8. regression: the running version was never marked good, so stage refuses"
+  need_running "$R" 8
+  settle
+  running_at=$R
+  upload "$V"; upload "$W"
+  target "$V"
+  out=$(stage "$V") || fail "stage $V: $out"
+  failed_trial "$V" "8: the failed trial"
+  no_dropin
+  # $V started by hand, as from the boot menu: the loader runs the entry whose tries are used up.
+  entry=$(files | grep -F "torngat_$V+0-1")
+  guest "bootctl --esp-path=/efi set-oneshot '$entry'" || fail "bootctl set-oneshot"
+  reboot_to "$V" "8: $V started by hand"
+  note "$V runs without having been marked good; its entry is $(entries | grep -F "torngat_$V" | xargs)"
+  target "$W"
+  if out=$(stage "$W"); then fail "stage $W was accepted while $V was never marked good: $out"; fi
+  [[ $out == *"never confirmed"* ]] || fail "refused for another reason: $out"
+  ok "stage refused: $out"
+  [ -z "$(entry_of "$W")" ] || fail "something of $W was written"
+  # Back on $R: the entry with no tries left is not chosen again by itself.
+  reboot_to "$R" "8: back on $R"
+  guest "torngatd host-update cancel" >/dev/null 2>&1 || true
+  ok "back on $R"
+}
+
+scenario_1() {
+  echo "== 1. a trial that succeeds: $V from slot B, kept after the node registered"
+  need_running "$R" 1
+  settle
+  upload "$V"
+  target "$V"
+  out=$(stage "$V") || fail "stage $V: $out"
+  ok "stage: $out"
+  [ "$(default_entry | sed 's/\.efi$//')" = "torngat_$V+1" ] || fail "the default is not torngat_$V+1: $(entries | xargs)"
+  ok "bootctl list: torngat_$V+1 is the default ahead of the running entry: $(entries | xargs)"
+  expect_last "staged $V -" "staged" 120
+  old=$(boot_id)
+  guest systemctl reboot >/dev/null 2>&1 || true
+  sleep 10
+  wait_boot_of "$old" "$V" "the trial"
+  [ "$(guest cat /run/torngat/root-unlock)" = tpm ] || fail "the disk was not unlocked by the TPM: $(guest cat /run/torngat/root-unlock)"
+  ok "booted $V, the TPM unlocked the disk"
+  # The marker is written after the registration, and the check then needs 30 seconds.
+  n=0
+  until guest test -e /run/torngat/ready; do
+    n=$((n + 1)); [ "$n" -lt 120 ] || fail "no /run/torngat/ready after 10 minutes"; sleep 5
+  done
+  ok "/run/torngat/ready is there: $(guest stat -c '%a %s bytes' /run/torngat/ready)"
+  check "the trial's counter is gone only after the marker: $(guest journalctl -b -o cat -u torngat-boot-check | tail -3 | xargs)"
+  n=0
+  until [ -z "$(entries | grep -F "torngat_$V+" || true)" ]; do
+    n=$((n + 1)); [ "$n" -lt 60 ] || fail "$V is still counted: $(entries | xargs)"; sleep 5
+  done
+  ok "$V is marked good (its entry has no counter): $(entries | xargs)"
+  expect_last "confirmed $V -" "kept" 300
+  # A running instance: none is started here, no scenario needs one. NOTE for the lab agent: start
+  # one before this scenario (torngat instance create ..., see docs/user) and check after the
+  # reboot that it came back and runs; that step has no automation here.
+  note "no instance is started by this script: start one before the reboot if the lab has one"
+  esp_check "after the trial"
+}
+
+scenario_3() {
+  echo "== 3. from slot B: slot A is written, exclusive open refuses, the labels are checked"
+  need_running "$V" 3
+  [ "$(booted_slot)" = b ] || fail "3 needs the node booted from slot B (it is on $(booted_slot))"
+  settle
+  upload "$W"
+  target "$W"
+  # The other slot's data partition held open: mounted read-only (it holds an erofs, R's image).
+  data=$(first_part "$(other_slot)")
+  before=$(labels | xargs)
+  guest "install -d /mnt/lab && mount -t erofs -o ro $(pdev "$data") /mnt/lab" ||
+    fail "cannot mount the data partition of the other slot"
+  if out=$(stage "$W"); then guest umount /mnt/lab; fail "stage wrote a partition that is mounted: $out"; fi
+  ok "stage refused with the target partition open elsewhere: $out"
+  guest umount /mnt/lab
+  [ "$(labels | xargs)" = "$before" ] || fail "the labels changed although stage refused"
+  [ -z "$(entry_of "$W")" ] || fail "a boot entry of $W was written"
+  ok "nothing was written on that refusal"
+  # The booted slot's partitions cannot be opened exclusively; the other slot's can.
+  booted=$(first_part "$(booted_slot)")
+  if guest "dd if=/dev/null of=$(pdev "$booted") conv=notrunc oflag=excl count=0 2>/dev/null"; then
+    fail "the booted slot's data partition opened exclusively"
+  fi
+  ok "the booted slot's data partition is refused an exclusive open (held by dm-verity)"
+  # The booted slot made to look empty by its labels: the check refuses, nothing is written.
+  p=$booted
+  keep=$(labels | sed -n "/^$p /s/^[0-9]* //p;/^$((p + 1)) /s/^[0-9]* //p;/^$((p + 2)) /s/^[0-9]* //p")
+  for i in 0 1 2; do guest "sfdisk --part-label $(disk) $((p + i)) _empty" >/dev/null; done
+  restore() { local i=0 l; while read -r l; do guest "sfdisk --part-label $(disk) $((p + i)) '$l'" >/dev/null; i=$((i + 1)); done <<<"$keep"; }
+  if out=$(stage "$W"); then restore; fail "stage accepted a booted slot labelled empty: $out"; fi
+  restore
+  ok "the booted slot labelled empty: stage refused ($out)"
+  [ "$(labels | xargs)" = "$before" ] || fail "the labels are not as they were: $(labels | xargs)"
+  # Now the real thing, B to A.
+  out=$(stage "$W") || fail "stage $W (B to A): $out"
+  ok "stage $W into slot $(other_slot): $out"
+  labels | sed 's/^/NOTE: label /'
+  guest torngatd host-update cancel
+  ok "cancel"
+}
+
+scenario_4() {
+  echo "== 4. sfdisk on the disk in use: exit status, both copies, by-partuuid after a boot"
+  need_running "$V" 4
+  settle
+  d=$(disk)
+  p=$(first_part "$(other_slot)")
+  keep=$(labels | sed -n "/^$p /s/^[0-9]* //p")
+  both_copies_agree "before"
+  rc=0
+  out=$(guest "sfdisk --part-label $d $p lab-label 2>&1") || rc=$?
+  note "sfdisk --part-label on the disk in use: exit status $rc: $(echo "$out" | tr '\n' ' ')"
+  [ "$rc" = 0 ] || check "sfdisk exited $rc: stage treats that as a failed write"
+  [ "$(labels | sed -n "/^$p /s/^[0-9]* //p")" = lab-label ] || fail "the label is not on the disk"
+  ok "the label is on the disk"
+  both_copies_agree "after --part-label"
+  uuid=$(guest "sfdisk --part-uuid $d $p")
+  new=$(guest "cat /proc/sys/kernel/random/uuid | tr a-z A-Z")
+  guest "sfdisk --part-uuid $d $p $new" >/dev/null || fail "sfdisk --part-uuid"
+  both_copies_agree "after --part-uuid"
+  note "by-partuuid before the next boot: $(guest "ls /dev/disk/by-partuuid | grep -ci $new") link for the new uuid, $(guest "ls /dev/disk/by-partuuid | grep -ci $uuid") for the old one"
+  guest "sfdisk --part-uuid $d $p $uuid; sfdisk --part-label $d $p '$keep'" >/dev/null || fail "restoring"
+  both_copies_agree "restored"
+  # Each stage rewrites the table once per label and per uuid: count them with a real stage.
+  upload "$W"; target "$W"
+  out=$(stage "$W") || fail "stage $W: $out"
+  note "a stage calls sfdisk once per label (3) and per uuid (3): each rewrites the table; count them in the node's journal or audit log if it keeps one ($(guest "journalctl --since '-10min' -o cat 2>/dev/null | grep -c sfdisk") lines mention sfdisk)"
+  both_copies_agree "after a stage"
+  # After the next boot the links must be those of the table. Cancel first: the machine must not
+  # boot the staged version (the scenarios after this one expect $V).
+  guest torngatd host-update cancel
+  reboot_to "$V" "4: the next boot"
+  want=$(guest "sfdisk -d $d | sed -n 's/.*uuid=\\([0-9A-F-]*\\).*/\\1/p' | tr A-F a-f | sort")
+  got=$(guest "ls /dev/disk/by-partuuid | sort")
+  if [ "$want" = "$got" ]; then ok "after the boot, by-partuuid lists exactly the table's UUIDs"
+  else check "by-partuuid and the table differ after the boot: $(diff <(echo "$want") <(echo "$got") | xargs)"; fi
+}
+
+scenario_6() {
+  echo "== 6. GetHostTarget from the command while torngatd runs and holds the node's TPM key"
+  need_running "$V" 6
+  settle
+  [ "$(guest systemctl is-active torngatd)" = active ] || fail "torngatd is not running"
+  upload "$W"
+  # No target: the command reaches the controller (over the node's key) and says so.
+  "$cli" node set-host-version "$NODE_NAME" none >/dev/null || fail "clearing the target"
+  out=$(stage "$W") && fail "stage with no target succeeded: $out"
+  [[ $out == *"no target"* ]] || fail "not the answer of a controller: $out"
+  ok "no target: $out"
+  [ "$(guest systemctl is-active torngatd)" = active ] || fail "torngatd stopped meanwhile"
+  target "$V"
+  out=$(stage "$W") && fail "stage of another version than the target succeeded: $out"
+  [[ $out == *"target of this node is $V"* ]] || fail "not the target's answer: $out"
+  ok "the target is read ($V) while torngatd runs: $out"
+  [ -z "$(entry_of "$W")" ] || fail "something of $W was written"
+}
+
+scenario_7() {
+  echo "== 7. veritysetup verify catches one flipped byte in the data partition"
+  need_running "$V" 7
+  settle
+  upload "$W"; target "$W"
+  out=$(stage "$W") || fail "stage $W: $out"
+  s=$(other_slot); p=$(first_part "$s")
+  hash=$(root_hash "$W")
+  [ -n "$hash" ] || fail "no usrhash in the boot image of $W"
+  data=$(pdev "$p"); h=$(pdev "$((p + 1))")
+  guest "veritysetup verify $data $h $hash" || fail "the written slot does not verify before the flip"
+  ok "the written $W verifies"
+  off=$((1048576 + 17))
+  byte=$(guest "dd if=$data bs=1 skip=$off count=1 2>/dev/null | od -An -tu1 | tr -d ' '")
+  flipped=$(printf '\\x%02x' $(((byte + 1) % 256)))
+  guest "printf '$flipped' | dd of=$data bs=1 seek=$off count=1 conv=notrunc oflag=excl 2>/dev/null; sync"
+  if guest "veritysetup verify $data $h $hash" >/dev/null 2>&1; then fail "verify passed with a byte flipped at $off"; fi
+  ok "veritysetup verify fails with one byte flipped (offset $off)"
+  guest torngatd host-update cancel
+}
+
+scenario_9() {
+  echo "== 9. a bundle signed with other keys is refused"
+  need_running "$V" 9
+  settle
+  upload "$W" "other-W"
+  target "$W"
+  if out=$(guest "torngatd host-update stage /root/update-other-W" 2>&1); then fail "a bundle with other keys was staged: $out"; fi
+  ok "refused: $out"
+  [ -z "$(entry_of "$W")" ] || fail "something of $W was written"
+  note "labels after the refusal (nothing should have changed): $(labels | xargs)"
+}
+
+# Cuts the power (VM_RESET) at a point of a stage of VERSION: when COND holds on the node.
+cut() { # NAME COND [EXTRA-SLEEP-SECONDS]
+  local old pid watcher
+  : "${VM_RESET:?set VM_RESET to a command that resets the machine}"
+  old=$(boot_id)
+  pid=$(guest "rm -f /root/stage.out; nohup torngatd host-update stage /root/update-$W >/root/stage.out 2>&1 </dev/null & echo \$!")
+  [ -n "$pid" ] || fail "$1: stage did not start"
+  watcher=$(guest "while ! ( $2 ); do kill -0 $pid 2>/dev/null || { echo ended; exit 0; }; sleep 0.05; done; sleep ${3:-0}; echo hit")
+  if [ "$watcher" != hit ]; then
+    check "$1: the stage ended before the point was reached: $(guest cat /root/stage.out)"
+    return 1
+  fi
+  sh -c "$VM_RESET" || fail "VM_RESET failed"
+  note "$1: reset at the point"
+  sleep 15
+  wait_up 600 "$1"
+  [ "$(boot_id)" != "$old" ] || fail "$1: the machine did not restart"
+}
+after_cut() { # NAME
+  local v
+  v=$(running)
+  note "$1: the node runs $v; slot labels: $(labels | sed -n '2,7p' | xargs)"
+  note "$1: status on the node: $(node_status | tr '\n' '|')"
+  note "$1: boot menu: $(entries | xargs)"
+  note "$1: files on the boot partition: $(files | xargs)"
+  esp_check "$1"
+  if [ "$v" = "$V" ]; then
+    out=$(guest "torngatd host-update stage /root/update-$W" 2>&1) && ok "$1: stage succeeds again: $out" || check "$1: stage after the cut: $out"
+  else
+    out=$(guest "torngatd host-update cancel" 2>&1) && ok "$1: cancel works: $out" || {
+      note "$1: cancel said: $out"
+      out=$(guest "torngatd host-update stage /root/update-$W" 2>&1) && ok "$1: stage succeeds instead: $out" || fail "$1: neither cancel nor stage works: $out"
+    }
+  fi
+  guest "torngatd host-update cancel" >/dev/null 2>&1 || true
+}
+
+scenario_5() {
+  echo "== 5. power cuts during stage (needs VM_RESET)"
+  : "${VM_RESET:?set VM_RESET to a command that resets the machine as a power cut would}"
+  need_running "$V" 5
+  settle
+  upload "$W"; target "$W"
+  slot_names="torngat_$W"
+  rec=/var/lib/torngat/host-update.json
+  hit=0
+  for i in $(seq "$attempts"); do
+    # (a) while the partitions are written: the record exists, the slot is not labelled yet.
+    cut "5a.$i (partition write)" "test -e $rec" "$((i * 20))" && { after_cut "5a.$i"; hit=$((hit + 1)); }
+  done
+  for i in $(seq "$attempts"); do
+    # (b) between the label calls: some of the slot's partitions carry the new labels, not all.
+    cut "5b.$i (between the labels)" "n=\$(sfdisk -d $(disk) | grep -c 'name=\"torngat_${W}\\(_verity\\(_sig\\)\\?\\)\\?\"'); [ \$n -ge 1 ] && [ \$n -le 2 ]" &&
+      { after_cut "5b.$i"; hit=$((hit + 1)); }
+  done
+  for i in $(seq "$attempts"); do
+    # (c) right after the boot image's rename: the file is there, the record not yet marked installed.
+    cut "5c.$i (after the boot image's rename)" "test -e $esp/torngat_$W+1.efi && ! grep -q installed $rec" &&
+      { after_cut "5c.$i"; hit=$((hit + 1)); }
+  done
+  note "points reached: $hit of $((attempts * 3)); a point that was missed is listed above as a CHECK"
+  check "5c: a cut after the rename leaves a complete, counted entry: the node may boot $W (a trial) instead of $V; judge from the notes above"
+}
+
+all="2 8 1 3 4 6 7 9 5"
+case ${1:-all} in
+  list)
+    cat <<EOF
+1  a trial that succeeds (needs R running, from slot A)
+2  a failed trial, stage again, another version over the failed one (R running)
+3  from slot B: B to A, exclusive open, the labels (V running from B)
+4  sfdisk on the disk in use, the partition table's two copies, by-partuuid (V from B)
+5  power cuts during stage (V from B; needs VM_RESET)
+6  GetHostTarget from the command while the daemon runs (V)
+7  veritysetup verify catches a flipped byte (V)
+8  never marked good: stage refuses (R running)
+9  a bundle signed with other keys (V)
+EOF
+    exit 0 ;;
+  all) set -- $all ;;
+esac
+for s in "$@"; do
+  declare -F "scenario_$s" >/dev/null || fail "no scenario $s (list shows them)"
+  "scenario_$s"
+done
+echo "done: $*"
