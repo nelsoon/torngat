@@ -82,6 +82,9 @@ pub(crate) enum Op {
     /// A removal record of `node`'s object of kind `kind`, written whatever is there.
     Write {
         node: Name,
+        /// The uid of the node's record when it was queued (none: the node had no record). The
+        /// write is dropped if the node's record is another by then.
+        node_uid: Option<Uuid>,
         kind: PKind,
         key: Key,
         value: Vec<u8>,
@@ -96,8 +99,8 @@ pub(crate) enum Op {
 impl std::fmt::Debug for Op {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Op::Write { key, .. } => write!(f, "write {}", key.as_str()),
-            Op::Delete { key, rev } => write!(f, "delete {} at {rev}", key.as_str()),
+            Op::Write { key, .. } => write!(f, "write {:?}", shown(key.as_str())),
+            Op::Delete { key, rev } => write!(f, "delete {:?} at {rev}", shown(key.as_str())),
             Op::EnsureHistory => f.write_str("make the history"),
         }
     }
@@ -419,6 +422,14 @@ impl World {
         names
     }
 
+    /// The uid of `node`'s record, if it has one that decodes.
+    pub(super) fn node_uid(&self, node: &Name) -> Option<Uuid> {
+        self.nodes_named
+            .get(node)
+            .find_map(|k| self.nodes.ok(k))
+            .map(|(_, uid)| *uid)
+    }
+
     /// The node's removal records, as the comparison takes them.
     fn records_of(&self, node: &Name) -> BTreeMap<ObjectKey, RemovalRecord> {
         self.records_range(node)
@@ -610,10 +621,13 @@ impl State {
             _ => Some(NoRecord::NoHistory),
         };
         let reason = self.world.leave_reason(node, key);
+        let node_uid = self.world.node_uid(node);
         let written = match (why, &self.world.history) {
             (None, Some(Ok(history))) => keys::removal(node, segment, &key.1)
                 .ok()
-                .zip(crate::sync_records::encode_record(reason, history))
+                .zip(crate::sync_records::encode_record_for(
+                    reason, history, node_uid,
+                ))
                 .ok_or(NoRecord::NotAKey),
             (why, _) => Err(why.unwrap_or(NoRecord::NoHistory)),
         };
@@ -626,6 +640,7 @@ impl State {
                     .insert(k.clone());
                 self.sync.ops.push(Op::Write {
                     node: node.clone(),
+                    node_uid,
                     kind: key.0,
                     key: k,
                     value,
@@ -665,8 +680,8 @@ impl State {
         enqueue(node, slot, change, counters);
     }
 
-    /// A removal record was stored: it is no longer being written; its `Remove` goes to the
-    /// node's stream, unless the object is wanted there again (then the record goes).
+    /// A removal record was stored: its `Remove` goes to the node's stream, unless the object is
+    /// wanted there again (then the record goes).
     pub(super) fn record_stored(&mut self, node: &Name, key: &ObjectKey, counters: &Counters) {
         let Some(rec) = self
             .world
@@ -676,9 +691,6 @@ impl State {
         else {
             return;
         };
-        if let Some(w) = self.sync.writing.get_mut(node) {
-            w.remove(&rec.key);
-        }
         if self
             .sync
             .placed
@@ -755,6 +767,37 @@ impl State {
         }
     }
 
+    /// A record write is no longer on its way (it came back, whatever it holds, or it was
+    /// dropped): it no longer counts towards its node's bound.
+    pub(super) fn not_writing(&mut self, key: &Key) {
+        let Some((node, _)) = removal_parts(key) else {
+            return;
+        };
+        if let Some(w) = self.sync.writing.get_mut(&node) {
+            w.remove(key);
+            if w.is_empty() {
+                self.sync.writing.remove(&node);
+            }
+        }
+    }
+
+    /// A record was deleted: the node's report of that removal has served.
+    pub(super) fn record_deleted(&mut self, key: &Key) {
+        if let Some(at) = removal_parts(key) {
+            self.sync.gone.remove(&at);
+        }
+    }
+
+    /// A record's deletion was dropped: the node's records are looked at again at its next
+    /// heartbeat, which queues it again if it may still go.
+    fn delete_dropped(&mut self, key: &Key) {
+        if let Some((node, _)) = removal_parts(key)
+            && let Some(slot) = self.sync.slots.get_mut(&node)
+        {
+            slot.prune_due = true;
+        }
+    }
+
     /// The departures without a record noted since the last call, to log.
     pub(super) fn take_unrecorded(&mut self) -> BTreeMap<(Name, PKind, NoRecord), u64> {
         std::mem::take(&mut self.sync.unrecorded)
@@ -775,16 +818,22 @@ fn enqueue(node: &Name, slot: &mut Slot, change: Change, counters: &Counters) {
         }
         Enqueued::Undeliverable(why) => {
             Counters::add(&counters.faults, 1);
-            tracing::error!(node = %node, kind = ?kind, id = %shown(&id), why = ?why,
+            tracing::error!(node = %node, kind = ?kind, id = ?shown(&id), why = ?why,
                 "a change the node would refuse is not sent");
         }
         Enqueued::Ignored | Enqueued::Broken => {}
     }
 }
 
-/// Logs the faults of a comparison (ids only, never an object) and counts them.
+/// Lines logged per comparison for each kind of finding about single objects; the rest are
+/// counted in one more line.
+pub(crate) const LOGGED_PER_COMPARISON: u64 = 8;
+
+/// Logs the faults of a comparison (ids only, never an object; at most
+/// [`LOGGED_PER_COMPARISON`] of each fault, then a count) and counts them.
 pub(crate) fn log_faults(node: &Name, faults: &[Fault], counters: &Counters) {
     Counters::add(&counters.faults, faults.len() as u64);
+    let (mut higher, mut below, mut refused) = (0u64, 0u64, 0u64);
     for f in faults {
         match f {
             Fault::HigherOnNode {
@@ -792,17 +841,41 @@ pub(crate) fn log_faults(node: &Name, faults: &[Fault], counters: &Counters) {
                 id,
                 held,
                 wanted,
-            } => tracing::error!(node = %node, kind = ?kind, id = %shown(id), held, wanted,
-                "the node holds a newer revision than the controller wants: left alone"),
+            } => {
+                higher += 1;
+                if higher <= LOGGED_PER_COMPARISON {
+                    tracing::error!(node = %node, kind = ?kind, id = ?shown(id), held, wanted,
+                        "the node holds a newer revision than the controller wants: left alone");
+                }
+            }
             Fault::RecordBelowHeld {
                 kind,
                 id,
                 held,
                 record,
-            } => tracing::error!(node = %node, kind = ?kind, id = %shown(id), held, record,
-                "the node holds a newer revision than the record of its removal: left alone"),
-            Fault::Undeliverable { kind, id, why } => tracing::error!(node = %node, kind = ?kind,
-                id = %shown(id), why = ?why, "an object the node would refuse is not sent"),
+            } => {
+                below += 1;
+                if below <= LOGGED_PER_COMPARISON {
+                    tracing::error!(node = %node, kind = ?kind, id = ?shown(id), held, record,
+                        "the node holds a newer revision than the record of its removal: left alone");
+                }
+            }
+            Fault::Undeliverable { kind, id, why } => {
+                refused += 1;
+                if refused <= LOGGED_PER_COMPARISON {
+                    tracing::error!(node = %node, kind = ?kind, id = ?shown(id), why = ?why,
+                        "an object the node would refuse is not sent");
+                }
+            }
+        }
+    }
+    for (count, what) in [
+        (higher, "newer revisions on the node"),
+        (below, "newer revisions than their removal records"),
+        (refused, "objects the node would refuse"),
+    ] {
+        if count > LOGGED_PER_COMPARISON {
+            tracing::error!(node = %node, count, what, "faults of one comparison (the first are logged above)");
         }
     }
 }
@@ -847,7 +920,7 @@ impl NodeIndex {
             unavailable,
         } = st.track(node, counters);
         let top = st.world.top;
-        let mut adopted = 0;
+        let mut adopted = 0u64;
         if !rebase && let Some(placed) = st.sync.placed.get_mut(node) {
             for h in inventory.iter().filter(|h| !h.removing) {
                 let Some(kind) = torngat_proto::sync::known_kind(h.kind) else {
@@ -858,10 +931,19 @@ impl NodeIndex {
                     && h.revision <= top
                     && p.row <= h.revision
                 {
+                    if adopted < LOGGED_PER_COMPARISON {
+                        tracing::warn!(node = %node, kind = ?kind, id = ?shown(&h.id),
+                            listed = h.revision, would_send = p.sent,
+                            "the node lists a newer revision than the controller would send: kept (sent so by an earlier controller process?)");
+                    }
                     p.sent = h.revision;
                     adopted += 1;
                 }
             }
+        }
+        if adopted > LOGGED_PER_COMPARISON {
+            tracing::warn!(node = %node, count = adopted,
+                "objects kept at newer revisions the node lists (the first are logged above)");
         }
         Counters::add(&counters.adopted, adopted);
         let ops = std::mem::take(&mut st.sync.ops);
@@ -1199,11 +1281,12 @@ fn prune(node: &Name, st: &mut State, counters: &Counters) {
             absent_from_inventory: slot.absent.get(key).copied(),
         };
         if may_prune(r.rev, slot.cursor, true, settled) {
-            doomed.push((r.key.clone(), r.rev, key.clone()));
+            doomed.push((r.key.clone(), r.rev));
         }
     }
-    for (key, rev, object) in doomed {
-        st.sync.gone.remove(&(node.clone(), object));
+    // A report stays until the record's deletion lands (`State::record_deleted`): a deletion the
+    // writer drops is queued again, from the same evidence, at the next look.
+    for (key, rev) in doomed {
         Counters::add(&counters.records_pruned, 1);
         st.sync.ops.push(Op::Delete { key, rev });
     }
@@ -1229,19 +1312,12 @@ pub(super) fn send_ops(shared: &Shared, ops: Vec<Op>) {
                     *lost
                         .entry((node.clone(), kind, NoRecord::QueueFull))
                         .or_default() += 1;
-                    not_writing(shared, &node, &key);
+                    shared.write().not_writing(&key);
                 }
             }
         }
     }
     log_unrecorded(&shared.counters, lost);
-}
-
-/// A record write was dropped: it no longer counts towards the node's bound.
-fn not_writing(shared: &Shared, node: &Name, key: &Key) {
-    if let Some(w) = shared.write().sync.writing.get_mut(node) {
-        w.remove(key);
-    }
 }
 
 /// Carries out the index's writes and deletes, in order, only while this controller serves as
@@ -1278,15 +1354,18 @@ pub(super) async fn writer(shared: Arc<Shared>, mut rx: mpsc::Receiver<Op>) {
         if let Err(e) = done {
             Counters::add(&shared.counters.ops_lost, 1);
             tracing::error!(op = ?op, error = %e, "a removal record operation is dropped");
-            if let Op::Write {
-                node, kind, key, ..
-            } = &op
-            {
-                not_writing(&shared, node, key);
-                log_unrecorded(
-                    &shared.counters,
-                    BTreeMap::from([((node.clone(), *kind, NoRecord::NotWritten), 1)]),
-                );
+            match &op {
+                Op::Write {
+                    node, kind, key, ..
+                } => {
+                    shared.write().not_writing(key);
+                    log_unrecorded(
+                        &shared.counters,
+                        BTreeMap::from([((node.clone(), *kind, NoRecord::NotWritten), 1)]),
+                    );
+                }
+                Op::Delete { key, .. } => shared.write().delete_dropped(key),
+                Op::EnsureHistory => {}
             }
         }
     }
@@ -1298,15 +1377,31 @@ async fn attempt(shared: &Shared, op: &Op) -> Result<(), StoreError> {
         return Err(StoreError::Raft("the writer fails, as a test asked".into()));
     }
     match op {
-        Op::Write { key, value, .. } => shared
-            .store
-            .put(
-                key.clone(),
-                value.clone(),
-                torngat_store::Precondition::None,
-            )
-            .await
-            .map(|_| ()),
+        Op::Write {
+            node,
+            node_uid,
+            key,
+            value,
+            ..
+        } => {
+            // Its node removed (or made again) since it was queued: not that node's any more.
+            let current = shared.read().world.node_uid(node);
+            if node_uid.is_some() && current != *node_uid {
+                tracing::info!(node = %node, key = ?shown(key.as_str()),
+                    "a removal record is not written: its node's record is gone or another");
+                shared.write().not_writing(key);
+                return Ok(());
+            }
+            shared
+                .store
+                .put(
+                    key.clone(),
+                    value.clone(),
+                    torngat_store::Precondition::None,
+                )
+                .await
+                .map(|_| ())
+        }
         Op::Delete { key, rev } => match shared
             .store
             .delete(key.clone(), torngat_store::Precondition::Revision(*rev))

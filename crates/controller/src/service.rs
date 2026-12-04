@@ -1053,7 +1053,7 @@ pub(crate) async fn assigned_to(
                 if elsewhere {
                     continue;
                 }
-                tracing::error!(key = ?k, error = %e, "an instance does not decode: this node's assignments are held");
+                tracing::error!(key = k.as_str(), error = %e, "an instance does not decode: this node's set is held");
                 return Ok(Err(crate::node_index::Held));
             }
         };

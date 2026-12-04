@@ -280,3 +280,42 @@ async fn a_node_opening_streams_too_often_is_told_when_to_come_back() {
     s.message().await.unwrap().unwrap();
     e.store.shutdown().await.unwrap();
 }
+
+/// A `SyncUp` page over its bound is refused by the transport's codec before it is decoded: a
+/// page of nearly 4 MiB of empty entries (two bytes each: about two million of them once
+/// decoded) ends the stream with the codec's refusal, not the inventory's page check.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_page_over_its_bound_is_refused_before_it_is_decoded() {
+    let e = env_with(Vec::new(), false, false).await;
+    let mut c = torngat_agent::connect(&node_cfg(&e, "n1", "active").await)
+        .await
+        .unwrap();
+    let held = vec![torngat_proto::v1::Held::default(); 1_990_000];
+    let page = torngat_proto::v1::SyncUp {
+        api_version: torngat_proto::API_VERSION.into(),
+        held,
+        last: true,
+        ..Default::default()
+    };
+    // 1,990,000 entries of two bytes, about 3.98 MB: under the service's 4 MiB limit.
+    let r = c.sync(tokio_stream::iter(vec![page])).await;
+    let status = match r {
+        Err(s) => s,
+        Ok(resp) => {
+            let mut down = resp.into_inner();
+            loop {
+                match down.message().await {
+                    Ok(Some(_)) => {}
+                    Ok(None) => panic!("ended without a status"),
+                    Err(s) => break s,
+                }
+            }
+        }
+    };
+    assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status:?}");
+    assert!(
+        status.message().contains("a message of more than"),
+        "the codec's refusal: {status:?}"
+    );
+    e.store.shutdown().await.unwrap();
+}

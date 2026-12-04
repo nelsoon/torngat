@@ -45,7 +45,7 @@
 //! (`node_index::oracle`, today's code), which its property test checks over generated store
 //! histories.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::Hash;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
@@ -365,8 +365,11 @@ pub(crate) struct World {
     records: BTreeMap<(Name, ObjectKey), Rec>,
     /// How many of those each node has.
     record_counts: HashMap<Name, usize>,
-    /// Records of another history, or that are not records: deleted, never used.
+    /// Records of another history, or written for a node record that is gone: deleted, never
+    /// used.
     stale_records: Vec<(Key, u64)>,
+    /// Records of another version or shape (a newer controller's): left alone.
+    unknown_records: HashSet<Key>,
 }
 
 /// A removal record of the current history.
@@ -388,6 +391,10 @@ pub(crate) struct Touched {
     record: Option<(Name, ObjectKey)>,
     /// A node record removed by this change: its removal records go.
     node_gone: Option<Name>,
+    /// A removal record written (whatever it holds).
+    record_key: Option<Key>,
+    /// A removal record of another version or shape was seen.
+    unknown_record: bool,
 }
 
 impl Touched {
@@ -431,10 +438,14 @@ impl World {
         let (history, rows): (Vec<_>, Vec<_>) = rows
             .into_iter()
             .partition(|(k, _)| layout.kind(k) == Some(Kind::History));
+        // Records last: they are checked against the history and the node records.
+        let (records, rows): (Vec<_>, Vec<_>) = rows
+            .into_iter()
+            .partition(|(k, _)| layout.kind(k) == Some(Kind::Removal));
         // Each raw value is dropped once its row is made. Pool, volume and image rows keep a copy
         // of their stored value (it is what their node gets); instance rows keep only what their
         // node gets, without SSH keys and user data.
-        for (k, v) in history.into_iter().chain(rows) {
+        for (k, v) in history.into_iter().chain(rows).chain(records) {
             // Logged before at this revision: not again. Keys gone since are forgotten.
             if let Some(r) = logged.get(&k) {
                 w.logged.insert(k.clone(), *r);
@@ -695,45 +706,64 @@ impl World {
     /// A removal record written, replaced or deleted. One of another history, or that is not a
     /// record, is never used and is to be deleted ([`World::stale_records`]).
     fn apply_record(&mut self, key: &Key, value: Option<&[u8]>, revision: u64, t: &mut Touched) {
-        let mut parts = key.as_str().split('/').skip(2);
-        let parsed = match (parts.next(), parts.next(), parts.next(), parts.next()) {
-            (Some(node), Some(kind), Some(id), None) => Name::new(node)
-                .ok()
-                .zip(crate::sync_records::segment_kind(kind))
-                .map(|(node, kind)| (node, (kind, id.to_owned()))),
-            _ => None,
-        };
-        let Some((node, object)) = parsed else {
-            if value.is_some() {
-                self.stale_records.push((key.clone(), revision));
+        if value.is_some() {
+            // Whatever it holds, a write the index made is no longer on its way.
+            t.record_key = Some(key.clone());
+        }
+        let Some(value) = value else {
+            self.unknown_records.remove(key);
+            if let Some(at) = removal_parts(key) {
+                self.drop_record(&at);
             }
             return;
         };
-        let at = (node.clone(), object.clone());
-        let Some(value) = value else {
-            self.drop_record(&at);
+        let Some((node, object)) = removal_parts(key) else {
+            // Not a key this version writes: a newer version's, left alone.
+            self.unknown_records.insert(key.clone());
+            t.unknown_record = true;
             return;
         };
+        let at = (node.clone(), object.clone());
+        let Some(rec) = crate::sync_records::decode(value) else {
+            // Another version or shape: never read as something else, never deleted (a rollback
+            // must not delete a newer controller's records); not counted, not sent.
+            self.drop_record(&at);
+            self.unknown_records.insert(key.clone());
+            t.unknown_record = true;
+            return;
+        };
+        self.unknown_records.remove(key);
         let current = self.history.as_ref().and_then(|h| h.as_ref().ok());
-        match crate::sync_records::decode_record(value) {
-            Some((reason, history)) if current == Some(&history) => {
-                let rec = Rec {
+        let node_uid = self
+            .nodes_named
+            .get(&node)
+            .find_map(|k| self.nodes.ok(k))
+            .map(|(_, uid)| *uid);
+        match current {
+            // No history yet: records are only written with one, so this is not one of ours to
+            // judge; it is left alone.
+            None => self.drop_record(&at),
+            Some(h) if *h != rec.history => {
+                self.drop_record(&at);
+                self.stale_records.push((key.clone(), revision));
+            }
+            // Written for a node record that is gone (removed, or another node of that name
+            // since): not this node's.
+            Some(_) if rec.node.is_some() && rec.node != node_uid => {
+                self.drop_record(&at);
+                self.stale_records.push((key.clone(), revision));
+            }
+            Some(_) => {
+                let r = Rec {
                     key: key.clone(),
                     rev: revision,
-                    reason,
+                    reason: rec.reason,
                 };
-                if self.records.insert(at, rec).is_none() {
+                if self.records.insert(at, r).is_none() {
                     *self.record_counts.entry(node.clone()).or_default() += 1;
                 }
                 t.node(Some(&node));
                 t.record = Some((node, object));
-            }
-            // No history yet: records are only written with one, so this is not one of ours to
-            // judge; it is left alone.
-            _ if current.is_none() => self.drop_record(&at),
-            _ => {
-                self.drop_record(&at);
-                self.stale_records.push((key.clone(), revision));
             }
         }
     }
@@ -1010,6 +1040,19 @@ impl World {
     /// Whether `node` has a record (whether or not it decodes).
     fn registered(&self, node: &Name) -> bool {
         keys::node(node).is_ok_and(|k| self.nodes.rows.contains_key(&k))
+    }
+}
+
+/// The node and object of a removal record's key (`platform/removals/<node>/<kind>/<id>`), if it
+/// is one this version writes.
+pub(crate) fn removal_parts(key: &Key) -> Option<(Name, ObjectKey)> {
+    let mut parts = key.as_str().split('/').skip(2);
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(node), Some(kind), Some(id), None) => Name::new(node)
+            .ok()
+            .zip(crate::sync_records::segment_kind(kind))
+            .map(|(node, kind)| (node, (kind, id.to_owned()))),
+        _ => None,
     }
 }
 
@@ -1563,8 +1606,18 @@ fn apply_event(e: Event, layout: &Layout, applied: u64, shared: &Shared) {
             st.track(n, &shared.counters);
         }
     }
+    if let Some(key) = touched.record_key.take() {
+        st.not_writing(&key);
+    }
+    if e.value.is_none() && layout.kind(&e.key) == Some(Kind::Removal) {
+        st.record_deleted(&e.key);
+    }
     if let Some((node, object)) = touched.record.take() {
         st.record_stored(&node, &object, &shared.counters);
+    }
+    if std::mem::take(&mut touched.unknown_record) {
+        tracing::error!(key = ?shown(e.key.as_str()), known = st.world.unknown_records.len(),
+            "a removal record of another version or shape is left alone (neither used nor deleted)");
     }
     st.collect_stale();
     let ops = std::mem::take(&mut st.sync.ops);
@@ -1696,7 +1749,14 @@ async fn run(
                 st.track_all(&shared.counters);
                 let ops = std::mem::take(&mut st.sync.ops);
                 let unrecorded = st.take_unrecorded();
+                let unknown = st.world.unknown_records.len();
                 drop(st);
+                if unknown > 0 {
+                    tracing::error!(
+                        count = unknown,
+                        "removal records of another version or shape are left alone (neither used nor deleted)"
+                    );
+                }
                 sync::send_ops(&shared, ops);
                 sync::log_unrecorded(&shared.counters, unrecorded);
                 tracing::debug!(rows = read_rows, ?read_time, total = ?read_at.elapsed(),

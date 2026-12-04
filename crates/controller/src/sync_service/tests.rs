@@ -92,6 +92,19 @@ impl Fx {
     }
 }
 
+/// Waits until `cond` holds (up to 30 s; a test machine under load is slow, a wrong result
+/// never comes).
+async fn until(mut cond: impl FnMut() -> bool) {
+    let end = tokio::time::Instant::now() + Duration::from_secs(30);
+    while !cond() {
+        assert!(
+            tokio::time::Instant::now() < end,
+            "the condition never held"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 /// The node's side of one stream.
 struct Peer {
     node: String,
@@ -220,7 +233,7 @@ fn page(held: usize, last: bool) -> SyncUp {
 
 async fn read(pages: Vec<SyncUp>) -> Result<(First, Vec<Held>), NotTaken> {
     let mut up = tokio_stream::iter(pages.into_iter().map(Ok));
-    read_inventory(&mut up).await
+    read_inventory(&mut up, Duration::from_secs(60)).await
 }
 
 /// Every bound of the inventory is checked as its pages come, before anything is planned: page
@@ -998,30 +1011,10 @@ async fn random_history(seed: u64) {
                 }
             }
         }
-        // Quiet: every change reached the connected nodes.
+        // Every connected node comes to hold exactly what the store puts on it (waited for, as
+        // long as it takes, up to 30 s), every message applied as it comes.
         assert!(fx.index.sync().await);
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        for p in peers.iter_mut().flatten() {
-            while let Ok(Some(m)) =
-                tokio::time::timeout(Duration::from_millis(300), p.down.recv()).await
-            {
-                let d = m
-                    .unwrap_or_else(|s| panic!("seed {seed} step {step}: {} ended: {s:?}", p.node));
-                if let Some(Msg::Remove(rm)) = &d.msg {
-                    let key = keys::removal(&n(&p.node), "instance", &rm.id).unwrap();
-                    assert!(
-                        written
-                            .lock()
-                            .unwrap()
-                            .contains(&(key.as_str().to_owned(), rm.revision)),
-                        "seed {seed} step {step}: a Remove without its record"
-                    );
-                    removes += 1;
-                }
-                p.synced.apply(d).expect("the node takes it");
-            }
-        }
-        for (i, p) in peers.iter().enumerate() {
+        for (i, p) in peers.iter_mut().enumerate() {
             let Some(p) = p else { continue };
             let mut want = BTreeSet::new();
             for k in 0..8 {
@@ -1033,7 +1026,36 @@ async fn random_history(seed: u64) {
                     }
                 }
             }
-            assert_eq!(p.instances(), want, "seed {seed} step {step}: {}", NODES[i]);
+            let end = tokio::time::Instant::now() + Duration::from_secs(30);
+            while p.instances() != want {
+                let m = tokio::time::timeout_at(end, p.down.recv())
+                    .await
+                    .unwrap_or_else(|_| {
+                        panic!(
+                            "seed {seed} step {step}: {} holds {:?}, not {want:?}",
+                            NODES[i],
+                            p.instances()
+                        )
+                    })
+                    .unwrap_or_else(|| panic!("seed {seed} step {step}: {} ended", p.node));
+                let d = m
+                    .unwrap_or_else(|s| panic!("seed {seed} step {step}: {} ended: {s:?}", p.node));
+                if let Some(Msg::Remove(rm)) = &d.msg {
+                    // The watcher sees the record's write in its own time: waited for.
+                    let key = keys::removal(&n(&p.node), "instance", &rm.id).unwrap();
+                    let seen = (key.as_str().to_owned(), rm.revision);
+                    let until = tokio::time::Instant::now() + Duration::from_secs(10);
+                    while !written.lock().unwrap().contains(&seen) {
+                        assert!(
+                            tokio::time::Instant::now() < until,
+                            "seed {seed} step {step}: a Remove without its record"
+                        );
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    removes += 1;
+                }
+                p.synced.apply(d).expect("the node takes it");
+            }
         }
     }
     assert!(
@@ -1142,13 +1164,32 @@ fn log_lines(src: &str) -> Vec<&str> {
     out
 }
 
-/// No log line of the crate names an object's JSON or bytes, and every id logged by an `id`
-/// field (an object's id: it may come from a node, up to 256 bytes of anything) passes through
-/// `shown`, which bounds it and drops hidden characters. A source check: it sees the field names
-/// and the expressions as written, not where a value came from.
+/// The value of each field named `name` in a log call (what follows `name = `), when `name` is
+/// a whole word there.
+fn field_values<'a>(call: &'a str, name: &str) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let pat = format!("{name} = ");
+    let mut at = 0;
+    while let Some(i) = call[at..].find(&pat) {
+        let start = at + i;
+        let before = call[..start].chars().next_back();
+        if !before.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.') {
+            out.push(call[start + pat.len()..].trim_start());
+        }
+        at = start + pat.len();
+    }
+    out
+}
+
+/// No log line of the crate names an object's JSON or bytes; every field that names an object
+/// (`id`, `ids`, `object`, `key`) shows it through `shown` (`?shown(..)`: bounded, quoted, not at
+/// all with hidden characters), or is a store key (`.as_str()` of a `Key`, whose segments hold
+/// only lowercase letters, digits, `-` and `_`) or a literal; and no message interpolates one
+/// (`{id}`, `{key}`, `{object}`, or a `{}` filled by an argument). A source check: it sees the
+/// field names and the expressions as written, not where a value came from.
 #[test]
 fn the_sync_side_logs_ids_only() {
-    let mut ids = 0;
+    let mut fields = 0;
     for (name, src) in crate_sources() {
         if is_test(&name) {
             continue;
@@ -1160,22 +1201,48 @@ fn the_sync_side_logs_ids_only() {
                     "{name}: a log line with {word}: {call}"
                 );
             }
-            for field in [" id = %", " id = ?", " ids = %", " ids = ?"] {
-                let mut at = call;
-                while let Some(i) = at.find(field) {
-                    let expr = &at[i + field.len()..];
-                    let filtered = expr.starts_with("shown(") || expr.starts_with("some");
-                    assert!(filtered, "{name}: an id logged without `shown`: {call}");
-                    ids += 1;
-                    at = &at[i + field.len()..];
+            for field in ["id", "ids", "object", "key"] {
+                for value in field_values(call, field) {
+                    let ok = value.starts_with("?shown(")
+                        || (field == "ids" && value.starts_with("?some"))
+                        || (field == "key"
+                            && (value.starts_with('"') || {
+                                let v = value.split(',').next().unwrap_or_default();
+                                v.ends_with(".as_str()") && !v.contains("shown")
+                            }));
+                    assert!(ok, "{name}: {field} logged without `?shown`: {call}");
+                    fields += 1;
                 }
+            }
+            for interp in ["{id", "{key", "{object", "{}", "{:?}"] {
+                assert!(
+                    !call.contains(interp),
+                    "{name}: a message that interpolates: {call}"
+                );
             }
         }
     }
-    assert!(ids > 0, "no id logged at all: the check looks at nothing");
+    assert!(
+        fields > 5,
+        "no id logged at all: the check looks at nothing"
+    );
     // `some` above: the unclaimed ids, each passed through `shown` where they are made.
     let service = code(include_str!("../sync_service.rs"));
-    assert!(service.contains(".map(|(kind, id)| format!(\"{kind:?} {}\", shown(id)))"));
+    assert!(service.contains(".map(|(kind, id)| format!(\"{kind:?} {:?}\", shown(id)))"));
+    // The check itself: what it must catch.
+    for bad in [
+        "tracing::warn!(id = %id, \"x\")",
+        "tracing::warn!(n = 1,id = ?id, \"x\")",
+        "tracing::warn!(object = ?o, \"x\")",
+        "tracing::warn!(key = %k, \"x\")",
+    ] {
+        let caught = ["id", "object", "key"].iter().any(|f| {
+            field_values(bad, f)
+                .iter()
+                .any(|v| !v.starts_with("?shown("))
+        });
+        assert!(caught, "{bad}");
+    }
 }
 
 // ---------- fix round: refusals, permits, bounds, revisions, logs ----------
@@ -1262,7 +1329,15 @@ async fn an_older_stream_stops_sending_its_answer_when_replaced() {
         ..fx.cx.clone()
     };
     let mut old = Peer::open(&cx, "n1", &cert, Synced::new());
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // Until its answer waits for the node: the transport is full.
+    let full = async {
+        while old.down.len() < SEND_QUEUE {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), full)
+        .await
+        .expect("the old stream's transport fills");
     let mut new = Peer::open(&cx, "n1", &cert, Synced::new());
     assert_eq!(instance_puts(&new.compared().await).len(), many);
     // The old one: what it had handed over, one more at most, then its end.
@@ -1276,6 +1351,8 @@ async fn an_older_stream_stops_sending_its_answer_when_replaced() {
     };
     assert_eq!(end.code(), tonic::Code::Aborted);
     assert!(got <= SEND_QUEUE + 1, "{got} of {}", many + 4);
+    // Both answers' shares went back (the replaced one's included).
+    until(|| cx.answers.available_permits() == ANSWER_BUDGET_MIB as usize).await;
     fx.store.shutdown().await.unwrap();
 }
 
@@ -1316,18 +1393,24 @@ async fn a_full_writer_queue_is_a_departure_without_a_record() {
         ..Default::default()
     });
     let fx = Fx::with(faults.clone()).await;
-    fx.node("n1").await;
+    let cert = fx.node("n1").await;
     for x in ["a", "b", "c"] {
         fx.put(x, Some("n1")).await;
     }
     assert!(fx.index.sync().await);
     // Not serving: the writer holds the first, the queue the second, the third is dropped.
     faults.late.store(true, std::sync::atomic::Ordering::SeqCst);
-    tokio::time::sleep(timing.confirmed_for * 3).await;
+    until(|| {
+        matches!(
+            fx.index.view(&n("n1"), &cert),
+            crate::node_index::View::Wait
+        )
+    })
+    .await;
     for x in ["a", "b", "c"] {
         fx.delete(x).await;
     }
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    until(|| Counters::get(&fx.index.counters().departures_unrecorded) == 1).await;
     assert_eq!(Counters::get(&fx.index.counters().departures_unrecorded), 1);
     assert_eq!(fx.index.records_held(&n("n1")), 2);
     faults
@@ -1355,7 +1438,7 @@ async fn the_writer_drops_what_it_cannot_make_in_time() {
         .writer_fails
         .store(true, std::sync::atomic::Ordering::SeqCst);
     fx.delete("a").await;
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    until(|| Counters::get(&fx.index.counters().departures_unrecorded) == 1).await;
     assert_eq!(fx.record("n1", "a").await, None);
     assert_eq!(Counters::get(&fx.index.counters().departures_unrecorded), 1);
     assert!(Counters::get(&fx.index.counters().ops_lost) >= 1);
@@ -1524,4 +1607,408 @@ fn ids_are_shown_bounded_and_without_hidden_characters() {
     assert_eq!(shown(&"x".repeat(200)), format!("{}...", "x".repeat(64)));
     assert_eq!(shown("a\u{202e}b"), "<not shown: hidden characters>");
     assert_eq!(shown("a\nb"), "<not shown: hidden characters>");
+}
+
+// ---------- second fix round ----------
+
+/// The pages a test sends, and what the stream sends back.
+type Raw = (
+    mpsc::Sender<Result<SyncUp, Status>>,
+    mpsc::Receiver<Result<SyncDown, Status>>,
+);
+
+/// A stream run with an upstream the test feeds page by page.
+fn open_raw(cx: &SyncCtx, node: &str, cert: &[u8]) -> Raw {
+    let (up, up_rx) = mpsc::channel(4);
+    let (tx, down) = mpsc::channel(SEND_QUEUE);
+    tokio::spawn(run(
+        cx.clone(),
+        n(node),
+        cert.to_vec(),
+        tokio_stream::wrappers::ReceiverStream::new(up_rx),
+        tx,
+    ));
+    (up, down)
+}
+
+/// How a stream ends (within 30 s), skipping its messages.
+async fn end_of(down: &mut mpsc::Receiver<Result<SyncDown, Status>>) -> Option<Status> {
+    loop {
+        match tokio::time::timeout(Duration::from_secs(30), down.recv())
+            .await
+            .expect("an end")
+        {
+            Some(Ok(_)) => {}
+            Some(Err(s)) => return Some(s),
+            None => return None,
+        }
+    }
+}
+
+/// An answer's share is its size in MiB, rounded up, between one and the budget.
+#[test]
+fn an_answer_s_share_is_its_size_rounded_up() {
+    assert_eq!(mib_of(0), 1);
+    assert_eq!(mib_of(1 << 20), 1);
+    assert_eq!(mib_of((1 << 20) + 1), 2);
+    assert_eq!(mib_of(usize::MAX), ANSWER_BUDGET_MIB);
+    let put = |json: usize| SyncDown {
+        seq: 1,
+        msg: Some(Msg::Put(torngat_proto::v1::Put {
+            kind: Kind::Instance as i32,
+            id: "a".into(),
+            revision: 1,
+            json: vec![b'x'; json],
+        })),
+    };
+    // 64 bytes counted for each message, and the id.
+    assert_eq!(answer_mib(&[put((1 << 20) - 65)]), 1);
+    assert_eq!(answer_mib(&[put((1 << 20) - 64)]), 2);
+}
+
+/// The answers' budget: what fits is sent; one more waits its turn, then ends with a retry hint;
+/// the share comes back when the slow stream ends, and a later stream is compared.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_answer_budget_holds_n_and_refuses_n_plus_one() {
+    let fx = Fx::new().await;
+    let cx = SyncCtx {
+        answers: Arc::new(Semaphore::new(1)),
+        plan_wait: Duration::from_millis(500),
+        send_wait: Duration::from_secs(60),
+        ..fx.cx.clone()
+    };
+    let slow = fx.node("s1").await;
+    for k in 0..SEND_QUEUE + 4 {
+        fx.put(&format!("s1x{k}"), Some("s1")).await;
+    }
+    let held = Peer::open(&cx, "s1", &slow, Synced::new());
+    until(|| cx.answers.available_permits() == 0).await;
+    let cert = fx.node("n2").await;
+    let mut p = Peer::open(&cx, "n2", &cert, Synced::new());
+    let end = p.ended().await;
+    assert_eq!(end.code(), tonic::Code::Unavailable);
+    assert!(end.metadata().get("torngat-retry-after-ms").is_some());
+    drop(held);
+    until(|| cx.answers.available_permits() == 1).await;
+    let mut p = Peer::open(&cx, "n2", &cert, Synced::new());
+    p.compared().await;
+    fx.store.shutdown().await.unwrap();
+}
+
+/// An answer not taken within its deadline ends the stream, and its share goes back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_not_taken_in_time_ends_the_stream() {
+    let fx = Fx::new().await;
+    let cert = fx.node("n1").await;
+    for k in 0..SEND_QUEUE + 4 {
+        fx.put(&format!("x{k}"), Some("n1")).await;
+    }
+    let cx = SyncCtx {
+        answer_deadline: Duration::from_millis(500),
+        send_wait: Duration::from_secs(60),
+        ..fx.cx.clone()
+    };
+    let mut p = Peer::open(&cx, "n1", &cert, Synced::new());
+    until(|| cx.answers.available_permits() < ANSWER_BUDGET_MIB as usize).await;
+    until(|| cx.answers.available_permits() == ANSWER_BUDGET_MIB as usize).await;
+    let mut got = 0;
+    let end = loop {
+        match p.down.recv().await {
+            Some(Ok(_)) => got += 1,
+            Some(Err(s)) => break Some(s),
+            None => break None,
+        }
+    };
+    assert!(got <= SEND_QUEUE, "{got}");
+    assert!(end.is_none_or(|s| torngat_agent::synced::is_compare_again(&s)));
+    fx.store.shutdown().await.unwrap();
+}
+
+/// Inventories held at once: eight nodes hold them, a ninth waits its turn, then ends; one that
+/// ends early (or on a transport error) gives its turn back, and is not held back for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn eight_inventories_are_held_a_ninth_waits_and_ends_give_them_back() {
+    let fx = Fx::new().await;
+    let cx = SyncCtx {
+        plan_wait: Duration::from_millis(500),
+        page_idle: Duration::from_secs(60),
+        ..fx.cx.clone()
+    };
+    let mut held = Vec::new();
+    for i in 0..MAX_INVENTORIES {
+        let node = format!("h{i}");
+        let cert = fx.node(&node).await;
+        let (up, down) = open_raw(&cx, &node, &cert);
+        up.send(Ok(page(1, false))).await.unwrap();
+        held.push((node, up, down));
+    }
+    until(|| cx.inventories.available_permits() == 0).await;
+    let cert = fx.node("n9").await;
+    let (_up, mut down) = open_raw(&cx, "n9", &cert);
+    assert_eq!(
+        end_of(&mut down).await.unwrap().code(),
+        tonic::Code::Unavailable
+    );
+    // One ends before its last page, one on a transport error: their turns come back.
+    let (node, up, mut down) = held.pop().unwrap();
+    drop(up);
+    assert_eq!(
+        end_of(&mut down).await.unwrap().code(),
+        tonic::Code::Cancelled
+    );
+    assert_eq!(cx.limit.admit(&n(&node)), Ok(()), "not held back");
+    let (node, up, mut down) = held.pop().unwrap();
+    up.send(Err(Status::internal("broken pipe"))).await.unwrap();
+    assert_eq!(
+        end_of(&mut down).await.unwrap().code(),
+        tonic::Code::Internal
+    );
+    assert_eq!(cx.limit.admit(&n(&node)), Ok(()), "not held back");
+    until(|| cx.inventories.available_permits() == 2).await;
+    let mut p = Peer::open(&cx, "n9", &cert, Synced::new());
+    p.compared().await;
+    fx.store.shutdown().await.unwrap();
+}
+
+/// A node holds one inventory at a time: a second stream is refused while the first reads, and
+/// that refusal neither ends the first nor lifts a hold-back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_reads_one_inventory_at_a_time() {
+    let fx = Fx::new().await;
+    let cert = fx.node("n1").await;
+    let cx = SyncCtx {
+        page_idle: Duration::from_secs(60),
+        ..fx.cx.clone()
+    };
+    let (up, mut first) = open_raw(&cx, "n1", &cert);
+    up.send(Ok(page(1, false))).await.unwrap();
+    until(|| cx.reading.lock().unwrap().contains(&n("n1"))).await;
+    let (_up2, mut second) = open_raw(&cx, "n1", &cert);
+    let end = end_of(&mut second).await.unwrap();
+    assert_eq!(end.code(), tonic::Code::ResourceExhausted);
+    assert!(end.metadata().get("torngat-retry-after-ms").is_some());
+    // The first goes on.
+    up.send(Ok(page(0, true))).await.unwrap();
+    match tokio::time::timeout(Duration::from_secs(10), first.recv())
+        .await
+        .unwrap()
+    {
+        Some(Ok(d)) => assert!(matches!(d.msg, Some(Msg::Start(_)))),
+        r => panic!("{r:?}"),
+    }
+    fx.store.shutdown().await.unwrap();
+}
+
+/// A node that sends no page within the idle time, or holds its turn past it and then goes, is
+/// refused and held back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_idle_or_held_inventory_is_refused() {
+    let fx = Fx::new().await;
+    let cert = fx.node("n1").await;
+    let cx = SyncCtx {
+        page_idle: Duration::from_millis(400),
+        ..fx.cx.clone()
+    };
+    let (_up, mut down) = open_raw(&cx, "n1", &cert);
+    assert_eq!(
+        end_of(&mut down).await.unwrap().code(),
+        tonic::Code::DeadlineExceeded
+    );
+    assert!(cx.limit.admit(&n("n1")).is_err(), "held back");
+    let cert = fx.node("n2").await;
+    let (up, mut down) = open_raw(&cx, "n2", &cert);
+    for _ in 0..6 {
+        up.send(Ok(page(1, false))).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    drop(up);
+    assert_eq!(
+        end_of(&mut down).await.unwrap().code(),
+        tonic::Code::DeadlineExceeded
+    );
+    assert!(cx.limit.admit(&n("n2")).is_err(), "held back");
+    assert_eq!(Counters::get(&fx.index.counters().refused), 2);
+    fx.store.shutdown().await.unwrap();
+}
+
+/// A record's deletion the writer drops is queued again at the node's next heartbeat.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dropped_deletion_is_tried_again_at_the_next_heartbeat() {
+    let faults = Arc::new(Faults {
+        op_wait: Some(Duration::from_millis(300)),
+        ..Default::default()
+    });
+    let fx = Fx::with(faults.clone()).await;
+    let cert = fx.node("n1").await;
+    fx.put("a", Some("n1")).await;
+    let mut p = Peer::open(&fx.cx, "n1", &cert, Synced::new());
+    p.compared().await;
+    fx.delete("a").await;
+    let rec = fx.until_record("n1", "a", true).await.unwrap();
+    assert!(matches!(p.next().await.unwrap(), Msg::Remove(_)));
+    fx.index.heartbeat_sync(&n("n1"), &p.beat());
+    faults
+        .writer_fails
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    p.synced.removed(Kind::Instance, &id("a"), rec);
+    assert!(
+        fx.index
+            .report_removed(&n("n1"), (Kind::Instance, id("a")), rec)
+    );
+    until(|| Counters::get(&fx.index.counters().ops_lost) >= 1).await;
+    assert_eq!(fx.record("n1", "a").await, Some(rec), "dropped");
+    faults
+        .writer_fails
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    // The same heartbeat again: nothing new from the node, but the drop asked for a new look.
+    fx.index.heartbeat_sync(&n("n1"), &p.beat());
+    fx.until_record("n1", "a", false).await;
+    fx.store.shutdown().await.unwrap();
+}
+
+/// A record whose node record was removed (and made again) before it was written is not that
+/// node's: the writer does not write it, and one that lands anyway is deleted, never used.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_record_of_a_removed_node_is_not_inherited() {
+    let timing = quick(Duration::from_millis(300), Duration::from_secs(60));
+    let faults = Arc::new(Faults {
+        timing: Some(timing),
+        op_wait: Some(Duration::from_secs(60)),
+        ..Default::default()
+    });
+    let fx = Fx::with(faults.clone()).await;
+    let cert = fx.node("n1").await;
+    fx.put("a", Some("n1")).await;
+    assert!(fx.index.sync().await);
+    // The write waits (not serving) while the node record is made again with another uid.
+    faults.late.store(true, std::sync::atomic::Ordering::SeqCst);
+    until(|| {
+        matches!(
+            fx.index.view(&n("n1"), &cert),
+            crate::node_index::View::Wait
+        )
+    })
+    .await;
+    fx.delete("a").await;
+    until(|| fx.index.records_held(&n("n1")) == 1).await;
+    let nkey = keys::node(&n("n1")).unwrap();
+    fx.store
+        .delete(nkey.clone(), Precondition::None)
+        .await
+        .unwrap();
+    let again = serde_json::json!({
+        "metadata": {"name": "n1", "scope": torngat_api::Scope::Platform,
+                     "uid": uuid::Uuid::now_v7(), "generation": 1},
+        "spec": {"roles": ["compute"]}, "status": {"phase": "active"},
+    });
+    fx.store
+        .put(
+            nkey,
+            serde_json::to_vec(&again).unwrap(),
+            Precondition::None,
+        )
+        .await
+        .unwrap();
+    faults
+        .late
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    until(|| fx.index.records_held(&n("n1")) == 0).await;
+    assert!(fx.index.sync().await);
+    assert_eq!(fx.record("n1", "a").await, None, "not written");
+    // One written for the earlier node record lands anyway: deleted.
+    let k = keys::removal(&n("n1"), "instance", &id("b")).unwrap();
+    let history = crate::sync_records::decode_history(
+        &fx.store
+            .get(&keys::sync_history().unwrap())
+            .await
+            .unwrap()
+            .unwrap()
+            .value,
+    )
+    .unwrap();
+    let old = crate::sync_records::encode_record_for(
+        Reason::Deleted,
+        &history,
+        Some(uuid::Uuid::from_u128(1)),
+    )
+    .unwrap();
+    fx.store
+        .put(k.clone(), old, Precondition::None)
+        .await
+        .unwrap();
+    fx.until_record("n1", "b", false).await;
+    fx.store.shutdown().await.unwrap();
+}
+
+/// A record of another version or shape (a newer controller's) is left alone: not deleted, not
+/// counted, not sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_record_of_another_version_is_left_alone() {
+    let fx = Fx::new().await;
+    let cert = fx.node("n1").await;
+    let mut p = Peer::open(&fx.cx, "n1", &cert, Synced::new());
+    p.compared().await;
+    let newer = keys::removal(&n("n1"), "instance", &id("z")).unwrap();
+    fx.store
+        .put(
+            newer.clone(),
+            br#"{"version":9,"what":"a newer record"}"#.to_vec(),
+            Precondition::None,
+        )
+        .await
+        .unwrap();
+    let odd = torngat_store::Key::new("platform", ["removals", "n1", "instance"]).unwrap();
+    fx.store
+        .put(odd.clone(), b"{}".to_vec(), Precondition::None)
+        .await
+        .unwrap();
+    assert!(fx.index.sync().await);
+    fx.index.heartbeat_sync(&n("n1"), &p.beat());
+    p.quiet(Duration::from_millis(500)).await;
+    assert!(fx.store.get(&newer).await.unwrap().is_some(), "not deleted");
+    assert!(fx.store.get(&odd).await.unwrap().is_some(), "not deleted");
+    assert_eq!(fx.index.records_held(&n("n1")), 0, "not counted");
+    // A new stream: not sent either.
+    let mut p = Peer::open(&fx.cx, "n1", &cert, p.synced);
+    let msgs = p.compared().await;
+    assert!(
+        !msgs.iter().any(|m| matches!(m, Msg::Remove(_))),
+        "{msgs:?}"
+    );
+    fx.store.shutdown().await.unwrap();
+}
+
+/// A record write that comes back with another history no longer counts towards its node's
+/// bound.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_that_lands_with_another_history_is_no_longer_counted() {
+    let timing = quick(Duration::from_millis(300), Duration::from_secs(60));
+    let faults = Arc::new(Faults {
+        timing: Some(timing),
+        op_wait: Some(Duration::from_secs(60)),
+        ..Default::default()
+    });
+    let fx = Fx::with(faults.clone()).await;
+    let cert = fx.node("n1").await;
+    fx.put("a", Some("n1")).await;
+    assert!(fx.index.sync().await);
+    faults.late.store(true, std::sync::atomic::Ordering::SeqCst);
+    until(|| {
+        matches!(
+            fx.index.view(&n("n1"), &cert),
+            crate::node_index::View::Wait
+        )
+    })
+    .await;
+    fx.delete("a").await;
+    until(|| fx.index.records_held(&n("n1")) == 1).await;
+    // The same key lands first, written in another history.
+    let k = keys::removal(&n("n1"), "instance", &id("a")).unwrap();
+    let other = crate::sync_records::encode_record_for(Reason::Deleted, &[1; 16], None).unwrap();
+    fx.store.put(k, other, Precondition::None).await.unwrap();
+    until(|| fx.index.records_held(&n("n1")) == 0).await;
+    faults
+        .late
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    fx.store.shutdown().await.unwrap();
 }

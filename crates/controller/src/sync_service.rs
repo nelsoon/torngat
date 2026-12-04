@@ -9,24 +9,32 @@
 //!   Refusals are `RESOURCE_EXHAUSTED` with the response metadata `torngat-retry-after-ms`.
 //! - **The inventory**: at most [`INVENTORY_PAGE`] entries a page, [`MAX_INVENTORY`] in all, ids
 //!   of at most `MAX_ID_BYTES`, a history of at most `MAX_HISTORY_BYTES`, at most [`MAX_KINDS`]
-//!   declared kinds, all within [`INVENTORY_DEADLINE`]; checked as the pages come, before
-//!   anything is planned, and compared only once its last page is there. A malformed or
-//!   over-bound inventory (`INVALID_ARGUMENT`, `FAILED_PRECONDITION` for another protocol version)
-//!   or one that does not come in time (`DEADLINE_EXCEEDED`) holds the node back for [`PENALTY`];
-//!   a stream that ends, or whose transport fails, before its last page is a plain end (no
-//!   penalty). At most [`MAX_INVENTORIES`] inventories are held at once, from their first page
-//!   until their comparison is answered: about `MAX_INVENTORIES × MAX_INVENTORY × 300` bytes
-//!   (ids of at most 256 bytes), 340 MB, at most. A stream waits [`PLAN_WAIT`] for its turn,
-//!   then ends `UNAVAILABLE` with a retry hint.
-//! - **Plans**: at most [`MAX_PLANS`] comparisons are planned at once, each over at most one
-//!   node's deliverable set (`MAX_TOTAL_BYTES`, 256 MiB of JSON), so plans being made hold at
-//!   most 1 GiB. The answer is built in full before it is sent (not lazily); its permit is given
-//!   back once it is built, and the answer then holds a share of [`ANSWER_BUDGET_MIB`] (its size,
-//!   rounded up to a MiB) until it is sent: answers waiting for slow nodes hold at most 1 GiB, and
-//!   a slow node never holds a plan's permit. An answer not sent within [`ANSWER_DEADLINE`] ends
-//!   the stream with "compare again"; one whose stream was replaced (a newer stream of the node)
-//!   or ended stops at its next message. Worst case: 1 GiB of plans being made plus 1 GiB of
-//!   answers being sent, plus the inventories above.
+//!   declared kinds; a page larger than `torngat_proto::codec::MAX_SYNC_UP_BYTES` is refused by
+//!   the codec before it is decoded. Each page must come within [`PAGE_IDLE`] of the one before
+//!   (the first, of the stream's turn), and the whole within [`INVENTORY_DEADLINE`]; it is
+//!   checked as the pages come, before anything is planned, and compared only once its last page
+//!   is there. A malformed or over-bound inventory (`INVALID_ARGUMENT`, `FAILED_PRECONDITION` for
+//!   another protocol version), one that does not come in time (`DEADLINE_EXCEEDED`), and a
+//!   stream that ends after holding its turn for more than [`PAGE_IDLE`] hold the node back for
+//!   [`PENALTY`]; one that ends, or whose transport fails, sooner is a plain end (no penalty). A
+//!   node holds at most one inventory at a time (a second stream is refused while it does,
+//!   `RESOURCE_EXHAUSTED`), and at most [`MAX_INVENTORIES`] are held at once, from before their
+//!   first page until their comparison is answered.
+//! - **Plans**: at most [`MAX_PLANS`] comparisons are planned at once; a plan keeps its permit
+//!   until its answer, built in full before it is sent (not lazily), holds its share of
+//!   [`ANSWER_BUDGET_MIB`] (its size, rounded up to a MiB), and gives it back then: a built answer
+//!   is always counted, by a plan permit or by the budget, and a slow node never holds a plan
+//!   permit while it is sent. An answer not sent within [`ANSWER_DEADLINE`] ends the stream with
+//!   "compare again"; one whose stream was replaced (a newer stream of the node) or ended stops
+//!   at its next message; its share goes back however it ends. A stream waits [`PLAN_WAIT`] for
+//!   each turn (an inventory, a plan, an answer's share), then ends `UNAVAILABLE` with a retry
+//!   hint.
+//! - **The bound**, at the limits: inventories, 8 × 141,000 entries × about 300 bytes (an id of
+//!   at most 256 bytes and the entry), 340 MB; plans, 4 × (an answer of at most 256 MiB of JSON,
+//!   copied out of the index, and a snapshot that shares the index's bytes: a map of about 15 MB),
+//!   about 1.1 GB; answers being sent, 1 GiB (1.07 GB). About 2.5 GB in all, plus one `SyncUp` page
+//!   being decoded per open stream (at most `MAX_SYNC_UP_BYTES`, about 290 KB, decoding to at most
+//!   about 6 MB).
 //! - **For each open stream** the index keeps 16 bytes per object its inventory listed and per
 //!   object sent since, the records its inventory confirmed, and at most 1,000 unclaimed ids:
 //!   about 2.3 MB for a node that holds 141,000 objects, a few hundred bytes for one with ten.
@@ -37,7 +45,7 @@
 //! When the transport has no room left for that status (a message not taken in time), the
 //! stream just ends; the agent takes an end without a status as "compare again" too.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -58,7 +66,7 @@ use crate::node_index::{
 use crate::sync_plan::{MAX_UNKNOWN_ENTRIES, plan};
 
 /// Most `Held` entries in one page of an inventory.
-pub const INVENTORY_PAGE: usize = 1_000;
+pub use torngat_proto::sync::INVENTORY_PAGE;
 
 /// Largest message the control endpoint takes from a node: above a full inventory page (ids of
 /// the longest length, with their framing).
@@ -75,6 +83,9 @@ pub const INVENTORY_DEADLINE: Duration = Duration::from_secs(60);
 
 /// Most inventories held at once.
 pub const MAX_INVENTORIES: usize = 8;
+
+/// Longest wait for a page of an inventory (the first counted from the stream's turn).
+pub const PAGE_IDLE: Duration = Duration::from_secs(10);
 
 /// Most comparisons planned at once.
 pub const MAX_PLANS: usize = 4;
@@ -248,6 +259,8 @@ pub(crate) struct SyncCtx {
     pub limit: Arc<SyncLimit>,
     /// Inventories held at once ([`MAX_INVENTORIES`]).
     pub inventories: Arc<Semaphore>,
+    /// The nodes that hold an inventory now: one each.
+    pub reading: Arc<Mutex<HashSet<Name>>>,
     /// Comparisons planned at once ([`MAX_PLANS`]).
     pub plans: Arc<Semaphore>,
     /// MiB of answers not sent yet ([`ANSWER_BUDGET_MIB`]).
@@ -264,6 +277,8 @@ pub(crate) struct SyncCtx {
     pub answer_deadline: Duration,
     /// [`ENROLLMENT_CHECK`], or a test's.
     pub recheck: Duration,
+    /// [`PAGE_IDLE`], or a test's.
+    pub page_idle: Duration,
 }
 
 impl SyncCtx {
@@ -274,6 +289,7 @@ impl SyncCtx {
             store,
             limit: Arc::default(),
             inventories: Arc::new(Semaphore::new(MAX_INVENTORIES)),
+            reading: Arc::default(),
             plans: Arc::new(Semaphore::new(MAX_PLANS)),
             answers: Arc::new(Semaphore::new(ANSWER_BUDGET_MIB as usize)),
             first_sync: crate::service::STREAM_SYNC,
@@ -282,6 +298,7 @@ impl SyncCtx {
             send_wait: SEND_WAIT,
             answer_deadline: ANSWER_DEADLINE,
             recheck: ENROLLMENT_CHECK,
+            page_idle: PAGE_IDLE,
         }
     }
 }
@@ -304,7 +321,10 @@ pub(crate) enum NotTaken {
 
 /// Reads an inventory up to its last page, checking each page as it comes. A node that does
 /// not hold to the bounds is refused before anything is planned.
-pub(crate) async fn read_inventory<S>(up: &mut S) -> Result<(First, Vec<Held>), NotTaken>
+pub(crate) async fn read_inventory<S>(
+    up: &mut S,
+    idle: Duration,
+) -> Result<(First, Vec<Held>), NotTaken>
 where
     S: Stream<Item = Result<SyncUp, Status>> + Unpin,
 {
@@ -312,8 +332,18 @@ where
     let mut first: Option<First> = None;
     let mut held: Vec<Held> = Vec::new();
     loop {
-        let page = match up.next().await {
+        let Ok(next) = tokio::time::timeout(idle, up.next()).await else {
+            return Err(NotTaken::Refused(Status::deadline_exceeded(format!(
+                "no inventory page within {} s",
+                idle.as_secs_f32()
+            ))));
+        };
+        let page = match next {
             Some(Ok(p)) => p,
+            // The codec refused a page over its bound before decoding it.
+            Some(Err(s)) if s.code() == tonic::Code::InvalidArgument => {
+                return Err(NotTaken::Refused(s));
+            }
             Some(Err(s)) => return Err(NotTaken::Ended(s)),
             None => {
                 return Err(NotTaken::Ended(Status::cancelled(
@@ -392,15 +422,50 @@ impl Drop for Close<'_> {
     }
 }
 
+/// A node's place among the nodes that hold an inventory; given back when dropped.
+struct Reading {
+    reading: Arc<Mutex<HashSet<Name>>>,
+    node: Name,
+}
+
+impl Reading {
+    /// `None` if `node` holds one already.
+    fn take(reading: &Arc<Mutex<HashSet<Name>>>, node: &Name) -> Option<Self> {
+        let fresh = reading
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(node.clone());
+        fresh.then(|| Self {
+            reading: reading.clone(),
+            node: node.clone(),
+        })
+    }
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        self.reading
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.node);
+    }
+}
+
 /// An answer's share of [`ANSWER_BUDGET_MIB`]: its size in MiB, rounded up, at least one.
 fn answer_mib(answer: &[SyncDown]) -> u32 {
-    let bytes: usize = answer
-        .iter()
-        .map(|m| match &m.msg {
-            Some(torngat_proto::v1::sync_down::Msg::Put(p)) => p.json.len() + p.id.len() + 64,
-            _ => 64,
-        })
-        .sum();
+    mib_of(
+        answer
+            .iter()
+            .map(|m| match &m.msg {
+                Some(torngat_proto::v1::sync_down::Msg::Put(p)) => p.json.len() + p.id.len() + 64,
+                _ => 64,
+            })
+            .sum(),
+    )
+}
+
+/// `bytes` in MiB, rounded up, between one and [`ANSWER_BUDGET_MIB`].
+fn mib_of(bytes: usize) -> u32 {
     u32::try_from(bytes.div_ceil(1 << 20))
         .unwrap_or(u32::MAX)
         .clamp(1, ANSWER_BUDGET_MIB)
@@ -419,7 +484,7 @@ fn log_unclaimed(me: &Name, unclaimed: &[crate::sync_plan::ObjectKey]) {
     let some: Vec<String> = unclaimed
         .iter()
         .take(8)
-        .map(|(kind, id)| format!("{kind:?} {}", shown(id)))
+        .map(|(kind, id)| format!("{kind:?} {:?}", shown(id)))
         .collect();
     tracing::warn!(node = %me, count = unclaimed.len(), kinds = ?by_kind, ids = ?some,
         "unclaimed: the node holds objects the controller has no record of; it keeps them");
@@ -450,6 +515,17 @@ pub(crate) async fn run<S>(
             OPEN_EVERY,
         )
     };
+    // One inventory per node at a time: a second stream is refused while the first holds one
+    // (it cannot end the first, nor its node's hold-back).
+    let Some(_reading) = Reading::take(&cx.reading, &me) else {
+        tracing::debug!(node = %me, "a node opens a stream while another reads its inventory");
+        return out
+            .finish(retry_after(
+                Status::resource_exhausted("an inventory of this node is being read"),
+                cx.page_idle,
+            ))
+            .await;
+    };
     // Inventories held at once are bounded: taken before its first page is read.
     let Ok(Ok(held_inventory)) =
         tokio::time::timeout(cx.plan_wait, cx.inventories.clone().acquire_owned()).await
@@ -457,6 +533,7 @@ pub(crate) async fn run<S>(
         tracing::warn!(node = %me, "too many inventories at once: a stream waits too long");
         return out.finish(unavailable()).await;
     };
+    let turn = Instant::now();
     // A refused inventory holds the node back, and ends the stream with why.
     let refuse = async |status: Status| {
         cx.limit.penalize(&me);
@@ -467,12 +544,19 @@ pub(crate) async fn run<S>(
     };
     let (first, inventory) = match tokio::time::timeout(
         cx.inventory_deadline,
-        read_inventory(&mut up),
+        read_inventory(&mut up, cx.page_idle),
     )
     .await
     {
         Ok(Ok(got)) => got,
         Ok(Err(NotTaken::Refused(e))) => return refuse(e).await,
+        // Held its turn too long, then went: as a stall.
+        Ok(Err(NotTaken::Ended(_))) if turn.elapsed() > cx.page_idle => {
+            return refuse(Status::deadline_exceeded(
+                "the inventory ended after holding its turn too long",
+            ))
+            .await;
+        }
         Ok(Err(NotTaken::Ended(e))) => {
             tracing::debug!(node = %me, code = ?e.code(), "a stream ended before its inventory");
             return out.finish(e).await;
@@ -559,9 +643,9 @@ pub(crate) async fn run<S>(
     };
     drop(inventory);
     drop(held_inventory);
-    // The answer is built: the plan's permit goes back, the answer holds its share of memory
-    // until it is sent.
-    drop(planning);
+    drop(_reading);
+    // The answer is built: it holds its share of memory until it is sent, and the plan's permit
+    // goes back only once it does (until then the permit counts it).
     let share = answer_mib(&answer);
     let Ok(Ok(sending)) =
         tokio::time::timeout(cx.plan_wait, cx.answers.clone().acquire_many_owned(share)).await
@@ -569,25 +653,37 @@ pub(crate) async fn run<S>(
         tracing::warn!(node = %me, mib = share, "too many answers being sent: a stream waits too long");
         return out.finish(unavailable()).await;
     };
+    drop(planning);
     tracing::info!(node = %me, stream, rebase = opened.declared.rebase, puts, removes,
         compared = opened.compared, "a node compared");
     let until = tokio::time::Instant::now() + cx.answer_deadline;
+    let mut stopped = None;
     for m in std::iter::once(opened.start).chain(answer) {
         if opened.cancelled.load(Ordering::SeqCst) {
-            // Replaced by a newer stream, or to compare again: why it ends.
-            return end_now(&cx.index, &me, stream, &out).await;
+            // Replaced by a newer stream, or to compare again.
+            stopped = Some(None);
+            break;
         }
-        if tokio::time::Instant::now() >= until {
+        let left = until.saturating_duration_since(tokio::time::Instant::now());
+        let sent = left > Duration::ZERO
+            && matches!(
+                tokio::time::timeout(left.min(cx.send_wait), tx.send(Ok(m))).await,
+                Ok(Ok(()))
+            );
+        if !sent {
             tracing::warn!(node = %me, stream, "a node did not take its answer in time");
-            return out.finish(compare_again()).await;
-        }
-        if !out.send(m).await {
-            tracing::warn!(node = %me, stream, "a node did not take its answer in time");
-            return out.finish(compare_again()).await;
+            stopped = Some(Some(compare_again()));
+            break;
         }
     }
+    // The share goes back before anything else is sent: a last status may wait for the node.
     drop(sending);
-    follow(&cx, &me, &cert, stream, &opened.notify, &mut wake, &out).await;
+    match stopped {
+        None => follow(&cx, &me, &cert, stream, &opened.notify, &mut wake, &out).await,
+        // Why it ends, as the index has it.
+        Some(None) => end_now(&cx.index, &me, stream, &out).await,
+        Some(Some(status)) => out.finish(status).await,
+    }
 }
 
 /// The stream ended before its answer was sent.
