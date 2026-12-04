@@ -481,6 +481,8 @@ scenario_3() {
   # The other slot's data partition held open: mounted read-only (it holds an erofs, R's image).
   data=$(first_part "$(other_slot)")
   before=$(labels | xargs)
+  before_files=$(files | xargs)
+  before_rec=$(guest "cat $rec 2>/dev/null || echo none")
   guest "install -d /mnt/lab && mount -t erofs -o ro $(pdev "$data") /mnt/lab" ||
     fail "cannot mount the data partition of the other slot"
   # docs/admin/changes.md says a refused stage changes nothing: the refusal names the partition and says so.
@@ -490,7 +492,9 @@ scenario_3() {
   [[ $out == *"is in use"* && $out == *"nothing was changed"* ]] || fail "the refusal does not say the partition is in use and nothing was changed: $out"
   [ "$(labels | xargs)" = "$before" ] || fail "the labels changed although stage refused"
   expect_no_entry "$W" "3"
-  ok "nothing was written on that refusal"
+  [ "$(files | xargs)" = "$before_files" ] || fail "the files on the boot partition changed although stage refused: $(files | xargs) (before: $before_files)"
+  [ "$(guest "cat $rec 2>/dev/null || echo none")" = "$before_rec" ] || fail "the record changed although stage refused"
+  ok "nothing was written on that refusal (labels, files on the boot partition and the record are as they were)"
   # The booted slot's partitions cannot be opened exclusively; the other slot's can.
   booted=$(first_part "$(booted_slot)")
   if out=$(excl_open "$(pdev "$booted")"); then fail "the booted slot's data partition opened exclusively"; fi
@@ -627,21 +631,42 @@ scenario_9() {
   note "labels after the refusal (nothing should have changed): $(labels | xargs)"
 }
 
-# Cuts the power (VM_RESET) at a point of a stage of VERSION: when COND holds on the node.
-power_cut() { # NAME COND [EXTRA-SLEEP-SECONDS]
+# Cuts the power (VM_RESET) at a point of a stage of VERSION: when COND holds on the node. Fails (returns 1,
+# nothing reset, the stage finished and cancelled) when the stage was already past the point when it was
+# stopped: STILL, a command that must still hold once the stage is stopped, says whether it was not.
+cuts_hit=0
+cuts_missed=0
+cuts_skipped=0
+power_cut() { # NAME COND [EXTRA-SLEEP-SECONDS [STILL]]
   local old pid watcher
   : "${VM_RESET:?set VM_RESET to a command that resets the machine}"
+  # A cut that let the node start $W (5c) leaves it on $W: the later attempts need $V again (restore the start state).
+  if [ "$(running)" != "$V" ]; then
+    cuts_skipped=$((cuts_skipped + 1))
+    note "$1: SKIPPED, the node runs $(running), not $V (an earlier cut left it on the new version)"
+    return 1
+  fi
+  guest "torngatd host-update cancel" >/dev/null 2>&1 || true
   old=$(boot_id)
   pid=$(guest "rm -f /root/stage.out; nohup torngatd host-update stage /root/update-$W >/root/stage.out 2>&1 </dev/null & echo \$!")
   [ -n "$pid" ] || fail "$1: stage did not start"
   # The command is stopped (SIGSTOP) at the point, so that it cannot run on while the reset is sent.
-  watcher=$(guest "while ! ( $2 ); do kill -0 $pid 2>/dev/null || { echo ended; exit 0; }; sleep 0.01; done; sleep ${3:-0}; kill -STOP $pid 2>/dev/null; echo hit")
+  watcher=$(guest "while ! ( $2 ); do kill -0 $pid 2>/dev/null || { echo ended; exit 0; }; sleep 0.01; done; sleep ${3:-0}
+    if kill -STOP $pid 2>/dev/null; then echo hit; else echo ended; fi")
+  if [ "$watcher" = hit ] && ! guest "${4:-true}"; then
+    watcher=past
+    guest "kill -CONT $pid; while kill -0 $pid 2>/dev/null; do sleep 0.2; done" || true
+  fi
   if [ "$watcher" != hit ]; then
-    check "$1: the stage ended before the point was reached: $(guest cat /root/stage.out)"
+    cuts_missed=$((cuts_missed + 1))
+    [ "$watcher" = past ] && watcher="past the point" || watcher=over
+    note "$1: MISSED, the stage was already $watcher when it was stopped: no reset sent; its output: $(guest cat /root/stage.out | tail -1 | cut -c1-160)"
+    guest "torngatd host-update cancel" >/dev/null 2>&1 || true
     return 1
   fi
+  cuts_hit=$((cuts_hit + 1))
   sh -c "$VM_RESET" || fail "VM_RESET failed"
-  note "$1: reset at the point"
+  note "$1: HIT, reset while the stage was stopped at the point"
   sleep 15
   wait_up 600 "$1"
   [ "$(boot_id)" != "$old" ] || fail "$1: the machine did not restart"
@@ -652,6 +677,9 @@ after_cut() { # NAME
   note "$1: the node runs $v; slot labels: $(labels | sed -n '2,7p' | xargs)"
   note "$1: status on the node: $(node_status | tr '\n' '|')"
   note "$1: boot menu: $(entries | xargs)"
+  note "$1: record: $(guest "cat $rec 2>/dev/null || echo none" | tr -d '\n' | tr -s ' ')"
+  note "$1: free space on the boot partition: $(guest "ls /efi/EFI >/dev/null; df -m --output=avail /efi | tail -1" | xargs) MiB"
+  note "$1: the controller shows: $(last_update 2>&1 | head -1)"
   note "$1: files on the boot partition: $(guest "ls /efi/EFI >/dev/null; ls -la --time-style=+ $esp | tail -n +4" | xargs)"
   # A boot image under the name of a counted entry must be the bundle's, complete.
   if guest "test -e $esp/torngat_$W+1.efi"; then
@@ -685,7 +713,11 @@ cuts_ready() { # SCENARIO
   need_running "$V" "$1"
   settle
   upload "$W"; target "$W"
+  cuts_hit=0
+  cuts_missed=0
+  cuts_skipped=0
 }
+cuts_done() { note "$1: of $attempts attempts, $cuts_hit cuts were made at the point, $cuts_missed missed it (the stage was past it), $cuts_skipped were skipped"; }
 rec=/var/lib/torngat/host-update.json
 scenario_5a() {
   echo "== 5a. a power cut while the partitions are written (needs VM_RESET)"
@@ -696,6 +728,7 @@ scenario_5a() {
     # stage takes about 15 seconds in a VM).
     power_cut "5a.$i (partition write)" "test -e $rec" "$((i * 3))" && after_cut "5a.$i"
   done
+  cuts_done 5a
 }
 scenario_5b() {
   echo "== 5b. a power cut between the label calls (needs VM_RESET)"
@@ -706,6 +739,7 @@ scenario_5b() {
     power_cut "5b.$i (between the labels)" "n=\$(sfdisk -d $(disk) | grep -c 'name=\"torngat_${W}\\(_verity\\(_sig\\)\\?\\)\\?\"'); [ \$n -ge 1 ] && [ \$n -le 2 ]" &&
       after_cut "5b.$i"
   done
+  cuts_done 5b
 }
 scenario_5d() {
   echo "== 5d. a power cut while the boot image is written (needs VM_RESET)"
@@ -713,8 +747,9 @@ scenario_5d() {
   local i
   for i in $(seq "$attempts"); do
     # The image is written under a temporary name first (a hidden file, ".stage-...tmp"), then renamed.
-    power_cut "5d.$i (boot image write)" "ls -A $esp | grep -q '^\\.stage-'" "$(((i - 1) * 2))" && after_cut "5d.$i"
+    power_cut "5d.$i (boot image write)" "ls -A $esp | grep -q '^\\.stage-'" "0.$((i - 1))" "test ! -e $esp/torngat_$W+1.efi" && after_cut "5d.$i"
   done
+  cuts_done 5d
 }
 scenario_5c() {
   echo "== 5c. a power cut right after the boot image's rename (needs VM_RESET)"
@@ -722,9 +757,10 @@ scenario_5c() {
   local i
   for i in $(seq "$attempts"); do
     # The file is there, the record not yet marked installed.
-    power_cut "5c.$i (after the boot image's rename)" "test -e $esp/torngat_$W+1.efi && ! grep -q installed $rec" &&
+    power_cut "5c.$i (after the boot image's rename)" "test -e $esp/torngat_$W+1.efi && ! grep -q installed $rec" 0 "! grep -q installed $rec" &&
       after_cut "5c.$i"
   done
+  cuts_done 5c
   check "5c: a cut after the rename leaves a complete, counted entry: the node can boot $W as a trial instead of $V, and $W is then kept once the node registers (the boot check marks it good); judge from the notes above which of the two happened"
 }
 scenario_5() {
