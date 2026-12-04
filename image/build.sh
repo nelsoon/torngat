@@ -276,6 +276,18 @@ mkosi "${args[@]}" -f build
 # any initrd and command line.
 # The ESP is the first partition.
 offset=$(sfdisk -J "$out/torngat_$version.raw" | jq '.partitiontable.partitions[0].start * 512')
+# The boot image goes on the ESP under the name an update gives it, torngat_<version>.efi (no boot
+# counter): mkosi names it torngat-<kernel version>-<usr hash>.efi, which `torngatd host-update` does not
+# read as a boot image (stage and cancel would miss it, and refuse to run while it is there). The name
+# is neither signed nor measured; only the directory entry changes, not the file. There must be exactly
+# one boot image, and the check at the end of this step requires it under that name.
+esp_img=$out/torngat_$version.raw@@$offset
+built=$(mdir -b -i "$esp_img" ::/EFI/Linux) || die "cannot list EFI/Linux on the ESP of the image"
+[ "$(wc -l <<<"$built")" = 1 ] && [[ $built == ::/EFI/Linux/*.efi ]] ||
+  die "the ESP must hold exactly one boot image in EFI/Linux, as a .efi file: $(echo $built)"
+[ "$built" = "::/EFI/Linux/torngat_$version.efi" ] ||
+  mren -i "$esp_img" "$built" "::/EFI/Linux/torngat_$version.efi" ||
+  die "cannot rename the boot image on the ESP to torngat_$version.efi"
 mkdir "$extra/esp"
 mcopy -s -i "$out/torngat_$version.raw@@$offset" '::/*' "$extra/esp"
 signed_by_us() { sbverify --cert "$cert" "$1" >/dev/null 2>&1; }
@@ -362,8 +374,10 @@ for i in 0 1 2; do
     cmp -s -n $((a_size[i] * 512)) -i 0:$((a_start[i] * 512)) "$f" "$raw" ||
     die "${f##*/} is missing or not partition $((i + 2)) of the image"
 done
-[ "${#ukis[@]}" = 1 ] && cmp -s "$out/torngat_$version.efi" "${ukis[0]}" ||
-  die "$out/torngat_$version.efi is missing or not the UKI on the ESP"
+# The exported file is the one on the ESP, under the same name (the one an update gives it).
+[ "${#ukis[@]}" = 1 ] && [ "${ukis[0]##*/}" = "torngat_$version.efi" ] &&
+  cmp -s "$out/torngat_$version.efi" "${ukis[0]}" ||
+  die "$out/torngat_$version.efi is missing, or is not the UKI on the ESP, or that is not named torngat_$version.efi"
 # What is in /usr and the initrd: the watchdog, no units that update by themselves, and the test
 # switch in a --dev image only (check-usr.sh). /usr is read from the bundle's copy of slot A, the same
 # bytes as above; of the UKI's initrd only what check-usr.sh reads is extracted.

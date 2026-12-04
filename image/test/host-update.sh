@@ -862,7 +862,6 @@ trap cleanup EXIT
 
 # What the scripts below assume of the node and its boot menu, checked once.
 startup() {
-  local id n
   guest true || fail "cannot reach the node $NODE"
   # The boot partition mounts on first use: touch it before asking what it is.
   DISK=$(guest 'ls /efi/EFI >/dev/null && lsblk -no PKNAME "$(findmnt -no SOURCE -t vfat /efi)"') || fail "cannot tell the node's disk"
@@ -874,13 +873,17 @@ startup() {
   load_entries
   echo "NOTE: the boot menu as the loader lists it (file default=bool):"
   sed 's/^/NOTE:   /' <<<"$ENTRIES"
-  n=0
-  while read -r id _; do
-    # The image's own boot image is named torngat-KERNEL-USRHASH.efi; the ones an update writes
-    # torngat_VERSION[+TRIES[-DONE]].efi (the form the scenarios look for).
-    [[ $id =~ ^torngat[_-][0-9a-zA-Z.+_-]+$ ]] && n=$((n + 1))
-  done <<<"$ENTRIES"
-  [ "$n" -gt 0 ] || fail "no entry id is of the form torngat_VERSION[+TRIES[-DONE]][.efi] or torngat-KERNEL-USRHASH.efi that this script assumes: $(echo $ENTRIES)"
+  # Every boot image has the name an update gives it, torngat_VERSION[+TRIES[-DONE]].efi, the image's
+  # own included (image/build.sh renames it): the running version's must be there, and no file of
+  # the old form (torngat-KERNEL-USRHASH.efi), which `stage` and `cancel` do not read.
+  local run list
+  run=$(running) || fail "cannot read the node's version"
+  [ -n "$run" ] || fail "the node's version is empty"
+  list=$(files) || fail "cannot list $esp on the node"
+  ! grep -q '^torngat-' <<<"$list" || fail "a boot image is named like the image build's old name: $(echo $list)"
+  grep -qE "^torngat_${run//./\\.}(\+[0-9]+(-[0-9]+)?)?\.efi\$" <<<"$list" ||
+    fail "the boot image of the running version $run is not named torngat_$run.efi (or with its counter) on the node: $(echo $list)"
+  ok "the running version's boot image is named as an update names it"
 }
 startup
 for s in "$@"; do
