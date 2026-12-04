@@ -717,7 +717,9 @@ fn take_lock(disk: &mut impl Disk) -> Result<(), StageError> {
 /// when the machine has started since the record was written (the boot id differs) and the other
 /// slot holds the record's version complete: that version may have been tried. A slot that does
 /// not hold it complete (empty, half emptied, half labelled, half written) never had a boot image
-/// for it, so it cannot have been tried, and is cleaned whatever the boot id says.
+/// for it, so it cannot have been tried, and is cleaned whatever the boot id says. So is a
+/// complete slot whose only boot image of the version is an empty file, with a record not marked
+/// installed (see [`BootFile`]).
 ///
 /// The slot is emptied when it holds, whole or in part, the record's version, or is half emptied
 /// or half labelled, or holds a complete image of another version that has no boot image (it
