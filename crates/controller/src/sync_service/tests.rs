@@ -1026,18 +1026,36 @@ async fn random_history(seed: u64) {
                     }
                 }
             }
+            // Until the index has nothing left for the node and the node has taken all of it,
+            // every message is checked and applied, the ones after the state is right too.
+            let node = n(&p.node);
             let end = tokio::time::Instant::now() + Duration::from_secs(30);
-            while p.instances() != want {
-                let m = tokio::time::timeout_at(end, p.down.recv())
-                    .await
-                    .unwrap_or_else(|_| {
-                        panic!(
-                            "seed {seed} step {step}: {} holds {:?}, not {want:?}",
+            loop {
+                let quiet = fx.index.quiet_seq(&node);
+                if quiet == Some(p.beat().seq) {
+                    break;
+                }
+                // Not quiet: look again soon (a record stored, a message queued); quiet: the
+                // messages up to `quiet` are on their way.
+                let until = match quiet {
+                    Some(_) => end,
+                    None => end.min(tokio::time::Instant::now() + Duration::from_millis(10)),
+                };
+                let m = match tokio::time::timeout_at(until, p.down.recv()).await {
+                    Ok(m) => {
+                        m.unwrap_or_else(|| panic!("seed {seed} step {step}: {} ended", p.node))
+                    }
+                    Err(_) => {
+                        assert!(
+                            tokio::time::Instant::now() < end,
+                            "seed {seed} step {step}: {} holds {:?}, not {want:?} (quiet at {quiet:?}, at {})",
                             NODES[i],
-                            p.instances()
-                        )
-                    })
-                    .unwrap_or_else(|| panic!("seed {seed} step {step}: {} ended", p.node));
+                            p.instances(),
+                            p.beat().seq
+                        );
+                        continue;
+                    }
+                };
                 let d = m
                     .unwrap_or_else(|s| panic!("seed {seed} step {step}: {} ended: {s:?}", p.node));
                 if let Some(Msg::Remove(rm)) = &d.msg {
@@ -1056,6 +1074,12 @@ async fn random_history(seed: u64) {
                 }
                 p.synced.apply(d).expect("the node takes it");
             }
+            assert_eq!(
+                p.instances(),
+                want,
+                "seed {seed} step {step}: {} holds what the store puts on it",
+                NODES[i]
+            );
         }
     }
     assert!(
@@ -1181,6 +1205,27 @@ fn field_values<'a>(call: &'a str, name: &str) -> Vec<&'a str> {
     out
 }
 
+/// The names a `key = <name>.as_str()` field may use in the crate: bindings that hold a store
+/// `Key`, whose segments hold only lowercase letters, digits, `-` and `_` (`volume_keys.rs`,
+/// `service.rs`, `storage.rs` and `node_index.rs` as of now). Another receiver (an id from a node,
+/// an object's field) is a new case: look at what it holds, then add it here.
+const KEY_BINDINGS: [&str; 3] = ["at", "k", "key"];
+
+/// Whether a logged `key` value (up to the next `,`) is `<binding>.as_str()` of a known `Key`
+/// binding.
+fn is_key_value(value: &str) -> bool {
+    let v = value.split(',').next().unwrap_or_default().trim();
+    v.strip_suffix(".as_str()")
+        .is_some_and(|receiver| KEY_BINDINGS.contains(&receiver))
+}
+
+/// Whether a log field that names an object shows it safely (see the check below).
+fn field_is_safe(field: &str, value: &str) -> bool {
+    value.starts_with("?shown(")
+        || (field == "ids" && value.starts_with("?some"))
+        || (field == "key" && (value.starts_with('"') || is_key_value(value)))
+}
+
 /// No log line of the crate names an object's JSON or bytes; every field that names an object
 /// (`id`, `ids`, `object`, `key`) shows it through `shown` (`?shown(..)`: bounded, quoted, not at
 /// all with hidden characters), or is a store key (`.as_str()` of a `Key`, whose segments hold
@@ -1203,14 +1248,10 @@ fn the_sync_side_logs_ids_only() {
             }
             for field in ["id", "ids", "object", "key"] {
                 for value in field_values(call, field) {
-                    let ok = value.starts_with("?shown(")
-                        || (field == "ids" && value.starts_with("?some"))
-                        || (field == "key"
-                            && (value.starts_with('"') || {
-                                let v = value.split(',').next().unwrap_or_default();
-                                v.ends_with(".as_str()") && !v.contains("shown")
-                            }));
-                    assert!(ok, "{name}: {field} logged without `?shown`: {call}");
+                    assert!(
+                        field_is_safe(field, value),
+                        "{name}: {field} logged without `?shown`: {call}"
+                    );
                     fields += 1;
                 }
             }
@@ -1235,13 +1276,27 @@ fn the_sync_side_logs_ids_only() {
         "tracing::warn!(n = 1,id = ?id, \"x\")",
         "tracing::warn!(object = ?o, \"x\")",
         "tracing::warn!(key = %k, \"x\")",
+        // `.as_str()` of anything but a known `Key` binding.
+        "tracing::warn!(key = rm.id.as_str(), \"x\")",
+        "tracing::warn!(key = req.object.as_str(), \"x\")",
+        "tracing::warn!(key = at.as_str().to_owned(), \"x\")",
     ] {
-        let caught = ["id", "object", "key"].iter().any(|f| {
-            field_values(bad, f)
-                .iter()
-                .any(|v| !v.starts_with("?shown("))
-        });
+        let caught = ["id", "object", "key"]
+            .iter()
+            .any(|f| field_values(bad, f).iter().any(|v| !field_is_safe(f, v)));
         assert!(caught, "{bad}");
+    }
+    for good in [
+        "tracing::warn!(key = at.as_str(), \"x\")",
+        "tracing::warn!(key = k.as_str(), error = %e, \"x\")",
+        "tracing::warn!(key = ?shown(e.key.as_str()), \"x\")",
+    ] {
+        assert!(
+            field_values(good, "key")
+                .iter()
+                .all(|v| field_is_safe("key", v)),
+            "{good}"
+        );
     }
 }
 
@@ -1418,6 +1473,9 @@ async fn a_full_writer_queue_is_a_departure_without_a_record() {
         .store(false, std::sync::atomic::Ordering::SeqCst);
     fx.until_record("n1", "a", true).await;
     fx.until_record("n1", "b", true).await;
+    // Everything is written and seen: no later over-count, and the dropped one has no record.
+    until(|| fx.index.writer_idle()).await;
+    assert_eq!(Counters::get(&fx.index.counters().departures_unrecorded), 1);
     assert_eq!(fx.record("n1", "c").await, None);
     fx.store.shutdown().await.unwrap();
 }
@@ -1439,6 +1497,8 @@ async fn the_writer_drops_what_it_cannot_make_in_time() {
         .store(true, std::sync::atomic::Ordering::SeqCst);
     fx.delete("a").await;
     until(|| Counters::get(&fx.index.counters().departures_unrecorded) == 1).await;
+    // The writer has nothing more to do: the count stays, and no record was written late.
+    until(|| fx.index.writer_idle()).await;
     assert_eq!(fx.record("n1", "a").await, None);
     assert_eq!(Counters::get(&fx.index.counters().departures_unrecorded), 1);
     assert!(Counters::get(&fx.index.counters().ops_lost) >= 1);
@@ -1866,6 +1926,71 @@ async fn a_dropped_deletion_is_tried_again_at_the_next_heartbeat() {
     fx.store.shutdown().await.unwrap();
 }
 
+/// A record's deletion a full writer queue refuses is queued again at the node's next heartbeat,
+/// like one the writer drops.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deletion_a_full_queue_refuses_is_tried_again_at_the_next_heartbeat() {
+    let faults = Arc::new(Faults {
+        ops_queue: Some(1),
+        // The writer holds what it cannot make: only the full queue loses deletions.
+        op_wait: Some(Duration::from_secs(60)),
+        ..Default::default()
+    });
+    let fx = Fx::with(faults.clone()).await;
+    let cert = fx.node("n1").await;
+    let names = ["a", "b", "c"];
+    for x in names {
+        fx.put(x, Some("n1")).await;
+    }
+    let mut p = Peer::open(&fx.cx, "n1", &cert, Synced::new());
+    p.compared().await;
+    for x in names {
+        fx.delete(x).await;
+    }
+    let mut revs = Vec::new();
+    for x in names {
+        revs.push(fx.until_record("n1", x, true).await.unwrap());
+        assert!(matches!(p.next().await.unwrap(), Msg::Remove(_)));
+    }
+    fx.index.heartbeat_sync(&n("n1"), &p.beat());
+    faults
+        .writer_fails
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    for (x, rev) in names.iter().zip(&revs) {
+        p.synced.removed(Kind::Instance, &id(x), *rev);
+        assert!(
+            fx.index
+                .report_removed(&n("n1"), (Kind::Instance, id(x)), *rev)
+        );
+    }
+    assert!(
+        Counters::get(&fx.index.counters().ops_lost) >= 1,
+        "the queue was full"
+    );
+    faults
+        .writer_fails
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    // The same heartbeat again and again: nothing new from the node, but each refusal asked for
+    // a new look (which the queue may refuse again while the writer catches up).
+    let end = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        fx.index.heartbeat_sync(&n("n1"), &p.beat());
+        let mut left = 0;
+        for x in names {
+            left += usize::from(fx.record("n1", x).await.is_some());
+        }
+        if left == 0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < end,
+            "{left} records are never deleted"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    fx.store.shutdown().await.unwrap();
+}
+
 /// A record whose node record was removed (and made again) before it was written is not that
 /// node's: the writer does not write it, and one that lands anyway is deleted, never used.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1915,6 +2040,10 @@ async fn a_record_of_a_removed_node_is_not_inherited() {
     until(|| fx.index.records_held(&n("n1")) == 0).await;
     assert!(fx.index.sync().await);
     assert_eq!(fx.record("n1", "a").await, None, "not written");
+    // The departure is unrecorded, and counted as such.
+    until(|| Counters::get(&fx.index.counters().departures_unrecorded) == 1).await;
+    until(|| fx.index.writer_idle()).await;
+    assert_eq!(Counters::get(&fx.index.counters().departures_unrecorded), 1);
     // One written for the earlier node record lands anyway: deleted.
     let k = keys::removal(&n("n1"), "instance", &id("b")).unwrap();
     let history = crate::sync_records::decode_history(

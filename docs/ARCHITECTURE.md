@@ -72,7 +72,10 @@ Improvement Proposals ([AIP](https://google.aip.dev)). Mutations that take time 
   object). A departure whose record cannot be written (the node's records at their bound, the
   writer behind or not serving) leaves the object on the node, unclaimed: within one run of the
   agent nothing leaves a node without a `Remove`; an agent that restarts still stops what the
-  controller does not list for it. A store restored from
+  controller does not list for it. A second class of departures is never seen by an index at all
+  (a delete or move committed between a leader's loss and its successor's first build): it has
+  no record, no error line and no count, and shows only as unclaimed at the node's next
+  comparison. A store restored from
   a backup starts a new history (`Start.history`): nodes then take its lower revisions, and every
   wanted object they list is sent again. Heartbeats carry the stream's number, its last message,
   the node's cursor and a digest of what it holds; a digest that differs, a node that stalled, a

@@ -32,9 +32,10 @@
 //! - **The bound**, at the limits: inventories, 8 × 141,000 entries × about 300 bytes (an id of
 //!   at most 256 bytes and the entry), 340 MB; plans, 4 × (an answer of at most 256 MiB of JSON,
 //!   copied out of the index, and a snapshot that shares the index's bytes: a map of about 15 MB),
-//!   about 1.1 GB; answers being sent, 1 GiB (1.07 GB). About 2.5 GB in all, plus one `SyncUp` page
-//!   being decoded per open stream (at most `MAX_SYNC_UP_BYTES`, about 290 KB, decoding to at most
-//!   about 6 MB).
+//!   about 1.1 GB; answers being sent, 1 GiB (1.07 GB). About 2.5 GB in all, plus the `SyncUp` pages
+//!   being decoded, only in streams that hold an inventory permit (at most 8 at once): each at
+//!   most `MAX_SYNC_UP_BYTES` (about 290 KB), about 6 MB of entries, whose vector grows by doubling
+//!   (about 16 MB at its peak, about 10.5 MB at rest).
 //! - **For each open stream** the index keeps 16 bytes per object its inventory listed and per
 //!   object sent since, the records its inventory confirmed, and at most 1,000 unclaimed ids:
 //!   about 2.3 MB for a node that holds 141,000 objects, a few hundred bytes for one with ten.

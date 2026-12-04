@@ -10,7 +10,12 @@
 //!   another one knows that the revisions it holds belong to a replaced history.
 //! - **A removal record** (`platform/removals/<node>/<kind>/<id>`, format 2 written, 1 and 2
 //!   read; it names the uid of the node record it was written for, so that a record written
-//!   after that node was removed is not taken for a later node of the same name): the object
+//!   after that node was removed is not taken for a later node of the same name: only for a record
+//!   that carries a uid. One written while the node had no readable record has `node: null`, and a
+//!   format 1 record has none: either can be used for a later node of the same name, which then
+//!   gets a `Remove` for an object it never held, answers that it is gone, and the record is
+//!   pruned. A node record that does not decode makes the uid-bearing records look foreign: they
+//!   are deleted): the object
 //!   left that node
 //!   (deleted, or moved to another node) at the record's own store revision, which is what the
 //!   `Remove` carries. Written by the node index when it sees the object leave the node (written

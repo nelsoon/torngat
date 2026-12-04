@@ -121,7 +121,9 @@ mod tests {
             page.encoded_len()
         );
         assert!(MAX_SYNC_UP_BYTES < 300 * 1024, "{MAX_SYNC_UP_BYTES}");
-        // What a message of empty entries at the bound decodes to, at most: two bytes an entry.
+        // The entries of a message of empty ones at the bound, two bytes each, as they are held
+        // (about 6 MB). The vector they are decoded into grows by doubling: about 10.5 MB at rest
+        // and about 16 MB at its peak, which this does not measure (see `SECURITY-NOTES.md`).
         let most = (MAX_SYNC_UP_BYTES / 2) * std::mem::size_of::<Held>();
         assert!(most < 8 << 20, "{most}");
         assert_eq!(

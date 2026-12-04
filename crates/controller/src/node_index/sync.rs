@@ -119,6 +119,9 @@ pub(crate) enum NoRecord {
     QueueFull,
     /// The write could not be made within [`OP_WAIT`].
     NotWritten,
+    /// The node's record was removed or made again while the write waited: the record would
+    /// not be the new node's.
+    NodeChanged,
 }
 
 /// Counters of what the sync side did; read by tests and logged.
@@ -1213,6 +1216,25 @@ impl NodeIndex {
             .copied()
     }
 
+    /// The `seq` of the last message of `node`'s open stream, if nothing is left to send on it
+    /// from what the index holds: no change queued, no record of the node still being written
+    /// (its `Remove` comes when the index sees it stored). `None` while something is, or without
+    /// a stream (tests: when to stop waiting for messages).
+    #[cfg(test)]
+    pub(crate) fn quiet_seq(&self, node: &Name) -> Option<u64> {
+        let st = self.shared.read();
+        let slot = st.sync.slots.get(node)?;
+        (slot.out.pending() == 0 && !st.sync.writing.contains_key(node)).then(|| slot.out.seq())
+    }
+
+    /// Whether the writer has nothing to do: its queue is empty and no record write is on its
+    /// way or not yet seen stored (tests: when to stop waiting for the writer).
+    #[cfg(test)]
+    pub(crate) fn writer_idle(&self) -> bool {
+        self.shared.ops.capacity() == self.shared.ops.max_capacity()
+            && self.shared.read().sync.writing.is_empty()
+    }
+
     /// The records of `node`, stored and being written (tests).
     #[cfg(test)]
     pub(crate) fn records_held(&self, node: &Name) -> usize {
@@ -1293,7 +1315,8 @@ fn prune(node: &Name, st: &mut State, counters: &Counters) {
 }
 
 /// Hands `ops` to the writer; what its full queue refuses is counted and, for a record's write,
-/// noted as a departure without a record.
+/// noted as a departure without a record, for a record's deletion, looked at again at the node's
+/// next heartbeat.
 pub(super) fn send_ops(shared: &Shared, ops: Vec<Op>) {
     let mut lost = BTreeMap::new();
     for op in ops {
@@ -1305,14 +1328,15 @@ pub(super) fn send_ops(shared: &Shared, ops: Vec<Op>) {
                 Counters::add(&shared.counters.ops_lost, 1);
                 let op = e.into_inner();
                 tracing::error!(op = ?op, "the removal record writer is behind: an operation is dropped");
-                if let Op::Write {
-                    node, kind, key, ..
-                } = op
-                {
-                    *lost
-                        .entry((node.clone(), kind, NoRecord::QueueFull))
-                        .or_default() += 1;
-                    shared.write().not_writing(&key);
+                match op {
+                    Op::Write {
+                        node, kind, key, ..
+                    } => {
+                        *lost.entry((node, kind, NoRecord::QueueFull)).or_default() += 1;
+                        shared.write().not_writing(&key);
+                    }
+                    Op::Delete { key, .. } => shared.write().delete_dropped(&key),
+                    Op::EnsureHistory => {}
                 }
             }
         }
@@ -1380,16 +1404,18 @@ async fn attempt(shared: &Shared, op: &Op) -> Result<(), StoreError> {
         Op::Write {
             node,
             node_uid,
+            kind,
             key,
             value,
-            ..
         } => {
             // Its node removed (or made again) since it was queued: not that node's any more.
             let current = shared.read().world.node_uid(node);
             if node_uid.is_some() && current != *node_uid {
-                tracing::info!(node = %node, key = ?shown(key.as_str()),
-                    "a removal record is not written: its node's record is gone or another");
                 shared.write().not_writing(key);
+                log_unrecorded(
+                    &shared.counters,
+                    BTreeMap::from([((node.clone(), *kind, NoRecord::NodeChanged), 1)]),
+                );
                 return Ok(());
             }
             shared
