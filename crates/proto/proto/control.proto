@@ -192,6 +192,10 @@ message Compared {
   uint64 revision = 1;
 }
 
+// Removed with the Sync protocol, not to be used again under these names: the RPC Assignments
+// and the messages AssignmentsRequest and AssignmentSet. proto3 can reserve field numbers and
+// names only inside a message or enum, and these went whole, with their fields.
+
 // The work of a Remove is done: the object is no longer on the node.
 message RemovedReport {
   Kind kind = 1;

@@ -3,8 +3,9 @@
 //! version or shape is refused (never read as something else).
 //!
 //! - **The history** (`platform/synchistory`): 16 random bytes that name one history of the
-//!   store. Made by `torngatd init` (and by `run` for a store made before it existed), replaced
-//!   by `torngatd restore`, which also leaves out every removal record of the backup. Never
+//!   store. Made by `torngatd init`; for a store that has none (made before histories existed,
+//!   or whose making was lost), by the node index's writer, whenever a replica starts serving
+//!   without one and whenever a stream finds none. Replaced by `torngatd restore`, which also leaves out every removal record of the backup. Never
 //!   changed otherwise. Every `Sync` stream starts with it (`Start.history`): a node that sees
 //!   another one knows that the revisions it holds belong to a replaced history.
 //! - **A removal record** (`platform/removals/<node>/<kind>/<id>`): the object left that node
@@ -84,8 +85,8 @@ pub fn decode_history(value: &[u8]) -> Option<Vec<u8>> {
     (v.version == VERSION && h.len() == HISTORY_BYTES).then_some(h)
 }
 
-/// Writes a new history if the store has none (`init`, and `run` for a store made before
-/// histories existed); `true` if it wrote one. A restore uses [`replace_history`].
+/// Writes a new history if the store has none (`init`, and the node index for a store that has
+/// none); `true` if it wrote one. A restore uses [`replace_history`].
 pub async fn ensure_history(store: &Store) -> Result<bool, StoreError> {
     let value = encode_history(&new_history()).map_err(|e| StoreError::Raft(e.to_string()))?;
     let key = keys::sync_history().map_err(|e| StoreError::Raft(e.to_string()))?;
@@ -180,6 +181,14 @@ mod tests {
         assert_eq!(
             decode_record(br#"{"version":1,"reason":"deleted","history":"00ff"}"#),
             Some((Reason::Deleted, vec![0, 0xff]))
+        );
+        assert_eq!(
+            String::from_utf8(encode_record(Reason::Operator, &h).unwrap()).unwrap(),
+            r#"{"version":1,"reason":"operator","history":"abababababababababababababababab"}"#
+        );
+        assert_eq!(
+            decode_record(br#"{"version":1,"reason":"operator","history":"0a"}"#),
+            Some((Reason::Operator, vec![0x0a]))
         );
     }
 

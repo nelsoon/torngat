@@ -48,6 +48,14 @@ impl Rng {
 }
 
 pub(crate) async fn store() -> (TempDir, Store) {
+    let (dir, store) = bare_store().await;
+    // As `torngatd init` makes it.
+    assert!(crate::sync_records::ensure_history(&store).await.unwrap());
+    (dir, store)
+}
+
+/// A store with no history (made before histories existed).
+pub(crate) async fn bare_store() -> (TempDir, Store) {
     let dir = TempDir::new().unwrap();
     let net = TestNet::default();
     let store = Store::open(dir.path(), 1, default_config(), net.factory(1))
@@ -64,8 +72,6 @@ pub(crate) async fn store() -> (TempDir, Store) {
         .current_leader(1, "leader")
         .await
         .unwrap();
-    // As `torngatd init` makes it.
-    assert!(crate::sync_records::ensure_history(&store).await.unwrap());
     (dir, store)
 }
 
@@ -499,6 +505,11 @@ async fn check(
             Some(&want),
             "seed {seed} step {step} ({what}): the set of {node} differs from the full read"
         );
+        same_objects(
+            &want,
+            &index.wanted_objects(node).unwrap(),
+            &format!("seed {seed} step {step} ({what}): {node}"),
+        );
         seen.add(&want);
     }
 }
@@ -703,15 +714,25 @@ async fn a_change_wakes_the_nodes_it_touches_and_no_other() {
     };
     // A departure's removal record is written a moment later, and wakes that node again (its
     // stream sends the `Remove`): it is let in, and that wake taken, before the next step.
-    let recorded = async |w: &mut Vec<NodeWatch>, node: &str| {
-        let key = keys::removal(&n(node), "instance", &instance_uid("a")).unwrap();
+    // Only the departed node is woken by it: if its wake was not already taken with the
+    // departure's own, it is the one woken now, and no other node ever is.
+    let recorded = async |w: &mut Vec<NodeWatch>, node: usize| {
+        let name = ["n1", "n2", "n3"][node];
+        let key = keys::removal(&n(name), "instance", &instance_uid("a")).unwrap();
         while store.get(&key).await.unwrap().is_none() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(index.sync().await);
-        for x in w.iter_mut() {
-            x.seen();
+        let mut got = [false; 3];
+        for (i, x) in w.iter_mut().enumerate() {
+            got[i] = woken(x).await;
         }
+        let mut only = [false; 3];
+        only[node] = true;
+        assert!(
+            got == only || got == [false; 3],
+            "the record of {name}'s departure woke {got:?}"
+        );
     };
     put(ikey("a"), instance("a", Some("n1"), &[]))
         .await
@@ -721,7 +742,7 @@ async fn a_change_wakes_the_nodes_it_touches_and_no_other() {
         .await
         .unwrap();
     expect(&mut w, [true, true, false], "moved from n1 to n2").await;
-    recorded(&mut w, "n1").await;
+    recorded(&mut w, 0).await;
     put(ikey("a"), instance("a", Some("n2"), &["net0"]))
         .await
         .unwrap();
@@ -739,7 +760,7 @@ async fn a_change_wakes_the_nodes_it_touches_and_no_other() {
     expect(&mut w, [false, false, false], "an operation").await;
     store.delete(ikey("a"), Precondition::None).await.unwrap();
     expect(&mut w, [false, true, false], "deleted from n2").await;
-    recorded(&mut w, "n2").await;
+    recorded(&mut w, 1).await;
     // A host network of n3.
     let host = json!({"metadata": {"name": "h0", "scope": Scope::Platform, "uid": uid(2), "generation": 1},
                       "spec": {"node": "n3", "uplink": "eth1", "roles": ["provider"]}});
@@ -1952,6 +1973,160 @@ async fn a_change_made_while_waiting_is_sent_at_the_next_confirmation() {
         started.elapsed() < Duration::from_millis(4500),
         "sent {:?} after the stream started",
         started.elapsed()
+    );
+    store.shutdown().await.unwrap();
+}
+
+// ---------- what production selects, object by object ----------
+
+/// The objects of `list` by their `metadata.uid`.
+fn by_uid(list: &[Vec<u8>]) -> BTreeMap<String, Vec<Vec<u8>>> {
+    let mut out: BTreeMap<String, Vec<Vec<u8>>> = BTreeMap::new();
+    for b in list {
+        let v: Value = serde_json::from_slice(b).unwrap();
+        let uid = v["metadata"]["uid"].as_str().unwrap().to_owned();
+        out.entry(uid).or_default().push(b.clone());
+    }
+    out
+}
+
+/// What production selects for a node (`World::wanted_rows`, the networks included) against the
+/// full read, kind by kind: a kind the full read cannot give is unreadable there, and otherwise
+/// the same objects by uid, each with the bytes of an object of that uid in the full read (two
+/// stored objects of one uid are one object of the protocol: the generated histories share uids
+/// on purpose).
+fn same_objects(want: &NodeSet, got: &sync::WantedObjects, what: &str) {
+    use torngat_proto::v1::Kind as K;
+    let (objects, unreadable) = got;
+    let check = |kind: K, oracle: Option<&[Vec<u8>]>| {
+        let mine: BTreeMap<&str, &Vec<u8>> = objects
+            .iter()
+            .filter(|((k, _), _)| *k == kind)
+            .map(|((_, id), b)| (id.as_str(), b))
+            .collect();
+        let Some(list) = oracle else {
+            assert!(
+                unreadable.contains(&kind),
+                "{what}: {kind:?} should be unreadable"
+            );
+            assert!(mine.is_empty(), "{what}: {kind:?} sent while unreadable");
+            return;
+        };
+        assert!(!unreadable.contains(&kind), "{what}: {kind:?} unreadable");
+        let o = by_uid(list);
+        assert_eq!(
+            mine.keys().copied().collect::<BTreeSet<_>>(),
+            o.keys().map(String::as_str).collect::<BTreeSet<_>>(),
+            "{what}: {kind:?} by uid"
+        );
+        for (id, b) in &mine {
+            assert!(o[*id].contains(b), "{what}: {kind:?} {id}: other bytes");
+        }
+    };
+    check(K::Instance, want.instances.as_ref().ok().map(Vec::as_slice));
+    let storage = want.storage.as_ref();
+    check(K::Pool, storage.map(|s| s.0.pools.as_slice()));
+    check(K::Volume, storage.map(|s| s.0.volumes.as_slice()));
+    check(K::VolumeType, storage.map(|s| s.0.volume_types.as_slice()));
+    check(K::Image, storage.map(|s| s.1.as_slice()));
+    let single = |kind: K, oracle: Option<&Vec<u8>>| match oracle {
+        Some(b) => assert_eq!(
+            objects.get(&(kind, String::new())),
+            Some(b),
+            "{what}: {kind:?}"
+        ),
+        None => assert!(
+            unreadable.contains(&kind),
+            "{what}: {kind:?} should be unreadable"
+        ),
+    };
+    single(K::ImageSettings, storage.map(|s| &s.2));
+    single(K::Networks, want.networks.as_ref());
+}
+
+/// A node is wanted only what is its own, kind by kind: not the volume on another node's pool,
+/// not the image another node imports, not another node's pool or instance, not a volume type
+/// only another node's volumes use.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_is_wanted_only_what_is_its_own_kind_by_kind() {
+    use torngat_proto::v1::Kind as K;
+    let (_dir, store) = store().await;
+    let index = NodeIndex::start(store.clone());
+    assert!(index.sync().await);
+    let p = &projects()[0];
+    let u = |i: u128| Uuid::from_u128(0x9000 + i);
+    let put = async |k: Key, v: Value| {
+        store
+            .put(k, serde_json::to_vec(&v).unwrap(), Precondition::None)
+            .await
+            .unwrap();
+    };
+    for (i, node) in [(1, "n1"), (2, "n2")] {
+        let pool = format!("p{i}");
+        put(
+            keys::storage_pool(&n(&pool)).unwrap(),
+            json!({"metadata": {"name": pool, "scope": Scope::Platform, "uid": u(i), "generation": 1},
+                   "spec": {"node": node, "driver": "lvm", "source": "vg"},
+                   "status": {"claimed": true, "ready": true}}),
+        )
+        .await;
+        let ty = format!("t{i}");
+        put(
+            keys::volume_type(&n(&ty)).unwrap(),
+            json!({"metadata": {"name": ty, "scope": Scope::Platform, "uid": u(10 + i), "generation": 1},
+                   "spec": {"pools": [pool], "description": "d"}}),
+        )
+        .await;
+        let vol = format!("v{i}");
+        put(
+            keys::volume(p, &n(&vol)).unwrap(),
+            json!({"metadata": {"name": vol, "scope": p, "uid": u(20 + i), "generation": 1},
+                   "spec": {"volume_type": ty, "size_gib": 1},
+                   "status": {"phase": "placed", "pool": {"name": pool, "uid": u(i)}}}),
+        )
+        .await;
+        let img = format!("i{i}");
+        put(
+            keys::image(p, &n(&img)).unwrap(),
+            json!({"metadata": {"name": img, "scope": p, "uid": u(30 + i), "generation": 1},
+                   "spec": {"source": {"url": "https://example.com/i.raw", "checksum": {"sha256": "ab".repeat(32)}},
+                            "volume_type": "t1"},
+                   "status": {"phase": "importing", "node": node}}),
+        )
+        .await;
+        let inst = format!("a{i}");
+        store
+            .put(
+                ikey(&inst),
+                instance(&inst, Some(node), &[]),
+                Precondition::None,
+            )
+            .await
+            .unwrap();
+    }
+    assert!(index.sync().await);
+    let (objects, unreadable) = index.wanted_objects(&n("n1")).unwrap();
+    assert!(unreadable.is_empty(), "{unreadable:?}");
+    let ids = |kind: K| -> BTreeSet<String> {
+        objects
+            .keys()
+            .filter(|(k, _)| *k == kind)
+            .map(|(_, id)| id.clone())
+            .collect()
+    };
+    let one = |i: u128| BTreeSet::from([u(i).hyphenated().to_string()]);
+    assert_eq!(ids(K::Pool), one(1), "its own pool only");
+    assert_eq!(ids(K::Volume), one(21), "not the volume on n2's pool");
+    assert_eq!(
+        ids(K::VolumeType),
+        one(11),
+        "not the type only n2's volume uses"
+    );
+    assert_eq!(ids(K::Image), one(31), "not the image n2 imports");
+    assert_eq!(
+        ids(K::Instance),
+        BTreeSet::from([instance_uid("a1")]),
+        "not n2's instance"
     );
     store.shutdown().await.unwrap();
 }

@@ -204,7 +204,7 @@ pub enum ServeError {
 /// When a server stops ([`serve`], [`join::serve_join`]): at once it stops accepting (its
 /// listening socket is closed, so new connections are refused by the kernel), then it ends once its
 /// connections have closed, or [`STOP_GRACE`] after the stop at the latest. Calls still running
-/// then (a node's assignment stream) go on with the process, and end with the store.
+/// then (a node's sync stream) go on with the process, and end with the store.
 #[derive(Debug, Clone)]
 pub struct Stop(tokio::sync::watch::Receiver<bool>);
 

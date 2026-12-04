@@ -17,7 +17,9 @@ use torngat_store::{Precondition, Store};
 
 use super::*;
 use crate::keys;
-use crate::node_index::tests::{enrolled, ikey, instance, instance_uid as id, n, quick, store};
+use crate::node_index::tests::{
+    bare_store, enrolled, ikey, instance, instance_uid as id, n, quick, store,
+};
 use crate::node_index::{Faults, NodeIndex};
 
 struct Fx {
@@ -34,7 +36,10 @@ impl Fx {
     }
 
     async fn with(faults: Arc<Faults>) -> Self {
-        let (dir, store) = store().await;
+        Self::on(store().await, faults).await
+    }
+
+    async fn on((dir, store): (TempDir, Store), faults: Arc<Faults>) -> Self {
         let index = NodeIndex::start_faulty(store.clone(), faults);
         assert!(index.sync().await);
         let cx = SyncCtx::new(index.clone(), store.clone());
@@ -213,17 +218,22 @@ fn page(held: usize, last: bool) -> SyncUp {
     }
 }
 
-async fn read(pages: Vec<SyncUp>) -> Result<(First, Vec<Held>), Status> {
+async fn read(pages: Vec<SyncUp>) -> Result<(First, Vec<Held>), NotTaken> {
     let mut up = tokio_stream::iter(pages.into_iter().map(Ok));
     read_inventory(&mut up).await
 }
 
 /// Every bound of the inventory is checked as its pages come, before anything is planned: page
-/// size, total, id length, history length, number of kinds, the protocol version, and a last
-/// page.
+/// size, total, id length, history length, number of kinds, the protocol version. A stream that
+/// ends before its last page is a plain end, not a refusal (`Cancelled` here).
 #[tokio::test]
 async fn an_inventory_is_bounded_as_its_pages_come() {
-    let code = |r: Result<(First, Vec<Held>), Status>| r.map(|_| ()).map_err(|s| s.code());
+    let code = |r: Result<(First, Vec<Held>), NotTaken>| {
+        r.map(|_| ()).map_err(|e| match e {
+            NotTaken::Refused(s) => s.code(),
+            NotTaken::Ended(_) => tonic::Code::Cancelled,
+        })
+    };
     let invalid = Err(tonic::Code::InvalidArgument);
     assert_eq!(
         code(read(vec![page(INVENTORY_PAGE + 1, true)]).await),
@@ -250,8 +260,8 @@ async fn an_inventory_is_bounded_as_its_pages_come() {
     );
     assert_eq!(
         code(read(vec![page(3, false)]).await),
-        invalid,
-        "no last page"
+        Err(tonic::Code::Cancelled),
+        "no last page: an end, not a refusal"
     );
     // Within the bounds: every page, what the first says.
     let mut first = page(INVENTORY_PAGE, false);
@@ -349,6 +359,15 @@ async fn comparisons_at_once_are_bounded() {
     let end = p.ended().await;
     assert_eq!(end.code(), tonic::Code::Unavailable);
     assert!(end.metadata().get("torngat-retry-after-ms").is_some());
+    // A turn that comes within the wait: compared.
+    let cx = SyncCtx {
+        plan_wait: Duration::from_secs(5),
+        ..cx
+    };
+    let mut p = Peer::open(&cx, "n1", &cert, Synced::new());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    cx.plans.add_permits(1);
+    p.compared().await;
     fx.store.shutdown().await.unwrap();
 }
 
@@ -896,10 +915,12 @@ async fn records_are_written_only_while_serving() {
 // ---------- random operations ----------
 
 /// Random creates, moves, deletes, disconnects and reconnects of three nodes, with their
-/// removals done and reported at random. After each step every connected node holds exactly
-/// what the store puts on it, every `Remove` it got was a stored record at that revision, and
-/// no message was refused (stale, out of order or malformed: `Peer::next` applies each with
-/// `expect`).
+/// removals done and reported at random: instances only (the other kinds go through the same
+/// placement and records, and have the tests above). After each step every connected node holds
+/// exactly what the store puts on it, every `Remove` it got carries the revision of a record write
+/// the store made (a revision the store gives only at the write's commit: so the record was
+/// stored before the `Remove` was made, not merely at some time), and no message was refused
+/// (stale, out of order or malformed: `Peer::next` applies each with `expect`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn random_changes_reach_the_nodes_and_nothing_leaves_without_a_record() {
     for seed in 0..3u64 {
@@ -1033,32 +1054,57 @@ fn code(src: &str) -> String {
         .join("\n")
 }
 
+/// Every source file of the crate (`src/`), by its path under `src/`, with its code.
+fn crate_sources() -> Vec<(String, String)> {
+    fn walk(dir: &std::path::Path, root: &std::path::Path, out: &mut Vec<(String, String)>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                walk(&p, root, out);
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                let name = p.strip_prefix(root).unwrap().to_string_lossy().into_owned();
+                out.push((name, code(&std::fs::read_to_string(&p).unwrap())));
+            }
+        }
+    }
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut out = Vec::new();
+    walk(&root, &root, &mut out);
+    assert!(out.len() > 20, "the crate's sources: {}", out.len());
+    out
+}
+
+/// Test files: they may look at anything.
+fn is_test(name: &str) -> bool {
+    name.ends_with("tests.rs") || name.contains("/tests/") || name.ends_with("/sim.rs")
+}
+
 /// A node's confirmations are about that node only: removal records, its reports and its cursor
 /// are read by the sync side alone, never by what decides that a volume, a key, an address or a
-/// migration source is free (those decide from the controller's own state).
+/// migration source is free (those decide from the controller's own state). Every file of the
+/// crate but the sync side's own and the service handlers that hand them to it.
 #[test]
 fn removal_records_are_read_by_the_sync_side_alone() {
-    let sources = [
-        ("disks.rs", include_str!("../disks.rs")),
-        ("images.rs", include_str!("../images.rs")),
-        ("interfaces.rs", include_str!("../interfaces.rs")),
-        ("scheduler.rs", include_str!("../scheduler.rs")),
-        ("storage.rs", include_str!("../storage.rs")),
-        ("volume_keys.rs", include_str!("../volume_keys.rs")),
-        ("identity.rs", include_str!("../identity.rs")),
-        ("service.rs", include_str!("../service.rs")),
-        ("ops.rs", include_str!("../ops.rs")),
-        ("links.rs", include_str!("../links.rs")),
-        ("join.rs", include_str!("../join.rs")),
+    let sync_side = [
+        "keys.rs",
+        "lib.rs",
+        "node_index.rs",
+        "node_index/sync.rs",
+        "sync_records.rs",
+        "sync_service.rs",
+        "sync_plan.rs",
     ];
-    for (name, src) in sources {
-        let src = code(src);
+    for (name, src) in crate_sources() {
+        if is_test(&name) || sync_side.contains(&name.as_str()) {
+            continue;
+        }
         for word in [
             "keys::removal",
             "removals_of(",
             "sync_records",
             "heartbeat_sync",
             "report_removed(&",
+            "may_prune",
         ] {
             if name == "service.rs" && (word == "heartbeat_sync" || word == "report_removed(&") {
                 // The handlers hand them to the index, and use nothing back.
@@ -1069,26 +1115,413 @@ fn removal_records_are_read_by_the_sync_side_alone() {
     }
 }
 
-/// What the sync side logs names objects by kind and id only: never their JSON.
+/// The log calls of a source, each from `tracing::` to the parenthesis that closes its macro
+/// (parentheses inside string literals are not told apart: the log lines here have none that
+/// would end a call early).
+fn log_lines(src: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut rest = src;
+    while let Some(i) = rest.find("tracing::") {
+        let call = &rest[i..];
+        let mut depth = 0usize;
+        let mut end = call.len();
+        for (j, c) in call.char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' if depth == 1 => {
+                    end = j + 1;
+                    break;
+                }
+                ')' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        out.extend([&call[..end]]);
+        rest = &rest[i + 9..];
+    }
+    out
+}
+
+/// No log line of the crate names an object's JSON or bytes, and every id logged by an `id`
+/// field (an object's id: it may come from a node, up to 256 bytes of anything) passes through
+/// `shown`, which bounds it and drops hidden characters. A source check: it sees the field names
+/// and the expressions as written, not where a value came from.
 #[test]
 fn the_sync_side_logs_ids_only() {
-    for (name, src) in [
-        ("sync_service.rs", include_str!("../sync_service.rs")),
-        ("node_index/sync.rs", include_str!("../node_index/sync.rs")),
-    ] {
-        let src = code(src);
-        let mut rest = src.as_str();
-        while let Some(i) = rest.find("tracing::") {
-            let call = &rest[i..];
-            let end = call.find(");").unwrap_or(call.len());
-            let call = &call[..end];
+    let mut ids = 0;
+    for (name, src) in crate_sources() {
+        if is_test(&name) {
+            continue;
+        }
+        for call in log_lines(&src) {
             for word in ["json", "bytes"] {
                 assert!(
                     !call.contains(word),
                     "{name}: a log line with {word}: {call}"
                 );
             }
-            rest = &rest[i + 9..];
+            for field in [" id = %", " id = ?", " ids = %", " ids = ?"] {
+                let mut at = call;
+                while let Some(i) = at.find(field) {
+                    let expr = &at[i + field.len()..];
+                    let filtered = expr.starts_with("shown(") || expr.starts_with("some");
+                    assert!(filtered, "{name}: an id logged without `shown`: {call}");
+                    ids += 1;
+                    at = &at[i + field.len()..];
+                }
+            }
         }
     }
+    assert!(ids > 0, "no id logged at all: the check looks at nothing");
+    // `some` above: the unclaimed ids, each passed through `shown` where they are made.
+    let service = code(include_str!("../sync_service.rs"));
+    assert!(service.contains(".map(|(kind, id)| format!(\"{kind:?} {}\", shown(id)))"));
+}
+
+// ---------- fix round: refusals, permits, bounds, revisions, logs ----------
+
+/// A stream that ends before its last page is a plain end: no refusal counted, the node not held
+/// back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stream_that_ends_before_its_last_page_is_not_held_back() {
+    let fx = Fx::new().await;
+    let cert = fx.node("n1").await;
+    let (tx, mut down) = mpsc::channel(SEND_QUEUE);
+    let pages: Vec<Result<SyncUp, Status>> = vec![Ok(page(3, false))];
+    tokio::spawn(run(
+        fx.cx.clone(),
+        n("n1"),
+        cert,
+        tokio_stream::iter(pages),
+        tx,
+    ));
+    let end = down.recv().await.unwrap().unwrap_err();
+    assert_eq!(end.code(), tonic::Code::Cancelled);
+    assert_eq!(Counters::get(&fx.index.counters().refused), 0);
+    assert_eq!(fx.cx.limit.admit(&n("n1")), Ok(()), "not held back");
+    fx.store.shutdown().await.unwrap();
+}
+
+/// Inventories held at once are bounded: past the bound a stream waits its turn, then ends with
+/// a retry hint.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inventories_at_once_are_bounded() {
+    let fx = Fx::new().await;
+    let cert = fx.node("n1").await;
+    let cx = SyncCtx {
+        inventories: Arc::new(Semaphore::new(0)),
+        plan_wait: Duration::from_millis(200),
+        ..fx.cx.clone()
+    };
+    let mut p = Peer::open(&cx, "n1", &cert, Synced::new());
+    let end = p.ended().await;
+    assert_eq!(end.code(), tonic::Code::Unavailable);
+    assert!(end.metadata().get("torngat-retry-after-ms").is_some());
+    fx.store.shutdown().await.unwrap();
+}
+
+/// Four nodes that do not read their answers hold no plan permit: a fifth is compared at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn four_slow_readers_do_not_block_a_fifth_node() {
+    let fx = Fx::new().await;
+    let cx = SyncCtx {
+        plan_wait: Duration::from_secs(2),
+        send_wait: Duration::from_secs(60),
+        ..fx.cx.clone()
+    };
+    let mut slow = Vec::new();
+    for i in 0..MAX_PLANS {
+        let node = format!("s{i}");
+        let cert = fx.node(&node).await;
+        // More than the transport holds: its answer waits for the node.
+        for k in 0..SEND_QUEUE + 4 {
+            fx.put(&format!("{node}x{k}"), Some(&node)).await;
+        }
+        slow.push(Peer::open(&cx, &node, &cert, Synced::new()));
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let cert = fx.node("n5").await;
+    fx.put("fifth", Some("n5")).await;
+    let mut p = Peer::open(&cx, "n5", &cert, Synced::new());
+    assert_eq!(instance_puts(&p.compared().await), vec![id("fifth")]);
+    drop(slow);
+    fx.store.shutdown().await.unwrap();
+}
+
+/// A stream replaced while its answer waits for the node stops sending it at its next message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_older_stream_stops_sending_its_answer_when_replaced() {
+    let fx = Fx::new().await;
+    let cert = fx.node("n1").await;
+    let many = SEND_QUEUE * 3;
+    for k in 0..many {
+        fx.put(&format!("x{k}"), Some("n1")).await;
+    }
+    let cx = SyncCtx {
+        send_wait: Duration::from_secs(60),
+        ..fx.cx.clone()
+    };
+    let mut old = Peer::open(&cx, "n1", &cert, Synced::new());
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let mut new = Peer::open(&cx, "n1", &cert, Synced::new());
+    assert_eq!(instance_puts(&new.compared().await).len(), many);
+    // The old one: what it had handed over, one more at most, then its end.
+    let mut got = 0;
+    let end = loop {
+        match old.down.recv().await {
+            Some(Ok(_)) => got += 1,
+            Some(Err(s)) => break s,
+            None => panic!("ended without a status"),
+        }
+    };
+    assert_eq!(end.code(), tonic::Code::Aborted);
+    assert!(got <= SEND_QUEUE + 1, "{got} of {}", many + 4);
+    fx.store.shutdown().await.unwrap();
+}
+
+/// A node's records are bounded, writes on their way included: the departure past the bound
+/// gets none, and is counted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn records_per_node_are_bounded_writes_on_their_way_included() {
+    let fx = Fx::with(Arc::new(Faults {
+        max_records: Some(2),
+        ..Default::default()
+    }))
+    .await;
+    fx.node("n1").await;
+    for x in ["a", "b", "c"] {
+        fx.put(x, Some("n1")).await;
+    }
+    for x in ["a", "b", "c"] {
+        fx.delete(x).await;
+    }
+    fx.until_record("n1", "a", true).await;
+    fx.until_record("n1", "b", true).await;
+    assert!(fx.index.sync().await);
+    assert_eq!(fx.record("n1", "c").await, None);
+    assert_eq!(fx.index.records_held(&n("n1")), 2);
+    assert_eq!(Counters::get(&fx.index.counters().departures_unrecorded), 1);
+    fx.store.shutdown().await.unwrap();
+}
+
+/// A full writer's queue drops a record's write: the departure is counted, and does not count
+/// towards the node's bound.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_writer_queue_is_a_departure_without_a_record() {
+    let timing = quick(Duration::from_millis(300), Duration::from_secs(60));
+    let faults = Arc::new(Faults {
+        timing: Some(timing),
+        ops_queue: Some(1),
+        op_wait: Some(Duration::from_secs(60)),
+        ..Default::default()
+    });
+    let fx = Fx::with(faults.clone()).await;
+    fx.node("n1").await;
+    for x in ["a", "b", "c"] {
+        fx.put(x, Some("n1")).await;
+    }
+    assert!(fx.index.sync().await);
+    // Not serving: the writer holds the first, the queue the second, the third is dropped.
+    faults.late.store(true, std::sync::atomic::Ordering::SeqCst);
+    tokio::time::sleep(timing.confirmed_for * 3).await;
+    for x in ["a", "b", "c"] {
+        fx.delete(x).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(Counters::get(&fx.index.counters().departures_unrecorded), 1);
+    assert_eq!(fx.index.records_held(&n("n1")), 2);
+    faults
+        .late
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    fx.until_record("n1", "a", true).await;
+    fx.until_record("n1", "b", true).await;
+    assert_eq!(fx.record("n1", "c").await, None);
+    fx.store.shutdown().await.unwrap();
+}
+
+/// An operation the writer cannot make within its wait (here every store call fails) is
+/// dropped: logged, counted, and the record's write no longer counts towards the node's bound.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_writer_drops_what_it_cannot_make_in_time() {
+    let faults = Arc::new(Faults {
+        op_wait: Some(Duration::from_millis(300)),
+        ..Default::default()
+    });
+    let fx = Fx::with(faults.clone()).await;
+    fx.node("n1").await;
+    fx.put("a", Some("n1")).await;
+    assert!(fx.index.sync().await);
+    faults
+        .writer_fails
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    fx.delete("a").await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(fx.record("n1", "a").await, None);
+    assert_eq!(Counters::get(&fx.index.counters().departures_unrecorded), 1);
+    assert!(Counters::get(&fx.index.counters().ops_lost) >= 1);
+    assert_eq!(fx.index.records_held(&n("n1")), 0);
+    fx.store.shutdown().await.unwrap();
+}
+
+/// A store without a history whose making was lost: a stream that finds none has it made, and so
+/// does a replica that starts serving again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_missing_history_is_made_again_by_a_stream_or_a_replica_serving_again() {
+    let timing = quick(Duration::from_millis(300), Duration::from_secs(60));
+    let faults = Arc::new(Faults {
+        timing: Some(timing),
+        op_wait: Some(Duration::from_millis(300)),
+        writer_fails: true.into(),
+        ..Default::default()
+    });
+    let fx = Fx::on(bare_store().await, faults.clone()).await;
+    let cert = fx.node("n1").await;
+    let hkey = keys::sync_history().unwrap();
+    // The build's making is dropped.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(fx.store.get(&hkey).await.unwrap().is_none());
+    faults
+        .writer_fails
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let mut p = Peer::open(&fx.cx, "n1", &cert, Synced::new());
+    p.compared().await;
+    assert!(
+        fx.store.get(&hkey).await.unwrap().is_some(),
+        "made for the stream"
+    );
+    // Lost again, while this replica does not serve; made when it serves again.
+    faults
+        .writer_fails
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    fx.store
+        .delete(hkey.clone(), Precondition::None)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(fx.store.get(&hkey).await.unwrap().is_none());
+    faults.late.store(true, std::sync::atomic::Ordering::SeqCst);
+    tokio::time::sleep(timing.confirmed_for * 3).await;
+    faults
+        .writer_fails
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    faults
+        .late
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let made = async {
+        while fx.store.get(&hkey).await.unwrap().is_none() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), made)
+        .await
+        .expect("made when serving again");
+    fx.store.shutdown().await.unwrap();
+}
+
+/// A node that lists an object above the revision it would be sent at (as an earlier process
+/// sent it: not above the index's revision, not below the object's own) keeps it: no fault, no
+/// `Put`; the object's next change is sent above it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_higher_revision_an_earlier_process_could_have_sent_is_kept() {
+    let fx = Fx::new().await;
+    let cert = fx.node("n1").await;
+    let rev = fx.put("a", Some("n1")).await;
+    let mut p = Peer::open(&fx.cx, "n1", &cert, Synced::new());
+    p.compared().await;
+    let history = p.synced.state().history().to_vec();
+    // The index moves on (another node's change).
+    let top = fx.put("other", Some("n2")).await;
+    assert!(top > rev);
+    assert!(fx.index.sync().await);
+    let mut p = Peer::open_with(&fx.cx, "n1", &cert, Synced::new(), |pages| {
+        pages[0].history = history;
+        pages[0].held.push(Held {
+            kind: Kind::Instance as i32,
+            id: id("a"),
+            revision: top,
+            removing: false,
+        });
+    });
+    let msgs = p.compared().await;
+    assert!(instance_puts(&msgs).is_empty(), "{msgs:?}");
+    assert_eq!(Counters::get(&fx.index.counters().faults), 0);
+    assert_eq!(Counters::get(&fx.index.counters().adopted), 1);
+    let changed = fx.put("a", Some("n1")).await;
+    match p.next().await.unwrap() {
+        Msg::Put(put) => assert!(put.revision == changed && changed > top),
+        m => panic!("{m:?}"),
+    }
+    fx.store.shutdown().await.unwrap();
+}
+
+/// A node's report of a removal is forgotten when the object is sent to it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_gone_report_is_forgotten_when_the_object_is_sent_again() {
+    let fx = Fx::new().await;
+    let cert = fx.node("n1").await;
+    fx.node("n2").await;
+    fx.put("a", Some("n1")).await;
+    let mut p = Peer::open(&fx.cx, "n1", &cert, Synced::new());
+    p.compared().await;
+    fx.put("a", Some("n2")).await;
+    let rec = fx.until_record("n1", "a", true).await.unwrap();
+    assert!(matches!(p.next().await.unwrap(), Msg::Remove(_)));
+    // Reported, but its cursor not seen yet: the record stays, the report is kept.
+    let key = (Kind::Instance, id("a"));
+    assert!(fx.index.report_removed(&n("n1"), key.clone(), rec));
+    assert!(fx.index.gone_evidence(&n("n1"), &key).is_some());
+    fx.put("a", Some("n1")).await;
+    assert!(matches!(p.next().await.unwrap(), Msg::Put(_)));
+    assert_eq!(fx.index.gone_evidence(&n("n1"), &key), None);
+    fx.store.shutdown().await.unwrap();
+}
+
+/// The store's re-check of a stream's node (every `recheck`) ends it once the node's identity is
+/// gone, also when the index does not see it (its changes lost here).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_store_re_check_ends_a_stream_of_a_revoked_node() {
+    let faults = Arc::new(Faults::default());
+    let fx = Fx::with(faults.clone()).await;
+    let cert = fx.node("n1").await;
+    let cx = SyncCtx {
+        recheck: Duration::from_millis(300),
+        ..fx.cx.clone()
+    };
+    let mut p = Peer::open(&cx, "n1", &cert, Synced::new());
+    p.compared().await;
+    faults.deaf.store(true, std::sync::atomic::Ordering::SeqCst);
+    fx.store
+        .delete(keys::node_identity(&n("n1")).unwrap(), Precondition::None)
+        .await
+        .unwrap();
+    let started = std::time::Instant::now();
+    assert_eq!(p.ended().await.code(), tonic::Code::PermissionDenied);
+    assert!(started.elapsed() < Duration::from_secs(3));
+    fx.store.shutdown().await.unwrap();
+}
+
+/// The rate limit remembers at most so many nodes: a new node makes those whose allowance is
+/// full again forgotten; nodes that used theirs are kept (the bound is then exceeded: they are
+/// enrolled nodes, at most the cluster's).
+#[test]
+fn the_rate_limit_forgets_nodes_whose_allowance_is_full() {
+    let every = Duration::from_secs(10);
+    let l = SyncLimit::with_max(1, every, Duration::from_secs(30), 2);
+    let t = Instant::now();
+    for x in ["a", "b"] {
+        assert_eq!(l.admit_at(&n(x), t), Ok(()));
+    }
+    assert_eq!(l.admit_at(&n("c"), t), Ok(()));
+    assert_eq!(l.remembered(), 3, "none to forget");
+    assert_eq!(l.admit_at(&n("d"), t + every), Ok(()));
+    assert_eq!(l.remembered(), 1, "full again: forgotten");
+}
+
+/// Ids from nodes are shown bounded, and not at all with hidden characters.
+#[test]
+fn ids_are_shown_bounded_and_without_hidden_characters() {
+    assert_eq!(shown("abc"), "abc");
+    assert_eq!(shown(&"x".repeat(200)), format!("{}...", "x".repeat(64)));
+    assert_eq!(shown("a\u{202e}b"), "<not shown: hidden characters>");
+    assert_eq!(shown("a\nb"), "<not shown: hidden characters>");
 }

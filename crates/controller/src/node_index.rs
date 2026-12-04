@@ -1,7 +1,7 @@
-//! The per-node assignment index: for each node, what reaches it (its instances, its pools and
+//! The per-node index: for each node, what reaches it (its instances, its pools and
 //! the volumes on them with their types, the images it imports and the image settings, the
 //! networks of its instances, the provider and host networks), kept in memory from one watch on
-//! the store, so that an agent's assignment set is built without reading the store.
+//! the store, so that a node's `Sync` stream is served without reading the store.
 //!
 //! - It is built by one linearizable read of everything that reaches nodes
 //!   ([`torngat_store::Store::read_prefixes`]), taken after the watch was opened; the events at
@@ -363,6 +363,8 @@ pub(crate) struct World {
     history: Option<Result<Vec<u8>, ()>>,
     /// The removal records of the current history, by node and object.
     records: BTreeMap<(Name, ObjectKey), Rec>,
+    /// How many of those each node has.
+    record_counts: HashMap<Name, usize>,
     /// Records of another history, or that are not records: deleted, never used.
     stale_records: Vec<(Key, u64)>,
 }
@@ -709,31 +711,41 @@ impl World {
         };
         let at = (node.clone(), object.clone());
         let Some(value) = value else {
-            self.records.remove(&at);
+            self.drop_record(&at);
             return;
         };
         let current = self.history.as_ref().and_then(|h| h.as_ref().ok());
         match crate::sync_records::decode_record(value) {
             Some((reason, history)) if current == Some(&history) => {
-                self.records.insert(
-                    at,
-                    Rec {
-                        key: key.clone(),
-                        rev: revision,
-                        reason,
-                    },
-                );
+                let rec = Rec {
+                    key: key.clone(),
+                    rev: revision,
+                    reason,
+                };
+                if self.records.insert(at, rec).is_none() {
+                    *self.record_counts.entry(node.clone()).or_default() += 1;
+                }
                 t.node(Some(&node));
                 t.record = Some((node, object));
             }
             // No history yet: records are only written with one, so this is not one of ours to
             // judge; it is left alone.
-            _ if current.is_none() => {
-                self.records.remove(&at);
-            }
+            _ if current.is_none() => self.drop_record(&at),
             _ => {
-                self.records.remove(&at);
+                self.drop_record(&at);
                 self.stale_records.push((key.clone(), revision));
+            }
+        }
+    }
+
+    /// A record leaves the index (deleted, or not one of ours).
+    fn drop_record(&mut self, at: &(Name, ObjectKey)) {
+        if self.records.remove(at).is_some()
+            && let Some(n) = self.record_counts.get_mut(&at.0)
+        {
+            *n -= 1;
+            if *n == 0 {
+                self.record_counts.remove(&at.0);
             }
         }
     }
@@ -1205,7 +1217,16 @@ impl Shared {
         }
         let after = self.lead(&st);
         let announced = std::mem::replace(&mut st.announced, after);
+        // Serving again with no history (its making was lost, or a store made before histories):
+        // made now, or no node could ever be compared.
+        let no_history = after == Lead::Serving
+            && announced != Lead::Serving
+            && st.status == Status::Ready
+            && st.world.history.is_none();
         drop(st);
+        if no_history {
+            sync::send_ops(self, vec![sync::Op::EnsureHistory]);
+        }
         let before = if announced != after { announced } else { live };
         if before != after {
             match (after, outcome) {
@@ -1217,7 +1238,7 @@ impl Shared {
                     tracing::debug!("the store is closed: the controller is stopping")
                 }
                 (_, Err(e)) => {
-                    tracing::warn!(error = %e, lead = ?after, "this controller is not confirmed as the leader: assignment streams wait, then end; heartbeats read the store")
+                    tracing::warn!(error = %e, lead = ?after, "this controller is not confirmed as the leader: sync streams wait, then end; heartbeats read the store")
                 }
                 (_, Ok(())) => {}
             }
@@ -1261,7 +1282,7 @@ impl Drop for Gone {
     }
 }
 
-/// The per-node assignment index of one controller (see the module's documentation).
+/// The per-node index of one controller (see the module's documentation).
 #[derive(Clone)]
 pub(crate) struct NodeIndex {
     shared: Arc<Shared>,
@@ -1311,12 +1332,14 @@ impl NodeIndex {
 
     fn start_with(store: Store, hooks: Hooks) -> Self {
         let (sync, sync_rx) = mpsc::channel(SYNC_QUEUE);
-        let (ops, ops_rx) = mpsc::channel(sync::OPS_QUEUE);
+        let (ops, ops_rx) = mpsc::channel(hooks.ops_queue().unwrap_or(sync::OPS_QUEUE));
         let shared = Arc::new(Shared {
             state: RwLock::new(State {
                 status: Status::Building,
                 world: World::default(),
-                sync: sync::SyncSide::default(),
+                sync: sync::SyncSide::new(
+                    hooks.max_records().unwrap_or(sync::MAX_RECORDS_PER_NODE),
+                ),
                 confirmed: None,
                 lost: false,
                 announced: Lead::Lost,
@@ -1545,8 +1568,10 @@ fn apply_event(e: Event, layout: &Layout, applied: u64, shared: &Shared) {
     }
     st.collect_stale();
     let ops = std::mem::take(&mut st.sync.ops);
+    let unrecorded = st.take_unrecorded();
     drop(st);
     sync::send_ops(shared, ops);
+    sync::log_unrecorded(&shared.counters, unrecorded);
     shared.wake(touched);
 }
 
@@ -1599,7 +1624,7 @@ async fn supervise(shared: Arc<Shared>, sync_rx: mpsc::Receiver<oneshot::Sender<
                 if started.elapsed() > Duration::from_secs(60) {
                     wait = RESTART_MIN;
                 }
-                tracing::error!(error = %e, restart_in = ?wait, "the node index task panicked: assignment streams end, heartbeats read the store until it is started again");
+                tracing::error!(error = %e, restart_in = ?wait, "the node index task panicked: sync streams end, heartbeats read the store until it is started again");
             }
         }
         tokio::time::sleep(wait).await;
@@ -1642,7 +1667,7 @@ async fn run(
             Ok(r) => r,
             Err(StoreError::Closed) => return,
             Err(e) => {
-                tracing::warn!(error = %e, "the node index cannot be read: assignment streams end until it is");
+                tracing::warn!(error = %e, "the node index cannot be read: sync streams end until it is");
                 shared.set_status(Status::Unavailable);
                 waiting.clear();
                 // Syncs meanwhile are refused.
@@ -1670,8 +1695,10 @@ async fn run(
                 }
                 st.track_all(&shared.counters);
                 let ops = std::mem::take(&mut st.sync.ops);
+                let unrecorded = st.take_unrecorded();
                 drop(st);
                 sync::send_ops(&shared, ops);
+                sync::log_unrecorded(&shared.counters, unrecorded);
                 tracing::debug!(rows = read_rows, ?read_time, total = ?read_at.elapsed(),
                     queued = feed.queue.len(), "node index built");
             }
@@ -1693,7 +1720,7 @@ async fn run(
                 } else if failed_builds >= 8 && failed_builds.is_power_of_two() {
                     tracing::error!(
                         failed_builds,
-                        "the node index cannot catch up with the store: assignment streams wait"
+                        "the node index cannot catch up with the store: sync streams wait"
                     );
                 }
                 continue;
@@ -1806,6 +1833,14 @@ pub(crate) struct Faults {
     pub timing: Option<Timing>,
     /// The bound of each `Sync` stream's queue of changes, instead of `sync::MAX_PENDING`.
     pub max_pending: Option<usize>,
+    /// The bound of each node's removal records, instead of `sync::MAX_RECORDS_PER_NODE`.
+    pub max_records: Option<usize>,
+    /// The writer's queue, instead of `sync::OPS_QUEUE`.
+    pub ops_queue: Option<usize>,
+    /// How long the writer tries an operation, instead of its `OP_WAIT`.
+    pub op_wait: Option<Duration>,
+    /// Every store call of the writer fails.
+    pub writer_fails: std::sync::atomic::AtomicBool,
 }
 
 #[cfg(test)]
@@ -1895,6 +1930,38 @@ impl Hooks {
         false
     }
 
+    fn max_records(&self) -> Option<usize> {
+        #[cfg(test)]
+        if let Some(f) = &self.0 {
+            return f.max_records;
+        }
+        None
+    }
+
+    fn ops_queue(&self) -> Option<usize> {
+        #[cfg(test)]
+        if let Some(f) = &self.0 {
+            return f.ops_queue;
+        }
+        None
+    }
+
+    fn op_wait(&self) -> Option<Duration> {
+        #[cfg(test)]
+        if let Some(f) = &self.0 {
+            return f.op_wait;
+        }
+        None
+    }
+
+    fn writer_fails(&self) -> bool {
+        #[cfg(test)]
+        if let Some(f) = &self.0 {
+            return f.writer_fails.load(std::sync::atomic::Ordering::SeqCst);
+        }
+        false
+    }
+
     fn max_pending(&self) -> Option<usize> {
         #[cfg(test)]
         if let Some(f) = &self.0 {
@@ -1960,7 +2027,7 @@ pub(crate) mod oracle {
 }
 
 mod sync;
-pub(crate) use sync::{Counters, NotOpened, Take, compare_again, log_faults};
+pub(crate) use sync::{Counters, NotOpened, Take, compare_again, log_faults, shown};
 
 #[cfg(test)]
 pub(crate) mod tests;

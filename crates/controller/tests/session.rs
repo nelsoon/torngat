@@ -1,4 +1,4 @@
-//! What `torngat_agent::session` reports when it ends: when its first assignment set arrived,
+//! What `torngat_agent::session` reports when it ends: when its first comparison ended,
 //! which decides whether the agent's next reconnect wait starts again from the first cap.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]

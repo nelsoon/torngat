@@ -2,28 +2,43 @@
 //! and time), compared with a snapshot of the node index (`crate::sync_plan::plan`), and the
 //! answer and every later change are sent, numbered, until the stream ends.
 //!
-//! What bounds a node's cost:
+//! What bounds a node's cost, and the controller's memory:
 //!
 //! - **Opening a stream** costs a full comparison: at most [`OPEN_BURST`] at once per node, then
-//!   one per [`OPEN_EVERY`] ([`SyncLimit`]); a refused or malformed inventory holds the node back
-//!   for [`PENALTY`]. Refusals are `RESOURCE_EXHAUSTED` with the response metadata
-//!   `torngat-retry-after-ms`.
+//!   one per [`OPEN_EVERY`] ([`SyncLimit`], which remembers at most [`MAX_LIMITED`] nodes).
+//!   Refusals are `RESOURCE_EXHAUSTED` with the response metadata `torngat-retry-after-ms`.
 //! - **The inventory**: at most [`INVENTORY_PAGE`] entries a page, [`MAX_INVENTORY`] in all, ids
 //!   of at most `MAX_ID_BYTES`, a history of at most `MAX_HISTORY_BYTES`, at most [`MAX_KINDS`]
 //!   declared kinds, all within [`INVENTORY_DEADLINE`]; checked as the pages come, before
-//!   anything is planned. It is compared only once its last page is there.
-//! - **Plans**: at most [`MAX_PLANS`] comparisons at once in the controller, each over at most one
-//!   node's deliverable set (`MAX_TOTAL_BYTES`), so their memory is at most
-//!   `MAX_PLANS × MAX_TOTAL_BYTES`; a stream waits [`PLAN_WAIT`] for its turn, then ends
-//!   (`UNAVAILABLE`, with a retry hint). The answer is built in full before it is sent (it is not
-//!   built lazily) and released message by message as it is sent.
+//!   anything is planned, and compared only once its last page is there. A malformed or
+//!   over-bound inventory (`INVALID_ARGUMENT`, `FAILED_PRECONDITION` for another protocol version)
+//!   or one that does not come in time (`DEADLINE_EXCEEDED`) holds the node back for [`PENALTY`];
+//!   a stream that ends, or whose transport fails, before its last page is a plain end (no
+//!   penalty). At most [`MAX_INVENTORIES`] inventories are held at once, from their first page
+//!   until their comparison is answered: about `MAX_INVENTORIES × MAX_INVENTORY × 300` bytes
+//!   (ids of at most 256 bytes), 340 MB, at most. A stream waits [`PLAN_WAIT`] for its turn,
+//!   then ends `UNAVAILABLE` with a retry hint.
+//! - **Plans**: at most [`MAX_PLANS`] comparisons are planned at once, each over at most one
+//!   node's deliverable set (`MAX_TOTAL_BYTES`, 256 MiB of JSON), so plans being made hold at
+//!   most 1 GiB. The answer is built in full before it is sent (not lazily); its permit is given
+//!   back once it is built, and the answer then holds a share of [`ANSWER_BUDGET_MIB`] (its size,
+//!   rounded up to a MiB) until it is sent: answers waiting for slow nodes hold at most 1 GiB, and
+//!   a slow node never holds a plan's permit. An answer not sent within [`ANSWER_DEADLINE`] ends
+//!   the stream with "compare again"; one whose stream was replaced (a newer stream of the node)
+//!   or ended stops at its next message. Worst case: 1 GiB of plans being made plus 1 GiB of
+//!   answers being sent, plus the inventories above.
+//! - **For each open stream** the index keeps 16 bytes per object its inventory listed and per
+//!   object sent since, the records its inventory confirmed, and at most 1,000 unclaimed ids:
+//!   about 2.3 MB for a node that holds 141,000 objects, a few hundred bytes for one with ten.
 //!
 //! A stream ends with `ABORTED` and "compare again" when the controller wants a new comparison:
-//! its queue overflowed, a message taken for it could not be handed to the transport in time, the
-//! digests differ or the node stalled (spaced per node), a kind it left out can be read again, or
-//! the store's history was replaced.
+//! its queue overflowed, the digests differ or the node stalled (spaced per node), a kind it
+//! left out can be read again, the store's history was replaced, or its answer took too long.
+//! When the transport has no room left for that status (a message not taken in time), the
+//! stream just ends; the agent takes an end without a status as "compare again" too.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -37,7 +52,9 @@ use torngat_proto::sync::{KNOWN_KINDS, MAX_HISTORY_BYTES, MAX_ID_BYTES, MAX_OBJE
 use torngat_proto::v1::{Held, SyncDown, SyncUp};
 
 use crate::identity;
-use crate::node_index::{Counters, NodeIndex, NotOpened, Take, View, compare_again, log_faults};
+use crate::node_index::{
+    Counters, NodeIndex, NotOpened, Take, View, compare_again, log_faults, shown,
+};
 use crate::sync_plan::{MAX_UNKNOWN_ENTRIES, plan};
 
 /// Most `Held` entries in one page of an inventory.
@@ -56,11 +73,21 @@ pub const MAX_KINDS: usize = 64;
 /// How long a node has to send its whole inventory.
 pub const INVENTORY_DEADLINE: Duration = Duration::from_secs(60);
 
+/// Most inventories held at once.
+pub const MAX_INVENTORIES: usize = 8;
+
 /// Most comparisons planned at once.
 pub const MAX_PLANS: usize = 4;
 
-/// How long a stream waits for its turn to be compared.
+/// MiB of answers built and not sent yet, in all.
+pub const ANSWER_BUDGET_MIB: u32 = 1024;
+
+/// How long a stream waits for its turn (to hold an inventory, to be planned, for its answer's
+/// share of memory).
 pub const PLAN_WAIT: Duration = Duration::from_secs(30);
+
+/// How long an answer may take to be sent.
+pub const ANSWER_DEADLINE: Duration = Duration::from_secs(300);
 
 /// Streams a node may open at once before the rate applies.
 pub const OPEN_BURST: u32 = 6;
@@ -78,10 +105,10 @@ pub const SEND_QUEUE: usize = 16;
 const SEND_WAIT: Duration = Duration::from_secs(5);
 
 /// How often an open stream re-checks in the store that its node is still enrolled.
-const ENROLLMENT_CHECK: Duration = Duration::from_secs(5);
+pub const ENROLLMENT_CHECK: Duration = Duration::from_secs(5);
 
 /// Nodes the rate limit remembers; past it, those whose allowance is full are forgotten.
-const MAX_LIMITED: usize = 65_536;
+pub const MAX_LIMITED: usize = 65_536;
 
 /// `status` with the retry hint the node reads (`torngat-retry-after-ms`).
 pub fn retry_after(mut status: Status, wait: Duration) -> Status {
@@ -107,6 +134,8 @@ pub struct SyncLimit {
     burst: u32,
     every: Duration,
     penalty: Duration,
+    /// Most nodes remembered.
+    max_nodes: usize,
     nodes: Mutex<HashMap<Name, Bucket>>,
 }
 
@@ -118,10 +147,17 @@ impl Default for SyncLimit {
 
 impl SyncLimit {
     pub fn new(burst: u32, every: Duration, penalty: Duration) -> Self {
+        Self::with_max(burst, every, penalty, MAX_LIMITED)
+    }
+
+    /// Remembering at most `max_nodes` nodes: past it, a new node makes those whose allowance is
+    /// full and that are not held back forgotten (they could open as many as a new one anyway).
+    pub fn with_max(burst: u32, every: Duration, penalty: Duration, max_nodes: usize) -> Self {
         Self {
             burst: burst.max(1),
             every,
             penalty,
+            max_nodes,
             nodes: Mutex::default(),
         }
     }
@@ -151,9 +187,12 @@ impl SyncLimit {
 
     fn admit_at(&self, node: &Name, now: Instant) -> Result<(), Duration> {
         let mut nodes = self.nodes.lock().unwrap_or_else(PoisonError::into_inner);
-        if nodes.len() >= MAX_LIMITED && !nodes.contains_key(node) {
-            let burst = self.burst;
-            nodes.retain(|_, b| b.tokens < burst || b.not_before.is_some_and(|t| t > now));
+        if nodes.len() >= self.max_nodes && !nodes.contains_key(node) {
+            nodes.retain(|_, b| {
+                let mut b = *b;
+                self.refill(&mut b, now);
+                b.tokens < self.burst || b.not_before.is_some_and(|t| t > now)
+            });
         }
         let b = nodes.entry(node.clone()).or_insert(Bucket {
             tokens: self.burst,
@@ -190,6 +229,15 @@ impl SyncLimit {
             })
             .not_before = Some(now + self.penalty);
     }
+
+    /// How many nodes it remembers.
+    #[cfg(test)]
+    fn remembered(&self) -> usize {
+        self.nodes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
 }
 
 /// What every stream of the service shares.
@@ -198,7 +246,12 @@ pub(crate) struct SyncCtx {
     pub index: NodeIndex,
     pub store: torngat_store::Store,
     pub limit: Arc<SyncLimit>,
+    /// Inventories held at once ([`MAX_INVENTORIES`]).
+    pub inventories: Arc<Semaphore>,
+    /// Comparisons planned at once ([`MAX_PLANS`]).
     pub plans: Arc<Semaphore>,
+    /// MiB of answers not sent yet ([`ANSWER_BUDGET_MIB`]).
+    pub answers: Arc<Semaphore>,
     /// How long a stream waits for the index before its comparison.
     pub first_sync: Duration,
     /// [`INVENTORY_DEADLINE`], or a test's.
@@ -207,20 +260,28 @@ pub(crate) struct SyncCtx {
     pub plan_wait: Duration,
     /// [`SEND_WAIT`], or a test's.
     pub send_wait: Duration,
+    /// [`ANSWER_DEADLINE`], or a test's.
+    pub answer_deadline: Duration,
+    /// [`ENROLLMENT_CHECK`], or a test's.
+    pub recheck: Duration,
 }
 
 impl SyncCtx {
-    /// The service's defaults, with a rate limit and plan bound of their own.
+    /// The service's defaults, with a rate limit and bounds of their own.
     pub fn new(index: NodeIndex, store: torngat_store::Store) -> Self {
         Self {
             index,
             store,
             limit: Arc::default(),
+            inventories: Arc::new(Semaphore::new(MAX_INVENTORIES)),
             plans: Arc::new(Semaphore::new(MAX_PLANS)),
+            answers: Arc::new(Semaphore::new(ANSWER_BUDGET_MIB as usize)),
             first_sync: crate::service::STREAM_SYNC,
             inventory_deadline: INVENTORY_DEADLINE,
             plan_wait: PLAN_WAIT,
             send_wait: SEND_WAIT,
+            answer_deadline: ANSWER_DEADLINE,
+            recheck: ENROLLMENT_CHECK,
         }
     }
 }
@@ -232,46 +293,58 @@ pub(crate) struct First {
     pub kinds: Vec<i32>,
 }
 
+/// Why an inventory was not taken.
+#[derive(Debug)]
+pub(crate) enum NotTaken {
+    /// Malformed or over its bounds: refused, and the node held back.
+    Refused(Status),
+    /// The stream ended, or its transport failed, before the last page: a plain end.
+    Ended(Status),
+}
+
 /// Reads an inventory up to its last page, checking each page as it comes. A node that does
-/// not hold to the bounds is refused (`INVALID_ARGUMENT`) before anything is planned.
-pub(crate) async fn read_inventory<S>(up: &mut S) -> Result<(First, Vec<Held>), Status>
+/// not hold to the bounds is refused before anything is planned.
+pub(crate) async fn read_inventory<S>(up: &mut S) -> Result<(First, Vec<Held>), NotTaken>
 where
     S: Stream<Item = Result<SyncUp, Status>> + Unpin,
 {
+    let refused = |m: String| NotTaken::Refused(Status::invalid_argument(m));
     let mut first: Option<First> = None;
     let mut held: Vec<Held> = Vec::new();
     loop {
-        let page = up.next().await.ok_or_else(|| {
-            Status::invalid_argument("the inventory ended before its last page")
-        })??;
+        let page = match up.next().await {
+            Some(Ok(p)) => p,
+            Some(Err(s)) => return Err(NotTaken::Ended(s)),
+            None => {
+                return Err(NotTaken::Ended(Status::cancelled(
+                    "the inventory ended before its last page",
+                )));
+            }
+        };
         if page.held.len() > INVENTORY_PAGE {
-            return Err(Status::invalid_argument(format!(
+            return Err(refused(format!(
                 "more than {INVENTORY_PAGE} entries in a page"
             )));
         }
         if held.len() + page.held.len() > MAX_INVENTORY {
-            return Err(Status::invalid_argument(format!(
-                "more than {MAX_INVENTORY} entries"
-            )));
+            return Err(refused(format!("more than {MAX_INVENTORY} entries")));
         }
         if page.held.iter().any(|h| h.id.len() > MAX_ID_BYTES) {
-            return Err(Status::invalid_argument(format!(
-                "an id of more than {MAX_ID_BYTES} bytes"
-            )));
+            return Err(refused(format!("an id of more than {MAX_ID_BYTES} bytes")));
         }
         if first.is_none() {
             if page.api_version != API_VERSION {
-                return Err(Status::failed_precondition("api_version mismatch"));
+                return Err(NotTaken::Refused(Status::failed_precondition(
+                    "api_version mismatch",
+                )));
             }
             if page.history.len() > MAX_HISTORY_BYTES {
-                return Err(Status::invalid_argument(format!(
+                return Err(refused(format!(
                     "a history of more than {MAX_HISTORY_BYTES} bytes"
                 )));
             }
             if page.kinds.len() > MAX_KINDS {
-                return Err(Status::invalid_argument(format!(
-                    "more than {MAX_KINDS} kinds"
-                )));
+                return Err(refused(format!("more than {MAX_KINDS} kinds")));
             }
             first = Some(First {
                 history: page.history,
@@ -319,6 +392,39 @@ impl Drop for Close<'_> {
     }
 }
 
+/// An answer's share of [`ANSWER_BUDGET_MIB`]: its size in MiB, rounded up, at least one.
+fn answer_mib(answer: &[SyncDown]) -> u32 {
+    let bytes: usize = answer
+        .iter()
+        .map(|m| match &m.msg {
+            Some(torngat_proto::v1::sync_down::Msg::Put(p)) => p.json.len() + p.id.len() + 64,
+            _ => 64,
+        })
+        .sum();
+    u32::try_from(bytes.div_ceil(1 << 20))
+        .unwrap_or(u32::MAX)
+        .clamp(1, ANSWER_BUDGET_MIB)
+}
+
+/// Logs a comparison's unclaimed objects: one line, with their number by kind and at most eight
+/// of their ids as a log shows a node's ids ([`shown`]).
+fn log_unclaimed(me: &Name, unclaimed: &[crate::sync_plan::ObjectKey]) {
+    if unclaimed.is_empty() {
+        return;
+    }
+    let mut by_kind: BTreeMap<String, usize> = BTreeMap::new();
+    for (kind, _) in unclaimed {
+        *by_kind.entry(format!("{kind:?}")).or_default() += 1;
+    }
+    let some: Vec<String> = unclaimed
+        .iter()
+        .take(8)
+        .map(|(kind, id)| format!("{kind:?} {}", shown(id)))
+        .collect();
+    tracing::warn!(node = %me, count = unclaimed.len(), kinds = ?by_kind, ids = ?some,
+        "unclaimed: the node holds objects the controller has no record of; it keeps them");
+}
+
 /// Runs one stream of `me` (whose certificate is `cert`): collects its inventory from `up`,
 /// compares, sends the answer and the changes on `tx` until the stream ends: replaced by a newer
 /// one, "compare again", the node's identity no longer admitting its certificate (checked in the
@@ -338,6 +444,19 @@ pub(crate) async fn run<S>(
         tx: &tx,
         wait: cx.send_wait,
     };
+    let unavailable = || {
+        retry_after(
+            Status::unavailable("sync is unavailable, retry"),
+            OPEN_EVERY,
+        )
+    };
+    // Inventories held at once are bounded: taken before its first page is read.
+    let Ok(Ok(held_inventory)) =
+        tokio::time::timeout(cx.plan_wait, cx.inventories.clone().acquire_owned()).await
+    else {
+        tracing::warn!(node = %me, "too many inventories at once: a stream waits too long");
+        return out.finish(unavailable()).await;
+    };
     // A refused inventory holds the node back, and ends the stream with why.
     let refuse = async |status: Status| {
         cx.limit.penalize(&me);
@@ -346,30 +465,30 @@ pub(crate) async fn run<S>(
             "a node's inventory is refused");
         out.finish(status).await;
     };
-    let (first, inventory) =
-        match tokio::time::timeout(cx.inventory_deadline, read_inventory(&mut up)).await {
-            Ok(Ok(got)) => got,
-            Ok(Err(e)) => return refuse(e).await,
-            Err(_) => {
-                let late = Status::deadline_exceeded("the inventory did not come in time");
-                return refuse(late).await;
-            }
-        };
-    drop(up);
-    let unavailable = || {
-        retry_after(
-            Status::unavailable("sync is unavailable, retry"),
-            OPEN_EVERY,
-        )
-    };
-    // Plans at once are bounded: each holds up to one node's wanted set.
-    let permit = match tokio::time::timeout(cx.plan_wait, cx.plans.clone().acquire_owned()).await {
-        Ok(Ok(p)) => p,
-        _ => {
-            tracing::warn!(node = %me, "too many comparisons at once: a stream waits too long");
-            out.finish(unavailable()).await;
-            return;
+    let (first, inventory) = match tokio::time::timeout(
+        cx.inventory_deadline,
+        read_inventory(&mut up),
+    )
+    .await
+    {
+        Ok(Ok(got)) => got,
+        Ok(Err(NotTaken::Refused(e))) => return refuse(e).await,
+        Ok(Err(NotTaken::Ended(e))) => {
+            tracing::debug!(node = %me, code = ?e.code(), "a stream ended before its inventory");
+            return out.finish(e).await;
         }
+        Err(_) => {
+            let late = Status::deadline_exceeded("the inventory did not come in time");
+            return refuse(late).await;
+        }
+    };
+    drop(up);
+    // Plans at once are bounded: each holds up to one node's wanted set.
+    let Ok(Ok(planning)) =
+        tokio::time::timeout(cx.plan_wait, cx.plans.clone().acquire_owned()).await
+    else {
+        tracing::warn!(node = %me, "too many comparisons at once: a stream waits too long");
+        return out.finish(unavailable()).await;
     };
     // The snapshot holds every write this controller answered before the stream was asked for.
     let deadline = tokio::time::Instant::now() + cx.first_sync;
@@ -377,15 +496,15 @@ pub(crate) async fn run<S>(
         .await
         .unwrap_or(false)
     {
-        out.finish(unavailable()).await;
-        return;
+        return out.finish(unavailable()).await;
     }
     let mut wake = cx.index.watch(&me);
     let opened = loop {
         wake.seen();
+        let first = (first.history.as_slice(), first.kinds.as_slice());
         match cx
             .index
-            .open_stream(&me, &cert, &first.history, &first.kinds, tx.downgrade())
+            .open_stream(&me, &cert, first, &inventory, tx.downgrade())
         {
             Ok(o) => break o,
             Err(NotOpened::Wait) => {
@@ -393,18 +512,11 @@ pub(crate) async fn run<S>(
                     tokio::time::timeout_at(deadline, wake.changed()).await,
                     Ok(true)
                 ) {
-                    out.finish(unavailable()).await;
-                    return;
+                    return out.finish(unavailable()).await;
                 }
             }
-            Err(NotOpened::Unavailable) => {
-                out.finish(unavailable()).await;
-                return;
-            }
-            Err(NotOpened::Refused(e)) => {
-                out.finish(e).await;
-                return;
-            }
+            Err(NotOpened::Unavailable) => return out.finish(unavailable()).await,
+            Err(NotOpened::Refused(e)) => return out.finish(e).await,
         }
     };
     let stream = opened.stream;
@@ -435,10 +547,7 @@ pub(crate) async fn run<S>(
         tracing::error!(node = %me, entries = p.unknown_kinds,
             "a node lists objects of kinds this controller does not know or it did not declare");
     }
-    for (kind, id) in &p.unclaimed {
-        tracing::warn!(node = %me, kind = ?kind, id = %id,
-            "unclaimed: the node holds an object the controller has no record of; it keeps it");
-    }
+    log_unclaimed(&me, &p.unclaimed);
     let (puts, removes) = p.messages.iter().fold((0, 0), |(a, b), m| match m {
         torngat_proto::v1::sync_down::Msg::Put(_) => (a + 1, b),
         torngat_proto::v1::sync_down::Msg::Remove(_) => (a, b + 1),
@@ -449,19 +558,35 @@ pub(crate) async fn run<S>(
         return end_now(&cx.index, &me, stream, &out).await;
     };
     drop(inventory);
+    drop(held_inventory);
+    // The answer is built: the plan's permit goes back, the answer holds its share of memory
+    // until it is sent.
+    drop(planning);
+    let share = answer_mib(&answer);
+    let Ok(Ok(sending)) =
+        tokio::time::timeout(cx.plan_wait, cx.answers.clone().acquire_many_owned(share)).await
+    else {
+        tracing::warn!(node = %me, mib = share, "too many answers being sent: a stream waits too long");
+        return out.finish(unavailable()).await;
+    };
     tracing::info!(node = %me, stream, rebase = opened.declared.rebase, puts, removes,
         compared = opened.compared, "a node compared");
-    if !out.send(opened.start).await {
-        return;
-    }
-    for m in answer {
+    let until = tokio::time::Instant::now() + cx.answer_deadline;
+    for m in std::iter::once(opened.start).chain(answer) {
+        if opened.cancelled.load(Ordering::SeqCst) {
+            // Replaced by a newer stream, or to compare again: why it ends.
+            return end_now(&cx.index, &me, stream, &out).await;
+        }
+        if tokio::time::Instant::now() >= until {
+            tracing::warn!(node = %me, stream, "a node did not take its answer in time");
+            return out.finish(compare_again()).await;
+        }
         if !out.send(m).await {
             tracing::warn!(node = %me, stream, "a node did not take its answer in time");
-            out.finish(compare_again()).await;
-            return;
+            return out.finish(compare_again()).await;
         }
     }
-    drop(permit);
+    drop(sending);
     follow(&cx, &me, &cert, stream, &opened.notify, &mut wake, &out).await;
 }
 
@@ -488,51 +613,37 @@ async fn follow(
         .ok()
         .and_then(|v| Duration::try_from(v.not_after - OffsetDateTime::now_utc()).ok())
         .map(|d| tokio::time::Instant::now() + d + Duration::from_secs(1));
-    let mut recheck = tokio::time::interval_at(
-        tokio::time::Instant::now() + ENROLLMENT_CHECK,
-        ENROLLMENT_CHECK,
-    );
+    let mut recheck =
+        tokio::time::interval_at(tokio::time::Instant::now() + cx.recheck, cx.recheck);
     loop {
         wake.seen();
         match cx.index.view(me, cert) {
             // Not confirmed lately: nothing is sent until it is, or until it is lost.
             View::Wait => {}
-            View::Unavailable => {
-                out.finish(unavailable()).await;
-                return;
-            }
-            View::Refused(e) => {
-                out.finish(e).await;
-                return;
-            }
+            View::Unavailable => return out.finish(unavailable()).await,
+            View::Refused(e) => return out.finish(e).await,
             View::Ready(()) => loop {
                 match cx.index.take(me, stream) {
                     Take::Msg(m) => {
                         if !out.send(m).await {
                             // A message was taken and is lost: the node must compare again.
                             tracing::warn!(node = %me, stream, "a node did not take a change in time");
-                            out.finish(compare_again()).await;
-                            return;
+                            return out.finish(compare_again()).await;
                         }
                     }
                     Take::Nothing => break,
-                    Take::End(s) => {
-                        out.finish(s).await;
-                        return;
-                    }
+                    Take::End(s) => return out.finish(s).await,
                 }
             },
         }
         tokio::select! {
             () = notify.notified() => {}
             woken = wake.changed() => if !woken {
-                out.finish(unavailable()).await;
-                return;
+                return out.finish(unavailable()).await;
             },
             _ = recheck.tick() => {
                 if let Err(e) = identity::check_enrolled(&cx.store, me, cert).await {
-                    out.finish(e).await;
-                    return;
+                    return out.finish(e).await;
                 }
             }
             // Once: ends the stream, unless the clock says otherwise (then the checks above do).
@@ -544,8 +655,7 @@ async fn follow(
             } => {
                 expiry = None;
                 if let Err(e) = identity::check_valid(cert, OffsetDateTime::now_utc()) {
-                    out.finish(e).await;
-                    return;
+                    return out.finish(e).await;
                 }
             }
             _ = out.tx.closed() => return,
