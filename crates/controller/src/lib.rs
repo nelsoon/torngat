@@ -23,6 +23,8 @@ mod scheduler;
 mod service;
 pub mod storage;
 pub mod sync_plan;
+pub mod sync_records;
+mod sync_service;
 pub mod tls;
 pub mod volume_keys;
 
@@ -256,11 +258,12 @@ pub async fn serve(
     let config = tls::server_config(tls.cert, Some(&tls.client_ca_pem))?;
     let incoming = tls::incoming(listener, config, CONTROL_HANDSHAKES);
     let server = tonic::transport::Server::builder()
-        // Per connection; a node has one assignment stream at a time.
+        // Per connection; a node has one sync stream at a time.
         .max_concurrent_streams(32)
-        .add_service(torngat_proto::v1::control_server::ControlServer::new(
-            ControlService::new(ctl),
-        ))
+        .add_service(
+            torngat_proto::v1::control_server::ControlServer::new(ControlService::new(ctl))
+                .max_decoding_message_size(sync_service::MAX_UP_MESSAGE),
+        )
         .serve_with_incoming_shutdown(incoming, stop.clone().requested());
     stop.bound(server).await
 }

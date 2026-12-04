@@ -1,0 +1,355 @@
+//! What the node holds from the controller's `Sync` stream, across sessions, and how the session
+//! uses it: the inventory it lists when a stream opens, what each message changes
+//! ([`crate::sync::SyncState`]), the heartbeat's fields, and the lists the kinds' handlers work
+//! from.
+//!
+//! The handlers are still those of the full sets the controller sent before: they act on lists
+//! (instances, storage, images, networks) and stop or release what a list no longer holds. So:
+//!
+//! - The lists are the objects the controller wants here, and the unclaimed ones (kept as they
+//!   are). An object a `Remove` marked is left out of them, which is how its handler takes it
+//!   away; once that is done (an instance no longer runs; any other kind at the next pass) it is
+//!   dropped ([`Synced::removed`]) and its removal reported to the controller
+//!   (`ReportRemoved`), again at every pass until the controller answered, across sessions.
+//! - Nothing is handed to the handlers before a stream of this process reached `Compared`: until
+//!   then the node holds only part of what is wanted, and a handler would stop the rest.
+//! - Storage is handed to its handlers only while the node holds the image settings (which the
+//!   controller sends whenever it can read storage), and the networks only while it holds them:
+//!   otherwise they are left as they are, as when the controller could not read them before.
+//!
+//! What is still to come on the node (the protocol allows it, these handlers do not do it yet):
+//! an inventory rebuilt from what really exists on the node after the agent restarts (today a
+//! restarted agent lists nothing, gets everything wanted, and stops what it runs that is not, as
+//! before this protocol); handlers that take a `Remove` instead of an absence; unclaimed objects
+//! shown to the operator by the node.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use tonic::transport::Channel;
+use torngat_proto::API_VERSION;
+use torngat_proto::v1::control_client::ControlClient;
+use torngat_proto::v1::{HeartbeatRequest, Kind, RemovedReport, SyncDown, SyncUp};
+
+use crate::sync::{Action, Standing, SyncError, SyncState};
+
+/// The lists the handlers work from: what is wanted here, and what is unclaimed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Lists {
+    /// JSON of `torngat_api::compute::Instance`.
+    pub instances: Vec<Vec<u8>>,
+    /// `None`: storage is left as it is.
+    pub storage: Option<crate::storage::Sent>,
+    /// JSON of `torngat_api::network::NodeNetworks`; `None`: left as they are.
+    pub networks: Option<Vec<u8>>,
+}
+
+/// What a heartbeat carries about the stream.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Beat {
+    stream: u64,
+    seq: u64,
+    cursor: u64,
+    digest: [u8; 16],
+}
+
+/// The node's side of the `Sync` protocol, kept across sessions.
+#[derive(Debug, Default)]
+pub struct Synced {
+    state: SyncState,
+    /// Removals done and not yet answered by the controller: (kind, id) → the `Remove`'s revision.
+    reports: BTreeMap<(Kind, String), u64>,
+    beat: Arc<Mutex<Beat>>,
+    /// A stream of this process reached `Compared`.
+    compared_once: bool,
+}
+
+impl Synced {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The state machine, for tests and the load tool.
+    pub fn state(&self) -> &SyncState {
+        &self.state
+    }
+
+    /// A new stream: its inventory pages, the first with what the node says of itself, the last
+    /// marked.
+    pub fn open(&mut self) -> Vec<SyncUp> {
+        self.state.begin_stream();
+        self.note_beat();
+        let pages = self.state.inventory_pages();
+        let n = pages.len();
+        pages
+            .into_iter()
+            .enumerate()
+            .map(|(i, held)| SyncUp {
+                api_version: API_VERSION.into(),
+                held,
+                last: i + 1 == n,
+                history: if i == 0 {
+                    self.state.history().to_vec()
+                } else {
+                    Vec::new()
+                },
+                kinds: if i == 0 {
+                    SyncState::handled_kinds()
+                        .iter()
+                        .map(|k| *k as i32)
+                        .collect()
+                } else {
+                    Vec::new()
+                },
+            })
+            .collect()
+    }
+
+    /// Applies one message; the actions for the kinds' handlers. Unclaimed objects are logged.
+    pub fn apply(&mut self, down: SyncDown) -> Result<Vec<Action>, SyncError> {
+        let actions = self.state.apply(down)?;
+        if self.state.compared() {
+            self.compared_once = true;
+        }
+        for a in &actions {
+            if let Action::MarkUnclaimed(kind, id) = a {
+                tracing::warn!(kind = ?kind, id = %id,
+                    "unclaimed: the controller has no record of this object; it is kept");
+            }
+        }
+        self.note_beat();
+        Ok(actions)
+    }
+
+    fn note_beat(&self) {
+        *self.beat.lock().unwrap_or_else(PoisonError::into_inner) = Beat {
+            stream: self.state.stream(),
+            seq: self.state.seq(),
+            cursor: self.state.cursor(),
+            digest: self.state.digest(),
+        };
+    }
+
+    /// What the heartbeat task sends, read when it sends.
+    pub fn heartbeats(&self) -> impl Fn() -> HeartbeatRequest + Send + Sync + 'static {
+        let beat = self.beat.clone();
+        move || {
+            let b = *beat.lock().unwrap_or_else(PoisonError::into_inner);
+            HeartbeatRequest {
+                cursor: b.cursor,
+                seq: b.seq,
+                digest: b.digest.to_vec(),
+                stream: b.stream,
+            }
+        }
+    }
+
+    /// The lists for the handlers; `None` before a stream of this process reached `Compared`.
+    pub fn lists(&self) -> Option<Lists> {
+        if !self.ready() {
+            return None;
+        }
+        let mut lists = Lists::default();
+        let mut sent = crate::storage::Sent::default();
+        let mut settings = None;
+        for (kind, _, o) in self.state.iter() {
+            if matches!(o.standing, Standing::Removing { .. }) {
+                continue;
+            }
+            let json = o.json.clone();
+            match kind {
+                Kind::Instance => lists.instances.push(json),
+                Kind::Pool => sent.pools_json.push(json),
+                Kind::Volume => sent.volumes_json.push(json),
+                Kind::VolumeType => sent.volume_types_json.push(json),
+                Kind::Image => sent.images_json.push(json),
+                Kind::ImageSettings => settings = Some(json),
+                Kind::Networks => lists.networks = Some(json),
+                Kind::Unspecified => {}
+            }
+        }
+        lists.storage = settings.map(|s| crate::storage::Sent {
+            image_settings_json: s,
+            ..sent
+        });
+        Some(lists)
+    }
+
+    /// Objects being removed: kind, id, and the `Remove`'s revision.
+    pub fn removing(&self) -> Vec<(Kind, String, u64)> {
+        self.state
+            .iter()
+            .filter_map(|(kind, id, o)| match o.standing {
+                Standing::Removing { revision, .. } => Some((kind, id.to_owned(), revision)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The work of a `Remove` is done: the object is dropped, and the removal is to be reported.
+    pub fn removed(&mut self, kind: Kind, id: &str, revision: u64) {
+        if self.state.removed(kind, id) {
+            self.reports.insert((kind, id.to_owned()), revision);
+        }
+    }
+
+    /// Reports the removals done that the controller has not answered yet. An answer, also a
+    /// refusal of the report itself, ends a report; any other error keeps it for the next pass
+    /// (and session), and ends this pass's reporting.
+    pub async fn report(&mut self, client: &mut ControlClient<Channel>) {
+        let pending: Vec<((Kind, String), u64)> =
+            self.reports.iter().map(|(k, r)| (k.clone(), *r)).collect();
+        for ((kind, id), revision) in pending {
+            let r = client
+                .report_removed(RemovedReport {
+                    kind: kind as i32,
+                    id: id.clone(),
+                    revision,
+                })
+                .await;
+            match r {
+                Ok(_) => {}
+                Err(s) if s.code() == tonic::Code::InvalidArgument => {
+                    tracing::warn!(kind = ?kind, id = %id, status = %s, "a removal report is refused");
+                }
+                Err(s) => {
+                    tracing::debug!(status = %s, "removal reports wait for the next pass");
+                    return;
+                }
+            }
+            self.reports.remove(&(kind, id));
+        }
+    }
+
+    /// A stream of this process reached `Compared`: the lists can be used.
+    pub fn ready(&self) -> bool {
+        self.compared_once
+    }
+
+    /// Removals still to do or to report: the session comes back to them.
+    pub fn pending(&self) -> bool {
+        !self.reports.is_empty()
+            || self
+                .state
+                .iter()
+                .any(|(_, _, o)| matches!(o.standing, Standing::Removing { .. }))
+    }
+
+    /// Removals done and not yet answered.
+    pub fn unreported(&self) -> usize {
+        self.reports.len()
+    }
+}
+
+/// Whether a stream's end is the controller asking for a new comparison.
+pub fn is_compare_again(s: &tonic::Status) -> bool {
+    s.code() == tonic::Code::Aborted && s.message() == "compare again"
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+    use torngat_proto::v1::sync_down::Msg;
+    use torngat_proto::v1::{Compared, Put, Remove, Start, remove::Reason};
+
+    fn down(seq: u64, msg: Msg) -> SyncDown {
+        SyncDown {
+            seq,
+            msg: Some(msg),
+        }
+    }
+
+    fn put(kind: Kind, id: &str, revision: u64, json: &[u8]) -> Msg {
+        Msg::Put(Put {
+            kind: kind as i32,
+            id: id.into(),
+            revision,
+            json: json.to_vec(),
+        })
+    }
+
+    fn start(s: &mut Synced) {
+        s.open();
+        s.apply(down(
+            1,
+            Msg::Start(Start {
+                history: vec![7],
+                stream: 9,
+            }),
+        ))
+        .unwrap();
+    }
+
+    #[test]
+    fn nothing_reaches_the_handlers_before_a_comparison_ends() {
+        let mut s = Synced::new();
+        start(&mut s);
+        s.apply(down(2, put(Kind::Instance, "a", 5, b"{}")))
+            .unwrap();
+        assert_eq!(s.lists(), None, "before Compared");
+        s.apply(down(3, Msg::Compared(Compared { revision: 5 })))
+            .unwrap();
+        let l = s.lists().unwrap();
+        assert_eq!(l.instances, vec![b"{}".to_vec()]);
+        assert_eq!(l.storage, None, "no image settings: storage is left alone");
+        assert_eq!(l.networks, None, "no networks: left as they are");
+        // A new stream's comparison does not hide what the node holds.
+        start(&mut s);
+        assert_eq!(s.lists().unwrap().instances.len(), 1);
+    }
+
+    #[test]
+    fn a_removed_object_leaves_the_lists_and_is_reported_once_done() {
+        let mut s = Synced::new();
+        start(&mut s);
+        s.apply(down(2, put(Kind::Instance, "a", 5, b"{}")))
+            .unwrap();
+        s.apply(down(3, put(Kind::ImageSettings, "", 4, b"{\"s\":1}")))
+            .unwrap();
+        s.apply(down(4, Msg::Compared(Compared { revision: 5 })))
+            .unwrap();
+        assert!(s.lists().unwrap().storage.is_some());
+        s.apply(down(
+            5,
+            Msg::Remove(Remove {
+                kind: Kind::Instance as i32,
+                id: "a".into(),
+                revision: 8,
+                reason: Reason::Deleted as i32,
+            }),
+        ))
+        .unwrap();
+        assert!(s.lists().unwrap().instances.is_empty(), "taken away");
+        assert_eq!(s.removing(), vec![(Kind::Instance, "a".into(), 8)]);
+        assert_eq!(s.unreported(), 0, "not done yet");
+        s.removed(Kind::Instance, "a", 8);
+        assert_eq!(s.unreported(), 1);
+        assert!(s.removing().is_empty());
+        // Not marked: nothing to report.
+        s.removed(Kind::Instance, "b", 9);
+        assert_eq!(s.unreported(), 1);
+    }
+
+    #[test]
+    fn the_first_page_says_what_the_node_is_and_the_last_is_marked() {
+        let mut s = Synced::new();
+        let pages = s.open();
+        assert_eq!(pages.len(), 1);
+        assert!(pages[0].last);
+        assert_eq!(pages[0].api_version, API_VERSION);
+        assert!(pages[0].history.is_empty());
+        assert_eq!(pages[0].kinds.len(), torngat_proto::sync::KNOWN_KINDS.len());
+        let hb = s.heartbeats()();
+        assert_eq!((hb.stream, hb.seq, hb.cursor), (0, 0, 0));
+    }
+
+    #[test]
+    fn compare_again_is_told_apart() {
+        assert!(is_compare_again(&tonic::Status::aborted("compare again")));
+        assert!(!is_compare_again(&tonic::Status::aborted("replaced")));
+        assert!(!is_compare_again(&tonic::Status::unavailable(
+            "compare again"
+        )));
+    }
+}

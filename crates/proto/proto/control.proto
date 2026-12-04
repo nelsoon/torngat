@@ -13,12 +13,16 @@ service Control {
   rpc Register(RegisterRequest) returns (RegisterResponse);
   // Liveness. Soft state on the controller; never written to Raft.
   rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
-  // Stream of the full set of instances assigned to the caller, sent on every change.
-  rpc Assignments(AssignmentsRequest) returns (stream AssignmentSet);
   // The node lists what it holds (id and revision, no content), the controller answers with the
   // differences only, then sends changes as they happen. Opening a new stream is how either side
-  // asks for a new comparison. Replaces Assignments (not served yet: UNIMPLEMENTED).
+  // asks for a new comparison; the controller asks by ending the stream with ABORTED and
+  // "compare again". One stream per node: a newer one ends the older. RESOURCE_EXHAUSTED when a
+  // node opens them too often, with the response metadata `torngat-retry-after-ms`.
   rpc Sync(stream SyncUp) returns (stream SyncDown);
+  // The work of a Remove is done on the caller: the object is gone. Repeated by the node until
+  // answered. Counts only for the caller's own removal record of that object, at the revision
+  // the Remove carried; any other report is answered and changes nothing.
+  rpc ReportRemoved(RemovedReport) returns (ReportResponse);
   // Observed state of one instance assigned to the caller.
   rpc ReportInstance(InstanceReport) returns (ReportResponse);
   // Key of a volume that is on the caller. The node keeps it in memory only, and asks again after a
@@ -33,7 +37,7 @@ service Control {
   // The uploaded file of an image that the caller imports, from an offset.
   rpc ReadUpload(ReadUploadRequest) returns (stream UploadChunk);
   // What the guest of an instance assigned to the caller gets at its first boot (SSH keys, user
-  // data), for the node's metadata service. Not in Assignments: it can be large.
+  // data), for the node's metadata service. Not in the Sync stream: it can be large.
   rpc GetGuestConfig(GuestConfigRequest) returns (GuestConfig);
   // The host OS image version an administrator set for the caller (`spec.host_version` of its own
   // node record, never another node's). Empty: no target. Read only: no field of a request
@@ -188,29 +192,12 @@ message Compared {
   uint64 revision = 1;
 }
 
-message AssignmentsRequest {}
-message AssignmentSet {
-  string api_version = 1;
-  // JSON of torngat_api::compute::Instance, one per assigned instance.
-  repeated bytes instances_json = 2;
-  // JSON of torngat_api::storage::StoragePool: the caller's pools, deleted ones until released.
-  repeated bytes pools_json = 3;
-  // JSON of torngat_api::storage::Volume: placed, ready and deleting volumes on those pools.
-  repeated bytes volumes_json = 4;
-  // The controller could not read storage objects: ignore the storage and image lists, they are
-  // empty.
-  bool storage_unavailable = 5;
-  // JSON of torngat_api::image::Image: the images that the caller imports.
-  repeated bytes images_json = 6;
-  // JSON of torngat_api::settings::ImageSettings. Empty with storage_unavailable.
-  bytes image_settings_json = 7;
-  // JSON of torngat_api::network::NodeNetworks. Empty with networks_unavailable.
-  bytes networks_json = 8;
-  // The controller could not read networks: leave the node's networks as they are.
-  bool networks_unavailable = 9;
-  // JSON of torngat_api::storage::VolumeType: the types of those volumes (their disk limits).
-  // Empty with storage_unavailable.
-  repeated bytes volume_types_json = 10;
+// The work of a Remove is done: the object is no longer on the node.
+message RemovedReport {
+  Kind kind = 1;
+  string id = 2;
+  // The revision of the Remove whose work is done (Remove.revision, as the node received it).
+  uint64 revision = 3;
 }
 
 message InstanceReport {

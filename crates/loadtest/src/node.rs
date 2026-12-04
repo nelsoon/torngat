@@ -1,10 +1,12 @@
 //! One fake node: what a real agent does over its connection (`torngat_agent::session`), with
 //! nothing behind it. It connects with its own key and certificate (TLS sessions resumed across
 //! reconnects, as the agent does), registers, sends a heartbeat every
-//! [`torngat_agent::HEARTBEAT_EVERY`], opens the assignment and request streams, reports each
-//! instance it gets as running (or stopped) once per generation and session, and reconnects
-//! after the agent's backoff when its session ends. Every set it gets is checked
-//! ([`crate::check`]), and every call timed.
+//! [`torngat_agent::HEARTBEAT_EVERY`] (with its stream's numbering, cursor and digest), opens the
+//! `Sync` and request streams (listing what it holds, [`torngat_agent::Synced`], kept across its
+//! sessions as the agent keeps it), reports each instance it is wanted to hold as running (or
+//! stopped) once per generation and session, and reconnects after the agent's backoff when its
+//! session ends. What it holds is checked after each comparison and each later change
+//! ([`crate::check`]), and every call timed. Removals are taken as done at once and reported.
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -12,13 +14,11 @@ use std::time::{Duration, Instant};
 use time::OffsetDateTime;
 use tokio::sync::watch;
 use tonic::transport::Channel;
+use torngat_agent::Synced;
 use torngat_api::compute::{Instance, PowerState};
 use torngat_proto::API_VERSION;
 use torngat_proto::v1::control_client::ControlClient;
-use torngat_proto::v1::{
-    AssignmentSet, AssignmentsRequest, Failed, HeartbeatRequest, InstanceReport, NodeAnswer,
-    RegisterRequest, node_answer,
-};
+use torngat_proto::v1::{Failed, InstanceReport, NodeAnswer, RegisterRequest, node_answer};
 
 use crate::check::NodeView;
 use crate::stats::Stats;
@@ -88,7 +88,7 @@ impl End {
             End::Connect => "connect".into(),
             End::Rpc(what, code) => format!("{what}.{code:?}"),
             End::Closed(what) => format!("{what}.closed"),
-            End::Undecodable => "undecodable_set".into(),
+            End::Undecodable => "undecodable_or_refused".into(),
             End::Forced => "forced".into(),
         }
     }
@@ -154,9 +154,10 @@ impl FakeNode {
     pub async fn run(mut self) {
         let mut backoff = BACKOFF_MIN;
         let mut down_since: Option<Instant> = None;
+        let mut synced = Synced::new();
         loop {
             let started = Instant::now();
-            let end = self.session(&mut down_since).await;
+            let end = self.session(&mut down_since, &mut synced).await;
             self.shared
                 .stats
                 .count(&format!("session.end.{}", end.label()));
@@ -169,7 +170,7 @@ impl FakeNode {
         }
     }
 
-    async fn session(&mut self, down_since: &mut Option<Instant>) -> End {
+    async fn session(&mut self, down_since: &mut Option<Instant>, synced: &mut Synced) -> End {
         let stats = self.shared.stats.clone();
         self.shared.reconnect.borrow_and_update();
         let started = Instant::now();
@@ -193,28 +194,20 @@ impl FakeNode {
         }
         let mut hb = client.clone();
         let hb_stats = stats.clone();
+        let beat = synced.heartbeats();
         let _heartbeat = Aborting(tokio::spawn(async move {
             loop {
-                let _ = timed(
-                    &hb_stats,
-                    "heartbeat",
-                    hb.heartbeat(HeartbeatRequest::default()),
-                )
-                .await;
+                let _ = timed(&hb_stats, "heartbeat", hb.heartbeat(beat())).await;
                 tokio::time::sleep(torngat_agent::HEARTBEAT_EVERY).await;
             }
         }));
         let opened = Instant::now();
-        let mut sets = match timed(
-            &stats,
-            "assignments.open",
-            client.assignments(AssignmentsRequest {}),
-        )
-        .await
-        {
-            Ok(r) => r.into_inner(),
-            Err(e) => return e,
-        };
+        let pages = synced.open();
+        let mut sets =
+            match timed(&stats, "sync.open", client.sync(tokio_stream::iter(pages))).await {
+                Ok(r) => r.into_inner(),
+                Err(e) => return e,
+            };
         let (answers, answers_rx) = tokio::sync::mpsc::channel(4);
         let mut requests = match timed(
             &stats,
@@ -231,23 +224,42 @@ impl FakeNode {
         let mut flapping = None;
         loop {
             tokio::select! {
-                set = sets.message() => {
-                    let set = match set {
-                        Ok(Some(s)) => s,
-                        Ok(None) => return End::Closed("assignments"),
-                        Err(s) => return End::Rpc("assignments", s.code()),
+                down = sets.message() => {
+                    let down = match down {
+                        Ok(Some(d)) => d,
+                        Ok(None) => return End::Closed("sync"),
+                        Err(s) => {
+                            if torngat_agent::synced::is_compare_again(&s) {
+                                stats.count("sync.compare_again");
+                            }
+                            return End::Rpc("sync", s.code());
+                        }
                     };
-                    stats.count("assignments.sets");
+                    stats.count("sync.messages");
+                    if let Err(e) = synced.apply(down) {
+                        stats.fail(format!("{}: a message is refused: {e}", self.name));
+                        return End::Undecodable;
+                    }
+                    // During a comparison: once it ends.
+                    if !synced.state().compared() {
+                        continue;
+                    }
+                    // Removals are done at once here.
+                    for (kind, id, revision) in synced.removing() {
+                        synced.removed(kind, &id, revision);
+                    }
+                    synced.report(&mut client).await;
+                    let Some(lists) = synced.lists() else { continue };
                     if first {
                         first = false;
-                        stats.time("assignments.first_set", opened.elapsed());
+                        stats.time("sync.first_compared", opened.elapsed());
                         stats.time("session.first_set", started.elapsed());
                         stats.tick("first_set");
                         if let Some(d) = down_since.take() {
                             stats.time("session.gap", d.elapsed());
                         }
                     }
-                    let Some(instances) = self.take(&set) else {
+                    let Some(instances) = self.take(&lists) else {
                         return End::Undecodable;
                     };
                     if let (Some(flap), None, Some(i)) = (self.flap, &flapping, instances.first()) {
@@ -273,24 +285,18 @@ impl FakeNode {
         }
     }
 
-    /// Checks a set and records what it delivered; its instances, or `None` if one does not
-    /// decode (the agent ends its session then).
-    fn take(&self, set: &AssignmentSet) -> Option<Vec<Instance>> {
+    /// Checks what the node is wanted to hold and records what it delivered; its instances, or
+    /// `None` if one does not decode (the agent ends its session then).
+    fn take(&self, lists: &torngat_agent::synced::Lists) -> Option<Vec<Instance>> {
         let stats = &self.shared.stats;
-        if set.api_version != API_VERSION {
-            stats.fail(format!(
-                "{}: a set of api_version {:?}",
-                self.name, set.api_version
-            ));
+        if lists.storage.is_none() {
+            stats.count("sync.no_storage");
         }
-        if set.storage_unavailable {
-            stats.count("assignments.storage_unavailable");
+        if lists.networks.is_none() {
+            stats.count("sync.no_networks");
         }
-        if set.networks_unavailable {
-            stats.count("assignments.networks_unavailable");
-        }
-        let instances = match set
-            .instances_json
+        let instances = match lists
+            .instances
             .iter()
             .map(|b| serde_json::from_slice::<Instance>(b))
             .collect::<Result<Vec<_>, _>>()

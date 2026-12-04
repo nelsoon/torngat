@@ -47,7 +47,7 @@ impl Rng {
     }
 }
 
-async fn store() -> (TempDir, Store) {
+pub(crate) async fn store() -> (TempDir, Store) {
     let dir = TempDir::new().unwrap();
     let net = TestNet::default();
     let store = Store::open(dir.path(), 1, default_config(), net.factory(1))
@@ -64,10 +64,12 @@ async fn store() -> (TempDir, Store) {
         .current_leader(1, "leader")
         .await
         .unwrap();
+    // As `torngatd init` makes it.
+    assert!(crate::sync_records::ensure_history(&store).await.unwrap());
     (dir, store)
 }
 
-fn n(s: &str) -> Name {
+pub(crate) fn n(s: &str) -> Name {
     Name::new(s).unwrap()
 }
 
@@ -646,17 +648,26 @@ impl Faults {
     }
 }
 
-fn instance(name: &str, node: Option<&str>, networks: &[&str]) -> Vec<u8> {
+/// The uid of [`instance`] `name`, as an id of the `Sync` protocol.
+pub(crate) fn instance_uid(name: &str) -> String {
+    Uuid::new_v5(&Uuid::NAMESPACE_OID, name.as_bytes())
+        .hyphenated()
+        .to_string()
+}
+
+/// An instance `name` (its uid from its name: one object each) on `node`.
+pub(crate) fn instance(name: &str, node: Option<&str>, networks: &[&str]) -> Vec<u8> {
     let interfaces: Vec<Value> = networks.iter().map(|n| json!({"network": n})).collect();
+    let uid = instance_uid(name);
     serde_json::to_vec(&json!({
-        "metadata": {"name": name, "scope": projects()[0], "uid": uid(0), "generation": 1},
+        "metadata": {"name": name, "scope": projects()[0], "uid": uid, "generation": 1},
         "spec": {"vcpus": 1, "memory_mib": 64, "interfaces": interfaces},
         "status": {"node": node, "phase": "running"},
     }))
     .unwrap()
 }
 
-fn ikey(name: &str) -> Key {
+pub(crate) fn ikey(name: &str) -> Key {
     keys::instance(&projects()[0], &n(name)).unwrap()
 }
 
@@ -690,6 +701,18 @@ async fn a_change_wakes_the_nodes_it_touches_and_no_other() {
         }
         assert_eq!(got, want, "{what}");
     };
+    // A departure's removal record is written a moment later, and wakes that node again (its
+    // stream sends the `Remove`): it is let in, and that wake taken, before the next step.
+    let recorded = async |w: &mut Vec<NodeWatch>, node: &str| {
+        let key = keys::removal(&n(node), "instance", &instance_uid("a")).unwrap();
+        while store.get(&key).await.unwrap().is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(index.sync().await);
+        for x in w.iter_mut() {
+            x.seen();
+        }
+    };
     put(ikey("a"), instance("a", Some("n1"), &[]))
         .await
         .unwrap();
@@ -698,6 +721,7 @@ async fn a_change_wakes_the_nodes_it_touches_and_no_other() {
         .await
         .unwrap();
     expect(&mut w, [true, true, false], "moved from n1 to n2").await;
+    recorded(&mut w, "n1").await;
     put(ikey("a"), instance("a", Some("n2"), &["net0"]))
         .await
         .unwrap();
@@ -715,6 +739,7 @@ async fn a_change_wakes_the_nodes_it_touches_and_no_other() {
     expect(&mut w, [false, false, false], "an operation").await;
     store.delete(ikey("a"), Precondition::None).await.unwrap();
     expect(&mut w, [false, true, false], "deleted from n2").await;
+    recorded(&mut w, "n2").await;
     // A host network of n3.
     let host = json!({"metadata": {"name": "h0", "scope": Scope::Platform, "uid": uid(2), "generation": 1},
                       "spec": {"node": "n3", "uplink": "eth1", "roles": ["provider"]}});
@@ -1198,29 +1223,84 @@ async fn an_expired_certificate_is_refused_from_the_index() {
     store.shutdown().await.unwrap();
 }
 
-/// A stream for `node` with `cert`, run on `index`; what it sends.
-fn stream(
+/// What a node holds after its comparison, and after each later change (the messages that come
+/// within 100 ms of each other count as one).
+#[derive(Debug)]
+pub(crate) struct Holds {
+    pub instances_json: Vec<Vec<u8>>,
+}
+
+/// A `Sync` stream for `node` with `cert`, run on `index` as the service runs it, for a node that
+/// holds nothing; what the node holds after its comparison and after each later change, or how
+/// the stream ended.
+pub(crate) fn stream(
     index: &NodeIndex,
     store: &Store,
     node: &str,
     cert: Vec<u8>,
     first_sync: Duration,
-) -> mpsc::Receiver<Result<torngat_proto::v1::AssignmentSet, tonic::Status>> {
-    let streams = Arc::new(Mutex::new(HashMap::from([(n(node), 1)])));
-    let (tx, rx) = mpsc::channel(4);
-    tokio::spawn(crate::service::assignment_stream(
-        crate::service::Assignments {
-            index: index.clone(),
-            store: store.clone(),
-            streams,
-            generation: 1,
-            me: n(node),
-            cert,
+) -> mpsc::Receiver<Result<Holds, tonic::Status>> {
+    let (tx, mut down) = mpsc::channel(crate::sync_service::SEND_QUEUE);
+    let mut synced = torngat_agent::Synced::new();
+    let pages: Vec<Result<torngat_proto::v1::SyncUp, tonic::Status>> =
+        synced.open().into_iter().map(Ok).collect();
+    tokio::spawn(crate::sync_service::run(
+        crate::sync_service::SyncCtx {
             first_sync,
+            ..crate::sync_service::SyncCtx::new(index.clone(), store.clone())
         },
-        index.watch(&n(node)),
+        n(node),
+        cert,
+        tokio_stream::iter(pages),
         tx,
     ));
+    let (out, rx) = mpsc::channel(4);
+    tokio::spawn(async move {
+        let mut compared = false;
+        while let Some(m) = down.recv().await {
+            let d = match m {
+                Ok(d) => d,
+                Err(s) => {
+                    let _ = out.send(Err(s)).await;
+                    return;
+                }
+            };
+            synced
+                .apply(d)
+                .expect("the controller sends what the node takes");
+            if !synced.state().compared() {
+                continue;
+            }
+            let mut ended = None;
+            if compared {
+                loop {
+                    match tokio::time::timeout(Duration::from_millis(100), down.recv()).await {
+                        Ok(Some(Ok(d))) => {
+                            synced
+                                .apply(d)
+                                .expect("the controller sends what the node takes");
+                        }
+                        Ok(Some(Err(s))) => {
+                            ended = Some(s);
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
+            }
+            compared = true;
+            let seen = Holds {
+                instances_json: synced.lists().unwrap_or_default().instances,
+            };
+            if out.send(Ok(seen)).await.is_err() {
+                return;
+            }
+            if let Some(s) = ended {
+                let _ = out.send(Err(s)).await;
+                return;
+            }
+        }
+    });
     rx
 }
 
@@ -1303,7 +1383,7 @@ async fn a_stream_ends_when_its_certificate_expires_while_the_index_is_rebuilt()
     store.shutdown().await.unwrap();
 }
 /// Confirmation timing with short windows, ticks every 100 ms.
-fn quick(confirmed_for: Duration, grace: Duration) -> Timing {
+pub(crate) fn quick(confirmed_for: Duration, grace: Duration) -> Timing {
     Timing {
         every: Duration::from_millis(100),
         confirmed_for,
@@ -1313,7 +1393,7 @@ fn quick(confirmed_for: Duration, grace: Duration) -> Timing {
 }
 
 /// Enrolls and registers `name` in `store`: its certificate.
-async fn enrolled(store: &Store, ca: &torngat_pki::Ca, name: &str) -> Vec<u8> {
+pub(crate) async fn enrolled(store: &Store, ca: &torngat_pki::Ca, name: &str) -> Vec<u8> {
     let issued = ca.issue_node(&n(name)).unwrap();
     let identity = issued.identity(torngat_pki::KeyStorage::File).unwrap();
     store

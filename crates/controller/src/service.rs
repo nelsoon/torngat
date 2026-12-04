@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 use torngat_api::storage::StorageCapabilities;
 
-use crate::node_index::{NodeIndex, NodeSet, View};
+use crate::node_index::NodeIndex;
 use crate::{Controller, identity, images, keys, storage, volume_keys};
 
 /// Retries for compare-and-swap loops.
@@ -36,8 +36,9 @@ pub const RENEWAL_INTERVAL: Duration = Duration::from_secs(60);
 #[derive(Debug, Clone)]
 pub struct ControlService {
     ctl: Controller,
-    /// The newest assignment stream of each node.
-    streams: Arc<Mutex<HashMap<Name, u64>>>,
+    /// What its `Sync` streams share: how often each node may open one, how many are compared
+    /// at once.
+    sync: crate::sync_service::SyncCtx,
     /// When each node last asked for a certificate.
     renewals: Arc<RenewalLimit>,
     /// Why each node's host status was last not accepted, to warn once per cause.
@@ -156,8 +157,8 @@ impl ControlService {
     pub fn new(ctl: Controller) -> Self {
         let index = NodeIndex::start(ctl.store.clone());
         Self {
+            sync: crate::sync_service::SyncCtx::new(index.clone(), ctl.store.clone()),
             ctl,
-            streams: Arc::default(),
             renewals: Arc::default(),
             host_faults: Arc::default(),
             index,
@@ -369,7 +370,6 @@ async fn revoked(store: &torngat_store::Store, me: &Name, cert: &[u8]) -> Status
 }
 
 type UploadStream = Pin<Box<dyn Stream<Item = Result<UploadChunk, Status>> + Send>>;
-type AssignmentStream = Pin<Box<dyn Stream<Item = Result<AssignmentSet, Status>> + Send>>;
 type SyncDownStream = Pin<Box<dyn Stream<Item = Result<SyncDown, Status>> + Send>>;
 type ConsoleStream = Pin<Box<dyn Stream<Item = Result<ConsoleDown, Status>> + Send>>;
 type RequestStream = Pin<Box<dyn Stream<Item = Result<NodeRequest, Status>> + Send>>;
@@ -529,7 +529,9 @@ impl Control for ControlService {
         let (me, der) = identity::presented(&req)?;
         heartbeat_check(&self.index, &self.ctl.store, &me, &der).await?;
         self.ctl.live.touch(&me);
-        // Cursor, seq and digest are not used yet; no interval to impose.
+        // Its stream, seq, cursor and digest, together: checked against the node's stream.
+        self.index.heartbeat_sync(&me, req.get_ref());
+        // No interval to impose.
         Ok(Response::new(HeartbeatResponse { interval_ms: 0 }))
     }
 
@@ -540,47 +542,50 @@ impl Control for ControlService {
         req: Request<tonic::Streaming<SyncUp>>,
     ) -> Result<Response<Self::SyncStream>, Status> {
         let me = identity::authenticate(&self.ctl.store, &req).await?;
-        tracing::debug!(node = %me, "sync asked, not served yet");
-        Err(Status::unimplemented("sync is not served yet"))
-    }
-
-    type AssignmentsStream = AssignmentStream;
-
-    async fn assignments(
-        &self,
-        req: Request<AssignmentsRequest>,
-    ) -> Result<Response<Self::AssignmentsStream>, Status> {
-        let me = identity::authenticate(&self.ctl.store, &req).await?;
-        // One stream per node.
-        let generation = {
-            let mut s = self.streams.lock().unwrap_or_else(PoisonError::into_inner);
-            let g = s.entry(me.clone()).or_default();
-            *g += 1;
-            *g
-        };
+        // Each stream costs a full comparison: rate-limited per authenticated node.
+        if let Err(wait) = self.sync.limit.admit(&me) {
+            tracing::debug!(node = %me, ?wait, "a node opens sync streams too often");
+            return Err(crate::sync_service::retry_after(
+                Status::resource_exhausted("too many sync streams, retry later"),
+                wait,
+            ));
+        }
         // Kept to re-check enrollment while the stream is open: revoking a node ends it.
         let cert = client_cert(&req)?;
-        let wake = self.index.watch(&me);
-        // The older stream sees it is replaced.
-        self.index.wake(&me);
-        let (tx, rx) = tokio::sync::mpsc::channel(4);
-        tokio::spawn(assignment_stream(
-            Assignments {
-                index: self.index.clone(),
-                store: self.ctl.store.clone(),
-                streams: self.streams.clone(),
-                generation,
-                me,
-                cert,
-                first_sync: STREAM_SYNC,
-            },
-            wake,
+        let (tx, rx) = tokio::sync::mpsc::channel(crate::sync_service::SEND_QUEUE);
+        tokio::spawn(crate::sync_service::run(
+            self.sync.clone(),
+            me,
+            cert,
+            req.into_inner(),
             tx,
         ));
         Ok(Response::new(Box::pin(
             tokio_stream::wrappers::ReceiverStream::new(rx),
         )))
     }
+
+    async fn report_removed(
+        &self,
+        req: Request<RemovedReport>,
+    ) -> Result<Response<ReportResponse>, Status> {
+        let me = identity::authenticate(&self.ctl.store, &req).await?;
+        let r = req.into_inner();
+        let kind = torngat_proto::sync::known_kind(r.kind).ok_or_else(|| bad("kind"))?;
+        if r.id.is_empty()
+            || r.id.len() > torngat_proto::sync::MAX_ID_BYTES
+            || r.revision == u64::MAX
+        {
+            return Err(bad("removal"));
+        }
+        // Only the caller's own record, at exactly that revision, counts.
+        if self.index.report_removed(&me, (kind, r.id), r.revision) {
+            Ok(Response::new(ReportResponse {}))
+        } else {
+            Err(Status::unavailable("retry"))
+        }
+    }
+
     async fn report_instance(
         &self,
         req: Request<InstanceReport>,
@@ -984,7 +989,8 @@ async fn guest_config(
     })
 }
 
-/// How long a new assignment stream waits for the node index before it ends (`UNAVAILABLE`).
+/// How long a new `Sync` stream waits for the node index before its comparison (then it ends
+/// with `UNAVAILABLE`).
 pub(crate) const STREAM_SYNC: Duration = Duration::from_secs(5);
 
 /// A heartbeat's checks: those of `identity::authenticate` (certificate valid on the controller's
@@ -1018,135 +1024,6 @@ pub(crate) async fn heartbeat_check(
 
 /// How long a heartbeat that the node index cannot answer waits for the store.
 const HEARTBEAT_STORE: Duration = Duration::from_secs(5);
-
-/// What an assignment stream needs.
-pub(crate) struct Assignments {
-    pub index: NodeIndex,
-    pub store: torngat_store::Store,
-    pub streams: Arc<Mutex<HashMap<Name, u64>>>,
-    /// Its place among its node's streams: a newer one ends it.
-    pub generation: u64,
-    pub me: Name,
-    pub cert: Vec<u8>,
-    /// How long it waits for the index before its first set.
-    pub first_sync: Duration,
-}
-
-/// Sends `s.me` its set whenever it changes, until the stream ends: replaced by a newer one, its
-/// node's identity no longer admitting its certificate (checked in the index at each wake, in the
-/// store every [`ENROLLMENT_CHECK`], and when the certificate expires), the index unavailable or
-/// not serving for this controller (not confirmed as the leader), or the agent gone.
-pub(crate) async fn assignment_stream(
-    s: Assignments,
-    mut wake: crate::node_index::NodeWatch,
-    tx: tokio::sync::mpsc::Sender<Result<AssignmentSet, Status>>,
-) {
-    let unavailable = || Status::unavailable("assignments are unavailable, retry");
-    // The first set holds every write this controller answered before the stream was asked for.
-    if !tokio::time::timeout(s.first_sync, s.index.sync())
-        .await
-        .unwrap_or(false)
-    {
-        let _ = tx.send(Err(unavailable())).await;
-        return;
-    }
-    // When the certificate expires (with a second of margin): the stream ends then.
-    let mut expiry = torngat_pki::Validity::of(&s.cert)
-        .ok()
-        .and_then(|v| Duration::try_from(v.not_after - OffsetDateTime::now_utc()).ok())
-        .map(|d| tokio::time::Instant::now() + d + Duration::from_secs(1));
-    let mut last: Option<NodeSet> = None;
-    let mut recheck = tokio::time::interval_at(
-        tokio::time::Instant::now() + ENROLLMENT_CHECK,
-        ENROLLMENT_CHECK,
-    );
-    loop {
-        let current = s
-            .streams
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&s.me)
-            == Some(&s.generation);
-        if !current {
-            let _ = tx
-                .send(Err(Status::aborted("replaced by a newer stream")))
-                .await;
-            return;
-        }
-        wake.seen();
-        match s.index.view(&s.me, &s.cert) {
-            // Being built: nothing is sent until it is ready, never a partial set.
-            View::Wait => {}
-            View::Unavailable => {
-                let _ = tx.send(Err(unavailable())).await;
-                return;
-            }
-            View::Refused(e) => {
-                let _ = tx.send(Err(e)).await;
-                return;
-            }
-            View::Ready(set) => {
-                if set.instances.is_err() {
-                    let _ = tx
-                        .send(Err(Status::internal("an instance does not decode")))
-                        .await;
-                    return;
-                }
-                if last.as_ref() != Some(&set) {
-                    if tx.send(Ok(assignment_set(&set))).await.is_err() {
-                        return; // agent went away
-                    }
-                    last = Some(set);
-                }
-            }
-        }
-        tokio::select! {
-            woken = wake.changed() => if !woken {
-                let _ = tx.send(Err(unavailable())).await;
-                return;
-            },
-            _ = recheck.tick() => {
-                if let Err(e) = identity::check_enrolled(&s.store, &s.me, &s.cert).await {
-                    let _ = tx.send(Err(e)).await;
-                    return;
-                }
-            }
-            // Once: ends the stream, unless the clock says otherwise (then the checks above do).
-            () = async {
-                match expiry {
-                    Some(t) => tokio::time::sleep_until(t).await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                expiry = None;
-                if let Err(e) = identity::check_valid(&s.cert, OffsetDateTime::now_utc()) {
-                    let _ = tx.send(Err(e)).await;
-                    return;
-                }
-            }
-            _ = tx.closed() => return, // agent disconnected
-        }
-    }
-}
-
-/// What a node is sent of `set` (whose instances are not held).
-fn assignment_set(set: &NodeSet) -> AssignmentSet {
-    let storage = set.storage.as_ref();
-    AssignmentSet {
-        api_version: API_VERSION.into(),
-        instances_json: set.instances.clone().unwrap_or_default(),
-        pools_json: storage.map(|s| s.0.pools.clone()).unwrap_or_default(),
-        volumes_json: storage.map(|s| s.0.volumes.clone()).unwrap_or_default(),
-        images_json: storage.map(|s| s.1.clone()).unwrap_or_default(),
-        image_settings_json: storage.map(|s| s.2.clone()).unwrap_or_default(),
-        volume_types_json: storage
-            .map(|s| s.0.volume_types.clone())
-            .unwrap_or_default(),
-        storage_unavailable: storage.is_none(),
-        networks_json: set.networks.clone().unwrap_or_default(),
-        networks_unavailable: set.networks.is_none(),
-    }
-}
 
 /// Serialized instances currently assigned to `node`, in key order, by a full read: what the
 /// node index ([`crate::node_index`]) must always equal (its tests' oracle). An instance that
@@ -1495,7 +1372,7 @@ mod tests {
             .skip(1)
             .map(|r| snake(r.split('(').next().unwrap_or_default().trim()))
             .collect();
-        assert_eq!(rpcs.len(), 14, "the Control service's RPCs: {rpcs:?}");
+        assert_eq!(rpcs.len(), 15, "the Control service's RPCs: {rpcs:?}");
 
         let src = without_comments(include_str!("service.rs"));
         let start = src

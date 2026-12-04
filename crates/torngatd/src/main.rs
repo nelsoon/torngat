@@ -583,6 +583,8 @@ async fn init(
             )
             .await?;
         torngat_controller::identity::enroll(&store, &name, &my_identity).await?;
+        // The store's history: every node's `Sync` stream names it.
+        torngat_controller::sync_records::ensure_history(&store).await?;
         // Server-side, so that the agent's registration only finds it and keeps its roles.
         torngat_controller::create_first_node(
             &store,

@@ -16,7 +16,7 @@ use torngat_controller::volume_keys::{self, PlatformKeyError, VolumeKeyRecord};
 use torngat_controller::{Controller, destroy_volume_keys_once, keys};
 use torngat_proto::storage::v1::{PoolHealth, Scan, pool_health, scan};
 use torngat_proto::v1::control_client::ControlClient;
-use torngat_proto::v1::{AssignmentsRequest, PoolReport, VolumeKeyRequest, VolumeReport};
+use torngat_proto::v1::{PoolReport, VolumeKeyRequest, VolumeReport};
 use torngat_store::{Key, Precondition, Store};
 use uuid::Uuid;
 
@@ -461,29 +461,17 @@ async fn pools_are_claimed_reported_and_released() {
     .await;
 
     // Only its node sees it and reports on it, for this pool only.
-    let mut stream = n1
-        .assignments(AssignmentsRequest {})
-        .await
-        .unwrap()
-        .into_inner();
+    let mut stream = common::sync(&mut n1).await.unwrap();
     let set = stream.message().await.unwrap().unwrap();
     assert_eq!(set.pools_json.len(), 1);
     // One stream per node: a newer one ends it.
-    let mut newer = n1
-        .assignments(AssignmentsRequest {})
-        .await
-        .unwrap()
-        .into_inner();
+    let mut newer = common::sync(&mut n1).await.unwrap();
     newer.message().await.unwrap().unwrap();
     let ended = tokio::time::timeout(std::time::Duration::from_secs(5), stream.message())
         .await
         .unwrap();
     assert_eq!(ended.unwrap_err().code(), Code::Aborted);
-    let mut s2 = n2
-        .assignments(AssignmentsRequest {})
-        .await
-        .unwrap()
-        .into_inner();
+    let mut s2 = common::sync(&mut n2).await.unwrap();
     assert!(s2.message().await.unwrap().unwrap().pools_json.is_empty());
     let code = |r: Result<tonic::Response<_>, tonic::Status>| r.map(|_| ()).map_err(|s| s.code());
     assert_eq!(
@@ -899,11 +887,9 @@ async fn interrupted_placement_growth_and_deletion() {
     a.metadata.delete_time = Some(time::OffsetDateTime::now_utc());
     a.status.phase = VolumePhase::Deleting;
     save(&e, &scope(), &a).await;
-    let set = n1
-        .assignments(AssignmentsRequest {})
+    let set = common::sync(&mut n1)
         .await
         .unwrap()
-        .into_inner()
         .message()
         .await
         .unwrap()

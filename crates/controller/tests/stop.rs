@@ -10,7 +10,7 @@ use std::time::Duration;
 use common::{Env, env, node_cfg};
 use torngat_controller::{STOP_GRACE, Stop, TlsConfig};
 use torngat_proto::API_VERSION;
-use torngat_proto::v1::{AssignmentsRequest, RegisterRequest};
+use torngat_proto::v1::RegisterRequest;
 
 fn register() -> RegisterRequest {
     RegisterRequest {
@@ -90,11 +90,7 @@ async fn stopped_endpoints_refuse_new_connections_at_once() {
     cfg.controller_url = format!("https://{control}");
     let mut busy = torngat_agent::connect(&cfg).await.unwrap();
     busy.register(register()).await.unwrap();
-    let _stream = busy
-        .assignments(AssignmentsRequest {})
-        .await
-        .unwrap()
-        .into_inner();
+    let _stream = common::sync(&mut busy).await.unwrap();
     for addr in [control, join] {
         tokio::net::TcpStream::connect(addr).await.unwrap();
     }
@@ -142,11 +138,7 @@ async fn a_stop_ends_within_its_grace_with_idle_and_busy_connections() {
     // A node's assignment stream, which stays open.
     let mut busy = torngat_agent::connect(&cfg).await.unwrap();
     busy.register(register()).await.unwrap();
-    let _stream = busy
-        .assignments(AssignmentsRequest {})
-        .await
-        .unwrap()
-        .into_inner();
+    let _stream = common::sync(&mut busy).await.unwrap();
     let start = std::time::Instant::now();
     stop.send(true).unwrap();
     let r = tokio::time::timeout(within, server).await;

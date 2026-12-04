@@ -1,0 +1,1028 @@
+//! The `Sync` side of the node index: what each node is wanted to hold, object by object, with
+//! the store revision it is sent at; the removal records; and the controller's side of each open
+//! stream ([`crate::sync_plan::Outgoing`]), fed under the same lock as the index itself.
+//!
+//! - **One view.** A stream's snapshot (the wanted objects, the node's removal records and the
+//!   `Compared` revision, which is the index's highest applied revision) is taken under the
+//!   index's lock, and the stream is registered under it too: every change applied after that is
+//!   queued on the stream, every change before it is in the snapshot.
+//! - **Per node, what is placed.** For every node the index keeps the objects last known to be
+//!   wanted there, with the revision each was sent at ([`Placed`]). Each applied change recomputes
+//!   the nodes it touches and compares: an object new or changed is a `Put` on the node's stream
+//!   (if one is open); an object that left is a removal record to write. The `Remove` itself is
+//!   queued only when the record's own write comes back from the store, at the record's
+//!   revision: a node is never told to remove something without a stored record. A kind the
+//!   index cannot read for a node (an object that does not decode) keeps what was placed: nothing
+//!   of it is sent, and nothing of it is taken as gone.
+//! - **Revisions that never go back.** An object is sent at its key's revision, except: one that
+//!   comes back to a node while a removal record of it exists is sent at the revision of that
+//!   change (the record's is lower, and the node refuses a `Put` that is not newer than the
+//!   removal it holds); a volume type (wanted because of the volumes that use it) at its first
+//!   placement in this process at the index's revision; and the two single objects (the
+//!   networks, the image settings while not stored) at the revision at which their content was
+//!   last seen to change.
+//! - **Records** are written by the index's writer task while this controller serves (confirmed
+//!   leader), and deleted when: the node no longer holds the object (`sync_plan::may_prune`,
+//!   from a trusted cursor and evidence of this stream or the node's own report), the object is
+//!   wanted on that node again, the node's record is removed, or they belong to another history.
+//!   At most [`MAX_RECORDS_PER_NODE`] per node: past it a departure is logged and gets no record
+//!   (the object then shows as unclaimed at the node's next comparison, and is not removed).
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use tokio::sync::Notify;
+use torngat_proto::v1::{HeartbeatRequest, Held, Kind as PKind, SyncDown};
+
+use super::*;
+use crate::sync_plan::{
+    Change, CompareSpacing, Declared, Enqueued, Fault, Outgoing, Plan, RemovalRecord, Settled,
+    Verdict, Wanted, may_prune,
+};
+
+/// The JSON of an object, shared between the index and the snapshots of its streams.
+pub(crate) type Bytes = Arc<[u8]>;
+
+/// Most changes queued for one stream.
+pub(crate) const MAX_PENDING: usize = 20_000;
+
+/// Most bytes of changes queued for one stream (raised by `Outgoing` to one largest change).
+pub(crate) const MAX_PENDING_BYTES: usize = 64 << 20;
+
+/// Heartbeats a node may stay behind, unmoving, with nothing queued, before it is taken as
+/// stalled.
+pub(crate) const STALL_LIMIT: u32 = 3;
+
+/// Most removal records per node.
+pub(crate) const MAX_RECORDS_PER_NODE: usize = torngat_proto::sync::MAX_OBJECTS_PER_KIND;
+
+/// Most writes and deletes waiting for the writer.
+pub(crate) const OPS_QUEUE: usize = 65_536;
+
+/// How long a write waits for this controller to serve before it is dropped.
+const OP_WAIT: Duration = Duration::from_secs(30);
+
+/// What the writer task does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Op {
+    /// A removal record, written whatever is there.
+    Write { key: Key, value: Vec<u8> },
+    /// A record, if it is still at this revision.
+    Delete { key: Key, rev: u64 },
+    /// The store has no history: make one.
+    EnsureHistory,
+}
+
+/// Counters of what the sync side did; read by tests and logged.
+#[derive(Debug, Default)]
+pub(crate) struct Counters {
+    /// Streams ended with "compare again" by the controller.
+    pub compare_again: AtomicU64,
+    /// Faults found by comparisons and changes (each also logged at error).
+    pub faults: AtomicU64,
+    /// Inventory entries of kinds this controller does not know or the node did not declare.
+    pub unknown_kinds: AtomicU64,
+    /// Objects and records of kinds a node did not declare.
+    pub undeclared: AtomicU64,
+    /// Objects a node holds that the controller has no record of.
+    pub unclaimed: AtomicU64,
+    /// Inventories refused.
+    pub refused: AtomicU64,
+    /// Removal records queued for writing.
+    pub records_written: AtomicU64,
+    /// Removal records queued for deletion because the node no longer holds the object.
+    pub records_pruned: AtomicU64,
+    /// Departures that got no record: the node's records were at their bound.
+    pub records_over_bound: AtomicU64,
+    /// Writes and deletes lost: the writer's queue was full, or the controller did not serve.
+    pub ops_lost: AtomicU64,
+}
+
+impl Counters {
+    pub(crate) fn add(c: &AtomicU64, n: u64) {
+        c.fetch_add(n, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn get(c: &AtomicU64) -> u64 {
+        c.load(Ordering::Relaxed)
+    }
+}
+
+/// An object placed on a node: the revision of its row when it was last compared, and the
+/// revision it was sent at (never lower than the row's, and never going back).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Placed {
+    row: u64,
+    sent: u64,
+}
+
+/// One open stream of a node.
+pub(crate) struct Slot {
+    stream: u64,
+    out: Outgoing,
+    notify: Arc<Notify>,
+    /// Why the stream is to end, once its task takes it.
+    end: Option<tonic::Status>,
+    /// Kinds the node declared that this controller could not read when the stream opened: the
+    /// stream ends (compare again) once they can be read.
+    excluded: BTreeSet<PKind>,
+    /// Kinds this stream sends (declared and readable).
+    kinds: BTreeSet<PKind>,
+    /// The inventory's entries of those kinds.
+    listed: BTreeSet<ObjectKey>,
+    /// Objects a `Put` was queued for since the inventory.
+    put_since: BTreeSet<ObjectKey>,
+    /// Records whose object the inventory did not list, with the record's revision.
+    absent: HashMap<ObjectKey, u64>,
+    /// What the node holds that the controller has no record of, until the next stream.
+    unclaimed: Vec<ObjectKey>,
+    /// The highest trusted cursor the node reported.
+    cursor: u64,
+    /// The stream's sender, to tell whether the transport still holds messages for the node.
+    tx: mpsc::WeakSender<Result<SyncDown, tonic::Status>>,
+}
+
+impl Slot {
+    fn ended(&mut self, status: tonic::Status) {
+        if self.end.is_none() {
+            self.end = Some(status);
+        }
+        self.notify.notify_one();
+    }
+
+    /// Messages handed to the transport and not taken by it yet.
+    fn transport_busy(&self) -> bool {
+        self.tx
+            .upgrade()
+            .is_some_and(|tx| tx.capacity() < tx.max_capacity())
+    }
+}
+
+/// The status that ends a stream so that the node compares again at once.
+pub(crate) fn compare_again() -> tonic::Status {
+    tonic::Status::aborted("compare again")
+}
+
+/// The sync side of the index's state.
+pub(crate) struct SyncSide {
+    placed: HashMap<Name, BTreeMap<ObjectKey, Placed>>,
+    /// Each node's networks object as last computed, with its revision.
+    networks: HashMap<Name, (Bytes, u64)>,
+    pub(crate) slots: HashMap<Name, Slot>,
+    spacing: HashMap<Name, CompareSpacing>,
+    /// A node's report that a removal is done: the index's revision when it was accepted.
+    gone: HashMap<(Name, ObjectKey), u64>,
+    pub(crate) ops: Vec<Op>,
+    next_stream: u64,
+}
+
+impl Default for SyncSide {
+    fn default() -> Self {
+        // Unique per node and process: a random start, so that a heartbeat of a stream of an
+        // earlier process is never taken for one of this process.
+        let start = uuid::Uuid::new_v4().as_u64_pair().0 >> 2;
+        Self {
+            placed: HashMap::new(),
+            networks: HashMap::new(),
+            slots: HashMap::new(),
+            spacing: HashMap::new(),
+            gone: HashMap::new(),
+            ops: Vec::new(),
+            next_stream: start.max(1),
+        }
+    }
+}
+
+/// What a node is wanted to hold now, by kind, and the kinds that cannot be read for it.
+pub(crate) struct NodeWanted {
+    /// The object's row revision and JSON.
+    objects: BTreeMap<ObjectKey, (u64, Bytes)>,
+    unavailable: BTreeSet<PKind>,
+}
+
+const STORAGE_KINDS: [PKind; 5] = [
+    PKind::Pool,
+    PKind::Volume,
+    PKind::VolumeType,
+    PKind::Image,
+    PKind::ImageSettings,
+];
+
+fn id(uid: Uuid) -> String {
+    uid.hyphenated().to_string()
+}
+
+impl World {
+    /// What `node` is wanted to hold, as [`World::set_for`] gives it, object by object: the
+    /// same filters, so the two cannot disagree (the property test checks it). The networks are
+    /// left to the caller (their revision is the sync side's).
+    fn wanted_rows(&self, node: &Name) -> NodeWanted {
+        let mut objects = BTreeMap::new();
+        let mut unavailable = BTreeSet::new();
+        if self.instances_held.any(&None) || self.instances_held.any(&Some(node.clone())) {
+            unavailable.insert(PKind::Instance);
+        } else {
+            for i in self
+                .instances_on
+                .get(node)
+                .filter_map(|k| self.instances.ok(k))
+            {
+                objects.insert((PKind::Instance, id(i.uid)), (i.rev, i.bytes.clone()));
+            }
+        }
+        let storage_bad =
+            self.pools.bad + self.volumes.bad + self.volume_types.bad + self.images.bad > 0
+                || matches!(self.settings, Some(Err(())));
+        if storage_bad {
+            unavailable.extend(STORAGE_KINDS);
+        } else {
+            let pools: Vec<&Pool> = self
+                .pools_on
+                .get(node)
+                .filter_map(|k| self.pools.ok(k))
+                .filter(|p| p.claimed)
+                .collect();
+            let on: BTreeSet<&Key> = pools
+                .iter()
+                .flat_map(|p| self.volumes_on.get(&p.uid))
+                .collect();
+            let mut used = BTreeSet::new();
+            for p in pools {
+                objects.insert((PKind::Pool, id(p.uid)), (p.rev, p.bytes.clone()));
+            }
+            for v in on
+                .into_iter()
+                .filter_map(|k| self.volumes.ok(k))
+                .filter(|v| v.sent)
+            {
+                used.insert(&v.volume_type);
+                objects.insert((PKind::Volume, id(v.uid)), (v.rev, v.bytes.clone()));
+            }
+            for t in self
+                .volume_types
+                .rows
+                .values()
+                .filter_map(|r| r.as_ref().ok())
+            {
+                if let (true, Some(b)) = (used.contains(&t.name), &t.bytes) {
+                    objects.insert((PKind::VolumeType, id(t.uid)), (t.rev, b.clone()));
+                }
+            }
+            for i in self
+                .images_on
+                .get(node)
+                .filter_map(|k| self.images.ok(k))
+                .filter(|i| i.importing)
+            {
+                objects.insert((PKind::Image, id(i.uid)), (i.rev, i.bytes.clone()));
+            }
+            let settings = match &self.settings {
+                Some(Ok(b)) => Some(b.clone()),
+                _ => serde_json::to_vec(&ImageSettings::default())
+                    .ok()
+                    .map(Bytes::from),
+            };
+            if let Some(b) = settings {
+                objects.insert(
+                    (PKind::ImageSettings, String::new()),
+                    (self.settings_rev, b),
+                );
+            }
+        }
+        NodeWanted {
+            objects,
+            unavailable,
+        }
+    }
+
+    /// Every node name the index knows of: those with a record, and those objects name.
+    fn node_names(&self) -> BTreeSet<Name> {
+        let mut names: BTreeSet<Name> = self
+            .nodes
+            .rows
+            .values()
+            .filter_map(|r| r.as_ref().ok())
+            .map(|(n, _)| n.clone())
+            .collect();
+        names.extend(self.instances_on.0.keys().cloned());
+        names.extend(self.pools_on.0.keys().cloned());
+        names.extend(self.images_on.0.keys().cloned());
+        names.extend(self.hosts_on.0.keys().cloned());
+        names.extend(self.records.keys().map(|(n, _)| n.clone()));
+        names
+    }
+
+    /// The node's removal records, as the comparison takes them.
+    fn records_of(&self, node: &Name) -> BTreeMap<ObjectKey, RemovalRecord> {
+        self.records_range(node)
+            .map(|((_, k), r)| {
+                (
+                    k.clone(),
+                    RemovalRecord {
+                        revision: r.rev,
+                        reason: r.reason,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    fn records_range<'a>(
+        &'a self,
+        node: &'a Name,
+    ) -> impl Iterator<Item = (&'a (Name, ObjectKey), &'a Rec)> + 'a {
+        self.records
+            .range((node.clone(), (PKind::Unspecified, String::new()))..)
+            .take_while(move |((n, _), _)| n == node)
+    }
+
+    /// Why an object left `node`: moved if it is an instance or image now on another node.
+    fn leave_reason(&self, node: &Name, key: &ObjectKey) -> Reason {
+        let elsewhere = |n: Option<&Name>| n.is_some_and(|n| n != node);
+        let elsewhere = match (key.0, key.1.parse::<Uuid>()) {
+            (PKind::Instance, Ok(u)) => self
+                .instances_by_uid
+                .get(&u)
+                .filter_map(|k| self.instances.ok(k))
+                .any(|i| elsewhere(i.node.as_ref())),
+            (PKind::Image, Ok(u)) => self
+                .images_by_uid
+                .get(&u)
+                .filter_map(|k| self.images.ok(k))
+                .any(|i| elsewhere(i.node.as_ref())),
+            _ => false,
+        };
+        if elsewhere {
+            Reason::Moved
+        } else {
+            Reason::Deleted
+        }
+    }
+}
+
+/// What a stream needs to compare, taken under the index's lock with its registration.
+pub(crate) struct Opened {
+    pub start: SyncDown,
+    pub stream: u64,
+    pub wanted: BTreeMap<ObjectKey, Wanted<Bytes>>,
+    pub records: BTreeMap<ObjectKey, RemovalRecord>,
+    pub declared: Declared,
+    /// The index's revision at the snapshot: the `Compared` revision.
+    pub compared: u64,
+    pub notify: Arc<Notify>,
+}
+
+/// Why a stream cannot open now.
+#[derive(Debug)]
+pub(crate) enum NotOpened {
+    /// The index is being built, or not confirmed lately, or the store has no history yet.
+    Wait,
+    Unavailable,
+    Refused(tonic::Status),
+}
+
+/// What a stream's task takes next.
+#[derive(Debug)]
+pub(crate) enum Take {
+    Msg(SyncDown),
+    Nothing,
+    End(tonic::Status),
+}
+
+impl State {
+    /// Brings what is placed on `node` up to date with the index: a `Put` on its stream for each
+    /// object new or changed, a removal record to write for each object that left (and a record
+    /// to delete for each object that came back). Returns what is wanted there now (the networks
+    /// included), for a stream's snapshot.
+    pub(super) fn track(&mut self, node: &Name, counters: &Counters) -> NodeWanted {
+        let top = self.world.top;
+        let mut wanted = self.world.wanted_rows(node);
+        // The networks: their own revision, moved when their content changes.
+        match self.world.networks_of(node) {
+            Some(b) => {
+                let (bytes, rev) = self
+                    .sync
+                    .networks
+                    .entry(node.clone())
+                    .and_modify(|(old, rev)| {
+                        if **old != *b {
+                            *old = b.clone().into();
+                            *rev = top;
+                        }
+                    })
+                    .or_insert_with(|| (b.into(), top));
+                wanted
+                    .objects
+                    .insert((PKind::Networks, String::new()), (*rev, bytes.clone()));
+            }
+            None => {
+                wanted.unavailable.insert(PKind::Networks);
+            }
+        }
+        let fresh = !self.sync.placed.contains_key(node);
+        let old = self.sync.placed.remove(node).unwrap_or_default();
+        // A kind that cannot be read keeps what was placed.
+        let mut placed: BTreeMap<ObjectKey, Placed> = old
+            .iter()
+            .filter(|(k, _)| wanted.unavailable.contains(&k.0))
+            .map(|(k, p)| (k.clone(), *p))
+            .collect();
+        let mut puts = Vec::new();
+        for (key, (row, json)) in &wanted.objects {
+            let record = self.world.records.get(&(node.clone(), key.clone()));
+            let p = match old.get(key) {
+                Some(p) if p.row == *row => *p,
+                // Changed: every change is above any revision it was sent at before.
+                Some(p) => Placed {
+                    row: *row,
+                    sent: (*row).max(p.sent),
+                },
+                // Back while a record of its removal exists: newer than that removal.
+                None if record.is_some() => Placed {
+                    row: *row,
+                    sent: top,
+                },
+                // A volume type is wanted because of other objects: it can leave and come back
+                // with its own revision unchanged. At its first placement in this process it
+                // takes the index's revision, above any earlier one.
+                None if fresh && key.0 == PKind::VolumeType => Placed {
+                    row: *row,
+                    sent: (*row).max(top),
+                },
+                None => Placed {
+                    row: *row,
+                    sent: *row,
+                },
+            };
+            if let (None, Some(r)) = (old.get(key), record) {
+                // Wanted on this node again: its record goes, and no `Remove` is sent for it.
+                self.sync.ops.push(Op::Delete {
+                    key: r.key.clone(),
+                    rev: r.rev,
+                });
+            }
+            if old.get(key) != Some(&p) {
+                puts.push((key.clone(), p.sent, json.clone()));
+            }
+            placed.insert(key.clone(), p);
+        }
+        // What left: a record each (the `Remove` follows when it is stored).
+        for key in old.keys().filter(|k| !placed.contains_key(*k)) {
+            self.leave(node, key, counters);
+        }
+        for (key, revision, json) in puts {
+            self.queue_put(node, key, revision, json.to_vec(), counters);
+        }
+        if !placed.is_empty() {
+            self.sync.placed.insert(node.clone(), placed);
+        }
+        if let Some(slot) = self.sync.slots.get_mut(node)
+            && slot
+                .excluded
+                .iter()
+                .any(|k| !wanted.unavailable.contains(k))
+        {
+            // A kind it left out can be read again: it must be compared.
+            slot.ended(compare_again());
+        }
+        wanted
+    }
+
+    fn leave(&mut self, node: &Name, key: &ObjectKey, counters: &Counters) {
+        let Some(segment) = crate::sync_records::kind_segment(key.0) else {
+            return;
+        };
+        let Some(Ok(history)) = &self.world.history else {
+            return;
+        };
+        if self.world.records_range(node).count() >= MAX_RECORDS_PER_NODE {
+            Counters::add(&counters.records_over_bound, 1);
+            tracing::error!(node = %node, kind = ?key.0, id = %key.1,
+                "a node has too many removal records: this departure gets none (the object will show as unclaimed there)");
+            return;
+        }
+        let reason = self.world.leave_reason(node, key);
+        let (Ok(k), Some(value)) = (
+            keys::removal(node, segment, &key.1),
+            crate::sync_records::encode_record(reason, history),
+        ) else {
+            // An id that is no key segment was never deliverable as a record.
+            return;
+        };
+        Counters::add(&counters.records_written, 1);
+        self.sync.ops.push(Op::Write { key: k, value });
+    }
+
+    /// Queues a `Put` on the node's open stream, if any.
+    fn queue_put(
+        &mut self,
+        node: &Name,
+        key: ObjectKey,
+        revision: u64,
+        json: Vec<u8>,
+        counters: &Counters,
+    ) {
+        // A report of "gone" is forgotten when the object is sent again.
+        self.sync.gone.remove(&(node.clone(), key.clone()));
+        let Some(slot) = self.sync.slots.get_mut(node) else {
+            return;
+        };
+        slot.put_since.insert(key.clone());
+        let change = Change::Put {
+            kind: key.0,
+            id: key.1,
+            revision,
+            json,
+        };
+        enqueue(node, slot, change, counters);
+    }
+
+    /// A removal record was stored: its `Remove` goes to the node's stream, unless the object
+    /// is wanted there again (then the record goes).
+    pub(super) fn record_stored(&mut self, node: &Name, key: &ObjectKey, counters: &Counters) {
+        let Some(rec) = self
+            .world
+            .records
+            .get(&(node.clone(), key.clone()))
+            .cloned()
+        else {
+            return;
+        };
+        if self
+            .sync
+            .placed
+            .get(node)
+            .is_some_and(|p| p.contains_key(key))
+        {
+            self.sync.ops.push(Op::Delete {
+                key: rec.key,
+                rev: rec.rev,
+            });
+            return;
+        }
+        if let Some(slot) = self.sync.slots.get_mut(node) {
+            let change = Change::Remove {
+                kind: key.0,
+                id: key.1.clone(),
+                revision: rec.rev,
+                reason: rec.reason,
+            };
+            enqueue(node, slot, change, counters);
+        }
+    }
+
+    /// A node's record was removed: its removal records go.
+    pub(super) fn node_removed(&mut self, node: &Name) {
+        let doomed: Vec<Op> = self
+            .world
+            .records_range(node)
+            .map(|(_, r)| Op::Delete {
+                key: r.key.clone(),
+                rev: r.rev,
+            })
+            .collect();
+        self.sync.ops.extend(doomed);
+        self.sync.placed.remove(node);
+        self.sync.networks.remove(node);
+        self.sync.spacing.remove(node);
+        self.sync.gone.retain(|(n, _), _| n != node);
+    }
+
+    /// Every node is brought up to date ([`State::track`]), and the records of another history
+    /// are deleted: after a build.
+    pub(super) fn track_all(&mut self, counters: &Counters) {
+        let mut names = self.world.node_names();
+        names.extend(self.sync.placed.keys().cloned());
+        for n in names {
+            self.track(&n, counters);
+        }
+        self.collect_stale();
+        if self.world.history.is_none() {
+            self.sync.ops.push(Op::EnsureHistory);
+        }
+    }
+
+    pub(super) fn collect_stale(&mut self) {
+        let stale = std::mem::take(&mut self.world.stale_records);
+        self.sync
+            .ops
+            .extend(stale.into_iter().map(|(key, rev)| Op::Delete { key, rev }));
+    }
+
+    /// Ends every open stream with "compare again" (the history was replaced).
+    pub(super) fn end_all(&mut self) {
+        for slot in self.sync.slots.values_mut() {
+            slot.ended(compare_again());
+        }
+    }
+}
+
+fn enqueue(node: &Name, slot: &mut Slot, change: Change, counters: &Counters) {
+    let (kind, id) = match &change {
+        Change::Put { kind, id, .. } | Change::Remove { kind, id, .. } => (*kind, id.clone()),
+    };
+    match slot.out.enqueue(change) {
+        Enqueued::Queued => slot.notify.notify_one(),
+        Enqueued::CompareAgain => {
+            Counters::add(&counters.compare_again, 1);
+            tracing::warn!(node = %node, stream = slot.stream,
+                "a node's stream fell behind its changes: it compares again");
+            slot.ended(compare_again());
+        }
+        Enqueued::Undeliverable(why) => {
+            Counters::add(&counters.faults, 1);
+            tracing::error!(node = %node, kind = ?kind, id = %id, why = ?why,
+                "a change the node would refuse is not sent");
+        }
+        Enqueued::Ignored | Enqueued::Broken => {}
+    }
+}
+
+/// Logs the faults of a comparison (ids only, never an object) and counts them.
+pub(crate) fn log_faults(node: &Name, faults: &[Fault], counters: &Counters) {
+    Counters::add(&counters.faults, faults.len() as u64);
+    for f in faults {
+        match f {
+            Fault::HigherOnNode {
+                kind,
+                id,
+                held,
+                wanted,
+            } => tracing::error!(node = %node, kind = ?kind, id = %id, held, wanted,
+                "the node holds a newer revision than the controller wants: left alone"),
+            Fault::RecordBelowHeld {
+                kind,
+                id,
+                held,
+                record,
+            } => tracing::error!(node = %node, kind = ?kind, id = %id, held, record,
+                "the node holds a newer revision than the record of its removal: left alone"),
+            Fault::Undeliverable { kind, id, why } => tracing::error!(node = %node, kind = ?kind,
+                id = %id, why = ?why, "an object the node would refuse is not sent"),
+        }
+    }
+}
+
+impl NodeIndex {
+    /// Opens a stream of `node` (whose certificate is `cert`) that declared `kinds` and the
+    /// history `node_history`: its snapshot and its `Start`, registered so that every later change
+    /// is queued on it. A newer stream of the node replaces (ends) the older one.
+    pub(crate) fn open_stream(
+        &self,
+        node: &Name,
+        cert: &[u8],
+        node_history: &[u8],
+        kinds: &[i32],
+        tx: mpsc::WeakSender<Result<SyncDown, tonic::Status>>,
+    ) -> Result<Opened, NotOpened> {
+        let counters = &self.shared.counters;
+        let mut st = self.shared.write();
+        match (st.status, self.shared.lead(&st)) {
+            (Status::Building, _) | (Status::Ready, Lead::Waiting) => return Err(NotOpened::Wait),
+            (Status::Unavailable, _) | (Status::Ready, Lead::Lost) => {
+                return Err(NotOpened::Unavailable);
+            }
+            (Status::Ready, Lead::Serving) => {}
+        }
+        st.world.admits(node, cert).map_err(NotOpened::Refused)?;
+        let Some(Ok(history)) = st.world.history.clone() else {
+            return Err(NotOpened::Wait);
+        };
+        let NodeWanted {
+            objects,
+            unavailable,
+        } = st.track(node, counters);
+        let ops = std::mem::take(&mut st.sync.ops);
+        // At the revisions they are sent at: exactly what is placed for the readable kinds.
+        let placed = st.sync.placed.get(node);
+        let wanted: BTreeMap<ObjectKey, Wanted<Bytes>> = objects
+            .into_iter()
+            .filter_map(|(key, (_, json))| {
+                let p = placed?.get(&key)?;
+                Some((
+                    key,
+                    Wanted {
+                        revision: p.sent,
+                        json,
+                    },
+                ))
+            })
+            .collect();
+        let declared_kinds: BTreeSet<PKind> = kinds
+            .iter()
+            .filter_map(|k| torngat_proto::sync::known_kind(*k))
+            .collect();
+        if declared_kinds.contains(&PKind::Instance) && unavailable.contains(&PKind::Instance) {
+            // An instance that may be this node's does not decode. The node's handlers stop
+            // what their list leaves out, so it is not compared without its instances (as its
+            // set was held before); its open stream, if any, keeps what it has.
+            drop(st);
+            self.send_ops(ops);
+            return Err(NotOpened::Refused(tonic::Status::internal(
+                "an instance of this node does not decode: compare later",
+            )));
+        }
+        let declared = Declared {
+            rebase: !node_history.is_empty() && node_history != history.as_slice(),
+            kinds: declared_kinds.difference(&unavailable).copied().collect(),
+        };
+        let excluded = declared_kinds.intersection(&unavailable).copied().collect();
+        let records = st.world.records_of(node);
+        let stream = st.sync.next_stream;
+        st.sync.next_stream = stream.wrapping_add(1).max(1);
+        let max_pending = self.shared.hooks.max_pending().unwrap_or(MAX_PENDING);
+        let mut out = Outgoing::new(max_pending, MAX_PENDING_BYTES, STALL_LIMIT);
+        // The history is one the index read (16 bytes) and the number is not 0: it starts.
+        let Ok(start) = out.begin(&history, stream, &wanted, &declared) else {
+            drop(st);
+            self.send_ops(ops);
+            return Err(NotOpened::Unavailable);
+        };
+        let notify = Arc::new(Notify::new());
+        let slot = Slot {
+            stream,
+            out,
+            notify: notify.clone(),
+            end: None,
+            excluded,
+            kinds: declared.kinds.clone(),
+            listed: BTreeSet::new(),
+            put_since: BTreeSet::new(),
+            absent: HashMap::new(),
+            unclaimed: Vec::new(),
+            cursor: 0,
+            tx,
+        };
+        if let Some(mut older) = st.sync.slots.insert(node.clone(), slot) {
+            older.ended(tonic::Status::aborted("replaced by a newer stream"));
+        }
+        let compared = st.world.top;
+        drop(st);
+        self.send_ops(ops);
+        Ok(Opened {
+            start,
+            stream,
+            wanted,
+            records,
+            declared,
+            compared,
+            notify,
+        })
+    }
+
+    /// Numbers a stream's comparison and keeps what it found: what the node listed, the records
+    /// its inventory confirms, the unclaimed objects. `None` if the stream was replaced or ended.
+    pub(crate) fn answer(
+        &self,
+        node: &Name,
+        stream: u64,
+        inventory: &[Held],
+        plan: Plan,
+        compared: u64,
+    ) -> Option<Vec<SyncDown>> {
+        let mut st = self.shared.write();
+        let st = &mut *st;
+        let slot = st.sync.slots.get_mut(node).filter(|s| s.stream == stream)?;
+        if slot.end.is_some() {
+            return None;
+        }
+        slot.listed = inventory
+            .iter()
+            .filter_map(|h| {
+                let k = torngat_proto::sync::known_kind(h.kind)?;
+                slot.kinds.contains(&k).then(|| (k, h.id.clone()))
+            })
+            .collect();
+        slot.absent = plan.gone.iter().cloned().collect();
+        slot.unclaimed = plan.unclaimed.clone();
+        for m in &plan.messages {
+            if let torngat_proto::v1::sync_down::Msg::Put(p) = m
+                && let Some(k) = torngat_proto::sync::known_kind(p.kind)
+            {
+                let key = (k, p.id.clone());
+                st.sync.gone.remove(&(node.clone(), key.clone()));
+                slot.put_since.insert(key);
+            }
+        }
+        Some(slot.out.answer(plan.messages, compared))
+    }
+
+    /// The next message of a stream, or why it ends.
+    pub(crate) fn take(&self, node: &Name, stream: u64) -> Take {
+        let mut st = self.shared.write();
+        let Some(slot) = st.sync.slots.get_mut(node).filter(|s| s.stream == stream) else {
+            return Take::End(tonic::Status::aborted("replaced by a newer stream"));
+        };
+        if let Some(e) = slot.end.take() {
+            st.sync.slots.remove(node);
+            return Take::End(e);
+        }
+        match slot.out.take_next() {
+            Ok(Some(m)) => Take::Msg(m),
+            Ok(None) => Take::Nothing,
+            Err(_) => {
+                st.sync.slots.remove(node);
+                Take::End(compare_again())
+            }
+        }
+    }
+
+    /// The stream ended: its slot goes, unless a newer one replaced it.
+    pub(crate) fn close(&self, node: &Name, stream: u64) {
+        let mut st = self.shared.write();
+        if st.sync.slots.get(node).is_some_and(|s| s.stream == stream) {
+            st.sync.slots.remove(node);
+        }
+    }
+
+    /// A heartbeat's `stream`, `seq`, `cursor` and `digest`, read together from one request and
+    /// checked under one lock: a digest that differs or a node that stalled ends the stream
+    /// ("compare again", spaced per node by [`CompareSpacing`]); a trusted cursor prunes the
+    /// records the node no longer needs. A heartbeat of another stream counts for nothing.
+    pub(crate) fn heartbeat_sync(&self, node: &Name, hb: &HeartbeatRequest) {
+        let counters = &self.shared.counters;
+        let now = self.shared.started.elapsed();
+        let mut st = self.shared.write();
+        if st.status != Status::Ready || self.shared.lead(&st) != Lead::Serving {
+            return;
+        }
+        let st = &mut *st;
+        let Some(slot) = st
+            .sync
+            .slots
+            .get_mut(node)
+            .filter(|s| s.stream == hb.stream)
+        else {
+            return;
+        };
+        // Messages still in the transport: the node is behind, not stalled.
+        let verdict = if slot.transport_busy() {
+            Verdict::NotYet
+        } else {
+            slot.out.check(hb.stream, hb.seq, &hb.digest)
+        };
+        match verdict {
+            Verdict::Differ | Verdict::Stalled => {
+                if st.sync.spacing.entry(node.clone()).or_default().allow(now) {
+                    Counters::add(&counters.compare_again, 1);
+                    tracing::warn!(node = %node, stream = hb.stream, verdict = ?verdict,
+                        "a node and the controller disagree: it compares again");
+                    slot.ended(compare_again());
+                }
+            }
+            Verdict::Agree => st.sync.spacing.entry(node.clone()).or_default().agreed(),
+            Verdict::NotYet => {}
+        }
+        if slot.out.cursor_trusted(hb.stream, hb.seq) {
+            // Untrusted, but about this node alone: at most what was sent.
+            slot.cursor = slot.cursor.max(hb.cursor.min(st.world.top));
+            prune(node, st, counters);
+        }
+        let ops = std::mem::take(&mut st.sync.ops);
+        send_ops(&self.shared, ops);
+    }
+
+    /// The node reports the work of a `Remove` done: it counts for the node's own record of the
+    /// object at exactly that revision, as of the index's revision now (one the store gave). Any
+    /// other report changes nothing.
+    pub(crate) fn report_removed(&self, node: &Name, key: ObjectKey, revision: u64) -> bool {
+        let counters = &self.shared.counters;
+        let mut st = self.shared.write();
+        if st.status != Status::Ready || self.shared.lead(&st) != Lead::Serving {
+            return false;
+        }
+        let st = &mut *st;
+        let at = (node.clone(), key);
+        if st.world.records.get(&at).is_some_and(|r| r.rev == revision) {
+            st.sync.gone.insert(at, st.world.top);
+            prune(node, st, counters);
+        }
+        let ops = std::mem::take(&mut st.sync.ops);
+        send_ops(&self.shared, ops);
+        true
+    }
+
+    /// Hands the queued writes and deletes to the writer.
+    pub(super) fn send_ops(&self, ops: Vec<Op>) {
+        send_ops(&self.shared, ops);
+    }
+
+    /// The counters of the sync side.
+    pub(crate) fn counters(&self) -> &Counters {
+        &self.shared.counters
+    }
+
+    /// The objects a node's open stream found unclaimed (none without a stream). What the API
+    /// will show per (node, id); for now the tests and the log.
+    #[cfg(test)]
+    pub(crate) fn unclaimed(&self, node: &Name) -> Vec<ObjectKey> {
+        self.shared
+            .read()
+            .sync
+            .slots
+            .get(node)
+            .map(|s| s.unclaimed.clone())
+            .unwrap_or_default()
+    }
+}
+
+/// Queues the deletion of the records of `node` that may be pruned now.
+fn prune(node: &Name, st: &mut State, counters: &Counters) {
+    let Some(slot) = st.sync.slots.get(node) else {
+        return;
+    };
+    let mut doomed = Vec::new();
+    // A record whose deletion is on its way may be queued again by the next heartbeat: the
+    // deletion is a compare-and-swap on its revision, so the second does nothing.
+    for ((_, key), r) in st.world.records_range(node) {
+        // A kind this stream does not send (undeclared, or unreadable here): no evidence about
+        // it counts.
+        if !slot.kinds.contains(&key.0)
+            || key.1.is_empty()
+            || key.1.len() > torngat_proto::sync::MAX_ID_BYTES
+        {
+            continue;
+        }
+        let settled = Settled {
+            never_held: !slot.listed.contains(key) && !slot.put_since.contains(key),
+            reported_gone: st.sync.gone.get(&(node.clone(), key.clone())).copied(),
+            absent_from_inventory: slot.absent.get(key).copied(),
+        };
+        if may_prune(r.rev, slot.cursor, true, settled) {
+            doomed.push((r.key.clone(), r.rev, key.clone()));
+        }
+    }
+    for (key, rev, object) in doomed {
+        st.sync.gone.remove(&(node.clone(), object));
+        Counters::add(&counters.records_pruned, 1);
+        st.sync.ops.push(Op::Delete { key, rev });
+    }
+}
+
+/// Hands `ops` to the writer; counts what its full queue refuses.
+pub(super) fn send_ops(shared: &Shared, ops: Vec<Op>) {
+    for op in ops {
+        if let Err(e) = shared.ops.try_send(op) {
+            Counters::add(&shared.counters.ops_lost, 1);
+            tracing::error!(op = ?e.into_inner(), "the removal record writer is behind: an operation is dropped");
+        }
+    }
+}
+
+/// Carries out the index's writes and deletes, in order, only while this controller serves as
+/// the confirmed leader (waiting up to [`OP_WAIT`] for it; past that an operation is dropped and
+/// counted: a lost record write leaves the object unclaimed at the node's next comparison, never
+/// removed; a lost delete leaves the record for the next pruning).
+pub(super) async fn writer(shared: Arc<Shared>, mut rx: mpsc::Receiver<Op>) {
+    while let Some(op) = rx.recv().await {
+        let deadline = Instant::now() + OP_WAIT;
+        let serving = loop {
+            {
+                let st = shared.read();
+                if st.status == Status::Ready && shared.lead(&st) == Lead::Serving {
+                    break true;
+                }
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        };
+        if !serving {
+            Counters::add(&shared.counters.ops_lost, 1);
+            tracing::error!(op = ?op, "this controller does not serve: a removal record operation is dropped");
+            continue;
+        }
+        let done = match &op {
+            Op::Write { key, value } => shared
+                .store
+                .put(
+                    key.clone(),
+                    value.clone(),
+                    torngat_store::Precondition::None,
+                )
+                .await
+                .map(|_| ()),
+            Op::Delete { key, rev } => match shared
+                .store
+                .delete(key.clone(), torngat_store::Precondition::Revision(*rev))
+                .await
+            {
+                // Replaced or gone since: nothing to do.
+                Err(StoreError::PreconditionFailed { .. }) => Ok(()),
+                r => r.map(|_| ()),
+            },
+            Op::EnsureHistory => crate::sync_records::ensure_history(&shared.store)
+                .await
+                .map(|made| {
+                    if made {
+                        tracing::info!("the store had no history identifier: one was made");
+                    }
+                }),
+        };
+        if let Err(e) = done {
+            Counters::add(&shared.counters.ops_lost, 1);
+            tracing::error!(op = ?op, error = %e, "a removal record operation failed");
+        }
+    }
+}

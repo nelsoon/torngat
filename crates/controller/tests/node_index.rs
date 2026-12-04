@@ -12,9 +12,7 @@ use common::{env_with, n, node_cfg};
 use serde_json::json;
 use torngat_api::node::NodeStatus;
 use torngat_controller::keys;
-use torngat_proto::v1::{
-    AssignmentsRequest, HeartbeatRequest, InstanceReport, RegisterRequest, ReportResponse,
-};
+use torngat_proto::v1::{HeartbeatRequest, InstanceReport, RegisterRequest, ReportResponse};
 use torngat_store::Precondition;
 use uuid::Uuid;
 
@@ -175,11 +173,7 @@ async fn a_revoked_or_changed_identity_ends_the_stream_at_once() {
     for change in ["removed", "another key"] {
         let cfg = node_cfg(&e, "n1", "active").await;
         let mut c = torngat_agent::connect(&cfg).await.unwrap();
-        let mut s = c
-            .assignments(AssignmentsRequest {})
-            .await
-            .unwrap()
-            .into_inner();
+        let mut s = common::sync(&mut c).await.unwrap();
         s.message().await.unwrap().unwrap();
         let key = keys::node_identity(&n("n1")).unwrap();
         match change {
@@ -226,11 +220,7 @@ async fn a_stream_gets_only_the_changes_of_its_node() {
     let cfg = node_cfg(&e, "n1", "active").await;
     let mut c = torngat_agent::connect(&cfg).await.unwrap();
     instance(&e, "a", Uuid::now_v7(), Some("n1")).await;
-    let mut s = c
-        .assignments(AssignmentsRequest {})
-        .await
-        .unwrap()
-        .into_inner();
+    let mut s = common::sync(&mut c).await.unwrap();
     let first = s.message().await.unwrap().unwrap();
     assert_eq!(first.instances_json.len(), 1, "written just before");
     // Another node's instance, made and moved between other nodes: nothing is sent.
@@ -254,5 +244,39 @@ async fn a_stream_gets_only_the_changes_of_its_node() {
         .unwrap()
         .unwrap();
     assert_eq!(set.instances_json.len(), 1);
+    e.store.shutdown().await.unwrap();
+}
+
+/// Each stream costs a full comparison: a node that opens them too often is refused with
+/// `RESOURCE_EXHAUSTED` and told when to come back; another node is not held back by it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_opening_streams_too_often_is_told_when_to_come_back() {
+    let e = env_with(Vec::new(), false, false).await;
+    let mut c = torngat_agent::connect(&node_cfg(&e, "n1", "active").await)
+        .await
+        .unwrap();
+    let mut open = Vec::new();
+    let refused = loop {
+        match common::sync(&mut c).await {
+            Ok(s) => open.push(s),
+            Err(s) => break s,
+        }
+        assert!(open.len() <= 10, "never refused");
+    };
+    assert_eq!(refused.code(), tonic::Code::ResourceExhausted);
+    let ms: u64 = refused
+        .metadata()
+        .get("torngat-retry-after-ms")
+        .expect("a retry hint")
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(ms > 0 && ms <= 60_000, "{ms}");
+    let mut other = torngat_agent::connect(&node_cfg(&e, "n2", "active").await)
+        .await
+        .unwrap();
+    let mut s = common::sync(&mut other).await.unwrap();
+    s.message().await.unwrap().unwrap();
     e.store.shutdown().await.unwrap();
 }
