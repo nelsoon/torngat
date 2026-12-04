@@ -31,9 +31,11 @@ node; without them no update can be made.
 The controller and the nodes now talk another protocol. Before, the controller sent each node its whole wanted
 state at every change, and a node stopped whatever that state no longer held. Now a node tells the controller what
 it holds, gets only the differences, then one message per change; and **while `torngatd` runs on a node, nothing
-is stopped or removed there unless the controller tells it so explicitly**, from a record it keeps of every
-deletion and move. When `torngatd` restarts on a node, it still stops what the controller does not list for it
-(see below).
+is stopped or removed there unless the controller tells it so explicitly**, from a record it keeps of each deletion
+and move it sees. It sees none while no controller is the confirmed leader (between the loss of a leader and its
+successor's first start), and it cannot keep one in a few cases its log names (`objects left a node without a removal
+record`); what such a deletion or move leaves on a node stays there, shown as unclaimed in the controller's log. When
+`torngatd` restarts on a node, it still stops what the controller does not list for it (see below).
 
 **Update the controller and every node together.** A node of the previous version cannot follow the new
 controller, and a node of this version cannot follow a controller of the previous version: until both run this
