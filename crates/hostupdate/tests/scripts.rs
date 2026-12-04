@@ -1,7 +1,7 @@
 //! The Rust rules that copy a shell rule must give the same answer on the same input, so that
 //! changing one without the other fails here:
 //! - `cmdline::script_rules` and `image/check-cmdline.sh` (both modes);
-//! - `Version::parse` and `valid_version` in `scripts/release/lib.sh`.
+//! - `Version::parse` and `valid_version` in `scripts/release/lib.sh` and in `image/build.sh`.
 //!
 //! Each case runs the script with bash, on a fixed list and on seeded random combinations.
 
@@ -223,6 +223,23 @@ fn valid_version(v: &str) -> bool {
     status.success()
 }
 
+/// `valid_version` from `image/build.sh` on `v`: its one-line definition, loaded as
+/// `scripts/release/lib.sh` loads the release name rule (the script itself needs root).
+fn build_valid_version(v: &str) -> bool {
+    let status = Command::new("bash")
+        .args([
+            "-c",
+            "def=$(grep -E '^valid_version\\(\\) \\{' \"$1\") && [ \"$(wc -l <<<\"$def\")\" = 1 ] && eval \"$def\" && valid_version \"$2\"",
+            "bash",
+        ])
+        .arg(repo("image/build.sh"))
+        .arg(v)
+        .status()
+        .unwrap();
+    assert!(matches!(status.code(), Some(0 | 1)), "{status} on {v:?}");
+    status.success()
+}
+
 #[test]
 fn versions_agree_with_the_release_scripts() {
     let mut cases: Vec<String> = [
@@ -282,6 +299,7 @@ fn versions_agree_with_the_release_scripts() {
     for v in &cases {
         let rust = Version::parse(v).is_some();
         assert_eq!(rust, valid_version(v), "{v:?}");
+        assert_eq!(rust, build_valid_version(v), "build.sh: {v:?}");
         passed += usize::from(rust);
     }
     assert!(passed > 10, "{passed} of {}", cases.len());

@@ -9,8 +9,9 @@
 #   image/build.sh --check-keys [--dev] [--keys DIR]
 #
 #   --torngatd PATH         torngatd binary built for Debian 13 (cargo build --release -p torngatd)
-#   --version V             image and extension version (default: the workspace version). The release
-#                           name is always the workspace's (workspace.metadata.torngat.release-name).
+#   --version V             image and extension version, a release version like 2026.1.0
+#                           (default: the workspace version). The release name is always the
+#                           workspace's (workspace.metadata.torngat.release-name).
 #   --authorized-keys FILE  SSH public keys allowed to log in as root
 #   --zfs                   compile the ZFS kernel modules and include ZFS (see README.md: do not give
 #                           such an image to others without legal advice)
@@ -48,6 +49,12 @@ version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' "$he
 read_release_name() { sed -n '/^[[:space:]]*\[workspace\.metadata\.torngat\][[:space:]]*\(#.*\)\{0,1\}$/,/^[[:space:]]*\[/s/^[[:space:]]*release-name[[:space:]]*=[[:space:]]*"\([^"]*\)"[[:space:]]*\(#.*\)\{0,1\}$/\1/p' "$1"; }
 valid_release_name() { local LC_ALL=C; [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$ ]]; }
 release_name=$(read_release_name "$here/../Cargo.toml")
+# The version: a release version, as `Version::parse` in crates/hostupdate/src/version.rs reads it (the
+# same grammar as valid_version in scripts/release/lib.sh): an update names the boot image
+# torngat_<version>.efi and the node parses the name back, so any other version would build an image
+# whose later updates the node cannot read. crates/hostupdate/tests/scripts.rs runs this definition and
+# the parser on the same cases.
+valid_version() { local LC_ALL=C; [[ $1 =~ ^[0-9]{4}\.[1-9][0-9]{0,2}\.(0|[1-9][0-9]{0,3})$ ]]; }
 dev=
 zfs=
 keys_file=
@@ -66,6 +73,7 @@ while [ $# -gt 0 ]; do
     *) echo "build.sh: unknown argument $1" >&2; exit 2 ;;
   esac
 done
+valid_version "$version" || die "the version must be a release version, year.release.revision (a four-digit year, the release of that year from 1, the revision from 0, no leading zeros), like 2026.1.0: '$version'"
 valid_release_name "$release_name" || die "release-name in Cargo.toml is missing, defined twice or not valid (1 to 32 of letters, digits, '.', '_', '-', the first a letter or digit): '$release_name'"
 if [ -z "$check_keys" ]; then
   : "${bin:?--torngatd is required}"
