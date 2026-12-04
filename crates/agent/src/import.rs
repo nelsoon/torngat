@@ -228,6 +228,11 @@ impl<T: ImageTool> Importer<T> {
     }
 
     /// Wakes the session loop when a step ends.
+    /// Whether an import of image `uid` still runs here.
+    pub fn importing(&self, uid: Uuid) -> bool {
+        self.tasks.contains_key(&uid)
+    }
+
     pub fn notifier(&self) -> Arc<Notify> {
         self.done.clone()
     }

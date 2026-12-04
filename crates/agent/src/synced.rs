@@ -8,11 +8,17 @@
 //!
 //! - The lists are the objects the controller wants here, and the unclaimed ones (kept as they
 //!   are). An object a `Remove` marked is left out of them, which is how its handler takes it
-//!   away; once that is done (an instance no longer runs; any other kind at the next pass) it is
-//!   dropped ([`Synced::removed`]) and its removal reported to the controller
-//!   (`ReportRemoved`), again at every pass until the controller answered, across sessions.
-//! - Nothing is handed to the handlers before a stream of this process reached `Compared`: until
-//!   then the node holds only part of what is wanted, and a handler would stop the rest.
+//!   away. It is dropped ([`Synced::settle`]) and its removal reported to the controller
+//!   (`ReportRemoved`, again at every pass until the controller answered, across sessions) only
+//!   on its handler's own evidence that it is gone ([`released`]): an instance no longer runs; a
+//!   volume's mapping was found closed by a storage pass that ran to its end; an image is no
+//!   longer imported; a pool or volume type after a storage pass that ran to its end (the
+//!   controller removes those only once the node released them). A pass that did not run, or
+//!   failed, is no evidence. A false report would let the controller drop its record while the
+//!   node still holds the object.
+//! - The handlers run only once the current stream reached `Compared` ([`Synced::due`]), and then
+//!   after each change: during a comparison the node holds only part of what it will hold (all
+//!   of it, for an agent that started with nothing), and a handler would stop the rest.
 //! - Storage is handed to its handlers only while the node holds the image settings (which the
 //!   controller sends whenever it can read storage), and the networks only while it holds them:
 //!   otherwise they are left as they are, as when the controller could not read them before.
@@ -23,7 +29,7 @@
 //! before this protocol); handlers that take a `Remove` instead of an absence; unclaimed objects
 //! shown to the operator by the node.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use tonic::transport::Channel;
@@ -31,7 +37,47 @@ use torngat_proto::API_VERSION;
 use torngat_proto::v1::control_client::ControlClient;
 use torngat_proto::v1::{HeartbeatRequest, Kind, RemovedReport, SyncDown, SyncUp};
 
+use uuid::Uuid;
+
 use crate::sync::{Action, Standing, SyncError, SyncState};
+
+/// What the handlers' last pass says about what is gone from the node.
+pub struct Pass<'a> {
+    /// The storage handlers (pools, volumes, images) ran this pass, to their end, without an
+    /// error.
+    pub storage: bool,
+    /// The instances that run.
+    pub running: &'a BTreeSet<Uuid>,
+    /// A volume's mapping was found closed by that pass.
+    pub volume_closed: &'a dyn Fn(Uuid) -> bool,
+    /// An image is still imported.
+    pub importing: &'a dyn Fn(Uuid) -> bool,
+}
+
+/// Whether the storage pass ran; the closures are not shown.
+impl std::fmt::Debug for Pass<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Pass")
+            .field("storage", &self.storage)
+            .field("running", &self.running.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Whether the object a `Remove` marked is gone from the node, on its handler's evidence.
+pub fn released(kind: Kind, id: &str, pass: &Pass<'_>) -> bool {
+    let Ok(uid) = id.parse::<Uuid>() else {
+        return false;
+    };
+    match kind {
+        Kind::Instance => !pass.running.contains(&uid),
+        Kind::Volume => pass.storage && (pass.volume_closed)(uid),
+        Kind::Image => pass.storage && !(pass.importing)(uid),
+        Kind::Pool | Kind::VolumeType => pass.storage,
+        // Never removed (one object per node), or not known.
+        Kind::ImageSettings | Kind::Networks | Kind::Unspecified => false,
+    }
+}
 
 /// The lists the handlers work from: what is wanted here, and what is unclaimed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -184,6 +230,24 @@ impl Synced {
                 _ => None,
             })
             .collect()
+    }
+
+    /// Drops the objects being removed that `pass` shows gone, and queues their reports; how many.
+    pub fn settle(&mut self, pass: &Pass<'_>) -> usize {
+        let gone: Vec<_> = self
+            .removing()
+            .into_iter()
+            .filter(|(kind, id, _)| released(*kind, id, pass))
+            .collect();
+        for (kind, id, revision) in &gone {
+            self.removed(*kind, id, *revision);
+        }
+        gone.len()
+    }
+
+    /// The handlers may run: the current stream reached `Compared`.
+    pub fn due(&self) -> bool {
+        self.ready() && self.state.compared()
     }
 
     /// The work of a `Remove` is done: the object is dropped, and the removal is to be reported.
@@ -351,5 +415,108 @@ mod tests {
         assert!(!is_compare_again(&tonic::Status::unavailable(
             "compare again"
         )));
+    }
+
+    fn pass<'a>(
+        storage: bool,
+        running: &'a BTreeSet<Uuid>,
+        closed: &'a dyn Fn(Uuid) -> bool,
+        importing: &'a dyn Fn(Uuid) -> bool,
+    ) -> Pass<'a> {
+        Pass {
+            storage,
+            running,
+            volume_closed: closed,
+            importing,
+        }
+    }
+
+    /// A node holding `(kind, id)` that a `Remove` at revision 8 marked.
+    fn removing(kind: Kind, id: &str) -> Synced {
+        let mut s = Synced::new();
+        start(&mut s);
+        s.apply(down(2, put(kind, id, 5, b"{}"))).unwrap();
+        s.apply(down(3, Msg::Compared(Compared { revision: 5 })))
+            .unwrap();
+        s.apply(down(
+            4,
+            Msg::Remove(Remove {
+                kind: kind as i32,
+                id: id.into(),
+                revision: 8,
+                reason: Reason::Deleted as i32,
+            }),
+        ))
+        .unwrap();
+        s
+    }
+
+    /// A volume still open after its `Remove` is not reported gone; it is once a storage pass
+    /// found it closed; a pass that did not run reports nothing, of any kind.
+    #[test]
+    fn a_removal_is_reported_only_on_its_handler_s_evidence() {
+        let v = Uuid::from_u128(1);
+        let none = BTreeSet::new();
+        let mut s = removing(Kind::Volume, &v.to_string());
+        let open = |_| false;
+        let closed = |_| true;
+        let idle = |_| false;
+        assert_eq!(s.settle(&pass(true, &none, &open, &idle)), 0, "still open");
+        assert_eq!(s.settle(&pass(false, &none, &closed, &idle)), 0, "no pass");
+        assert_eq!(s.unreported(), 0);
+        assert_eq!(s.settle(&pass(true, &none, &closed, &idle)), 1, "closed");
+        assert_eq!(s.unreported(), 1);
+        for kind in [Kind::Pool, Kind::VolumeType, Kind::Image] {
+            let mut s = removing(kind, &v.to_string());
+            assert_eq!(s.settle(&pass(false, &none, &closed, &idle)), 0, "{kind:?}");
+            assert_eq!(s.unreported(), 0, "{kind:?}");
+        }
+        let busy = |_| true;
+        let mut s = removing(Kind::Image, &v.to_string());
+        assert_eq!(
+            s.settle(&pass(true, &none, &closed, &busy)),
+            0,
+            "still imported"
+        );
+        assert_eq!(s.settle(&pass(true, &none, &closed, &idle)), 1);
+        // An instance: once it no longer runs, whatever else ran.
+        let running = BTreeSet::from([v]);
+        let mut s = removing(Kind::Instance, &v.to_string());
+        assert_eq!(s.settle(&pass(false, &running, &open, &idle)), 0, "runs");
+        assert_eq!(s.settle(&pass(false, &none, &open, &idle)), 1);
+        // An id that is not a uid is never taken as gone.
+        let mut s = removing(Kind::Pool, "not-a-uid");
+        assert_eq!(s.settle(&pass(true, &none, &closed, &idle)), 0);
+    }
+
+    /// A reconnect that brings N differences runs the handlers once, at its `Compared`.
+    #[test]
+    fn a_comparison_hands_over_to_the_handlers_once() {
+        let mut s = Synced::new();
+        start(&mut s);
+        s.apply(down(2, Msg::Compared(Compared { revision: 1 })))
+            .unwrap();
+        // Reconnect with ten differences.
+        s.open();
+        let mut due = 0;
+        let mut seq = 1;
+        let mut msgs = vec![Msg::Start(Start {
+            history: vec![7],
+            stream: 10,
+        })];
+        msgs.extend((0..10).map(|i| put(Kind::Instance, &format!("i{i}"), 3, b"{}")));
+        msgs.push(Msg::Compared(Compared { revision: 3 }));
+        for m in msgs {
+            s.apply(down(seq, m)).unwrap();
+            seq += 1;
+            if s.due() {
+                due += 1;
+            }
+        }
+        assert_eq!(due, 1);
+        // After it, each change.
+        s.apply(down(seq, put(Kind::Instance, "x", 4, b"{}")))
+            .unwrap();
+        assert!(s.due());
     }
 }

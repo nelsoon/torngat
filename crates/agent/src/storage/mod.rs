@@ -200,6 +200,9 @@ pub struct Storage<D, C> {
     volumes_reported: HashMap<Uuid, VolumeReport>,
     /// Volumes open for an instance on this node, with their size, as of the last pass.
     open: BTreeMap<Uuid, u64>,
+    /// The mappings still open after the last pass's sweep (kept, or that did not close);
+    /// `None` when that pass could not list them.
+    left_open: Option<BTreeSet<String>>,
     /// Scrubs of each pool, as this agent saw them.
     scrubs: HashMap<Uuid, Scrubs>,
 }
@@ -249,8 +252,17 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
             pools_reported: HashMap::new(),
             volumes_reported: HashMap::new(),
             open: BTreeMap::new(),
+            left_open: None,
             scrubs: HashMap::new(),
         }
+    }
+
+    /// Whether the last pass's sweep found the mapping of volume `uid` closed: `false` when it is
+    /// still open (in use, or it did not close) or the pass could not list the mappings.
+    pub fn closed(&self, uid: Uuid) -> bool {
+        self.left_open
+            .as_ref()
+            .is_some_and(|o| !o.contains(&mapping(uid)))
     }
 
     /// Reports are repeated in a new session: the controller may have missed them.
@@ -258,6 +270,7 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
         self.pools_reported.clear();
         self.volumes_reported.clear();
         self.open.clear();
+        self.left_open = None;
     }
 
     /// `inst`'s disks that are open on this node, in order (its boot disk first), and what it
@@ -372,6 +385,7 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
         filled: &BTreeSet<Uuid>,
         fill_error: impl Fn(Uuid) -> Option<String>,
     ) -> Result<bool, AgentError> {
+        self.left_open = None;
         let mut mine = BTreeMap::new();
         self.scrubs
             .retain(|u, _| a.pools.iter().any(|p| p.metadata.uid == *u));
@@ -442,6 +456,7 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
                 }
             }
         }
+        self.left_open = Some(open.keys().chain(&busy).cloned().collect());
 
         let mut in_use = BTreeMap::new();
         for v in &a.volumes {

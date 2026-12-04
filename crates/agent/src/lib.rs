@@ -1130,7 +1130,12 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                     down = stream.message() => {
                         let down = match down {
                             Ok(Some(d)) => d,
-                            Ok(None) => return Ok(()),
+                            // Ended without a status (the controller could not even queue its
+                            // "compare again"): a new comparison, as asked.
+                            Ok(None) => {
+                                compare_again = true;
+                                return Ok(());
+                            }
                             Err(s) => {
                                 compare_again = synced::is_compare_again(&s);
                                 return Err(s.into());
@@ -1143,11 +1148,14 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                             tracing::error!(error = %e, "a message from the controller is refused: the stream ends");
                             return Err(AgentError::Sync(e));
                         }
+                        // During a comparison only the state changes; the handlers run at its end
+                        // and after each change.
+                        if !synced.due() {
+                            continue;
+                        }
                         let Some(lists) = synced.lists() else { continue };
                         // Its comparison done: the session counts as healthy from here.
-                        if synced.state().compared() {
-                            first_set.get_or_insert_with(std::time::Instant::now);
-                        }
+                        first_set.get_or_insert_with(std::time::Instant::now);
                         // An undecodable entry (e.g. a newer controller) must not look "unassigned",
                         // or its workload would be stopped: give up on this session instead.
                         instances = lists
@@ -1173,6 +1181,8 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                 // Storage first: it opens the disks that instances start with.
                 // A volume opened or grown since: running instances get it.
                 let mut disks_changed = false;
+                // The storage handlers ran to their end: evidence for removals.
+                let mut storage_ran = false;
                 if let Some(a) = &assigned {
                     // Copies first: one that ended is reported in this pass.
                     importer.fill(storage.fills(a)).await;
@@ -1192,6 +1202,7 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                     importer
                         .reconcile(&mut client, &a.images, &a.image_settings, opened)
                         .await;
+                    storage_ran = true;
                 }
                 if changed || waiting || disks_changed {
                     let disks = |i: &Instance| storage.disks(assigned.as_ref(), i);
@@ -1202,17 +1213,18 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                     guests.refresh(&mut client, &instances).await;
                     network.apply(&instances, n, &guests).await;
                 }
-                // Removals: an instance is gone once it no longer runs; the other kinds were
-                // taken away by this pass. Each is then reported until answered.
-                if synced.ready() {
+                // Removals, on each handler's own evidence (`synced::released`); each is then
+                // reported until answered.
+                if synced.due() {
                     let running: BTreeSet<Uuid> = runtime.running().await.into_iter().collect();
-                    for (kind, id, revision) in synced.removing() {
-                        let still = kind == Kind::Instance
-                            && id.parse::<Uuid>().is_ok_and(|u| running.contains(&u));
-                        if !still {
-                            synced.removed(kind, &id, revision);
-                        }
-                    }
+                    let closed = |u| storage.closed(u);
+                    let importing = |u| importer.importing(u);
+                    synced.settle(&synced::Pass {
+                        storage: storage_ran,
+                        running: &running,
+                        volume_closed: &closed,
+                        importing: &importing,
+                    });
                     synced.report(&mut client).await;
                 }
                 // The next retry comes a full interval after this pass, however long it took.
@@ -1233,7 +1245,7 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
 }
 
 /// Answers the controller's requests, one at a time, until the stream ends (which ends the
-/// session, as the assignments stream does); never ends without a stream.
+/// session, as the sync stream does); never ends without a stream.
 async fn answer_requests<R: Runtime>(
     runtime: &R,
     client: &ControlClient<Channel>,
