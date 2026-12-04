@@ -42,7 +42,8 @@ pub trait Runtime: Send + Sync + 'static {
     /// Uids of instances currently running.
     fn running(&self) -> impl Future<Output = Vec<Uuid>> + Send;
     /// Removes what the runtime keeps of instances (console log, UEFI variables) that are not in
-    /// `keep`. Only called with every instance that is assigned or may still run in `keep`.
+    /// `keep`. Only called with every instance that is assigned, stopped after a restore
+    /// ([`crate::synced::Lists::stopped`]) or may still run in `keep`.
     fn forget(&self, keep: &std::collections::BTreeSet<Uuid>) -> impl Future<Output = ()> + Send {
         let _ = keep;
         async {}
@@ -65,12 +66,24 @@ pub trait Runtime: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Box<dyn ConsoleIo>, AttachError>> + Send;
 }
 
-/// In-memory runtime for tests: the running instances and the disks each started with.
+/// In-memory runtime for tests: the running instances and the disks each started with, and the
+/// instances whose state it keeps (every one started, until [`Runtime::forget`] drops it).
 /// Instances named `fail-*` fail to start.
 #[derive(Debug, Clone, Default)]
-pub struct FakeRuntime(Arc<Mutex<BTreeMap<Uuid, Vec<Disk>>>>);
+pub struct FakeRuntime(
+    Arc<Mutex<BTreeMap<Uuid, Vec<Disk>>>>,
+    Arc<Mutex<std::collections::BTreeSet<Uuid>>>,
+);
 
 impl FakeRuntime {
+    /// Whether it keeps state of the instance: started once and not forgotten since.
+    pub fn keeps_state(&self, uid: Uuid) -> bool {
+        self.1
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&uid)
+    }
+
     /// The disks a running instance started with.
     pub fn disks(&self, uid: Uuid) -> Option<Vec<Disk>> {
         self.0
@@ -95,6 +108,10 @@ impl Runtime for FakeRuntime {
             .unwrap_or_else(PoisonError::into_inner)
             .entry(inst.metadata.uid)
             .or_insert_with(|| disks.to_vec());
+        self.1
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(inst.metadata.uid);
         Ok(())
     }
 
@@ -116,6 +133,13 @@ impl Runtime for FakeRuntime {
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&uid);
         Ok(())
+    }
+
+    async fn forget(&self, keep: &std::collections::BTreeSet<Uuid>) {
+        self.1
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|u| keep.contains(u));
     }
 
     /// `console of <uid>` for a running instance.

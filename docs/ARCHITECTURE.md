@@ -69,15 +69,22 @@ Improvement Proposals ([AIP](https://google.aip.dev)). Mutations that take time 
   another node), at the record's own revision; the record goes once the node no longer holds the
   object (`sync_plan::may_prune`: the node's cursor, carried by its heartbeats, has passed it,
   and the node reported that removal done, on its handler's own evidence, or did not list the
-  object). A departure whose record cannot be written (the node's records at their bound, the
-  writer behind or not serving) leaves the object on the node, unclaimed: within one run of the
-  agent nothing leaves a node without a `Remove`; an agent that restarts still stops what the
-  controller does not list for it. A second class of departures is never seen by an index at all
+  object). Records are keyed by the uid of the node's record, so a node enrolled again under the
+  same name has none of the old one's. A departure whose record cannot be written (the node's
+  records at their bound, the writer behind or not serving) leaves the object on the node,
+  unclaimed: within one run of the agent nothing leaves a node without a `Remove`; an agent that
+  restarts still stops what the controller does not list for it. At a comparison of the same
+  history, an instance the node lists that is neither wanted there nor recorded is lost, and gets
+  a removal record (origin `comparison`), so the node removes it; other kinds stay unclaimed. A
+  departure without a record does not change either digest, so it waits for the node's next
+  comparison (a reconnect, or any "compare again"). A second class of departures is never seen by an index at all
   (a delete or move committed between a leader's loss and its successor's first build): it has
   no record, no error line and no count, and shows only as unclaimed at the node's next
   comparison. A store restored from
   a backup starts a new history (`Start.history`): nodes then take its lower revisions, and every
-  wanted object they list is sent again. Heartbeats carry the stream's number, its last message,
+  wanted object they list is sent again; at the end of that comparison (a rebase) the agent stops
+  the instances it holds unclaimed and closes their volumes, deleting nothing, and keeps them
+  stopped while they stay unclaimed. Heartbeats carry the stream's number, its last message,
   the node's cursor and a digest of what it holds; a digest that differs, a node that stalled, a
   queue that ran over or an answer not taken in time end the stream with `ABORTED` and "compare
   again" (or, when the transport has no room left for that status, just end it, which the node

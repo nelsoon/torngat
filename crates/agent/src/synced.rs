@@ -7,8 +7,8 @@
 //! (instances, storage, images, networks) and stop or release what a list no longer holds. So:
 //!
 //! - The lists are the objects the controller wants here, and the unclaimed ones (kept as they
-//!   are). An object a `Remove` marked is left out of them, which is how its handler takes it
-//!   away. It is dropped ([`Synced::settle`]) and its removal reported to the controller
+//!   are), except the instances stopped after a restore (below). An object a `Remove` marked is
+//!   left out of them, which is how its handler takes it away. It is dropped ([`Synced::settle`]) and its removal reported to the controller
 //!   (`ReportRemoved`, again at every pass until the controller answered, across sessions) only
 //!   on its handler's own evidence that it is gone ([`released`]): an instance no longer runs; a
 //!   volume's mapping was found closed by a storage pass that ran to its end; an image is no
@@ -19,6 +19,17 @@
 //! - The handlers run only once the current stream reached `Compared` ([`Synced::due`]), and then
 //!   after each change: during a comparison the node holds only part of what it will hold (all
 //!   of it, for an agent that started with nothing), and a handler would stop the rest.
+//! - **After a restore, unclaimed instances are stopped.** At the `Compared` of a rebase (the
+//!   stream's history is not the one of the last stream that reached `Compared`: the
+//!   controller's store was restored), every instance the node holds unclaimed is left out of
+//!   the instance list ([`Lists::stopped`]): the runtime stops it as it stops any instance the
+//!   list leaves out (its taps go with it), and storage closes its volumes' mappings unless
+//!   something else uses them. Nothing is deleted: the instance stays held, unclaimed and in the
+//!   inventory, its volumes and their blocks stay as they are, and its runtime state (console
+//!   log, UEFI variables) is kept. It stays stopped while it stays unclaimed, also across later
+//!   comparisons of the same history (one that is not a rebase stops nothing new); a `Put` that
+//!   makes it wanted again starts it, a `Remove` takes it away. Only instances: volumes, pools
+//!   and images the node holds unclaimed stay as they are.
 //! - Storage is handed to its handlers only while the node holds the image settings (which the
 //!   controller sends whenever it can read storage), and the networks only while it holds them:
 //!   otherwise they are left as they are, as when the controller could not read them before.
@@ -96,6 +107,9 @@ pub fn released(kind: Kind, id: &str, pass: &Pass<'_>) -> bool {
 pub struct Lists {
     /// JSON of `torngat_api::compute::Instance`.
     pub instances: Vec<Vec<u8>>,
+    /// Unclaimed instances stopped after a restore: left out of `instances` (so they do not run),
+    /// their runtime state kept.
+    pub stopped: BTreeSet<Uuid>,
     /// `None`: storage is left as it is.
     pub storage: Option<crate::storage::Sent>,
     /// JSON of `torngat_api::network::NodeNetworks`; `None`: left as they are.
@@ -124,6 +138,9 @@ pub struct Synced {
     waiting: BTreeMap<(Kind, String), u32>,
     /// When stuck removals were last logged.
     stuck_logged: Option<std::time::Instant>,
+    /// Ids of the instances held unclaimed that the `Compared` of a rebase stopped; kept while
+    /// they stay unclaimed (see the module docs).
+    stopped: BTreeSet<String>,
 }
 
 /// Passes a removal may wait before it is logged as stuck.
@@ -175,9 +192,13 @@ impl Synced {
 
     /// Applies one message; the actions for the kinds' handlers. Unclaimed objects are logged.
     pub fn apply(&mut self, down: SyncDown) -> Result<Vec<Action>, SyncError> {
+        let (comparing, rebase) = (!self.state.compared(), self.state.rebasing());
         let actions = self.state.apply(down)?;
         if self.state.compared() {
             self.compared_once = true;
+        }
+        if comparing && self.state.compared() {
+            self.compared(rebase);
         }
         for a in &actions {
             if let Action::MarkUnclaimed(kind, id) = a {
@@ -187,6 +208,26 @@ impl Synced {
         }
         self.note_beat();
         Ok(actions)
+    }
+
+    /// At a `Compared`: after a rebase, the instances held unclaimed are stopped; otherwise those
+    /// stopped before stay so while they stay unclaimed.
+    fn compared(&mut self, rebase: bool) {
+        let unclaimed: BTreeSet<String> = self
+            .state
+            .iter()
+            .filter(|(kind, _, o)| *kind == Kind::Instance && o.standing == Standing::Unclaimed)
+            .map(|(_, id, _)| id.to_owned())
+            .collect();
+        if rebase {
+            for id in unclaimed.difference(&self.stopped) {
+                tracing::warn!(kind = ?Kind::Instance, %id,
+                    "unclaimed after a restore: stopped; its disks are kept");
+            }
+            self.stopped = unclaimed;
+        } else {
+            self.stopped.retain(|id| unclaimed.contains(id));
+        }
     }
 
     fn note_beat(&self) {
@@ -220,8 +261,15 @@ impl Synced {
         let mut lists = Lists::default();
         let mut sent = crate::storage::Sent::default();
         let mut settings = None;
-        for (kind, _, o) in self.state.iter() {
+        for (kind, id, o) in self.state.iter() {
             if matches!(o.standing, Standing::Removing { .. }) {
+                continue;
+            }
+            if kind == Kind::Instance
+                && o.standing == Standing::Unclaimed
+                && self.stopped.contains(id)
+            {
+                lists.stopped.extend(id.parse::<Uuid>().ok());
                 continue;
             }
             let json = o.json.clone();
@@ -610,5 +658,158 @@ mod tests {
         let closed = |_| true;
         s.settle(&pass(true, &none, &closed, &idle));
         assert_eq!(s.stuck(), 0, "done: no longer waiting");
+    }
+
+    /// One stream of `history`: a `Put` for each of `puts` (kind, id, revision), an `Unknown`
+    /// for each of `unknown`, then `Compared`.
+    fn stream(s: &mut Synced, history: u8, puts: &[(Kind, &str, u64)], unknown: &[(Kind, &str)]) {
+        s.open();
+        let mut seq = 1;
+        s.apply(down(
+            seq,
+            Msg::Start(Start {
+                history: vec![history],
+                stream: 9,
+            }),
+        ))
+        .unwrap();
+        for (kind, id, revision) in puts {
+            seq += 1;
+            s.apply(down(seq, put(*kind, id, *revision, id.as_bytes())))
+                .unwrap();
+        }
+        for (kind, id) in unknown {
+            seq += 1;
+            s.apply(down(
+                seq,
+                Msg::Unknown(torngat_proto::v1::Unknown {
+                    kind: *kind as i32,
+                    id: (*id).into(),
+                }),
+            ))
+            .unwrap();
+        }
+        s.apply(down(seq + 1, Msg::Compared(Compared { revision: 50 })))
+            .unwrap();
+    }
+
+    fn listed(s: &mut Synced) -> Vec<(i32, String)> {
+        s.open()
+            .into_iter()
+            .flat_map(|p| p.held)
+            .map(|h| (h.kind, h.id))
+            .collect()
+    }
+
+    /// After a restore (a rebase), the instances held unclaimed are stopped: out of the instance
+    /// list, in `stopped`, still held and listed in the inventory. Other kinds stay as they are.
+    #[test]
+    fn a_restore_stops_the_unclaimed_instances_and_keeps_them() {
+        let (a, b) = (Uuid::from_u128(0xa), Uuid::from_u128(0xb));
+        let (a_id, b_id, v) = (
+            a.to_string(),
+            b.to_string(),
+            Uuid::from_u128(0xc).to_string(),
+        );
+        let mut s = Synced::new();
+        stream(
+            &mut s,
+            7,
+            &[
+                (Kind::Instance, &a_id, 5),
+                (Kind::Instance, &b_id, 6),
+                (Kind::Volume, &v, 7),
+                (Kind::ImageSettings, "", 4),
+            ],
+            &[],
+        );
+        assert_eq!(s.lists().unwrap().instances.len(), 2);
+        // Restored: `a` and the volume are unknown to the restored store, `b` is wanted.
+        stream(
+            &mut s,
+            8,
+            &[(Kind::Instance, &b_id, 3), (Kind::ImageSettings, "", 2)],
+            &[(Kind::Instance, &a_id), (Kind::Volume, &v)],
+        );
+        let l = s.lists().unwrap();
+        assert_eq!(l.instances, vec![b_id.as_bytes().to_vec()], "only b runs");
+        assert_eq!(l.stopped, BTreeSet::from([a]));
+        assert_eq!(
+            l.storage.unwrap().volumes_json,
+            vec![v.as_bytes().to_vec()],
+            "an unclaimed volume stays in the storage list"
+        );
+        assert_eq!(
+            s.state().get(Kind::Instance, &a_id).unwrap().standing,
+            Standing::Unclaimed
+        );
+        assert!(s.removing().is_empty(), "nothing is removed");
+        let held = listed(&mut s);
+        assert!(
+            held.contains(&(Kind::Instance as i32, a_id.clone())),
+            "still listed"
+        );
+        assert!(held.contains(&(Kind::Volume as i32, v.clone())));
+
+        // A comparison of the same history that finds it unclaimed again: it stays stopped.
+        stream(&mut s, 8, &[], &[(Kind::Instance, &a_id)]);
+        assert_eq!(s.lists().unwrap().stopped, BTreeSet::from([a]));
+        assert_eq!(s.lists().unwrap().instances.len(), 1);
+        // Wanted again (a later backup restored, say): it runs again, no longer stopped.
+        stream(&mut s, 8, &[(Kind::Instance, &a_id, 40)], &[]);
+        let l = s.lists().unwrap();
+        assert!(l.stopped.is_empty());
+        assert_eq!(l.instances.len(), 2);
+    }
+
+    /// A comparison of the same history that finds an instance unclaimed does not stop it.
+    #[test]
+    fn a_same_history_comparison_stops_nothing() {
+        let a = Uuid::from_u128(0xa).to_string();
+        let mut s = Synced::new();
+        stream(&mut s, 7, &[(Kind::Instance, &a, 5)], &[]);
+        stream(&mut s, 7, &[], &[(Kind::Instance, &a)]);
+        let l = s.lists().unwrap();
+        assert!(l.stopped.is_empty());
+        assert_eq!(l.instances, vec![a.as_bytes().to_vec()], "kept as it is");
+        // The first stream of a process (no history yet) is no rebase either.
+        let mut fresh = Synced::new();
+        stream(&mut fresh, 7, &[(Kind::Instance, &a, 5)], &[]);
+        assert!(fresh.lists().unwrap().stopped.is_empty());
+    }
+
+    /// A stopped instance that a `Remove` then marks is taken away like any other, and leaves
+    /// `stopped`.
+    #[test]
+    fn a_stopped_instance_can_still_be_removed() {
+        let a = Uuid::from_u128(0xa).to_string();
+        let mut s = Synced::new();
+        stream(&mut s, 7, &[(Kind::Instance, &a, 5)], &[]);
+        stream(&mut s, 8, &[], &[(Kind::Instance, &a)]);
+        assert_eq!(s.lists().unwrap().stopped.len(), 1);
+        s.open();
+        s.apply(down(
+            1,
+            Msg::Start(Start {
+                history: vec![8],
+                stream: 10,
+            }),
+        ))
+        .unwrap();
+        s.apply(down(
+            2,
+            Msg::Remove(Remove {
+                kind: Kind::Instance as i32,
+                id: a.clone(),
+                revision: 60,
+                reason: Reason::Deleted as i32,
+            }),
+        ))
+        .unwrap();
+        s.apply(down(3, Msg::Compared(Compared { revision: 60 })))
+            .unwrap();
+        let l = s.lists().unwrap();
+        assert!(l.stopped.is_empty() && l.instances.is_empty());
+        assert_eq!(s.removing(), vec![(Kind::Instance, a, 60)]);
     }
 }

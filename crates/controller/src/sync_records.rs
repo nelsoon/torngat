@@ -8,21 +8,24 @@
 //!   without one and whenever a stream finds none. Replaced by `torngatd restore`, which also leaves out every removal record of the backup. Never
 //!   changed otherwise. Every `Sync` stream starts with it (`Start.history`): a node that sees
 //!   another one knows that the revisions it holds belong to a replaced history.
-//! - **A removal record** (`platform/removals/<node>/<kind>/<id>`, format 2 written, 1 and 2
-//!   read; it names the uid of the node record it was written for, so that a record written
-//!   after that node was removed is not taken for a later node of the same name: only for a record
-//!   that carries a uid. One written while the node had no readable record has `node: null`, and a
-//!   format 1 record has none: either can be used for a later node of the same name, which then
-//!   gets a `Remove` for an object it never held, answers that it is gone, and the record is
-//!   pruned. A node record that does not decode makes the uid-bearing records look foreign: they
-//!   are deleted): the object
-//!   left that node
-//!   (deleted, or moved to another node) at the record's own store revision, which is what the
-//!   `Remove` carries. Written by the node index when it sees the object leave the node (written
-//!   again, so replaced, at each later departure: no older record for the same object stays), and
-//!   deleted when the node no longer holds the object (`crate::sync_plan::may_prune`), when the
-//!   object is wanted on that node again, or when the node's record is removed. A record names
-//!   the history it was written in; one of another history is not used, and is deleted.
+//! - **A removal record** (`platform/removals/<node uid>/<kind>/<id>`, format 1): the object left
+//!   that node (deleted, or moved to another node) at the record's own store revision, which is
+//!   what the `Remove` carries, or a comparison found the node holding an instance the controller
+//!   has no record of (`origin`: `departure` or `comparison`). The key names the node by the uid
+//!   of its node record, not its name: a node removed and enrolled again under the same name is
+//!   another node, with another uid, and has none of the old one's records. The key is the only
+//!   place that says whose a record is. A record is written only when the node's record decodes
+//!   (so its uid is known); otherwise the object gets none (counted and logged). The records of
+//!   a node go when its node record is removed or replaced by another node's; one that lands
+//!   later (a write already on its way) names a uid that is no node's, and is deleted when the
+//!   index sees it (kept, unused, while some node record does not decode: it might be that
+//!   node's). Written by the node index (written again, so replaced, at each later departure: no
+//!   older record for the same object stays), and deleted when the node no longer holds the
+//!   object (`crate::sync_plan::may_prune`), or when the object is wanted on that node again. A
+//!   record names the history it was written in; one of another history is not used, and is
+//!   deleted. Format 1 is the only one: forms written by earlier commits of this branch (keyed by
+//!   the node's name, or with a `node` field) were never merged nor released; their keys or
+//!   values are refused, and left alone as any value of an unknown shape.
 
 use serde::{Deserialize, Serialize};
 use torngat_proto::v1::Kind;
@@ -49,31 +52,32 @@ struct HistoryValue {
 #[serde(deny_unknown_fields)]
 struct RecordValue {
     version: u32,
-    /// `deleted` or `moved`.
+    /// `deleted`, `moved` or `operator`.
     reason: String,
     /// The history it was written in, lowercase hex.
     history: String,
+    /// `departure` or `comparison`.
+    origin: String,
 }
 
-/// A removal record of format 2: format 1 and the uid of the node record it was written for (none
-/// when the node had no record).
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RecordValueV2 {
-    version: u32,
-    reason: String,
-    history: String,
-    /// Required, `null` included: a format 2 record without it is not one.
-    node: NodeUid,
+/// Why a record was written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Origin {
+    /// The object left the node's wanted set (deleted, moved).
+    Departure,
+    /// A same-history comparison found the node holding an instance the controller has no
+    /// record of.
+    Comparison,
 }
 
-/// A node uid or `null`, as a field that must be there.
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(transparent)]
-struct NodeUid(Option<uuid::Uuid>);
-
-/// The removal record format written now.
-const RECORD_VERSION: u32 = 2;
+impl Origin {
+    fn text(self) -> &'static str {
+        match self {
+            Origin::Departure => "departure",
+            Origin::Comparison => "comparison",
+        }
+    }
+}
 
 /// A removal record as read.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,9 +85,7 @@ pub struct Record {
     pub reason: Reason,
     /// The history it was written in.
     pub history: Vec<u8>,
-    /// The uid of the node record it was written for (format 2; none in format 1, or when the
-    /// node had no record).
-    pub node: Option<uuid::Uuid>,
+    pub origin: Origin,
 }
 
 fn reason_text(reason: Reason) -> Option<&'static str> {
@@ -183,60 +185,34 @@ pub fn segment_kind(segment: &str) -> Option<Kind> {
         .find(|k| kind_segment(*k) == Some(segment))
 }
 
-/// A removal record in format 1 (no node uid): no longer written, kept for its known answers.
-pub fn encode_record(reason: Reason, history: &[u8]) -> Option<Vec<u8>> {
+/// A removal record as stored; `None` for no reason.
+pub fn encode_record(reason: Reason, history: &[u8], origin: Origin) -> Option<Vec<u8>> {
     serde_json::to_vec(&RecordValue {
         version: VERSION,
         reason: reason_text(reason)?.into(),
         history: hex(history),
+        origin: origin.text().into(),
     })
     .ok()
 }
 
-/// A removal record as written now (format 2), for the node record of uid `node` (none when the
-/// node has no record).
-pub fn encode_record_for(
-    reason: Reason,
-    history: &[u8],
-    node: Option<uuid::Uuid>,
-) -> Option<Vec<u8>> {
-    serde_json::to_vec(&RecordValueV2 {
-        version: RECORD_VERSION,
-        reason: reason_text(reason)?.into(),
-        history: hex(history),
-        node: NodeUid(node),
-    })
-    .ok()
-}
-
-/// A stored removal record of format 1 or 2, or `None` for a value that is not one (another
-/// version, another shape: never read as something else).
-pub fn decode(value: &[u8]) -> Option<Record> {
-    // By its version first: serde would take a missing `node` for `null`, and a format 1
-    // record for a format 2 one without it.
-    let v: serde_json::Value = serde_json::from_slice(value).ok()?;
-    let (reason, history, node) = match v.get("version")?.as_u64()? {
-        1 => {
-            let r: RecordValue = serde_json::from_value(v).ok()?;
-            (r.reason, r.history, None)
-        }
-        2 if v.as_object()?.contains_key("node") => {
-            let r: RecordValueV2 = serde_json::from_value(v).ok()?;
-            (r.reason, r.history, r.node.0)
-        }
+/// A stored removal record, or `None` for a value that is not one (another version, another
+/// shape: never read as something else).
+pub fn decode_record(value: &[u8]) -> Option<Record> {
+    let v: RecordValue = serde_json::from_slice(value).ok()?;
+    if v.version != VERSION {
+        return None;
+    }
+    let origin = match v.origin.as_str() {
+        "departure" => Origin::Departure,
+        "comparison" => Origin::Comparison,
         _ => return None,
     };
     Some(Record {
-        reason: text_reason(&reason)?,
-        history: unhex(&history)?,
-        node,
+        reason: text_reason(&v.reason)?,
+        history: unhex(&v.history)?,
+        origin,
     })
-}
-
-/// A stored removal record's reason and history (format 1 or 2), or `None` for a value that is
-/// not one.
-pub fn decode_record(value: &[u8]) -> Option<(Reason, Vec<u8>)> {
-    decode(value).map(|r| (r.reason, r.history))
 }
 
 #[cfg(test)]
@@ -253,48 +229,37 @@ mod tests {
             r#"{"version":1,"history":"abababababababababababababababab"}"#
         );
         assert_eq!(
-            String::from_utf8(encode_record(Reason::Moved, &h).unwrap()).unwrap(),
-            r#"{"version":1,"reason":"moved","history":"abababababababababababababababab"}"#
-        );
-        assert_eq!(
             decode_history(br#"{"version":1,"history":"000102030405060708090a0b0c0d0e0f"}"#),
             Some((0..16).collect())
         );
         assert_eq!(
-            decode_record(br#"{"version":1,"reason":"deleted","history":"00ff"}"#),
-            Some((Reason::Deleted, vec![0, 0xff]))
+            String::from_utf8(encode_record(Reason::Deleted, &h, Origin::Departure).unwrap())
+                .unwrap(),
+            r#"{"version":1,"reason":"deleted","history":"abababababababababababababababab","origin":"departure"}"#
         );
         assert_eq!(
-            String::from_utf8(encode_record(Reason::Operator, &h).unwrap()).unwrap(),
-            r#"{"version":1,"reason":"operator","history":"abababababababababababababababab"}"#
+            String::from_utf8(encode_record(Reason::Moved, &h, Origin::Comparison).unwrap())
+                .unwrap(),
+            r#"{"version":1,"reason":"moved","history":"abababababababababababababababab","origin":"comparison"}"#
         );
         assert_eq!(
-            decode_record(br#"{"version":1,"reason":"operator","history":"0a"}"#),
-            Some((Reason::Operator, vec![0x0a]))
-        );
-        let node = uuid::Uuid::from_u128(0x0102);
-        assert_eq!(
-            String::from_utf8(encode_record_for(Reason::Deleted, &h, Some(node)).unwrap()).unwrap(),
-            r#"{"version":2,"reason":"deleted","history":"abababababababababababababababab","node":"00000000-0000-0000-0000-000000000102"}"#
-        );
-        assert_eq!(
-            String::from_utf8(encode_record_for(Reason::Moved, &h, None).unwrap()).unwrap(),
-            r#"{"version":2,"reason":"moved","history":"abababababababababababababababab","node":null}"#
-        );
-        assert_eq!(
-            decode(br#"{"version":2,"reason":"operator","history":"0a","node":"00000000-0000-0000-0000-000000000102"}"#),
-            Some(Record {
-                reason: Reason::Operator,
-                history: vec![0x0a],
-                node: Some(node),
-            })
-        );
-        assert_eq!(
-            decode(br#"{"version":1,"reason":"deleted","history":"00ff"}"#),
+            decode_record(
+                br#"{"version":1,"reason":"deleted","history":"00ff","origin":"departure"}"#
+            ),
             Some(Record {
                 reason: Reason::Deleted,
                 history: vec![0, 0xff],
-                node: None,
+                origin: Origin::Departure,
+            })
+        );
+        assert_eq!(
+            decode_record(
+                br#"{"version":1,"reason":"operator","history":"0a","origin":"comparison"}"#
+            ),
+            Some(Record {
+                reason: Reason::Operator,
+                history: vec![0x0a],
+                origin: Origin::Comparison,
             })
         );
     }
@@ -319,10 +284,24 @@ mod tests {
             r#"{"version":2,"reason":"deleted","history":"00"}"#,
             r#"{"version":1,"reason":"gone","history":"00"}"#,
             r#"{"version":1,"reason":"deleted","history":"0"}"#,
+            // The forms an earlier commit of this branch wrote: not read.
+            r#"{"version":1,"reason":"deleted","history":"00ff"}"#,
+            r#"{"version":2,"reason":"deleted","history":"00","node":"00000000-0000-0000-0000-000000000102"}"#,
+            r#"{"version":1,"reason":"deleted","history":"00","node":"00000000-0000-0000-0000-000000000102","origin":"departure"}"#,
+            r#"{"version":1,"reason":"deleted","history":"00","node":null,"origin":"departure"}"#,
+            // No origin, another origin, another version, a reason not known, half a byte.
+            r#"{"version":1,"reason":"deleted","history":"00"}"#,
+            r#"{"version":1,"reason":"deleted","history":"00","origin":"guess"}"#,
+            r#"{"version":2,"reason":"deleted","history":"00","origin":"departure"}"#,
+            r#"{"version":1,"reason":"gone","history":"00","origin":"departure"}"#,
+            r#"{"version":1,"reason":"deleted","history":"0","origin":"departure"}"#,
         ] {
             assert_eq!(decode_record(bad.as_bytes()), None, "{bad}");
         }
-        assert_eq!(encode_record(Reason::Unspecified, &[1]), None);
+        assert_eq!(
+            encode_record(Reason::Unspecified, &[1], Origin::Departure),
+            None
+        );
     }
 
     #[test]

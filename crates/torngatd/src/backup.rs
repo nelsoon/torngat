@@ -224,7 +224,20 @@ mod tests {
         let n1 = Name::new("n1").unwrap();
         for (key, kept) in [
             (keys::sync_history().unwrap(), false),
-            (keys::removal(&n1, "instance", "x").unwrap(), false),
+            // A removal record (`keys::removal`, keyed by the node's uid).
+            (
+                Key::new(
+                    "platform",
+                    [
+                        "removals",
+                        "00000000-0000-0000-0000-000000000001",
+                        "instance",
+                        "x",
+                    ],
+                )
+                .unwrap(),
+                false,
+            ),
             (keys::join_token("t").unwrap(), false),
             (me.clone(), false),
             (keys::node(&n1).unwrap(), true),

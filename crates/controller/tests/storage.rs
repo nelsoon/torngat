@@ -1303,3 +1303,195 @@ async fn instances_get_their_disks() {
         VolumePhase::Ready
     );
 }
+
+/// What a restore of an older backup leaves for a node: the store's history replaced, and the
+/// instance and volume made since the backup gone, without removal records. While the history
+/// does not decode, every stream waits and a departure gets no record (none could be of the
+/// restored history), which makes that deterministic here; `torngatd restore` itself writes the
+/// new history offline.
+async fn restore_without(e: &Env, instance: &str, volume: &str) {
+    e.store
+        .put(
+            keys::sync_history().unwrap(),
+            b"{}".to_vec(),
+            Precondition::None,
+        )
+        .await
+        .unwrap();
+    for k in [
+        keys::instance(&scope(), &n(instance)).unwrap(),
+        keys::volume(&scope(), &n(volume)).unwrap(),
+    ] {
+        e.store.delete(k, Precondition::None).await.unwrap();
+    }
+    torngat_controller::sync_records::replace_history(&e.store)
+        .await
+        .unwrap();
+}
+
+/// A node with a pool, a volume `v1` on it, and an instance `i1` that runs with it.
+async fn running_with_a_volume(
+    e: &Env,
+    runtime: &torngat_agent::FakeRuntime,
+    crypt: &torngat_agent::storage::FakeCrypt,
+    dir: &std::path::Path,
+) -> (Uuid, Uuid) {
+    use torngat_agent::storage::mapping;
+    pool(e, "data", "n1").await;
+    until("pool ready", || async {
+        pool_now(e, "data").await.unwrap().status.ready
+    })
+    .await;
+    volume_type(e, "fast", &["data"]).await;
+    let v = pending(e, "v1", 1).await;
+    let uid = v.metadata.uid;
+    place(e, &v, Some("n1")).await.unwrap();
+    until("volume ready", || async {
+        volume_now(e, "v1").await.unwrap().status.phase == VolumePhase::Ready
+    })
+    .await;
+    let i1 = instance(e, "i1", "n1", &["v1"]).await;
+    until("running with its volume open", || async {
+        runtime.disks(i1).is_some() && crypt.state().open.contains_key(&mapping(uid))
+    })
+    .await;
+    assert!(dir.join(format!("{uid}.img")).exists());
+    (i1, uid)
+}
+
+/// After a restore (the node's history is not the store's), the agent stops the instance the
+/// restored store does not know, and closes its volume's mapping; nothing is deleted: the
+/// volume's file and header stay, the instance's runtime state stays, and the node still holds
+/// it. At the next comparison of the same history, the controller records the instance (origin
+/// `comparison`), the node removes it, and only then is its runtime state dropped; the volume
+/// is never recorded and its file stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restore_stops_what_the_node_holds_unclaimed_and_deletes_nothing() {
+    use torngat_agent::storage::{FakeCrypt, FileDriver, mapping};
+    let e = env(Vec::new(), false).await;
+    let root = tempfile::TempDir::new().unwrap();
+    let dir = root.path().join("data");
+    std::fs::create_dir(&dir).unwrap();
+    let crypt = FakeCrypt::default();
+    let runtime = torngat_agent::FakeRuntime::default();
+    tokio::spawn(torngat_agent::run(
+        node_cfg(&e, "n1", "active").await,
+        runtime.clone(),
+        FileDriver::new(root.path(), 8 * GIB, false),
+        crypt.clone(),
+    ));
+    let (i1, v1) = running_with_a_volume(&e, &runtime, &crypt, &dir).await;
+    let file = dir.join(format!("{v1}.img"));
+
+    restore_without(&e, "i1", "v1").await;
+    until("stopped and closed", || async {
+        runtime.disks(i1).is_none() && !crypt.state().open.contains_key(&mapping(v1))
+    })
+    .await;
+    assert!(file.exists(), "the volume's blocks stay");
+    assert!(
+        crypt.state().formatted.contains_key(&file),
+        "its header stays"
+    );
+    assert!(runtime.keeps_state(i1), "its runtime state stays");
+    // Stays stopped.
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert!(runtime.disks(i1).is_none());
+
+    // A comparison of the same history (the stream ends, the node opens another).
+    let history = e
+        .store
+        .get(&keys::sync_history().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    e.store
+        .put(
+            keys::sync_history().unwrap(),
+            b"{}".to_vec(),
+            Precondition::None,
+        )
+        .await
+        .unwrap();
+    e.store
+        .put(
+            keys::sync_history().unwrap(),
+            history.value,
+            Precondition::None,
+        )
+        .await
+        .unwrap();
+    let node: torngat_api::node::Node = read(&e, keys::node(&n("n1")).unwrap()).await.unwrap();
+    let rec = keys::removal(node.metadata.uid, "instance", &i1.to_string()).unwrap();
+    until("recorded and removed", || async {
+        !runtime.keeps_state(i1) && e.store.get(&rec).await.unwrap().is_some()
+    })
+    .await;
+    let stored = e.store.get(&rec).await.unwrap().unwrap();
+    let r = torngat_controller::sync_records::decode_record(&stored.value).unwrap();
+    assert_eq!(
+        r.origin,
+        torngat_controller::sync_records::Origin::Comparison
+    );
+    let vrec = keys::removal(node.metadata.uid, "volume", &v1.to_string()).unwrap();
+    assert!(
+        e.store.get(&vrec).await.unwrap().is_none(),
+        "no volume is recorded"
+    );
+    assert!(file.exists() && crypt.state().formatted.contains_key(&file));
+    assert!(runtime.disks(i1).is_none());
+}
+
+/// An agent restarted during a restore holds nothing (its state is in memory): the instance it
+/// ran is not listed, so it is stopped and its volume's mapping closed, as at any restart. The
+/// volume's file and header stay. What does not stay (a known gap, documented): the node no
+/// longer knows it holds them, and the instance's runtime state is dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_restarted_during_a_restore_stops_and_deletes_nothing_on_disk() {
+    use torngat_agent::storage::{FakeCrypt, FileDriver, mapping};
+    let e = env(Vec::new(), false).await;
+    let root = tempfile::TempDir::new().unwrap();
+    let dir = root.path().join("data");
+    std::fs::create_dir(&dir).unwrap();
+    let crypt = FakeCrypt::default();
+    let runtime = torngat_agent::FakeRuntime::default();
+    let cfg = node_cfg(&e, "n1", "active").await;
+    let agent = tokio::spawn(torngat_agent::run(
+        cfg.clone(),
+        runtime.clone(),
+        FileDriver::new(root.path(), 8 * GIB, false),
+        crypt.clone(),
+    ));
+    let (i1, v1) = running_with_a_volume(&e, &runtime, &crypt, &dir).await;
+    let file = dir.join(format!("{v1}.img"));
+
+    // The history no longer decodes: the node's stream ends and waits. The agent restarts then
+    // (its instances and mappings stay, as a real restart leaves them).
+    e.store
+        .put(
+            keys::sync_history().unwrap(),
+            b"{}".to_vec(),
+            Precondition::None,
+        )
+        .await
+        .unwrap();
+    agent.abort();
+    let _ = agent.await;
+    assert!(runtime.disks(i1).is_some(), "still runs");
+    restore_without(&e, "i1", "v1").await;
+    tokio::spawn(torngat_agent::run(
+        cfg,
+        runtime.clone(),
+        FileDriver::new(root.path(), 8 * GIB, false),
+        crypt.clone(),
+    ));
+    until("stopped and closed", || async {
+        runtime.disks(i1).is_none() && !crypt.state().open.contains_key(&mapping(v1))
+    })
+    .await;
+    assert!(file.exists(), "the volume's blocks stay");
+    assert!(
+        crypt.state().formatted.contains_key(&file),
+        "its header stays"
+    );
+}

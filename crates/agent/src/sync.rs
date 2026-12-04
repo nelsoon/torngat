@@ -465,6 +465,12 @@ impl SyncState {
         !self.comparing
     }
 
+    /// The current stream is a rebase (its history is not the one of the last stream that
+    /// reached `Compared`), and its `Compared` is not here yet.
+    pub fn rebasing(&self) -> bool {
+        self.rebase
+    }
+
     fn skip(&mut self) -> Vec<Action> {
         self.skipped = self.skipped.saturating_add(1);
         Vec::new()

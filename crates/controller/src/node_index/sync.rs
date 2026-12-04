@@ -46,6 +46,7 @@ use crate::sync_plan::{
     Change, CompareSpacing, Declared, Enqueued, Fault, Outgoing, Plan, RemovalRecord, Settled,
     Verdict, Wanted, may_prune,
 };
+use crate::sync_records::Origin;
 
 /// The JSON of an object, shared between the index and the snapshots of its streams.
 pub(crate) type Bytes = Arc<[u8]>;
@@ -82,10 +83,11 @@ pub(crate) enum Op {
     /// A removal record of `node`'s object of kind `kind`, written whatever is there.
     Write {
         node: Name,
-        /// The uid of the node's record when it was queued (none: the node had no record). The
-        /// write is dropped if the node's record is another by then.
-        node_uid: Option<Uuid>,
+        /// The uid of the node's record when it was queued (the record names it). The write is
+        /// dropped if the node's record is another by then.
+        node_uid: Uuid,
         kind: PKind,
+        origin: Origin,
         key: Key,
         value: Vec<u8>,
     },
@@ -106,7 +108,7 @@ impl std::fmt::Debug for Op {
     }
 }
 
-/// Why a departure got no removal record.
+/// Why an object got no removal record (a departure, or an instance a comparison found unknown).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum NoRecord {
     /// The node has [`MAX_RECORDS_PER_NODE`] records already.
@@ -122,6 +124,8 @@ pub(crate) enum NoRecord {
     /// The node's record was removed or made again while the write waited: the record would
     /// not be the new node's.
     NodeChanged,
+    /// The node has no record that decodes, so no uid to name: a record would not be this node's.
+    NoNode,
 }
 
 /// Counters of what the sync side did; read by tests and logged.
@@ -145,6 +149,12 @@ pub(crate) struct Counters {
     pub records_pruned: AtomicU64,
     /// Departures that got no record ([`NoRecord`]): the object stays on its node, unclaimed.
     pub departures_unrecorded: AtomicU64,
+    /// Instances a comparison of the same history found unknown on their node (not wanted there,
+    /// no record): a record is queued for each, so that the node removes it.
+    pub unknown_recorded: AtomicU64,
+    /// Such instances that got no record ([`NoRecord`]): they stay on their node, unclaimed,
+    /// until a later comparison records them.
+    pub unknown_unrecorded: AtomicU64,
     /// Writes and deletes lost: the writer's queue was full, or they could not be made in time.
     pub ops_lost: AtomicU64,
     /// Objects kept at a revision a node listed ([`NodeIndex::open_stream`]).
@@ -214,6 +224,10 @@ pub(crate) struct Slot {
     /// What the node holds that the controller has no record of, until the next stream: at most
     /// [`MAX_UNCLAIMED_KEPT`].
     unclaimed: Vec<ObjectKey>,
+    /// The uid of the node's record when the stream opened (none: it did not decode). Only the
+    /// records of that uid reach the stream: a node enrolled again under the same name is
+    /// another node.
+    node_uid: Option<Uuid>,
     /// The highest trusted cursor the node reported.
     cursor: u64,
     /// Something changed that may let a record go (a higher cursor, a report, a record, the
@@ -252,12 +266,13 @@ pub(crate) struct SyncSide {
     networks: HashMap<Name, (Bytes, u64)>,
     pub(crate) slots: HashMap<Name, Slot>,
     spacing: HashMap<Name, CompareSpacing>,
-    /// A node's report that a removal is done: the index's revision when it was accepted.
-    gone: HashMap<(Name, ObjectKey), u64>,
-    /// Record writes queued or being written, by node, not yet seen stored.
-    writing: HashMap<Name, HashSet<Key>>,
-    /// Departures without a record in the change being applied, to log once each.
-    unrecorded: BTreeMap<(Name, PKind, NoRecord), u64>,
+    /// A node's report that a removal is done, by node uid and object: the index's revision when
+    /// it was accepted.
+    gone: HashMap<(Uuid, ObjectKey), u64>,
+    /// Record writes queued or being written, by node uid, not yet seen stored.
+    writing: HashMap<Uuid, HashSet<Key>>,
+    /// Objects without a record in the change being applied, to log once each.
+    unrecorded: BTreeMap<Unrecorded, u64>,
     pub(crate) ops: Vec<Op>,
     next_stream: u64,
     /// [`MAX_RECORDS_PER_NODE`], or a test's.
@@ -294,15 +309,25 @@ impl Default for SyncSide {
     }
 }
 
-/// Logs the departures that got no record, one line per node, kind and reason, and counts them.
-pub(super) fn log_unrecorded(
-    counters: &Counters,
-    unrecorded: BTreeMap<(Name, PKind, NoRecord), u64>,
-) {
-    for ((node, kind, why), count) in unrecorded {
-        Counters::add(&counters.departures_unrecorded, count);
-        tracing::error!(node = %node, kind = ?kind, count, why = ?why,
-            "objects left a node without a removal record: they stay there, and show as unclaimed at its next comparison");
+/// Objects of one node and kind that got no record for one reason, by origin.
+pub(super) type Unrecorded = (Name, PKind, NoRecord, Origin);
+
+/// Logs the objects that got no record, one line per node, kind, reason and origin, and counts
+/// them.
+pub(super) fn log_unrecorded(counters: &Counters, unrecorded: BTreeMap<Unrecorded, u64>) {
+    for ((node, kind, why, origin), count) in unrecorded {
+        match origin {
+            Origin::Departure => {
+                Counters::add(&counters.departures_unrecorded, count);
+                tracing::error!(node = %node, kind = ?kind, count, why = ?why, origin = "departure",
+                    "objects left a node without a removal record: they stay there, and show as unclaimed at its next comparison");
+            }
+            Origin::Comparison => {
+                Counters::add(&counters.unknown_unrecorded, count);
+                tracing::error!(node = %node, kind = ?kind, count, why = ?why, origin = "comparison",
+                    "instances a comparison found unknown on a node got no removal record: they stay there, unclaimed, until a later comparison records them");
+            }
+        }
     }
 }
 
@@ -329,10 +354,15 @@ impl World {
     /// What `node` is wanted to hold, as [`World::set_for`] gives it, object by object: the
     /// same filters, so the two cannot disagree (the property test checks it). The networks are
     /// left to the caller (their revision is the sync side's).
+    /// Some instance that may be on `node` does not decode: what is wanted there is not known.
+    fn instances_unreadable(&self, node: &Name) -> bool {
+        self.instances_held.any(&None) || self.instances_held.any(&Some(node.clone()))
+    }
+
     fn wanted_rows(&self, node: &Name) -> NodeWanted {
         let mut objects = BTreeMap::new();
         let mut unavailable = BTreeSet::new();
-        if self.instances_held.any(&None) || self.instances_held.any(&Some(node.clone())) {
+        if self.instances_unreadable(node) {
             unavailable.insert(PKind::Instance);
         } else {
             for i in self
@@ -421,7 +451,6 @@ impl World {
         names.extend(self.pools_on.0.keys().cloned());
         names.extend(self.images_on.0.keys().cloned());
         names.extend(self.hosts_on.0.keys().cloned());
-        names.extend(self.records.keys().map(|(n, _)| n.clone()));
         names
     }
 
@@ -433,8 +462,19 @@ impl World {
             .map(|(_, uid)| *uid)
     }
 
-    /// The node's removal records, as the comparison takes them.
-    fn records_of(&self, node: &Name) -> BTreeMap<ObjectKey, RemovalRecord> {
+    /// The name of the node whose record has uid `uid`, if one does and decodes.
+    pub(super) fn node_named(&self, uid: Uuid) -> Option<Name> {
+        self.nodes_by_uid
+            .get(&uid)
+            .find_map(|k| self.nodes.ok(k))
+            .map(|(name, _)| name.clone())
+    }
+
+    /// The removal records of the node of uid `node`, as the comparison takes them.
+    fn records_of(&self, node: Option<Uuid>) -> BTreeMap<ObjectKey, RemovalRecord> {
+        let Some(node) = node else {
+            return BTreeMap::new();
+        };
         self.records_range(node)
             .map(|((_, k), r)| {
                 (
@@ -448,13 +488,10 @@ impl World {
             .collect()
     }
 
-    fn records_range<'a>(
-        &'a self,
-        node: &'a Name,
-    ) -> impl Iterator<Item = (&'a (Name, ObjectKey), &'a Rec)> + 'a {
+    fn records_range(&self, node: Uuid) -> impl Iterator<Item = (&(Uuid, ObjectKey), &Rec)> {
         self.records
-            .range((node.clone(), (PKind::Unspecified, String::new()))..)
-            .take_while(move |((n, _), _)| n == node)
+            .range((node, (PKind::Unspecified, String::new()))..)
+            .take_while(move |((n, _), _)| *n == node)
     }
 
     /// Why an object left `node`: moved if it is an instance or image now on another node.
@@ -551,8 +588,9 @@ impl State {
             .map(|(k, p)| (k.clone(), *p))
             .collect();
         let mut puts = Vec::new();
+        let uid = self.world.node_uid(node);
         for (key, (row, json)) in &wanted.objects {
-            let record = self.world.records.get(&(node.clone(), key.clone()));
+            let record = uid.and_then(|u| self.world.records.get(&(u, key.clone())));
             let p = match old.get(key) {
                 Some(p) if p.row == *row => *p,
                 // Changed: every change is above any revision it was sent at before.
@@ -604,59 +642,106 @@ impl State {
         wanted
     }
 
-    /// Records of `node`: stored, and queued or being written.
-    fn records_held(&self, node: &Name) -> usize {
-        self.world.record_counts.get(node).copied().unwrap_or(0)
-            + self.sync.writing.get(node).map_or(0, HashSet::len)
+    /// Records of the node of uid `node`: stored, and queued or being written.
+    fn records_held(&self, node: Uuid) -> usize {
+        self.world.record_counts.get(&node).copied().unwrap_or(0)
+            + self.sync.writing.get(&node).map_or(0, HashSet::len)
     }
 
     /// `key` left `node`: its record is queued, or the departure is noted as unrecorded.
     fn leave(&mut self, node: &Name, key: &ObjectKey) {
+        let reason = self.world.leave_reason(node, key);
+        let uid = self.world.node_uid(node);
+        self.record(node, uid, key, reason, Origin::Departure);
+    }
+
+    /// Queues a removal record of `key` on `node`, the node whose record has uid `uid` now, or
+    /// notes why it gets none. Records are keyed by the node's uid: none is written for a node
+    /// without a record that decodes.
+    fn record(
+        &mut self,
+        node: &Name,
+        uid: Option<Uuid>,
+        key: &ObjectKey,
+        reason: Reason,
+        origin: Origin,
+    ) -> bool {
         let Some(segment) = crate::sync_records::kind_segment(key.0) else {
             // One object per node: never removed.
-            return;
+            return false;
         };
-        let why = match &self.world.history {
-            Some(Ok(_)) if self.records_held(node) >= self.sync.max_records => {
-                Some(NoRecord::AtBound)
+        let written = match (&self.world.history, uid) {
+            (Some(Ok(_)), None) => Err(NoRecord::NoNode),
+            (Some(Ok(_)), Some(uid)) if self.records_held(uid) >= self.sync.max_records => {
+                Err(NoRecord::AtBound)
             }
-            Some(Ok(_)) => None,
-            _ => Some(NoRecord::NoHistory),
-        };
-        let reason = self.world.leave_reason(node, key);
-        let node_uid = self.world.node_uid(node);
-        let written = match (why, &self.world.history) {
-            (None, Some(Ok(history))) => keys::removal(node, segment, &key.1)
+            (Some(Ok(history)), Some(uid)) => keys::removal(uid, segment, &key.1)
                 .ok()
-                .zip(crate::sync_records::encode_record_for(
-                    reason, history, node_uid,
-                ))
+                .zip(crate::sync_records::encode_record(reason, history, origin))
+                .map(|kv| (kv, uid))
                 .ok_or(NoRecord::NotAKey),
-            (why, _) => Err(why.unwrap_or(NoRecord::NoHistory)),
+            _ => Err(NoRecord::NoHistory),
         };
         match written {
-            Ok((k, value)) => {
+            Ok(((k, value), node_uid)) => {
                 self.sync
                     .writing
-                    .entry(node.clone())
+                    .entry(node_uid)
                     .or_default()
                     .insert(k.clone());
                 self.sync.ops.push(Op::Write {
                     node: node.clone(),
                     node_uid,
                     kind: key.0,
+                    origin,
                     key: k,
                     value,
                 });
+                true
             }
             Err(why) => {
                 *self
                     .sync
                     .unrecorded
-                    .entry((node.clone(), key.0, why))
+                    .entry((node.clone(), key.0, why, origin))
                     .or_default() += 1;
+                false
             }
         }
+    }
+
+    /// The instances a comparison of the same history found on `node` that are neither wanted
+    /// there nor recorded ([`Plan::unclaimed`]: listed, not being removed): lost, since nothing
+    /// will ever claim them, so each gets a removal record (its `Remove` follows once it is
+    /// stored). Checked again against the index as it is now, not the comparison's snapshot: one
+    /// placed there since, or with a record stored or being written since, gets none. Nothing
+    /// is recorded while some instance that may be on the node does not decode. Other kinds
+    /// stay unclaimed. Returns how many were queued.
+    fn record_unknown(&mut self, node: &Name, uid: Uuid, unclaimed: &[ObjectKey]) -> u64 {
+        // The stream's node is no longer the one of that name (enrolled again): nothing.
+        if self.world.instances_unreadable(node) || self.world.node_uid(node) != Some(uid) {
+            return 0;
+        }
+        let mut queued = 0;
+        for key in unclaimed.iter().filter(|k| k.0 == PKind::Instance) {
+            let placed = self
+                .sync
+                .placed
+                .get(node)
+                .is_some_and(|p| p.contains_key(key));
+            let recorded = self.world.records.contains_key(&(uid, key.clone()));
+            let writing = crate::sync_records::kind_segment(key.0)
+                .and_then(|seg| keys::removal(uid, seg, &key.1).ok())
+                .is_some_and(|k| self.sync.writing.get(&uid).is_some_and(|w| w.contains(&k)));
+            if placed || recorded || writing {
+                continue;
+            }
+            let reason = self.world.leave_reason(node, key);
+            if self.record(node, Some(uid), key, reason, Origin::Comparison) {
+                queued += 1;
+            }
+        }
+        queued
     }
 
     /// Queues a `Put` on the node's open stream, if any.
@@ -669,7 +754,9 @@ impl State {
         counters: &Counters,
     ) {
         // A report of "gone" is forgotten when the object is sent again.
-        self.sync.gone.remove(&(node.clone(), key.clone()));
+        if let Some(uid) = self.world.node_uid(node) {
+            self.sync.gone.remove(&(uid, key.clone()));
+        }
         let Some(slot) = self.sync.slots.get_mut(node) else {
             return;
         };
@@ -683,21 +770,20 @@ impl State {
         enqueue(node, slot, change, counters);
     }
 
-    /// A removal record was stored: its `Remove` goes to the node's stream, unless the object is
-    /// wanted there again (then the record goes).
-    pub(super) fn record_stored(&mut self, node: &Name, key: &ObjectKey, counters: &Counters) {
-        let Some(rec) = self
-            .world
-            .records
-            .get(&(node.clone(), key.clone()))
-            .cloned()
-        else {
+    /// A removal record of the node of uid `uid` was stored: its `Remove` goes to that node's
+    /// stream (only a stream opened for that uid), unless the object is wanted there again (then
+    /// the record goes).
+    pub(super) fn record_stored(&mut self, uid: Uuid, key: &ObjectKey, counters: &Counters) {
+        let Some(rec) = self.world.records.get(&(uid, key.clone())).cloned() else {
+            return;
+        };
+        let Some(node) = self.world.node_named(uid) else {
             return;
         };
         if self
             .sync
             .placed
-            .get(node)
+            .get(&node)
             .is_some_and(|p| p.contains_key(key))
         {
             self.sync.ops.push(Op::Delete {
@@ -706,7 +792,12 @@ impl State {
             });
             return;
         }
-        if let Some(slot) = self.sync.slots.get_mut(node) {
+        if let Some(slot) = self
+            .sync
+            .slots
+            .get_mut(&node)
+            .filter(|s| s.node_uid == Some(uid))
+        {
             slot.prune_due = true;
             let change = Change::Remove {
                 kind: key.0,
@@ -714,25 +805,32 @@ impl State {
                 revision: rec.rev,
                 reason: rec.reason,
             };
-            enqueue(node, slot, change, counters);
+            enqueue(&node, slot, change, counters);
         }
     }
 
-    /// A node's record was removed: its removal records go.
-    pub(super) fn node_removed(&mut self, node: &Name) {
-        let doomed: Vec<Op> = self
-            .world
-            .records_range(node)
-            .map(|(_, r)| Op::Delete {
-                key: r.key.clone(),
-                rev: r.rev,
-            })
-            .collect();
-        self.sync.ops.extend(doomed);
+    /// A node's record was removed, or replaced by another node's (another uid) under the same
+    /// name: the removal records of the old uid go, what is kept for the name is forgotten, and
+    /// the name's open stream ends (a new one is the new node's).
+    pub(super) fn node_removed(&mut self, node: &Name, old: Option<Uuid>) {
+        if let Some(old) = old {
+            let doomed: Vec<Op> = self
+                .world
+                .records_range(old)
+                .map(|(_, r)| Op::Delete {
+                    key: r.key.clone(),
+                    rev: r.rev,
+                })
+                .collect();
+            self.sync.ops.extend(doomed);
+            self.sync.gone.retain(|(n, _), _| *n != old);
+        }
         self.sync.placed.remove(node);
         self.sync.networks.remove(node);
         self.sync.spacing.remove(node);
-        self.sync.gone.retain(|(n, _), _| n != node);
+        if let Some(slot) = self.sync.slots.get_mut(node) {
+            slot.ended(compare_again());
+        }
     }
 
     /// After a build: writes the build's read already holds are no longer being written, every
@@ -741,7 +839,7 @@ impl State {
     pub(super) fn track_all(&mut self, counters: &Counters) {
         let world = &self.world;
         self.sync.writing.retain(|node, keys| {
-            let stored: HashSet<&Key> = world.records_range(node).map(|(_, r)| &r.key).collect();
+            let stored: HashSet<&Key> = world.records_range(*node).map(|(_, r)| &r.key).collect();
             keys.retain(|k| !stored.contains(k));
             !keys.is_empty()
         });
@@ -769,18 +867,18 @@ impl State {
     /// deleted.
     pub(super) fn records_rebuilt(
         &mut self,
-        before: BTreeMap<(Name, ObjectKey), Rec>,
+        before: BTreeMap<(Uuid, ObjectKey), Rec>,
         counters: &Counters,
     ) {
-        let stored: Vec<(Name, ObjectKey)> = self
+        let stored: Vec<(Uuid, ObjectKey)> = self
             .world
             .records
             .iter()
             .filter(|(at, r)| before.get(*at).is_none_or(|b| b.rev != r.rev))
             .map(|(at, _)| at.clone())
             .collect();
-        for (node, key) in stored {
-            self.record_stored(&node, &key, counters);
+        for (uid, key) in stored {
+            self.record_stored(uid, &key, counters);
         }
         for (at, r) in before {
             if !self.world.records.contains_key(&at) {
@@ -820,15 +918,19 @@ impl State {
     /// A record's deletion was dropped: the node's records are looked at again at its next
     /// heartbeat, which queues it again if it may still go.
     fn delete_dropped(&mut self, key: &Key) {
-        if let Some((node, _)) = removal_parts(key)
-            && let Some(slot) = self.sync.slots.get_mut(&node)
+        if let Some((uid, _)) = removal_parts(key)
+            && let Some(slot) = self
+                .sync
+                .slots
+                .values_mut()
+                .find(|s| s.node_uid == Some(uid))
         {
             slot.prune_due = true;
         }
     }
 
     /// The departures without a record noted since the last call, to log.
-    pub(super) fn take_unrecorded(&mut self) -> BTreeMap<(Name, PKind, NoRecord), u64> {
+    pub(super) fn take_unrecorded(&mut self) -> BTreeMap<Unrecorded, u64> {
         std::mem::take(&mut self.sync.unrecorded)
     }
 }
@@ -1003,6 +1105,8 @@ impl NodeIndex {
             kinds: declared_kinds.difference(&unavailable).copied().collect(),
         };
         let stream = st.sync.next_stream;
+        // Read with the node's wanted set, under the same lock: the stream is this node's.
+        let node_uid = st.world.node_uid(node);
         let max_pending = self.shared.hooks.max_pending().unwrap_or(MAX_PENDING);
         let mut out = Outgoing::new(max_pending, MAX_PENDING_BYTES, STALL_LIMIT);
         // The history is one the index read (16 bytes) and the number is not 0: it starts.
@@ -1025,6 +1129,7 @@ impl NodeIndex {
                 put_since: HashSet::new(),
                 absent: HashMap::new(),
                 unclaimed: Vec::new(),
+                node_uid,
                 cursor: 0,
                 prune_due: false,
                 tx,
@@ -1035,7 +1140,7 @@ impl NodeIndex {
             Opened {
                 start,
                 stream,
-                records: st.world.records_of(node),
+                records: st.world.records_of(node_uid),
                 wanted,
                 declared,
                 compared: top,
@@ -1067,10 +1172,11 @@ impl NodeIndex {
         stream: u64,
         inventory: &[Held],
         plan: Plan,
+        rebase: bool,
         compared: u64,
     ) -> Option<Vec<SyncDown>> {
-        let mut st = self.shared.write();
-        let st = &mut *st;
+        let mut guard = self.shared.write();
+        let st = &mut *guard;
         let slot = st.sync.slots.get_mut(node).filter(|s| s.stream == stream)?;
         if slot.end.is_some() {
             return None;
@@ -1091,6 +1197,10 @@ impl NodeIndex {
                 slot.out.hold(k, &h.id, h.revision);
             }
         }
+        // What it holds that is not sent (refused): it keeps them too.
+        for ((k, id), revision) in &plan.refused_held {
+            slot.out.hold(*k, id, *revision);
+        }
         slot.absent = plan.gone.iter().cloned().collect();
         slot.unclaimed = plan
             .unclaimed
@@ -1105,10 +1215,31 @@ impl NodeIndex {
             {
                 let key = (k, p.id.clone());
                 slot.put_since.insert(mark(&key));
-                st.sync.gone.remove(&(node.clone(), key));
+                if let Some(uid) = slot.node_uid {
+                    st.sync.gone.remove(&(uid, key));
+                }
             }
         }
-        Some(slot.out.answer(plan.messages, compared))
+        let answer = slot.out.answer(plan.messages, compared);
+        let node_uid = slot.node_uid;
+        // Only in a comparison of the same history (after a restore the node stops what it holds
+        // unclaimed, and keeps it), and only while this index is built and serving.
+        let serving = matches!(self.may(st), View::Ready(()));
+        if let (false, true, Some(uid)) = (rebase, serving, node_uid) {
+            let queued = st.record_unknown(node, uid, &plan.unclaimed);
+            let ops = std::mem::take(&mut st.sync.ops);
+            let unrecorded = st.take_unrecorded();
+            drop(guard);
+            if queued > 0 {
+                Counters::add(&self.shared.counters.unknown_recorded, queued);
+                tracing::warn!(node = %node, kind = ?PKind::Instance, count = queued,
+                    origin = "comparison",
+                    "instances unknown to the controller on a node: removal records queued, the node will stop and remove them (their volumes stay)");
+            }
+            send_ops(&self.shared, ops);
+            log_unrecorded(&self.shared.counters, unrecorded);
+        }
+        Some(answer)
     }
 
     /// The next message of a stream, or why it ends.
@@ -1203,8 +1334,11 @@ impl NodeIndex {
             return false;
         }
         let st = &mut *guard;
-        let at = (node.clone(), key);
-        if st.world.records.get(&at).is_some_and(|r| r.rev == revision) {
+        // The record of the node now under that name, by its uid.
+        let at = st.world.node_uid(node).map(|uid| (uid, key));
+        if let Some(at) = at
+            && st.world.records.get(&at).is_some_and(|r| r.rev == revision)
+        {
             st.sync.gone.insert(at, st.world.top);
             if let Some(slot) = st.sync.slots.get_mut(node) {
                 slot.prune_due = true;
@@ -1243,12 +1377,9 @@ impl NodeIndex {
     /// The node's report that the removal of `key` is done, as kept (tests).
     #[cfg(test)]
     pub(crate) fn gone_evidence(&self, node: &Name, key: &ObjectKey) -> Option<u64> {
-        self.shared
-            .read()
-            .sync
-            .gone
-            .get(&(node.clone(), key.clone()))
-            .copied()
+        let st = self.shared.read();
+        let uid = st.world.node_uid(node)?;
+        st.sync.gone.get(&(uid, key.clone())).copied()
     }
 
     /// The `seq` of the last message of `node`'s open stream, if nothing is left to send on it
@@ -1259,7 +1390,10 @@ impl NodeIndex {
     pub(crate) fn quiet_seq(&self, node: &Name) -> Option<u64> {
         let st = self.shared.read();
         let slot = st.sync.slots.get(node)?;
-        (slot.out.pending() == 0 && !st.sync.writing.contains_key(node)).then(|| slot.out.seq())
+        let writing = slot
+            .node_uid
+            .is_some_and(|u| st.sync.writing.contains_key(&u));
+        (slot.out.pending() == 0 && !writing).then(|| slot.out.seq())
     }
 
     /// Whether the writer has nothing to do: its queue is empty and no record write is on its
@@ -1273,7 +1407,8 @@ impl NodeIndex {
     /// The records of `node`, stored and being written (tests).
     #[cfg(test)]
     pub(crate) fn records_held(&self, node: &Name) -> usize {
-        self.shared.read().records_held(node)
+        let st = self.shared.read();
+        st.world.node_uid(node).map_or(0, |u| st.records_held(u))
     }
 
     /// What `node` is wanted to hold, object by object, as production selects it (JSON by kind
@@ -1319,10 +1454,13 @@ fn prune(node: &Name, st: &mut State, counters: &Counters) {
         return;
     }
     let slot = &*slot;
+    let Some(uid) = slot.node_uid else {
+        return;
+    };
     let mut doomed = Vec::new();
     // A record whose deletion is on its way may be queued again by a later look: the deletion
     // is a compare-and-swap on its revision, so the second does nothing.
-    for ((_, key), r) in st.world.records_range(node) {
+    for ((_, key), r) in st.world.records_range(uid) {
         // A kind this stream does not send (undeclared, or unreadable here): no evidence about
         // it counts.
         if !slot.kinds.contains(&key.0)
@@ -1334,7 +1472,7 @@ fn prune(node: &Name, st: &mut State, counters: &Counters) {
         let m = mark(key);
         let settled = Settled {
             never_held: !slot.listed.contains(&m) && !slot.put_since.contains(&m),
-            reported_gone: st.sync.gone.get(&(node.clone(), key.clone())).copied(),
+            reported_gone: st.sync.gone.get(&(uid, key.clone())).copied(),
             absent_from_inventory: slot.absent.get(key).copied(),
         };
         if may_prune(r.rev, slot.cursor, true, settled) {
@@ -1365,9 +1503,15 @@ pub(super) fn send_ops(shared: &Shared, ops: Vec<Op>) {
                 tracing::error!(op = ?op, "the removal record writer is behind: an operation is dropped");
                 match op {
                     Op::Write {
-                        node, kind, key, ..
+                        node,
+                        kind,
+                        key,
+                        origin,
+                        ..
                     } => {
-                        *lost.entry((node, kind, NoRecord::QueueFull)).or_default() += 1;
+                        *lost
+                            .entry((node, kind, NoRecord::QueueFull, origin))
+                            .or_default() += 1;
                         shared.write().not_writing(&key);
                     }
                     Op::Delete { key, .. } => shared.write().delete_dropped(&key),
@@ -1415,12 +1559,16 @@ pub(super) async fn writer(shared: Arc<Shared>, mut rx: mpsc::Receiver<Op>) {
             tracing::error!(op = ?op, error = %e, "a removal record operation is dropped");
             match &op {
                 Op::Write {
-                    node, kind, key, ..
+                    node,
+                    kind,
+                    key,
+                    origin,
+                    ..
                 } => {
                     shared.write().not_writing(key);
                     log_unrecorded(
                         &shared.counters,
-                        BTreeMap::from([((node.clone(), *kind, NoRecord::NotWritten), 1)]),
+                        BTreeMap::from([((node.clone(), *kind, NoRecord::NotWritten, *origin), 1)]),
                     );
                 }
                 Op::Delete { key, .. } => shared.write().delete_dropped(key),
@@ -1440,16 +1588,17 @@ async fn attempt(shared: &Shared, op: &Op) -> Result<(), StoreError> {
             node,
             node_uid,
             kind,
+            origin,
             key,
             value,
         } => {
             // Its node removed (or made again) since it was queued: not that node's any more.
             let current = shared.read().world.node_uid(node);
-            if node_uid.is_some() && current != *node_uid {
+            if current != Some(*node_uid) {
                 shared.write().not_writing(key);
                 log_unrecorded(
                     &shared.counters,
-                    BTreeMap::from([((node.clone(), *kind, NoRecord::NodeChanged), 1)]),
+                    BTreeMap::from([((node.clone(), *kind, NoRecord::NodeChanged, *origin), 1)]),
                 );
                 return Ok(());
             }

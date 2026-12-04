@@ -663,6 +663,62 @@ fn the_node_accepts_what_a_plan_sends() {
     assert_eq!(node.digest(), o.digest());
 }
 
+/// An object the node holds that the controller refuses to send (here too large) stays on the
+/// node and in its digest: the stream counts it too, so the digests agree (no "compare again"
+/// loop), and they still agree after a later `Put` and `Remove` of it.
+#[test]
+fn what_the_node_holds_and_is_refused_counts_in_both_digests() {
+    use torngat_agent::sync::SyncState;
+    let mut node = SyncState::new();
+    // The node got `a` small, earlier.
+    let mut first = Outgoing::new(8, 1 << 20, 3);
+    let w = wanted(&[(Kind::Instance, "a", 3)]);
+    let start = first
+        .begin(&[1], 1, &w, &Declared::all_kinds(false))
+        .unwrap();
+    let p = run(&w, &Records::new(), &[], false);
+    for d in std::iter::once(start).chain(first.answer(p.messages, 3)) {
+        node.apply(d).unwrap();
+    }
+    // Now `a` is too large to send.
+    let mut w = WantedSet::new();
+    w.insert(
+        key(Kind::Instance, "a"),
+        Wanted {
+            revision: 5,
+            json: vec![b' '; MAX_OBJECT_BYTES + 1],
+        },
+    );
+    node.begin_stream();
+    let mut o = Outgoing::new(8, 1 << 20, 3);
+    let start = o.begin(&[1], 2, &w, &Declared::all_kinds(false)).unwrap();
+    let p = run(&w, &Records::new(), &[held(Kind::Instance, "a", 3)], false);
+    assert!(p.messages.is_empty());
+    assert_eq!(p.refused_held, vec![(key(Kind::Instance, "a"), 3)]);
+    for (k, rev) in &p.refused_held {
+        o.hold(k.0, &k.1, *rev);
+    }
+    for d in std::iter::once(start).chain(o.answer(p.messages, 6)) {
+        node.apply(d).unwrap();
+    }
+    assert_eq!(node.digest(), o.digest());
+    assert_eq!(o.check(2, node.seq(), &node.digest()), Verdict::Agree);
+    o.enqueue(put_change(Kind::Instance, "a", 7));
+    node.apply(tn(&mut o).unwrap()).unwrap();
+    assert_eq!(node.digest(), o.digest());
+    o.enqueue(remove_change(Kind::Instance, "a", 8));
+    node.apply(tn(&mut o).unwrap()).unwrap();
+    assert_eq!(node.digest(), o.digest());
+    // One the node is removing is not in its digest: not held.
+    let p = run(
+        &w,
+        &Records::new(),
+        &[removing(Kind::Instance, "a", 3)],
+        false,
+    );
+    assert!(p.refused_held.is_empty());
+}
+
 // ---- faults, stalls and spacing ----
 
 #[test]

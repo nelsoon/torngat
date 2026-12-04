@@ -361,12 +361,11 @@ pub(crate) struct World {
     top: u64,
     /// The store's history (`crate::sync_records`); `Err` if its value is not one.
     history: Option<Result<Vec<u8>, ()>>,
-    /// The removal records of the current history, by node and object.
-    records: BTreeMap<(Name, ObjectKey), Rec>,
-    /// How many of those each node has.
-    record_counts: HashMap<Name, usize>,
-    /// Records of another history, or written for a node record that is gone: deleted, never
-    /// used.
+    /// The removal records of the current history, by node uid and object.
+    records: BTreeMap<(Uuid, ObjectKey), Rec>,
+    /// How many of those each node (by uid) has.
+    record_counts: HashMap<Uuid, usize>,
+    /// Records of another history, or of a node uid that is no node's: deleted, never used.
     stale_records: Vec<(Key, u64)>,
     /// Records of another version or shape (a newer controller's): left alone.
     unknown_records: HashSet<Key>,
@@ -387,10 +386,11 @@ pub(crate) struct Touched {
     nodes: BTreeSet<Name>,
     /// The history was replaced (not set by its first appearance).
     history: bool,
-    /// A removal record written (or replaced) by this change.
-    record: Option<(Name, ObjectKey)>,
-    /// A node record removed by this change: its removal records go.
-    node_gone: Option<Name>,
+    /// A removal record written (or replaced) by this change: the node's uid, the object.
+    record: Option<(Uuid, ObjectKey)>,
+    /// A node record removed by this change, or replaced by one of another uid: the name, and
+    /// the old uid if it decoded. Its removal records go, and what is kept for that name.
+    node_gone: Option<(Name, Option<Uuid>)>,
     /// A removal record written (whatever it holds).
     record_key: Option<Key>,
     /// A removal record of another version or shape was seen.
@@ -660,7 +660,13 @@ impl World {
                 let row = value
                     .map(|v| unit(decode::<Node>(v).map(|n| (n.metadata.name, n.metadata.uid))));
                 let row = self.noted(key, revision, row);
-                let gone = row.is_none();
+                let old = self.nodes.ok(key).map(|(_, uid)| *uid);
+                // Removed, or another node under that name (every node has a uid of its own).
+                let gone = match (&row, old) {
+                    (None, _) => true,
+                    (Some(Ok((_, new))), Some(old)) => *new != old,
+                    _ => false,
+                };
                 self.swap(
                     key,
                     row,
@@ -671,7 +677,7 @@ impl World {
                 );
                 if gone {
                     let name = key.as_str().rsplit('/').next().unwrap_or_default();
-                    t.node_gone = Name::new(name).ok();
+                    t.node_gone = Name::new(name).ok().map(|n| (n, old));
                 }
             }
             Kind::Identity => {
@@ -723,8 +729,8 @@ impl World {
             t.unknown_record = true;
             return;
         };
-        let at = (node.clone(), object.clone());
-        let Some(rec) = crate::sync_records::decode(value) else {
+        let at = (node, object.clone());
+        let Some(rec) = crate::sync_records::decode_record(value) else {
             // Another version or shape: never read as something else, never deleted (a rollback
             // must not delete a newer controller's records); not counted, not sent.
             self.drop_record(&at);
@@ -734,11 +740,10 @@ impl World {
         };
         self.unknown_records.remove(key);
         let current = self.history.as_ref().and_then(|h| h.as_ref().ok());
-        let node_uid = self
-            .nodes_named
-            .get(&node)
-            .find_map(|k| self.nodes.ok(k))
-            .map(|(_, uid)| *uid);
+        // The key names the node by its uid. One that is no node's (written late for a node
+        // removed since) belongs to no node: deleted, unless some node record does not decode
+        // (it may be that one's: then kept, and reachable only through a node of that uid).
+        let owner = self.node_named(node);
         match current {
             // No history yet: records are only written with one, so this is not one of ours to
             // judge; it is left alone.
@@ -747,9 +752,7 @@ impl World {
                 self.drop_record(&at);
                 self.stale_records.push((key.clone(), revision));
             }
-            // Written for a node record that is gone (removed, or another node of that name
-            // since): not this node's.
-            Some(_) if rec.node.is_some() && rec.node != node_uid => {
+            Some(_) if owner.is_none() && self.nodes.bad == 0 => {
                 self.drop_record(&at);
                 self.stale_records.push((key.clone(), revision));
             }
@@ -760,16 +763,16 @@ impl World {
                     reason: rec.reason,
                 };
                 if self.records.insert(at, r).is_none() {
-                    *self.record_counts.entry(node.clone()).or_default() += 1;
+                    *self.record_counts.entry(node).or_default() += 1;
                 }
-                t.node(Some(&node));
+                t.node(owner.as_ref());
                 t.record = Some((node, object));
             }
         }
     }
 
     /// A record leaves the index (deleted, or not one of ours).
-    fn drop_record(&mut self, at: &(Name, ObjectKey)) {
+    fn drop_record(&mut self, at: &(Uuid, ObjectKey)) {
         if self.records.remove(at).is_some()
             && let Some(n) = self.record_counts.get_mut(&at.0)
         {
@@ -1043,13 +1046,15 @@ impl World {
     }
 }
 
-/// The node and object of a removal record's key (`platform/removals/<node>/<kind>/<id>`), if it
-/// is one this version writes.
-pub(crate) fn removal_parts(key: &Key) -> Option<(Name, ObjectKey)> {
+/// The node uid and object of a removal record's key
+/// (`platform/removals/<node uid>/<kind>/<id>`), if it is one this version writes (the uid in
+/// its hyphenated lowercase form, as written).
+pub(crate) fn removal_parts(key: &Key) -> Option<(Uuid, ObjectKey)> {
     let mut parts = key.as_str().split('/').skip(2);
     match (parts.next(), parts.next(), parts.next(), parts.next()) {
-        (Some(node), Some(kind), Some(id), None) => Name::new(node)
+        (Some(node), Some(kind), Some(id), None) => Uuid::parse_str(node)
             .ok()
+            .filter(|u| u.hyphenated().to_string() == node)
             .zip(crate::sync_records::segment_kind(kind))
             .map(|(node, kind)| (node, (kind, id.to_owned()))),
         _ => None,
@@ -1435,27 +1440,30 @@ impl NodeIndex {
         rx.await.is_ok()
     }
 
-    /// What a stream of `node`, whose certificate is `cert`, has now.
     /// What this controller may do now, whoever asks: serve (`Ready`), wait (being built, or not
     /// confirmed lately) or nothing (unavailable, or no longer the leader).
     pub(crate) fn serving(&self) -> View {
-        let st = self.shared.read();
-        match (st.status, self.shared.lead(&st)) {
+        self.may(&self.shared.read())
+    }
+
+    fn may(&self, st: &State) -> View {
+        match (st.status, self.shared.lead(st)) {
             (Status::Building, _) | (Status::Ready, Lead::Waiting) => View::Wait,
             (Status::Unavailable, _) | (Status::Ready, Lead::Lost) => View::Unavailable,
             (Status::Ready, Lead::Serving) => View::Ready(()),
         }
     }
 
+    /// What a stream of `node`, whose certificate is `cert`, has now: as [`NodeIndex::serving`],
+    /// and refused once the node's identity no longer admits the certificate.
     pub(crate) fn view(&self, node: &Name, cert: &[u8]) -> View {
         let st = self.shared.read();
-        match (st.status, self.shared.lead(&st)) {
-            (Status::Building, _) | (Status::Ready, Lead::Waiting) => View::Wait,
-            (Status::Unavailable, _) | (Status::Ready, Lead::Lost) => View::Unavailable,
-            (Status::Ready, Lead::Serving) => match st.world.admits(node, cert) {
+        match self.may(&st) {
+            View::Ready(()) => match st.world.admits(node, cert) {
                 Err(s) => View::Refused(s),
                 Ok(()) => View::Ready(()),
             },
+            other => other,
         }
     }
 
@@ -1604,8 +1612,8 @@ fn apply_event(e: Event, layout: &Layout, applied: u64, shared: &Shared) {
         e.value.as_deref().map(Vec::as_slice),
         e.revision,
     );
-    if let Some(n) = touched.node_gone.take() {
-        st.node_removed(&n);
+    if let Some((n, uid)) = touched.node_gone.take() {
+        st.node_removed(&n, uid);
     }
     if touched.history {
         st.end_all();
@@ -1623,8 +1631,8 @@ fn apply_event(e: Event, layout: &Layout, applied: u64, shared: &Shared) {
     if e.value.is_none() && layout.kind(&e.key) == Some(Kind::Removal) {
         st.record_deleted(&e.key);
     }
-    if let Some((node, object)) = touched.record.take() {
-        st.record_stored(&node, &object, &shared.counters);
+    if let Some((uid, object)) = touched.record.take() {
+        st.record_stored(uid, &object, &shared.counters);
     }
     if std::mem::take(&mut touched.unknown_record) {
         tracing::error!(key = ?shown(e.key.as_str()), known = st.world.unknown_records.len(),

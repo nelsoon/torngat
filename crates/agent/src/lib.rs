@@ -1114,6 +1114,8 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
         retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // What the controller wants here: instances, and storage (`None` while left alone).
         let mut instances: Vec<Instance> = vec![];
+        // Unclaimed instances stopped after a restore (`synced::Lists::stopped`).
+        let mut stopped: BTreeSet<Uuid> = BTreeSet::new();
         let mut assigned: Option<storage::Assigned> = None;
         // The node's networks; `None` until told, or while the controller cannot read them.
         let mut networks: Option<torngat_api::network::NodeNetworks> = None;
@@ -1163,6 +1165,7 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                             .iter()
                             .map(|b| serde_json::from_slice::<Instance>(b))
                             .collect::<Result<Vec<_>, _>>()?;
+                        stopped = lists.stopped;
                         changed = true;
                         assigned = lists.storage.as_ref().and_then(|s| {
                             storage::Assigned::decode(s, storage::Assigned::instances(&instances))
@@ -1206,7 +1209,8 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                 }
                 if changed || waiting || disks_changed {
                     let disks = |i: &Instance| storage.disks(assigned.as_ref(), i);
-                    waiting = reconcile(&mut client, runtime, &instances, disks, &mut reported).await?;
+                    waiting = reconcile(&mut client, runtime, &instances, &stopped, disks, &mut reported)
+                        .await?;
                 }
                 // After the instances: their interfaces exist once they run.
                 if let Some(n) = &networks {
@@ -1409,12 +1413,15 @@ async fn console_output<R: Runtime>(runtime: &R, c: &ConsoleOutputRequest) -> no
 }
 
 /// Brings the runtime in line with the assigned set and reports changes. An instance starts once
-/// `disks` has them all, and a running one gets those added or grown since; returns whether one should be looked at again soon (it waits for its
-/// disks, failed to start, or the runtime could not tell whether it runs).
+/// `disks` has them all, and a running one gets those added or grown since; returns whether one
+/// should be looked at again soon (it waits for its disks, failed to start, or the runtime could
+/// not tell whether it runs). Instances in `stopped` (unclaimed, stopped after a restore) are not
+/// assigned, so they are stopped too, but what the runtime keeps of them stays.
 pub async fn reconcile<R: Runtime>(
     client: &mut ControlClient<Channel>,
     runtime: &R,
     assigned: &[Instance],
+    stopped: &BTreeSet<Uuid>,
     disks: impl Fn(&Instance) -> Disks,
     reported: &mut Reported,
 ) -> Result<bool, AgentError> {
@@ -1425,7 +1432,7 @@ pub async fn reconcile<R: Runtime>(
     let wanted: BTreeSet<Uuid> = assigned.iter().map(|i| i.metadata.uid).collect();
 
     // Anything running that is no longer assigned here is stopped.
-    let mut keep = wanted.clone();
+    let mut keep: BTreeSet<Uuid> = wanted.union(stopped).copied().collect();
     for uid in running.difference(&wanted) {
         if let Err(e) = runtime.stop(*uid).await {
             tracing::warn!(%uid, error = %e, "failed to stop unassigned instance");

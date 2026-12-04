@@ -638,7 +638,14 @@ pub(crate) async fn run<S>(
         torngat_proto::v1::sync_down::Msg::Remove(_) => (a, b + 1),
         _ => (a, b),
     });
-    let Some(answer) = cx.index.answer(&me, stream, &inventory, p, opened.compared) else {
+    let Some(answer) = cx.index.answer(
+        &me,
+        stream,
+        &inventory,
+        p,
+        opened.declared.rebase,
+        opened.compared,
+    ) else {
         // Replaced, or ended meanwhile: the loop below says why.
         return end_now(&cx.index, &me, stream, &out).await;
     };
@@ -666,23 +673,34 @@ pub(crate) async fn run<S>(
             break;
         }
         // Only while this controller serves, as for every change: not confirmed lately, it waits
-        // (until the answer's time is up); no longer the leader, the stream ends as any other
-        // stream does then.
+        // (until the answer's time is up, or the stream is ended: replaced, or to compare
+        // again); no longer the leader, the stream ends as any other stream does then.
         loop {
             wake.seen();
             match cx.index.serving() {
                 View::Ready(()) => break,
-                View::Wait => match tokio::time::timeout_at(until, wake.changed()).await {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        stopped = Some(Some(lost()));
-                        break 'answer;
+                View::Wait => {
+                    let woken = tokio::select! {
+                        w = tokio::time::timeout_at(until, wake.changed()) => Some(w),
+                        // A change queued (sent after the answer), or the stream ended.
+                        () = opened.notify.notified() => None,
+                    };
+                    match woken {
+                        None if opened.cancelled.load(Ordering::SeqCst) => {
+                            stopped = Some(None);
+                            break 'answer;
+                        }
+                        None | Some(Ok(true)) => {}
+                        Some(Ok(false)) => {
+                            stopped = Some(Some(lost()));
+                            break 'answer;
+                        }
+                        Some(Err(_)) => {
+                            stopped = Some(Some(compare_again()));
+                            break 'answer;
+                        }
                     }
-                    Err(_) => {
-                        stopped = Some(Some(compare_again()));
-                        break 'answer;
-                    }
-                },
+                }
                 _ => {
                     stopped = Some(Some(lost()));
                     break 'answer;

@@ -694,6 +694,17 @@ async fn woken(w: &mut NodeWatch) -> bool {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_change_wakes_the_nodes_it_touches_and_no_other() {
     let (_dir, store) = store().await;
+    // Their node records: a removal record is keyed by the node's uid.
+    for x in ["n1", "n2", "n3"] {
+        store
+            .put(
+                keys::node(&n(x)).unwrap(),
+                node_record(x, node_uid(x)),
+                Precondition::None,
+            )
+            .await
+            .unwrap();
+    }
     let index = NodeIndex::start(store.clone());
     assert!(index.sync().await);
     let mut w: Vec<NodeWatch> = ["n1", "n2", "n3"]
@@ -718,7 +729,7 @@ async fn a_change_wakes_the_nodes_it_touches_and_no_other() {
     // departure's own, it is the one woken now, and no other node ever is.
     let recorded = async |w: &mut Vec<NodeWatch>, node: usize| {
         let name = ["n1", "n2", "n3"][node];
-        let key = keys::removal(&n(name), "instance", &instance_uid("a")).unwrap();
+        let key = keys::removal(node_uid(name), "instance", &instance_uid("a")).unwrap();
         while store.get(&key).await.unwrap().is_none() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -1428,12 +1439,19 @@ pub(crate) async fn enrolled(store: &Store, ca: &torngat_pki::Ca, name: &str) ->
     store
         .put(
             keys::node(&n(name)).unwrap(),
-            node_record(name, uid(10)),
+            node_record(name, node_uid(name)),
             Precondition::None,
         )
         .await
         .unwrap();
     issued.cert_der
+}
+
+/// The uid [`enrolled`] gives the node `name`: one of its own per name, as every node has.
+pub(crate) fn node_uid(name: &str) -> Uuid {
+    Uuid::from_u128(name.bytes().fold(0x2000_u128, |a, b| {
+        a.wrapping_mul(257).wrapping_add(u128::from(b))
+    }))
 }
 
 /// Nothing comes on `rx` for `d` (the stream neither sends nor ends).

@@ -166,10 +166,14 @@ pub fn sync_history_prefix() -> Result<Prefix, KeyError> {
     Prefix::new("platform", ["synchistory"])
 }
 
-/// A removal record: `object` (of kind segment `kind`, id `id`) left `node`
-/// (`crate::sync_records`).
-pub fn removal(node: &Name, kind: &str, id: &str) -> Result<Key, KeyError> {
-    Key::new("platform", ["removals", node.as_str(), kind, id])
+/// A removal record: the object of kind segment `kind`, id `id`, is to leave the node whose
+/// record has uid `node` (`crate::sync_records`). By uid, not name: a node enrolled again under
+/// the same name is another node, with no records.
+pub fn removal(node: Uuid, kind: &str, id: &str) -> Result<Key, KeyError> {
+    Key::new(
+        "platform",
+        ["removals", node.hyphenated().to_string().as_str(), kind, id],
+    )
 }
 
 /// Every removal record, of every node.

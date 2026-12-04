@@ -34,8 +34,9 @@ it holds, gets only the differences, then one message per change; and **while `t
 is stopped or removed there unless the controller tells it so explicitly**, from a record it keeps of each deletion
 and move it sees. It sees none while no controller is the confirmed leader (between the loss of a leader and its
 successor's first start), and it cannot keep one in a few cases its log names (`objects left a node without a removal
-record`); what such a deletion or move leaves on a node stays there, shown as unclaimed in the controller's log. When
-`torngatd` restarts on a node, it still stops what the controller does not list for it (see below).
+record`); what such a deletion or move leaves on a node stays there, shown as unclaimed in the controller's log, until
+the node is next compared (below): an instance is then removed from it, anything else stays. When `torngatd`
+restarts on a node, it still stops what the controller does not list for it (see below).
 
 **Update the controller and every node together.** A node of the previous version cannot follow the new
 controller, and a node of this version cannot follow a controller of the previous version: until both run this
@@ -54,16 +55,30 @@ What you see:
 - `unclaimed: the node holds objects the controller has no record of; it keeps them` (a warning, with the node,
   how many of each kind, and a few of their ids): typically after a [restore](backup.md#restore) to a backup older
   than the objects, or a deletion whose record could not be written (an error line says so:
-  `objects left a node without a removal record`). The node keeps them as they are (an instance keeps running)
-  until `torngatd` restarts there, and the controller says so again at each reconnect. The API does not show them
-  yet; a command to stop an unclaimed instance comes later.
-- `objects left a node without a removal record` (an error, with the node, the kind, a count and why): see
+  `objects left a node without a removal record`). What happens to them:
+  - After a restore, the node's first comparison with the restored controller stops every unclaimed instance on it
+    and closes its volumes. Nothing is deleted: the instance's disks and its state (console log, UEFI variables)
+    stay on the node.
+  - At any other comparison, an unclaimed instance is removed: the controller says so
+    (`instances unknown to the controller on a node: removal records queued, the node will stop and remove them`,
+    with a count), and the node stops it and drops it. Its volumes stay on the node.
+  - Volumes, pools and images stay as they are, and the controller names them again at each comparison.
+
+  The API does not show them yet.
+- A node is compared each time it connects (when `torngatd` starts there, after the controller restarts or changes
+  leader, after a network cut: it tries again after 1 s, then up to every 20 s), and each time the controller asks it
+  to start over (`... it compares again`). A deletion whose record could not be written does not make the controller
+  ask: while the node stays connected, a deleted instance whose record is missing keeps running, and its address
+  can be given to another instance meanwhile.
+- `objects left a node without a removal record` (an error, with the node, the kind, a count and why), and
+  `instances a comparison found unknown on a node got no removal record` (the same, for the removals above): see
   [troubleshooting](troubleshooting.md).
 - After a restore, each node is sent everything it should hold once (the restored store starts a new history).
 
 Not changed yet: when `torngatd` itself restarts on a node, it starts from nothing, is sent everything it should
 hold, and stops the instances it runs that the controller does not want there, as before (unclaimed ones
-included).
+included), removing their console logs and UEFI variables; their disks stay. After such a restart the node no
+longer knows it holds them.
 
 ## A node that joins has no role (breaking)
 

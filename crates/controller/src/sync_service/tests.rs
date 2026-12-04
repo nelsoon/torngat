@@ -18,8 +18,13 @@ use torngat_store::{Precondition, Store};
 use super::*;
 use crate::keys;
 use crate::node_index::tests::{
-    bare_store, enrolled, ikey, instance, instance_uid as id, n, quick, store,
+    bare_store, enrolled, ikey, instance, instance_uid as id, n, node_uid, quick, store,
 };
+
+/// The key of the record of `name`'s removal from the node `node` (as [`enrolled`] made it).
+fn rkey(node: &str, name: &str) -> torngat_store::Key {
+    keys::removal(node_uid(node), "instance", &id(name)).unwrap()
+}
 use crate::node_index::{Faults, NodeIndex};
 
 struct Fx {
@@ -72,8 +77,11 @@ impl Fx {
     }
 
     async fn record(&self, node: &str, name: &str) -> Option<u64> {
-        let k = keys::removal(&n(node), "instance", &id(name)).unwrap();
-        self.store.get(&k).await.unwrap().map(|v| v.revision)
+        self.store
+            .get(&rkey(node, name))
+            .await
+            .unwrap()
+            .map(|v| v.revision)
     }
 
     /// Waits until the record of `name`'s removal from `node` is there (`true`) or gone.
@@ -849,11 +857,16 @@ async fn the_history_is_kept_made_when_missing_and_a_new_one_ends_every_stream()
         "only once"
     );
     // A record of another history: never used, deleted.
-    let other = keys::removal(&n("n1"), "instance", &id("z")).unwrap();
+    let other = rkey("n1", "z");
     fx.store
         .put(
             other.clone(),
-            crate::sync_records::encode_record(Reason::Deleted, &[1; 16]).unwrap(),
+            crate::sync_records::encode_record(
+                Reason::Deleted,
+                &[1; 16],
+                crate::sync_records::Origin::Departure,
+            )
+            .unwrap(),
             Precondition::None,
         )
         .await
@@ -1060,7 +1073,7 @@ async fn random_history(seed: u64) {
                     .unwrap_or_else(|s| panic!("seed {seed} step {step}: {} ended: {s:?}", p.node));
                 if let Some(Msg::Remove(rm)) = &d.msg {
                     // The watcher sees the record's write in its own time: waited for.
-                    let key = keys::removal(&n(&p.node), "instance", &rm.id).unwrap();
+                    let key = keys::removal(node_uid(&p.node), "instance", &rm.id).unwrap();
                     let seen = (key.as_str().to_owned(), rm.revision);
                     let until = tokio::time::Instant::now() + Duration::from_secs(10);
                     while !written.lock().unwrap().contains(&seen) {
@@ -1991,8 +2004,11 @@ async fn a_deletion_a_full_queue_refuses_is_tried_again_at_the_next_heartbeat() 
     fx.store.shutdown().await.unwrap();
 }
 
-/// A record whose node record was removed (and made again) before it was written is not that
-/// node's: the writer does not write it, and one that lands anyway is deleted, never used.
+/// A node removed and enrolled again under the same name is another node (another uid): the
+/// old node's records are not its records. A record the old node had is deleted with it and never
+/// sent to the new node's stream; a write queued for the old node is not made; one that lands
+/// anyway (its key names the old uid) belongs to no node and is deleted, never sent. The new
+/// node's own records are separate, under its own uid.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_record_of_a_removed_node_is_not_inherited() {
     let timing = quick(Duration::from_millis(300), Duration::from_secs(60));
@@ -2004,8 +2020,13 @@ async fn a_record_of_a_removed_node_is_not_inherited() {
     let fx = Fx::with(faults.clone()).await;
     let cert = fx.node("n1").await;
     fx.put("a", Some("n1")).await;
+    fx.put("c", Some("n1")).await;
     assert!(fx.index.sync().await);
-    // The write waits (not serving) while the node record is made again with another uid.
+    // A record of the old node stored: `c` deleted.
+    fx.delete("c").await;
+    let old_c = fx.until_record("n1", "c", true).await;
+    assert!(old_c.is_some());
+    // Another queued, whose write waits (not serving) while the node is enrolled again.
     faults.late.store(true, std::sync::atomic::Ordering::SeqCst);
     until(|| {
         matches!(
@@ -2015,15 +2036,17 @@ async fn a_record_of_a_removed_node_is_not_inherited() {
     })
     .await;
     fx.delete("a").await;
-    until(|| fx.index.records_held(&n("n1")) == 1).await;
+    until(|| fx.index.records_held(&n("n1")) == 2).await;
     let nkey = keys::node(&n("n1")).unwrap();
     fx.store
         .delete(nkey.clone(), Precondition::None)
         .await
         .unwrap();
+    let new_uid = uuid::Uuid::now_v7();
+    assert_ne!(new_uid, node_uid("n1"));
     let again = serde_json::json!({
         "metadata": {"name": "n1", "scope": torngat_api::Scope::Platform,
-                     "uid": uuid::Uuid::now_v7(), "generation": 1},
+                     "uid": new_uid, "generation": 1},
         "spec": {"roles": ["compute"]}, "status": {"phase": "active"},
     });
     fx.store
@@ -2039,13 +2062,14 @@ async fn a_record_of_a_removed_node_is_not_inherited() {
         .store(false, std::sync::atomic::Ordering::SeqCst);
     until(|| fx.index.records_held(&n("n1")) == 0).await;
     assert!(fx.index.sync().await);
+    // The old node's stored record is deleted with it; the queued one is not written.
+    fx.until_record("n1", "c", false).await;
     assert_eq!(fx.record("n1", "a").await, None, "not written");
     // The departure is unrecorded, and counted as such.
     until(|| Counters::get(&fx.index.counters().departures_unrecorded) == 1).await;
     until(|| fx.index.writer_idle()).await;
     assert_eq!(Counters::get(&fx.index.counters().departures_unrecorded), 1);
-    // One written for the earlier node record lands anyway: deleted.
-    let k = keys::removal(&n("n1"), "instance", &id("b")).unwrap();
+    // One written for the old node lands anyway: its key names a uid that is no node's.
     let history = crate::sync_records::decode_history(
         &fx.store
             .get(&keys::sync_history().unwrap())
@@ -2055,17 +2079,39 @@ async fn a_record_of_a_removed_node_is_not_inherited() {
             .value,
     )
     .unwrap();
-    let old = crate::sync_records::encode_record_for(
+    let late = crate::sync_records::encode_record(
         Reason::Deleted,
         &history,
-        Some(uuid::Uuid::from_u128(1)),
+        crate::sync_records::Origin::Departure,
     )
     .unwrap();
     fx.store
-        .put(k.clone(), old, Precondition::None)
+        .put(rkey("n1", "b"), late, Precondition::None)
         .await
         .unwrap();
     fx.until_record("n1", "b", false).await;
+    // The new node (a fresh agent): its comparison has no `Remove` of the old node's records.
+    let mut p = Peer::open(&fx.cx, "n1", &cert, Synced::new());
+    let msgs = p.compared().await;
+    assert!(
+        !msgs.iter().any(|m| matches!(m, Msg::Remove(_))),
+        "{msgs:?}"
+    );
+    // Its own records are under its own uid.
+    fx.put("d", Some("n1")).await;
+    assert!(matches!(p.next().await, Ok(Msg::Put(_))));
+    fx.delete("d").await;
+    let own = keys::removal(new_uid, "instance", &id("d")).unwrap();
+    match p.next().await {
+        Ok(Msg::Remove(r)) => {
+            assert_eq!(r.id, id("d"));
+            let stored = fx.store.get(&own).await.unwrap().unwrap();
+            assert_eq!(r.revision, stored.revision);
+        }
+        m => panic!("{m:?}"),
+    }
+    assert_eq!(fx.record("n1", "d").await, None, "not under the old uid");
+    drop(p);
     fx.store.shutdown().await.unwrap();
 }
 
@@ -2077,7 +2123,7 @@ async fn a_record_of_another_version_is_left_alone() {
     let cert = fx.node("n1").await;
     let mut p = Peer::open(&fx.cx, "n1", &cert, Synced::new());
     p.compared().await;
-    let newer = keys::removal(&n("n1"), "instance", &id("z")).unwrap();
+    let newer = rkey("n1", "z");
     fx.store
         .put(
             newer.clone(),
@@ -2132,8 +2178,13 @@ async fn a_write_that_lands_with_another_history_is_no_longer_counted() {
     fx.delete("a").await;
     until(|| fx.index.records_held(&n("n1")) == 1).await;
     // The same key lands first, written in another history.
-    let k = keys::removal(&n("n1"), "instance", &id("a")).unwrap();
-    let other = crate::sync_records::encode_record_for(Reason::Deleted, &[1; 16], None).unwrap();
+    let k = rkey("n1", "a");
+    let other = crate::sync_records::encode_record(
+        Reason::Deleted,
+        &[1; 16],
+        crate::sync_records::Origin::Departure,
+    )
+    .unwrap();
     fx.store.put(k, other, Precondition::None).await.unwrap();
     until(|| fx.index.records_held(&n("n1")) == 0).await;
     faults
@@ -2264,6 +2315,63 @@ async fn an_answer_stops_when_leadership_is_lost() {
     fx.store.shutdown().await.unwrap();
 }
 
+/// A stream ended (here: to compare again, as every stream is when the history changes) while
+/// its answer waits for this controller to be confirmed as leader ends at once and gives its
+/// share of the answers' budget back, not at the answer's deadline. (A newer stream cannot
+/// replace it then: a stream opens only while the controller serves.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stream_ended_while_its_answer_waits_for_leadership_ends_at_once() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let timing = quick(Duration::from_millis(300), Duration::from_secs(60));
+    let faults = Arc::new(Faults {
+        timing: Some(timing),
+        ..Default::default()
+    });
+    let fx = Fx::with(faults.clone()).await;
+    let cert = fx.node("n1").await;
+    for k in 0..SEND_QUEUE * 3 {
+        fx.put(&format!("x{k}"), Some("n1")).await;
+    }
+    let cx = SyncCtx {
+        send_wait: Duration::from_secs(60),
+        ..fx.cx.clone()
+    };
+    let mut p = Peer::open(&cx, "n1", &cert, Synced::new());
+    until(|| p.down.len() == SEND_QUEUE).await;
+    // Not confirmed lately: the answer waits once the transport has room again.
+    faults.late.store(true, SeqCst);
+    until(|| matches!(fx.index.serving(), crate::node_index::View::Wait)).await;
+    for _ in 0..SEND_QUEUE {
+        p.down.recv().await.unwrap().unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(p.down.len() <= 1, "the answer waits");
+    assert!(cx.answers.available_permits() < ANSWER_BUDGET_MIB as usize);
+    // Every stream is to compare again.
+    fx.store
+        .put(
+            keys::sync_history().unwrap(),
+            b"{}".to_vec(),
+            Precondition::None,
+        )
+        .await
+        .unwrap();
+    let end = loop {
+        match tokio::time::timeout(Duration::from_secs(5), p.down.recv())
+            .await
+            .expect("ends at once, not at the answer's deadline")
+        {
+            Some(Ok(_)) => {}
+            Some(Err(s)) => break s,
+            None => panic!("ended without a status"),
+        }
+    };
+    assert!(torngat_agent::synced::is_compare_again(&end), "{end:?}");
+    until(|| cx.answers.available_permits() == ANSWER_BUDGET_MIB as usize).await;
+    faults.late.store(false, SeqCst);
+    fx.store.shutdown().await.unwrap();
+}
+
 /// A record deleted while the watch lags: the rebuild forgets the node's report of it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_record_deleted_during_a_lag_forgets_the_report() {
@@ -2280,12 +2388,264 @@ async fn a_record_deleted_during_a_lag_forgets_the_report() {
     assert!(fx.index.report_removed(&n("n1"), key.clone(), rec));
     assert!(fx.index.gone_evidence(&n("n1"), &key).is_some());
     faults.deaf.store(true, SeqCst);
-    let k = keys::removal(&n("n1"), "instance", &id("a")).unwrap();
+    let k = rkey("n1", "a");
     fx.store.delete(k, Precondition::None).await.unwrap();
     faults.deaf.store(false, SeqCst);
     faults.lagged.store(true, SeqCst);
     faults.wake.notify_one();
     until(|| fx.index.gone_evidence(&n("n1"), &key).is_none()).await;
     drop(p);
+    fx.store.shutdown().await.unwrap();
+}
+
+// ---------- owner decisions: unknown instances get a removal record at a comparison ----------
+
+/// The record of `name`'s removal from `node`, as stored.
+async fn stored_record(fx: &Fx, node: &str, name: &str) -> Option<crate::sync_records::Record> {
+    let v = fx.store.get(&rkey(node, name)).await.unwrap()?;
+    crate::sync_records::decode_record(&v.value)
+}
+
+/// An index whose writer gives up after 300 ms (so a departure can go unrecorded).
+async fn forgetful() -> (Fx, Arc<Faults>) {
+    let faults = Arc::new(Faults {
+        op_wait: Some(Duration::from_millis(300)),
+        ..Default::default()
+    });
+    (Fx::with(faults.clone()).await, faults)
+}
+
+/// `a` is deleted while the writer fails: its departure gets no record, and the node keeps it.
+async fn departure_unrecorded(fx: &Fx, faults: &Faults, p: &mut Peer) {
+    use std::sync::atomic::Ordering::SeqCst;
+    faults.writer_fails.store(true, SeqCst);
+    fx.delete("a").await;
+    until(|| Counters::get(&fx.index.counters().departures_unrecorded) == 1).await;
+    faults.writer_fails.store(false, SeqCst);
+    p.quiet(Duration::from_millis(300)).await;
+    assert!(p.instances().contains(&id("a")), "still held");
+}
+
+/// A comparison of the same history finds the node holding an instance the controller has no
+/// record of (its departure went unrecorded): it gets a removal record (origin `comparison`),
+/// then the node gets its `Remove` once that is stored. A volume it holds unclaimed is not
+/// recorded: only instances.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unknown_instance_gets_a_record_at_a_comparison_and_its_remove() {
+    let (fx, faults) = forgetful().await;
+    let cert = fx.node("n1").await;
+    fx.put("a", Some("n1")).await;
+    let mut p = Peer::open(&fx.cx, "n1", &cert, Synced::new());
+    p.compared().await;
+    departure_unrecorded(&fx, &faults, &mut p).await;
+    assert_eq!(fx.record("n1", "a").await, None);
+    // The next comparison (a reconnect), with a volume the controller does not know either.
+    let volume = uuid::Uuid::from_u128(0x77).to_string();
+    let mut p = Peer::open_with(&fx.cx, "n1", &cert, p.synced, |pages| {
+        pages[0].held.push(Held {
+            kind: Kind::Volume as i32,
+            id: volume.clone(),
+            revision: 2,
+            removing: false,
+        });
+    });
+    let msgs = p.compared().await;
+    assert!(
+        msgs.iter()
+            .any(|m| matches!(m, Msg::Unknown(u) if u.id == id("a")))
+    );
+    let rec = fx.until_record("n1", "a", true).await.unwrap();
+    match p.next().await {
+        Ok(Msg::Remove(r)) => {
+            assert_eq!((r.id.as_str(), r.revision), (id("a").as_str(), rec));
+        }
+        m => panic!("{m:?}"),
+    }
+    let stored = stored_record(&fx, "n1", "a").await.unwrap();
+    assert_eq!(stored.origin, crate::sync_records::Origin::Comparison);
+    assert_eq!(stored.reason, Reason::Deleted);
+    assert_eq!(Counters::get(&fx.index.counters().unknown_recorded), 1);
+    assert_eq!(fx.index.records_held(&n("n1")), 1, "the volume has none");
+    assert!(
+        fx.index
+            .unclaimed(&n("n1"))
+            .contains(&(Kind::Volume, volume)),
+        "it stays unclaimed"
+    );
+    // The node removes it, reports it, and the record is pruned.
+    assert!(
+        fx.index
+            .report_removed(&n("n1"), (Kind::Instance, id("a")), rec)
+    );
+    fx.index.heartbeat_sync(&n("n1"), &p.beat());
+    fx.until_record("n1", "a", false).await;
+    fx.store.shutdown().await.unwrap();
+}
+
+/// After a restore (a rebase: the node's history is not the store's), nothing the node holds
+/// unclaimed is recorded: the node stops its unclaimed instances itself and keeps them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rebase_records_nothing() {
+    let other = Fx::new().await;
+    let c = other.node("n1").await;
+    other.put("a", Some("n1")).await;
+    let mut p = Peer::open(&other.cx, "n1", &c, Synced::new());
+    p.compared().await;
+    let synced = p.synced;
+    other.store.shutdown().await.unwrap();
+    // Another store (another history): the node's `a` is unknown there.
+    let fx = Fx::new().await;
+    let cert = fx.node("n1").await;
+    let mut p = Peer::open(&fx.cx, "n1", &cert, synced);
+    let msgs = p.compared().await;
+    assert!(
+        msgs.iter()
+            .any(|m| matches!(m, Msg::Unknown(u) if u.id == id("a")))
+    );
+    p.quiet(Duration::from_millis(500)).await;
+    assert!(fx.index.writer_idle());
+    assert_eq!(fx.record("n1", "a").await, None);
+    assert_eq!(Counters::get(&fx.index.counters().unknown_recorded), 0);
+    fx.store.shutdown().await.unwrap();
+}
+
+/// One snapshot: an instance placed on the node after the comparison's snapshot was taken (the
+/// node lists it, the snapshot does not want it) gets no record: it is wanted when the answer
+/// is made, and its `Put` follows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_instance_placed_during_the_comparison_is_not_recorded() {
+    let fx = Fx::new().await;
+    let cert = fx.node("n1").await;
+    fx.put("a", None).await;
+    assert!(fx.index.sync().await);
+    let inventory = vec![Held {
+        kind: Kind::Instance as i32,
+        id: id("a"),
+        revision: 1,
+        removing: false,
+    }];
+    let (tx, _rx) = mpsc::channel(SEND_QUEUE);
+    let kinds = [Kind::Instance as i32];
+    let opened = fx
+        .index
+        .open_stream(&n("n1"), &cert, (&[], &kinds), &inventory, tx.downgrade())
+        .unwrap();
+    assert!(!opened.wanted.contains_key(&(Kind::Instance, id("a"))));
+    // Placed here before the answer is made.
+    fx.put("a", Some("n1")).await;
+    assert!(fx.index.sync().await);
+    let plan = crate::sync_plan::plan(
+        &opened.wanted,
+        &opened.records,
+        &inventory,
+        &opened.declared,
+    )
+    .unwrap();
+    assert_eq!(plan.unclaimed, vec![(Kind::Instance, id("a"))]);
+    let answer = fx
+        .index
+        .answer(
+            &n("n1"),
+            opened.stream,
+            &inventory,
+            plan,
+            opened.declared.rebase,
+            opened.compared,
+        )
+        .unwrap();
+    assert!(!answer.is_empty());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(fx.index.writer_idle());
+    assert_eq!(fx.record("n1", "a").await, None, "wanted: no record");
+    assert_eq!(Counters::get(&fx.index.counters().unknown_recorded), 0);
+    fx.store.shutdown().await.unwrap();
+}
+
+/// An instance the node holds that is now on another node gets a record of reason `moved`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unknown_instance_now_elsewhere_is_recorded_as_moved() {
+    let fx = Fx::new().await;
+    let cert = fx.node("n1").await;
+    fx.node("n2").await;
+    fx.put("a", Some("n2")).await;
+    let mut p = Peer::open_with(&fx.cx, "n1", &cert, Synced::new(), |pages| {
+        pages[0].held.push(Held {
+            kind: Kind::Instance as i32,
+            id: id("a"),
+            revision: 1,
+            removing: false,
+        });
+    });
+    p.compared().await;
+    fx.until_record("n1", "a", true).await;
+    let r = stored_record(&fx, "n1", "a").await.unwrap();
+    assert_eq!(
+        (r.reason, r.origin),
+        (Reason::Moved, crate::sync_records::Origin::Comparison)
+    );
+    fx.store.shutdown().await.unwrap();
+}
+
+/// A node that lists thousands of ids it never held gets records (and `Remove`s for nothing)
+/// only up to its own bound: the rest are counted and logged once with a count, and another
+/// node's records are not touched. Once its next inventory no longer lists them, its records
+/// are pruned.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_listing_unknown_ids_fills_only_its_own_bound() {
+    let faults = Arc::new(Faults {
+        max_records: Some(3),
+        ..Default::default()
+    });
+    let fx = Fx::with(faults).await;
+    let cert = fx.node("n1").await;
+    let c2 = fx.node("n2").await;
+    let ghosts: Vec<String> = (0..2000).map(|i| id(&format!("ghost-{i}"))).collect();
+    let listed = ghosts.clone();
+    let mut p = Peer::open_with(&fx.cx, "n1", &cert, Synced::new(), |pages| {
+        // In pages of 1000, the most a page holds.
+        for chunk in listed.chunks(1000) {
+            pages.push(SyncUp {
+                api_version: torngat_proto::API_VERSION.into(),
+                held: chunk
+                    .iter()
+                    .map(|g| Held {
+                        kind: Kind::Instance as i32,
+                        id: g.clone(),
+                        revision: 1,
+                        removing: false,
+                    })
+                    .collect(),
+                last: false,
+                history: Vec::new(),
+                kinds: Vec::new(),
+            });
+        }
+        for (i, page) in pages.iter_mut().enumerate() {
+            page.last = i == 2;
+        }
+    });
+    p.compared().await;
+    until(|| Counters::get(&fx.index.counters().unknown_unrecorded) == 1997).await;
+    // Three `Remove`s, for objects the node does not hold: it takes them, changing nothing.
+    for _ in 0..3 {
+        assert!(matches!(p.next().await, Ok(Msg::Remove(_))));
+    }
+    assert_eq!(fx.index.records_held(&n("n1")), 3);
+    assert_eq!(Counters::get(&fx.index.counters().unknown_recorded), 3);
+    assert!(
+        !p.synced.state().iter().any(|(k, _, _)| k == Kind::Instance),
+        "it holds no instance"
+    );
+    // Another node still gets its records.
+    fx.put("b", Some("n2")).await;
+    let mut p2 = Peer::open(&fx.cx, "n2", &c2, Synced::new());
+    p2.compared().await;
+    fx.delete("b").await;
+    assert!(fx.until_record("n2", "b", true).await.is_some());
+    // An honest inventory: the records go.
+    let mut p = Peer::open(&fx.cx, "n1", &cert, p.synced);
+    p.compared().await;
+    fx.index.heartbeat_sync(&n("n1"), &p.beat());
+    until(|| fx.index.records_held(&n("n1")) == 0).await;
     fx.store.shutdown().await.unwrap();
 }

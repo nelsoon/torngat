@@ -203,6 +203,11 @@ pub struct Plan {
     /// Records whose object the node does not list, with the record's revision: the inventory
     /// itself confirms the removal ([`Settled::absent_from_inventory`]).
     pub gone: Vec<(ObjectKey, u64)>,
+    /// Objects the node holds (not removing) that the controller wants there but will not send
+    /// ([`Fault::Undeliverable`]: too many of the kind, too large, too much in all), with the
+    /// revision the node holds: nothing is sent for them, so the node keeps them, and keeps them
+    /// in its digest. The caller counts them in the stream's ([`Outgoing::hold`]).
+    pub refused_held: Vec<(ObjectKey, u64)>,
     /// Inventory entries of a kind this controller does not know or the node did not declare;
     /// nothing was sent for them.
     pub unknown_kinds: u64,
@@ -392,8 +397,11 @@ pub fn plan<J: AsRef<[u8]>>(
             && !records_ok.contains_key(key)
     };
     for (key, h) in &held {
-        // Refused objects are left alone.
+        // Refused objects are left alone: the node keeps what it holds.
         if d.refused.contains(key) {
+            if !h.removing {
+                plan.refused_held.push((key.clone(), h.revision));
+            }
             continue;
         }
         if let Some(w) = d.wanted.get(key) {
@@ -795,13 +803,15 @@ impl Outgoing {
         stream == self.stream && self.compared_seq.is_some_and(|c| node_seq >= c)
     }
 
-    /// Counts in the digest an object the node holds of a kind this stream does not send (a kind
-    /// left out because the controller could not read it): the node keeps it, and keeps it in its
-    /// own digest, as long as the stream lasts. Not for a kind the stream sends.
+    /// Counts in the digest an object the node holds, at the revision it holds, that the stream
+    /// does not send: of a kind left out (the controller could not read it), or refused
+    /// ([`Plan::refused_held`]). The node keeps it, and keeps it in its own digest; a later `Put`
+    /// or `Remove` of it changes both digests alike.
     pub fn hold(&mut self, kind: Kind, id: &str, revision: u64) {
-        if !self.kinds.contains(&kind) {
-            xor(&mut self.digest, &leaf(kind, id, revision));
+        if let Some(old) = self.wanted.insert((kind, id.to_owned()), revision) {
+            xor(&mut self.digest, &leaf(kind, id, old));
         }
+        xor(&mut self.digest, &leaf(kind, id, revision));
     }
 
     /// The last `seq` numbered on this stream.
