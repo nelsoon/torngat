@@ -7,7 +7,8 @@
 //! one during `write_record` a truncated temporary file beside the old record (never a
 //! half-written record). With [`Faults::cut_empty`] a cut during `install_boot_image` is the one
 //! of a vfat rename that reached the disk without the file's inode: the final name exists and is
-//! empty, the temporary file is gone.
+//! empty, the temporary file is gone. With [`Faults::cut_shared`] both names exist with the whole
+//! boot image.
 
 #![allow(clippy::unwrap_used)]
 
@@ -18,7 +19,9 @@ use serde::{Deserialize, Serialize};
 use torngat_hostupdate::{RootHash, Slot};
 use uuid::{Uuid, uuid};
 
-use super::{BootFile, Booted, Disk, DiskError, PartInfo, Source, TEMP_PREFIX, slot_parts};
+use super::{
+    BootFile, Booted, Disk, DiskError, PartInfo, Source, TEMP_PREFIX, slot_parts, temp_name,
+};
 
 const ESP: Uuid = uuid!("c12a7328-f81f-11d2-ba4b-00a0c93ec93b");
 const USR: Uuid = uuid!("8484680c-9521-48c6-9c11-b0720656f69e");
@@ -43,6 +46,10 @@ pub struct Faults {
     /// A power cut during `install_boot_image` leaves the final name present and empty (a vfat
     /// rename whose inode was not written), not a truncated temporary file.
     pub cut_empty: bool,
+    /// A power cut during `install_boot_image` leaves both the final name and the temporary
+    /// file, each with the whole boot image (a vfat rename whose new entry reached the disk with
+    /// its clusters while the deletion of the old entry did not): the two share their data.
+    pub cut_shared: bool,
     /// From the `partitions` call with this number on, the booted slot is the other one.
     pub swap_from: Option<usize>,
 }
@@ -466,9 +473,14 @@ impl Disk for FileDisk {
             std::fs::write(esp.join(name), b"").unwrap();
             return Err(self.cut());
         }
+        if cut && self.faults.cut_shared {
+            std::fs::write(esp.join(name), bytes).unwrap();
+            std::fs::write(esp.join(temp_name(name)), bytes).unwrap();
+            return Err(self.cut());
+        }
         if cut {
             // Written beside, truncated, not renamed, and not named like a boot image.
-            let temp = format!("{TEMP_PREFIX}{name}.tmp");
+            let temp = temp_name(name);
             std::fs::write(esp.join(temp), &bytes[..bytes.len() / 2]).unwrap();
             return Err(self.cut());
         }

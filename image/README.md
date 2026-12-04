@@ -66,7 +66,9 @@ sudo image/build.sh --dev --torngatd target/release/torngatd --authorized-keys ~
 This is a lab image (`--dev`, with development keys it creates); a release build, without `--dev`,
 needs the release keys (see [Signing keys](#signing-keys)). It writes
 `image/out/torngat_<version>.raw` (the disk image) and `image/out/torngat-platform_<version>.raw` (the extension, also preinstalled in the image),
-and what an update of the host installs: the UKI, `torngat_<version>.efi`, and the three partitions of
+and what an update of the host installs: the UKI, `torngat_<version>.efi` (the same file as the one on the
+image's boot partition, which `build.sh` renames from the image tool's `torngat-<kernel version>-<usr hash>.efi` to this name, and
+checks), and the three partitions of
 `/usr` slot A, `torngat_<version>.<type>.<partition UUID, 32 hex digits>.raw` (types `usr-x86-64`,
 `usr-x86-64-verity`, `usr-x86-64-verity-sig`). `build.sh` checks that these are the image's own,
 the layout above, the 75% limit, the UKI's command line (`check-cmdline.sh`: `root=`, `panic=30`,
@@ -296,6 +298,15 @@ refuses the whole merge when any one image there is bad, which would leave the n
 platform until the file is removed.
 
 ## Trial boots and fallback
+
+Every boot image on the ESP is named `torngat_<version>.efi`, with a boot counter while it is on trial
+(the image's own, which `build.sh` renames, and the ones an update installs): `torngatd host-update stage` and
+`cancel` decide from these names, and refuse to run, changing nothing, while a file ending in `.efi` in
+`EFI/Linux` has another name (rename it to its version's name if it is a boot image of this system, remove it if
+not), or while a temporary file of an update (`.stage-torngat_<version>….efi.tmp`) sits beside a boot image file
+of the same name and size (a power cut can leave the two sharing their data: repair the partition with
+`fsck.vfat` from a rescue system first). An older image has its first boot image as
+`torngat-<kernel version>-<usr hash>.efi`: rename it once.
 
 An update installs its UKI with a boot counter of one try, `torngat_<version>+1.efi`. systemd-boot
 boots the newest entry and counts the try (`+0-1`); the next boot starts the previous entry unless

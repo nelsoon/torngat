@@ -145,6 +145,18 @@ refused, because the TPM would not unlock the node's disk for it.
   expect"): one that is not of the running version, of the version in the other copy or of the one being staged. It
   is named in the message and is not deleted: remove that file from the boot partition (`/efi/EFI/Linux/`), then run
   the command again;
+- the boot partition holds a file ending in `.efi` that is not named `torngat_<version>.efi` (with or without a boot
+  counter such as `+1`), empty or not, in capitals or not: a boot image must have that name, because the command
+  decides from the names. The message names the file and says nothing was changed. If the file is a boot image of
+  this system, rename it to its version's name on the boot partition (`/efi/EFI/Linux/`); if it is not, remove it.
+  Then run the command again. The command's own temporary files (names starting with `.stage-`) are not refused: it
+  removes them itself. Older images have their first boot image under another name
+  (`torngat-<kernel version>-<hash>.efi`): rename it to `torngat_<version>.efi` once, by the version the node runs
+  (`IMAGE_VERSION` in `/usr/lib/os-release`);
+- the boot partition holds a temporary boot image file (`.stage-torngat_<version>….efi.tmp`) beside a boot image
+  file of the same name and the same size: after a power cut the two files can share their data, and removing either
+  could destroy the other. The message says nothing was changed. Repair the boot partition from a rescue system
+  (`fsck.vfat`), then run the command again. `torngatd host-update cancel` refuses for the same reason;
 - the node cannot be written to: a partition of the other copy cannot be found, or the boot partition is read-only;
 - a partition of the other copy is in use (mounted, or open in another program): the message names the partition
   and says nothing was changed. Close or unmount it, then run the command again;

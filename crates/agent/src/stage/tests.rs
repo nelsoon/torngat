@@ -2156,3 +2156,211 @@ async fn an_empty_file_is_no_boot_image_of_a_version() {
     ));
     untouched(&later, &before);
 }
+
+/// The name the image tool's default gives the first boot image of an image (kernel version and
+/// the usr hash): not a name this command reads.
+const INSTALL_NAME: &str = "torngat-6.12.57+deb13-amd64-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.efi";
+
+/// A cancel that has something to do: a record of `NEW` that was not marked installed.
+fn put_cancellable_record(w: &World) {
+    w.disk(RUNNING)
+        .put_record(&record_of(NEW, false).to_bytes());
+}
+
+/// A file ending in `.efi` that does not parse as `torngat_<version>[+tries[-done]].efi` is
+/// refused by `stage` and by `cancel`, empty or not, whatever the case of the suffix, with
+/// nothing changed (a boot image under the name the image build gave before it used the update's
+/// name would otherwise be invisible to both: its slot overwritten, its entry left pointing at a
+/// slot that no longer holds it).
+#[tokio::test]
+async fn a_boot_image_with_another_name_is_refused_before_anything_changes() {
+    let names = [
+        INSTALL_NAME,
+        "torngat_2026.1.5.EFI",
+        "torngat_2026.1.5+1.Efi",
+        "TORNGAT_2026.1.5.efi",
+        "other.efi",
+    ];
+    for scenario in [Scenario::Empty, Scenario::ReplacesOlder] {
+        for name in names {
+            for content in [&b"a boot image"[..], b""] {
+                let what = format!("{scenario:?} {name} ({} bytes)", content.len());
+                // stage
+                let w = World::new(scenario);
+                let mut d = w.disk(RUNNING);
+                d.put_boot_image(name, content);
+                let before = snapshot(&d);
+                let r = run(&mut d, &w.bundle, &mut Targets::exactly(NEW)).await;
+                let Err(e @ StageError::BootImageName(_)) = r else {
+                    panic!("stage {what}: {r:?}");
+                };
+                let text = e.to_string();
+                assert!(
+                    text.contains(name)
+                        && text.contains("torngat_<version>.efi")
+                        && text.contains("Rename it")
+                        && text.contains("remove it")
+                        && text.contains("nothing was changed"),
+                    "{what}: {text}"
+                );
+                untouched(&d, &before);
+                // cancel
+                let w = World::new(scenario);
+                put_cancellable_record(&w);
+                let mut d = w.disk(RUNNING);
+                d.put_boot_image(name, content);
+                let before = snapshot(&d);
+                let r = cancel(&mut d);
+                assert!(
+                    matches!(&r, Err(StageError::BootImageName(n)) if n == name),
+                    "cancel {what}: {r:?}"
+                );
+                untouched(&d, &before);
+            }
+        }
+    }
+}
+
+/// What the rule above does not refuse: a file that does not end in `.efi`, whatever it is
+/// called, and this command's own temporary files, even one that ends in `.efi`; `stage` goes on
+/// and removes the temporary files, `cancel` too.
+#[tokio::test]
+async fn only_files_ending_in_efi_that_are_not_temporary_are_refused_by_name() {
+    let temp = format!("{TEMP_PREFIX}torngat_{NEW}+1.efi.tmp");
+    let odd_temp = format!("{TEMP_PREFIX}anything.efi");
+    let others = [
+        INSTALL_NAME.strip_suffix(".efi").unwrap(),
+        "torngat-6.12.57.efi.bak",
+        "notes.txt",
+        "efi",
+        &temp,
+        &odd_temp,
+    ];
+    for scenario in [Scenario::Empty, Scenario::ReplacesOlder] {
+        let w = World::new(scenario);
+        let mut d = w.disk(RUNNING);
+        for name in others {
+            d.put_boot_image(name, b"not a boot image");
+        }
+        let r = run(&mut d, &w.bundle, &mut Targets::exactly(NEW)).await;
+        assert!(matches!(r, Ok(Outcome::Staged(_))), "{scenario:?}: {r:?}");
+        let left = d.peek_boot_images();
+        assert!(
+            !left.contains(&temp) && !left.contains(&odd_temp),
+            "{left:?}"
+        );
+        assert!(left.contains(&"notes.txt".to_owned()), "{left:?}");
+
+        let w = World::new(scenario);
+        put_cancellable_record(&w);
+        let mut d = w.disk(RUNNING);
+        for name in others {
+            d.put_boot_image(name, b"not a boot image");
+        }
+        assert_eq!(cancel(&mut d).unwrap(), v(NEW), "{scenario:?}");
+        let left = d.peek_boot_images();
+        assert!(
+            !left.contains(&temp) && !left.contains(&odd_temp),
+            "{left:?}"
+        );
+        assert!(left.contains(&"notes.txt".to_owned()), "{left:?}");
+    }
+}
+
+/// A power cut at the boot image's rename that left both names with the whole boot image (the
+/// two may share one cluster chain): `stage` and `cancel` refuse, with nothing changed, and
+/// neither removes either file.
+#[tokio::test]
+async fn two_names_for_one_boot_image_are_refused_before_anything_changes() {
+    let name = format!("torngat_{NEW}+1.efi");
+    let temp = temp_name(&name);
+    for scenario in [Scenario::Empty, Scenario::ReplacesOlder] {
+        let (_, install) = call_numbers(scenario).await;
+        let w = World::new(scenario);
+        let mut d = w.disk(RUNNING);
+        d.faults.cut_at = Some(install);
+        d.faults.cut_shared = true;
+        run(&mut d, &w.bundle, &mut Targets::exactly(NEW))
+            .await
+            .unwrap_err();
+        assert_eq!(d.peek_boot_image(&name), d.peek_boot_image(&temp));
+        // After the restart, and in the same boot (cancel would otherwise refuse for another
+        // reason).
+        for boot_id in [LATER_BOOT, BOOT] {
+            let mut d = w.disk(RUNNING);
+            d.booted.boot_id = boot_id.into();
+            let before = snapshot(&d);
+            let r = run(&mut d, &w.bundle, &mut Targets::exactly(NEW)).await;
+            let Err(e @ StageError::SharedBootImage(_)) = r else {
+                panic!("stage {scenario:?} {boot_id}: {r:?}");
+            };
+            let text = e.to_string();
+            assert!(
+                text.contains(&name)
+                    && text.contains("fsck.vfat")
+                    && text.contains("rescue system")
+                    && text.contains("nothing was changed"),
+                "{text}"
+            );
+            untouched(&d, &before);
+            let r = cancel(&mut d);
+            assert!(
+                matches!(&r, Err(StageError::SharedBootImage(n)) if *n == name),
+                "cancel {scenario:?} {boot_id}: {r:?}"
+            );
+            untouched(&d, &before);
+        }
+    }
+}
+
+/// What the guard against two names does not refuse: a temporary file with no file of the final
+/// name (what a cut during its write leaves, truncated or whole), an empty final file (a cut at
+/// the rename), and a final file of another size. `stage` goes on and removes the temporary file.
+#[tokio::test]
+async fn a_temporary_boot_image_is_refused_only_beside_a_non_empty_file_of_its_size() {
+    let name = format!("torngat_{NEW}+1.efi");
+    let temp = temp_name(&name);
+    let whole = &b"a boot image of some size"[..];
+    type Case<'a> = (&'a str, Option<&'a [u8]>, &'a [u8]);
+    let cases: [Case; 4] = [
+        ("whole temp, no final", None, whole),
+        ("truncated temp, no final", None, &whole[..5]),
+        ("empty final", Some(b""), whole),
+        ("final of another size", Some(&whole[..5]), whole),
+    ];
+    for (what, final_file, temp_bytes) in cases {
+        let w = World::new(Scenario::ReplacesOlder);
+        let mut d = w.disk(RUNNING);
+        d.put_boot_image(&temp, temp_bytes);
+        if let Some(bytes) = final_file {
+            d.put_boot_image(&name, bytes);
+        }
+        let r = run(&mut d, &w.bundle, &mut Targets::exactly(NEW)).await;
+        assert!(matches!(r, Ok(Outcome::Staged(_))), "{what}: {r:?}");
+        assert!(!d.peek_boot_images().contains(&temp), "{what}");
+    }
+}
+
+/// A node that was installed with its boot image under the update's name (`torngat_V0.efi`, no
+/// counter) in slot A, got V1 in slot B (kept, now running) and is staged V2: the slot to
+/// overwrite is A, V0's boot image is removed before A is relabelled, and nothing naming V0 is
+/// left.
+#[tokio::test]
+async fn the_boot_image_of_the_installed_version_is_removed_before_its_slot_is_relabelled() {
+    const V0: &str = "2026.1.0";
+    const V1: &str = "2026.1.1";
+    // The running one is in slot B; slot A (data, hash, signature) holds V0 with its boot image.
+    let w = World::with(V1, Slot::B, &labels(V0));
+    let mut d = w.disk(V1);
+    assert!(d.peek_boot_images().contains(&format!("torngat_{V0}.efi")));
+    let r = run(&mut d, &w.bundle, &mut Targets::exactly(NEW)).await;
+    assert!(matches!(r, Ok(Outcome::Staged(_))), "{r:?}");
+    let removed = d.log.iter().position(|n| n == "remove_boot_image").unwrap();
+    let relabelled = d.log.iter().position(|n| n == "set_label").unwrap();
+    assert!(removed < relabelled, "{:?}", d.log);
+    assert_eq!(
+        d.peek_boot_images(),
+        [format!("torngat_{V1}.efi"), format!("torngat_{NEW}+1.efi")]
+    );
+    assert!(d.peek_table()[1..4].iter().all(|p| !p.label.contains(V0)));
+}

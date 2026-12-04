@@ -15,7 +15,11 @@
 //!    fallback, and it is not overwritten before the running version is kept. A boot image of
 //!    any version other than the running one, the one in the other slot and the one staged is
 //!    refused too, and left in place (a file of size 0 is not a boot image of a version: see
-//!    [`BootFile`]). The boot partition must have room for the new boot image and
+//!    [`BootFile`]). Before that, in this order, two refusals of the boot partition's directory
+//!    ([`check_boot_dir`]): a temporary boot image file beside a non-empty file of its final name and
+//!    size (the two may share their data after a power cut), then a file ending in `.efi` (any case)
+//!    that is not a temporary file and not named `torngat_<version>[+tries[-done]].efi`; `cancel`
+//!    makes the same two before it changes anything. The boot partition must have room for the new boot image and
 //!    [`BOOT_SPACE_MARGIN`], counting what is removed first: a refusal, nothing changed. Then the bundle
 //!    ([`bundle`]) is checked with `torngat_hostupdate::check` (the boot image is
 //!    signed by the node's own image certificate, the verity signature matches, all files name one
@@ -40,7 +44,8 @@
 //!    abandoned (the slot stays labelled empty, no boot image, no record).
 //! 7. The slot is labelled with the version (and given its partition UUIDs), then the boot image
 //!    is installed as `torngat_<version>+1.efi` (written to a file beside it that does not end in
-//!    `.efi`, synced, renamed, the directory synced), then the record is written again with `installed` set: node status shows `staged`
+//!    `.efi`, synced, renamed, the directory synced, then the file under its final name synced:
+//!    see `system::replace_file` for why in this order), then the record is written again with `installed` set: node status shows `staged`
 //!    only from that (the node daemon cannot read the boot partition).
 //!
 //! A power cut leaves one of: the old state; the record and an empty (or half emptied, or half
@@ -87,6 +92,11 @@ use state::ukis_of;
 /// renamed. A boot image's is `.stage-<name>.tmp`: it does not end in `.efi`, so no boot entry can
 /// be made of a half-written one. Removed by the next run ([`Disk::clean_temps`]).
 pub const TEMP_PREFIX: &str = ".stage-";
+
+/// The name of the temporary file the boot image `name` is written to before it is renamed.
+pub fn temp_name(name: &str) -> String {
+    format!("{TEMP_PREFIX}{name}.tmp")
+}
 
 /// A partition of the system disk, as its GPT entry says. The table is the eight entries of
 /// layout 1, in order: the boot partition, slot A (data, hash, signature), slot B, the root.
@@ -263,6 +273,14 @@ pub enum StageError {
         "the boot partition is short of space: {need_mib} MiB are needed for the new boot image and {have_mib} MiB are free; nothing was changed"
     )]
     BootSpace { need_mib: u64, have_mib: u64 },
+    #[error(
+        "the boot partition holds {0}, a file ending in .efi that is not named like a boot image of this system: a boot image must be named torngat_<version>.efi. Rename it to its version's name if it is a boot image of this system, or remove it if it is not, then run the command again; nothing was changed"
+    )]
+    BootImageName(String),
+    #[error(
+        "the boot partition holds {0} and a temporary file of the same name and size: after a power cut the two files may share their data, and removing either could destroy the other. Repair the boot partition from a rescue system (fsck.vfat), then run the command again; nothing was changed"
+    )]
+    SharedBootImage(String),
     #[error("cannot cancel: {0}")]
     CannotCancel(&'static str),
 }
@@ -463,6 +481,45 @@ fn live(files: &[BootFile]) -> impl Iterator<Item = &str> {
     files.iter().filter(|f| f.size > 0).map(|f| f.name.as_str())
 }
 
+/// What `stage` and `cancel` require of the boot partition's directory before anything is
+/// changed, and before the temporary files are removed:
+///
+/// 1. No temporary boot image file (`.stage-<name>.tmp`, `<name>` a boot image name) beside a
+///    non-empty file of that name (compared without regard to case: the partition is vfat) with
+///    the same size. After a power cut at the rename of a vfat boot partition the two names may
+///    both be live and share one cluster chain: removing either frees the other's data. The
+///    command never produces this state itself (the boot images of a version are removed before
+///    its temporary file is written), so a normal recovery is never refused.
+/// 2. No file ending in `.efi` (any case) that is not one of this command's temporary files and
+///    does not parse as a boot image name, empty or not: `stage` and `cancel` decide from the
+///    names, and a boot image they cannot read the version of would be overwritten, kept or
+///    removed wrongly.
+fn check_boot_dir(files: &[BootFile]) -> Result<(), StageError> {
+    let shown = |name: &str| crate::sanitize_to(name, 128);
+    for temp in files {
+        let target = temp
+            .name
+            .strip_prefix(TEMP_PREFIX)
+            .and_then(|n| n.strip_suffix(".tmp"))
+            .filter(|n| state::parse_uki_name(n).is_some());
+        if let Some(name) = target
+            && files
+                .iter()
+                .any(|f| f.size > 0 && f.size == temp.size && f.name.eq_ignore_ascii_case(name))
+        {
+            return Err(StageError::SharedBootImage(shown(name)));
+        }
+    }
+    match files.iter().find(|f| {
+        !f.name.starts_with(TEMP_PREFIX)
+            && f.name.to_ascii_lowercase().ends_with(".efi")
+            && state::parse_uki_name(&f.name).is_none()
+    }) {
+        Some(f) => Err(StageError::BootImageName(shown(&f.name))),
+        None => Ok(()),
+    }
+}
+
 /// Removes every boot image of `version` from the boot partition. Never one of `running`,
 /// whatever the caller says: that is the image this node booted from.
 fn remove_boot_images(
@@ -602,6 +659,10 @@ async fn stage_steps(
     // Boot images of other versions would sort before the try-once entry, or point at a slot that
     // no longer exists: refused, never deleted. An empty file is not a boot image.
     let on_boot = disk.boot_images()?;
+    // Both refusals of the directory come first, before the one for another version (which reads
+    // only names that parse) and the space check; all of them before `preflight` and
+    // `clean_temps`, the first change.
+    check_boot_dir(&on_boot)?;
     let names: Vec<String> = on_boot.iter().map(|f| f.name.clone()).collect();
     let expected = |v: Version| v == running || v == named || Some(v) == plan.overwritten;
     if let Some(name) =
@@ -765,6 +826,7 @@ fn cancel_steps(disk: &mut impl Disk) -> Result<Version, StageError> {
         ));
     }
     let on_boot = disk.boot_images()?;
+    check_boot_dir(&on_boot)?;
     let names: Vec<String> = on_boot.iter().map(|f| f.name.clone()).collect();
     // A boot image of the record's version that is a file of size 0 (a vfat rename cut by a power
     // loss) cannot boot: the version was never tried when that is all there is and the record

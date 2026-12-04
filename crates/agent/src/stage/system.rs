@@ -31,7 +31,7 @@ use uuid::Uuid;
 use super::record::{BOOT_IMAGES, LOCK_PATH, RECORD_PATH};
 use super::{
     BootFile, Booted, Disk, DiskError, PartInfo, Source, TEMP_PREFIX, TargetError, TargetSource,
-    other, slot_parts,
+    other, slot_parts, temp_name,
 };
 use crate::AgentConfig;
 use crate::host::Target;
@@ -83,16 +83,27 @@ fn sync_dir(dir: &Path) -> Result<(), DiskError> {
         .map_err(|e| DiskError::io(dir.display(), &e))
 }
 
-/// `dir/name` with `bytes`: written to `dir/tmp`, synced, renamed, the new name synced, the
-/// directory synced. The temporary file is removed again when the write fails.
+/// `dir/name` with `bytes`: written to `dir/tmp`, synced, renamed, then the directory synced, then
+/// the file under its final name synced. The temporary file is removed again when the write
+/// fails.
 ///
-/// The second sync is for a vfat boot partition: the kernel's vfat rename makes the new directory
-/// entry with size 0 and no data, and only writing the file's inode gives the entry its start
-/// cluster and size; syncing the directory does not write that inode. Without it a power cut
-/// right after the rename can leave an empty file under the final name, the data clusters
-/// belonging to no entry. Syncing the file under its new name writes that inode. A vfat rename is
-/// not atomic, so this narrows the window (to the time between the rename and that sync), it
-/// does not close it: users of the boot partition must not take an empty file for a boot image.
+/// What each step is for, on a vfat boot partition (the record's directory is ext4, where the
+/// directory sync is what makes a rename durable and the file sync after it changes nothing):
+/// the kernel's vfat rename writes the new directory entry with size 0 and no start cluster and
+/// deletes the old name's entry, both in memory; the file's own sync is what writes its start
+/// cluster and size into the new entry. Syncing the file first would write the new entry's
+/// cluster and size to disk while the deletion of the temporary name may still be unwritten, and
+/// a power cut then leaves both names live over one cluster chain (a later removal of the
+/// temporary name frees the clusters of the boot image). So the directory is synced first: that
+/// writes the new entry (empty) and the deletion of the old one together, and only then does the
+/// file's sync give the entry its cluster and size. No second directory sync follows: the file's
+/// sync already writes the entry that changed, and nothing else in the directory is pending.
+///
+/// What remains: a cut between the two syncs leaves the final name with size 0 and the data
+/// clusters belonging to no entry, a state `stage` and `cancel` handle (an empty file is no boot
+/// image). A vfat rename is not atomic, and the entries of the two names can lie in different
+/// sectors that the device writes in either order: the same two-names state is then possible, and
+/// `stage` and `cancel` refuse it (`check_boot_dir`) rather than remove either file.
 fn replace_file(dir: &Path, tmp: &str, name: &str, bytes: &[u8]) -> Result<(), DiskError> {
     let write = || -> std::io::Result<()> {
         let mut f = OpenOptions::new()
@@ -109,10 +120,10 @@ fn replace_file(dir: &Path, tmp: &str, name: &str, bytes: &[u8]) -> Result<(), D
         let _ = std::fs::remove_file(dir.join(tmp));
         return Err(DiskError::io(name, &e));
     }
+    sync_dir(dir)?;
     File::open(dir.join(name))
         .and_then(|f| f.sync_all())
-        .map_err(|e| DiskError::io(name, &e))?;
-    sync_dir(dir)
+        .map_err(|e| DiskError::io(name, &e))
 }
 
 fn remove(dir: &Path, name: &str) -> Result<(), DiskError> {
@@ -445,12 +456,7 @@ impl Disk for SystemDisk {
     fn install_boot_image(&mut self, name: &str, bytes: &[u8]) -> Result<(), DiskError> {
         plain_name(name)?;
         // Not ending in `.efi`: a half-written file is never a boot entry.
-        replace_file(
-            &Self::dir(),
-            &format!("{TEMP_PREFIX}{name}.tmp"),
-            name,
-            bytes,
-        )
+        replace_file(&Self::dir(), &temp_name(name), name, bytes)
     }
 
     fn remove_boot_image(&mut self, name: &str) -> Result<(), DiskError> {
