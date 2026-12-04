@@ -30,6 +30,18 @@
 #              runs before the update; it is stopped before the restart and started after the trial
 #   VM_RESET   a command that resets the machine as a power cut would (a hard reset, not a shutdown),
 #              for scenario 5 only. The machine must come back by itself.
+#   STRACE     scenario 12 only: the command that runs strace on the node, the way the lab provided it (the
+#              script installs nothing): the binary's path, or `env VAR=VALUE /path/strace` when it needs
+#              a library path. Debian's strace was copied to the node with its libraries into a directory
+#              of its own and run from there (`env LD_LIBRARY_PATH=/root/tools /root/tools/strace`). Unset:
+#              scenario 12 prints a CHECK "NOT RUN" and does not pass.
+#   VM_KILL_AND_COPY  scenario 12 only, instead of VM_RESET: a command that kills the VM at once (no
+#              shutdown), copies the boot partition raw from the VM's disk before anything boots again,
+#              prints the path of the copy on its last line and starts the VM again (it must come back by
+#              itself, as with VM_RESET). The copy is checked with fsck.vfat -n -v (and listed with mtools
+#              when this machine has them) before the node's own checks.
+#   S12_POINTS scenario 12 only: which cut points to run, any of "rename fsync1 fsync2" (default all three:
+#              right after the boot image's rename, after the first fsync after it, after the second)
 #   BOOT_WAIT  seconds to wait for a boot, also one that falls back (default 1500)
 #   ATTEMPTS   how many cuts to try at each point of scenario 5 (default 3)
 #
@@ -41,7 +53,7 @@
 #
 # Needs on this machine: ssh, scp, jq, sha256sum, objcopy (binutils; scenario 1 falls back to the node's
 # own objcopy if this machine has none), fsck.vfat (dosfstools: the image has none, so the boot partition
-# is read here and checked on the copy). On the node: the image's own tools (nft for scenario 10).
+# is read here and checked on the copy; mtools (mdir, mcopy) for scenario 12's raw copy, optional). On the node: the image's own tools (nft for scenario 10).
 # Each scenario starts with checks of the state it needs and says what to do when they fail.
 #
 # Making the images (one build per version, the same tree, the same keys; about 15 minutes each):
@@ -58,12 +70,20 @@
 # Write torngat_R.raw (the first build) to the machine's disk and join it to the cluster: that is
 # the starting state, saved as a snapshot if the lab can (the scenarios change the disk).
 #
-# The order that needs no restore in between (what `all` runs): 2, 8, 10, 1, 3, 4, 6, 7, 9, 5.
+# The order that needs no restore in between (what `all` runs): 2, 8, 10, 1, 11, 3, 4, 6, 7, 9, 12, 5.
 #   2, 8 and 10 from R (they leave R running and slot B holding a failed version; 10 needs a node
 #   whose controller is another machine, and says so otherwise);
 #   1 from R: V is kept and runs from slot B; then 3, 4, 6, 7, 9, 5 run on V from slot B, writing
-#   slot A, which holds R. A failed trial is made without touching the images: a drop-in in /etc
-#   (the writable root, shared by both slots) makes the boot check of a trial boot fail at once.
+#   slot A, which holds R. 11 follows 1 because 1 leaves exactly its starting point (V confirmed and
+#   running from slot B, slot A still holding R, as the install wrote it): it stages W over R's slot,
+#   checks, and cancels, which leaves slot A with the labels _empty (R's data stays), as every later
+#   scenario that writes slot A accepts. Started on R from slot A instead, 11 does the update to V itself.
+#   12 comes before 5 because both cut the power from V: a cut that lets the node start W ends 12 early
+#   (and 5c does the same to the cuts after it), which a restore of the start state repairs. Each cut can
+#   leave lost clusters on the boot partition: 12 stops, saying so, when the free space gets too small
+#   (restore, then S12_POINTS names the points left).
+#   A failed trial is made without touching the images: a drop-in in /etc (the writable root, shared by
+#   both slots) makes the boot check of a trial boot fail at once.
 #
 # Not scenarios, only notes the reader should check by hand: a default boot entry made persistent
 # from the boot menu (bootctl set-default) makes the loader ignore the try-once entry, so a staged
@@ -250,6 +270,8 @@ cleanup() {
     "$on_exit_restore" || echo "FAIL: could not restore: DO THIS BY HAND ($on_exit_restore): $(labels | xargs)" >&2
   fi
   guest "rm -f $fail_dropin" >/dev/null 2>&1 || true
+  [ -z "$fillers" ] || drop_fillers
+  scratch_rm
   unwrap_sfdisk
   unblock
   # unblock hides its errors. A unit left behind keeps the node away from its controller for good.
@@ -856,7 +878,318 @@ WantedBy=multi-user.target"
   settle
 }
 
-all="2 8 10 1 3 4 6 7 9 5"
+# --- scenarios 11 and 12: the boot image's name and the order of its syncs -------------------------
+scratch=
+fillers=
+# The boot image names on the node, one per line (the names `stage` and the image build give).
+boot_image_names() { files | grep -E '^torngat_[0-9.]+(\+[0-9]+(-[0-9]+)?)?\.efi$' || true; }
+# The usrhash of the boot image NAME on the node, from its .cmdline section (objcopy on the node, else here).
+usrhash_on_node() {
+  local tmp cmd
+  if guest "command -v objcopy" >/dev/null 2>&1; then
+    cmd=$(guest "ls /efi/EFI >/dev/null; objcopy -O binary --only-section=.cmdline $esp/$1 /tmp/cmdline.lab && tr -d '\\0' </tmp/cmdline.lab; rm -f /tmp/cmdline.lab") ||
+      fail "cannot read the .cmdline of $1 on the node"
+  else
+    command -v objcopy >/dev/null || fail "neither this machine nor the node has objcopy (binutils)"
+    tmp=$(mktemp -p "$scratch")
+    guest "ls /efi/EFI >/dev/null; cat $esp/$1" >"$tmp" || fail "cannot read $1 from the node"
+    cmd=$(objcopy -O binary --only-section=.cmdline "$tmp" /dev/stdout | tr -d '\0') || fail "cannot read the .cmdline of $1"
+    rm -f "$tmp"
+  fi
+  grep -oE 'usrhash=[0-9a-f]{64}' <<<"$cmd" | sed -n '1s/^usrhash=//p' # sed, not head: pipefail
+}
+uuid_of() { printf '%s-%s-%s-%s-%s' "${1:0:8}" "${1:8:4}" "${1:12:4}" "${1:16:4}" "${1:20:12}"; }
+
+scenario_11() {
+  echo "== 11. the second update of a freshly installed node: the first boot image is named as an update names it"
+  local slot n h d v img ver table ld lv names re
+  case $(running) in
+    "$R") [ "$(booted_slot)" = a ] || fail "11 needs the node booted from slot A (it is on $(booted_slot))"
+          settle
+          upload "$V"; upload "$W"
+          target "$V"
+          out=$(stage "$V") || fail "stage $V: $out"
+          ok "stage $V: $out"
+          reboot_to "$V" "11: the trial of $V"
+          n=0
+          until load_entries; [[ $ENTRIES != *"torngat_$V+"* ]]; do
+            n=$((n + 1)); [ "$n" -lt 120 ] || fail "$V is still counted: $(echo $ENTRIES)"; sleep 5
+          done
+          expect_last "confirmed $V -" "$V kept" 300 ;;
+    "$V") note "the node already runs $V (after scenario 1): its slot A is as the install and that update left it"
+          settle
+          upload "$W" ;;
+    *) fail "11 needs the node running $R (a node as installed) or $V (after scenario 1), not $(running)" ;;
+  esac
+  [ "$(booted_slot)" = b ] || fail "11: $V does not run from slot B"
+  slot=$(other_slot)
+  [ "$(labels | sed -n "/^$(first_part "$slot") /s/^[0-9]* //p")" = "torngat_$R" ] ||
+    fail "11: slot A does not hold $R by its label (it is not the node as installed): $(labels | xargs)"
+  target "$W"
+  out=$(stage "$W") || fail "stage $W over slot A: $out"
+  ok "stage $W over slot A (which held $R): $out"
+  # 1. nothing on the boot partition names R
+  re=${R//./\\.}
+  names=$(files)
+  if grep -Eq "${re}([^0-9]|\$)" <<<"$names"; then fail "11: a file on the boot partition still names $R: $(echo $names)"; fi
+  ok "11: no file in $esp names $R: $(echo $names)"
+  # 2. every boot image's usrhash is the data and verity partitions' PARTUUIDs, labelled with its version
+  table=$(guest "lsblk -rno PARTUUID,PARTLABEL $(disk)") || fail "cannot read the partition table"
+  names=$(boot_image_names)
+  [ -n "$names" ] || fail "11: no boot image on the node"
+  while read -r img; do
+    ver=${img#torngat_}; ver=${ver%.efi}; ver=${ver%%+*}
+    h=$(usrhash_on_node "$img")
+    [ -n "$h" ] || fail "11: no usrhash in the .cmdline of $img"
+    d=$(uuid_of "${h:0:32}"); v=$(uuid_of "${h:32:32}")
+    ld=$(awk -v u="$d" '$1 == u { print $2 }' <<<"$table")
+    lv=$(awk -v u="$v" '$1 == u { print $2 }' <<<"$table")
+    [ "$ld" = "torngat_$ver" ] || fail "11: $img: the partition with PARTUUID $d (half of its usrhash) is labelled '${ld:-none}', not torngat_$ver"
+    [ "$lv" = "torngat_${ver}_verity" ] || fail "11: $img: the partition with PARTUUID $v (the other half) is labelled '${lv:-none}', not torngat_${ver}_verity"
+    ok "11: $img: usrhash $h is the data partition $d (labelled $ld) and the verity partition $v (labelled $lv)"
+  done <<<"$names"
+  # 3. the boot menu holds no entry for R
+  expect_no_entry "$R" "11"
+  ok "11: bootctl list shows no entry for $R: $(echo $ENTRIES)"
+  # cancel of the staged W
+  guest torngatd host-update cancel || fail "11: cancel"
+  [ "$(labels | awk -v a="$(first_part "$slot")" '$1 >= a && $1 < a + 3 { print $2 }' | sort -u | xargs)" = _empty ] ||
+    fail "11: after cancel slot A is not empty: $(labels | xargs)"
+  ok "11: after cancel slot A is empty"
+  expect_no_entry "$W" "11 cancel"
+  ok "11: no entry of $W after cancel"
+  has_entry "torngat_$V.efi" || fail "11: the entry of $V is gone: $(echo $ENTRIES)"
+  [ "$(guest "sha256sum $esp/torngat_$V.efi" | cut -d' ' -f1)" = "$(sha256sum "$BUNDLES/$V"/*.efi | cut -d' ' -f1)" ] ||
+    fail "11: the boot image of $V changed"
+  ok "11: the entry and the boot image of $V are intact: $(echo $ENTRIES)"
+  [ -z "$(files | grep -F "$W" || true)" ] || fail "11: a file of $W is left on the boot partition: $(files | xargs)"
+  esp_check "11"
+}
+
+# The directory entries FAT uses for the names in $esp (and . and ..): one per name that fits 8.3 in
+# capitals, else one plus one per 13 characters (the long name's entries). Names are not reused from
+# holes here: the count assumes the entries of a directory with no gaps.
+dir_slots() {
+  local n=2 name list
+  list=$(guest "ls /efi/EFI >/dev/null; ls -A $esp") || fail "cannot list $esp"
+  while IFS= read -r name; do
+    [ -n "$name" ] || continue
+    if [[ $name =~ ^[A-Z0-9_~\$-]{1,8}(\.[A-Z0-9_~\$-]{1,3})?$ ]]; then n=$((n + 1)); else n=$((n + 1 + (${#name} + 12) / 13)); fi
+  done <<<"$list"
+  echo "$n"
+}
+# The number of one-entry filler files for which the temporary name's entries (4: ".stage-torngat_V+1.efi.tmp")
+# and the final name's (3) of the boot image fall in two directory sectors: the temporary name starts at
+# entry a = E + F (E the entries in use) and the final name's entries follow at a+4..a+6, so a sector boundary
+# M (a multiple of the sector's entries) with a+4 <= M <= a+6 separates them: F = M-6-E, M-5-E, M-4-E.
+filler_counts() { # prints "0 F1 F2 F3"
+  local ss eps e m j out=0
+  ss=$(guest "blockdev --getss $(pdev 1)") || fail "cannot read the logical sector size of the boot partition"
+  [[ $ss =~ ^[0-9]+$ ]] && [ "$ss" -ge 32 ] || fail "the logical sector size '$ss' is not a number"
+  eps=$((ss / 32))
+  e=$(dir_slots)
+  m=$eps
+  while [ $((m - 6 - e)) -lt 1 ]; do m=$((m + eps)); done
+  for j in 0 1 2; do out="$out $((m - 6 + j - e))"; done
+  note "12: logical sector $ss bytes = $eps directory entries; $e entries in use in $esp; fillers to try: $out (a sector boundary at entry $m)" >&2
+  echo "$out"
+}
+make_fillers() { # N
+  [ "$1" -eq 0 ] && return 0
+  fillers=1
+  guest "ls /efi/EFI >/dev/null; cd $esp && for i in \$(seq $1); do : >F\$i.TXT; done; sync" || fail "cannot make $1 filler files"
+}
+drop_fillers() { guest "ls /efi/EFI >/dev/null; rm -f $esp/F[0-9]*.TXT; sync" >/dev/null 2>&1 || true; }
+# The boot partition read from the node (its file system unmounted first, so that nothing is in the page cache).
+esp_copy() { # FILE
+  guest systemctl stop efi.mount >/dev/null 2>&1 || fail "cannot unmount the boot partition"
+  guest "dd if=$(pdev 1) bs=1M status=none" >"$1" || fail "cannot read the boot partition"
+}
+# fsck.vfat -n -v on a copy here: FAILS when two files share clusters.
+fsck_file() { # NAME FILE
+  local out rc=0
+  PATH=$PATH:/usr/sbin:/sbin
+  command -v fsck.vfat >/dev/null || fail "$1: no fsck.vfat here (dosfstools): the check cannot run"
+  out=$(fsck.vfat -n -v "$2" 2>&1) || rc=$?
+  if grep -Eiq 'share clusters|cross-linked' <<<"$out"; then
+    grep -Ei -B3 -A3 'share clusters|cross-linked' <<<"$out" || true
+    fail "$1: fsck.vfat: files share clusters (two names for the same data)"
+  fi
+  ok "$1: no two files share clusters (fsck.vfat -n -v exit $rc; $(grep -Eic 'lost|free cluster' <<<"$out" || true) lines about lost or free clusters)"
+}
+# "nothing", "temp only", "empty final", "complete final" or "both names", from lines "SIZE NAME" on stdin.
+classify() {
+  local t=0 f=0 fs=-1 s n
+  while read -r s n; do
+    case $n in
+      .stage-torngat_$W*.tmp) t=1 ;;
+      torngat_$W*.efi) f=1; fs=$s ;;
+    esac
+  done
+  if [ $t = 0 ] && [ $f = 0 ]; then echo nothing
+  elif [ $f = 0 ]; then echo "temp only"
+  elif [ $t = 1 ]; then echo "both names"
+  elif [ "$fs" = 0 ]; then echo "empty final"
+  else echo "complete final"; fi
+}
+# The same from a raw copy of the boot partition (mtools), or nothing printed when there are none.
+raw_state() { # FILE
+  local f n s lines=
+  command -v mdir >/dev/null && command -v mcopy >/dev/null || { note "no mtools here: the raw copy is only checked with fsck"; return 0; }
+  for f in $(mdir -i "$1" -b -a ::EFI/Linux 2>/dev/null || true); do
+    n=${f##*/}
+    case $n in . | ..) continue ;; esac
+    s=$(mcopy -n -i "$1" "::EFI/Linux/$n" - 2>/dev/null | wc -c) || s=0
+    lines="$lines$s $n"$'\n'
+  done
+  classify <<<"$lines"
+}
+# Every boot image on the node has the bundle's bytes (the bundle of its version).
+images_match() { # WHAT
+  local list h n ver want
+  list=$(guest "ls /efi/EFI >/dev/null; cd $esp && sha256sum torngat_*.efi") || fail "$1: cannot read the boot images"
+  [ -n "$list" ] || fail "$1: no boot image on the node"
+  while read -r h n; do
+    ver=${n#torngat_}; ver=${ver%.efi}; ver=${ver%%+*}
+    if [ ! -d "$BUNDLES/$ver" ]; then note "$1: $n: no bundle of $ver here to compare with"; continue; fi
+    want=$(sha256sum "$BUNDLES/$ver"/*.efi | cut -d' ' -f1)
+    [ "$h" = "$want" ] || fail "$1: $n is not the bundle's boot image of $ver ($h, not $want)"
+    ok "$1: $n is the bundle's boot image"
+  done <<<"$list"
+}
+# The boot partition did not go read-only and the kernel logged no FAT error.
+esp_healthy() { # WHAT
+  local opts
+  opts=$(guest "ls /efi/EFI >/dev/null; findmnt -no OPTIONS /efi") || fail "$1: the boot partition is not mounted"
+  ! grep -Eq '(^|,)ro(,|$)' <<<"$opts" || fail "$1: the boot partition is read-only: $opts"
+  if guest "dmesg | grep -Ei 'FAT-fs.*error'" >/dev/null 2>&1; then
+    fail "$1: the kernel logged a FAT error: $(guest "dmesg | grep -Ei 'FAT-fs.*error' | head -3" | xargs)"
+  fi
+  ok "$1: the boot partition is mounted ($opts) and dmesg holds no FAT-fs error"
+}
+# The strace line numbers of the stage's trace: "SYSCALL N F A": the boot image's rename is the Nth call of
+# SYSCALL (rename, renameat or renameat2), F fsyncs come before it, A after it.
+trace_points() { # FILE
+  awk -v tmp="/.stage-torngat_$W+1.efi.tmp\"" -v fin="/torngat_$W+1.efi\")" '
+    /^fsync\(/ { if (seen) a++; else f++; next }
+    /^rename(at2?)?\(/ { name = $0; sub(/\(.*/, "", name); c[name]++
+      if (!seen && index($0, tmp) && index($0, fin)) { seen = 1; sn = name; sc = c[name] } }
+    END { if (seen) print sn, sc, f + 0, a + 0 }' "$1"
+}
+cut_points=
+# One cut: $W staged under strace, stopped by SIGSTOP at the injected point, the machine cut, the checks.
+cut12() { # NAME SYSCALL WHEN WANT-FSYNCS-AFTER-RENAME FILLERS
+  local name=$1 pid res old raw state list v out tr pts
+  [ "$(running)" = "$V" ] || { cuts_skipped=$((cuts_skipped + 1)); note "$name: SKIPPED, the node runs $(running), not $V (an earlier cut left it on the new version)"; return 1; }
+  guest "torngatd host-update cancel" >/dev/null 2>&1 || true
+  drop_fillers
+  make_fillers "$5"
+  old=$(boot_id)
+  pid=$(guest "rm -f /root/trace.lab /root/stage.out; nohup $STRACE --seccomp-bpf -qq -e trace=fsync,rename,renameat,renameat2 -e inject=$2:signal=SIGSTOP:when=$3 -o /root/trace.lab torngatd host-update stage /root/update-$W >/root/stage.out 2>&1 </dev/null & echo \$!")
+  [ -n "$pid" ] || fail "$name: stage did not start"
+  res=$(guest "for i in \$(seq 3000); do grep -q 'stopped by SIGSTOP' /root/trace.lab 2>/dev/null && { echo stopped; exit 0; }; kill -0 $pid 2>/dev/null || { echo ended; exit 0; }; sleep 0.1; done; echo timeout")
+  [ "$res" = stopped ] || fail "$name: the stage did not stop at $2 number $3 ($res); its output: $(guest tail -2 /root/stage.out | xargs)"
+  tr=$(mktemp -p "$scratch")
+  guest "cat /root/trace.lab" >"$tr"
+  pts=$(trace_points "$tr")
+  rm -f "$tr"
+  read -r _ _ _ res <<<"$pts"
+  [ "${res:-x}" = "$4" ] || fail "$name: the stop is not at the planned place: $res fsyncs after the boot image's rename, not $4 ($pts)"
+  note "$name: stopped with $4 fsyncs done after the boot image's rename; boot partition (page cache): $(guest "ls -laA --time-style=+ $esp | tail -n +4" | xargs)"
+  # The cut.
+  if [ -n "${VM_KILL_AND_COPY:-}" ]; then
+    out=$(sh -c "$VM_KILL_AND_COPY") || fail "VM_KILL_AND_COPY failed"
+    raw=$(tail -n 1 <<<"$out")
+    [ -f "$raw" ] || fail "$name: VM_KILL_AND_COPY did not print the path of a copy ('$raw')"
+    fsck_file "$name, the raw copy before any boot" "$raw"
+    state=$(raw_state "$raw")
+    [ -z "$state" ] || note "$name: the raw copy before any boot: $state"
+    cut_states="$cut_states|raw:$state"
+  else
+    sh -c "$VM_RESET" || fail "VM_RESET failed"
+  fi
+  sleep 15
+  wait_up 600 "$name"
+  [ "$(boot_id)" != "$old" ] || fail "$name: the machine did not restart"
+  cuts_hit=$((cuts_hit + 1))
+  # After the restart.
+  v=$(running)
+  list=$(guest "ls /efi/EFI >/dev/null; cd $esp && { stat -c '%s %n' * .[!.]* 2>/dev/null || true; }")
+  state=$(classify <<<"$list")
+  cut_states="$cut_states|$state"
+  note "$name: after the restart the node runs $v; boot partition: $(echo $list); state: $state"
+  note "$name: status: $(node_status | tr '\n' '|')"
+  tr=$(mktemp -p "$scratch")
+  esp_copy "$tr"
+  fsck_file "$name, after the restart" "$tr"
+  rm -f "$tr"
+  if [ "$v" != "$V" ]; then
+    check "$name: the node started $W from the cut state (state: $state): the remaining cuts need $V again (restore the start state)"
+    guest "torngatd host-update cancel" >/dev/null 2>&1 || true
+    drop_fillers
+    return 1
+  fi
+  out=$(guest "torngatd host-update cancel" 2>&1) && note "$name: cancel: $out" || note "$name: cancel said: $out"
+  out=$(stage "$W") || fail "$name: stage after the cut: $out"
+  ok "$name: stage again: $out"
+  tr=$(mktemp -p "$scratch")
+  esp_copy "$tr"
+  fsck_file "$name, after stage again" "$tr"
+  rm -f "$tr"
+  images_match "$name"
+  esp_healthy "$name"
+  guest "torngatd host-update cancel" >/dev/null 2>&1 || true
+  drop_fillers
+}
+scenario_12() {
+  echo "== 12. a power cut between the boot image's rename and its syncs: never two names sharing data (needs STRACE, VM_RESET or VM_KILL_AND_COPY)"
+  if [ -z "${STRACE:-}" ]; then
+    check "12: NOT RUN: STRACE is not set (the command of a strace on the node, see the header): this scenario cannot pass without it"
+    return 0
+  fi
+  [ -n "${VM_KILL_AND_COPY:-}" ] || [ -n "${VM_RESET:-}" ] || fail "12: set VM_RESET (or VM_KILL_AND_COPY) to a command that cuts the power of the machine"
+  need_running "$V" 12
+  settle
+  guest "$STRACE -V" >/dev/null 2>&1 || fail "12: cannot run '$STRACE' on the node"
+  scratch=$(mktemp -d)
+  upload "$W"; target "$W"
+  cuts_hit=0
+  cuts_skipped=0
+  cut_states=
+  local out p tracef pts sys cnt before after fill space need
+  # One traced run without injection: where the boot image's rename is among the stage's calls.
+  guest "rm -f /root/trace.lab; $STRACE --seccomp-bpf -qq -e trace=fsync,rename,renameat,renameat2 -o /root/trace.lab torngatd host-update stage /root/update-$W >/root/stage.out 2>&1" ||
+    fail "12: the traced stage failed: $(guest cat /root/stage.out | tail -2 | xargs)"
+  tracef="$scratch/trace0"
+  guest "cat /root/trace.lab" >"$tracef"
+  guest "torngatd host-update cancel" >/dev/null 2>&1 || true
+  pts=$(trace_points "$tracef")
+  [ -n "$pts" ] || fail "12: the trace holds no rename of .stage-torngat_$W+1.efi.tmp to torngat_$W+1.efi (the stage's calls are traced on its main thread only): $(head -c 600 "$tracef" | xargs)"
+  read -r sys cnt before after <<<"$pts"
+  [ "$after" -ge 2 ] || fail "12: fewer than two fsyncs after the boot image's rename ($after): the order this scenario tests is not there"
+  note "12: the boot image's rename is $sys number $cnt; $before fsyncs come before it, $after after it"
+  local points="${S12_POINTS:-rename fsync1 fsync2}" fills
+  fills=$(filler_counts)
+  need=$(($(stat -c %s "$BUNDLES/$W"/*.efi) / 1048576 * 2 + 32))
+  for p in $points; do
+    case $p in
+      rename) set -- "$sys" "$cnt" 0 ;;
+      fsync1) set -- fsync "$((before + 1))" 1 ;;
+      fsync2) set -- fsync "$((before + 2))" 2 ;;
+      *) fail "12: S12_POINTS names '$p': rename, fsync1 or fsync2" ;;
+    esac
+    for fill in $fills; do
+      space=$(guest "ls /efi/EFI >/dev/null; df -m --output=avail /efi | tail -1" | xargs)
+      [ "$space" -ge "$need" ] || fail "12: only $space MiB are free on the boot partition (a cut can leave a boot image's clusters lost): restore the node's disk and run the rest with S12_POINTS (the points not yet run)"
+      cut12 "12.$p.$fill fillers" "$1" "$2" "$3" "$fill" || break 2
+    done
+  done
+  scratch_rm
+  note "12: of the cuts, $cuts_hit were made, $cuts_skipped skipped; states seen after the restart (raw: before any boot): ${cut_states#|}"
+}
+scratch_rm() { [ -z "$scratch" ] || rm -rf "$scratch"; scratch=; }
+
+all="2 8 10 1 11 3 4 6 7 9 12 5"
 case ${1:-all} in
   list)
     cat <<EOF
@@ -872,6 +1205,10 @@ case ${1:-all} in
 9  a bundle signed with other keys (V)
 10 the marker gate without a controller: the trial is not marked good (R running; needs a node whose
    controller is another machine)
+11 the second update of a node as installed: no file names R, every boot image's usrhash matches its
+   slot's PARTUUIDs and labels, cancel leaves V's entry (R running from slot A, or V after scenario 1)
+12 a power cut between the boot image's rename and its two syncs, at four directory fillings: never two
+   names sharing data (V from B; needs STRACE and VM_RESET or VM_KILL_AND_COPY)
 EOF
     exit 0 ;;
   all) set -- $all ;;
