@@ -150,14 +150,8 @@ refused, because the TPM would not unlock the node's disk for it.
   decides from the names. The message names the file and says nothing was changed. If the file is a boot image of
   this system, rename it to its version's name on the boot partition (`/efi/EFI/Linux/`); if it is not, remove it.
   Then run the command again. The command's own temporary files (names starting with `.stage-`) are not refused: it
-  removes them itself. Older images have their first boot image under another name
-  (`torngat-<kernel version>-<hash>.efi`): that file is the boot image of the version the node was installed with,
-  which is not always the version it runs now. Wait until the running version shows `confirmed` (not during a trial
-  boot). The `<hash>` in the file's name says which copy of the system the file starts: run
-  `lsblk -o NAME,PARTLABEL,PARTUUID` and look for the partition whose `PARTUUID`, with its dashes removed, is the
-  first 32 characters of that hash. If there is one, its label is `torngat_<version>`: rename the file to
-  `torngat_<that version>.efi`. If there is none, that copy has since been overwritten and the file starts nothing
-  useful: remove it. Never rename onto a file that exists;
+  removes them itself. A node installed from an image built before this naming rule has its first boot image under another name
+  (`torngat-<kernel version>-<hash>.efi`): install the node again from a current image. Never rename onto a file that exists;
 - the boot partition holds a temporary boot image file (`.stage-torngat_<version>….efi.tmp`) beside a boot image
   file of the same version (with any boot counter, or none) and the same size: after a power cut the two files can
   share their data, and removing either could destroy the other. The message says nothing was changed. Repair the
