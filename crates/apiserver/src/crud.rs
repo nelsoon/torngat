@@ -75,6 +75,23 @@ pub struct Update<S> {
     spec: Option<S>,
 }
 
+impl<S> Update<S> {
+    /// Whether the body sets labels.
+    pub(crate) fn sets_labels(&self) -> bool {
+        self.labels.is_some()
+    }
+
+    /// The spec of the body, if it has one, for a handler that reads an explicit form in it.
+    pub(crate) fn spec_mut(&mut self) -> Option<&mut S> {
+        self.spec.as_mut()
+    }
+
+    /// Whether the body carries an etag.
+    pub(crate) fn has_etag(&self) -> bool {
+        self.etag.is_some()
+    }
+}
+
 /// Where a kind of object lives.
 pub(crate) struct Kind {
     pub(crate) keyspace: &'static str,

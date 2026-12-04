@@ -676,6 +676,330 @@ async fn storage_needs_authentication() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_an_admin_sets_roles_and_unknown_roles_are_refused() {
+    let e = env().await;
+    add_node(&e.store, "n1").await;
+    let uri = "/v1/platform/nodes/n1";
+    let (_, cur) = call(&e.app, "GET", uri, None, true).await;
+    let body = |roles: Value| json!({"etag": cur["metadata"]["etag"], "spec": {"roles": roles}});
+
+    // Not without the admin token.
+    let (s, _) = call(&e.app, "PATCH", uri, Some(body(json!([]))), false).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    // An unknown role name is refused, and the node is as it was.
+    for roles in [json!(["worker"]), json!(["Compute"]), json!("compute")] {
+        let (s, v) = call(&e.app, "PATCH", uri, Some(body(roles.clone())), true).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{roles}: {v}");
+    }
+    // Only roles change here.
+    let other =
+        json!({"etag": cur["metadata"]["etag"], "spec": {"roles": [], "unschedulable": true}});
+    let (s, _) = call(&e.app, "PATCH", uri, Some(other), true).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    // Nor labels, with or without a spec; a body with neither changes nothing.
+    for b in [
+        json!({"etag": cur["metadata"]["etag"], "labels": {"a": "b"}}),
+        json!({"labels": {}, "spec": {"roles": ["compute"]}}),
+    ] {
+        let (s, _) = call(&e.app, "PATCH", uri, Some(b), true).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+    }
+    let (s, v) = call(&e.app, "PATCH", uri, Some(json!({})), true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (_, v) = call(&e.app, "GET", uri, None, true).await;
+    assert_eq!(v["spec"]["roles"], json!(["compute"]));
+
+    // A stale etag is refused; the right one changes the roles, also to none.
+    let (s, v) = call(&e.app, "PATCH", uri, Some(body(json!(["storage"]))), true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["spec"]["roles"], json!(["storage"]));
+    let (s, _) = call(&e.app, "PATCH", uri, Some(body(json!([]))), true).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let (_, cur) = call(&e.app, "GET", uri, None, true).await;
+    let none = json!({"etag": cur["metadata"]["etag"], "spec": {"roles": []}});
+    let (s, v) = call(&e.app, "PATCH", uri, Some(none), true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["spec"]["roles"], json!([]));
+    // Not the profile either; and a node being removed takes no change.
+    let put = async |spec: Value| {
+        let (_, cur) = call(&e.app, "GET", uri, None, true).await;
+        let b = json!({"etag": cur["metadata"]["etag"], "spec": spec});
+        call(&e.app, "PATCH", uri, Some(b), true).await
+    };
+    let (s, v) = put(json!({"roles": [], "profile": "other"})).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["error"]["status"], "INVALID_ARGUMENT");
+    let phase = async |p: &str| {
+        edit(&e.store, &["nodes", "n1"], "platform", |v| {
+            v["status"]["phase"] = json!(p);
+        })
+        .await
+    };
+    phase("decommissioned").await;
+    let (s, v) = put(json!({"roles": ["storage"]})).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["error"]["status"], "FAILED_PRECONDITION");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("is being removed"),
+        "{v}"
+    );
+    phase("active").await;
+
+    // `compute` is not taken away while an instance is on the node (draining does not exist
+    // yet); other roles are, and adding roles is never refused.
+    let (s, v) = put(json!({"roles": ["compute"]})).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let inst = json!({"spec": spec()});
+    let (s, _) = call(
+        &e.app,
+        "POST",
+        &format!("{BASE}?instance_id=vm"),
+        Some(inst),
+        true,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let path = ["orgs", "acme", "projects", "web", "instances", "vm"];
+    edit(&e.store, &path, "compute", |v| {
+        v["status"]["node"] = json!("n1")
+    })
+    .await;
+    let (s, v) = put(json!({"roles": []})).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["error"]["status"], "FAILED_PRECONDITION");
+    let msg = v["error"]["message"].as_str().unwrap();
+    assert!(msg.contains("n1 still has 1 instance(s)"), "{msg}");
+    let (s, v) = put(json!({"roles": ["compute", "storage"]})).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, v) = put(json!({"roles": ["compute"]})).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    edit(&e.store, &path, "compute", |v| {
+        v["status"]["node"] = Value::Null
+    })
+    .await;
+    let (s, v) = put(json!({"roles": []})).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, _) = call(
+        &e.app,
+        "PATCH",
+        "/v1/platform/nodes/nope",
+        Some(body(json!([]))),
+        true,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    e.store.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_an_admin_sets_the_target_host_version() {
+    let e = env().await;
+    add_node(&e.store, "n1").await;
+    let uri = "/v1/platform/nodes/n1";
+    let (_, cur) = call(&e.app, "GET", uri, None, true).await;
+    assert!(cur["spec"].get("host_version").is_none());
+    let body = |spec: Value| json!({"etag": cur["metadata"]["etag"], "spec": spec});
+    let ok = json!({"roles": ["compute"], "host_version": "2026.2.0"});
+
+    // Not without the admin token.
+    let (s, _) = call(&e.app, "PATCH", uri, Some(body(ok.clone())), false).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    // Bad syntax is refused, and the node is as it was.
+    for bad in [
+        json!("2026.1"),
+        json!("2026.1.0.0"),
+        json!("v2026.1.0"),
+        json!("2026.01.0"),
+        json!("2026.0.1"),
+        json!("2026.1.0\n"),
+        json!("9999999.9999.9999"),
+        json!("9".repeat(4096)),
+        json!(2026),
+        json!(null),
+        json!(["2026.1.0"]),
+        json!({"a": 1}),
+    ] {
+        let spec = json!({"roles": ["compute"], "host_version": bad});
+        let (s, v) = call(&e.app, "PATCH", uri, Some(body(spec)), true).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}: {v}");
+    }
+    // Other spec fields still refused, with or without the target; so are labels.
+    for spec in [
+        json!({"roles": ["compute"], "host_version": "2026.2.0", "unschedulable": true}),
+        json!({"roles": ["compute"], "host_version": "2026.2.0", "profile": "other"}),
+        json!({"roles": ["compute"], "host_version": "2026.2.0", "extra": 1}),
+    ] {
+        let (s, v) = call(&e.app, "PATCH", uri, Some(body(spec.clone())), true).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{spec}: {v}");
+    }
+    let labels = json!({"etag": cur["metadata"]["etag"], "labels": {"a": "b"}, "spec": ok});
+    let (s, _) = call(&e.app, "PATCH", uri, Some(labels), true).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (_, v) = call(&e.app, "GET", uri, None, true).await;
+    assert!(v["spec"].get("host_version").is_none(), "{v}");
+
+    // `null` is not "clear": the strict reader refuses the key as unknown (to clear, send the
+    // empty string).
+    let spec = json!({"roles": ["compute"], "host_version": null});
+    let (s, v) = call(&e.app, "PATCH", uri, Some(body(spec)), true).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["error"]["status"], "INVALID_ARGUMENT");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("unknown field \"host_version\""),
+        "{v}"
+    );
+    // Without an etag a change of the target is refused, and the node is as it was.
+    let no_etag = |spec: Value| json!({"spec": spec});
+    let (s, v) = call(&e.app, "PATCH", uri, Some(no_etag(ok.clone())), true).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["error"]["status"], "FAILED_PRECONDITION");
+    assert!(v["error"]["message"].as_str().unwrap().contains("etag"));
+    let (_, v) = call(&e.app, "GET", uri, None, true).await;
+    assert!(v["spec"].get("host_version").is_none(), "{v}");
+
+    // Set; a stale etag is refused.
+    let (s, v) = call(&e.app, "PATCH", uri, Some(body(ok)), true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["spec"]["host_version"], "2026.2.0");
+    assert_eq!(v["spec"]["roles"], json!(["compute"]));
+    let stale = json!({"roles": ["compute"], "host_version": "2026.3.0"});
+    let (s, _) = call(&e.app, "PATCH", uri, Some(body(stale)), true).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let put = async |spec: Value| {
+        let (_, cur) = call(&e.app, "GET", uri, None, true).await;
+        let b = json!({"etag": cur["metadata"]["etag"], "spec": spec});
+        call(&e.app, "PATCH", uri, Some(b), true).await
+    };
+    // Another valid version replaces it.
+    let (s, v) = put(json!({"roles": ["compute"], "host_version": "2026.2.1"})).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["spec"]["host_version"], "2026.2.1");
+
+    // A node being removed takes neither a new target nor a cleared one (`""` clears).
+    let phase = async |p: &str| {
+        edit(&e.store, &["nodes", "n1"], "platform", |v| {
+            v["status"]["phase"] = json!(p);
+        })
+        .await
+    };
+    phase("decommissioned").await;
+    for spec in [
+        json!({"roles": ["compute"], "host_version": "2026.3.0"}),
+        json!({"roles": ["compute"], "host_version": ""}),
+    ] {
+        let (s, v) = put(spec).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+        assert_eq!(v["error"]["status"], "FAILED_PRECONDITION");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("is being removed")
+        );
+    }
+    phase("active").await;
+    let (_, v) = call(&e.app, "GET", uri, None, true).await;
+    assert_eq!(v["spec"]["host_version"], "2026.2.1");
+
+    // Clearing it without an etag is refused too, also with the same roles; a change of the
+    // roles alone needs none.
+    let (s, v) = call(
+        &e.app,
+        "PATCH",
+        uri,
+        Some(no_etag(json!({"roles": ["compute"], "host_version": ""}))),
+        true,
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["error"]["status"], "FAILED_PRECONDITION");
+    let keep = json!({"roles": ["compute", "storage"], "host_version": "2026.2.1"});
+    let (s, v) = call(&e.app, "PATCH", uri, Some(no_etag(keep)), true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["spec"]["host_version"], "2026.2.1");
+    let (_, v) = call(&e.app, "GET", uri, None, true).await;
+    assert_eq!(v["spec"]["host_version"], "2026.2.1", "{v}");
+
+    // Clear it (explicitly, with the current etag).
+    let (s, v) = put(json!({"roles": ["compute"], "host_version": ""})).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(v["spec"].get("host_version").is_none(), "{v}");
+    e.store.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn leaving_the_target_out_is_refused_and_clearing_is_explicit() {
+    let e = env().await;
+    add_node(&e.store, "n1").await;
+    let uri = "/v1/platform/nodes/n1";
+    let put = async |spec: Value, etag: bool| {
+        let (_, cur) = call(&e.app, "GET", uri, None, true).await;
+        let b = if etag {
+            json!({"etag": cur["metadata"]["etag"], "spec": spec})
+        } else {
+            json!({"spec": spec})
+        };
+        call(&e.app, "PATCH", uri, Some(b), true).await
+    };
+    let target = async || {
+        let (_, v) = call(&e.app, "GET", uri, None, true).await;
+        v["spec"].get("host_version").cloned()
+    };
+    // A node without a target: the roles-only body of the previous version still works.
+    let (s, v) = put(json!({"roles": ["compute"]}), true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(target().await, None);
+    let (s, v) = put(json!({"roles": ["compute"], "host_version": ""}), true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(target().await, None);
+
+    let (s, v) = put(
+        json!({"roles": ["compute"], "host_version": "2026.2.0"}),
+        true,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    // Roles only, with or without the etag: refused, and the target stays.
+    for etag in [true, false] {
+        let (s, v) = put(json!({"roles": ["storage"]}), etag).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+        assert_eq!(v["error"]["status"], "INVALID_ARGUMENT");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("host_version is set on this node"),
+            "{v}"
+        );
+        assert_eq!(target().await, Some(json!("2026.2.0")));
+    }
+    // `null` is still refused; the roles with the target sent back are changed.
+    let (s, _) = put(json!({"roles": ["compute"], "host_version": null}), true).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_eq!(target().await, Some(json!("2026.2.0")));
+    let keep = json!({"roles": ["storage"], "host_version": "2026.2.0"});
+    let (s, v) = put(keep, true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["spec"]["roles"], json!(["storage"]));
+    // The explicit clear: refused without the etag, done with it.
+    let clear = json!({"roles": ["storage"], "host_version": ""});
+    let (s, v) = put(clear.clone(), false).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["error"]["status"], "FAILED_PRECONDITION");
+    assert_eq!(target().await, Some(json!("2026.2.0")));
+    let (s, v) = put(clear, true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(target().await, None);
+    e.store.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn storage_pools() {
     let e = storage_env().await;
     let post = async |id: &str, spec: Value| {

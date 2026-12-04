@@ -117,6 +117,7 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/v1/platform/nodes/{node}",
             get(get_node)
+                .patch(update_node)
                 .delete(delete_node)
                 // `{node}:renewalToken`
                 .post(renewal_tokens::post_node),

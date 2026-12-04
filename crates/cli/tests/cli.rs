@@ -115,6 +115,58 @@ async fn cli_against_the_api() {
     assert_eq!(o.code, 1);
     assert!(o.stderr.starts_with("error: NOT_FOUND"), "{}", o.stderr);
 
+    // Roles: replaced as given (duplicates once), `none` removes them, unknown names are refused.
+    for (arg, want) in [
+        (
+            "controller,compute,compute",
+            json!(["controller", "compute"]),
+        ),
+        ("storage", json!(["storage"])),
+        ("none", json!([])),
+    ] {
+        e.ok(&["node", "set-roles", "n1", arg]).await;
+        let o = e.ok(&["node", "get", "n1"]).await;
+        assert_eq!(o.json()["spec"]["roles"], want, "{arg}");
+    }
+    let o = e.ok(&["node", "list"]).await;
+    assert!(o.stdout.contains("ROLES"), "{}", o.stdout);
+    for bad in ["worker", "compute,", "Compute", ""] {
+        let o = e.run(&["node", "set-roles", "n1", bad]).await;
+        assert_ne!(o.code, 0, "{bad:?}");
+    }
+    let o = e.run(&["node", "set-roles", "nope", "compute"]).await;
+    assert!(o.stderr.starts_with("error: NOT_FOUND"), "{}", o.stderr);
+    let o = e.ok(&["node", "get", "n1"]).await;
+    assert_eq!(o.json()["spec"]["roles"], json!([]));
+
+    // The target host version: set, shown beside the running one, cleared with `none`; bad
+    // syntax and unknown nodes are refused, and the roles stay as they were.
+    e.ok(&["node", "set-host-version", "n1", "2026.2.0"]).await;
+    let o = e.ok(&["node", "get", "n1"]).await;
+    assert_eq!(o.json()["spec"]["host_version"], "2026.2.0");
+    let o = e.ok(&["node", "list"]).await;
+    assert!(o.stdout.contains("TARGET"), "{}", o.stdout);
+    assert!(o.stdout.contains("2026.2.0"), "{}", o.stdout);
+    for bad in ["2026.1", "v2026.2.0", "2026.01.0", "None", ""] {
+        let o = e.run(&["node", "set-host-version", "n1", bad]).await;
+        assert_ne!(o.code, 0, "{bad:?}");
+    }
+    let o = e
+        .run(&["node", "set-host-version", "nope", "2026.2.0"])
+        .await;
+    assert!(o.stderr.starts_with("error: NOT_FOUND"), "{}", o.stderr);
+    let o = e.ok(&["node", "get", "n1"]).await;
+    assert_eq!(o.json()["spec"]["host_version"], "2026.2.0");
+    assert_eq!(o.json()["spec"]["roles"], json!([]));
+    // Roles keep the target; the target keeps the roles.
+    e.ok(&["node", "set-roles", "n1", "storage"]).await;
+    e.ok(&["node", "set-roles", "n1", "none"]).await;
+    let o = e.ok(&["node", "get", "n1"]).await;
+    assert_eq!(o.json()["spec"]["host_version"], "2026.2.0");
+    e.ok(&["node", "set-host-version", "n1", "none"]).await;
+    let o = e.ok(&["node", "get", "n1"]).await;
+    assert!(o.json()["spec"].get("host_version").is_none());
+
     // Pools and volume types.
     e.ok(&[
         "pool", "create", "n1-data", "--node", "n1", "--driver", "lvm", "--source", "data",
@@ -216,6 +268,45 @@ async fn cli_against_the_api() {
         o.stdout
     );
     e.ok(&run(&["instance", "delete", "vm"])).await;
+
+    // `compute` is not taken away while an instance is on the node.
+    e.ok(&run(&[
+        "instance",
+        "create",
+        "onnode",
+        "--vcpus",
+        "1",
+        "--memory-mib",
+        "512",
+    ]))
+    .await;
+    let key = Key::new(
+        "compute",
+        ["orgs", "acme", "projects", "web", "instances", "onnode"],
+    )
+    .unwrap();
+    let cur = e.store.get(&key).await.unwrap();
+    let cur = cur.unwrap_or_else(|| panic!("instance key"));
+    let mut v: Value = serde_json::from_slice(&cur.value).unwrap();
+    v["status"]["node"] = json!("n1");
+    e.store
+        .put(
+            key,
+            serde_json::to_vec(&v).unwrap(),
+            Precondition::Revision(cur.revision),
+        )
+        .await
+        .unwrap();
+    e.ok(&["node", "set-roles", "n1", "compute"]).await;
+    let o = e.run(&["node", "set-roles", "n1", "storage"]).await;
+    assert_eq!(o.code, 1);
+    assert!(
+        o.stderr.contains("node n1 still has 1 instance(s)"),
+        "{}",
+        o.stderr
+    );
+    e.ok(&["node", "set-roles", "n1", "compute,storage"]).await;
+    e.ok(&run(&["instance", "delete", "onnode"])).await;
 
     // Raw calls.
     let o = e.ok(&["api", "GET", "/v1/platform/nodes"]).await;

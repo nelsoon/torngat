@@ -64,12 +64,22 @@ torngat node list
 torngat node get n2
 torngat node delete n2
 torngat node renewal-token n2 --out n2.renewal-token [--ttl-seconds 3600]
+torngat node set-roles n2 compute        # or controller,compute; none removes all roles
+torngat node set-host-version n2 2026.2.0   # none clears it
 ```
 
-`node list` shows when each node's certificate expires, with `WARNING` when its renewal has not succeeded and
+`node list` shows each node's roles (`ROLES`, `-` for none). `node set-roles` replaces a node's roles: a node that joined
+has none and gets no instance until it has `compute` (see [Roles](nodes.md#roles)). Unknown role names are refused, and so is removing `compute` while an instance is assigned to the node (see
+[Roles](nodes.md#roles)).
+`node set-roles` keeps a node's target host version; `node set-host-version <node> none` clears it.
+`node set-host-version` records the host image version a node is meant to run, beside the version it reports (`TARGET`, `-`
+for none; see [Target host version](nodes.md#target-host-version)). It is what `torngatd host-update stage` on the node
+writes, and only that exact version ([Updating a node's operating system](changes.md#updating-a-nodes-operating-system)).
+A version that is not `year.release.revision` is refused.
+`node list` also shows when each node's certificate expires, with `WARNING` when its renewal has not succeeded and
 expiry is near; `node get` shows it in `status.certificate` (see [Certificates](nodes.md#certificates)).
 It also shows the operating system and platform versions each node runs (`OS`, `PLATFORM`) and its last update of
-the operating system (`HOST UPDATE`, `FAILED <version>` when a new version was tried and not kept); `node get` shows
+the operating system (`HOST UPDATE`: `staged <version>` when a new version waits for the next start, `FAILED <version>` when one was tried and not kept or its write did not finish); `node get` shows
 them in `status.host` (see [A node's host image and last update](changes.md#a-nodes-host-image-and-last-update)).
 `node renewal-token` makes a one-time token that gives a node whose certificate has expired a new one (`torngatd
 renew` on that node, see [A node whose certificate has expired](nodes.md#a-node-whose-certificate-has-expired)). It

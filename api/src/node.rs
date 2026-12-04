@@ -30,6 +30,22 @@ pub struct NodeSpec {
     /// When true, no new workloads are placed here (maintenance / drain).
     #[serde(default)]
     pub unschedulable: bool,
+    /// The host OS image version this node is meant to run (`year.release.revision`), set by an
+    /// administrator only: a node reads its own through the control call `GetHostTarget` and
+    /// nothing a node sends changes it. `None` = no target. Nothing acts on it yet (issue 87).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_version: Option<String>,
+}
+
+impl NodeSpec {
+    /// Validates what an administrator sets: the target host version is version text, bounded.
+    /// The release grammar itself is the version type's, outside this crate.
+    pub fn validate(&self) -> Result<(), InventoryError> {
+        match &self.host_version {
+            Some(v) if !version_text(v) => Err(InventoryError::BadHostVersion),
+            _ => Ok(()),
+        }
+    }
 }
 
 /// Lifecycle states of a node.
@@ -131,11 +147,15 @@ pub enum HostUpdate {
     /// The node runs `version` on trial (its first boot): it is kept only if it comes up
     /// healthy, otherwise the node boots the previous version by itself.
     Trial { version: String },
+    /// `version` is written to the other slot and will be tried at the next boot: nothing has
+    /// booted it yet.
+    Staged { version: String },
     /// The node runs `version`, which came up healthy and was kept.
     Confirmed { version: String },
     /// `version` was tried and not kept: the node runs the previous one. `reason` is a short
     /// lowercase token (`not_marked_good`: the trial boot did not mark the new version good,
-    /// whatever the cause).
+    /// whatever the cause; `write_interrupted`: writing it to the slot did not finish, so it
+    /// has no boot entry and was never tried).
     Failed { version: String, reason: String },
     /// The node could not tell: what it read contradicted itself, or it could not read how this
     /// boot went. `reason` is a short lowercase token (`boot_unreadable`, `update_inconsistent`,
@@ -396,6 +416,9 @@ impl HostStatus {
             (HostUpdate::Failed { version, .. }, Some(r)) if r == version => Err(
                 InventoryError::HostInconsistent("a failed update is of the version that runs"),
             ),
+            (HostUpdate::Staged { version }, Some(r)) if r == version => Err(
+                InventoryError::HostInconsistent("a staged update is of the version that runs"),
+            ),
             _ => Ok(()),
         }
     }
@@ -417,6 +440,7 @@ impl HostUpdate {
         match self {
             Self::None | Self::Unknown { .. } => None,
             Self::Trial { version }
+            | Self::Staged { version }
             | Self::Confirmed { version }
             | Self::Failed { version, .. } => Some(version),
         }
@@ -791,6 +815,40 @@ mod tests {
     }
 
     #[test]
+    fn a_target_host_version_is_bounded_version_text() {
+        let spec = |v: Option<&str>| NodeSpec {
+            host_version: v.map(Into::into),
+            ..Default::default()
+        };
+        assert_eq!(spec(None).validate(), Ok(()));
+        assert_eq!(spec(Some("2026.1.0")).validate(), Ok(()));
+        assert_eq!(spec(Some("9999.999.9999")).validate(), Ok(()));
+        for bad in [
+            "",
+            "2026.1",
+            "2026.1.0.0",
+            "2026.1.0\n",
+            "v2026.1.0",
+            "2026.1.0-rc1",
+            "2026.1.\u{202e}0",
+            "9999999.9999.9999",
+            &"9".repeat(4096),
+        ] {
+            assert_eq!(
+                spec(Some(bad)).validate(),
+                Err(InventoryError::BadHostVersion),
+                "{bad:?}"
+            );
+        }
+        // Absent is not serialized: a spec without a target reads as before.
+        let v = serde_json::to_value(spec(None)).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(v.get("host_version").is_none());
+        let back: NodeSpec = serde_json::from_value(serde_json::json!({"roles": []}))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(back.host_version, None);
+    }
+
+    #[test]
     fn host_status_refuses_bad_reasons() {
         for bad in [
             "",
@@ -880,6 +938,37 @@ mod tests {
                 h.last_update = HostUpdate::Trial {
                     version: "2026.1.0".into(),
                 }
+            }),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn host_status_staged_and_write_interrupted() {
+        let with = |u: HostUpdate| {
+            let mut h = host();
+            h.last_update = u;
+            with_host(h)
+        };
+        let staged = |v: &str| HostUpdate::Staged { version: v.into() };
+        assert_eq!(with(staged("2026.2.0")), Ok(()));
+        assert_eq!(
+            serde_json::to_value(staged("2026.2.0")).ok(),
+            Some(serde_json::json!({"state": "staged", "version": "2026.2.0"}))
+        );
+        // Not a version, and the version that runs.
+        assert_eq!(
+            with(staged("2026.2.0\u{1b}")),
+            Err(InventoryError::BadHostVersion)
+        );
+        assert!(matches!(
+            with(staged("2026.1.0")),
+            Err(InventoryError::HostInconsistent(_))
+        ));
+        assert_eq!(
+            with(HostUpdate::Failed {
+                version: "2026.2.0".into(),
+                reason: "write_interrupted".into()
             }),
             Ok(())
         );

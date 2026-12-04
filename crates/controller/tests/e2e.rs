@@ -271,6 +271,25 @@ async fn eventually(
     }
 }
 
+/// Waits for `node` to register, then gives it the role `compute` through the API: a node that
+/// registers has no role, and nothing is placed on it before.
+async fn give_compute(e: &Env, node: &str) {
+    let uri = format!("/v1/platform/nodes/{node}");
+    // Read again if a registration changed the node in between (409).
+    for _ in 0..4 {
+        let cur = eventually(&e.api, &uri, node, |v| v["status"]["phase"] == "active").await;
+        let mut spec = cur["spec"].clone();
+        spec["roles"] = json!(["compute"]);
+        let body = json!({"etag": cur["metadata"]["etag"], "spec": spec});
+        let (s, v) = call(&e.api, "PATCH", &uri, Some(body)).await;
+        if s != StatusCode::CONFLICT {
+            assert_eq!(s, StatusCode::OK, "{v}");
+            return;
+        }
+    }
+    panic!("{node}: the roles were never set: it kept changing");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn instance_lifecycle_through_agent() {
     let e = env().await;
@@ -281,6 +300,7 @@ async fn instance_lifecycle_through_agent() {
         torngat_agent::storage::NoDriver,
         torngat_agent::storage::FakeCrypt::default(),
     ));
+    give_compute(&e, "n1").await;
 
     // Node registers with inventory; identity comes from its certificate.
     let node = eventually(&e.api, "/v1/platform/nodes/n1", "node n1", |v| {
@@ -391,6 +411,7 @@ async fn agents_cannot_impersonate_or_touch_others() {
         torngat_agent::storage::NoDriver,
         torngat_agent::storage::FakeCrypt::default(),
     ));
+    give_compute(&e, "n1").await;
     eventually(&e.api, "/v1/platform/nodes/n1", "node n1", |v| {
         v["status"]["phase"] == "active"
     })
@@ -565,6 +586,7 @@ async fn console_sessions_through_agent() {
         torngat_agent::storage::NoDriver,
         torngat_agent::storage::FakeCrypt::default(),
     ));
+    give_compute(&e, "n1").await;
     let (s, op) = call(
         &e.api,
         "POST",

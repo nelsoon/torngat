@@ -377,6 +377,47 @@ type RequestStream = Pin<Box<dyn Stream<Item = Result<NodeRequest, Status>> + Se
 /// How often an open `Requests` stream re-checks that its node is still enrolled.
 const ENROLLMENT_CHECK: Duration = Duration::from_secs(5);
 
+/// A new node record. `roles` come from an administrator (through the API, or `torngatd init` for
+/// the first node), never from what a node reports.
+fn new_node(name: &Name, roles: BTreeSet<Role>, status: NodeStatus) -> Node {
+    let now = OffsetDateTime::now_utc();
+    Object {
+        metadata: ObjectMeta {
+            name: name.clone(),
+            scope: Scope::Platform,
+            uid: Uuid::now_v7(),
+            cell: Some(Cell::default_cell()),
+            labels: Default::default(),
+            generation: 1,
+            etag: None,
+            create_time: Some(now),
+            update_time: Some(now),
+            delete_time: None,
+        },
+        spec: NodeSpec {
+            roles,
+            ..Default::default()
+        },
+        status,
+    }
+}
+
+/// Records the first node of a cluster (the controller's own machine) with the roles the
+/// operator chose at `torngatd init`. Its agent's registration then finds the record and keeps
+/// its spec.
+pub async fn create_first_node(
+    store: &torngat_store::Store,
+    name: &Name,
+    roles: BTreeSet<Role>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let node = new_node(name, roles, NodeStatus::default());
+    let value = serde_json::to_vec(&node)?;
+    store
+        .put(keys::node(name)?, value, Precondition::Absent)
+        .await?;
+    Ok(())
+}
+
 #[tonic::async_trait]
 impl Control for ControlService {
     async fn register(
@@ -421,26 +462,8 @@ impl Control for ControlService {
                 None => {
                     // Lifecycle phase is server-set, never taken from the agent.
                     reported.phase = NodePhase::Active;
-                    let now = OffsetDateTime::now_utc();
-                    let node: Node = Object {
-                        metadata: ObjectMeta {
-                            name: me.clone(),
-                            scope: Scope::Platform,
-                            uid: Uuid::now_v7(),
-                            cell: Some(Cell::default_cell()),
-                            labels: Default::default(),
-                            generation: 1,
-                            etag: None,
-                            create_time: Some(now),
-                            update_time: Some(now),
-                            delete_time: None,
-                        },
-                        spec: NodeSpec {
-                            roles: BTreeSet::from([Role::Compute]),
-                            ..Default::default()
-                        },
-                        status: reported.clone(),
-                    };
+                    // No role: roles are set by an administrator through the API, never by a node.
+                    let node = new_node(&me, BTreeSet::new(), reported.clone());
                     (node, Precondition::Absent)
                 }
                 Some(v) => {
@@ -851,6 +874,27 @@ impl Control for ControlService {
         Ok(Response::new(g?))
     }
 
+    async fn get_host_target(
+        &self,
+        req: Request<HostTargetRequest>,
+    ) -> Result<Response<HostTarget>, Status> {
+        // Only the caller's own record: the request carries nothing that names a node.
+        let me = identity::authenticate(&self.ctl.store, &req).await?;
+        let key = keys::node(&me).map_err(internal)?;
+        let node: Option<Node> = match self.ctl.store.get(&key).await.map_err(store_err)? {
+            Some(v) => Some(serde_json::from_slice(&v.value).map_err(internal)?),
+            None => None,
+        };
+        // As for a volume key: a node that is not registered, or not in service, gets nothing.
+        let node = node
+            .filter(|n| identity::in_service(n.status.phase))
+            .ok_or_else(|| Status::failed_precondition("node is not active"))?;
+        Ok(Response::new(HostTarget {
+            version: node.spec.host_version.unwrap_or_default(),
+            generation: node.metadata.generation,
+        }))
+    }
+
     async fn renew_certificate(
         &self,
         req: Request<RenewCertificateRequest>,
@@ -1234,7 +1278,7 @@ mod tests {
         let not_accepted = HostStatus::unknown(HOST_NOT_ACCEPTED);
         for (sent, fault) in [
             (
-                serde_json::json!({"last_update": {"state": "staged", "version": "2026.2.0"}}),
+                serde_json::json!({"last_update": {"state": "rebooting", "version": "2026.2.0"}}),
                 "does_not_decode",
             ),
             (serde_json::json!([1, 2]), "does_not_decode"),

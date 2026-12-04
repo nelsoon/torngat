@@ -5,6 +5,10 @@
 - `admin-token`: full access to the API;
 - `join-token`: for one node, for 24 hours.
 
+`torngatd init` gives this first node the roles `controller` and `compute`, so that a single machine runs
+instances at once. `--roles controller` (or any comma-separated list of the [roles below](#roles)) chooses
+otherwise.
+
 ## Names
 
 Every node needs its own name: lowercase letters, digits and `-`, starting with a letter. A name can be used again once
@@ -47,9 +51,70 @@ The answer's `token` is what the node needs: write it to a file only root can re
 | Operation | Request |
 |---|---|
 | List nodes | `GET /v1/platform/nodes` |
+| Set a node's roles or target host version | `PATCH /v1/platform/nodes/{node}` ([Roles](#roles), [Target host version](#target-host-version)) |
 | List, revoke tokens | `GET /v1/platform/joinTokens`, `DELETE /v1/platform/joinTokens/{id}` |
 | Renewal token for a node whose certificate expired | `POST /v1/platform/nodes/{node}:renewalToken` ([below](#a-node-whose-certificate-has-expired)) |
 | Allow nodes without a TPM | `PUT /v1/platform/settings/tpm` with `{"required": false}` (weaker) |
+
+## Roles
+
+A node does what its roles say; its roles are set by an administrator alone, never by the node:
+
+| Role | Effect |
+|---|---|
+| `compute` | instances are placed on the node |
+| `controller`, `storage`, `gateway` | names with no effect today: which machine runs the controller is decided at `torngatd init` and in its local configuration, not by this role |
+
+**A node that joins has no role.** It shows in `torngat node list` once it has connected, and no instance is placed on it
+until you give it `compute`. A node without `compute` still receives image imports, and volumes and their keys on a
+storage pool that an administrator created on it:
+
+```sh
+torngat node set-roles n2 compute
+torngat node set-roles n2 controller,compute   # replaces the roles it had
+torngat node set-roles n2 none                 # no role
+```
+
+`set-roles` is `PATCH /v1/platform/nodes/{node}` with `{"etag": ..., "spec": {"roles": ["compute"], "host_version":
+"2026.2.0"}}` (the same update as for other objects: send back the whole spec and its etag). A node with no
+[target host version](#target-host-version) takes a body with the roles only. A node that has one **refuses** a body
+that leaves `host_version` out (it does not clear it): send the version back with the roles, which is what `set-roles`
+does. An unknown role name is refused, and the other
+fields of the node's spec (`profile`, `unschedulable`) cannot be changed with this call; the only other one it takes is
+the [target host version](#target-host-version).
+
+Removing a role means the node stops doing that role's work. For `compute` that will drain the node once draining
+exists; until then `set-roles` is **refused while any instance is assigned to the node** (whatever its state): delete
+the instances first, or wait for draining. Removing `compute` from a node with no instance, adding roles and
+removing the other roles are not refused. The scheduler reads the roles once per pass and places every pending instance of that pass from that reading, and
+a pass is not bounded in time. So after you remove `compute`, the pass that was running can still place **any number**
+of instances (with their volumes) on the node; the check does not see them. Nothing is lost: look at the node's
+instances again after the command.
+
+## Target host version
+
+An administrator can record, for each node, the version of the host operating system image it is meant to run. The
+target is stored and shown, and the node reads it when you run `torngatd host-update stage` on it: that command writes
+only exactly this version (see [Updating a node's operating system](changes.md#updating-a-nodes-operating-system)).
+Setting a target does not install anything, restart a node, or compare it with what the node runs.
+
+```sh
+torngat node set-host-version n2 2026.2.0   # a release version, year.release.revision
+torngat node set-host-version n2 none       # no target
+torngat node list                           # TARGET, beside OS (the version the node reports running)
+```
+
+`set-host-version` is `PATCH /v1/platform/nodes/{node}` with `{"etag": ..., "spec": {"roles": [...], "host_version":
+"2026.2.0"}}`, the same call as `set-roles`: send back the whole spec and its etag. Leaving `host_version` out while the node has a target is refused
+(`INVALID_ARGUMENT`); to clear the target send `"host_version": ""` (`set-host-version <node> none` does), with the
+etag. `"host_version": null` is refused as an unknown field. Changing the target (setting, replacing or clearing it) needs the etag you read with the node: a request without
+one is refused (`FAILED_PRECONDITION`), and one with an old etag fails with a conflict (409), so that a setting someone
+else made in between is not overwritten; read the node again and retry. A version that is not `year.release.revision` (a four-digit year, the release from 1, the revision from 0, no
+leading zeros) is refused, and so is any change to a node that is being removed. Only an administrator sets it: a node
+cannot set, change or clear its own target or another's, whatever it reports. A node can only read its own target,
+never another's; a node that is not registered yet, or is being removed or failed, gets no answer. Each change of the
+target is written to the controller's log with the node's name, the old and the new version (`none` for no target);
+the log does not say who made it, because the API has one administrator token.
 
 ## Instances on a node
 

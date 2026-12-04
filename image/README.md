@@ -278,7 +278,8 @@ systemctl start torngatd
 ```
 
 On the others, the same two, then `torngatd join --name <name> --controller <host> --token-file <file>` then
-`systemctl start torngatd`. From then on `torngatd.service` starts at every boot.
+`systemctl start torngatd`. A joined node has no role: give it `compute` with `torngat node set-roles <name> compute`
+to run instances. From then on `torngatd.service` starts at every boot.
 
 ## Update the platform
 
@@ -457,6 +458,7 @@ are created noDA; a lockout fails the test.
 - Secure Boot key enrollment through a BMC.
 - The image certificate as the kernel's only trust for extensions and modules (our own kernel
   build): the kernel still trusts Debian's own keys, and with `--zfs` the firmware's `db`.
-- Installing an update of the image into the other `/usr` slot, and its checks: the layout, boot
-  counting and the fallback are there, the command that writes the slot and the UKI is not.
 - The boot check does not yet wait for `torngatd` to have registered with its controller.
+- `torngatd host-update stage` (writes an update into the other `/usr` slot and installs its UKI
+  with one try) is tested on files only. It has not run on a real disk: that is the lab test.
+  It needs `sfdisk` (package `fdisk`, in `mkosi.conf` for it) and `veritysetup`.
