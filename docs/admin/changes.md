@@ -30,8 +30,10 @@ node; without them no update can be made.
 
 The controller and the nodes now talk another protocol. Before, the controller sent each node its whole wanted
 state at every change, and a node stopped whatever that state no longer held. Now a node tells the controller what
-it holds, gets only the differences, then one message per change; and **nothing is stopped or removed on a node
-unless the controller tells it so explicitly**, from a record it keeps of every deletion and move.
+it holds, gets only the differences, then one message per change; and **while `torngatd` runs on a node, nothing
+is stopped or removed there unless the controller tells it so explicitly**, from a record it keeps of every
+deletion and move. When `torngatd` restarts on a node, it still stops what the controller does not list for it
+(see below).
 
 **Update the controller and every node together.** A node of the previous version cannot follow the new
 controller, and a node of this version cannot follow a controller of the previous version: until both run this
@@ -47,10 +49,14 @@ What you see:
 - `... it compares again` (a warning): the controller and a node found that they disagree, or the node fell behind;
   the node starts over at once. Once in a while is harmless; if it repeats for one node, look for an error line about
   that node just before it.
-- `unclaimed: the node holds an object the controller has no record of; it keeps it` (a warning, with the node and
-  the object's id): typically after a [restore](backup.md#restore) to a backup older than the object. The node keeps
-  it as it is (an instance keeps running) and says so again at each reconnect. A command to stop an unclaimed
-  instance comes later.
+- `unclaimed: the node holds objects the controller has no record of; it keeps them` (a warning, with the node,
+  how many of each kind, and a few of their ids): typically after a [restore](backup.md#restore) to a backup older
+  than the objects, or a deletion whose record could not be written (an error line says so:
+  `objects left a node without a removal record`). The node keeps them as they are (an instance keeps running)
+  until `torngatd` restarts there, and the controller says so again at each reconnect. The API does not show them
+  yet; a command to stop an unclaimed instance comes later.
+- `objects left a node without a removal record` (an error, with the node, the kind, a count and why): see
+  [troubleshooting](troubleshooting.md).
 - After a restore, each node is sent everything it should hold once (the restored store starts a new history).
 
 Not changed yet: when `torngatd` itself restarts on a node, it starts from nothing, is sent everything it should

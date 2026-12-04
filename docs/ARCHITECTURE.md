@@ -67,16 +67,22 @@ Improvement Proposals ([AIP](https://google.aip.dev)). Mutations that take time 
   node whose state did not change gets nothing. Nothing leaves a node by its absence: only a
   `Remove`, sent from a removal record stored when the object left the node (deleted, or moved to
   another node), at the record's own revision; the record goes once the node no longer holds the
-  object (`crate::sync_plan::may_prune`: the node's cursor, carried by its heartbeats, has passed
-  it, and the node reported that removal done or did not list the object). A store restored from
+  object (`sync_plan::may_prune`: the node's cursor, carried by its heartbeats, has passed it,
+  and the node reported that removal done, on its handler's own evidence, or did not list the
+  object). A departure whose record cannot be written (the node's records at their bound, the
+  writer behind or not serving) leaves the object on the node, unclaimed: within one run of the
+  agent nothing leaves a node without a `Remove`; an agent that restarts still stops what the
+  controller does not list for it. A store restored from
   a backup starts a new history (`Start.history`): nodes then take its lower revisions, and every
   wanted object they list is sent again. Heartbeats carry the stream's number, its last message,
   the node's cursor and a digest of what it holds; a digest that differs, a node that stalled, a
-  queue that ran over or a message not taken in time end the stream with `ABORTED` and "compare
-  again", and the node opens a new one at once. The pure decisions are in
+  queue that ran over or an answer not taken in time end the stream with `ABORTED` and "compare
+  again" (or, when the transport has no room left for that status, just end it, which the node
+  takes the same way), and the node opens a new one at once. The pure decisions are in
   `crates/controller/src/sync_plan.rs` (controller) and `crates/agent/src/sync.rs` (node), the
   wiring in `crates/controller/src/sync_service.rs` and `crates/controller/src/node_index/sync.rs`.
-  The agent's handlers still act on lists built from what it holds (`crates/agent/src/synced.rs`).
+  The agent's handlers still act on lists built from what it holds (`crates/agent/src/synced.rs`),
+  run once a comparison ends and after each later change.
 - The controller serves these streams from a per-node index kept in memory: one watch on its
   store, read in full at start and again whenever the watch lagged or a snapshot was installed.
   A change recomputes only the nodes it touches, and queues on each open stream what changed for

@@ -56,7 +56,10 @@ its store gets a new cluster identity, which the controller keeps for good.
 
 The cluster is then as it was at the backup:
 
-- **Instances made since then are stopped** on their nodes, and deleted ones start again: use the latest backup.
+- **Instances made since then keep running** on their nodes, unknown to the restored controller: it logs them as
+  unclaimed (`unclaimed: the node holds objects the controller has no record of`), the API does not show them, and
+  they are stopped when `torngatd` restarts on their node. Nothing of theirs is deleted. Instances deleted since then
+  start again. Use the latest backup.
 - Volumes made since then are unknown, and their keys are gone: their data is lost.
 - A node that joined since then must join again: on it, stop `torngatd`, remove `node.json` and `identity` from
   `/var/lib/torngat`, and use a new token. One that was removed since then is accepted again.
