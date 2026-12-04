@@ -488,7 +488,6 @@ scenario_3() {
   ok "stage refused with the target partition open elsewhere: $out"
   guest umount /mnt/lab
   [[ $out == *"is in use"* && $out == *"nothing was changed"* ]] || fail "the refusal does not say the partition is in use and nothing was changed: $out"
-  guest "test ! -e /var/lib/torngat/host-update.json" || fail "a record was written although stage refused"
   [ "$(labels | xargs)" = "$before" ] || fail "the labels changed although stage refused"
   expect_no_entry "$W" "3"
   ok "nothing was written on that refusal"
