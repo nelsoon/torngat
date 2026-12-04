@@ -37,6 +37,9 @@ pub const KNOWN_KINDS: [Kind; 7] = [
 /// Longest history identifier, in bytes.
 pub const MAX_HISTORY_BYTES: usize = 32;
 
+/// Most `Held` entries in one inventory page (`SyncUp`).
+pub const INVENTORY_PAGE: usize = 1_000;
+
 /// The kind, if it is one this code knows (the unspecified one is not a kind).
 pub fn known_kind(kind: i32) -> Option<Kind> {
     Kind::try_from(kind)
