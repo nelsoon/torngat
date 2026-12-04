@@ -41,8 +41,8 @@ Improvement Proposals ([AIP](https://google.aip.dev)). Mutations that take time 
 - Desired state and durable status go through Raft (3 or 5 voters; 1 on a single node). Liveness
   and metrics are soft state kept in memory.
 - Agents connect out to the controller and keep one connection. They connect again after a random
-  wait under a cap that starts at 1 s and doubles to 20 s, reset only by a session that received its
-  assignments and lasted 2 minutes (a wait ends early when a usable renewed certificate appears in
+  wait under a cap that starts at 1 s and doubles to 20 s, reset only by a session whose stream reached
+  its first comparison and lasted 2 minutes (a wait ends early when a usable renewed certificate appears in
   the node's certificate file), and their periodic calls start at a random point of their period
   (`crates/agent/src/backoff.rs`), so that a fleet does not come back, or call, in step after a
   controller restart. Control, join and API connections set `TCP_NODELAY` on both sides; the
@@ -56,14 +56,35 @@ Improvement Proposals ([AIP](https://google.aip.dev)). Mutations that take time 
   Raft's "stopped" after `Store::shutdown` was called; Raft stopping by itself stays an internal
   error). The agent role exits at once on a stop signal.
 - Controllers use the same resource API as external clients, never the store directly.
-- Each agent holds a stream of what is assigned to its node (instances, storage, images,
-  networks). The controller builds these sets from a per-node index kept in memory: one watch on
-  its store, read in full at start and again whenever the watch lagged or a snapshot was
-  installed. A change wakes only the streams of the nodes it touches, and a set is sent only
-  when it differs. The index answers only while its controller is confirmed as the Raft leader.
-  Heartbeats are answered from the same index (no key read; one leadership confirmation serves
-  the heartbeats queued together), and reports that change nothing
-  (`Register`, `ReportInstance`) write nothing, so a reconnecting agent costs no Raft writes.
+- Each agent holds one `Sync` stream (`control.proto`) of what is wanted on its node, object by
+  object, each kind on its own (instances, pools, volumes, volume types, images, the image
+  settings, the node's networks), each object at the store revision it was last changed at. The
+  node opens it with its inventory (kind, id and revision of what it holds, no content); the
+  controller compares it with what it wants there and sends only the differences (`Put`,
+  `Remove`, `Unknown` for what it has no record of, which the node keeps as unclaimed), then
+  `Compared`, then each change as it happens, numbered. So a node that holds nothing gets
+  everything, one that comes back gets what changed meanwhile, and after a controller restart a
+  node whose state did not change gets nothing. Nothing leaves a node by its absence: only a
+  `Remove`, sent from a removal record stored when the object left the node (deleted, or moved to
+  another node), at the record's own revision; the record goes once the node no longer holds the
+  object (`crate::sync_plan::may_prune`: the node's cursor, carried by its heartbeats, has passed
+  it, and the node reported that removal done or did not list the object). A store restored from
+  a backup starts a new history (`Start.history`): nodes then take its lower revisions, and every
+  wanted object they list is sent again. Heartbeats carry the stream's number, its last message,
+  the node's cursor and a digest of what it holds; a digest that differs, a node that stalled, a
+  queue that ran over or a message not taken in time end the stream with `ABORTED` and "compare
+  again", and the node opens a new one at once. The pure decisions are in
+  `crates/controller/src/sync_plan.rs` (controller) and `crates/agent/src/sync.rs` (node), the
+  wiring in `crates/controller/src/sync_service.rs` and `crates/controller/src/node_index/sync.rs`.
+  The agent's handlers still act on lists built from what it holds (`crates/agent/src/synced.rs`).
+- The controller serves these streams from a per-node index kept in memory: one watch on its
+  store, read in full at start and again whenever the watch lagged or a snapshot was installed.
+  A change recomputes only the nodes it touches, and queues on each open stream what changed for
+  that node. The index answers only while its controller is confirmed as the Raft leader, and
+  removal records are written and deleted only then. Heartbeats are answered from the same index
+  (no key read; one leadership confirmation serves the heartbeats queued together), and reports
+  that change nothing (`Register`, `ReportInstance`) write nothing, so a reconnecting agent costs
+  no Raft writes.
 - Storage, network and device drivers talk to the agent over versioned gRPC contracts, so drivers
   can live outside this repository.
 

@@ -26,6 +26,37 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## Controller and nodes are updated together: the sync protocol (breaking)
+
+The controller and the nodes now talk another protocol. Before, the controller sent each node its whole wanted
+state at every change, and a node stopped whatever that state no longer held. Now a node tells the controller what
+it holds, gets only the differences, then one message per change; and **nothing is stopped or removed on a node
+unless the controller tells it so explicitly**, from a record it keeps of every deletion and move.
+
+**Update the controller and every node together.** A node of the previous version cannot follow the new
+controller, and a node of this version cannot follow a controller of the previous version: until both run this
+version, that node gets no changes at all. Nothing is lost meanwhile: its instances keep running as they are,
+nothing new is started or stopped on it, and it catches up when both sides run this version. Going back to the
+previous version means going back on the controller and every node, also together.
+
+What you see:
+
+- In the controller's log, for each node that connects: `a node compared`, with how many objects it was sent
+  (`puts`) and told to remove (`removes`). A node that was away a minute is sent what changed in that minute; after
+  a controller restart, a node whose state did not change is sent nothing.
+- `... it compares again` (a warning): the controller and a node found that they disagree, or the node fell behind;
+  the node starts over at once. Once in a while is harmless; if it repeats for one node, look for an error line about
+  that node just before it.
+- `unclaimed: the node holds an object the controller has no record of; it keeps it` (a warning, with the node and
+  the object's id): typically after a [restore](backup.md#restore) to a backup older than the object. The node keeps
+  it as it is (an instance keeps running) and says so again at each reconnect. A command to stop an unclaimed
+  instance comes later.
+- After a restore, each node is sent everything it should hold once (the restored store starts a new history).
+
+Not changed yet: when `torngatd` itself restarts on a node, it starts from nothing, is sent everything it should
+hold, and stops the instances it runs that the controller does not want there, as before (unclaimed ones
+included).
+
 ## A node that joins has no role (breaking)
 
 Until now every node that joined got the role `compute` and instances were placed on it at once. Now a node that
