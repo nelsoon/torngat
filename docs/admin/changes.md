@@ -151,11 +151,16 @@ refused, because the TPM would not unlock the node's disk for it.
   this system, rename it to its version's name on the boot partition (`/efi/EFI/Linux/`); if it is not, remove it.
   Then run the command again. The command's own temporary files (names starting with `.stage-`) are not refused: it
   removes them itself. Older images have their first boot image under another name
-  (`torngat-<kernel version>-<hash>.efi`): rename it to `torngat_<version>.efi` once, by the version the node runs
-  (`IMAGE_VERSION` in `/usr/lib/os-release`);
+  (`torngat-<kernel version>-<hash>.efi`): that file is the boot image of the version the node was installed with,
+  which is not always the version it runs now. Wait until the running version shows `confirmed` (not during a trial
+  boot). On a node that still runs the version it was installed with (`IMAGE_VERSION` in `/usr/lib/os-release`),
+  rename the file to `torngat_<running version>.efi`. On a node that has been updated since, find the other copy's
+  version with `lsblk -o NAME,PARTLABEL` (the label of its partitions is `torngat_<version>`): if that copy still holds
+  the version the node was installed with, rename the file to `torngat_<that version>.efi`; if the copy has since been
+  overwritten, the file starts nothing useful: remove it. Never rename onto a file that exists;
 - the boot partition holds a temporary boot image file (`.stage-torngat_<version>….efi.tmp`) beside a boot image
-  file of the same name and the same size: after a power cut the two files can share their data, and removing either
-  could destroy the other. The message says nothing was changed. Repair the boot partition from a rescue system
+  file of the same version (with any boot counter, or none) and the same size: after a power cut the two files can
+  share their data, and removing either could destroy the other. The message says nothing was changed. Repair the boot partition from a rescue system
   (`fsck.vfat`), then run the command again. `torngatd host-update cancel` refuses for the same reason;
 - the node cannot be written to: a partition of the other copy cannot be found, or the boot partition is read-only;
 - a partition of the other copy is in use (mounted, or open in another program): the message names the partition
