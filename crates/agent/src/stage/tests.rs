@@ -2313,6 +2313,49 @@ async fn two_names_for_one_boot_image_are_refused_before_anything_changes() {
     }
 }
 
+/// After a trial the boot loader renames the boot image (`+1` to `+0-1`, then to no counter when
+/// marked good) while a temporary file may still share its data: the guard looks at every boot
+/// image of the temporary file's version, whatever its counter. `stage` and `cancel` refuse, with
+/// nothing changed; also beside the running version's own boot image. A file of another version
+/// with the same size is not refused: a temporary file is only ever renamed to a boot image of its
+/// own version, so nothing ties the two.
+#[tokio::test]
+async fn a_temporary_boot_image_is_refused_beside_a_renamed_boot_image_of_its_version() {
+    let data = &b"a boot image that the boot loader has renamed since"[..];
+    // (version of the temporary file, name beside it, refused)
+    let cases = [
+        (NEW, format!("torngat_{NEW}+0-1.efi"), true),
+        (NEW, format!("torngat_{NEW}.efi"), true),
+        (NEW, format!("TORNGAT_{NEW}+0-1.EFI"), true),
+        (RUNNING, format!("torngat_{RUNNING}.efi"), true),
+        (NEW, format!("torngat_{RUNNING}.efi"), false),
+    ];
+    for (version, beside, refused) in cases {
+        let temp = temp_name(&format!("torngat_{version}+1.efi"));
+        let w = World::new(Scenario::Empty);
+        put_cancellable_record(&w);
+        let mut d = w.disk(RUNNING);
+        d.put_boot_image(&temp, data);
+        d.put_boot_image(&beside, data);
+        let before = snapshot(&d);
+        let r = run(&mut d, &w.bundle, &mut Targets::exactly(NEW)).await;
+        let c = cancel(&mut d);
+        if refused {
+            assert!(
+                matches!(&r, Err(StageError::SharedBootImage(n)) if n.eq_ignore_ascii_case(&beside)),
+                "stage {beside}: {r:?}"
+            );
+            assert!(
+                matches!(&c, Err(StageError::SharedBootImage(n)) if n.eq_ignore_ascii_case(&beside)),
+                "cancel {beside}: {c:?}"
+            );
+            untouched(&d, &before);
+        } else {
+            assert!(matches!(r, Ok(Outcome::Staged(_))), "stage {beside}: {r:?}");
+        }
+    }
+}
+
 /// What the guard against two names does not refuse: a temporary file with no file of the final
 /// name (what a cut during its write leaves, truncated or whole), an empty final file (a cut at
 /// the rename), and a final file of another size. `stage` goes on and removes the temporary file.

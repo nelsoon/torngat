@@ -16,8 +16,8 @@
 //!    any version other than the running one, the one in the other slot and the one staged is
 //!    refused too, and left in place (a file of size 0 is not a boot image of a version: see
 //!    [`BootFile`]). Before that, in this order, two refusals of the boot partition's directory
-//!    ([`check_boot_dir`]): a temporary boot image file beside a non-empty file of its final name and
-//!    size (the two may share their data after a power cut), then a file ending in `.efi` (any case)
+//!    ([`check_boot_dir`]): a temporary boot image file beside a non-empty boot image of the same version, any
+//!    counter, and size (the two may share their data after a power cut), then a file ending in `.efi` (any case)
 //!    that is not a temporary file and not named `torngat_<version>[+tries[-done]].efi`; `cancel`
 //!    makes the same two before it changes anything. The boot partition must have room for the new boot image and
 //!    [`BOOT_SPACE_MARGIN`], counting what is removed first: a refusal, nothing changed. Then the bundle
@@ -278,7 +278,7 @@ pub enum StageError {
     )]
     BootImageName(String),
     #[error(
-        "the boot partition holds {0} and a temporary file of the same name and size: after a power cut the two files may share their data, and removing either could destroy the other. Repair the boot partition from a rescue system (fsck.vfat), then run the command again; nothing was changed"
+        "the boot partition holds {0} and a temporary boot image file of the same version and size: after a power cut the two files may share their data, and removing either could destroy the other. Repair the boot partition from a rescue system (fsck.vfat), then run the command again; nothing was changed"
     )]
     SharedBootImage(String),
     #[error("cannot cancel: {0}")]
@@ -484,12 +484,19 @@ fn live(files: &[BootFile]) -> impl Iterator<Item = &str> {
 /// What `stage` and `cancel` require of the boot partition's directory before anything is
 /// changed, and before the temporary files are removed:
 ///
-/// 1. No temporary boot image file (`.stage-<name>.tmp`, `<name>` a boot image name) beside a
-///    non-empty file of that name (compared without regard to case: the partition is vfat) with
-///    the same size. After a power cut at the rename of a vfat boot partition the two names may
-///    both be live and share one cluster chain: removing either frees the other's data. The
-///    command never produces this state itself (the boot images of a version are removed before
-///    its temporary file is written), so a normal recovery is never refused.
+/// 1. No temporary boot image file (`.stage-<name>.tmp`, `<name>` a boot image name of version
+///    V) beside a non-empty file that is a boot image of the same version V, whatever its counter
+///    (or none), with the same size (names compared without regard to case: the partition is
+///    vfat). After a power cut at the rename of a vfat boot partition the two names may both be
+///    live and share one cluster chain, and the boot loader then renames the boot image
+///    (`+1` to `+0-1`, then no counter) while the temporary file keeps its name: removing either
+///    frees the other's data, possibly the running version's boot image. The check compares
+///    names and sizes and cannot see the cluster chain: a chain shared with a file of another
+///    version or size is not detected (a temporary file is only ever renamed to a boot image of
+///    its own version, and sizes of different versions can coincide, and refusing on them
+///    would refuse states that share nothing, with no way out but a repair). The command never produces the matched state itself: a
+///    temporary file is written only after every boot image of its version, any counter, was
+///    removed and the temporary files were cleaned, so a normal recovery is never refused.
 /// 2. No file ending in `.efi` (any case) that is not one of this command's temporary files and
 ///    does not parse as a boot image name, empty or not: `stage` and `cancel` decide from the
 ///    names, and a boot image they cannot read the version of would be overwritten, kept or
@@ -497,17 +504,21 @@ fn live(files: &[BootFile]) -> impl Iterator<Item = &str> {
 fn check_boot_dir(files: &[BootFile]) -> Result<(), StageError> {
     let shown = |name: &str| crate::sanitize_to(name, 128);
     for temp in files {
-        let target = temp
+        let version = temp
             .name
             .strip_prefix(TEMP_PREFIX)
             .and_then(|n| n.strip_suffix(".tmp"))
-            .filter(|n| state::parse_uki_name(n).is_some());
-        if let Some(name) = target
-            && files
-                .iter()
-                .any(|f| f.size > 0 && f.size == temp.size && f.name.eq_ignore_ascii_case(name))
+            .and_then(state::parse_uki_name)
+            .map(|(v, _)| v);
+        if let Some(version) = version
+            && let Some(f) = files.iter().find(|f| {
+                f.size > 0
+                    && f.size == temp.size
+                    && state::parse_uki_name(&f.name.to_ascii_lowercase())
+                        .is_some_and(|(v, _)| v == version)
+            })
         {
-            return Err(StageError::SharedBootImage(shown(name)));
+            return Err(StageError::SharedBootImage(shown(&f.name)));
         }
     }
     match files.iter().find(|f| {

@@ -101,9 +101,14 @@ fn sync_dir(dir: &Path) -> Result<(), DiskError> {
 ///
 /// What remains: a cut between the two syncs leaves the final name with size 0 and the data
 /// clusters belonging to no entry, a state `stage` and `cancel` handle (an empty file is no boot
-/// image). A vfat rename is not atomic, and the entries of the two names can lie in different
-/// sectors that the device writes in either order: the same two-names state is then possible, and
-/// `stage` and `cancel` refuse it (`check_boot_dir`) rather than remove either file.
+/// image). After the directory sync the new entry holds no chain yet (the file's own sync gives it
+/// one), so the two names cannot share a chain at that point. What remains of the two-names state
+/// is reasoned from the driver, not observed: a background write-back of the file's inode between
+/// the rename and the directory sync (it writes the start cluster and size into the new entry
+/// while the deletion of the old name may still be unwritten), and a rename done by the boot
+/// loader or the firmware (not by this function) that a power cut interrupts. `stage` and
+/// `cancel` refuse such a state (`check_boot_dir`, by names and sizes) rather than remove either
+/// file.
 fn replace_file(dir: &Path, tmp: &str, name: &str, bytes: &[u8]) -> Result<(), DiskError> {
     let write = || -> std::io::Result<()> {
         let mut f = OpenOptions::new()
