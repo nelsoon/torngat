@@ -116,7 +116,7 @@ pub use torngat_proto::sync::MAX_HISTORY_BYTES;
 pub use torngat_proto::sync::MAX_OBJECT_BYTES;
 
 /// Most `Held` entries in one inventory page.
-pub const INVENTORY_PAGE: usize = 1_000;
+pub use torngat_proto::sync::INVENTORY_PAGE;
 
 /// Bounds of the heartbeat interval the controller may set, in milliseconds.
 pub const INTERVAL_MS: std::ops::RangeInclusive<u32> = 1_000..=30_000;

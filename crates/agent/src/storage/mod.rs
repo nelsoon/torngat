@@ -257,6 +257,12 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
         }
     }
 
+    /// Whether the last pass listed the open mappings and closed what it should (it ran to its
+    /// end): what the removal of a pool or a volume type is reported on.
+    pub fn swept(&self) -> bool {
+        self.left_open.is_some()
+    }
+
     /// Whether the last pass's sweep found the mapping of volume `uid` closed: `false` when it is
     /// still open (in use, or it did not close) or the pass could not list the mappings.
     pub fn closed(&self, uid: Uuid) -> bool {
@@ -933,6 +939,37 @@ mod tests {
             }),
             ..Default::default()
         }
+    }
+
+    /// What a pass's sweep found is what `closed` and `swept` say: a mapping it closed is closed,
+    /// one that did not close is not, and a pass that could not list the mappings says nothing.
+    #[tokio::test]
+    async fn closed_says_what_the_last_sweep_found() {
+        let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let crypt = FakeCrypt::default();
+        {
+            let mut st = crypt.state();
+            st.open.insert(mapping(a), PathBuf::from("/nonexistent/a"));
+            st.open.insert(mapping(b), PathBuf::from("/nonexistent/b"));
+            st.busy.insert(mapping(b));
+        }
+        let mut s = Storage::new(NoDriver, crypt.clone(), Uuid::nil());
+        let channel = tonic::transport::Endpoint::from_static("http://127.0.0.1:9").connect_lazy();
+        let mut client = ControlClient::new(channel);
+        let none = Assigned::default();
+        assert!(!s.swept() && !s.closed(a), "no pass yet");
+        s.reconcile(&mut client, &none, &BTreeSet::new(), |_| None)
+            .await
+            .unwrap();
+        assert!(s.swept());
+        assert!(s.closed(a), "closed by the pass");
+        assert!(!s.closed(b), "in use: still open");
+        // A pass that cannot list the mappings: no evidence of anything.
+        crypt.state().fail = true;
+        s.reconcile(&mut client, &none, &BTreeSet::new(), |_| None)
+            .await
+            .unwrap();
+        assert!(!s.swept() && !s.closed(a));
     }
 
     #[test]

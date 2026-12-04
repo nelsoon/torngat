@@ -1220,7 +1220,8 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                     let closed = |u| storage.closed(u);
                     let importing = |u| importer.importing(u);
                     synced.settle(&synced::Pass {
-                        storage: storage_ran,
+                        storage: storage_ran && storage.swept(),
+                        instances_known: !runtime.unsettled(),
                         running: &running,
                         volume_closed: &closed,
                         importing: &importing,

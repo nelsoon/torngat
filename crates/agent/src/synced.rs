@@ -44,8 +44,11 @@ use crate::sync::{Action, Standing, SyncError, SyncState};
 /// What the handlers' last pass says about what is gone from the node.
 pub struct Pass<'a> {
     /// The storage handlers (pools, volumes, images) ran this pass, to their end, without an
-    /// error.
+    /// error, and listed the open mappings (`Storage::swept`).
     pub storage: bool,
+    /// The runtime could tell which instances run (`Runtime::unsettled` was false after
+    /// `running`).
+    pub instances_known: bool,
     /// The instances that run.
     pub running: &'a BTreeSet<Uuid>,
     /// A volume's mapping was found closed by that pass.
@@ -64,13 +67,22 @@ impl std::fmt::Debug for Pass<'_> {
     }
 }
 
-/// Whether the object a `Remove` marked is gone from the node, on its handler's evidence.
+/// Whether the object a `Remove` marked is gone from the node, on its handler's evidence:
+///
+/// - an instance: the runtime could list the instances, and it is not among those that run;
+/// - a volume: a storage pass that ran to its end found its mapping closed;
+/// - an image: a storage pass ran to its end, and it is no longer imported;
+/// - a pool: a storage pass ran to its end (the controller removes a pool only once its node
+///   reported it released, so nothing of it is left to take away);
+/// - a volume type: a storage pass ran to its end. Nothing on the node holds a volume type but
+///   that pass's list (its limits are given to the volumes it opens), so the pass that ran
+///   without it is the evidence.
 pub fn released(kind: Kind, id: &str, pass: &Pass<'_>) -> bool {
     let Ok(uid) = id.parse::<Uuid>() else {
         return false;
     };
     match kind {
-        Kind::Instance => !pass.running.contains(&uid),
+        Kind::Instance => pass.instances_known && !pass.running.contains(&uid),
         Kind::Volume => pass.storage && (pass.volume_closed)(uid),
         Kind::Image => pass.storage && !(pass.importing)(uid),
         Kind::Pool | Kind::VolumeType => pass.storage,
@@ -108,7 +120,17 @@ pub struct Synced {
     beat: Arc<Mutex<Beat>>,
     /// A stream of this process reached `Compared`.
     compared_once: bool,
+    /// Removals not done yet: how many passes each has waited.
+    waiting: BTreeMap<(Kind, String), u32>,
+    /// When stuck removals were last logged.
+    stuck_logged: Option<std::time::Instant>,
 }
+
+/// Passes a removal may wait before it is logged as stuck.
+pub const STUCK_PASSES: u32 = 30;
+
+/// How often stuck removals are logged again.
+pub const STUCK_LOG_EVERY: std::time::Duration = std::time::Duration::from_secs(3600);
 
 impl Synced {
     pub fn new() -> Self {
@@ -233,16 +255,50 @@ impl Synced {
     }
 
     /// Drops the objects being removed that `pass` shows gone, and queues their reports; how many.
+    ///
+    /// A removal that waits [`STUCK_PASSES`] passes (its object never shown gone: an id that is
+    /// not a uid, a mapping that never closes, storage that cannot be read, a kind with no
+    /// handler) is logged at warn, by kind with a count, then again every [`STUCK_LOG_EVERY`].
     pub fn settle(&mut self, pass: &Pass<'_>) -> usize {
-        let gone: Vec<_> = self
+        let (gone, left): (Vec<_>, Vec<_>) = self
             .removing()
             .into_iter()
-            .filter(|(kind, id, _)| released(*kind, id, pass))
-            .collect();
+            .partition(|(kind, id, _)| released(*kind, id, pass));
         for (kind, id, revision) in &gone {
             self.removed(*kind, id, *revision);
         }
+        let mut waiting = BTreeMap::new();
+        for (kind, id, _) in left {
+            let n = self.waiting.get(&(kind, id.clone())).copied().unwrap_or(0);
+            waiting.insert((kind, id), n.saturating_add(1));
+        }
+        self.waiting = waiting;
+        let mut stuck: BTreeMap<Kind, usize> = BTreeMap::new();
+        for ((kind, _), n) in &self.waiting {
+            if *n >= STUCK_PASSES {
+                *stuck.entry(*kind).or_default() += 1;
+            }
+        }
+        if !stuck.is_empty()
+            && self
+                .stuck_logged
+                .is_none_or(|t| t.elapsed() >= STUCK_LOG_EVERY)
+        {
+            self.stuck_logged = Some(std::time::Instant::now());
+            for (kind, count) in &stuck {
+                tracing::warn!(kind = ?kind, count, passes = STUCK_PASSES,
+                    "removals asked by the controller are not done after many passes: their objects stay on this node");
+            }
+        }
         gone.len()
+    }
+
+    /// Removals that waited [`STUCK_PASSES`] passes or more.
+    pub fn stuck(&self) -> usize {
+        self.waiting
+            .values()
+            .filter(|n| **n >= STUCK_PASSES)
+            .count()
     }
 
     /// The handlers may run: the current stream reached `Compared`.
@@ -425,6 +481,7 @@ mod tests {
     ) -> Pass<'a> {
         Pass {
             storage,
+            instances_known: true,
             running,
             volume_closed: closed,
             importing,
@@ -518,5 +575,40 @@ mod tests {
         s.apply(down(seq, put(Kind::Instance, "x", 4, b"{}")))
             .unwrap();
         assert!(s.due());
+    }
+
+    /// A runtime that could not list its instances proves nothing: no removed instance is taken
+    /// as gone then.
+    #[test]
+    fn an_instance_is_not_gone_while_the_runtime_cannot_tell() {
+        let v = Uuid::from_u128(1);
+        let none = BTreeSet::new();
+        let (open, idle) = (|_| false, |_| false);
+        let mut s = removing(Kind::Instance, &v.to_string());
+        let unknown = Pass {
+            instances_known: false,
+            ..pass(true, &none, &open, &idle)
+        };
+        assert_eq!(s.settle(&unknown), 0);
+        assert_eq!(s.unreported(), 0);
+        assert_eq!(s.settle(&pass(true, &none, &open, &idle)), 1);
+    }
+
+    /// A removal that never completes is counted as stuck after its passes.
+    #[test]
+    fn a_removal_that_never_completes_is_stuck_after_its_passes() {
+        let v = Uuid::from_u128(1);
+        let none = BTreeSet::new();
+        let (open, idle) = (|_| false, |_| false);
+        let mut s = removing(Kind::Volume, &v.to_string());
+        for _ in 0..STUCK_PASSES - 1 {
+            s.settle(&pass(true, &none, &open, &idle));
+        }
+        assert_eq!(s.stuck(), 0);
+        s.settle(&pass(true, &none, &open, &idle));
+        assert_eq!(s.stuck(), 1);
+        let closed = |_| true;
+        s.settle(&pass(true, &none, &closed, &idle));
+        assert_eq!(s.stuck(), 0, "done: no longer waiting");
     }
 }
