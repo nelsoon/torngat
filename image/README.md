@@ -305,11 +305,12 @@ Every boot image on the ESP is named `torngat_<version>.efi`, with a boot counte
 `EFI/Linux` has another name (rename it to its version's name if it is a boot image of this system, remove it if
 not), or while a temporary file of an update (`.stage-torngat_<version>….efi.tmp`) sits beside a boot image file
 of the same version (any boot counter, or none) and size (a power cut can leave the two sharing their data:
-repair the partition with `fsck.vfat` from a rescue system first). An older image has its first boot image as
+repair the partition with `fsck.vfat` from a rescue system first, and if the refusal remains after the repair,
+remove the temporary file). An older image has its first boot image as
 `torngat-<kernel version>-<usr hash>.efi`, the boot image of the version installed first: once the running version
-is confirmed (not during a trial boot), rename it to that version's name, `torngat_<running version>.efi` on a node
-that has not been updated since, otherwise to the name of the version in the other copy (its partitions' label,
-`lsblk -o NAME,PARTLABEL`) if that is the version installed first, and remove it if that copy has been overwritten;
+is confirmed (not during a trial boot), find the partition whose `PARTUUID` without dashes is the first 32
+characters of that hash (`lsblk -o NAME,PARTLABEL,PARTUUID`) and rename the file to the name of the version in
+that partition's label; remove the file if no partition has that `PARTUUID` (its copy has been overwritten);
 never rename onto a file that exists.
 
 An update installs its UKI with a boot counter of one try, `torngat_<version>+1.efi`. systemd-boot
