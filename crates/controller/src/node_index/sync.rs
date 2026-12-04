@@ -763,6 +763,32 @@ impl State {
             .extend(stale.into_iter().map(|(key, rev)| Op::Delete { key, rev }));
     }
 
+    /// After a rebuild, the records whose changes the lag lost, against the records before it:
+    /// one new, or written again (another revision), is handled as stored (its `Remove` goes to
+    /// the node's open stream, unless the object is placed there again); one gone is handled as
+    /// deleted.
+    pub(super) fn records_rebuilt(
+        &mut self,
+        before: BTreeMap<(Name, ObjectKey), Rec>,
+        counters: &Counters,
+    ) {
+        let stored: Vec<(Name, ObjectKey)> = self
+            .world
+            .records
+            .iter()
+            .filter(|(at, r)| before.get(*at).is_none_or(|b| b.rev != r.rev))
+            .map(|(at, _)| at.clone())
+            .collect();
+        for (node, key) in stored {
+            self.record_stored(&node, &key, counters);
+        }
+        for (at, r) in before {
+            if !self.world.records.contains_key(&at) {
+                self.record_deleted(&r.key);
+            }
+        }
+    }
+
     /// Ends every open stream with "compare again" (the history was replaced).
     pub(super) fn end_all(&mut self) {
         for slot in self.sync.slots.values_mut() {
@@ -1056,6 +1082,15 @@ impl NodeIndex {
                 slot.kinds.contains(&k).then(|| mark(&(k, h.id.clone())))
             })
             .collect();
+        // What the node holds of the kinds left out (unreadable here): it keeps them, and they
+        // stay in its digest, so in this stream's too.
+        for h in inventory.iter().filter(|h| !h.removing) {
+            if let Some(k) = torngat_proto::sync::known_kind(h.kind)
+                && slot.excluded.contains(&k)
+            {
+                slot.out.hold(k, &h.id, h.revision);
+            }
+        }
         slot.absent = plan.gone.iter().cloned().collect();
         slot.unclaimed = plan
             .unclaimed

@@ -1436,6 +1436,17 @@ impl NodeIndex {
     }
 
     /// What a stream of `node`, whose certificate is `cert`, has now.
+    /// What this controller may do now, whoever asks: serve (`Ready`), wait (being built, or not
+    /// confirmed lately) or nothing (unavailable, or no longer the leader).
+    pub(crate) fn serving(&self) -> View {
+        let st = self.shared.read();
+        match (st.status, self.shared.lead(&st)) {
+            (Status::Building, _) | (Status::Ready, Lead::Waiting) => View::Wait,
+            (Status::Unavailable, _) | (Status::Ready, Lead::Lost) => View::Unavailable,
+            (Status::Ready, Lead::Serving) => View::Ready(()),
+        }
+    }
+
     pub(crate) fn view(&self, node: &Name, cert: &[u8]) -> View {
         let st = self.shared.read();
         match (st.status, self.shared.lead(&st)) {
@@ -1742,11 +1753,13 @@ async fn run(
                 let mut st = shared.write();
                 let history_replaced =
                     st.world.history.is_some() && st.world.history != world.history;
-                st.world = world;
+                let before = std::mem::replace(&mut st.world, world).records;
                 if history_replaced {
                     st.end_all();
                 }
                 st.track_all(&shared.counters);
+                // Records stored or deleted while the watch lagged: their changes were lost.
+                st.records_rebuilt(before, &shared.counters);
                 let ops = std::mem::take(&mut st.sync.ops);
                 let unrecorded = st.take_unrecorded();
                 let unknown = st.world.unknown_records.len();

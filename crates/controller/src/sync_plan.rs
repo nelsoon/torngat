@@ -795,6 +795,15 @@ impl Outgoing {
         stream == self.stream && self.compared_seq.is_some_and(|c| node_seq >= c)
     }
 
+    /// Counts in the digest an object the node holds of a kind this stream does not send (a kind
+    /// left out because the controller could not read it): the node keeps it, and keeps it in its
+    /// own digest, as long as the stream lasts. Not for a kind the stream sends.
+    pub fn hold(&mut self, kind: Kind, id: &str, revision: u64) {
+        if !self.kinds.contains(&kind) {
+            xor(&mut self.digest, &leaf(kind, id, revision));
+        }
+    }
+
     /// The last `seq` numbered on this stream.
     pub fn seq(&self) -> u64 {
         self.seq

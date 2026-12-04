@@ -2141,3 +2141,151 @@ async fn a_write_that_lands_with_another_history_is_no_longer_counted() {
         .store(false, std::sync::atomic::Ordering::SeqCst);
     fx.store.shutdown().await.unwrap();
 }
+
+// ---------- third review: rebuilds, leadership ----------
+
+/// A record stored while the index's watch lags (its change lost) is found by the rebuild, and
+/// its `Remove` still reaches the node's open stream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_record_stored_during_a_lag_still_sends_its_remove() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let timing = quick(Duration::from_millis(300), Duration::from_secs(60));
+    let faults = Arc::new(Faults {
+        timing: Some(timing),
+        op_wait: Some(Duration::from_secs(60)),
+        ..Default::default()
+    });
+    let fx = Fx::with(faults.clone()).await;
+    let cert = fx.node("n1").await;
+    fx.put("a", Some("n1")).await;
+    let mut p = Peer::open(&fx.cx, "n1", &cert, Synced::new());
+    p.compared().await;
+    // The record's write waits (not serving); its change will be lost when it lands.
+    faults.late.store(true, SeqCst);
+    until(|| {
+        matches!(
+            fx.index.view(&n("n1"), &cert),
+            crate::node_index::View::Wait
+        )
+    })
+    .await;
+    fx.delete("a").await;
+    until(|| fx.index.records_held(&n("n1")) == 1).await;
+    faults.deaf.store(true, SeqCst);
+    faults.late.store(false, SeqCst);
+    fx.until_record("n1", "a", true).await;
+    // The watch lags: the index is built again from a read that holds the record.
+    faults.deaf.store(false, SeqCst);
+    faults.lagged.store(true, SeqCst);
+    faults.wake.notify_one();
+    // What the rebuild sends again first (the default image settings, at the read's revision),
+    // then the `Remove`; `next` fails if nothing comes within 10 s.
+    loop {
+        match p.next().await.unwrap() {
+            Msg::Remove(r) => {
+                assert_eq!(r.id, id("a"));
+                break;
+            }
+            Msg::Put(put) => assert_ne!(put.id, id("a"), "{put:?}"),
+            m => panic!("{m:?}"),
+        }
+    }
+    fx.store.shutdown().await.unwrap();
+}
+
+/// While the storage kinds cannot be read when a stream opens, the node keeps the storage objects
+/// it holds, and the digests still agree: no "compare again" in a loop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn kinds_left_out_at_open_do_not_make_the_digests_differ() {
+    let fx = Fx::new().await;
+    let cert = fx.node("n1").await;
+    let mut p = Peer::open(&fx.cx, "n1", &cert, Synced::new());
+    p.compared().await;
+    assert!(
+        p.synced.lists().unwrap().storage.is_some(),
+        "it holds storage"
+    );
+    // A pool that does not decode: storage cannot be read.
+    fx.store
+        .put(
+            keys::storage_pool(&n("broken")).unwrap(),
+            b"{}".to_vec(),
+            Precondition::None,
+        )
+        .await
+        .unwrap();
+    assert!(fx.index.sync().await);
+    let mut p = Peer::open(&fx.cx, "n1", &cert, p.synced);
+    p.compared().await;
+    fx.index.heartbeat_sync(&n("n1"), &p.beat());
+    p.quiet(Duration::from_millis(500)).await;
+    assert_eq!(Counters::get(&fx.index.counters().compare_again), 0);
+    fx.store.shutdown().await.unwrap();
+}
+
+/// An answer being sent stops when this controller is no longer the leader, and the stream ends
+/// as every stream does then (`UNAVAILABLE`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_stops_when_leadership_is_lost() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let timing = quick(Duration::from_millis(300), Duration::from_secs(60));
+    let faults = Arc::new(Faults {
+        timing: Some(timing),
+        ..Default::default()
+    });
+    let fx = Fx::with(faults.clone()).await;
+    let cert = fx.node("n1").await;
+    let many = SEND_QUEUE * 3;
+    for k in 0..many {
+        fx.put(&format!("x{k}"), Some("n1")).await;
+    }
+    let cx = SyncCtx {
+        send_wait: Duration::from_secs(60),
+        ..fx.cx.clone()
+    };
+    let mut p = Peer::open(&cx, "n1", &cert, Synced::new());
+    until(|| p.down.len() == SEND_QUEUE).await;
+    faults.not_leader.store(true, SeqCst);
+    until(|| matches!(fx.index.serving(), crate::node_index::View::Unavailable)).await;
+    let mut got = 0;
+    let end = loop {
+        match tokio::time::timeout(Duration::from_secs(30), p.down.recv())
+            .await
+            .expect("an end")
+        {
+            Some(Ok(_)) => got += 1,
+            Some(Err(s)) => break s,
+            None => panic!("ended without a status"),
+        }
+    };
+    assert_eq!(end.code(), tonic::Code::Unavailable, "{end:?}");
+    assert!(got <= SEND_QUEUE + 1, "{got} of {}", many + 4);
+    until(|| cx.answers.available_permits() == ANSWER_BUDGET_MIB as usize).await;
+    fx.store.shutdown().await.unwrap();
+}
+
+/// A record deleted while the watch lags: the rebuild forgets the node's report of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_record_deleted_during_a_lag_forgets_the_report() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let faults = Arc::new(Faults::default());
+    let fx = Fx::with(faults.clone()).await;
+    let cert = fx.node("n1").await;
+    fx.put("a", Some("n1")).await;
+    let mut p = Peer::open(&fx.cx, "n1", &cert, Synced::new());
+    p.compared().await;
+    fx.delete("a").await;
+    let rec = fx.until_record("n1", "a", true).await.unwrap();
+    let key = (Kind::Instance, id("a"));
+    assert!(fx.index.report_removed(&n("n1"), key.clone(), rec));
+    assert!(fx.index.gone_evidence(&n("n1"), &key).is_some());
+    faults.deaf.store(true, SeqCst);
+    let k = keys::removal(&n("n1"), "instance", &id("a")).unwrap();
+    fx.store.delete(k, Precondition::None).await.unwrap();
+    faults.deaf.store(false, SeqCst);
+    faults.lagged.store(true, SeqCst);
+    faults.wake.notify_one();
+    until(|| fx.index.gone_evidence(&n("n1"), &key).is_none()).await;
+    drop(p);
+    fx.store.shutdown().await.unwrap();
+}

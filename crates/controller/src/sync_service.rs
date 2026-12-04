@@ -659,11 +659,35 @@ pub(crate) async fn run<S>(
         compared = opened.compared, "a node compared");
     let until = tokio::time::Instant::now() + cx.answer_deadline;
     let mut stopped = None;
-    for m in std::iter::once(opened.start).chain(answer) {
+    'answer: for m in std::iter::once(opened.start).chain(answer) {
         if opened.cancelled.load(Ordering::SeqCst) {
             // Replaced by a newer stream, or to compare again.
             stopped = Some(None);
             break;
+        }
+        // Only while this controller serves, as for every change: not confirmed lately, it waits
+        // (until the answer's time is up); no longer the leader, the stream ends as any other
+        // stream does then.
+        loop {
+            wake.seen();
+            match cx.index.serving() {
+                View::Ready(()) => break,
+                View::Wait => match tokio::time::timeout_at(until, wake.changed()).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        stopped = Some(Some(lost()));
+                        break 'answer;
+                    }
+                    Err(_) => {
+                        stopped = Some(Some(compare_again()));
+                        break 'answer;
+                    }
+                },
+                _ => {
+                    stopped = Some(Some(lost()));
+                    break 'answer;
+                }
+            }
         }
         let left = until.saturating_duration_since(tokio::time::Instant::now());
         let sent = left > Duration::ZERO
@@ -687,6 +711,11 @@ pub(crate) async fn run<S>(
     }
 }
 
+/// How a stream ends when this controller no longer serves (unavailable, or not the leader).
+fn lost() -> Status {
+    Status::unavailable("sync is unavailable, retry")
+}
+
 /// The stream ended before its answer was sent.
 async fn end_now(index: &NodeIndex, me: &Name, stream: u64, out: &Tx<'_>) {
     if let Take::End(s) = index.take(me, stream) {
@@ -704,7 +733,6 @@ async fn follow(
     wake: &mut crate::node_index::NodeWatch,
     out: &Tx<'_>,
 ) {
-    let unavailable = || Status::unavailable("sync is unavailable, retry");
     // When the certificate expires (with a second of margin): the stream ends then.
     let mut expiry = torngat_pki::Validity::of(cert)
         .ok()
@@ -717,7 +745,7 @@ async fn follow(
         match cx.index.view(me, cert) {
             // Not confirmed lately: nothing is sent until it is, or until it is lost.
             View::Wait => {}
-            View::Unavailable => return out.finish(unavailable()).await,
+            View::Unavailable => return out.finish(lost()).await,
             View::Refused(e) => return out.finish(e).await,
             View::Ready(()) => loop {
                 match cx.index.take(me, stream) {
@@ -736,7 +764,7 @@ async fn follow(
         tokio::select! {
             () = notify.notified() => {}
             woken = wake.changed() => if !woken {
-                return out.finish(unavailable()).await;
+                return out.finish(lost()).await;
             },
             _ = recheck.tick() => {
                 if let Err(e) = identity::check_enrolled(&cx.store, me, cert).await {
