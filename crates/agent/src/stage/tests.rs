@@ -1997,6 +1997,37 @@ async fn a_boot_partition_short_of_space_is_refused_before_anything_changes() {
     }
 }
 
+/// A temporary file left by an interrupted run is removed after the space check, so its size
+/// counts as free: short by exactly that size, `stage` goes on; one byte shorter, it is refused
+/// with nothing changed.
+#[tokio::test]
+async fn a_leftover_temporary_file_counts_as_free_space() {
+    let need = UKI.len() as u64 + BOOT_SPACE_MARGIN;
+    let temp_name = format!("{TEMP_PREFIX}torngat_{NEW}+1.efi.tmp");
+    let temp = [7u8; 1000];
+    for scenario in [Scenario::Empty, Scenario::ReplacesOlder] {
+        let reclaimed = temp.len() as u64
+            + if matches!(scenario, Scenario::ReplacesOlder) {
+                b"an older boot image".len() as u64
+            } else {
+                0
+            };
+        let w = World::new(scenario);
+        w.disk(RUNNING).put_boot_image(&temp_name, &temp);
+        let before = snapshot(&w.disk(RUNNING));
+        let mut d = w.disk(RUNNING);
+        d.boot_free = need - reclaimed - 1;
+        let r = run(&mut d, &w.bundle, &mut Targets::exactly(NEW)).await;
+        assert!(matches!(r, Err(StageError::BootSpace { .. })), "{r:?}");
+        untouched(&d, &before);
+        let mut d = w.disk(RUNNING);
+        d.boot_free = need - reclaimed;
+        let r = run(&mut d, &w.bundle, &mut Targets::exactly(NEW)).await;
+        assert!(matches!(r, Ok(Outcome::Staged(_))), "{scenario:?}: {r:?}");
+        assert!(!d.peek_boot_images().contains(&temp_name));
+    }
+}
+
 /// A power cut at the boot image's rename, as a vfat boot partition can leave it: the final name
 /// is there, empty, the temporary file is gone, the record does not say the boot image is
 /// installed. (The assertion of `invariants` that a boot image of a version has the verified bytes
@@ -2029,6 +2060,7 @@ async fn an_empty_boot_image_after_a_cut_is_an_interrupted_write() {
         // The slot is complete and labelled; the running slot and its boot image are untouched.
         let after = snapshot(&d);
         assert_eq!(after.table[..4], before.table[..4]);
+        assert_eq!(after.table[7], before.table[7]);
         assert_eq!(after.parts[..3], before.parts[..3]);
         assert_eq!(after.parts[3..], [usr_bytes(), verity_bytes(), sig_bytes()]);
         let running_uki = format!("torngat_{RUNNING}.efi");

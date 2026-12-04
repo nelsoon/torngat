@@ -151,9 +151,13 @@ refused, because the TPM would not unlock the node's disk for it.
 - the boot partition is short of space ("the boot partition is short of space"): the message says how many MiB
   the new boot image needs (its size plus a margin) and how many are free. The old boot image of the other copy,
   which is removed first, counts as free. Nothing was changed. Space on the boot partition can be lost after a power
-  cut during an update; the host image has no tool to repair it on the node, so check the boot partition
-  (`fsck.vfat`) from a rescue system or free space by other means, then run the command again.
-  Nothing was changed (the checks run before the first write).
+  cut during an update. If a previous `stage` was interrupted, first run `torngatd host-update cancel`: it removes
+  the temporary files that update left on the boot partition. (`stage` counts them as free space too, so they are not
+  the cause of this refusal.) The host image has no tool to repair the boot partition on the node: if that is not
+  enough, check it (`fsck.vfat`) from a rescue system or free space by other means, then run the command again.
+
+These checks run before the first write, so a refusal in this list changes nothing. The one exception is a target that
+changes during the write (second item): that write is abandoned after it started.
 
 It writes to the copy the node did not start from, never to the one that runs. That copy may be empty, hold the previous
 version, or hold a newer version that was staged or failed: **all of these are overwritten**. After an update there is

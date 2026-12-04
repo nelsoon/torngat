@@ -615,11 +615,13 @@ async fn stage_steps(
     // The boot partition has room for the new boot image, counting what is removed first. A file
     // system with lost clusters reports them as used: this refuses before anything is changed,
     // not at the write with the old boot image already gone.
+    // Temporary files left by an interrupted run are removed by `clean_temps` after this check.
     let reclaimed: u64 = on_boot
         .iter()
         .filter(|f| {
-            state::parse_uki_name(&f.name)
-                .is_some_and(|(v, _)| v == named || Some(v) == plan.overwritten)
+            f.name.starts_with(TEMP_PREFIX)
+                || state::parse_uki_name(&f.name)
+                    .is_some_and(|(v, _)| v == named || Some(v) == plan.overwritten)
         })
         .map(|f| f.size)
         .sum();
