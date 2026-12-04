@@ -60,7 +60,8 @@ The cluster is then as it was at the backup:
   unclaimed (`unclaimed: the node holds objects the controller has no record of`), the API does not show them, and
   they are stopped when `torngatd` restarts on their node. Nothing of theirs is deleted. Their network addresses are
   free in the restored controller and can be given to new instances while they still run, so two guests can hold one
-  address: restart `torngatd` on each node to stop them. Instances deleted since then start again. Use the latest
+  address; the scheduler does not count their memory, and their volumes stay open: restart `torngatd` on each node to
+  stop them. Instances deleted since then start again. Use the latest
   backup.
 - Volumes made since then are unknown, and their keys are gone: their data is lost.
 - A node that joined since then must join again: on it, stop `torngatd`, remove `node.json` and `identity` from
