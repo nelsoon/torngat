@@ -483,11 +483,12 @@ scenario_3() {
   before=$(labels | xargs)
   guest "install -d /mnt/lab && mount -t erofs -o ro $(pdev "$data") /mnt/lab" ||
     fail "cannot mount the data partition of the other slot"
-  # docs/admin/changes.md says a refused stage changes nothing. (Seen on a lab machine: the other slot is
-  # labelled empty before the exclusive open fails, so this check fails while that slot holds a version.)
+  # docs/admin/changes.md says a refused stage changes nothing: the refusal names the partition and says so.
   if out=$(stage "$W"); then guest umount /mnt/lab; fail "stage wrote a partition that is mounted: $out"; fi
   ok "stage refused with the target partition open elsewhere: $out"
   guest umount /mnt/lab
+  [[ $out == *"is in use"* && $out == *"nothing was changed"* ]] || fail "the refusal does not say the partition is in use and nothing was changed: $out"
+  guest "test ! -e /var/lib/torngat/host-update.json" || fail "a record was written although stage refused"
   [ "$(labels | xargs)" = "$before" ] || fail "the labels changed although stage refused"
   expect_no_entry "$W" "3"
   ok "nothing was written on that refusal"
@@ -659,6 +660,11 @@ after_cut() { # NAME
     have=$(guest "sha256sum $esp/torngat_$W+1.efi" | cut -d' ' -f1)
     if [ "$want" = "$have" ]; then note "$1: torngat_$W+1.efi is complete (the bundle's)"
     else check "$1: torngat_$W+1.efi is NOT the bundle's boot image: a file under the name of a counted entry that is not complete"; fi
+  fi
+  # A boot image of size 0 under the name of a counted entry is a write that did not finish: the record is not
+  # marked installed, so the status says so, whatever the boot partition holds.
+  if [ "$(guest "stat -c %s $esp/torngat_$W+1.efi 2>/dev/null || echo -")" = 0 ]; then
+    [[ $(node_status) == *"FAILED $W (write_interrupted)"* ]] || check "$1: an empty boot image, and the status is not write_interrupted: $(node_status | tr '\n' '|')"
   fi
   esp_check "$1"
   if [ "$v" = "$V" ]; then
