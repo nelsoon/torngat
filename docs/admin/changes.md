@@ -145,7 +145,14 @@ refused, because the TPM would not unlock the node's disk for it.
   expect"): one that is not of the running version, of the version in the other copy or of the one being staged. It
   is named in the message and is not deleted: remove that file from the boot partition (`/efi/EFI/Linux/`), then run
   the command again;
-- the node cannot be written to: a partition of the other copy cannot be found, or the boot partition is read-only.
+- the node cannot be written to: a partition of the other copy cannot be found, or the boot partition is read-only;
+- a partition of the other copy is in use (mounted, or open in another program): the message names the partition
+  and says nothing was changed. Close or unmount it, then run the command again;
+- the boot partition is short of space ("the boot partition is short of space"): the message says how many MiB
+  the new boot image needs (its size plus a margin) and how many are free. The old boot image of the other copy,
+  which is removed first, counts as free. Nothing was changed. Space on the boot partition can be lost after a power
+  cut during an update; the host image has no tool to repair it on the node, so check the boot partition
+  (`fsck.vfat`) from a rescue system or free space by other means, then run the command again.
   Nothing was changed (the checks run before the first write).
 
 It writes to the copy the node did not start from, never to the one that runs. That copy may be empty, hold the previous
@@ -155,6 +162,11 @@ goes back to the version that was running, which is never touched. Writing takes
 nothing until it ends, then `Staged <version>`. If it is interrupted (a power cut, `Ctrl-C`, an error), run it again
 with the same files: the node keeps running as before, no boot entry points at a copy that was not completely
 written, and `torngat node list` shows `FAILED <version>` (reason `write_interrupted`) until it is staged again.
+After a power cut at the very end of an update, the boot partition can hold an empty file named like the new version's
+boot entry. The node cannot start it and keeps starting the version it ran; `HOST UPDATE` shows `FAILED <version>`
+(reason `write_interrupted`) and the empty file takes no part in any decision. Run `torngatd host-update stage` again,
+or `torngatd host-update cancel`: both remove the file. The cut can also leave space on the boot partition unusable
+until it is checked.
 
 What `HOST UPDATE` shows through an update (`torngatd host-update status`, run as root on the node, shows the same):
 
@@ -172,6 +184,8 @@ cleans up a `stage` that was cut short, whatever state it left, so that nothing 
 - after an error or Ctrl-C at any point of `stage`, as long as the node has not restarted since;
 - after the node has restarted (a power cut, for example), when the copy had not been completely written and marked
   with its version: it was never started;
+- after the node has restarted, when the copy is complete but the only boot entry for it is an empty file and the
+  update was not marked as installed: it cannot have been started;
 - not when the copy was completely written and the node has restarted since: the new version may have been started
   (and kept, or failed), `HOST UPDATE` says how it went, and the command refuses and changes nothing. If `stage` was
   cut just before it added the boot entry, the copy is complete but cannot start: run `stage` again to finish it.
