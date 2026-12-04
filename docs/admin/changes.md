@@ -201,11 +201,13 @@ cleans up a `stage` that was cut short, whatever state it left, so that nothing 
 - after an error or Ctrl-C at any point of `stage`, as long as the node has not restarted since;
 - after the node has restarted (a power cut, for example), when the copy had not been completely written and marked
   with its version: it was never started;
-- after the node has restarted, when the copy is complete but the only boot entry for it is an empty file and the
-  update was not marked as installed: it cannot have been started;
-- not when the copy was completely written and the node has restarted since: the new version may have been started
-  (and kept, or failed), `HOST UPDATE` says how it went, and the command refuses and changes nothing. If `stage` was
-  cut just before it added the boot entry, the copy is complete but cannot start: run `stage` again to finish it.
+- after the node has restarted, when the copy is complete and the update was not marked as installed, but the new
+  version has no boot entry that could start (none at all, only an empty file, or only a half-written file left by a
+  power cut while the boot entry was being written): it was interrupted before the new version could be started, so it
+  cannot have been started;
+- not when the new version's boot entry exists and the node has restarted since (or the update was marked as
+  installed): the new version may have been started (and kept, or failed), `HOST UPDATE` says how it went, and the
+  command refuses and changes nothing. Stage it again, or let the running version be.
 
 If the other copy holds a complete older image whose boot entry is gone, `cancel` empties that copy too, because it can
 no longer be started; one that still has its boot entry stays. Cancelling does not change the node's target: clear it

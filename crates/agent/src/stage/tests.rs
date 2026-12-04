@@ -1718,28 +1718,111 @@ async fn cancel_after_a_power_cut_cleans_every_incomplete_slot() {
     }
 }
 
-/// The machine restarted and the slot holds the record's version complete (the labels were all
-/// set, with or without the boot image): it may have been tried, and `cancel` refuses and
-/// changes nothing.
+/// The machine restarted after a whole stage: the slot holds the record's version complete with
+/// its boot image, and the record is marked installed. That version may have been tried, and
+/// `cancel` refuses and changes nothing.
 #[tokio::test]
-async fn cancel_after_a_restart_refuses_a_complete_slot_of_the_version() {
-    let (_, install) = call_numbers(Scenario::ReplacesOlder).await;
-    // Cut when the boot image is installed (labels complete, no boot image), and a whole stage
-    // (a staged version, then the machine started).
-    for cut in [Some(install), None] {
-        let w = World::new(Scenario::ReplacesOlder);
-        let mut d = w.disk(RUNNING);
-        d.faults.cut_at = cut;
-        let r = run(&mut d, &w.bundle, &mut Targets::exactly(NEW)).await;
-        assert_eq!(r.is_err(), cut.is_some());
+async fn cancel_after_a_restart_refuses_a_whole_stage() {
+    let w = World::new(Scenario::ReplacesOlder);
+    let mut d = w.disk(RUNNING);
+    run(&mut d, &w.bundle, &mut Targets::exactly(NEW))
+        .await
+        .unwrap();
+    let mut later = after_power_cut(&w);
+    let before = snapshot(&later);
+    assert!(matches!(
+        cancel(&mut later),
+        Err(StageError::CannotCancel(_))
+    ));
+    untouched(&later, &before);
+}
+
+/// A cut during the write of the temporary boot image, before its rename: the slot is complete
+/// and labelled, the record is not marked installed, the boot partition holds a temporary file
+/// (truncated, or whole when `whole`) and no boot image of the version. It was never started, so
+/// `cancel` cleans after a restart as well.
+async fn cut_during_the_temp_write(scenario: Scenario, whole: bool) -> (World, Snapshot, FileDisk) {
+    let (_, install) = call_numbers(scenario).await;
+    let w = World::new(scenario);
+    let before = snapshot(&w.disk(RUNNING));
+    let mut d = w.disk(RUNNING);
+    d.faults.cut_at = Some(install);
+    run(&mut d, &w.bundle, &mut Targets::exactly(NEW))
+        .await
+        .unwrap_err();
+    let temp = format!("{TEMP_PREFIX}torngat_{NEW}+1.efi.tmp");
+    if whole {
+        d.put_boot_image(&temp, UKI);
+    }
+    let files = d.peek_boot_images();
+    assert!(files.contains(&temp), "{files:?}");
+    assert!(
+        !files
+            .iter()
+            .any(|n| n.starts_with("torngat_") && n.contains(NEW))
+    );
+    assert!(!Record::parse(&d.peek_record().unwrap()).unwrap().installed);
+    (w, before, d)
+}
+
+/// After a restart `cancel` cleans a slot complete for the record's version when no boot image of
+/// it exists (only a temporary file, truncated or whole, with or without an empty file under the
+/// final name): the version cannot have been started.
+#[tokio::test]
+async fn cancel_after_a_restart_cleans_a_cut_during_the_temp_write() {
+    for scenario in [Scenario::Empty, Scenario::ReplacesOlder] {
+        for whole in [false, true] {
+            for empty_final in [false, true] {
+                let what = format!("{scenario:?}, whole {whole}, empty final {empty_final}");
+                let (w, before, d) = cut_during_the_temp_write(scenario, whole).await;
+                if empty_final {
+                    d.empty_boot_image(&format!("torngat_{NEW}+1.efi"));
+                }
+                let mut later = after_power_cut(&w);
+                assert_eq!(cancel(&mut later).unwrap(), v(NEW), "{what}");
+                assert_cancelled(&later, &before, &what);
+                run_again(&w).await;
+            }
+        }
+    }
+}
+
+/// After a restart `cancel` still refuses when the version may have been started: a record not
+/// marked installed but a non-empty boot image of the version (any counter, or none) is there
+/// (the boot loader may have chosen it), and a record marked installed whose boot image was
+/// removed by hand (a record marked installed is never bypassed). Nothing is changed.
+#[tokio::test]
+async fn cancel_after_a_restart_refuses_what_may_have_been_started() {
+    for name in [
+        format!("torngat_{NEW}+1.efi"),
+        format!("torngat_{NEW}+0-1.efi"),
+        format!("torngat_{NEW}.efi"),
+    ] {
+        let (w, _, d) = cut_during_the_temp_write(Scenario::ReplacesOlder, false).await;
+        d.put_boot_image(&name, b"a boot image the loader may have used");
         let mut later = after_power_cut(&w);
         let before = snapshot(&later);
+        let r = cancel(&mut later);
         assert!(
-            matches!(cancel(&mut later), Err(StageError::CannotCancel(_))),
-            "{cut:?}"
+            matches!(r, Err(StageError::CannotCancel(_))),
+            "{name}: {r:?}"
         );
         untouched(&later, &before);
     }
+
+    let w = World::new(Scenario::ReplacesOlder);
+    let mut d = w.disk(RUNNING);
+    run(&mut d, &w.bundle, &mut Targets::exactly(NEW))
+        .await
+        .unwrap();
+    assert!(Record::parse(&d.peek_record().unwrap()).unwrap().installed);
+    d.remove_boot_image(&format!("torngat_{NEW}+1.efi"))
+        .unwrap();
+    let mut later = after_power_cut(&w);
+    let before = snapshot(&later);
+    let r = cancel(&mut later);
+    assert!(matches!(r, Err(StageError::CannotCancel(_))), "{r:?}");
+    untouched(&later, &before);
 }
 
 /// `cancel` also empties a complete image of another version that has no boot image: it cannot
