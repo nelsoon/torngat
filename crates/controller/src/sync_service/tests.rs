@@ -1927,6 +1927,12 @@ async fn an_answer_stops_when_its_node_is_revoked() {
 async fn an_answer_stops_when_its_certificate_expires() {
     let fx = Fx::new().await;
     fx.node("n1").await;
+    // The slow setup comes first; the short certificate is issued just before the stream opens,
+    // so its 1 to 2 s do not depend on how long the setup took.
+    let many = SEND_QUEUE * 4;
+    for k in 0..many {
+        fx.put(&format!("x{k}"), Some("n1")).await;
+    }
     // Another key for n1, with a certificate of 2 s (whole seconds, as X.509 holds them).
     let key = torngat_pki::ca::node_key().unwrap();
     let csr = torngat_pki::ca::node_csr(&key).unwrap();
@@ -1943,10 +1949,6 @@ async fn an_answer_stops_when_its_certificate_expires() {
         )
         .await
         .unwrap();
-    let many = SEND_QUEUE * 4;
-    for k in 0..many {
-        fx.put(&format!("x{k}"), Some("n1")).await;
-    }
     assert!(fx.index.sync().await);
     let cx = SyncCtx {
         send_wait: Duration::from_secs(60),
