@@ -155,7 +155,8 @@ fn agent_joins(ca: &Ca, addr: &str) {
     );
     tokio::spawn(async move {
         let n2 = Name::new("n2").unwrap();
-        torngat_agent::join::join(&addr, &token, &n2, &key, false)
+        let root = torngat_agent::inventory::DiskProtection::NoMarker;
+        torngat_agent::join::join(&addr, &token, &n2, &key, false, root)
             .await
             .map(|_| ())
     });

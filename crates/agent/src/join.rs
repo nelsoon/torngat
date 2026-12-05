@@ -25,8 +25,9 @@ use torngat_proto::v1::join_client::JoinClient;
 use torngat_proto::v1::{JoinRequest, RenewWithTokenRequest, ResumeJoinRequest};
 
 use crate::blocking;
+use crate::inventory::DiskProtection;
 #[cfg(feature = "tpm")]
-use torngat_proto::v1::{TpmJoinAnswer, TpmJoinRequest};
+use torngat_proto::v1::{RootDisk, TpmJoinAnswer, TpmJoinRequest};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -257,14 +258,21 @@ fn check_chain(chain_pem: &str, csr: &[u8]) -> Result<(), JoinError> {
 /// lost, pass `resume: true`: the node first asks for a fresh certificate for its enrolled key
 /// (no token needed shortly after enrolling), and only enrolls if there is none.
 ///
-/// File keys enroll with `Join`; TPM keys prove themselves with `BeginTpmJoin`/`FinishTpmJoin`.
+/// File keys enroll with `Join`; TPM keys prove themselves with `BeginTpmJoin`/`FinishTpmJoin`,
+/// and say how the host's root file system is protected (`root`, from
+/// [`crate::inventory::disk_protection`]): while the cluster requires TPMs, the controller refuses
+/// one that is not sealed.
 pub async fn join(
     addr: &str,
     token: &str,
     node: &Name,
     key: &crate::NodeKey,
     resume: bool,
+    root: DiskProtection,
 ) -> Result<Enrolled, JoinError> {
+    // Only a TPM join says it: the controller refuses file keys while it requires TPMs.
+    #[cfg(not(feature = "tpm"))]
+    let _ = root;
     let (token, pin) = JoinToken::parse(token).map_err(|_| JoinError::BadToken)?;
     let (mut client, ca_pem) = join_channel(addr, pin).await?;
     let csr = blocking(|| key.csr()).map_err(JoinError::Key)?;
@@ -308,7 +316,7 @@ pub async fn join(
                 .cert_chain_pem
         }
         #[cfg(feature = "tpm")]
-        crate::NodeKey::Tpm(k) => tpm_join(&mut client, &token, node, k, &csr).await?,
+        crate::NodeKey::Tpm(k) => tpm_join(&mut client, &token, node, k, &csr, root).await?,
         // Joining attests the key with the TPM itself: done with a key loaded here (`join` runs
         // no other programs), never through the helper of `run`.
         #[cfg(feature = "tpm")]
@@ -376,6 +384,16 @@ pub async fn renew_with_token(
     Ok(Renewed { not_after, written })
 }
 
+/// How a TPM join states the host's root file system.
+#[cfg(feature = "tpm")]
+fn root_disk(d: DiskProtection) -> RootDisk {
+    match d {
+        DiskProtection::NoMarker => RootDisk::NoMarker,
+        DiskProtection::Provisional => RootDisk::Provisional,
+        DiskProtection::Unprotected => RootDisk::Unprotected,
+    }
+}
+
 #[cfg(feature = "tpm")]
 async fn tpm_join(
     client: &mut JoinClient<Channel>,
@@ -383,6 +401,7 @@ async fn tpm_join(
     node: &Name,
     key: &crate::tpm::TpmKey,
     csr: &[u8],
+    root: DiskProtection,
 ) -> Result<String, JoinError> {
     let tpm = |e: crate::tpm::TpmError| JoinError::Tpm(e.to_string());
     let (att, node_key_public) =
@@ -398,6 +417,7 @@ async fn tpm_join(
             ek_cert_der: att.ek_cert.clone(),
             ak_public: att.ak_public.clone(),
             node_key_public,
+            root_disk: root_disk(root) as i32,
         })
         .await;
     let ch = match ch {
