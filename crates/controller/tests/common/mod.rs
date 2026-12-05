@@ -69,6 +69,11 @@ async fn env_full(
         .await
         .unwrap();
     set_policy(&store, tpm_required).await;
+    // As `torngatd init` makes it: the store's history, so that the controller makes no write of
+    // its own for it while a test counts writes.
+    torngat_controller::sync_history::ensure_history(&store)
+        .await
+        .unwrap();
     let ca = Arc::new(Ca::generate().unwrap());
     let c = ca.issue_controller().unwrap();
     let cert = Arc::new(
