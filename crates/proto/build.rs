@@ -23,6 +23,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "torngat.control.v1.TpmJoinAnswer",
         ])
         .compile_protos(&["proto/control.proto"], &["proto"])?;
+    // Between members (`crates/peer`): bounds are the peer server's own, set per service there.
+    tonic_prost_build::configure()
+        .build_server(true)
+        .build_client(true)
+        // Their bodies carry Raft's log entries and snapshots: the store's values.
+        .skip_debug([
+            "torngat.peer.v1.RaftRequest",
+            "torngat.peer.v1.RaftReply",
+            "torngat.peer.v1.SnapshotChunk",
+        ])
+        .compile_protos(&["proto/peer.proto"], &["proto"])?;
     // Last: it replaces what the step above wrote for the imported file.
     tonic_prost_build::configure()
         .build_server(true)

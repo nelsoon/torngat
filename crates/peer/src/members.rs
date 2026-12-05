@@ -1,0 +1,114 @@
+//! What the transport knows of each member: its Raft id, its node name, the address of its peer
+//! listener, the key recorded for it, and whether it is gone for good.
+//!
+//! The transport reads it through a [`Roster`], from this replica's own state: a call between
+//! members cannot wait for Raft, and runs on followers. So it can be behind the cluster, in one
+//! direction: a member removed since still looks like one until this replica applies the
+//! removal (the leader that wrote it refuses at once). A roster that cannot tell answers
+//! `None`, which refuses everything.
+//!
+//! The member records and the reconciler that writes them come later; until then a
+//! [`StaticRoster`] holds what its owner gives it (and the tests use it).
+
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, PoisonError, RwLock};
+
+use torngat_api::Name;
+use torngat_store::NodeId;
+
+/// What a member may do (the role is never in its certificate: its record says it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// May vote and lead.
+    Controller,
+    /// A copy: never leads.
+    Standby,
+}
+
+/// A member as this replica knows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Member {
+    pub id: NodeId,
+    pub node: Name,
+    /// Its peer listener; its connections come from this IP address (a dialer binds to its own).
+    pub address: SocketAddr,
+    /// SHA-256 of its recorded public key (its node identity's `spki_sha256`).
+    pub spki_sha256: String,
+    pub kind: Kind,
+    /// Gone for good: the record stays (ids are never reused), and every call is refused.
+    pub removed: bool,
+}
+
+/// This replica's records of the members, removed ones included.
+pub trait Roster: Send + Sync + std::fmt::Debug + 'static {
+    /// Every record, as of now; `None` when this replica cannot tell (its store has stopped),
+    /// which refuses every call and every connection.
+    fn members(&self) -> Option<Arc<Vec<Member>>>;
+}
+
+/// Lookups in a set of records.
+pub(crate) trait Records {
+    /// The record of `node` that is not removed, else a removed one, else none.
+    fn by_name(&self, node: &Name) -> Option<&Member>;
+    /// The record of `id` (removed or not).
+    fn by_id(&self, id: NodeId) -> Option<&Member>;
+    /// Whether `ip` is the address of a member that is not removed.
+    fn admits(&self, ip: IpAddr) -> bool;
+}
+
+impl Records for [Member] {
+    fn by_name(&self, node: &Name) -> Option<&Member> {
+        // `false` (not removed) first.
+        self.iter()
+            .filter(|m| &m.node == node)
+            .min_by_key(|m| m.removed)
+    }
+
+    fn by_id(&self, id: NodeId) -> Option<&Member> {
+        self.iter().find(|m| m.id == id)
+    }
+
+    fn admits(&self, ip: IpAddr) -> bool {
+        self.iter()
+            .any(|m| !m.removed && same_ip(m.address.ip(), ip))
+    }
+}
+
+/// Whether two addresses are one host's, an IPv4 address and its IPv6-mapped form alike (what a
+/// dual-stack socket shows of an IPv4 peer).
+pub(crate) fn same_ip(a: IpAddr, b: IpAddr) -> bool {
+    a.to_canonical() == b.to_canonical()
+}
+
+/// Records held in memory, replaced as a whole by their owner.
+#[derive(Debug, Default)]
+pub struct StaticRoster {
+    members: RwLock<Arc<Vec<Member>>>,
+}
+
+impl StaticRoster {
+    pub fn new(members: Vec<Member>) -> Arc<Self> {
+        Arc::new(Self {
+            members: RwLock::new(Arc::new(members)),
+        })
+    }
+
+    /// Changes the records: what the next call and the next connection see.
+    pub fn update(&self, change: impl FnOnce(&mut Vec<Member>)) {
+        let mut g = self.members.write().unwrap_or_else(PoisonError::into_inner);
+        let mut next = g.as_ref().clone();
+        change(&mut next);
+        *g = Arc::new(next);
+    }
+}
+
+impl Roster for StaticRoster {
+    fn members(&self) -> Option<Arc<Vec<Member>>> {
+        Some(
+            self.members
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+        )
+    }
+}

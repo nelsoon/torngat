@@ -3536,6 +3536,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "torngat-peer"
+version = "2026.1.0"
+dependencies = [
+ "bytes",
+ "futures",
+ "http",
+ "http-body",
+ "hyper-util",
+ "openraft",
+ "prost",
+ "rcgen",
+ "rmp-serde",
+ "rustls",
+ "serde",
+ "sha2 0.11.1",
+ "tempfile",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "tokio-rustls",
+ "tokio-stream",
+ "tonic",
+ "tonic-prost",
+ "torngat-api",
+ "torngat-pki",
+ "torngat-proto",
+ "torngat-store",
+ "tower",
+ "tracing",
+]
+
+[[package]]
 name = "torngat-pki"
 version = "2026.1.0"
 dependencies = [
