@@ -19,6 +19,7 @@ mod interfaces;
 pub mod join;
 pub mod keys;
 pub mod links;
+pub mod member_certs;
 mod node_index;
 mod ops;
 mod scheduler;

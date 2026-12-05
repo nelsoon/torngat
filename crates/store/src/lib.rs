@@ -614,8 +614,11 @@ impl Store {
     /// leader. What [`Store::read_prefixes`] reads, minus the guarantee.
     ///
     /// For the per-node index on a member that is not the leader (it carries the applied index as
-    /// the revision of what it serves, and its own staleness bound), and for API reads that the
-    /// client asked to be local (they return the revision): the uses the design allows. Never to
+    /// the revision of what it serves, and its own staleness bound), for API reads that the
+    /// client asked to be local (they return the revision), and for the peer transport's member
+    /// list, which authorizes calls between members as [`Store::local_get`] does (a member removed
+    /// since still looks like one until this replica applies the removal): the uses the design
+    /// allows. Never to
     /// answer a call that needs the current state: use [`Store::read_prefixes`], or a read index
     /// ([`Store::linearized`]). A test fails if it is called from a file not named in its list;
     /// the change that adds a caller adds its file there by name.

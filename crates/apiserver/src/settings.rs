@@ -14,14 +14,17 @@ fn tpm_key() -> Result<Key, ApiError> {
     Key::new(TPM_POLICY_KEY.0, TPM_POLICY_KEY.1).map_err(|e| ApiError::Internal(e.to_string()))
 }
 
-pub async fn get_tpm(State(st): State<AppState>) -> Result<Json<TpmSettings>, ApiError> {
-    // A missing record means the secure default (required).
-    let policy = match st.store.get(&tpm_key()?).await? {
+/// The cluster's node key policy; a missing record means the secure default (required).
+pub(crate) async fn tpm_policy(st: &AppState) -> Result<TpmPolicy, ApiError> {
+    Ok(match st.store.get(&tpm_key()?).await? {
         Some(v) => serde_json::from_slice(&v.value)?,
         None => TpmPolicy::default(),
-    };
+    })
+}
+
+pub async fn get_tpm(State(st): State<AppState>) -> Result<Json<TpmSettings>, ApiError> {
     Ok(Json(TpmSettings {
-        required: policy.required,
+        required: tpm_policy(&st).await?.required,
     }))
 }
 

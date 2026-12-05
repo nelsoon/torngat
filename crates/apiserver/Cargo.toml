@@ -31,6 +31,7 @@ tracing = "0.1"
 uuid.workspace = true
 torngat-api = { path = "../../api" }
 torngat-hostupdate = { path = "../hostupdate" }
+torngat-members = { path = "../members" }
 torngat-pki = { path = "../pki" }
 torngat-store = { path = "../store" }
 torngat-uploads = { path = "../uploads" }

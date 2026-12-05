@@ -53,6 +53,27 @@ service Control {
   // signature proves it holds it), while it is enrolled and not decommissioned; at most one a
   // minute per node (RESOURCE_EXHAUSTED).
   rpc RenewCertificate(RenewCertificateRequest) returns (JoinResponse);
+  // The member certificates of the caller, which must have a member record of the store's Raft
+  // group that is not removed, recorded for the key it calls with. Today its peer certificate
+  // (`<node>.peer.torngat`): for the public key of the client certificate of this connection (no
+  // key is taken from the request), the name from the caller's identity, valid for 30 days from
+  // the controller's clock. Renewal is the same call. At most one a minute per node
+  // (RESOURCE_EXHAUSTED).
+  rpc IssueMemberCertificates(MemberCertificatesRequest) returns (MemberCertificates);
+}
+
+message MemberCertificatesRequest {
+  string api_version = 1;
+  // The node the certificates are for: empty, or the caller's own name. Never used as the name:
+  // another node's name is refused (PERMISSION_DENIED).
+  string node = 2;
+}
+
+message MemberCertificates {
+  // The peer certificate, then the cluster CA's certificate (PEM).
+  string peer_chain_pem = 1;
+  // The caller's Raft id, from its member record.
+  uint64 member_id = 2;
 }
 
 message RenewCertificateRequest {

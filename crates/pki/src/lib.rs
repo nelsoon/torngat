@@ -225,12 +225,17 @@ pub fn hex_sha256(b: &[u8]) -> String {
 /// SHA-256 (lowercase hex) of a certificate's SubjectPublicKeyInfo, as recorded in
 /// [`NodeIdentity::spki_sha256`].
 pub fn spki_sha256(cert_der: &[u8]) -> Result<String, PkiError> {
+    Ok(hex_sha256(&spki_der(cert_der)?))
+}
+
+/// A certificate's public key: its DER SubjectPublicKeyInfo, as the certificate encodes it.
+pub fn spki_der(cert_der: &[u8]) -> Result<Vec<u8>, PkiError> {
     let (rest, cert) =
         x509_parser::parse_x509_certificate(cert_der).map_err(|_| PkiError::BadCertificate)?;
     if !rest.is_empty() {
         return Err(PkiError::BadCertificate);
     }
-    Ok(hex(&sha256(cert.tbs_certificate.subject_pki.raw)))
+    Ok(cert.tbs_certificate.subject_pki.raw.to_vec())
 }
 
 /// A certificate's subject name (DER). Ours carry the name they are issued for, which is also their

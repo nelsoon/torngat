@@ -3376,6 +3376,7 @@ dependencies = [
  "torngat-api",
  "torngat-apiserver",
  "torngat-hostupdate",
+ "torngat-members",
  "torngat-pki",
  "torngat-store",
  "torngat-uploads",
@@ -3467,6 +3468,7 @@ dependencies = [
  "torngat-attest",
  "torngat-hostupdate",
  "torngat-keys",
+ "torngat-members",
  "torngat-pki",
  "torngat-proto",
  "torngat-store",
@@ -3536,6 +3538,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "torngat-members"
+version = "2026.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "torngat-api",
+ "torngat-store",
+ "tracing",
+]
+
+[[package]]
 name = "torngat-peer"
 version = "2026.1.0"
 dependencies = [
@@ -3560,6 +3577,7 @@ dependencies = [
  "tonic",
  "tonic-prost",
  "torngat-api",
+ "torngat-members",
  "torngat-pki",
  "torngat-proto",
  "torngat-store",
@@ -3648,6 +3666,7 @@ dependencies = [
  "torngat-attest",
  "torngat-controller",
  "torngat-keys",
+ "torngat-members",
  "torngat-pki",
  "torngat-store",
  "torngat-uploads",

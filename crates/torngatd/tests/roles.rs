@@ -130,3 +130,44 @@ fn init_gives_the_first_node_its_roles() {
     assert!(!o.status.success());
     assert!(!c.exists());
 }
+
+/// `torngatd init` makes the first node the store's first member: Raft id 1, a controller voter,
+/// at the peer address given (`--peer-address`, port 7445 by default), or with none. Its status
+/// shows the address its agent's control connection came from (loopback, on the controller
+/// itself), seen by the controller. An address other members cannot reach is refused before
+/// anything is made.
+#[test]
+fn init_makes_the_first_member_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a");
+    let o = init(&a, &["--peer-address", "192.0.2.10"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let node = run(&a).node();
+    let member = &node["status"]["member"];
+    assert_eq!(member["id"], 1, "{node}");
+    assert_eq!(member["kind"], "controller");
+    assert_eq!(member["state"], "voter");
+    assert_eq!(member["address"], "192.0.2.10:7445", "{member}");
+    assert!(member["since"].is_string());
+    assert_eq!(node["status"]["control_address"], "127.0.0.1");
+
+    // Without one: member 1 has no address (and init says what that means).
+    let b = dir.path().join("b");
+    let o = init(&b, &[]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(
+        String::from_utf8_lossy(&o.stdout).contains("no other controller or standby"),
+        "{}",
+        String::from_utf8_lossy(&o.stdout)
+    );
+    let member = run(&b).node()["status"]["member"].clone();
+    assert_eq!(member["id"], 1);
+    assert!(member.get("address").is_none(), "{member}");
+
+    for bad in ["127.0.0.1", "0.0.0.0:7445", "192.0.2.10:0", "host"] {
+        let c = dir.path().join("c");
+        let o = init(&c, &["--peer-address", bad]);
+        assert!(!o.status.success(), "{bad}");
+        assert!(!c.exists(), "{bad}: nothing is made");
+    }
+}

@@ -1,0 +1,26 @@
+[package]
+name = "torngat-members"
+description = "Member records of the Torngat store's Raft group: the Raft id counter, one record per member, and the rules their writes keep."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tracing = "0.1"
+torngat-api = { path = "../../api" }
+torngat-store = { path = "../store" }
+
+[dev-dependencies]
+tempfile = "3.4"
+tokio = { version = "1.35", features = ["rt-multi-thread", "macros", "time"] }
+torngat-store = { path = "../store", features = ["test-util"] }
+
+[lints]
+workspace = true

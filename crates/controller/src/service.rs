@@ -41,6 +41,8 @@ pub struct ControlService {
     sync: crate::sync_service::SyncCtx,
     /// When each node last asked for a certificate.
     renewals: Arc<RenewalLimit>,
+    /// When each node last asked for its member certificates.
+    member_certs: Arc<RenewalLimit>,
     /// Why each node's host status was last not accepted, to warn once per cause.
     host_faults: Arc<HostFaults>,
     /// What reaches each node, from which its streams' sets are built.
@@ -126,6 +128,10 @@ impl Report {
             inventory: self.inventory,
             certificate: self.certificate,
             held_certificate_expire_time: self.held_certificate_expire_time,
+            // Server-set: what the controller saw of the connection, and the member record.
+            control_address: None,
+            member: None,
+            member_error: None,
             // decides-nothing: begin
             host: None,
         };
@@ -150,6 +156,15 @@ impl RenewalLimit {
         last.insert(node.clone(), now);
         true
     }
+
+    /// Gives back `node`'s attempt taken at `at`: a call that had no answer to give (the store
+    /// did not answer), so that the node can ask again without waiting its minute.
+    pub(crate) fn give_back(&self, node: &Name, at: Instant) {
+        let mut last = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if last.get(node) == Some(&at) {
+            last.remove(node);
+        }
+    }
 }
 
 impl ControlService {
@@ -160,6 +175,7 @@ impl ControlService {
             sync: crate::sync_service::SyncCtx::new(index.clone(), ctl.store.clone()),
             ctl,
             renewals: Arc::default(),
+            member_certs: Arc::default(),
             host_faults: Arc::default(),
             index,
         }
@@ -431,11 +447,15 @@ impl Control for ControlService {
         req: Request<RegisterRequest>,
     ) -> Result<Response<RegisterResponse>, Status> {
         let me = identity::authenticate(&self.ctl.store, &req).await?;
+        // Where the node's control connection comes from (the default of its peer address, if it
+        // becomes a member): the controller's view of the connection, never the node's report.
+        let control_address = req.remote_addr().map(|a| a.ip().to_canonical());
         let req = req.into_inner();
         check_version(&req.api_version)?;
         let (mut reported, sent_host) = serde_json::from_slice::<Report>(&req.node_status_json)
             .map_err(|_| Status::invalid_argument("malformed node status"))?
             .split();
+        reported.control_address = control_address;
         reported
             .validate()
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
@@ -934,6 +954,48 @@ impl Control for ControlService {
         }))
     }
 
+    async fn issue_member_certificates(
+        &self,
+        req: Request<MemberCertificatesRequest>,
+    ) -> Result<Response<MemberCertificates>, Status> {
+        let me = identity::authenticate(&self.ctl.store, &req).await?;
+        // The key is the one this connection authenticated with, never one from the request.
+        let der = client_cert(&req)?;
+        let r = req.into_inner();
+        check_version(&r.api_version)?;
+        if !r.node.is_empty() && r.node != me.as_str() {
+            return Err(Status::permission_denied(
+                "member certificates are issued to the caller's own node only",
+            ));
+        }
+        let ca = self.ctl.ca.as_ref().ok_or_else(|| {
+            Status::unimplemented("this controller does not issue member certificates")
+        })?;
+        // Taken before the records are read, so that calls at once cannot pass it together.
+        let taken = Instant::now();
+        if !self.member_certs.allow(&me, taken) {
+            return Err(Status::resource_exhausted(
+                "member certificates were asked for less than a minute ago",
+            ));
+        }
+        let now = OffsetDateTime::now_utc();
+        let issued = crate::member_certs::issue(&self.ctl.store, ca, &me, &der, now).await;
+        if let Err(e) = &issued {
+            // No answer from the store is neither a certificate nor a refusal.
+            if e.code() == tonic::Code::Unavailable {
+                self.member_certs.give_back(&me, taken);
+            }
+            tracing::warn!(node = %me, error = %e.message(), "member certificates refused");
+        }
+        let (id, issued) = issued?;
+        tracing::info!(node = %me, member = id, not_after = %issued.not_after,
+            "member certificates issued");
+        Ok(Response::new(MemberCertificates {
+            peer_chain_pem: issued.chain_pem,
+            member_id: id,
+        }))
+    }
+
     async fn get_volume_key(
         &self,
         req: Request<VolumeKeyRequest>,
@@ -1385,7 +1447,7 @@ mod tests {
             .skip(1)
             .map(|r| snake(r.split('(').next().unwrap_or_default().trim()))
             .collect();
-        assert_eq!(rpcs.len(), 14, "the Control service's RPCs: {rpcs:?}");
+        assert_eq!(rpcs.len(), 15, "the Control service's RPCs: {rpcs:?}");
 
         let src = without_comments(include_str!("service.rs"));
         let start = src
@@ -1483,6 +1545,22 @@ mod tests {
                 .find(step)
                 .unwrap_or_else(|| panic!("heartbeat_check lacks {step:?}"));
         }
+    }
+
+    /// An attempt given back is free again; only the attempt that was taken is given back.
+    #[test]
+    fn an_attempt_without_an_answer_is_given_back() {
+        let limit = RenewalLimit::default();
+        let n1 = Name::new("n1").unwrap();
+        let t0 = Instant::now();
+        assert!(limit.allow(&n1, t0));
+        // Another attempt's time gives nothing back.
+        limit.give_back(&n1, t0 + Duration::from_secs(1));
+        assert!(!limit.allow(&n1, t0 + Duration::from_secs(2)));
+        limit.give_back(&n1, t0);
+        let t1 = t0 + Duration::from_secs(3);
+        assert!(limit.allow(&n1, t1));
+        assert!(!limit.allow(&n1, t1));
     }
 
     #[test]

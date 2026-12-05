@@ -115,6 +115,12 @@ enum Cmd {
         /// later with `torngat node set-roles`.
         #[arg(long, value_enum, value_delimiter = ',', default_values_t = [NodeRole::Controller, NodeRole::Compute])]
         roles: Vec<NodeRole>,
+        /// Where the cluster's other controllers will reach this one (`ip` or `ip:port`, port
+        /// 7445 by default): recorded with this node's membership of the store. Without it, no
+        /// other controller or standby controller can be added until it is set, once, through
+        /// the API (`torngat node set-roles <node> <roles> --peer-address`).
+        #[arg(long, value_parser = torngat_api::node::parse_peer_address)]
+        peer_address: Option<SocketAddr>,
     },
     /// Enroll this node into an existing cluster.
     Join {
@@ -172,6 +178,11 @@ enum Cmd {
         /// stolen disk gives everything on it away (see `torngat-seal-root`).
         #[arg(long)]
         allow_unsealed_root: bool,
+        /// Where the cluster's other controllers will reach this one (`ip` or `ip:port`, port
+        /// 7445 by default), when it is not the address the backup holds (a machine with another
+        /// address). Without it, the backup's is kept.
+        #[arg(long, value_parser = torngat_api::node::parse_peer_address)]
+        peer_address: Option<SocketAddr>,
     },
     /// Answer instances' DHCP on the datapath's DHCP port (run by the agent, sandboxed).
     DhcpServer {
@@ -432,9 +443,10 @@ async fn open_store(data: &Path, cluster: Cluster) -> Res<torngat_store::Store> 
     private_dir(&dir)?;
     let file = dir.join(torngat_store::cluster::FILE);
     let uid = ClusterUid::read(&dir).map_err(|e| format!("{}: {e}", file.display()))?;
+    // Its Raft id is the first member's, as its member record says.
     let store = torngat_store::Store::open(
         &dir,
-        1,
+        torngat_members::FIRST_ID,
         torngat_store::default_config(),
         torngat_store::nonet::NoNetwork,
     )
@@ -464,13 +476,16 @@ async fn open_store(data: &Path, cluster: Cluster) -> Res<torngat_store::Store> 
                 .map_err(|e| format!("{}: {e}", file.display()))?;
         }
         store
-            .initialize(BTreeMap::from([(1, torngat_store::Node::default())]))
+            .initialize(BTreeMap::from([(
+                torngat_members::FIRST_ID,
+                torngat_store::Node::default(),
+            )]))
             .await?;
     }
     store
         .raft()
         .wait(Some(Duration::from_secs(30)))
-        .current_leader(1, "single node leader")
+        .current_leader(torngat_members::FIRST_ID, "single node leader")
         .await?;
     Ok(store)
 }
@@ -555,6 +570,7 @@ async fn init(
     tpm_device: String,
     tpm_ca: Vec<PathBuf>,
     roles: Vec<NodeRole>,
+    peer_address: Option<SocketAddr>,
 ) -> Res<()> {
     let name = node_name(&name)?;
     fresh_controller(&data)?;
@@ -585,6 +601,20 @@ async fn init(
             )
             .await?;
         torngat_controller::identity::enroll(&store, &name, &my_identity).await?;
+        // This node is the store's first member (Raft id 1, as the store was opened), a
+        // controller voter; the next member takes id 2. Without a peer address it takes no part
+        // in the peer transport, and no other member can be added.
+        torngat_members::init_first(
+            &store,
+            torngat_members::NewMember {
+                node: name.clone(),
+                kind: torngat_api::node::MemberKind::Controller,
+                address: peer_address,
+                spki_sha256: my_identity.spki_sha256.clone(),
+            },
+            time::OffsetDateTime::now_utc(),
+        )
+        .await?;
         // The store's history: every node's `Sync` stream names it.
         torngat_controller::sync_history::ensure_history(&store).await?;
         // Server-side, so that the agent's registration only finds it and keeps its roles.
@@ -627,6 +657,14 @@ async fn init(
     println!("Cluster created; this node is {name}.");
     println!("  CA:          {}", ca.hash());
     println!("  Node key:    {key_cfg}");
+    match peer_address {
+        Some(a) => println!("  Peer address: {a} (member 1 of the store)"),
+        None => println!(
+            "  Peer address: none (member 1 of the store): no other controller or standby \
+             controller can be added until it is set, once: torngat node set-roles {name} <its \
+             roles> --peer-address <ip>"
+        ),
+    }
     println!(
         "  Roles:       {}",
         roles
@@ -1343,9 +1381,10 @@ async fn main_async() -> Res<()> {
             tpm_ca,
             allow_unsealed_root,
             roles,
+            peer_address,
         } => {
             check_root_sealed(allow_unsealed_root)?;
-            init(data, name, tpm, tpm_device, tpm_ca, roles).await
+            init(data, name, tpm, tpm_device, tpm_ca, roles, peer_address).await
         }
         Cmd::NewRecoveryCode { data } => new_recovery_code(data).await,
         Cmd::Restore {
@@ -1353,9 +1392,10 @@ async fn main_async() -> Res<()> {
             backup,
             tpm_device,
             allow_unsealed_root,
+            peer_address,
         } => {
             check_root_sealed(allow_unsealed_root)?;
-            backup::restore(data, backup, tpm_device).await
+            backup::restore(data, backup, tpm_device, peer_address).await
         }
         Cmd::HostImage { cmd } => host_update(cmd).await,
         Cmd::DhcpServer { tap, leases } => Ok(torngat_agent::dhcp::serve(&tap, &leases).await?),

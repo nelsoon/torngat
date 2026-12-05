@@ -71,6 +71,7 @@ pub mod members;
 pub mod network;
 pub mod read;
 mod service;
+pub mod stored;
 pub mod wire;
 
 use std::collections::HashMap;
@@ -80,6 +81,7 @@ use std::time::{Duration, Instant};
 
 pub use auth::{Authority, Bootstrap, Clock, Refusal};
 pub use members::{Kind, Member, Roster, StaticRoster};
+pub use stored::StoredRoster;
 
 /// The peer protocol number of this release: the encoding of openraft 0.10.1's messages in
 /// MessagePack (named fields) inside `peer.proto`'s envelopes. A change of either, an openraft
