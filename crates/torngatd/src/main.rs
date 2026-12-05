@@ -992,6 +992,12 @@ async fn run(
     join_addr: SocketAddr,
     driver: torngat_agent::storage::Builtin,
 ) -> Res<()> {
+    // First of all: a marker of an earlier run of the daemon in this boot says nothing about this
+    // one, and the store, the keys and the listeners below can take a while. The agent clears it
+    // again when it starts.
+    if let Err(e) = torngat_agent::ready::clear(Path::new(torngat_agent::ready::READY_FILE)) {
+        tracing::error!(error = %e, "cannot remove the ready marker");
+    }
     let cfg = node_config(&data)?;
     let ident = data.join("identity");
     // Re-assert permissions in case an older version or an operator loosened/tightened them.
@@ -1129,6 +1135,10 @@ async fn run(
         r = scheduler => Err(format!("scheduler stopped: {r:?}").into()),
         r = renewer => Err(format!("certificate renewal stopped: {r:?}").into()),
         r = agent => Err(format!("agent stopped: {r:?}").into()),
+        // Raft stopped on this replica by a fault (a storage error, a snapshot it refused): the
+        // store answers nothing any more, so the daemon stops as it does for any other component,
+        // with a failure status, and systemd starts it again.
+        e = store.fatal() => Err(format!("store stopped by a fault: {e}").into()),
         () = stop_signal() => {
             tracing::info!("shutting down");
             Ok(())
@@ -1254,6 +1264,7 @@ async fn agent<R: torngat_agent::Runtime, D: torngat_agent::storage::Drivers>(
         Cryptsetup,
         torngat_agent::import::QemuImg::default(),
         network,
+        Some(torngat_agent::ready::READY_FILE.into()),
     )
     .await;
 }

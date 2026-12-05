@@ -1,7 +1,7 @@
 //! The Rust rules that copy a shell rule must give the same answer on the same input, so that
 //! changing one without the other fails here:
 //! - `cmdline::script_rules` and `image/check-cmdline.sh` (both modes);
-//! - `Version::parse` and `valid_version` in `scripts/release/lib.sh`.
+//! - `Version::parse` and `valid_version` in `scripts/release/lib.sh` and in `image/build.sh`.
 //!
 //! Each case runs the script with bash, on a fixed list and on seeded random combinations.
 
@@ -223,6 +223,23 @@ fn valid_version(v: &str) -> bool {
     status.success()
 }
 
+/// `valid_version` from `image/build.sh` on `v`: its one-line definition, loaded as
+/// `scripts/release/lib.sh` loads the release name rule (the script itself needs root).
+fn build_valid_version(v: &str) -> bool {
+    let status = Command::new("bash")
+        .args([
+            "-c",
+            "def=$(grep -E '^valid_version\\(\\) \\{' \"$1\") && [ \"$(wc -l <<<\"$def\")\" = 1 ] && eval \"$def\" && valid_version \"$2\"",
+            "bash",
+        ])
+        .arg(repo("image/build.sh"))
+        .arg(v)
+        .status()
+        .unwrap();
+    assert!(matches!(status.code(), Some(0 | 1)), "{status} on {v:?}");
+    status.success()
+}
+
 #[test]
 fn versions_agree_with_the_release_scripts() {
     let mut cases: Vec<String> = [
@@ -282,7 +299,41 @@ fn versions_agree_with_the_release_scripts() {
     for v in &cases {
         let rust = Version::parse(v).is_some();
         assert_eq!(rust, valid_version(v), "{v:?}");
+        assert_eq!(rust, build_valid_version(v), "build.sh: {v:?}");
         passed += usize::from(rust);
     }
     assert!(passed > 10, "{passed} of {}", cases.len());
+}
+
+/// The os-release the image build writes (`image/mkosi.postinst.chroot`, plus the two lines mkosi
+/// adds) states the layout `check` requires, in the form it accepts: if the build stops writing
+/// `TORNGAT_LAYOUT=1` (or writes it quoted, twice, or with another value), no real image can be
+/// staged and this fails. The heredoc is expanded by bash itself. This covers the build script's
+/// text, not the built image: that the line reaches the signed `.osrel` is checked only by the lab
+/// script `image/test/host-update.sh` (scenario 1).
+#[test]
+fn the_image_build_writes_the_layout_line_check_requires() {
+    let script = std::fs::read_to_string(repo("image/mkosi.postinst.chroot")).unwrap();
+    let start = script.find("cat >/usr/lib/os-release.new <<EOR\n").unwrap();
+    let end = start + script[start..].find("\nEOR\n").unwrap() + "\nEOR\n".len();
+    let heredoc = script[start..end].replace("/usr/lib/os-release.new", "/dev/stdout");
+    let program = format!(
+        "version=2026.9.0 name=test VERSION_ID=13 VERSION='13 (trixie)' VERSION_CODENAME=trixie\n{heredoc}"
+    );
+    let out = Command::new("bash")
+        .args(["-c", &program])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    // What mkosi appends.
+    let mut osrel = out.stdout;
+    osrel.extend_from_slice(b"IMAGE_ID=torngat\nIMAGE_VERSION=2026.9.0\n");
+    assert_eq!(
+        torngat_hostupdate::osrel::layout(&osrel),
+        Ok(torngat_hostupdate::layout::LAYOUT)
+    );
+    assert_eq!(
+        torngat_hostupdate::osrel::image_version(&osrel),
+        Ok("2026.9.0")
+    );
 }

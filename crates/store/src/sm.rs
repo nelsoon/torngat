@@ -72,6 +72,9 @@ pub struct StateMachine {
     snapshot: Keyspace,
     snapshot_lock: Arc<Mutex<()>>,
     events: broadcast::Sender<Signal>,
+    /// Until when `apply` waits before it writes (a stalled disk), for tests.
+    #[cfg(feature = "test-util")]
+    stall: Arc<Mutex<Option<tokio::time::Instant>>>,
     released: Arc<Released>,
 }
 
@@ -97,8 +100,16 @@ impl StateMachine {
             snapshot,
             snapshot_lock: Arc::default(),
             events,
+            #[cfg(feature = "test-util")]
+            stall: Arc::default(),
             released: Arc::default(),
         })
+    }
+
+    /// Makes `apply` wait until `until` before it writes what it applies next. For tests.
+    #[cfg(feature = "test-util")]
+    pub(crate) fn stall_until(&self, until: tokio::time::Instant) {
+        *self.stall.lock().unwrap_or_else(PoisonError::into_inner) = Some(until);
     }
 
     /// A receiver that completes once every clone of this state machine, and every snapshot
@@ -419,6 +430,17 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
         let Some(last_applied) = last_applied else {
             return Ok(());
         };
+        #[cfg(feature = "test-util")]
+        {
+            let until = self
+                .stall
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some(until) = until {
+                tokio::time::sleep_until(until).await;
+            }
+        }
         let mut batch = self.db.batch().durability(Some(PersistMode::SyncAll));
         for (k, v) in &updates {
             match v {

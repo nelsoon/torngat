@@ -660,3 +660,42 @@ fn the_scan_sees_destructuring_and_cuts_only_test_blocks() {
     let text = "a\n#[cfg(test)]\nmod tests {\n fn t() { x.host }\n}\nb.host\n";
     assert_eq!(without_test_modules(text, p), "a\n\nb.host\n");
 }
+
+/// The ready marker (the image's boot check waits for it) is written once the controller has the
+/// node's status, never before, and a start of the agent removes one left behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_ready_marker_is_written_after_a_registration_only() {
+    let e = env(Vec::new(), false).await;
+    let tree = host_tree("2026.1.1");
+    let marker = tree.path().join("run/torngat/ready");
+    let kept = Kept::with_ready_file(tree.path().to_path_buf(), marker.clone());
+
+    // A marker of an earlier run is removed at the start.
+    torngat_agent::ready::mark(&marker).unwrap();
+    kept.clear_ready();
+    assert!(!marker.exists());
+
+    // A session whose `Register` is refused (a certificate of the CA for a node not enrolled)
+    // leaves none.
+    let issued = e.ca.issue_node(&n("ghost")).unwrap();
+    let ghost = AgentConfig {
+        controller_url: format!("https://{}", e.control),
+        controller_name: torngat_pki::CONTROLLER_NAME.into(),
+        ca_pem: e.ca.cert_pem().as_bytes().to_vec(),
+        cert_pem: issued.chain_pem.into_bytes(),
+        key: torngat_agent::NodeKey::File(issued.key_pem.unwrap().into_bytes()),
+        cert_path: None,
+        reconnect: torngat_agent::backoff::Policy::AGENT,
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(30), session(&ghost, &kept))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!marker.exists(), "written for a refused registration");
+
+    // An enrolled node's: written, empty.
+    let cfg = node_cfg(&e, "n1", "active").await;
+    writes_in_one_session(&e, &cfg, &kept).await;
+    assert_eq!(std::fs::metadata(&marker).unwrap().len(), 0);
+    e.store.shutdown().await.unwrap();
+}

@@ -75,6 +75,15 @@ report() { # WANT GOT LABEL
 subject() { openssl x509 -in "$1" -noout -subject -nameopt RFC2253; }
 mode() { [ "$(stat -c %a "$1")" = "$2" ]; }
 
+# The version is refused before any key is looked at (not a release version: the boot image name
+# torngat_<version>.efi could not be read back by the node); one that is valid goes on.
+new; release "$d"
+check fail 'version 2026.1.0-rc1: refused' 'must be a release version' --version 2026.1.0-rc1
+check fail 'version with a leading zero: refused' 'must be a release version' --version 2026.01.0
+check fail 'version v2026.1.0: refused' 'must be a release version' --version v2026.1.0
+check fail 'empty version: refused' 'must be a release version' --version ''
+check pass 'version 2027.12.3: goes on' '' --version 2027.12.3
+
 # Release builds: never create a key, never take a development one.
 new
 check fail 'release, no keys: refused, nothing created' 'never creates'

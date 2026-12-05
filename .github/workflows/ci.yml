@@ -45,6 +45,7 @@ jobs:
       - run: scripts/test-simplify-gate.sh
       - run: scripts/test-image-keys.sh
       - run: scripts/test-release-name.sh
+      - run: scripts/test-boot-check.sh
       - run: scripts/test-release-workflow.sh
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings

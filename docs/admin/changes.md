@@ -137,12 +137,21 @@ The image build now includes `sfdisk` (package `fdisk`); a node installed from a
 Going back to the previous version: the command is gone, a staged version stays in its copy (and is tried at the next
 start), and the record `/var/lib/torngat/host-update.json` is ignored.
 
+## A new host version is kept only once the node reaches its controller
+
+On a node that is set up, a new version of the operating system is now kept (`confirmed`) only after the node's
+`torngatd` has registered with its controller, in addition to what was already required. A node that cannot reach
+its controller within 15 minutes of starting the new version returns to the previous version and shows
+`FAILED <version>`, even if the new version itself is good; stage it again once the controller is reachable. A node
+that is not set up (it has not joined or been initialised) is not affected. Going back to the previous version
+removes this requirement; a version that was kept stays kept.
+
 ## Two copies of the operating system
 
 The system disk holds two copies of the operating system: the one that runs, and room for another
 version next to it. A new version is tried once. If it does not come up healthy without asking for
 anything (the disk unlocked by the TPM, the platform running, and on a node that is set up `torngatd`
-running), or has not finished starting in time (15 minutes to unlock the disk, then 20 minutes for
+running and registered with its controller), or has not finished starting in time (15 minutes to unlock the disk, then 20 minutes for
 the rest), the node restarts into the previous version by itself, without the recovery key prompt.
 A good version can also be sent back this way, when a disk check at boot or a slow start (many
 disks, a slow network) takes longer than that.
@@ -178,7 +187,10 @@ refused, because the TPM would not unlock the node's disk for it.
    the node.
 5. After the restart, check with `torngat node list` (from a machine with the CLI): the node's `OS` is the new version
    and `HOST UPDATE` is `trial <version>`, then `confirmed <version>` once it was kept; `FAILED <version>` means it was
-   tried and not kept, and the node runs the previous version again.
+   tried and not kept, and the node runs the previous version again. A version is kept only once the node has
+   registered with its controller: if the node cannot reach its controller for 15 minutes after it starts the new
+   version, it returns to the previous version and shows `FAILED <version>` (reason `not_marked_good`). Make sure the
+   controller and the node's network are up, and run `stage` again.
 
 `torngatd host-update stage` refuses, and writes nothing, when:
 
@@ -202,8 +214,32 @@ refused, because the TPM would not unlock the node's disk for it.
   expect"): one that is not of the running version, of the version in the other copy or of the one being staged. It
   is named in the message and is not deleted: remove that file from the boot partition (`/efi/EFI/Linux/`), then run
   the command again;
-- the node cannot be written to: a partition of the other copy cannot be found, or the boot partition is read-only.
-  Nothing was changed (the checks run before the first write).
+- the boot partition holds a file ending in `.efi` that is not named `torngat_<version>.efi` (with or without a boot
+  counter such as `+1`), empty or not, in capitals or not: a boot image must have that name, because the command
+  decides from the names. The message names the file and says nothing was changed. If the file is a boot image of
+  this system, rename it to its version's name on the boot partition (`/efi/EFI/Linux/`); if it is not, remove it.
+  Then run the command again. The command's own temporary files (names starting with `.stage-`) are not refused: it
+  removes them itself. A node installed from an image built before this naming rule has its first boot image under another name
+  (`torngat-<kernel version>-<hash>.efi`): install the node again from a current image. Never rename onto a file that exists;
+- the boot partition holds a temporary boot image file (`.stage-torngat_<version>….efi.tmp`) beside a boot image
+  file of the same version (with any boot counter, or none) and the same size: after a power cut the two files can
+  share their data, and removing either could destroy the other. The message says nothing was changed. Repair the
+  boot partition from a rescue system (`fsck.vfat`), then run the command again. If the message still appears after
+  the repair (the repair gives each file its own data and keeps both), remove the temporary file, whose name starts
+  with `.stage-`, and run the command again. `torngatd host-update cancel` refuses for the same reason;
+- the node cannot be written to: a partition of the other copy cannot be found, or the boot partition is read-only;
+- a partition of the other copy is in use (mounted, or open in another program): the message names the partition
+  and says nothing was changed. Close or unmount it, then run the command again;
+- the boot partition is short of space ("the boot partition is short of space"): the message says how many MiB
+  the new boot image needs (its size plus a margin) and how many are free. The old boot image of the other copy,
+  which is removed first, counts as free. Nothing was changed. Space on the boot partition can be lost after a power
+  cut during an update. If a previous `stage` was interrupted, first run `torngatd host-update cancel`: it removes
+  the temporary files that update left on the boot partition. (`stage` counts them as free space too, so they are not
+  the cause of this refusal.) The host image has no tool to repair the boot partition on the node: if that is not
+  enough, check it (`fsck.vfat`) from a rescue system or free space by other means, then run the command again.
+
+These checks run before the first write, so a refusal in this list changes nothing. The one exception is a target that
+changes during the write (second item): that write is abandoned after it started.
 
 It writes to the copy the node did not start from, never to the one that runs. That copy may be empty, hold the previous
 version, or hold a newer version that was staged or failed: **all of these are overwritten**. After an update there is
@@ -212,6 +248,11 @@ goes back to the version that was running, which is never touched. Writing takes
 nothing until it ends, then `Staged <version>`. If it is interrupted (a power cut, `Ctrl-C`, an error), run it again
 with the same files: the node keeps running as before, no boot entry points at a copy that was not completely
 written, and `torngat node list` shows `FAILED <version>` (reason `write_interrupted`) until it is staged again.
+After a power cut at the very end of an update, the boot partition can hold an empty file named like the new version's
+boot entry. The node cannot start it and keeps starting the version it ran; `HOST UPDATE` shows `FAILED <version>`
+(reason `write_interrupted`) and the empty file takes no part in any decision. Run `torngatd host-update stage` again,
+or `torngatd host-update cancel`: both remove the file. The cut can also leave space on the boot partition unusable
+until it is checked.
 
 What `HOST UPDATE` shows through an update (`torngatd host-update status`, run as root on the node, shows the same):
 
@@ -229,9 +270,13 @@ cleans up a `stage` that was cut short, whatever state it left, so that nothing 
 - after an error or Ctrl-C at any point of `stage`, as long as the node has not restarted since;
 - after the node has restarted (a power cut, for example), when the copy had not been completely written and marked
   with its version: it was never started;
-- not when the copy was completely written and the node has restarted since: the new version may have been started
-  (and kept, or failed), `HOST UPDATE` says how it went, and the command refuses and changes nothing. If `stage` was
-  cut just before it added the boot entry, the copy is complete but cannot start: run `stage` again to finish it.
+- after the node has restarted, when the copy is complete and the update was not marked as installed, but the new
+  version has no boot entry that could start (none at all, only an empty file, or only a half-written file left by a
+  power cut while the boot entry was being written): it was interrupted before the new version could be started, so it
+  cannot have been started;
+- not when the new version's boot entry exists and the node has restarted since (or the update was marked as
+  installed): the new version may have been started (and kept, or failed), `HOST UPDATE` says how it went, and the
+  command refuses and changes nothing. Stage it again, or let the running version be.
 
 If the other copy holds a complete older image whose boot entry is gone, `cancel` empties that copy too, because it can
 no longer be started; one that still has its boot entry stays. Cancelling does not change the node's target: clear it
