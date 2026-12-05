@@ -6,6 +6,11 @@
 //! - API certificates: `api.torngat`, server authentication only ([`ServerRole`]).
 //! - Node certificates: exactly `<node>.node.torngat`, client authentication only, issued from a
 //!   CSR whose requested names and extensions are ignored. Only its public key is used.
+//! - [`member`]: the certificates of a Raft member (controller or standby), 30 days each: its peer
+//!   certificate `<node>.peer.torngat` (server and client authentication, for the node's own key),
+//!   its controller certificate `<node>.controller.torngat` and its API certificate `api.torngat`
+//!   (server authentication, keys of their own); and the TLS 1.3 between members, whose dialer pins
+//!   the member's name and recorded key.
 //! - [`token`]: single-use join tokens. The cluster stores a SHA-256 of the secret, never the
 //!   secret. The token text also pins the CA, so a joining node can authenticate the controller
 //!   before it sends the secret. Renewal tokens ([`RenewalToken`]) give a node that is already
@@ -18,6 +23,7 @@
 #![forbid(unsafe_code)]
 
 pub mod ca;
+pub mod member;
 pub mod token;
 
 use serde::{Deserialize, Serialize};
@@ -25,6 +31,7 @@ use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 
 pub use ca::{Ca, Issued, LEAF_LIFETIME, ServerRole, Validity, renew_due};
+pub use member::{MEMBER_LIFETIME, MemberServer, PeerCert};
 pub use token::{CaHash, JoinToken, JoinTokenRecord, RenewalToken, RenewalTokenRecord};
 
 /// DNS name the controller's certificate is issued for.
@@ -51,6 +58,8 @@ pub enum PkiError {
     BadToken,
     #[error("malformed renewal token")]
     BadRenewalToken,
+    #[error("tls: {0}")]
+    Tls(#[from] rustls::Error),
     #[error("randomness unavailable")]
     Random,
     #[error("io: {0}")]
