@@ -5,7 +5,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use tempfile::TempDir;
@@ -866,7 +866,10 @@ async fn a_remove_that_does_not_reach_the_node_is_repaired_by_a_comparison() {
 
 /// Random creates, moves, deletes, disconnects and reconnects of three nodes, instances only (the
 /// other kinds go through the same placement and comparison, and have the tests above); a node
-/// that comes back sometimes also lists an instance it does not hold. After each step every
+/// that comes back sometimes also lists an instance it does not hold. Deletes are also made in
+/// their two steps (marked, the instance staying on its node with its `delete_time`; then its
+/// node's `stopped` at that generation, and the controller's pass), and an instance on a node
+/// leaves the store only at the second. After each step every
 /// connected node holds exactly the instances the store puts on it, and no message was refused
 /// (stale, out of order or malformed: `Peer::next` applies each with `expect`). What a node does
 /// with a volume, an image or a pool it is no longer sent is its storage pass, not this protocol:
@@ -904,6 +907,11 @@ async fn random_history(seed: u64) {
     }
     let mut away: Vec<Option<Synced>> = vec![None, None, None];
     let mut removes = 0;
+    // For the second step of a delete.
+    let ctl = crate::Controller::new(
+        fx.store.clone(),
+        Arc::new(torngat_keys::PlatformKey::generate().unwrap()),
+    );
     for step in 0..30 {
         let name = format!("i{}", next(8));
         match next(10) {
@@ -914,8 +922,43 @@ async fn random_history(seed: u64) {
                 };
                 fx.put(&name, node).await;
             }
-            4..=5 => {
+            4 => {
                 fx.delete(&name).await;
+            }
+            // A delete through its two steps: marked (it stays on its node, which gets it with
+            // its `delete_time`), then, once its node reported it stopped at that generation,
+            // removed by the controller's pass.
+            5 => {
+                if let Some(v) = fx.store.get(&ikey(&name)).await.unwrap() {
+                    let mut o: serde_json::Value = serde_json::from_slice(&v.value).unwrap();
+                    let generation = o["metadata"]["generation"].as_u64().unwrap();
+                    let on_node = !o["status"]["node"].is_null();
+                    if o["metadata"]["delete_time"].is_null() {
+                        o["metadata"]["delete_time"] = serde_json::json!("2026-12-04T00:00:00Z");
+                        o["metadata"]["generation"] = serde_json::json!(generation + 1);
+                    } else {
+                        o["status"]["phase"] = serde_json::json!("stopped");
+                        o["status"]["observed_generation"] = serde_json::json!(generation);
+                    }
+                    let confirmed = !o["metadata"]["delete_time"].is_null()
+                        && o["status"]["phase"] == "stopped"
+                        && o["status"]["observed_generation"] == o["metadata"]["generation"];
+                    fx.store
+                        .put(
+                            ikey(&name),
+                            serde_json::to_vec(&o).unwrap(),
+                            Precondition::Revision(v.revision),
+                        )
+                        .await
+                        .unwrap();
+                    crate::finish_deletes_once(&ctl).await.unwrap();
+                    let gone = fx.store.get(&ikey(&name)).await.unwrap().is_none();
+                    assert_eq!(
+                        gone,
+                        confirmed || !on_node,
+                        "seed {seed} step {step}: {name} goes only once its node stopped it"
+                    );
+                }
             }
             6 => {
                 let k = next(3) as usize;
@@ -1232,9 +1275,10 @@ async fn inventories_at_once_are_bounded() {
     fx.store.shutdown().await.unwrap();
 }
 
-/// Four nodes that do not read their answers hold no plan permit: a fifth is compared at once.
+/// As many nodes as plans at once that do not read their answers hold no plan permit: one more is
+/// compared at once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn four_slow_readers_do_not_block_a_fifth_node() {
+async fn slow_readers_do_not_block_another_node() {
     let fx = Fx::new().await;
     let cx = SyncCtx {
         plan_wait: Duration::from_secs(2),
@@ -1484,26 +1528,21 @@ fn an_answer_s_share_is_its_size_rounded_up() {
     assert_eq!(mib_of(1 << 20), 1);
     assert_eq!(mib_of((1 << 20) + 1), 2);
     assert_eq!(mib_of(usize::MAX), ANSWER_BUDGET_MIB);
-    let put = |json: usize| SyncDown {
-        seq: 1,
-        msg: Some(Msg::Put(torngat_proto::v1::Put {
-            kind: Kind::Instance as i32,
-            id: "a".into(),
-            revision: 1,
-            json: vec![b'x'; json],
-        })),
+    let put = |json: usize| Change::Put {
+        kind: Kind::Instance,
+        id: "a".into(),
+        revision: 1,
+        json: vec![b'x'; json].into(),
     };
-    // 64 bytes counted for each message, and the id.
-    assert_eq!(answer_mib(&[put((1 << 20) - 65)]), 1);
-    assert_eq!(answer_mib(&[put((1 << 20) - 64)]), 2);
+    // 64 bytes counted for each message, and the id; 64 more for the `Compared`.
+    assert_eq!(answer_mib(&[]), 1);
+    assert_eq!(answer_mib(&[put((1 << 20) - 129)]), 1);
+    assert_eq!(answer_mib(&[put((1 << 20) - 128)]), 2);
     // A `Remove` counts its id too: 4,096 of ids of 256 bytes and 64 bytes each are 1.25 MiB.
-    let remove = SyncDown {
-        seq: 1,
-        msg: Some(Msg::Remove(torngat_proto::v1::Remove {
-            kind: Kind::Instance as i32,
-            id: "x".repeat(256),
-            revision: 1,
-        })),
+    let remove = Change::Remove {
+        kind: Kind::Instance,
+        id: "x".repeat(256),
+        revision: 1,
     };
     assert_eq!(answer_mib(&vec![remove.clone(); 4096]), 2);
     assert_eq!(answer_mib(&vec![remove; 3276]), 1);
@@ -1535,6 +1574,138 @@ async fn the_answer_budget_holds_n_and_refuses_n_plus_one() {
     until(|| cx.answers.available_permits() == 1).await;
     let mut p = Peer::open(&cx, "n2", &cert, Synced::new());
     p.compared().await;
+    fx.store.shutdown().await.unwrap();
+}
+
+/// An answer is built as it is sent, not whole: while a node that does not read holds it, the
+/// objects not sent yet are held as the index's own bytes (shared, not copied), and at most what
+/// the transport holds and the one being sent have been built. Once sent, it holds nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_is_built_as_it_is_sent() {
+    let fx = Fx::new().await;
+    let cert = fx.node("n1").await;
+    let many = SEND_QUEUE * 4;
+    for k in 0..many {
+        fx.put(&format!("x{k}"), Some("n1")).await;
+    }
+    let cx = SyncCtx {
+        send_wait: Duration::from_secs(60),
+        ..fx.cx.clone()
+    };
+    let mut p = Peer::open(&cx, "n1", &cert, Synced::new());
+    until(|| p.down.len() == SEND_QUEUE).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let shared = fx.index.shared_outside(&n("n1"));
+    // In the transport: the `Start` and SEND_QUEUE - 1 `Put`s; one more built, waiting for room.
+    assert!(
+        many - shared <= SEND_QUEUE,
+        "{} of {many} built while the node reads nothing",
+        many - shared
+    );
+    assert_eq!(instance_puts(&p.compared().await).len(), many);
+    until(|| fx.index.shared_outside(&n("n1")) == 0).await;
+    fx.store.shutdown().await.unwrap();
+}
+
+/// An object changed while its answer waits for the node is sent as of the comparison's snapshot
+/// (its revision and JSON then), and then updated by the change queued since, as when the answer
+/// was built whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_object_changed_while_its_answer_is_sent_is_sent_as_of_the_snapshot() {
+    let fx = Fx::new().await;
+    let cert = fx.node("n1").await;
+    let names: Vec<String> = (0..SEND_QUEUE * 3).map(|k| format!("x{k}")).collect();
+    let mut before = BTreeMap::new();
+    for name in &names {
+        before.insert(id(name), fx.put(name, Some("n1")).await);
+    }
+    let cx = SyncCtx {
+        send_wait: Duration::from_secs(60),
+        ..fx.cx.clone()
+    };
+    let mut p = Peer::open(&cx, "n1", &cert, Synced::new());
+    until(|| p.down.len() == SEND_QUEUE).await;
+    // Every object changes: a new revision, and other JSON.
+    let mut after = BTreeMap::new();
+    for name in &names {
+        let mut v: serde_json::Value =
+            serde_json::from_slice(&instance(name, Some("n1"), &[])).unwrap();
+        v["spec"]["memory_mib"] = 128.into();
+        let rev = fx
+            .store
+            .put(
+                ikey(name),
+                serde_json::to_vec(&v).unwrap(),
+                Precondition::None,
+            )
+            .await
+            .unwrap();
+        after.insert(id(name), rev);
+    }
+    let memory = |p: &torngat_proto::v1::Put| {
+        serde_json::from_slice::<serde_json::Value>(&p.json).unwrap()["spec"]["memory_mib"]
+            .as_u64()
+            .unwrap()
+    };
+    let mut sent = BTreeMap::new();
+    for m in p.compared().await {
+        if let Msg::Put(put) = m
+            && put.kind == Kind::Instance as i32
+        {
+            assert_eq!(memory(&put), 64, "as of the snapshot");
+            sent.insert(put.id, put.revision);
+        }
+    }
+    assert_eq!(sent, before, "the snapshot's revisions");
+    let mut changed = BTreeMap::new();
+    while changed.len() < names.len() {
+        match p.next().await.unwrap() {
+            Msg::Put(put) => {
+                assert_eq!(memory(&put), 128);
+                changed.insert(put.id, put.revision);
+            }
+            m => panic!("{m:?}"),
+        }
+    }
+    assert_eq!(changed, after, "then each change, queued since");
+    for (i, rev) in &after {
+        assert_eq!(
+            p.synced.state().get(Kind::Instance, i).map(|o| o.revision),
+            Some(*rev)
+        );
+    }
+    fx.store.shutdown().await.unwrap();
+}
+
+/// Plans at once: [`MAX_PLANS`] streams hold a plan while their answers wait for their share; one
+/// more reads its inventory and waits for a plan, sending nothing, and is compared once the
+/// others' plans go back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn plans_at_once_hold_n_and_one_more_waits() {
+    let fx = Fx::new().await;
+    let cx = SyncCtx {
+        answers: Arc::new(Semaphore::new(0)),
+        plan_wait: Duration::from_secs(20),
+        ..fx.cx.clone()
+    };
+    let mut planned = Vec::new();
+    for i in 0..MAX_PLANS {
+        let node = format!("p{i}");
+        let cert = fx.node(&node).await;
+        planned.push(Peer::open(&cx, &node, &cert, Synced::new()));
+    }
+    until(|| cx.plans.available_permits() == 0).await;
+    let cert = fx.node("late").await;
+    let mut late = Peer::open(&cx, "late", &cert, Synced::new());
+    // Its inventory is read (the others gave theirs back once planned); it waits for a plan.
+    until(|| cx.inventories.available_permits() == MAX_INVENTORIES - 1).await;
+    late.quiet(Duration::from_millis(300)).await;
+    assert_eq!(cx.plans.available_permits(), 0);
+    cx.answers.add_permits(ANSWER_BUDGET_MIB as usize);
+    for p in &mut planned {
+        p.compared().await;
+    }
+    late.compared().await;
     fx.store.shutdown().await.unwrap();
 }
 
@@ -1884,6 +2055,12 @@ async fn an_answer_stops_when_its_node_is_revoked() {
 async fn an_answer_stops_when_its_certificate_expires() {
     let fx = Fx::new().await;
     fx.node("n1").await;
+    // The slow setup comes first; the short certificate is issued just before the stream opens,
+    // so its 1 to 2 s do not depend on how long the setup took.
+    let many = SEND_QUEUE * 4;
+    for k in 0..many {
+        fx.put(&format!("x{k}"), Some("n1")).await;
+    }
     // Another key for n1, with a certificate of 2 s (whole seconds, as X.509 holds them).
     let key = torngat_pki::ca::node_key().unwrap();
     let csr = torngat_pki::ca::node_csr(&key).unwrap();
@@ -1900,10 +2077,6 @@ async fn an_answer_stops_when_its_certificate_expires() {
         )
         .await
         .unwrap();
-    let many = SEND_QUEUE * 4;
-    for k in 0..many {
-        fx.put(&format!("x{k}"), Some("n1")).await;
-    }
     assert!(fx.index.sync().await);
     let cx = SyncCtx {
         send_wait: Duration::from_secs(60),
@@ -2163,7 +2336,7 @@ async fn an_instance_placed_during_the_comparison_is_not_removed() {
     assert!(
         plan.messages
             .iter()
-            .any(|m| matches!(m, Msg::Remove(r) if r.id == id("a"))),
+            .any(|m| matches!(m, Change::Remove { id: r, .. } if *r == id("a"))),
         "the snapshot does not want it"
     );
     let answer = fx
@@ -2176,7 +2349,8 @@ async fn an_instance_placed_during_the_comparison_is_not_removed() {
             false,
             opened.compared,
         )
-        .unwrap();
+        .unwrap()
+        .collect::<Vec<_>>();
     assert!(
         !answer
             .iter()
@@ -2261,7 +2435,8 @@ async fn in_a_rebase_an_instance_placed_during_the_comparison_is_removed_then_pu
             opened.declared.rebase,
             opened.compared,
         )
-        .unwrap();
+        .unwrap()
+        .collect::<Vec<_>>();
     assert!(
         answer
             .iter()

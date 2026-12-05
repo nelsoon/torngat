@@ -67,12 +67,14 @@ pub trait Runtime: Send + Sync + 'static {
 
 /// In-memory runtime for tests: the running instances and the disks each started with, the
 /// instances whose state it keeps (every one started, until [`Runtime::forget`] drops it), and how
-/// many times each was started. Instances named `fail-*` fail to start.
+/// many times each was started. Instances named `fail-*` fail to start, and those named
+/// `nostop-*` fail to stop (they run on).
 #[derive(Debug, Clone, Default)]
 pub struct FakeRuntime(
     Arc<Mutex<BTreeMap<Uuid, Vec<Disk>>>>,
     Arc<Mutex<std::collections::BTreeSet<Uuid>>>,
     Arc<Mutex<BTreeMap<Uuid, u32>>>,
+    Arc<Mutex<std::collections::BTreeSet<Uuid>>>,
 );
 
 impl FakeRuntime {
@@ -124,6 +126,12 @@ impl Runtime for FakeRuntime {
                 .or_default() += 1;
         }
         drop(running);
+        if inst.metadata.name.as_str().starts_with("nostop-") {
+            self.3
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(inst.metadata.uid);
+        }
         self.1
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -144,6 +152,14 @@ impl Runtime for FakeRuntime {
     }
 
     async fn stop(&self, uid: Uuid) -> Result<(), String> {
+        if self
+            .3
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&uid)
+        {
+            return Err("simulated stop failure".into());
+        }
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)

@@ -166,6 +166,90 @@ async fn interfaces_get_addresses() {
     .await;
 }
 
+/// An instance being deleted keeps its address until its node reported it stopped at the
+/// generation that carries the delete: another instance waiting for an address does not get it
+/// meanwhile, nor on a `stopped` from before the delete; once the instance is removed, it does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deleting_instance_keeps_its_address_until_its_node_stopped_it() {
+    let e = env(Vec::new(), false).await;
+    let p = Scope::Project {
+        org: n("acme"),
+        project: n("web"),
+    };
+    // One address in all.
+    let public = object(
+        "public",
+        &Scope::Platform,
+        json!({"physnet": "physnet1", "tenants": true,
+               "pool": {"scope": "external", "cidr": "203.0.113.0/24", "gateway": "203.0.113.1",
+                        "first": "203.0.113.10", "last": "203.0.113.10"}}),
+    );
+    put(&e, keys::provider_network(&n("public")).unwrap(), &public).await;
+    let wan = object("wan", &p, json!({"provider": {"network": "public"}}));
+    put(&e, keys::network(&p, &n("wan")).unwrap(), &wan).await;
+    let vm = |name: &str| {
+        object(
+            name,
+            &p,
+            json!({"vcpus": 1, "memory_mib": 64, "power_state": "stopped",
+                   "interfaces": [{"network": "wan"}]}),
+        )
+    };
+    let (ka, kc) = (
+        keys::instance(&p, &n("a")).unwrap(),
+        keys::instance(&p, &n("c")).unwrap(),
+    );
+    let mut a = vm("a");
+    a["status"] = json!({"node": "n1", "phase": "stopped", "observed_generation": 1});
+    put(&e, ka.clone(), &a).await;
+    let ip_of = |key: Key| {
+        let e = &e;
+        async move {
+            read::<Instance>(e, key)
+                .await
+                .and_then(|i| i.status.interfaces.first().and_then(|f| f.ip))
+        }
+    };
+    until("a's address", || async {
+        ip_of(ka.clone()).await == Some(ip("203.0.113.10"))
+    })
+    .await;
+
+    common::mark_deleting(&e.store, &ka).await;
+    put(&e, kc.clone(), &vm("c")).await;
+    until("c told", || async {
+        read::<Instance>(&e, kc.clone())
+            .await
+            .unwrap()
+            .status
+            .message
+            .as_deref()
+            == Some("network wan has no free address")
+    })
+    .await;
+    // Its `stopped` from before the delete (generation 1) finishes nothing.
+    common::reported(&e.store, &ka, "stopped", 1).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(read::<Instance>(&e, ka.clone()).await.is_some());
+    assert_eq!(ip_of(kc.clone()).await, None);
+    let pn: ProviderNetwork = read(&e, keys::provider_network(&n("public")).unwrap())
+        .await
+        .unwrap();
+    let a_uid = read::<Instance>(&e, ka.clone()).await.unwrap().metadata.uid;
+    assert_eq!(pn.status.allocations.get(&ip("203.0.113.10")), Some(&a_uid));
+
+    // Stopped at the delete's generation: a goes, and its address to c.
+    common::reported(&e.store, &ka, "stopped", 2).await;
+    until("a removed", || async {
+        read::<Instance>(&e, ka.clone()).await.is_none()
+    })
+    .await;
+    until("c's address", || async {
+        ip_of(kc.clone()).await == Some(ip("203.0.113.10"))
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn nodes_get_their_networks() {
     let e = env(Vec::new(), false).await;

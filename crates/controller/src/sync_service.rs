@@ -21,29 +21,55 @@
 //!   `RESOURCE_EXHAUSTED`), and at most [`MAX_INVENTORIES`] are held at once, from before their
 //!   first page until their comparison is answered.
 //! - **Plans**: at most [`MAX_PLANS`] comparisons are planned at once; a plan keeps its permit
-//!   until its answer, built in full before it is sent (not lazily), holds its share of
-//!   [`ANSWER_BUDGET_MIB`] (its size, rounded up to a MiB), and gives it back then: a built answer
-//!   is always counted, by a plan permit or by the budget, and a slow node never holds a plan
-//!   permit while it is sent. An answer not sent within [`ANSWER_DEADLINE`] ends the stream with
-//!   "compare again"; one whose stream was replaced (a newer stream of the node) or ended stops
-//!   at its next message; its share goes back however it ends. A stream waits [`PLAN_WAIT`] for
-//!   each turn (an inventory, a plan, an answer's share), then ends `UNAVAILABLE` with a retry
-//!   hint.
-//! - **The bound**, at the limits: inventories, 8 × 141,000 entries × about 300 bytes (an id of
-//!   at most 256 bytes and the entry), 340 MB; plans, 4 × (an answer of at most 256 MiB of JSON,
-//!   copied out of the index, with at most 280,000 messages (a `Put` per object of the seven kinds
-//!   wanted, a `Remove` per object listed) of about 320 bytes each besides the JSON, 90 MB, and a
-//!   snapshot that shares the index's bytes: a map of about 15 MB), about 1.5 GB; answers being
-//!   sent, 1 GiB (1.07 GB), each counted as its JSON, its ids and 64 bytes a message. About 2.9 GB
-//!   in all, plus the `SyncUp` pages
-//!   being decoded, only in streams that hold an inventory permit (at most 8 at once): each at
-//!   most `MAX_SYNC_UP_BYTES` (about 290 KB), about 6 MB of entries, whose vector grows by doubling
-//!   (about 16 MB at its peak, about 10.5 MB at rest).
+//!   until its answer holds its share of [`ANSWER_BUDGET_MIB`] (rounded up to a MiB), and gives
+//!   it back then: an answer is always counted, by a plan permit or by the budget, and a slow node
+//!   never holds a plan permit while it is sent. An answer not sent within [`ANSWER_DEADLINE`]
+//!   ends the stream with "compare again"; one whose stream was replaced (a newer stream of the
+//!   node) or ended stops at its next message; its share goes back however it ends. A stream
+//!   waits [`PLAN_WAIT`] for each turn (an inventory, a plan, an answer's share), then ends
+//!   `UNAVAILABLE` with a retry hint.
+//! - **An answer is built as it is sent**, not whole (`crate::sync_plan::Answer`): it holds a
+//!   list of what to send (kind, id, revision, and for a `Put` the object's JSON as the snapshot
+//!   had it: the index's own bytes, a reference, not a copy), and each protocol message is built,
+//!   its JSON copied into it, when it is about to be sent. So at most the messages the transport
+//!   holds ([`SEND_QUEUE`]) and the one being sent are built at once
+//!   (`an_answer_is_built_as_it_is_sent`), besides what the HTTP/2 layer has already taken
+//!   (bounded by its flow-control window). The node gets each object as of the snapshot, then the
+//!   changes queued since, as before (`an_object_changed_while_its_answer_is_sent_is_sent_as_of_the_snapshot`).
+//!   The extra memory an answer can make the controller hold besides its list is the versions the
+//!   index replaced while the answer still references them: at most one per object it sends, so
+//!   at most its JSON, and only for objects that changed between its snapshot and their message.
+//! - **The bound**, at the limits: about 2.1 GB in all, plus at most 4 × 256 MiB (1.07 GB) of
+//!   old versions pinned by plans that wait for their share (below). Inventories, 8 × 141,000
+//!   entries × about 300 bytes (an id of at most 256 bytes and the entry), 340 MB; plans, 4 ×
+//!   about 170 MB, 0.68 GB: while it is computed, the snapshot (a map of about 15 MB that shares
+//!   the index's bytes, dropped right after `plan`) and the inventory's index (141,000 ids of at
+//!   most 256 bytes, about 50 MB, made and dropped within `plan`; the inventory itself is held,
+//!   and counted with the inventories, until `NodeIndex::answer`); then its list of at most
+//!   280,000 entries (a `Put` per object of the seven kinds wanted, a `Remove` per object
+//!   listed), each of at most 64 bytes and an id of at most 256 bytes, 90 MB, with the vector's
+//!   spare room (it grows by doubling), up to 16 MB more: about 105 MB. Answers being sent,
+//!   1 GiB (1.07 GB), each counted as its JSON, its ids and 64 bytes an entry and its
+//!   `Compared`, so that the versions it keeps alive and the messages it has built are in its
+//!   share. Plus the `SyncUp` pages being decoded, only in streams that hold an inventory permit
+//!   (at most 8 at once): each at most `MAX_SYNC_UP_BYTES` (about 290 KB), about 6 MB of
+//!   entries, whose vector grows by doubling (about 16 MB at its peak, about 10.5 MB at rest).
+//!   The pinned old versions: a plan that waits for its share (up to [`PLAN_WAIT`]; the budget
+//!   counts them from then on) keeps at most one version per object it sends, so at most its
+//!   JSON (256 MiB), and all of them together at most the JSON of the objects the index replaced
+//!   within those 30 s: at R bytes a second of objects replaced, R × 30 s (10 MB/s: 300 MB);
+//!   4 × 256 MiB only if every object of 4 maximal plans is replaced within their wait. Before
+//!   answers were built as they are sent, a plan copied its JSON out of the index: 4 plans of
+//!   about 420 MB each (370 MB, as these docs counted it then, without the inventory's index),
+//!   about 3.1 GB in all.
 //! - **For each open stream**, in addition to that bound, the index keeps what it sent the node
 //!   (the digest's map: an id and a revision per object the node is to hold) and the changes queued
-//!   for it, from its opening on, while its answer is sent too: at most 20,000 and 64 MiB, for as
-//!   long as its node keeps reading (a message not taken within 5 s ends the stream). This budget
-//!   is revisited with a lazy answer, in a later change.
+//!   for it, from its opening on, while its answer is sent too: at most 20,000 and 64 MiB (counted
+//!   as their ids, 64 bytes each and their JSON, which they share with the index: at most that),
+//!   for as long as its node keeps reading (a message not taken within 5 s ends the stream); and
+//!   the messages built and not yet taken by its transport, at most [`SEND_QUEUE`] and the one
+//!   being sent, each of at most `MAX_OBJECT_BYTES` (1 MiB) of JSON: about 17 MiB, besides what
+//!   the HTTP/2 layer has already taken (bounded by its flow-control window).
 //!
 //! A stream ends with `ABORTED` and "compare again" when the controller wants a new comparison:
 //! its queue overflowed, a change was not taken in time, the digests differ or the node stalled
@@ -68,7 +94,7 @@ use torngat_proto::v1::{Held, SyncDown, SyncUp};
 
 use crate::identity;
 use crate::node_index::{Counters, NodeIndex, NotOpened, Take, View, compare_again, log_faults};
-use crate::sync_plan::{MAX_UNKNOWN_ENTRIES, plan};
+use crate::sync_plan::{Change, MAX_UNKNOWN_ENTRIES, plan};
 
 /// Most `Held` entries in one page of an inventory.
 pub use torngat_proto::sync::INVENTORY_PAGE;
@@ -92,10 +118,12 @@ pub const MAX_INVENTORIES: usize = 8;
 /// Longest wait for a page of an inventory (the first counted from the stream's turn).
 pub const PAGE_IDLE: Duration = Duration::from_secs(10);
 
-/// Most comparisons planned at once.
+/// Most comparisons planned at once (each about 170 MB at the limits while it is computed, then
+/// about 105 MB until its answer holds its share: see the module docs). `plan` runs on the
+/// runtime's worker threads: more at once could take every worker of a small controller.
 pub const MAX_PLANS: usize = 4;
 
-/// MiB of answers built and not sent yet, in all.
+/// MiB of answers being sent, in all (each counted as `answer_mib` says).
 pub const ANSWER_BUDGET_MIB: u32 = 1024;
 
 /// How long a stream waits for its turn (to hold an inventory, to be planned, for its answer's
@@ -456,18 +484,13 @@ impl Drop for Reading {
     }
 }
 
-/// An answer's share of [`ANSWER_BUDGET_MIB`]: its size in MiB, rounded up, at least one.
-fn answer_mib(answer: &[SyncDown]) -> u32 {
-    mib_of(
-        answer
-            .iter()
-            .map(|m| match &m.msg {
-                Some(torngat_proto::v1::sync_down::Msg::Put(p)) => p.json.len() + p.id.len() + 64,
-                Some(torngat_proto::v1::sync_down::Msg::Remove(r)) => r.id.len() + 64,
-                _ => 64,
-            })
-            .sum(),
-    )
+/// An answer's share of [`ANSWER_BUDGET_MIB`] in MiB, rounded up, at least one: 64 bytes for its
+/// `Compared`, and for each other message 64 bytes, its id and its JSON (`Change::size`). The JSON
+/// is shared with the index until the message is built; it is counted as the most the answer can
+/// keep alive (versions the index replaced meanwhile) or copy (messages built and not yet taken
+/// by the transport).
+fn answer_mib(answer: &[Change]) -> u32 {
+    mib_of(64 + answer.iter().map(Change::size).sum::<usize>())
 }
 
 /// `bytes` in MiB, rounded up, between one and [`ANSWER_BUDGET_MIB`].
@@ -621,7 +644,7 @@ pub(crate) async fn run<S>(
     let removes = p
         .messages
         .iter()
-        .filter(|m| matches!(m, torngat_proto::v1::sync_down::Msg::Remove(_)))
+        .filter(|m| matches!(m, Change::Remove { .. }))
         .count();
     let puts = p.messages.len() - removes;
     let Some(answer) = cx.index.answer(
@@ -638,9 +661,10 @@ pub(crate) async fn run<S>(
     drop(inventory);
     drop(held_inventory);
     drop(_reading);
-    // The answer is built: it holds its share of memory until it is sent, and the plan's permit
-    // goes back only once it does (until then the permit counts it).
-    let share = answer_mib(&answer);
+    // The answer is made (its messages are built as they are sent): it holds its share of memory
+    // until it is sent, and the plan's permit goes back only once it does (until then the permit
+    // counts it).
+    let share = answer_mib(answer.bodies());
     let Ok(Ok(sending)) =
         tokio::time::timeout(cx.plan_wait, cx.answers.clone().acquire_many_owned(share)).await
     else {

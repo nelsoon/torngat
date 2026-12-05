@@ -267,7 +267,14 @@ async fn cli_against_the_api() {
         "{}",
         o.stdout
     );
-    e.ok(&run(&["instance", "delete", "vm"])).await;
+    // No node: removed at once, and the answer says so.
+    let o = e.ok(&run(&["instance", "delete", "vm"])).await;
+    assert!(
+        o.stdout
+            .starts_with("instance vm removed at once (operation "),
+        "{}",
+        o.stdout
+    );
 
     // `compute` is not taken away while an instance is on the node.
     e.ok(&run(&[
@@ -306,7 +313,27 @@ async fn cli_against_the_api() {
         o.stderr
     );
     e.ok(&["node", "set-roles", "n1", "compute,storage"]).await;
-    e.ok(&run(&["instance", "delete", "onnode"])).await;
+    // On a node: it stays, `deleting`, until its node has stopped it.
+    let o = e.ok(&run(&["instance", "delete", "onnode"])).await;
+    assert!(
+        o.stdout
+            .starts_with("instance onnode is being deleted (operation "),
+        "{}",
+        o.stdout
+    );
+    assert!(o.stdout.contains("/v1/operations/"), "{}", o.stdout);
+    let o = e.ok(&run(&["instance", "get", "onnode"])).await;
+    assert_eq!(o.json()["status"]["phase"], "deleting");
+    let o = e.ok(&run(&["instance", "list"])).await;
+    assert!(
+        o.stdout.contains("onnode") && o.stdout.contains("deleting"),
+        "{}",
+        o.stdout
+    );
+    let o = e
+        .ok(&run(&["instance", "delete", "onnode", "-o", "json"]))
+        .await;
+    assert_eq!(o.json()["done"], false, "{}", o.stdout);
 
     // Raw calls.
     let o = e.ok(&["api", "GET", "/v1/platform/nodes"]).await;

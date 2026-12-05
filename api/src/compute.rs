@@ -257,6 +257,9 @@ pub enum InstancePhase {
     Stopping,
     Stopped,
     Failed,
+    /// Shown by the API for an instance with `metadata.delete_time`: its node is to stop it, then
+    /// the platform removes it. Never stored: the stored phase stays what the node last reported.
+    Deleting,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -283,7 +286,8 @@ pub struct InstanceStatus {
     /// What its interfaces got, in the order of `spec.interfaces`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub interfaces: Vec<crate::network::InterfaceStatus>,
-    /// Operation to complete when the instance first reaches its desired power state.
+    /// Operation to complete when the instance first reaches its desired power state; while it is
+    /// being deleted (`metadata.delete_time`), the delete's, completed when it is removed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_operation: Option<uuid::Uuid>,
 }

@@ -597,6 +597,17 @@ impl Control for ControlService {
 
         for _ in 0..CAS_RETRIES {
             let (stored, revision) = assigned_instance(&self.ctl.store, &key, &me, uid).await?;
+            // A generation the instance never had says nothing of the delete's: capped, it would
+            // pass for a confirmation (`crate::deletes`). Refused for that instance only, which the
+            // agent logs and reports again at its next pass (an honest node reports what it was
+            // sent, which a restore can have made higher: it is sent the lower one again).
+            if stored.metadata.delete_time.is_some()
+                && r.observed_generation > stored.metadata.generation
+            {
+                return Err(Status::invalid_argument(
+                    "observed_generation is above the instance's generation",
+                ));
+            }
             let mut inst = stored.clone();
             inst.status.phase = phase;
             inst.status.runtime = runtime;
