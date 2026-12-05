@@ -271,14 +271,20 @@ that they still show `running`.
   update until its file is removed ([troubleshooting](troubleshooting.md)).
 
 It also stops, changing nothing, when another `torngat-install-extension` is running on the node, and when it could not
-read the new file's version for another reason (the message says so: this is not a judgement on the file).
+do the check for another reason (the message says so: this is not a judgement on the file).
 
 "The platform the node runs" is the one that is running, not merely the file in place. When none runs but a platform
-file is in place (one that was refused when the node last started), that file's version is the one compared with; if
-that file cannot be checked or read, the command warns that nothing is compared and installs any version signed for the
-node, older ones included. When no platform file is in place at all, there is nothing to compare with. If the new file
-passes these checks but does not start (it was made for another version of the operating system), the previous one is
-put back (or none, if there was none). Do not
+file is in place (one that was refused when the node last started), that file's version is the one compared with. If
+that file has no version that can be read, every install is refused until it is removed, as for a running one. If that
+file is not an extension signed for this image (it could never start), the command warns that nothing is compared and
+installs any version signed for the node, older ones included. When no platform file is in place at all, there is
+nothing to compare with. If the new file passes these checks but does not start (it was made for another version of the
+operating system), the previous one is put back (or the new one removed, if there was none); if even that fails, the
+command says which file is where and the command to finish by hand.
+
+If an install is cut short (a crash, a power cut) after the new file was put in place, the next run of the command
+first sorts it out: if the new file is the platform that runs, it only removes the copy of the previous one it left;
+otherwise it puts the previous one back and starts it again, so that the node runs what it ran before. Then it goes on. Do not
 copy files into `/var/lib/extensions` yourself: a file that does not pass the checks there leaves the node without its
 platform after its next start.
 

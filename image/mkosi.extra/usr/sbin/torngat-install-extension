@@ -5,9 +5,10 @@
 # older than the merged one (with none merged, than the installed file) is refused, before anything
 # changes (the version read from the image once its signature is checked: check-extensions --update).
 # One run at a time: a second one, while another holds the lock, is refused. If the new image does
-# not merge (wrong OS version, damaged), the previous one is put back: systemd-sysext refuses the whole refresh when
-# any image fails, so a bad file left in /var/lib/extensions would leave the host without the
-# platform, even after a reboot.
+# not merge (wrong OS version, damaged), the previous one is put back: systemd-sysext refuses the
+# whole refresh when any image fails, so a bad file left in /var/lib/extensions would leave the host
+# without the platform, even after a reboot. A run that was cut short (a crash, a power cut) after
+# the new file was put in place leaves the previous one as $prev: the next run sorts that out first.
 set -eu
 [ $# -eq 1 ] || { echo "usage: torngat-install-extension FILE" >&2; exit 2; }
 dir=/var/lib/extensions
@@ -23,17 +24,43 @@ refresh() {
   systemctl reset-failed systemd-sysext.service 2>/dev/null || true
   systemctl restart systemd-sysext.service
 }
-# Whether the platform merged is the version just installed: systemd-sysext skips, without failing,
-# an extension built for another OS version (ID, VERSION_ID), which would leave nothing merged.
-merged_is() { # VERSION
-  [ "$(sed -n 's/^SYSEXT_VERSION_ID=//p' /usr/lib/extension-release.d/extension-release.torngat-platform 2>/dev/null)" = "$1" ]
+# The merged platform's version (nothing when none is merged). systemd-sysext skips, without failing,
+# an extension built for another OS version (ID, VERSION_ID), which would leave nothing merged: the
+# install compares this with the version it put in place.
+merged_version() { sed -n 's/^SYSEXT_VERSION_ID=//p' /usr/lib/extension-release.d/extension-release.torngat-platform 2>/dev/null || true; }
+# Putting the previous file back failed: say what is where, keep what is left, stop.
+merge_cmd="systemctl reset-failed systemd-sysext; systemctl restart systemd-sysext"
+stuck() { # WHAT WHERE-THINGS-ARE TO-FINISH-BY-HAND
+  echo "torngat-install-extension: $1 failed: $2. The node may run without its platform extension. To finish by hand: $3" >&2
+  exit 1
 }
+back_by_hand="mv -f $prev $cur && $merge_cmd"
 
 # One run at a time, for the whole run (the lock goes with the process): two would share the
 # incoming file, and one could install what the other checked, or read a floor the other changes.
 mkdir -p "$dir"
 exec 9>>"$lock"
-flock -n 9 || die "another torngat-install-extension is running: nothing was changed; run it again once that one has ended"
+rc=0
+flock -n 9 || rc=$?
+[ $rc -ne 1 ] || die "another torngat-install-extension is running: nothing was changed; run it again once that one has ended"
+[ $rc -eq 0 ] || die "cannot lock $lock (flock exit $rc): nothing was changed"
+
+# A run cut short after the new file was put in place left the previous one as $prev. If the file in
+# place is the one merged now, that run had finished but for the clean-up: $prev goes. Otherwise
+# $prev is what ran before that run: it is put back and merged again, so that the node runs what it
+# ran before.
+if [ -e "$prev" ]; then
+  running=$(merged_version)
+  if [ -n "$running" ] && [ -e "$cur" ] &&
+    [ "$(/usr/lib/torngat/check-extensions --version "$cur" 2>/dev/null || true)" = "$running" ]; then
+    echo "torngat-install-extension: $prev was left by an install cut short after it had finished ($cur, version $running, is merged): removed" >&2
+    rm -f "$prev"
+  else
+    echo "torngat-install-extension: $prev was left by an install cut short: putting it back as $cur (what ran before that install) and merging it again" >&2
+    mv -f "$prev" "$cur" || stuck "putting $prev back" "$cur is the file of the install cut short, $prev the previous one" "$back_by_hand"
+    refresh || stuck "merging $cur again" "$cur is the previous extension, put back" "$merge_cmd; journalctl -u systemd-sysext says why it does not merge"
+  fi
+fi
 
 # Before copying: a regular file (cp would read a pipe or a device without end) of at most 1 GiB (the
 # extension is a few tens of MiB).
@@ -59,18 +86,22 @@ rc=0
 version=$(/usr/lib/torngat/check-extensions --update "$tmp") || rc=$?
 if [ $rc -ne 0 ]; then
   rm -f "$tmp"
-  [ $rc -ne 3 ] || die "$1 is not installed: its version is refused (above); the installed extension stays"
-  [ $rc -ne 4 ] || die "$1 is not installed: its version could not be read (above); nothing was changed"
+  [ $rc -ne 3 ] || die "$1 is not installed: its version is refused (above); nothing was changed"
+  [ $rc -ne 4 ] || die "$1 is not installed: the check could not be done (above); nothing was changed"
   die "$1 is not an extension signed for this image"
 fi
-rm -f "$prev"
-[ -e "$cur" ] && ln "$cur" "$prev"
+[ ! -e "$cur" ] || ln "$cur" "$prev"
 mv -f "$tmp" "$cur"
 status=0
-if ! refresh || ! merged_is "$version"; then
-  echo "torngat-install-extension: $1 does not merge; restoring the previous extension" >&2
-  if [ -e "$prev" ]; then mv -f "$prev" "$cur"; else rm -f "$cur"; fi
-  refresh || true
+if ! refresh || [ "$(merged_version)" != "$version" ]; then
+  if [ -e "$prev" ]; then
+    echo "torngat-install-extension: $1 does not merge; putting the previous extension back" >&2
+    mv -f "$prev" "$cur" || stuck "putting the previous extension back" "$cur is $1, which does not merge, and $prev the previous one" "$back_by_hand"
+  else
+    echo "torngat-install-extension: $1 does not merge; removing it (there was no previous extension)" >&2
+    rm -f "$cur" || stuck "removing $1" "$cur is $1, which does not merge (there was no previous extension)" "rm -f $cur && $merge_cmd"
+  fi
+  refresh || stuck "merging again after the rollback" "$cur is the previous extension, or absent if there was none" "$merge_cmd; journalctl -u systemd-sysext says why it does not merge"
   status=1
 fi
 rm -f "$prev"
