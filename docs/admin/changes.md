@@ -29,14 +29,12 @@ node; without them no update can be made.
 ## Controller and nodes are updated together: the sync protocol (breaking)
 
 The controller and the nodes now talk another protocol. Before, the controller sent each node its whole wanted
-state at every change, and a node stopped whatever that state no longer held. Now a node tells the controller what
-it holds, gets only the differences, then one message per change; and **while `torngatd` runs on a node, nothing
-is stopped or removed there unless the controller tells it so explicitly**, from a record it keeps of each deletion
-and move it sees. It sees none while no controller is the confirmed leader (between the loss of a leader and its
-successor's first start), and it cannot keep one in a few cases its log names (`objects left a node without a removal
-record`); what such a deletion or move leaves on a node stays there, shown as unclaimed in the controller's log, until
-the node is next compared (below): an instance is then removed from it, anything else stays. When `torngatd`
-restarts on a node, it still stops what the controller does not list for it (see below).
+state at every change. Now a node tells the controller what it holds, gets only the differences, then one message
+per change. What a node does stays the same: once it has compared with the controller, it holds exactly what the
+controller wants there. An instance the controller does not want on a node (deleted, moved, or unknown to a
+controller restored from an older backup) is stopped and removed there, with its console log and UEFI variables; its
+disks stay. Volumes, pools and images the controller does not list are left on the node as they are: a volume is
+deleted only while the controller lists it as being deleted.
 
 **Update the controller and every node together.** A node of the previous version cannot follow the new
 controller, and a node of this version cannot follow a controller of the previous version: until both run this
@@ -49,36 +47,20 @@ What you see:
 - In the controller's log, for each node that connects: `a node compared`, with how many objects it was sent
   (`puts`) and told to remove (`removes`). A node that was away a minute is sent what changed in that minute; after
   a controller restart, a node whose state did not change is sent nothing.
+- In the node's log, for each instance it removes: `the controller does not want this instance here: it is stopped
+  and removed, its disks stay`.
 - `... it compares again` (a warning): the controller and a node found that they disagree, or the node fell behind;
   the node starts over at once. Once in a while is harmless; if it repeats for one node, look for an error line about
   that node just before it.
-- `unclaimed: the node holds objects the controller has no record of; it keeps them` (a warning, with the node,
-  how many of each kind, and a few of their ids): typically after a [restore](backup.md#restore) to a backup older
-  than the objects, or a deletion whose record could not be written (an error line says so:
-  `objects left a node without a removal record`). What happens to them:
-  - After a restore, the node's first comparison with the restored controller stops every unclaimed instance on it
-    and closes its volumes. Nothing is deleted: the instance's disks and its state (console log, UEFI variables)
-    stay on the node.
-  - At any other comparison, an unclaimed instance is removed: the controller says so
-    (`instances unknown to the controller on a node: removal records queued, the node will stop and remove them`,
-    with a count), and the node stops it and drops it. Its volumes stay on the node.
-  - Volumes, pools and images stay as they are, and the controller names them again at each comparison.
-
-  The API does not show them yet.
 - A node is compared each time it connects (when `torngatd` starts there, after the controller restarts or changes
   leader, after a network cut: it tries again after 1 s, then up to every 20 s), and each time the controller asks it
-  to start over (`... it compares again`). A deletion whose record could not be written does not make the controller
-  ask: while the node stays connected, a deleted instance whose record is missing keeps running, and its address
-  can be given to another instance meanwhile.
-- `objects left a node without a removal record` (an error, with the node, the kind, a count and why), and
-  `instances a comparison found unknown on a node got no removal record` (the same, for the removals above): see
-  [troubleshooting](troubleshooting.md).
-- After a restore, each node is sent everything it should hold once (the restored store starts a new history).
+  to start over (`... it compares again`). A change that does not reach a connected node makes the controller ask
+  within a few heartbeats (they come every 2 s), or up to 10 minutes for a node that keeps disagreeing.
+- After a [restore](backup.md#restore), each node is sent everything it should hold once (the restored store starts a
+  new history), and the instances made since the backup are removed from it then.
 
-Not changed yet: when `torngatd` itself restarts on a node, it starts from nothing, is sent everything it should
-hold, and stops the instances it runs that the controller does not want there, as before (unclaimed ones
-included), removing their console logs and UEFI variables; their disks stay. After such a restart the node no
-longer knows it holds them.
+Not changed yet: when `torngatd` itself restarts on a node, it starts from nothing and is sent everything it should
+hold. The disks it no longer uses are not shown in the API yet: the pool's message counts them.
 
 ## A node that joins has no role (breaking)
 

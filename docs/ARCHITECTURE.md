@@ -60,47 +60,39 @@ Improvement Proposals ([AIP](https://google.aip.dev)). Mutations that take time 
   object, each kind on its own (instances, pools, volumes, volume types, images, the image
   settings, the node's networks), each object at the store revision it was last changed at. The
   node opens it with its inventory (kind, id and revision of what it holds, no content); the
-  controller compares it with what it wants there and sends only the differences (`Put`,
-  `Remove`, `Unknown` for what it has no record of, which the node keeps as unclaimed), then
-  `Compared`, then each change as it happens, numbered. So a node that holds nothing gets
-  everything, one that comes back gets what changed meanwhile, and after a controller restart a
-  node whose state did not change gets nothing. Nothing leaves a node by its absence: only a
-  `Remove`, sent from a removal record stored when the object left the node (deleted, or moved to
-  another node), at the record's own revision; the record goes once the node no longer holds the
-  object (`sync_plan::may_prune`: the node's cursor, carried by its heartbeats, has passed it,
-  and the node reported that removal done, on its handler's own evidence, or did not list the
-  object). Records are keyed by the uid of the node's record, so a node enrolled again under the
-  same name has none of the old one's. A departure whose record cannot be written (the node's
-  records at their bound, the writer behind or not serving) leaves the object on the node,
-  unclaimed: within one run of the agent nothing leaves a node without a `Remove`; an agent that
-  restarts still stops what the controller does not list for it. At a comparison of the same
-  history, an instance the node lists that is neither wanted there nor recorded is lost, and gets
-  a removal record (origin `comparison`), so the node removes it; other kinds stay unclaimed. A
-  departure without a record does not change either digest, so it waits for the node's next
-  comparison (a reconnect, or any "compare again"). A second class of departures is never seen by an index at all
-  (a delete or move committed between a leader's loss and its successor's first build): it has
-  no record, no error line and no count, and shows only as unclaimed at the node's next
-  comparison. A store restored from
-  a backup starts a new history (`Start.history`): nodes then take its lower revisions, and every
-  wanted object they list is sent again; at the end of that comparison (a rebase) the agent stops
-  the instances it holds unclaimed and closes their volumes, deleting nothing, and keeps them
-  stopped while they stay unclaimed. Heartbeats carry the stream's number, its last message,
-  the node's cursor and a digest of what it holds; a digest that differs, a node that stalled, a
-  queue that ran over or an answer not taken in time end the stream with `ABORTED` and "compare
+  controller compares it with what it wants there and sends only the differences (`Put` for what
+  is new or changed, `Remove` for what it does not want on that node), then `Compared`, then each
+  change as it happens, numbered: a `Put`, or a `Remove` when an object leaves the node (deleted,
+  moved, no longer in a phase the node looks after), derived from the change with nothing stored.
+  This is a level-triggered reconcile: once a comparison is complete, the node holds exactly what
+  the controller wants there, whatever happened before (a first connection, an agent restart, a
+  restore). So a node that holds nothing gets everything, one that comes back gets what changed
+  meanwhile, and after a controller restart a node whose state did not change gets nothing. A
+  `Remove` drops the object on the node, and its handler does what it does with an object it is
+  not sent: an instance is stopped and its runtime state removed, its disks kept; a volume, pool
+  or image is left on the node as it is (storage deletes a volume only while the controller lists
+  it as deleting). The handlers act only on a complete comparison (an answer cut short gives
+  them nothing) and on later changes, and the controller sends only while it is the confirmed
+  leader. A store restored from a backup starts a new history (`Start.history`): each node's
+  next comparison is a rebase, in which it takes the restored store's lower revisions; what the
+  backup does not have is removed then. Heartbeats carry the stream's number, its last message
+  and a digest of what the node holds; a digest that differs, a node that stalled, a queue that
+  ran over, a change or an answer not taken in time end the stream with `ABORTED` and "compare
   again" (or, when the transport has no room left for that status, just end it, which the node
-  takes the same way), and the node opens a new one at once. The pure decisions are in
+  takes the same way), and the node opens a new one at once: a change that did not reach the
+  node is repaired by that comparison, within a bound stated in
+  `crates/controller/src/node_index/sync.rs`. The pure decisions are in
   `crates/controller/src/sync_plan.rs` (controller) and `crates/agent/src/sync.rs` (node), the
   wiring in `crates/controller/src/sync_service.rs` and `crates/controller/src/node_index/sync.rs`.
-  The agent's handlers still act on lists built from what it holds (`crates/agent/src/synced.rs`),
-  run once a comparison ends and after each later change.
+  The agent's handlers act on lists built from what it holds (`crates/agent/src/synced.rs`).
 - The controller serves these streams from a per-node index kept in memory: one watch on its
   store, read in full at start and again whenever the watch lagged or a snapshot was installed.
   A change recomputes only the nodes it touches, and queues on each open stream what changed for
-  that node. The index answers only while its controller is confirmed as the Raft leader, and
-  removal records are written and deleted only then. Heartbeats are answered from the same index
-  (no key read; one leadership confirmation serves the heartbeats queued together), and reports
-  that change nothing (`Register`, `ReportInstance`) write nothing, so a reconnecting agent costs
-  no Raft writes.
+  that node; a rebuild compares what was placed on each node with the new read and queues the
+  differences. The index answers only while its controller is confirmed as the Raft leader.
+  Heartbeats are answered from the same index (no key read; one leadership confirmation serves
+  the heartbeats queued together), and reports that change nothing (`Register`,
+  `ReportInstance`) write nothing, so a reconnecting agent costs no Raft writes.
 - Storage, network and device drivers talk to the agent over versioned gRPC contracts, so drivers
   can live outside this repository.
 

@@ -30,9 +30,8 @@ open-file limit (`ulimit -n 65536`) on both sides: each fake node holds one conn
    and nothing is placed on them), as `torngat_agent::session` does: connect (TLS sessions resumed
    across reconnects), `Register` with an inventory of `--memory-mib` (640 GiB by default: ten
    instances of 64 GiB fit, and none fit a real controller node), a heartbeat every 2 s (with its
-   stream's number, cursor and digest), the `Sync` stream (with the inventory of what it holds,
-   kept across its sessions as the agent keeps it; removals are taken as done at once and
-   reported) and the `Requests` stream, `ReportInstance` once per instance, generation and
+   stream's number and digest), the `Sync` stream (with the inventory of what it holds, kept
+   across its sessions as the agent keeps it) and the `Requests` stream, `ReportInstance` once per instance, generation and
    session, and the agent's backoff between sessions (200 ms doubling to 10 s, no jitter, reset
    after a session of 30 s). Nodes start evenly over `--ramp-secs`.
 3. `torngat-loadtest api --api HOST:8443 --ca-file ca.pem --token-file admin-token --project
