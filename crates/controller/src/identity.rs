@@ -480,6 +480,33 @@ mod tests {
         assert!(check_valid(b"junk", t(1_500)).is_err());
     }
 
+    /// A member's peer certificate has client authentication, so it passes the control port's TLS
+    /// client verifier: it is refused here, by its name, before any record is read. (A member's
+    /// controller and API certificates have server authentication only and are refused in the
+    /// handshake: `torngat_pki::member` tests.)
+    #[test]
+    fn a_peer_certificate_names_no_node() {
+        let ca = torngat_pki::Ca::generate().unwrap();
+        let key = torngat_pki::ca::node_key().unwrap();
+        let n1 = Name::new("n1").unwrap();
+        let peer = ca
+            .sign_peer(
+                &n1,
+                &rcgen::PublicKeyData::subject_public_key_info(&key),
+                OffsetDateTime::now_utc(),
+            )
+            .unwrap();
+        assert_eq!(
+            node_name(&peer.cert_der),
+            Err(IdentityError::NotOneNodeName)
+        );
+        // The node certificate for the same key and name is the node's.
+        let node = ca
+            .sign_node_csr(&torngat_pki::ca::node_csr(&key).unwrap(), &n1)
+            .unwrap();
+        assert_eq!(node_name(&node.cert_der), Ok(n1));
+    }
+
     #[test]
     fn extracts_exactly_one_valid_node_name() {
         assert_eq!(

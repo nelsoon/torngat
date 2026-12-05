@@ -140,8 +140,10 @@ start), and the record `/var/lib/torngat/host-update.json` is ignored.
 ## A new host version is kept only once the node reaches its controller
 
 On a node that is set up, a new version of the operating system is now kept (`confirmed`) only after the node's
-`torngatd` has registered with its controller, in addition to what was already required. A node that cannot reach
-its controller within 15 minutes of starting the new version returns to the previous version and shows
+`torngatd` has completed a first comparison with its controller (it has registered and received what the controller
+wants of the node), in addition to what was already required. A node that boots while no controller answers is not
+confirmed until one does. The boot check waits up to 15 minutes from the start of the new version for this; a node that
+has not completed a comparison by then returns to the previous version and shows
 `FAILED <version>`, even if the new version itself is good; stage it again once the controller is reachable. A node
 that is not set up (it has not joined or been initialised) is not affected. Going back to the previous version
 removes this requirement; a version that was kept stays kept.
@@ -151,7 +153,7 @@ removes this requirement; a version that was kept stays kept.
 The system disk holds two copies of the operating system: the one that runs, and room for another
 version next to it. A new version is tried once. If it does not come up healthy without asking for
 anything (the disk unlocked by the TPM, the platform running, and on a node that is set up `torngatd`
-running and registered with its controller), or has not finished starting in time (15 minutes to unlock the disk, then 20 minutes for
+running and in sync with its controller, that is, it has completed a first comparison with it), or has not finished starting in time (15 minutes to unlock the disk, then 20 minutes for
 the rest), the node restarts into the previous version by itself, without the recovery key prompt.
 A good version can also be sent back this way, when a disk check at boot or a slow start (many
 disks, a slow network) takes longer than that.
@@ -188,8 +190,8 @@ refused, because the TPM would not unlock the node's disk for it.
 5. After the restart, check with `torngat node list` (from a machine with the CLI): the node's `OS` is the new version
    and `HOST UPDATE` is `trial <version>`, then `confirmed <version>` once it was kept; `FAILED <version>` means it was
    tried and not kept, and the node runs the previous version again. A version is kept only once the node has
-   registered with its controller: if the node cannot reach its controller for 15 minutes after it starts the new
-   version, it returns to the previous version and shows `FAILED <version>` (reason `not_marked_good`). Make sure the
+   completed a comparison with its controller (registering alone is not enough): if the node cannot reach and
+   synchronise with its controller within 15 minutes after it starts the new version, it returns to the previous version and shows `FAILED <version>` (reason `not_marked_good`). Make sure the
    controller and the node's network are up, and run `stage` again.
 
 `torngatd host-update stage` refuses, and writes nothing, when:

@@ -661,10 +661,11 @@ fn the_scan_sees_destructuring_and_cuts_only_test_blocks() {
     assert_eq!(without_test_modules(text, p), "a\n\nb.host\n");
 }
 
-/// The ready marker (the image's boot check waits for it) is written once the controller has the
-/// node's status, never before, and a start of the agent removes one left behind.
+/// The ready marker (the image's boot check waits for it) is written at the first completed
+/// comparison of a run, never before: not after a registration alone, not when the stream ends
+/// before its `Compared`. A start of the agent removes one left behind.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_ready_marker_is_written_after_a_registration_only() {
+async fn the_ready_marker_is_written_after_the_first_comparison_only() {
     let e = env(Vec::new(), false).await;
     let tree = host_tree("2026.1.1");
     let marker = tree.path().join("run/torngat/ready");
@@ -693,9 +694,47 @@ async fn the_ready_marker_is_written_after_a_registration_only() {
         .unwrap();
     assert!(!marker.exists(), "written for a refused registration");
 
-    // An enrolled node's: written, empty.
+    // A node that registers, but whose stream is refused (it used up its openings): the stream
+    // ends before its `Compared`, and the marker is not written. (The session ends by itself.)
+    let cfg2 = node_cfg(&e, "n2", "active").await;
+    let mut client = torngat_agent::connect(&cfg2).await.unwrap();
+    // Open streams until the controller refuses one (its allowance per node is used up). The
+    // allowance refills one opening per 10 seconds, so what remains time-dependent is that the
+    // session below starts within that time of the refusal (a few milliseconds here).
+    let mut refused = false;
+    for _ in 0..32 {
+        if common::sync(&mut client).await.is_err() {
+            refused = true;
+            break;
+        }
+    }
+    assert!(refused, "the stream openings were never refused");
+    tokio::time::timeout(std::time::Duration::from_secs(30), session(&cfg2, &kept))
+        .await
+        .unwrap()
+        .unwrap();
+    let registered = e
+        .store
+        .get(&torngat_controller::keys::node(&n("n2")).unwrap())
+        .await
+        .unwrap()
+        .map(|v| serde_json::from_slice::<Node>(&v.value).unwrap());
+    assert!(
+        registered.is_some_and(|n| n.status.host.is_some()),
+        "the node did not register"
+    );
+    assert!(!marker.exists(), "written for a stream cut before Compared");
+
+    // An enrolled node's whole stream: written once its comparison is complete, empty.
     let cfg = node_cfg(&e, "n1", "active").await;
-    writes_in_one_session(&e, &cfg, &kept).await;
+    let task = session(&cfg, &kept);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !marker.exists() {
+        assert!(tokio::time::Instant::now() < deadline, "no marker");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    task.abort();
+    let _ = task.await;
     assert_eq!(std::fs::metadata(&marker).unwrap().len(), 0);
     e.store.shutdown().await.unwrap();
 }
