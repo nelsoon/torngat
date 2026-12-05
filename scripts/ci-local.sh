@@ -21,7 +21,7 @@ if cargo nextest --version >/dev/null 2>&1; then
   cargo nextest run --workspace --all-features --locked
   cargo test --workspace --all-features --locked --doc
 else
-  echo "ci-local: cargo-nextest is not installed (cargo install cargo-nextest --locked): running cargo test, as CI does not" >&2
+  echo "ci-local: cargo-nextest is not installed (cargo install cargo-nextest --locked): running cargo test instead (CI runs nextest)" >&2
   cargo test --workspace --all-features --locked
 fi
 cargo deny check
