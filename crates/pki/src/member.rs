@@ -15,9 +15,11 @@
 //! public key the caller already holds (in the issuing call, the one of the client certificate the
 //! node authenticated with), never over a key named in a request.
 //!
-//! Between members, TLS 1.3 only. The dialer ([`peer_client_config`]) accepts a server only if its
-//! certificate chains to the cluster CA, is a peer certificate for exactly the member it dials, and
-//! carries the public key recorded for that node; the listener ([`peer_server_config`]) accepts a
+//! Between members, TLS 1.3 only, with the hybrid key exchange X25519 + ML-KEM-768 only
+//! ([`crate::tls::member_provider`]): a peer without it is refused. The dialer
+//! ([`peer_client_config`]) accepts a server only if its certificate chains to the cluster CA, is
+//! a peer certificate for exactly the member it dials, and carries the public key recorded for
+//! that node; the listener ([`peer_server_config`]) accepts a
 //! client only with a peer certificate of the cluster CA (which member it is, and whether it is one
 //! now, is the caller's authorization, from [`peer_name`] and the node's identity record). Both
 //! present a [`PeerCert`], whose key can be one that signs elsewhere (the TPM): it only signs, and
@@ -39,7 +41,7 @@ use torngat_api::Name;
 use x509_parser::prelude::{GeneralName, X509Certificate};
 
 use crate::ca::{Ca, Issued, Validity, leaf_params, parse_csr, validity};
-use crate::tls::provider;
+use crate::tls::member_provider;
 use crate::{API_NAME, PkiError, digest_eq};
 
 /// Lifetime of every member certificate (owner's decision). There is no revocation; the member
@@ -390,8 +392,8 @@ impl ResolvesClientCert for PeerCert {
 
 /// TLS for dialing the member `peer`, whose recorded public key has the SHA-256 `peer_spki_sha256`
 /// (as in its identity record), presenting `cert`, trusting only the cluster CA `ca_der`. TLS 1.3
-/// only. One configuration per member and recorded key: its sessions, resumed without a new check,
-/// were verified for them; make a new one when the record changes.
+/// only, hybrid key exchange only. One configuration per member and recorded key: its sessions,
+/// resumed without a new check, were verified for them; make a new one when the record changes.
 pub fn peer_client_config(
     ca_der: &[u8],
     cert: Arc<PeerCert>,
@@ -414,7 +416,7 @@ fn peer_client_config_at(
     peer_spki_sha256: &str,
     time: Arc<dyn TimeProvider>,
 ) -> Result<rustls::ClientConfig, PkiError> {
-    let provider = provider();
+    let provider = member_provider();
     let inner = WebPkiServerVerifier::builder_with_provider(roots(ca_der)?, provider.clone())
         .build()
         .map_err(|e| PkiError::Tls(rustls::Error::General(e.to_string())))?;
@@ -433,7 +435,7 @@ fn peer_client_config_at(
 }
 
 /// TLS for a member's peer listener, presenting `cert`, requiring a client peer certificate of the
-/// cluster CA `ca_der`. TLS 1.3 only.
+/// cluster CA `ca_der`. TLS 1.3 only, hybrid key exchange only.
 pub fn peer_server_config(
     ca_der: &[u8],
     cert: Arc<PeerCert>,
@@ -446,7 +448,7 @@ fn peer_server_config_at(
     cert: Arc<PeerCert>,
     time: Arc<dyn TimeProvider>,
 ) -> Result<rustls::ServerConfig, PkiError> {
-    let provider = provider();
+    let provider = member_provider();
     let inner = WebPkiClientVerifier::builder_with_provider(roots(ca_der)?, provider.clone())
         .build()
         .map_err(|e| PkiError::Tls(rustls::Error::General(e.to_string())))?;

@@ -45,9 +45,18 @@ controller, or an older CLI):
 | one end that speaks only TLS 1.2 | X25519, P-256 or P-384, as before (classical) |
 | an image server on the Internet | what that server supports: many offer only classical exchanges |
 
-Every mix connects, in the same number of round trips as before; only a connection whose two ends run this version
-gets the post-quantum protection. So update every controller, node and copy of the CLI to get it on every connection.
-Firewalls or proxies that inspect TLS must accept the larger first message of the handshake (about 1.2 KB more).
+Every mix connects. Only a connection whose two ends run this version gets the post-quantum protection, so update
+every controller, node and copy of the CLI to get it on every connection. The first connection of a running program
+to a peer that it last saw on the previous version, and that has been updated since, takes one more round trip; the
+next ones do not.
+
+TLS 1.2: `torngatd` (the controller's endpoints, the API, the node's connections and image downloads) accepts TLS 1.2
+and 1.3, as before; the `torngat` CLI speaks TLS 1.3 only, as before. The post-quantum exchange exists in TLS 1.3
+only.
+
+The first message of each handshake is about 1.2 KB larger and can span two network packets. Firewalls or proxies
+that inspect TLS must accept that; an image server behind a device that does not cannot be downloaded from, with no fallback
+to a classical exchange.
 
 ## Deleting an instance takes two steps (breaking)
 

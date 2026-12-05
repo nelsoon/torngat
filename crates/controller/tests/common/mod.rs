@@ -137,7 +137,8 @@ pub async fn set_policy(store: &Store, required: bool) {
 }
 
 /// A join endpoint client from source address `source`, trusting `ca_pem` alone, with the TLS of
-/// the workspace (`torngat_pki::tls`) done here as the agent does it.
+/// the workspace (`torngat_pki::tls`) done here as the agent does it (ALPN `h2` required). A copy:
+/// the agent's own channel cannot choose its source address.
 pub async fn join_client(
     addr: &str,
     ca_pem: &[u8],
@@ -165,6 +166,10 @@ pub async fn join_client(
             let tcp = socket.connect(addr).await?;
             let name = ServerName::try_from(torngat_pki::CONTROLLER_NAME).unwrap();
             let stream = tls.connect(name, tcp).await?;
+            // As the agent's join channel (`torngat_agent::join`): HTTP/2 by ALPN or nothing.
+            if stream.get_ref().1.alpn_protocol() != Some(b"h2") {
+                return Err(std::io::Error::other("HTTP/2 was not negotiated"));
+            }
             Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(stream))
         }
     });

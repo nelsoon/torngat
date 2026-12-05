@@ -246,18 +246,72 @@ fn a_peer_offering_only_p256_still_connects() {
     assert_eq!(kind, HandshakeKind::FullWithHelloRetryRequest);
 }
 
-/// Files that build a previous-release peer for the tests above and in the controller: rustls'
-/// ring backend, standing for the previous release. Nothing else may name a backend.
+/// A long-lived client (one configuration, so one session store) that met a server of the previous
+/// release remembers the group that server chose (X25519) and offers a share of it alone: once that
+/// server is updated, the first handshake takes one more round trip (a HelloRetryRequest for the
+/// hybrid), then the client remembers the hybrid and needs none: the next connection resumes that
+/// session (with a hybrid exchange of its own), and a full handshake (a server that does not know
+/// the session, as after its restart) settles on the hybrid in one round trip.
+#[test]
+fn a_client_that_met_the_previous_release_gets_the_hybrid_once_its_peer_is_updated() {
+    let ca = Ca::generate().unwrap();
+    let c = client(&ca, provider(), BOTH);
+    let tls13 = |group, kind| (group, ProtocolVersion::TLSv1_3, kind);
+    assert_eq!(
+        negotiate(&c, &server(&ca, previous_release(), BOTH)),
+        tls13(NamedGroup::X25519, HandshakeKind::Full)
+    );
+    let updated = server(&ca, provider(), BOTH);
+    assert_eq!(
+        negotiate(&c, &updated),
+        tls13(
+            NamedGroup::X25519MLKEM768,
+            HandshakeKind::FullWithHelloRetryRequest
+        )
+    );
+    assert_eq!(
+        negotiate(&c, &updated),
+        tls13(NamedGroup::X25519MLKEM768, HandshakeKind::Resumed)
+    );
+    assert_eq!(
+        negotiate(&c, &server(&ca, provider(), BOTH)),
+        tls13(NamedGroup::X25519MLKEM768, HandshakeKind::Full)
+    );
+}
+
+/// Members take the hybrid alone, with everything else of [`provider`].
+#[test]
+fn members_offer_the_hybrid_alone() {
+    let (member, all) = (member_provider(), provider());
+    assert_eq!(names(&member.kx_groups), [NamedGroup::X25519MLKEM768]);
+    let suites = |p: &CryptoProvider| {
+        p.cipher_suites
+            .iter()
+            .map(|s| s.suite())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(suites(&member), suites(&all));
+    assert_eq!(
+        member.signature_verification_algorithms.supported_schemes(),
+        all.signature_verification_algorithms.supported_schemes()
+    );
+}
+
+/// Files that build a previous-release peer for the tests above, the members' and the
+/// controller's: rustls' ring backend, standing for the previous release, or a provider with fewer
+/// key exchanges. Nothing else may name a backend or set the key exchanges.
 const PREVIOUS_RELEASE_TESTS: &[&str] = &[
     "crates/pki/src/tls/tests.rs",
+    "crates/pki/src/member/tests.rs",
     "crates/controller/tests/key_exchange.rs",
 ];
 
-/// Every TLS configuration of the workspace is built with [`provider`]: no file but `tls.rs` names
-/// a backend or makes a provider, and nothing builds a configuration with the process' default
-/// provider or with tonic's own TLS (which picks its provider itself). This is a text check of the
-/// sources (`.rs` under `crates/` and `api/`) and of the manifests: a configuration built by a new
-/// dependency (an HTTP client with its own TLS) is not seen by it.
+/// Every TLS configuration of the workspace is built with [`provider`] or [`member_provider`]: no
+/// file but `tls.rs` names a backend, makes a provider or sets its key exchanges, and nothing
+/// builds a configuration with the process' default provider or with tonic's own TLS (which picks
+/// its provider itself). This is a text check of the sources (`.rs` under `crates/` and `api/`)
+/// and of the manifests: a configuration built by a new dependency (an HTTP client with its own
+/// TLS) is not seen by it.
 #[test]
 fn every_tls_configuration_is_built_with_the_one_provider() {
     // Split so that this file does not match itself.
@@ -269,6 +323,9 @@ fn every_tls_configuration_is_built_with_the_one_provider() {
         // A backend's own provider, or one made field by field.
         ["default_", "provider("].concat(),
         ["CryptoProvider", " {"].concat(),
+        // Key exchanges set on a provider.
+        ["kx_groups", " ="].concat(),
+        ["kx_groups", ":"].concat(),
         // The process' default provider.
         ["Config::", "builder()"].concat(),
         ["Config::", "builder_with_protocol_versions("].concat(),
@@ -313,9 +370,10 @@ fn every_tls_configuration_is_built_with_the_one_provider() {
             }
             let previous = PREVIOUS_RELEASE_TESTS.contains(&rel.as_str());
             for (n, line) in text.lines().enumerate() {
-                // The previous release's provider, in its tests only.
-                let ring_here = previous && line.contains(ring.as_str());
-                let made = marks.iter().any(|m| line.contains(m.as_str())) && !ring_here;
+                // The previous release's provider, or fewer key exchanges, in its tests only.
+                let stand_in =
+                    previous && (line.contains(ring.as_str()) || line.contains("kx_groups"));
+                let made = marks.iter().any(|m| line.contains(m.as_str())) && !stand_in;
                 // tonic turns on its own TLS for an `https` address.
                 let tonic_tls = (line.contains("Channel::") || line.contains("Endpoint::"))
                     && line.contains("https");

@@ -11,6 +11,7 @@ use x509_parser::prelude::X509Certificate;
 
 use super::*;
 use crate::ca::{BACKDATE, node_csr, node_key};
+use crate::tls::provider;
 use crate::{CONTROLLER_NAME, NODE_SAN_SUFFIX, issued_by, spki_sha256};
 
 fn name(s: &str) -> Name {
@@ -433,6 +434,47 @@ fn members_negotiate_the_hybrid_key_exchange() {
         assert_eq!(group.unwrap().name(), rustls::NamedGroup::X25519MLKEM768);
     }
     assert_eq!(client.handshake_kind(), Some(HandshakeKind::Full));
+}
+
+/// Members take the hybrid key exchange only: a peer that offers only classical exchanges (rustls'
+/// ring backend, the previous release's) is refused in the handshake, in either direction, at
+/// once (no group in common: no HelloRetryRequest either).
+#[test]
+fn a_member_refuses_a_peer_without_the_hybrid() {
+    let ca = Ca::generate().unwrap();
+    let now = at(T);
+    let (m1, m2) = (Member::new(&ca, "m1", now), Member::new(&ca, "m2", now));
+    let (dialer, listener) = configs(&ca, &m2, &m1, &m1.node, &m1.spki(), now);
+    let classical = Arc::new(rustls::crypto::ring::default_provider());
+    let no_group = |r| {
+        matches!(
+            r,
+            Err((
+                Side::Server,
+                rustls::Error::PeerIncompatible(rustls::PeerIncompatible::NoKxGroupsInCommon)
+            ))
+        )
+    };
+
+    // A classical dialer, with m2's peer certificate, against m1's listener.
+    let client = Arc::new(
+        rustls::ClientConfig::builder_with_details(classical.clone(), at_time(now))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots(ca.cert_der()).unwrap())
+            .with_client_cert_resolver(m2.cert(&ca)),
+    );
+    assert!(no_group(handshake(&client, &listener, "m1.peer.torngat")));
+
+    // m2's dialer against a classical listener with m1's peer certificate.
+    let server = Arc::new(
+        rustls::ServerConfig::builder_with_details(classical, at_time(now))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_cert_resolver(m1.cert(&ca)),
+    );
+    assert!(no_group(handshake(&dialer, &server, "m1.peer.torngat")));
 }
 
 /// Two members connect; the dialer verifies the name and recorded key of the one it dials, and the

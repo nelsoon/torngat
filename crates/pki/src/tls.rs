@@ -1,5 +1,6 @@
 //! The one place that decides the TLS backend and the key exchanges of every TLS configuration of
-//! the workspace (servers, clients, the members' TLS, the image fetcher): [`provider`].
+//! the workspace (servers, clients, the image fetcher): [`provider`], and of the TLS between
+//! members, which takes the hybrid exchange only: [`member_provider`].
 //!
 //! The backend is aws-lc-rs: rustls offers the hybrid key exchange X25519 + ML-KEM-768 (ML-KEM is
 //! NIST FIPS 203) only with it. The key exchanges are offered in the order of [`KX_GROUPS`]: the
@@ -99,6 +100,16 @@ pub fn provider() -> Arc<CryptoProvider> {
         signature_verification_algorithms: SIGNATURE_ALGORITHMS,
         ..aws_lc_rs::default_provider()
     })
+}
+
+/// The provider of the TLS between members (controllers and standbys, which send each other the
+/// CA key and the platform key): [`provider`] with the hybrid key exchange X25519 + ML-KEM-768
+/// alone. Members are all of this release or later, so none needs a classical exchange; a peer
+/// that offers none is refused in the handshake rather than settled with one.
+pub fn member_provider() -> Arc<CryptoProvider> {
+    let mut p = (*provider()).clone();
+    p.kx_groups = vec![kx_group::X25519MLKEM768];
+    Arc::new(p)
 }
 
 #[cfg(test)]
