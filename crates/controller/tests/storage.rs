@@ -1481,9 +1481,10 @@ async fn an_unlisted_volume_that_was_deleting_is_not_deleted() {
     .await;
     // The node got the order and tried: its report says why it could not.
     until("the node tried to delete it", || async {
-        volume_now(&e, "v1")
-            .await
-            .is_some_and(|v| v.status.message.as_deref().is_some_and(|m| !m.is_empty()))
+        volume_now(&e, "v1").await.is_some_and(|v| {
+            v.status.phase == VolumePhase::Deleting
+                && v.status.message.as_deref().is_some_and(|m| !m.is_empty())
+        })
     })
     .await;
     // The controller no longer knows it.
@@ -1515,6 +1516,86 @@ async fn an_unlisted_volume_that_was_deleting_is_not_deleted() {
     e.store.shutdown().await.unwrap();
 }
 
+/// After a restore, a volume the node was told to delete in the replaced history, that the
+/// restored store wants `Ready`, is not deleted, also while storage cannot be read: the node is not
+/// compared until it can (it keeps its old history and its old lists unused, and its handlers get
+/// nothing), then the rebase sends the volume as the restored store has it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restore_does_not_carry_out_an_old_deletion_while_storage_cannot_be_read() {
+    use torngat_agent::storage::FakeCrypt;
+    let e = env(Vec::new(), false).await;
+    let root = tempfile::TempDir::new().unwrap();
+    let crypt = FakeCrypt::default();
+    let runtime = torngat_agent::FakeRuntime::default();
+    let _agent = agent(node_cfg(&e, "n1", "active").await, &root, &runtime, &crypt).await;
+    pool(&e, "data", "n1").await;
+    until("pool ready", || async {
+        pool_now(&e, "data").await.unwrap().status.ready
+    })
+    .await;
+    volume_type(&e, "fast", &["data"]).await;
+    let v = pending(&e, "v1", 1).await;
+    let uid = v.metadata.uid;
+    place(&e, &v, Some("n1")).await.unwrap();
+    until("volume ready", || async {
+        volume_now(&e, "v1").await.unwrap().status.phase == VolumePhase::Ready
+    })
+    .await;
+    // As the backup has it; the mark shows when the node reports on it again.
+    let mut ready = volume_now(&e, "v1").await.unwrap();
+    ready.status.message = Some("as in the backup".into());
+    let file = root.path().join("data").join(format!("{uid}.img"));
+    let aside = root.path().join(format!("{uid}.aside"));
+    // In the history to be replaced: told to delete it, which fails for now (a directory stands
+    // in the file's place).
+    std::fs::rename(&file, &aside).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    change_volume(&e, "v1", |v| {
+        v.metadata.delete_time = Some(time::OffsetDateTime::now_utc());
+        v.status.phase = VolumePhase::Deleting;
+    })
+    .await;
+    until("the node tried to delete it", || async {
+        volume_now(&e, "v1").await.is_some_and(|v| {
+            v.status.phase == VolumePhase::Deleting
+                && v.status.message.as_deref().is_some_and(|m| !m.is_empty())
+        })
+    })
+    .await;
+    // The restore: streams wait, storage cannot be read (a pool that does not decode), the
+    // volume is back as the backup has it, and a new history.
+    let history = keys::sync_history().unwrap();
+    e.store
+        .put(history, b"{}".to_vec(), Precondition::None)
+        .await
+        .unwrap();
+    let broken = keys::storage_pool(&n("broken")).unwrap();
+    e.store
+        .put(broken.clone(), b"{}".to_vec(), Precondition::None)
+        .await
+        .unwrap();
+    save(&e, &scope(), &ready).await;
+    torngat_controller::sync_history::replace_history(&e.store)
+        .await
+        .unwrap();
+    // The deletion could be made now: it is not, while storage cannot be read.
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::rename(&aside, &file).unwrap();
+    tokio::time::sleep(torngat_agent::STORAGE_RETRY * 2).await;
+    assert!(file.exists(), "not deleted while storage cannot be read");
+    // Readable again: the rebase sends it `Ready`, and it stays.
+    e.store.delete(broken, Precondition::None).await.unwrap();
+    until("the node reported on the volume again", || async {
+        volume_now(&e, "v1").await.is_some_and(|v| {
+            v.status.phase == VolumePhase::Ready
+                && v.status.message.as_deref() != Some("as in the backup")
+        })
+    })
+    .await;
+    tokio::time::sleep(torngat_agent::STORAGE_RETRY * 2).await;
+    assert!(file.exists(), "not deleted");
+    e.store.shutdown().await.unwrap();
+}
 /// An agent restarted during a restore holds nothing (its state is in memory): the instance it
 /// ran is not listed, so it is stopped and its volume's mapping closed, as at any restart. The
 /// volume's file and header stay.

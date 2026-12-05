@@ -30,8 +30,10 @@ node; without them no update can be made.
 
 The controller and the nodes now talk another protocol. Before, the controller sent each node its whole wanted
 state at every change. Now a node tells the controller what it holds, gets only the differences, then one message
-per change. What a node does stays the same: once it has compared with the controller, it holds exactly what the
-controller wants there. An instance the controller does not want on a node (deleted, moved, or unknown to a
+per change. What a node does stays the same: once it has compared with the controller, it holds what the
+controller wants there, with a few exceptions it keeps as they are and the controller's log names (an object the
+node holds at a newer version than the controller's, one too large or one too many for a node, and, while the
+controller cannot read some kind of object, what the node last received of that kind). An instance the controller does not want on a node (deleted, moved, or unknown to a
 controller restored from an older backup) is stopped and removed there, with its console log and UEFI variables; its
 disks stay. Volumes, pools and images the controller does not list are left on the node as they are: a volume is
 deleted only while the controller lists it as being deleted.

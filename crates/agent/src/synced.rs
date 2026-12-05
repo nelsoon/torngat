@@ -19,8 +19,12 @@
 //!   short, a controller that is no longer the confirmed leader) gives the handlers nothing. The
 //!   controller sends an answer only while it is the confirmed leader.
 //! - Storage is handed to its handlers only while the node holds the image settings (which the
-//!   controller sends whenever it can read storage), and the networks only while it holds them:
-//!   otherwise they are left as they are, as when the controller could not read them before.
+//!   controller sends whenever it can read storage), and the networks only while it holds them.
+//!   While the controller cannot read storage or the networks for a while, it sends nothing of
+//!   them and removes nothing of them: the node keeps the last objects it received, and its
+//!   storage pass goes on with them (a volume it was last told to delete included), and its
+//!   networks stay as last sent, also after a reconnect. Before this protocol, the controller
+//!   told the node to leave storage alone then (no storage pass at all).
 //!
 //! Still to come on the node: an inventory rebuilt from what really exists on the node after the
 //! agent restarts (today a restarted agent lists nothing, is sent everything wanted, and stops

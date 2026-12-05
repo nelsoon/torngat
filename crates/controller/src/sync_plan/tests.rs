@@ -996,6 +996,63 @@ fn the_queue_has_a_byte_bound_too() {
     }
 }
 
+/// Until its answer is sent, a stream's queue holds at most one largest change
+/// (`MIN_PENDING_BYTES`, counted in the answer's share of memory): that much is queued, one byte
+/// more breaks the stream. Once the answer is sent, the stream's own bound applies.
+#[test]
+fn the_queue_holds_one_largest_change_until_the_answer_is_sent() {
+    // A change of exactly `bytes` in the queue (64 bytes, the id and the JSON), the node would
+    // take (an object of at most `MAX_OBJECT_BYTES`).
+    let sized = |bytes: usize| {
+        let id = if bytes > 1024 {
+            "x".repeat(MAX_ID_BYTES)
+        } else {
+            "b".into()
+        };
+        Change::Put {
+            kind: Kind::Image,
+            json: vec![0; bytes - 64 - id.len()],
+            id,
+            revision: 2,
+        }
+    };
+    let mut o = Outgoing::new(100, 64 << 20, 3);
+    o.begin(b"e", 1, &WantedSet::new(), &Declared::all_kinds(false))
+        .unwrap();
+    o.answer(vec![], 1);
+    assert_eq!(o.enqueue(sized(MIN_PENDING_BYTES - 65)), Enqueued::Queued);
+    assert_eq!(
+        o.enqueue(sized(65)),
+        Enqueued::Queued,
+        "n: exactly the bound"
+    );
+    let mut o2 = Outgoing::new(100, 64 << 20, 3);
+    o2.begin(b"e", 1, &WantedSet::new(), &Declared::all_kinds(false))
+        .unwrap();
+    o2.answer(vec![], 1);
+    assert_eq!(o2.enqueue(sized(MIN_PENDING_BYTES - 65)), Enqueued::Queued);
+    assert_eq!(
+        o2.enqueue(sized(66)),
+        Enqueued::CompareAgain,
+        "n + 1: one byte more"
+    );
+    // Sent: the stream's own bound.
+    let mut o3 = Outgoing::new(100, 64 << 20, 3);
+    o3.begin(b"e", 1, &WantedSet::new(), &Declared::all_kinds(false))
+        .unwrap();
+    o3.answer(vec![], 1);
+    o3.answer_sent();
+    for _ in 0..4 {
+        assert_eq!(o3.enqueue(sized(MIN_PENDING_BYTES)), Enqueued::Queued);
+    }
+    // And a new stream is bounded again until its answer is sent.
+    o3.begin(b"e", 2, &WantedSet::new(), &Declared::all_kinds(false))
+        .unwrap();
+    o3.answer(vec![], 1);
+    assert_eq!(o3.enqueue(sized(MIN_PENDING_BYTES)), Enqueued::Queued);
+    assert_eq!(o3.enqueue(sized(65)), Enqueued::CompareAgain);
+}
+
 #[test]
 fn a_change_the_node_would_refuse_is_not_queued() {
     let mut o = compared_stream(5);

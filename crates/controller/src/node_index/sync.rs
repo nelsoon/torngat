@@ -47,7 +47,19 @@
 //!   refuses a live `Remove` below what it holds). It can remove an instance moved away from a node
 //!   and back within the replication lag that the node still holds at its revision from before
 //!   the move, if it saw the move away but not the move back: the next comparison with the real
-//!   leader puts it back, so that instance is stopped, then started again.
+//!   leader puts it back, so that instance is stopped, then started again. A restarted agent lists
+//!   nothing, so this does not protect it: a deposed controller within its grace sends it its view.
+//! - **Stopped, then started again.** Accepted in three cases: the deposed leader above; an
+//!   object placed on the node during a rebase (`NodeIndex::answer`); an instance placed on the
+//!   node after its answer was made and before that answer's `Remove` of it is sent (within the
+//!   answer's 300 s). Each stop removes what the runtime keeps of the instance (console log, UEFI
+//!   variables): it starts again with a new console log and fresh UEFI variables.
+//! - **Kinds that cannot be read.** Outside a restore, a kind the index cannot read for a node is
+//!   left out of its stream: the node goes on with the last objects of it it received (its
+//!   storage pass with its last storage objects, a volume it was told to delete included; its
+//!   networks as last sent, also after a reconnect). After a restore (a rebase), the node is not
+//!   compared at all while a kind it declared cannot be read (`INTERNAL`, compare later): it would
+//!   otherwise keep objects of the replaced history of that kind under the new one.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -635,8 +647,14 @@ impl NodeIndex {
             .iter()
             .filter_map(|k| torngat_proto::sync::known_kind(*k))
             .collect();
-        let refused =
+        // Not compared at all: a node whose instances cannot all be read (its handlers would stop
+        // what is left out), and a rebase while any kind it declared cannot be read (what it holds
+        // of that kind belongs to the replaced history, and would stay once the node took the
+        // new one: an old order, such as a volume's deletion, carried out).
+        let unreadable_instances =
             declared_kinds.contains(&PKind::Instance) && unavailable.contains(&PKind::Instance);
+        let unreadable_rebase = rebase && declared_kinds.iter().any(|k| unavailable.contains(k));
+        let refused = unreadable_instances || unreadable_rebase;
         let declared = Declared {
             rebase,
             kinds: declared_kinds.difference(&unavailable).copied().collect(),
@@ -681,8 +699,11 @@ impl NodeIndex {
             // An instance that may be this node's does not decode. The comparison removes what
             // is not wanted, so it is not compared without its instances (as its set was held
             // before); its open stream, if any, keeps what it has.
-            None if refused => Err(NotOpened::Refused(tonic::Status::internal(
+            None if unreadable_instances => Err(NotOpened::Refused(tonic::Status::internal(
                 "an instance of this node does not decode: compare later",
+            ))),
+            None if unreadable_rebase => Err(NotOpened::Refused(tonic::Status::internal(
+                "the store was restored and a kind of this node cannot be read: compare later",
             ))),
             None => Err(NotOpened::Unavailable),
         }
@@ -745,6 +766,15 @@ impl NodeIndex {
             slot.out.hold(*k, id, *revision);
         }
         Some(slot.out.answer(messages, compared))
+    }
+
+    /// The stream's answer has been handed to the transport in full: its queue may now hold up to
+    /// [`MAX_PENDING_BYTES`] ([`Outgoing::answer_sent`]).
+    pub(crate) fn answer_sent(&self, node: &Name, stream: u64) {
+        let mut st = self.shared.write();
+        if let Some(slot) = st.sync.slots.get_mut(node).filter(|s| s.stream == stream) {
+            slot.out.answer_sent();
+        }
     }
 
     /// The next message of a stream, or why it ends.

@@ -532,6 +532,9 @@ pub struct Outgoing {
     max_pending: usize,
     max_pending_bytes: usize,
     broken: bool,
+    /// The answer to the inventory has been handed to the transport in full: until then the queue
+    /// holds at most [`MIN_PENDING_BYTES`] (counted in the answer's share of memory).
+    answer_sent: bool,
     stall_limit: u32,
     /// The last `node_seq` seen behind with nothing pending, and how many heartbeats in a row
     /// reported it.
@@ -562,6 +565,7 @@ impl Outgoing {
             max_pending,
             max_pending_bytes: max_pending_bytes.max(MIN_PENDING_BYTES),
             broken: false,
+            answer_sent: false,
             stall_limit,
             stalled_at: None,
         }
@@ -588,6 +592,7 @@ impl Outgoing {
         self.seq = 0;
         self.compared_seq = None;
         self.broken = false;
+        self.answer_sent = false;
         self.stalled_at = None;
         self.pending.clear();
         self.pending_bytes = 0;
@@ -620,7 +625,10 @@ impl Outgoing {
     }
 
     /// Queues a change for sending. On overflow (count or bytes) the queue is cleared and the
-    /// stream is broken until the next [`Outgoing::begin`].
+    /// stream is broken until the next [`Outgoing::begin`]. Until [`Outgoing::answer_sent`] the
+    /// bytes are bounded by [`MIN_PENDING_BYTES`] (one largest change), not by the stream's bound:
+    /// what is queued while an answer is planned and sent is counted in that answer's share of
+    /// memory.
     pub fn enqueue(&mut self, change: Change) -> Enqueued {
         if self.broken {
             return Enqueued::Broken;
@@ -632,8 +640,13 @@ impl Outgoing {
             return Enqueued::Undeliverable(why);
         }
         let size = change.size();
+        let max_bytes = if self.answer_sent {
+            self.max_pending_bytes
+        } else {
+            MIN_PENDING_BYTES
+        };
         if self.pending.len() >= self.max_pending
-            || self.pending_bytes.saturating_add(size) > self.max_pending_bytes
+            || self.pending_bytes.saturating_add(size) > max_bytes
         {
             self.pending.clear();
             self.pending_bytes = 0;
@@ -738,6 +751,12 @@ impl Outgoing {
             xor(&mut self.digest, &leaf(kind, id, old));
         }
         xor(&mut self.digest, &leaf(kind, id, revision));
+    }
+
+    /// The answer to the inventory has been handed to the transport in full: the queue may now
+    /// hold up to the stream's bound.
+    pub fn answer_sent(&mut self) {
+        self.answer_sent = true;
     }
 
     /// The last `seq` numbered on this stream.

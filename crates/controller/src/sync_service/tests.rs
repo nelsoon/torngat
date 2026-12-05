@@ -1514,8 +1514,10 @@ fn an_answer_s_share_is_its_size_rounded_up() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_answer_budget_holds_n_and_refuses_n_plus_one() {
     let fx = Fx::new().await;
+    // The budget of one small answer: 1 MiB, and its stream's queue meanwhile.
+    let one = 1 + QUEUE_SHARE_MIB as usize;
     let cx = SyncCtx {
-        answers: Arc::new(Semaphore::new(1)),
+        answers: Arc::new(Semaphore::new(one)),
         plan_wait: Duration::from_millis(500),
         send_wait: Duration::from_secs(60),
         ..fx.cx.clone()
@@ -1532,7 +1534,7 @@ async fn the_answer_budget_holds_n_and_refuses_n_plus_one() {
     assert_eq!(end.code(), tonic::Code::Unavailable);
     assert!(end.metadata().get("torngat-retry-after-ms").is_some());
     drop(held);
-    until(|| cx.answers.available_permits() == 1).await;
+    until(|| cx.answers.available_permits() == one).await;
     let mut p = Peer::open(&cx, "n2", &cert, Synced::new());
     p.compared().await;
     fx.store.shutdown().await.unwrap();
@@ -1872,6 +1874,58 @@ async fn an_answer_stops_when_its_node_is_revoked() {
     fx.store.shutdown().await.unwrap();
 }
 
+/// An answer being sent stops once its node's certificate has expired (checked with the node's
+/// identity before each message): the stream ends `UNAUTHENTICATED`, not at the answer's
+/// deadline. The certificate lasts 2 s; the node reads a message every 200 ms.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_stops_when_its_certificate_expires() {
+    let fx = Fx::new().await;
+    fx.node("n1").await;
+    // Another key for n1, with a certificate of 2 s (whole seconds, as X.509 holds them).
+    let key = torngat_pki::ca::node_key().unwrap();
+    let csr = torngat_pki::ca::node_csr(&key).unwrap();
+    let now = time::OffsetDateTime::now_utc();
+    let now = now - time::Duration::nanoseconds(now.nanosecond().into());
+    let v = torngat_pki::Validity::starting(now, time::Duration::seconds(2));
+    let issued = fx.ca.sign_node_csr_with(&csr, &n("n1"), v).unwrap();
+    let identity = issued.identity(torngat_pki::KeyStorage::File).unwrap();
+    fx.store
+        .put(
+            keys::node_identity(&n("n1")).unwrap(),
+            serde_json::to_vec(&identity).unwrap(),
+            Precondition::None,
+        )
+        .await
+        .unwrap();
+    let many = SEND_QUEUE * 4;
+    for k in 0..many {
+        fx.put(&format!("x{k}"), Some("n1")).await;
+    }
+    assert!(fx.index.sync().await);
+    let cx = SyncCtx {
+        send_wait: Duration::from_secs(60),
+        ..fx.cx.clone()
+    };
+    let started = std::time::Instant::now();
+    let mut p = Peer::open(&cx, "n1", &issued.cert_der, Synced::new());
+    let mut got = 0;
+    let end = loop {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        match tokio::time::timeout(Duration::from_secs(30), p.down.recv())
+            .await
+            .expect("an end")
+        {
+            Some(Ok(_)) => got += 1,
+            Some(Err(s)) => break s,
+            None => panic!("ended without a status"),
+        }
+    };
+    assert_eq!(end.code(), tonic::Code::Unauthenticated, "{end:?}");
+    assert!(got < many, "{got} of {many}: stopped before its end");
+    assert!(started.elapsed() < Duration::from_secs(20));
+    fx.store.shutdown().await.unwrap();
+}
+
 /// A stream ended (here: to compare again, as every stream is when the history changes) while
 /// its answer waits for this controller to be confirmed as leader ends at once and gives its
 /// share of the answers' budget back, not at the answer's deadline. (A newer stream cannot
@@ -1960,6 +2014,70 @@ async fn a_rebase_removes_what_the_restored_store_does_not_want() {
         "sent again in a rebase"
     );
     assert_eq!(p.instances(), BTreeSet::from([id("b")]));
+    fx.store.shutdown().await.unwrap();
+}
+
+/// After a restore, a node is not compared while a kind it declared cannot be read (here
+/// storage: a pool that does not decode): what it holds of that kind belongs to the replaced
+/// history and would stay once it took the new one. Refused with `INTERNAL`, nothing on the node
+/// changes (it keeps its old history and everything it holds). Once storage can be read, the
+/// rebase removes and puts as usual, and the digests agree.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rebase_is_refused_while_a_kind_of_the_node_cannot_be_read() {
+    let other = Fx::new().await;
+    let c = other.node("n1").await;
+    other.put("a", Some("n1")).await;
+    let mut p = Peer::open(&other.cx, "n1", &c, Synced::new());
+    p.compared().await;
+    let synced = p.synced;
+    other.store.shutdown().await.unwrap();
+    let before: Vec<(Kind, String, u64)> = synced
+        .state()
+        .iter()
+        .map(|(k, id, o)| (k, id.to_owned(), o.revision))
+        .collect();
+    assert!(
+        before.iter().any(|(k, _, _)| *k == Kind::ImageSettings),
+        "it holds storage"
+    );
+    let history = synced.state().history().to_vec();
+    let fx = Fx::new().await;
+    let cert = fx.node("n1").await;
+    fx.put("b", Some("n1")).await;
+    let broken = keys::storage_pool(&n("broken")).unwrap();
+    fx.store
+        .put(broken.clone(), b"{}".to_vec(), Precondition::None)
+        .await
+        .unwrap();
+    assert!(fx.index.sync().await);
+    let mut p = Peer::open(&fx.cx, "n1", &cert, synced);
+    match p.next().await {
+        Err(Some(s)) => assert_eq!(s.code(), tonic::Code::Internal, "{s:?}"),
+        m => panic!("{m:?}"),
+    }
+    let after: Vec<(Kind, String, u64)> = p
+        .synced
+        .state()
+        .iter()
+        .map(|(k, id, o)| (k, id.to_owned(), o.revision))
+        .collect();
+    assert_eq!(after, before, "nothing changed on the node");
+    assert_eq!(p.synced.state().history(), history.as_slice());
+    assert_eq!(p.synced.lists(), None, "its handlers get nothing");
+    // Readable again: the rebase as usual.
+    fx.store.delete(broken, Precondition::None).await.unwrap();
+    assert!(fx.index.sync().await);
+    let mut p = Peer::open(&fx.cx, "n1", &cert, p.synced);
+    let msgs = p.compared().await;
+    assert!(
+        msgs.iter()
+            .any(|m| matches!(m, Msg::Remove(r) if r.id == id("a")))
+    );
+    assert_eq!(instance_puts(&msgs), vec![id("b")]);
+    assert_eq!(p.instances(), BTreeSet::from([id("b")]));
+    fx.index.heartbeat_sync(&n("n1"), &p.beat());
+    p.quiet(Duration::from_millis(300)).await;
+    assert_eq!(Counters::get(&fx.index.counters().compare_again), 0);
     fx.store.shutdown().await.unwrap();
 }
 
@@ -2118,6 +2236,19 @@ async fn in_a_rebase_an_instance_placed_during_the_comparison_is_removed_then_pu
             .get(Kind::Instance, &id("a"))
             .map(|o| o.revision),
         Some(rev)
+    );
+    // The digests agree afterwards: no comparison is ordered; one that differs would be.
+    fx.index.heartbeat_sync(&n("n1"), &node.heartbeats()());
+    assert_eq!(Counters::get(&fx.index.counters().compare_again), 0);
+    let differs = torngat_proto::v1::HeartbeatRequest {
+        digest: vec![0xee; 16],
+        ..node.heartbeats()()
+    };
+    fx.index.heartbeat_sync(&n("n1"), &differs);
+    assert_eq!(
+        Counters::get(&fx.index.counters().compare_again),
+        1,
+        "the check looks at this stream"
     );
     fx.store.shutdown().await.unwrap();
 }
