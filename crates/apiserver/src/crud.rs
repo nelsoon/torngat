@@ -19,7 +19,7 @@ use crate::handlers::{
 };
 use crate::{ApiError, AppState};
 
-const CAS_RETRIES: usize = 8;
+pub(crate) const CAS_RETRIES: usize = 8;
 /// Objects can be large; a scan holds one page at a time.
 const SCAN_PAGE: usize = 100;
 
