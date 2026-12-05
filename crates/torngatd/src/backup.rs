@@ -127,13 +127,10 @@ fn open(file: &Path, code: &RecoveryCode) -> Res<Contents> {
 
 /// Whether a key of the backup is written to the restored store: not the old controller's
 /// identity (this machine's replaces it), not a join token (one used after the backup must not
-/// work again), and nothing of the backup's history (its identifier and removal records: the
-/// restored store starts a new history).
+/// work again), and not the backup's history identifier (the restored store starts a new
+/// history).
 fn restored(key: &Key, me: &Key) -> Result<bool, torngat_store::KeyError> {
-    Ok(key != me
-        && !key.has_prefix(&keys::join_tokens()?)
-        && !key.has_prefix(&keys::removals()?)
-        && *key != keys::sync_history()?)
+    Ok(key != me && !key.has_prefix(&keys::join_tokens()?) && *key != keys::sync_history()?)
 }
 
 /// Sets this machine up as the controller that the backup was made on.
@@ -187,7 +184,7 @@ pub async fn restore(data: PathBuf, file: PathBuf, tpm_device: String) -> Res<()
             }
         }
         // A new history: nodes take this store's revisions, which are lower than theirs.
-        torngat_controller::sync_records::replace_history(&store).await?;
+        torngat_controller::sync_history::replace_history(&store).await?;
         // This machine's own key replaces the old controller's.
         torngat_controller::identity::enroll(&store, &b.name, &identity).await?;
         Res::Ok(())
@@ -217,27 +214,13 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
 
-    /// A restore leaves out the backup's history: its identifier and its removal records.
+    /// A restore leaves out the backup's history identifier.
     #[test]
-    fn a_restore_leaves_out_the_old_history_and_its_removal_records() {
+    fn a_restore_leaves_out_the_old_history() {
         let me = keys::node_identity(&Name::new("c1").unwrap()).unwrap();
         let n1 = Name::new("n1").unwrap();
         for (key, kept) in [
             (keys::sync_history().unwrap(), false),
-            // A removal record (`keys::removal`, keyed by the node's uid).
-            (
-                Key::new(
-                    "platform",
-                    [
-                        "removals",
-                        "00000000-0000-0000-0000-000000000001",
-                        "instance",
-                        "x",
-                    ],
-                )
-                .unwrap(),
-                false,
-            ),
             (keys::join_token("t").unwrap(), false),
             (me.clone(), false),
             (keys::node(&n1).unwrap(), true),

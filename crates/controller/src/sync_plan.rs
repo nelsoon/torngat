@@ -1,66 +1,58 @@
 //! The controller's side of the `Sync` protocol as pure decisions: no I/O, no async, no store, no
-//! clock. The caller (the node index, later) gathers the inputs and acts on the outputs. It is
-//! the counterpart of the node's state machine, `torngat_agent::sync::SyncState`, and agrees
-//! with it message for message.
+//! clock. The caller (the node index) gathers the inputs and acts on the outputs. It is the
+//! counterpart of the node's state machine, `torngat_agent::sync::SyncState`, and agrees with it
+//! message for message.
 //!
-//! Three parts:
+//! Two parts:
 //!
-//! - [`plan`]: the comparison. From what the controller wants on a node, the removal records for
-//!   it, the node's inventory and what the node declared in its `SyncUp` ([`Declared`]), it
-//!   returns the messages that go between `Start` and `Compared`, and what the caller must act
-//!   on (see [`Plan`]). A bad inventory is refused whole ([`InventoryError`]); nothing is planned
-//!   from it.
+//! - [`plan`]: the comparison. From what the controller wants on a node, the node's inventory and
+//!   what the node declared in its `SyncUp` ([`Declared`]), it returns the messages that go
+//!   between `Start` and `Compared`: once the node has them all, it holds exactly what the
+//!   controller wants there (level-triggered: what is not wanted is removed, whatever its
+//!   history). A bad inventory is refused whole ([`InventoryError`]); nothing is planned from it.
 //! - [`Outgoing`]: one connected node's numbering of messages, its incremental digest of what the
-//!   controller wants on it, the bounded queue of changes still to send, and the heartbeat
-//!   check ([`Outgoing::check`]).
-//! - [`may_prune`]: whether a removal record may be deleted.
+//!   controller sent it, the bounded queue of changes still to send, and the heartbeat check
+//!   ([`Outgoing::check`]). [`CompareSpacing`] spaces the comparisons the controller orders.
 //!
 //! # What is sent at all
 //!
-//! Before anything is compared, the wanted set and the records are cut down to what the node can
-//! take ([`Declared`], [`Fault::Undeliverable`]):
+//! Before anything is compared, the wanted set is cut down to what the node can take
+//! ([`Declared`], [`Fault::Undeliverable`]):
 //!
 //! - Objects of a kind the node did not declare are left out and counted ([`Plan::undeclared`]);
 //!   they are not in the digest either.
 //! - Anything the node would refuse is not sent, is not in the digest, and comes back as a
 //!   [`Fault::Undeliverable`] naming the reason: an id over the bound, an empty id for a normal
 //!   kind or an id for a single-object kind, revision `u64::MAX`, an object over
-//!   [`MAX_OBJECT_BYTES`], a removal record with no reason. Over the per-kind count
-//!   ([`MAX_OBJECTS_PER_KIND`]) or the total size ([`MAX_TOTAL_BYTES`]) the objects are taken in
-//!   key order (kind, then id) and the ones that no longer fit are refused: **the highest keys
-//!   go**. Only wanted objects are counted; what the node holds that is not wanted is not known
-//!   here. An object the node holds that is refused this way is left alone: nothing is sent for
-//!   it, not even `Unknown`.
+//!   [`MAX_OBJECT_BYTES`]. Over the per-kind count ([`MAX_OBJECTS_PER_KIND`]) or the total size
+//!   ([`MAX_TOTAL_BYTES`]) the objects are taken in key order (kind, then id) and the ones that no
+//!   longer fit are refused: **the highest keys go**. An object the node holds that is refused
+//!   this way is left alone: nothing is sent for it.
 //!
 //! # The comparison, rule by rule
 //!
-//! For an object in the inventory of a kind this controller knows and the node declared:
+//! For an object in the inventory of a kind this controller knows and the node declared, with
+//! `revision` the comparison's own (the `Compared` revision):
 //!
 //! | wanted | held by the node | result |
 //! |---|---|---|
-//! | yes | missing, or an older revision, or listed as removing (and not above the wanted one) | `Put` |
-//! | yes | same revision, not removing | nothing |
+//! | yes | missing, or an older revision | `Put` |
+//! | yes | same revision | nothing |
 //! | yes | any revision, in a rebase | `Put` (revisions of two histories prove nothing, not even when equal) |
-//! | yes | a higher revision, same history, removing or not | nothing; [`Fault::HigherOnNode`], the object is left alone |
-//! | no, with a record | not above the record, or removing | `Remove` with the record's revision and reason, also if already removing |
-//! | no, with a record | above the record, same history, not removing | nothing; [`Fault::RecordBelowHeld`], the object is left alone (in a rebase: `Remove`) |
-//! | no, no record | removing | `Unknown`; not in [`Plan::unclaimed`] (a real `Remove` started it) |
-//! | no, no record | not removing | `Unknown`, and in [`Plan::unclaimed`] |
+//! | yes | a higher revision, same history | nothing; [`Fault::HigherOnNode`], the object is left alone |
+//! | no | not above `revision`, or in a rebase | `Remove` at `revision` |
+//! | no | above `revision`, same history | nothing; [`Fault::AboveComparison`], the object is left alone (the node would refuse the `Remove`) |
 //!
-//! A record for an object the node does not list sends nothing and is in [`Plan::gone`], with the
-//! record's revision: the inventory itself confirms the removal. An entry of a kind this
-//! controller does not know, or the node did not declare, sends nothing and is counted in
-//! [`Plan::unknown_kinds`].
-//!
-//! A wanted object the node does not list is a `Put`, whether or not a record exists for it.
+//! An entry of a kind this controller does not know, or the node did not declare, sends nothing
+//! and is counted in [`Plan::unknown_kinds`]. A wanted object the node does not list is a `Put`.
 //!
 //! # Digest
 //!
-//! The node's digest covers the objects it holds as wanted, which after a comparison are exactly
-//! the deliverable objects the controller wants on it. [`Outgoing`] starts from the same wanted
-//! map the plan was made from and then follows its own messages: a `Put` puts the new revision in
-//! (and the old one out), a `Remove` takes the object out. It sees no `Unknown`s because an
-//! unclaimed object is never one the controller wants.
+//! The node's digest covers the objects it holds, which after a comparison are exactly the
+//! deliverable objects the controller wants on it (and those it holds and is refused, which
+//! [`Outgoing::hold`] counts). [`Outgoing`] starts from the same wanted map the plan was made
+//! from and then follows its own messages: a `Put` puts the new revision in (and the old one
+//! out), a `Remove` takes the object out.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Duration;
@@ -70,9 +62,7 @@ use torngat_proto::sync::{
     MAX_TOTAL_BYTES, is_single_object, known_kind, leaf, xor,
 };
 use torngat_proto::v1::sync_down::Msg;
-use torngat_proto::v1::{
-    Compared, Held, Kind, Put, Remove, Start, SyncDown, SyncUp, Unknown, remove::Reason,
-};
+use torngat_proto::v1::{Compared, Held, Kind, Put, Remove, Start, SyncDown, SyncUp};
 
 /// Most inventory entries of kinds this controller does not know (or the node did not declare), in
 /// all. An honest node lists none.
@@ -88,14 +78,6 @@ pub struct Wanted<J> {
     pub revision: u64,
     /// Its JSON (the `torngat_api` type of its kind), as the `Put` carries it.
     pub json: J,
-}
-
-/// A removal record for a node: the object left it (deleted, moved) and the node may still hold it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RemovalRecord {
-    /// The store revision of the removal.
-    pub revision: u64,
-    pub reason: Reason,
 }
 
 /// What the node said about itself in the first page of its `SyncUp`, as far as the comparison
@@ -143,7 +125,7 @@ pub enum InventoryError {
     TooMany,
 }
 
-/// Why the node would refuse an object or a record, so it is not sent.
+/// Why the node would refuse an object, so it is not sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Undeliverable {
     IdTooLong,
@@ -157,8 +139,6 @@ pub enum Undeliverable {
     TooManyOfKind,
     /// Beyond [`MAX_TOTAL_BYTES`] in all (the highest keys go).
     TooMuchData,
-    /// A removal record with no reason.
-    UnspecifiedReason,
 }
 
 /// Something the controller found that should not happen and must be logged; the object is left
@@ -172,15 +152,17 @@ pub enum Fault {
         held: u64,
         wanted: u64,
     },
-    /// In the same history the node holds a higher revision than the record of its removal, so the
-    /// node would refuse the `Remove` (stale). Nothing is sent; the object is left alone.
-    RecordBelowHeld {
+    /// In the same history the node holds an object the controller does not want there, at a
+    /// revision above the comparison's own, so the node would refuse the `Remove` (stale): no
+    /// controller serving at the comparison's revision sent it. Nothing is sent; the object is
+    /// left alone.
+    AboveComparison {
         kind: Kind,
         id: String,
         held: u64,
-        record: u64,
+        compared: u64,
     },
-    /// The node would refuse this object (or record); it is not sent and not in the digest.
+    /// The node would refuse this object; it is not sent and not in the digest.
     Undeliverable {
         kind: Kind,
         id: String,
@@ -191,19 +173,12 @@ pub enum Fault {
 /// The outcome of a comparison.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Plan {
-    /// The message bodies to send, in order, after `Start` and before `Compared`: `Put`,
-    /// `Remove` and `Unknown`. Inventory entries first (by kind, then id), then what the node
-    /// lacks.
+    /// The message bodies to send, in order, after `Start` and before `Compared`: `Put` and
+    /// `Remove`. Inventory entries first (by kind, then id), then what the node lacks.
     pub messages: Vec<Msg>,
     /// To log; nothing was sent for these.
     pub faults: Vec<Fault>,
-    /// Objects the node holds that the controller has no record of and the node does not know to
-    /// be removing: the caller records them as unclaimed.
-    pub unclaimed: Vec<ObjectKey>,
-    /// Records whose object the node does not list, with the record's revision: the inventory
-    /// itself confirms the removal ([`Settled::absent_from_inventory`]).
-    pub gone: Vec<(ObjectKey, u64)>,
-    /// Objects the node holds (not removing) that the controller wants there but will not send
+    /// Objects the node holds that the controller wants there but will not send
     /// ([`Fault::Undeliverable`]: too many of the kind, too large, too much in all), with the
     /// revision the node holds: nothing is sent for them, so the node keeps them, and keeps them
     /// in its digest. The caller counts them in the stream's ([`Outgoing::hold`]).
@@ -211,7 +186,7 @@ pub struct Plan {
     /// Inventory entries of a kind this controller does not know or the node did not declare;
     /// nothing was sent for them.
     pub unknown_kinds: u64,
-    /// Wanted objects and records of kinds the node did not declare; left out.
+    /// Wanted objects of kinds the node did not declare; left out.
     pub undeclared: u64,
 }
 
@@ -348,16 +323,13 @@ fn put_msg<J: AsRef<[u8]>>(key: &ObjectKey, w: &Wanted<J>) -> Msg {
 
 /// The comparison of a node's inventory with what the controller wants. See the module docs for
 /// the rules. `declared` comes from the node's first `SyncUp` page ([`Declared::from_first_page`]);
-/// its `rebase` is true when the node's history differs from the controller's. The `Compared`
-/// revision is the caller's.
+/// its `rebase` is true when the node's history differs from the controller's. `revision` is the
+/// comparison's own (the `Compared` revision): every `Remove` carries it.
 ///
 /// What the caller must do with the result:
 /// - [`Plan::faults`]: log each at error level and count it; never retry the comparison faster
-///   than [`CompareSpacing`] allows (a fault leaves the digests different for good, so every
-///   heartbeat would say [`Verdict::Differ`]).
-/// - [`Plan::unclaimed`]: record each object as unclaimed on that node (until the next stream).
-/// - [`Plan::gone`]: the inventory confirms those removals; pass the revision as
-///   [`Settled::absent_from_inventory`] to [`may_prune`].
+///   than [`CompareSpacing`] allows.
+/// - [`Plan::refused_held`]: count them in the stream's digest ([`Outgoing::hold`]).
 /// - [`Plan::unknown_kinds`], [`Plan::undeclared`]: count them.
 /// - An `Err` is a refusal of the stream; nothing was planned.
 ///
@@ -365,9 +337,9 @@ fn put_msg<J: AsRef<[u8]>>(key: &ObjectKey, w: &Wanted<J>) -> Msg {
 /// the store.
 pub fn plan<J: AsRef<[u8]>>(
     wanted: &BTreeMap<ObjectKey, Wanted<J>>,
-    records: &BTreeMap<ObjectKey, RemovalRecord>,
     inventory: &[Held],
     declared: &Declared,
+    revision: u64,
 ) -> Result<Plan, InventoryError> {
     let rebase = declared.rebase;
     let (held, unknown_kinds) = index_inventory(inventory, declared)?;
@@ -378,30 +350,10 @@ pub fn plan<J: AsRef<[u8]>>(
         faults: d.faults.clone(),
         ..Plan::default()
     };
-    // Records the node would refuse are faults and are left alone.
-    let mut records_ok = BTreeMap::new();
-    for (key, r) in records {
-        if !declared.kinds.contains(&key.0) {
-            plan.undeclared += 1;
-        } else if let Some(why) = shape_error(key.0, &key.1, r.revision)
-            .or((r.reason == Reason::Unspecified).then_some(Undeliverable::UnspecifiedReason))
-        {
-            plan.faults.push(undeliverable(key, why));
-        } else {
-            records_ok.insert(key, r);
-        }
-    }
-    let refused_record = |key: &ObjectKey| {
-        declared.kinds.contains(&key.0)
-            && records.contains_key(key)
-            && !records_ok.contains_key(key)
-    };
     for (key, h) in &held {
         // Refused objects are left alone: the node keeps what it holds.
         if d.refused.contains(key) {
-            if !h.removing {
-                plan.refused_held.push((key.clone(), h.revision));
-            }
+            plan.refused_held.push((key.clone(), h.revision));
             continue;
         }
         if let Some(w) = d.wanted.get(key) {
@@ -412,38 +364,25 @@ pub fn plan<J: AsRef<[u8]>>(
                     held: h.revision,
                     wanted: w.revision,
                 });
-            } else if h.removing || h.revision < w.revision || rebase {
+            } else if h.revision < w.revision || rebase {
                 // In a rebase equal revisions of two histories can hold different objects, so
                 // every object the node lists is sent again.
                 plan.messages.push(put_msg(key, w));
             }
-        } else if refused_record(key) {
-            // A record the node would refuse is left alone (its fault is already reported).
-        } else if let Some(r) = records_ok.get(key) {
-            // The node refuses a stale `Remove` unless it is already removing the object.
-            if !rebase && !h.removing && r.revision < h.revision {
-                plan.faults.push(Fault::RecordBelowHeld {
-                    kind: key.0,
-                    id: key.1.clone(),
-                    held: h.revision,
-                    record: r.revision,
-                });
-                continue;
-            }
+        } else if !rebase && h.revision > revision {
+            // The node would refuse a `Remove` below what it holds.
+            plan.faults.push(Fault::AboveComparison {
+                kind: key.0,
+                id: key.1.clone(),
+                held: h.revision,
+                compared: revision,
+            });
+        } else {
             plan.messages.push(Msg::Remove(Remove {
                 kind: key.0 as i32,
                 id: key.1.clone(),
-                revision: r.revision,
-                reason: r.reason as i32,
+                revision,
             }));
-        } else {
-            plan.messages.push(Msg::Unknown(Unknown {
-                kind: key.0 as i32,
-                id: key.1.clone(),
-            }));
-            if !h.removing {
-                plan.unclaimed.push(key.clone());
-            }
         }
     }
     for (key, w) in &d.wanted {
@@ -451,11 +390,6 @@ pub fn plan<J: AsRef<[u8]>>(
             plan.messages.push(put_msg(key, w));
         }
     }
-    plan.gone = records_ok
-        .iter()
-        .filter(|(k, _)| !wanted.contains_key(**k) && !held.contains_key(**k))
-        .map(|(k, r)| ((*k).clone(), r.revision))
-        .collect();
     Ok(plan)
 }
 
@@ -472,7 +406,6 @@ pub enum Change {
         kind: Kind,
         id: String,
         revision: u64,
-        reason: Reason,
     },
 }
 
@@ -501,13 +434,7 @@ impl Change {
                 json,
             } => shape_error(*kind, id, *revision)
                 .or((json.len() > MAX_OBJECT_BYTES).then_some(Undeliverable::TooLarge)),
-            Change::Remove {
-                kind,
-                id,
-                revision,
-                reason,
-            } => shape_error(*kind, id, *revision)
-                .or((*reason == Reason::Unspecified).then_some(Undeliverable::UnspecifiedReason)),
+            Change::Remove { kind, id, revision } => shape_error(*kind, id, *revision),
         }
     }
 }
@@ -570,8 +497,7 @@ pub enum BadStart {
 ///   [`Broken`] and [`Outgoing::check`] gives [`Verdict::NotYet`] until the next `begin`.
 /// - [`Enqueued::Undeliverable`]: log it like a fault. [`Enqueued::Ignored`]: nothing.
 /// - Heartbeats: pass the heartbeat's `stream` to [`Outgoing::check`]; a heartbeat of another
-///   stream gives [`Verdict::NotYet`] and counts for nothing. Use the heartbeat's cursor for
-///   [`may_prune`] only if [`Outgoing::cursor_trusted`] says so.
+///   stream gives [`Verdict::NotYet`] and counts for nothing.
 /// - [`Verdict::Differ`] and [`Verdict::Stalled`]: order a comparison (end the stream as above),
 ///   but only if [`CompareSpacing::allow`] says so; on [`Verdict::Agree`] call
 ///   [`CompareSpacing::agreed`]. Comparisons the node asks for itself (it opens a stream) are
@@ -737,12 +663,7 @@ impl Outgoing {
                     json,
                 })
             }
-            Change::Remove {
-                kind,
-                id,
-                revision,
-                reason,
-            } => {
+            Change::Remove { kind, id, revision } => {
                 if let Some(old) = self.wanted.remove(&(kind, id.clone())) {
                     xor(&mut self.digest, &leaf(kind, &id, old));
                 }
@@ -750,7 +671,6 @@ impl Outgoing {
                     kind: kind as i32,
                     id,
                     revision,
-                    reason: reason as i32,
                 })
             }
         };
@@ -795,14 +715,6 @@ impl Outgoing {
         }
     }
 
-    /// Whether a heartbeat's cursor belongs to this stream's history and may be used for
-    /// [`may_prune`]: the heartbeat is of this stream and the node's `seq` is at or past the
-    /// `seq` of this stream's `Compared` (so the node's current stream reached `Compared` in the
-    /// current history).
-    pub fn cursor_trusted(&self, stream: u64, node_seq: u64) -> bool {
-        stream == self.stream && self.compared_seq.is_some_and(|c| node_seq >= c)
-    }
-
     /// Counts in the digest an object the node holds, at the revision it holds, that the stream
     /// does not send: of a kind left out (the controller could not read it), or refused
     /// ([`Plan::refused_held`]). The node keeps it, and keeps it in its own digest; a later `Put`
@@ -824,7 +736,7 @@ impl Outgoing {
         self.stream
     }
 
-    /// The digest of what the controller wants on the node, as of [`Outgoing::seq`].
+    /// The digest of what the controller sent the node, as of [`Outgoing::seq`].
     pub fn digest(&self) -> [u8; 16] {
         self.digest
     }
@@ -895,41 +807,6 @@ impl CompareSpacing {
     pub fn agreed(&mut self) {
         *self = Self::new();
     }
-}
-
-/// What the controller knows about whether a node still holds an object it has a removal record
-/// for. Any one of these confirms the node holds nothing to remove. The evidence carries the
-/// revisions it is valid for, so evidence about an earlier life of the same object (moved away,
-/// moved back, deleted again) never prunes the record of a later removal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Settled {
-    /// The node never held the object (known from this stream: not listed, and no `Put` sent
-    /// since).
-    pub never_held: bool,
-    /// The store revision at which the object's own "gone" report was accepted, if one was. It
-    /// counts only if it is not below the record's revision, and it must be a report received in
-    /// the current history (drop reports on a restore).
-    pub reported_gone: Option<u64>,
-    /// The revision of the record a comparison's inventory did not list the object for (the
-    /// revision in [`Plan::gone`]). It counts only if it equals the record's revision.
-    pub absent_from_inventory: Option<u64>,
-}
-
-/// Whether a removal record may be deleted: the node's `cursor` has passed the record's revision
-/// and the cursor is trusted (`cursor_trusted`: [`Outgoing::cursor_trusted`], so the cursor
-/// belongs to the current history), and the node holds nothing to remove ([`Settled`], valid for
-/// this record's revision). Never from an untrusted cursor.
-pub fn may_prune(
-    record_revision: u64,
-    cursor: u64,
-    cursor_trusted: bool,
-    settled: Settled,
-) -> bool {
-    cursor_trusted
-        && cursor >= record_revision
-        && (settled.never_held
-            || settled.reported_gone.is_some_and(|r| r >= record_revision)
-            || settled.absent_from_inventory == Some(record_revision))
 }
 
 #[cfg(test)]

@@ -36,17 +36,18 @@
 //!   being decoded, only in streams that hold an inventory permit (at most 8 at once): each at
 //!   most `MAX_SYNC_UP_BYTES` (about 290 KB), about 6 MB of entries, whose vector grows by doubling
 //!   (about 16 MB at its peak, about 10.5 MB at rest).
-//! - **For each open stream** the index keeps 16 bytes per object its inventory listed and per
-//!   object sent since, the records its inventory confirmed, and at most 1,000 unclaimed ids:
-//!   about 2.3 MB for a node that holds 141,000 objects, a few hundred bytes for one with ten.
+//! - **For each open stream** the index keeps what it sent the node (the digest's map: an id and
+//!   a revision per object the node is to hold) and the changes queued for it (at most 20,000 and
+//!   64 MiB).
 //!
 //! A stream ends with `ABORTED` and "compare again" when the controller wants a new comparison:
-//! its queue overflowed, the digests differ or the node stalled (spaced per node), a kind it
-//! left out can be read again, the store's history was replaced, or its answer took too long.
+//! its queue overflowed, a change was not taken in time, the digests differ or the node stalled
+//! (spaced per node), a kind it left out can be read again, the store's history was replaced, its
+//! node record was removed or replaced, or its answer took too long.
 //! When the transport has no room left for that status (a message not taken in time), the
 //! stream just ends; the agent takes an end without a status as "compare again" too.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -61,9 +62,7 @@ use torngat_proto::sync::{KNOWN_KINDS, MAX_HISTORY_BYTES, MAX_ID_BYTES, MAX_OBJE
 use torngat_proto::v1::{Held, SyncDown, SyncUp};
 
 use crate::identity;
-use crate::node_index::{
-    Counters, NodeIndex, NotOpened, Take, View, compare_again, log_faults, shown,
-};
+use crate::node_index::{Counters, NodeIndex, NotOpened, Take, View, compare_again, log_faults};
 use crate::sync_plan::{MAX_UNKNOWN_ENTRIES, plan};
 
 /// Most `Held` entries in one page of an inventory.
@@ -472,25 +471,6 @@ fn mib_of(bytes: usize) -> u32 {
         .clamp(1, ANSWER_BUDGET_MIB)
 }
 
-/// Logs a comparison's unclaimed objects: one line, with their number by kind and at most eight
-/// of their ids as a log shows a node's ids ([`shown`]).
-fn log_unclaimed(me: &Name, unclaimed: &[crate::sync_plan::ObjectKey]) {
-    if unclaimed.is_empty() {
-        return;
-    }
-    let mut by_kind: BTreeMap<String, usize> = BTreeMap::new();
-    for (kind, _) in unclaimed {
-        *by_kind.entry(format!("{kind:?}")).or_default() += 1;
-    }
-    let some: Vec<String> = unclaimed
-        .iter()
-        .take(8)
-        .map(|(kind, id)| format!("{kind:?} {:?}", shown(id)))
-        .collect();
-    tracing::warn!(node = %me, count = unclaimed.len(), kinds = ?by_kind, ids = ?some,
-        "unclaimed: the node holds objects the controller has no record of; it keeps them");
-}
-
 /// Runs one stream of `me` (whose certificate is `cert`): collects its inventory from `up`,
 /// compares, sends the answer and the changes on `tx` until the stream ends: replaced by a newer
 /// one, "compare again", the node's identity no longer admitting its certificate (checked in the
@@ -612,12 +592,11 @@ pub(crate) async fn run<S>(
     };
     let planned = plan(
         &opened.wanted,
-        &opened.records,
         &inventory,
         &opened.declared,
+        opened.compared,
     );
     drop(opened.wanted);
-    drop(opened.records);
     let p = match planned {
         Ok(p) => p,
         Err(e) => {
@@ -627,25 +606,17 @@ pub(crate) async fn run<S>(
     log_faults(&me, &p.faults, counters);
     Counters::add(&counters.unknown_kinds, p.unknown_kinds);
     Counters::add(&counters.undeclared, p.undeclared);
-    Counters::add(&counters.unclaimed, p.unclaimed.len() as u64);
     if p.unknown_kinds > 0 {
         tracing::error!(node = %me, entries = p.unknown_kinds,
             "a node lists objects of kinds this controller does not know or it did not declare");
     }
-    log_unclaimed(&me, &p.unclaimed);
-    let (puts, removes) = p.messages.iter().fold((0, 0), |(a, b), m| match m {
-        torngat_proto::v1::sync_down::Msg::Put(_) => (a + 1, b),
-        torngat_proto::v1::sync_down::Msg::Remove(_) => (a, b + 1),
-        _ => (a, b),
-    });
-    let Some(answer) = cx.index.answer(
-        &me,
-        stream,
-        &inventory,
-        p,
-        opened.declared.rebase,
-        opened.compared,
-    ) else {
+    let removes = p
+        .messages
+        .iter()
+        .filter(|m| matches!(m, torngat_proto::v1::sync_down::Msg::Remove(_)))
+        .count();
+    let puts = p.messages.len() - removes;
+    let Some(answer) = cx.index.answer(&me, stream, &inventory, p, opened.compared) else {
         // Replaced, or ended meanwhile: the loop below says why.
         return end_now(&cx.index, &me, stream, &out).await;
     };

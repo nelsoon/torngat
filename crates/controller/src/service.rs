@@ -529,7 +529,7 @@ impl Control for ControlService {
         let (me, der) = identity::presented(&req)?;
         heartbeat_check(&self.index, &self.ctl.store, &me, &der).await?;
         self.ctl.live.touch(&me);
-        // Its stream, seq, cursor and digest, together: checked against the node's stream.
+        // Its stream, seq and digest, together: checked against the node's stream.
         self.index.heartbeat_sync(&me, req.get_ref());
         // No interval to impose.
         Ok(Response::new(HeartbeatResponse { interval_ms: 0 }))
@@ -563,27 +563,6 @@ impl Control for ControlService {
         Ok(Response::new(Box::pin(
             tokio_stream::wrappers::ReceiverStream::new(rx),
         )))
-    }
-
-    async fn report_removed(
-        &self,
-        req: Request<RemovedReport>,
-    ) -> Result<Response<ReportResponse>, Status> {
-        let me = identity::authenticate(&self.ctl.store, &req).await?;
-        let r = req.into_inner();
-        let kind = torngat_proto::sync::known_kind(r.kind).ok_or_else(|| bad("kind"))?;
-        if r.id.is_empty()
-            || r.id.len() > torngat_proto::sync::MAX_ID_BYTES
-            || r.revision == u64::MAX
-        {
-            return Err(bad("removal"));
-        }
-        // Only the caller's own record, at exactly that revision, counts.
-        if self.index.report_removed(&me, (kind, r.id), r.revision) {
-            Ok(Response::new(ReportResponse {}))
-        } else {
-            Err(Status::unavailable("retry"))
-        }
     }
 
     async fn report_instance(
@@ -1372,7 +1351,7 @@ mod tests {
             .skip(1)
             .map(|r| snake(r.split('(').next().unwrap_or_default().trim()))
             .collect();
-        assert_eq!(rpcs.len(), 15, "the Control service's RPCs: {rpcs:?}");
+        assert_eq!(rpcs.len(), 14, "the Control service's RPCs: {rpcs:?}");
 
         let src = without_comments(include_str!("service.rs"));
         let start = src

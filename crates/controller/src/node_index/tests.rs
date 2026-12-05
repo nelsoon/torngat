@@ -50,7 +50,7 @@ impl Rng {
 pub(crate) async fn store() -> (TempDir, Store) {
     let (dir, store) = bare_store().await;
     // As `torngatd init` makes it.
-    assert!(crate::sync_records::ensure_history(&store).await.unwrap());
+    assert!(crate::sync_history::ensure_history(&store).await.unwrap());
     (dir, store)
 }
 
@@ -694,17 +694,6 @@ async fn woken(w: &mut NodeWatch) -> bool {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_change_wakes_the_nodes_it_touches_and_no_other() {
     let (_dir, store) = store().await;
-    // Their node records: a removal record is keyed by the node's uid.
-    for x in ["n1", "n2", "n3"] {
-        store
-            .put(
-                keys::node(&n(x)).unwrap(),
-                node_record(x, node_uid(x)),
-                Precondition::None,
-            )
-            .await
-            .unwrap();
-    }
     let index = NodeIndex::start(store.clone());
     assert!(index.sync().await);
     let mut w: Vec<NodeWatch> = ["n1", "n2", "n3"]
@@ -723,28 +712,6 @@ async fn a_change_wakes_the_nodes_it_touches_and_no_other() {
         }
         assert_eq!(got, want, "{what}");
     };
-    // A departure's removal record is written a moment later, and wakes that node again (its
-    // stream sends the `Remove`): it is let in, and that wake taken, before the next step.
-    // Only the departed node is woken by it: if its wake was not already taken with the
-    // departure's own, it is the one woken now, and no other node ever is.
-    let recorded = async |w: &mut Vec<NodeWatch>, node: usize| {
-        let name = ["n1", "n2", "n3"][node];
-        let key = keys::removal(node_uid(name), "instance", &instance_uid("a")).unwrap();
-        while store.get(&key).await.unwrap().is_none() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert!(index.sync().await);
-        let mut got = [false; 3];
-        for (i, x) in w.iter_mut().enumerate() {
-            got[i] = woken(x).await;
-        }
-        let mut only = [false; 3];
-        only[node] = true;
-        assert!(
-            got == only || got == [false; 3],
-            "the record of {name}'s departure woke {got:?}"
-        );
-    };
     put(ikey("a"), instance("a", Some("n1"), &[]))
         .await
         .unwrap();
@@ -753,7 +720,6 @@ async fn a_change_wakes_the_nodes_it_touches_and_no_other() {
         .await
         .unwrap();
     expect(&mut w, [true, true, false], "moved from n1 to n2").await;
-    recorded(&mut w, 0).await;
     put(ikey("a"), instance("a", Some("n2"), &["net0"]))
         .await
         .unwrap();
@@ -771,7 +737,6 @@ async fn a_change_wakes_the_nodes_it_touches_and_no_other() {
     expect(&mut w, [false, false, false], "an operation").await;
     store.delete(ikey("a"), Precondition::None).await.unwrap();
     expect(&mut w, [false, true, false], "deleted from n2").await;
-    recorded(&mut w, 1).await;
     // A host network of n3.
     let host = json!({"metadata": {"name": "h0", "scope": Scope::Platform, "uid": uid(2), "generation": 1},
                       "spec": {"node": "n3", "uplink": "eth1", "roles": ["provider"]}});

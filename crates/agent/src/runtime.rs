@@ -42,8 +42,7 @@ pub trait Runtime: Send + Sync + 'static {
     /// Uids of instances currently running.
     fn running(&self) -> impl Future<Output = Vec<Uuid>> + Send;
     /// Removes what the runtime keeps of instances (console log, UEFI variables) that are not in
-    /// `keep`. Only called with every instance that is assigned, stopped after a restore
-    /// ([`crate::synced::Lists::stopped`]) or may still run in `keep`.
+    /// `keep`. Only called with every instance that is assigned or may still run in `keep`.
     fn forget(&self, keep: &std::collections::BTreeSet<Uuid>) -> impl Future<Output = ()> + Send {
         let _ = keep;
         async {}
@@ -66,16 +65,27 @@ pub trait Runtime: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Box<dyn ConsoleIo>, AttachError>> + Send;
 }
 
-/// In-memory runtime for tests: the running instances and the disks each started with, and the
-/// instances whose state it keeps (every one started, until [`Runtime::forget`] drops it).
-/// Instances named `fail-*` fail to start.
+/// In-memory runtime for tests: the running instances and the disks each started with, the
+/// instances whose state it keeps (every one started, until [`Runtime::forget`] drops it), and how
+/// many times each was started. Instances named `fail-*` fail to start.
 #[derive(Debug, Clone, Default)]
 pub struct FakeRuntime(
     Arc<Mutex<BTreeMap<Uuid, Vec<Disk>>>>,
     Arc<Mutex<std::collections::BTreeSet<Uuid>>>,
+    Arc<Mutex<BTreeMap<Uuid, u32>>>,
 );
 
 impl FakeRuntime {
+    /// How many times the instance was started (a stop and a start again counts two).
+    pub fn starts(&self, uid: Uuid) -> u32 {
+        self.2
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&uid)
+            .copied()
+            .unwrap_or(0)
+    }
+
     /// Whether it keeps state of the instance: started once and not forgotten since.
     pub fn keeps_state(&self, uid: Uuid) -> bool {
         self.1
@@ -103,11 +113,17 @@ impl Runtime for FakeRuntime {
         if inst.metadata.name.as_str().starts_with("fail-") {
             return Err("simulated start failure".into());
         }
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .entry(inst.metadata.uid)
-            .or_insert_with(|| disks.to_vec());
+        let mut running = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let std::collections::btree_map::Entry::Vacant(e) = running.entry(inst.metadata.uid) {
+            e.insert(disks.to_vec());
+            *self
+                .2
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entry(inst.metadata.uid)
+                .or_default() += 1;
+        }
+        drop(running);
         self.1
             .lock()
             .unwrap_or_else(PoisonError::into_inner)

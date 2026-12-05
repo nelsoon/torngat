@@ -1,12 +1,12 @@
 //! One fake node: what a real agent does over its connection (`torngat_agent::session`), with
 //! nothing behind it. It connects with its own key and certificate (TLS sessions resumed across
 //! reconnects, as the agent does), registers, sends a heartbeat every
-//! [`torngat_agent::HEARTBEAT_EVERY`] (with its stream's numbering, cursor and digest), opens the
+//! [`torngat_agent::HEARTBEAT_EVERY`] (with its stream's numbering and digest), opens the
 //! `Sync` and request streams (listing what it holds, [`torngat_agent::Synced`], kept across its
 //! sessions as the agent keeps it), reports each instance it is wanted to hold as running (or
 //! stopped) once per generation and session, and reconnects after the agent's backoff when its
 //! session ends. What it holds is checked after each comparison and each later change
-//! ([`crate::check`]), and every call timed. Removals are taken as done at once and reported.
+//! ([`crate::check`]), and every call timed.
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -241,14 +241,6 @@ impl FakeNode {
                         return End::Undecodable;
                     }
                     // During a comparison: once it ends.
-                    if !synced.state().compared() {
-                        continue;
-                    }
-                    // Removals are done at once here.
-                    for (kind, id, revision) in synced.removing() {
-                        synced.removed(kind, &id, revision);
-                    }
-                    synced.report(&mut client).await;
                     let Some(lists) = synced.lists() else { continue };
                     if first {
                         first = false;

@@ -155,7 +155,7 @@ pub fn host_network(name: &Name) -> Result<Key, KeyError> {
     Key::new("platform", ["hostnetworks", name.as_str()])
 }
 
-/// The identifier of the store's history (`crate::sync_records`): made by `init`, replaced by a
+/// The identifier of the store's history (`crate::sync_history`): made by `init`, replaced by a
 /// restore.
 pub fn sync_history() -> Result<Key, KeyError> {
     Key::new("platform", ["synchistory"])
@@ -164,24 +164,4 @@ pub fn sync_history() -> Result<Key, KeyError> {
 /// The prefix of [`sync_history`]: the key itself.
 pub fn sync_history_prefix() -> Result<Prefix, KeyError> {
     Prefix::new("platform", ["synchistory"])
-}
-
-/// A removal record: the object of kind segment `kind`, id `id`, is to leave the node whose
-/// record has uid `node` (`crate::sync_records`). By uid, not name: a node enrolled again under
-/// the same name is another node, with no records.
-pub fn removal(node: Uuid, kind: &str, id: &str) -> Result<Key, KeyError> {
-    Key::new(
-        "platform",
-        ["removals", node.hyphenated().to_string().as_str(), kind, id],
-    )
-}
-
-/// Every removal record, of every node.
-pub fn removals() -> Result<Prefix, KeyError> {
-    Prefix::new("platform", ["removals"])
-}
-
-/// The removal records of `node`.
-pub fn removals_of(node: &Name) -> Result<Prefix, KeyError> {
-    Prefix::new("platform", ["removals", node.as_str()])
 }

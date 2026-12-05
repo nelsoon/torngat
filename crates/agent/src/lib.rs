@@ -1073,8 +1073,8 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
         let mut hb = client.clone();
         // Heartbeats keep going through transient errors (e.g. a controller leader change).
         // The first at a random point of the period (the registration counts as one), so that nodes
-        // that connected together do not send them together. Each carries the stream's numbering,
-        // cursor and digest as they are when it is sent.
+        // that connected together do not send them together. Each carries the stream's numbering
+        // and digest as they are when it is sent.
         let beat = synced.heartbeats();
         let phase = backoff::phase(HEARTBEAT_EVERY, backoff::spread_seed());
         let _heartbeat = Aborting(tokio::spawn(async move {
@@ -1114,8 +1114,6 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
         retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // What the controller wants here: instances, and storage (`None` while left alone).
         let mut instances: Vec<Instance> = vec![];
-        // Unclaimed instances stopped after a restore (`synced::Lists::stopped`).
-        let mut stopped: BTreeSet<Uuid> = BTreeSet::new();
         let mut assigned: Option<storage::Assigned> = None;
         // The node's networks; `None` until told, or while the controller cannot read them.
         let mut networks: Option<torngat_api::network::NodeNetworks> = None;
@@ -1150,11 +1148,8 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                             tracing::error!(error = %e, "a message from the controller is refused: the stream ends");
                             return Err(AgentError::Sync(e));
                         }
-                        // During a comparison only the state changes; the handlers run at its end
-                        // and after each change.
-                        if !synced.due() {
-                            continue;
-                        }
+                        // During a comparison only the state changes; the handlers run once it is
+                        // complete, and after each change.
                         let Some(lists) = synced.lists() else { continue };
                         // Its comparison done: the session counts as healthy from here.
                         first_set.get_or_insert_with(std::time::Instant::now);
@@ -1165,7 +1160,6 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                             .iter()
                             .map(|b| serde_json::from_slice::<Instance>(b))
                             .collect::<Result<Vec<_>, _>>()?;
-                        stopped = lists.stopped;
                         changed = true;
                         assigned = lists.storage.as_ref().and_then(|s| {
                             storage::Assigned::decode(s, storage::Assigned::instances(&instances))
@@ -1178,14 +1172,12 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                             }
                         }
                     }
-                    _ = retry.tick(), if assigned.is_some() || waiting || synced.pending() => {}
+                    _ = retry.tick(), if assigned.is_some() || waiting => {}
                     () = step_done.notified() => {}
                 }
                 // Storage first: it opens the disks that instances start with.
                 // A volume opened or grown since: running instances get it.
                 let mut disks_changed = false;
-                // The storage handlers ran to their end: evidence for removals.
-                let mut storage_ran = false;
                 if let Some(a) = &assigned {
                     // Copies first: one that ended is reported in this pass.
                     importer.fill(storage.fills(a)).await;
@@ -1205,32 +1197,15 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                     importer
                         .reconcile(&mut client, &a.images, &a.image_settings, opened)
                         .await;
-                    storage_ran = true;
                 }
                 if changed || waiting || disks_changed {
                     let disks = |i: &Instance| storage.disks(assigned.as_ref(), i);
-                    waiting = reconcile(&mut client, runtime, &instances, &stopped, disks, &mut reported)
-                        .await?;
+                    waiting = reconcile(&mut client, runtime, &instances, disks, &mut reported).await?;
                 }
                 // After the instances: their interfaces exist once they run.
                 if let Some(n) = &networks {
                     guests.refresh(&mut client, &instances).await;
                     network.apply(&instances, n, &guests).await;
-                }
-                // Removals, on each handler's own evidence (`synced::released`); each is then
-                // reported until answered.
-                if synced.due() {
-                    let running: BTreeSet<Uuid> = runtime.running().await.into_iter().collect();
-                    let closed = |u| storage.closed(u);
-                    let importing = |u| importer.importing(u);
-                    synced.settle(&synced::Pass {
-                        storage: storage_ran && storage.swept(),
-                        instances_known: !runtime.unsettled(),
-                        running: &running,
-                        volume_closed: &closed,
-                        importing: &importing,
-                    });
-                    synced.report(&mut client).await;
                 }
                 // The next retry comes a full interval after this pass, however long it took.
                 retry.reset();
@@ -1415,13 +1390,11 @@ async fn console_output<R: Runtime>(runtime: &R, c: &ConsoleOutputRequest) -> no
 /// Brings the runtime in line with the assigned set and reports changes. An instance starts once
 /// `disks` has them all, and a running one gets those added or grown since; returns whether one
 /// should be looked at again soon (it waits for its disks, failed to start, or the runtime could
-/// not tell whether it runs). Instances in `stopped` (unclaimed, stopped after a restore) are not
-/// assigned, so they are stopped too, but what the runtime keeps of them stays.
+/// not tell whether it runs).
 pub async fn reconcile<R: Runtime>(
     client: &mut ControlClient<Channel>,
     runtime: &R,
     assigned: &[Instance],
-    stopped: &BTreeSet<Uuid>,
     disks: impl Fn(&Instance) -> Disks,
     reported: &mut Reported,
 ) -> Result<bool, AgentError> {
@@ -1432,7 +1405,7 @@ pub async fn reconcile<R: Runtime>(
     let wanted: BTreeSet<Uuid> = assigned.iter().map(|i| i.metadata.uid).collect();
 
     // Anything running that is no longer assigned here is stopped.
-    let mut keep: BTreeSet<Uuid> = wanted.union(stopped).copied().collect();
+    let mut keep = wanted.clone();
     for uid in running.difference(&wanted) {
         if let Err(e) = runtime.stop(*uid).await {
             tracing::warn!(%uid, error = %e, "failed to stop unassigned instance");

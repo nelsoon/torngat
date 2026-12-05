@@ -45,7 +45,7 @@
 //! (`node_index::oracle`, today's code), which its property test checks over generated store
 //! histories.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::Hash;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
@@ -61,7 +61,6 @@ use torngat_api::node::Node;
 use torngat_api::settings::ImageSettings;
 use torngat_api::storage::{StoragePool, Volume, VolumePhase, VolumeType};
 use torngat_api::{Name, Object, Scope};
-use torngat_proto::v1::remove::Reason;
 use torngat_store::{Event, Key, KeyError, Prefix, Store, StoreError, Unconfirmed, Versioned};
 use uuid::Uuid;
 
@@ -145,7 +144,6 @@ enum Kind {
     Node,
     Identity,
     History,
-    Removal,
 }
 
 /// Where each kind is stored.
@@ -176,7 +174,6 @@ impl Layout {
                 (Kind::Node, keys::nodes()?),
                 (Kind::Identity, keys::node_identities()?),
                 (Kind::History, keys::sync_history_prefix()?),
-                (Kind::Removal, keys::removals()?),
             ],
             settings,
             history: keys::sync_history()?,
@@ -359,24 +356,8 @@ pub(crate) struct World {
     logged: HashMap<Key, u64>,
     /// The highest store revision applied: the read's, then each change's.
     top: u64,
-    /// The store's history (`crate::sync_records`); `Err` if its value is not one.
+    /// The store's history (`crate::sync_history`); `Err` if its value is not one.
     history: Option<Result<Vec<u8>, ()>>,
-    /// The removal records of the current history, by node uid and object.
-    records: BTreeMap<(Uuid, ObjectKey), Rec>,
-    /// How many of those each node (by uid) has.
-    record_counts: HashMap<Uuid, usize>,
-    /// Records of another history, or of a node uid that is no node's: deleted, never used.
-    stale_records: Vec<(Key, u64)>,
-    /// Records of another version or shape (a newer controller's): left alone.
-    unknown_records: HashSet<Key>,
-}
-
-/// A removal record of the current history.
-#[derive(Debug, Clone)]
-pub(crate) struct Rec {
-    pub key: Key,
-    pub rev: u64,
-    pub reason: Reason,
 }
 
 /// Which nodes' sets a change can change.
@@ -386,15 +367,9 @@ pub(crate) struct Touched {
     nodes: BTreeSet<Name>,
     /// The history was replaced (not set by its first appearance).
     history: bool,
-    /// A removal record written (or replaced) by this change: the node's uid, the object.
-    record: Option<(Uuid, ObjectKey)>,
-    /// A node record removed by this change, or replaced by one of another uid: the name, and
-    /// the old uid if it decoded. Its removal records go, and what is kept for that name.
-    node_gone: Option<(Name, Option<Uuid>)>,
-    /// A removal record written (whatever it holds).
-    record_key: Option<Key>,
-    /// A removal record of another version or shape was seen.
-    unknown_record: bool,
+    /// A node record removed by this change, or replaced by one of another uid: what is kept
+    /// for that name goes.
+    node_gone: Option<Name>,
 }
 
 impl Touched {
@@ -434,18 +409,10 @@ impl World {
         applied: u64,
     ) -> Self {
         let mut w = Self::default();
-        // Records are checked against the history, which may come after them in the read.
-        let (history, rows): (Vec<_>, Vec<_>) = rows
-            .into_iter()
-            .partition(|(k, _)| layout.kind(k) == Some(Kind::History));
-        // Records last: they are checked against the history and the node records.
-        let (records, rows): (Vec<_>, Vec<_>) = rows
-            .into_iter()
-            .partition(|(k, _)| layout.kind(k) == Some(Kind::Removal));
         // Each raw value is dropped once its row is made. Pool, volume and image rows keep a copy
         // of their stored value (it is what their node gets); instance rows keep only what their
         // node gets, without SSH keys and user data.
-        for (k, v) in history.into_iter().chain(rows).chain(records) {
+        for (k, v) in rows {
             // Logged before at this revision: not again. Keys gone since are forgotten.
             if let Some(r) = logged.get(&k) {
                 w.logged.insert(k.clone(), *r);
@@ -677,7 +644,7 @@ impl World {
                 );
                 if gone {
                     let name = key.as_str().rsplit('/').next().unwrap_or_default();
-                    t.node_gone = Name::new(name).ok().map(|n| (n, old));
+                    t.node_gone = Name::new(name).ok();
                 }
             }
             Kind::Identity => {
@@ -690,7 +657,7 @@ impl World {
                 t.node(Name::new(name).ok().as_ref());
             }
             Kind::History => {
-                let row = value.map(|v| crate::sync_records::decode_history(v).ok_or(()));
+                let row = value.map(|v| crate::sync_history::decode_history(v).ok_or(()));
                 if row != self.history {
                     // Only a restore replaces it, and a restore starts a new process: a change
                     // while running ends every stream (each compares again).
@@ -704,83 +671,8 @@ impl World {
                 }
                 self.history = row;
             }
-            Kind::Removal => self.apply_record(key, value, revision, &mut t),
         }
         t
-    }
-
-    /// A removal record written, replaced or deleted. One of another history, or that is not a
-    /// record, is never used and is to be deleted ([`World::stale_records`]).
-    fn apply_record(&mut self, key: &Key, value: Option<&[u8]>, revision: u64, t: &mut Touched) {
-        if value.is_some() {
-            // Whatever it holds, a write the index made is no longer on its way.
-            t.record_key = Some(key.clone());
-        }
-        let Some(value) = value else {
-            self.unknown_records.remove(key);
-            if let Some(at) = removal_parts(key) {
-                self.drop_record(&at);
-            }
-            return;
-        };
-        let Some((node, object)) = removal_parts(key) else {
-            // Not a key this version writes: a newer version's, left alone.
-            self.unknown_records.insert(key.clone());
-            t.unknown_record = true;
-            return;
-        };
-        let at = (node, object.clone());
-        let Some(rec) = crate::sync_records::decode_record(value) else {
-            // Another version or shape: never read as something else, never deleted (a rollback
-            // must not delete a newer controller's records); not counted, not sent.
-            self.drop_record(&at);
-            self.unknown_records.insert(key.clone());
-            t.unknown_record = true;
-            return;
-        };
-        self.unknown_records.remove(key);
-        let current = self.history.as_ref().and_then(|h| h.as_ref().ok());
-        // The key names the node by its uid. One that is no node's (written late for a node
-        // removed since) belongs to no node: deleted, unless some node record does not decode
-        // (it may be that one's: then kept, and reachable only through a node of that uid).
-        let owner = self.node_named(node);
-        match current {
-            // No history yet: records are only written with one, so this is not one of ours to
-            // judge; it is left alone.
-            None => self.drop_record(&at),
-            Some(h) if *h != rec.history => {
-                self.drop_record(&at);
-                self.stale_records.push((key.clone(), revision));
-            }
-            Some(_) if owner.is_none() && self.nodes.bad == 0 => {
-                self.drop_record(&at);
-                self.stale_records.push((key.clone(), revision));
-            }
-            Some(_) => {
-                let r = Rec {
-                    key: key.clone(),
-                    rev: revision,
-                    reason: rec.reason,
-                };
-                if self.records.insert(at, r).is_none() {
-                    *self.record_counts.entry(node).or_default() += 1;
-                }
-                t.node(owner.as_ref());
-                t.record = Some((node, object));
-            }
-        }
-    }
-
-    /// A record leaves the index (deleted, or not one of ours).
-    fn drop_record(&mut self, at: &(Uuid, ObjectKey)) {
-        if self.records.remove(at).is_some()
-            && let Some(n) = self.record_counts.get_mut(&at.0)
-        {
-            *n -= 1;
-            if *n == 0 {
-                self.record_counts.remove(&at.0);
-            }
-        }
     }
 
     /// Replaces `key`'s row in the table `table` picks: the old row is unlinked from its groups
@@ -1046,21 +938,6 @@ impl World {
     }
 }
 
-/// The node uid and object of a removal record's key
-/// (`platform/removals/<node uid>/<kind>/<id>`), if it is one this version writes (the uid in
-/// its hyphenated lowercase form, as written).
-pub(crate) fn removal_parts(key: &Key) -> Option<(Uuid, ObjectKey)> {
-    let mut parts = key.as_str().split('/').skip(2);
-    match (parts.next(), parts.next(), parts.next(), parts.next()) {
-        (Some(node), Some(kind), Some(id), None) => Uuid::parse_str(node)
-            .ok()
-            .filter(|u| u.hyphenated().to_string() == node)
-            .zip(crate::sync_records::segment_kind(kind))
-            .map(|(node, kind)| (node, (kind, id.to_owned()))),
-        _ => None,
-    }
-}
-
 /// An instance's row. It is decoded as the full read decodes it (from the stored bytes, so that
 /// exactly the same values fail), and its node's form is made from those bytes: a second parse,
 /// as a JSON value, because the node gets the stored fields as they are, in their order, less
@@ -1208,8 +1085,8 @@ struct Shared {
     store: Store,
     hooks: Hooks,
     timing: Timing,
-    /// Removal record writes and deletes, for the writer task.
-    ops: mpsc::Sender<sync::Op>,
+    /// Wakes the task that makes the store's history when it has none.
+    make_history: tokio::sync::Notify,
     counters: sync::Counters,
     /// When the index started: the clock of comparison spacing.
     started: Instant,
@@ -1273,7 +1150,7 @@ impl Shared {
             && st.world.history.is_none();
         drop(st);
         if no_history {
-            sync::send_ops(self, vec![sync::Op::EnsureHistory]);
+            self.make_history.notify_one();
         }
         let before = if announced != after { announced } else { live };
         if before != after {
@@ -1335,7 +1212,7 @@ impl Drop for Gone {
 pub(crate) struct NodeIndex {
     shared: Arc<Shared>,
     _task: Arc<Task>,
-    _writer: Arc<Task>,
+    _history: Arc<Task>,
 }
 
 /// Its state only: never an object, a key hash or a node's set.
@@ -1380,14 +1257,11 @@ impl NodeIndex {
 
     fn start_with(store: Store, hooks: Hooks) -> Self {
         let (sync, sync_rx) = mpsc::channel(SYNC_QUEUE);
-        let (ops, ops_rx) = mpsc::channel(hooks.ops_queue().unwrap_or(sync::OPS_QUEUE));
         let shared = Arc::new(Shared {
             state: RwLock::new(State {
                 status: Status::Building,
                 world: World::default(),
-                sync: sync::SyncSide::new(
-                    hooks.max_records().unwrap_or(sync::MAX_RECORDS_PER_NODE),
-                ),
+                sync: sync::SyncSide::default(),
                 confirmed: None,
                 lost: false,
                 announced: Lead::Lost,
@@ -1399,16 +1273,16 @@ impl NodeIndex {
             timing: hooks.timing().unwrap_or_default(),
             hooks,
             builds: Default::default(),
-            ops,
+            make_history: tokio::sync::Notify::new(),
             counters: sync::Counters::default(),
             started: Instant::now(),
         });
         let task = tokio::spawn(supervise(shared.clone(), sync_rx));
-        let writer = tokio::spawn(sync::writer(shared.clone(), ops_rx));
+        let history = tokio::spawn(sync::make_history(shared.clone()));
         Self {
             shared,
             _task: Arc::new(Task(task)),
-            _writer: Arc::new(Task(writer)),
+            _history: Arc::new(Task(history)),
         }
     }
 
@@ -1612,38 +1486,24 @@ fn apply_event(e: Event, layout: &Layout, applied: u64, shared: &Shared) {
         e.value.as_deref().map(Vec::as_slice),
         e.revision,
     );
-    if let Some((n, uid)) = touched.node_gone.take() {
-        st.node_removed(&n, uid);
+    if let Some(n) = touched.node_gone.take() {
+        st.node_removed(&n);
     }
     if touched.history {
         st.end_all();
     }
-    if touched.all {
-        st.track_all(&shared.counters);
+    let no_history = if touched.all {
+        st.track_all(&shared.counters)
     } else {
         for n in &touched.nodes {
             st.track(n, &shared.counters);
         }
-    }
-    if let Some(key) = touched.record_key.take() {
-        st.not_writing(&key);
-    }
-    if e.value.is_none() && layout.kind(&e.key) == Some(Kind::Removal) {
-        st.record_deleted(&e.key);
-    }
-    if let Some((uid, object)) = touched.record.take() {
-        st.record_stored(uid, &object, &shared.counters);
-    }
-    if std::mem::take(&mut touched.unknown_record) {
-        tracing::error!(key = ?shown(e.key.as_str()), known = st.world.unknown_records.len(),
-            "a removal record of another version or shape is left alone (neither used nor deleted)");
-    }
-    st.collect_stale();
-    let ops = std::mem::take(&mut st.sync.ops);
-    let unrecorded = st.take_unrecorded();
+        false
+    };
     drop(st);
-    sync::send_ops(shared, ops);
-    sync::log_unrecorded(&shared.counters, unrecorded);
+    if no_history {
+        shared.make_history.notify_one();
+    }
     shared.wake(touched);
 }
 
@@ -1757,29 +1617,19 @@ async fn run(
         match feed.during(built).await {
             Ok(world) => {
                 // What is placed on each node is compared with the new index: what changed
-                // while it was rebuilt is sent, what left gets its record.
+                // while it was rebuilt is sent (a `Put`, or a `Remove` for what left).
                 let mut st = shared.write();
                 let history_replaced =
                     st.world.history.is_some() && st.world.history != world.history;
-                let before = std::mem::replace(&mut st.world, world).records;
+                st.world = world;
                 if history_replaced {
                     st.end_all();
                 }
-                st.track_all(&shared.counters);
-                // Records stored or deleted while the watch lagged: their changes were lost.
-                st.records_rebuilt(before, &shared.counters);
-                let ops = std::mem::take(&mut st.sync.ops);
-                let unrecorded = st.take_unrecorded();
-                let unknown = st.world.unknown_records.len();
+                let no_history = st.track_all(&shared.counters);
                 drop(st);
-                if unknown > 0 {
-                    tracing::error!(
-                        count = unknown,
-                        "removal records of another version or shape are left alone (neither used nor deleted)"
-                    );
+                if no_history {
+                    shared.make_history.notify_one();
                 }
-                sync::send_ops(&shared, ops);
-                sync::log_unrecorded(&shared.counters, unrecorded);
                 tracing::debug!(rows = read_rows, ?read_time, total = ?read_at.elapsed(),
                     queued = feed.queue.len(), "node index built");
             }
@@ -1914,14 +1764,10 @@ pub(crate) struct Faults {
     pub timing: Option<Timing>,
     /// The bound of each `Sync` stream's queue of changes, instead of `sync::MAX_PENDING`.
     pub max_pending: Option<usize>,
-    /// The bound of each node's removal records, instead of `sync::MAX_RECORDS_PER_NODE`.
-    pub max_records: Option<usize>,
-    /// The writer's queue, instead of `sync::OPS_QUEUE`.
-    pub ops_queue: Option<usize>,
-    /// How long the writer tries an operation, instead of its `OP_WAIT`.
-    pub op_wait: Option<Duration>,
-    /// Every store call of the writer fails.
-    pub writer_fails: std::sync::atomic::AtomicBool,
+    /// How long the history is tried to be made, instead of `sync::HISTORY_WAIT`.
+    pub history_wait: Option<Duration>,
+    /// Every store call that makes the history fails.
+    pub history_fails: std::sync::atomic::AtomicBool,
 }
 
 #[cfg(test)]
@@ -2011,34 +1857,18 @@ impl Hooks {
         false
     }
 
-    fn max_records(&self) -> Option<usize> {
+    fn history_wait(&self) -> Option<Duration> {
         #[cfg(test)]
         if let Some(f) = &self.0 {
-            return f.max_records;
+            return f.history_wait;
         }
         None
     }
 
-    fn ops_queue(&self) -> Option<usize> {
+    fn history_fails(&self) -> bool {
         #[cfg(test)]
         if let Some(f) = &self.0 {
-            return f.ops_queue;
-        }
-        None
-    }
-
-    fn op_wait(&self) -> Option<Duration> {
-        #[cfg(test)]
-        if let Some(f) = &self.0 {
-            return f.op_wait;
-        }
-        None
-    }
-
-    fn writer_fails(&self) -> bool {
-        #[cfg(test)]
-        if let Some(f) = &self.0 {
-            return f.writer_fails.load(std::sync::atomic::Ordering::SeqCst);
+            return f.history_fails.load(std::sync::atomic::Ordering::SeqCst);
         }
         false
     }
@@ -2108,7 +1938,9 @@ pub(crate) mod oracle {
 }
 
 mod sync;
-pub(crate) use sync::{Counters, NotOpened, Take, compare_again, log_faults, shown};
+#[cfg(test)]
+pub(crate) use sync::shown;
+pub(crate) use sync::{Counters, NotOpened, Take, compare_again, log_faults};
 
 #[cfg(test)]
 pub(crate) mod tests;

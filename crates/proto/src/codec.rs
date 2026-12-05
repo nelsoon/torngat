@@ -21,8 +21,7 @@ use crate::sync::{INVENTORY_PAGE, MAX_HISTORY_BYTES, MAX_ID_BYTES};
 
 /// Most bytes of one `SyncUp` message: a full page of entries with ids of the longest length
 /// (each with at most 24 bytes of framing: its own length, the kind, the id's tag and length, the
-/// revision, the removing flag), and the first page's protocol version, history and kinds, with
-/// room to spare.
+/// revision), and the first page's protocol version, history and kinds, with room to spare.
 pub const MAX_SYNC_UP_BYTES: usize =
     INVENTORY_PAGE * (MAX_ID_BYTES + 24) + MAX_HISTORY_BYTES + 4096;
 
@@ -108,7 +107,6 @@ mod tests {
                     kind: Kind::Instance as i32,
                     id: "x".repeat(MAX_ID_BYTES),
                     revision: u64::MAX - 1,
-                    removing: true,
                 })
                 .collect(),
             last: true,

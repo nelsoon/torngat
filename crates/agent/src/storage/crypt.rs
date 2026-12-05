@@ -254,8 +254,6 @@ pub struct FakeState {
     pub open: BTreeMap<String, PathBuf>,
     /// Calls that fail.
     pub fail: bool,
-    /// Mappings that do not close (in use).
-    pub busy: std::collections::BTreeSet<String>,
 }
 
 impl FakeCrypt {
@@ -318,11 +316,7 @@ impl Crypt for FakeCrypt {
 
     async fn close(&self, name: &str) -> Result<(), String> {
         self.check()?;
-        let mut s = self.state();
-        if s.busy.contains(name) {
-            return Err("in use".into());
-        }
-        s.open.remove(name);
+        self.state().open.remove(name);
         Ok(())
     }
 

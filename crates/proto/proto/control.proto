@@ -14,15 +14,13 @@ service Control {
   // Liveness. Soft state on the controller; never written to Raft.
   rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
   // The node lists what it holds (id and revision, no content), the controller answers with the
-  // differences only, then sends changes as they happen. Opening a new stream is how either side
-  // asks for a new comparison; the controller asks by ending the stream with ABORTED and
-  // "compare again". One stream per node: a newer one ends the older. RESOURCE_EXHAUSTED when a
-  // node opens them too often, with the response metadata `torngat-retry-after-ms`.
+  // differences only (a Put for what is new or changed, a Remove for what it does not want on that
+  // node), then sends changes as they happen. Once the answer is complete (Compared), the node
+  // holds exactly what the controller wants there. Opening a new stream is how either side asks
+  // for a new comparison; the controller asks by ending the stream with ABORTED and "compare
+  // again". One stream per node: a newer one ends the older. RESOURCE_EXHAUSTED when a node opens
+  // them too often, with the response metadata `torngat-retry-after-ms`.
   rpc Sync(stream SyncUp) returns (stream SyncDown);
-  // The work of a Remove is done on the caller: the object is gone. Repeated by the node until
-  // answered. Counts only for the caller's own removal record of that object, at the revision
-  // the Remove carried; any other report is answered and changes nothing.
-  rpc ReportRemoved(RemovedReport) returns (ReportResponse);
   // Observed state of one instance assigned to the caller.
   rpc ReportInstance(InstanceReport) returns (ReportResponse);
   // Key of a volume that is on the caller. The node keeps it in memory only, and asks again after a
@@ -71,16 +69,16 @@ message RegisterRequest {
 message RegisterResponse {}
 
 message HeartbeatRequest {
-  // Everything the controller sent up to this store revision is recorded on the node (taken into
-  // its wanted state). Not "finished": work behind it may still run. 0: nothing yet.
-  uint64 cursor = 1;
+  // 1 was a cursor of what the node recorded, used only by removal records (gone).
+  reserved 1;
+  reserved "cursor";
   // The last SyncDown applied on the node's current stream (0: none).
   uint64 seq = 2;
   // 16 bytes over what the node holds: the XOR of the first 16 bytes of SHA-256 of each held
   // object's (kind, id, revision). A drift check between two honest parties, not a security
   // control. Empty: not sent.
   bytes digest = 3;
-  // The stream (Start.stream) the seq, cursor and digest belong to. 0: none.
+  // The stream (Start.stream) the seq and digest belong to. 0: none.
   uint64 stream = 4;
 }
 message HeartbeatResponse {
@@ -89,8 +87,8 @@ message HeartbeatResponse {
   uint32 interval_ms = 1;
 }
 
-// What an object is. Each kind has its own handler on each side. A node skips a kind it does not
-// know, and never takes that as a removal.
+// What an object is. Each kind has its own handler on each side. A node skips a message of a kind
+// it does not know.
 enum Kind {
   KIND_UNSPECIFIED = 0;
   INSTANCE = 1;
@@ -125,13 +123,15 @@ message Held {
   string id = 2;
   // The store revision of the copy the node holds.
   uint64 revision = 3;
-  // The node is removing this object (a Remove it received earlier). A controller that wants the
-  // object again, whatever its revision, answers with a Put, which cancels the removal.
-  bool removing = 4;
+  // 4 was a flag for an object being removed (gone with removal records).
+  reserved 4;
+  reserved "removing";
 }
 
 // Controller to node.
 message SyncDown {
+  reserved 4;
+  reserved "unknown";
   // 1, 2, 3... on this stream. A gap makes the node open a new stream. The first message of
   // every stream is a Start (seq 1), and only the first.
   uint64 seq = 1;
@@ -139,8 +139,8 @@ message SyncDown {
     Start start = 6;
     Put put = 2;
     Remove remove = 3;
-    // Only in the answer to the inventory.
-    Unknown unknown = 4;
+    // 4 was Unknown (an object the controller kept no record of): every object the controller
+    // does not want on the node is now a Remove.
     // Ends the answer to the inventory.
     Compared compared = 5;
   }
@@ -164,45 +164,30 @@ message Put {
   // The torngat_api type of that kind, as JSON.
   bytes json = 4;
 }
+// The controller does not want this object on the node: the node drops it, and its handler does
+// what it does with an object it is not sent (an instance is stopped and its runtime state removed;
+// a volume, pool or image is left on the node as it is, never deleted for this).
 message Remove {
-  enum Reason {
-    // Not a reason: a Remove with this value, or with a value the node does not know (a newer
-    // controller), is skipped and counted. It never removes anything.
-    REASON_UNSPECIFIED = 0;
-    DELETED = 1;
-    MOVED = 2;
-    // An operator asked for it (stopping an unclaimed instance).
-    OPERATOR = 3;
-  }
   Kind kind = 1;
   string id = 2;
-  // The revision of the removal record.
+  // In the answer to the inventory, the revision of the comparison (Compared.revision); after it,
+  // the revision of the change that took the object off the node. Never lower than the one the node
+  // holds for this id, except in a rebase.
   uint64 revision = 3;
-  Reason reason = 4;
+  // 4 was the reason of a removal record (gone).
+  reserved 4;
+  reserved "reason";
 }
-// The controller has no record of this object: the node keeps it and marks it unclaimed, until
-// its next stream (which says so again if it is still true). Only before Compared.
-message Unknown {
-  Kind kind = 1;
-  string id = 2;
-}
-// Once per stream.
+// Once per stream: the answer is complete. The node now holds exactly what the controller wants
+// there.
 message Compared {
-  // Node and controller agree as of this store revision.
+  // The store revision the comparison was made at.
   uint64 revision = 1;
 }
 
 // Removed with the Sync protocol, not to be used again under these names: the RPC Assignments
 // and the messages AssignmentsRequest and AssignmentSet. proto3 can reserve field numbers and
 // names only inside a message or enum, and these went whole, with their fields.
-
-// The work of a Remove is done: the object is no longer on the node.
-message RemovedReport {
-  Kind kind = 1;
-  string id = 2;
-  // The revision of the Remove whose work is done (Remove.revision, as the node received it).
-  uint64 revision = 3;
-}
 
 message InstanceReport {
   string org = 1;
