@@ -162,6 +162,10 @@ of the model from day one.
   federated through token exchange (RFC 8693).
 - Secrets in OpenBao. Volumes encrypted by default with per-project keys.
 - Node identity backed by the TPM, mTLS between all components.
+- Every TLS connection offers the hybrid key exchange X25519 + ML-KEM-768 first, then the
+  classical ones, so that recorded traffic resists later decryption by a quantum computer;
+  signatures and certificates stay classical (ECDSA P-256). One function decides the TLS backend
+  (rustls on aws-lc-rs) and that list for every configuration (`crates/pki/src/tls.rs`).
 - Members of the store's Raft group (controllers and standbys) get member certificates from the
   cluster CA, for 30 days each: a peer certificate `<node>.peer.torngat` (server and client
   authentication, for the node's own key, held in its TPM), and `<node>.controller.torngat` and

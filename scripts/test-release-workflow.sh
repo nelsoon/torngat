@@ -838,6 +838,7 @@ cat >"$bin/cargo" <<'STUB'
 #!/usr/bin/env bash
 echo "$*" >>"$STUB_LOG/cargo"
 echo "${CC_x86_64_unknown_linux_musl-unset}" >>"$STUB_LOG/musl-cc"
+echo "${AWS_LC_SYS_USE_SYSTEM-unset} ${AWS_LC_SYS_USE_SYSTEM_x86_64_unknown_linux_gnu-unset} ${AWS_LC_SYS_USE_SYSTEM_x86_64_unknown_linux_musl-unset}" >>"$STUB_LOG/aws-lc"
 case " $* " in
   *" -p torngatd "*) mkdir -p target/release && cp "$STUB_DAEMON" target/release/torngatd ;;
   *" --target x86_64-unknown-linux-musl "*)
@@ -850,7 +851,10 @@ gcc -static -o "$tmp/static" "$tmp/m.c" 2>/dev/null || echo "gcc -static failed"
 bins() { # WANT LABEL MESSAGE-PART CLI
   n=$((n + 1)); l=$tmp/log$n; mkdir "$l"
   rm -rf "$t/target" "$t/out"
-  run "$1" "binaries: $2" "$3" env -u CC_x86_64_unknown_linux_musl PATH="$bin:$PATH" STUB_LOG="$l" STUB_DAEMON="$(command -v bash)" STUB_CLI="$4" \
+  # A system AWS-LC asked for in the environment, plain and per target: the script must override it.
+  run "$1" "binaries: $2" "$3" env -u CC_x86_64_unknown_linux_musl AWS_LC_SYS_USE_SYSTEM=1 \
+    AWS_LC_SYS_USE_SYSTEM_x86_64_unknown_linux_gnu=1 AWS_LC_SYS_USE_SYSTEM_x86_64_unknown_linux_musl=1 \
+    PATH="$bin:$PATH" STUB_LOG="$l" STUB_DAEMON="$(command -v bash)" STUB_CLI="$4" \
     "$t/scripts/release/build-binaries.sh" "$t/out"
 }
 bins pass 'static CLI' '' "$tmp/static"
@@ -860,6 +864,9 @@ build --release --locked -p torngat-cli --target x86_64-unknown-linux-musl"
 ok 'binaries: C code for musl compiled with musl-gcc, for the CLI build only' test "$(cat "$l/musl-cc")" = \
   "unset
 musl-gcc"
+ok 'binaries: AWS-LC from source in both builds (AWS_LC_SYS_USE_SYSTEM=0, per-target forms cleared)' \
+  test "$(cat "$l/aws-lc")" = "0 unset unset
+0 unset unset"
 ok 'binaries: the CLI by its release name, and torngatd' \
   test "$(cd "$t/out" && ls)" = "torngat_${version}_x86_64-linux-musl
 torngatd"
