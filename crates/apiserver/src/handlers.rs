@@ -463,7 +463,11 @@ pub async fn delete_instance(
             return deleting(&st, &inst, target).await.map(Json);
         }
         etag?;
-        let created = inst.status.pending_operation;
+        // A create still in flight ends now, cancelled: before the write that replaces its link,
+        // so that no outcome of that write leaves it pending (again on a retry: it is idempotent).
+        if let Some(id) = inst.status.pending_operation {
+            cancel(&st, id, &target).await?;
+        }
         let written = match inst.status.node.clone() {
             None => {
                 st.store
@@ -495,10 +499,6 @@ pub async fn delete_instance(
             Err(StoreError::PreconditionFailed { .. }) if attempts > 0 => continue,
             Err(e) => return Err(e.into()),
         }
-        // A create still in flight ends now, cancelled.
-        if let Some(id) = created {
-            cancel(&st, id, &target).await?;
-        }
         if inst.status.node.is_none() {
             let op = Operation {
                 id: Uuid::now_v7(),
@@ -514,22 +514,26 @@ pub async fn delete_instance(
     }
 }
 
-/// The operation of `inst`'s delete, under way: written if it is not yet (also by a second delete
-/// after the first could not write it).
+/// What a delete's operation says while it waits. It does not name the node: tenants are not told
+/// where their instances run.
+const WAITING: &str = "waiting for the instance's node to stop it";
+
+/// The operation of `inst`'s delete, under way. Read; written only if it is missing (a first
+/// delete that could not write it).
 async fn deleting(st: &AppState, inst: &Instance, target: String) -> Result<Operation, ApiError> {
     let Some(id) = inst.status.pending_operation else {
         return Err(ApiError::Internal("a delete without its operation".into()));
     };
+    match get_op(st, id).await {
+        Err(ApiError::NotFound(_)) => {}
+        found => return found,
+    }
     let op = Operation {
         id,
         target,
         done: false,
         error: None,
-        message: inst
-            .status
-            .node
-            .as_ref()
-            .map(|node| format!("waiting for node {node} to stop the instance")),
+        message: inst.status.node.as_ref().map(|_| WAITING.to_owned()),
     };
     put_op_if_absent(st, &op).await?;
     get_op(st, id).await

@@ -195,7 +195,8 @@ fn instance_segs(name: &str) -> [&str; 6] {
 
 /// An instance on a node is not removed by its delete: it is marked (`delete_time`, a new
 /// generation for its node to see), shown `deleting`, and the answer is the delete's operation,
-/// pending and naming the node it waits for; its create's operation ends cancelled. A second
+/// pending and saying it waits for the node (without naming it: tenants are not told where their
+/// instances run); its create's operation ends cancelled. A second
 /// delete answers the same operation and changes nothing; an update is refused. One without a
 /// node runs nowhere: it is removed at once, and its operation is done.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -222,7 +223,7 @@ async fn deleting_an_instance_on_a_node_marks_it_and_one_without_is_removed_at_o
     assert_eq!(s, StatusCode::OK, "{op}");
     assert_eq!(op["done"], false, "{op}");
     assert_eq!(op["target"], "orgs/acme/projects/web/instances/vm-1");
-    assert_eq!(op["message"], "waiting for node n1 to stop the instance");
+    assert_eq!(op["message"], "waiting for the instance's node to stop it");
     assert!(op.get("error").is_none());
     let (s, got) = call(
         &e.app,
@@ -263,9 +264,22 @@ async fn deleting_an_instance_on_a_node_marks_it_and_one_without_is_removed_at_o
 
     // Again: the same operation, nothing written.
     let rev = e.store.get(&key).await.unwrap().unwrap().revision;
+    let op_key =
+        torngat_store::Key::new("ops", ["operations", op["id"].as_str().unwrap()]).unwrap();
+    let op_rev = e.store.get(&op_key).await.unwrap().unwrap().revision;
+    let (_, writes) = e.store.op_counts();
     let (s, again) = call(&e.app, "DELETE", &one, None, true).await;
     assert_eq!((s, &again), (StatusCode::OK, &op));
+    assert_eq!(
+        e.store.op_counts().1,
+        writes,
+        "no write, not even a refused one"
+    );
     assert_eq!(e.store.get(&key).await.unwrap().unwrap().revision, rev);
+    assert_eq!(
+        e.store.get(&op_key).await.unwrap().unwrap().revision,
+        op_rev
+    );
 
     // Nothing changes it now: not its spec, its labels nor its power state.
     for body in [
@@ -306,6 +320,90 @@ async fn deleting_an_instance_on_a_node_marks_it_and_one_without_is_removed_at_o
     assert_eq!((s, &got), (StatusCode::OK, &op2));
     let (s, _) = call(&e.app, "DELETE", &two, None, true).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
+    e.store.shutdown().await.unwrap();
+}
+
+/// Clients cannot mark an instance deleted, nor set its generation: `metadata` in a create or an
+/// update body is ignored, as every server-set field.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_cannot_set_delete_time() {
+    let e = env().await;
+    let meta = json!({"delete_time": "2026-12-04T00:00:00Z", "generation": 7});
+    let (s, v) = call(
+        &e.app,
+        "POST",
+        &format!("{BASE}?instance_id=vm-1"),
+        Some(json!({"spec": spec(), "metadata": meta})),
+        true,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let one = format!("{BASE}/vm-1");
+    let (s, v) = call(
+        &e.app,
+        "PATCH",
+        &one,
+        Some(json!({"labels": {"env": "dev"}, "metadata": meta})),
+        true,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (_, vm) = call(&e.app, "GET", &one, None, true).await;
+    assert!(vm["metadata"].get("delete_time").is_none(), "{vm}");
+    assert_eq!(vm["metadata"]["generation"], 1);
+    assert_eq!(vm["status"]["phase"], "pending");
+    e.store.shutdown().await.unwrap();
+}
+
+/// A delete cancels the create operation still in flight before the write that replaces its link
+/// in the instance: whatever becomes of that write (here it is refused), the create operation is
+/// not left pending, and a delete tried again marks the instance.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delete_cancels_the_pending_create_before_it_marks_the_instance() {
+    let e = env().await;
+    let (_, create) = call(
+        &e.app,
+        "POST",
+        &format!("{BASE}?instance_id=vm-1"),
+        Some(json!({"spec": spec()})),
+        true,
+    )
+    .await;
+    let segs = instance_segs("vm-1");
+    let key = torngat_store::Key::new("compute", segs).unwrap();
+    // Placed, and padded so that the mark (its `delete_time`) no longer fits in a store value.
+    edit(&e.store, &segs, "compute", |v| {
+        v["status"]["node"] = json!("n1");
+        v["metadata"]["labels"] = json!({"pad": ""});
+    })
+    .await;
+    let len = e.store.get(&key).await.unwrap().unwrap().value.len();
+    let pad = torngat_store::MAX_VALUE_LEN - len - 20;
+    edit(&e.store, &segs, "compute", |v| {
+        v["metadata"]["labels"]["pad"] = json!("x".repeat(pad));
+    })
+    .await;
+    let one = format!("{BASE}/vm-1");
+    let (s, v) = call(&e.app, "DELETE", &one, None, true).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    let (_, vm) = call(&e.app, "GET", &one, None, true).await;
+    assert!(vm["metadata"].get("delete_time").is_none(), "not marked");
+    let create_uri = format!("/v1/operations/{}", create["id"].as_str().unwrap());
+    let (_, c) = call(&e.app, "GET", &create_uri, None, true).await;
+    assert_eq!(
+        (&c["done"], &c["error"]["code"]),
+        (&json!(true), &json!("CANCELLED"))
+    );
+
+    edit(&e.store, &segs, "compute", |v| {
+        v["metadata"]["labels"] = json!({});
+    })
+    .await;
+    let (s, op) = call(&e.app, "DELETE", &one, None, true).await;
+    assert_eq!((s, &op["done"]), (StatusCode::OK, &json!(false)), "{op}");
+    assert_ne!(op["id"], create["id"]);
+    let (_, c2) = call(&e.app, "GET", &create_uri, None, true).await;
+    assert_eq!(c2, c, "still cancelled");
     e.store.shutdown().await.unwrap();
 }
 
