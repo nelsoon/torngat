@@ -13,6 +13,11 @@ Every request needs the header `Authorization: Bearer <token>`. Keep the token o
 example with curl's `--config`. The command-line client reads the token from a file and sends it only over a
 verified connection ([connect](../admin/cli.md#connect)). `torngat version` shows which version the server runs.
 
+Any request can answer `503 UNAVAILABLE` when the platform cannot answer it in time, after up to 10 seconds: try
+again a little later. A create, change or delete answered `503` may still have been made: read the object first,
+then repeat only what is missing (a create repeated after it was made answers `409 ALREADY_EXISTS`; a change sent
+with the old `etag` is refused if the first one was made).
+
 ## Instances
 
 | Operation | Request |
