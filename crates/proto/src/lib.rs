@@ -10,6 +10,9 @@
 /// Version tag of the JSON payloads carried in the protocol.
 pub const API_VERSION: &str = "v1alpha1";
 
+pub mod codec;
+pub mod sync;
+
 pub mod v1 {
     tonic::include_proto!("torngat.control.v1");
 

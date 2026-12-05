@@ -41,8 +41,8 @@ Improvement Proposals ([AIP](https://google.aip.dev)). Mutations that take time 
 - Desired state and durable status go through Raft (3 or 5 voters; 1 on a single node). Liveness
   and metrics are soft state kept in memory.
 - Agents connect out to the controller and keep one connection. They connect again after a random
-  wait under a cap that starts at 1 s and doubles to 20 s, reset only by a session that received its
-  assignments and lasted 2 minutes (a wait ends early when a usable renewed certificate appears in
+  wait under a cap that starts at 1 s and doubles to 20 s, reset only by a session whose stream reached
+  its first comparison and lasted 2 minutes (a wait ends early when a usable renewed certificate appears in
   the node's certificate file), and their periodic calls start at a random point of their period
   (`crates/agent/src/backoff.rs`), so that a fleet does not come back, or call, in step after a
   controller restart. Control, join and API connections set `TCP_NODELAY` on both sides; the
@@ -56,14 +56,43 @@ Improvement Proposals ([AIP](https://google.aip.dev)). Mutations that take time 
   Raft's "stopped" after `Store::shutdown` was called; Raft stopping by itself stays an internal
   error). The agent role exits at once on a stop signal.
 - Controllers use the same resource API as external clients, never the store directly.
-- Each agent holds a stream of what is assigned to its node (instances, storage, images,
-  networks). The controller builds these sets from a per-node index kept in memory: one watch on
-  its store, read in full at start and again whenever the watch lagged or a snapshot was
-  installed. A change wakes only the streams of the nodes it touches, and a set is sent only
-  when it differs. The index answers only while its controller is confirmed as the Raft leader.
+- Each agent holds one `Sync` stream (`control.proto`) of what is wanted on its node, object by
+  object, each kind on its own (instances, pools, volumes, volume types, images, the image
+  settings, the node's networks), each object at the store revision it was last changed at. The
+  node opens it with its inventory (kind, id and revision of what it holds, no content); the
+  controller compares it with what it wants there and sends only the differences (`Put` for what
+  is new or changed, `Remove` for what it does not want on that node), then `Compared`, then each
+  change as it happens, numbered: a `Put`, or a `Remove` when an object leaves the node (deleted,
+  moved, no longer in a phase the node looks after), derived from the change with nothing stored.
+  This is a level-triggered reconcile: once a comparison is complete, the node holds exactly what
+  the controller wants there, whatever happened before (a first connection, an agent restart, a
+  restore). So a node that holds nothing gets everything, one that comes back gets what changed
+  meanwhile, and after a controller restart a node whose state did not change gets nothing. A
+  `Remove` drops the object on the node, and its handler does what it does with an object it is
+  not sent: an instance is stopped and its runtime state removed, its disks kept; a volume, pool
+  or image is left on the node as it is (storage deletes a volume only while the controller lists
+  it as deleting). The handlers act only on a complete comparison (an answer cut short gives
+  them nothing) and on later changes, and the controller sends only while it is the confirmed
+  leader. A store restored from a backup starts a new history (`Start.history`): each node's
+  next comparison is a rebase, in which it takes the restored store's lower revisions; what the
+  backup does not have is removed then. Heartbeats carry the stream's number, its last message
+  and a digest of what the node holds; a digest that differs, a node that stalled, a queue that
+  ran over, a change or an answer not taken in time end the stream with `ABORTED` and "compare
+  again" (or, when the transport has no room left for that status, just end it, which the node
+  takes the same way), and the node opens a new one at once: a change that did not reach the
+  node is repaired by that comparison, within a bound stated in
+  `crates/controller/src/node_index/sync.rs`. The pure decisions are in
+  `crates/controller/src/sync_plan.rs` (controller) and `crates/agent/src/sync.rs` (node), the
+  wiring in `crates/controller/src/sync_service.rs` and `crates/controller/src/node_index/sync.rs`.
+  The agent's handlers act on lists built from what it holds (`crates/agent/src/synced.rs`).
+- The controller serves these streams from a per-node index kept in memory: one watch on its
+  store, read in full at start and again whenever the watch lagged or a snapshot was installed.
+  A change recomputes only the nodes it touches, and queues on each open stream what changed for
+  that node; a rebuild compares what was placed on each node with the new read and queues the
+  differences. The index answers only while its controller is confirmed as the Raft leader.
   Heartbeats are answered from the same index (no key read; one leadership confirmation serves
-  the heartbeats queued together), and reports that change nothing
-  (`Register`, `ReportInstance`) write nothing, so a reconnecting agent costs no Raft writes.
+  the heartbeats queued together), and reports that change nothing (`Register`,
+  `ReportInstance`) write nothing, so a reconnecting agent costs no Raft writes.
 - Storage, network and device drivers talk to the agent over versioned gRPC contracts, so drivers
   can live outside this repository.
 

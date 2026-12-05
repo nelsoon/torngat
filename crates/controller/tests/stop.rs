@@ -10,7 +10,7 @@ use std::time::Duration;
 use common::{Env, env, node_cfg};
 use torngat_controller::{STOP_GRACE, Stop, TlsConfig};
 use torngat_proto::API_VERSION;
-use torngat_proto::v1::{AssignmentsRequest, RegisterRequest};
+use torngat_proto::v1::RegisterRequest;
 
 fn register() -> RegisterRequest {
     RegisterRequest {
@@ -70,7 +70,7 @@ async fn calls_that_meet_a_raft_stop_nobody_asked_for_answer_internal() {
 }
 
 /// Once the stop is requested, the control and join endpoints refuse new connections at once
-/// (their listening sockets are closed), well before the grace ends: while a node's assignment
+/// (their listening sockets are closed), well before the grace ends: while a node's sync
 /// stream still keeps the control endpoint's server running.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stopped_endpoints_refuse_new_connections_at_once() {
@@ -85,16 +85,12 @@ async fn stopped_endpoints_refuse_new_connections_at_once() {
         e.cert.clone(),
         stop,
     ));
-    // A node's assignment stream, which stays open through the grace.
+    // A node's sync stream, which stays open through the grace.
     let mut cfg = node_cfg(&e, "n1", "active").await;
     cfg.controller_url = format!("https://{control}");
     let mut busy = torngat_agent::connect(&cfg).await.unwrap();
     busy.register(register()).await.unwrap();
-    let _stream = busy
-        .assignments(AssignmentsRequest {})
-        .await
-        .unwrap()
-        .into_inner();
+    let _stream = common::sync(&mut busy).await.unwrap();
     for addr in [control, join] {
         tokio::net::TcpStream::connect(addr).await.unwrap();
     }
@@ -121,7 +117,7 @@ async fn stopped_endpoints_refuse_new_connections_at_once() {
 }
 
 /// A stop ends the server within its grace: with no connection, and with connections that never
-/// close (one in its TLS handshake, one idle, one with its assignment stream open).
+/// close (one in its TLS handshake, one idle, one with its sync stream open).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stop_ends_within_its_grace_with_idle_and_busy_connections() {
     let e = env(Vec::new(), false).await;
@@ -139,14 +135,10 @@ async fn a_stop_ends_within_its_grace_with_idle_and_busy_connections() {
     let _handshake = tokio::net::TcpStream::connect(addr).await.unwrap();
     // TLS done, no call.
     let _idle = torngat_agent::connect(&cfg).await.unwrap();
-    // A node's assignment stream, which stays open.
+    // A node's sync stream, which stays open.
     let mut busy = torngat_agent::connect(&cfg).await.unwrap();
     busy.register(register()).await.unwrap();
-    let _stream = busy
-        .assignments(AssignmentsRequest {})
-        .await
-        .unwrap()
-        .into_inner();
+    let _stream = common::sync(&mut busy).await.unwrap();
     let start = std::time::Instant::now();
     stop.send(true).unwrap();
     let r = tokio::time::timeout(within, server).await;

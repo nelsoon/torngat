@@ -29,8 +29,9 @@ open-file limit (`ulimit -n 65536`) on both sides: each fake node holds one conn
    `compute` through the API once it registers; without them the nodes have no role, a warning says so,
    and nothing is placed on them), as `torngat_agent::session` does: connect (TLS sessions resumed
    across reconnects), `Register` with an inventory of `--memory-mib` (640 GiB by default: ten
-   instances of 64 GiB fit, and none fit a real controller node), a heartbeat every 2 s, the
-   `Assignments` and `Requests` streams, `ReportInstance` once per instance, generation and
+   instances of 64 GiB fit, and none fit a real controller node), a heartbeat every 2 s (with its
+   stream's number and digest), the `Sync` stream (with the inventory of what it holds, kept
+   across its sessions as the agent keeps it) and the `Requests` stream, `ReportInstance` once per instance, generation and
    session, and the agent's backoff between sessions (200 ms doubling to 10 s, no jitter, reset
    after a session of 30 s). Nodes start evenly over `--ramp-secs`.
 3. `torngat-loadtest api --api HOST:8443 --ca-file ca.pem --token-file admin-token --project
@@ -71,7 +72,7 @@ lists no instance at all (unless `--allow-empty` is given), anything recorded af
 phase ended, and a report file that cannot be written. `provision` exits non-zero if a node fails to join.
 
 The fake nodes are not the agent. They do not renew their certificate, refresh their inventory
-periodically, or send storage, volume-key, image, network or disk reports; the assignment set is
+periodically, or send storage, volume-key, image, network or disk reports; what they hold is
 checked but never acted on; every request the controller sends is answered as failed; the
 inventory is synthetic. Their traffic therefore understates the controller's write load from
 those reports, and results should be read as a lower bound on it.

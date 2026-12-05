@@ -4,7 +4,7 @@
 //! - Before each connection attempt the agent waits a random time between zero and a cap ("full
 //!   jitter"): the cap starts at [`Policy::first`], doubles after each attempt up to
 //!   [`Policy::max`], and goes back to [`Policy::first`] only after a session that received its
-//!   first assignment set and then lasted [`Policy::healthy`]. The daemon's first attempt waits
+//!   first comparison and then lasted [`Policy::healthy`]. The daemon's first attempt waits
 //!   too, so that nodes started together do not arrive together.
 //! - Periodic calls (the heartbeat, the inventory) start at a random point of their period
 //!   ([`phase`]); the period itself does not change.
@@ -20,7 +20,7 @@ pub struct Policy {
     pub first: Duration,
     /// The largest cap.
     pub max: Duration,
-    /// A session that received its first assignment set and then lasted this long was healthy.
+    /// A session that received its first comparison and then lasted this long was healthy.
     pub healthy: Duration,
 }
 
@@ -31,7 +31,8 @@ impl Policy {
     /// randomness spreads the nodes instead of sending them back in waves; at 5,000 nodes against a
     /// controller that is down it still keeps the attempts to about 500 a second, which the
     /// control endpoint's queue absorbs. A longer cap belongs with admission on the controller and
-    /// a retry hint, which do not exist yet. The reset rule keeps a controller that fails again
+    /// a retry hint (the controller sends one, `torngat-retry-after-ms`; the agent does not read
+    /// it yet). The reset rule keeps a controller that fails again
     /// soon after it starts from bringing every node back at the shortest wait.
     pub const AGENT: Policy = Policy {
         first: Duration::from_secs(1),
@@ -86,7 +87,7 @@ impl Backoff {
     }
 
     /// The wait before the next connection attempt, drawn from `random`. `held` is how long the
-    /// session that just ended lasted after it received its first assignment set (`None`: it
+    /// session that just ended lasted after its first comparison (`None`: it
     /// received none, or this is the first attempt).
     pub fn next(&mut self, held: Option<Duration>, random: u64) -> Duration {
         if held.is_some_and(|h| h >= self.policy.healthy) {

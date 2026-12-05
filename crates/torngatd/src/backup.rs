@@ -125,6 +125,14 @@ fn open(file: &Path, code: &RecoveryCode) -> Res<Contents> {
     Ok(rmp_serde::from_slice(&plain)?)
 }
 
+/// Whether a key of the backup is written to the restored store: not the old controller's
+/// identity (this machine's replaces it), not a join token (one used after the backup must not
+/// work again), and not the backup's history identifier (the restored store starts a new
+/// history).
+fn restored(key: &Key, me: &Key) -> Result<bool, torngat_store::KeyError> {
+    Ok(key != me && !key.has_prefix(&keys::join_tokens()?) && *key != keys::sync_history()?)
+}
+
 /// Sets this machine up as the controller that the backup was made on.
 pub async fn restore(data: PathBuf, file: PathBuf, tpm_device: String) -> Res<()> {
     fresh_controller(&data)?;
@@ -169,14 +177,14 @@ pub async fn restore(data: PathBuf, file: PathBuf, tpm_device: String) -> Res<()
 
     let store = open_store(&data, Cluster::New).await?;
     let filled = async {
-        // A token that was used after the backup must not work again.
-        let tokens = keys::join_tokens()?;
         let me = keys::node_identity(&b.name)?;
         for (k, v) in b.store {
-            if k != me && !k.has_prefix(&tokens) {
+            if restored(&k, &me)? {
                 store.put(k, v, Precondition::Absent).await?;
             }
         }
+        // A new history: nodes take this store's revisions, which are lower than theirs.
+        torngat_controller::sync_history::replace_history(&store).await?;
         // This machine's own key replaces the old controller's.
         torngat_controller::identity::enroll(&store, &b.name, &identity).await?;
         Res::Ok(())
@@ -199,4 +207,27 @@ pub async fn restore(data: PathBuf, file: PathBuf, tpm_device: String) -> Res<()
     );
     println!("The other nodes connect again if this machine has the old controller's address.");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    /// A restore leaves out the backup's history identifier.
+    #[test]
+    fn a_restore_leaves_out_the_old_history() {
+        let me = keys::node_identity(&Name::new("c1").unwrap()).unwrap();
+        let n1 = Name::new("n1").unwrap();
+        for (key, kept) in [
+            (keys::sync_history().unwrap(), false),
+            (keys::join_token("t").unwrap(), false),
+            (me.clone(), false),
+            (keys::node(&n1).unwrap(), true),
+            (keys::node_identity(&n1).unwrap(), true),
+            (keys::image_settings().unwrap(), true),
+        ] {
+            assert_eq!(restored(&key, &me).unwrap(), kept, "{}", key.as_str());
+        }
+    }
 }

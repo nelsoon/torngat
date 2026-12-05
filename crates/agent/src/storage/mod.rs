@@ -105,6 +105,21 @@ impl Assigned {
     }
 }
 
+/// What the controller sent of storage, as JSON (`crate::synced::Lists`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Sent {
+    /// `torngat_api::storage::StoragePool`: the node's pools, deleted ones until released.
+    pub pools_json: Vec<Vec<u8>>,
+    /// `torngat_api::storage::Volume`: placed, ready and deleting volumes on those pools.
+    pub volumes_json: Vec<Vec<u8>>,
+    /// `torngat_api::storage::VolumeType`: the types of those volumes (their disk limits).
+    pub volume_types_json: Vec<Vec<u8>>,
+    /// `torngat_api::image::Image`: the images the node imports.
+    pub images_json: Vec<Vec<u8>>,
+    /// `torngat_api::settings::ImageSettings`.
+    pub image_settings_json: Vec<u8>,
+}
+
 impl Assigned {
     /// The image being imported here that `v` holds or stages.
     pub fn image_of(&self, v: &Volume) -> Option<&Image> {
@@ -119,17 +134,9 @@ impl Assigned {
         })
     }
 
-    /// `None` if the controller could not read storage, or an entry does not decode (a newer
-    /// controller): then storage is left alone.
-    pub fn decode(
-        set: &torngat_proto::v1::AssignmentSet,
-        instances: BTreeMap<Uuid, (Scope, BTreeSet<Name>)>,
-    ) -> Option<Self> {
-        let (pools, volumes, unavailable) =
-            (&set.pools_json, &set.volumes_json, set.storage_unavailable);
-        if unavailable {
-            return None;
-        }
+    /// `None` if an entry does not decode (a newer controller): then storage is left alone.
+    pub fn decode(set: &Sent, instances: BTreeMap<Uuid, (Scope, BTreeSet<Name>)>) -> Option<Self> {
+        let (pools, volumes) = (&set.pools_json, &set.volumes_json);
         let decode = |what: &str, e: serde_json::Error| {
             tracing::error!(error = %e, "undecodable {what}: storage is left as it is");
         };

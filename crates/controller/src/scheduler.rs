@@ -49,11 +49,24 @@ fn node_memory_mib(n: &Node) -> u64 {
         .sum()
 }
 
+/// Most instances on one node: what a node holds of one kind (`torngat_proto::sync`). A node
+/// that is full gets no more, so that it never refuses what it is sent.
+pub const MAX_INSTANCES_PER_NODE: usize = torngat_proto::sync::MAX_OBJECTS_PER_KIND;
+
 /// One scheduling pass. Returns the number of instances placed. `world` is what the disks pass
 /// read; without it (an object that does not decode), instances with disks wait.
 pub async fn schedule_once(
     ctl: &Controller,
     world: Option<&World>,
+) -> Result<usize, ScheduleError> {
+    schedule_with(ctl, world, MAX_INSTANCES_PER_NODE).await
+}
+
+/// [`schedule_once`] with at most `max_per_node` instances on a node.
+async fn schedule_with(
+    ctl: &Controller,
+    world: Option<&World>,
+    max_per_node: usize,
 ) -> Result<usize, ScheduleError> {
     let nodes: Vec<Node> = list_all(&ctl.store, &keys::nodes()?)
         .await?
@@ -62,15 +75,21 @@ pub async fn schedule_once(
         .collect();
     let instances = list_all(&ctl.store, &keys::all_instances()?).await?;
 
-    // Memory already committed per node.
+    // Memory already committed per node, and how many instances each holds. An instance that
+    // does not decode may be on any node: it is not counted (a full node then refuses one, which
+    // its operator sees).
     let mut used: HashMap<Name, u64> = HashMap::new();
+    let mut count: HashMap<Name, usize> = HashMap::new();
     let mut pending = Vec::new();
     for (k, v) in instances {
         let Ok(i) = serde_json::from_slice::<Instance>(&v.value) else {
             continue;
         };
         match &i.status.node {
-            Some(n) => *used.entry(n.clone()).or_default() += i.spec.memory_mib,
+            Some(n) => {
+                *used.entry(n.clone()).or_default() += i.spec.memory_mib;
+                *count.entry(n.clone()).or_default() += 1;
+            }
             None if i.spec.power_state == PowerState::Running => pending.push((k, v.revision, i)),
             None => {}
         }
@@ -97,6 +116,7 @@ pub async fn schedule_once(
                     && !n.spec.unschedulable
                     && n.status.phase == NodePhase::Active
                     && ctl.live.is_live(&n.metadata.name)
+                    && count.get(&n.metadata.name).copied().unwrap_or(0) < max_per_node
                     && needs.node.as_ref().is_none_or(|x| *x == n.metadata.name)
                     && (needs.pending.is_empty()
                         || world.is_some_and(|w| disks::fits(w, &n.metadata.name, &needs.pending)))
@@ -127,6 +147,7 @@ pub async fn schedule_once(
         {
             Ok(_) => {
                 *used.entry(node.clone()).or_default() += inst.spec.memory_mib;
+                *count.entry(node.clone()).or_default() += 1;
                 placed += 1;
             }
             // Changed concurrently (user update or delete): next pass will see it.
@@ -135,4 +156,53 @@ pub async fn schedule_once(
         }
     }
     Ok(placed)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use std::sync::Arc;
+
+    use serde_json::json;
+
+    use super::*;
+    use crate::node_index::tests::{instance, n, store};
+
+    /// A node holds at most so many instances: a full node gets no more, the others wait.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_full_node_gets_no_more_instances() {
+        let (_dir, store) = store().await;
+        let ctl = Controller::new(
+            store.clone(),
+            Arc::new(torngat_keys::PlatformKey::generate().unwrap()),
+        );
+        let node = json!({
+            "metadata": {"name": "n1", "scope": torngat_api::Scope::Platform, "uid": uuid::Uuid::now_v7(), "generation": 1},
+            "spec": {"roles": ["compute"]},
+            "status": {"phase": "active", "inventory": {"arch": "x86_64", "numa_nodes": [{"id": 0, "cpus": [0], "memory_bytes": 1u64 << 40}]}},
+        });
+        store
+            .put(
+                keys::node(&n("n1")).unwrap(),
+                serde_json::to_vec(&node).unwrap(),
+                Precondition::None,
+            )
+            .await
+            .unwrap();
+        ctl.live.touch(&n("n1"));
+        for name in ["a", "b", "c"] {
+            store
+                .put(
+                    crate::node_index::tests::ikey(name),
+                    instance(name, None, &[]),
+                    Precondition::None,
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(schedule_with(&ctl, None, 2).await.unwrap(), 2);
+        assert_eq!(schedule_with(&ctl, None, 2).await.unwrap(), 0, "full");
+        assert_eq!(schedule_with(&ctl, None, 3).await.unwrap(), 1);
+        store.shutdown().await.unwrap();
+    }
 }

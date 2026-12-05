@@ -1,7 +1,7 @@
-//! The per-node assignment index: for each node, what reaches it (its instances, its pools and
+//! The per-node index: for each node, what reaches it (its instances, its pools and
 //! the volumes on them with their types, the images it imports and the image settings, the
 //! networks of its instances, the provider and host networks), kept in memory from one watch on
-//! the store, so that an agent's assignment set is built without reading the store.
+//! the store, so that a node's `Sync` stream is served without reading the store.
 //!
 //! - It is built by one linearizable read of everything that reaches nodes
 //!   ([`torngat_store::Store::read_prefixes`]), taken after the watch was opened; the events at
@@ -64,6 +64,9 @@ use torngat_api::{Name, Object, Scope};
 use torngat_store::{Event, Key, KeyError, Prefix, Store, StoreError, Unconfirmed, Versioned};
 use uuid::Uuid;
 
+use crate::sync_plan::ObjectKey;
+
+#[cfg(test)]
 use crate::storage::AssignedStorage;
 use crate::{identity, interfaces, keys, storage};
 
@@ -72,9 +75,13 @@ const RETRY: Duration = Duration::from_secs(1);
 
 /// Storage a node gets: its pools, volumes and volume types; the images it imports; the image
 /// settings.
+#[cfg(test)]
 pub(crate) type NodeStorage = (AssignedStorage, Vec<Vec<u8>>, Vec<u8>);
 
-/// What a node is sent, encoded as it gets it.
+/// What a node is wanted to hold, as whole lists, encoded as it gets it: the form of the full read
+/// kept as the tests' oracle, which the index's objects ([`World::set_for`], and per object
+/// `sync`) must equal.
+#[cfg(test)]
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct NodeSet {
     /// Its instances in key order, or [`Held`] while an instance that may be its own does not
@@ -88,6 +95,7 @@ pub(crate) struct NodeSet {
 }
 
 /// How many of each it holds, never what.
+#[cfg(test)]
 impl std::fmt::Debug for NodeSet {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let storage = self.storage.as_ref();
@@ -103,6 +111,7 @@ impl std::fmt::Debug for NodeSet {
 }
 
 /// An instance that does not decode holds back the sets of the node it may be on.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Held;
 
@@ -115,7 +124,7 @@ pub(crate) enum View {
     Unavailable,
     /// The node's identity no longer admits its certificate: end the stream with this.
     Refused(tonic::Status),
-    Ready(NodeSet),
+    Ready(()),
 }
 
 // ---------- what is kept ----------
@@ -134,6 +143,7 @@ enum Kind {
     Host,
     Node,
     Identity,
+    History,
 }
 
 /// Where each kind is stored.
@@ -141,6 +151,7 @@ enum Kind {
 struct Layout {
     prefixes: Vec<(Kind, Prefix)>,
     settings: Key,
+    history: Key,
 }
 
 impl Layout {
@@ -162,8 +173,10 @@ impl Layout {
                 (Kind::Host, keys::host_networks()?),
                 (Kind::Node, keys::nodes()?),
                 (Kind::Identity, keys::node_identities()?),
+                (Kind::History, keys::sync_history_prefix()?),
             ],
             settings,
+            history: keys::sync_history()?,
         })
     }
 
@@ -173,8 +186,12 @@ impl Layout {
 
     fn kind(&self, key: &Key) -> Option<Kind> {
         let (kind, _) = self.prefixes.iter().find(|(_, p)| key.has_prefix(p))?;
-        // The settings are one key; nothing else under it is read.
-        (*kind != Kind::Settings || *key == self.settings).then_some(*kind)
+        // The settings and the history are one key each; nothing else under them is read.
+        match kind {
+            Kind::Settings => (*key == self.settings).then_some(*kind),
+            Kind::History => (*key == self.history).then_some(*kind),
+            _ => Some(*kind),
+        }
     }
 }
 
@@ -251,7 +268,10 @@ struct Inst {
     /// The networks of its interfaces, in its project.
     networks: Vec<(Scope, Name)>,
     /// As its node gets it.
-    bytes: Vec<u8>,
+    bytes: Arc<[u8]>,
+    uid: Uuid,
+    /// The store revision of its key.
+    rev: u64,
 }
 
 /// Whom an instance that does not decode holds back, as for the full read.
@@ -269,7 +289,8 @@ struct Pool {
     node: Name,
     claimed: bool,
     uid: Uuid,
-    bytes: Vec<u8>,
+    bytes: Arc<[u8]>,
+    rev: u64,
 }
 
 struct Vol {
@@ -277,18 +298,24 @@ struct Vol {
     /// In a phase in which its node looks after it.
     sent: bool,
     volume_type: Name,
-    bytes: Vec<u8>,
+    bytes: Arc<[u8]>,
+    uid: Uuid,
+    rev: u64,
 }
 
 struct VType {
     name: Name,
-    bytes: Option<Vec<u8>>,
+    bytes: Option<Arc<[u8]>>,
+    uid: Uuid,
+    rev: u64,
 }
 
 struct Img {
     node: Option<Name>,
     importing: bool,
-    bytes: Vec<u8>,
+    bytes: Arc<[u8]>,
+    uid: Uuid,
+    rev: u64,
 }
 
 /// Every object that reaches nodes, decoded once, and the node identities' key hashes.
@@ -298,6 +325,7 @@ pub(crate) struct World {
     instances_on: Groups<Name>,
     instances_with: Groups<(Scope, Name)>,
     instances_held: Groups<Option<Name>>,
+    instances_by_uid: Groups<Uuid>,
     pools: Table<Pool>,
     pools_on: Groups<Name>,
     pools_by_uid: Groups<Uuid>,
@@ -305,9 +333,14 @@ pub(crate) struct World {
     volumes_on: Groups<Uuid>,
     volume_types: Table<VType>,
     /// `None`: not stored (the defaults).
-    settings: Option<Result<Vec<u8>, ()>>,
+    settings: Option<Result<Arc<[u8]>, ()>>,
+    /// The revision nodes get the settings at: their key's, or, while they are not stored, the
+    /// revision at which that was seen (their delete, or the read the index was built from), so
+    /// that it never goes back.
+    settings_rev: u64,
     images: Table<Img>,
     images_on: Groups<Name>,
+    images_by_uid: Groups<Uuid>,
     networks: Table<Network>,
     networks_named: Groups<(Scope, Name)>,
     providers: Table<ProviderNetwork>,
@@ -321,6 +354,10 @@ pub(crate) struct World {
     identities: Table<String>,
     /// The keys whose value does not decode, logged at that revision (see [`World::noted`]).
     logged: HashMap<Key, u64>,
+    /// The highest store revision applied: the read's, then each change's.
+    top: u64,
+    /// The store's history (`crate::sync_history`); `Err` if its value is not one.
+    history: Option<Result<Vec<u8>, ()>>,
 }
 
 /// Which nodes' sets a change can change.
@@ -328,6 +365,11 @@ pub(crate) struct World {
 pub(crate) struct Touched {
     all: bool,
     nodes: BTreeSet<Name>,
+    /// The history was replaced (not set by its first appearance).
+    history: bool,
+    /// A node record removed by this change, or replaced by one of another uid: what is kept
+    /// for that name goes.
+    node_gone: Option<Name>,
 }
 
 impl Touched {
@@ -360,7 +402,12 @@ fn visible<S: Clone>(o: &Object<S, NetworkStatus>) -> Object<S, NetworkStatus> {
 impl World {
     /// The index of `rows`, read at one moment. `logged` is what an earlier index had logged
     /// (see [`World::noted`]), so that a rebuild logs nothing new.
-    fn build(layout: &Layout, rows: Vec<(Key, Versioned)>, logged: HashMap<Key, u64>) -> Self {
+    fn build(
+        layout: &Layout,
+        rows: Vec<(Key, Versioned)>,
+        logged: HashMap<Key, u64>,
+        applied: u64,
+    ) -> Self {
         let mut w = Self::default();
         // Each raw value is dropped once its row is made. Pool, volume and image rows keep a copy
         // of their stored value (it is what their node gets); instance rows keep only what their
@@ -371,6 +418,10 @@ impl World {
                 w.logged.insert(k.clone(), *r);
             }
             w.apply(layout, &k, Some(&v.value), v.revision);
+        }
+        w.top = w.top.max(applied);
+        if w.settings.is_none() {
+            w.settings_rev = w.top;
         }
         w
     }
@@ -407,12 +458,13 @@ impl World {
         revision: u64,
     ) -> Touched {
         let mut t = Touched::default();
+        self.top = self.top.max(revision);
         let Some(kind) = layout.kind(key) else {
             return t;
         };
         match kind {
             Kind::Instance => {
-                let row = value.map(instance_row);
+                let row = value.map(|v| instance_row(v, revision));
                 let row = self.noted(key, revision, row);
                 self.swap(
                     key,
@@ -429,7 +481,8 @@ impl World {
                         node: p.spec.node,
                         claimed: p.status.claimed,
                         uid: p.metadata.uid,
-                        bytes: v.to_vec(),
+                        bytes: v.into(),
+                        rev: revision,
                     }))
                 });
                 let row = self.noted(key, revision, row);
@@ -451,7 +504,9 @@ impl World {
                             VolumePhase::Placed | VolumePhase::Ready | VolumePhase::Deleting
                         ),
                         volume_type: vol.spec.volume_type,
-                        bytes: v.to_vec(),
+                        bytes: v.into(),
+                        uid: vol.metadata.uid,
+                        rev: revision,
                     }))
                 });
                 let row = self.noted(key, revision, row);
@@ -468,7 +523,9 @@ impl World {
                 let row = value.map(|v| {
                     unit(decode::<VolumeType>(v).map(|ty| VType {
                         name: ty.metadata.name.clone(),
-                        bytes: storage::type_for_node(ty),
+                        uid: ty.metadata.uid,
+                        bytes: storage::type_for_node(ty).map(Into::into),
+                        rev: revision,
                     }))
                 });
                 let row = self.noted(key, revision, row);
@@ -482,11 +539,15 @@ impl World {
                 let row = value.map(|v| {
                     unit(
                         decode::<ImageSettings>(v)
-                            .and_then(|s| serde_json::to_vec(&s).map_err(|e| e.classify())),
+                            .and_then(|s| serde_json::to_vec(&s).map_err(|e| e.classify()))
+                            .map(Arc::from),
                     )
                 });
                 let row = self.noted(key, revision, row);
                 t.all = row != self.settings;
+                if t.all {
+                    self.settings_rev = revision;
+                }
                 self.settings = row;
             }
             Kind::Image => {
@@ -495,7 +556,9 @@ impl World {
                         importing: i.status.phase == ImagePhase::Importing
                             && i.metadata.delete_time.is_none(),
                         node: i.status.node,
-                        bytes: v.to_vec(),
+                        bytes: v.into(),
+                        uid: i.metadata.uid,
+                        rev: revision,
                     }))
                 });
                 let row = self.noted(key, revision, row);
@@ -564,6 +627,13 @@ impl World {
                 let row = value
                     .map(|v| unit(decode::<Node>(v).map(|n| (n.metadata.name, n.metadata.uid))));
                 let row = self.noted(key, revision, row);
+                let old = self.nodes.ok(key).map(|(_, uid)| *uid);
+                // Removed, or another node under that name (every node has a uid of its own).
+                let gone = match (&row, old) {
+                    (None, _) => true,
+                    (Some(Ok((_, new))), Some(old)) => *new != old,
+                    _ => false,
+                };
                 self.swap(
                     key,
                     row,
@@ -572,6 +642,10 @@ impl World {
                     Self::link_node,
                     |_, _| false,
                 );
+                if gone {
+                    let name = key.as_str().rsplit('/').next().unwrap_or_default();
+                    t.node_gone = Name::new(name).ok();
+                }
             }
             Kind::Identity => {
                 let row = value
@@ -581,6 +655,21 @@ impl World {
                 // Its node's streams check it again.
                 let name = key.as_str().rsplit('/').next().unwrap_or_default();
                 t.node(Name::new(name).ok().as_ref());
+            }
+            Kind::History => {
+                let row = value.map(|v| crate::sync_history::decode_history(v).ok_or(()));
+                if row != self.history {
+                    // Only a restore replaces it, and a restore starts a new process: a change
+                    // while running ends every stream (each compares again).
+                    t.all = true;
+                    t.history = self.history.is_some();
+                    if matches!(row, Some(Err(()))) {
+                        tracing::error!(
+                            "the store's history identifier is not one: sync streams wait"
+                        );
+                    }
+                }
+                self.history = row;
             }
         }
         t
@@ -619,6 +708,7 @@ impl World {
                 if let Some(n) = &i.node {
                     self.instances_on.set(n.clone(), key, add);
                 }
+                self.instances_by_uid.set(i.uid, key, add);
                 for r in &i.networks {
                     self.instances_with.set(r.clone(), key, add);
                 }
@@ -667,6 +757,7 @@ impl World {
                 if let Some(n) = &i.node {
                     self.images_on.set(n.clone(), key, add);
                 }
+                self.images_by_uid.set(i.uid, key, add);
                 t.node(i.node.as_ref());
             }
             Err(()) => t.all = true,
@@ -707,7 +798,8 @@ impl World {
         }
     }
 
-    /// What `node` is sent now.
+    /// What `node` is wanted to hold now, as whole lists (the oracle's form).
+    #[cfg(test)]
     pub(crate) fn set_for(&self, node: &Name) -> NodeSet {
         NodeSet {
             instances: self.instances_of(node),
@@ -716,6 +808,7 @@ impl World {
         }
     }
 
+    #[cfg(test)]
     fn instances_of(&self, node: &Name) -> Result<Vec<Vec<u8>>, Held> {
         if self.instances_held.any(&None) || self.instances_held.any(&Some(node.clone())) {
             return Err(Held);
@@ -724,17 +817,18 @@ impl World {
             .instances_on
             .get(node)
             .filter_map(|k| self.instances.ok(k))
-            .map(|i| i.bytes.clone())
+            .map(|i| i.bytes.to_vec())
             .collect())
     }
 
+    #[cfg(test)]
     fn storage_of(&self, node: &Name) -> Option<NodeStorage> {
         if self.pools.bad + self.volumes.bad + self.volume_types.bad + self.images.bad > 0 {
             return None;
         }
         let settings = match &self.settings {
             None => serde_json::to_vec(&ImageSettings::default()).ok()?,
-            Some(Ok(b)) => b.clone(),
+            Some(Ok(b)) => b.to_vec(),
             Some(Err(())) => return None,
         };
         // Deleted ones too, until the node released them.
@@ -743,7 +837,7 @@ impl World {
             .get(node)
             .filter_map(|k| self.pools.ok(k))
             .filter(|p| p.claimed)
-            .map(|p| (p.bytes.clone(), p.uid))
+            .map(|p| (p.bytes.to_vec(), p.uid))
             .unzip();
         let on: BTreeSet<&Key> = mine.iter().flat_map(|u| self.volumes_on.get(u)).collect();
         let volumes: Vec<&Vol> = on
@@ -758,18 +852,18 @@ impl World {
             .values()
             .filter_map(|r| r.as_ref().ok())
             .filter(|t| used.contains(&t.name))
-            .filter_map(|t| t.bytes.clone())
+            .filter_map(|t| t.bytes.as_deref().map(<[u8]>::to_vec))
             .collect();
         let images = self
             .images_on
             .get(node)
             .filter_map(|k| self.images.ok(k))
             .filter(|i| i.importing)
-            .map(|i| i.bytes.clone())
+            .map(|i| i.bytes.to_vec())
             .collect();
         let storage = AssignedStorage {
             pools,
-            volumes: volumes.iter().map(|v| v.bytes.clone()).collect(),
+            volumes: volumes.iter().map(|v| v.bytes.to_vec()).collect(),
             volume_types,
         };
         Some((storage, images, settings))
@@ -848,7 +942,7 @@ impl World {
 /// exactly the same values fail), and its node's form is made from those bytes: a second parse,
 /// as a JSON value, because the node gets the stored fields as they are, in their order, less
 /// what only its guest needs.
-fn instance_row(v: &[u8]) -> Result<Inst, (Hold, Category)> {
+fn instance_row(v: &[u8], rev: u64) -> Result<Inst, (Hold, Category)> {
     match serde_json::from_slice::<Instance>(v) {
         Ok(i) => Ok(Inst {
             networks: i
@@ -858,7 +952,9 @@ fn instance_row(v: &[u8]) -> Result<Inst, (Hold, Category)> {
                 .map(|f| (i.metadata.scope.clone(), f.network.clone()))
                 .collect(),
             node: i.status.node,
-            bytes: crate::service::for_node(v),
+            bytes: crate::service::for_node(v).into(),
+            uid: i.metadata.uid,
+            rev,
         }),
         Err(e) => {
             let named = serde_json::from_slice::<serde_json::Value>(v)
@@ -967,6 +1063,8 @@ enum Lead {
 struct State {
     status: Status,
     world: World,
+    /// The `Sync` streams and what is placed on each node (`sync`).
+    sync: sync::SyncSide,
     /// When this replica was last confirmed as the leader (a quorum acknowledged it and what was
     /// committed before was applied); taken before the try started.
     confirmed: Option<Instant>,
@@ -987,6 +1085,11 @@ struct Shared {
     store: Store,
     hooks: Hooks,
     timing: Timing,
+    /// Wakes the task that makes the store's history when it has none.
+    make_history: tokio::sync::Notify,
+    counters: sync::Counters,
+    /// When the index started: the clock of comparison spacing.
+    started: Instant,
     /// How many times it was built.
     builds: std::sync::atomic::AtomicU64,
 }
@@ -1039,7 +1142,16 @@ impl Shared {
         }
         let after = self.lead(&st);
         let announced = std::mem::replace(&mut st.announced, after);
+        // Serving again with no history (its making was lost, or a store made before histories):
+        // made now, or no node could ever be compared.
+        let no_history = after == Lead::Serving
+            && announced != Lead::Serving
+            && st.status == Status::Ready
+            && st.world.history.is_none();
         drop(st);
+        if no_history {
+            self.make_history.notify_one();
+        }
         let before = if announced != after { announced } else { live };
         if before != after {
             match (after, outcome) {
@@ -1051,7 +1163,7 @@ impl Shared {
                     tracing::debug!("the store is closed: the controller is stopping")
                 }
                 (_, Err(e)) => {
-                    tracing::warn!(error = %e, lead = ?after, "this controller is not confirmed as the leader: assignment streams wait, then end; heartbeats read the store")
+                    tracing::warn!(error = %e, lead = ?after, "this controller is not confirmed as the leader: sync streams wait, then end; heartbeats read the store")
                 }
                 (_, Ok(())) => {}
             }
@@ -1095,11 +1207,12 @@ impl Drop for Gone {
     }
 }
 
-/// The per-node assignment index of one controller (see the module's documentation).
+/// The per-node index of one controller (see the module's documentation).
 #[derive(Clone)]
 pub(crate) struct NodeIndex {
     shared: Arc<Shared>,
     _task: Arc<Task>,
+    _history: Arc<Task>,
 }
 
 /// Its state only: never an object, a key hash or a node's set.
@@ -1148,6 +1261,7 @@ impl NodeIndex {
             state: RwLock::new(State {
                 status: Status::Building,
                 world: World::default(),
+                sync: sync::SyncSide::default(),
                 confirmed: None,
                 lost: false,
                 announced: Lead::Lost,
@@ -1159,11 +1273,16 @@ impl NodeIndex {
             timing: hooks.timing().unwrap_or_default(),
             hooks,
             builds: Default::default(),
+            make_history: tokio::sync::Notify::new(),
+            counters: sync::Counters::default(),
+            started: Instant::now(),
         });
         let task = tokio::spawn(supervise(shared.clone(), sync_rx));
+        let history = tokio::spawn(sync::make_history(shared.clone()));
         Self {
             shared,
             _task: Arc::new(Task(task)),
+            _history: Arc::new(Task(history)),
         }
     }
 
@@ -1183,14 +1302,6 @@ impl NodeIndex {
         }
     }
 
-    /// Wakes `node`'s streams.
-    pub(crate) fn wake(&self, node: &Name) {
-        self.shared.wake(Touched {
-            all: false,
-            nodes: BTreeSet::from([node.clone()]),
-        });
-    }
-
     /// Waits until the index is ready, this replica is confirmed as the leader by a quorum after
     /// the call, and the index holds every change this replica had committed before that
     /// confirmation (so every write it answered before the call); `false` if it is unavailable
@@ -1203,16 +1314,31 @@ impl NodeIndex {
         rx.await.is_ok()
     }
 
-    /// What a stream of `node`, whose certificate is `cert`, has now.
-    pub(crate) fn view(&self, node: &Name, cert: &[u8]) -> View {
-        let st = self.shared.read();
-        match (st.status, self.shared.lead(&st)) {
+    /// What this controller may do now, whoever asks: serve (`Ready`), wait (being built, or not
+    /// confirmed lately) or nothing (unavailable, or no longer the leader).
+    #[cfg(test)]
+    pub(crate) fn serving(&self) -> View {
+        self.may(&self.shared.read())
+    }
+
+    fn may(&self, st: &State) -> View {
+        match (st.status, self.shared.lead(st)) {
             (Status::Building, _) | (Status::Ready, Lead::Waiting) => View::Wait,
             (Status::Unavailable, _) | (Status::Ready, Lead::Lost) => View::Unavailable,
-            (Status::Ready, Lead::Serving) => match st.world.admits(node, cert) {
+            (Status::Ready, Lead::Serving) => View::Ready(()),
+        }
+    }
+
+    /// What a stream of `node`, whose certificate is `cert`, has now: as [`NodeIndex::serving`],
+    /// and refused once the node's identity no longer admits the certificate.
+    pub(crate) fn view(&self, node: &Name, cert: &[u8]) -> View {
+        let st = self.shared.read();
+        match self.may(&st) {
+            View::Ready(()) => match st.world.admits(node, cert) {
                 Err(s) => View::Refused(s),
-                Ok(()) => View::Ready(st.world.set_for(node)),
+                Ok(()) => View::Ready(()),
             },
+            other => other,
         }
     }
 
@@ -1348,17 +1474,37 @@ impl Feed {
     }
 }
 
-/// Applies a change that the read at `applied` does not hold.
+/// Applies a change that the read at `applied` does not hold: to the index, then to what is
+/// placed on the nodes it touches (`sync`), under one lock.
 fn apply_event(e: Event, layout: &Layout, applied: u64, shared: &Shared) {
     if e.revision <= applied || shared.hooks.deaf() {
         return;
     }
-    let touched = shared.write().world.apply(
+    let mut st = shared.write();
+    let mut touched = st.world.apply(
         layout,
         &e.key,
         e.value.as_deref().map(Vec::as_slice),
         e.revision,
     );
+    if let Some(n) = touched.node_gone.take() {
+        st.node_removed(&n);
+    }
+    if touched.history {
+        st.end_all();
+    }
+    let no_history = if touched.all {
+        st.track_all(&shared.counters)
+    } else {
+        for n in &touched.nodes {
+            st.track(n, &shared.counters);
+        }
+        false
+    };
+    drop(st);
+    if no_history {
+        shared.make_history.notify_one();
+    }
     shared.wake(touched);
 }
 
@@ -1411,7 +1557,7 @@ async fn supervise(shared: Arc<Shared>, sync_rx: mpsc::Receiver<oneshot::Sender<
                 if started.elapsed() > Duration::from_secs(60) {
                     wait = RESTART_MIN;
                 }
-                tracing::error!(error = %e, restart_in = ?wait, "the node index task panicked: assignment streams end, heartbeats read the store until it is started again");
+                tracing::error!(error = %e, restart_in = ?wait, "the node index task panicked: sync streams end, heartbeats read the store until it is started again");
             }
         }
         tokio::time::sleep(wait).await;
@@ -1454,7 +1600,7 @@ async fn run(
             Ok(r) => r,
             Err(StoreError::Closed) => return,
             Err(e) => {
-                tracing::warn!(error = %e, "the node index cannot be read: assignment streams end until it is");
+                tracing::warn!(error = %e, "the node index cannot be read: sync streams end until it is");
                 shared.set_status(Status::Unavailable);
                 waiting.clear();
                 // Syncs meanwhile are refused.
@@ -1468,10 +1614,23 @@ async fn run(
         // Built away from the runtime's workers: it decodes every object.
         let logged = std::mem::take(&mut shared.write().world.logged);
         let l = layout.clone();
-        let built = tokio::task::spawn_blocking(move || World::build(&l, rows, logged));
+        let built = tokio::task::spawn_blocking(move || World::build(&l, rows, logged, applied));
         match feed.during(built).await {
             Ok(world) => {
-                shared.write().world = world;
+                // What is placed on each node is compared with the new index: what changed
+                // while it was rebuilt is sent (a `Put`, or a `Remove` for what left).
+                let mut st = shared.write();
+                let history_replaced =
+                    st.world.history.is_some() && st.world.history != world.history;
+                st.world = world;
+                if history_replaced {
+                    st.end_all();
+                }
+                let no_history = st.track_all(&shared.counters);
+                drop(st);
+                if no_history {
+                    shared.make_history.notify_one();
+                }
                 tracing::debug!(rows = read_rows, ?read_time, total = ?read_at.elapsed(),
                     queued = feed.queue.len(), "node index built");
             }
@@ -1493,7 +1652,7 @@ async fn run(
                 } else if failed_builds >= 8 && failed_builds.is_power_of_two() {
                     tracing::error!(
                         failed_builds,
-                        "the node index cannot catch up with the store: assignment streams wait"
+                        "the node index cannot catch up with the store: sync streams wait"
                     );
                 }
                 continue;
@@ -1604,6 +1763,12 @@ pub(crate) struct Faults {
     pub slow_once: Mutex<Option<Duration>>,
     /// The timing of confirmations, instead of the constants.
     pub timing: Option<Timing>,
+    /// The bound of each `Sync` stream's queue of changes, instead of `sync::MAX_PENDING`.
+    pub max_pending: Option<usize>,
+    /// How long the history is tried to be made, instead of `sync::HISTORY_WAIT`.
+    pub history_wait: Option<Duration>,
+    /// Every store call that makes the history fails.
+    pub history_fails: std::sync::atomic::AtomicBool,
 }
 
 #[cfg(test)]
@@ -1693,6 +1858,30 @@ impl Hooks {
         false
     }
 
+    fn history_wait(&self) -> Option<Duration> {
+        #[cfg(test)]
+        if let Some(f) = &self.0 {
+            return f.history_wait;
+        }
+        None
+    }
+
+    fn history_fails(&self) -> bool {
+        #[cfg(test)]
+        if let Some(f) = &self.0 {
+            return f.history_fails.load(std::sync::atomic::Ordering::SeqCst);
+        }
+        false
+    }
+
+    fn max_pending(&self) -> Option<usize> {
+        #[cfg(test)]
+        if let Some(f) = &self.0 {
+            return f.max_pending;
+        }
+        None
+    }
+
     fn timing(&self) -> Option<Timing> {
         #[cfg(test)]
         if let Some(f) = &self.0 {
@@ -1749,5 +1938,10 @@ pub(crate) mod oracle {
     }
 }
 
+mod sync;
 #[cfg(test)]
-mod tests;
+pub(crate) use sync::shown;
+pub(crate) use sync::{Counters, NotOpened, Take, compare_again, log_faults};
+
+#[cfg(test)]
+pub(crate) mod tests;

@@ -227,6 +227,12 @@ impl<T: ImageTool> Importer<T> {
         }
     }
 
+    /// Whether an import of image `uid` still runs here (tests).
+    #[cfg(test)]
+    pub fn importing(&self, uid: Uuid) -> bool {
+        self.tasks.contains_key(&uid)
+    }
+
     /// Wakes the session loop when a step ends.
     pub fn notifier(&self) -> Arc<Notify> {
         self.done.clone()
@@ -946,6 +952,37 @@ impl ImageTool for FakeImageTool {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    /// An import runs while its image is listed, and stops once it left the list: what a `Remove`
+    /// of the image does on the node (`crate::synced`).
+    #[tokio::test]
+    async fn an_import_runs_until_its_image_leaves_the_list() {
+        let mut imp = Importer::new(FakeImageTool::default());
+        let channel = tonic::transport::Endpoint::from_static("http://127.0.0.1:9").connect_lazy();
+        let mut client = ControlClient::new(channel);
+        let uid = Uuid::from_u128(7);
+        let image: Image = serde_json::from_value(serde_json::json!({
+            "metadata": {"name": "i1", "scope": Scope::Platform, "uid": uid, "generation": 1},
+            "spec": {"source": {"url": "https://example.com/i.raw",
+                                "checksum": {"sha256": "ab".repeat(32)}},
+                     "volume_type": "t0"},
+            "status": {"phase": "importing", "node": "n1"},
+        }))
+        .unwrap();
+        let settings = ImageSettings::default();
+        assert!(!imp.importing(uid));
+        imp.reconcile(
+            &mut client,
+            std::slice::from_ref(&image),
+            &settings,
+            |_, _| None,
+        )
+        .await;
+        assert!(imp.importing(uid), "its first step runs");
+        imp.reconcile(&mut client, &[], &settings, |_, _| None)
+            .await;
+        assert!(!imp.importing(uid), "stopped once it left the list");
+    }
 
     #[test]
     fn options() {

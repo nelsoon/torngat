@@ -7,6 +7,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     tonic_prost_build::configure()
         .build_server(true)
         .build_client(true)
+        // A bound per message type, checked before decoding (`src/codec.rs`).
+        .codec_path("crate::codec::BoundedCodec")
         .extern_path(".torngat.storage.v1", "crate::storage::v1")
         .skip_debug([
             "torngat.control.v1.VolumeKeyResponse",

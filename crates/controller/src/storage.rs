@@ -696,7 +696,8 @@ pub(crate) async fn report_volume(
     Ok(())
 }
 
-/// What a node is sent of storage, encoded.
+/// What a node is wanted to hold of storage, encoded (the tests' oracle form).
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AssignedStorage {
     pub pools: Vec<Vec<u8>>,

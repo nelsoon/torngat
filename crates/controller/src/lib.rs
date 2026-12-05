@@ -22,6 +22,9 @@ mod ops;
 mod scheduler;
 mod service;
 pub mod storage;
+pub mod sync_history;
+pub mod sync_plan;
+mod sync_service;
 pub mod tls;
 pub mod volume_keys;
 
@@ -201,7 +204,7 @@ pub enum ServeError {
 /// When a server stops ([`serve`], [`join::serve_join`]): at once it stops accepting (its
 /// listening socket is closed, so new connections are refused by the kernel), then it ends once its
 /// connections have closed, or [`STOP_GRACE`] after the stop at the latest. Calls still running
-/// then (a node's assignment stream) go on with the process, and end with the store.
+/// then (a node's sync stream) go on with the process, and end with the store.
 #[derive(Debug, Clone)]
 pub struct Stop(tokio::sync::watch::Receiver<bool>);
 
@@ -255,11 +258,12 @@ pub async fn serve(
     let config = tls::server_config(tls.cert, Some(&tls.client_ca_pem))?;
     let incoming = tls::incoming(listener, config, CONTROL_HANDSHAKES);
     let server = tonic::transport::Server::builder()
-        // Per connection; a node has one assignment stream at a time.
+        // Per connection; a node has one sync stream at a time.
         .max_concurrent_streams(32)
-        .add_service(torngat_proto::v1::control_server::ControlServer::new(
-            ControlService::new(ctl),
-        ))
+        .add_service(
+            torngat_proto::v1::control_server::ControlServer::new(ControlService::new(ctl))
+                .max_decoding_message_size(sync_service::MAX_UP_MESSAGE),
+        )
         .serve_with_incoming_shutdown(incoming, stop.clone().requested());
     stop.bound(server).await
 }

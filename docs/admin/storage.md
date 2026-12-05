@@ -129,8 +129,8 @@ PATCH /v1/platform/volumeTypes/fast
   limits. At start they are set before the guest runs (the start fails otherwise); a disk added while it runs gets them
   right after it is plugged in, and if QEMU refuses, the node tries again (the instance's `status.message` says so).
 - A disk whose type the node does not know waits (`waiting for the limits of volume ...`). Nodes are sent a type's name
-  and limits, not its pools. Upgrade the controllers before the nodes: a node newer than its controller is sent no
-  types, and its instances wait.
+  and limits, not its pools. The controller and the nodes are updated together
+  ([changes](changes.md#controller-and-nodes-are-updated-together-the-sync-protocol-breaking)).
 
 What a pool's `status` says:
 

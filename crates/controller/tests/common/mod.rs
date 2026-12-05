@@ -69,6 +69,11 @@ async fn env_full(
         .await
         .unwrap();
     set_policy(&store, tpm_required).await;
+    // As `torngatd init` makes it: the store's history, so that the controller makes no write of
+    // its own for it while a test counts writes.
+    torngat_controller::sync_history::ensure_history(&store)
+        .await
+        .unwrap();
     let ca = Arc::new(Ca::generate().unwrap());
     let c = ca.issue_controller().unwrap();
     let cert = Arc::new(
@@ -264,5 +269,108 @@ pub async fn node_cfg_valid(
         key: torngat_agent::NodeKey::File(key.serialize_pem().into_bytes()),
         cert_path: None,
         reconnect: torngat_agent::backoff::Policy::AGENT,
+    }
+}
+
+/// What a node holds from its `Sync` stream, as the lists its handlers take
+/// (`torngat_agent::synced::Lists`).
+#[derive(Debug, Default, Clone)]
+pub struct SyncSet {
+    pub instances_json: Vec<Vec<u8>>,
+    pub pools_json: Vec<Vec<u8>>,
+    pub volumes_json: Vec<Vec<u8>>,
+    pub volume_types_json: Vec<Vec<u8>>,
+    pub images_json: Vec<Vec<u8>>,
+    pub image_settings_json: Vec<u8>,
+    pub networks_json: Vec<u8>,
+    /// The node holds no storage from the controller (it leaves its own as it is).
+    pub storage_unavailable: bool,
+    /// The node holds no networks from the controller.
+    pub networks_unavailable: bool,
+}
+
+/// A node's `Sync` stream, opened as the agent opens it and followed message by message.
+pub struct SyncStream {
+    pub synced: torngat_agent::Synced,
+    down: tonic::Streaming<torngat_proto::v1::SyncDown>,
+    /// How the stream ended, seen while reading the messages of a change.
+    ended: Option<tonic::Status>,
+}
+
+/// Opens a `Sync` stream for the node of `client`, holding nothing.
+pub async fn sync(
+    client: &mut torngat_proto::v1::control_client::ControlClient<tonic::transport::Channel>,
+) -> Result<SyncStream, tonic::Status> {
+    sync_with(client, torngat_agent::Synced::new()).await
+}
+
+/// Opens a `Sync` stream for the node of `client`, holding what `synced` holds.
+pub async fn sync_with(
+    client: &mut torngat_proto::v1::control_client::ControlClient<tonic::transport::Channel>,
+    mut synced: torngat_agent::Synced,
+) -> Result<SyncStream, tonic::Status> {
+    let pages = synced.open();
+    let down = client.sync(tokio_stream::iter(pages)).await?.into_inner();
+    Ok(SyncStream {
+        synced,
+        down,
+        ended: None,
+    })
+}
+
+impl SyncStream {
+    /// What the node holds after the comparison (the first call) or after the next change and
+    /// those that come with it (within 100 ms); `None` once the stream ended without an error.
+    pub async fn message(&mut self) -> Result<Option<SyncSet>, tonic::Status> {
+        if let Some(s) = self.ended.take() {
+            return Err(s);
+        }
+        let compared = self.synced.state().compared();
+        loop {
+            let Some(d) = self.down.message().await? else {
+                return Ok(None);
+            };
+            self.synced
+                .apply(d)
+                .expect("the controller sends what the node takes");
+            if self.synced.state().compared() {
+                break;
+            }
+        }
+        if compared {
+            // The messages of one change come together.
+            loop {
+                match tokio::time::timeout(Duration::from_millis(100), self.down.message()).await {
+                    Ok(Ok(Some(d))) => {
+                        self.synced
+                            .apply(d)
+                            .expect("the controller sends what the node takes");
+                    }
+                    Ok(Err(s)) => {
+                        self.ended = Some(s);
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+        }
+        Ok(Some(self.set()))
+    }
+
+    /// What the node holds now.
+    pub fn set(&self) -> SyncSet {
+        let lists = self.synced.lists().unwrap_or_default();
+        let storage = lists.storage.clone().unwrap_or_default();
+        SyncSet {
+            instances_json: lists.instances,
+            pools_json: storage.pools_json,
+            volumes_json: storage.volumes_json,
+            volume_types_json: storage.volume_types_json,
+            images_json: storage.images_json,
+            image_settings_json: storage.image_settings_json,
+            networks_json: lists.networks.clone().unwrap_or_default(),
+            storage_unavailable: lists.storage.is_none(),
+            networks_unavailable: lists.networks.is_none(),
+        }
     }
 }
