@@ -33,6 +33,16 @@ fn the_helper_signs_with_the_node_key() {
         torngat_pki::spki_sha256(&issued.cert_der).unwrap(),
         torngat_pki::ca::csr_spki_sha256(&csr).unwrap()
     );
+    // As rustls signs with it (a member's peer key, `torngat_pki::PeerCert`), it reports the
+    // public key of its CSR, against which a certificate is checked before it is presented.
+    let helper = std::sync::Arc::new(helper);
+    let tls = torngat_agent::tpm::TlsKey(helper.clone());
+    let spki = rustls::sign::SigningKey::public_key(&tls).unwrap();
+    assert_eq!(
+        torngat_pki::hex_sha256(spki.as_ref()),
+        torngat_pki::ca::csr_spki_sha256(&csr).unwrap()
+    );
+    drop(tls);
 
     // A helper that dies is started again at the next signature, with the same key.
     let pid = helper.helper_pid().unwrap();

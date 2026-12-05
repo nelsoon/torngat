@@ -434,7 +434,7 @@ scenario_8() {
 }
 
 scenario_1() {
-  echo "== 1. a trial that succeeds: $V from slot B, kept after the node registered"
+  echo "== 1. a trial that succeeds: $V from slot B, kept after the node's first completed comparison"
   need_running "$R" 1
   settle
   # The first real check that the build puts the layout line into the boot image's signed .osrel
@@ -462,14 +462,14 @@ scenario_1() {
   wait_boot_of "$old" "$V" "the trial"
   [ "$(guest cat /run/torngat/root-unlock)" = tpm ] || fail "the disk was not unlocked by the TPM: $(guest cat /run/torngat/root-unlock)"
   ok "booted $V, the TPM unlocked the disk"
-  # The marker is written after the registration, and the check then needs 30 seconds.
+  # The marker is written after the first completed comparison, and the check then needs 30 seconds.
   n=0
   until guest test -e /run/torngat/ready; do
     n=$((n + 1)); [ "$n" -lt 120 ] || fail "no /run/torngat/ready after 10 minutes"; sleep 5
   done
   ok "/run/torngat/ready is there: $(guest "stat -c '%a %s bytes' /run/torngat/ready")"
   # A restart of the daemon removes the marker as it starts, and it is written again after the
-  # next registration (the check's 30 seconds then start over: the daemon's invocation changed).
+  # next completed comparison (the check's 30 seconds then start over: the daemon's invocation changed).
   # The restart is not waited for, so that the polling is under way when the marker goes. The node polls
   # every millisecond (perl: a shell loop is too slow for a gap of a few milliseconds), so the gap is
   # seen; a rewrite too quick for that is told by the file being another one (its inode).
@@ -829,7 +829,7 @@ scenario_5c() {
       after_cut "5c.$i"
   done
   cuts_done 5c
-  check "5c: a cut after the rename leaves a complete, counted entry: the node can boot $W as a trial instead of $V, and $W is then kept once the node registers (the boot check marks it good); judge from the notes above which of the two happened"
+  check "5c: a cut after the rename leaves a complete, counted entry: the node can boot $W as a trial instead of $V, and $W is then kept once the node completes a comparison with its controller (the boot check marks it good); judge from the notes above which of the two happened"
 }
 scenario_5() {
   scenario_5a
@@ -909,8 +909,8 @@ WantedBy=multi-user.target"
   [ "$(guest systemctl is-active torngatd)" = active ] || note "torngatd is $(guest systemctl is-active torngatd)"
   has_entry "torngat_$V+" || fail "10: the entry of $V has no counter any more: it was marked good: $(echo $ENTRIES)"
   ok "$V is still a trial (counted): $(grep -F "torngat_$V" <<<"$ENTRIES" | xargs)"
-  guest "journalctl -b -o cat -u torngat-boot-check | grep -q 'waiting for torngatd to register'" ||
-    check "10: the boot check's journal does not say it waits for torngatd to register"
+  guest "journalctl -b -o cat -u torngat-boot-check | grep -q 'waiting for torngatd to complete a comparison with its controller'" ||
+    check "10: the boot check's journal does not say it waits for torngatd to complete a comparison with its controller"
   # The fall back comes by itself when the check's 15 minutes are over.
   old=$(boot_id)
   wait_boot_of "$old" "$R" "10: the fallback to $R"

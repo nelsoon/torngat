@@ -162,6 +162,13 @@ of the model from day one.
   federated through token exchange (RFC 8693).
 - Secrets in OpenBao. Volumes encrypted by default with per-project keys.
 - Node identity backed by the TPM, mTLS between all components.
+- Members of the store's Raft group (controllers and standbys) get member certificates from the
+  cluster CA, for 30 days each: a peer certificate `<node>.peer.torngat` (server and client
+  authentication, for the node's own key, held in its TPM), and `<node>.controller.torngat` and
+  `api.torngat` (server authentication only, keys of their own). Node certificates stay client
+  authentication only. Members speak TLS 1.3 to each other; the dialer checks the exact peer name
+  and the key recorded for that node, the listener the peer profile (`crates/pki/src/member.rs`).
+  Not wired into `torngatd` yet.
 - Operator access to tenant data requires a time-limited, tenant-visible approval.
 
 ## Host OS and lifecycle
