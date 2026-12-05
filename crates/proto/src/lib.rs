@@ -46,15 +46,19 @@ pub mod v1 {
 
     impl std::fmt::Debug for TpmJoinRequest {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.debug_struct("TpmJoinRequest")
-                .field("api_version", &self.api_version)
+            let mut s = f.debug_struct("TpmJoinRequest");
+            s.field("api_version", &self.api_version)
                 .field("token_id", &self.token_id)
                 .field("token_secret", &"<redacted>")
                 .field("node_name", &self.node_name)
                 .field("csr_der", &self.csr_der.len())
-                .field("ek_cert_der", &self.ek_cert_der.len())
-                .field("root_disk", &self.root_disk())
-                .finish_non_exhaustive()
+                .field("ek_cert_der", &self.ek_cert_der.len());
+            // A value this release does not know is shown as it came, not as `Unstated`.
+            match RootDisk::try_from(self.root_disk) {
+                Ok(d) => s.field("root_disk", &d),
+                Err(_) => s.field("root_disk", &self.root_disk),
+            };
+            s.finish_non_exhaustive()
         }
     }
 
@@ -196,6 +200,22 @@ mod tests {
         // A node of this release, to a controller of the previous one: the rest reads as before.
         let read = PreviousTpmJoinRequest::decode(current.encode_to_vec().as_slice()).unwrap();
         assert_eq!(read, previous);
+    }
+
+    #[test]
+    fn a_tpm_join_request_shows_a_root_disk_value_it_does_not_know_as_it_came() {
+        use super::v1::RootDisk;
+        let mut r = TpmJoinRequest {
+            root_disk: RootDisk::Provisional as i32,
+            ..Default::default()
+        };
+        assert!(format!("{r:?}").contains("root_disk: Provisional"), "{r:?}");
+        r.root_disk = 42;
+        let d = format!("{r:?}");
+        assert!(
+            d.contains("root_disk: 42") && !d.contains("Unstated"),
+            "{d}"
+        );
     }
 
     #[test]

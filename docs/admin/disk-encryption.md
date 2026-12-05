@@ -46,8 +46,10 @@ While the cluster requires TPMs, the controller refuses to let such a node join:
 - `join refused: this cluster requires TPMs, and the node's root file system has its key on the boot partition,
   as it was made without a TPM: reinstall the node with its TPM turned on`
 
-The join token is not used up. `--allow-unsealed-root` does not change this. The check relies on what the node
-says about itself: it catches a mistake, not a machine prepared to lie. Nodes that joined before keep working.
+The join token is not used up. `--allow-unsealed-root` does not change this. Only these two cases are refused.
+The check relies on what the node says about itself: a machine that does not run the platform image, a node of the
+previous release, or a node someone modified states nothing, and is not refused. It catches a mistake, not a
+machine prepared to lie. Nodes that joined before keep working.
 
 ## Recovery key
 

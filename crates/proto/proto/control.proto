@@ -440,7 +440,9 @@ message TpmJoinRequest {
   // What the node says of its root file system. Added after the first release: a node of that
   // release does not send it (UNSTATED), and a controller of that release ignores it. While the
   // cluster requires TPMs, PROVISIONAL and UNPROTECTED are refused (FAILED_PRECONDITION), before
-  // the challenge and without spending the token; any value not listed is INVALID_ARGUMENT.
+  // the challenge and without spending the token. A value the controller does not know is
+  // INVALID_ARGUMENT, whatever the policy: a value added later may only be sent to a controller
+  // whose protocol knows it.
   // Self-reported: a guard against mistakes, not against a node that lies.
   RootDisk root_disk = 9;
 }

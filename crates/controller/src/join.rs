@@ -375,7 +375,8 @@ fn check_version(v: &str) -> Result<(), Status> {
 /// its TPM (`root_disk` of [`TpmJoinRequest`]): its key blob, and what it will hold, would lie on
 /// a disk anyone who has it can read, while the cluster records its key as held in a TPM. The
 /// node's word only: a guard against a mistake, not against a node that lies. A node that does
-/// not say (of the release before the field) is accepted; a value not defined is refused.
+/// not say (of the release before the field) is accepted; a value not defined is refused: a node
+/// sends only values that the controller's protocol knows.
 fn check_root_disk(tpm_required: bool, root_disk: i32) -> Result<(), Status> {
     use torngat_proto::v1::RootDisk;
     let disk = RootDisk::try_from(root_disk)

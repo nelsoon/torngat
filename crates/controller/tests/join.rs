@@ -358,6 +358,9 @@ async fn while_tpms_are_required_a_node_whose_root_is_not_sealed_is_refused() {
     for disk in [RootDisk::Provisional, RootDisk::Unprotected] {
         passed(begin_tpm_join(&e, &text, disk as i32).await);
     }
+    // And still refuses a value no release defines.
+    let (code, _) = begin_tpm_join(&e, &text, 42).await;
+    assert_eq!(code, tonic::Code::InvalidArgument);
     assert!(e.token_exists(&text).await);
     e.store.shutdown().await.unwrap();
 }
