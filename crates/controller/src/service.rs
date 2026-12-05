@@ -196,6 +196,12 @@ pub(crate) fn store_err(e: StoreError) -> Status {
             tracing::debug!("store closed: the controller is stopping");
             Status::unavailable("controller stopping, retry")
         }
+        // No quorum, or no answer within the store's bound: the node tries again (a write it
+        // made may still be committed; its next report or comparison shows which).
+        StoreError::Unavailable => {
+            tracing::debug!("store unavailable: no answer within its bound");
+            Status::unavailable("store unavailable, retry")
+        }
         e => internal(e),
     }
 }
@@ -1062,6 +1068,21 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use super::*;
     use torngat_api::node::{HostStatus, HostUpdate};
+
+    /// A store that cannot answer in time (no quorum, a stalled disk), has no leader here or is
+    /// stopping tells the node to try again; a Raft fault stays internal.
+    #[test]
+    fn store_errors_that_mean_try_again_are_unavailable() {
+        for e in [
+            StoreError::Unavailable,
+            StoreError::NotLeader { leader: None },
+            StoreError::Closed,
+        ] {
+            assert_eq!(store_err(e).code(), tonic::Code::Unavailable);
+        }
+        let s = store_err(StoreError::Raft("raft stopped".into()));
+        assert_eq!(s.code(), tonic::Code::Internal);
+    }
 
     #[test]
     fn host_versions_are_release_versions() {
