@@ -26,7 +26,9 @@
 //!   `Remove` below it, are refused ([`SyncError::Stale`]). When a stream's history differs from
 //!   the one of the last stream that reached `Compared` (a controller restored from an older
 //!   backup, whose revisions are lower), that stream is a *rebase*: during its comparison a `Put`
-//!   and a `Remove` are taken whatever their revision. After it the normal rules apply again.
+//!   and a `Remove` are taken whatever their revision. After it the normal rules apply again. A
+//!   node with no such stream yet that holds something (its first comparison was cut) is in a
+//!   rebase too: what it holds may be of a history the store no longer has.
 //! - **A `Remove` drops the object** at once: it is no longer held, listed or in the digest, and
 //!   its handler, which works from what is held, does what it does with an object it is not sent.
 //!   A `Remove` of an object not held does nothing.
@@ -241,7 +243,12 @@ impl SyncState {
                 if st.stream == 0 {
                     return Err(SyncError::Protocol("a stream number of 0"));
                 }
-                self.rebase = self.history.as_ref().is_some_and(|e| *e != st.history);
+                // As the controller decides it: another history, or none yet while holding
+                // something (a first comparison that was cut).
+                self.rebase = match &self.history {
+                    Some(e) => *e != st.history,
+                    None => !self.objects.is_empty(),
+                };
                 self.stream_history = Some(st.history);
                 self.stream = st.stream;
                 Vec::new()

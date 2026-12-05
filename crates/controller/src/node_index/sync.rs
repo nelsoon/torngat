@@ -596,7 +596,8 @@ impl NodeIndex {
             self.shared.make_history.notify_one();
             return Err(NotOpened::Wait);
         };
-        let rebase = !node_history.is_empty() && node_history != history.as_slice();
+        let rebase =
+            crate::sync_plan::is_rebase(node_history, !inventory.is_empty(), history.as_slice());
         let NodeWanted {
             objects,
             unavailable,
@@ -766,15 +767,6 @@ impl NodeIndex {
             slot.out.hold(*k, id, *revision);
         }
         Some(slot.out.answer(messages, compared))
-    }
-
-    /// The stream's answer has been handed to the transport in full: its queue may now hold up to
-    /// [`MAX_PENDING_BYTES`] ([`Outgoing::answer_sent`]).
-    pub(crate) fn answer_sent(&self, node: &Name, stream: u64) {
-        let mut st = self.shared.write();
-        if let Some(slot) = st.sync.slots.get_mut(node).filter(|s| s.stream == stream) {
-            slot.out.answer_sent();
-        }
     }
 
     /// The next message of a stream, or why it ends.

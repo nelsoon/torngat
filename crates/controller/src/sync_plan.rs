@@ -84,8 +84,7 @@ pub struct Wanted<J> {
 /// needs it. Only this, never the node's internals, decides what is planned.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Declared {
-    /// The node's history is not empty and differs from the controller's: the comparison is a
-    /// rebase.
+    /// The comparison is a rebase ([`is_rebase`]).
     pub rebase: bool,
     /// The kinds the node handles that this controller compares (kinds this controller does not
     /// know are dropped, and so are those in `unreadable`).
@@ -99,7 +98,7 @@ impl Declared {
     /// From the first page of a node's `SyncUp` and the controller's current history.
     pub fn from_first_page(first: &SyncUp, current_history: &[u8]) -> Self {
         Self {
-            rebase: !first.history.is_empty() && first.history != current_history,
+            rebase: is_rebase(&first.history, !first.held.is_empty(), current_history),
             kinds: first.kinds.iter().filter_map(|k| known_kind(*k)).collect(),
             unreadable: BTreeSet::new(),
         }
@@ -112,6 +111,20 @@ impl Declared {
             kinds: KNOWN_KINDS.into_iter().collect(),
             unreadable: BTreeSet::new(),
         }
+    }
+}
+
+/// Whether a comparison is a rebase, in which revisions of two histories prove nothing: the node's
+/// history (of its last stream that reached `Compared`) differs from the controller's, or it has
+/// none and still holds something (its first comparison was cut: what it holds may be of a
+/// history the store no longer has). A node that holds nothing and has no history is not one.
+/// The node applies the same rule (`torngat_agent::sync`). `holds`: its inventory is not empty
+/// (it lists everything it holds, the first page first).
+pub fn is_rebase(node_history: &[u8], holds: bool, current_history: &[u8]) -> bool {
+    if node_history.is_empty() {
+        holds
+    } else {
+        node_history != current_history
     }
 }
 
@@ -532,9 +545,6 @@ pub struct Outgoing {
     max_pending: usize,
     max_pending_bytes: usize,
     broken: bool,
-    /// The answer to the inventory has been handed to the transport in full: until then the queue
-    /// holds at most [`MIN_PENDING_BYTES`] (counted in the answer's share of memory).
-    answer_sent: bool,
     stall_limit: u32,
     /// The last `node_seq` seen behind with nothing pending, and how many heartbeats in a row
     /// reported it.
@@ -565,7 +575,6 @@ impl Outgoing {
             max_pending,
             max_pending_bytes: max_pending_bytes.max(MIN_PENDING_BYTES),
             broken: false,
-            answer_sent: false,
             stall_limit,
             stalled_at: None,
         }
@@ -592,7 +601,6 @@ impl Outgoing {
         self.seq = 0;
         self.compared_seq = None;
         self.broken = false;
-        self.answer_sent = false;
         self.stalled_at = None;
         self.pending.clear();
         self.pending_bytes = 0;
@@ -625,10 +633,7 @@ impl Outgoing {
     }
 
     /// Queues a change for sending. On overflow (count or bytes) the queue is cleared and the
-    /// stream is broken until the next [`Outgoing::begin`]. Until [`Outgoing::answer_sent`] the
-    /// bytes are bounded by [`MIN_PENDING_BYTES`] (one largest change), not by the stream's bound:
-    /// what is queued while an answer is planned and sent is counted in that answer's share of
-    /// memory.
+    /// stream is broken until the next [`Outgoing::begin`].
     pub fn enqueue(&mut self, change: Change) -> Enqueued {
         if self.broken {
             return Enqueued::Broken;
@@ -640,13 +645,8 @@ impl Outgoing {
             return Enqueued::Undeliverable(why);
         }
         let size = change.size();
-        let max_bytes = if self.answer_sent {
-            self.max_pending_bytes
-        } else {
-            MIN_PENDING_BYTES
-        };
         if self.pending.len() >= self.max_pending
-            || self.pending_bytes.saturating_add(size) > max_bytes
+            || self.pending_bytes.saturating_add(size) > self.max_pending_bytes
         {
             self.pending.clear();
             self.pending_bytes = 0;
@@ -751,12 +751,6 @@ impl Outgoing {
             xor(&mut self.digest, &leaf(kind, id, old));
         }
         xor(&mut self.digest, &leaf(kind, id, revision));
-    }
-
-    /// The answer to the inventory has been handed to the transport in full: the queue may now
-    /// hold up to the stream's bound.
-    pub fn answer_sent(&mut self) {
-        self.answer_sent = true;
     }
 
     /// The last `seq` numbered on this stream.

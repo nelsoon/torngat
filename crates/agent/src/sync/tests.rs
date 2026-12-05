@@ -562,6 +562,30 @@ fn a_rebase_takes_lower_revisions() {
     assert!(feed_history(&mut s, e2, vec![put(Kind::Instance, "a", 5)]).is_err());
 }
 
+/// A node whose first comparison was cut holds objects and no history: its next stream is a
+/// rebase, whatever history it names (its objects may be of a history the store no longer has),
+/// so a lower revision is taken. A node that holds nothing and has no history is no rebase.
+#[test]
+fn a_node_whose_first_comparison_was_cut_takes_its_next_one_as_a_rebase() {
+    let mut s = SyncState::new();
+    feed_history(&mut s, b"old", vec![put(Kind::Instance, "a", 500)]).unwrap();
+    assert!(s.history().is_empty(), "cut before Compared");
+    s.begin_stream();
+    feed_history(
+        &mut s,
+        b"new",
+        vec![put(Kind::Instance, "a", 5), compared(5)],
+    )
+    .unwrap();
+    assert_eq!(s.get(Kind::Instance, "a").unwrap().revision, 5);
+    // Afterwards the normal rules apply.
+    assert!(feed_history(&mut s, b"new", vec![put(Kind::Instance, "a", 4)]).is_err());
+    // Holding nothing: no rebase (the revision rules of one history from the start).
+    let mut fresh = SyncState::new();
+    feed_history(&mut fresh, b"new", vec![put(Kind::Instance, "a", 5)]).unwrap();
+    assert!(feed_history(&mut fresh, b"new", vec![put(Kind::Instance, "a", 4)]).is_err());
+}
+
 /// A stream that ends before its `Compared` is not a complete comparison: the caller hands
 /// nothing to the handlers from it, and the next stream compares again from what is held.
 #[test]
@@ -852,7 +876,11 @@ impl Sim {
         self.node.begin_stream();
         self.seq = 0;
         self.diverged = false;
-        let rebase = self.compared_history.is_some_and(|e| e != self.history);
+        // As both sides decide it: another history, or none yet while holding something.
+        let rebase = match self.compared_history {
+            Some(e) => e != self.history,
+            None => !self.node.is_empty(),
+        };
         self.rebasing = rebase;
         let mut msgs = self.answer(rebase);
         if self.rng.below(10) == 0 {

@@ -1514,10 +1514,8 @@ fn an_answer_s_share_is_its_size_rounded_up() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_answer_budget_holds_n_and_refuses_n_plus_one() {
     let fx = Fx::new().await;
-    // The budget of one small answer: 1 MiB, and its stream's queue meanwhile.
-    let one = 1 + QUEUE_SHARE_MIB as usize;
     let cx = SyncCtx {
-        answers: Arc::new(Semaphore::new(one)),
+        answers: Arc::new(Semaphore::new(1)),
         plan_wait: Duration::from_millis(500),
         send_wait: Duration::from_secs(60),
         ..fx.cx.clone()
@@ -1534,7 +1532,7 @@ async fn the_answer_budget_holds_n_and_refuses_n_plus_one() {
     assert_eq!(end.code(), tonic::Code::Unavailable);
     assert!(end.metadata().get("torngat-retry-after-ms").is_some());
     drop(held);
-    until(|| cx.answers.available_permits() == one).await;
+    until(|| cx.answers.available_permits() == 1).await;
     let mut p = Peer::open(&cx, "n2", &cert, Synced::new());
     p.compared().await;
     fx.store.shutdown().await.unwrap();
@@ -1720,6 +1718,11 @@ async fn a_delete_during_a_lag_still_sends_its_remove() {
 async fn a_node_with_many_storage_objects_is_compared_while_storage_cannot_be_read() {
     let fx = Fx::new().await;
     let cert = fx.node("n1").await;
+    // A node of this history (not after a restore: then it would not be compared, see
+    // `a_rebase_is_refused_while_a_kind_of_the_node_cannot_be_read`).
+    let mut first = Peer::open(&fx.cx, "n1", &cert, Synced::new());
+    first.compared().await;
+    let synced = first.synced;
     fx.put("a", Some("n1")).await;
     // A pool that does not decode: storage cannot be read.
     fx.store
@@ -1739,7 +1742,7 @@ async fn a_node_with_many_storage_objects_is_compared_while_storage_cannot_be_re
             revision: 1,
         })
         .collect();
-    let mut p = Peer::open_with(&fx.cx, "n1", &cert, Synced::new(), |pages| {
+    let mut p = Peer::open_with(&fx.cx, "n1", &cert, synced, |pages| {
         for chunk in volumes.chunks(1000) {
             pages.push(SyncUp {
                 api_version: torngat_proto::API_VERSION.into(),
@@ -1921,6 +1924,8 @@ async fn an_answer_stops_when_its_certificate_expires() {
         }
     };
     assert_eq!(end.code(), tonic::Code::Unauthenticated, "{end:?}");
+    // It ended during the answer, not before the stream opened.
+    assert!(got > 0, "no message of the answer before the end");
     assert!(got < many, "{got} of {many}: stopped before its end");
     assert!(started.elapsed() < Duration::from_secs(20));
     fx.store.shutdown().await.unwrap();
@@ -2014,6 +2019,48 @@ async fn a_rebase_removes_what_the_restored_store_does_not_want() {
         "sent again in a rebase"
     );
     assert_eq!(p.instances(), BTreeSet::from([id("b")]));
+    fx.store.shutdown().await.unwrap();
+}
+
+/// A node whose first comparison was cut (it holds objects, and no history yet) is compared as a
+/// rebase: what it holds may be of a history the store no longer has (a restore since). The
+/// wanted object it holds at a revision above the restored store's is sent again, and the node
+/// takes it, instead of being left at its old revision (a fault, for good). A node that holds
+/// nothing (a restarted agent) is no rebase.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_whose_first_comparison_was_cut_is_compared_as_a_rebase() {
+    let other = Fx::new().await;
+    let c = other.node("n1").await;
+    // High revisions in that history.
+    for k in 0..20 {
+        other.put(&format!("z{k}"), None).await;
+    }
+    other.put("a", Some("n1")).await;
+    let mut p = Peer::open(&other.cx, "n1", &c, Synced::new());
+    // Its first comparison is cut after the `Put` of `a`.
+    loop {
+        if let Msg::Put(put) = p.next().await.unwrap()
+            && put.id == id("a")
+        {
+            break;
+        }
+    }
+    let synced = p.synced;
+    assert!(synced.state().history().is_empty(), "no history yet");
+    other.store.shutdown().await.unwrap();
+    // The restored store (another history), with `a` at a lower revision.
+    let fx = Fx::new().await;
+    let cert = fx.node("n1").await;
+    fx.put("a", Some("n1")).await;
+    let mut p = Peer::open(&fx.cx, "n1", &cert, synced);
+    let msgs = p.compared().await;
+    assert_eq!(instance_puts(&msgs), vec![id("a")], "sent again: {msgs:?}");
+    assert_eq!(Counters::get(&fx.index.counters().faults), 0);
+    // A node that holds nothing and has no history is compared as usual (not a rebase): it is
+    // sent what it lacks, as any.
+    let c2 = fx.node("n2").await;
+    let mut p2 = Peer::open(&fx.cx, "n2", &c2, Synced::new());
+    p2.compared().await;
     fx.store.shutdown().await.unwrap();
 }
 
