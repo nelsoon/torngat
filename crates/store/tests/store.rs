@@ -497,21 +497,18 @@ async fn applied(s: &Store, r: u64) {
         .unwrap();
 }
 
-/// `local_get` is not linearizable: it may only serve the peer transport's authorization.
-/// Scans the workspace's crates for any other file that uses the identifier (a call, a path, a
-/// method reference, a comment).
-#[test]
-fn local_get_is_called_only_where_allowed() {
-    // The definition, and this test file (which tests it). The peer transport's file must be
-    // added here by name in the change that adds it, and nothing else.
-    const ALLOWED: [&str; 2] = ["crates/store/src/lib.rs", "crates/store/tests/store.rs"];
-    // The bare identifier: not part of a longer one such as `my_local_get` or `local_get_all`.
-    let uses = |text: &str| {
-        text.match_indices("local_get").any(|(i, m)| {
-            let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
-            !word(text[..i].chars().next_back()) && !word(text[i + m.len()..].chars().next())
-        })
-    };
+/// Whether `text` uses the identifier `ident` as a whole word: not as part of a longer one such
+/// as `my_local_get` or `local_get_all`.
+fn uses(text: &str, ident: &str) -> bool {
+    text.match_indices(ident).any(|(i, m)| {
+        let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+        !word(text[..i].chars().next_back()) && !word(text[i + m.len()..].chars().next())
+    })
+}
+
+/// The workspace's `.rs` files (under `crates` and `api`) that use `ident` (a call, a path, a
+/// method reference, a comment), relative to the workspace, sorted.
+fn files_using(ident: &str) -> Vec<String> {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut found = Vec::new();
     let mut dirs = vec![root.join("crates"), root.join("api")];
@@ -527,7 +524,7 @@ fn local_get_is_called_only_where_allowed() {
                 }
             } else if kind.is_file()
                 && path.extension().is_some_and(|e| e == "rs")
-                && uses(&std::fs::read_to_string(&path).unwrap())
+                && uses(&std::fs::read_to_string(&path).unwrap(), ident)
             {
                 let rel = path.strip_prefix(&root).unwrap();
                 found.push(rel.to_string_lossy().into_owned());
@@ -535,6 +532,18 @@ fn local_get_is_called_only_where_allowed() {
         }
     }
     found.sort();
+    found
+}
+
+/// `local_get` is not linearizable: it may only serve the peer transport's authorization.
+/// Scans the workspace's crates for any other file that uses the identifier (a call, a path, a
+/// method reference, a comment).
+#[test]
+fn local_get_is_called_only_where_allowed() {
+    // The definition, and this test file (which tests it). The peer transport's file must be
+    // added here by name in the change that adds it, and nothing else.
+    const ALLOWED: [&str; 2] = ["crates/store/src/lib.rs", "crates/store/tests/store.rs"];
+    let found = files_using("local_get");
     assert!(
         found.iter().all(|f| ALLOWED.contains(&f.as_str())),
         "Store::local_get used outside the peer transport: {found:?}"
@@ -542,8 +551,29 @@ fn local_get_is_called_only_where_allowed() {
     // The scan itself works: it finds the definition.
     assert!(found.iter().any(|f| f == ALLOWED[0]), "{found:?}");
     // And the matcher is a word match.
+    let uses = |text| uses(text, "local_get");
     assert!(uses("s.local_get(&k)") && uses("[`Store::local_get`]") && uses("local_get"));
     assert!(!uses("my_local_get(") && !uses("local_get_all()") && !uses("local_getx"));
+}
+
+/// `local_view` is not linearizable: it may only serve the per-node index on a member and API
+/// reads a client asked to be local (the design's list). No caller exists yet: the change that
+/// adds one adds its file here by name. The simulation checks what it returns.
+#[test]
+fn local_view_is_called_only_where_allowed() {
+    const ALLOWED: [&str; 3] = [
+        "crates/store/src/lib.rs",
+        "crates/store/tests/sim.rs",
+        "crates/store/tests/store.rs",
+    ];
+    let found = files_using("local_view");
+    assert!(
+        found.iter().all(|f| ALLOWED.contains(&f.as_str())),
+        "Store::local_view used where the design does not allow it: {found:?}"
+    );
+    assert!(found.iter().any(|f| f == ALLOWED[0]), "{found:?}");
+    assert!(uses("s.local_view(&p)", "local_view"));
+    assert!(!uses("a_local_view_never", "local_view") && !uses("LocalView", "local_view"));
 }
 
 /// With pre-vote, a node cut off from the others cannot raise its term (it would not win), so it
@@ -870,4 +900,456 @@ async fn a_cut_off_leader_is_not_confirmed() {
     for s in &stores {
         s.shutdown().await.unwrap();
     }
+}
+/// Three replicas, the cluster formed and a leader known; `timeouts` shortens the store's bounds
+/// (read, write) so that the tests do not wait the production ones.
+async fn three(net: &TestNet, dirs: &[TempDir], timeouts: Duration) -> Vec<Store> {
+    let mut stores = Vec::new();
+    for (i, d) in dirs.iter().enumerate() {
+        stores.push(
+            open(net, d.path(), i as NodeId + 1)
+                .await
+                .with_timeouts(timeouts, timeouts),
+        );
+    }
+    stores[0].initialize(members(&[1, 2, 3])).await.unwrap();
+    wait_leader(&stores.iter().collect::<Vec<_>>(), None).await;
+    stores
+}
+
+/// The leader among `stores` (other than `exclude`), and the others.
+async fn leader_and_others(stores: &[Store], exclude: Option<NodeId>) -> (&Store, Vec<&Store>) {
+    let all: Vec<&Store> = stores.iter().collect();
+    let id = wait_leader(&all, exclude).await;
+    let leader = *all.iter().find(|s| s.id() == id).unwrap();
+    (leader, all.into_iter().filter(|s| s.id() != id).collect())
+}
+
+/// Writes through whichever replica leads (other than `exclude`), retrying for up to 15 s as a
+/// client would after an election.
+async fn put_on_leader(stores: &[Store], exclude: Option<NodeId>, k: Key, v: &[u8]) -> u64 {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let (leader, _) = leader_and_others(stores, exclude).await;
+        match leader.put(k.clone(), v.to_vec(), Precondition::None).await {
+            Ok(r) => return r,
+            Err(e) => assert!(Instant::now() < deadline, "write never accepted: {e}"),
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// A read through a read index, on any replica, sees every write acknowledged before it began:
+/// on a follower that has the write, on one that lags (it waits for it, and answers
+/// `Unavailable` at its deadline while it cannot get it), and right after a leader change, with
+/// the new leader's index, on the followers and on the deposed leader once it is back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_read_through_a_read_index_sees_every_write_acknowledged_before_it() {
+    let net = TestNet::default();
+    let dirs: Vec<TempDir> = (0..3).map(|_| TempDir::new().unwrap()).collect();
+    let stores = three(&net, &dirs, Duration::from_secs(5)).await;
+    let (leader, others) = leader_and_others(&stores, None).await;
+    let lagging = others[0];
+    let soon = || tokio::time::Instant::now() + Duration::from_secs(5);
+
+    let r1 = put_on_leader(&stores, None, key("ri"), b"v1").await;
+    for s in &stores {
+        // One index per read.
+        let index = leader.read_index().await.unwrap();
+        assert!(index.index() >= r1);
+        let v = s.linearized(index, soon()).await.unwrap().get(&key("ri"));
+        assert_eq!(v.unwrap().unwrap().revision, r1, "replica {}", s.id());
+    }
+
+    // A follower cut off from the leader misses the next write: its read waits for it, and ends
+    // at its deadline with `Unavailable`, not with what it has.
+    net.isolate(lagging.id());
+    let r2 = put_on_leader(&stores, Some(lagging.id()), key("ri"), b"v2").await;
+    let (leader, _) = leader_and_others(&stores, Some(lagging.id())).await;
+    let index = leader.read_index().await.unwrap();
+    assert!(index.index() >= r2);
+    let started = Instant::now();
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(300);
+    let r = lagging.linearized(index, deadline).await;
+    assert!(matches!(r, Err(StoreError::Unavailable)), "{r:?}");
+    let took = started.elapsed();
+    assert!(
+        took >= Duration::from_millis(290) && took < Duration::from_secs(2),
+        "{took:?}"
+    );
+    // Back in, with a new index, it waits for the write and then reads it.
+    net.heal();
+    let index = leader.read_index().await.unwrap();
+    assert!(index.index() >= r2);
+    let v = lagging
+        .linearized(index, soon())
+        .await
+        .unwrap()
+        .get(&key("ri"));
+    assert_eq!(v.unwrap().unwrap().value, b"v2");
+
+    // A leader change: the old leader is cut off, the others elect a new one, which acknowledges
+    // a write. Its read index, at once, gives that write on every replica, the old leader
+    // included once it hears the new one.
+    let old_id = leader.id();
+    net.isolate(old_id);
+    let r3 = put_on_leader(&stores, Some(old_id), key("ri"), b"v3").await;
+    assert!(r3 > r2);
+    let (new, others) = leader_and_others(&stores, Some(old_id)).await;
+    assert_ne!(new.id(), old_id);
+    let index = new.read_index().await.unwrap();
+    assert!(index.index() >= r3);
+    let old = *others.iter().find(|s| s.id() == old_id).unwrap();
+    // The deposed leader can give no read index of its own, and cannot reach the new one's.
+    assert!(old.read_index().await.is_err());
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(300);
+    assert!(matches!(
+        old.linearized(index, deadline).await,
+        Err(StoreError::Unavailable)
+    ));
+    net.heal();
+    for s in &stores {
+        let index = new.read_index().await.unwrap();
+        let v = s.linearized(index, soon()).await.unwrap().get(&key("ri"));
+        let v = v.unwrap().unwrap();
+        assert_eq!((v.revision, v.value.as_slice()), (r3, &b"v3"[..]));
+    }
+    for s in &stores {
+        s.shutdown().await.unwrap();
+    }
+}
+
+/// A leader cut off from its quorum answers its reads and writes `Unavailable` within the store's
+/// bound, instead of waiting: no read index without a quorum's acknowledgement, no commit without
+/// a quorum. A follower refuses a read index at once (it does not lead).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cut_off_leader_answers_unavailable_within_the_bound() {
+    let net = TestNet::default();
+    let dirs: Vec<TempDir> = (0..3).map(|_| TempDir::new().unwrap()).collect();
+    // Shorter than the leader lease (1.2 s), so that the write is accepted and waits.
+    let bound = Duration::from_millis(400);
+    let stores = three(&net, &dirs, bound).await;
+    put_on_leader(&stores, None, key("q"), b"0").await;
+    let (leader, others) = leader_and_others(&stores, None).await;
+    for s in &others {
+        assert!(matches!(
+            s.read_index().await,
+            Err(StoreError::NotLeader { .. })
+        ));
+    }
+
+    net.isolate(leader.id());
+    let within = |started: Instant| {
+        let took = started.elapsed();
+        assert!(took < bound + Duration::from_secs(1), "{took:?}");
+    };
+    let started = Instant::now();
+    let r = leader.get(&key("q")).await;
+    assert!(matches!(r, Err(StoreError::Unavailable)), "{r:?}");
+    within(started);
+    let started = Instant::now();
+    let r = leader.read_index().await;
+    assert!(matches!(r, Err(StoreError::Unavailable)), "{r:?}");
+    within(started);
+    let started = Instant::now();
+    let r = leader
+        .put(key("q"), b"1".to_vec(), Precondition::None)
+        .await;
+    // Accepted within the lease and not committed in time (or, past the lease, refused).
+    assert!(
+        matches!(
+            r,
+            Err(StoreError::Unavailable | StoreError::NotLeader { leader: None })
+        ),
+        "{r:?}"
+    );
+    within(started);
+
+    net.heal();
+    // Whether that write was committed is unknown; reads work again either way.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let (l, _) = leader_and_others(&stores, None).await;
+        if l.get(&key("q")).await.is_ok() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "reads never came back");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    for s in &stores {
+        s.shutdown().await.unwrap();
+    }
+}
+
+/// A leader cut off from its quorum learns it from openraft within its lease
+/// (`election_timeout_max`, 1.2 s: `QuorumNotEnough`), and the store answers that `Unavailable`
+/// at once, well before its own read bound (here 3 s): the mapping, not the deadline, answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_read_without_a_quorum_is_unavailable_before_the_read_bound() {
+    let net = TestNet::default();
+    let dirs: Vec<TempDir> = (0..3).map(|_| TempDir::new().unwrap()).collect();
+    let bound = Duration::from_secs(3);
+    let stores = three(&net, &dirs, bound).await;
+    put_on_leader(&stores, None, key("nq"), b"0").await;
+    let (leader, _) = leader_and_others(&stores, None).await;
+    net.isolate(leader.id());
+    let started = Instant::now();
+    let r = leader.get(&key("nq")).await;
+    let took = started.elapsed();
+    assert!(matches!(r, Err(StoreError::Unavailable)), "{r:?}");
+    assert!(took < Duration::from_secs(2), "{took:?}");
+    let started = Instant::now();
+    let r = leader.read_index().await;
+    let took = started.elapsed();
+    assert!(matches!(r, Err(StoreError::Unavailable)), "{r:?}");
+    assert!(took < Duration::from_secs(2), "{took:?}");
+    net.heal();
+    for s in &stores {
+        s.shutdown().await.unwrap();
+    }
+}
+/// With its state machine stalled (as a frozen disk would), a write is committed but not
+/// applied: it answers `Unavailable` at its bound and not before, a read cannot wait for it
+/// either, and once the disk is back the write is there: `Unavailable` was not a refusal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_on_a_stalled_disk_is_unavailable_in_time_and_commits_later() {
+    let net = TestNet::default();
+    let dir = TempDir::new().unwrap();
+    let bound = Duration::from_millis(400);
+    let s = open(&net, dir.path(), 1).await.with_timeouts(bound, bound);
+    s.initialize(members(&[1])).await.unwrap();
+    wait_leader(&[&s], None).await;
+    let before = s
+        .put(key("d"), b"1".to_vec(), Precondition::None)
+        .await
+        .unwrap();
+
+    // Long enough that the read after the write still meets the stall under load.
+    let stall = Duration::from_secs(3);
+    s.stall_apply_until(tokio::time::Instant::now() + stall)
+        .unwrap();
+    let started = Instant::now();
+    let r = s.put(key("d"), b"2".to_vec(), Precondition::None).await;
+    let took = started.elapsed();
+    assert!(matches!(r, Err(StoreError::Unavailable)), "{r:?}");
+    assert!(
+        took >= bound && took < bound + Duration::from_secs(1),
+        "{took:?}"
+    );
+    let r = s.get(&key("d")).await;
+    assert!(matches!(r, Err(StoreError::Unavailable)), "{r:?}");
+
+    // The disk comes back: the write that answered `Unavailable` was committed after all.
+    tokio::time::sleep(stall).await;
+    let v = s.get(&key("d")).await.unwrap().unwrap();
+    assert_eq!(v.value, b"2");
+    assert!(v.revision > before);
+    s.shutdown().await.unwrap();
+}
+
+/// A read index is ready on a replica that has applied exactly its index (n), at once even with
+/// a deadline already reached; one entry short (n + 1) it waits, and answers `Unavailable` at
+/// its deadline.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_read_index_is_ready_at_its_index_and_not_one_before() {
+    let net = TestNet::default();
+    let dir = TempDir::new().unwrap();
+    let s = open(&net, dir.path(), 1).await;
+    s.initialize(members(&[1])).await.unwrap();
+    wait_leader(&[&s], None).await;
+    s.put(key("n"), b"1".to_vec(), Precondition::None)
+        .await
+        .unwrap();
+    let index = s.read_index().await.unwrap();
+    // Raft's metrics, which a read index waits on, follow the write's answer by a moment.
+    applied(&s, index.index()).await;
+    let (_, applied, _) = s.progress();
+    assert_eq!(index.index(), applied);
+    let now = tokio::time::Instant::now();
+    let v = s.linearized(index, now).await.unwrap().get(&key("n"));
+    assert_eq!(v.unwrap().unwrap().value, b"1");
+
+    // One entry committed and not applied: the index is one past what this replica applied.
+    s.stall_apply_until(tokio::time::Instant::now() + Duration::from_millis(1500))
+        .unwrap();
+    let writer = {
+        let s = s.clone();
+        tokio::spawn(async move { s.put(key("n"), b"2".to_vec(), Precondition::None).await })
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let index = loop {
+        let index = s.read_index().await.unwrap();
+        if index.index() > applied {
+            break index;
+        }
+        assert!(Instant::now() < deadline, "the write was never committed");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(index.index(), applied + 1);
+    assert_eq!(s.progress().1, applied);
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+    assert!(matches!(
+        s.linearized(index, deadline).await,
+        Err(StoreError::Unavailable)
+    ));
+    // Once the entry is applied, a new index at the same position is ready.
+    writer.await.unwrap().unwrap();
+    let index = s.read_index().await.unwrap();
+    assert_eq!(index.index(), applied + 1);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let v = s.linearized(index, deadline).await;
+    assert_eq!(v.unwrap().get(&key("n")).unwrap().unwrap().value, b"2");
+    s.shutdown().await.unwrap();
+}
+
+/// `local_view` reads this replica's applied state, on a follower and while cut off, without the
+/// leader: behind the cluster by what it has not applied, never a revision above the applied
+/// index it gives, and up to date again once it has caught up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_local_view_never_claims_a_revision_it_has_not_applied() {
+    let net = TestNet::default();
+    let dirs: Vec<TempDir> = (0..3).map(|_| TempDir::new().unwrap()).collect();
+    let stores = three(&net, &dirs, Duration::from_secs(5)).await;
+    let prefixes = [
+        Prefix::new("compute", []).unwrap(),
+        Prefix::new("platform", ["nodes"]).unwrap(),
+    ];
+    let node = Key::new("platform", ["nodes", "n1"]).unwrap();
+    let check = |view: &torngat_store::LocalView| {
+        let applied = view.applied_index().unwrap();
+        for (_, v) in view.clone().into_stale_rows() {
+            assert!(v.revision <= applied, "{} above {applied}", v.revision);
+        }
+    };
+
+    let r1 = put_on_leader(&stores, None, key("lv"), b"v1").await;
+    let (leader, others) = leader_and_others(&stores, None).await;
+    let follower = others[0];
+    leader
+        .put(node.clone(), b"n".to_vec(), Precondition::None)
+        .await
+        .unwrap();
+    let r2 = leader
+        .put(key("lv"), b"v2".to_vec(), Precondition::None)
+        .await
+        .unwrap();
+    assert!(r2 > r1);
+    applied(follower, r2).await;
+    net.isolate(follower.id());
+    let r3 = leader
+        .put(key("lv"), b"v3".to_vec(), Precondition::None)
+        .await
+        .unwrap();
+
+    let view = follower.local_view(&prefixes).unwrap();
+    check(&view);
+    let applied_index = view.applied_index().unwrap();
+    assert!(applied_index >= r2 && applied_index < r3, "{view:?}");
+    let rows = view.into_stale_rows();
+    assert_eq!(rows.len(), 2);
+    let lv = rows.iter().find(|(k, _)| *k == key("lv")).unwrap();
+    assert_eq!((lv.1.revision, lv.1.value.as_slice()), (r2, &b"v2"[..]));
+    assert!(rows.iter().any(|(k, _)| *k == node));
+
+    net.heal();
+    applied(follower, r3).await;
+    let view = follower.local_view(&prefixes).unwrap();
+    check(&view);
+    assert!(view.applied_index() >= Some(r3));
+    let rows = view.into_stale_rows();
+    let lv = rows.iter().find(|(k, _)| *k == key("lv")).unwrap();
+    assert_eq!(lv.1.revision, r3);
+    check(&leader.local_view(&prefixes).unwrap());
+
+    for s in &stores {
+        s.shutdown().await.unwrap();
+    }
+    assert!(matches!(
+        stores[0].local_view(&prefixes),
+        Err(StoreError::Closed)
+    ));
+}
+
+/// Raft stopping by itself is reported by `fatal`, and the replica stops answering from its
+/// state machine; `Store::shutdown` (our own stop) is not a fault and never ends it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fatal_reports_a_raft_stop_by_a_fault_and_not_our_own() {
+    let net = TestNet::default();
+    let prefixes = [Prefix::new("compute", []).unwrap()];
+
+    // Our own stop.
+    let dir = TempDir::new().unwrap();
+    let s = open(&net, dir.path(), 1).await;
+    s.initialize(members(&[1])).await.unwrap();
+    wait_leader(&[&s], None).await;
+    let fatal = tokio::spawn({
+        let s = s.clone();
+        async move { s.fatal().await }
+    });
+    s.shutdown().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!fatal.is_finished(), "our own stop is not a fault");
+    fatal.abort();
+    net.unregister(1);
+
+    // A stop nobody asked the store for (as after a panic or a storage error).
+    let dir = TempDir::new().unwrap();
+    let s = open(&net, dir.path(), 1).await;
+    s.initialize(members(&[1])).await.unwrap();
+    wait_leader(&[&s], None).await;
+    s.put(key("f"), vec![1], Precondition::None).await.unwrap();
+    s.local_view(&prefixes).unwrap();
+    let fatal = tokio::spawn({
+        let s = s.clone();
+        async move { s.fatal().await }
+    });
+    s.raft().shutdown().await.unwrap();
+    let e = tokio::time::timeout(Duration::from_secs(5), fatal)
+        .await
+        .expect("fatal ends")
+        .unwrap();
+    assert!(matches!(e, StoreError::Raft(_)), "{e:?}");
+    assert!(matches!(s.local_view(&prefixes), Err(StoreError::Raft(_))));
+    assert!(matches!(s.local_get(&key("f")), Err(StoreError::Raft(_))));
+    s.shutdown().await.unwrap();
+    net.unregister(1);
+}
+
+/// A real storage fault: a snapshot this replica refuses (its data is no snapshot of any
+/// format) stops its Raft core, and `fatal` says why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_snapshot_is_fatal() {
+    use openraft::alias::{LogIdOf, SnapshotMetaOf, SnapshotOf, VoteOf};
+    use torngat_store::TypeConfig;
+    let net = TestNet::default();
+    let dir = TempDir::new().unwrap();
+    let s = open(&net, dir.path(), 2).await;
+    let fatal = tokio::spawn({
+        let s = s.clone();
+        async move { s.fatal().await }
+    });
+    let leader = openraft::impls::leader_id_adv::LeaderId {
+        term: 1,
+        node_id: 1,
+    };
+    let snapshot = SnapshotOf::<TypeConfig, torngat_store::types::SnapshotData> {
+        meta: SnapshotMetaOf::<TypeConfig> {
+            last_log_id: Some(LogIdOf::<TypeConfig>::new(leader, 10)),
+            ..Default::default()
+        },
+        snapshot: std::io::Cursor::new(b"not a snapshot".to_vec()),
+    };
+    let _ = s
+        .raft()
+        .install_full_snapshot(VoteOf::<TypeConfig>::new_committed(1, 1), snapshot)
+        .await;
+    let e = tokio::time::timeout(Duration::from_secs(10), fatal)
+        .await
+        .expect("fatal ends")
+        .unwrap();
+    assert!(
+        matches!(&e, StoreError::Raft(m) if m.contains("snapshot")),
+        "{e:?}"
+    );
+    s.shutdown().await.unwrap();
 }

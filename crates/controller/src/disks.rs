@@ -7,7 +7,8 @@
 //!   instance has a node: placed on that node first if it was not placed yet. Local volumes bind
 //!   instances to their node, so the scheduler takes them into account ([`Needs`]).
 //! - A volume is released when its instance is gone or no longer lists it, and only once its node
-//!   closed it (`status.open`): the instance's VM may still be stopping.
+//!   closed it (`status.open`): the instance's VM may still be stopping. An instance being deleted
+//!   is not gone: it is removed only once its node reported it stopped (`crate::deletes`).
 //! - If an instance or volume does not decode, nothing is released or deleted.
 
 use std::collections::{BTreeMap, HashMap};
@@ -384,7 +385,13 @@ pub async fn disks_once(ctl: &Controller) -> Result<(Option<World>, usize), Sche
     let by_uid: BTreeMap<Uuid, &Instance> =
         w.instances.iter().map(|i| (i.metadata.uid, i)).collect();
 
-    for inst in &w.instances {
+    // One being deleted keeps what it has (its volumes stay attached to it until it is gone) and
+    // gets nothing more.
+    for inst in w
+        .instances
+        .iter()
+        .filter(|i| i.metadata.delete_time.is_none())
+    {
         let r = async {
             let mut n = boot_disk(ctl, &w, inst).await?;
             if let Some(node) = &inst.status.node {
@@ -644,6 +651,108 @@ mod tests {
 
     fn project() -> serde_json::Value {
         json!({"kind": "project", "org": "acme", "project": "web"})
+    }
+
+    /// An instance being deleted gets nothing more from the disks pass: no boot disk is made for
+    /// it, no volume attached to it, no message. Each check has its control: the same instances,
+    /// not being deleted, get their boot disk, their volume attached and their message.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_deleting_instance_gets_no_boot_disk_and_no_volume() {
+        let (_dir, store) = crate::node_index::tests::store().await;
+        let ctl = Controller::new(
+            store.clone(),
+            std::sync::Arc::new(torngat_keys::PlatformKey::generate().unwrap()),
+        );
+        let scope: Scope = serde_json::from_value(project()).unwrap();
+        let put = |key: torngat_store::Key, v: serde_json::Value| {
+            store.put(key, serde_json::to_vec(&v).unwrap(), Precondition::None)
+        };
+        // A volume ready on a pool of n1.
+        let pool: StoragePool = obj(
+            "p1",
+            json!({"kind": "platform"}),
+            json!({"node": "n1", "driver": "lvm", "source": "data"}),
+            json!({"claimed": true, "ready": true}),
+        );
+        put(
+            keys::storage_pool(&n("p1")).unwrap(),
+            serde_json::to_value(&pool).unwrap(),
+        )
+        .await
+        .unwrap();
+        let data: Volume = obj(
+            "data",
+            project(),
+            json!({"volume_type": "fast", "size_gib": 1}),
+            json!({"phase": "ready", "pool": {"name": "p1", "uid": pool.metadata.uid}}),
+        );
+        let vkey = keys::volume(&scope, &n("data")).unwrap();
+        put(vkey.clone(), serde_json::to_value(&data).unwrap())
+            .await
+            .unwrap();
+        // `web` would get a boot disk, `app` the volume, `bad` a message.
+        let specs = [
+            (
+                "web",
+                json!({"boot_disk": {"volume_type": "fast", "size_gib": 2}}),
+            ),
+            ("app", json!({"disks": [{"volume": "data"}]})),
+            ("bad", json!({"disks": [{"volume": "missing"}]})),
+        ];
+        let mut insts = Vec::new();
+        for (name, extra) in specs {
+            let mut spec = json!({"vcpus": 1, "memory_mib": 64});
+            spec.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let mut v = serde_json::to_value(obj::<Instance>(
+                name,
+                project(),
+                spec,
+                json!({"phase": "running", "node": "n1"}),
+            ))
+            .unwrap();
+            v["metadata"]["delete_time"] = json!("2026-12-04T00:00:00Z");
+            insts.extend([(keys::instance(&scope, &n(name)).unwrap(), v)]);
+        }
+        let app_uid: Uuid = serde_json::from_value(insts[1].1["metadata"]["uid"].clone()).unwrap();
+        for (k, v) in &insts {
+            put(k.clone(), v.clone()).await.unwrap();
+        }
+        let boot = keys::volume(&scope, &n("web-boot")).unwrap();
+        let read = |k: torngat_store::Key| {
+            let store = store.clone();
+            async move { store.get(&k).await.unwrap().map(|v| v.value) }
+        };
+        let attached = || async {
+            let v: Volume = serde_json::from_slice(&read(vkey.clone()).await.unwrap()).unwrap();
+            v.status.attached_to
+        };
+        let message = || async {
+            let i: Instance =
+                serde_json::from_slice(&read(insts[2].0.clone()).await.unwrap()).unwrap();
+            i.status.message
+        };
+
+        disks_once(&ctl).await.unwrap();
+        assert!(read(boot.clone()).await.is_none(), "no boot disk");
+        assert_eq!(attached().await, None, "no volume attached");
+        assert_eq!(message().await, None, "no message");
+
+        // The control: the same, not being deleted.
+        for (k, v) in &insts {
+            let mut v = v.clone();
+            v["metadata"].as_object_mut().unwrap().remove("delete_time");
+            put(k.clone(), v).await.unwrap();
+        }
+        disks_once(&ctl).await.unwrap();
+        assert!(read(boot).await.is_some(), "its boot disk");
+        assert_eq!(attached().await, Some(app_uid), "its volume attached");
+        assert_eq!(
+            message().await.as_deref(),
+            Some("there is no volume missing")
+        );
+        store.shutdown().await.unwrap();
     }
 
     #[test]

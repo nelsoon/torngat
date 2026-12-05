@@ -13,6 +13,11 @@ Every request needs the header `Authorization: Bearer <token>`. Keep the token o
 example with curl's `--config`. The command-line client reads the token from a file and sends it only over a
 verified connection ([connect](../admin/cli.md#connect)). `torngat version` shows which version the server runs.
 
+Any request can answer `503 UNAVAILABLE` when the platform cannot answer it in time, after up to 10 seconds: try
+again a little later. A create, change or delete answered `503` may still have been made: read the object first,
+then repeat only what is missing (a create repeated after it was made answers `409 ALREADY_EXISTS`; a change sent
+with the old `etag` is refused if the first one was made).
+
 ## Instances
 
 | Operation | Request |
@@ -36,14 +41,30 @@ To stop it, read its `metadata.etag`, then send a `PATCH`:
 {"etag": "<etag>", "spec": {"vcpus": 2, "memory_mib": 2048, "power_state": "stopped"}}
 ```
 
-- A create answers with an operation; `GET /v1/operations/{id}` follows it. Changing and deleting answer at
+- A create and a delete answer with an operation; `GET /v1/operations/{id}` follows it. Changing answers at
   once, and the instance takes a moment to follow: `status.phase` is `pending`, `scheduled`, `starting`,
-  `running`, `stopping`, `stopped` or `failed`.
+  `running`, `stopping`, `stopped`, `failed` or `deleting` (see [Deleting an instance](#deleting-an-instance)).
 - Organization, project and instance names: lowercase letters, digits and `-`, starting with a letter, at
   most 63 characters.
 - `spec` is replaced as a whole by a `PATCH`. Read the object again if the `etag` is refused: someone
   else changed it.
 - Memory is 64 MiB or more.
+
+### Deleting an instance
+
+`DELETE .../instances/{name}` (or `torngat instance delete {name}`) answers an operation.
+
+- An instance that runs on a node is not removed at once. It stays, with `status.phase` `deleting`, until its node has
+  stopped it. Then it disappears and its operation is done. Until then the operation is not done and its `message`
+  says "waiting for the instance's node to stop it".
+- While it is `deleting` nothing can change it: a `PATCH` (including a power change) is refused with
+  `FAILED_PRECONDITION` ("being deleted").
+- A second delete of an instance that is `deleting` changes nothing and answers the same operation.
+- Its network address and its volumes stay yours, and cannot be given to another instance, until it is gone. Then they
+  are free. Its boot disk is deleted with it, unless it was made with `"keep": true`.
+- An instance that was never placed on a node runs nowhere: it is removed at once and the operation is already done.
+- If the instance was still being created, the create operation ends `CANCELLED`.
+- If the instance does not go, ask your operator: its node may be down. It leaves when the node is back.
 
 ### Console output
 
@@ -108,7 +129,7 @@ stty raw -echo; websocat -b -H "Authorization: Bearer $TOKEN" \
   (for example a volume used by another instance).
 - A disk can be added to `disks` while the instance runs (the guest gets it right away, as a hot-plugged PCIe disk); removing one needs it stopped. Any volume, the boot disk too, can
   grow while it runs (the guest is told the new size; the file system on it is yours to grow). The boot disk's type cannot change, and it cannot be added or removed.
-- When an instance is deleted, or a disk removed from it, the volume is free again once its node has closed it.
+- When a disk is removed from an instance, or the instance is gone, the volume is free again once its node has closed it. While an instance is being deleted it still holds its volumes.
 - The guest sees them as virtio disks, the boot disk first, then `disks` in order. Each has the serial number made of the last
   20 hex digits of its volume's `uid` (without dashes), so Linux guests find it at `/dev/disk/by-id/virtio-<serial>`.
 - It boots from the boot disk with UEFI firmware (no legacy BIOS): the disk needs an EFI system partition, as cloud images

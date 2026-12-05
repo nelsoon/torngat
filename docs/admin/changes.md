@@ -26,6 +26,35 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## Deleting an instance takes two steps (breaking)
+
+Until now `DELETE` on an instance removed it at once, whatever its node was doing. Now an instance that is on a node
+stays, with the phase `deleting`, until its node has stopped it; only then does it disappear, its operation become
+done, and its network address, memory and volumes get free (its boot disk is deleted then, unless it was made to be
+kept). The call answers an operation. While an instance is `deleting` nothing can change it (`FAILED_PRECONDITION`,
+"being deleted"), and a second delete answers the same operation. An instance that was never placed on a node is
+removed at once, as before. A create still in progress ends `CANCELLED`.
+
+What this means for you:
+
+- An instance whose node is down, or does not answer, stays `deleting`, and keeps its address, its memory on the node
+  and its volumes, until the node is back. **There is no way to force it yet**; it comes with the removal of a lost
+  node. See [troubleshooting](troubleshooting.md).
+- The node still counts the instance's memory until it is gone, and removing `compute` from a node is still refused
+  while such an instance is on it.
+- **Update the controller and every node together**, as for the [sync protocol](#controller-and-nodes-are-updated-together-the-sync-protocol-breaking):
+  a node of the previous version never reports a `deleting` instance stopped, so its instances stay `deleting`.
+- **Every controller and every API server must run this version before any instance is deleted.** An API server
+  of the previous version still removes an instance in one write, whatever its node does. A controller of the
+  previous version can mark the delete's operation done while the instance still runs on its node, and a controller
+  of this version then removes the instance and frees its address and volumes. Do not delete instances while
+  controllers or API servers of two versions run together. Rolling upgrades are not supported yet; before they are,
+  this will be made safe across versions.
+- An instance whose stored object cannot be read (see the controller log, [troubleshooting](troubleshooting.md)) cannot
+  be deleted through the API until it is restored from a [backup](backup.md) or removed from the store.
+- `torngat instance delete` now says the instance is being deleted and names the operation (or that it was removed at
+  once); `instance list` shows `deleting` as the phase.
+
 ## Controller and nodes are updated together: the sync protocol (breaking)
 
 The controller and the nodes now talk another protocol. Before, the controller sent each node its whole wanted

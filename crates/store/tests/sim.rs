@@ -1,10 +1,12 @@
 //! Seeded simulation of the replicated store under faults.
 //!
 //! Each seed builds a 3- or 5-voter cluster on a paused-time runtime, drives it with concurrent
-//! clients (compare-and-swap counters and blind writes) while a nemesis partitions, isolates,
-//! crashes and restarts nodes and injects message loss and delay, then heals and checks the
-//! invariants listed on [`check`]. Upstream Raft is fuzzed elsewhere; this exercises our
-//! integration: preconditions, revisions, state machine, snapshots, watches and restarts.
+//! clients (compare-and-swap counters and blind writes; reads on the leader, and on any replica
+//! behind the leader's read index; views of a replica's local state) while a nemesis partitions,
+//! isolates, crashes and restarts nodes, stalls a replica's disk and injects message loss and
+//! delay, then heals and checks the invariants listed on [`check`]. Upstream Raft is fuzzed
+//! elsewhere; this exercises our integration: preconditions, revisions, state machine, snapshots,
+//! watches, restarts, read indexes and the store's bounded waits.
 //!
 //! Environment: `TORNGAT_SIM_SEEDS=N` runs seeds `0..N` (default 8), `TORNGAT_SIM_SEED=x` runs
 //! one seed, `TORNGAT_SIM_THREADS=n` caps how many seeds run in parallel (default: one per CPU),
@@ -36,6 +38,12 @@ use torngat_store::{Key, NodeId, Precondition, Prefix, Store, StoreError, Versio
 
 /// Virtual time a client waits for a write or read before calling the outcome unknown.
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(2);
+/// The store's own bounds on its reads and writes in the simulation (`READ_TIMEOUT` and
+/// `WRITE_TIMEOUT` in production), within [`CLIENT_TIMEOUT`] so that the store's `Unavailable`
+/// is what clients meet, and scaled to the simulation's election timeouts as production's are to
+/// its own.
+const STORE_READ_TIMEOUT: Duration = Duration::from_millis(1000);
+const STORE_WRITE_TIMEOUT: Duration = Duration::from_millis(1500);
 /// Virtual time to wait for all replicas to apply the final write once the cluster is healed.
 const CONVERGE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Virtual time added to the clock per tick, and the real time one tick takes.
@@ -138,10 +146,24 @@ struct Read {
     seen: Option<(u64, Vec<u8>)>,
 }
 
+/// What a replica's local view showed ([`Store::local_view`]).
+#[derive(Debug, Clone)]
+struct Local {
+    replica: NodeId,
+    applied: Option<u64>,
+    /// Key, revision and value of every row.
+    rows: Vec<(String, u64, Vec<u8>)>,
+}
+
 #[derive(Debug, Default)]
 struct History {
     writes: Vec<Write>,
+    /// Linearizable reads: on the leader, and on any replica behind a read index.
     reads: Vec<Read>,
+    /// How many of `reads` were made behind a read index.
+    member_reads: usize,
+    /// In the order taken, which on each replica is the order of its applied state.
+    locals: Vec<Local>,
 }
 
 /// A change a replica's watcher saw.
@@ -201,7 +223,9 @@ impl Sim {
 
     /// Opens replica `id` in its directory, starts its watcher and makes it reachable.
     async fn start_node(&self, id: NodeId) {
-        let store = open_unregistered(&self.net, self.dirs[&id].path(), id, (self.config)()).await;
+        let store = open_unregistered(&self.net, self.dirs[&id].path(), id, (self.config)())
+            .await
+            .with_timeouts(STORE_READ_TIMEOUT, STORE_WRITE_TIMEOUT);
         // Subscribe before the node is reachable so no applied entry can be missed.
         let mut watch = store.watch(Prefix::new("sim", []).unwrap());
         let log = self.logs[&id].clone();
@@ -358,8 +382,12 @@ impl Client {
         Some(outcome)
     }
 
-    /// Linearizable read, recorded. `None` if it did not succeed.
+    /// Linearizable read, recorded: on the believed leader, or a third of the time on any
+    /// replica behind the leader's read index. `None` if it did not succeed.
     async fn read(&mut self, name: &str) -> Option<Option<(u64, Vec<u8>)>> {
+        if self.rng.below(3) == 0 {
+            return self.member_read(name).await;
+        }
         let store = self.target()?;
         let invoke = self.sim.tick();
         match tokio::time::timeout(CLIENT_TIMEOUT, store.get(&key(name))).await {
@@ -381,6 +409,75 @@ impl Client {
                 None
             }
         }
+    }
+
+    /// A read on any replica, as a member that is not the leader serves one: the read index is
+    /// asked of the believed leader over the simulated network (cuts, losses and delays apply),
+    /// then the replica waits until it has applied it and reads. Recorded and checked as a
+    /// leader's read is. `None` if it did not succeed.
+    async fn member_read(&mut self, name: &str) -> Option<Option<(u64, Vec<u8>)>> {
+        let member_id = self.random_node();
+        let member = self.sim.store(member_id)?;
+        let leader = self.target()?;
+        let net = self.sim.net.clone();
+        let invoke = self.sim.tick();
+        let deadline = tokio::time::Instant::now() + CLIENT_TIMEOUT;
+        let read = async {
+            let index = net
+                .call(member_id, leader.id(), leader.read_index())
+                .await
+                .map_err(|_| StoreError::Unavailable)??;
+            member.linearized(index, deadline).await?.get(&key(name))
+        };
+        match tokio::time::timeout_at(deadline, read).await {
+            Ok(Ok(v)) => {
+                let seen = v.map(|v| (v.revision, v.value));
+                let mut hist = lock(&self.sim.hist);
+                hist.reads.push(Read {
+                    key: name.to_owned(),
+                    invoke,
+                    seen: seen.clone(),
+                });
+                hist.member_reads += 1;
+                Some(seen)
+            }
+            Ok(Err(StoreError::NotLeader { leader })) => {
+                self.reroute(leader);
+                None
+            }
+            _ => {
+                self.reroute(None);
+                None
+            }
+        }
+    }
+
+    /// Takes a view of one replica's local state, as the node index will on a member, and
+    /// records it for the checker. Nothing if the replica is down or refuses.
+    fn local_view(&mut self) {
+        let id = self.random_node();
+        let Some(store) = self.sim.store(id) else {
+            return;
+        };
+        let Ok(view) = store.local_view(&[Prefix::new("sim", []).unwrap()]) else {
+            return;
+        };
+        let applied = view.applied_index();
+        let rows = view
+            .into_stale_rows()
+            .into_iter()
+            .map(|(k, v)| {
+                let name = k.as_str().strip_prefix("sim/").unwrap().to_owned();
+                (name, v.revision, v.value)
+            })
+            .collect();
+        // No await since the view was taken: on this runtime, the records of one replica are in
+        // the order its views were taken.
+        lock(&self.sim.hist).locals.push(Local {
+            replica: id,
+            applied,
+            rows,
+        });
     }
 
     /// Reads the counter and writes value+1 conditioned on the revision read. Retries until the
@@ -433,6 +530,9 @@ impl Client {
                     self.intents.push(format!("get {name}"));
                     self.read(&name).await;
                 }
+            }
+            if self.rng.below(4) == 0 {
+                self.local_view();
             }
             tokio::time::sleep(Duration::from_millis(think)).await;
         }
@@ -499,6 +599,17 @@ async fn nemesis(sim: Arc<Sim>, mut rng: SplitMix64) {
                     "{step} faults drop {drop}/1000 delay {}ms",
                     delay.as_millis()
                 )
+            }
+            85..=92 => {
+                // A replica's disk stalls: it commits but applies nothing for a while, so writes
+                // it leads answer `Unavailable` at the store's bound and commit later.
+                let target = pick(a);
+                let stall = Duration::from_millis(200 + b % 2300);
+                if let Some(s) = sim.store(target) {
+                    s.stall_apply_until(tokio::time::Instant::now() + stall)
+                        .unwrap();
+                }
+                format!("{step} stall {target} {}ms", stall.as_millis())
             }
             _ => format!("{step} nothing"),
         };
@@ -635,13 +746,17 @@ async fn run_seed(seed: u64, config: fn() -> Config) -> Report {
         .filter(|i| **i == Item::Reset)
         .count();
     let restarts = schedule.iter().filter(|l| l.contains(" restart ")).count();
+    let stalls = schedule.iter().filter(|l| l.contains(" stall ")).count();
     eprintln!(
         "sim seed {seed}: {} voters, {:.1}s virtual, writes acked {acked} failed {failed} \
-         unknown {unknown}, reads {}, restarts {restarts}, watch streams/resets {resets}, \
-         last term {term}, snapshot index per node {snapshots:?}, last revision {barrier_rev}",
+         unknown {unknown}, reads {} ({} behind a read index), local views {}, restarts \
+         {restarts}, disk stalls {stalls}, watch streams/resets {resets}, last term {term}, \
+         snapshot index per node {snapshots:?}, last revision {barrier_rev}",
         voters.len(),
         virtual_start.elapsed().as_secs_f64(),
         hist.reads.len(),
+        hist.member_reads,
+        hist.locals.len(),
     );
     Report {
         acked,
@@ -706,6 +821,13 @@ impl Completed {
 ///    saw each acknowledged write at its revision, and replicas agree on every revision's event.
 /// 5. Watch streams: revisions strictly increase between resets, and no acknowledged write
 ///    inside a segment's revision range is missing from it.
+/// 6. Local views: no row's revision is above the view's applied index, each row was written
+///    (an acknowledged write at that revision, or an unknown one with that value), each view is
+///    the state as of its applied index (no change any watcher saw is missing from it, and none
+///    after it is in it), and a replica's applied index never goes back.
+///
+/// Reads behind a read index on any replica are in `hist.reads` and checked by 4, as the
+/// leader's are.
 fn check(
     seed: u64,
     hist: &History,
@@ -834,23 +956,25 @@ fn check(
             (*k, Completed::new(own))
         })
         .collect();
+    // A value read at a revision was written by an acked write at that revision, or by an
+    // unknown write (whose revision we never learned) with that value.
+    let written = |name: &str, seen: u64, value: &Vec<u8>| {
+        by_key.get(name).is_some_and(|ws| {
+            ws.iter().any(|w| {
+                w.value.as_ref() == Some(value)
+                    && match w.outcome {
+                        Outcome::Acked(rev) => rev == seen,
+                        Outcome::Unknown => true,
+                        Outcome::Failed => false,
+                    }
+            })
+        })
+    };
     for r in &hist.reads {
-        // A value read at a revision was written by an acked write at that revision, or by an
-        // unknown write (whose revision we never learned) with that value.
         if let Some((seen, value)) = &r.seen {
-            let written = by_key.get(r.key.as_str()).is_some_and(|ws| {
-                ws.iter().any(|w| {
-                    w.value.as_ref() == Some(value)
-                        && match w.outcome {
-                            Outcome::Acked(rev) => rev == *seen,
-                            Outcome::Unknown => true,
-                            Outcome::Failed => false,
-                        }
-                })
-            });
             ensure!(
                 seed,
-                written,
+                written(&r.key, *seen, value),
                 "read of {} returned {value:?} at revision {seen}, which no write explains",
                 r.key
             );
@@ -900,6 +1024,64 @@ fn check(
                     ev.revision
                 );
             }
+        }
+    }
+
+    // 6. Local views, against what any replica's watcher saw at each revision (on which they
+    // agree, above): a change seen at a revision is in every view whose applied index is at or
+    // above it, unless a later one replaced it there.
+    let mut changes: BTreeMap<&str, BTreeMap<u64, &Option<Vec<u8>>>> = BTreeMap::new();
+    for (rev, ev) in &by_rev {
+        changes
+            .entry(ev.key.as_str())
+            .or_default()
+            .insert(*rev, &ev.value);
+    }
+    let mut applied_before: BTreeMap<NodeId, u64> = BTreeMap::new();
+    for l in &hist.locals {
+        let applied = l.applied.unwrap_or(0);
+        let before = applied_before.insert(l.replica, applied).unwrap_or(0);
+        ensure!(
+            seed,
+            before <= applied,
+            "replica {}: local view at applied index {applied} after one at {before}",
+            l.replica
+        );
+        let mut rows: BTreeMap<&str, (u64, &Vec<u8>)> = BTreeMap::new();
+        for (name, rev, value) in &l.rows {
+            ensure!(
+                seed,
+                *rev <= applied,
+                "replica {}: local view at applied index {applied} shows {name} at revision {rev}",
+                l.replica
+            );
+            ensure!(
+                seed,
+                written(name, *rev, value),
+                "replica {}: local view shows {name} = {value:?} at revision {rev}, which no write explains",
+                l.replica
+            );
+            rows.insert(name, (*rev, value));
+        }
+        for (name, seen) in &changes {
+            // The last change any watcher saw to this key at or below the view's applied index.
+            let last = seen.range(..=applied).next_back();
+            let ok = match (rows.get(name), last) {
+                (Some((rev, value)), Some((at, change))) => {
+                    *rev >= *at && (*rev > *at || change.as_ref() == Some(*value))
+                }
+                (Some(_), None) => true,
+                (None, Some((_, change))) => change.is_none(),
+                (None, None) => true,
+            };
+            ensure!(
+                seed,
+                ok,
+                "replica {}: local view at applied index {applied} shows {name} as {:?}, but the \
+                 change at {last:?} was applied by then",
+                l.replica,
+                rows.get(name)
+            );
         }
     }
 
