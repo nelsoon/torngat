@@ -106,8 +106,16 @@ machine, snapshots, watches and restarts.
 Per seed it starts 3 voters (even seeds) or 5 voters (odd seeds) with the log and state machine
 on disk, snapshotting every 20 entries, and runs 2-4 concurrent clients against whichever node
 they believe leads. Clients do compare-and-swap counter increments (read, then put value+1 on
-the revision read) and blind puts, creates and deletes. A nemesis meanwhile isolates nodes (often
-the leader), partitions the cluster, heals, stops and restarts nodes from their directories, and
+the revision read) and blind puts, creates and deletes. A third of their reads are made on any
+replica behind the leader's read index, as a member that is not the leader will serve them: the
+index is asked of the believed leader over the simulated network (with its cuts, losses and
+delays), then the replica waits until it has applied it and reads. After about a quarter of their
+operations they also take a view of a random replica's local state (`Store::local_view`). The
+store's own bounds are 1 s for a read and 1.5 s for a write, within the clients' 2 s, so that
+clients meet the store's `Unavailable`. A nemesis meanwhile isolates nodes (often
+the leader), partitions the cluster, heals, stops and restarts nodes from their directories,
+stalls a replica's state machine for 0.2-2.5 s (as a frozen disk: entries commit, nothing is
+applied, writes answer `Unavailable` and commit later), and
 changes message loss (0-5% of requests and responses) and delay (0-50 ms). At the end it heals, waits for all replicas to
 apply the same index and checks:
 
@@ -116,15 +124,19 @@ apply the same index and checks:
    superseded by a later write or delete that the history can explain.
 3. Counters: acked increments <= final value <= acked + unknown; on each replica's watch stream
    counter values rise by exactly one between resets.
-4. Revisions: acknowledged revisions are unique and respect real-time order; a linearizable read
-   never goes behind an acknowledged write that completed before it began; watchers saw each
-   acknowledged write at its revision, and replicas agree on the event at every revision.
+4. Revisions: acknowledged revisions are unique and respect real-time order; a linearizable read,
+   on the leader or on any replica behind a read index, never goes behind an acknowledged write
+   that completed before it began; watchers saw each acknowledged write at its revision, and
+   replicas agree on the event at every revision.
 5. Watches: revisions strictly increase between resets (lag, snapshot install or restart), and
    no acknowledged put inside a segment's revision range is missing from it.
+6. Local views: no row's revision is above the view's applied index, every row was written, each
+   view is the state as of its applied index (no change any watcher saw at or below it is missing,
+   none above it is there), and a replica's applied index never goes back.
 
 Every write is classified as acknowledged, definitely failed (precondition failed, or refused by
-a non-leader before anything was appended) or unknown (timeout, Raft error, shutdown); unknown
-writes may or may not have been applied and the checks allow for both.
+a non-leader before anything was appended) or unknown (timeout, the store's `Unavailable`, Raft
+error, shutdown); unknown writes may or may not have been applied and the checks allow for both.
 
 A second test, `simulation_with_production_settings`, runs the same seeds and checks the same
 invariants with the production Raft settings that matter between replicas (pre-vote on, at most 16
@@ -175,5 +187,7 @@ with more elections and unknown outcomes.
 - Power loss and torn writes on disk: nodes are stopped gracefully (`Store::shutdown`) and
   restarted from the same directory; fsync is never cut short.
 - Corruption of files at rest.
-- Membership changes under faults (the voter set is fixed).
+- Membership changes under faults (the voter set is fixed), and reads on learners.
+- The peer service: a read index travels between replicas as a plain call on the simulated
+  network, not through the real transport.
 - Raft itself (openraft is fuzzed upstream).

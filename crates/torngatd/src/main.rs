@@ -1129,6 +1129,10 @@ async fn run(
         r = scheduler => Err(format!("scheduler stopped: {r:?}").into()),
         r = renewer => Err(format!("certificate renewal stopped: {r:?}").into()),
         r = agent => Err(format!("agent stopped: {r:?}").into()),
+        // Raft stopped on this replica by a fault (a storage error, a snapshot it refused): the
+        // store answers nothing any more, so the daemon stops as it does for any other component,
+        // with a failure status, and systemd starts it again.
+        e = store.fatal() => Err(format!("store stopped by a fault: {e}").into()),
         () = stop_signal() => {
             tracing::info!("shutting down");
             Ok(())

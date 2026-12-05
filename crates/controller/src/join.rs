@@ -304,14 +304,15 @@ fn enroll_failed(token_id: &str, node: &Name, e: EnrollError) -> Status {
     }
 }
 
-/// Whether a write that answered `e` may nevertheless have been committed. `Closed`, `Raft` and
-/// `Io` are ambiguous: the stop or the failure can come after the entry was committed, or the
-/// answer be lost. `NotLeader`, `PreconditionFailed`, `ValueTooLarge` and `WatchLagged` are
-/// answered before anything is proposed (or are not write errors): nothing was written.
+/// Whether a write that answered `e` may nevertheless have been committed. `Closed`, `Raft`,
+/// `Io` and `Unavailable` are ambiguous: the stop, the failure or the store's deadline can come
+/// after the entry was appended or committed, or the answer be lost. `NotLeader`,
+/// `PreconditionFailed`, `ValueTooLarge` and `WatchLagged` are answered before anything is
+/// proposed (or are not write errors): nothing was written.
 fn may_have_committed(e: &StoreError) -> bool {
     matches!(
         e,
-        StoreError::Closed | StoreError::Raft(_) | StoreError::Io(_)
+        StoreError::Closed | StoreError::Raft(_) | StoreError::Io(_) | StoreError::Unavailable
     )
 }
 
@@ -659,6 +660,7 @@ mod tests {
             StoreError::Closed,
             StoreError::Raft("raft stopped".into()),
             StoreError::Io(std::io::Error::other("disk")),
+            StoreError::Unavailable,
         ] {
             let s = delete_failed("tok-1", &node, e);
             assert_eq!(s.code(), tonic::Code::FailedPrecondition);
