@@ -215,8 +215,8 @@ impl Dialer {
             }
             _ => return,
         };
-        if self.log.due(cause, id) {
-            tracing::error!(error = %e, "a call to another member cannot succeed as it is");
+        if let Some(held) = self.log.due(cause, id) {
+            tracing::error!(error = %e, held, "a call to another member cannot succeed as it is");
         }
     }
 

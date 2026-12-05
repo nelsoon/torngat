@@ -10,7 +10,7 @@ use torngat_proto::peer::v1::snapshot_client::SnapshotClient;
 use torngat_proto::peer::v1::{RaftReply, RaftRequest, SnapshotChunk};
 use torngat_store::TypeConfig;
 
-use super::sockets::{authorized, dial, peer_config, solo};
+use super::sockets::{authorized, dial, get, peer_config, solo};
 use super::*;
 use crate::auth::{Call, Refusal};
 use crate::*;
@@ -119,10 +119,97 @@ async fn a_raft_body_must_name_its_caller() {
             Refusal::WrongSender,
         );
     }
-    names_another(
-        raft_call(&c, &ch, 2, Call::TransferLeader, transfer(2, 3)).await,
-        Refusal::WrongReceiver,
-    );
+    // A hand-over for another member is the leader's broadcast: every voter takes it (owner's
+    // decision; openraft acts on it only if it holds that leader's vote).
+    raft_call(&c, &ch, 2, Call::TransferLeader, transfer(2, 3))
+        .await
+        .unwrap();
+}
+
+/// A vote or a pre-vote carries a candidate's vote (not committed), a hand-over a leader's
+/// (committed); the other form is refused before Raft sees it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_raft_call_carries_the_vote_of_its_role() {
+    let c = solo(Limits::DEFAULT).await;
+    let ch = dial(&c, &peer_config(&c, 2, 1), 1, 2);
+    let leaders_vote = crate::service::encode(
+        Form::MsgpackOpenraft0_10,
+        &VoteRequest::<TypeConfig>::new(VoteOf::<TypeConfig>::new_committed(1, 2), None),
+    )
+    .unwrap();
+    for call in [Call::Vote, Call::PreVote] {
+        let s = raft_call(&c, &ch, 2, call, leaders_vote.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            s.message(),
+            "a vote request with a leader's vote",
+            "{call:?}"
+        );
+    }
+    let candidates_hand_over = crate::service::encode(
+        Form::MsgpackOpenraft0_10,
+        &TransferLeaderRequest::<TypeConfig>::new(VoteOf::<TypeConfig>::new(1, 2), 1, None),
+    )
+    .unwrap();
+    let s = raft_call(&c, &ch, 2, Call::TransferLeader, candidates_hand_over)
+        .await
+        .unwrap_err();
+    assert_eq!(s.message(), "a hand-over whose vote is not a leader's");
+    assert!(get(&c.stats(1).refused_in_handlers) >= 3);
+}
+
+/// The append check is wired into the listener: an authorized voter's append of one entry more
+/// than the store sends, or of entries at an index that does not follow, is refused with the
+/// check's text, and this replica's log does not move.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_append_is_checked_before_raft_sees_it() {
+    use openraft::EntryPayload;
+    use openraft::alias::{EntryOf, LogIdOf};
+    use openraft::async_runtime::WatchReceiver;
+    let c = solo(Limits::DEFAULT).await;
+    let ch = dial(&c, &peer_config(&c, 2, 1), 1, 2);
+    let last = || c.store(1).raft().metrics().borrow_watched().last_log_index;
+    let before = last();
+    let id = |i| {
+        LogIdOf::<TypeConfig>::new(
+            openraft::impls::leader_id_adv::LeaderId {
+                term: 7,
+                node_id: 2,
+            },
+            i,
+        )
+    };
+    let blanks = |from: u64, n: u64| {
+        (from..from + n)
+            .map(|i| EntryOf::<TypeConfig> {
+                log_id: id(i),
+                payload: EntryPayload::Blank,
+            })
+            .collect::<Vec<_>>()
+    };
+    let body = |entries| {
+        crate::service::encode(
+            Form::MsgpackOpenraft0_10,
+            &AppendEntriesRequest::<TypeConfig> {
+                vote: VoteOf::<TypeConfig>::new_committed(7, 2),
+                prev_log_id: None,
+                entries,
+                leader_commit: None,
+            },
+        )
+        .unwrap()
+    };
+    let n = torngat_store::MAX_PAYLOAD_ENTRIES;
+    let s = raft_call(&c, &ch, 2, Call::Append, body(blanks(0, n + 1)))
+        .await
+        .unwrap_err();
+    assert_eq!(s.message(), format!("an append of more than {n} entries"));
+    let s = raft_call(&c, &ch, 2, Call::Append, body(blanks(5, 2)))
+        .await
+        .unwrap_err();
+    assert_eq!(s.message(), "entries not at consecutive indexes");
+    assert_eq!(last(), before, "the replica's log moved");
 }
 
 /// Every Raft call, through the gate, is refused for `from`; a read index is not.

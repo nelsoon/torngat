@@ -69,13 +69,19 @@ fn sent_by(caller: &Caller, claimed: NodeId) -> Result<(), Status> {
 
 /// openraft's answer to an append (`AppendResult`), whose error type has no serde form: the same
 /// three outcomes, field for field. Part of the peer protocol: a change of it takes a new number.
+/// Its variant and field names are pinned (they are the wire form, whatever the Rust names).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub(crate) enum AppendAnswer {
+    #[serde(rename = "Accepted")]
     Accepted(Option<LogIdOf<TypeConfig>>),
+    #[serde(rename = "Conflict")]
     Conflict {
+        #[serde(rename = "log_id")]
         log_id: LogIdOf<TypeConfig>,
+        #[serde(rename = "hint")]
         hint: Option<Vec<LogIdOf<TypeConfig>>>,
     },
+    #[serde(rename = "HigherVote")]
     HigherVote(VoteOf<TypeConfig>),
 }
 
@@ -108,10 +114,29 @@ impl From<AppendAnswer> for AppendResult<TypeConfig> {
 /// Raft's errors as the caller gets them: no detail (they are this replica's). Logged at warn,
 /// naming the caller, once a minute per caller.
 fn raft_status(log: &LogLimit, caller: &Caller, e: impl std::fmt::Display) -> Status {
-    if log.due("raft refused", caller.id) {
-        tracing::warn!(member = caller.id, error = %e, "raft refused a peer call");
+    if let Some(held) = log.due("raft refused", caller.id) {
+        tracing::warn!(member = caller.id, error = %e, held, "raft refused a peer call");
     }
     Status::unavailable("raft cannot answer")
+}
+
+/// A call refused by its handler (its envelope, its body, its bounds), as a security event: at
+/// warn, once a minute per kind and member, with how many were held back since. Its text is this
+/// replica's own. "Not the leader" and Raft's answers are not refusals.
+fn refused(log: &LogLimit, stats: &Stats, member: NodeId, s: &Status) {
+    use tonic::Code;
+    let cause = match s.code() {
+        Code::InvalidArgument => "invalid",
+        Code::PermissionDenied => "denied",
+        Code::FailedPrecondition if s.message() != "not the leader" => "precondition",
+        Code::ResourceExhausted => "busy",
+        Code::DeadlineExceeded => "late",
+        _ => return,
+    };
+    stats.refused_in_handlers.fetch_add(1, Ordering::Relaxed);
+    if let Some(held) = log.due(cause, member) {
+        tracing::warn!(member, refusal = s.message(), held, "peer call refused");
+    }
 }
 
 pub(crate) struct PeerService {
@@ -196,23 +221,92 @@ impl PeerService {
         Ok(())
     }
 
-    /// An election call: its caller, protocol and decoded body, which names the caller.
+    /// An election call: its caller, protocol and decoded body, which names the caller with a
+    /// vote that is a leader's (`leader`: a hand-over) or a candidate's (a vote, a pre-vote).
     fn election<T: DeserializeOwned>(
         &self,
         req: Request<RaftRequest>,
-        claimed: impl FnOnce(&T) -> NodeId,
+        vote: impl FnOnce(&T) -> &VoteOf<TypeConfig>,
+        leader: bool,
     ) -> Result<(Caller, u32, T), Status> {
         let (caller, protocol, body) = self.open(req)?;
         let rpc: T = decode(Form::of(protocol), &body)?;
-        sent_by(&caller, claimed(&rpc))?;
+        let v = vote(&rpc);
+        sent_by(&caller, v.leader_id.node_id)?;
+        if v.committed != leader {
+            return Err(Status::invalid_argument(if leader {
+                "a hand-over whose vote is not a leader's"
+            } else {
+                "a vote request with a leader's vote"
+            }));
+        }
         Ok((caller, protocol, rpc))
+    }
+
+    /// `r`, its refusal logged.
+    fn logged<T>(&self, member: NodeId, r: Result<T, Status>) -> Result<T, Status> {
+        if let Err(s) = &r {
+            refused(&self.log, &self.stats, member, s);
+        }
+        r
+    }
+
+    async fn append(&self, req: Request<RaftRequest>) -> Result<Response<RaftReply>, Status> {
+        let (caller, protocol, body) = self.open(req)?;
+        let rpc = crate::append::decode(Form::of(protocol), &body)?;
+        // The entries are decoded: their encoded form is not kept while Raft writes them.
+        drop(body);
+        sent_by(&caller, rpc.vote.leader_id.node_id)?;
+        let committed = self.raft().metrics().borrow_watched().local_committed;
+        crate::append::check(&rpc, committed.as_ref())?;
+        let answer = self
+            .raft()
+            .append_entries(rpc)
+            .await
+            .map_err(|e| raft_status(&self.log, &caller, e))?;
+        self.reply(&caller, protocol, &AppendAnswer::from(answer))
+    }
+
+    async fn vote_or_pre_vote(
+        &self,
+        req: Request<RaftRequest>,
+        pre: bool,
+    ) -> Result<Response<RaftReply>, Status> {
+        let (caller, protocol, rpc) =
+            self.election(req, |r: &VoteRequest<TypeConfig>| &r.vote, false)?;
+        let answer = if pre {
+            self.raft().pre_vote(rpc).await
+        } else {
+            self.raft().vote(rpc).await
+        }
+        .map_err(|e| raft_status(&self.log, &caller, e))?;
+        self.reply(&caller, protocol, &answer)
+    }
+
+    /// A leader's hand-over, which openraft broadcasts to every voter: each one that holds this
+    /// leader's vote (openraft acts only then, and the vote names the caller) stops honouring the
+    /// leader's lease, and the one named campaigns.
+    async fn hand_over(&self, req: Request<RaftRequest>) -> Result<Response<RaftReply>, Status> {
+        let (caller, protocol, rpc) = self.election(
+            req,
+            |r: &TransferLeaderRequest<TypeConfig>| r.from_leader(),
+            true,
+        )?;
+        self.stats.transfers_handled.fetch_add(1, Ordering::Relaxed);
+        let answer = self
+            .raft()
+            .handle_transfer_leader(rpc)
+            .await
+            .map_err(|e| raft_status(&self.log, &caller, e))?;
+        self.reply(&caller, protocol, &answer)
     }
 }
 
 /// What openraft would assert on (its core stops) or the store would refuse (which stops the core
-/// too), checked before the snapshot reaches Raft: data of this release's format, a last log id,
-/// none past the vote of the leader that sends it, and none that contradicts what this replica has
-/// committed (a later log id at an index not past it). The rest of the data (keys, values,
+/// too), checked before the snapshot reaches Raft: data of this release's format, a leader's vote,
+/// a membership with a voter in each configuration (after one without, this replica would know
+/// no voter), a last log id, none past the vote of the leader that sends it, and none that
+/// contradicts what this replica has committed (a later log id at an index not past it). The rest of the data (keys, values,
 /// revisions) is checked by the store, whose refusal stops this replica's Raft core.
 pub(crate) fn check_snapshot(
     meta: &SnapshotMetaOf<TypeConfig>,
@@ -222,6 +316,16 @@ pub(crate) fn check_snapshot(
 ) -> Result<(), Status> {
     torngat_store::snapshot::check_header(data)
         .map_err(|e| Status::invalid_argument(e.to_string()))?;
+    if !vote.committed {
+        return Err(Status::invalid_argument(
+            "a snapshot whose vote is not a leader's",
+        ));
+    }
+    if crate::append::has_no_voter(meta.last_membership.membership().get_joint_config()) {
+        return Err(Status::invalid_argument(
+            "a snapshot whose membership has a configuration of no voter",
+        ));
+    }
     let last = meta
         .last_log_id
         .as_ref()
@@ -248,69 +352,50 @@ impl Replication for PeerService {
         &self,
         req: Request<RaftRequest>,
     ) -> Result<Response<RaftReply>, Status> {
-        let (caller, protocol, body) = self.open(req)?;
-        let rpc = crate::append::decode(Form::of(protocol), &body)?;
-        // The entries are decoded: their encoded form is not kept while Raft writes them.
-        drop(body);
-        sent_by(&caller, rpc.vote.leader_id.node_id)?;
-        let committed = self.raft().metrics().borrow_watched().local_committed;
-        crate::append::check(&rpc, committed.as_ref())?;
-        let answer = self
-            .raft()
-            .append_entries(rpc)
-            .await
-            .map_err(|e| raft_status(&self.log, &caller, e))?;
-        self.reply(&caller, protocol, &AppendAnswer::from(answer))
+        let member = caller(&req)?.id;
+        let r = self.append(req).await;
+        self.logged(member, r)
     }
 }
 
 #[tonic::async_trait]
 impl Election for PeerService {
     async fn vote(&self, req: Request<RaftRequest>) -> Result<Response<RaftReply>, Status> {
-        let (caller, protocol, rpc) =
-            self.election(req, |r: &VoteRequest<TypeConfig>| r.vote.leader_id.node_id)?;
-        let answer = self
-            .raft()
-            .vote(rpc)
-            .await
-            .map_err(|e| raft_status(&self.log, &caller, e))?;
-        self.reply(&caller, protocol, &answer)
+        let member = caller(&req)?.id;
+        let r = self.vote_or_pre_vote(req, false).await;
+        self.logged(member, r)
     }
 
     async fn pre_vote(&self, req: Request<RaftRequest>) -> Result<Response<RaftReply>, Status> {
-        let (caller, protocol, rpc) =
-            self.election(req, |r: &VoteRequest<TypeConfig>| r.vote.leader_id.node_id)?;
-        let answer = self
-            .raft()
-            .pre_vote(rpc)
-            .await
-            .map_err(|e| raft_status(&self.log, &caller, e))?;
-        self.reply(&caller, protocol, &answer)
+        let member = caller(&req)?.id;
+        let r = self.vote_or_pre_vote(req, true).await;
+        self.logged(member, r)
     }
 
     async fn transfer_leader(
         &self,
         req: Request<RaftRequest>,
     ) -> Result<Response<RaftReply>, Status> {
-        let (caller, protocol, rpc) = self
-            .election(req, |r: &TransferLeaderRequest<TypeConfig>| {
-                r.from_leader().leader_id.node_id
-            })?;
-        if *rpc.to_node_id() != self.authority.store().id() {
-            return Err(Refusal::WrongReceiver.status());
-        }
-        let answer = self
-            .raft()
-            .handle_transfer_leader(rpc)
-            .await
-            .map_err(|e| raft_status(&self.log, &caller, e))?;
-        self.reply(&caller, protocol, &answer)
+        let member = caller(&req)?.id;
+        let r = self.hand_over(req).await;
+        self.logged(member, r)
     }
 }
 
 #[tonic::async_trait]
 impl Snapshot for PeerService {
     async fn install_snapshot(
+        &self,
+        req: Request<Streaming<SnapshotChunk>>,
+    ) -> Result<Response<RaftReply>, Status> {
+        let member = caller(&req)?.id;
+        let r = self.receive_snapshot(req).await;
+        self.logged(member, r)
+    }
+}
+
+impl PeerService {
+    async fn receive_snapshot(
         &self,
         req: Request<Streaming<SnapshotChunk>>,
     ) -> Result<Response<RaftReply>, Status> {
@@ -325,9 +410,6 @@ impl Snapshot for PeerService {
             .authority
             .check_envelope(&caller, first.envelope.as_ref())
             .map_err(|r| r.status())?;
-        let (vote, meta): (VoteOf<TypeConfig>, SnapshotMetaOf<TypeConfig>) =
-            decode(Form::of(protocol), &first.head)?;
-        sent_by(&caller, vote.leader_id.node_id)?;
         let total = usize::try_from(first.total_len).unwrap_or(usize::MAX);
         if total > self.limits.max_snapshot {
             return Err(Status::invalid_argument(format!(
@@ -347,6 +429,9 @@ impl Snapshot for PeerService {
             .try_acquire_owned()
             .map_err(|_| Status::resource_exhausted("a snapshot is being received already"))?;
         self.stats.snapshots_started.fetch_add(1, Ordering::Relaxed);
+        // Decoded only now, holding the slot: its membership bounded while decoding.
+        let (vote, meta) = decode_head(Form::of(protocol), &first.head)?;
+        sent_by(&caller, vote.leader_id.node_id)?;
         let deadline = started + self.limits.snapshot_time(total);
         // Allocated once, at the declared length.
         let mut data = Vec::with_capacity(total);
@@ -395,15 +480,35 @@ impl Snapshot for PeerService {
     }
 }
 
+/// A snapshot's head (vote and meta) of the wire form `form`, its membership bounded while
+/// decoding.
+fn decode_head(
+    form: Form,
+    head: &[u8],
+) -> Result<(VoteOf<TypeConfig>, SnapshotMetaOf<TypeConfig>), Status> {
+    let decoded = match form {
+        Form::MsgpackOpenraft0_10 => {
+            crate::wire::decode_head(&mut rmp_serde::Deserializer::from_read_ref(head))
+        }
+    };
+    decoded.map_err(|e| {
+        Status::invalid_argument(
+            crate::wire::membership_refusal(&e).unwrap_or_else(|| "malformed body".to_owned()),
+        )
+    })
+}
+
 pub(crate) struct ClusterService {
     authority: Arc<Authority>,
+    stats: Arc<Stats>,
     log: LogLimit,
 }
 
 impl ClusterService {
-    pub(crate) fn new(authority: Arc<Authority>) -> Self {
+    pub(crate) fn new(authority: Arc<Authority>, stats: Arc<Stats>) -> Self {
         Self {
             authority,
+            stats,
             log: LogLimit::default(),
         }
     }
@@ -411,9 +516,23 @@ impl ClusterService {
 
 #[tonic::async_trait]
 impl Cluster for ClusterService {
+    async fn read_index(
+        &self,
+        req: Request<ReadIndexRequest>,
+    ) -> Result<Response<ReadIndexReply>, Status> {
+        let member = caller(&req)?.id;
+        let r = self.answer_read_index(req).await;
+        if let Err(s) = &r {
+            refused(&self.log, &self.stats, member, s);
+        }
+        r
+    }
+}
+
+impl ClusterService {
     /// A read index of this replica, which must lead: in the answer to this one request, never
     /// cached nor shared between requests.
-    async fn read_index(
+    async fn answer_read_index(
         &self,
         req: Request<ReadIndexRequest>,
     ) -> Result<Response<ReadIndexReply>, Status> {

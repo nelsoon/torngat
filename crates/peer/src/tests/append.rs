@@ -46,9 +46,26 @@ fn put(term: u64, index: u64, len: usize) -> EntryOf<TypeConfig> {
 
 /// A membership of `n` voters.
 fn membership(term: u64, index: u64, n: u64) -> EntryOf<TypeConfig> {
-    let voters: BTreeSet<u64> = (1..=n).collect();
-    let m = MembershipOf::<TypeConfig>::new_with_defaults(vec![voters], BTreeSet::<u64>::new());
+    configs(term, index, vec![(1..=n).collect()], 0)
+}
+
+/// A membership of the voter configurations `configs` and `learners` more nodes.
+fn configs(
+    term: u64,
+    index: u64,
+    configs: Vec<BTreeSet<u64>>,
+    learners: u64,
+) -> EntryOf<TypeConfig> {
+    let m = MembershipOf::<TypeConfig>::new_with_defaults(configs, 1000..1000 + learners);
     entry(term, index, EntryPayload::Membership(m))
+}
+
+/// `rpc` encoded as a sender does, then decoded by the listener's bounded decoding.
+fn roundtrip(
+    rpc: &AppendEntriesRequest<TypeConfig>,
+) -> Result<AppendEntriesRequest<TypeConfig>, tonic::Status> {
+    let body = crate::service::encode(Form::MsgpackOpenraft0_10, rpc).unwrap();
+    decode(Form::MsgpackOpenraft0_10, &body)
 }
 
 /// An append from the leader of term 3 (node 1), after `prev`.
@@ -188,12 +205,132 @@ fn an_append_does_not_rewrite_what_this_replica_committed() {
         &append(Some(log_id(3, 9)), vec![blank(3, 10)]),
         Some(&committed),
     );
-    assert_eq!(why(r), "an entry that rewrites what this replica committed");
+    assert_eq!(
+        why(r),
+        "an entry that contradicts what this replica committed"
+    );
     let r = check(
         &append(Some(log_id(2, 9)), vec![blank(3, 10)]),
         Some(&committed),
     );
-    assert_eq!(why(r), "an entry that rewrites what this replica committed");
+    assert_eq!(
+        why(r),
+        "an entry that contradicts what this replica committed"
+    );
     let r = check(&append(Some(log_id(3, 10)), vec![]), Some(&committed));
-    assert_eq!(why(r), "an entry that rewrites what this replica committed");
+    assert_eq!(
+        why(r),
+        "an entry that contradicts what this replica committed"
+    );
+}
+
+/// A membership entry is bounded while it is decoded: a joint configuration (2) passes and 3
+/// configurations are refused; 64 nodes pass and 65 are refused; 64 ids in a configuration pass
+/// and 65 are refused. None of them is held whole in memory past its bound.
+#[test]
+fn a_membership_is_bounded_while_it_is_decoded() {
+    let one = |e: EntryOf<TypeConfig>| roundtrip(&append(Some(log_id(3, 4)), vec![e]));
+    let set = |r: std::ops::RangeInclusive<u64>| r.collect::<BTreeSet<u64>>();
+    let joint = one(configs(3, 5, vec![set(1..=3), set(2..=4)], 0)).unwrap();
+    check(&joint, None).unwrap();
+    let e = one(configs(3, 5, vec![set(1..=1), set(1..=1), set(1..=1)], 0)).unwrap_err();
+    assert!(
+        e.message()
+            .contains("more than 64 nodes or 2 configurations"),
+        "{e:?}"
+    );
+    one(configs(3, 5, vec![set(1..=1)], 63)).unwrap();
+    let e = one(configs(3, 5, vec![set(1..=1)], 64)).unwrap_err();
+    assert!(e.message().contains("more than 64 nodes"), "{e:?}");
+    one(configs(3, 5, vec![set(1..=64)], 0)).unwrap();
+    let e = one(configs(3, 5, vec![set(1..=65)], 0)).unwrap_err();
+    assert!(e.message().contains("more than 64 nodes"), "{e:?}");
+}
+
+/// A membership after which a replica would know no voter is refused: no configuration, or an
+/// empty one.
+#[test]
+fn a_membership_without_a_voter_is_refused() {
+    for c in [
+        vec![],
+        vec![BTreeSet::new()],
+        vec![[1u64].into(), BTreeSet::new()],
+    ] {
+        let r = check(&append(Some(log_id(3, 4)), vec![configs(3, 5, c, 1)]), None);
+        assert_eq!(why(r), "a membership with a configuration of no voter");
+    }
+}
+
+/// The vote of an append is a leader's (committed): a candidate's is refused.
+#[test]
+fn an_append_comes_with_a_leaders_vote() {
+    let mut rpc = append(Some(log_id(3, 4)), vec![blank(3, 5)]);
+    check(&rpc, None).unwrap();
+    rpc.vote = VoteOf::<TypeConfig>::new(3, 1);
+    assert_eq!(
+        why(check(&rpc, None)),
+        "an append whose vote is not a leader's"
+    );
+}
+
+/// An entry of an earlier leader than the commit, above its index, would be appended after it out
+/// of order: refused at the commit's index + 1, taken when it is of the commit's leader.
+#[test]
+fn an_append_does_not_put_the_log_out_of_order_past_the_commit() {
+    let committed = log_id(3, 10);
+    let r = check(
+        &append(Some(log_id(2, 9)), vec![blank(2, 10), blank(2, 11)]),
+        Some(&committed),
+    );
+    assert_eq!(
+        why(r),
+        "an entry that contradicts what this replica committed"
+    );
+    check(
+        &append(Some(log_id(3, 10)), vec![blank(3, 11)]),
+        Some(&committed),
+    )
+    .unwrap();
+}
+
+/// A `leader_commit` past the vote is refused; one of an earlier leader than the request's last
+/// log id is refused one index past it and taken at it; one of that leader, past it, is taken (a
+/// leader's commit can be ahead of what one request carries).
+#[test]
+fn a_leader_commit_matches_the_entries_it_comes_with() {
+    let with = |commit| {
+        let mut rpc = append(Some(log_id(3, 19)), vec![blank(3, 20)]);
+        rpc.leader_commit = Some(commit);
+        check(&rpc, None)
+    };
+    with(log_id(2, 20)).unwrap();
+    assert_eq!(
+        why(with(log_id(2, 21))),
+        "a commit that contradicts the entries it comes with"
+    );
+    with(log_id(3, 999)).unwrap();
+    assert_eq!(
+        why(with(log_id(4, 5))),
+        "a commit past the vote of the leader that sends it"
+    );
+    // A heartbeat: the request's last log id is its `prev_log_id`.
+    let mut heartbeat = append(Some(log_id(3, 19)), vec![]);
+    heartbeat.leader_commit = Some(log_id(2, 999));
+    assert_eq!(
+        why(check(&heartbeat, None)),
+        "a commit that contradicts the entries it comes with"
+    );
+}
+
+/// What an honest leader sends passes: a heartbeat whose `prev_log_id` is below the commit, in
+/// the commit's term; the first append after a snapshot (its `prev_log_id` the snapshot's last
+/// log id, which is the commit).
+#[test]
+fn an_honest_leaders_appends_pass() {
+    let committed = log_id(3, 10);
+    let mut heartbeat = append(Some(log_id(3, 8)), vec![]);
+    heartbeat.leader_commit = Some(committed);
+    check(&heartbeat, Some(&committed)).unwrap();
+    let after_snapshot = append(Some(committed), vec![blank(3, 11), put(3, 12, 10)]);
+    check(&roundtrip(&after_snapshot).unwrap(), Some(&committed)).unwrap();
 }

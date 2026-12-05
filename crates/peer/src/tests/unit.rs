@@ -78,7 +78,11 @@ fn the_bounds_are_pinned() {
     assert_eq!(HANDSHAKE_TIMEOUT, Duration::from_secs(10));
     assert_eq!(REQUEST_TIMEOUT, Duration::from_secs(10));
     assert_eq!(MAX_IN_FLIGHT_PER_MEMBER, 8);
-    assert_eq!(MAX_APPENDS_PER_MEMBER, 2);
+    assert_eq!(MAX_APPENDS_PER_MEMBER, 3);
+    assert_eq!(MAX_HEADER_LIST_BYTES, 16 << 10);
+    assert_eq!(MAX_LOCAL_ERROR_RESETS, 1024);
+    assert_eq!(MAX_PENDING_ACCEPT_RESETS, 20);
+    assert_eq!(crate::append::MAX_MEMBERSHIP_CONFIGS, 2);
     assert_eq!(MAX_CONNECTIONS_PER_MEMBER, 8);
     assert_eq!(MAX_CONNECTIONS, 64);
     assert_eq!(MAX_STREAMS_PER_CONNECTION, 8);
@@ -198,6 +202,12 @@ fn who_may_make_which_call() {
         may_call(&rekeyed, OUTSIDE, Some(&leader), Append),
         Err(Refusal::NotAllowed)
     );
+    // A bootstrap leader whose record says standby is no leader.
+    let standby_leader = member(1, Kind::Standby);
+    assert_eq!(
+        may_call(&standby_leader, OUTSIDE, Some(&standby_leader), Append),
+        Err(Refusal::NotAllowed)
+    );
     // Without a bootstrap leader, a replica that knows no membership takes nothing.
     assert_eq!(
         may_call(&leader, OUTSIDE, None, Append),
@@ -272,9 +282,19 @@ fn a_snapshot_is_checked_before_raft_sees_it() {
         &[torngat_store::snapshot::VERSION],
     ]
     .concat();
+    // A membership of one voter, as a cluster's always is.
+    let one_voter = || {
+        openraft::StoredMembership::new(
+            None,
+            openraft::alias::MembershipOf::<TypeConfig>::new_with_defaults(
+                vec![[1u64].into()],
+                Vec::<u64>::new(),
+            ),
+        )
+    };
     let meta = |last| SnapshotMetaOf::<TypeConfig> {
         last_log_id: last,
-        last_membership: Default::default(),
+        last_membership: one_voter(),
     };
     let vote = VoteOf::<TypeConfig>::new_committed(3, 1);
     let c8 = log_id(2, 2, 8);
@@ -307,6 +327,26 @@ fn a_snapshot_is_checked_before_raft_sees_it() {
     // Later than what is committed, at an index not past it.
     assert!(refused(meta(Some(log_id(3, 1, 8))), Some(&c8), &data).contains("contradicts"));
     assert!(refused(meta(Some(log_id(3, 1, 7))), Some(&c8), &data).contains("contradicts"));
+    // A vote that is not a leader's.
+    let candidate = VoteOf::<TypeConfig>::new(3, 1);
+    let e = check_snapshot(&meta(Some(log_id(3, 1, 10))), &candidate, &data, None).unwrap_err();
+    assert_eq!(e.message(), "a snapshot whose vote is not a leader's");
+    // A membership after which this replica would know no voter: none at all, or an empty
+    // configuration.
+    for configs in [vec![], vec![std::collections::BTreeSet::new()]] {
+        let m = SnapshotMetaOf::<TypeConfig> {
+            last_log_id: Some(log_id(3, 1, 10)),
+            last_membership: openraft::StoredMembership::new(
+                None,
+                openraft::alias::MembershipOf::<TypeConfig>::new_with_defaults(
+                    configs,
+                    Vec::<u64>::new(),
+                ),
+            ),
+        };
+        let e = check_snapshot(&m, &vote, &data, None).unwrap_err();
+        assert!(e.message().contains("no voter"), "{e:?}");
+    }
 }
 
 /// openraft's answer to an append crosses whole, each of its three forms.
@@ -528,10 +568,15 @@ fn records_are_found_by_name_id_and_address() {
 #[test]
 fn a_repeated_log_line_goes_out_once_a_minute() {
     let log = crate::LogLimit::default();
-    assert!(log.due("removed", 2));
-    assert!(!log.due("removed", 2), "the same cause and member again");
-    assert!(log.due("removed", 3), "another member");
-    assert!(log.due("protocol", 2), "another cause");
+    assert_eq!(log.due("removed", 2), Some(0));
+    assert_eq!(
+        log.due("removed", 2),
+        None,
+        "the same cause and member again"
+    );
+    assert_eq!(log.due("removed", 2), None, "held back, counted");
+    assert_eq!(log.due("removed", 3), Some(0), "another member");
+    assert_eq!(log.due("protocol", 2), Some(0), "another cause");
 }
 
 /// The dialer drops the connection it keeps for a member that is removed or gone, at its next
@@ -561,4 +606,15 @@ async fn the_dialer_drops_connections_of_members_removed_or_gone() {
         crate::dial::CallError::Removed(2)
     );
     assert_eq!(d.dialed(), Vec::<NodeId>::new(), "a member removed");
+}
+
+/// Bootstrap is a one-way latch: once this replica has known a voter, its bootstrap leader is not
+/// taken again, even if its membership comes to show no voter.
+#[test]
+fn bootstrap_ends_for_good_once_a_voter_is_known() {
+    let ended = crate::auth::BootstrapEnded::default();
+    assert!(!ended.knows(false), "no voter known yet: bootstrap");
+    assert!(!ended.knows(false));
+    assert!(ended.knows(true), "a voter known: ended");
+    assert!(ended.knows(false), "and it stays ended");
 }

@@ -312,7 +312,9 @@ fn stores(c: &Cluster, ids: &[NodeId]) -> Vec<Store> {
 }
 
 /// Three stores over the sockets: they elect a leader, replicate its writes, hand leadership over
-/// on request, and elect another leader when the leader stops; no call is refused meanwhile.
+/// on request (the leader's hand-over broadcast taken by both other voters, the one not named
+/// included), and elect another leader when the leader stops; no call is refused meanwhile,
+/// neither by a listener's gate nor by a handler.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn three_members_elect_replicate_and_hand_over_leadership() {
     let mut c = Cluster::new();
@@ -341,6 +343,12 @@ async fn three_members_elect_replicate_and_hand_over_leadership() {
     for s in &all {
         applied(s, r).await;
     }
+    // The voter not named took the broadcast too.
+    let bystander = 6 - leader - target;
+    until("the voter not named took the hand-over", || {
+        get(&c.stats(bystander).transfers_handled) >= 1
+    })
+    .await;
     // The leader stops: the other two elect one of them.
     c.nodes.get_mut(&target).unwrap().stop().await;
     let rest: Vec<NodeId> = (1..=3).filter(|i| *i != target).collect();
@@ -353,7 +361,7 @@ async fn three_members_elect_replicate_and_hand_over_leadership() {
     }
     for id in 1..=3 {
         assert_eq!(
-            get(&c.stats(id).refused_calls),
+            get(&c.stats(id).refused_calls) + get(&c.stats(id).refused_in_handlers),
             0,
             "member {id} refused a call"
         );

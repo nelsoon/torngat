@@ -28,27 +28,35 @@
 //! is chosen in one place ([`Form::of`]). Number 0 is never valid.
 //!
 //! **Memory a member can make a listener hold** (derived from the code of this crate, tonic
-//! 0.14.9 and serde, not measured), at [`Limits::DEFAULT`]:
+//! 0.14.9, hyper 1.13 and serde, not measured), at [`Limits::DEFAULT`]:
 //! - An append: tonic reserves the message's declared length (at most [`MAX_MESSAGE_BYTES`],
 //!   40 MiB) when its 5-byte header arrives, and keeps it until the message and the end of the
 //!   request are read, at most [`REQUEST_TIMEOUT`]; prost copies the body out of it (40 MiB);
-//!   tonic's buffer is dropped before the handler, which decodes the body: a byte vector grows by
-//!   doubling from 1 MiB (serde's capacity hint is capped there), so one value of a 40 MiB body
-//!   takes 64 MiB, with 32 MiB more during its last growth; the body is dropped before Raft sees
-//!   the entries. At most 40 + 96 = 136 MiB per append, and [`MAX_APPENDS_PER_MEMBER`] (2) at
-//!   once: 272 MiB.
+//!   tonic's buffer is dropped before the handler, which decodes the body. What the body decodes
+//!   into is bounded by its bytes: at most [`torngat_store::MAX_PAYLOAD_ENTRIES`] entries, and a
+//!   membership of at most 2 configurations of 64 ids and 64 nodes ([`wire`]), each refused while
+//!   decoding past its bound; keys and node addresses are strings the size of their encoded
+//!   bytes; a value's byte vector grows by doubling from 1 MiB (serde's capacity hint is capped
+//!   there), so one value of a 40 MiB body takes 64 MiB, with 32 MiB more during its last growth.
+//!   The body is dropped before Raft sees the entries. At most 40 + 96 = 136 MiB per append, and
+//!   [`MAX_APPENDS_PER_MEMBER`] (3) at once: 408 MiB.
 //! - Its other calls (at most [`MAX_IN_FLIGHT_PER_MEMBER`] (8) calls in all): an election or read
-//!   index message is at most 64 KiB (4 KiB) and its copy as much; a snapshot transfer waiting
-//!   for the listener's one receiving slot holds its first message, at most
-//!   [`MAX_SNAPSHOT_CHUNK_BYTES`] + 64 KiB, and its copy. With 2 appends, the other 6 add at most
-//!   6 × 2 × (1 MiB + 64 KiB), under 13 MiB: about 285 MiB per member.
+//!   index message is at most 64 KiB (4 KiB) and its copy as much; a snapshot transfer holds its
+//!   first message, at most [`MAX_SNAPSHOT_CHUNK_BYTES`] + 64 KiB, and its copy, and decodes its
+//!   head (a vote and a bounded membership) only once it holds the listener's one receiving slot.
+//!   With 3 appends, the other 5 add at most 5 × 2 × (1 MiB + 64 KiB), under 11 MiB.
+//! - Its connections ([`MAX_CONNECTIONS_PER_MEMBER`], 8): HTTP/2 (hyper's defaults, which tonic
+//!   keeps) holds per connection at most its 1 MiB receive window, the headers of its 8 streams
+//!   ([`MAX_HEADER_LIST_BYTES`] each: 128 KiB) and its answers waiting to be sent (8 of at most
+//!   [`MAX_REPLY_BYTES`]: 512 KiB): about 1.7 MiB, 13 MiB for 8 connections.
+//! - So about 432 MiB per member, of which the connections' share counts against the listener's
+//!   [`MAX_CONNECTIONS`] (64 in all, about 105 MiB).
 //! - One snapshot per listener ([`MAX_SNAPSHOTS_RECEIVING`]): its data, allocated once at its
 //!   declared length, at most [`MAX_SNAPSHOT_BYTES`] (256 MiB), and one chunk's message and copy
 //!   (about 2 MiB); then the store keeps these bytes (it saves them as its own snapshot) while it
 //!   decodes every key into a map: that map's size is not derived here.
-//! - So a listener with `m` members holds at most about `m` × 285 MiB + 258 MiB, plus what the
-//!   store builds from a snapshot. Connections are at most [`MAX_CONNECTIONS_PER_MEMBER`] per
-//!   member and [`MAX_CONNECTIONS`] in all; HTTP/2's own buffers per connection are not counted.
+//! - So a listener with `m` members holds at most about `m` × 419 MiB, plus 1.7 MiB for each of
+//!   its connections (at most 105 MiB), plus 258 MiB, plus what the store builds from a snapshot.
 //!
 //! Not wired into `torngatd` yet: nothing listens on the peer port in the product.
 
@@ -63,6 +71,7 @@ pub mod members;
 pub mod network;
 pub mod read;
 mod service;
+pub mod wire;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -198,15 +207,24 @@ pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// Calls of one member in progress at once on this listener, over all its connections.
 pub const MAX_IN_FLIGHT_PER_MEMBER: usize = 8;
-/// Appends of one member in progress at once on this listener: a leader's replication and its
-/// heartbeats to one replica (openraft sends each in sequence).
-pub const MAX_APPENDS_PER_MEMBER: usize = 2;
+/// Appends of one member in progress at once on this listener: a leader's replication stream and
+/// its heartbeats to one replica, which openraft runs side by side (each stream sends its appends
+/// one after the other), and one more for a stream replaced while its last append is answered.
+pub const MAX_APPENDS_PER_MEMBER: usize = 3;
 /// Established connections of one member on this listener (a dialer keeps one per member).
 pub const MAX_CONNECTIONS_PER_MEMBER: usize = 8;
 /// Established connections on this listener, all members together.
 pub const MAX_CONNECTIONS: usize = 64;
 /// HTTP/2 streams at once on one connection to the peer listener (design §2.9).
 pub const MAX_STREAMS_PER_CONNECTION: u32 = 8;
+/// Most bytes of a request's headers (HTTP/2 `SETTINGS_MAX_HEADER_LIST_SIZE`): hyper's default,
+/// set here so that it stays. A gRPC call's headers are well under 1 KiB.
+pub const MAX_HEADER_LIST_BYTES: u32 = 16 << 10;
+/// Streams of a connection that the listener resets for the client's errors before it closes the
+/// connection (h2's default, which tonic would otherwise turn off: RUSTSEC-2024-0003).
+pub const MAX_LOCAL_ERROR_RESETS: usize = 1024;
+/// Streams a client resets before the listener takes them, kept at once (h2's default).
+pub const MAX_PENDING_ACCEPT_RESETS: usize = 20;
 /// How long a dialer waits for a TCP connection to a member (design §2.8).
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 /// HTTP/2 keepalive of a connection between members: a ping every second, and a connection whose
@@ -277,23 +295,38 @@ pub(crate) fn shown(text: &str) -> String {
 /// How often one cause of a log line about one member may be logged.
 const LOG_EVERY: Duration = Duration::from_secs(60);
 
+/// A log line's cause and the member it is about.
+type LogKey = (&'static str, u64);
+
 /// Lets a log line through once per [`LOG_EVERY`] for each cause and member, so that Raft's
 /// retries do not repeat it at every attempt.
 #[derive(Debug, Default)]
 pub(crate) struct LogLimit {
-    last: Mutex<HashMap<(&'static str, u64), Instant>>,
+    /// When each line (by cause and member) was last let through, and how many were held back
+    /// since.
+    last: Mutex<HashMap<LogKey, (Instant, u64)>>,
 }
 
 impl LogLimit {
-    /// Whether the line of `cause` about member `id` may be logged now.
-    pub(crate) fn due(&self, cause: &'static str, id: u64) -> bool {
+    /// Whether the line of `cause` about member `id` may be logged now: `Some` with how many such
+    /// lines were held back since the last one let through (the first is always let through).
+    pub(crate) fn due(&self, cause: &'static str, id: u64) -> Option<u64> {
         let now = Instant::now();
         let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
-        match last.get(&(cause, id)) {
-            Some(t) if now.duration_since(*t) < LOG_EVERY => false,
-            _ => {
-                last.insert((cause, id), now);
-                true
+        match last.get_mut(&(cause, id)) {
+            Some((t, held)) if now.duration_since(*t) < LOG_EVERY => {
+                *held += 1;
+                None
+            }
+            Some((t, held)) => {
+                let since = *held;
+                *t = now;
+                *held = 0;
+                Some(since)
+            }
+            None => {
+                last.insert((cause, id), (now, 0));
+                Some(0)
             }
         }
     }

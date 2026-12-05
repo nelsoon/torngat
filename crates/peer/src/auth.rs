@@ -44,7 +44,7 @@ use torngat_store::{ClusterUid, NodeId, Store};
 
 use crate::listen::Stats;
 use crate::members::{Kind, Member, Records, Roster};
-use crate::{Limits, Protocol, ProtocolGap, accepts};
+use crate::{Limits, LogLimit, Protocol, ProtocolGap, accepts};
 
 /// This replica's clock, for certificates' validity.
 pub type Clock = Arc<dyn Fn() -> OffsetDateTime + Send + Sync>;
@@ -89,6 +89,30 @@ pub enum Refusal {
 }
 
 impl Refusal {
+    /// A short name of the refusal, for logs.
+    pub fn cause(&self) -> &'static str {
+        use Refusal::*;
+        match self {
+            NoCertificate => "no certificate",
+            NotPeer => "not a peer certificate",
+            Expired => "expired",
+            NotMember => "not a member",
+            Removed => "removed",
+            KeyChanged => "key changed",
+            NotInMembership => "not in membership",
+            NotAllowed => "not allowed",
+            UnknownCall => "unknown call",
+            Unavailable => "unavailable",
+            Busy => "busy",
+            BusyAppends => "busy appends",
+            NoEnvelope => "no envelope",
+            OtherCluster => "other cluster",
+            WrongSender => "wrong sender",
+            WrongReceiver => "wrong receiver",
+            Protocol(_) => "protocol",
+        }
+    }
+
     pub fn status(&self) -> tonic::Status {
         use Refusal::*;
         let msg = self.to_string();
@@ -152,8 +176,25 @@ pub struct Authority {
     cluster: ClusterUid,
     roster: Arc<dyn Roster>,
     bootstrap: Option<Bootstrap>,
+    /// Set for good once this replica has known a voter: bootstrap never comes back.
+    ended: BootstrapEnded,
     clock: Clock,
     protocol: Protocol,
+}
+
+/// A one-way latch: once a replica has known a voter, its bootstrap leader is never taken again,
+/// whatever its membership says later.
+#[derive(Debug, Default)]
+pub(crate) struct BootstrapEnded(std::sync::atomic::AtomicBool);
+
+impl BootstrapEnded {
+    /// Whether bootstrap has ended, given whether this replica knows a voter now.
+    pub(crate) fn knows(&self, knows_voters: bool) -> bool {
+        if knows_voters {
+            self.0.store(true, Ordering::SeqCst);
+        }
+        self.0.load(Ordering::SeqCst)
+    }
 }
 
 impl std::fmt::Debug for Authority {
@@ -186,6 +227,8 @@ pub(crate) fn may_call(
     let allowed = if let Some(leader) = bootstrap {
         leader.id == member.id
             && torngat_pki::digest_eq(&leader.spki_sha256, &member.spki_sha256)
+            && leader.kind == Kind::Controller
+            && member.kind == Kind::Controller
             && matches!(call, Call::Append | Call::Snapshot)
     } else {
         if !standing.voter && !standing.learner {
@@ -212,6 +255,7 @@ impl Authority {
             cluster,
             roster,
             bootstrap: None,
+            ended: BootstrapEnded::default(),
             clock: Arc::new(OffsetDateTime::now_utc),
             protocol: Protocol::current(),
         }
@@ -261,7 +305,7 @@ impl Authority {
 
     /// The bootstrap leader while this replica knows no voter.
     fn bootstrapping(&self, knows_voters: bool) -> Option<&Member> {
-        if knows_voters {
+        if self.ended.knows(knows_voters) {
             return None;
         }
         self.bootstrap.as_ref().map(|b| &b.leader)
@@ -392,6 +436,7 @@ pub(crate) struct Gate {
     appends: Arc<InFlight>,
     request_timeout: Duration,
     stats: Arc<Stats>,
+    log: Arc<LogLimit>,
 }
 
 impl Gate {
@@ -405,6 +450,7 @@ impl Gate {
             )),
             request_timeout: limits.request_timeout,
             stats,
+            log: Arc::default(),
         }
     }
 
@@ -489,7 +535,11 @@ where
                     .stats
                     .refused_calls
                     .fetch_add(1, Ordering::Relaxed);
-                tracing::debug!(%refusal, "peer call refused");
+                // Security events: at warn, once a minute per cause (the caller is not known yet
+                // for most of them), with how many were held back since.
+                if let Some(held) = self.gate.log.due(refusal.cause(), 0) {
+                    tracing::warn!(%refusal, held, "peer call refused");
+                }
                 let answer = refusal.status().into_http();
                 Box::pin(async move { Ok(answer) })
             }

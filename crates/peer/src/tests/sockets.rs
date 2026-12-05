@@ -467,7 +467,16 @@ async fn message_sizes_are_bounded_at_n() {
         let r = snapshots(&c)
             .install_snapshot(Request::new(tokio_stream::iter([m])))
             .await;
-        if ok { malformed(r) } else { over(r) }
+        if ok {
+            // Decoded: then refused for what it lacks (its SHA-256), not for its size.
+            let s = r.unwrap_err();
+            assert_eq!(
+                (s.code(), s.message()),
+                (Code::InvalidArgument, "a snapshot without its SHA-256")
+            );
+        } else {
+            over(r)
+        }
     }
 
     let read = |size: usize| {

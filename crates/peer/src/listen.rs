@@ -37,7 +37,8 @@ use crate::conn::{Connections, Counted};
 use crate::service::{ClusterService, PeerService};
 use crate::{
     KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, Limits, MAX_CLUSTER_MESSAGE_BYTES,
-    MAX_ELECTION_MESSAGE_BYTES, MAX_REPLY_BYTES, SNAPSHOT_HEAD_ROOM,
+    MAX_ELECTION_MESSAGE_BYTES, MAX_HEADER_LIST_BYTES, MAX_LOCAL_ERROR_RESETS,
+    MAX_PENDING_ACCEPT_RESETS, MAX_REPLY_BYTES, SNAPSHOT_HEAD_ROOM,
 };
 
 /// Resumable sessions the listener keeps: a few per member.
@@ -70,6 +71,10 @@ pub struct Stats {
     pub refused_calls: AtomicU64,
     /// Snapshot transfers that took the receiving slot.
     pub snapshots_started: AtomicU64,
+    /// Leader hand-overs passed to Raft.
+    pub transfers_handled: AtomicU64,
+    /// Calls refused by their handler (their envelope, their body, their bounds).
+    pub refused_in_handlers: AtomicU64,
     last_handshake_error: Mutex<Option<String>>,
 }
 
@@ -152,12 +157,18 @@ impl PeerListener {
         let election = ElectionServer::from_arc(peer)
             .max_decoding_message_size(MAX_ELECTION_MESSAGE_BYTES)
             .max_encoding_message_size(MAX_REPLY_BYTES);
-        let cluster = ClusterServer::new(ClusterService::new(self.authority.clone()))
-            .max_decoding_message_size(MAX_CLUSTER_MESSAGE_BYTES)
-            .max_encoding_message_size(MAX_REPLY_BYTES);
+        let cluster = ClusterServer::new(ClusterService::new(
+            self.authority.clone(),
+            self.stats.clone(),
+        ))
+        .max_decoding_message_size(MAX_CLUSTER_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_REPLY_BYTES);
         let conns = incoming(listener, config, limits, self.authority, self.stats);
         tonic::transport::Server::builder()
             .max_concurrent_streams(limits.streams_per_connection)
+            .http2_max_header_list_size(MAX_HEADER_LIST_BYTES)
+            .http2_max_local_error_reset_streams(Some(MAX_LOCAL_ERROR_RESETS))
+            .http2_max_pending_accept_reset_streams(Some(MAX_PENDING_ACCEPT_RESETS))
             .http2_keepalive_interval(Some(KEEPALIVE_INTERVAL))
             .http2_keepalive_timeout(Some(KEEPALIVE_TIMEOUT))
             .layer(gate)
