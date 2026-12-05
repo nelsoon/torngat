@@ -23,9 +23,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use openraft::error::{ClientWriteError, RaftError};
+use openraft::alias::LogIdOf;
+use openraft::async_runtime::WatchReceiver;
+use openraft::error::{ClientWriteError, LinearizableReadError, RaftError};
+use openraft::raft::linearizable_read::Linearizer;
 use openraft::{Config, RaftNetworkFactory, ReadPolicy};
 use openraft_log_wal::WalLogStore;
+use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, oneshot};
 
 pub use cluster::ClusterUid;
@@ -55,6 +59,17 @@ pub enum StoreError {
     /// reason (a panic, a storage error) is [`StoreError::Raft`].
     #[error("store closed")]
     Closed,
+    /// No answer within the store's bound ([`READ_TIMEOUT`], [`WRITE_TIMEOUT`]), or no quorum to
+    /// answer at all: a leader cut off from its quorum, an election, a stalled disk, a replica
+    /// that has not applied what it must wait for. Try again later, or elsewhere.
+    ///
+    /// **For a write this is not a refusal**: the entry may already be in the log and may still
+    /// be committed and applied after this answer (a stalled disk that recovers, a quorum that
+    /// comes back). No caller may take it as "not written"; treat it as an unknown outcome, as
+    /// [`StoreError::Closed`] or [`StoreError::Raft`], and read again (a compare-and-swap on the
+    /// revision read tells which).
+    #[error("store unavailable: no answer in time (a write may still be committed)")]
+    Unavailable,
     #[error("raft: {0}")]
     Raft(String),
     #[error("storage: {0}")]
@@ -105,6 +120,29 @@ pub fn default_config() -> Config {
     }
 }
 
+/// The most a linearizable read waits before it answers [`StoreError::Unavailable`]: for the
+/// leader's read index (a quorum acknowledges that it still leads) and for this replica to apply
+/// what was committed before the read began, both within this one bound.
+///
+/// Proposed starting value (design, not an owner decision). Why 5 s: a healthy confirmation takes
+/// one heartbeat round (milliseconds on a LAN; 126 ms at the 99th percentile under 6,795 writes a
+/// second in the 5,000-node measurements), and an apply lag is usually nothing. A leader that has
+/// lost its quorum is told so by openraft within its lease, `election_timeout_max` (1.2 s), and
+/// that answer is [`StoreError::Unavailable`] at once; an election takes 0.6 to 1.2 s, and with
+/// pre-vote two rounds at most fit in 2.4 s. 5 s covers that twice over with an apply lag, and
+/// matches the 5 s the control service already gives a heartbeat's store read.
+pub const READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The most a write waits to be committed and applied before it answers
+/// [`StoreError::Unavailable`] (which, for a write, is an unknown outcome: see there).
+///
+/// Proposed starting value (design, not an owner decision). Why 10 s: a write costs two fsyncs
+/// (the log on a quorum, then the state machine), milliseconds each on a healthy disk; 10 s leaves
+/// room for a burst queued ahead of it and for an election, while a frozen disk (writes that
+/// waited 59 s, issue 160) is answered well within the CLI's own 60 s. Twice [`READ_TIMEOUT`]: a
+/// write waits for what a read waits for, then for two fsyncs.
+pub const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// How long [`Store::shutdown`] waits for the log and the database to be released.
 const RELEASE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -125,6 +163,9 @@ pub struct Store {
     /// Set by `shutdown` before it stops Raft: Raft's "stopped" is then this store's own stop.
     stopping: Arc<AtomicBool>,
     id: NodeId,
+    /// [`READ_TIMEOUT`] and [`WRITE_TIMEOUT`]; tests may shorten them ([`Store::with_timeouts`]).
+    read_timeout: Duration,
+    write_timeout: Duration,
     /// Reads and writes asked of this store (all its clones), for tests.
     #[cfg(feature = "test-util")]
     ops: Arc<OpCounts>,
@@ -190,9 +231,29 @@ impl Store {
             released: Arc::new(tokio::sync::Mutex::new(Some(released))),
             stopping: Arc::default(),
             id,
+            read_timeout: READ_TIMEOUT,
+            write_timeout: WRITE_TIMEOUT,
             #[cfg(feature = "test-util")]
             ops: Arc::default(),
         })
+    }
+
+    /// This store with other bounds than [`READ_TIMEOUT`] and [`WRITE_TIMEOUT`] (clones made
+    /// before keep theirs). For tests and the simulation, which run on shorter clocks.
+    #[cfg(feature = "test-util")]
+    pub fn with_timeouts(mut self, read: Duration, write: Duration) -> Self {
+        self.read_timeout = read;
+        self.write_timeout = write;
+        self
+    }
+
+    /// Makes this replica's state machine wait until `until` before it writes what it applies
+    /// next (as a stalled disk would): entries still commit, but nothing more is applied, so
+    /// writes are not answered and reads cannot wait for what was committed. For tests.
+    #[cfg(feature = "test-util")]
+    pub fn stall_apply_until(&self, until: tokio::time::Instant) -> Result<(), StoreError> {
+        self.sm()?.stall_until(until);
+        Ok(())
     }
 
     /// `e` as this store reports it: Raft's "stopped" is [`StoreError::Closed`] once
@@ -238,6 +299,39 @@ impl Store {
             .ok_or(StoreError::Closed)
     }
 
+    /// [`Store::sm`] while Raft runs on this replica: once its core has stopped by a fault, what
+    /// the state machine holds no longer moves, and this replica stops answering from it
+    /// ([`StoreError::Raft`]; [`StoreError::Closed`] for our own stop).
+    fn serving_sm(&self) -> Result<sm::StateMachine, StoreError> {
+        self.check_open()?;
+        if let Err(e) = &self.raft.metrics().borrow_watched().running_state {
+            return Err(StoreError::Raft(e.to_string()));
+        }
+        self.sm()
+    }
+
+    /// Ends once Raft on this replica has stopped by itself (a storage error, a snapshot it
+    /// refused, a panic), with that error; never because of [`Store::shutdown`], which is our own
+    /// stop. Every call into Raft then fails, and the local reads refuse: the daemon is to stop
+    /// the process rather than keep running half alive (`torngatd run` does).
+    pub async fn fatal(&self) -> StoreError {
+        let mut metrics = self.raft.metrics();
+        let e = loop {
+            if let Err(e) = &metrics.borrow_watched().running_state {
+                break e.to_string();
+            }
+            // The core sets its error before it ends; a sender dropped without one is a core task
+            // that ended otherwise (a panic).
+            if metrics.changed().await.is_err() {
+                break "raft core ended".to_owned();
+            }
+        };
+        if self.stopping.load(Ordering::SeqCst) {
+            return std::future::pending().await;
+        }
+        StoreError::Raft(e)
+    }
+
     pub fn id(&self) -> NodeId {
         self.id
     }
@@ -247,17 +341,15 @@ impl Store {
     /// (a partitioned leader keeps believing it until it hears otherwise). For a cheap check
     /// between [`Store::confirm_leader`] calls.
     pub fn believes_leader(&self) -> bool {
-        use openraft::async_runtime::WatchReceiver;
         self.raft.metrics().borrow_watched().current_leader == Some(self.id)
     }
 
     /// This replica's last log index, last applied index and last snapshot's index (0 for
     /// none), from its Raft metrics: for diagnostics only (measurements in debug logs); nothing may decide behaviour from it.
     pub fn progress(&self) -> (u64, u64, u64) {
-        use openraft::async_runtime::WatchReceiver;
         let m = self.raft.metrics();
         let m = m.borrow_watched();
-        let index = |l: Option<&openraft::alias::LogIdOf<TypeConfig>>| l.map_or(0, |l| l.index);
+        let index = |l: Option<&LogIdOf<TypeConfig>>| l.map_or(0, |l| l.index);
         (
             m.last_log_index.unwrap_or(0),
             index(m.last_applied.as_ref()),
@@ -279,8 +371,9 @@ impl Store {
             .map_err(|e| self.raft_err(e))
     }
 
-    /// Reads (linearizable `get`, `list`, `export`, `read_prefixes`) and writes (`put`,
-    /// `delete`, refused ones included) asked of this store and its clones so far. Tests only.
+    /// Reads (linearizable `get`, `list`, `export`, `read_prefixes`, and reads behind a read
+    /// index, [`Store::linearized`]) and writes (`put`, `delete`, refused ones included) asked of
+    /// this store and its clones so far. Tests only.
     #[cfg(feature = "test-util")]
     pub fn op_counts(&self) -> (u64, u64) {
         use std::sync::atomic::Ordering::SeqCst;
@@ -293,10 +386,11 @@ impl Store {
         self.ops
             .writes
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let res = self
-            .raft
-            .client_write(cmd)
+        // Dropping the call at the deadline drops only the wait for its answer: an entry already
+        // appended stays in the log and may still commit (see `StoreError::Unavailable`).
+        let res = tokio::time::timeout(self.write_timeout, self.raft.client_write(cmd))
             .await
+            .map_err(|_| StoreError::Unavailable)?
             .map_err(|e| match e.api_error() {
                 Some(ClientWriteError::ForwardToLeader(f)) => StoreError::NotLeader {
                     leader: f.leader_id,
@@ -313,6 +407,9 @@ impl Store {
     }
 
     /// Writes `value` under `key` if `precondition` holds. Returns the new revision.
+    ///
+    /// Answers within [`WRITE_TIMEOUT`]; [`StoreError::Unavailable`] then is an unknown outcome,
+    /// not a refusal.
     pub async fn put(
         &self,
         key: Key,
@@ -331,42 +428,104 @@ impl Store {
     }
 
     /// Deletes `key` if `precondition` holds. Deleting a missing key with
-    /// [`Precondition::None`] succeeds.
+    /// [`Precondition::None`] succeeds. Bounded as [`Store::put`] is.
     pub async fn delete(&self, key: Key, precondition: Precondition) -> Result<u64, StoreError> {
         self.write(Command::Delete { key, precondition }).await
     }
 
-    /// Waits until this node may serve a linearizable read (it is the leader and has applied
-    /// everything committed before the read began).
-    async fn linearize(&self) -> Result<(), StoreError> {
+    /// The leader's side of a read made anywhere: confirms that this replica leads (ReadIndex: a
+    /// quorum acknowledges it, after the call began) and returns what a replica must have applied
+    /// before it answers a read that began before this call. Within [`READ_TIMEOUT`].
+    ///
+    /// For the peer service, which hands it to a member that reads ([`Store::linearized`] there);
+    /// this replica's own linearizable reads use it too. Reads no key: not counted as a read by
+    /// [`Store::op_counts`]. Errors: [`StoreError::NotLeader`] at once on a replica that does not
+    /// lead (definite), [`StoreError::Unavailable`] when no quorum answers in time.
+    pub async fn read_index(&self) -> Result<ReadIndex, StoreError> {
+        self.read_index_by(tokio::time::Instant::now() + self.read_timeout)
+            .await
+    }
+
+    async fn read_index_by(&self, deadline: tokio::time::Instant) -> Result<ReadIndex, StoreError> {
+        self.check_open()?;
+        let linearizer = tokio::time::timeout_at(
+            deadline,
+            self.raft.get_read_linearizer(ReadPolicy::ReadIndex),
+        )
+        .await
+        .map_err(|_| StoreError::Unavailable)?
+        .map_err(|e| match e.api_error() {
+            Some(LinearizableReadError::ForwardToLeader(f)) => StoreError::NotLeader {
+                leader: f.leader_id,
+            },
+            // Not enough of the cluster answered within openraft's own wait (the leader
+            // lease): no answer, not a negative one.
+            Some(LinearizableReadError::QuorumNotEnough(_)) => StoreError::Unavailable,
+            _ => self.raft_err(e),
+        })?;
+        Ok(ReadIndex {
+            noop: *linearizer.noop_log_id(),
+            committed: linearizer.committed().copied(),
+        })
+    }
+
+    /// The member's side of a read: waits, until `deadline`, for this replica to apply
+    /// everything up to `index` (from the leader's [`Store::read_index`], asked after the read
+    /// began), then gives one read of this replica, which then holds every write acknowledged
+    /// before the read began (openraft's "follower read": its `Linearizer`, rebuilt here).
+    ///
+    /// On any replica that receives Raft's log: a follower, a learner, the leader itself. Never
+    /// blocks past `deadline`: [`StoreError::Unavailable`] then (a replica cut off from the
+    /// leader, or too far behind). An index that no leader could have given is refused
+    /// ([`StoreError::Raft`]).
+    pub async fn linearized(
+        &self,
+        index: &ReadIndex,
+        deadline: tokio::time::Instant,
+    ) -> Result<Linearized, StoreError> {
         self.check_open()?;
         #[cfg(feature = "test-util")]
         self.ops
             .reads
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        self.confirm_leader().await
+        self.await_applied(index, deadline).await?;
+        Ok(Linearized {
+            sm: self.serving_sm()?,
+        })
+    }
+
+    /// Waits until this replica has applied up to `index`, or `deadline`.
+    async fn await_applied(
+        &self,
+        index: &ReadIndex,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), StoreError> {
+        index.check()?;
+        let linearizer = Linearizer::<TypeConfig>::new(self.id, index.noop, index.committed, None);
+        let wait = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match linearizer.try_await_ready(&self.raft, Some(wait)).await {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(_)) => Err(StoreError::Unavailable),
+            Err(_) if self.stopping.load(Ordering::SeqCst) => Err(StoreError::Closed),
+            Err(fatal) => Err(StoreError::Raft(fatal.to_string())),
+        }
+    }
+
+    /// A linearizable read on this replica, which must be the leader, within [`READ_TIMEOUT`].
+    async fn linearize(&self) -> Result<Linearized, StoreError> {
+        let deadline = tokio::time::Instant::now() + self.read_timeout;
+        let index = self.read_index_by(deadline).await?;
+        self.linearized(&index, deadline).await
     }
 
     /// Confirms that this replica is the leader (ReadIndex: a quorum acknowledges it, the same
     /// check as a linearizable read) and waits until it has applied every entry committed before
-    /// the call, so that a watcher draining its queue afterwards holds them all. Reads no key:
-    /// not counted as a read by [`Store::op_counts`].
+    /// the call, so that a watcher draining its queue afterwards holds them all. Within
+    /// [`READ_TIMEOUT`]. Reads no key: not counted as a read by [`Store::op_counts`].
     pub async fn confirm_leader(&self) -> Result<(), StoreError> {
-        self.check_open()?;
-        let read = self
-            .raft
-            .ensure_linearizable(ReadPolicy::ReadIndex)
-            .await
-            .map_err(|e| match e.api_error() {
-                Some(openraft::error::LinearizableReadError::ForwardToLeader(f)) => {
-                    StoreError::NotLeader {
-                        leader: f.leader_id,
-                    }
-                }
-                _ => self.raft_err(e),
-            })?;
-        let _ = read;
-        Ok(())
+        let deadline = tokio::time::Instant::now() + self.read_timeout;
+        let index = self.read_index_by(deadline).await?;
+        self.await_applied(&index, deadline).await
     }
 
     /// [`Store::confirm_leader`] with a bound on each of its two steps, telling a definite answer
@@ -377,46 +536,24 @@ impl Store {
         quorum: Duration,
         apply: Duration,
     ) -> Result<(), Unconfirmed> {
-        if self.check_open().is_err() {
-            return Err(Unconfirmed::Closed);
-        }
-        let linearizer =
-            tokio::time::timeout(quorum, self.raft.get_read_linearizer(ReadPolicy::ReadIndex))
-                .await
-                .map_err(|_| Unconfirmed::QuorumLate)?
-                .map_err(|e| match e.api_error() {
-                    Some(openraft::error::LinearizableReadError::ForwardToLeader(f)) => {
-                        Unconfirmed::NotLeader {
-                            leader: f.leader_id,
-                        }
-                    }
-                    // Not enough of the cluster answered: no answer, not a negative one.
-                    Some(openraft::error::LinearizableReadError::QuorumNotEnough(_)) => {
-                        Unconfirmed::QuorumLate
-                    }
-                    _ => self.unconfirmed_stop(e),
-                })?;
-        match linearizer.try_await_ready(&self.raft, Some(apply)).await {
-            Ok(Ok(_)) => Ok(()),
-            Ok(Err(_)) => Err(Unconfirmed::ApplyLate),
-            Err(e) => Err(self.unconfirmed_stop(e)),
-        }
-    }
-
-    /// Raft stopped under [`Store::confirm_leader_within`]: [`Unconfirmed::Closed`] for our own
-    /// [`Store::shutdown`], [`Unconfirmed::Stopped`] otherwise (a fault).
-    fn unconfirmed_stop(&self, e: impl std::fmt::Display) -> Unconfirmed {
-        if self.stopping.load(Ordering::SeqCst) {
-            Unconfirmed::Closed
-        } else {
-            Unconfirmed::Stopped(e.to_string())
-        }
+        let unconfirmed = |e: StoreError, late: Unconfirmed| match e {
+            StoreError::NotLeader { leader } => Unconfirmed::NotLeader { leader },
+            StoreError::Unavailable => late,
+            StoreError::Closed => Unconfirmed::Closed,
+            e => Unconfirmed::Stopped(e.to_string()),
+        };
+        let index = self
+            .read_index_by(tokio::time::Instant::now() + quorum)
+            .await
+            .map_err(|e| unconfirmed(e, Unconfirmed::QuorumLate))?;
+        self.await_applied(&index, tokio::time::Instant::now() + apply)
+            .await
+            .map_err(|e| unconfirmed(e, Unconfirmed::ApplyLate))
     }
 
     /// Linearizable read of one key.
     pub async fn get(&self, key: &Key) -> Result<Option<Versioned>, StoreError> {
-        self.linearize().await?;
-        Ok(self.sm()?.get(key)?)
+        self.linearize().await?.get(key)
     }
 
     /// Linearizable list of up to `limit` (capped at [`MAX_LIST`]; 0 returns nothing) keys under
@@ -427,14 +564,12 @@ impl Store {
         start_after: Option<&Key>,
         limit: usize,
     ) -> Result<Vec<(Key, Versioned)>, StoreError> {
-        self.linearize().await?;
-        Ok(self.sm()?.list(prefix, start_after, limit.min(MAX_LIST))?)
+        self.linearize().await?.list(prefix, start_after, limit)
     }
 
     /// Every key, as of one moment.
     pub async fn export(&self) -> Result<Vec<(Key, Versioned)>, StoreError> {
-        self.linearize().await?;
-        Ok(self.sm()?.dump()?)
+        self.linearize().await?.export()
     }
 
     /// Linearizable read of every key under each of `prefixes` (in the order given, each in key
@@ -447,8 +582,34 @@ impl Store {
         &self,
         prefixes: &[Prefix],
     ) -> Result<(Rows, Option<u64>), StoreError> {
-        self.linearize().await?;
-        Ok(self.sm()?.list_applied(prefixes)?)
+        self.linearize().await?.read_prefixes(prefixes)
+    }
+
+    /// **Not linearizable.** Every key under each of `prefixes` as *this replica* has applied it,
+    /// from one view, with the index of the last entry applied in that view, without asking the
+    /// leader. What [`Store::read_prefixes`] reads, minus the guarantee.
+    ///
+    /// For the per-node index on a member that is not the leader (it carries the applied index as
+    /// the revision of what it serves, and its own staleness bound), and for API reads that the
+    /// client asked to be local (they return the revision): the uses the design allows. Never to
+    /// answer a call that needs the current state: use [`Store::read_prefixes`], or a read index
+    /// ([`Store::linearized`]). A test fails if it is called from a file not named in its list;
+    /// the change that adds a caller adds its file there by name.
+    ///
+    /// What it can return: the state after every entry this replica applied up to
+    /// [`LocalView::applied_index`], and after none later; behind the cluster by any amount,
+    /// never ahead of what it committed, and never a revision above that index. The applied index
+    /// only goes forward, a snapshot install included. Refused once Raft has stopped on this
+    /// replica by a fault ([`Store::fatal`]): its state would no longer move.
+    ///
+    /// It does a blocking read of the local database: call it from a blocking context, not on a
+    /// task that must not stall.
+    pub fn local_view(&self, prefixes: &[Prefix]) -> Result<LocalView, StoreError> {
+        let (rows, applied_index) = self.serving_sm()?.list_applied(prefixes)?;
+        Ok(LocalView {
+            rows,
+            applied_index,
+        })
     }
 
     /// Subscribes to changes under `prefix`, as they are applied on *this* replica. To watch
@@ -494,10 +655,12 @@ impl Store {
     /// absent record, and `applied_index() == None` (nothing applied yet), as a refusal, and must
     /// not read a present record as proof that its holder is still allowed.
     ///
+    /// Refused once Raft has stopped on this replica by a fault ([`Store::fatal`]).
+    ///
     /// It does a blocking point read of the local database: call it from a blocking context, not
     /// on a task that must not stall.
     pub fn local_get(&self, key: &Key) -> Result<LocalRead, StoreError> {
-        let (value, applied_index) = self.sm()?.get_applied(key)?;
+        let (value, applied_index) = self.serving_sm()?.get_applied(key)?;
         Ok(LocalRead {
             value,
             applied_index,
@@ -632,6 +795,115 @@ impl std::fmt::Debug for LocalRead {
     }
 }
 
+/// What a replica must have applied before it answers a read as of the moment the leader gave
+/// it ([`Store::read_index`]), which [`Store::linearized`] waits for on the replica that reads.
+///
+/// It is what openraft's `Linearizer` keeps of the leader's confirmation: the log id of the
+/// leader's first entry in its term (its no-op) and its commit log id when the read was
+/// confirmed. The replica that reads rebuilds the `Linearizer` from both and waits for the larger
+/// (openraft 0.10.1, `Linearizer::new` and `try_await_ready`). Encoded with serde for the peer
+/// service, which carries it from the leader to the member. It names log positions only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadIndex {
+    noop: LogIdOf<TypeConfig>,
+    committed: Option<LogIdOf<TypeConfig>>,
+}
+
+impl ReadIndex {
+    /// The log index the reading replica waits for: the larger of the two.
+    pub fn index(&self) -> u64 {
+        self.committed.map_or(self.noop, |c| c.max(self.noop)).index
+    }
+
+    /// Whether a leader could have given it: its commit log id can be of an earlier leader than
+    /// its no-op (nothing of its own term committed yet), never of a later one. openraft asserts
+    /// on the other form in debug builds; one that comes from elsewhere is refused instead.
+    fn check(&self) -> Result<(), StoreError> {
+        match self.committed {
+            Some(c) if c.committed_leader_id() > self.noop.committed_leader_id() => Err(
+                StoreError::Raft("read index refused: committed after another leader".into()),
+            ),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// One read of a replica that has applied a read index ([`Store::linearized`]): it holds every
+/// write acknowledged before the read began. Each read takes it by value: a later read needs a
+/// read index of its own (the replica may since have fallen behind writes acknowledged after
+/// this one).
+#[must_use]
+pub struct Linearized {
+    sm: sm::StateMachine,
+}
+
+impl std::fmt::Debug for Linearized {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Linearized").finish_non_exhaustive()
+    }
+}
+
+impl Linearized {
+    /// One key.
+    pub fn get(self, key: &Key) -> Result<Option<Versioned>, StoreError> {
+        Ok(self.sm.get(key)?)
+    }
+
+    /// Up to `limit` (capped at [`MAX_LIST`]; 0 returns nothing) keys under `prefix`, after
+    /// `start_after`.
+    pub fn list(
+        self,
+        prefix: &Prefix,
+        start_after: Option<&Key>,
+        limit: usize,
+    ) -> Result<Rows, StoreError> {
+        Ok(self.sm.list(prefix, start_after, limit.min(MAX_LIST))?)
+    }
+
+    /// Every key, from one view.
+    pub fn export(self) -> Result<Rows, StoreError> {
+        Ok(self.sm.dump()?)
+    }
+
+    /// Every key under each of `prefixes`, from one view, with the index applied in it (see
+    /// [`Store::read_prefixes`]).
+    pub fn read_prefixes(self, prefixes: &[Prefix]) -> Result<(Rows, Option<u64>), StoreError> {
+        Ok(self.sm.list_applied(prefixes)?)
+    }
+}
+
+/// What [`Store::local_view`] read: possibly stale, see there.
+#[derive(Clone, PartialEq, Eq)]
+pub struct LocalView {
+    rows: Rows,
+    applied_index: Option<u64>,
+}
+
+impl LocalView {
+    /// The rows, as of [`LocalView::applied_index`]: possibly stale.
+    pub fn into_stale_rows(self) -> Rows {
+        self.rows
+    }
+
+    /// Index of the last log entry this replica had applied in the view it read (`None` before
+    /// the first): the rows reflect every write up to it and none after, and no row's revision is
+    /// above it.
+    pub fn applied_index(&self) -> Option<u64> {
+        self.applied_index
+    }
+}
+
+/// Shows how many rows and the applied index, never a key or a value: stored values can be
+/// secret, and this may end up in a log.
+impl std::fmt::Debug for LocalView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalView")
+            .field("rows", &self.rows.len())
+            .field("applied_index", &self.applied_index)
+            .finish()
+    }
+}
+
 /// A stream of changes under a prefix.
 #[derive(Debug)]
 pub struct Watch {
@@ -712,6 +984,83 @@ mod tests {
         // The bound an append can reach, which the peer transport's message limit must take.
         let max_entry = MAX_VALUE_LEN + key::MAX_KEY_LEN;
         assert!(c.max_payload_entries as usize * max_entry <= 17 * 1024 * 1024);
+    }
+
+    /// The store's bounds and why they hold together (see their documentation): a read outlasts
+    /// the leader lease (after which openraft answers a leader without a quorum at once) and an
+    /// election with pre-vote, and a write waits at least as long as a read.
+    #[test]
+    fn store_bounds() {
+        assert_eq!(READ_TIMEOUT, Duration::from_secs(5));
+        assert_eq!(WRITE_TIMEOUT, Duration::from_secs(10));
+        let c = default_config();
+        let election_max = Duration::from_millis(c.election_timeout_max);
+        assert!(READ_TIMEOUT >= 2 * (election_max + election_max));
+        assert!(WRITE_TIMEOUT >= READ_TIMEOUT);
+    }
+
+    fn log_id(term: u64, index: u64) -> LogIdOf<TypeConfig> {
+        LogIdOf::<TypeConfig>::new(
+            openraft::impls::leader_id_adv::LeaderId { term, node_id: 1 },
+            index,
+        )
+    }
+
+    /// A read index waits for the larger of the leader's no-op and its commit: a commit of an
+    /// earlier term counts only up to the no-op (n), one of the no-op's term past it (n + 1).
+    #[test]
+    fn a_read_index_waits_for_the_noop_or_the_commit_after_it() {
+        let ri = |committed| ReadIndex {
+            noop: log_id(3, 10),
+            committed,
+        };
+        assert_eq!(ri(None).index(), 10);
+        assert_eq!(ri(Some(log_id(2, 9))).index(), 10);
+        assert_eq!(ri(Some(log_id(3, 10))).index(), 10);
+        assert_eq!(ri(Some(log_id(3, 11))).index(), 11);
+        for r in [ri(None), ri(Some(log_id(2, 9))), ri(Some(log_id(3, 11)))] {
+            r.check().unwrap();
+        }
+        // A commit of a later leader than the no-op: no leader gives that.
+        let e = ri(Some(log_id(4, 11))).check().unwrap_err();
+        assert!(matches!(e, StoreError::Raft(_)), "{e:?}");
+    }
+
+    /// The peer service carries a read index in MessagePack, as the rest of Raft's messages: it
+    /// comes back whole.
+    #[test]
+    fn a_read_index_survives_its_encoding() {
+        for committed in [None, Some(log_id(3, 12))] {
+            let ri = ReadIndex {
+                noop: log_id(3, 10),
+                committed,
+            };
+            let bytes = rmp_serde::to_vec_named(&ri).unwrap();
+            assert_eq!(rmp_serde::from_slice::<ReadIndex>(&bytes).unwrap(), ri);
+        }
+    }
+
+    #[test]
+    fn a_local_view_does_not_show_its_rows() {
+        let view = LocalView {
+            rows: vec![(
+                Key::new("compute", ["orgs", "acme"]).unwrap(),
+                Versioned {
+                    value: b"hunter2-secret".to_vec(),
+                    revision: 3,
+                },
+            )],
+            applied_index: Some(9),
+        };
+        let shown = format!("{view:#?}");
+        assert!(
+            !shown.contains("hunter2") && !shown.contains("acme"),
+            "{shown}"
+        );
+        assert_eq!(
+            format!("{view:?}"),
+            "LocalView { rows: 1, applied_index: Some(9) }"
+        );
     }
 
     #[test]
