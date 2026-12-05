@@ -56,7 +56,10 @@
 #              node's boot menu, reboots it, and scenario 3 RELABELS PARTITIONS OF THE RUNNING SYSTEM
 #              (the booted slot's three labels are set to _empty and put back); scenario 10 blocks the
 #              node's controller with a firewall rule. Run it only against a machine that may be
-#              damaged and reinstalled; a wrong NODE must not be able to start it.
+#              damaged and reinstalled. Checked before anything is changed on the node: this variable
+#              equals NODE_NAME, and the node at NODE says the same name in its own
+#              /var/lib/torngat/node.json (read over ssh). Nothing else is checked:
+#              that the machine is a test machine is still the operator's word.
 #
 # Needs on this machine: ssh, scp, jq, sha256sum, objcopy (binutils; scenario 1 falls back to the node's
 # own objcopy if this machine has none), fsck.vfat (dosfstools: the image has none, so the boot partition
@@ -1361,6 +1364,11 @@ controller with a firewall rule. It is for a test machine only.
 EOF
 [ "${I_KNOW_THIS_NODE_IS_A_TEST_MACHINE:-}" = "$NODE_NAME" ] ||
   fail "set I_KNOW_THIS_NODE_IS_A_TEST_MACHINE=$NODE_NAME to say that $NODE is a machine that may be damaged"
+# Before anything is changed on the node: it must call itself NODE_NAME (read from its own
+# /var/lib/torngat/node.json over ssh), so that a NODE address that belongs to another machine is refused.
+node_says=$(guest "cat /var/lib/torngat/node.json" | jq -r '.name // empty') || fail "cannot read the node's name from /var/lib/torngat/node.json on $NODE: refusing to touch it"
+[ "$node_says" = "$NODE_NAME" ] ||
+  fail "the machine at $NODE calls itself '$node_says' in /var/lib/torngat/node.json, not NODE_NAME '$NODE_NAME': refusing to touch it"
 valid_version() { [[ $1 =~ ^[0-9]{4}\.[1-9][0-9]{0,2}\.(0|[1-9][0-9]{0,3})$ ]]; }
 [ -n "$R" ] && [ -n "$V" ] && [ -n "$W" ] && [ -z "$extra" ] || fail "VERSIONS must be exactly three versions: R V W"
 for v in "$R" "$V" "$W"; do
