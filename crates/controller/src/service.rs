@@ -993,7 +993,9 @@ pub(crate) async fn heartbeat_check(
     if let Some(checked) = index.heartbeat(me, der).await {
         return checked;
     }
-    // Bounded: a leader cut off from its quorum never answers a linearizable read.
+    // Bounded: the store answers a read within its own bound (`READ_TIMEOUT`, 5 s; a leader cut
+    // off from its quorum answers `Unavailable` after openraft's lease), and the heartbeat keeps
+    // its own limit over both reads together.
     let read = async {
         identity::check_enrolled(store, me, der).await?;
         let key = keys::node(me).map_err(internal)?;

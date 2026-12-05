@@ -49,8 +49,8 @@ impl ApiError {
 impl From<StoreError> for ApiError {
     fn from(e: StoreError) -> Self {
         match e {
-            // `Unavailable` from a write is an unknown outcome: the client re-reads (etags) or
-            // retries with its `request_id`, as after any 503.
+            // `Unavailable` from a write is an unknown outcome: the client reads the object first
+            // (its etag; a create that was made answers `ALREADY_EXISTS` when repeated).
             StoreError::NotLeader { .. } | StoreError::Closed | StoreError::Unavailable => {
                 ApiError::Unavailable
             }
@@ -105,8 +105,8 @@ mod tests {
     use super::*;
 
     /// A store that cannot answer in time, has no leader here or is stopping is "try again"
-    /// (503), never an internal error: for a write that timed out the client re-reads or
-    /// retries with its request id.
+    /// (503), never an internal error: for a write that timed out the client reads the object
+    /// first.
     #[test]
     fn a_store_that_cannot_answer_now_is_unavailable() {
         for e in [
