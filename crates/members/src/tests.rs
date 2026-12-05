@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::SocketAddr;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -545,7 +546,7 @@ async fn write_backup(s: &Store, values: &BTreeMap<String, Vec<u8>>) {
 /// voter, its address kept; every other record (a removed one byte for byte, a non-voting member)
 /// and the counter are as the backup has them, so no id is given again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_restore_gives_member_1_the_new_key_and_keeps_everything_else() {
+async fn a_restore_gives_member_1_the_new_key_and_ends_the_other_members() {
     let dir = TempDir::new().unwrap();
     let old = one(dir.path()).await;
     let gone = create(&old, &new("n2"), at(1)).await.unwrap();
@@ -556,6 +557,16 @@ async fn a_restore_gives_member_1_the_new_key_and_keeps_everything_else() {
         set_state(&old, gone, &[from], to, at(2)).await.unwrap();
     }
     let standby = create(&old, &new("n3"), at(3)).await.unwrap();
+    let leaving = create(&old, &new("n5"), at(4)).await.unwrap();
+    set_state(
+        &old,
+        leaving,
+        &[MemberState::Adding],
+        MemberState::Removing,
+        at(5),
+    )
+    .await
+    .unwrap();
     let backup = raft_values(&old).await;
     old.shutdown().await.unwrap();
 
@@ -563,7 +574,9 @@ async fn a_restore_gives_member_1_the_new_key_and_keeps_everything_else() {
     let s = empty(dir.path()).await;
     write_backup(&s, &backup).await;
     let key = "ef".repeat(32);
-    restore_first(&s, &name("c1"), &key, at(10)).await.unwrap();
+    let address = restore_first(&s, &name("c1"), &key, None, at(10))
+        .await
+        .unwrap();
     let after = raft_values(&s).await;
     let m = read(&s).await.unwrap();
     let (id, _, first) = m.current(&name("c1")).unwrap().unwrap();
@@ -573,16 +586,101 @@ async fn a_restore_gives_member_1_the_new_key_and_keeps_everything_else() {
         (MemberKind::Controller, MemberState::Voter, &key, at(10))
     );
     assert_eq!(first.address, new("c1").address, "its address is kept");
+    assert_eq!(address, first.address);
+    // The tombstone, a member already removing and the counter are as in the backup.
     for k in [
         record_key(gone).unwrap(),
-        record_key(standby).unwrap(),
+        record_key(leaving).unwrap(),
         next_id_key().unwrap(),
     ] {
         assert_eq!(after[k.as_str()], backup[k.as_str()], "{k}");
     }
+    // The old cluster's non-voting member is on its way out.
+    let (sid, _, r) = m.current(&name("n3")).unwrap().unwrap();
+    assert_eq!((sid, r.state), (standby, MemberState::Removing));
     assert_eq!(after.len(), backup.len());
     // The next member takes the id after the backup's, never one given before.
-    assert_eq!(create(&s, &new("n4"), at(11)).await.unwrap(), standby + 1);
+    assert_eq!(create(&s, &new("n4"), at(11)).await.unwrap(), leaving + 1);
+    s.shutdown().await.unwrap();
+}
+
+/// `restore --peer-address`: the restored member 1 takes the address given (a machine with
+/// another address), and so does a member 1 made for a backup without records.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restore_takes_the_peer_address_given() {
+    let given: SocketAddr = "192.0.2.20:7446".parse().unwrap();
+    let dir = TempDir::new().unwrap();
+    let old = one(dir.path()).await;
+    let backup = raft_values(&old).await;
+    old.shutdown().await.unwrap();
+    let dir = TempDir::new().unwrap();
+    let s = empty(dir.path()).await;
+    write_backup(&s, &backup).await;
+    let got = restore_first(&s, &name("c1"), &"ef".repeat(32), Some(given), at(10))
+        .await
+        .unwrap();
+    assert_eq!(got, Some(given));
+    let m = read(&s).await.unwrap();
+    assert_eq!(
+        m.current(&name("c1")).unwrap().unwrap().2.address,
+        Some(given)
+    );
+    s.shutdown().await.unwrap();
+
+    let dir = TempDir::new().unwrap();
+    let s = empty(dir.path()).await;
+    restore_first(&s, &name("c1"), &"ef".repeat(32), Some(given), at(1))
+        .await
+        .unwrap();
+    let m = read(&s).await.unwrap();
+    assert_eq!(
+        m.current(&name("c1")).unwrap().unwrap().2.address,
+        Some(given)
+    );
+    s.shutdown().await.unwrap();
+}
+
+/// A member's address is set while it is `adding`, and once on a controller that has none; in
+/// any other state, or a second time on that controller, it is refused and the record is as it
+/// was; an address other members cannot reach is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_address_changes_only_while_adding_or_once_on_a_controller_without_one() {
+    let a: SocketAddr = "192.0.2.5:7445".parse().unwrap();
+    let b: SocketAddr = "192.0.2.6:7445".parse().unwrap();
+    let dir = TempDir::new().unwrap();
+    let s = empty(dir.path()).await;
+    let mut first = new("c1");
+    first.address = None;
+    init_first(&s, first, at(0)).await.unwrap();
+    // Member 1 without an address: set once, then fixed.
+    assert_eq!(set_address(&s, FIRST_ID, a).await.unwrap().address, Some(a));
+    assert!(matches!(
+        set_address(&s, FIRST_ID, b).await,
+        Err(MemberError::AddressFixed {
+            state: MemberState::Voter,
+            ..
+        })
+    ));
+    // A member adding: corrected, again and again; once removing, fixed.
+    let id = create(&s, &new("n2"), at(1)).await.unwrap();
+    assert_eq!(set_address(&s, id, a).await.unwrap().address, Some(a));
+    assert_eq!(set_address(&s, id, b).await.unwrap().address, Some(b));
+    assert!(matches!(
+        set_address(&s, id, "127.0.0.1:7445".parse().unwrap()).await,
+        Err(MemberError::BadAddress)
+    ));
+    set_state(&s, id, &[MemberState::Adding], MemberState::Removing, at(2))
+        .await
+        .unwrap();
+    let before = s.get(&record_key(id).unwrap()).await.unwrap();
+    assert!(matches!(
+        set_address(&s, id, a).await,
+        Err(MemberError::AddressFixed {
+            state: MemberState::Removing,
+            ..
+        })
+    ));
+    assert_eq!(s.get(&record_key(id).unwrap()).await.unwrap(), before);
     s.shutdown().await.unwrap();
 }
 
@@ -592,7 +690,7 @@ async fn a_restore_gives_member_1_the_new_key_and_keeps_everything_else() {
 async fn a_restore_of_a_backup_without_records_makes_member_1() {
     let dir = TempDir::new().unwrap();
     let s = empty(dir.path()).await;
-    restore_first(&s, &name("c1"), &"ef".repeat(32), at(1))
+    restore_first(&s, &name("c1"), &"ef".repeat(32), None, at(1))
         .await
         .unwrap();
     let m = read(&s).await.unwrap();
@@ -604,17 +702,22 @@ async fn a_restore_of_a_backup_without_records_makes_member_1() {
 }
 
 /// Members a restore of one controller cannot take are refused, with nothing written: member 1
-/// of another node, member 1 removed, another controller, records without a counter, a record
-/// that cannot be read.
+/// of another node, member 1 removed, removing or adding (only a voter), another controller, two
+/// current records of one node, records without a counter, a record that cannot be read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restore_refuses_members_it_cannot_take() {
     let refused = async |backup: BTreeMap<String, Vec<u8>>, why: &str| {
         let dir = TempDir::new().unwrap();
         let s = empty(dir.path()).await;
         write_backup(&s, &backup).await;
-        let r = restore_first(&s, &name("c1"), &"ef".repeat(32), at(9)).await;
+        let r = restore_first(&s, &name("c1"), &"ef".repeat(32), None, at(9)).await;
         assert!(
-            matches!(r, Err(MemberError::Restore(_) | MemberError::Format { .. })),
+            matches!(
+                r,
+                Err(MemberError::Restore(_)
+                    | MemberError::Format { .. }
+                    | MemberError::Duplicate(_))
+            ),
             "{why}: {r:?}"
         );
         assert!(
@@ -687,4 +790,23 @@ async fn a_restore_refuses_members_it_cannot_take() {
     let mut unreadable = backup(&[(1, record("c1", Controller, Voter))], Some(3));
     unreadable.insert(record_key(2).unwrap().as_str().to_owned(), b"{}".to_vec());
     refused(unreadable, "a record that cannot be read").await;
+    for state in [Removing, Adding] {
+        refused(
+            backup(&[(1, record("c1", Controller, state))], Some(2)),
+            "member 1 not a voter",
+        )
+        .await;
+    }
+    refused(
+        backup(
+            &[
+                (1, record("c1", Controller, Voter)),
+                (2, record("n2", NonVoting, Adding)),
+                (3, record("n2", NonVoting, Learner)),
+            ],
+            Some(4),
+        ),
+        "two current records of one node",
+    )
+    .await;
 }

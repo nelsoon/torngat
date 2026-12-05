@@ -29,7 +29,7 @@
    ```
 
    Store the recovery code that it shows: it opens [backups](backup.md). `--peer-address` is where other controllers
-   will reach this one; without it, no other controller can ever be added to this cluster (see
+   will reach this one. It can be left out and set once later, before adding standby controllers (see
    [Nodes](nodes.md)).
 
    On the others, see [nodes](nodes.md). `torngatd` starts by itself at every boot from then on.

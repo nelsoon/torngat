@@ -10,8 +10,14 @@ instances at once. `--roles controller` (or any comma-separated list of the [rol
 otherwise.
 
 `torngatd init --peer-address <ip>[:<port>]` (port 7445 by default) records where the cluster's other controllers
-will reach this one. It cannot be added later: without it, no [standby controller](#standby-controllers) or other
-controller can be added to the cluster (`init` says so when it ends).
+will reach this one. Without it, no [standby controller](#standby-controllers) or other controller can be added until
+you set it once, later (`init` says so when it ends):
+
+```sh
+torngat node set-roles n1 controller,compute --peer-address 10.0.0.1   # the first node's roles, kept
+```
+
+Once set, it cannot change.
 
 ## Names
 
@@ -106,8 +112,8 @@ instances again after the command.
 
 The controllers keep the cluster's state in a store that their members copy. `torngatd init` makes the first node
 its first member: a controller, member 1, at the address given with `--peer-address`. `torngat node get <first
-node>` shows it in `status.member`; without an `address` there, no other member can be added (make the cluster again
-with `--peer-address`). The role `standby-controller` makes another node a member that never votes nor leads:
+node>` shows it in `status.member`; without an `address` there, no other member can be added until you set it, once
+(see above). The role `standby-controller` makes another node a member that never votes nor leads:
 
 ```sh
 torngat node set-roles n2 compute,standby-controller                       # address: see below
@@ -131,21 +137,31 @@ node's membership in `status.member`:
 | `since` | when it entered its state |
 
 The address is the one given with `--peer-address` (`spec.peer_address` in the API), or else the address the node's
-connection to the controller comes from (`status.control_address`, as the controller sees it), at port 7445. Give it
-when the node reaches the controller through address translation, or from another network than the one the members
-use. Without `--peer-address`, `set-roles` prints the address that was taken. It cannot be changed while the node is a
-member.
+connection to the controller comes from, as the controller sees that connection (`status.control_address`), at port
+7445: never what the node reports about itself. **Behind address translation or a proxy between the node and the
+controller, that is the translator's or the proxy's address, not the node's: give the address explicitly.** Give it too
+when the members use a network of their own. Without `--peer-address`, `set-roles` prints the address that was
+recorded.
+
+While the membership is `adding`, its address can be corrected with the same command:
+
+```sh
+torngat node set-roles n2 compute,standby-controller --peer-address 10.0.1.2
+```
+
+Once it has moved on (any other state), its address cannot change: the call is refused and says so.
 
 Giving the role is refused, and nothing changes, for a node that:
 
 - is not `active`, or not enrolled;
 - holds its key in a file while the cluster requires TPMs ([TPM policy](#add-a-node));
 - has no address to use: none given, and its connection's address is unknown or one that other machines cannot reach
-  (loopback);
+  (loopback, link-local);
 - also has the role `controller`, or is member 1;
 - is still being removed (`state` `removing`): give the role again once it is removed;
 - is in a cluster made by a version without memberships (no member can be added there);
-- is in a cluster whose first member has no peer address (`torngatd init` without `--peer-address`).
+- is in a cluster whose first member has no peer address (`torngatd init` without `--peer-address`): set it first
+  (see above).
 
 A node that is a member (whatever its state but `removed`) cannot be [removed](#remove-a-node): take its role away
 first. A member that is taken away stays `removing` until a later version removes it.

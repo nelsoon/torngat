@@ -117,7 +117,8 @@ enum Cmd {
         roles: Vec<NodeRole>,
         /// Where the cluster's other controllers will reach this one (`ip` or `ip:port`, port
         /// 7445 by default): recorded with this node's membership of the store. Without it, no
-        /// other controller or standby controller can be added to the cluster.
+        /// other controller or standby controller can be added until it is set, once, through
+        /// the API (`torngat node set-roles <node> <roles> --peer-address`).
         #[arg(long, value_parser = torngat_api::node::parse_peer_address)]
         peer_address: Option<SocketAddr>,
     },
@@ -177,6 +178,11 @@ enum Cmd {
         /// stolen disk gives everything on it away (see `torngat-seal-root`).
         #[arg(long)]
         allow_unsealed_root: bool,
+        /// Where the cluster's other controllers will reach this one (`ip` or `ip:port`, port
+        /// 7445 by default), when it is not the address the backup holds (a machine with another
+        /// address). Without it, the backup's is kept.
+        #[arg(long, value_parser = torngat_api::node::parse_peer_address)]
+        peer_address: Option<SocketAddr>,
     },
     /// Answer instances' DHCP on the datapath's DHCP port (run by the agent, sandboxed).
     DhcpServer {
@@ -655,7 +661,8 @@ async fn init(
         Some(a) => println!("  Peer address: {a} (member 1 of the store)"),
         None => println!(
             "  Peer address: none (member 1 of the store): no other controller or standby \
-             controller can be added; give --peer-address to init to allow it"
+             controller can be added until it is set, once: torngat node set-roles {name} <its \
+             roles> --peer-address <ip>"
         ),
     }
     println!(
@@ -1385,9 +1392,10 @@ async fn main_async() -> Res<()> {
             backup,
             tpm_device,
             allow_unsealed_root,
+            peer_address,
         } => {
             check_root_sealed(allow_unsealed_root)?;
-            backup::restore(data, backup, tpm_device).await
+            backup::restore(data, backup, tpm_device, peer_address).await
         }
         Cmd::HostImage { cmd } => host_update(cmd).await,
         Cmd::DhcpServer { tap, leases } => Ok(torngat_agent::dhcp::serve(&tap, &leases).await?),

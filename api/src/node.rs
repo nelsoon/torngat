@@ -135,10 +135,16 @@ impl NodeSpec {
 }
 
 /// Whether `a` can be a member's peer listener as other members reach it: a unicast address that
-/// is not loopback nor unspecified, and a port.
+/// is not loopback, unspecified, the IPv4 broadcast address nor link-local (169.254.0.0/16,
+/// fe80::/10: valid on one link only, and without its zone), and a port.
 pub fn peer_address(a: std::net::SocketAddr) -> bool {
+    use std::net::IpAddr;
     let ip = a.ip().to_canonical();
-    a.port() != 0 && !ip.is_unspecified() && !ip.is_loopback() && !ip.is_multicast()
+    let special = match ip {
+        IpAddr::V4(v4) => v4.is_broadcast() || v4.is_link_local(),
+        IpAddr::V6(v6) => v6.is_unicast_link_local(),
+    };
+    a.port() != 0 && !ip.is_unspecified() && !ip.is_loopback() && !ip.is_multicast() && !special
 }
 
 /// A member's peer address as an operator writes it: `ip:port`, or `ip` at [`PEER_PORT`]; one
@@ -1033,7 +1039,17 @@ mod tests {
             peer_address: Some(a.parse().unwrap_or_else(|e| unreachable!("{a}: {e}"))),
             ..Default::default()
         };
-        for good in ["10.0.0.2:7445", "[2001:db8::2]:7445", "192.0.2.1:1"] {
+        for good in [
+            "10.0.0.2:7445",
+            "[2001:db8::2]:7445",
+            "192.0.2.1:1",
+            // Just outside the link-local ranges and the broadcast address.
+            "169.253.255.255:7445",
+            "169.255.0.0:7445",
+            "255.255.255.254:7445",
+            "[fe7f:ffff::1]:7445",
+            "[fec0::1]:7445",
+        ] {
             assert_eq!(spec(good).validate(), Ok(()), "{good}");
         }
         for bad in [
@@ -1044,6 +1060,13 @@ mod tests {
             "[::]:7445",
             "224.0.0.1:7445",
             "10.0.0.2:0",
+            "255.255.255.255:7445",
+            "[::ffff:255.255.255.255]:7445",
+            "169.254.0.0:7445",
+            "169.254.255.255:7445",
+            "[::ffff:169.254.1.1]:7445",
+            "[fe80::1]:7445",
+            "[febf:ffff::1]:7445",
         ] {
             assert_eq!(
                 spec(bad).validate(),

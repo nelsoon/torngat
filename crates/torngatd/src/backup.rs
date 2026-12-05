@@ -134,7 +134,12 @@ fn restored(key: &Key, me: &Key) -> Result<bool, torngat_store::KeyError> {
 }
 
 /// Sets this machine up as the controller that the backup was made on.
-pub async fn restore(data: PathBuf, file: PathBuf, tpm_device: String) -> Res<()> {
+pub async fn restore(
+    data: PathBuf,
+    file: PathBuf,
+    tpm_device: String,
+    peer_address: Option<std::net::SocketAddr>,
+) -> Res<()> {
     fresh_controller(&data)?;
     eprint!("Recovery code: ");
     let b = open(&file, &RecoveryCode::parse(&read_line()?)?)?;
@@ -198,18 +203,19 @@ pub async fn restore(data: PathBuf, file: PathBuf, tpm_device: String) -> Res<()
         // This machine's own key replaces the old controller's.
         torngat_controller::identity::enroll(&store, &b.name, &identity).await?;
         // Its membership of the store: member 1, now for that key.
-        torngat_members::restore_first(
+        let address = torngat_members::restore_first(
             &store,
             &b.name,
             &identity.spki_sha256,
+            peer_address,
             time::OffsetDateTime::now_utc(),
         )
         .await?;
-        Res::Ok(())
+        Res::Ok(address)
     }
     .await;
     store.shutdown().await?;
-    filled?;
+    let address = filled?;
 
     let cfg = NodeConfig {
         role: Role::Controller,
@@ -223,6 +229,17 @@ pub async fn restore(data: PathBuf, file: PathBuf, tpm_device: String) -> Res<()
         b.name,
         data.join("admin-token").display()
     );
+    match address {
+        Some(a) => println!(
+            "Member 1 of the store (this controller) has the peer address {a} (the backup's, \
+             unless --peer-address gave another)."
+        ),
+        None => println!(
+            "Member 1 of the store (this controller) has no peer address: set it once with \
+             `torngat node set-roles {} <its roles> --peer-address <ip>` before adding controllers.",
+            b.name
+        ),
+    }
     println!("The other nodes connect again if this machine has the old controller's address.");
     Ok(())
 }

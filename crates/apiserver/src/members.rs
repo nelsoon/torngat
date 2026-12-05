@@ -33,9 +33,11 @@ const ROUNDS: usize = 4;
 fn member_err(e: MemberError) -> ApiError {
     match e {
         MemberError::Store(e) => e.into(),
-        e @ (MemberError::NoCounter | MemberError::Contended) => {
+        e
+        @ (MemberError::NoCounter | MemberError::Contended | MemberError::AddressFixed { .. }) => {
             ApiError::FailedPrecondition(e.to_string())
         }
+        e @ MemberError::BadAddress => ApiError::InvalidArgument(e.to_string()),
         e => ApiError::Internal(e.to_string()),
     }
 }
@@ -107,17 +109,31 @@ async fn identity(st: &AppState, node: &Name) -> Result<Option<NodeIdentity>, Ap
 /// The checks of an update of `old`'s spec to `new` that concern its member record, made before
 /// the node's record is written.
 pub(crate) async fn check_roles(st: &AppState, old: &Node, new: &NodeSpec) -> Result<(), ApiError> {
-    let Some(kind) = wanted(&new.roles) else {
-        return Ok(());
-    };
     let node = &old.metadata.name;
-    if new.roles.contains(&Role::Controller) {
+    let wants = wanted(&new.roles);
+    if wants.is_some() && new.roles.contains(&Role::Controller) {
         return Err(ApiError::InvalidArgument(
             "a node is either a controller or a standby controller, not both".into(),
         ));
     }
+    // Nothing here concerns a member: no record read.
+    if wants.is_none() && new.peer_address.is_none() {
+        return Ok(());
+    }
     let members = read(st).await?;
-    if let Some((id, _, r)) = members.current(node).map_err(member_err)? {
+    let current = members.current(node).map_err(member_err)?;
+    // A peer address given for a member is a correction of its record: only while it may take
+    // one (`adding`, or once on a controller that has none).
+    if let (Some((id, _, r)), Some(a)) = (current, new.peer_address)
+        && Some(a) != r.address
+        && !r.address_may_change()
+    {
+        return Err(member_err(MemberError::AddressFixed { id, state: r.state }));
+    }
+    let Some(kind) = wants else {
+        return Ok(());
+    };
+    if let Some((id, _, r)) = current {
         if r.kind != kind {
             return Err(ApiError::FailedPrecondition(format!(
                 "node {node} is already member {id} of the store as a controller"
@@ -128,11 +144,6 @@ pub(crate) async fn check_roles(st: &AppState, old: &Node, new: &NodeSpec) -> Re
             return Err(ApiError::FailedPrecondition(format!(
                 "node {node} is still being removed from the store (member {id}): give the role \
                  again once it is removed"
-            )));
-        }
-        if new.peer_address.is_some_and(|a| Some(a) != r.address) {
-            return Err(ApiError::FailedPrecondition(format!(
-                "the peer address of member {id} cannot change"
             )));
         }
         return Ok(());
@@ -158,8 +169,9 @@ async fn joins(st: &AppState, node: &Node, members: &Members) -> Result<NewMembe
         .find(|(_, r)| r.is_current() && r.kind == MemberKind::Controller && r.address.is_none())
     {
         return Err(ApiError::FailedPrecondition(format!(
-            "member {id} of the store, a controller, has no peer address (given with `torngatd \
-             init --peer-address`): no other member can be added"
+            "member {id} of the store, a controller, has no peer address: no other member can be \
+             added until it has one (set it once on its node: `torngat node set-roles <node> \
+             <its roles> --peer-address <ip>`)"
         )));
     }
     if node.status.phase != NodePhase::Active {
@@ -196,23 +208,45 @@ async fn joins(st: &AppState, node: &Node, members: &Members) -> Result<NewMembe
 }
 
 /// Makes `node`'s member record follow its roles as they are now: a record made for a role that
-/// makes one, a non-voting record marked `removing` once no role wants it. Reads again after each
+/// makes one, its peer address set to the one asked for while the record may take it, a
+/// non-voting record marked `removing` once no role wants it, or once the node is gone or being
+/// removed (a record made while a removal of the node ran its checks). Reads again after each
 /// change, so that an update that changed the roles in between is followed too. The records as
 /// last read, once they agree with the roles.
 pub(crate) async fn follow_roles(st: &AppState, node: &Name) -> Result<Members, ApiError> {
     for _ in 0..ROUNDS {
-        let Some(v) = st.store.get(&node_key(node)?).await? else {
-            return Ok(Members::default());
+        let n: Option<Node> = match st.store.get(&node_key(node)?).await? {
+            Some(v) => Some(serde_json::from_slice(&v.value)?),
+            None => None,
         };
-        let n: Node = serde_json::from_slice(&v.value)?;
+        // A node that is gone or being removed wants no membership.
+        let live = n
+            .as_ref()
+            .filter(|n| n.status.phase != NodePhase::Decommissioned);
+        let wants = live.and_then(|n| wanted(&n.spec.roles));
         let members = read(st).await?;
+        let current = members.current(node).map_err(member_err)?;
         let now = OffsetDateTime::now_utc();
-        match (
-            wanted(&n.spec.roles),
-            members.current(node).map_err(member_err)?,
-        ) {
+        if let (Some(n), Some((id, _, r))) = (live, current)
+            && let Some(a) = n.spec.peer_address
+            && r.address != Some(a)
+            && r.address_may_change()
+            && (wants == Some(r.kind) || r.kind == MemberKind::Controller)
+        {
+            match torngat_members::set_address(&st.store, id, a).await {
+                Ok(_) => tracing::info!(%node, member = id, address = %a, "member address set"),
+                // Moved on meanwhile: read again.
+                Err(MemberError::AddressFixed { .. } | MemberError::Removed(_)) => {}
+                Err(e) => return Err(member_err(e)),
+            }
+            continue;
+        }
+        match (wants, current) {
             (Some(_), None) => {
-                let new = joins(st, &n, &members)
+                let Some(n) = live else {
+                    return Ok(members);
+                };
+                let new = joins(st, n, &members)
                     .await
                     .map_err(|e| stored_without_member(node, e))?;
                 match torngat_members::create(&st.store, &new, now).await {
@@ -260,4 +294,69 @@ pub(crate) async fn follow_roles(st: &AppState, node: &Name) -> Result<Members, 
     Err(ApiError::Aborted(format!(
         "the member record of node {node} kept changing: send the update again"
     )))
+}
+
+#[cfg(all(test, feature = "test-util"))]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    /// A role update racing with the node's removal: the removal ran its checks while there was
+    /// no record, then the update made one. The record is ended (`removing`) by the next round,
+    /// for a node that is gone and for one being removed (decommissioned): never left current for
+    /// a node and an identity that no longer exist.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_record_made_while_its_node_was_removed_is_ended() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = crate::testing::open_store(dir.path()).await;
+        let st = crate::testing::state(&store, dir.path());
+        let now = OffsetDateTime::now_utc();
+        torngat_members::init_first(
+            &store,
+            NewMember {
+                node: Name::new("c0").unwrap(),
+                kind: MemberKind::Controller,
+                address: Some("10.0.0.1:7445".parse().unwrap()),
+                spki_sha256: "00".repeat(32),
+            },
+            now,
+        )
+        .await
+        .unwrap();
+        let made = |node: &str| NewMember {
+            node: Name::new(node).unwrap(),
+            kind: MemberKind::NonVoting,
+            address: Some("10.0.0.5:7445".parse().unwrap()),
+            spki_sha256: "cd".repeat(32),
+        };
+        // Gone: no node record (and no identity) left, the record made afterwards.
+        let gone = Name::new("n1").unwrap();
+        torngat_members::create(&store, &made("n1"), now)
+            .await
+            .unwrap();
+        // Being removed: decommissioned, still holding the role.
+        let leaving = Name::new("n2").unwrap();
+        let node = serde_json::json!({
+            "metadata": {"name": "n2", "scope": {"kind": "platform"}},
+            "spec": {"roles": ["standby-controller"]},
+            "status": {"phase": "decommissioned"},
+        });
+        store
+            .put(
+                node_key(&leaving).unwrap(),
+                serde_json::to_vec(&node).unwrap(),
+                torngat_store::Precondition::Absent,
+            )
+            .await
+            .unwrap();
+        torngat_members::create(&store, &made("n2"), now)
+            .await
+            .unwrap();
+        for n in [&gone, &leaving] {
+            let members = follow_roles(&st, n).await.unwrap();
+            let (_, _, r) = members.current(n).unwrap().unwrap();
+            assert_eq!(r.state, MemberState::Removing, "{n}");
+        }
+        store.shutdown().await.unwrap();
+    }
 }

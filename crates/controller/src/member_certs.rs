@@ -34,6 +34,15 @@ pub async fn issue(
             "this node is not a member of the store"
         }));
     };
+    // A non-voting member being removed renews nothing: the certificate it holds covers its
+    // removal. A controller being removed still takes part in it.
+    if record.kind == torngat_api::node::MemberKind::NonVoting
+        && record.state == torngat_api::node::MemberState::Removing
+    {
+        return Err(Status::permission_denied(
+            "this node's membership of the store is being removed",
+        ));
+    }
     let spki_der = torngat_pki::spki_der(cert_der).map_err(internal)?;
     if !torngat_pki::digest_eq(&record.spki_sha256, &torngat_pki::hex_sha256(&spki_der)) {
         return Err(Status::permission_denied(

@@ -2558,17 +2558,6 @@ async fn the_standby_controller_role_makes_and_ends_a_member_record() {
     let (s, v) = set_spec(&e, "n1", standby.clone()).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(record_of(&e.store, "n1").await.unwrap().0, 3);
-    // Its address does not change.
-    refused(
-        set_spec(
-            &e,
-            "n1",
-            json!({"roles": ["standby-controller"], "peer_address": "10.0.0.9:7445"}),
-        )
-        .await,
-        "FAILED_PRECONDITION",
-        "cannot change",
-    );
     // A node with a member record is not removed.
     let (s, v) = call(&e.app, "DELETE", "/v1/platform/nodes/n1", None, true).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
@@ -2600,6 +2589,17 @@ async fn the_standby_controller_role_makes_and_ends_a_member_record() {
         set_spec(&e, "n1", standby.clone()).await,
         "FAILED_PRECONDITION",
         "being removed",
+    );
+    // Its address no longer changes: it is not adding.
+    refused(
+        set_spec(
+            &e,
+            "n1",
+            json!({"roles": ["compute"], "peer_address": "10.0.0.9:7445"}),
+        )
+        .await,
+        "FAILED_PRECONDITION",
+        "cannot change",
     );
     // Removed (as the reconciler will do): given back, a new record with a new id, at the
     // address given; the removed one is kept as it was.
@@ -2780,7 +2780,9 @@ async fn an_unreadable_member_record_is_shown_not_hidden() {
 
 /// A cluster whose first member was made without a peer address (`torngatd init` without
 /// `--peer-address`) gets no other member: the role is refused, nothing is written, and the
-/// first member's status shows no address.
+/// first member's status shows no address. Its address is then set once, on its node (`PATCH`
+/// with `peer_address`, which `set-roles --peer-address` sends); a second, other address is
+/// refused, the same one is no change; and a standby can then be added.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn no_member_is_added_while_the_first_has_no_peer_address() {
     let e = env().await;
@@ -2799,5 +2801,90 @@ async fn no_member_is_added_while_the_first_has_no_peer_address() {
     let (_, v) = call(&e.app, "GET", "/v1/platform/nodes/c0", None, true).await;
     assert_eq!(v["status"]["member"]["id"], 1, "{v}");
     assert!(v["status"]["member"].get("address").is_none(), "{v}");
+
+    // Set once.
+    let with = |a: &str| json!({"roles": ["compute"], "peer_address": a});
+    let (s, v) = set_spec(&e, "c0", with("10.0.0.1")).await;
+    assert_eq!(
+        s,
+        StatusCode::BAD_REQUEST,
+        "an ip:port is needed in the API: {v}"
+    );
+    let (s, v) = set_spec(&e, "c0", with("10.0.0.1:7445")).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["status"]["member"]["address"], "10.0.0.1:7445", "{v}");
+    let (id, r) = record_of(&e.store, "c0").await.unwrap();
+    assert_eq!((id, r.address), (1, Some("10.0.0.1:7445".parse().unwrap())));
+    // Then fixed: another address refused, the record as it was; the same one changes nothing.
+    refused(
+        set_spec(&e, "c0", with("10.0.0.2:7445")).await,
+        "FAILED_PRECONDITION",
+        "cannot change",
+    );
+    assert_eq!(record_of(&e.store, "c0").await.unwrap().1, r);
+    let (s, v) = set_spec(&e, "c0", with("10.0.0.1:7445")).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    // The refusal lifts: a standby can be added.
+    let (s, v) = set_spec(&e, "n1", json!({"roles": ["standby-controller"]})).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["status"]["member"]["id"], 2, "{v}");
+    e.store.shutdown().await.unwrap();
+}
+
+/// A standby's address, recorded by default from its control connection, is corrected while its
+/// record is `adding` (through the same update, `set-roles --peer-address`), as many times as
+/// needed and only to an address other members can reach; once the member is past `adding` a
+/// change is refused and the record stays as it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_s_address_is_corrected_only_while_adding() {
+    use torngat_api::node::MemberState;
+    let e = env().await;
+    first_member(&e.store).await;
+    tpm_required(&e.store, false).await;
+    member_candidate(&e.store, "n1", "file", "active", Some("10.0.0.5")).await;
+    let roles = json!(["standby-controller"]);
+    let (s, v) = set_spec(&e, "n1", json!({ "roles": roles })).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["status"]["member"]["address"], "10.0.0.5:7445");
+    let (id, _) = record_of(&e.store, "n1").await.unwrap();
+    for a in ["192.0.2.9:7446", "192.0.2.10:7445"] {
+        let (s, v) = set_spec(&e, "n1", json!({"roles": roles, "peer_address": a})).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v["status"]["member"]["address"], a, "{v}");
+        let (same, r) = record_of(&e.store, "n1").await.unwrap();
+        assert_eq!(
+            (same, r.address, r.state),
+            (id, Some(a.parse().unwrap()), MemberState::Adding)
+        );
+    }
+    let (s, v) = set_spec(
+        &e,
+        "n1",
+        json!({"roles": roles, "peer_address": "169.254.1.1:7445"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    // Past `adding` (as the reconciler will move it): fixed.
+    torngat_members::set_state(
+        &e.store,
+        id,
+        &[MemberState::Adding],
+        MemberState::Learner,
+        time::OffsetDateTime::now_utc(),
+    )
+    .await
+    .unwrap();
+    let before = record_of(&e.store, "n1").await;
+    refused(
+        set_spec(
+            &e,
+            "n1",
+            json!({"roles": roles, "peer_address": "192.0.2.11:7445"}),
+        )
+        .await,
+        "FAILED_PRECONDITION",
+        "cannot change",
+    );
+    assert_eq!(record_of(&e.store, "n1").await, before);
     e.store.shutdown().await.unwrap();
 }

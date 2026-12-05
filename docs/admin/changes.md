@@ -31,7 +31,9 @@ node; without them no update can be made.
 A node can be given the role `standby-controller` (see [Standby controllers](nodes.md#standby-controllers)). In this
 version the role records the node as a member of the controllers' store, shown in `status.member`; the node does not
 hold a copy of the store yet. `torngatd init` records its node as the first member, at the address given with
-`--peer-address`; without it, no other member can be added.
+`--peer-address`; without it, set it once later (`torngat node set-roles <first node> <its roles> --peer-address
+<ip>`) before adding members. A standby's address is by default the node's address as the controller sees its
+connection (give it behind address translation or a proxy), and can be corrected while the membership is `adding`.
 
 - A cluster made by an earlier version has no record of its members: the role is refused there (make the cluster
   again with this version, as for any change before the first release).
@@ -39,7 +41,13 @@ hold a copy of the store yet. `torngatd init` records its node as the first memb
 - Node status shows, besides the membership, the address the node's connection to the controller comes from
   (`status.control_address`).
 - `torngatd restore` brings back the memberships of the backup, with the restored controller as member 1 for its new
-  identity; a backup made before memberships existed gets member 1 without a peer address (see [Restore](backup.md#restore)).
+  identity (at `--peer-address` if given), and the other memberships on their way out; a backup made before
+  memberships existed gets member 1 without a peer address, unless given (see [Restore](backup.md#restore)).
+- A controller membership being removed (`removing`) that has no peer address keeps new members from being added until
+  a later version finishes its removal.
+- A backup taken by this version and restored by the previous one: member 1 keeps the dead controller's key (the
+  previous version does not rewrite it), and once rolled forward to this version it fails closed (no member
+  certificate for the restored node): restore it again with this version.
 
 Going back to the previous version: **take the role `standby-controller` away from every node first.** The previous
 version ignores the memberships and the new status fields, but it does not know that role, so it cannot read a node

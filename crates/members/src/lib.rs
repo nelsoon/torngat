@@ -111,6 +111,13 @@ impl Record {
         self.state != MemberState::Removed
     }
 
+    /// Whether its peer address may be set now ([`set_address`]): while it is `adding`, or once
+    /// on a controller that has none.
+    pub fn address_may_change(&self) -> bool {
+        self.state == MemberState::Adding
+            || (self.kind == MemberKind::Controller && self.address.is_none() && self.is_current())
+    }
+
     /// What node status shows of it.
     pub fn status(&self, id: NodeId) -> MemberStatus {
         MemberStatus {
@@ -233,6 +240,15 @@ pub enum MemberError {
     /// Other writers kept changing the records.
     #[error("the member records kept changing: try again")]
     Contended,
+    /// The member's peer address cannot change in its state ([`Record::address_may_change`]).
+    #[error(
+        "the peer address of member {id} cannot change: it is {state:?}, and an address is \
+         corrected only while the member is adding (or set once on a controller that has none)"
+    )]
+    AddressFixed { id: NodeId, state: MemberState },
+    /// An address other members cannot reach ([`torngat_api::node::peer_address`]).
+    #[error("a peer address must be one that other members can reach")]
+    BadAddress,
     /// A restored store whose members are not one controller, member 1, of the restored node.
     #[error("the backup's members cannot be restored by this version: {0}")]
     Restore(String),
@@ -349,7 +365,29 @@ impl Members {
                 first.node
             )));
         }
+        // Only a voter: one being removed (or not yet added) is not the cluster's controller.
+        if first.state != MemberState::Voter {
+            return Err(MemberError::Restore(format!(
+                "member {FIRST_ID} is {:?}, not a voter",
+                first.state
+            )));
+        }
+        // One record that is not removed per node, as every decision here assumes.
+        let mut nodes = std::collections::BTreeSet::new();
+        for (_, r) in self.records() {
+            if r.is_current() && !nodes.insert(&r.node) {
+                return Err(MemberError::Duplicate(r.node.clone()));
+            }
+        }
         Ok(Some((rev, first)))
+    }
+
+    /// The records that are not removed, other than member [`FIRST_ID`]: their id and state.
+    fn others_current(&self) -> Vec<(NodeId, MemberState)> {
+        self.records()
+            .filter(|(id, r)| *id != FIRST_ID && r.is_current())
+            .map(|(id, r)| (id, r.state))
+            .collect()
     }
 
     /// The highest id that has a record.
@@ -512,41 +550,90 @@ pub async fn set_state(
 /// (`spki_sha256`, a new one), so that its member certificates are for that key.
 ///
 /// - A backup without a counter (made before member records existed) and without records: the
-///   counter and member 1 are made as `init` makes them, without a peer address.
-/// - A backup whose only controller that is not removed is member 1 of `node`: that record gets
-///   the new key, state `voter` and a new `since`, by compare-and-swap; it keeps its peer address.
-///   Every other record (removed ones, non-voting members) and the counter stay as the backup has
-///   them: the counter is never lowered, no id is taken again, no record deleted.
-/// - Anything else (records without a counter, a record that cannot be read, member 1 removed or
-///   of another node, other controllers) is refused, and nothing is written: making the restored
-///   controller a new member and the old ones removed comes with the restore of several
-///   controllers.
+///   counter and member 1 are made as `init` makes them, at `address` if one is given.
+/// - A backup whose only controller that is not removed is member 1 of `node`, a voter: that
+///   record gets the new key and a new `since`, by compare-and-swap, and `address` if one is given
+///   (the restored machine's), else it keeps the backup's. Every other record that is not removed
+///   (non-voting members, whatever their state) is marked `removing`, each by compare-and-swap:
+///   the restored cluster has a new cluster uid, and those nodes hold Raft state of the old one.
+///   Removed records and the counter stay as the backup has them: the counter is never lowered, no
+///   id is taken again, no record deleted.
+/// - Anything else (records without a counter, a record that cannot be read, member 1 not a voter
+///   or of another node, other controllers, two current records of one node) is refused, and
+///   nothing is written: making the restored controller a new member and the old ones removed
+///   comes with the restore of several controllers.
+///
+/// The address of the restored member 1, if it has one.
 pub async fn restore_first(
     store: &Store,
     node: &Name,
     spki_sha256: &str,
+    address: Option<SocketAddr>,
     now: OffsetDateTime,
-) -> Result<(), MemberError> {
+) -> Result<Option<SocketAddr>, MemberError> {
     let members = read(store).await?;
     let Some((rev, first)) = members.restorable(node)? else {
         let first = NewMember {
             node: node.clone(),
             kind: MemberKind::Controller,
-            address: None,
+            address,
             spki_sha256: spki_sha256.into(),
         };
-        return init_first(store, first, now).await;
+        init_first(store, first, now).await?;
+        return Ok(address);
     };
     let record = Record {
-        state: MemberState::Voter,
         spki_sha256: spki_sha256.into(),
+        address: address.or(first.address),
         since: now,
         ..first.clone()
     };
     let key = record_key(FIRST_ID)?;
     let value = encode(&record).map_err(format_error(key.as_str()))?;
     store.put(key, value, Precondition::Revision(rev)).await?;
-    Ok(())
+    for (id, state) in members.others_current() {
+        if state != MemberState::Removing {
+            set_state(store, id, &[state], MemberState::Removing, now).await?;
+        }
+    }
+    Ok(record.address)
+}
+
+/// Sets member `id`'s peer address to `address`, by compare-and-swap on the record read: while
+/// the record is `adding` (a correction before the member is in Raft's group), or once on a
+/// controller record that has none (the first member made without one). Refused otherwise
+/// ([`MemberError::AddressFixed`]), and for an address other members cannot reach. The record as
+/// written.
+pub async fn set_address(
+    store: &Store,
+    id: NodeId,
+    address: SocketAddr,
+) -> Result<Record, MemberError> {
+    if !torngat_api::node::peer_address(address) {
+        return Err(MemberError::BadAddress);
+    }
+    let key = record_key(id)?;
+    for _ in 0..ATTEMPTS {
+        let v = store.get(&key).await?.ok_or(MemberError::NoRecord(id))?;
+        let mut r = decode(&v.value).map_err(format_error(key.as_str()))?;
+        if !r.is_current() {
+            return Err(MemberError::Removed(id));
+        }
+        if !r.address_may_change() {
+            return Err(MemberError::AddressFixed { id, state: r.state });
+        }
+        r.address = Some(address);
+        let value = encode(&r).map_err(format_error(key.as_str()))?;
+        match store
+            .put(key.clone(), value, Precondition::Revision(v.revision))
+            .await
+        {
+            Ok(_) => return Ok(r),
+            Err(StoreError::PreconditionFailed { .. }) => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(MemberError::Contended)
 }
 
 #[cfg(test)]

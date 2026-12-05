@@ -194,19 +194,25 @@ fn parse_roles(s: &str) -> Result<Roles, String> {
         .map(Roles)
 }
 
-/// What `set-roles` tells when the node's member address was not given: the one the server took
-/// (the address the node's connection to the controller comes from), so that an address seen
-/// through address translation is noticed. `None` without a member address in `answer`.
+/// What `set-roles` tells when the node's member address was not given: the one recorded for a
+/// member still `adding` (by default the address the node's connection to the controller comes
+/// from, as the controller sees it), so that an address seen through address translation or a
+/// proxy is noticed while it can still be corrected. `None` for any other answer.
 fn member_address_note(answer: &[u8]) -> Option<String> {
     let v: Value = serde_json::from_slice(answer).ok()?;
     let m = v.pointer("/status/member")?;
+    if m.get("state")?.as_str()? != "adding" {
+        return None;
+    }
     let address = m.get("address")?.as_str()?;
     let id = m.get("id")?.as_u64()?;
+    let node = v.pointer("/metadata/name")?.as_str()?;
     Some(output::sanitize(
         format!(
-            "member {id} of the store, at {address}: the address the node's connection to the \
-             controller comes from; if the other members reach it at another address, give it \
-             with --peer-address"
+            "member {id} of the store, recorded at {address} (unless given, the address the node's \
+             connection to the controller comes from); if the other members reach it elsewhere, \
+             correct it while it is adding: torngat node set-roles {node} <roles> --peer-address \
+             <ip[:port]>"
         )
         .as_bytes(),
     ))
@@ -1240,14 +1246,21 @@ mod tests {
             torngat_api::node::PEER_PORT
         );
         let note = member_address_note(
-            br#"{"status":{"member":{"id":2,"address":"10.0.0.2:7445","state":"adding"}}}"#,
+            br#"{"metadata":{"name":"n2"},"status":{"member":{"id":2,"address":"10.0.0.2:7445","state":"adding"}}}"#,
         )
         .unwrap();
         assert!(
             note.contains("member 2")
                 && note.contains("10.0.0.2:7445")
-                && note.contains("--peer-address"),
+                && note.contains("set-roles n2 <roles> --peer-address"),
             "{note}"
+        );
+        // A member past `adding` cannot be corrected: no hint to do it.
+        assert_eq!(
+            member_address_note(
+                br#"{"metadata":{"name":"n2"},"status":{"member":{"id":2,"address":"10.0.0.2:7445","state":"removing"}}}"#,
+            ),
+            None
         );
         assert_eq!(member_address_note(br#"{"status":{}}"#), None);
         assert_eq!(member_address_note(b"not json"), None);

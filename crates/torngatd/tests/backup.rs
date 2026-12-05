@@ -202,6 +202,7 @@ fn backup_and_restore() {
     let old_token = r.token.clone();
     drop(r);
 
+    // The restored machine has another address than the backup's member 1 (which has none).
     let args = [
         "restore",
         "--backup",
@@ -209,6 +210,8 @@ fn backup_and_restore() {
         "--tpm-device",
         "none",
         "--allow-unsealed-root",
+        "--peer-address",
+        "192.0.2.20",
     ];
     let b = dir.path().join("b");
     let mut mistyped = first.clone().into_bytes();
@@ -229,11 +232,15 @@ fn backup_and_restore() {
     );
     assert!(!b.exists());
 
-    ok(torngatd(
+    let said = ok(torngatd(
         &args,
         &b,
         &format!("{}\nyes\n", first.to_lowercase()),
     ));
+    assert!(
+        said.contains("has the peer address 192.0.2.20:7445"),
+        "{said}"
+    );
     refused(
         torngatd(&args, &b, &format!("{first}\nyes\n")),
         "already holds",
@@ -283,6 +290,7 @@ fn backup_and_restore() {
         (&json(1), &json("controller"))
     );
     assert_eq!(restored["state"], "voter");
+    assert_eq!(restored["address"], "192.0.2.20:7445", "the address given");
     assert_ne!(restored["since"], member["since"], "{restored}");
     assert_eq!(strip(&r.get(VOLUMES)), strip(&volumes));
     assert!(!r.get(TOKENS).contains("created by init"));
@@ -299,11 +307,16 @@ fn backup_and_restore() {
         "none",
         "--allow-unsealed-root",
     ];
-    ok(torngatd(
+    // Without --peer-address, the backup's address is kept, and restore says which.
+    let said = ok(torngatd(
         &args,
         &dir.path().join("c"),
         &format!("{first}\nyes\n"),
     ));
+    assert!(
+        said.contains("has the peer address 192.0.2.20:7445"),
+        "{said}"
+    );
 
     // A new code opens later backups only.
     let second = code(&ok(torngatd(&["new-recovery-code"], &b, "")));

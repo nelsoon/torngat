@@ -123,7 +123,7 @@ async fn member_certificates_go_to_current_members_for_their_own_key() {
     assert_eq!(s.code(), tonic::Code::PermissionDenied, "{s}");
     assert!(s.message().contains("removed"), "{s}");
 
-    // Being removed: still a member.
+    // A non-voting member being removed renews nothing (what it holds covers its removal).
     let n4 = node_cfg(&e, "n4", "active").await;
     let id4 = member(&e, "n4", torngat_pki::spki_sha256(&leaf(&n4)).unwrap()).await;
     torngat_members::set_state(
@@ -135,7 +135,33 @@ async fn member_certificates_go_to_current_members_for_their_own_key() {
     )
     .await
     .unwrap();
-    assert_eq!(ask(&n4, "n4").await.unwrap().member_id, id4);
+    let s = ask(&n4, "n4").await.unwrap_err();
+    assert_eq!(s.code(), tonic::Code::PermissionDenied, "{s}");
+    assert!(s.message().contains("being removed"), "{s}");
+    // A controller being removed is still served: it takes part in its own removal.
+    let n7 = node_cfg(&e, "n7", "active").await;
+    let id7 = torngat_members::create(
+        &e.store,
+        &NewMember {
+            node: n("n7"),
+            kind: MemberKind::Controller,
+            address: Some("10.0.0.7:7445".parse().unwrap()),
+            spki_sha256: torngat_pki::spki_sha256(&leaf(&n7)).unwrap(),
+        },
+        OffsetDateTime::now_utc(),
+    )
+    .await
+    .unwrap();
+    torngat_members::set_state(
+        &e.store,
+        id7,
+        &[MemberState::Adding],
+        MemberState::Removing,
+        OffsetDateTime::now_utc(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ask(&n7, "n7").await.unwrap().member_id, id7);
 
     // A record for another key than the one the node calls with (its identity's).
     let n3 = node_cfg(&e, "n3", "active").await;
@@ -247,7 +273,7 @@ async fn a_restored_controller_gets_member_certificates_for_its_new_key() {
     )
     .await
     .unwrap();
-    torngat_members::restore_first(&e.store, &n("n1"), &spki, OffsetDateTime::now_utc())
+    torngat_members::restore_first(&e.store, &n("n1"), &spki, None, OffsetDateTime::now_utc())
         .await
         .unwrap();
     let got = ask(&n1, "n1").await.unwrap();
