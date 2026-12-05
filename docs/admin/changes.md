@@ -44,6 +44,12 @@ What this means for you:
   while such an instance is on it.
 - **Update the controller and every node together**, as for the [sync protocol](#controller-and-nodes-are-updated-together-the-sync-protocol-breaking):
   a node of the previous version never reports a `deleting` instance stopped, so its instances stay `deleting`.
+- **Every controller and every API server must run this version before any instance is deleted.** An API server
+  of the previous version still removes an instance in one write, whatever its node does. A controller of the
+  previous version can mark the delete's operation done while the instance still runs on its node, and a controller
+  of this version then removes the instance and frees its address and volumes. Do not delete instances while
+  controllers or API servers of two versions run together. Rolling upgrades are not supported yet; before they are,
+  this will be made safe across versions.
 - An instance whose stored object cannot be read (see the controller log, [troubleshooting](troubleshooting.md)) cannot
   be deleted through the API until it is restored from a [backup](backup.md) or removed from the store.
 - `torngat instance delete` now says the instance is being deleted and names the operation (or that it was removed at
