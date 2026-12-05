@@ -54,7 +54,23 @@ Improvement Proposals ([AIP](https://google.aip.dev)). Mutations that take time 
   its runtime (`exit_now`), so the agent's tasks and the tools they run are left to systemd as
   before. A call that meets the stopping store answers `UNAVAILABLE` (`StoreError::Closed`:
   Raft's "stopped" after `Store::shutdown` was called; Raft stopping by itself stays an internal
-  error). The agent role exits at once on a stop signal.
+  error). The agent role exits at once on a stop signal. Raft stopping by itself on a controller
+  (a storage error, a snapshot the store refuses) also stops `torngatd run`, through the same stop
+  order, with status 1 (`Store::fatal`), so that systemd starts it again; until then the store
+  answers nothing, local reads included.
+- Store calls are bounded (`crates/store`): a read waits at most `READ_TIMEOUT` (5 s) for the
+  leader's read index and its own replica's apply, a write at most `WRITE_TIMEOUT` (10 s) to be
+  committed and applied; past that, or without a quorum, they answer `StoreError::Unavailable`
+  (`UNAVAILABLE` on the control endpoint, 503 on the API). For a write that is an unknown outcome,
+  never a refusal: the entry may still be committed. A leader whose disk stalls keeps leading;
+  only its calls answer `Unavailable`.
+- Reads are up to date by default. The leader reads behind its own read index (a quorum confirms
+  it still leads, then it waits for its apply). Another replica will read the same way: the peer
+  service (not built yet) asks the leader for a read index (`Store::read_index`) and the replica
+  waits until it has applied it (`Store::linearized`, openraft's follower read), one read per index.
+  A replica's local state without the leader (`Store::local_view`, with its applied index as the
+  revision, and `Store::local_get` for the peer transport's authorization) may be behind by any
+  amount; only the callers the design allows use it, and a test pins them by file.
 - Controllers use the same resource API as external clients, never the store directly.
 - Each agent holds one `Sync` stream (`control.proto`) of what is wanted on its node, object by
   object, each kind on its own (instances, pools, volumes, volume types, images, the image

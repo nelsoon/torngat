@@ -240,6 +240,13 @@ is down; only changes (new instances, keys, disks) wait for it.
   `systemctl stop` waits for the unit's stop timeout (two minutes) before the kernel ends it. Instances keep running, and their volumes
   stay open: they run in units of their own. A storage or network tool the node was running when it stopped gets the
   same treatment from systemd as before: a request to stop, and two minutes before it is killed.
+- The controller's store answers every call within a bound: 5 seconds for a read, 10 for a write. A store that cannot
+  answer by then (its disk stalls, or, with several controllers, it lost contact with the others) makes the API answer
+  503 `UNAVAILABLE` and tells nodes to try again, instead of making them wait. A write answered this way may still be
+  carried out once the store recovers: read the object again before you repeat a change (its etag tells you whether
+  it was made), or repeat a create with the same request id.
+- If the store stops by a fault (a disk error, data it refuses), `torngatd` stops too, with the error
+  `store stopped by a fault: ...` in its log and exit status 1, and systemd starts it again. Instances keep running.
 - If a node's join is interrupted by a controller stop after its join token was used, `torngatd join` says so: the
   node may not be enrolled. Run `torngatd join` again on it; if the token is refused, make a new join token.
 - A node cut off from the controller is usually back within two minutes of the network coming back: its connection
