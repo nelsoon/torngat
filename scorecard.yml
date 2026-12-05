@@ -1,0 +1,10 @@
+# OpenSSF Scorecard maintainer annotations (see
+# https://github.com/ossf/scorecard/blob/main/config/README.md).
+# They explain a result beside the check; they do not change the score.
+annotations:
+  - checks:
+      - binary-artifacts
+    reasons:
+      # Signed .efi files in crates/hostupdate/tests/vectors-add-only/ and
+      # crates/boottrust/tests/fixtures/: add-only test vectors, never shipped.
+      - reason: test-data
