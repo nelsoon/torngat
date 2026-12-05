@@ -13,21 +13,27 @@
 #
 #   check-extensions                 every extension systemd-sysext would merge (before each merge)
 #   check-extensions FILE            one extension image
+#   check-extensions --version FILE  the same, then its version is printed
 #   check-extensions --update FILE   one extension image to install (torngat-install-extension, before
 #                                    it installs it): the same, then its version is checked and printed
 #
-# --update reads the version (SYSEXT_VERSION_ID of its extension-release.torngat-platform) from the
+# The version (SYSEXT_VERSION_ID of the image's extension-release.torngat-platform) is read from the
 # image itself once it passed the checks: through dm-verity with the signed root hash just checked,
 # never from the file name or anything outside the image. It must be one line, a release version
-# (year.release.revision, as crates/hostupdate's Version reads it), and not older than the merged
-# extension's (the same order as Version: year, then release, then revision); the same version again
-# is accepted. With no platform extension merged (a first install, or none merged after a refusal)
-# there is nothing to compare with. A version that cannot be read, of the new image or of the merged
-# extension, is refused.
+# (year.release.revision, as crates/hostupdate's Version reads it). --update also refuses one older
+# than the floor (the same order as Version: year, then release, then revision); the same version
+# again is accepted. The floor is the merged platform extension's version, read from the merged /usr;
+# with none merged, the installed file's ($installed: an extension that did not merge at boot), read
+# as --version reads it; when that file cannot be checked or read there is no floor, with a warning
+# (the way back from a broken file); with no installed file there is nothing to compare with. A new
+# image whose version cannot be read, and a merged extension whose version cannot be read, are
+# refused. The floor is on the version label the build writes, not on what the image holds.
 #
-# Exits non-zero, saying why, when one is refused: 1 for the image, 3 for its version. Without FILE
-# it also asks the kernel to stop trusting the firmware's db from the next boot on (the EFI variable
-# MokIgnoreDB), and warns while it
+# Exits non-zero, saying why, when one is refused: 1 for the image, 3 for its version (older, or a
+# version that cannot be read), 4 when the version could not be read for another reason (a loop
+# device, the dm-verity device or the mount failed; or the file changed since it was checked). Without
+# FILE it also asks the kernel to stop trusting the firmware's db from the next boot on (the EFI
+# variable MokIgnoreDB), and warns while it
 # still does: on the first boot, and on the boot after the variable was removed. Not on an image with
 # kernel modules of its own (ZFS): their signature is checked against db. Root can still merge by
 # hand, and remove the variable: this keeps foreign extensions from being merged by accident or by a
@@ -39,13 +45,17 @@ p=
 warn() { echo "${p}check-extensions: $*" >&2; }
 refuse() { echo "check-extensions: $*" >&2; exit 1; }
 refuse_version() { echo "check-extensions: $*" >&2; exit 3; }
+unreadable() { echo "check-extensions: $*: its version cannot be read, nothing was changed" >&2; exit 4; }
+installed=/var/lib/extensions/torngat-platform.raw
+rel=usr/lib/extension-release.d/extension-release.torngat-platform
 t=$(mktemp -d)
 loop= dm= mnt=
-# A mount left (umount failed) keeps the directory: never remove files through it.
+# A mount left (umount failed) keeps the directory: never remove files through it. What cannot be
+# released is named, so that a leak shows.
 cleanup() {
-  if [ -n "$mnt" ] && ! umount "$mnt"; then return; fi
-  [ -z "$dm" ] || veritysetup close "$dm" || true
-  [ -z "$loop" ] || losetup -d "$loop" || true
+  if [ -n "$mnt" ] && ! umount "$mnt"; then warn "cannot unmount $mnt: $t is left"; return; fi
+  [ -z "$dm" ] || veritysetup close "$dm" || warn "cannot release the device-mapper device $dm"
+  [ -z "$loop" ] || losetup -d "$loop" || warn "cannot release the loop device $loop"
   rm -rf "$t"
 }
 trap cleanup EXIT
@@ -152,54 +162,67 @@ valid_version() { local LC_ALL=C; [[ $1 =~ ^[0-9]{4}\.[1-9][0-9]{0,2}\.(0|[1-9][
 version_key() { local y r v; IFS=. read -r y r v <<<"$1"; r=00$r v=000$v; echo "$y${r: -3}${v: -4}"; }
 older() { local LC_ALL=C; [[ $(version_key "$1") < $(version_key "$2") ]]; }
 
-# The value of the one line SYSEXT_VERSION_ID= of the extension-release file FILE, a release version;
-# nothing printed (and a failure) otherwise.
-release_version() { # FILE
-  local v
-  [ "$(stat -c %s -- "$1")" -le 16384 ] && [ "$(grep -c '^SYSEXT_VERSION_ID=' -- "$1")" = 1 ] || return 1
-  v=$(sed -n 's/^SYSEXT_VERSION_ID=//p' -- "$1")
+# The value of the one line SYSEXT_VERSION_ID= of ROOT/$rel, a release version; nothing printed (and a
+# failure) otherwise. The file itself, not a link nor under a linked directory (it could point out of
+# ROOT), of at most 16 KiB.
+release_version() { # ROOT
+  local f=${1%/}/$rel r v
+  r=$(realpath -e -- "$1") && [ "$(realpath -e -- "$f" 2>/dev/null)" = "${r%/}/$rel" ] && [ -f "$f" ] &&
+    [ "$(stat -c %s -- "$f")" -le 16384 ] && [ "$(grep -c '^SYSEXT_VERSION_ID=' -- "$f")" = 1 ] || return 1
+  v=$(sed -n 's/^SYSEXT_VERSION_ID=//p' -- "$f")
   valid_version "$v" && echo "$v"
 }
 
 # The version of the image check() just passed (IMAGE), into $version: its extension-release file
 # read through dm-verity under the root hash check() verified, so that what is read is what that
 # signature covers, even if the file changed since.
+# A failure to set these up is not a decision on the version (exit 4): veritysetup open does not read
+# the data (the check before verified it all), and a mount that fails may also be a file changed since.
 version_of() { # IMAGE
-  local img=$1 rel=usr/lib/extension-release.d/extension-release.torngat-platform
+  local img=$1
   loop=$(losetup --find --show --read-only --offset "${checked[1]}" --sizelimit "${checked[2]}" -- "$img") ||
-    refuse_version "$img: cannot read its data"
+    unreadable "$img: no loop device for its data"
   dm=torngat-check-$$
   veritysetup open "$loop" "$dm" "$img" "${checked[0]}" --hash-offset="${checked[3]}" >/dev/null 2>&1 ||
-    { dm=; refuse_version "$img: cannot open its data under its signed root hash"; }
-  mkdir "$t/mnt"
+    { dm=; unreadable "$img: cannot open its data under its signed root hash"; }
+  mkdir "$t/mnt" || unreadable "$img: cannot make a mount point"
   mount -t erofs -o ro,nodev,nosuid,noexec "/dev/mapper/$dm" "$t/mnt" ||
-    refuse_version "$img: cannot mount its data to read its version"
+    unreadable "$img: cannot mount its data (or the file changed since it was checked)"
   mnt=$t/mnt
-  # The file itself, not a link (a link or a linked directory could point out of the image).
-  [ "$(realpath -e -- "$mnt/$rel" 2>/dev/null)" = "$(realpath -e -- "$mnt")/$rel" ] && [ -f "$mnt/$rel" ] ||
-    refuse_version "$img: no $rel in it: its version cannot be read"
-  version=$(release_version "$mnt/$rel") ||
-    refuse_version "$img: its version cannot be read (one line SYSEXT_VERSION_ID=year.release.revision in $rel)"
+  version=$(release_version "$mnt") ||
+    refuse_version "$img: its version cannot be read (one line SYSEXT_VERSION_ID=year.release.revision in $rel, the file itself)"
 }
 
-if [ "${1:-}" = --update ]; then
-  [ $# -eq 2 ] && [ -f "$2" ] || refuse "usage: check-extensions [--update] [FILE]"
-  img=$(realpath -- "$2")
-  check "$img"
-  version_of "$img"
-  # The merged extension's version: the file comes from it (the image's own /usr has none).
-  merged=/usr/lib/extension-release.d/extension-release.torngat-platform
-  if [ -e "$merged" ]; then
-    installed=$(release_version "$merged") ||
-      refuse_version "the merged platform extension's version cannot be read ($merged): the new one cannot be compared with it"
-    ! older "$version" "$installed" ||
-      refuse_version "$img: version $version is older than the merged platform extension's, $installed"
-  fi
-  echo "$version"
-  exit 0
-fi
+case ${1:-} in
+  --version | --update)
+    [ $# -eq 2 ] && [ -f "$2" ] || refuse "usage: check-extensions [--version | --update] [FILE]"
+    img=$(realpath -- "$2")
+    check "$img"
+    version_of "$img"
+    [ "$1" = --update ] || { echo "$version"; exit 0; }
+    # The floor: the merged extension's version (the file comes from it: the image's own /usr has
+    # none), else the installed file's, checked and read in a process of its own.
+    floor=
+    if [ -e "/$rel" ] || [ -L "/$rel" ]; then
+      floor=$(release_version /) ||
+        refuse_version "the merged platform extension's version cannot be read (/$rel, the file itself): the new one cannot be compared with it"
+      what="the merged platform extension's"
+    elif [ -e "$installed" ] || [ -L "$installed" ]; then
+      if floor=$("$0" --version "$installed" 2>"$t/floor.err"); then
+        what="the installed platform extension's (not merged)"
+      else
+        warn "$installed (not merged) cannot be checked or read, so no version floor applies: $(tr '\n' ' ' <"$t/floor.err")"
+        floor=
+      fi
+    fi
+    [ -z "$floor" ] || ! older "$version" "$floor" ||
+      refuse_version "$img: version $version is older than $what, $floor"
+    echo "$version"
+    exit 0
+    ;;
+esac
 if [ $# -gt 0 ]; then
-  [ $# -eq 1 ] && [ -f "$1" ] || refuse "usage: check-extensions [--update] [FILE]"
+  [ $# -eq 1 ] && [ -f "$1" ] || refuse "usage: check-extensions [--version | --update] [FILE]"
   check "$(realpath -- "$1")" # an absolute path: no argument below can look like an option
   exit 0
 fi

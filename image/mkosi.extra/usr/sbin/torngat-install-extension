@@ -2,9 +2,10 @@
 # torngat-install-extension FILE
 #
 # Installs FILE as the torngat-platform system extension and restarts the platform. An extension
-# older than the merged one is refused, before anything changes (the version read from the image
-# once its signature is checked: check-extensions --update). If the new image does not merge (wrong
-# OS version, damaged), the previous one is put back: systemd-sysext refuses the whole refresh when
+# older than the merged one (with none merged, than the installed file) is refused, before anything
+# changes (the version read from the image once its signature is checked: check-extensions --update).
+# One run at a time: a second one, while another holds the lock, is refused. If the new image does
+# not merge (wrong OS version, damaged), the previous one is put back: systemd-sysext refuses the whole refresh when
 # any image fails, so a bad file left in /var/lib/extensions would leave the host without the
 # platform, even after a reboot.
 set -eu
@@ -13,6 +14,7 @@ dir=/var/lib/extensions
 cur=$dir/torngat-platform.raw
 prev=$dir/torngat-platform.prev
 tmp=$dir/torngat-platform.incoming
+lock=$dir/.torngat-install-extension.lock
 die() { echo "torngat-install-extension: $*" >&2; exit 1; }
 
 # Re-merges the extensions. Earlier restarts may have tripped the unit's start rate limit: clear it
@@ -21,6 +23,17 @@ refresh() {
   systemctl reset-failed systemd-sysext.service 2>/dev/null || true
   systemctl restart systemd-sysext.service
 }
+# Whether the platform merged is the version just installed: systemd-sysext skips, without failing,
+# an extension built for another OS version (ID, VERSION_ID), which would leave nothing merged.
+merged_is() { # VERSION
+  [ "$(sed -n 's/^SYSEXT_VERSION_ID=//p' /usr/lib/extension-release.d/extension-release.torngat-platform 2>/dev/null)" = "$1" ]
+}
+
+# One run at a time, for the whole run (the lock goes with the process): two would share the
+# incoming file, and one could install what the other checked, or read a floor the other changes.
+mkdir -p "$dir"
+exec 9>>"$lock"
+flock -n 9 || die "another torngat-install-extension is running: nothing was changed; run it again once that one has ended"
 
 # Before copying: a regular file (cp would read a pipe or a device without end) of at most 1 GiB (the
 # extension is a few tens of MiB).
@@ -31,25 +44,30 @@ refresh() {
 for s in roothash roothash.p7s usrhash usrhash.p7s verity; do
   [ ! -e "$dir/torngat-platform.$s" ] || die "$dir/torngat-platform.$s next to the extension: remove it first"
 done
-mkdir -p "$dir"
+rm -f "$tmp"
 cp -- "$1" "$tmp"
 sync "$tmp"
+# The copy itself is what is checked and installed: a regular file of at most 1 GiB too (the source
+# was looked at by its path, then opened again by cp).
+[ -f "$tmp" ] && [ ! -L "$tmp" ] && [ "$(stat -c %s -- "$tmp")" -le $((1 << 30)) ] ||
+  { rm -f "$tmp"; die "$1: the copy is not a regular file of at most 1 GiB: not an extension"; }
 # Refuse, before touching the live extension, an image not signed with this image's certificate (the
 # kernel alone would take one signed by any certificate in the firmware's db) or whose data does not
-# match its signature, and one whose version cannot be read or is older than the merged one's. What
-# the check does not cover (another OS version) the rollback below does.
+# match its signature, and one whose version cannot be read or is older than the floor. What the
+# check does not cover (another OS version) the rollback below does.
 rc=0
 version=$(/usr/lib/torngat/check-extensions --update "$tmp") || rc=$?
 if [ $rc -ne 0 ]; then
   rm -f "$tmp"
   [ $rc -ne 3 ] || die "$1 is not installed: its version is refused (above); the installed extension stays"
+  [ $rc -ne 4 ] || die "$1 is not installed: its version could not be read (above); nothing was changed"
   die "$1 is not an extension signed for this image"
 fi
 rm -f "$prev"
 [ -e "$cur" ] && ln "$cur" "$prev"
 mv -f "$tmp" "$cur"
 status=0
-if ! refresh; then
+if ! refresh || ! merged_is "$version"; then
   echo "torngat-install-extension: $1 does not merge; restoring the previous extension" >&2
   if [ -e "$prev" ]; then mv -f "$prev" "$cur"; else rm -f "$cur"; fi
   refresh || true

@@ -298,8 +298,11 @@ one older than the merged extension: `check-extensions --update` reads `SYSEXT_V
 image once it passed the checks (through dm-verity, under the root hash it just verified; never
 from the file name), and from the merged `/usr`, and compares them as `Version` in
 `crates/hostupdate` does. The same version again is accepted; a version that is not one line
-`year.release.revision`, in either, is refused; with no platform extension merged there is nothing
-to compare with. The extension preinstalled in an image is the image's own version, and is used
+`year.release.revision`, in either, is refused. With no platform extension merged, the installed
+file is compared with (checked and read the same way); if it cannot be, there is no floor and a
+warning says so; with no installed file there is nothing to compare with. A version that could not
+be read for another reason (loop device, dm-verity device, mount) refuses the install as not
+decided. One install runs at a time (`flock` on `/var/lib/extensions/.torngat-install-extension.lock`). The extension preinstalled in an image is the image's own version, and is used
 only at the first boot: an OS update keeps the installed one. If the new
 image does not merge for another reason (another OS version, damaged), the previous extension is
 put back. Do not copy files into `/var/lib/extensions` by hand: `systemd-sysext`

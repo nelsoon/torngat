@@ -267,11 +267,18 @@ that they still show `running`.
   or is damaged or changed;
 - is older than the platform the node runs. Installing the same version again is accepted;
 - has no version it can read (`year.release.revision`). It also refuses every file while the version of the platform
-  the node runs cannot be read.
+  the node runs cannot be read: a platform extension built by hand with another kind of version blocks every later
+  update until its file is removed ([troubleshooting](troubleshooting.md)).
 
-When no platform runs on the node (it was removed, or a file put in place by hand was refused at the last start),
-there is nothing to compare with, and any version signed for the node installs. If the new file passes these checks
-but does not start (it was made for another version of the operating system), the previous one is put back. Do not
+It also stops, changing nothing, when another `torngat-install-extension` is running on the node, and when it could not
+read the new file's version for another reason (the message says so: this is not a judgement on the file).
+
+"The platform the node runs" is the one that is running, not merely the file in place. When none runs but a platform
+file is in place (one that was refused when the node last started), that file's version is the one compared with; if
+that file cannot be checked or read, the command warns that nothing is compared and installs any version signed for the
+node, older ones included. When no platform file is in place at all, there is nothing to compare with. If the new file
+passes these checks but does not start (it was made for another version of the operating system), the previous one is
+put back (or none, if there was none). Do not
 copy files into `/var/lib/extensions` yourself: a file that does not pass the checks there leaves the node without its
 platform after its next start.
 

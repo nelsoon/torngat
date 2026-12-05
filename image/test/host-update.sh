@@ -1376,7 +1376,7 @@ scenario_13() {
     check "13: NOT RUN: needs INSTANCE (an instance running on the node) and EXTENSIONS (see the header)"
     return 0
   fi
-  local cur next uid before after d ticks out sum marker m
+  local cur next uid before after d ticks out sum marker m v n
   cur=$(platform) || fail "13: cannot read the merged platform version"
   next=$(next_of "$cur") || fail "13 needs the merged platform extension to be $R or $V (it is '$cur')"
   for v in "$cur" "$next"; do

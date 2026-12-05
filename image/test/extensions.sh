@@ -46,7 +46,12 @@
 #    and one whose version is not a release version (9999.01.0, which a comparison of text would take
 #    as newer), are refused, and so is one older than the merged one (ours); a newer one installs,
 #    and again (the same version); ours, now older, is refused and the newer one stays merged, the
-#    same file. With nothing merged, ours installs: there is nothing to compare with.
+#    same file. One built for another OS version (VERSION_ID) installs, does not merge, and ours is
+#    put back. A second run while another holds the lock is refused and changes nothing; so is a run
+#    whose version read fails (mount made to fail): not a refusal of the version, nothing left open.
+#    With the newer one installed and not merged, ours is refused (the installed file is the floor);
+#    with a foreign file installed, ours installs with a warning (no floor); with nothing installed,
+#    ours installs.
 #
 #   SSH_KEY=KEY CERT=FILE KEY=FILE image/test/extensions.sh IMAGE
 #   KEY: the private key of CERT (a development key: --dev builds make it in their key directory),
@@ -434,16 +439,19 @@ mkext() { # NAME VERSION: an extension signed with KEY, as sysext/build.sh makes
 mkext older "$older_v"
 mkext newer "$newer_v"
 mkext notrelease 9999.01.0
-# The same tree with no SYSEXT_VERSION_ID line (sysext/build.sh always writes one).
-mkdir -p "$work/tree-nover/usr/lib/extension-release.d"
-cp -a "$here/../sysext/tree/." "$work/tree-nover/"
-install -D -m 0755 "$work/torngatd" "$work/tree-nover/usr/bin/torngatd"
-printf 'ID=debian\nVERSION_ID=13\nARCHITECTURE=x86-64\nSYSEXT_SCOPE=system\nSYSEXT_ID=torngat-platform\n' \
-  >"$work/tree-nover/usr/lib/extension-release.d/extension-release.torngat-platform"
-systemd-repart --make-ddi=sysext --copy-source="$work/tree-nover" --empty=create --size=auto --seed=random \
-  --private-key="$key" --certificate="$cert" --dry-run=no "$work/ext-nover.raw" >"$work/repart.log" 2>&1 ||
-  { cat "$work/repart.log" >&2; fail "systemd-repart (nover)"; }
-copy_in older newer notrelease nover
+# The same tree with another extension-release (sysext/build.sh writes only its own), signed with KEY.
+mkrel() { # NAME RELEASE-FILE-TEXT
+  mkdir -p "$work/tree-$1/usr/lib/extension-release.d"
+  cp -a "$here/../sysext/tree/." "$work/tree-$1/"
+  install -D -m 0755 "$work/torngatd" "$work/tree-$1/usr/bin/torngatd"
+  printf %s "$2" >"$work/tree-$1/usr/lib/extension-release.d/extension-release.torngat-platform"
+  systemd-repart --make-ddi=sysext --copy-source="$work/tree-$1" --empty=create --size=auto --seed=random \
+    --private-key="$key" --certificate="$cert" --dry-run=no "$work/ext-$1.raw" >"$work/repart.log" 2>&1 ||
+    { cat "$work/repart.log" >&2; fail "systemd-repart ($1)"; }
+}
+mkrel nover $'ID=debian\nVERSION_ID=13\nARCHITECTURE=x86-64\nSYSEXT_SCOPE=system\nSYSEXT_ID=torngat-platform\n'
+mkrel otheros $'ID=debian\nVERSION_ID=12\nARCHITECTURE=x86-64\nSYSEXT_SCOPE=system\nSYSEXT_ID=torngat-platform\nSYSEXT_VERSION_ID='"$ours_v"$'\n'
+copy_in older newer notrelease nover otheros
 version_refused() { # NAME MESSAGE: refused for its version, ours stays merged at its version
   install_refused "$1" "$2"
   grep -qF 'its version is refused' "$work/out" || { cat "$work/out" >&2; fail "$1: not refused for its version"; }
@@ -453,6 +461,35 @@ unreadable='its version cannot be read (one line SYSEXT_VERSION_ID=year.release.
 version_refused nover "$unreadable"
 version_refused notrelease "$unreadable"
 version_refused older "version $older_v is older than the merged platform extension's, $ours_v"
+# Another OS version: past the checks, not merged by systemd-sysext, ours put back.
+sum=$(guest "sha256sum <$ext")
+if guest "torngat-install-extension /var/tmp/otheros.raw" >"$work/out" 2>&1; then cat "$work/out" >&2; fail "otheros: installed"; fi
+grep -qF 'does not merge; restoring the previous extension' "$work/out" || { cat "$work/out" >&2; fail "otheros: unexpected outcome"; }
+merged && [ "$(merged_version)" = "$ours_v" ] && [ "$(guest "sha256sum <$ext")" = "$sum" ] ||
+  fail "otheros: ours is not back in place and merged"
+echo "ok: torngat-install-extension installs one for another OS version, it does not merge, ours is put back"
+# A second run while another holds the lock: refused, nothing changed.
+lock=/var/lib/extensions/.torngat-install-extension.lock
+guest "nohup flock $lock sleep 30 >/dev/null 2>&1 </dev/null &"
+guest "for i in \$(seq 50); do flock -n $lock true || exit 0; sleep 0.1; done; exit 1" || fail "lock: not held by the test"
+if guest "torngat-install-extension /var/tmp/newer.raw" >"$work/out" 2>&1; then fail "lock: installed while another run held the lock"; fi
+grep -qF 'another torngat-install-extension is running: nothing was changed' "$work/out" || { cat "$work/out" >&2; fail "lock: unexpected refusal"; }
+merged && [ "$(merged_version)" = "$ours_v" ] && [ "$(guest "sha256sum <$ext")" = "$sum" ] &&
+  guest "! test -e /var/lib/extensions/torngat-platform.incoming" || fail "lock: something changed"
+guest "flock $lock true" # until the holder has ended
+echo "ok: torngat-install-extension refuses a second run while one holds the lock, and nothing changes"
+# The version read fails (mount made to fail): not a version refusal, nothing changed, nothing left open.
+guest "mkdir -p /run/fakebin && printf '#!/bin/sh\nexit 32\n' >/run/fakebin/mount && chmod 755 /run/fakebin/mount"
+if guest "PATH=/run/fakebin:\$PATH torngat-install-extension /var/tmp/newer.raw" >"$work/out" 2>&1; then fail "mount: installed"; fi
+guest "rm -r /run/fakebin"
+grep -qF 'cannot mount its data (or the file changed since it was checked): its version cannot be read, nothing was changed' "$work/out" &&
+  grep -qF 'its version could not be read (above); nothing was changed' "$work/out" &&
+  ! grep -qF 'its version is refused' "$work/out" || { cat "$work/out" >&2; fail "mount: unexpected outcome"; }
+merged && [ "$(merged_version)" = "$ours_v" ] && [ "$(guest "sha256sum <$ext")" = "$sum" ] || fail "mount: something changed"
+[ "$(guest "dmsetup ls | grep -c torngat-check; losetup -a | grep -c torngat-platform.incoming" | xargs)" = "0 0" ] ||
+  fail "mount: a device-mapper or loop device was left: $(guest "dmsetup ls; losetup -a" | xargs)"
+if grep -qF 'cannot release' "$work/out"; then cat "$work/out" >&2; fail "mount: a release warning"; fi
+echo "ok: torngat-install-extension says a failed version read is not a version refusal, changes nothing, leaves nothing open"
 for n in "a newer version" "the same version again"; do
   guest "torngat-install-extension /var/tmp/newer.raw" >"$work/out" 2>&1 || { cat "$work/out" >&2; fail "newer: not installed ($n)"; }
   grep -qF "installed /var/tmp/newer.raw (version $newer_v)" "$work/out" || { cat "$work/out" >&2; fail "newer: no version said"; }
@@ -467,11 +504,26 @@ grep -qF "version $ours_v is older than the merged platform extension's, $newer_
 merged && [ "$(merged_version)" = "$newer_v" ] && [ "$(guest "sha256sum <$ext")" = "$sum" ] ||
   fail "ours: the newer extension did not stay merged and in place"
 echo "ok: torngat-install-extension refuses an older one (ours) and the newer one stays merged"
-# Nothing merged: nothing to compare with.
+# Installed and not merged (as after a merge refused at boot): the installed file is the floor.
+guest "systemd-sysext unmerge" >/dev/null 2>&1 || fail "unmerge failed"
+if merged; then fail "still merged after unmerge"; fi
+if guest "torngat-install-extension /var/tmp/ours.raw" >"$work/out" 2>&1; then fail "ours: installed over an installed newer one"; fi
+grep -qF "version $ours_v is older than the installed platform extension's (not merged), $newer_v" "$work/out" ||
+  { cat "$work/out" >&2; fail "ours over the installed newer one: unexpected refusal"; }
+[ "$(guest "sha256sum <$ext")" = "$sum" ] || fail "ours over the installed newer one: the installed file changed"
+echo "ok: with nothing merged, torngat-install-extension refuses one older than the installed file"
+# A foreign file installed (it cannot be checked): no floor, with a warning.
+place B
+put_back
+grep -qF "$ext (not merged) cannot be checked or read, so no version floor applies" "$work/out" ||
+  { cat "$work/out" >&2; fail "B installed: no warning"; }
+[ "$(merged_version)" = "$ours_v" ] || fail "ours: the merged version is $(merged_version) over B"
+echo "ok: with a file installed that cannot be checked, torngat-install-extension installs ours and warns that no floor applies"
+# Nothing installed: nothing to compare with.
 guest "rm $ext && systemctl reset-failed systemd-sysext; systemctl restart systemd-sysext" || fail "unmerging failed"
 if merged; then fail "still merged without the file"; fi
 put_back
 [ "$(merged_version)" = "$ours_v" ] || fail "ours: the merged version is $(merged_version) after a first install"
-echo "ok: with nothing merged, torngat-install-extension installs ours (nothing to compare with)"
+echo "ok: with nothing installed, torngat-install-extension installs ours (nothing to compare with)"
 done_with
 echo "PASS"
