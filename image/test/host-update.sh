@@ -26,8 +26,15 @@
 #   BUNDLES    a directory with one subdirectory per version, named by it (BUNDLES/V/...): the files
 #              that build.sh writes for that version (the .efi and the three .raw partition files).
 #              BUNDLES/other-W is W built with other signing keys (scenario 9 only).
-#   INSTANCE   scenario 1 only: an instance of the node (the CLI's TORNGAT_PROJECT names its project) that
-#              runs before the update; it is stopped before the restart and started after the trial
+#   INSTANCE   scenarios 1, 13 and 14: an instance of the node (the CLI's TORNGAT_PROJECT names its
+#              project) that runs before the update. Scenario 1 stops it with the CLI before the restart
+#              and starts it after the trial; 13 and 14 leave it to the node (and print a CHECK "NOT
+#              RUN" without it). For 14's volume check, give it a volume on a storage pool of the node
+#              (a boot disk from an image will do); and a guest that shuts down on the ACPI power
+#              button (a Debian cloud image does; firmware alone does not), or 14 says it was stopped
+#              by force.
+#   EXTENSIONS scenario 13 only: a directory with the platform extensions build.sh wrote for the
+#              versions, torngat-platform_R.raw ... (at least the merged one and the next)
 #   VM_RESET   a command that resets the machine as a power cut would (a hard reset, not a shutdown),
 #              for scenario 5 only. The machine must come back by itself.
 #   STRACE     scenario 12 only: the command that runs strace on the node, the way the lab provided it (the
@@ -80,9 +87,12 @@
 # Write torngat_R.raw (the first build) to the machine's disk and join it to the cluster: that is
 # the starting state, saved as a snapshot if the lab can (the scenarios change the disk).
 #
-# The order that needs no restore in between (what `all` runs): 2, 8, 10, 1, 11, 3, 4, 6, 7, 9, 12, 5.
+# The order that needs no restore in between (what `all` runs): 2, 8, 10, 13, 1, 11, 3, 4, 6, 7, 9,
+# 12, 5, 14.
 #   2, 8 and 10 from R (they leave R running and slot B holding a failed version; 10 needs a node
 #   whose controller is another machine, and says so otherwise);
+#   13 changes only the platform extension (to the next version after the merged one), not the OS;
+#   14 updates the OS from R or V to the next version, so it comes last (from V, it writes W to slot A);
 #   1 from R: V is kept and runs from slot B; then 3, 4, 6, 7, 9, 5 run on V from slot B, writing
 #   slot A, which holds R. 11 follows 1 because 1 leaves exactly its starting point (V confirmed and
 #   running from slot B, slot A still holding R, as the install wrote it): it stages W over R's slot,
@@ -1327,7 +1337,188 @@ scenario_12() {
 }
 scratch_rm() { [ -z "$scratch" ] || rm -rf "$scratch"; scratch=; }
 
-all="2 8 10 1 11 3 4 6 7 9 12 5"
+# --- instances and the platform (scenarios 13 and 14) --------------------------------------------
+# The merged platform extension's version.
+platform() { guest "sed -n 's/^SYSEXT_VERSION_ID=//p' /usr/lib/extension-release.d/extension-release.torngat-platform"; }
+next_of() { case $1 in "$R") echo "$V" ;; "$V") echo "$W" ;; *) return 1 ;; esac; } # VERSION
+instance_uid() { "$cli" instance get "$instance" | jq -r '.metadata.uid // empty'; }
+# The instance's hypervisor: "PID START NAME" of its unit's main process (START: when it started, in
+# clock ticks since the boot: a PID used again is another START), or nothing while it has none.
+hypervisor() { # UID
+  guest "p=\$(systemctl show -p MainPID --value torngat-vm-$1.service) && [ \"\$p\" -gt 0 ] &&
+    echo \$p \$(cut -d')' -f2- /proc/\$p/stat | awk '{print \$20}') \$(cat /proc/\$p/comm)" 2>/dev/null || true
+}
+cpu_ticks() { guest "cut -d')' -f2- /proc/$1/stat | awk '{print \$12 + \$13}'"; } # PID: user and system time
+daemon_run() { guest "systemctl show -p InvocationID --value torngatd.service"; } # this run of torngatd
+# The node's identity files, as checksums (never shown: compared only).
+identity_sums() { guest "cd /var/lib/torngat && find node.json identity -type f | LC_ALL=C sort | xargs sha256sum"; }
+key_slots() { guest "systemd-cryptenroll \$(cryptsetup status root | sed -n 's/^ *device: *//p')"; }
+# The volumes attached to the instance UID, "NAME VOLUME-UID" per line, and the node's storage pools.
+instance_volumes() {
+  "$cli" -o json volume list | jq -r --arg u "$1" '.[] | select(.status.attached_to == $u) | "\(.metadata.name) \(.metadata.uid)"'
+}
+node_pools() { "$cli" -o json pool list | jq -r --arg n "$NODE_NAME" '.[] | select(.spec.node == $n) | .metadata.name'; }
+# Each volume of VOLS ("NAME UID" lines) attached to the instance UID, open, and held by the PID.
+volumes_attached() { # VOLS UID PID WHAT
+  local name vuid v
+  while read -r name vuid; do
+    v=$("$cli" volume get "$name" | jq -r '"\(.status.attached_to) \(.status.open)"') || fail "$4: volume $name: cannot read it"
+    [ "$v" = "$2 true" ] || fail "$4: volume $name is not attached to the instance and open: $v"
+    guest "d=\$(readlink -e /dev/mapper/torngat-vol-$vuid) && ls -l /proc/$3/fd | grep -qF \" -> \$d\"" ||
+      fail "$4: volume $name: its device is not open in the instance's hypervisor ($3)"
+    ok "$4: volume $name is attached and open, its device held by the hypervisor"
+  done <<<"$1"
+}
+
+scenario_13() {
+  echo "== 13. a platform extension update with a running instance: it keeps its hypervisor process, torngatd restarts; an older extension is refused"
+  if [ -z "$instance" ] || [ -z "${EXTENSIONS:-}" ]; then
+    check "13: NOT RUN: needs INSTANCE (an instance running on the node) and EXTENSIONS (see the header)"
+    return 0
+  fi
+  local cur next uid before after d ticks out sum marker m
+  cur=$(platform) || fail "13: cannot read the merged platform version"
+  next=$(next_of "$cur") || fail "13 needs the merged platform extension to be $R or $V (it is '$cur')"
+  for v in "$cur" "$next"; do
+    [ -f "$EXTENSIONS/torngat-platform_$v.raw" ] || fail "13: no $EXTENSIONS/torngat-platform_$v.raw"
+  done
+  instance_phase running
+  uid=$(instance_uid)
+  [ -n "$uid" ] || fail "13: no uid for the instance $instance"
+  guest "rm -rf /root/ext-lab && install -d -m 700 /root/ext-lab"
+  scp -q -i "$SSH_KEY" -P "$port" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
+    "$EXTENSIONS/torngat-platform_$cur.raw" "$EXTENSIONS/torngat-platform_$next.raw" "root@$NODE:/root/ext-lab/"
+  for v in "$cur" "$next"; do
+    [ "$(guest "sha256sum </root/ext-lab/torngat-platform_$v.raw")" = "$(sha256sum <"$EXTENSIONS/torngat-platform_$v.raw")" ] ||
+      fail "13: the upload of the extension $v differs"
+  done
+  before=$(hypervisor "$uid")
+  [ -n "$before" ] || fail "13: the instance $instance has no hypervisor process on the node"
+  note "13: the instance's hypervisor before: $before"
+  d=$(daemon_run)
+  marker=$(guest "stat -c %i /run/torngat/ready 2>/dev/null || true")
+  out=$(guest "torngat-install-extension /root/ext-lab/torngat-platform_$next.raw" 2>&1) || fail "13: installing $next: $out"
+  [[ $out == *"(version $next)"* ]] || fail "13: the install does not say version $next: $out"
+  ok "13: $out"
+  [ "$(platform)" = "$next" ] || fail "13: the merged platform is $(platform), not $next"
+  n=0
+  until [ "$(daemon_run)" != "$d" ] && guest "systemctl is-active -q torngatd"; do
+    n=$((n + 1)); [ "$n" -lt 30 ] || fail "13: torngatd was not restarted, or is not active"; sleep 2
+  done
+  ok "13: torngatd restarted (another run) and is active"
+  # The new daemon has compared with its controller (its marker, a new file) and had time to act on
+  # the instance.
+  n=0
+  until m=$(guest "stat -c %i /run/torngat/ready 2>/dev/null") && [ "$m" != "$marker" ]; do
+    n=$((n + 1)); [ "$n" -lt 120 ] || fail "13: no /run/torngat/ready after 10 minutes"; sleep 5
+  done
+  sleep 30
+  after=$(hypervisor "$uid")
+  [ "$after" = "$before" ] || fail "13: the instance's hypervisor changed: '$before', now '$after'"
+  ok "13: the instance keeps its hypervisor process ($after) after the update and the new daemon's comparison"
+  ticks=$(cpu_ticks "${after%% *}")
+  sleep 5
+  if [ "$(cpu_ticks "${after%% *}")" -gt "$ticks" ]; then
+    ok "13: the hypervisor process keeps running (its CPU time grows)"
+  else
+    check "13: the hypervisor's CPU time did not grow in 5 s (an idle guest, or a paused one?)"
+  fi
+  instance_phase running
+  ok "13: the controller shows the instance running"
+  n=0
+  until [ "$("$cli" node get "$NODE_NAME" | jq -r '.status.host.platform_version // empty')" = "$next" ]; do
+    n=$((n + 1)); [ "$n" -lt 30 ] || fail "13: the controller does not show the platform $next"; sleep 10
+  done
+  ok "13: the controller shows the platform $next"
+  # The extension before it, now older: refused, nothing changes.
+  d=$(daemon_run)
+  sum=$(guest "sha256sum </var/lib/extensions/torngat-platform.raw")
+  if out=$(guest "torngat-install-extension /root/ext-lab/torngat-platform_$cur.raw" 2>&1); then
+    fail "13: the older extension $cur was installed: $out"
+  fi
+  [[ $out == *"version $cur is older than the merged platform extension's, $next"* ]] || fail "13: refused for another reason: $out"
+  [ "$(platform)" = "$next" ] && [ "$(guest "sha256sum </var/lib/extensions/torngat-platform.raw")" = "$sum" ] ||
+    fail "13: after the refusal the merged platform is $(platform), or the installed file changed"
+  [ "$(daemon_run)" = "$d" ] && [ "$(hypervisor "$uid")" = "$before" ] ||
+    fail "13: the refusal restarted torngatd or the instance"
+  ok "13: the older extension $cur is refused; $next stays installed and merged, torngatd and the instance untouched"
+  guest "rm -rf /root/ext-lab"
+}
+
+scenario_14() {
+  echo "== 14. an OS update through the reboot path with a running instance: stopped cleanly, started again; identity, TPM, volumes kept"
+  if [ -z "$instance" ]; then
+    check "14: NOT RUN: needs INSTANCE (an instance running on the node)"
+    return 0
+  fi
+  local run next uid before after ids slots vols pools old j a b
+  run=$(running)
+  next=$(next_of "$run") || fail "14 needs the node on $R or $V (it runs $run)"
+  settle
+  instance_phase running
+  uid=$(instance_uid)
+  [ -n "$uid" ] || fail "14: no uid for the instance $instance"
+  before=$(hypervisor "$uid")
+  [ -n "$before" ] || fail "14: the instance $instance has no hypervisor process on the node"
+  ids=$(identity_sums) || fail "14: cannot read the identity files"
+  [ -n "$ids" ] || fail "14: no identity files"
+  slots=$(key_slots) || fail "14: cannot list the root's key slots"
+  pools=$(node_pools) || fail "14: cannot list the storage pools"
+  vols=$(instance_volumes "$uid") || fail "14: cannot list the volumes"
+  if [ -n "$pools" ] && [ -n "$vols" ]; then volumes_attached "$vols" "$uid" "${before%% *}" "14: before"; fi
+  upload "$next"
+  target "$next"
+  out=$(stage "$next") || fail "14: stage $next: $out"
+  ok "14: stage: $(tail -1 <<<"$out")"
+  expect_last "staged $next -" "14: staged" 120
+  # The administrator's restart, with the instance running: nothing else stops it.
+  old=$(boot_id)
+  guest systemctl reboot >/dev/null 2>&1 || true
+  sleep 10
+  wait_boot_of "$old" "$next" "14: the trial"
+  [ "$(guest cat /run/torngat/root-unlock)" = tpm ] || fail "14: the root was not unlocked by the TPM: $(guest cat /run/torngat/root-unlock)"
+  ok "14: booted $next, the TPM unlocked the root (no recovery key)"
+  [ "$(key_slots)" = "$slots" ] || fail "14: the root's key slots changed"
+  ok "14: the root's key slots are unchanged ($(awk 'NR > 1 { print $2 }' <<<"$slots" | xargs))"
+  [ "$(identity_sums)" = "$ids" ] || fail "14: the node's identity files changed"
+  ok "14: the node's identity files are unchanged ($(wc -l <<<"$ids") files, by their checksums)"
+  # How the instance stopped, from the journal of the boot before: torngatd stopped first, then the
+  # guests asked to shut down (torngat-guests.service), and the hypervisor ending by itself.
+  if j=$(guest "journalctl -b -1 -o cat -u torngatd.service -u torngat-guests.service -u torngat-vm-$uid.service") && [ -n "$j" ]; then
+    a=$(grep -n -m1 '^Stopped torngatd.service' <<<"$j" | cut -d: -f1 || true)
+    b=$(grep -n -m1 '^Stopping torngat-guests.service' <<<"$j" | cut -d: -f1 || true)
+    [ -n "$a" ] && [ -n "$b" ] && [ "$a" -lt "$b" ] ||
+      fail "14: the previous boot's journal does not show torngatd stopped before torngat-guests.service: $(grep -e '^Stopp' <<<"$j" | xargs)"
+    ! grep -qe 'did not shut down in time' -e 'systemd stops it' -e 'cannot ask its guest' -e 'its guest is paused' <<<"$j" ||
+      fail "14: the guest was not shut down by itself: $(grep -e 'instance ' <<<"$j" | xargs)"
+    grep -qx "torngat-vm-$uid.service: Deactivated successfully." <<<"$j" &&
+      ! grep -qe "torngat-vm-$uid.service: Main process exited, code=killed" -e "torngat-vm-$uid.service: Failed" <<<"$j" ||
+      fail "14: the hypervisor did not end by itself: $(grep -F "torngat-vm-$uid.service:" <<<"$j" | xargs)"
+    ok "14: at the shutdown torngatd stopped first, then the guest was asked to shut down and its hypervisor ended by itself"
+  else
+    check "14: NOT RUN: the journal of the previous boot is not kept: how the instance stopped is not checked"
+  fi
+  instance_phase running
+  after=$(hypervisor "$uid")
+  [ -n "$after" ] && [ "$after" != "$before" ] || fail "14: the instance's hypervisor after the boot: '$after'"
+  ok "14: the instance runs again after the boot, as its desired state says (hypervisor $after)"
+  n=0
+  until load_entries; [[ $ENTRIES != *"torngat_$next+"* ]]; do
+    n=$((n + 1)); [ "$n" -lt 180 ] || fail "14: $next is still counted: $(echo $ENTRIES)"; sleep 5
+  done
+  expect_last "confirmed $next -" "14: kept" 300
+  if [ -z "$pools" ]; then
+    check "14: NOT RUN: the node has no storage pool: an instance volume across the update is not checked"
+  elif [ -z "$vols" ]; then
+    check "14: NOT RUN: the instance has no volume: an instance volume across the update is not checked"
+  else
+    volumes_attached "$vols" "$uid" "${after%% *}" "14: after"
+  fi
+  [ "$(identity_sums)" = "$ids" ] || fail "14: the node's identity files changed once $next was kept"
+  ok "14: the node's identity files are still unchanged once $next was kept"
+}
+
+all="2 8 10 13 1 11 3 4 6 7 9 12 5 14"
 case ${1:-all} in
   list)
     cat <<EOF
@@ -1347,6 +1538,11 @@ case ${1:-all} in
    slot's PARTUUIDs and labels, cancel leaves V's entry (R running from slot A, or V after scenario 1)
 12 a power cut between the boot image's rename and its two syncs, at four directory fillings: never two
    names sharing data (V from B; needs STRACE and VM_RESET or VM_KILL_AND_COPY)
+13 a platform extension update with a running instance: it keeps its hypervisor process, torngatd
+   restarts; an older extension is refused (the merged extension R or V; needs INSTANCE, EXTENSIONS)
+14 an OS update through the reboot path with a running instance: the shutdown stops it cleanly, the
+   boot starts it again; identity files, TPM unlock, key slots and its volumes kept (R or V running;
+   needs INSTANCE)
 EOF
     exit 0 ;;
   all) set -- $all ;;

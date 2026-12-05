@@ -290,8 +290,17 @@ torngat-install-extension torngat-platform_<new>.raw
 ```
 
 It replaces `/var/lib/extensions/torngat-platform.raw`, re-merges the extensions and restarts
-`torngatd`. Running instances are separate processes and keep running while `torngatd` restarts.
-An image not signed with this image's certificate is refused before anything changes; if the new
+`torngatd`. Running instances are separate processes and keep running while `torngatd` restarts,
+each with the QEMU process it was started with until it is next restarted
+(`test/host-update.sh` scenario 13 checks it).
+An image not signed with this image's certificate is refused before anything changes, and so is
+one older than the merged extension: `check-extensions --update` reads `SYSEXT_VERSION_ID` from the
+image once it passed the checks (through dm-verity, under the root hash it just verified; never
+from the file name), and from the merged `/usr`, and compares them as `Version` in
+`crates/hostupdate` does. The same version again is accepted; a version that is not one line
+`year.release.revision`, in either, is refused; with no platform extension merged there is nothing
+to compare with. The extension preinstalled in an image is the image's own version, and is used
+only at the first boot: an OS update keeps the installed one. If the new
 image does not merge for another reason (another OS version, damaged), the previous extension is
 put back. Do not copy files into `/var/lib/extensions` by hand: `systemd-sysext`
 refuses the whole merge when any one image there is bad, which would leave the node without the
@@ -375,7 +384,8 @@ from, and that a copy of the image attached later keeps it from being mounted. A
 
 `image/test/host-update.sh` is the lab test of `torngatd host-update` on a real machine that runs the
 image (not a VM it starts): a trial that succeeds and one that fails, both slot directions, power cuts
-during `stage`, the table and the written slot checked. Its header says how to build the three versions it
+during `stage`, the table and the written slot checked; with a running instance, a platform
+extension update (scenario 13) and an update through the node's own restart (scenario 14). Its header says how to build the three versions it
 needs from the same tree (`build.sh --version`) and what it reads from the environment.
 
 ## Extension trust
@@ -429,8 +439,8 @@ removes the variable again); from a newer image with ZFS back to one without, th
 the fallback trusts `db`, warns and sets the variable again. Root can still merge anything by hand, or remove the variable: this keeps
 foreign extensions out of the boot and update paths, not out of root's hands.
 
-`image/test/extensions.sh IMAGE`, same environment as the [Secure Boot test](#secure-boot-test) plus
-`systemd-repart`, `erofs-utils`, `gdisk`, `mtools`, `jq` and `python3` on the test host, tests it, with controls showing that `systemd-sysext` alone would take what is refused. At boot: an
+`KEY=FILE image/test/extensions.sh IMAGE` (KEY: the image's signing key), same environment as the [Secure Boot test](#secure-boot-test) plus
+`systemd-repart`, `erofs-utils`, `gdisk`, `mtools`, `jq`, `python3` and `strip` on the test host, tests it, with controls showing that `systemd-sysext` alone would take what is refused. At boot: an
 extension signed by a certificate in `db` (on a boot where the kernel trusts `db`) and one signed by a
 certificate in `/etc/verity.d`; extensions on the boot partition (not merged in the initrd); the
 sealed root unlocking with and without the variable. Through a restart of the unit, which runs the
@@ -443,7 +453,10 @@ table for 4096-byte sectors, a backup GPT that differs from the primary one (beh
 GPT, or an intact one), a hybrid MBR, a primary GPT that only the kernel takes (another signer's
 partitions) with ours in the backup, one more entry that only the kernel takes, the five files next to
 it, a file that is not a regular one or is larger than 1 GiB. A root hash in an extended attribute of
-ours is ignored by the merge, and `/var/lib/extensions.mutable` is not used by it.
+ours is ignored by the merge, and `/var/lib/extensions.mutable` is not used by it. The version rule,
+with extensions it signs with KEY: no version line, a version that is not a release version, an older
+one, and ours once a newer one is installed are refused; a newer one and the same again install; with
+nothing merged, ours installs.
 `image/test/zfs-db.sh IMAGE` does the `--zfs` case with an image built with `--zfs`. See
 `docs/SECURITY-NOTES.md` for the limits.
 

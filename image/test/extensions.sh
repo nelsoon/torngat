@@ -41,14 +41,26 @@
 # 7. An image with kernel modules of its own (ZFS): MokIgnoreDB is removed, ours passes, B in place
 #    is refused.
 #    Simulated by hiding the modules directory; a real --zfs image is in zfs-db.sh.
+# 8. The version rule of torngat-install-extension, with extensions signed with the image's own key
+#    (KEY), built here by sysext/build.sh around the merged torngatd: one with no SYSEXT_VERSION_ID,
+#    and one whose version is not a release version (9999.01.0, which a comparison of text would take
+#    as newer), are refused, and so is one older than the merged one (ours); a newer one installs,
+#    and again (the same version); ours, now older, is refused and the newer one stays merged, the
+#    same file. With nothing merged, ours installs: there is nothing to compare with.
+#
+#   SSH_KEY=KEY CERT=FILE KEY=FILE image/test/extensions.sh IMAGE
+#   KEY: the private key of CERT (a development key: --dev builds make it in their key directory),
+#   readable by the user who runs this script.
 #
 # Run it as a normal user. Needs what secure-boot.sh needs, plus systemd-repart, erofs-utils, gdisk,
-# mtools, jq and python3; environment: see there. About 15 minutes.
+# mtools, jq, python3 and strip (binutils); environment: see there. About 15 minutes.
 set -euo pipefail
 img=${1:?usage: extensions.sh IMAGE}
 : "${SSH_KEY:?set SSH_KEY to the private key of the image root user}"
 here=$(cd "$(dirname "$0")" && pwd)
 cert=$(realpath "${CERT:?set CERT to the certificate the image is signed with}")
+key=$(realpath "${KEY:?set KEY to the private key of CERT (case 8)}")
+[ -r "$key" ] || { echo "FAIL: $key cannot be read" >&2; exit 1; }
 port=${SSH_PORT:-2222}
 . "$here/lib.sh"
 
@@ -404,6 +416,62 @@ guest "umount /usr/lib/modules/$k"
 grep -qF "/var/lib/extensions/torngat-platform.raw: $refused" "$work/out" || { cat "$work/out" >&2; fail "own modules: B not refused"; }
 put_back
 guest "test -e $mok" || fail "MokIgnoreDB not set again"
-done_with
 echo "ok: an image with its own kernel modules keeps db, ours passes, B is refused"
+
+# 8. The version rule. The merged version, from the merged extension (it is ours here).
+merged_version() { guest "sed -n 's/^SYSEXT_VERSION_ID=//p' /usr/lib/extension-release.d/extension-release.torngat-platform"; }
+ours_v=$(merged_version)
+[[ $ours_v =~ ^([0-9]{4})\.[1-9][0-9]*\.[0-9]+$ ]] && ((10#${BASH_REMATCH[1]} > 0 && 10#${BASH_REMATCH[1]} < 9999)) ||
+  fail "ours: version '$ours_v' (a release version with a year from 0001 to 9998 is needed here)"
+y=$((10#${BASH_REMATCH[1]}))
+older_v=$(printf %04d.1.0 $((y - 1))) newer_v=$(printf %04d.1.0 $((y + 1)))
+guest "cat /usr/bin/torngatd" >"$work/torngatd"
+mkext() { # NAME VERSION: an extension signed with KEY, as sysext/build.sh makes it
+  "$here/../sysext/build.sh" --torngatd "$work/torngatd" --version "$2" --key "$key" --cert "$cert" --out "$work/v" \
+    >"$work/build.log" 2>&1 || { cat "$work/build.log" >&2; fail "sysext/build.sh --version $2"; }
+  mv "$work/v/torngat-platform_$2.raw" "$work/ext-$1.raw"
+}
+mkext older "$older_v"
+mkext newer "$newer_v"
+mkext notrelease 9999.01.0
+# The same tree with no SYSEXT_VERSION_ID line (sysext/build.sh always writes one).
+mkdir -p "$work/tree-nover/usr/lib/extension-release.d"
+cp -a "$here/../sysext/tree/." "$work/tree-nover/"
+install -D -m 0755 "$work/torngatd" "$work/tree-nover/usr/bin/torngatd"
+printf 'ID=debian\nVERSION_ID=13\nARCHITECTURE=x86-64\nSYSEXT_SCOPE=system\nSYSEXT_ID=torngat-platform\n' \
+  >"$work/tree-nover/usr/lib/extension-release.d/extension-release.torngat-platform"
+systemd-repart --make-ddi=sysext --copy-source="$work/tree-nover" --empty=create --size=auto --seed=random \
+  --private-key="$key" --certificate="$cert" --dry-run=no "$work/ext-nover.raw" >"$work/repart.log" 2>&1 ||
+  { cat "$work/repart.log" >&2; fail "systemd-repart (nover)"; }
+copy_in older newer notrelease nover
+version_refused() { # NAME MESSAGE: refused for its version, ours stays merged at its version
+  install_refused "$1" "$2"
+  grep -qF 'its version is refused' "$work/out" || { cat "$work/out" >&2; fail "$1: not refused for its version"; }
+  [ "$(merged_version)" = "$ours_v" ] || fail "$1: the merged version is $(merged_version), not $ours_v"
+}
+unreadable='its version cannot be read (one line SYSEXT_VERSION_ID=year.release.revision'
+version_refused nover "$unreadable"
+version_refused notrelease "$unreadable"
+version_refused older "version $older_v is older than the merged platform extension's, $ours_v"
+for n in "a newer version" "the same version again"; do
+  guest "torngat-install-extension /var/tmp/newer.raw" >"$work/out" 2>&1 || { cat "$work/out" >&2; fail "newer: not installed ($n)"; }
+  grep -qF "installed /var/tmp/newer.raw (version $newer_v)" "$work/out" || { cat "$work/out" >&2; fail "newer: no version said"; }
+  merged || fail "newer: not merged ($n)"
+  [ "$(merged_version)" = "$newer_v" ] || fail "newer: the merged version is $(merged_version) ($n)"
+  echo "ok: torngat-install-extension installs $n ($newer_v)"
+done
+sum=$(guest "sha256sum <$ext")
+if guest "torngat-install-extension /var/tmp/ours.raw" >"$work/out" 2>&1; then fail "ours: installed over a newer one"; fi
+grep -qF "version $ours_v is older than the merged platform extension's, $newer_v" "$work/out" &&
+  grep -qF 'its version is refused' "$work/out" || { cat "$work/out" >&2; fail "ours: unexpected refusal"; }
+merged && [ "$(merged_version)" = "$newer_v" ] && [ "$(guest "sha256sum <$ext")" = "$sum" ] ||
+  fail "ours: the newer extension did not stay merged and in place"
+echo "ok: torngat-install-extension refuses an older one (ours) and the newer one stays merged"
+# Nothing merged: nothing to compare with.
+guest "rm $ext && systemctl reset-failed systemd-sysext; systemctl restart systemd-sysext" || fail "unmerging failed"
+if merged; then fail "still merged without the file"; fi
+put_back
+[ "$(merged_version)" = "$ours_v" ] || fail "ours: the merged version is $(merged_version) after a first install"
+echo "ok: with nothing merged, torngat-install-extension installs ours (nothing to compare with)"
+done_with
 echo "PASS"

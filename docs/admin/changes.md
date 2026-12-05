@@ -5,7 +5,7 @@ Does a sealed node still boot by itself afterwards?
 | Change | Boots by itself |
 |---|---|
 | Platform extension (`torngat-install-extension FILE`), no reboot needed | yes |
-| New kernel, initrd, command line or boot loader signed with the same keys | yes, when the new image is signed with the same Secure Boot key and PCR policy key and written with [`torngatd host-update stage`](#updating-a-nodes-operating-system) (writing a whole new image to the disk instead **erases the node**) |
+| New kernel, initrd, command line or boot loader signed with the same keys | yes, when the new image is signed with the same Secure Boot key and PCR policy key and written with [`torngatd host-update stage`](#updating-a-nodes-operating-system), which keeps the node's data, identity, sealed disk and instance volumes (only installing a node from a whole disk image erases it) |
 | Firmware update | usually |
 | Instances, networks, disks other than the system disk | yes |
 | Revocation list (`dbx`) or other Secure Boot key update, from the firmware or a tool | **no** |
@@ -25,6 +25,12 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
+
+## An older platform extension is refused
+
+`torngat-install-extension` now refuses a platform extension older than the one the node runs, and one whose
+version it cannot read, and says so; nothing changes on the node. Installing the same version again still works.
+See [Updating the platform](#updating-the-platform).
 
 ## Connections resist later decryption by a quantum computer
 
@@ -200,6 +206,45 @@ previous version as its `OS`. A new version is written to the other copy without
 A node installed from an image of an earlier version has one copy only. Reinstall it once, which
 erases it: back up first, and on a controller see [backups](backup.md).
 
+## Updating the platform
+
+The platform (`torngatd` and its services) is a file of its own on each node, the platform extension
+`torngat-platform_<version>.raw`, separate from the operating system. Updating it needs no restart of the node. On the
+node, as root, with the file of the new version ([check the download](#verify-a-download) first):
+
+```sh
+torngat-install-extension torngat-platform_2026.2.0.raw
+```
+
+It checks the file, installs it in place of the one the node runs, and restarts `torngatd`. It says
+`installed <file> (version <version>)` when it is done.
+
+Running instances keep running: they are processes of their own, not part of `torngatd`. Each keeps the hypervisor
+process it was started with, and so the settings the previous platform started it with, until it is next restarted
+(stopped and started, or the node restarted). Nothing restarts it for the update. Check with `torngat instance list`
+that they still show `running`.
+
+`torngat-install-extension` refuses, and changes nothing (the platform the node runs stays installed and running,
+`torngatd` is not restarted), a file that:
+
+- is not signed with the key of the node's own image (a release node takes release extensions, a lab node lab ones),
+  or is damaged or changed;
+- is older than the platform the node runs. Installing the same version again is accepted;
+- has no version it can read (`year.release.revision`). It also refuses every file while the version of the platform
+  the node runs cannot be read.
+
+When no platform runs on the node (it was removed, or a file put in place by hand was refused at the last start),
+there is nothing to compare with, and any version signed for the node installs. If the new file passes these checks
+but does not start (it was made for another version of the operating system), the previous one is put back. Do not
+copy files into `/var/lib/extensions` yourself: a file that does not pass the checks there leaves the node without its
+platform after its next start.
+
+Updating the operating system does not change the platform: the node keeps the platform it ran. To update both,
+install the platform extension of the same release as well.
+
+Which platform version a node runs: `PLATFORM` in `torngat node list` (`status.host.platform_version` in
+`torngat node get NAME`; `-` while none runs), or on the node `torngatd --version`.
+
 ## Updating a node's operating system
 
 A node is updated one at a time, with these steps. You need the files of one version as the image build writes them
@@ -218,7 +263,11 @@ refused, because the TPM would not unlock the node's disk for it.
    changed file, but keep the directory closed anyway.
 3. On the node, as root: `torngatd host-update stage /root/update`.
 4. When it says the version is staged, restart the node when you choose: `systemctl reboot`. The command never restarts
-   the node.
+   the node. Its instances stop during the restart (they are not moved to another node): the node stops `torngatd`
+   first, then asks the guest of each running instance to shut down (the ACPI power button) and waits up to 90 seconds
+   for them, then stops those still running. After the restart `torngatd` starts again the instances that are meant to
+   run (`torngat instance list` shows them `running` again). Tell their users, and make
+   sure their guests shut down on the power button, or they are stopped without shutting down.
 5. After the restart, check with `torngat node list` (from a machine with the CLI): the node's `OS` is the new version
    and `HOST UPDATE` is `trial <version>`, then `confirmed <version>` once it was kept; `FAILED <version>` means it was
    tried and not kept, and the node runs the previous version again. A version is kept only once the node has
