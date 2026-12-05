@@ -44,7 +44,8 @@ POST /v1/platform/providerNetworks?provider_network_id=public
 - Two provider networks on the same physnet and VLAN cannot have overlapping addresses. Networks cannot be in 0/8, loopback, link-local, multicast or 240/4.
 - Physnet, VLAN and pool cannot change; `tenants` and `egress` can. A provider network with addresses in use, or named by
   a project's network, cannot be deleted.
-- `status.allocations`: the addresses given out, by instance uid.
+- `status.allocations`: the addresses given out, by instance uid. An address is freed when its instance is gone: one
+  that is `deleting` still holds it, until its node has stopped it.
 
 ## Datapath
 

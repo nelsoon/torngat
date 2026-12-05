@@ -100,9 +100,11 @@ POST /v1/platform/volumeTypes?volume_type_id=fast
 - The node opens an instance's volumes before starting it, and hands QEMU the open devices: QEMU itself cannot open any
   device but `/dev/kvm`. An instance waits (`starting`) until all its volumes are open.
 - A volume gets its node when an instance first uses it (an image's, when the image gets its node). An instance's boot disk is a volume `<instance>-boot`
-  whose `status.owner` names the instance; it is deleted after the instance unless the instance keeps it.
+  whose `status.owner` names the instance; it is deleted once the instance is gone (not while it is `deleting`) unless the
+  instance keeps it.
 - `status.open`: the node has it open for an instance. A volume is released from its instance only once closed, so
-  that two instances never have it at once. If its node is lost, it stays with its instance.
+  that two instances never have it at once. If its node is lost, it stays with its instance. An instance being deleted
+  (`deleting`) keeps its volumes until its node has stopped it and closed them.
 
 ### Disk limits
 
