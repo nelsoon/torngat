@@ -417,6 +417,24 @@ fn peer_name_requires_exactly_the_peer_profile() {
     assert!(peer_name(b"junk").is_err());
 }
 
+/// The TLS between members (the dialer's and the listener's configurations) settles on the hybrid
+/// key exchange X25519 + ML-KEM-768, in a full handshake with no extra round trip.
+#[test]
+fn members_negotiate_the_hybrid_key_exchange() {
+    let ca = Ca::generate().unwrap();
+    let now = at(T);
+    let (m1, m2) = (Member::new(&ca, "m1", now), Member::new(&ca, "m2", now));
+    let (c, s) = configs(&ca, &m2, &m1, &m1.node, &m1.spki(), now);
+    let (client, server) = handshake(&c, &s, "m1.peer.torngat").unwrap();
+    for group in [
+        client.negotiated_key_exchange_group(),
+        server.negotiated_key_exchange_group(),
+    ] {
+        assert_eq!(group.unwrap().name(), rustls::NamedGroup::X25519MLKEM768);
+    }
+    assert_eq!(client.handshake_kind(), Some(HandshakeKind::Full));
+}
+
 /// Two members connect; the dialer verifies the name and recorded key of the one it dials, and the
 /// listener learns which member called.
 #[test]

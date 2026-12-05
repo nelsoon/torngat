@@ -88,7 +88,8 @@ fn attestation_verifies_with_the_controller_side_code() {
 
 /// A TPM key presents a member's peer certificate as a TLS server: a dialer that pins the member's
 /// name and recorded key connects over a real socket, the TPM signs the full handshake, and a
-/// resumed connection needs no signature (the TPM signs about ten a second).
+/// resumed connection needs no signature (the TPM signs about ten a second). Every connection
+/// settles on the hybrid key exchange (`torngat_pki::tls`), the resumed ones too.
 #[test]
 fn a_tpm_key_serves_a_peer_certificate_and_signs_only_full_handshakes() {
     use std::sync::Arc;
@@ -159,7 +160,7 @@ fn a_tpm_key_serves_a_peer_certificate_and_signs_only_full_handshakes() {
         torngat_pki::PeerCert::new(
             chain(&m2),
             torngat_agent::NodeKey::File(m2_key.serialize_pem().into_bytes())
-                .tls_key(&rustls::crypto::ring::default_provider())
+                .tls_key(&torngat_pki::tls::provider())
                 .unwrap(),
         )
         .unwrap(),
@@ -186,7 +187,7 @@ fn a_tpm_key_serves_a_peer_certificate_and_signs_only_full_handshakes() {
             }
         });
         let connector = tokio_rustls::TlsConnector::from(Arc::new(client));
-        let mut kinds = Vec::new();
+        let (mut kinds, mut groups) = (Vec::new(), Vec::new());
         for _ in 0..3 {
             let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
             let name = rustls::pki_types::ServerName::try_from("m1.peer.torngat").unwrap();
@@ -196,9 +197,18 @@ fn a_tpm_key_serves_a_peer_certificate_and_signs_only_full_handshakes() {
             tls.read_exact(&mut b).await.unwrap();
             assert_eq!(&b, b"ok");
             kinds.push(tls.get_ref().1.handshake_kind());
+            groups.push(
+                tls.get_ref()
+                    .1
+                    .negotiated_key_exchange_group()
+                    .map(|g| g.name()),
+            );
         }
         use rustls::HandshakeKind::{Full, Resumed};
         assert_eq!(kinds, [Some(Full), Some(Resumed), Some(Resumed)]);
+        // The key exchange does not depend on the key that signs: the hybrid, also when resumed.
+        let hybrid = Some(rustls::NamedGroup::X25519MLKEM768);
+        assert_eq!(groups, [hybrid; 3]);
     });
     assert_eq!(signed.load(Ordering::SeqCst), 1, "the TPM signed only once");
 }

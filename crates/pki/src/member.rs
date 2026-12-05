@@ -28,7 +28,6 @@ use std::sync::{Arc, PoisonError, RwLock};
 use rcgen::{ExtendedKeyUsagePurpose, PKCS_ECDSA_P256_SHA256, PublicKeyData};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::{ResolvesClientCert, WebPkiServerVerifier};
-use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::server::{ClientHello, ResolvesServerCert, WebPkiClientVerifier};
@@ -40,6 +39,7 @@ use torngat_api::Name;
 use x509_parser::prelude::{GeneralName, X509Certificate};
 
 use crate::ca::{Ca, Issued, Validity, leaf_params, parse_csr, validity};
+use crate::tls::provider;
 use crate::{API_NAME, PkiError, digest_eq};
 
 /// Lifetime of every member certificate (owner's decision). There is no revocation; the member
@@ -189,10 +189,6 @@ fn one_peer_name(cert: &X509Certificate<'_>) -> Option<Name> {
 /// TLS verifiers of this module do.
 pub fn peer_name(cert_der: &[u8]) -> Result<Name, PkiError> {
     peer_profile(cert_der).map_err(|_| PkiError::BadCertificate)
-}
-
-fn provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
 }
 
 fn roots(ca_der: &[u8]) -> Result<Arc<rustls::RootCertStore>, PkiError> {

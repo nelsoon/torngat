@@ -115,19 +115,12 @@ async fn token_made_at(
 
 /// A join endpoint client from source address 127.0.0.`source`, trusting the cluster CA.
 async fn client(e: &Env, source: u8) -> JoinClient<tonic::transport::Channel> {
-    use tonic::transport::{Certificate, Channel, ClientTlsConfig};
-    let tls = ClientTlsConfig::new()
-        .ca_certificate(Certificate::from_pem(e.ca.cert_pem()))
-        .domain_name(torngat_pki::CONTROLLER_NAME);
-    let channel = Channel::from_shared(format!("https://{}", e.join))
-        .unwrap()
-        .local_address(Some(std::net::IpAddr::from([127, 0, 0, source])))
-        .tls_config(tls)
-        .unwrap()
-        .connect()
-        .await
-        .unwrap();
-    JoinClient::new(channel)
+    common::join_client(
+        &e.join,
+        e.ca.cert_pem().as_bytes(),
+        std::net::Ipv4Addr::new(127, 0, 0, source),
+    )
+    .await
 }
 
 /// `RenewWithToken` from source address 127.0.0.`source`.

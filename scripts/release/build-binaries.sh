@@ -21,8 +21,9 @@ static() {
 }
 cd "$repo"
 cargo build --release --locked -p torngatd
-# The C and assembly in the CLI's dependencies (ring, for rustls) with Debian's musl-gcc (package
-# musl-tools), named here rather than left to cc-rs's search of PATH.
+# The C and assembly in the CLI's dependencies (AWS-LC through aws-lc-sys, for rustls; ring, for
+# rcgen) with Debian's musl-gcc (package musl-tools), named here rather than left to cc-rs's search
+# of PATH.
 CC_x86_64_unknown_linux_musl=musl-gcc cargo build --release --locked -p torngat-cli --target "$musl"
 cli=target/$musl/release/torngat
 static "$cli" || die "$cli is not a static executable"

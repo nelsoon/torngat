@@ -26,6 +26,29 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## Connections resist later decryption by a quantum computer
+
+Every TLS connection of the platform (nodes to the controller, joining, the API and the `torngat` CLI, image
+downloads) now offers a post-quantum key exchange first: X25519 combined with ML-KEM-768
+(NIST FIPS 203). Traffic recorded today between two programs of this version cannot be decrypted later by a quantum
+computer. Nothing to do: certificates, keys, join tokens and files on disk are as before. Certificates and signatures
+stay classical: they protect against someone impersonating a node or a controller today, and are planned to change
+separately.
+
+What each connection uses while two versions run side by side (during an update, a node updated before its
+controller, or an older CLI):
+
+| Both ends | Key exchange |
+|---|---|
+| this version | X25519 + ML-KEM-768 |
+| one end of the previous version | X25519, as before (classical) |
+| one end that speaks only TLS 1.2 | X25519, P-256 or P-384, as before (classical) |
+| an image server on the Internet | what that server supports: many offer only classical exchanges |
+
+Every mix connects, in the same number of round trips as before; only a connection whose two ends run this version
+gets the post-quantum protection. So update every controller, node and copy of the CLI to get it on every connection.
+Firewalls or proxies that inspect TLS must accept the larger first message of the handshake (about 1.2 KB more).
+
 ## Deleting an instance takes two steps (breaking)
 
 Until now `DELETE` on an instance removed it at once, whatever its node was doing. Now an instance that is on a node

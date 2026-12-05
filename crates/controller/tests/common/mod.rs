@@ -136,6 +136,45 @@ pub async fn set_policy(store: &Store, required: bool) {
         .unwrap();
 }
 
+/// A join endpoint client from source address `source`, trusting `ca_pem` alone, with the TLS of
+/// the workspace (`torngat_pki::tls`) done here as the agent does it.
+pub async fn join_client(
+    addr: &str,
+    ca_pem: &[u8],
+    source: std::net::Ipv4Addr,
+) -> torngat_proto::v1::join_client::JoinClient<tonic::transport::Channel> {
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, ServerName};
+    let mut roots = rustls::RootCertStore::empty();
+    for c in CertificateDer::pem_slice_iter(ca_pem) {
+        roots.add(c.unwrap()).unwrap();
+    }
+    let mut config = rustls::ClientConfig::builder_with_provider(torngat_pki::tls::provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"h2".to_vec()];
+    let tls = tokio_rustls::TlsConnector::from(Arc::new(config));
+    let addr: std::net::SocketAddr = addr.parse().unwrap();
+    let connector = tower::service_fn(move |_: tonic::codegen::http::Uri| {
+        let tls = tls.clone();
+        async move {
+            let socket = tokio::net::TcpSocket::new_v4()?;
+            socket.bind((source, 0).into())?;
+            let tcp = socket.connect(addr).await?;
+            let name = ServerName::try_from(torngat_pki::CONTROLLER_NAME).unwrap();
+            let stream = tls.connect(name, tcp).await?;
+            Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(stream))
+        }
+    });
+    let channel = tonic::transport::Endpoint::from_static("http://join.invalid")
+        .connect_with_connector(connector)
+        .await
+        .unwrap();
+    torngat_proto::v1::join_client::JoinClient::new(channel)
+}
+
 pub fn n(s: &str) -> Name {
     Name::new(s).unwrap()
 }

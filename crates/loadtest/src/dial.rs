@@ -39,7 +39,7 @@ impl Dial {
                 .map(Dial::Agent)
                 .map_err(|e| e.to_string());
         }
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = torngat_pki::tls::provider();
         let mut roots = rustls::RootCertStore::empty();
         for c in CertificateDer::pem_slice_iter(&cfg.ca_pem) {
             roots

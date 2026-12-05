@@ -252,7 +252,7 @@ impl Connector {
         use rustls::pki_types::CertificateDer;
         use rustls::pki_types::pem::PemObject;
         use std::sync::Arc;
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = torngat_pki::tls::provider();
         let mut roots = rustls::RootCertStore::empty();
         for c in CertificateDer::pem_slice_iter(&cfg.ca_pem) {
             roots.add(c.map_err(tls_err)?).map_err(tls_err)?;

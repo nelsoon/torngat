@@ -253,7 +253,7 @@ impl Fetcher {
         if roots.is_empty() {
             return Err(FetchError::NoRoots);
         }
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = torngat_pki::tls::provider();
         let tls = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .map_err(|e| FetchError::Config(e.to_string()))?
@@ -551,7 +551,7 @@ mod tests {
         roots.add(ck.cert.der().clone()).unwrap();
         let key =
             rustls::pki_types::PrivateKeyDer::try_from(ck.signing_key.serialize_der()).unwrap();
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = torngat_pki::tls::provider();
         let cfg = rustls::ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap()
@@ -609,6 +609,24 @@ mod tests {
 
     fn sha256(b: &[u8]) -> Checksum {
         Checksum::Sha256(torngat_pki::hex_sha256(b))
+    }
+
+    /// The fetcher's TLS offers the hybrid key exchange X25519 + ML-KEM-768 first
+    /// (`torngat_pki::tls`): a server that has it settles on it.
+    #[tokio::test]
+    async fn the_fetcher_negotiates_the_hybrid_key_exchange() {
+        let (port, roots) = server(|_| ok(b"", 0)).await;
+        let f = Fetcher::with_roots(roots, Reach::Loopback, Limits::default()).unwrap();
+        let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let tls = tokio_rustls::TlsConnector::from(f.tls.clone())
+            .connect(name, tcp)
+            .await
+            .unwrap();
+        let group = tls.get_ref().1.negotiated_key_exchange_group().unwrap();
+        assert_eq!(group.name(), rustls::NamedGroup::X25519MLKEM768);
     }
 
     #[tokio::test]
