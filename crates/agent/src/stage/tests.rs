@@ -1387,6 +1387,25 @@ async fn cancel_after_a_cut_around_the_boot_image() {
     }
 }
 
+/// A process started by another thread holds a copy of every descriptor until its `exec`: the
+/// lock is released all the same when a command ends (`unlock`) or its disk is dropped.
+#[test]
+fn the_lock_is_released_while_a_copy_of_its_descriptor_is_open() {
+    let w = World::new(Scenario::Empty);
+    for release in ["unlock", "drop"] {
+        let mut d = w.disk(RUNNING);
+        assert!(d.lock().unwrap());
+        let copy = d.copy_of_lock();
+        if release == "unlock" {
+            d.unlock();
+        } else {
+            drop(d);
+        }
+        assert!(w.disk(RUNNING).lock().unwrap(), "{release}");
+        drop(copy);
+    }
+}
+
 #[tokio::test]
 async fn two_commands_do_not_run_at_once() {
     let w = World::new(Scenario::ReplacesOlder);

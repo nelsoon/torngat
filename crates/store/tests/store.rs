@@ -8,7 +8,7 @@ use tempfile::TempDir;
 use torngat_store::testnet::TestNet;
 mod common;
 
-use common::{members, open, wait_leader};
+use common::{current_leader, members, open, open_unregistered, wait_leader};
 use torngat_store::{Key, Node, NodeId, Precondition, Prefix, Store, StoreError, default_config};
 
 fn key(name: &str) -> Key {
@@ -1352,4 +1352,158 @@ async fn a_refused_snapshot_is_fatal() {
         "{e:?}"
     );
     s.shutdown().await.unwrap();
+}
+
+/// The current term of `s`, from its metrics.
+fn term_of(s: &Store) -> u64 {
+    use openraft::async_runtime::WatchReceiver;
+    s.raft().metrics().borrow_watched().current_term
+}
+
+/// A leader hands leadership to the node it names: the test network carries the transfer to its
+/// target, which campaigns at once and wins the next term. (openraft's default network refuses
+/// it; the old leader then waits an election timeout, steps down, campaigns itself and wins that
+/// term in its turn, since its election starts first.) Asserted on who leads the next term, not
+/// on timing. The election timeouts are long (3-6 s), so that the old leader's own fallback, an
+/// election timeout after the transfer, cannot overtake a transfer slowed by a loaded machine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn leadership_moves_to_the_node_it_is_transferred_to() {
+    let net = TestNet::default();
+    let dirs: Vec<TempDir> = (0..3).map(|_| TempDir::new().unwrap()).collect();
+    let config = openraft::Config {
+        heartbeat_interval: 300,
+        election_timeout_min: 3000,
+        election_timeout_max: 6000,
+        ..default_config()
+    };
+    let mut stores = Vec::new();
+    for (i, d) in dirs.iter().enumerate() {
+        let id = i as NodeId + 1;
+        let s = open_unregistered(&net, d.path(), id, config.clone()).await;
+        net.register(id, s.raft().clone());
+        stores.push(s);
+    }
+    stores[0].initialize(members(&[1, 2, 3])).await.unwrap();
+    // Every node in turn, twice: each transfer starts from the leader the previous one made.
+    for target in [1, 2, 3, 1, 2, 3] {
+        let (leader, _) = leader_and_others(&stores, None).await;
+        if leader.id() == target {
+            continue;
+        }
+        let before = term_of(leader);
+        leader
+            .raft()
+            .trigger()
+            .transfer_leader(target)
+            .await
+            .unwrap();
+        // The first node that leads a later term, by its own metrics (one consistent reading:
+        // another node's view of who leads can lag behind the terms).
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let (next, term) = loop {
+            let leading = stores.iter().find_map(|s| {
+                use openraft::async_runtime::WatchReceiver;
+                let m = s.raft().metrics().borrow_watched().clone();
+                (m.state == openraft::ServerState::Leader && m.current_term > before)
+                    .then_some((s.id(), m.current_term))
+            });
+            if let Some(found) = leading {
+                break found;
+            }
+            assert!(Instant::now() < deadline, "no leader of a later term");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        assert_eq!(next, target, "the next term's leader is not the target");
+        assert_eq!(term, before + 1);
+        // The new leader takes writes.
+        put_on_leader(&stores, None, key("transfer"), &[target as u8]).await;
+    }
+    for s in &stores {
+        s.shutdown().await.unwrap();
+    }
+}
+
+/// A member removed from the cluster is refused by the others, as the peer service refuses a
+/// member whose record is `removed` (`TestNet::remove`): a node cut off while it was removed,
+/// which still counts itself a voter, keeps campaigning once the cut heals, but none of its
+/// vote requests reaches anyone; it gets no read index and learns nothing more. The leader and
+/// the term move only if a member campaigned (which a slow machine can cause), never because of
+/// it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removed_member_is_refused_and_does_not_disturb_the_others() {
+    let net = TestNet::default();
+    let dirs: Vec<TempDir> = (0..3).map(|_| TempDir::new().unwrap()).collect();
+    let stores = three(&net, &dirs, Duration::from_secs(2)).await;
+    let (leader, others) = leader_and_others(&stores, None).await;
+    let (gone, stay) = (others[0], others[1]);
+    let r = put_on_leader(&stores, None, key("removed"), b"1").await;
+    applied(gone, r).await;
+
+    // Removed while it cannot hear of it.
+    net.isolate(gone.id());
+    leader
+        .raft()
+        .change_membership(
+            openraft::ChangeMembers::RemoveVoters([gone.id()].into()),
+            false,
+        )
+        .await
+        .unwrap();
+    net.remove(gone.id());
+    net.heal();
+    let gone_applied = gone.progress().1;
+    let term = term_of(leader);
+    let gone_votes = net.votes_delivered(gone.id());
+    // What it sent: refused, or (if the refusal failed) delivered.
+    let sent = || net.refused_from(gone.id()) + net.votes_delivered(gone.id());
+    let sent_before = sent();
+    let member_votes = || net.votes_delivered(leader.id()) + net.votes_delivered(stay.id());
+    let members_before = member_votes();
+
+    // It campaigns (each campaign asks both others): wait for several refused campaigns, however
+    // long the machine takes, and watch the members meanwhile.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while sent() < sent_before + 6 {
+        assert!(
+            Instant::now() < deadline,
+            "the removed node never campaigned"
+        );
+        assert_ne!(
+            current_leader(&[leader, stay], None).await,
+            Some(gone.id()),
+            "the members follow the removed node"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        net.votes_delivered(gone.id()),
+        gone_votes,
+        "a vote request of the removed node was delivered"
+    );
+    assert!(
+        net.call(gone.id(), leader.id(), leader.read_index())
+            .await
+            .is_err(),
+        "a removed node got a read index"
+    );
+    // Writes go on among the members (through whichever leads) and do not reach it.
+    let r = put_on_leader(&stores, Some(gone.id()), key("removed"), b"2").await;
+    applied(stay, r).await;
+    applied(leader, r).await;
+    assert_eq!(
+        gone.progress().1,
+        gone_applied,
+        "a removed node learned more"
+    );
+    let unchanged = term_of(leader) == term
+        && term_of(stay) == term
+        && wait_leader(&[leader, stay], None).await == leader.id();
+    assert!(
+        unchanged || member_votes() > members_before,
+        "the leader or the term moved, and no member campaigned"
+    );
+
+    for s in &stores {
+        s.shutdown().await.unwrap();
+    }
 }
