@@ -4,7 +4,10 @@
 //! instance stays in its node's wanted set, with its addresses and volumes, and its node stops it
 //! and reports it `stopped` at that generation. This pass removes it then, and only then: its
 //! operation done first, then the object, with a compare-and-swap on the revision whose status it
-//! read. Once the object is gone, the interface pass releases its addresses and the disks pass its
+//! read. A done operation is the decision: a pass that stopped between the two writes (a crash, a
+//! lost race, a store error) leaves the object to a later pass, which removes it whatever its
+//! status says by then, so a done operation always ends with the object gone. Once the object is
+//! gone, the interface pass releases its addresses and the disks pass its
 //! volumes (deleting its boot disk if it was to be), as for any instance that is gone, and the
 //! node gets the instance's `Remove` (`crate::node_index`).
 //!
@@ -23,56 +26,89 @@ use torngat_store::{Precondition, StoreError};
 use crate::scheduler::{ScheduleError, list_all};
 use crate::{Controller, keys, ops};
 
-/// Whether `i`'s delete is confirmed: it has no node, or its node reported it stopped at the
-/// generation that carries the delete, or later.
+/// Whether the delete of `i` (marked) is confirmed: it has no node, or its node reported it
+/// stopped at the generation that carries the delete, or later.
 fn confirmed(i: &Instance) -> bool {
-    i.metadata.delete_time.is_some()
-        && (i.status.node.is_none()
-            || (i.status.phase == InstancePhase::Stopped
-                && i.status.observed_generation >= i.metadata.generation))
+    i.status.node.is_none()
+        || (i.status.phase == InstancePhase::Stopped
+            && i.status.observed_generation >= i.metadata.generation)
 }
 
-/// One pass. Returns how many instances it removed.
+/// One pass. Returns how many instances it removed. Each instance on its own: one whose step
+/// fails (its operation record does not decode, a store error) is tried again at the next pass,
+/// and does not hold back the others' deletes; the failures are logged once per pass.
 pub async fn finish_deletes_once(ctl: &Controller) -> Result<usize, ScheduleError> {
-    let mut n = 0;
+    let mut removed = 0;
+    let mut failed = 0;
+    let mut first = None;
     for (key, v) in list_all(&ctl.store, &keys::all_instances()?).await? {
         // One that does not decode is left: it may be anything.
         let Ok(inst) = serde_json::from_slice::<Instance>(&v.value) else {
             continue;
         };
-        if !confirmed(&inst) {
+        if inst.metadata.delete_time.is_none() {
             continue;
         }
-        if let Some(id) = inst.status.pending_operation {
-            let target = format!(
-                "{}/instances/{}",
-                inst.metadata.scope.segments().join("/"),
-                inst.metadata.name
-            );
-            let op = Operation {
-                id,
-                target,
-                done: true,
-                error: None,
-                message: None,
-            };
-            ops::finish(ctl, op).await?;
-        }
-        match ctl
-            .store
-            .delete(key, Precondition::Revision(v.revision))
-            .await
-        {
-            Ok(_) => {
+        match finish_one(ctl, key, v.revision, &inst).await {
+            Ok(true) => {
                 tracing::info!(instance = %inst.metadata.uid, "deleted instance removed");
-                n += 1;
+                removed += 1;
             }
-            // Changed since it was read: the next pass looks again.
-            Err(StoreError::PreconditionFailed { .. }) => {}
-            Err(e) => return Err(e.into()),
+            Ok(false) => {}
+            Err(e) => {
+                failed += 1;
+                first.get_or_insert((inst.metadata.uid, e));
+            }
         }
     }
-    Ok(n)
+    if let Some((uid, e)) = first {
+        tracing::warn!(failed, instance = %uid, error = %e,
+            "instance deletes not finished: tried again at the next pass");
+    }
+    Ok(removed)
+}
+
+/// Removes the instance at `key` (read at `revision`) if its delete is decided: confirmed by its
+/// node, or its operation already done, which only this pass writes, after a confirmation (a
+/// pass that wrote it may have stopped before the removal). The operation is done first: once the
+/// object is gone, it is done; until then, a later pass removes the object. Whether it removed it.
+async fn finish_one(
+    ctl: &Controller,
+    key: torngat_store::Key,
+    revision: u64,
+    inst: &Instance,
+) -> Result<bool, ScheduleError> {
+    let op = inst.status.pending_operation;
+    let decided = confirmed(inst)
+        || match op {
+            Some(id) => ops::is_done(ctl, id).await?,
+            None => false,
+        };
+    if !decided {
+        return Ok(false);
+    }
+    if let Some(id) = op {
+        let op = Operation {
+            id,
+            target: ops::target(inst),
+            done: true,
+            error: None,
+            message: None,
+        };
+        if !ops::finish(ctl, op).await? {
+            return Ok(false);
+        }
+    }
+    match ctl
+        .store
+        .delete(key, Precondition::Revision(revision))
+        .await
+    {
+        Ok(_) => Ok(true),
+        // Changed since it was read: the next pass looks again.
+        Err(StoreError::PreconditionFailed { .. }) => Ok(false),
+        Err(e) => Err(e.into()),
+    }
 }
 
 #[cfg(test)]
@@ -178,6 +214,86 @@ mod tests {
         assert!(store.get(&ikey("c")).await.unwrap().is_none());
         assert!(op_done(&store, op2).await);
         assert_eq!(finish_deletes_once(&ctl).await.unwrap(), 0);
+        store.shutdown().await.unwrap();
+    }
+
+    /// One delete that cannot be finished (its operation record does not decode) does not hold
+    /// back another's: the pass goes on, and tries it again later.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_delete_that_fails_does_not_hold_back_the_others() {
+        let (_dir, store) = store().await;
+        let ctl = ctl(&store);
+        let (bad, good) = (Uuid::now_v7(), Uuid::now_v7());
+        store
+            .put(
+                keys::operation(bad).unwrap(),
+                b"not an operation".to_vec(),
+                Precondition::None,
+            )
+            .await
+            .unwrap();
+        // `a` is read before `b`.
+        for (name, op) in [("a", bad), ("b", good)] {
+            store
+                .put(
+                    ikey(name),
+                    deleting(name, Some("n1"), "stopped", 2, op),
+                    Precondition::None,
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(finish_deletes_once(&ctl).await.unwrap(), 1);
+        assert!(store.get(&ikey("a")).await.unwrap().is_some());
+        assert!(store.get(&ikey("b")).await.unwrap().is_none());
+        assert!(op_done(&store, good).await);
+        store.shutdown().await.unwrap();
+    }
+
+    /// A pass that wrote the operation done and stopped before the removal (a crash, a lost race):
+    /// the next pass removes the object, also if its status no longer says `stopped` by then, so
+    /// the operation never says done while the instance stays. An operation not done is never
+    /// taken for a decision.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_operation_done_always_ends_with_the_object_gone() {
+        let (_dir, store) = store().await;
+        let ctl = ctl(&store);
+        let op = Uuid::now_v7();
+        // Its node's word changed after the operation was written done.
+        store
+            .put(
+                ikey("a"),
+                deleting("a", Some("n1"), "failed", 2, op),
+                Precondition::None,
+            )
+            .await
+            .unwrap();
+        let pending = |done: bool| Operation {
+            id: op,
+            target: "orgs/acme/projects/web/instances/a".into(),
+            done,
+            error: None,
+            message: None,
+        };
+        store
+            .put(
+                keys::operation(op).unwrap(),
+                serde_json::to_vec(&pending(false)).unwrap(),
+                Precondition::None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(finish_deletes_once(&ctl).await.unwrap(), 0, "not decided");
+        store
+            .put(
+                keys::operation(op).unwrap(),
+                serde_json::to_vec(&pending(true)).unwrap(),
+                Precondition::None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(finish_deletes_once(&ctl).await.unwrap(), 1);
+        assert!(store.get(&ikey("a")).await.unwrap().is_none());
         store.shutdown().await.unwrap();
     }
 

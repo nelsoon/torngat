@@ -31,8 +31,18 @@ fn outcome(i: &Instance) -> Option<Option<OperationError>> {
     }
 }
 
-/// Writes the operation as done (creating it if missing). Idempotent.
-pub(crate) async fn finish(ctl: &Controller, op: Operation) -> Result<(), ScheduleError> {
+/// The resource path that an instance's operations name.
+pub(crate) fn target(inst: &Instance) -> String {
+    format!(
+        "{}/instances/{}",
+        inst.metadata.scope.segments().join("/"),
+        inst.metadata.name
+    )
+}
+
+/// Writes the operation as done (creating it if missing). Idempotent. Whether it is done now:
+/// `false` if other writers kept it from being written (the next pass tries again).
+pub(crate) async fn finish(ctl: &Controller, op: Operation) -> Result<bool, ScheduleError> {
     let key = keys::operation(op.id)?;
     for _ in 0..8 {
         let cur = ctl.store.get(&key).await?;
@@ -40,7 +50,7 @@ pub(crate) async fn finish(ctl: &Controller, op: Operation) -> Result<(), Schedu
             Some(v) => {
                 let existing: Operation = serde_json::from_slice(&v.value)?;
                 if existing.done {
-                    return Ok(());
+                    return Ok(true);
                 }
                 Precondition::Revision(v.revision)
             }
@@ -51,12 +61,20 @@ pub(crate) async fn finish(ctl: &Controller, op: Operation) -> Result<(), Schedu
             .put(key.clone(), serde_json::to_vec(&op)?, pre)
             .await
         {
-            Ok(_) => return Ok(()),
+            Ok(_) => return Ok(true),
             Err(StoreError::PreconditionFailed { .. }) => continue,
             Err(e) => return Err(e.into()),
         }
     }
-    Ok(()) // contended: the next pass retries
+    Ok(false)
+}
+
+/// Whether the operation `id` is recorded as done.
+pub(crate) async fn is_done(ctl: &Controller, id: uuid::Uuid) -> Result<bool, ScheduleError> {
+    Ok(match ctl.store.get(&keys::operation(id)?).await? {
+        Some(v) => serde_json::from_slice::<Operation>(&v.value)?.done,
+        None => false,
+    })
 }
 
 /// One pass. Returns the number of operations completed.
@@ -76,23 +94,17 @@ pub async fn complete_operations_once(ctl: &Controller) -> Result<usize, Schedul
         let Some(error) = outcome(&inst) else {
             continue;
         };
-        let target = format!(
-            "{}/instances/{}",
-            inst.metadata.scope.segments().join("/"),
-            inst.metadata.name
-        );
-        finish(
-            ctl,
-            Operation {
-                id: op_id,
-                target,
-                done: true,
-                error,
-                message: None,
-            },
-        )
-        .await?;
+        let op = Operation {
+            id: op_id,
+            target: target(&inst),
+            done: true,
+            error,
+            message: None,
+        };
         // Clear the link only after the operation is durably done.
+        if !finish(ctl, op).await? {
+            continue;
+        }
         inst.status.pending_operation = None;
         inst.metadata.etag = None;
         match ctl

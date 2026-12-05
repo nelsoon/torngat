@@ -653,6 +653,73 @@ mod tests {
         json!({"kind": "project", "org": "acme", "project": "web"})
     }
 
+    /// An instance being deleted gets nothing more from the disks pass: no boot disk is made for
+    /// it, no volume attached to it, no message; the same instance not being deleted gets its boot
+    /// disk (and is told why its data volume cannot be attached).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_deleting_instance_gets_no_boot_disk_and_no_volume() {
+        let (_dir, store) = crate::node_index::tests::store().await;
+        let ctl = Controller::new(
+            store.clone(),
+            std::sync::Arc::new(torngat_keys::PlatformKey::generate().unwrap()),
+        );
+        let scope: Scope = serde_json::from_value(project()).unwrap();
+        let data: Volume = obj(
+            "data",
+            project(),
+            json!({"volume_type": "fast", "size_gib": 1}),
+            json!({}),
+        );
+        let vkey = keys::volume(&scope, &n("data")).unwrap();
+        store
+            .put(
+                vkey.clone(),
+                serde_json::to_vec(&data).unwrap(),
+                Precondition::None,
+            )
+            .await
+            .unwrap();
+        let mut web = serde_json::to_value(obj::<Instance>(
+            "web",
+            project(),
+            json!({"vcpus": 1, "memory_mib": 64,
+                   "boot_disk": {"volume_type": "fast", "size_gib": 2},
+                   "disks": [{"volume": "data"}]}),
+            json!({"phase": "running", "node": "n1"}),
+        ))
+        .unwrap();
+        web["metadata"]["delete_time"] = json!("2026-12-04T00:00:00Z");
+        let ikey = keys::instance(&scope, &n("web")).unwrap();
+        let put = |v: &serde_json::Value| {
+            store.put(
+                ikey.clone(),
+                serde_json::to_vec(v).unwrap(),
+                Precondition::None,
+            )
+        };
+        put(&web).await.unwrap();
+        let boot = keys::volume(&scope, &n("web-boot")).unwrap();
+
+        disks_once(&ctl).await.unwrap();
+        assert!(store.get(&boot).await.unwrap().is_none(), "no boot disk");
+        let v: Volume =
+            serde_json::from_slice(&store.get(&vkey).await.unwrap().unwrap().value).unwrap();
+        assert_eq!(v.status.attached_to, None);
+        let i: Instance =
+            serde_json::from_slice(&store.get(&ikey).await.unwrap().unwrap().value).unwrap();
+        assert_eq!(i.status.message, None);
+
+        // The control: not being deleted, it gets its boot disk.
+        web["metadata"]
+            .as_object_mut()
+            .unwrap()
+            .remove("delete_time");
+        put(&web).await.unwrap();
+        disks_once(&ctl).await.unwrap();
+        assert!(store.get(&boot).await.unwrap().is_some(), "its boot disk");
+        store.shutdown().await.unwrap();
+    }
+
     #[test]
     fn needs_and_fits() {
         const GIB: u64 = 1 << 30;
