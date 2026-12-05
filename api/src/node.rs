@@ -188,6 +188,11 @@ pub struct NodeStatus {
     /// Server-set: shown from the record, never taken from the agent nor stored with the node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub member: Option<MemberStatus>,
+    /// Why the node's membership cannot be told (a member record that cannot be read, which could
+    /// be this node's): [`NodeStatus::member`] is then absent whether or not the node is a member.
+    /// Server-set: never taken from the agent nor stored with the node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_error: Option<String>,
 }
 
 /// What a node runs, as it reports it. Each part is absent when the node could not read it. Every
@@ -1030,6 +1035,7 @@ mod tests {
         assert!(v.get("peer_address").is_none());
         let v = serde_json::to_value(NodeStatus::default()).unwrap_or_else(|e| unreachable!("{e}"));
         assert!(v.get("control_address").is_none() && v.get("member").is_none());
+        assert!(v.get("member_error").is_none());
     }
 
     #[test]

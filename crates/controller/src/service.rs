@@ -131,6 +131,7 @@ impl Report {
             // Server-set: what the controller saw of the connection, and the member record.
             control_address: None,
             member: None,
+            member_error: None,
             // decides-nothing: begin
             host: None,
         };
@@ -154,6 +155,15 @@ impl RenewalLimit {
         }
         last.insert(node.clone(), now);
         true
+    }
+
+    /// Gives back `node`'s attempt taken at `at`: a call that had no answer to give (the store
+    /// did not answer), so that the node can ask again without waiting its minute.
+    pub(crate) fn give_back(&self, node: &Name, at: Instant) {
+        let mut last = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if last.get(node) == Some(&at) {
+            last.remove(node);
+        }
     }
 }
 
@@ -961,16 +971,23 @@ impl Control for ControlService {
         let ca = self.ctl.ca.as_ref().ok_or_else(|| {
             Status::unimplemented("this controller does not issue member certificates")
         })?;
-        if !self.member_certs.allow(&me, Instant::now()) {
+        // Taken before the records are read, so that calls at once cannot pass it together.
+        let taken = Instant::now();
+        if !self.member_certs.allow(&me, taken) {
             return Err(Status::resource_exhausted(
                 "member certificates were asked for less than a minute ago",
             ));
         }
         let now = OffsetDateTime::now_utc();
         let issued = crate::member_certs::issue(&self.ctl.store, ca, &me, &der, now).await;
-        let (id, issued) = issued.inspect_err(|e| {
+        if let Err(e) = &issued {
+            // No answer from the store is neither a certificate nor a refusal.
+            if e.code() == tonic::Code::Unavailable {
+                self.member_certs.give_back(&me, taken);
+            }
             tracing::warn!(node = %me, error = %e.message(), "member certificates refused");
-        })?;
+        }
+        let (id, issued) = issued?;
         tracing::info!(node = %me, member = id, not_after = %issued.not_after,
             "member certificates issued");
         Ok(Response::new(MemberCertificates {
@@ -1528,6 +1545,22 @@ mod tests {
                 .find(step)
                 .unwrap_or_else(|| panic!("heartbeat_check lacks {step:?}"));
         }
+    }
+
+    /// An attempt given back is free again; only the attempt that was taken is given back.
+    #[test]
+    fn an_attempt_without_an_answer_is_given_back() {
+        let limit = RenewalLimit::default();
+        let n1 = Name::new("n1").unwrap();
+        let t0 = Instant::now();
+        assert!(limit.allow(&n1, t0));
+        // Another attempt's time gives nothing back.
+        limit.give_back(&n1, t0 + Duration::from_secs(1));
+        assert!(!limit.allow(&n1, t0 + Duration::from_secs(2)));
+        limit.give_back(&n1, t0);
+        let t1 = t0 + Duration::from_secs(3);
+        assert!(limit.allow(&n1, t1));
+        assert!(!limit.allow(&n1, t1));
     }
 
     #[test]

@@ -39,8 +39,18 @@ hold a copy of the store yet. `torngatd init` records its node as the first memb
   (`status.control_address`).
 - `torngatd restore` brings back the memberships of the backup as they were.
 
-Going back to the previous version: it ignores the role's records and `status.member`, and refuses to read a node
-that has the role `standby-controller` (it does not know that role): take the role away before going back.
+Going back to the previous version: **take the role `standby-controller` away from every node first.** The previous
+version ignores the memberships and the new status fields, but it does not know that role, so it cannot read a node
+that holds it, and then:
+
+- the API fails on that node (`node get`, and `node set-roles` too, so the role can no longer be taken away there) and
+  on every page of `node list` that includes it;
+- the controller's pass that gives and frees instances' addresses fails at every pass, for every instance of the
+  cluster;
+- that node's registration, certificate renewal (also with a renewal token), volume keys and target host version are
+  refused, and no instance is placed on it.
+
+Other nodes keep their connections, heartbeats, volume keys and placements.
 
 ## Connections resist later decryption by a quantum computer
 

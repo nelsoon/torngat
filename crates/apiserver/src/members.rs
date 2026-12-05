@@ -40,9 +40,15 @@ fn member_err(e: MemberError) -> ApiError {
     }
 }
 
-/// The member records, by a linearizable read.
+/// The member records, by a linearizable read. Records that cannot be read are logged.
 pub(crate) async fn read(st: &AppState) -> Result<Members, ApiError> {
-    torngat_members::read(&st.store).await.map_err(member_err)
+    let members = torngat_members::read(&st.store).await.map_err(member_err)?;
+    let unreadable: Vec<_> = members.unreadable().collect();
+    if !unreadable.is_empty() {
+        tracing::error!(ids = ?unreadable,
+            "member records cannot be read: no node's membership can be told");
+    }
+    Ok(members)
 }
 
 /// Whether `node` has a member record that is not removed (an error when that cannot be told).
@@ -50,13 +56,27 @@ pub(crate) async fn is_member(st: &AppState, node: &Name) -> Result<bool, ApiErr
     Ok(read(st).await?.current(node).map_err(member_err)?.is_some())
 }
 
-/// What node status shows of `node`'s record that is not removed.
-pub(crate) fn status(members: &Members, node: &Name) -> Option<MemberStatus> {
-    members
-        .current(node)
-        .ok()
-        .flatten()
-        .map(|(id, _, r)| r.status(id))
+/// What node status shows of `node`'s membership: its record that is not removed, or why that
+/// cannot be told (`status.member_error`: a record that cannot be read could be this node's).
+pub(crate) fn status(members: &Members, node: &Name) -> (Option<MemberStatus>, Option<String>) {
+    match members.current(node) {
+        Ok(found) => (found.map(|(id, _, r)| r.status(id)), None),
+        Err(e) => (None, Some(e.to_string())),
+    }
+}
+
+/// A refusal of [`joins`] once the node's roles are written: the role stays, and no member was
+/// made. The operator takes the role away, or sets it again once the cause is gone.
+fn stored_without_member(node: &Name, e: ApiError) -> ApiError {
+    match e {
+        ApiError::InvalidArgument(m) | ApiError::FailedPrecondition(m) => {
+            ApiError::FailedPrecondition(format!(
+                "the roles of node {node} were stored, but no member of the store was made: {m}; \
+                 take the role away, or set the roles again once that is fixed"
+            ))
+        }
+        e => e,
+    }
 }
 
 /// The kind of member `roles` make of a node through the API, if any.
@@ -182,7 +202,9 @@ pub(crate) async fn follow_roles(st: &AppState, node: &Name) -> Result<Members, 
             members.current(node).map_err(member_err)?,
         ) {
             (Some(_), None) => {
-                let new = joins(st, &n, &members).await?;
+                let new = joins(st, &n, &members)
+                    .await
+                    .map_err(|e| stored_without_member(node, e))?;
                 match torngat_members::create(&st.store, &new, now).await {
                     Ok(id) => {
                         tracing::info!(%node, member = id, kind = ?new.kind,
@@ -210,6 +232,17 @@ pub(crate) async fn follow_roles(st: &AppState, node: &Name) -> Result<Members, 
                     Err(MemberError::State { .. } | MemberError::Removed(_)) => {}
                     Err(e) => return Err(member_err(e)),
                 }
+            }
+            // The role is held while its record is on its way out: an update that took the role
+            // away marked it after this one, which gave the role back, passed its check.
+            (Some(kind), Some((id, _, r)))
+                if r.kind == kind && r.state == MemberState::Removing =>
+            {
+                return Err(ApiError::FailedPrecondition(format!(
+                    "node {node} holds the role, but its member record {id} is being removed (the \
+                     role was taken away meanwhile): wait until the record is removed, then set \
+                     the roles again"
+                )));
             }
             _ => return Ok(members),
         }

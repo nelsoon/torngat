@@ -731,7 +731,8 @@ async fn with_server_status(
     node: &mut Node,
     members: &torngat_members::Members,
 ) -> Result<(), ApiError> {
-    node.status.member = crate::members::status(members, &node.metadata.name);
+    (node.status.member, node.status.member_error) =
+        crate::members::status(members, &node.metadata.name);
     with_certificate(st, node).await
 }
 

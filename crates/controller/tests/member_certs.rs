@@ -196,3 +196,33 @@ async fn register_records_the_connection_s_address_not_the_reported_one() {
     assert_eq!(node.status.agent_version.as_deref(), Some("x"));
     e.store.shutdown().await.unwrap();
 }
+
+/// A node that registers again with an unchanged report writes nothing, its control connection's
+/// address included: reports that change nothing cost no Raft write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unchanged_registration_writes_nothing() {
+    let e = common::env_with(Vec::new(), false, false).await;
+    let cfg = node_cfg(&e, "n1", "active").await;
+    let mut c = torngat_agent::connect(&cfg).await.unwrap();
+    let request = || RegisterRequest {
+        api_version: API_VERSION.into(),
+        node_status_json: serde_json::to_vec(&serde_json::json!({"agent_version": "x"})).unwrap(),
+    };
+    c.register(request()).await.unwrap();
+    let key = torngat_controller::keys::node(&n("n1")).unwrap();
+    let first = e.store.get(&key).await.unwrap().unwrap();
+    let node: Node = serde_json::from_slice(&first.value).unwrap();
+    assert_eq!(
+        node.status.control_address,
+        Some("127.0.0.1".parse().unwrap())
+    );
+    // What the controller writes once at its start (the store's history) is done by now.
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    let (_, writes) = e.store.op_counts();
+    for _ in 0..3 {
+        c.register(request()).await.unwrap();
+    }
+    assert_eq!(e.store.op_counts().1, writes, "no write");
+    assert_eq!(e.store.get(&key).await.unwrap().unwrap(), first);
+    e.store.shutdown().await.unwrap();
+}

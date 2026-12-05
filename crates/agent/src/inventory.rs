@@ -164,6 +164,7 @@ pub fn collect(agent_version: &str) -> NodeStatus {
         // Server-set.
         control_address: None,
         member: None,
+        member_error: None,
     }
 }
 

@@ -2670,3 +2670,105 @@ async fn concurrent_role_updates_keep_one_member_record_per_node() {
     }
     e.store.shutdown().await.unwrap();
 }
+
+/// Sets `n`'s roles in its stored record, as an update that passed its check before the records
+/// changed would have left them.
+async fn store_roles(store: &Store, n: &str, roles: Value) {
+    edit(store, &["nodes", n], "platform", |v| {
+        v["spec"]["roles"] = roles.clone()
+    })
+    .await;
+}
+
+/// Roles and record that disagree after a race are refused, not answered as done: the role held
+/// while its record is `removing` (an update that took the role away marked it after one that
+/// gave it back had passed its check), and the role stored while no member could be made (the
+/// node left `active` in between). The node keeps the roles written, the records are as they
+/// were, and setting the roles again once the cause is gone makes the member.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_role_left_without_its_member_is_refused_not_answered_as_done() {
+    use torngat_api::node::MemberState;
+    let e = env().await;
+    first_member(&e.store).await;
+    tpm_required(&e.store, false).await;
+    let standby = json!({"roles": ["compute", "standby-controller"]});
+
+    // The role held, its record on its way out.
+    member_candidate(&e.store, "n1", "file", "active", Some("10.0.0.5")).await;
+    let (s, v) = set_spec(&e, "n1", standby.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (id, _) = record_of(&e.store, "n1").await.unwrap();
+    torngat_members::set_state(
+        &e.store,
+        id,
+        &[MemberState::Adding],
+        MemberState::Removing,
+        time::OffsetDateTime::now_utc(),
+    )
+    .await
+    .unwrap();
+    refused(
+        set_spec(&e, "n1", standby.clone()).await,
+        "FAILED_PRECONDITION",
+        "being removed",
+    );
+    let (_, v) = call(&e.app, "GET", "/v1/platform/nodes/n1", None, true).await;
+    assert_eq!(v["spec"]["roles"], standby["roles"]);
+    assert_eq!(v["status"]["member"]["state"], "removing");
+
+    // The role stored, the node no longer active: no member, and the call says so.
+    member_candidate(&e.store, "n2", "file", "provisioning", Some("10.0.0.6")).await;
+    store_roles(&e.store, "n2", standby["roles"].clone()).await;
+    let (s, v) = set_spec(&e, "n2", standby.clone()).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    let m = v["error"]["message"].as_str().unwrap();
+    assert!(
+        m.contains("were stored, but no member of the store was made") && m.contains("not active"),
+        "{m}"
+    );
+    assert_eq!(record_of(&e.store, "n2").await, None);
+    // Repaired by setting the roles again once the node is active.
+    edit(&e.store, &["nodes", "n2"], "platform", |v| {
+        v["status"]["phase"] = json!("active");
+    })
+    .await;
+    let (s, v) = set_spec(&e, "n2", standby.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["status"]["member"]["state"], "adding", "{v}");
+    e.store.shutdown().await.unwrap();
+}
+
+/// A member record that cannot be read hides no membership in silence: every node shows why its
+/// membership cannot be told (`status.member_error`), in a get and in the list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unreadable_member_record_is_shown_not_hidden() {
+    let e = env().await;
+    first_member(&e.store).await;
+    tpm_required(&e.store, false).await;
+    member_candidate(&e.store, "n1", "file", "active", Some("10.0.0.5")).await;
+    let (_, v) = call(&e.app, "GET", "/v1/platform/nodes/n1", None, true).await;
+    assert!(v["status"].get("member_error").is_none(), "{v}");
+    e.store
+        .put(
+            torngat_members::record_key(7).unwrap(),
+            b"{}".to_vec(),
+            torngat_store::Precondition::Absent,
+        )
+        .await
+        .unwrap();
+    let (s, v) = call(&e.app, "GET", "/v1/platform/nodes/n1", None, true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let why = v["status"]["member_error"].as_str().unwrap();
+    assert!(why.contains("platform/raft/members/7"), "{why}");
+    assert!(v["status"].get("member").is_none());
+    let (_, v) = call(&e.app, "GET", "/v1/platform/nodes", None, true).await;
+    assert!(
+        v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|n| n["status"]["member_error"].is_string()),
+        "{v}"
+    );
+    e.store.shutdown().await.unwrap();
+}

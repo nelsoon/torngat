@@ -74,8 +74,8 @@ has none and gets no instance until it has `compute` (see [Roles](nodes.md#roles
 [Roles](nodes.md#roles)).
 `node set-roles` keeps a node's target host version; `node set-host-version <node> none` clears it.
 `standby-controller` makes the node a member of the controllers' store; `--peer-address` is where the other members
-reach it (see [Standby controllers](nodes.md#standby-controllers)), and `node get` shows the membership in
-`status.member`.
+reach it (see [Standby controllers](nodes.md#standby-controllers)); without it, `set-roles` prints the address it took.
+`node get` shows the membership in `status.member`.
 `node set-host-version` records the host image version a node is meant to run, beside the version it reports (`TARGET`, `-`
 for none; see [Target host version](nodes.md#target-host-version)). It is what `torngatd host-update stage` on the node
 writes, and only that exact version ([Updating a node's operating system](changes.md#updating-a-nodes-operating-system)).

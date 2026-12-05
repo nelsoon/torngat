@@ -194,6 +194,24 @@ fn parse_roles(s: &str) -> Result<Roles, String> {
         .map(Roles)
 }
 
+/// What `set-roles` tells when the node's member address was not given: the one the server took
+/// (the address the node's connection to the controller comes from), so that an address seen
+/// through address translation is noticed. `None` without a member address in `answer`.
+fn member_address_note(answer: &[u8]) -> Option<String> {
+    let v: Value = serde_json::from_slice(answer).ok()?;
+    let m = v.pointer("/status/member")?;
+    let address = m.get("address")?.as_str()?;
+    let id = m.get("id")?.as_u64()?;
+    Some(output::sanitize(
+        format!(
+            "member {id} of the store, at {address}: the address the node's connection to the \
+             controller comes from; if the other members reach it at another address, give it \
+             with --peer-address"
+        )
+        .as_bytes(),
+    ))
+}
+
 /// A member's peer address: `ip:port`, or `ip` at the peer port.
 fn parse_peer_address(s: &str) -> Result<std::net::SocketAddr, String> {
     let a = s
@@ -910,6 +928,15 @@ fn answer(body: &[u8]) {
 /// Reads an object, changes its spec and sends it back with its etag; again if someone else
 /// changed it meanwhile (`409`).
 async fn patch_spec(c: &Client, path: &str, change: impl Fn(&mut Value)) -> Result<(), String> {
+    patch_spec_answer(c, path, change).await.map(drop)
+}
+
+/// [`patch_spec`], with the server's answer (already printed).
+async fn patch_spec_answer(
+    c: &Client,
+    path: &str,
+    change: impl Fn(&mut Value),
+) -> Result<Vec<u8>, String> {
     let mut last: Option<ApiError> = None;
     for _ in 0..RMW_TRIES {
         let obj = parse(&c.request("GET", path, None).await?)?;
@@ -920,7 +947,7 @@ async fn patch_spec(c: &Client, path: &str, change: impl Fn(&mut Value)) -> Resu
         {
             Ok(out) => {
                 answer(&out);
-                return Ok(());
+                return Ok(out);
             }
             Err(e) if e.status == 409 => last = Some(e),
             Err(e) => return Err(e.into()),
@@ -979,13 +1006,19 @@ async fn run(cli: &Cli) -> Result<(), String> {
         }) => {
             let path = NODE.item_path(project, name)?;
             let roles: std::collections::BTreeSet<_> = roles.0.iter().collect();
-            patch_spec(c, &path, |spec| {
+            let out = patch_spec_answer(c, &path, |spec| {
                 spec["roles"] = json!(roles);
                 if let Some(a) = peer_address {
                     spec["peer_address"] = json!(a);
                 }
             })
-            .await
+            .await?;
+            if peer_address.is_none()
+                && let Some(note) = member_address_note(&out)
+            {
+                eprintln!("{note}");
+            }
+            Ok(())
         }
         Command::Node(NodeCmd::SetHostVersion { name, version }) => {
             let path = NODE.item_path(project, name)?;
@@ -1222,6 +1255,18 @@ mod tests {
             parse_peer_address("2001:db8::2").unwrap().port(),
             torngat_api::node::PEER_PORT
         );
+        let note = member_address_note(
+            br#"{"status":{"member":{"id":2,"address":"10.0.0.2:7445","state":"adding"}}}"#,
+        )
+        .unwrap();
+        assert!(
+            note.contains("member 2")
+                && note.contains("10.0.0.2:7445")
+                && note.contains("--peer-address"),
+            "{note}"
+        );
+        assert_eq!(member_address_note(br#"{"status":{}}"#), None);
+        assert_eq!(member_address_note(b"not json"), None);
         for bad in [
             "",
             "host",

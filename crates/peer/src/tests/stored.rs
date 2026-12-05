@@ -340,3 +340,47 @@ async fn a_replica_sees_a_change_only_once_it_applied_it() {
         s.shutdown().await.unwrap();
     }
 }
+
+/// A read that fails is tried again after a short wait, with no change in the records to wake it:
+/// everything is refused meanwhile, and the records are back once a read succeeds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_read_is_tried_again_without_a_change() {
+    let c = Cluster::new();
+    let c1 = Cred::new(&c.ca, "c1", OffsetDateTime::now_utc());
+    let net = TestNet::default();
+    let dir = TempDir::new().unwrap();
+    let store = solo_store(&net, &dir, &c1).await;
+    let real = StoredRoster::local_read(store.clone());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = calls.clone();
+    let read: crate::stored::Read = Arc::new(move || {
+        if counted.fetch_add(1, Ordering::SeqCst) < 3 {
+            Err("a read that fails".into())
+        } else {
+            real()
+        }
+    });
+    let watch = store.watch(torngat_members::records_prefix().unwrap());
+    let roster = StoredRoster::start_reading(Some(watch), read);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(roster.members().is_none(), "refused while reads fail");
+    shows(&roster, "the first member", |m| m.by_id(1).is_some()).await;
+    assert!(calls.load(Ordering::SeqCst) >= 4);
+    store.shutdown().await.unwrap();
+}
+
+/// Once the task that keeps the roster has ended, by a panic too, the roster refuses everything:
+/// its last copy is not used.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_roster_whose_task_ended_refuses_everything() {
+    let roster = Arc::new(StoredRoster::default());
+    roster.set(Some(Vec::new()));
+    assert!(roster.members().is_some());
+    let guard = crate::stored::RefuseOnEnd(roster.clone());
+    let task = tokio::spawn(async move {
+        let _guard = guard;
+        panic!("the task that keeps the roster fails");
+    });
+    assert!(task.await.unwrap_err().is_panic());
+    assert!(roster.members().is_none());
+}

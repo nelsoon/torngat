@@ -123,7 +123,8 @@ node's membership in `status.member`:
 The address is the one given with `--peer-address` (`spec.peer_address` in the API), or else the address the node's
 connection to the controller comes from (`status.control_address`, as the controller sees it), at port 7445. Give it
 when the node reaches the controller through address translation, or from another network than the one the members
-use. It cannot be changed while the node is a member.
+use. Without `--peer-address`, `set-roles` prints the address that was taken. It cannot be changed while the node is a
+member.
 
 Giving the role is refused, and nothing changes, for a node that:
 
@@ -137,6 +138,17 @@ Giving the role is refused, and nothing changes, for a node that:
 
 A node that is a member (whatever its state but `removed`) cannot be [removed](#remove-a-node): take its role away
 first. A member that is taken away stays `removing` until a later version removes it.
+
+When two changes of a node's roles cross, or the node changes between the check and the membership being made, the
+roles can be stored without the membership they ask for. The call is then refused, and says so:
+
+- "the roles of node … were stored, but no member of the store was made: …": the reason follows (the node is no longer
+  `active`, no address can be used). Take the role away, or set the roles again once the reason is gone.
+- "node … holds the role, but its member record … is being removed": the role was taken away by another change in the
+  meantime. Wait until the membership is removed, then set the roles again.
+
+If `status.member_error` shows on the nodes, a membership record cannot be read (written by another version, or
+damaged): no node's membership can be told, and no member can be added until it is repaired.
 
 ## Target host version
 
