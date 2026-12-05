@@ -698,10 +698,17 @@ async fn the_ready_marker_is_written_after_the_first_comparison_only() {
     // ends before its `Compared`, and the marker is not written. (The session ends by itself.)
     let cfg2 = node_cfg(&e, "n2", "active").await;
     let mut client = torngat_agent::connect(&cfg2).await.unwrap();
-    // (The allowance is 6 at once; the later openings of these are refused, which does not matter.)
-    for _ in 0..8 {
-        let _ = common::sync(&mut client).await;
+    // Open streams until the controller refuses one (its allowance per node is used up). The
+    // allowance refills one opening per 10 seconds, so what remains time-dependent is that the
+    // session below starts within that time of the refusal (a few milliseconds here).
+    let mut refused = false;
+    for _ in 0..32 {
+        if common::sync(&mut client).await.is_err() {
+            refused = true;
+            break;
+        }
     }
+    assert!(refused, "the stream openings were never refused");
     tokio::time::timeout(std::time::Duration::from_secs(30), session(&cfg2, &kept))
         .await
         .unwrap()

@@ -909,8 +909,8 @@ WantedBy=multi-user.target"
   [ "$(guest systemctl is-active torngatd)" = active ] || note "torngatd is $(guest systemctl is-active torngatd)"
   has_entry "torngat_$V+" || fail "10: the entry of $V has no counter any more: it was marked good: $(echo $ENTRIES)"
   ok "$V is still a trial (counted): $(grep -F "torngat_$V" <<<"$ENTRIES" | xargs)"
-  guest "journalctl -b -o cat -u torngat-boot-check | grep -q 'waiting for torngatd to register'" ||
-    check "10: the boot check's journal does not say it waits for torngatd to register"
+  guest "journalctl -b -o cat -u torngat-boot-check | grep -q 'waiting for torngatd to complete a comparison with its controller'" ||
+    check "10: the boot check's journal does not say it waits for torngatd to complete a comparison with its controller"
   # The fall back comes by itself when the check's 15 minutes are over.
   old=$(boot_id)
   wait_boot_of "$old" "$R" "10: the fallback to $R"
