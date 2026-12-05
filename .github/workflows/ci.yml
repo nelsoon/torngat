@@ -34,6 +34,13 @@ jobs:
           restore-keys: v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.image.outputs.version }}-check-rust-1.98-
       - name: TPM libraries and a software TPM for the TPM tests
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libtss2-dev swtpm swtpm-tools
+      # cargo-nextest runs the test programs in parallel. It goes to ~/.cargo/bin, which the cache above
+      # does not hold, so it is not part of the cache key. The action is pinned to a commit; the tool
+      # version is fixed and the action checks the download against the checksum in its own manifest.
+      - uses: taiki-e/install-action@893d6ee8d714b6c7dfe2bcd94e5759e9a7958a7e # v2.90.10
+        with:
+          tool: nextest@0.9.152
+          fallback: none
       - run: scripts/test-push-guard.sh
       - run: scripts/test-simplify-gate.sh
       - run: scripts/test-image-keys.sh
@@ -42,7 +49,9 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - run: cargo clippy -p torngatd --no-default-features --locked -- -D warnings
-      - run: eval "$(scripts/swtpm.sh start)" && cargo test --workspace --all-features --locked
+      - run: eval "$(scripts/swtpm.sh start)" && cargo nextest run --workspace --all-features --locked
+      # nextest does not run doc tests.
+      - run: cargo test --workspace --all-features --locked --doc
   deny:
     runs-on: ubuntu-latest
     steps:

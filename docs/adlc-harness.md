@@ -157,8 +157,10 @@ excluded from the cache as well) are not cached. A run saves the cache only when
 succeeds, and GitHub evicts the oldest entries when the repository's cache limit is exceeded.
 A pull request can read the default branch's cache but saves only its own, which no other
 branch reads. No executable outside `target/` (not
-`~/.cargo/bin`) is cached, and the `deny`, release, mutation-testing and review workflows have no
-cache. `release.yml` never uses one, and `scripts/test-release-workflow.sh` fails if it contains
+`~/.cargo/bin`) is cached: `cargo-nextest`, which runs the tests, is installed on every run by
+`taiki-e/install-action` (pinned to a commit SHA, tool version fixed, the download checked against
+the checksum in the action's manifest), and is not part of the key. The `deny`, release,
+mutation-testing and review workflows have no cache. `release.yml` never uses one, and `scripts/test-release-workflow.sh` fails if it contains
 `actions/cache` or a `cache:` input. To invalidate the cache, change the `v1` in the `key` and
 `restore-keys` lines to `v2`.
 
