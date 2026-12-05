@@ -58,6 +58,7 @@ async fn join_and_run(e: &Env, name: &str, runtime: FakeRuntime) -> AgentConfig 
         &n(name),
         &NodeKey::File(key.as_bytes().to_vec()),
         false,
+        torngat_agent::inventory::DiskProtection::NoMarker,
     )
     .await
     .unwrap();

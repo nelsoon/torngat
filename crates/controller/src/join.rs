@@ -6,7 +6,8 @@
 //! - `BeginTpmJoin` / `FinishTpmJoin`: the key is in a TPM, proven by attestation
 //!   (`torngat-attest`): the TPM's endorsement key is trusted (vendor anchor, or a pin on the
 //!   token), an attestation key in that TPM answers a credential challenge, and certifies the node
-//!   key as non-exportable.
+//!   key as non-exportable. While the cluster requires TPMs, a node that says its root file
+//!   system is not sealed to its TPM is refused first ([`check_root_disk`]).
 //!
 //! Order matters. Everything that can be checked without side effects is checked before the token
 //! is consumed: a malformed or unproven request never burns a token. Then:
@@ -370,6 +371,34 @@ fn check_version(v: &str) -> Result<(), Status> {
     }
 }
 
+/// While the cluster requires TPMs, refuses a node that says its root file system is not sealed to
+/// its TPM (`root_disk` of [`TpmJoinRequest`]): its key blob, and what it will hold, would lie on
+/// a disk anyone who has it can read, while the cluster records its key as held in a TPM. The
+/// node's word only: a guard against a mistake, not against a node that lies. A node that does
+/// not say (of the release before the field) is accepted; a value not defined is refused: a node
+/// sends only values that the controller's protocol knows.
+fn check_root_disk(tpm_required: bool, root_disk: i32) -> Result<(), Status> {
+    use torngat_proto::v1::RootDisk;
+    let disk = RootDisk::try_from(root_disk)
+        .map_err(|_| Status::invalid_argument("unknown root_disk value"))?;
+    if !tpm_required {
+        return Ok(());
+    }
+    let why = match disk {
+        RootDisk::Unstated | RootDisk::NoMarker => return Ok(()),
+        RootDisk::Provisional => {
+            "is not sealed to its TPM yet: run torngat-seal-root on the node, then join again"
+        }
+        RootDisk::Unprotected => {
+            "has its key on the boot partition, as it was made without a TPM: reinstall the \
+             node with its TPM turned on"
+        }
+    };
+    Err(Status::failed_precondition(format!(
+        "this cluster requires TPMs, and the node's root file system {why}"
+    )))
+}
+
 fn node_name(s: String) -> Result<Name, Status> {
     Name::new(s).map_err(|_| Status::invalid_argument("invalid node name"))
 }
@@ -492,6 +521,7 @@ impl Join for JoinService {
         let (tkey, tv, rec) = self
             .check_token(&r.token_id, &r.token_secret, &node)
             .await?;
+        check_root_disk(self.policy().await?.required, r.root_disk)?;
         let untrusted = |e: torngat_attest::AttestError| {
             Status::permission_denied(format!("TPM attestation refused: {e}"))
         };
@@ -648,6 +678,46 @@ mod tests {
             );
             assert!(!s.message().contains("is not enrolled"), "{}", s.message());
             assert!(!s.message().contains("tok-1"), "{}", s.message());
+        }
+    }
+
+    /// While TPMs are required, a node that says its root is provisional or unprotected is refused
+    /// with what to do; one that says nothing (the previous release) or has no marker is accepted;
+    /// with TPMs not required every defined value is accepted; an undefined value never is.
+    #[test]
+    fn a_root_disk_not_sealed_is_refused_only_while_tpms_are_required() {
+        use torngat_proto::v1::RootDisk;
+        let refused = |required: bool, disk: RootDisk| {
+            let s = check_root_disk(required, disk as i32).unwrap_err();
+            assert_eq!(s.code(), tonic::Code::FailedPrecondition, "{disk:?}");
+            s.message().to_owned()
+        };
+        assert_eq!(
+            refused(true, RootDisk::Provisional),
+            "this cluster requires TPMs, and the node's root file system is not sealed to its \
+             TPM yet: run torngat-seal-root on the node, then join again"
+        );
+        assert_eq!(
+            refused(true, RootDisk::Unprotected),
+            "this cluster requires TPMs, and the node's root file system has its key on the boot \
+             partition, as it was made without a TPM: reinstall the node with its TPM turned on"
+        );
+        for disk in [RootDisk::Unstated, RootDisk::NoMarker] {
+            check_root_disk(true, disk as i32).unwrap();
+        }
+        for disk in [
+            RootDisk::Unstated,
+            RootDisk::NoMarker,
+            RootDisk::Provisional,
+            RootDisk::Unprotected,
+        ] {
+            check_root_disk(false, disk as i32).unwrap();
+        }
+        for required in [true, false] {
+            for undefined in [4, -1, i32::MAX] {
+                let s = check_root_disk(required, undefined).unwrap_err();
+                assert_eq!(s.code(), tonic::Code::InvalidArgument, "{undefined}");
+            }
         }
     }
 

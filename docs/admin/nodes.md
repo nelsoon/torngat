@@ -30,6 +30,11 @@ trust, in one of two ways:
 - a token made for that TPM. Read its pin on the new node with `torngatd tpm-pin` and pass it as
   `ek_sha256`.
 
+While nodes must hold their key in a TPM, a node whose root file system is not sealed yet, or was made without a TPM,
+is refused, and its token kept: seal it first, or reinstall it with its TPM turned on for a root made without a TPM. A
+machine that does not run the platform image, a node of the previous release, or a modified node reports no unsealed
+root and is not refused ([disk encryption](disk-encryption.md#the-nodes-identity-key)).
+
 On a node with its key in the TPM, `torngatd` runs with a child, `torngatd tpm-helper`: only that child opens the
 TPM and signs with the key, so the programs `torngatd` runs (lvm, cryptsetup, systemctl) cannot reach it. If it
 stops, it is started again at the next connection.
