@@ -273,7 +273,9 @@ The owner sets these once, in the repository's settings; the workflow relies on 
   code-review service, a cloud account, package-registry trusted publishing) accepts a token from
   this repository's release workflow or `v*` tags. `claude.yml` and `claude-review.yml` hold
   `id-token: write` too, for the code-review action they run; what the service behind it accepts
-  from a token of the release workflow has not been checked. Also check that the app installed for
+  from a token of the release workflow has not been checked. `scorecard.yml` holds it too, on
+  `main` only, to publish the Scorecard result: also check that no relying party accepts a token
+  from this repository's `main` branch without checking the workflow. Also check that the app installed for
   it can do no more on the repository than those reviews need.
 - Releases: immutable releases on.
 - The ruleset on `main`: "Require review from Code Owners" (`.github/CODEOWNERS` covers the
