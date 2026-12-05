@@ -34,7 +34,9 @@ controller's; taking the role away removes the member and its copy. Members spea
 between their peer addresses). `torngatd init` records its node as the first member, at the address given with
 `--peer-address`; without it, set it once later (`torngat node set-roles <first node> <its roles> --peer-address
 <ip>`) before adding members. A standby's address is by default the node's address as the controller sees its
-connection (give it behind address translation or a proxy), and can be corrected while the membership is `adding`.
+connection; behind address translation or a proxy give the node's own address, since a member listens on it. It can
+be corrected while the membership is `adding`. A node that becomes a standby, or stops being one, restarts `torngatd`
+once (its instances keep running).
 
 - A cluster made by an earlier version has no record of its members: the role is refused there (make the cluster
   again with this version, as for any change before the first release).

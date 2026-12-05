@@ -231,9 +231,12 @@ of the model from day one.
   address and, until its store knows a voter, the leader named in its instruction); `run` refuses a
   store whose cluster uid is not the section's, and a non-voting member whose store knows no voter
   and whose section names no leader (it lost its store: it is made a member again through the role).
+  A member whose store cannot start runs on as a plain node, still acting on what it is told, and
+  tries its store again every 30 s.
   A node told to join gets its certificate, makes an empty store with the cluster uid, writes its
-  section last and restarts; told to leave, it writes its section away first, then wipes its store
-  and member certificate, and restarts as a plain node.
+  section last and restarts; told to leave, it writes its section away first, stops its store, then
+  wipes it and its member certificate, and restarts as a plain node. A leave counts only for the
+  cluster uid of its section.
 - Operator access to tenant data requires a time-limited, tenant-visible approval.
 
 ## Host OS and lifecycle

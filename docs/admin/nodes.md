@@ -126,8 +126,8 @@ What happens then, by itself, within seconds once the node is connected:
 
 1. The controller tells the node that it is a member, with the controller's identity and peer address.
 2. The node gets a member certificate from the controller (valid 30 days, renewed after 20), makes an empty copy of
-   the store, and restarts `torngatd` (its instances keep running: they are units of their own). From then on it
-   listens on its peer address.
+   the store, and restarts `torngatd` once (its instances keep running: they are units of their own). From then on
+   it listens on its peer address.
 3. The controller adds it to the store's group as a member without a vote: the node receives a copy of the whole
    store, then every change. Its membership is `learner`, then `ready` once it has caught up.
 
@@ -135,7 +135,7 @@ The standby keeps its copy up to date and serves nothing else yet: the API and t
 
 Taking the role away removes it: the controller takes the member out of the store's group (also when the node is
 off or unreachable), its membership becomes `removed` and stays so, and the node, when it hears of it, stops its copy,
-deletes it and its member certificate, and restarts as a plain node. Its connections to the other members are
+deletes it and its member certificate, and restarts `torngatd` once, as a plain node. Its connections to the other members are
 refused from then on. Giving it the role again makes it a new member, with a new number.
 
 ### Network
@@ -145,8 +145,16 @@ to the standby to send it the store, and the standby to the controller. Allow th
 addresses, and only there: a member takes a connection only from another member's address. The connection is TLS
 1.3 between member certificates; nothing else may use it.
 
-A member listens on its own peer address only, and connects from it: the address must be one of the node's own
-addresses (not a translated one).
+A member listens on its recorded peer address only, and connects from it, so that address must be one of the node's
+own addresses. Behind address translation or a proxy, the address the controller sees is not the node's: give the
+node's own address with `--peer-address` (see below).
+
+If the recorded address is not one of the node's own, the node cannot listen there: its log says `cannot listen on
+the peer address (it must be one of this node's own addresses): tried again in 10 s`, every 10 seconds, and the
+controller cannot send it the store (its membership stays `learner`). To correct it, take the role away, then give it
+back with the right address (`torngat node set-roles <node> <roles> --peer-address <ip>`): the node becomes a new
+member at that address. While the membership is still `adding` (seconds, once the node is connected), the address can
+also be corrected in place; the node then restarts `torngatd` once to listen there.
 
 ### See the members
 
@@ -161,7 +169,11 @@ whole new copy. Its member certificate is renewed from the controller when it is
 meanwhile, it is told to leave when it reconnects, and does.
 
 A standby whose copy of the store is lost (its disk replaced, `/var/lib/torngat/store` deleted) does not start its
-copy again, and says so in its log: take its role away, then give it back (it becomes a new member).
+copy again: it runs on as a plain node (its instances and the rest of its work go on) and says so in its log every 30
+seconds. To repair it, take its role away: the node is told to leave, removes what is left of its copy and its member
+certificate, and restarts `torngatd` once as a plain node. Then give the role back: it becomes a new member, with a new
+number, and gets a whole new copy. The same applies to a standby whose copy cannot start for another reason that its log
+names (a copy of another cluster, for example).
 
 Each member has a number of its own, never given to another member, also after it leaves. `node get` shows the
 node's membership in `status.member`:
