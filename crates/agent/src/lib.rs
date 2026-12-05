@@ -890,8 +890,11 @@ struct KeptState {
     host_root: std::path::PathBuf,
     /// Looks the refresh finished (each: the host status, and the full inventory when due).
     looks: std::sync::atomic::AtomicU64,
-    /// The ready marker ([`ready`]), written after each successful `Register`; `None`: none is kept.
+    /// The ready marker ([`ready`]), written at the first completed comparison of this run of the
+    /// daemon; `None`: none is kept.
     ready: Option<std::path::PathBuf>,
+    /// The marker was written in this run: later comparisons do not write it again.
+    ready_written: std::sync::atomic::AtomicBool,
     /// What the node holds from the controller. Held by the one session that runs.
     synced: tokio::sync::Mutex<Synced>,
 }
@@ -921,13 +924,17 @@ impl Kept {
             host_root,
             looks: Default::default(),
             ready,
+            ready_written: Default::default(),
             synced: Default::default(),
         }))
     }
 
-    /// Removes the ready marker: the daemon has not registered yet. A failure is logged; the marker
-    /// is rewritten at the next registration.
+    /// Removes the ready marker: the daemon has not completed a comparison yet. A failure is logged;
+    /// the marker is written at the first completed comparison.
     pub fn clear_ready(&self) {
+        self.0
+            .ready_written
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         if let Some(p) = &self.0.ready
             && let Err(e) = ready::clear(p)
         {
@@ -935,14 +942,22 @@ impl Kept {
         }
     }
 
-    /// Writes the ready marker: the controller has the node's status. A failure is logged and does
-    /// not stop the daemon (the node keeps its work); it is tried again at the next registration.
+    /// Writes the ready marker, once per run of the daemon: called when a stream's comparison
+    /// completes (its `Compared` is accepted); the node holds what the controller wants of it. A
+    /// call after the marker was written does nothing. A failure is logged and does not stop the
+    /// daemon (the node keeps its work); it is tried again at the next session's first comparison.
     /// Without the marker a boot on trial falls back after the boot check's time.
-    fn mark_ready(&self) {
+    pub fn mark_ready(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
         if let Some(p) = &self.0.ready
-            && let Err(e) = ready::mark(p)
+            && !self.0.ready_written.load(SeqCst)
         {
-            tracing::error!(error = %e, path = %p.display(), "cannot write the ready marker");
+            match ready::mark(p) {
+                Ok(()) => self.0.ready_written.store(true, SeqCst),
+                Err(e) => {
+                    tracing::error!(error = %e, path = %p.display(), "cannot write the ready marker")
+                }
+            }
         }
     }
 
@@ -967,7 +982,6 @@ impl Kept {
         if let Ok(mut h) = self.0.reported_host.lock() {
             *h = Some(status.host.clone());
         }
-        self.mark_ready();
     }
 }
 
@@ -1193,7 +1207,10 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                         // complete, and after each change.
                         let Some(lists) = synced.lists() else { continue };
                         // Its comparison done: the session counts as healthy from here.
-                        first_set.get_or_insert_with(std::time::Instant::now);
+                        if first_set.is_none() {
+                            first_set = Some(std::time::Instant::now());
+                            kept.mark_ready();
+                        }
                         // An undecodable entry (e.g. a newer controller) must not look "unassigned",
                         // or its workload would be stopped: give up on this session instead.
                         instances = lists
@@ -1592,6 +1609,45 @@ mod tests {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let tcp = dial(&l.local_addr().unwrap().to_string()).await.unwrap();
         assert!(tcp.nodelay().unwrap());
+    }
+
+    /// The ready marker is written by `mark_ready` (a stream's first completed comparison), once
+    /// per run: not before, and a later call does not write it again.
+    #[test]
+    fn the_ready_marker_is_written_once_by_the_first_comparison() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("run/ready");
+        let kept = Kept::with_ready_file(dir.path().to_path_buf(), marker.clone());
+        kept.clear_ready();
+        // Registered, not compared: nothing.
+        kept.reported(&torngat_api::node::NodeStatus::default());
+        assert!(!marker.exists());
+        kept.mark_ready();
+        assert!(marker.exists());
+        // A later comparison does nothing: a marker removed meanwhile is not put back.
+        std::fs::remove_file(&marker).unwrap();
+        kept.mark_ready();
+        assert!(!marker.exists());
+        // A new run of the daemon starts with `clear_ready`.
+        kept.clear_ready();
+        kept.mark_ready();
+        assert!(marker.exists());
+    }
+
+    /// A marker that cannot be written is not an error for the daemon, and the next comparison
+    /// tries again.
+    #[test]
+    fn a_failed_marker_write_is_tried_again_at_the_next_comparison() {
+        let dir = tempfile::tempdir().unwrap();
+        // The directory's place is taken by a file.
+        std::fs::write(dir.path().join("run"), b"").unwrap();
+        let marker = dir.path().join("run/ready");
+        let kept = Kept::with_ready_file(dir.path().to_path_buf(), marker.clone());
+        kept.mark_ready();
+        assert!(!marker.exists());
+        std::fs::remove_file(dir.path().join("run")).unwrap();
+        kept.mark_ready();
+        assert!(marker.exists());
     }
 
     /// `run_with` removes a marker of an earlier run before any early return: with credentials it
