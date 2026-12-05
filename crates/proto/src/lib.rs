@@ -53,6 +53,7 @@ pub mod v1 {
                 .field("node_name", &self.node_name)
                 .field("csr_der", &self.csr_der.len())
                 .field("ek_cert_der", &self.ek_cert_der.len())
+                .field("root_disk", &self.root_disk())
                 .finish_non_exhaustive()
         }
     }
@@ -126,6 +127,7 @@ mod tests {
             ek_cert_der: vec![],
             ak_public: vec![],
             node_key_public: vec![],
+            root_disk: 0,
         };
         for d in [format!("{join:?}"), format!("{tpm:?}")] {
             assert!(!d.contains(&shown(&SECRET)), "{d}");
@@ -133,6 +135,67 @@ mod tests {
             // Still useful for debugging.
             assert!(d.contains("0123456789abcdef") && d.contains("n1"), "{d}");
         }
+    }
+
+    /// `TpmJoinRequest` as the release before `root_disk` defined it.
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct PreviousTpmJoinRequest {
+        #[prost(string, tag = "1")]
+        api_version: String,
+        #[prost(string, tag = "2")]
+        token_id: String,
+        #[prost(bytes = "vec", tag = "3")]
+        token_secret: Vec<u8>,
+        #[prost(string, tag = "4")]
+        node_name: String,
+        #[prost(bytes = "vec", tag = "5")]
+        csr_der: Vec<u8>,
+        #[prost(bytes = "vec", tag = "6")]
+        ek_cert_der: Vec<u8>,
+        #[prost(bytes = "vec", tag = "7")]
+        ak_public: Vec<u8>,
+        #[prost(bytes = "vec", tag = "8")]
+        node_key_public: Vec<u8>,
+    }
+
+    #[test]
+    fn a_tpm_join_request_is_read_by_the_previous_release_and_from_it() {
+        use super::v1::RootDisk;
+        use prost::Message;
+        let previous = PreviousTpmJoinRequest {
+            api_version: "v1alpha1".into(),
+            token_id: "0123456789abcdef".into(),
+            token_secret: vec![7; 32],
+            node_name: "n2".into(),
+            csr_der: vec![1, 2, 3],
+            ek_cert_der: vec![4, 5],
+            ak_public: vec![6],
+            node_key_public: vec![8, 9],
+        };
+        let current = TpmJoinRequest {
+            api_version: previous.api_version.clone(),
+            token_id: previous.token_id.clone(),
+            token_secret: previous.token_secret.clone(),
+            node_name: previous.node_name.clone(),
+            csr_der: previous.csr_der.clone(),
+            ek_cert_der: previous.ek_cert_der.clone(),
+            ak_public: previous.ak_public.clone(),
+            node_key_public: previous.node_key_public.clone(),
+            root_disk: RootDisk::Provisional as i32,
+        };
+        // A node of the previous release, to a controller of this one: not stated.
+        let read = TpmJoinRequest::decode(previous.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(read.root_disk(), RootDisk::Unstated);
+        assert_eq!(
+            read,
+            TpmJoinRequest {
+                root_disk: 0,
+                ..current.clone()
+            }
+        );
+        // A node of this release, to a controller of the previous one: the rest reads as before.
+        let read = PreviousTpmJoinRequest::decode(current.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(read, previous);
     }
 
     #[test]

@@ -437,6 +437,24 @@ message TpmJoinRequest {
   // Marshalled TPMT_PUBLIC of the attestation key and of the node key.
   bytes ak_public = 7;
   bytes node_key_public = 8;
+  // What the node says of its root file system. Added after the first release: a node of that
+  // release does not send it (UNSTATED), and a controller of that release ignores it. While the
+  // cluster requires TPMs, PROVISIONAL and UNPROTECTED are refused (FAILED_PRECONDITION), before
+  // the challenge and without spending the token; any value not listed is INVALID_ARGUMENT.
+  // Self-reported: a guard against mistakes, not against a node that lies.
+  RootDisk root_disk = 9;
+}
+
+enum RootDisk {
+  // Not stated: a node of an earlier release.
+  ROOT_DISK_UNSTATED = 0;
+  // No marker of an unprotected root: sealed to the node's TPM, or a host that is not the
+  // platform image.
+  ROOT_DISK_NO_MARKER = 1;
+  // `torngat-seal-root` has not run yet: the disk key is still next to the disk.
+  ROOT_DISK_PROVISIONAL = 2;
+  // Made without a TPM: the disk key is a file on the boot partition.
+  ROOT_DISK_UNPROTECTED = 3;
 }
 message TpmChallenge {
   string challenge_id = 1;
