@@ -7,7 +7,8 @@
 mod common;
 
 use common::{env, n};
-use torngat_agent::join::{JoinError, join};
+use torngat_agent::inventory::DiskProtection;
+use torngat_agent::join::{JoinError, join as join_as};
 use torngat_agent::tpm::TpmKey;
 use torngat_agent::{AgentConfig, FakeRuntime, NodeKey};
 use torngat_pki::KeyStorage;
@@ -18,6 +19,17 @@ fn anchors() -> Vec<Vec<u8>> {
 }
 
 const HOUR: time::Duration = time::Duration::hours(1);
+
+/// Joins from a host whose root file system is sealed (or that is not the platform image).
+async fn join(
+    addr: &str,
+    token: &str,
+    node: &torngat_api::Name,
+    key: &NodeKey,
+    resume: bool,
+) -> Result<torngat_agent::join::Enrolled, JoinError> {
+    join_as(addr, token, node, key, resume, DiskProtection::NoMarker).await
+}
 
 // One test: a TPM without a resource manager serves one connection with few object slots.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -31,6 +43,19 @@ async fn tpm_join_and_mtls_with_the_tpm_key() {
 
     // Vendor anchors configured.
     let e = env(anchors(), true).await;
+    // TPMs are required: a node that says its root file system is not sealed is refused before
+    // the challenge, and the token survives.
+    let text = e.token(None, HOUR, None).await;
+    for root in [DiskProtection::Provisional, DiskProtection::Unprotected] {
+        let err = join_as(&e.join, &text, &n("n2"), &key, false, root)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, JoinError::Refused(m) if m.starts_with("this cluster requires TPMs, and the node's root file system ")),
+            "{err}"
+        );
+    }
+    assert!(e.token_exists(&text).await);
     // A token pinned to another TPM refuses this one, and survives.
     let wrong = e.token(None, HOUR, Some("a".repeat(64))).await;
     let err = join(&e.join, &wrong, &n("n2"), &key, false)
@@ -42,7 +67,6 @@ async fn tpm_join_and_mtls_with_the_tpm_key() {
     );
     assert!(e.token_exists(&wrong).await);
 
-    let text = e.token(None, HOUR, None).await;
     let creds = join(&e.join, &text, &n("n2"), &key, false).await.unwrap();
     assert!(!e.token_exists(&text).await);
     let ident = e.identity("n2").await;

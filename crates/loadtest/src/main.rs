@@ -321,7 +321,15 @@ async fn provision_one(api: &Api, dir: &Path, join: &str, name: &str, stats: &St
     let pem = torngat_pki::ca::node_key()?.serialize_pem();
     let key = torngat_agent::NodeKey::File(pem.clone().into_bytes());
     let started = Instant::now();
-    let enrolled = torngat_agent::join::join(join, &token, &node, &key, false).await?;
+    let enrolled = torngat_agent::join::join(
+        join,
+        &token,
+        &node,
+        &key,
+        false,
+        torngat_agent::inventory::DiskProtection::NoMarker,
+    )
+    .await?;
     stats.time("join", started.elapsed());
     let d = dir.join(name);
     std::fs::create_dir_all(&d)?;

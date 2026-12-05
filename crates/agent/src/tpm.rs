@@ -29,9 +29,10 @@ use tss_esapi::interface_types::ecc::EccCurve;
 use tss_esapi::interface_types::resource_handles::Hierarchy;
 use tss_esapi::interface_types::session_handles::PolicySession;
 use tss_esapi::structures::{
-    Data, Digest, EccPoint, EccScheme, EncryptedSecret, HashScheme, HashcheckTicket, IdObject,
-    KeyDerivationFunctionScheme, Private, Public, PublicBuilder, PublicEccParametersBuilder,
-    Signature, SignatureScheme, SymmetricDefinition, SymmetricDefinitionObject,
+    Auth, Data, Digest, EccPoint, EccScheme, EncryptedSecret, HashScheme, HashcheckTicket,
+    IdObject, KeyDerivationFunctionScheme, Private, Public, PublicBuilder,
+    PublicEccParametersBuilder, Signature, SignatureScheme, SymmetricDefinition,
+    SymmetricDefinitionObject,
 };
 use tss_esapi::tcti_ldr::TctiNameConf;
 use tss_esapi::traits::{Marshall, UnMarshall};
@@ -111,6 +112,13 @@ fn srk(ctx: &mut Context) -> Result<KeyHandle, TpmError> {
         .key_handle)
 }
 
+/// The node key's authorization value: none. Access to the TPM device is the boundary
+/// (`docs/SECURITY-NOTES.md`).
+const NODE_KEY_AUTH: Option<Auth> = None;
+
+/// The node key: an ECDSA P-256 signing key, fixed to this TPM and its parent, made inside it, used
+/// with an empty authorization value and no policy: no PCR binds it to what the machine booted
+/// (`docs/SECURITY-NOTES.md` says why). Pinned by `the_node_key_template_is_pinned`.
 fn node_key_template() -> Result<Public, TpmError> {
     // noDA: the key has no auth value, so dictionary-attack protection guards nothing. Without
     // it, every power loss after the key was used counts as a failed authorization, and a few
@@ -222,7 +230,7 @@ impl TpmKey {
         let inner = (|| {
             let template = node_key_template()?;
             let created = ctx.execute_with_nullauth_session(|c| {
-                c.create(parent, template, None, None, None, None)
+                c.create(parent, template, NODE_KEY_AUTH, None, None, None)
             })?;
             let blob = encode_blob(&created.out_public, &created.out_private)?;
             let key = ctx.execute_with_nullauth_session(|c| {
@@ -536,5 +544,50 @@ impl rustls::sign::Signer for TlsSigner {
 
     fn scheme(&self) -> rustls::SignatureScheme {
         rustls::SignatureScheme::ECDSA_NISTP256_SHA256
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::panic)]
+    use super::*;
+
+    /// The node key's settings are a security decision (`docs/SECURITY-NOTES.md`, node identity):
+    /// signing only, fixed to the TPM and to its parent, made inside it, usable with its (empty)
+    /// authorization value and not counted for dictionary attacks, no policy (so no PCR binding),
+    /// ECDSA P-256 with SHA-256. Changing one must be deliberate: this test says so.
+    #[test]
+    fn the_node_key_template_is_pinned() {
+        let Public::Ecc {
+            object_attributes: a,
+            name_hashing_algorithm,
+            auth_policy,
+            parameters,
+            unique,
+        } = node_key_template().unwrap()
+        else {
+            panic!("the node key is not an ECC key");
+        };
+        // Exactly these attributes: fixedTPM 1, fixedParent 4, sensitiveDataOrigin 5,
+        // userWithAuth 6, noDA 10, sign 18; none else (no adminWithPolicy, restricted, decrypt,
+        // stClear, encryptedDuplication).
+        let bits = |b: &[u32]| b.iter().map(|i| 1u32 << i).sum::<u32>();
+        assert_eq!(u32::from(a), bits(&[1, 4, 5, 6, 10, 18]));
+        assert!(auth_policy.value().is_empty(), "the node key has a policy");
+        assert_eq!(
+            NODE_KEY_AUTH, None,
+            "the node key has an authorization value"
+        );
+        assert_eq!(name_hashing_algorithm, HashingAlgorithm::Sha256);
+        assert_eq!(
+            parameters,
+            tss_esapi::structures::PublicEccParameters::new(
+                SymmetricDefinitionObject::Null,
+                EccScheme::EcDsa(HashScheme::new(HashingAlgorithm::Sha256)),
+                EccCurve::NistP256,
+                KeyDerivationFunctionScheme::Null,
+            )
+        );
+        assert_eq!(unique, EccPoint::default());
     }
 }

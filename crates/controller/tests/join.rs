@@ -4,14 +4,15 @@
 
 mod common;
 
-use common::{env, n, set_policy};
+use common::{Env, env, n, set_policy};
+use torngat_agent::inventory::DiskProtection;
 use torngat_agent::join::{Enrolled, JoinError};
 use torngat_agent::{AgentConfig, FakeRuntime, NodeKey};
 use torngat_api::Name;
 use torngat_controller::keys;
 use torngat_pki::{CaHash, JoinToken};
 use torngat_proto::API_VERSION;
-use torngat_proto::v1::JoinRequest;
+use torngat_proto::v1::{JoinRequest, RootDisk, TpmJoinRequest};
 use torngat_store::Precondition;
 
 fn fresh_key() -> String {
@@ -26,7 +27,7 @@ async fn join_with(
     resume: bool,
 ) -> Result<Enrolled, JoinError> {
     let key = NodeKey::File(key_pem.as_bytes().to_vec());
-    torngat_agent::join::join(addr, token, node, &key, resume).await
+    torngat_agent::join::join(addr, token, node, &key, resume, DiskProtection::NoMarker).await
 }
 
 /// Joins with a fresh key.
@@ -274,5 +275,81 @@ async fn a_tpm_required_cluster_refuses_file_keys() {
         .await
         .unwrap();
     assert!(join(&e.join, &text, &n("n2")).await.is_err());
+    e.store.shutdown().await.unwrap();
+}
+
+/// `BeginTpmJoin` as a node sends it, with `root_disk` as given (0: a node of the release before
+/// the field), a real CSR and no real TPM: a request that gets past the root disk check is then
+/// refused by the attestation, which tells the two apart. The answer's code and message.
+async fn begin_tpm_join(e: &Env, token: &str, root_disk: i32) -> (tonic::Code, String) {
+    let (t, _) = JoinToken::parse(token).unwrap();
+    let key = torngat_pki::ca::node_key().unwrap();
+    let csr = rcgen::CertificateParams::new(Vec::<String>::new())
+        .unwrap()
+        .serialize_request(&key)
+        .unwrap()
+        .der()
+        .to_vec();
+    let s = common::join_client(
+        &e.join,
+        e.ca.cert_pem().as_bytes(),
+        std::net::Ipv4Addr::LOCALHOST,
+    )
+    .await
+    .begin_tpm_join(TpmJoinRequest {
+        api_version: API_VERSION.into(),
+        token_id: t.id().into(),
+        token_secret: t.secret().to_vec(),
+        node_name: "n2".into(),
+        csr_der: csr,
+        ek_cert_der: b"not a certificate".to_vec(),
+        ak_public: vec![],
+        node_key_public: vec![],
+        root_disk,
+    })
+    .await
+    .unwrap_err();
+    (s.code(), s.message().to_owned())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn while_tpms_are_required_a_node_whose_root_is_not_sealed_is_refused() {
+    let e = env(Vec::new(), true).await;
+    let text = e.token(None, DAY, None).await;
+    let passed = |(code, m): (tonic::Code, String)| {
+        assert_eq!(code, tonic::Code::PermissionDenied, "{m}");
+        assert!(m.starts_with("TPM attestation refused"), "{m}");
+    };
+    // Refused before the challenge, with what to do; the token is not spent.
+    let (code, m) = begin_tpm_join(&e, &text, RootDisk::Provisional as i32).await;
+    assert_eq!(code, tonic::Code::FailedPrecondition);
+    assert_eq!(
+        m,
+        "this cluster requires TPMs, and the node's root file system is not sealed to its TPM \
+         yet: run torngat-seal-root on the node, then join again"
+    );
+    let (code, m) = begin_tpm_join(&e, &text, RootDisk::Unprotected as i32).await;
+    assert_eq!(code, tonic::Code::FailedPrecondition);
+    assert_eq!(
+        m,
+        "this cluster requires TPMs, and the node's root file system has its key on the boot \
+         partition, as it was made without a TPM: reinstall the node with its TPM turned on"
+    );
+    assert!(e.token_exists(&text).await);
+    // Sealed (no marker), and a node of the previous release, which does not say: accepted.
+    passed(begin_tpm_join(&e, &text, RootDisk::NoMarker as i32).await);
+    passed(begin_tpm_join(&e, &text, RootDisk::Unstated as i32).await);
+    // A value no release defines: refused as malformed.
+    let (code, _) = begin_tpm_join(&e, &text, 42).await;
+    assert_eq!(code, tonic::Code::InvalidArgument);
+    // A cluster that does not require TPMs accepts every root.
+    set_policy(&e.store, false).await;
+    for disk in [RootDisk::Provisional, RootDisk::Unprotected] {
+        passed(begin_tpm_join(&e, &text, disk as i32).await);
+    }
+    // And still refuses a value no release defines.
+    let (code, _) = begin_tpm_join(&e, &text, 42).await;
+    assert_eq!(code, tonic::Code::InvalidArgument);
+    assert!(e.token_exists(&text).await);
     e.store.shutdown().await.unwrap();
 }
