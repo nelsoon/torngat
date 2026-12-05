@@ -5,6 +5,16 @@
 `cargo test --workspace --all-features --locked`, or `scripts/ci-local.sh` for everything CI runs
 (fmt, clippy, tests, cargo-deny).
 
+CI runs the tests with [cargo-nextest](https://nexte.st) (`cargo nextest run --workspace
+--all-features --locked`, then `cargo test --workspace --all-features --locked --doc`, which
+nextest does not run), so the test programs run in parallel; `scripts/ci-local.sh` does the same
+when `cargo-nextest` is installed (`cargo install cargo-nextest --locked`) and otherwise falls back
+to `cargo test` with a notice. The same tests run either way. `.config/nextest.toml` holds what must
+not run in parallel: the TPM tests, which share the one software TPM (one at a time), and the store
+simulation (alone on the machine). A new test that uses a shared resource (the software TPM, a
+fixed port, a fixed path) joins that file; nextest runs every test in its own process, so a
+process-wide lock in a test program does not hold.
+
 The store's write-budget measurement (writes/s of a single fsyncing replica) is an example, not a
 test: `cargo run -p torngat-store --example write_budget --release` (optional `STORM_WRITES=n`).
 
