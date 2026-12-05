@@ -609,8 +609,9 @@ fn a_comparison_is_complete_only_at_its_compared() {
 fn the_stream_number_the_history_and_the_kinds_are_exposed() {
     let mut s = SyncState::new();
     assert_eq!((s.stream(), s.history()), (0, b"".as_slice()));
-    assert_eq!(SyncState::handled_kinds().len(), 7);
+    assert_eq!(SyncState::handled_kinds().len(), 8);
     assert!(SyncState::handled_kinds().contains(&Kind::Networks));
+    assert!(SyncState::handled_kinds().contains(&Kind::Member));
     // A stream number of 0 is refused, and nothing changes.
     let zero = Msg::Start(Start {
         history: b"e".to_vec(),

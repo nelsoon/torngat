@@ -24,7 +24,7 @@ pub const MAX_TOTAL_BYTES: usize = 256 << 20;
 pub const MAX_OBJECT_BYTES: usize = 1 << 20;
 
 /// Every kind this code knows, in order. A node declares them in `SyncUp.kinds`.
-pub const KNOWN_KINDS: [Kind; 7] = [
+pub const KNOWN_KINDS: [Kind; 8] = [
     Kind::Instance,
     Kind::Pool,
     Kind::Volume,
@@ -32,6 +32,7 @@ pub const KNOWN_KINDS: [Kind; 7] = [
     Kind::Image,
     Kind::ImageSettings,
     Kind::Networks,
+    Kind::Member,
 ];
 
 /// Longest history identifier, in bytes.
@@ -49,7 +50,7 @@ pub fn known_kind(kind: i32) -> Option<Kind> {
 
 /// Kinds of which a node has one object, with the id "". Every other kind needs an id.
 pub fn is_single_object(kind: Kind) -> bool {
-    matches!(kind, Kind::ImageSettings | Kind::Networks)
+    matches!(kind, Kind::ImageSettings | Kind::Networks | Kind::Member)
 }
 
 /// First 16 bytes of SHA-256 over `(kind, id, revision)`: the kind as 4 bytes and the revision as
@@ -98,6 +99,10 @@ mod tests {
             hex(&leaf(Kind::Volume, "vol-0123", u64::MAX - 1)),
             "0c5dfb83f0aa991bfbf5c38bb500709d"
         );
+        assert_eq!(
+            hex(&leaf(Kind::Member, "", 7)),
+            "3f2512a8e9f733fa3c41610732382dd8"
+        );
     }
 
     #[test]
@@ -116,6 +121,8 @@ mod tests {
         assert_eq!(known_kind(0), None);
         assert_eq!(known_kind(99), None);
         assert!(is_single_object(Kind::Networks) && is_single_object(Kind::ImageSettings));
+        assert!(is_single_object(Kind::Member));
+        assert_eq!(known_kind(8), Some(Kind::Member));
         assert!(!is_single_object(Kind::Instance));
     }
 }

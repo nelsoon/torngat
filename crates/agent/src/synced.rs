@@ -46,6 +46,9 @@ pub struct Lists {
     pub storage: Option<crate::storage::Sent>,
     /// JSON of `torngat_api::network::NodeNetworks`; `None`: left as they are.
     pub networks: Option<Vec<u8>>,
+    /// JSON of `torngat_api::node::MemberInstruction`; `None`: nothing to do about the node's
+    /// membership of the store (the node keeps what it has).
+    pub member: Option<Vec<u8>>,
 }
 
 /// What a heartbeat carries about the stream.
@@ -156,6 +159,7 @@ impl Synced {
                 Kind::Image => sent.images_json.push(json),
                 Kind::ImageSettings => settings = Some(json),
                 Kind::Networks => lists.networks = Some(json),
+                Kind::Member => lists.member = Some(json),
                 Kind::Unspecified => {}
             }
         }

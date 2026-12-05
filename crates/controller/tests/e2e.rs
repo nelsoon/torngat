@@ -189,6 +189,7 @@ fn unenrolled_cfg(e: &Env, cert_pem: Vec<u8>, key_pem: Vec<u8>) -> AgentConfig {
         key: torngat_agent::NodeKey::File(key_pem),
         cert_path: None,
         reconnect: torngat_agent::backoff::Policy::AGENT,
+        member: None,
     }
 }
 

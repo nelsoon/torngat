@@ -378,6 +378,7 @@ async fn run(args: RunArgs) -> Res<()> {
             key: torngat_agent::NodeKey::File(key.clone()),
             cert_path: None,
             reconnect: torngat_agent::backoff::Policy::AGENT,
+            member: None,
         };
         let view = Arc::new(Mutex::new(NodeView::default()));
         views.push((name.clone(), view.clone()));

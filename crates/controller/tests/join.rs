@@ -58,6 +58,7 @@ async fn join_then_run_as_an_enrolled_node() {
             key: NodeKey::File(key.into_bytes()),
             cert_path: None,
             reconnect: torngat_agent::backoff::Policy::AGENT,
+            member: None,
         },
         FakeRuntime::default(),
         torngat_agent::storage::NoDriver,

@@ -69,8 +69,18 @@ impl StoredRoster {
     /// A roster of `store`'s records, kept by a task on the current runtime, which ends when the
     /// store closes (the roster then answers `None`).
     pub fn start(store: Store) -> Arc<Self> {
+        let roster = Arc::new(Self::default());
+        roster.follow(store);
+        roster
+    }
+
+    /// Keeps this roster (made before its store: the store's Raft network needs it) by a task on
+    /// the current runtime from `store`'s records. Until then it answers `None`.
+    pub fn follow(self: &Arc<Self>, store: Store) {
         let watch = torngat_members::records_prefix().map(|p| store.watch(p));
-        Self::start_reading(watch.ok(), Self::local_read(store))
+        if let Ok(watch) = watch {
+            tokio::spawn(self.clone().keep(watch, Self::local_read(store)));
+        }
     }
 
     /// The read of `store`'s records as this replica applied them.
@@ -86,6 +96,7 @@ impl StoredRoster {
 
     /// A roster kept by a task that reads with `read` at its start, whenever `watch` shows a
     /// change, and again after a failed read; without a watch it refuses everything for good.
+    #[cfg(test)]
     pub(crate) fn start_reading(watch: Option<torngat_store::Watch>, read: Read) -> Arc<Self> {
         let roster = Arc::new(Self::default());
         if let Some(watch) = watch {

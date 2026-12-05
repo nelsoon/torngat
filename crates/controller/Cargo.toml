@@ -17,6 +17,7 @@ name = "join_tpm"
 required-features = ["tpm-tests"]
 
 [dependencies]
+openraft = { version = "=0.10.1", features = ["serde", "type-alias"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -59,6 +60,7 @@ torngat-agent = { path = "../agent" }
 torngat-apiserver = { path = "../apiserver", features = ["test-util"] }
 torngat-store = { path = "../store", features = ["test-util"] }
 torngat-uploads = { path = "../uploads" }
+torngat-peer = { path = "../peer" }
 serde_json.workspace = true
 
 [lints]

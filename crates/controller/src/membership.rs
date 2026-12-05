@@ -1,0 +1,306 @@
+//! The membership reconciler: on the leader, it moves the store's Raft membership after the
+//! member records (`torngat_members`), one step at a time.
+//!
+//! Each pass reads the records (a linearizable read), Raft's committed membership and, on the
+//! leader, how far each member has replicated ([`RaftView`]), and plans ([`plan`]) what each
+//! member's next step is. Every step starts from what the store and Raft say then, and is
+//! idempotent: a record moves only by compare-and-swap from the state it was planned from
+//! (`torngat_members::set_state`), and a change of Raft's membership is made only while the
+//! effective membership is the committed one (no change in progress) and only if it still is the
+//! one planned from (`change_membership_if` with the last membership log id). So a crash or a
+//! leader change anywhere is resumed by the next leader's next pass, and a step that was done
+//! already is planned no more (or refused by its precondition). At most one change of Raft's
+//! membership per pass, removals first.
+//!
+//! The sequences of this release, both for non-voting members (promotion to voter and the
+//! controllers' own changes come later):
+//! - **Add**: a record `adding` whose node exists, is active and is enrolled with the key the
+//!   record holds is added to Raft as a learner; once Raft's committed membership has it, its
+//!   record is `learner`; once it has replicated to within [`READY_LAG`] entries of the leader's
+//!   last log, `ready`.
+//! - **Remove**: a record `removing` is taken out of Raft's membership (a learner needs no answer
+//!   from the member it removes, so an unreachable one is removed too); once the committed
+//!   membership no longer has it, its record is `removed`, for good. A record that a restore
+//!   marked `removing` is never added: only `adding` records are.
+//!
+//! A learner in Raft's membership with no current record is taken out of it. Voters are never
+//! changed here. A record this version cannot read stops every step (it could be anyone's).
+//!
+//! What the gate of the peer transport sees changes only through what Raft committed and its
+//! replica applied: the records are written through Raft, and Raft's membership is its own.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+
+use openraft::async_runtime::WatchReceiver;
+use openraft::{ChangeMembers, Precondition};
+use time::OffsetDateTime;
+use torngat_api::node::{MemberKind, MemberState, NodePhase};
+use torngat_members::{MemberError, Members, Record};
+use torngat_store::{Node, NodeId, Store, StoreError, TypeConfig};
+
+/// A learner is `ready` once it has replicated to within this many entries of the leader's last
+/// log. Proposed starting value: a few appends' worth (the store sends at most
+/// `MAX_PAYLOAD_ENTRIES`, 16, per append), so that a learner that follows a busy leader still
+/// counts as caught up.
+pub const READY_LAG: u64 = 64;
+
+/// How long a change of Raft's membership may take before the pass gives up on it (it may still
+/// be committed: the next pass reads what Raft says).
+const CHANGE_TIMEOUT: Duration = torngat_store::WRITE_TIMEOUT;
+
+/// Raft's membership as the reconciler plans from it, read on the leader.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RaftView {
+    /// The committed membership's voters and learners.
+    pub voters: BTreeSet<NodeId>,
+    pub learners: BTreeSet<NodeId>,
+    /// No membership change in progress: the effective membership is the committed one.
+    pub settled: bool,
+    /// The leader's replication: each member's last matched index.
+    pub matched: BTreeMap<NodeId, u64>,
+    /// The leader's last log index.
+    pub last_log: u64,
+}
+
+impl RaftView {
+    /// What `store`'s Raft says now, with the log id of its effective membership (the
+    /// precondition of a change).
+    pub fn of(store: &Store) -> (Self, Option<openraft::alias::LogIdOf<TypeConfig>>) {
+        let m = store.raft().metrics();
+        let m = m.borrow_watched();
+        let committed = m.committed_membership_config.membership();
+        let voters: BTreeSet<NodeId> = committed.voter_ids().collect();
+        let view = Self {
+            learners: committed
+                .nodes()
+                .map(|(id, _)| *id)
+                .filter(|id| !voters.contains(id))
+                .collect(),
+            voters,
+            settled: m.committed_membership_config.log_id() == m.membership_config.log_id(),
+            matched: m
+                .replication
+                .iter()
+                .flatten()
+                .map(|(id, l)| (*id, l.as_ref().map_or(0, |l| l.index)))
+                .collect(),
+            last_log: m.last_log_index.unwrap_or(0),
+        };
+        (view, *m.membership_config.log_id())
+    }
+
+    fn has(&self, id: NodeId) -> bool {
+        self.voters.contains(&id) || self.learners.contains(&id)
+    }
+}
+
+/// One step of one member.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    /// Its record is `adding` and Raft's committed membership has it: `learner`.
+    Learner(NodeId),
+    /// A learner caught up: `ready`.
+    Ready(NodeId),
+    /// Its record is `removing` and Raft's committed membership no longer has it: `removed`.
+    Removed(NodeId),
+    /// Add it to Raft's membership as a learner (its record is `adding`).
+    Add(NodeId),
+    /// Take this learner out of Raft's membership (its record is `removing`, or it has no
+    /// current record).
+    Remove(NodeId),
+}
+
+impl Step {
+    /// Whether it changes Raft's membership (at most one such step per pass).
+    pub fn changes_raft(self) -> bool {
+        matches!(self, Step::Add(_) | Step::Remove(_))
+    }
+}
+
+/// What each member's next step is, from `members` and `raft`; `may_join` says whether a record's
+/// node may be added now (it exists, is active, and is enrolled with the record's key). The
+/// record steps first, then at most one change of Raft's membership (removals before additions),
+/// and only while no change is in progress. Nothing while a record cannot be read.
+pub fn plan(
+    members: &Members,
+    raft: &RaftView,
+    may_join: impl Fn(NodeId, &Record) -> bool,
+) -> Vec<Step> {
+    if members.unreadable().next().is_some() {
+        return Vec::new();
+    }
+    let mut records = Vec::new();
+    let mut removals = Vec::new();
+    let mut additions = Vec::new();
+    let mut current = BTreeSet::new();
+    for (id, r) in members.records() {
+        if r.is_current() {
+            current.insert(id);
+        }
+        let learner = raft.learners.contains(&id);
+        match r.state {
+            MemberState::Removing if learner => removals.push(Step::Remove(id)),
+            // A voter being removed is not this release's (a controller takes part in its own
+            // removal, which comes with controllers' changes).
+            MemberState::Removing if raft.voters.contains(&id) => {}
+            MemberState::Removing => records.push(Step::Removed(id)),
+            MemberState::Adding if r.kind == MemberKind::NonVoting => {
+                if raft.has(id) {
+                    records.push(Step::Learner(id));
+                } else if r.address.is_some() && may_join(id, r) {
+                    additions.push(Step::Add(id));
+                }
+            }
+            MemberState::Learner if learner => {
+                let matched = raft.matched.get(&id).copied().unwrap_or(0);
+                if matched.saturating_add(READY_LAG) >= raft.last_log {
+                    records.push(Step::Ready(id));
+                }
+            }
+            _ => {}
+        }
+    }
+    // A learner of no current record: what the records say is gone stays gone.
+    for id in &raft.learners {
+        if !current.contains(id) && !removals.contains(&Step::Remove(*id)) {
+            removals.push(Step::Remove(*id));
+        }
+    }
+    if raft.settled
+        && let Some(change) = removals.into_iter().chain(additions).next()
+    {
+        records.push(change);
+    }
+    records
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ReconcileError {
+    #[error("not the leader")]
+    NotLeader,
+    #[error(transparent)]
+    Member(#[from] MemberError),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error(transparent)]
+    Key(#[from] torngat_store::KeyError),
+    #[error("raft: {0}")]
+    Raft(String),
+    #[error("the change of Raft's membership did not answer in time (it may still be committed)")]
+    Timeout,
+}
+
+/// The value of `key`, if it is there and decodes as `T`.
+async fn read<T: serde::de::DeserializeOwned>(
+    store: &Store,
+    key: &torngat_store::Key,
+) -> Result<Option<T>, ReconcileError> {
+    let v = store.get(key).await?;
+    Ok(v.and_then(|v| serde_json::from_slice(&v.value).ok()))
+}
+
+/// Whether `record`'s node may become a member now: its node record exists and is active, and
+/// its identity holds the key the record holds.
+async fn may_join(store: &Store, record: &Record) -> Result<bool, ReconcileError> {
+    let node: Option<torngat_api::node::Node> =
+        read(store, &crate::keys::node(&record.node)?).await?;
+    if node.is_none_or(|n| n.status.phase != NodePhase::Active) {
+        return Ok(false);
+    }
+    let identity: Option<torngat_pki::NodeIdentity> =
+        read(store, &crate::keys::node_identity(&record.node)?).await?;
+    Ok(identity.is_some_and(|i| torngat_pki::digest_eq(&i.spki_sha256, &record.spki_sha256)))
+}
+
+/// Confirms that this replica leads ([`ReconcileError::NotLeader`] when it does not).
+async fn confirm(store: &Store) -> Result<(), ReconcileError> {
+    store.confirm_leader().await.map_err(|e| match e {
+        StoreError::NotLeader { .. } => ReconcileError::NotLeader,
+        e => e.into(),
+    })
+}
+
+/// One pass: plans from what the store and Raft say now, and makes each step, this replica
+/// confirmed as the leader before each one. The steps made.
+pub async fn reconcile_once(
+    store: &Store,
+    now: OffsetDateTime,
+) -> Result<Vec<Step>, ReconcileError> {
+    confirm(store).await?;
+    let members = torngat_members::read(store).await?;
+    let (raft, membership) = RaftView::of(store);
+    // The nodes that may be added, read only for the records that would be.
+    let mut joinable = BTreeSet::new();
+    for (id, r) in members.records() {
+        if r.state == MemberState::Adding && !raft.has(id) && may_join(store, r).await? {
+            joinable.insert(id);
+        }
+    }
+    let steps = plan(&members, &raft, |id, _| joinable.contains(&id));
+    for step in &steps {
+        confirm(store).await?;
+        apply(store, *step, membership, now).await?;
+    }
+    Ok(steps)
+}
+
+/// Makes `step`, from the effective membership at `membership` for a change of Raft's.
+pub async fn apply(
+    store: &Store,
+    step: Step,
+    membership: Option<openraft::alias::LogIdOf<TypeConfig>>,
+    now: OffsetDateTime,
+) -> Result<(), ReconcileError> {
+    let set = |id, from, to| async move {
+        match torngat_members::set_state(store, id, &[from], to, now).await {
+            Ok(_) => {
+                tracing::info!(member = id, state = ?to, "member record moved");
+                Ok(())
+            }
+            // Moved already (by an earlier pass or another leader), or removed for good: nothing
+            // to do.
+            Err(MemberError::State { .. } | MemberError::Removed(_)) => Ok(()),
+            Err(e) => Err(ReconcileError::from(e)),
+        }
+    };
+    let edit = match step {
+        Step::Learner(id) => return set(id, MemberState::Adding, MemberState::Learner).await,
+        Step::Ready(id) => return set(id, MemberState::Learner, MemberState::Ready).await,
+        Step::Removed(id) => return set(id, MemberState::Removing, MemberState::Removed).await,
+        Step::Add(id) => ChangeMembers::AddNodes(BTreeMap::from([(id, Node::default())])),
+        Step::Remove(id) => ChangeMembers::RemoveNodes(BTreeSet::from([id])),
+    };
+    let precondition = Precondition::LastMembershipLogId {
+        last_membership_log_id: membership,
+    };
+    tracing::info!(?step, "changing the store's Raft membership");
+    tokio::time::timeout(
+        CHANGE_TIMEOUT,
+        store
+            .raft()
+            .change_membership_if(edit, false, [precondition]),
+    )
+    .await
+    .map_err(|_| ReconcileError::Timeout)?
+    .map_err(|e| ReconcileError::Raft(e.to_string()))?;
+    Ok(())
+}
+
+/// The reconciler's loop: a pass every `every` while this replica takes itself for the leader
+/// (each pass confirms it), until the store closes.
+pub async fn run(store: Store, every: Duration) {
+    loop {
+        if store.believes_leader() {
+            match reconcile_once(&store, OffsetDateTime::now_utc()).await {
+                Ok(_) | Err(ReconcileError::NotLeader) => {}
+                Err(ReconcileError::Store(StoreError::Closed)) => return,
+                Err(e) => tracing::warn!(error = %e, "membership pass failed"),
+            }
+        }
+        tokio::time::sleep(every).await;
+    }
+}
+
+#[cfg(test)]
+mod tests;

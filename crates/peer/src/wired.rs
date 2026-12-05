@@ -1,0 +1,97 @@
+//! A member's store on the peer transport, as `torngatd` runs it: the store's Raft network is
+//! this transport's dialer, whose member list is the store's own records as this replica applied
+//! them ([`StoredRoster`]), and the listener authorizes from the same list.
+//!
+//! The roster is made before the store (the store's network needs it) and follows the store once
+//! it is open; until then, and whenever it cannot read the records, it answers nothing, which
+//! refuses every call and dials no one.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use openraft::async_runtime::WatchReceiver;
+use torngat_pki::PeerCert;
+use torngat_store::{ClusterUid, NodeId, Store, StoreError};
+
+use crate::StoredRoster;
+use crate::auth::{Authority, Bootstrap};
+use crate::dial::Dialer;
+use crate::listen::PeerListener;
+use crate::members::{Member, Roster};
+use crate::network::PeerNetwork;
+
+/// A member's store, its member list and its dialer.
+#[derive(Debug)]
+pub struct Wired {
+    pub store: Store,
+    pub roster: Arc<StoredRoster>,
+    pub dialer: Arc<Dialer>,
+    cluster: ClusterUid,
+    ca_der: Vec<u8>,
+    cert: Arc<PeerCert>,
+}
+
+impl Wired {
+    /// Opens the store in `dir` as member `id` of the cluster `cluster`, its Raft network over
+    /// this transport with the peer certificate `cert` (of the cluster CA `ca_der`). The caller
+    /// has checked that `dir`'s cluster uid is `cluster`.
+    pub async fn open(
+        dir: &Path,
+        id: NodeId,
+        cluster: ClusterUid,
+        ca_der: &[u8],
+        cert: Arc<PeerCert>,
+        config: openraft::Config,
+    ) -> Result<Self, StoreError> {
+        let roster = Arc::new(StoredRoster::default());
+        let dialer = Arc::new(Dialer::new(
+            id,
+            cluster,
+            ca_der,
+            cert.clone(),
+            roster.clone(),
+        ));
+        let store = Store::open(dir, id, config, PeerNetwork::new(dialer.clone())).await?;
+        roster.follow(store.clone());
+        Ok(Self {
+            store,
+            roster,
+            dialer,
+            cluster,
+            ca_der: ca_der.to_vec(),
+            cert,
+        })
+    }
+
+    /// This member's listener. `bootstrap`: the leader its instruction named, from which alone it
+    /// takes its first data, until this replica knows a voter (then never again).
+    pub fn listener(&self, bootstrap: Option<Bootstrap>) -> PeerListener {
+        let mut authority = Authority::new(self.store.clone(), self.cluster, self.roster.clone());
+        if let Some(b) = bootstrap {
+            authority = authority.with_bootstrap(b);
+        }
+        PeerListener::new(Arc::new(authority), &self.ca_der, self.cert.clone())
+    }
+
+    /// This member's own record as this replica applied it, if it has one that is not removed.
+    pub fn own(&self) -> Option<Member> {
+        let id = self.store.id();
+        self.roster
+            .members()?
+            .iter()
+            .find(|m| m.id == id && !m.removed)
+            .cloned()
+    }
+}
+
+/// Whether `store`'s Raft knows a voter: a replica that does has had its first data, and its
+/// bootstrap leader is never taken again.
+pub fn knows_voters(store: &Store) -> bool {
+    let m = store.raft().metrics();
+    let m = m.borrow_watched();
+    m.membership_config
+        .membership()
+        .get_joint_config()
+        .iter()
+        .any(|c| !c.is_empty())
+}
