@@ -22,6 +22,7 @@ use crate::auth::Refusal;
 use crate::members::{Member, Records, Roster};
 use crate::{
     CONNECT_TIMEOUT, HANDSHAKE_TIMEOUT, KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, LogLimit, Protocol,
+    Who,
 };
 
 /// Why a call to a member was not made or not answered. Its text names no secret, and nothing a
@@ -199,23 +200,23 @@ impl Dialer {
     /// "unreachable" but that no retry repairs: a snapshot over the bound, this member refused
     /// as removed, or a protocol number the other member does not support.
     pub(crate) fn report(&self, e: &CallError) {
-        let (cause, id) = match e {
-            CallError::TooLarge(..) => ("too large", 0),
+        let (cause, who) = match e {
+            CallError::TooLarge(..) => ("too large", Who::Unknown),
             CallError::Status { id, code, message }
                 if *code == tonic::Code::PermissionDenied
                     && message == &Refusal::Removed.to_string() =>
             {
-                ("removed", *id)
+                ("removed", Who::Member(*id))
             }
             CallError::Status { id, code, message }
                 if *code == tonic::Code::FailedPrecondition
                     && message.starts_with("peer protocol") =>
             {
-                ("protocol", *id)
+                ("protocol", Who::Member(*id))
             }
             _ => return,
         };
-        if let Some(held) = self.log.due(cause, id) {
+        if let Some(held) = self.log.due(cause, who) {
             tracing::error!(error = %e, held, "a call to another member cannot succeed as it is");
         }
     }

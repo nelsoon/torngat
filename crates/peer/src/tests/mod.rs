@@ -44,13 +44,9 @@ pub(crate) fn ip(k: u8) -> IpAddr {
     IpAddr::V4(Ipv4Addr::new(127, 0, 0, k))
 }
 
-fn provider() -> rustls::crypto::CryptoProvider {
-    rustls::crypto::ring::default_provider()
-}
-
 /// A file key as rustls signs with it.
 pub(crate) fn tls_key(key: &KeyPair) -> Arc<dyn SigningKey> {
-    provider()
+    torngat_pki::tls::provider()
         .key_provider
         .load_private_key(PrivateKeyDer::Pkcs8(key.serialize_der().into()))
         .unwrap()
@@ -482,7 +478,9 @@ pub(crate) fn any_client(
     roots
         .add(CertificateDer::from(ca.cert_der().to_vec()))
         .unwrap();
-    let b = rustls::ClientConfig::builder_with_provider(Arc::new(provider()))
+    // The members' provider (hybrid key exchange only), as the listener speaks it: the handshake
+    // gets as far as the client's certificate.
+    let b = rustls::ClientConfig::builder_with_provider(torngat_pki::tls::member_provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
         .with_root_certificates(roots);

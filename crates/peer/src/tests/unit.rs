@@ -567,16 +567,34 @@ fn records_are_found_by_name_id_and_address() {
 /// A log line about a member that no retry repairs goes out once a minute per cause and member.
 #[test]
 fn a_repeated_log_line_goes_out_once_a_minute() {
+    use crate::Who;
     let log = crate::LogLimit::default();
-    assert_eq!(log.due("removed", 2), Some(0));
+    assert_eq!(log.due("removed", Who::Member(2)), Some(0));
     assert_eq!(
-        log.due("removed", 2),
+        log.due("removed", Who::Member(2)),
         None,
         "the same cause and member again"
     );
-    assert_eq!(log.due("removed", 2), None, "held back, counted");
-    assert_eq!(log.due("removed", 3), Some(0), "another member");
-    assert_eq!(log.due("protocol", 2), Some(0), "another cause");
+    assert_eq!(
+        log.due("removed", Who::Member(2)),
+        None,
+        "held back, counted"
+    );
+    assert_eq!(
+        log.due("removed", Who::Member(3)),
+        Some(0),
+        "another member"
+    );
+    assert_eq!(
+        log.due("protocol", Who::Member(2)),
+        Some(0),
+        "another cause"
+    );
+    // A node known by its certificate only is its own key: one member's refusals do not hide
+    // another's.
+    assert_eq!(log.due("removed", Who::Node(name("m9"))), Some(0));
+    assert_eq!(log.due("removed", Who::Node(name("m8"))), Some(0));
+    assert_eq!(log.due("removed", Who::Node(name("m9"))), None);
 }
 
 /// The dialer drops the connection it keeps for a member that is removed or gone, at its next
@@ -617,4 +635,18 @@ fn bootstrap_ends_for_good_once_a_voter_is_known() {
     assert!(!ended.knows(false));
     assert!(ended.knows(true), "a voter known: ended");
     assert!(ended.knows(false), "and it stays ended");
+}
+
+/// The limiter's map is bounded: past its keys, a new key whose cause has many shares one key of
+/// that cause (no key is old enough to drop within a test).
+#[test]
+fn the_log_limiter_keeps_a_bounded_number_of_keys() {
+    use crate::Who;
+    let log = crate::LogLimit::default();
+    for id in 0..2000 {
+        let _ = log.due("busy", Who::Member(id));
+    }
+    // The 1025th and later members share the cause's one shared key: only the first is let through.
+    assert_eq!(log.due("busy", Who::Member(5000)), None);
+    assert_eq!(log.keys(), 1025);
 }

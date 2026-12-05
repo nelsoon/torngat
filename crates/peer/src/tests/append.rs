@@ -334,3 +334,43 @@ fn an_honest_leaders_appends_pass() {
     let after_snapshot = append(Some(committed), vec![blank(3, 11), put(3, 12, 10)]);
     check(&roundtrip(&after_snapshot).unwrap(), Some(&committed)).unwrap();
 }
+
+/// The bounded decoding gives back exactly what the sender encoded: a uniform and a joint
+/// membership, a `Put`, a blank, the vote, `prev_log_id` and `leader_commit`.
+#[test]
+fn the_bounded_decoding_gives_back_what_was_sent() {
+    let set = |r: std::ops::RangeInclusive<u64>| r.collect::<BTreeSet<u64>>();
+    let mut rpc = append(
+        Some(log_id(3, 4)),
+        vec![
+            configs(3, 5, vec![set(1..=3)], 2),
+            configs(3, 6, vec![set(1..=3), set(2..=4)], 1),
+            put(3, 7, 100),
+            blank(3, 8),
+        ],
+    );
+    rpc.leader_commit = Some(log_id(3, 6));
+    let back = roundtrip(&rpc).unwrap();
+    assert_eq!(back.vote, rpc.vote);
+    assert_eq!(back.prev_log_id, rpc.prev_log_id);
+    assert_eq!(back.leader_commit, rpc.leader_commit);
+    assert_eq!(back.entries, rpc.entries);
+}
+
+/// A snapshot's head decoded through the bounded mirror equals what openraft's own `Serialize`
+/// wrote (its meta carries the empty `snapshot_id` the mirror leaves out).
+#[test]
+fn a_snapshot_head_decodes_to_what_openraft_wrote() {
+    use openraft::alias::SnapshotMetaOf;
+    let set = |r: std::ops::RangeInclusive<u64>| r.collect::<BTreeSet<u64>>();
+    let membership =
+        MembershipOf::<TypeConfig>::new_with_defaults(vec![set(1..=3), set(2..=4)], [9u64]);
+    let meta = SnapshotMetaOf::<TypeConfig> {
+        last_log_id: Some(log_id(3, 40)),
+        last_membership: openraft::StoredMembership::new(Some(log_id(3, 30)), membership),
+    };
+    let vote = VoteOf::<TypeConfig>::new_committed(3, 1);
+    let bytes = rmp_serde::to_vec_named(&(&vote, &meta)).unwrap();
+    let (v, m) = crate::service::decode_head(Form::MsgpackOpenraft0_10, &bytes).unwrap();
+    assert_eq!((v, m), (vote, meta));
+}

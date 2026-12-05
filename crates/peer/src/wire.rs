@@ -147,7 +147,11 @@ struct StoredWire {
     membership: MembershipWire,
 }
 
-/// openraft's `SnapshotMeta`, its membership bounded.
+/// openraft's `SnapshotMeta`, its membership bounded. openraft 0.10.1 writes a third field,
+/// `snapshot_id`, always empty (kept for 0.9), and ignores it when reading. This mirror leaves it
+/// out, which is safe with the named form the peer protocol uses (a map: serde skips a key it does
+/// not know), and only with it: in the positional form (an array) the third element would be left
+/// unread. The sender's form is chosen by [`crate::Form`], which names only the named form today.
 #[derive(Deserialize)]
 struct MetaWire {
     last_log_id: Option<LogIdOf<TypeConfig>>,

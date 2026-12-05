@@ -295,11 +295,26 @@ pub(crate) fn shown(text: &str) -> String {
 /// How often one cause of a log line about one member may be logged.
 const LOG_EVERY: Duration = Duration::from_secs(60);
 
-/// A log line's cause and the member it is about.
-type LogKey = (&'static str, u64);
+/// Who a log line is about: a member by its Raft id once its record is found, else the node its
+/// certificate names (a valid node name of a peer certificate of the cluster CA: bounded and of a
+/// fixed alphabet), else no one known (no certificate, or not a peer certificate).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum Who {
+    Member(u64),
+    Node(torngat_api::Name),
+    Unknown,
+}
+
+/// A log line's cause and who it is about.
+type LogKey = (&'static str, Who);
+
+/// Most keys a [`LogLimit`] keeps: past it, keys whose last line is older than [`LOG_EVERY`] are
+/// dropped, and if none can be, new keys share one key of their cause (`Who::Unknown`), so the
+/// map never holds more than this many plus one per cause.
+const MAX_LOG_KEYS: usize = 1024;
 
 /// Lets a log line through once per [`LOG_EVERY`] for each cause and member, so that Raft's
-/// retries do not repeat it at every attempt.
+/// retries do not repeat it at every attempt, and one member's lines never hide another's.
 #[derive(Debug, Default)]
 pub(crate) struct LogLimit {
     /// When each line (by cause and member) was last let through, and how many were held back
@@ -308,12 +323,28 @@ pub(crate) struct LogLimit {
 }
 
 impl LogLimit {
-    /// Whether the line of `cause` about member `id` may be logged now: `Some` with how many such
-    /// lines were held back since the last one let through (the first is always let through).
-    pub(crate) fn due(&self, cause: &'static str, id: u64) -> Option<u64> {
+    /// How many keys it holds (tests).
+    #[cfg(test)]
+    pub(crate) fn keys(&self) -> usize {
+        self.last
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+
+    /// Whether the line of `cause` about `who` may be logged now: `Some` with how many such lines
+    /// were held back since the last one let through (the first is always let through).
+    pub(crate) fn due(&self, cause: &'static str, who: Who) -> Option<u64> {
         let now = Instant::now();
         let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
-        match last.get_mut(&(cause, id)) {
+        let mut key = (cause, who);
+        if !last.contains_key(&key) && last.len() >= MAX_LOG_KEYS {
+            last.retain(|_, (t, _)| now.duration_since(*t) < LOG_EVERY);
+            if last.len() >= MAX_LOG_KEYS {
+                key = (cause, Who::Unknown);
+            }
+        }
+        match last.get_mut(&key) {
             Some((t, held)) if now.duration_since(*t) < LOG_EVERY => {
                 *held += 1;
                 None
@@ -325,7 +356,7 @@ impl LogLimit {
                 Some(since)
             }
             None => {
-                last.insert((cause, id), (now, 0));
+                last.insert(key, (now, 0));
                 Some(0)
             }
         }

@@ -44,7 +44,7 @@ use torngat_store::{ClusterUid, NodeId, Store};
 
 use crate::listen::Stats;
 use crate::members::{Kind, Member, Records, Roster};
-use crate::{Limits, LogLimit, Protocol, ProtocolGap, accepts};
+use crate::{Limits, LogLimit, Protocol, ProtocolGap, Who, accepts};
 
 /// This replica's clock, for certificates' validity.
 pub type Clock = Arc<dyn Fn() -> OffsetDateTime + Send + Sync>;
@@ -329,10 +329,22 @@ impl Authority {
         certs: Option<&[CertificateDer<'_>]>,
         call: Call,
     ) -> Result<Caller, Refusal> {
+        self.admit_as(certs, call, &mut Who::Unknown)
+    }
+
+    /// [`Authority::admit`], which also says in `who` who the caller is as far as it got: the node
+    /// its certificate names, then the member's Raft id (for the logs of a refusal).
+    pub(crate) fn admit_as(
+        &self,
+        certs: Option<&[CertificateDer<'_>]>,
+        call: Call,
+        who: &mut Who,
+    ) -> Result<Caller, Refusal> {
         let leaf = certs
             .and_then(|c| c.first())
             .ok_or(Refusal::NoCertificate)?;
         let node = torngat_pki::member::peer_name(leaf).map_err(|_| Refusal::NotPeer)?;
+        *who = Who::Node(node.clone());
         let valid = Validity::of(leaf).map_err(|_| Refusal::NotPeer)?;
         if !valid.contains((self.clock)()) {
             return Err(Refusal::Expired);
@@ -340,6 +352,9 @@ impl Authority {
         let spki = torngat_pki::spki_sha256(leaf).map_err(|_| Refusal::NotPeer)?;
         let records = self.roster.members().ok_or(Refusal::Unavailable)?;
         let record = records.by_name(&node);
+        if let Some(m) = record {
+            *who = Who::Member(m.id);
+        }
         if record.is_some_and(|m| m.removed) {
             return Err(Refusal::Removed);
         }
@@ -454,7 +469,12 @@ impl Gate {
         }
     }
 
-    fn admit<B>(&self, req: &http::Request<B>) -> Result<(Call, Caller, Places), Refusal> {
+    /// The call's caller and places, or why it is refused and who asked (as far as known).
+    fn admit<B>(
+        &self,
+        req: &http::Request<B>,
+        who: &mut Who,
+    ) -> Result<(Call, Caller, Places), Refusal> {
         let call = Call::from_path(req.uri().path()).ok_or(Refusal::UnknownCall)?;
         let certs = req
             .extensions()
@@ -462,7 +482,7 @@ impl Gate {
             .and_then(|i| i.peer_certs());
         let caller = self
             .authority
-            .admit(certs.as_deref().map(Vec::as_slice), call)?;
+            .admit_as(certs.as_deref().map(Vec::as_slice), call, who)?;
         let permit = self.calls.take(caller.id)?;
         let append = match call {
             Call::Append => Some(self.appends.take(caller.id)?),
@@ -508,7 +528,8 @@ where
     }
 
     fn call(&mut self, req: http::Request<tonic::body::Body>) -> Self::Future {
-        match self.gate.admit(&req) {
+        let mut who = Who::Unknown;
+        match self.gate.admit(&req, &mut who) {
             Ok((call, caller, places)) => {
                 self.gate
                     .stats
@@ -535,9 +556,9 @@ where
                     .stats
                     .refused_calls
                     .fetch_add(1, Ordering::Relaxed);
-                // Security events: at warn, once a minute per cause (the caller is not known yet
-                // for most of them), with how many were held back since.
-                if let Some(held) = self.gate.log.due(refusal.cause(), 0) {
+                // Security events: at warn, once a minute per cause and caller (its Raft id, else
+                // the node its certificate names), with how many were held back since.
+                if let Some(held) = self.gate.log.due(refusal.cause(), who) {
                     tracing::warn!(%refusal, held, "peer call refused");
                 }
                 let answer = refusal.status().into_http();

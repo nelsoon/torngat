@@ -26,7 +26,7 @@ use torngat_store::{NodeId, Raft, StoreError, TypeConfig};
 
 use crate::auth::{Authority, Caller, Refusal};
 use crate::listen::Stats;
-use crate::{Form, Limits, LogLimit};
+use crate::{Form, Limits, LogLimit, Who};
 
 /// Length of a read index request's nonce.
 pub(crate) const NONCE_LEN: usize = 16;
@@ -114,7 +114,7 @@ impl From<AppendAnswer> for AppendResult<TypeConfig> {
 /// Raft's errors as the caller gets them: no detail (they are this replica's). Logged at warn,
 /// naming the caller, once a minute per caller.
 fn raft_status(log: &LogLimit, caller: &Caller, e: impl std::fmt::Display) -> Status {
-    if let Some(held) = log.due("raft refused", caller.id) {
+    if let Some(held) = log.due("raft refused", Who::Member(caller.id)) {
         tracing::warn!(member = caller.id, error = %e, held, "raft refused a peer call");
     }
     Status::unavailable("raft cannot answer")
@@ -134,7 +134,7 @@ fn refused(log: &LogLimit, stats: &Stats, member: NodeId, s: &Status) {
         _ => return,
     };
     stats.refused_in_handlers.fetch_add(1, Ordering::Relaxed);
-    if let Some(held) = log.due(cause, member) {
+    if let Some(held) = log.due(cause, Who::Member(member)) {
         tracing::warn!(member, refusal = s.message(), held, "peer call refused");
     }
 }
@@ -482,7 +482,7 @@ impl PeerService {
 
 /// A snapshot's head (vote and meta) of the wire form `form`, its membership bounded while
 /// decoding.
-fn decode_head(
+pub(crate) fn decode_head(
     form: Form,
     head: &[u8],
 ) -> Result<(VoteOf<TypeConfig>, SnapshotMetaOf<TypeConfig>), Status> {

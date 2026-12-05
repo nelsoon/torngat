@@ -164,11 +164,8 @@ impl PeerListener {
         .max_decoding_message_size(MAX_CLUSTER_MESSAGE_BYTES)
         .max_encoding_message_size(MAX_REPLY_BYTES);
         let conns = incoming(listener, config, limits, self.authority, self.stats);
-        tonic::transport::Server::builder()
+        http2_limits(tonic::transport::Server::builder())
             .max_concurrent_streams(limits.streams_per_connection)
-            .http2_max_header_list_size(MAX_HEADER_LIST_BYTES)
-            .http2_max_local_error_reset_streams(Some(MAX_LOCAL_ERROR_RESETS))
-            .http2_max_pending_accept_reset_streams(Some(MAX_PENDING_ACCEPT_RESETS))
             .http2_keepalive_interval(Some(KEEPALIVE_INTERVAL))
             .http2_keepalive_timeout(Some(KEEPALIVE_TIMEOUT))
             .layer(gate)
@@ -180,6 +177,20 @@ impl PeerListener {
             .await?;
         Ok(())
     }
+}
+
+/// HTTP/2's bounds on what one connection can make the listener hold, all three in one place, so
+/// that none is dropped alone unnoticed. None can be read back from tonic's builder; a socket test
+/// would not see the first or the last go (they equal hyper's defaults) and would need over a
+/// thousand client errors on one connection for the second: headers of at
+/// most [`MAX_HEADER_LIST_BYTES`], at most [`MAX_LOCAL_ERROR_RESETS`] streams reset for the
+/// client's errors before the connection is closed (tonic's default turns that limit off), and at
+/// most [`MAX_PENDING_ACCEPT_RESETS`] streams reset by the client before they are taken.
+fn http2_limits<L>(server: tonic::transport::Server<L>) -> tonic::transport::Server<L> {
+    server
+        .http2_max_header_list_size(MAX_HEADER_LIST_BYTES)
+        .http2_max_local_error_reset_streams(Some(MAX_LOCAL_ERROR_RESETS))
+        .http2_max_pending_accept_reset_streams(Some(MAX_PENDING_ACCEPT_RESETS))
 }
 
 /// The TLS connections made on `listener`: only from members' addresses, at most
