@@ -33,6 +33,7 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
+use torngat_agent::inventory::{DiskProtection, disk_protection};
 use torngat_agent::storage::Cryptsetup;
 use torngat_api::Name;
 use torngat_apiserver::{Listener, serve_tls};
@@ -527,11 +528,12 @@ fn set_up_controller(
     Ok(identity)
 }
 
-/// Refuses to put secrets on a root file system that does not protect them.
-fn check_root_sealed(allow_unsealed: bool) -> Res<()> {
-    use torngat_agent::inventory::{DiskProtection, disk_protection};
-    let why = match disk_protection() {
-        DiskProtection::NoMarker => return Ok(()),
+/// Refuses to put secrets on a root file system that does not protect them. What it found, for
+/// the join to state it.
+fn check_root_sealed(allow_unsealed: bool) -> Res<DiskProtection> {
+    let found = disk_protection();
+    let why = match found {
+        DiskProtection::NoMarker => return Ok(found),
         DiskProtection::Provisional => {
             "is not sealed to this machine's TPM yet: run torngat-seal-root first"
         }
@@ -541,7 +543,7 @@ fn check_root_sealed(allow_unsealed: bool) -> Res<()> {
     };
     if allow_unsealed {
         eprintln!("WARNING: the root file system {why}");
-        return Ok(());
+        return Ok(found);
     }
     Err(format!("the root file system {why} (--allow-unsealed-root accepts that)").into())
 }
@@ -703,6 +705,7 @@ async fn join(
     name: String,
     (join_port, control_port): (u16, u16),
     (tpm, tpm_device): (TpmMode, String),
+    root: DiskProtection,
 ) -> Res<()> {
     let name = node_name(&name)?;
     fresh(&data)?;
@@ -720,7 +723,8 @@ async fn join(
             ident.display()
         );
     }
-    let enrolled = torngat_agent::join::join(&join_addr, token.trim(), &name, &key, resume).await?;
+    let enrolled =
+        torngat_agent::join::join(&join_addr, token.trim(), &name, &key, resume, root).await?;
     replace_private(&ident.join("ca.pem"), enrolled.ca_pem.as_bytes())?;
     replace_private(&ident.join("node.pem"), enrolled.cert_chain_pem.as_bytes())?;
     let cfg = NodeConfig {
@@ -1373,7 +1377,7 @@ async fn main_async() -> Res<()> {
             tpm_device,
             allow_unsealed_root,
         } => {
-            check_root_sealed(allow_unsealed_root)?;
+            let root = check_root_sealed(allow_unsealed_root)?;
             join(
                 data,
                 controller,
@@ -1381,6 +1385,7 @@ async fn main_async() -> Res<()> {
                 name,
                 (join_port, control_port),
                 (tpm, tpm_device),
+                root,
             )
             .await
         }

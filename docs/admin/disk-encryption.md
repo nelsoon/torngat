@@ -31,6 +31,26 @@ keep the key.
 | Data on the disk modified by someone who has it | not detected |
 | Anything before `torngat-seal-root` | no: keep the machine in trusted hands |
 
+## The node's identity key
+
+The key a node proves itself with is made inside its TPM and never leaves it. On disk there is only a blob
+(`/var/lib/torngat/identity/node.tpmkey`) that only that TPM can load. It is not tied to what the machine
+booted: what keeps the blob from being copied and used from another system on the same machine is the
+encrypted root, and only once the root is sealed. On a node whose root is not sealed (provisional, or made
+without a TPM), or a machine that does not run the platform image, anyone with the machine can use its key.
+
+While the cluster requires TPMs, the controller refuses to let such a node join:
+
+- `join refused: this cluster requires TPMs, and the node's root file system is not sealed to its TPM yet: run
+  torngat-seal-root on the node, then join again`
+- `join refused: this cluster requires TPMs, and the node's root file system has its key on the boot partition,
+  as it was made without a TPM: reinstall the node with its TPM turned on`
+
+The join token is not used up. `--allow-unsealed-root` does not change this. Only these two cases are refused.
+The check relies on what the node says about itself: a machine that does not run the platform image, a node of the
+previous release, or a node someone modified reports no unsealed root, and is not refused. It catches a mistake, not a
+machine prepared to lie. Nodes that joined before keep working.
+
 ## Recovery key
 
 - Shown once by `torngat-seal-root`. Store it offline or in a password manager, with the node's name.
