@@ -159,7 +159,7 @@ async fn an_expired_certificate_cannot_renew_itself() {
     c.connect()
         .await
         .unwrap()
-        .heartbeat(torngat_proto::v1::HeartbeatRequest {})
+        .heartbeat(torngat_proto::v1::HeartbeatRequest::default())
         .await
         .unwrap();
     let past = Duration::try_from(v.not_after - OffsetDateTime::now_utc()).unwrap_or_default();

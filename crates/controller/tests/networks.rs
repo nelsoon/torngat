@@ -228,11 +228,7 @@ async fn nodes_get_their_networks() {
     let mut c = torngat_agent::connect(&node_cfg(&e, "n1", "active").await)
         .await
         .unwrap();
-    let mut stream = c
-        .assignments(torngat_proto::v1::AssignmentsRequest {})
-        .await
-        .unwrap()
-        .into_inner();
+    let mut stream = common::sync(&mut c).await.unwrap();
     let set = stream.message().await.unwrap().unwrap();
     assert!(!set.networks_unavailable);
     // Its instance, without what only its guest needs.

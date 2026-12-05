@@ -64,7 +64,7 @@ async fn the_controller_certificate_is_replaced_while_serving() {
 
     // An open connection; its node's identity comes from the controller's own TLS.
     let mut open = torngat_agent::connect(&cfg).await.unwrap();
-    open.heartbeat(HeartbeatRequest {}).await.unwrap();
+    open.heartbeat(HeartbeatRequest::default()).await.unwrap();
 
     // Another key here only to tell the two apart (the controller renews for its own key).
     let next = e.ca.issue_controller().unwrap();
@@ -78,11 +78,11 @@ async fn the_controller_certificate_is_replaced_while_serving() {
     assert_eq!(after, next.cert_der);
     assert_eq!(served_leaf(&e.control, ca_pem, node).await, after);
     // The open connection goes on; a new one works.
-    open.heartbeat(HeartbeatRequest {}).await.unwrap();
+    open.heartbeat(HeartbeatRequest::default()).await.unwrap();
     torngat_agent::connect(&cfg)
         .await
         .unwrap()
-        .heartbeat(HeartbeatRequest {})
+        .heartbeat(HeartbeatRequest::default())
         .await
         .unwrap();
     e.store.shutdown().await.unwrap();
@@ -149,7 +149,7 @@ async fn a_client_without_a_certificate_is_refused_on_the_control_port() {
     torngat_agent::connect(&cfg)
         .await
         .unwrap()
-        .heartbeat(HeartbeatRequest {})
+        .heartbeat(HeartbeatRequest::default())
         .await
         .unwrap();
     e.store.shutdown().await.unwrap();

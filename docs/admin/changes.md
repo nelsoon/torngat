@@ -26,6 +26,46 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## Controller and nodes are updated together: the sync protocol (breaking)
+
+The controller and the nodes now talk another protocol. Before, the controller sent each node its whole wanted
+state at every change. Now a node tells the controller what it holds, gets only the differences, then one message
+per change. What a node does stays the same: once it has compared with the controller, it holds what the
+controller wants there, with a few exceptions it keeps as they are and the controller's log names (an object the
+node holds at a newer version than the controller's, one too large or one too many for a node, and, while the
+controller cannot read some kind of object, what the node last received of that kind). An instance the controller does not want on a node (deleted, moved, or unknown to a
+controller restored from an older backup) is stopped and removed there, with its console log and UEFI variables; its
+disks stay. Volumes, pools and images the controller does not list are left on the node as they are: a volume is
+deleted only while the controller lists it as being deleted.
+
+**Update the controller and every node together.** A node of the previous version cannot follow the new
+controller, and a node of this version cannot follow a controller of the previous version: until both run this
+version, that node gets no changes at all: it registers, then its session ends (the other side does not offer
+the stream it asks for, `controller session ended` in the node's log) and it tries again, over and over. Meanwhile
+its instances keep running as they are and nothing new is started or stopped on it, but image imports on it stop and
+the consoles of its instances cannot be opened; it catches up when both sides run this version. Going back to the
+previous version means going back on the controller and every node, also together.
+
+What you see:
+
+- In the controller's log, for each node that connects: `a node compared`, with how many objects it was sent
+  (`puts`) and told to remove (`removes`). A node that was away a minute is sent what changed in that minute; after
+  a controller restart, a node whose state did not change is sent nothing.
+- In the node's log, for each instance it removes: `the controller does not want this instance here: it is stopped
+  and removed, its disks stay`.
+- `... it compares again` (a warning): the controller and a node found that they disagree, or the node fell behind;
+  the node starts over at once. Once in a while is harmless; if it repeats for one node, look for an error line about
+  that node just before it.
+- A node is compared each time it connects (when `torngatd` starts there, after the controller restarts or changes
+  leader, after a network cut: it tries again after 1 s, then up to every 20 s), and each time the controller asks it
+  to start over (`... it compares again`). A change that does not reach a connected node makes the controller ask
+  within a few heartbeats (they come every 2 s), or up to 10 minutes for a node that keeps disagreeing.
+- After a [restore](backup.md#restore), each node is sent everything it should hold once (the restored store starts a
+  new history), and the instances made since the backup are removed from it then.
+
+Not changed yet: when `torngatd` itself restarts on a node, it starts from nothing and is sent everything it should
+hold. The disks it no longer uses are not shown in the API yet: the pool's message counts them.
+
 ## A node that joins has no role (breaking)
 
 Until now every node that joined got the role `compute` and instances were placed on it at once. Now a node that

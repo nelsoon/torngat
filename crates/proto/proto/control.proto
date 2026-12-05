@@ -13,8 +13,14 @@ service Control {
   rpc Register(RegisterRequest) returns (RegisterResponse);
   // Liveness. Soft state on the controller; never written to Raft.
   rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
-  // Stream of the full set of instances assigned to the caller, sent on every change.
-  rpc Assignments(AssignmentsRequest) returns (stream AssignmentSet);
+  // The node lists what it holds (id and revision, no content), the controller answers with the
+  // differences only (a Put for what is new or changed, a Remove for what it does not want on that
+  // node), then sends changes as they happen. Once the answer is complete (Compared), the node
+  // holds exactly what the controller wants there. Opening a new stream is how either side asks
+  // for a new comparison; the controller asks by ending the stream with ABORTED and "compare
+  // again". One stream per node: a newer one ends the older. RESOURCE_EXHAUSTED when a node opens
+  // them too often, with the response metadata `torngat-retry-after-ms`.
+  rpc Sync(stream SyncUp) returns (stream SyncDown);
   // Observed state of one instance assigned to the caller.
   rpc ReportInstance(InstanceReport) returns (ReportResponse);
   // Key of a volume that is on the caller. The node keeps it in memory only, and asks again after a
@@ -29,7 +35,7 @@ service Control {
   // The uploaded file of an image that the caller imports, from an offset.
   rpc ReadUpload(ReadUploadRequest) returns (stream UploadChunk);
   // What the guest of an instance assigned to the caller gets at its first boot (SSH keys, user
-  // data), for the node's metadata service. Not in Assignments: it can be large.
+  // data), for the node's metadata service. Not in the Sync stream: it can be large.
   rpc GetGuestConfig(GuestConfigRequest) returns (GuestConfig);
   // The host OS image version an administrator set for the caller (`spec.host_version` of its own
   // node record, never another node's). Empty: no target. Read only: no field of a request
@@ -62,33 +68,126 @@ message RegisterRequest {
 }
 message RegisterResponse {}
 
-message HeartbeatRequest {}
-message HeartbeatResponse {}
-
-message AssignmentsRequest {}
-message AssignmentSet {
-  string api_version = 1;
-  // JSON of torngat_api::compute::Instance, one per assigned instance.
-  repeated bytes instances_json = 2;
-  // JSON of torngat_api::storage::StoragePool: the caller's pools, deleted ones until released.
-  repeated bytes pools_json = 3;
-  // JSON of torngat_api::storage::Volume: placed, ready and deleting volumes on those pools.
-  repeated bytes volumes_json = 4;
-  // The controller could not read storage objects: ignore the storage and image lists, they are
-  // empty.
-  bool storage_unavailable = 5;
-  // JSON of torngat_api::image::Image: the images that the caller imports.
-  repeated bytes images_json = 6;
-  // JSON of torngat_api::settings::ImageSettings. Empty with storage_unavailable.
-  bytes image_settings_json = 7;
-  // JSON of torngat_api::network::NodeNetworks. Empty with networks_unavailable.
-  bytes networks_json = 8;
-  // The controller could not read networks: leave the node's networks as they are.
-  bool networks_unavailable = 9;
-  // JSON of torngat_api::storage::VolumeType: the types of those volumes (their disk limits).
-  // Empty with storage_unavailable.
-  repeated bytes volume_types_json = 10;
+message HeartbeatRequest {
+  // 1 was a cursor of what the node recorded, used only by removal records (gone).
+  reserved 1;
+  reserved "cursor";
+  // The last SyncDown applied on the node's current stream (0: none).
+  uint64 seq = 2;
+  // 16 bytes over what the node holds: the XOR of the first 16 bytes of SHA-256 of each held
+  // object's (kind, id, revision). A drift check between two honest parties, not a security
+  // control. Empty: not sent.
+  bytes digest = 3;
+  // The stream (Start.stream) the seq and digest belong to. 0: none.
+  uint64 stream = 4;
 }
+message HeartbeatResponse {
+  // The interval the controller wants between heartbeats. 0: keep the current one. The node
+  // accepts 1,000 to 30,000 and keeps its own otherwise.
+  uint32 interval_ms = 1;
+}
+
+// What an object is. Each kind has its own handler on each side. A node skips a message of a kind
+// it does not know.
+enum Kind {
+  KIND_UNSPECIFIED = 0;
+  INSTANCE = 1;
+  POOL = 2;
+  VOLUME = 3;
+  VOLUME_TYPE = 4;
+  IMAGE = 5;
+  // One object per node, id "".
+  IMAGE_SETTINGS = 6;
+  // One object per node, id "".
+  NETWORKS = 7;
+}
+
+// Node to controller, at the start of a stream only: the inventory, in pages.
+message SyncUp {
+  string api_version = 1;
+  // At most 1,000 per message.
+  repeated Held held = 2;
+  // The inventory is complete.
+  bool last = 3;
+  // First page only. The history identifier of the node's last stream that reached Compared (empty:
+  // none yet). A random identifier of the store's history, not a time.
+  // The controller treats the stream as a rebase when this is not empty and differs from its own.
+  bytes history = 4;
+  // First page only. The kinds this node handles. The controller plans, sends and digests only
+  // objects of these kinds.
+  repeated Kind kinds = 5;
+}
+message Held {
+  Kind kind = 1;
+  // The object's metadata.uid, or its name for kinds without one.
+  string id = 2;
+  // The store revision of the copy the node holds.
+  uint64 revision = 3;
+  // 4 was a flag for an object being removed (gone with removal records).
+  reserved 4;
+  reserved "removing";
+}
+
+// Controller to node.
+message SyncDown {
+  reserved 4;
+  reserved "unknown";
+  // 1, 2, 3... on this stream. A gap makes the node open a new stream. The first message of
+  // every stream is a Start (seq 1), and only the first.
+  uint64 seq = 1;
+  oneof msg {
+    Start start = 6;
+    Put put = 2;
+    Remove remove = 3;
+    // 4 was Unknown (an object the controller kept no record of): every object the controller
+    // does not want on the node is now a Remove.
+    // Ends the answer to the inventory.
+    Compared compared = 5;
+  }
+}
+// Opens every stream, once. Names the controller's store history: a controller restored from an
+// older backup sends another history, and the node then takes revisions that are lower than the ones
+// it holds (for this comparison only).
+message Start {
+  // 1 to 32 bytes, the same for every stream of one store history. A random identifier of the
+  // store's history, not a time.
+  bytes history = 1;
+  // A number the controller gives this stream, never 0. The node repeats it in its heartbeats, so
+  // a late heartbeat of an earlier stream is not taken for this one.
+  uint64 stream = 2;
+}
+message Put {
+  Kind kind = 1;
+  string id = 2;
+  // Never lower than the one the node holds for this id.
+  uint64 revision = 3;
+  // The torngat_api type of that kind, as JSON.
+  bytes json = 4;
+}
+// The controller does not want this object on the node: the node drops it, and its handler does
+// what it does with an object it is not sent (an instance is stopped and its runtime state removed;
+// a volume, pool or image is left on the node as it is, never deleted for this).
+message Remove {
+  Kind kind = 1;
+  string id = 2;
+  // In the answer to the inventory, the revision of the comparison (Compared.revision); after it,
+  // the revision of the change that took the object off the node. Never lower than the one the node
+  // holds for this id, except in a rebase.
+  uint64 revision = 3;
+  // 4 was the reason of a removal record (gone).
+  reserved 4;
+  reserved "reason";
+}
+// Once per stream: the answer is complete. The node now holds exactly what the controller wants
+// there.
+message Compared {
+  // The store revision the comparison was made at.
+  uint64 revision = 1;
+}
+
+// Removed with the Sync protocol, not to be used again under these names: the RPC Assignments
+// and the messages AssignmentsRequest and AssignmentSet. proto3 can reserve field numbers and
+// names only inside a message or enum, and these went whole, with their fields.
 
 message InstanceReport {
   string org = 1;

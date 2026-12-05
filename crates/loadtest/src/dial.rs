@@ -88,6 +88,6 @@ impl Dial {
             .connect_with_connector(connector)
             .await
             .map_err(|e| e.to_string())?;
-        Ok(ControlClient::new(channel))
+        Ok(ControlClient::new(channel).max_decoding_message_size(torngat_agent::MAX_DOWN_MESSAGE))
     }
 }

@@ -12,9 +12,7 @@ use common::{env_with, n, node_cfg};
 use serde_json::json;
 use torngat_api::node::NodeStatus;
 use torngat_controller::keys;
-use torngat_proto::v1::{
-    AssignmentsRequest, HeartbeatRequest, InstanceReport, RegisterRequest, ReportResponse,
-};
+use torngat_proto::v1::{HeartbeatRequest, InstanceReport, RegisterRequest, ReportResponse};
 use torngat_store::Precondition;
 use uuid::Uuid;
 
@@ -97,7 +95,7 @@ async fn unchanged_reports_write_nothing() {
     let w = writes(&e, async { c.register(register(&b)).await.unwrap() }).await;
     assert_eq!(w, 1, "a changed status is written");
     // Registered and heartbeating as before.
-    c.heartbeat(HeartbeatRequest {}).await.unwrap();
+    c.heartbeat(HeartbeatRequest::default()).await.unwrap();
 
     let uid = Uuid::now_v7();
     instance(&e, "vm-1", uid, Some("n1")).await;
@@ -149,10 +147,10 @@ async fn a_heartbeat_reads_nothing_from_the_store() {
     let cfg = node_cfg(&e, "n1", "active").await;
     let mut c = torngat_agent::connect(&cfg).await.unwrap();
     // Once the index is built (until then a heartbeat reads the store).
-    c.heartbeat(HeartbeatRequest {}).await.unwrap();
+    c.heartbeat(HeartbeatRequest::default()).await.unwrap();
     let (reads, _) = e.store.op_counts();
     for _ in 0..20 {
-        c.heartbeat(HeartbeatRequest {}).await.unwrap();
+        c.heartbeat(HeartbeatRequest::default()).await.unwrap();
     }
     assert_eq!(e.store.op_counts().0, reads, "no store read per heartbeat");
     // Not registered: refused, still without a read.
@@ -161,7 +159,7 @@ async fn a_heartbeat_reads_nothing_from_the_store() {
         .await
         .unwrap();
     let (reads, _) = e.store.op_counts();
-    let r = c.heartbeat(HeartbeatRequest {}).await;
+    let r = c.heartbeat(HeartbeatRequest::default()).await;
     assert_eq!(r.unwrap_err().code(), tonic::Code::FailedPrecondition);
     assert_eq!(e.store.op_counts().0, reads);
     e.store.shutdown().await.unwrap();
@@ -175,11 +173,7 @@ async fn a_revoked_or_changed_identity_ends_the_stream_at_once() {
     for change in ["removed", "another key"] {
         let cfg = node_cfg(&e, "n1", "active").await;
         let mut c = torngat_agent::connect(&cfg).await.unwrap();
-        let mut s = c
-            .assignments(AssignmentsRequest {})
-            .await
-            .unwrap()
-            .into_inner();
+        let mut s = common::sync(&mut c).await.unwrap();
         s.message().await.unwrap().unwrap();
         let key = keys::node_identity(&n("n1")).unwrap();
         match change {
@@ -226,11 +220,7 @@ async fn a_stream_gets_only_the_changes_of_its_node() {
     let cfg = node_cfg(&e, "n1", "active").await;
     let mut c = torngat_agent::connect(&cfg).await.unwrap();
     instance(&e, "a", Uuid::now_v7(), Some("n1")).await;
-    let mut s = c
-        .assignments(AssignmentsRequest {})
-        .await
-        .unwrap()
-        .into_inner();
+    let mut s = common::sync(&mut c).await.unwrap();
     let first = s.message().await.unwrap().unwrap();
     assert_eq!(first.instances_json.len(), 1, "written just before");
     // Another node's instance, made and moved between other nodes: nothing is sent.
@@ -254,5 +244,78 @@ async fn a_stream_gets_only_the_changes_of_its_node() {
         .unwrap()
         .unwrap();
     assert_eq!(set.instances_json.len(), 1);
+    e.store.shutdown().await.unwrap();
+}
+
+/// Each stream costs a full comparison: a node that opens them too often is refused with
+/// `RESOURCE_EXHAUSTED` and told when to come back; another node is not held back by it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_opening_streams_too_often_is_told_when_to_come_back() {
+    let e = env_with(Vec::new(), false, false).await;
+    let mut c = torngat_agent::connect(&node_cfg(&e, "n1", "active").await)
+        .await
+        .unwrap();
+    let mut open = Vec::new();
+    let refused = loop {
+        match common::sync(&mut c).await {
+            Ok(s) => open.push(s),
+            Err(s) => break s,
+        }
+        assert!(open.len() <= 10, "never refused");
+    };
+    assert_eq!(refused.code(), tonic::Code::ResourceExhausted);
+    let ms: u64 = refused
+        .metadata()
+        .get("torngat-retry-after-ms")
+        .expect("a retry hint")
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(ms > 0 && ms <= 60_000, "{ms}");
+    let mut other = torngat_agent::connect(&node_cfg(&e, "n2", "active").await)
+        .await
+        .unwrap();
+    let mut s = common::sync(&mut other).await.unwrap();
+    s.message().await.unwrap().unwrap();
+    e.store.shutdown().await.unwrap();
+}
+
+/// A `SyncUp` page over its bound is refused by the transport's codec before it is decoded: a
+/// page of nearly 4 MiB of empty entries (two bytes each: about two million of them once
+/// decoded) ends the stream with the codec's refusal, not the inventory's page check.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_page_over_its_bound_is_refused_before_it_is_decoded() {
+    let e = env_with(Vec::new(), false, false).await;
+    let mut c = torngat_agent::connect(&node_cfg(&e, "n1", "active").await)
+        .await
+        .unwrap();
+    let held = vec![torngat_proto::v1::Held::default(); 1_990_000];
+    let page = torngat_proto::v1::SyncUp {
+        api_version: torngat_proto::API_VERSION.into(),
+        held,
+        last: true,
+        ..Default::default()
+    };
+    // 1,990,000 entries of two bytes, about 3.98 MB: under the service's 4 MiB limit.
+    let r = c.sync(tokio_stream::iter(vec![page])).await;
+    let status = match r {
+        Err(s) => s,
+        Ok(resp) => {
+            let mut down = resp.into_inner();
+            loop {
+                match down.message().await {
+                    Ok(Some(_)) => {}
+                    Ok(None) => panic!("ended without a status"),
+                    Err(s) => break s,
+                }
+            }
+        }
+    };
+    assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status:?}");
+    assert!(
+        status.message().contains("a message of more than"),
+        "the codec's refusal: {status:?}"
+    );
     e.store.shutdown().await.unwrap();
 }

@@ -154,3 +154,14 @@ pub fn host_networks() -> Result<Prefix, KeyError> {
 pub fn host_network(name: &Name) -> Result<Key, KeyError> {
     Key::new("platform", ["hostnetworks", name.as_str()])
 }
+
+/// The identifier of the store's history (`crate::sync_history`): made by `init`, replaced by a
+/// restore.
+pub fn sync_history() -> Result<Key, KeyError> {
+    Key::new("platform", ["synchistory"])
+}
+
+/// The prefix of [`sync_history`]: the key itself.
+pub fn sync_history_prefix() -> Result<Prefix, KeyError> {
+    Prefix::new("platform", ["synchistory"])
+}

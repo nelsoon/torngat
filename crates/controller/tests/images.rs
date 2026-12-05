@@ -17,9 +17,7 @@ use torngat_api::image::{Image, ImageFormat, ImagePhase};
 use torngat_api::storage::{StoragePool, Volume, VolumeOwner, VolumePhase};
 use torngat_controller::keys;
 use torngat_proto::v1::control_client::ControlClient;
-use torngat_proto::v1::{
-    AssignmentsRequest, ImageReport, PoolReport, VolumeKeyRequest, VolumeReport,
-};
+use torngat_proto::v1::{ImageReport, PoolReport, VolumeKeyRequest, VolumeReport};
 use torngat_store::{Key, Precondition, Store};
 use uuid::Uuid;
 
@@ -66,7 +64,7 @@ async fn node(e: &Env, name: &str) -> Client {
         .await
         .unwrap();
     // Images go only to live nodes.
-    c.heartbeat(torngat_proto::v1::HeartbeatRequest {})
+    c.heartbeat(torngat_proto::v1::HeartbeatRequest::default())
         .await
         .unwrap();
     c
@@ -193,11 +191,7 @@ async fn a_platform_image_is_imported_and_deleted() {
     })
     .await;
     // Its node is told to import it.
-    let mut stream = n1
-        .assignments(AssignmentsRequest {})
-        .await
-        .unwrap()
-        .into_inner();
+    let mut stream = common::sync(&mut n1).await.unwrap();
     let set = stream.message().await.unwrap().unwrap();
     assert!(!set.storage_unavailable);
     let told: Vec<Image> = set
@@ -429,11 +423,7 @@ async fn imports_are_bounded() {
     })
     .await;
     // The node is told the settings.
-    let mut stream = n1
-        .assignments(AssignmentsRequest {})
-        .await
-        .unwrap()
-        .into_inner();
+    let mut stream = common::sync(&mut n1).await.unwrap();
     let set = stream.message().await.unwrap().unwrap();
     let told: torngat_api::settings::ImageSettings =
         serde_json::from_slice(&set.image_settings_json).unwrap();

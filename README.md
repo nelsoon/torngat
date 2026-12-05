@@ -4,6 +4,13 @@
 
 # Torngat
 
+<p>
+  <a href="https://scorecard.dev/viewer/?uri=github.com/nelsoon/torngat"><img src="https://api.scorecard.dev/projects/github.com/nelsoon/torngat/badge" alt="OpenSSF Scorecard"></a>
+  <a href="https://github.com/nelsoon/torngat/actions/workflows/ci.yml?query=branch%3Amain"><img src="https://github.com/nelsoon/torngat/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue" alt="License: AGPL-3.0"></a>
+  <a href="api/LICENSE"><img src="https://img.shields.io/badge/api%2F-Apache--2.0-blue" alt="api/ License: Apache-2.0"></a>
+</p>
+
 A multi-tenant cloud platform that runs on anything from a single edge box to 500-node regions: VMs, microVM containers, functions and WASM, with tenancy, workload identity and a declarative resource API built in.
 
 Named after the Torngat Mountains, in northern Labrador and Nunavik. The image above is also the host's boot splash

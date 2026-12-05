@@ -26,6 +26,8 @@ pub mod router;
 pub mod runtime;
 pub mod stage;
 pub mod storage;
+pub mod sync;
+pub mod synced;
 #[cfg(feature = "tpm")]
 pub mod tpm;
 #[cfg(feature = "tpm")]
@@ -46,6 +48,7 @@ use uuid::Uuid;
 pub use runtime::{Disk, FakeRuntime, Runtime};
 use storage::{Crypt, Drivers};
 pub use storage::{Disks, Storage};
+pub use synced::Synced;
 
 /// How often a session sends a heartbeat; the first one at a random point of the first period.
 pub const HEARTBEAT_EVERY: Duration = Duration::from_secs(2);
@@ -213,6 +216,8 @@ pub enum AgentError {
     Json(#[from] serde_json::Error),
     #[error("tls: {0}")]
     Tls(String),
+    #[error("sync: {0}")]
+    Sync(#[from] sync::SyncError),
 }
 
 fn tls_err(e: impl std::fmt::Display) -> AgentError {
@@ -306,9 +311,14 @@ impl Connector {
             .connect_timeout(Duration::from_secs(5))
             .connect_with_connector(connector)
             .await?;
-        Ok(ControlClient::new(channel))
+        Ok(ControlClient::new(channel).max_decoding_message_size(MAX_DOWN_MESSAGE))
     }
 }
+
+/// Largest message the agent takes from the controller: above the largest `Put` (an object of
+/// `sync::MAX_OBJECT_BYTES` with its id and framing), so that no object the controller may send
+/// is refused by the transport.
+pub const MAX_DOWN_MESSAGE: usize = 4 << 20;
 
 /// How long the TLS handshake with the controller may take: a controller that accepted the
 /// connection (its kernel did) but does not answer would otherwise hold the attempt until TCP gives
@@ -379,12 +389,22 @@ pub async fn run_with<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N:
     let mut storage = Storage::new(drivers, crypt, cluster);
     let mut importer = import::Importer::new(tool);
     let mut waits = backoff::Backoff::new(cfg.reconnect);
-    // How long the last session lasted after its first assignment set.
+    // How long the last session lasted after its first comparison.
     let mut held = None;
+    // When the controller last asked for a new comparison that was opened at once.
+    let mut quick: Option<std::time::Instant> = None;
+    let mut compare_again = false;
     // The certificate file as it was before the last attempt.
     let mut before = cert_stamp(&cfg);
     loop {
-        let wait = waits.next(held, backoff::spread_seed());
+        // The controller asked for a new comparison: at once, at most once per
+        // [`COMPARE_AGAIN_SPACING`]; otherwise after the usual wait.
+        let wait = if compare_again && quick.is_none_or(|t| t.elapsed() >= COMPARE_AGAIN_SPACING) {
+            quick = Some(std::time::Instant::now());
+            Duration::ZERO
+        } else {
+            waits.next(held, backoff::spread_seed())
+        };
         tracing::debug!(
             ?wait,
             cap = ?waits.drawn_under(),
@@ -414,6 +434,7 @@ pub async fn run_with<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N:
         )
         .await;
         held = ended.first_set.map(|t| t.elapsed());
+        compare_again = ended.compare_again;
         // What a step found can no longer be reported: the next session starts it again.
         importer.stop_all().await;
         if let Err(e) = ended.result {
@@ -871,6 +892,8 @@ struct KeptState {
     looks: std::sync::atomic::AtomicU64,
     /// The ready marker ([`ready`]), written after each successful `Register`; `None`: none is kept.
     ready: Option<std::path::PathBuf>,
+    /// What the node holds from the controller. Held by the one session that runs.
+    synced: tokio::sync::Mutex<Synced>,
 }
 
 impl Default for Kept {
@@ -898,6 +921,7 @@ impl Kept {
             host_root,
             looks: Default::default(),
             ready,
+            synced: Default::default(),
         }))
     }
 
@@ -1023,13 +1047,19 @@ async fn refresh_inventory(
 /// How a [`session`] ended.
 #[derive(Debug)]
 pub struct Ended {
-    /// When the session received its first assignment set; `None` if it received none.
+    /// When the session's stream first reached `Compared`; `None` if it did not.
     pub first_set: Option<std::time::Instant>,
-    /// Why it ended: `Ok` when the controller ended the assignments.
+    /// Why it ended: `Ok` when the controller ended the stream.
     pub result: Result<(), AgentError>,
+    /// The controller, or the node itself (a gap in the numbering), asked for a new comparison.
+    pub compare_again: bool,
 }
 
-/// One connected session: register, heartbeat, follow assignments.
+/// Least time between two streams opened at once because the controller asked for a new
+/// comparison; a closer one waits as after any other end.
+pub const COMPARE_AGAIN_SPACING: Duration = Duration::from_secs(15);
+
+/// One connected session: register, heartbeat, open the `Sync` stream and follow it.
 pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: net::Network>(
     connector: &Connector,
     cfg: &AgentConfig,
@@ -1040,6 +1070,10 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
     kept: &Kept,
 ) -> Ended {
     let mut first_set = None;
+    let mut compare_again = false;
+    // What the node holds from the controller, kept across sessions.
+    let mut synced = kept.0.synced.lock().await;
+    let synced = &mut *synced;
     let result = async {
         let step_done = importer.notifier();
         storage.new_session();
@@ -1080,23 +1114,27 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
         let mut hb = client.clone();
         // Heartbeats keep going through transient errors (e.g. a controller leader change).
         // The first at a random point of the period (the registration counts as one), so that nodes
-        // that connected together do not send them together.
+        // that connected together do not send them together. Each carries the stream's numbering
+        // and digest as they are when it is sent.
+        let beat = synced.heartbeats();
         let phase = backoff::phase(HEARTBEAT_EVERY, backoff::spread_seed());
         let _heartbeat = Aborting(tokio::spawn(async move {
             tokio::time::sleep(phase).await;
             loop {
-                if let Err(e) = hb.heartbeat(HeartbeatRequest {}).await {
+                if let Err(e) = hb.heartbeat(beat()).await {
                     tracing::warn!(error = %e, "heartbeat failed");
                 }
                 tokio::time::sleep(HEARTBEAT_EVERY).await;
             }
         }));
 
+        // The inventory: what the node holds, by id and revision.
+        let pages = synced.open();
         let mut stream = client
-            .assignments(AssignmentsRequest {})
+            .sync(tokio_stream::iter(pages))
             .await?
             .into_inner();
-        // What the controller asks: answered alongside the assignments.
+        // What the controller asks: answered alongside the sync stream.
         let (answers, answers_rx) = tokio::sync::mpsc::channel(4);
         let client_for_requests = client.clone();
         // A controller without them (older) still gets the node's work done.
@@ -1115,7 +1153,7 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
         let mut retry =
             tokio::time::interval_at(tokio::time::Instant::now() + STORAGE_RETRY, STORAGE_RETRY);
         retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        // What the controller last assigned: instances, and storage (`None` if it could not be read).
+        // What the controller wants here: instances, and storage (`None` while left alone).
         let mut instances: Vec<Instance> = vec![];
         let mut assigned: Option<storage::Assigned> = None;
         // The node's networks; `None` until told, or while the controller cannot read them.
@@ -1128,30 +1166,48 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
             loop {
                 let mut changed = false;
                 tokio::select! {
-                    // Assignments first: retries can take a while.
+                    // The stream first: retries can take a while.
                     biased;
-                    set = stream.message() => {
-                        let Some(set) = set? else { return Ok(()) };
-                        if set.api_version != API_VERSION {
-                            return Err(tonic::Status::failed_precondition("api_version mismatch").into());
+                    down = stream.message() => {
+                        let down = match down {
+                            Ok(Some(d)) => d,
+                            // Ended without a status (the controller could not even queue its
+                            // "compare again"): a new comparison, as asked.
+                            Ok(None) => {
+                                compare_again = true;
+                                return Ok(());
+                            }
+                            Err(s) => {
+                                compare_again = synced::is_compare_again(&s);
+                                return Err(s.into());
+                            }
+                        };
+                        if let Err(e) = synced.apply(down) {
+                            // A refused message changes nothing; a new stream compares again.
+                            // A message out of order is the node asking for that at once.
+                            compare_again = matches!(e, sync::SyncError::CompareAgain { .. });
+                            tracing::error!(error = %e, "a message from the controller is refused: the stream ends");
+                            return Err(AgentError::Sync(e));
                         }
-                        // An undecodable entry (e.g. a newer controller) must not look "unassigned", or
-                        // its workload would be stopped: give up on this session instead.
-                        instances = set
-                            .instances_json
+                        // During a comparison only the state changes; the handlers run once it is
+                        // complete, and after each change.
+                        let Some(lists) = synced.lists() else { continue };
+                        // Its comparison done: the session counts as healthy from here.
+                        first_set.get_or_insert_with(std::time::Instant::now);
+                        // An undecodable entry (e.g. a newer controller) must not look "unassigned",
+                        // or its workload would be stopped: give up on this session instead.
+                        instances = lists
+                            .instances
                             .iter()
                             .map(|b| serde_json::from_slice::<Instance>(b))
                             .collect::<Result<Vec<_>, _>>()?;
                         changed = true;
-                        // A set the node can use: the session counts as healthy from here.
-                        first_set.get_or_insert_with(std::time::Instant::now);
-                        assigned = storage::Assigned::decode(
-                            &set,
-                            storage::Assigned::instances(&instances),
-                        );
-                        // Unreadable or undecodable: the networks stay as they are.
-                        if !set.networks_unavailable {
-                            match serde_json::from_slice(&set.networks_json) {
+                        assigned = lists.storage.as_ref().and_then(|s| {
+                            storage::Assigned::decode(s, storage::Assigned::instances(&instances))
+                        });
+                        // Not held, or undecodable: the networks stay as they are.
+                        if let Some(n) = &lists.networks {
+                            match serde_json::from_slice(n) {
                                 Ok(n) => networks = Some(n),
                                 Err(e) => tracing::error!(error = %e, "undecodable networks: left as they are"),
                             }
@@ -1202,11 +1258,15 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
         }
     }
     .await;
-    Ended { first_set, result }
+    Ended {
+        first_set,
+        result,
+        compare_again,
+    }
 }
 
 /// Answers the controller's requests, one at a time, until the stream ends (which ends the
-/// session, as the assignments stream does); never ends without a stream.
+/// session, as the sync stream does); never ends without a stream.
 async fn answer_requests<R: Runtime>(
     runtime: &R,
     client: &ControlClient<Channel>,
@@ -1369,8 +1429,9 @@ async fn console_output<R: Runtime>(runtime: &R, c: &ConsoleOutputRequest) -> no
 }
 
 /// Brings the runtime in line with the assigned set and reports changes. An instance starts once
-/// `disks` has them all, and a running one gets those added or grown since; returns whether one should be looked at again soon (it waits for its
-/// disks, failed to start, or the runtime could not tell whether it runs).
+/// `disks` has them all, and a running one gets those added or grown since; returns whether one
+/// should be looked at again soon (it waits for its disks, failed to start, or the runtime could
+/// not tell whether it runs).
 pub async fn reconcile<R: Runtime>(
     client: &mut ControlClient<Channel>,
     runtime: &R,
@@ -2171,6 +2232,12 @@ mod tests {
         assert_eq!(renewal_wait(&v, at(1_999_000)), Duration::from_secs(1000));
         assert_eq!(renewal_wait(&v, at(2_000_000)), Duration::ZERO);
         assert_eq!(renewal_wait(&v, at(4_000_000)), Duration::ZERO, "expired");
+    }
+
+    #[test]
+    fn the_transport_takes_the_largest_object() {
+        let largest = sync::MAX_OBJECT_BYTES + sync::MAX_ID_BYTES + 1024;
+        assert!(MAX_DOWN_MESSAGE > largest, "{MAX_DOWN_MESSAGE} > {largest}");
     }
 
     #[test]
