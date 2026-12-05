@@ -170,14 +170,19 @@ of the model from day one.
   authentication only. Members speak TLS 1.3 to each other; the dialer checks the exact peer name
   and the key recorded for that node, the listener the peer profile (`crates/pki/src/member.rs`).
 - Members speak to each other on their peer port (`crates/peer`, `proto/peer.proto` in
-  `crates/proto`): the `Peer` service carries Raft (append, vote, pre-vote, leader hand-over,
-  snapshots in chunks) and the `Cluster` service gives a read index to a member that is not the
-  leader. Each message has an envelope (peer protocol number, cluster uid, sender and receiver
-  Raft ids); bodies are openraft's types in MessagePack. Before TLS the listener takes only
+  `crates/proto`): Raft travels in three services, each with its own bound on a message's size
+  (`Replication`: appends; `Snapshot`: snapshots in chunks, with their length and SHA-256;
+  `Election`: votes, pre-votes, leader hand-over), and the `Cluster` service gives a read index
+  to a member that is not the leader. Each message has an envelope (peer protocol number, cluster
+  uid, sender and receiver Raft ids); bodies are openraft's types in MessagePack. A member
+  supports its own protocol number and the previous one, answers in the request's, and sends in
+  the cluster's active number, which the store will set (raised only once every controller
+  supports the new one). Before TLS the listener takes only
   members' addresses and a bounded number of handshakes; every call is then authorized from this
   replica's own state, before its body is read: the certificate presented (also on a resumed
   session) is valid on the replica's clock, names a member that is not removed, carries its
-  recorded key, and that member is in Raft's membership with the role the call needs. The member
+  recorded key, and that member is in Raft's membership with the role the call needs (a standby
+  never votes nor leads); an append is then checked entry by entry before Raft sees it. The member
   records it reads come through a `Roster` (the records themselves come later). Not wired into
   `torngatd` yet: nothing listens on the peer port.
 - Operator access to tenant data requires a time-limited, tenant-visible approval.

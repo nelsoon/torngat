@@ -7,16 +7,19 @@
 //! 2. it is valid now, on this replica's clock;
 //! 3. the member it names has a record here, which is not removed (a distinct refusal);
 //! 4. its key is the one recorded for that member (constant-time comparison of the hashes);
-//! 5. that member is in this replica's Raft membership with the role the call needs: a vote or a
-//!    pre-vote from a voter; an append, a snapshot or a leader hand-over from a voter that is a
-//!    controller (only those lead); a read index from any member (voter or learner). A replica
-//!    that knows no membership yet (a learner before its first data) takes an append or a
-//!    snapshot only from the leader its promotion named ([`Bootstrap`]);
-//! 6. that member has fewer than [`crate::Limits::in_flight_per_member`] calls in progress here.
+//! 5. that member is in this replica's Raft membership with the role the call needs: a vote, a
+//!    pre-vote, an append, a snapshot or a leader hand-over from a voter whose record says
+//!    controller (a standby is a learner by design: it never votes nor leads, even if Raft's
+//!    voters list it); a read index from any member (voter or learner). A replica that knows no
+//!    voter yet (a learner before its first data) takes an append or a snapshot only from the
+//!    leader its promotion named ([`Bootstrap`]: its id and recorded key);
+//! 6. that member has fewer than [`crate::Limits::in_flight_per_member`] calls in progress here,
+//!    and an append fewer than [`crate::Limits::appends_per_member`] appends;
+//! 7. a unary call's request arrives whole within [`crate::Limits::request_timeout`].
 //!
 //! Then, once the message is decoded and before its body is ([`Authority::check_envelope`]): its
-//! envelope names a protocol this member serves, this cluster's uid, the caller as sender and this
-//! replica as receiver; and the openraft request names the caller as its leader or candidate.
+//! envelope names a protocol this member supports, this cluster's uid, the caller as sender and
+//! this replica as receiver; and the openraft request names the caller as its leader or candidate.
 //!
 //! Every check reads this replica's own state, never Raft through the leader (a call between
 //! members must not wait for Raft): it can be behind, in one direction only (a member removed
@@ -24,8 +27,10 @@
 //! once).
 
 use std::collections::HashMap;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use futures::future::BoxFuture;
 use openraft::async_runtime::WatchReceiver;
@@ -37,8 +42,9 @@ use torngat_pki::Validity;
 use torngat_proto::peer::v1::Envelope;
 use torngat_store::{ClusterUid, NodeId, Store};
 
+use crate::listen::Stats;
 use crate::members::{Kind, Member, Records, Roster};
-use crate::{PEER_PROTOCOL, ProtocolGap, accepts};
+use crate::{Limits, Protocol, ProtocolGap, accepts};
 
 /// This replica's clock, for certificates' validity.
 pub type Clock = Arc<dyn Fn() -> OffsetDateTime + Send + Sync>;
@@ -68,6 +74,8 @@ pub enum Refusal {
     Unavailable,
     #[error("too many calls of this member in progress")]
     Busy,
+    #[error("too many appends of this member in progress")]
+    BusyAppends,
     #[error("the message has no envelope")]
     NoEnvelope,
     #[error("the message is of another cluster")]
@@ -91,7 +99,7 @@ impl Refusal {
             }
             UnknownCall => tonic::Status::unimplemented(msg),
             Unavailable => tonic::Status::unavailable(msg),
-            Busy => tonic::Status::resource_exhausted(msg),
+            Busy | BusyAppends => tonic::Status::resource_exhausted(msg),
             NoEnvelope | WrongSender | WrongReceiver => tonic::Status::invalid_argument(msg),
             Protocol(_) => tonic::Status::failed_precondition(msg),
         }
@@ -113,11 +121,11 @@ impl Call {
     /// The call a gRPC path names; `None` for any other.
     pub fn from_path(path: &str) -> Option<Self> {
         Some(match path {
-            "/torngat.peer.v1.Peer/AppendEntries" => Self::Append,
-            "/torngat.peer.v1.Peer/Vote" => Self::Vote,
-            "/torngat.peer.v1.Peer/PreVote" => Self::PreVote,
-            "/torngat.peer.v1.Peer/TransferLeader" => Self::TransferLeader,
-            "/torngat.peer.v1.Peer/InstallSnapshot" => Self::Snapshot,
+            "/torngat.peer.v1.Replication/AppendEntries" => Self::Append,
+            "/torngat.peer.v1.Election/Vote" => Self::Vote,
+            "/torngat.peer.v1.Election/PreVote" => Self::PreVote,
+            "/torngat.peer.v1.Election/TransferLeader" => Self::TransferLeader,
+            "/torngat.peer.v1.Snapshot/InstallSnapshot" => Self::Snapshot,
             "/torngat.peer.v1.Cluster/ReadIndex" => Self::ReadIndex,
             _ => return None,
         })
@@ -145,7 +153,7 @@ pub struct Authority {
     roster: Arc<dyn Roster>,
     bootstrap: Option<Bootstrap>,
     clock: Clock,
-    protocol: u32,
+    protocol: Protocol,
 }
 
 impl std::fmt::Debug for Authority {
@@ -157,33 +165,35 @@ impl std::fmt::Debug for Authority {
     }
 }
 
-/// This replica's Raft membership, as it knows it.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct Membership {
-    pub voters: Vec<NodeId>,
-    pub learners: Vec<NodeId>,
+/// A member's place in this replica's Raft membership (the effective one: what Raft itself acts
+/// on), read for that member alone: nothing is collected per call.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Standing {
+    pub voter: bool,
+    /// In the membership without being a voter.
+    pub learner: bool,
 }
 
-/// Whether `member` (its record found, not removed, its key checked) may make `call`, given this
-/// replica's membership: check 5 of the module's documentation. `bootstrap` is the leader named by
-/// this replica's promotion while it knows no voter.
+/// Whether `member` (its record found, not removed, its key checked) may make `call`, given its
+/// standing: check 5 of the module's documentation. `bootstrap` is the leader named by this
+/// replica's promotion while it knows no voter; it is recognized by its id and recorded key.
 pub(crate) fn may_call(
     member: &Member,
-    membership: &Membership,
+    standing: Standing,
     bootstrap: Option<&Member>,
     call: Call,
 ) -> Result<(), Refusal> {
     let allowed = if let Some(leader) = bootstrap {
-        leader == member && matches!(call, Call::Append | Call::Snapshot)
+        leader.id == member.id
+            && torngat_pki::digest_eq(&leader.spki_sha256, &member.spki_sha256)
+            && matches!(call, Call::Append | Call::Snapshot)
     } else {
-        let voter = membership.voters.contains(&member.id);
-        if !voter && !membership.learners.contains(&member.id) {
+        if !standing.voter && !standing.learner {
             return Err(Refusal::NotInMembership);
         }
         match call {
-            Call::Vote | Call::PreVote => voter,
-            Call::Append | Call::Snapshot | Call::TransferLeader => {
-                voter && member.kind == Kind::Controller
+            Call::Vote | Call::PreVote | Call::Append | Call::Snapshot | Call::TransferLeader => {
+                standing.voter && member.kind == Kind::Controller
             }
             Call::ReadIndex => true,
         }
@@ -203,7 +213,7 @@ impl Authority {
             roster,
             bootstrap: None,
             clock: Arc::new(OffsetDateTime::now_utc),
-            protocol: PEER_PROTOCOL,
+            protocol: Protocol::current(),
         }
     }
 
@@ -219,9 +229,9 @@ impl Authority {
         self
     }
 
-    /// Speaks another protocol number than [`PEER_PROTOCOL`] (tests of the acceptance rule).
-    #[cfg(test)]
-    pub(crate) fn with_protocol(mut self, protocol: u32) -> Self {
+    /// The member's protocol numbers (by default [`Protocol::current`]): a request is accepted in
+    /// its own number and the previous one.
+    pub fn with_protocol(mut self, protocol: Protocol) -> Self {
         self.protocol = protocol;
         self
     }
@@ -230,22 +240,28 @@ impl Authority {
         &self.store
     }
 
-    /// Raft's membership on this replica (the effective one: what Raft itself acts on), or
-    /// `None` once Raft has stopped here.
-    fn membership(&self) -> Option<Membership> {
+    /// `id`'s standing in Raft's membership on this replica, and whether this replica knows any
+    /// voter; `None` once Raft has stopped here.
+    fn standing(&self, id: Option<NodeId>) -> Option<(Standing, bool)> {
         let m = self.store.raft().metrics();
         let m = m.borrow_watched();
         m.running_state.as_ref().ok()?;
         let config = m.membership_config.membership();
-        Some(Membership {
-            voters: config.voter_ids().collect(),
-            learners: config.non_write_voter_ids().collect(),
-        })
+        let configs = config.get_joint_config();
+        let knows_voters = configs.iter().any(|c| !c.is_empty());
+        let standing = id.map_or(Standing::default(), |id| {
+            let voter = configs.iter().any(|c| c.contains(&id));
+            Standing {
+                voter,
+                learner: !voter && config.get_node(&id).is_some(),
+            }
+        });
+        Some((standing, knows_voters))
     }
 
     /// The bootstrap leader while this replica knows no voter.
-    fn bootstrapping(&self, membership: &Membership) -> Option<&Member> {
-        if !membership.voters.is_empty() {
+    fn bootstrapping(&self, knows_voters: bool) -> Option<&Member> {
+        if knows_voters {
             return None;
         }
         self.bootstrap.as_ref().map(|b| &b.leader)
@@ -257,9 +273,8 @@ impl Authority {
         if self.roster.members().is_some_and(|m| m.admits(ip)) {
             return true;
         }
-        self.membership()
-            .as_ref()
-            .and_then(|m| self.bootstrapping(m))
+        self.standing(None)
+            .and_then(|(_, knows)| self.bootstrapping(knows))
             .is_some_and(|b| crate::members::same_ip(b.address.ip(), ip))
     }
 
@@ -280,10 +295,17 @@ impl Authority {
         }
         let spki = torngat_pki::spki_sha256(leaf).map_err(|_| Refusal::NotPeer)?;
         let records = self.roster.members().ok_or(Refusal::Unavailable)?;
-        let membership = self.membership().ok_or(Refusal::Unavailable)?;
-        let bootstrap = self.bootstrapping(&membership);
-        let member = match records.by_name(&node) {
-            Some(m) if m.removed => return Err(Refusal::Removed),
+        let record = records.by_name(&node);
+        if record.is_some_and(|m| m.removed) {
+            return Err(Refusal::Removed);
+        }
+        // One reading of Raft's membership: the record's standing (none without a record, where
+        // only the bootstrap leader can be taken) and whether any voter is known.
+        let (standing, knows_voters) = self
+            .standing(record.map(|m| m.id))
+            .ok_or(Refusal::Unavailable)?;
+        let bootstrap = self.bootstrapping(knows_voters);
+        let member = match record {
             Some(m) => m,
             None => bootstrap
                 .filter(|b| b.node == node)
@@ -292,7 +314,7 @@ impl Authority {
         if !torngat_pki::digest_eq(&spki, &member.spki_sha256) {
             return Err(Refusal::KeyChanged);
         }
-        may_call(member, &membership, bootstrap, call)?;
+        may_call(member, standing, bootstrap, call)?;
         Ok(Caller { id: member.id })
     }
 
@@ -303,7 +325,7 @@ impl Authority {
         envelope: Option<&Envelope>,
     ) -> Result<u32, Refusal> {
         let e = envelope.ok_or(Refusal::NoEnvelope)?;
-        accepts(self.protocol, e.protocol)?;
+        accepts(self.protocol.own(), e.protocol)?;
         if e.cluster_uid.as_slice() != self.cluster.as_bytes() {
             return Err(Refusal::OtherCluster);
         }
@@ -331,10 +353,19 @@ impl Authority {
 #[derive(Debug)]
 struct InFlight {
     max: usize,
+    refusal: Refusal,
     members: Mutex<HashMap<NodeId, Arc<Semaphore>>>,
 }
 
 impl InFlight {
+    fn new(max: usize, refusal: Refusal) -> Self {
+        Self {
+            max,
+            refusal,
+            members: Mutex::default(),
+        }
+    }
+
     fn take(&self, id: NodeId) -> Result<OwnedSemaphorePermit, Refusal> {
         let sem = self
             .members
@@ -343,37 +374,41 @@ impl InFlight {
             .entry(id)
             .or_insert_with(|| Arc::new(Semaphore::new(self.max)))
             .clone();
-        sem.try_acquire_owned().map_err(|_| Refusal::Busy)
+        sem.try_acquire_owned().map_err(|_| self.refusal.clone())
     }
 }
 
+/// A call's places among its member's calls (and appends) in progress.
+type Places = (OwnedSemaphorePermit, Option<OwnedSemaphorePermit>);
+
 /// The layer in front of every service of the peer listener: authorizes each call before its
-/// body is read, hands the handler its [`Caller`], and holds the call's place among its member's
-/// calls in progress until its answer is made.
+/// body is read, hands the handler its [`Caller`], bounds the time a unary call's request may take
+/// to arrive, and holds the call's places among its member's calls in progress until its answer
+/// is made.
 #[derive(Debug, Clone)]
 pub(crate) struct Gate {
     authority: Arc<Authority>,
-    in_flight: Arc<InFlight>,
-    refused: Arc<std::sync::atomic::AtomicU64>,
+    calls: Arc<InFlight>,
+    appends: Arc<InFlight>,
+    request_timeout: Duration,
+    stats: Arc<Stats>,
 }
 
 impl Gate {
-    pub(crate) fn new(
-        authority: Arc<Authority>,
-        in_flight_per_member: usize,
-        refused: Arc<std::sync::atomic::AtomicU64>,
-    ) -> Self {
+    pub(crate) fn new(authority: Arc<Authority>, limits: &Limits, stats: Arc<Stats>) -> Self {
         Self {
             authority,
-            in_flight: Arc::new(InFlight {
-                max: in_flight_per_member,
-                members: Mutex::default(),
-            }),
-            refused,
+            calls: Arc::new(InFlight::new(limits.in_flight_per_member, Refusal::Busy)),
+            appends: Arc::new(InFlight::new(
+                limits.appends_per_member,
+                Refusal::BusyAppends,
+            )),
+            request_timeout: limits.request_timeout,
+            stats,
         }
     }
 
-    fn admit<B>(&self, req: &http::Request<B>) -> Result<(Caller, OwnedSemaphorePermit), Refusal> {
+    fn admit<B>(&self, req: &http::Request<B>) -> Result<(Call, Caller, Places), Refusal> {
         let call = Call::from_path(req.uri().path()).ok_or(Refusal::UnknownCall)?;
         let certs = req
             .extensions()
@@ -382,8 +417,12 @@ impl Gate {
         let caller = self
             .authority
             .admit(certs.as_deref().map(Vec::as_slice), call)?;
-        let permit = self.in_flight.take(caller.id)?;
-        Ok((caller, permit))
+        let permit = self.calls.take(caller.id)?;
+        let append = match call {
+            Call::Append => Some(self.appends.take(caller.id)?),
+            _ => None,
+        };
+        Ok((call, caller, (permit, append)))
     }
 }
 
@@ -404,14 +443,15 @@ pub(crate) struct Gated<S> {
     gate: Gate,
 }
 
-impl<S, B> tower::Service<http::Request<B>> for Gated<S>
+impl<S> tower::Service<http::Request<tonic::body::Body>> for Gated<S>
 where
-    S: tower::Service<http::Request<B>, Response = http::Response<tonic::body::Body>>
-        + Clone
+    S: tower::Service<
+            http::Request<tonic::body::Body>,
+            Response = http::Response<tonic::body::Body>,
+        > + Clone
         + Send
         + 'static,
     S::Future: Send + 'static,
-    B: Send + 'static,
 {
     type Response = http::Response<tonic::body::Body>;
     type Error = S::Error;
@@ -421,23 +461,34 @@ where
         self.inner.poll_ready(cx)
     }
 
-    fn call(&mut self, mut req: http::Request<B>) -> Self::Future {
+    fn call(&mut self, req: http::Request<tonic::body::Body>) -> Self::Future {
         match self.gate.admit(&req) {
-            Ok((caller, permit)) => {
+            Ok((call, caller, places)) => {
+                self.gate
+                    .stats
+                    .admitted_calls
+                    .fetch_add(1, Ordering::Relaxed);
+                let limit = self.gate.request_timeout;
+                let mut req = match call {
+                    // A transfer has bounds of its own (the wait for each chunk, its whole time).
+                    Call::Snapshot => req,
+                    _ => req.map(|b| tonic::body::Body::new(crate::conn::Timed::new(b, limit))),
+                };
                 req.extensions_mut().insert(caller);
                 // The service that was made ready, leaving a fresh clone in its place.
                 let clone = self.inner.clone();
                 let mut inner = std::mem::replace(&mut self.inner, clone);
                 Box::pin(async move {
                     let answer = inner.call(req).await;
-                    drop(permit);
+                    drop(places);
                     answer
                 })
             }
             Err(refusal) => {
                 self.gate
-                    .refused
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    .stats
+                    .refused_calls
+                    .fetch_add(1, Ordering::Relaxed);
                 tracing::debug!(%refusal, "peer call refused");
                 let answer = refusal.status().into_http();
                 Box::pin(async move { Ok(answer) })

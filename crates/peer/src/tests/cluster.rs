@@ -66,10 +66,10 @@ async fn every_call_names_this_cluster_its_caller_and_this_replica() {
     );
 }
 
-/// A listener that speaks protocol 5 serves 5 and 4, and refuses 3 and 6 with a message that
-/// names both numbers; a dialer at 4 is served, in 4.
+/// A listener whose own number is 5 accepts requests in 5 and 4, and refuses 3 and 6 with a
+/// message that names both numbers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_protocol_number_is_served_at_n_and_n_minus_one_only() {
+async fn a_listener_accepts_its_own_protocol_and_the_previous_one_only() {
     let c = solo_at(Limits::DEFAULT, 5).await;
     let ch = dial(&c, &peer_config(&c, 2, 1), 1, 2);
     let at = |protocol| {
@@ -85,21 +85,119 @@ async fn the_protocol_number_is_served_at_n_and_n_minus_one_only() {
             Refusal::Protocol(ProtocolGap { own: 5, theirs }),
         );
     }
-    let d = c.dialer(2).with_protocol(4);
-    let reply = ClusterClient::new(d.channel(1).unwrap())
+}
+
+/// Members of two versions, 5 and 4, in one cluster whose active number is 4: Raft runs both ways
+/// (appends to the new learner, a hand-over each way, so votes and appends from each side), a
+/// write reaches both, and each reads behind the other's read index. Once the member at 5 speaks
+/// 5, the member at 4 refuses its requests with a message that names both numbers, and the
+/// member at 5 still accepts the requests of the member at 4.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn members_of_two_versions_speak_the_active_number_both_ways() {
+    let mut c = Cluster::new();
+    let (newer, older) = (Protocol::new(5).unwrap(), Protocol::new(4).unwrap());
+    newer.set_active(4).unwrap();
+    c.protocols.insert(1, newer.clone());
+    c.protocols.insert(2, older);
+    for id in 1..=2 {
+        c.add(id, Kind::Controller).await;
+    }
+    c.start(1, None).await;
+    lead_alone(c.store(1)).await;
+    let first = c.record(1);
+    c.start(2, Some(Bootstrap { leader: first })).await;
+    c.store(1)
+        .raft()
+        .add_learner(2, Node::default(), true)
+        .await
+        .unwrap();
+    c.store(1)
+        .raft()
+        .change_membership([1u64, 2], false)
+        .await
+        .unwrap();
+    let both = stores(&c, &[1, 2]);
+    let refs: Vec<&Store> = both.iter().collect();
+    // A hand-over each way: each side votes for the other and appends to it.
+    for target in [2, 1] {
+        let leader = leader_of(&refs, None).await;
+        if leader != target {
+            c.store(leader)
+                .raft()
+                .trigger()
+                .transfer_leader(target)
+                .await
+                .unwrap();
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        while leader_of(&refs, None).await != target {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "no hand-over to {target}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let r = put(&refs, &format!("to{target}")).await;
+        for s in &both {
+            applied(s, r).await;
+        }
+        // The follower reads behind the leader's read index.
+        let follower = 3 - target;
+        let read =
+            ReadIndexClient::new(c.nodes[&follower].dialer.clone(), c.store(follower).clone())
+                .read(tokio::time::Instant::now() + Duration::from_secs(5))
+                .await
+                .unwrap();
+        assert_eq!(
+            read.get(&key(&format!("to{target}")))
+                .unwrap()
+                .unwrap()
+                .revision,
+            r
+        );
+    }
+    assert_eq!(
+        get(&c.stats(1).refused_calls) + get(&c.stats(2).refused_calls),
+        0
+    );
+
+    // The member at 5 switches to 5: the member at 4 refuses it; it still takes 4.
+    newer.set_active(5).unwrap();
+    let from_newer = c.nodes[&1].dialer.clone();
+    let s = ClusterClient::new(from_newer.channel(2).unwrap())
         .read_index(ReadIndexRequest {
-            envelope: Some(d.envelope(1)),
+            envelope: Some(from_newer.envelope(2)),
+            nonce: vec![7; 16],
+        })
+        .await
+        .unwrap_err();
+    let want = Refusal::Protocol(ProtocolGap { own: 4, theirs: 5 }).status();
+    assert_eq!((s.code(), s.message()), (want.code(), want.message()));
+    assert!(s.message().contains("protocol 5") && s.message().contains("protocol is 4"));
+    let from_older = c.nodes[&2].dialer.clone();
+    let r = ClusterClient::new(from_older.channel(1).unwrap())
+        .read_index(ReadIndexRequest {
+            envelope: Some(from_older.envelope(1)),
             nonce: vec![7; 16],
         })
         .await;
-    authorized(reply.map(tonic::Response::into_inner));
+    // Accepted in 4: answered, or past its authorization and envelope (member 1 leads and, its
+    // own requests now refused by member 2, has no quorum for a read index).
+    match r {
+        Ok(reply) => assert_eq!(reply.into_inner().envelope.unwrap().protocol, 4),
+        Err(s) => assert!(
+            ["not the leader", "no read index in time"].contains(&s.message()),
+            "{s:?}"
+        ),
+    }
+    c.stop_all().await;
 }
 
 /// Sessions resumed by a listener are its own: a session of another listener, for the same
 /// member's certificate, is not resumed there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_listener_resumes_only_its_own_sessions() {
-    let c = solo(Limits::DEFAULT).await;
+    let mut c = solo(Limits::DEFAULT).await;
     let config = peer_config(&c, 2, 1);
     authorized(ask_read_index(dial(&c, &config, 1, 2), envelope(&c.uid, 2, 1)).await);
     authorized(ask_read_index(dial(&c, &config, 1, 2), envelope(&c.uid, 2, 1)).await);
@@ -109,7 +207,8 @@ async fn a_listener_resumes_only_its_own_sessions() {
         .await
         .unwrap();
     let second = tcp.local_addr().unwrap();
-    let authority = Arc::new(c.authority(c.store(1)));
+    let store = c.store(1).clone();
+    let authority = Arc::new(c.authority(&store));
     let listener = PeerListener::new(authority, c.ca.cert_der(), c.creds[&1].cert(&c.ca));
     let stats = listener.stats();
     let task = tokio::spawn(listener.serve(tcp, std::future::pending()));
@@ -127,7 +226,7 @@ async fn a_listener_resumes_only_its_own_sessions() {
 /// certificate; a removed member is not dialed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_dialer_follows_the_recorded_key_and_dials_no_removed_member() {
-    let c = solo(Limits::DEFAULT).await;
+    let mut c = solo(Limits::DEFAULT).await;
     let d = c.dialer(2);
     let ask = || ask_read_index(d.channel(1).unwrap(), envelope(&c.uid, 2, 1));
     authorized(ask().await);
@@ -185,8 +284,7 @@ async fn form_three(c: &mut Cluster) {
         c.add(id, Kind::Controller).await;
     }
     c.start(1, None).await;
-    c.store(1).initialize(voters(&[1])).await.unwrap();
-    leader_of(&[c.store(1)], None).await;
+    lead_alone(c.store(1)).await;
     let first = c.record(1);
     for id in 2..=3 {
         c.start(

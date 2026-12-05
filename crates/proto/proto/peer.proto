@@ -7,8 +7,9 @@
 // the body is decoded (`crates/peer/src/auth.rs`).
 //
 // Bodies are openraft's own request and response types in MessagePack (named fields), as the
-// store encodes its state: no hand-written mirror of openraft's types that would drift on an
-// openraft upgrade. An openraft upgrade that changes their encoding takes a new protocol number.
+// store encodes its state (openraft's append answer, which has no serde form, as a mirror of its
+// three outcomes). An openraft upgrade that changes their encoding takes a new protocol number,
+// and a release that changes the wire form keeps the previous form until the next release.
 
 syntax = "proto3";
 
@@ -16,8 +17,9 @@ package torngat.peer.v1;
 
 // Who a message is from and for.
 message Envelope {
-  // The peer protocol number the sender speaks. A request's receiver accepts its own number and
-  // the previous one, and answers in the number of the request.
+  // The peer protocol number of this message. A member supports its own number and the previous
+  // one; it sends in the cluster's active number (one of them) and answers in the number of the
+  // request. 0 is never valid.
   uint32 protocol = 1;
   // The cluster uid of the sender's store (16 bytes).
   bytes cluster_uid = 2;
@@ -40,21 +42,31 @@ message RaftReply {
   bytes body = 2;
 }
 
-// One message of a snapshot transfer. The first carries the envelope and the head (openraft's
-// vote and snapshot meta); every message carries at most one chunk of the snapshot's data.
+// One message of a snapshot transfer. The first carries the envelope, the head (openraft's vote
+// and snapshot meta), the length of the whole data and its SHA-256; every message carries at most
+// one chunk of the snapshot's data.
 message SnapshotChunk {
   Envelope envelope = 1;
   bytes head = 2;
   bytes data = 3;
+  uint64 total_len = 4;
+  bytes sha256 = 5;
 }
 
-// Raft between members.
-service Peer {
+// Raft between members, in three services so that each has its own bound on the size of a
+// message (the listener's): appends are large, snapshot chunks bounded, election messages small.
+service Replication {
   rpc AppendEntries(RaftRequest) returns (RaftReply);
+}
+
+service Snapshot {
+  rpc InstallSnapshot(stream SnapshotChunk) returns (RaftReply);
+}
+
+service Election {
   rpc Vote(RaftRequest) returns (RaftReply);
   rpc PreVote(RaftRequest) returns (RaftReply);
   rpc TransferLeader(RaftRequest) returns (RaftReply);
-  rpc InstallSnapshot(stream SnapshotChunk) returns (RaftReply);
 }
 
 // A read index asked of the leader, for one read on the member that asks.

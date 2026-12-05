@@ -1,25 +1,62 @@
-//! The transport between the members of the store's Raft group (controllers and standbys): the
-//! `Peer` service (Raft's messages) and the `Cluster` service (a read index for a member that is
-//! not the leader), `proto/peer.proto` in `crates/proto`, over TLS 1.3 with peer certificates
-//! (`torngat_pki::member`).
+//! The transport between the members of the store's Raft group (controllers and standbys), on
+//! their peer port: `proto/peer.proto` in `crates/proto`, over TLS 1.3 with peer certificates
+//! (`torngat_pki::member`). Raft's messages travel in three services (`Replication`: appends;
+//! `Snapshot`: snapshot transfers; `Election`: votes, pre-votes, leader hand-over), each with its
+//! own bound on a message's size; the `Cluster` service gives a read index to a member that is
+//! not the leader.
 //!
 //! - [`network::PeerNetwork`]: the store's Raft network over this transport (the dialer side).
-//! - [`listen::serve`]: the peer listener. Before TLS it takes connections only from the address
-//!   of a member, and at most [`Limits::handshakes`] handshakes at once, each within
+//! - [`listen::PeerListener`]: the peer listener. Before TLS it takes connections only from the
+//!   address of a member, and at most [`Limits::handshakes`] handshakes at once, each within
 //!   [`Limits::handshake_timeout`]: the listener's key may be the node's TPM key, which signs
 //!   before the client has shown its certificate.
 //! - [`auth::Authority`]: the authorization of every call on the listener, before its body is
 //!   read: the certificate presented (also on a resumed session, which keeps its first
 //!   certificate) is valid on this replica's clock, names a member that is not removed, carries
 //!   the key recorded for it and is in this replica's Raft membership with the role the call
-//!   needs; then the call's envelope names this cluster, that member and this replica.
+//!   needs; then the call's envelope names this cluster, that member and this replica, and an
+//!   append is checked entry by entry ([`append`]) before Raft sees it.
 //! - [`read::ReadIndexClient`]: one read on this replica behind a read index of the leader.
+//!
+//! **Protocol numbers.** A member supports its own number and the previous one
+//! ([`Protocol`]): it accepts a request in either and answers in the request's number, and it
+//! sends in the cluster's *active* number, one of the two, which starts as its own and can be
+//! changed while it runs ([`Protocol::set_active`]). The switch of a cluster to a new number is a
+//! cluster decision made through the store (the feature level: the leader raises it only once
+//! every controller supports the new number), not built here. A change of the wire form takes a
+//! new number, and a release keeps the previous form until the next release; each number's form
+//! is chosen in one place ([`Form::of`]). Number 0 is never valid.
+//!
+//! **Memory a member can make a listener hold** (derived from the code of this crate, tonic
+//! 0.14.9 and serde, not measured), at [`Limits::DEFAULT`]:
+//! - An append: tonic reserves the message's declared length (at most [`MAX_MESSAGE_BYTES`],
+//!   40 MiB) when its 5-byte header arrives, and keeps it until the message and the end of the
+//!   request are read, at most [`REQUEST_TIMEOUT`]; prost copies the body out of it (40 MiB);
+//!   tonic's buffer is dropped before the handler, which decodes the body: a byte vector grows by
+//!   doubling from 1 MiB (serde's capacity hint is capped there), so one value of a 40 MiB body
+//!   takes 64 MiB, with 32 MiB more during its last growth; the body is dropped before Raft sees
+//!   the entries. At most 40 + 96 = 136 MiB per append, and [`MAX_APPENDS_PER_MEMBER`] (2) at
+//!   once: 272 MiB.
+//! - Its other calls (at most [`MAX_IN_FLIGHT_PER_MEMBER`] (8) calls in all): an election or read
+//!   index message is at most 64 KiB (4 KiB) and its copy as much; a snapshot transfer waiting
+//!   for the listener's one receiving slot holds its first message, at most
+//!   [`MAX_SNAPSHOT_CHUNK_BYTES`] + 64 KiB, and its copy. With 2 appends, the other 6 add at most
+//!   6 × 2 × (1 MiB + 64 KiB), under 13 MiB: about 285 MiB per member.
+//! - One snapshot per listener ([`MAX_SNAPSHOTS_RECEIVING`]): its data, allocated once at its
+//!   declared length, at most [`MAX_SNAPSHOT_BYTES`] (256 MiB), and one chunk's message and copy
+//!   (about 2 MiB); then the store keeps these bytes (it saves them as its own snapshot) while it
+//!   decodes every key into a map: that map's size is not derived here.
+//! - So a listener with `m` members holds at most about `m` × 285 MiB + 258 MiB, plus what the
+//!   store builds from a snapshot. Connections are at most [`MAX_CONNECTIONS_PER_MEMBER`] per
+//!   member and [`MAX_CONNECTIONS`] in all; HTTP/2's own buffers per connection are not counted.
 //!
 //! Not wired into `torngatd` yet: nothing listens on the peer port in the product.
 
 #![forbid(unsafe_code)]
 
+pub mod append;
 pub mod auth;
+mod conn;
 pub mod dial;
 pub mod listen;
 pub mod members;
@@ -27,44 +64,109 @@ pub mod network;
 pub mod read;
 mod service;
 
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 pub use auth::{Authority, Bootstrap, Clock, Refusal};
 pub use members::{Kind, Member, Roster, StaticRoster};
 
-/// The peer protocol number this release speaks: the encoding of openraft 0.10.1's messages in
+/// The peer protocol number of this release: the encoding of openraft 0.10.1's messages in
 /// MessagePack (named fields) inside `peer.proto`'s envelopes. A change of either, an openraft
 /// upgrade included, takes the next number.
 pub const PEER_PROTOCOL: u32 = 1;
 
-/// A request's peer protocol number that this member does not serve.
+/// A protocol number that a member does not support.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error(
-    "peer protocol {theirs} is not served here: this member speaks {own} and accepts {own} and the one before it"
+    "peer protocol {theirs} is not supported here: this member's protocol is {own}, and it supports {own} and the one before it"
 )]
 pub struct ProtocolGap {
     pub own: u32,
     pub theirs: u32,
 }
 
-/// Whether a member that speaks `own` serves a request in `theirs`: its own number and the
-/// previous one (owner's rule for versions, n and n-1, applied to the peer protocol); a wider gap,
-/// or a newer number, is refused. The answer is in the request's number, so the asker checks
-/// only that it is the one it sent.
+/// Whether a member whose own number is `own` supports `theirs`: its own number and the previous
+/// one, never 0 (owner's rule for versions, n and n-1, applied to the peer protocol). A newer
+/// number or a wider gap is refused.
 pub fn accepts(own: u32, theirs: u32) -> Result<(), ProtocolGap> {
-    if theirs == own || own.checked_sub(1) == Some(theirs) {
+    if theirs != 0 && (theirs == own || own.checked_sub(1) == Some(theirs)) {
         Ok(())
     } else {
         Err(ProtocolGap { own, theirs })
     }
 }
 
-/// The largest message the `Peer` service decodes: an `AppendEntries` of the store's most
-/// entries (`max_payload_entries`, 16) at the largest value (1 MiB) and key (1 KiB), whose
-/// MessagePack form can be about twice the raw bytes (a byte vector is an array of integers),
-/// with room for framing: 16 × (2 MiB + 2 KiB) is about 32 MiB. Proposed (design §2.13), to
-/// confirm.
+/// The wire forms of the bodies this release reads and writes, chosen by protocol number in this
+/// one place. Today every supported number has the one form; a release that changes it adds a
+/// form here, keeps the previous one for the previous number, and the encoding and decoding of
+/// bodies match on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Form {
+    /// openraft 0.10.1's types in MessagePack, named fields.
+    MsgpackOpenraft0_10,
+}
+
+impl Form {
+    /// The form of the supported number `_number`.
+    pub fn of(_number: u32) -> Form {
+        Form::MsgpackOpenraft0_10
+    }
+}
+
+/// A member's protocol numbers: its own, which it and the previous one it accepts, and the
+/// cluster's active number, which it sends in. Clones share the active number.
+#[derive(Debug, Clone)]
+pub struct Protocol {
+    own: u32,
+    active: Arc<AtomicU32>,
+}
+
+impl Protocol {
+    /// Own number `own` (not 0), active `own`.
+    pub fn new(own: u32) -> Result<Self, ProtocolGap> {
+        accepts(own, own)?;
+        Ok(Self {
+            own,
+            active: Arc::new(AtomicU32::new(own)),
+        })
+    }
+
+    /// This release's: [`PEER_PROTOCOL`], active.
+    pub fn current() -> Self {
+        Self {
+            own: PEER_PROTOCOL,
+            active: Arc::new(AtomicU32::new(PEER_PROTOCOL)),
+        }
+    }
+
+    pub fn own(&self) -> u32 {
+        self.own
+    }
+
+    /// The number this member sends in now.
+    pub fn active(&self) -> u32 {
+        self.active.load(Ordering::SeqCst)
+    }
+
+    /// Sends in `number` from the next request on: its own number or the previous one, nothing
+    /// else. The caller is the cluster's decision of the active number (the store's feature
+    /// level, a later change): every member follows the leader's value.
+    pub fn set_active(&self, number: u32) -> Result<(), ProtocolGap> {
+        accepts(self.own, number)?;
+        self.active.store(number, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// The largest message the `Replication` service decodes: an append of the store's most entries
+/// (`MAX_PAYLOAD_ENTRIES`, 16) at the largest value (1 MiB) and key (1 KiB), whose MessagePack form
+/// can be about twice the raw bytes (a byte vector is an array of integers), with room for
+/// framing: 16 × (2 MiB + 2 KiB) is about 32 MiB. Proposed (design §2.13), to confirm.
 pub const MAX_MESSAGE_BYTES: usize = 40 << 20;
+/// The largest message the `Election` service decodes: a vote or a hand-over is under 1 KiB.
+pub const MAX_ELECTION_MESSAGE_BYTES: usize = 64 << 10;
 /// The largest message the `Cluster` service decodes: a read index request is under 100 bytes.
 pub const MAX_CLUSTER_MESSAGE_BYTES: usize = 4 << 10;
 /// The largest answer a dialer decodes: Raft's answers and a read index are small (a vote, a log
@@ -72,6 +174,9 @@ pub const MAX_CLUSTER_MESSAGE_BYTES: usize = 4 << 10;
 pub const MAX_REPLY_BYTES: usize = 64 << 10;
 /// Most bytes of snapshot data in one `SnapshotChunk`. Proposed (design §2.13), to confirm.
 pub const MAX_SNAPSHOT_CHUNK_BYTES: usize = 1 << 20;
+/// Room for a chunk's envelope and the first chunk's head (a vote and a snapshot meta with its
+/// membership) in a `Snapshot` message.
+pub const SNAPSHOT_HEAD_ROOM: usize = 64 << 10;
 /// Most bytes of one snapshot's data received: about six times the 42 MB measured at 50,000
 /// instances. Proposed (design §2.13), to confirm.
 pub const MAX_SNAPSHOT_BYTES: usize = 256 << 20;
@@ -79,13 +184,27 @@ pub const MAX_SNAPSHOT_BYTES: usize = 256 << 20;
 pub const MAX_SNAPSHOTS_RECEIVING: usize = 1;
 /// The longest wait for the next message of a snapshot transfer (design §2.7).
 pub const SNAPSHOT_IDLE: Duration = Duration::from_secs(10);
+/// The slowest a snapshot transfer may be, in bytes a second: a transfer of `n` bytes ends within
+/// the larger of [`SNAPSHOT_IDLE`] and `n` / this (64 s at [`MAX_SNAPSHOT_BYTES`]), so that a slow
+/// sender cannot hold the one receiving slot.
+pub const MIN_SNAPSHOT_RATE: u64 = 4 << 20;
 /// TLS handshakes in progress at once on the peer listener (more connections are closed at
 /// once). Proposed (design §2.13), to confirm.
 pub const MAX_HANDSHAKES: usize = 16;
 /// How long one TLS handshake on the peer listener may take, from the TCP connection on.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a request of a unary call (all but a snapshot transfer) may take to arrive whole,
+/// from its headers on: what a member can hold by sending headers alone.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// Calls of one member in progress at once on this listener, over all its connections.
 pub const MAX_IN_FLIGHT_PER_MEMBER: usize = 8;
+/// Appends of one member in progress at once on this listener: a leader's replication and its
+/// heartbeats to one replica (openraft sends each in sequence).
+pub const MAX_APPENDS_PER_MEMBER: usize = 2;
+/// Established connections of one member on this listener (a dialer keeps one per member).
+pub const MAX_CONNECTIONS_PER_MEMBER: usize = 8;
+/// Established connections on this listener, all members together.
+pub const MAX_CONNECTIONS: usize = 64;
 /// HTTP/2 streams at once on one connection to the peer listener (design §2.9).
 pub const MAX_STREAMS_PER_CONNECTION: u32 = 8;
 /// How long a dialer waits for a TCP connection to a member (design §2.8).
@@ -104,9 +223,14 @@ pub struct Limits {
     pub max_snapshot: usize,
     pub snapshots_receiving: usize,
     pub snapshot_idle: Duration,
+    pub min_snapshot_rate: u64,
     pub handshakes: usize,
     pub handshake_timeout: Duration,
+    pub request_timeout: Duration,
     pub in_flight_per_member: usize,
+    pub appends_per_member: usize,
+    pub connections_per_member: usize,
+    pub connections: usize,
     pub streams_per_connection: u32,
 }
 
@@ -117,11 +241,23 @@ impl Limits {
         max_snapshot: MAX_SNAPSHOT_BYTES,
         snapshots_receiving: MAX_SNAPSHOTS_RECEIVING,
         snapshot_idle: SNAPSHOT_IDLE,
+        min_snapshot_rate: MIN_SNAPSHOT_RATE,
         handshakes: MAX_HANDSHAKES,
         handshake_timeout: HANDSHAKE_TIMEOUT,
+        request_timeout: REQUEST_TIMEOUT,
         in_flight_per_member: MAX_IN_FLIGHT_PER_MEMBER,
+        appends_per_member: MAX_APPENDS_PER_MEMBER,
+        connections_per_member: MAX_CONNECTIONS_PER_MEMBER,
+        connections: MAX_CONNECTIONS,
         streams_per_connection: MAX_STREAMS_PER_CONNECTION,
     };
+
+    /// How long a snapshot transfer of `len` bytes may take in all.
+    pub fn snapshot_time(&self, len: usize) -> Duration {
+        let rate = self.min_snapshot_rate.max(1);
+        let millis = (len as u64).saturating_mul(1000) / rate;
+        self.snapshot_idle.max(Duration::from_millis(millis))
+    }
 }
 
 /// Text from a peer (an error's message) as a log or an error shows it: at most 64 characters,
@@ -136,6 +272,31 @@ pub(crate) fn shown(text: &str) -> String {
         s.push_str("...");
     }
     s
+}
+
+/// How often one cause of a log line about one member may be logged.
+const LOG_EVERY: Duration = Duration::from_secs(60);
+
+/// Lets a log line through once per [`LOG_EVERY`] for each cause and member, so that Raft's
+/// retries do not repeat it at every attempt.
+#[derive(Debug, Default)]
+pub(crate) struct LogLimit {
+    last: Mutex<HashMap<(&'static str, u64), Instant>>,
+}
+
+impl LogLimit {
+    /// Whether the line of `cause` about member `id` may be logged now.
+    pub(crate) fn due(&self, cause: &'static str, id: u64) -> bool {
+        let now = Instant::now();
+        let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+        match last.get(&(cause, id)) {
+            Some(t) if now.duration_since(*t) < LOG_EVERY => false,
+            _ => {
+                last.insert((cause, id), now);
+                true
+            }
+        }
+    }
 }
 
 #[cfg(test)]

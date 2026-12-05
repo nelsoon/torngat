@@ -4,7 +4,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod append;
 mod cluster;
+mod roles;
 mod sockets;
 mod unit;
 
@@ -31,7 +33,7 @@ use crate::dial::Dialer;
 use crate::listen::{PeerListener, Stats};
 use crate::members::{Kind, Member, StaticRoster};
 use crate::network::PeerNetwork;
-use crate::{Limits, PEER_PROTOCOL};
+use crate::{Limits, PEER_PROTOCOL, Protocol};
 
 pub(crate) fn name(s: &str) -> Name {
     Name::new(s).unwrap()
@@ -198,8 +200,9 @@ pub(crate) struct Cluster {
     pub creds: BTreeMap<NodeId, Cred>,
     pub skew: Skew,
     pub limits: Limits,
-    /// The protocol number its listeners speak.
-    pub protocol: u32,
+    /// Each member's protocol numbers (this release's when not set), shared by its listener and
+    /// its dialers.
+    pub protocols: BTreeMap<NodeId, Protocol>,
     pub config: openraft::Config,
     pub nodes: BTreeMap<NodeId, Running>,
     listeners: BTreeMap<NodeId, tokio::net::TcpListener>,
@@ -214,7 +217,7 @@ impl Cluster {
             creds: BTreeMap::new(),
             skew: Skew::default(),
             limits: Limits::DEFAULT,
-            protocol: PEER_PROTOCOL,
+            protocols: BTreeMap::new(),
             config: torngat_store::default_config(),
             nodes: BTreeMap::new(),
             listeners: BTreeMap::new(),
@@ -256,11 +259,20 @@ impl Cluster {
         });
     }
 
+    /// Member `id`'s protocol numbers.
+    pub fn protocol(&mut self, id: NodeId) -> Protocol {
+        self.protocols
+            .entry(id)
+            .or_insert_with(Protocol::current)
+            .clone()
+    }
+
     /// The authority of a replica of this cluster.
-    pub fn authority(&self, store: &Store) -> Authority {
+    pub fn authority(&mut self, store: &Store) -> Authority {
+        let protocol = self.protocol(store.id());
         Authority::new(store.clone(), self.uid, self.roster.clone())
             .with_clock(self.skew.clock())
-            .with_protocol(self.protocol)
+            .with_protocol(protocol)
     }
 
     /// Starts member `id` (added before): its store, opened in a new directory, and its listener.
@@ -276,14 +288,7 @@ impl Cluster {
         bootstrap: Option<Bootstrap>,
         listener_cert: Arc<PeerCert>,
     ) {
-        let cred = &self.creds[&id];
-        let dialer = Arc::new(Dialer::new(
-            id,
-            self.uid,
-            self.ca.cert_der(),
-            cred.cert(&self.ca),
-            self.roster.clone(),
-        ));
+        let dialer = Arc::new(self.dialer(id));
         let dir = TempDir::new().unwrap();
         let store = Store::open(
             dir.path(),
@@ -337,8 +342,10 @@ impl Cluster {
         }
     }
 
-    /// A dialer of member `id` (another than the one its store uses: connections of its own).
-    pub fn dialer(&self, id: NodeId) -> Dialer {
+    /// A dialer of member `id`, with its protocol numbers (another than the one its store uses:
+    /// connections of its own).
+    pub fn dialer(&mut self, id: NodeId) -> Dialer {
+        let protocol = self.protocol(id);
         Dialer::new(
             id,
             self.uid,
@@ -346,6 +353,7 @@ impl Cluster {
             self.creds[&id].cert(&self.ca),
             self.roster.clone(),
         )
+        .with_protocol(protocol)
     }
 }
 
@@ -368,6 +376,22 @@ pub(crate) async fn init_voters(store: &Store, ids: &[NodeId]) {
         )
         .await
         .unwrap();
+}
+
+/// Initializes `store` as the one voter of a new cluster and waits until it leads and has
+/// committed an entry of its own term (before that, openraft refuses a membership change).
+pub(crate) async fn lead_alone(store: &Store) {
+    init_voters(store, &[store.id()]).await;
+    leader_of(&[store], None).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while store
+        .put(key("first"), vec![], torngat_store::Precondition::None)
+        .await
+        .is_err()
+    {
+        assert!(tokio::time::Instant::now() < deadline, "no first write");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 /// Waits (up to 20 s) for a leader that all of `stores` agree on, other than `not`.

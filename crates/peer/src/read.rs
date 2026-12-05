@@ -17,9 +17,9 @@ use torngat_proto::peer::v1::cluster_client::ClusterClient;
 use torngat_proto::peer::v1::{ReadIndexReply, ReadIndexRequest};
 use torngat_store::{Linearized, NodeId, ReadIndex, Store, StoreError};
 
-use crate::MAX_REPLY_BYTES;
 use crate::dial::{CallError, Dialer};
 use crate::service::{NONCE_LEN, decode};
+use crate::{Form, MAX_REPLY_BYTES};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ReadError {
@@ -69,8 +69,8 @@ impl ReadIndexClient {
             return Err(ReadError::NotVoter(leader));
         }
         let nonce = torngat_pki::random::<NONCE_LEN>().map_err(|_| ReadError::Random)?;
-        let reply = self.ask(leader, &nonce, deadline).await?;
-        let index = self.dialer.accept_read_index(leader, &nonce, reply)?;
+        let (sent, reply) = self.ask(leader, &nonce, deadline).await?;
+        let index = self.dialer.accept_read_index(leader, sent, &nonce, reply)?;
         Ok(self.store.linearized(index, deadline).await?)
     }
 
@@ -79,35 +79,43 @@ impl ReadIndexClient {
         leader: NodeId,
         nonce: &[u8; NONCE_LEN],
         deadline: tokio::time::Instant,
-    ) -> Result<ReadIndexReply, CallError> {
+    ) -> Result<(u32, ReadIndexReply), CallError> {
         let mut client = ClusterClient::new(self.dialer.channel(leader)?)
             .max_decoding_message_size(MAX_REPLY_BYTES);
         let wait = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let envelope = self.dialer.envelope(leader);
+        let sent = envelope.protocol;
         let mut req = Request::new(ReadIndexRequest {
-            envelope: Some(self.dialer.envelope(leader)),
+            envelope: Some(envelope),
             nonce: nonce.to_vec(),
         });
         req.set_timeout(wait);
         let answer = tokio::time::timeout_at(deadline, client.read_index(req))
             .await
             .map_err(|_| CallError::Timeout(leader))?
-            .map_err(|s| CallError::status(leader, &s))?;
-        Ok(answer.into_inner())
+            .map_err(|s| CallError::status(leader, &s));
+        if let Err(e) = &answer {
+            self.dialer.report(e);
+        }
+        Ok((sent, answer?.into_inner()))
     }
 }
 
 impl Dialer {
-    /// The read index in `reply`, if it answers the request of `nonce` made to `leader`.
+    /// The read index in `reply`, if it answers the request of `nonce` made to `leader` in the
+    /// protocol number `sent`.
     pub(crate) fn accept_read_index(
         &self,
         leader: NodeId,
+        sent: u32,
         nonce: &[u8; NONCE_LEN],
         reply: ReadIndexReply,
     ) -> Result<ReadIndex, CallError> {
-        self.check_answer(leader, reply.envelope.as_ref())?;
+        self.check_answer(leader, sent, reply.envelope.as_ref())?;
         if reply.nonce.as_slice() != nonce.as_slice() {
             return Err(CallError::Answer(leader, "the answer of another request"));
         }
-        decode(&reply.index).map_err(|_| CallError::Answer(leader, "a malformed read index"))
+        decode(Form::of(sent), &reply.index)
+            .map_err(|_| CallError::Answer(leader, "a malformed read index"))
     }
 }

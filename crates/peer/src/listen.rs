@@ -6,7 +6,13 @@
 //! has shown its certificate, about ten a second), and only while fewer than
 //! [`Limits::handshakes`] handshakes are in progress (more connections are closed at once), each
 //! within [`Limits::handshake_timeout`]. Connections done and not yet taken by the server count as
-//! in progress.
+//! in progress. After TLS, a connection is kept only while its member (by its certificate's name)
+//! has fewer than [`Limits::connections_per_member`] connections and the listener fewer than
+//! [`Limits::connections`]; its places go when it closes.
+//!
+//! The address filter stops strangers that are not on the path to a member: a host on the same
+//! network segment that takes a member's address reaches the handshake, and can make the
+//! listener's key (the TPM) sign up to the handshake cap. Nothing is authorized by address.
 //!
 //! The TLS configuration is the pki crate's (`peer_server_config`) and the listener's own: its
 //! session storage is made here, for it alone, so a session resumed here was verified here (a
@@ -22,12 +28,16 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::server::TlsStream;
 use torngat_pki::PeerCert;
 use torngat_proto::peer::v1::cluster_server::ClusterServer;
-use torngat_proto::peer::v1::peer_server::PeerServer;
+use torngat_proto::peer::v1::election_server::ElectionServer;
+use torngat_proto::peer::v1::replication_server::ReplicationServer;
+use torngat_proto::peer::v1::snapshot_server::SnapshotServer;
 
 use crate::auth::{Authority, Gate};
+use crate::conn::{Connections, Counted};
 use crate::service::{ClusterService, PeerService};
 use crate::{
-    KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, Limits, MAX_CLUSTER_MESSAGE_BYTES, MAX_REPLY_BYTES,
+    KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, Limits, MAX_CLUSTER_MESSAGE_BYTES,
+    MAX_ELECTION_MESSAGE_BYTES, MAX_REPLY_BYTES, SNAPSHOT_HEAD_ROOM,
 };
 
 /// Resumable sessions the listener keeps: a few per member.
@@ -52,8 +62,14 @@ pub struct Stats {
     pub handshakes_timed_out: AtomicU64,
     pub full_handshakes: AtomicU64,
     pub resumed_handshakes: AtomicU64,
+    /// Connections closed after TLS: their member, or the listener, had all its connections.
+    pub refused_connections: AtomicU64,
+    /// Calls let through by their authorization.
+    pub admitted_calls: AtomicU64,
     /// Calls refused by their authorization.
-    pub refused_calls: Arc<AtomicU64>,
+    pub refused_calls: AtomicU64,
+    /// Snapshot transfers that took the receiving slot.
+    pub snapshots_started: AtomicU64,
     last_handshake_error: Mutex<Option<String>>,
 }
 
@@ -121,13 +137,20 @@ impl PeerListener {
     ) -> Result<(), ListenError> {
         let config = server_config(&self.ca_der, self.cert.clone())?;
         let limits = self.limits;
-        let gate = Gate::new(
+        let gate = Gate::new(self.authority.clone(), &limits, self.stats.clone());
+        let peer = Arc::new(PeerService::new(
             self.authority.clone(),
-            limits.in_flight_per_member,
-            self.stats.refused_calls.clone(),
-        );
-        let peer = PeerServer::new(PeerService::new(self.authority.clone(), limits))
+            limits,
+            self.stats.clone(),
+        ));
+        let replication = ReplicationServer::from_arc(peer.clone())
             .max_decoding_message_size(limits.max_message)
+            .max_encoding_message_size(MAX_REPLY_BYTES);
+        let snapshot = SnapshotServer::from_arc(peer.clone())
+            .max_decoding_message_size(limits.max_snapshot_chunk + SNAPSHOT_HEAD_ROOM)
+            .max_encoding_message_size(MAX_REPLY_BYTES);
+        let election = ElectionServer::from_arc(peer)
+            .max_decoding_message_size(MAX_ELECTION_MESSAGE_BYTES)
             .max_encoding_message_size(MAX_REPLY_BYTES);
         let cluster = ClusterServer::new(ClusterService::new(self.authority.clone()))
             .max_decoding_message_size(MAX_CLUSTER_MESSAGE_BYTES)
@@ -138,7 +161,9 @@ impl PeerListener {
             .http2_keepalive_interval(Some(KEEPALIVE_INTERVAL))
             .http2_keepalive_timeout(Some(KEEPALIVE_TIMEOUT))
             .layer(gate)
-            .add_service(peer)
+            .add_service(replication)
+            .add_service(snapshot)
+            .add_service(election)
             .add_service(cluster)
             .serve_with_incoming_shutdown(conns, shutdown)
             .await?;
@@ -147,19 +172,23 @@ impl PeerListener {
 }
 
 /// The TLS connections made on `listener`: only from members' addresses, at most
-/// `limits.handshakes` handshakes at once, each within `limits.handshake_timeout`.
+/// `limits.handshakes` handshakes at once, each within `limits.handshake_timeout`, and kept only
+/// within the caps on established connections.
 fn incoming(
     listener: TcpListener,
     config: rustls::ServerConfig,
     limits: Limits,
     authority: Arc<Authority>,
     stats: Arc<Stats>,
-) -> impl tokio_stream::Stream<Item = Result<TlsStream<TcpStream>, std::io::Error>> + Send + 'static
-{
+) -> impl tokio_stream::Stream<Item = Result<Counted, std::io::Error>> + Send + 'static {
     use tokio_stream::StreamExt;
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
     let permits = Arc::new(tokio::sync::Semaphore::new(limits.handshakes));
     let (tx, rx) = tokio::sync::mpsc::channel(limits.handshakes.max(1));
+    let connections = Arc::new(Connections::new(
+        limits.connections_per_member,
+        limits.connections,
+    ));
     tokio::spawn(async move {
         loop {
             let accepted = tokio::select! {
@@ -193,6 +222,7 @@ fn incoming(
             let acceptor = acceptor.clone();
             let tx = tx.clone();
             let stats = stats.clone();
+            let connections = connections.clone();
             tokio::spawn(async move {
                 match tokio::time::timeout(limits.handshake_timeout, acceptor.accept(tcp)).await {
                     Ok(Ok(s)) => {
@@ -202,8 +232,13 @@ fn incoming(
                         } else {
                             &stats.full_handshakes
                         });
+                        let Some(place) = place(&s, &connections) else {
+                            Stats::count(&stats.refused_connections);
+                            tracing::debug!(%peer, "too many peer connections: closed");
+                            return;
+                        };
                         // The permit goes with the connection, until the server takes it.
-                        let _ = tx.send((s, permit)).await;
+                        let _ = tx.send((Counted::new(s, place), permit)).await;
                     }
                     Ok(Err(e)) => {
                         Stats::count(&stats.handshakes_failed);
@@ -226,4 +261,12 @@ fn incoming(
         drop(permit);
         Ok(s)
     })
+}
+
+/// A place among the established connections for the member `s` authenticated as (the TLS
+/// verifier took only a peer certificate); `None` when none is left.
+fn place(s: &TlsStream<TcpStream>, connections: &Connections) -> Option<crate::conn::Place> {
+    let leaf = s.get_ref().1.peer_certificates()?.first()?;
+    let node = torngat_pki::member::peer_name(leaf).ok()?;
+    connections.take(node)
 }

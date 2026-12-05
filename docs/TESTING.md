@@ -18,9 +18,10 @@ process-wide lock in a test program does not hold.
 The peer transport's tests (`crates/peer/src/tests/`) run real TLS between stores of one test
 process on loopback sockets, each member on an address of its own (`127.0.0.1` to `127.0.0.9`, on
 ports the system picks), so that the listener's check of source addresses is real: Linux routes
-the whole `127.0.0.0/8` to loopback. Their bounds that are times or large sizes (handshake timeout,
-snapshot size and idle wait) are shortened in the tests that reach them; the defaults are pinned by
-`the_bounds_are_pinned`.
+the whole `127.0.0.0/8` to loopback. Their bounds that are times, rates or large sizes (handshake and
+request timeouts, snapshot size, wait and rate, connection caps) are shortened in the tests that
+reach them, each passing case kept well apart from its bound for loaded runners; the defaults are
+pinned by `the_bounds_are_pinned`.
 
 The store's write-budget measurement (writes/s of a single fsyncing replica) is an example, not a
 test: `cargo run -p torngat-store --example write_budget --release` (optional `STORM_WRITES=n`).

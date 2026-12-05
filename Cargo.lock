@@ -3479,8 +3479,10 @@ dependencies = [
 name = "torngat-peer"
 version = "2026.1.0"
 dependencies = [
+ "bytes",
  "futures",
  "http",
+ "http-body",
  "hyper-util",
  "openraft",
  "prost",
@@ -3488,6 +3490,7 @@ dependencies = [
  "rmp-serde",
  "rustls",
  "serde",
+ "sha2 0.11.1",
  "tempfile",
  "thiserror 2.0.21",
  "time",

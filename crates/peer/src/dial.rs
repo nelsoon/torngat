@@ -18,9 +18,10 @@ use torngat_pki::PeerCert;
 use torngat_proto::peer::v1::Envelope;
 use torngat_store::{ClusterUid, NodeId};
 
+use crate::auth::Refusal;
 use crate::members::{Member, Records, Roster};
 use crate::{
-    CONNECT_TIMEOUT, HANDSHAKE_TIMEOUT, KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, PEER_PROTOCOL,
+    CONNECT_TIMEOUT, HANDSHAKE_TIMEOUT, KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, LogLimit, Protocol,
 };
 
 /// Why a call to a member was not made or not answered. Its text names no secret, and nothing a
@@ -71,11 +72,12 @@ struct Dialed {
 pub struct Dialer {
     own: NodeId,
     cluster: ClusterUid,
-    protocol: u32,
+    protocol: Protocol,
     ca_der: Vec<u8>,
     cert: Arc<PeerCert>,
     roster: Arc<dyn Roster>,
     dialed: Mutex<HashMap<NodeId, Dialed>>,
+    log: LogLimit,
 }
 
 impl std::fmt::Debug for Dialer {
@@ -97,29 +99,36 @@ impl Dialer {
         Self {
             own,
             cluster,
-            protocol: PEER_PROTOCOL,
+            protocol: Protocol::current(),
             ca_der: ca_der.to_vec(),
             cert,
             roster,
             dialed: Mutex::default(),
+            log: LogLimit::default(),
         }
     }
 
-    /// Speaks another protocol number than [`PEER_PROTOCOL`] (tests of the acceptance rule).
-    #[cfg(test)]
-    pub(crate) fn with_protocol(mut self, protocol: u32) -> Self {
+    /// The member's protocol numbers (by default [`Protocol::current`]): requests go in its
+    /// active number, which the cluster's decision changes through [`Protocol::set_active`] on
+    /// this value or a clone of it (the listener's [`crate::Authority`] takes the same).
+    pub fn with_protocol(mut self, protocol: Protocol) -> Self {
         self.protocol = protocol;
         self
+    }
+
+    pub fn protocol(&self) -> &Protocol {
+        &self.protocol
     }
 
     pub fn own(&self) -> NodeId {
         self.own
     }
 
-    /// The envelope of a request to `to`.
+    /// The envelope of a request to `to`, in the active protocol number of now (the answer is
+    /// checked against the number this envelope carries).
     pub(crate) fn envelope(&self, to: NodeId) -> Envelope {
         Envelope {
-            protocol: self.protocol,
+            protocol: self.protocol.active(),
             cluster_uid: self.cluster.as_bytes().to_vec(),
             from_id: self.own,
             to_id: to,
@@ -127,14 +136,15 @@ impl Dialer {
     }
 
     /// Checks an answer's envelope from `from`: this cluster, from that member, to this one, in
-    /// the protocol of the request.
+    /// the protocol `sent` of the request.
     pub(crate) fn check_answer(
         &self,
         from: NodeId,
+        sent: u32,
         envelope: Option<&Envelope>,
     ) -> Result<(), CallError> {
         let e = envelope.ok_or(CallError::Answer(from, "no envelope"))?;
-        if e.protocol != self.protocol {
+        if e.protocol != sent {
             return Err(CallError::Answer(from, "another protocol number"));
         }
         if e.cluster_uid.as_slice() != self.cluster.as_bytes() {
@@ -150,6 +160,8 @@ impl Dialer {
     pub(crate) fn channel(&self, target: NodeId) -> Result<Channel, CallError> {
         let records = self.roster.members().ok_or(CallError::Unavailable)?;
         let mut dialed = self.dialed.lock().unwrap_or_else(PoisonError::into_inner);
+        // Connections to members removed or gone since go.
+        dialed.retain(|id, _| records.by_id(*id).is_some_and(|m| !m.removed));
         let member = match records.by_id(target) {
             Some(m) if !m.removed => m.clone(),
             // Its connection, if any, goes.
@@ -181,6 +193,45 @@ impl Dialer {
             },
         );
         Ok(channel)
+    }
+
+    /// Logs at error, once a minute per cause and member, a failure Raft sees only as
+    /// "unreachable" but that no retry repairs: a snapshot over the bound, this member refused
+    /// as removed, or a protocol number the other member does not support.
+    pub(crate) fn report(&self, e: &CallError) {
+        let (cause, id) = match e {
+            CallError::TooLarge(..) => ("too large", 0),
+            CallError::Status { id, code, message }
+                if *code == tonic::Code::PermissionDenied
+                    && message == &Refusal::Removed.to_string() =>
+            {
+                ("removed", *id)
+            }
+            CallError::Status { id, code, message }
+                if *code == tonic::Code::FailedPrecondition
+                    && message.starts_with("peer protocol") =>
+            {
+                ("protocol", *id)
+            }
+            _ => return,
+        };
+        if self.log.due(cause, id) {
+            tracing::error!(error = %e, "a call to another member cannot succeed as it is");
+        }
+    }
+
+    /// The members with a connection kept (tests).
+    #[cfg(test)]
+    pub(crate) fn dialed(&self) -> Vec<NodeId> {
+        let mut ids: Vec<NodeId> = self
+            .dialed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keys()
+            .copied()
+            .collect();
+        ids.sort_unstable();
+        ids
     }
 
     /// A new connection (made at its first call) to `member`, verified for its name and recorded

@@ -4,14 +4,18 @@
 use std::time::Duration;
 
 use futures::StreamExt;
+use futures::stream::BoxStream;
 use openraft::alias::{LogIdOf, SnapshotMetaOf, VoteOf};
 use openraft::impls::leader_id_adv::LeaderId;
 use rustls::pki_types::CertificateDer;
+use sha2::Digest;
 use time::OffsetDateTime;
 use tonic::{Code, Request};
 use torngat_pki::MemberServer;
-use torngat_proto::peer::v1::peer_client::PeerClient;
-use torngat_proto::peer::v1::{RaftRequest, ReadIndexRequest, SnapshotChunk};
+use torngat_proto::peer::v1::election_client::ElectionClient;
+use torngat_proto::peer::v1::replication_client::ReplicationClient;
+use torngat_proto::peer::v1::snapshot_client::SnapshotClient;
+use torngat_proto::peer::v1::{RaftReply, RaftRequest, ReadIndexRequest, SnapshotChunk};
 use torngat_store::TypeConfig;
 
 use super::*;
@@ -28,7 +32,7 @@ pub(super) async fn solo(limits: Limits) -> Cluster {
 pub(super) async fn solo_at(limits: Limits, protocol: u32) -> Cluster {
     let mut c = Cluster::new();
     c.limits = limits;
-    c.protocol = protocol;
+    c.protocols.insert(1, Protocol::new(protocol).unwrap());
     for id in 1..=3 {
         c.add(id, Kind::Controller).await;
     }
@@ -362,71 +366,116 @@ async fn handshakes_in_progress_are_capped_at_n() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_handshake_is_closed_at_its_timeout() {
     let c = solo(Limits {
-        handshake_timeout: Duration::from_secs(1),
+        handshake_timeout: Duration::from_secs(2),
         ..Limits::DEFAULT
     })
     .await;
     let mut silent = connect_from(2, c.record(1).address).await;
     assert!(
-        !closed(&mut silent, Duration::from_millis(600)).await,
+        !closed(&mut silent, Duration::from_millis(500)).await,
         "closed before"
     );
     assert!(
-        closed(&mut silent, Duration::from_secs(3)).await,
+        closed(&mut silent, Duration::from_secs(6)).await,
         "not closed at its timeout"
     );
     assert_eq!(get(&c.stats(1).handshakes_timed_out), 1);
 }
 
-/// A raw client of member 2's, over its peer certificate.
-fn raw(c: &Cluster) -> PeerClient<Channel> {
-    PeerClient::new(dial(c, &peer_config(c, 2, 1), 1, 2)).max_encoding_message_size(usize::MAX)
+/// Clients of member 2's, over its peer certificate (one connection each).
+fn replication(c: &Cluster) -> ReplicationClient<Channel> {
+    ReplicationClient::new(dial(c, &peer_config(c, 2, 1), 1, 2))
+        .max_encoding_message_size(usize::MAX)
 }
 
-/// A request whose encoded form is exactly `size` bytes.
-fn request_of(uid: &ClusterUid, size: usize) -> RaftRequest {
-    let mut r = RaftRequest {
-        envelope: Some(envelope(uid, 2, 1)),
-        body: Vec::new(),
-    };
-    let base = prost::Message::encoded_len(&r);
-    r.body = vec![0; size - base - 8];
-    while prost::Message::encoded_len(&r) < size {
-        r.body.push(0);
+fn snapshots(c: &Cluster) -> SnapshotClient<Channel> {
+    SnapshotClient::new(dial(c, &peer_config(c, 2, 1), 1, 2)).max_encoding_message_size(usize::MAX)
+}
+
+/// `r` grown by `grow` until its encoded form is exactly `size` bytes.
+fn sized<M: prost::Message>(mut r: M, size: usize, grow: impl Fn(&mut M, usize)) -> M {
+    let base = r.encoded_len();
+    grow(&mut r, size.saturating_sub(base + 8));
+    while r.encoded_len() < size {
+        grow(&mut r, 1);
     }
-    assert_eq!(prost::Message::encoded_len(&r), size);
+    assert_eq!(r.encoded_len(), size);
     r
 }
 
-/// The `Peer` service decodes a message of [`MAX_MESSAGE_BYTES`] (its body is then refused as
-/// malformed) and refuses one byte more before decoding it; the `Cluster` service likewise at
+fn request_of(uid: &ClusterUid, size: usize) -> RaftRequest {
+    let r = RaftRequest {
+        envelope: Some(envelope(uid, 2, 1)),
+        body: Vec::new(),
+    };
+    sized(r, size, |r, n| r.body.extend(std::iter::repeat_n(0, n)))
+}
+
+/// Each service decodes a message at its bound (then refuses its body, malformed) and refuses
+/// one byte more before decoding it: `Replication` at [`MAX_MESSAGE_BYTES`], `Election` at
+/// [`MAX_ELECTION_MESSAGE_BYTES`], `Snapshot` at a chunk and its head room, `Cluster` at
 /// [`MAX_CLUSTER_MESSAGE_BYTES`].
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn message_sizes_are_bounded_at_n() {
     let c = solo(Limits::DEFAULT).await;
-    let s = raw(&c)
-        .append_entries(request_of(&c.uid, MAX_MESSAGE_BYTES))
-        .await
-        .unwrap_err();
-    assert_eq!(
-        (s.code(), s.message()),
-        (Code::InvalidArgument, "malformed body")
+    let malformed = |r: Result<tonic::Response<RaftReply>, tonic::Status>| {
+        let s = r.unwrap_err();
+        assert_eq!(
+            (s.code(), s.message()),
+            (Code::InvalidArgument, "malformed body")
+        );
+    };
+    let over = |r: Result<tonic::Response<RaftReply>, tonic::Status>| {
+        assert_eq!(r.unwrap_err().code(), Code::OutOfRange);
+    };
+    malformed(
+        replication(&c)
+            .append_entries(request_of(&c.uid, MAX_MESSAGE_BYTES))
+            .await,
     );
-    let s = raw(&c)
-        .append_entries(request_of(&c.uid, MAX_MESSAGE_BYTES + 1))
-        .await
-        .unwrap_err();
-    assert_eq!(s.code(), Code::OutOfRange, "{s:?}");
+    over(
+        replication(&c)
+            .append_entries(request_of(&c.uid, MAX_MESSAGE_BYTES + 1))
+            .await,
+    );
+
+    let election = || {
+        ElectionClient::new(dial(&c, &peer_config(&c, 2, 1), 1, 2))
+            .max_encoding_message_size(usize::MAX)
+    };
+    malformed(
+        election()
+            .vote(request_of(&c.uid, MAX_ELECTION_MESSAGE_BYTES))
+            .await,
+    );
+    over(
+        election()
+            .vote(request_of(&c.uid, MAX_ELECTION_MESSAGE_BYTES + 1))
+            .await,
+    );
+
+    let chunk_message = |size: usize| {
+        let first = SnapshotChunk {
+            envelope: Some(envelope(&c.uid, 2, 1)),
+            ..Default::default()
+        };
+        sized(first, size, |m, n| m.head.extend(std::iter::repeat_n(0, n)))
+    };
+    let bound = MAX_SNAPSHOT_CHUNK_BYTES + SNAPSHOT_HEAD_ROOM;
+    for (size, ok) in [(bound, true), (bound + 1, false)] {
+        let m = chunk_message(size);
+        let r = snapshots(&c)
+            .install_snapshot(Request::new(tokio_stream::iter([m])))
+            .await;
+        if ok { malformed(r) } else { over(r) }
+    }
 
     let read = |size: usize| {
-        let mut r = ReadIndexRequest {
+        let r = ReadIndexRequest {
             envelope: Some(envelope(&c.uid, 2, 1)),
             nonce: Vec::new(),
         };
-        while prost::Message::encoded_len(&r) < size {
-            r.nonce.push(1);
-        }
-        assert_eq!(prost::Message::encoded_len(&r), size);
+        let r = sized(r, size, |r, n| r.nonce.extend(std::iter::repeat_n(1, n)));
         let ch = dial(&c, &peer_config(&c, 2, 1), 1, 2);
         async move { ClusterClient::new(ch).read_index(r).await }
     };
@@ -439,7 +488,7 @@ async fn message_sizes_are_bounded_at_n() {
     assert_eq!(s.code(), Code::OutOfRange, "{s:?}");
 }
 
-/// A snapshot's head from member 2, as leader of term 1, up to index 5.
+/// A snapshot's head from member `from`, as leader of term 1, up to index 5.
 fn head(from: NodeId) -> Vec<u8> {
     let vote = VoteOf::<TypeConfig>::new_committed(1, from);
     let meta = SnapshotMetaOf::<TypeConfig> {
@@ -452,131 +501,228 @@ fn head(from: NodeId) -> Vec<u8> {
         )),
         last_membership: Default::default(),
     };
-    crate::service::encode(&(&vote, &meta)).unwrap()
+    crate::service::encode(Form::MsgpackOpenraft0_10, &(&vote, &meta)).unwrap()
 }
 
-/// A snapshot transfer of chunks of `sizes` bytes, `gap` apart, then held open if `hold`.
-fn transfer(
+/// A declared length and SHA-256, from the real ones.
+type Declare = fn(u64, Vec<u8>) -> (u64, Vec<u8>);
+
+/// A snapshot transfer from member 2 of chunks (zeros) of `sizes` bytes, `gap` apart. The first
+/// message declares what `declare` makes of the real length and SHA-256.
+fn transfer_declaring(
     uid: &ClusterUid,
-    from: NodeId,
     sizes: &[usize],
     gap: Duration,
-    hold: bool,
-) -> impl futures::Stream<Item = SnapshotChunk> + Send + use<> {
-    let mut first = Some((envelope(uid, from, 1), head(from)));
+    declare: Declare,
+) -> BoxStream<'static, SnapshotChunk> {
+    let data = vec![0u8; sizes.iter().sum()];
+    let (total_len, sha256) = declare(data.len() as u64, sha2::Sha256::digest(&data).to_vec());
+    let mut first = Some((envelope(uid, 2, 1), head(2), total_len, sha256));
     let msgs: Vec<SnapshotChunk> = sizes
         .iter()
         .map(|n| {
-            let (e, h) = first.take().map_or((None, vec![]), |(e, h)| (Some(e), h));
+            let (e, h, total_len, sha256) = first
+                .take()
+                .map_or((None, vec![], 0, vec![]), |(e, h, l, d)| (Some(e), h, l, d));
             SnapshotChunk {
                 envelope: e,
                 head: h,
                 data: vec![0; *n],
+                total_len,
+                sha256,
             }
         })
         .collect();
-    let s = futures::stream::iter(msgs).then(move |m| async move {
-        tokio::time::sleep(gap).await;
-        m
-    });
-    let tail = if hold {
-        futures::stream::pending().boxed()
-    } else {
-        futures::stream::empty().boxed()
-    };
-    s.chain(tail)
+    futures::stream::iter(msgs)
+        .then(move |m| async move {
+            tokio::time::sleep(gap).await;
+            m
+        })
+        .boxed()
+}
+
+/// A transfer that declares its real length and SHA-256.
+fn transfer(uid: &ClusterUid, sizes: &[usize], gap: Duration) -> BoxStream<'static, SnapshotChunk> {
+    transfer_declaring(uid, sizes, gap, |l, d| (l, d))
+}
+
+fn is(s: tonic::Status, code: Code, text: &str) {
+    assert_eq!(s.code(), code, "{s:?}");
+    assert!(s.message().contains(text), "{s:?}");
 }
 
 /// Snapshot transfers: a chunk of [`MAX_SNAPSHOT_CHUNK_BYTES`] is taken and one byte more is not;
 /// a snapshot at its bound is taken (then refused for its data, which is no snapshot) and one
-/// byte more is not; the wait for the next chunk is bounded; one transfer at a time.
+/// byte more is not; one shorter or longer than it declares, or altered, is refused before the
+/// store sees it; a head that names another leader is refused; one transfer at a time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn snapshot_transfers_are_bounded_at_n() {
     let mib = MAX_SNAPSHOT_CHUNK_BYTES;
     let c = solo(Limits {
         max_snapshot: 3 * mib,
-        snapshot_idle: Duration::from_millis(1000),
         ..Limits::DEFAULT
     })
     .await;
-    let send = |sizes: &[usize], gap: Duration| {
-        let mut client = raw(&c);
-        let s = transfer(&c.uid, 2, sizes, gap, false);
+    let zero = Duration::ZERO;
+    let send = |s| {
+        let mut client = snapshots(&c);
         async move { client.install_snapshot(Request::new(s)).await.unwrap_err() }
     };
-    let zero = Duration::ZERO;
-    let is = |s: tonic::Status, code: Code, text: &str| {
-        assert_eq!(s.code(), code, "{s:?}");
-        assert!(s.message().contains(text), "{s:?}");
-    };
+    let bad = Code::InvalidArgument;
+    let data_refused = "not torngat snapshot data";
     is(
-        send(&[mib, mib, mib], zero).await,
-        Code::InvalidArgument,
-        "not torngat snapshot data",
+        send(transfer(&c.uid, &[mib, mib, mib], zero)).await,
+        bad,
+        data_refused,
     );
     is(
-        send(&[mib + 1], zero).await,
-        Code::InvalidArgument,
+        send(transfer(&c.uid, &[mib + 1], zero)).await,
+        bad,
         "a snapshot chunk of more than",
     );
     is(
-        send(&[mib, mib, mib, 1], zero).await,
-        Code::InvalidArgument,
+        send(transfer(&c.uid, &[mib, mib, mib, 1], zero)).await,
+        bad,
         "a snapshot of more than",
     );
-    // The wait for the next chunk: within the bound, then past it.
     is(
-        send(&[1, 1, 1], Duration::from_millis(200)).await,
-        Code::InvalidArgument,
-        "not torngat",
-    );
-    is(
-        send(&[1, 1], Duration::from_millis(2500)).await,
-        Code::DeadlineExceeded,
-        "no snapshot data",
-    );
-    is(
-        send(&[], zero).await,
-        Code::InvalidArgument,
+        send(transfer(&c.uid, &[], zero)).await,
+        bad,
         "an empty snapshot transfer",
     );
-    // A head that names another leader than the caller.
-    let mut client = raw(&c);
-    let s = client
-        .install_snapshot(Request::new(transfer(&c.uid, 2, &[1], zero, false).map(
-            |mut m| {
-                if !m.head.is_empty() {
-                    m.head = head(3);
-                }
-                m
-            },
-        )))
-        .await
-        .unwrap_err();
-    is(s, Code::InvalidArgument, "names another sender");
-
-    // One transfer at a time: a second is refused while the first is held open, and taken once
-    // the first has ended.
-    let mut held = raw(&c);
-    let s = transfer(&c.uid, 2, &[1], zero, true);
-    let first = tokio::spawn(async move { held.install_snapshot(Request::new(s)).await });
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // Its declared length and SHA-256.
+    let declaring = |declare: Declare| transfer_declaring(&c.uid, &[10, 10], zero, declare);
     is(
-        send(&[1], zero).await,
+        send(declaring(|l, d| (l + 1, d))).await,
+        bad,
+        "shorter than its declared length",
+    );
+    is(
+        send(declaring(|l, d| (l - 1, d))).await,
+        bad,
+        "longer than its declared length",
+    );
+    let altered: Declare = |l, mut d| {
+        d[0] ^= 1;
+        (l, d)
+    };
+    is(
+        send(declaring(altered)).await,
+        bad,
+        "SHA-256 is not the one declared",
+    );
+    is(
+        send(declaring(|l, _| (l, vec![0; 31]))).await,
+        bad,
+        "without its SHA-256",
+    );
+    // A head that names another leader than the caller.
+    let renamed = transfer(&c.uid, &[1], zero)
+        .map(|mut m| {
+            if !m.head.is_empty() {
+                m.head = head(3);
+            }
+            m
+        })
+        .boxed();
+    is(send(renamed).await, bad, "names another sender");
+
+    // One transfer at a time: a second is refused while the first holds the slot (seen taken by
+    // the listener), and taken once the first has ended.
+    let started = &c.stats(1).snapshots_started;
+    let before = get(started);
+    let mut held = snapshots(&c);
+    // Its first message, then nothing (a stream of a concrete type: tonic's client needs one).
+    let first_message = SnapshotChunk {
+        envelope: Some(envelope(&c.uid, 2, 1)),
+        head: head(2),
+        data: vec![0],
+        total_len: 1,
+        sha256: sha2::Sha256::digest([0u8]).to_vec(),
+    };
+    let s = futures::stream::iter([first_message]).chain(futures::stream::pending());
+    let first = tokio::spawn(async move { held.install_snapshot(Request::new(s)).await });
+    until("the first transfer took the slot", || {
+        get(started) == before + 1
+    })
+    .await;
+    is(
+        send(transfer(&c.uid, &[1], zero)).await,
         Code::ResourceExhausted,
         "being received already",
     );
     first.abort();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
-        let s = send(&[1], zero).await;
-        if s.code() == Code::InvalidArgument {
-            is(s, Code::InvalidArgument, "not torngat snapshot data");
+        let s = send(transfer(&c.uid, &[1], zero)).await;
+        if s.code() == bad {
+            is(s, bad, data_refused);
             break;
         }
         assert!(tokio::time::Instant::now() < deadline, "{s:?}");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+/// The wait for a snapshot's next chunk is bounded, and so is the whole transfer: the larger of
+/// that wait and its length at the slowest rate taken. Each bound well apart from what passes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_snapshot_transfer_is_bounded_in_time() {
+    let send = |c: &Cluster, sizes: &[usize], gap| {
+        let mut client = snapshots(c);
+        let s = transfer(&c.uid, sizes, gap);
+        async move { client.install_snapshot(Request::new(s)).await.unwrap_err() }
+    };
+    let late = "no snapshot data in time";
+    // The wait for a chunk, 1 s: chunks 100 ms apart pass, one 3 s late is refused.
+    let c = solo(Limits {
+        snapshot_idle: Duration::from_secs(1),
+        ..Limits::DEFAULT
+    })
+    .await;
+    let ms = Duration::from_millis;
+    is(
+        send(&c, &[1, 1, 1], ms(100)).await,
+        Code::InvalidArgument,
+        "not torngat",
+    );
+    is(
+        send(&c, &[1, 1], ms(3000)).await,
+        Code::DeadlineExceeded,
+        late,
+    );
+
+    // The whole transfer: 6 bytes at 2 bytes a second is 3 s, under the 4 s wait for a chunk, so
+    // 4 s in all; six chunks 100 ms apart pass, six 1 s apart (each well within its own wait)
+    // are cut at 4 s.
+    let c = solo(Limits {
+        snapshot_idle: Duration::from_secs(4),
+        min_snapshot_rate: 2,
+        ..Limits::DEFAULT
+    })
+    .await;
+    assert_eq!(c.limits.snapshot_time(6), Duration::from_secs(4));
+    is(
+        send(&c, &[1; 6], ms(100)).await,
+        Code::InvalidArgument,
+        "not torngat",
+    );
+    let started = tokio::time::Instant::now();
+    is(
+        send(&c, &[1; 6], ms(1000)).await,
+        Code::DeadlineExceeded,
+        late,
+    );
+    let took = started.elapsed();
+    assert!(
+        took >= Duration::from_secs(4) && took < Duration::from_secs(6),
+        "{took:?}"
+    );
+    // At the default rate, the largest snapshot has 64 s.
+    assert_eq!(
+        Limits::DEFAULT.snapshot_time(MAX_SNAPSHOT_BYTES),
+        Duration::from_secs(64)
+    );
 }
 
 /// [`MAX_IN_FLIGHT_PER_MEMBER`] calls of one member are in progress at once over its
@@ -587,18 +733,20 @@ async fn snapshot_transfers_are_bounded_at_n() {
 async fn calls_in_progress_per_member_are_capped_at_n() {
     let c = solo(Limits::DEFAULT).await;
     let stats = c.stats(1);
+    let admitted = get(&stats.admitted_calls);
     let channel = dial(&c, &peer_config(&c, 2, 1), 1, 2);
     let mut calls = Vec::new();
     for _ in 0..MAX_IN_FLIGHT_PER_MEMBER {
-        let mut client = PeerClient::new(channel.clone());
+        let mut client = SnapshotClient::new(channel.clone());
         calls.push(tokio::spawn(async move {
             client
                 .install_snapshot(Request::new(futures::stream::pending::<SnapshotChunk>()))
                 .await
         }));
     }
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(get(&stats.refused_calls), 0, "n taken");
+    let n = MAX_IN_FLIGHT_PER_MEMBER as u64;
+    until("n taken", || get(&stats.admitted_calls) == admitted + n).await;
+    assert_eq!(get(&stats.refused_calls), 0);
     let other = peer_config(&c, 2, 1);
     refused_with(
         ask_read_index(dial(&c, &other, 1, 2), envelope(&c.uid, 2, 1)).await,
@@ -615,4 +763,126 @@ async fn calls_in_progress_per_member_are_capped_at_n() {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+type Held = tokio::task::JoinHandle<Result<tonic::Response<RaftReply>, tonic::Status>>;
+
+/// An append of member 2's whose request does not arrive (headers sent, no message), held open.
+fn held_append(c: &Cluster) -> Held {
+    let ch = dial(c, &peer_config(c, 2, 1), 1, 2);
+    tokio::spawn(async move {
+        let mut grpc = tonic::client::Grpc::new(ch);
+        grpc.ready()
+            .await
+            .map_err(|e| tonic::Status::unavailable(e.to_string()))?;
+        grpc.client_streaming(
+            Request::new(futures::stream::pending::<RaftRequest>()),
+            http::uri::PathAndQuery::from_static("/torngat.peer.v1.Replication/AppendEntries"),
+            tonic_prost::ProstCodec::<RaftRequest, RaftReply>::default(),
+        )
+        .await
+    })
+}
+
+/// [`MAX_APPENDS_PER_MEMBER`] appends of one member are in progress at once; one more is refused
+/// while other calls of that member are still taken; once they end, it is taken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn appends_in_progress_per_member_are_capped_at_n() {
+    let c = solo(Limits::DEFAULT).await;
+    let stats = c.stats(1);
+    let admitted = get(&stats.admitted_calls);
+    let held: Vec<Held> = (0..MAX_APPENDS_PER_MEMBER)
+        .map(|_| held_append(&c))
+        .collect();
+    let n = MAX_APPENDS_PER_MEMBER as u64;
+    until("n taken", || get(&stats.admitted_calls) == admitted + n).await;
+    let s = replication(&c)
+        .append_entries(request_of(&c.uid, 100))
+        .await
+        .unwrap_err();
+    let want = Refusal::BusyAppends.status();
+    assert_eq!((s.code(), s.message()), (want.code(), want.message()));
+    authorized(
+        ask_read_index(
+            dial(&c, &peer_config(&c, 2, 1), 1, 2),
+            envelope(&c.uid, 2, 1),
+        )
+        .await,
+    );
+    for h in &held {
+        h.abort();
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+    loop {
+        let s = replication(&c)
+            .append_entries(request_of(&c.uid, 100))
+            .await
+            .unwrap_err();
+        if s.message() == "malformed body" {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{s:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// A unary call's request must arrive whole within [`Limits::request_timeout`]: headers alone
+/// hold a place until then, and not longer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_that_does_not_arrive_ends_at_its_timeout() {
+    let c = solo(Limits {
+        request_timeout: Duration::from_secs(1),
+        ..Limits::DEFAULT
+    })
+    .await;
+    let started = tokio::time::Instant::now();
+    let s = held_append(&c).await.unwrap().unwrap_err();
+    let took = started.elapsed();
+    assert_eq!(s.code(), Code::DeadlineExceeded, "{s:?}");
+    assert!(
+        took >= Duration::from_secs(1) && took < Duration::from_secs(8),
+        "{took:?}"
+    );
+}
+
+/// Established connections: [`Limits::connections_per_member`] of one member and
+/// [`Limits::connections`] in all are kept, one more is closed after its handshake; a closed one
+/// gives its place back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn established_connections_are_capped_per_member_and_in_all() {
+    let c = solo(Limits {
+        connections_per_member: 2,
+        connections: 3,
+        ..Limits::DEFAULT
+    })
+    .await;
+    let stats = c.stats(1);
+    let as_m2 = || dial(&c, &peer_config(&c, 2, 1), 1, 2);
+    let as_m3 = || dial(&c, &peer_config(&c, 3, 1), 1, 3);
+    let (a, b) = (as_m2(), as_m2());
+    authorized(ask_read_index(a.clone(), envelope(&c.uid, 2, 1)).await);
+    authorized(ask_read_index(b.clone(), envelope(&c.uid, 2, 1)).await);
+    let r = ask_read_index(as_m2(), envelope(&c.uid, 2, 1)).await;
+    assert!(r.is_err(), "n + 1 of a member: {r:?}");
+    until("closed after TLS", || get(&stats.refused_connections) == 1).await;
+    // Member 3 (a record, no Raft membership): its connection is the third in all.
+    let d = as_m3();
+    refused_with(
+        ask_read_index(d.clone(), envelope(&c.uid, 3, 1)).await,
+        Refusal::NotInMembership,
+    );
+    let r = ask_read_index(as_m3(), envelope(&c.uid, 3, 1)).await;
+    assert!(r.is_err(), "n + 1 in all: {r:?}");
+    until("closed after TLS", || get(&stats.refused_connections) == 2).await;
+    // One of member 2's closes: member 2 gets a place again.
+    drop(a);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        match ask_read_index(as_m2(), envelope(&c.uid, 2, 1)).await {
+            Err(s) if s.message() == "not the leader" => break,
+            r => assert!(tokio::time::Instant::now() < deadline, "{r:?}"),
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    drop((b, d));
 }

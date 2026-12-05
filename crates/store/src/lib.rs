@@ -88,8 +88,9 @@ impl<E: std::fmt::Display> From<RaftError<TypeConfig, E>> for StoreError {
 /// may return fewer entries than asked, `RaftLogReader::limited_get_log_entries`). openraft's
 /// default for this setting is far higher. The encoded message can be about twice the raw bytes,
 /// because a byte vector is encoded as an array of integers: the peer transport must size its
-/// limit on the encoded form, not on this bound.
-const MAX_PAYLOAD_ENTRIES: u64 = 16;
+/// limit on the encoded form, not on this bound. The peer transport also refuses an append of
+/// more entries than this from another member (`crates/peer`).
+pub const MAX_PAYLOAD_ENTRIES: u64 = 16;
 
 /// How long a snapshot transfer to a follower may wait, in milliseconds. openraft 0.10.1 uses it
 /// only as the `RPCOption` of `full_snapshot` (`replication/snapshot_transmitter.rs`), whose

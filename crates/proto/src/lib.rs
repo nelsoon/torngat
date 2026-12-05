@@ -119,6 +119,7 @@ pub mod peer {
                     .field("envelope", &self.envelope)
                     .field("head", &self.head.len())
                     .field("data", &self.data.len())
+                    .field("total_len", &self.total_len)
                     .finish()
             }
         }
@@ -208,6 +209,8 @@ mod tests {
             envelope,
             head: SECRET.to_vec(),
             data: SECRET.to_vec(),
+            total_len: 32,
+            sha256: SECRET.to_vec(),
         };
         for d in [
             format!("{request:?}"),
