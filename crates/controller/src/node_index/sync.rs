@@ -40,6 +40,14 @@
 //!   force (none for the first difference after an agreement, at most 10 minutes), plus the
 //!   node's reconnect, however long the stream has been up. A stream that ends is followed by a
 //!   comparison at the node's next connection.
+//! - **A deposed leader, within its grace.** A controller serves while its last confirmation as
+//!   the leader is younger than 3 s; one deposed without knowing it yet can still answer a
+//!   comparison and send changes then. It cannot remove what a newer leader sent at a newer
+//!   revision (a comparison sends no `Remove` for an object held above its revision; the node
+//!   refuses a live `Remove` below what it holds). It can remove an instance moved away from a node
+//!   and back within the replication lag that the node still holds at its revision from before
+//!   the move, if it saw the move away but not the move back: the next comparison with the real
+//!   leader puts it back, so that instance is stopped, then started again.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -443,8 +451,9 @@ impl State {
         }
     }
 
-    /// After a build: every node is brought up to date ([`State::track`]). Returns whether the
-    /// store has no history yet (one is to be made).
+    /// After a build, or a change that may touch every node: every node the index follows (with
+    /// a record, objects, or something placed) is brought up to date ([`State::track`]). Returns
+    /// whether the store has no history yet (one is to be made).
     pub(super) fn track_all(&mut self, counters: &Counters) -> bool {
         let mut names = self.world.node_names();
         names.extend(self.sync.placed.keys().cloned());
@@ -631,6 +640,7 @@ impl NodeIndex {
         let declared = Declared {
             rebase,
             kinds: declared_kinds.difference(&unavailable).copied().collect(),
+            unreadable: declared_kinds.intersection(&unavailable).copied().collect(),
         };
         let stream = st.sync.next_stream;
         let max_pending = self.shared.hooks.max_pending().unwrap_or(MAX_PENDING);
@@ -649,7 +659,7 @@ impl NodeIndex {
                 notify: notify.clone(),
                 cancelled: cancelled.clone(),
                 end: None,
-                excluded: declared_kinds.intersection(&unavailable).copied().collect(),
+                excluded: declared.unreadable.clone(),
                 tx,
             };
             if let Some(mut older) = st.sync.slots.insert(node.clone(), slot) {
@@ -684,13 +694,17 @@ impl NodeIndex {
     /// The plan was made from the stream's snapshot; an object it removes that has been placed on
     /// the node since (its `Put` is queued, to follow the answer) is not removed: the node keeps
     /// it, counted in the digest at the revision it listed, until that `Put`. So an instance is
-    /// not stopped at the answer's end to be started again by the next message.
+    /// not stopped at the answer's end to be started again by the next message. Not in a rebase
+    /// (`rebase`): there the node may hold it at a revision of the old history above the one of
+    /// that `Put`, which it would refuse once the rebase is over; the `Remove` is kept, and the
+    /// object is stopped and started again.
     pub(crate) fn answer(
         &self,
         node: &Name,
         stream: u64,
         inventory: &[Held],
         plan: Plan,
+        rebase: bool,
         compared: u64,
     ) -> Option<Vec<SyncDown>> {
         let mut guard = self.shared.write();
@@ -703,6 +717,9 @@ impl NodeIndex {
         let mut messages = plan.messages;
         messages.retain(|m| {
             let Msg::Remove(r) = m else { return true };
+            if rebase {
+                return true;
+            }
             let Some(kind) = torngat_proto::sync::known_kind(r.kind) else {
                 return true;
             };
@@ -812,6 +829,41 @@ impl NodeIndex {
         (slot.out.pending() == 0).then(|| slot.out.seq())
     }
 
+    /// How what is placed on `node` differs from what the index wants there now (its rows, of the
+    /// kinds it can read, and its networks while they can be read), if it does (tests: every change is
+    /// derived for the nodes it touches). Only for a node the index follows (with a record,
+    /// objects, or something placed); another one is placed from nothing when its stream opens.
+    #[cfg(test)]
+    pub(crate) fn placed_differs(&self, node: &Name) -> Option<String> {
+        let st = self.shared.read();
+        let followed = st.world.node_names().contains(node) || st.sync.placed.contains_key(node);
+        if !followed {
+            return None;
+        }
+        let w = st.world.wanted_rows(node);
+        let placed = st.sync.placed.get(node);
+        let got: BTreeMap<ObjectKey, u64> = placed
+            .into_iter()
+            .flatten()
+            .filter(|(k, _)| k.0 != PKind::Networks && !w.unavailable.contains(&k.0))
+            .map(|(k, p)| (k.clone(), p.row))
+            .collect();
+        let want: BTreeMap<ObjectKey, u64> = w
+            .objects
+            .iter()
+            .map(|(k, (row, _))| (k.clone(), *row))
+            .collect();
+        let networks = st.world.networks_of(node).is_some();
+        let placed_networks =
+            placed.is_some_and(|p| p.contains_key(&(PKind::Networks, String::new())));
+        // Networks that cannot be read keep what was placed, as every kind that cannot be read.
+        (got != want || (networks && !placed_networks)).then(|| {
+            format!(
+                "placed {got:?} (networks {placed_networks}), wanted {want:?} (networks {networks})"
+            )
+        })
+    }
+
     /// What `node` is wanted to hold, object by object, as production selects it (JSON by kind
     /// and id, the networks included), and the kinds that cannot be read for it; `None` while the
     /// index is not ready (tests: the oracle).
@@ -890,5 +942,19 @@ pub(super) async fn make_history(shared: Arc<Shared>) {
         if let Some(e) = failed {
             tracing::error!(error = %e, "the store's history identifier could not be made: sync streams wait");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Stream numbers start at a random value in each controller process (each sync side), never
+    /// 0: a heartbeat of an earlier process's stream is not taken for one of this process.
+    #[test]
+    fn stream_numbers_start_at_a_random_value_in_each_process() {
+        let starts: BTreeSet<u64> = (0..8).map(|_| SyncSide::default().next_stream).collect();
+        assert_eq!(starts.len(), 8, "{starts:?}");
+        assert!(!starts.contains(&0));
     }
 }

@@ -510,6 +510,10 @@ async fn check(
             &index.wanted_objects(node).unwrap(),
             &format!("seed {seed} step {step} ({what}): {node}"),
         );
+        // What is placed on the node, from which each change is derived, follows too.
+        if let Some(d) = index.placed_differs(node) {
+            panic!("seed {seed} step {step} ({what}): {node}: {d}");
+        }
         seen.add(&want);
     }
 }

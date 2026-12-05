@@ -38,8 +38,10 @@ deleted only while the controller lists it as being deleted.
 
 **Update the controller and every node together.** A node of the previous version cannot follow the new
 controller, and a node of this version cannot follow a controller of the previous version: until both run this
-version, that node gets no changes at all. Nothing is lost meanwhile: its instances keep running as they are,
-nothing new is started or stopped on it, and it catches up when both sides run this version. Going back to the
+version, that node gets no changes at all: it registers, then its session ends (the other side does not offer
+the stream it asks for, `controller session ended` in the node's log) and it tries again, over and over. Meanwhile
+its instances keep running as they are and nothing new is started or stopped on it, but image imports on it stop and
+the consoles of its instances cannot be opened; it catches up when both sides run this version. Going back to the
 previous version means going back on the controller and every node, also together.
 
 What you see:

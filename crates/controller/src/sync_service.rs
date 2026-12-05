@@ -31,8 +31,11 @@
 //!   hint.
 //! - **The bound**, at the limits: inventories, 8 × 141,000 entries × about 300 bytes (an id of
 //!   at most 256 bytes and the entry), 340 MB; plans, 4 × (an answer of at most 256 MiB of JSON,
-//!   copied out of the index, and a snapshot that shares the index's bytes: a map of about 15 MB),
-//!   about 1.1 GB; answers being sent, 1 GiB (1.07 GB). About 2.5 GB in all, plus the `SyncUp` pages
+//!   copied out of the index, with at most 280,000 messages (a `Put` per object of the seven kinds
+//!   wanted, a `Remove` per object listed) of about 320 bytes each besides the JSON, 90 MB, and a
+//!   snapshot that shares the index's bytes: a map of about 15 MB), about 1.5 GB; answers being
+//!   sent, 1 GiB (1.07 GB), each counted as its JSON, its ids and 64 bytes a message. About 2.9 GB
+//!   in all, plus the `SyncUp` pages
 //!   being decoded, only in streams that hold an inventory permit (at most 8 at once): each at
 //!   most `MAX_SYNC_UP_BYTES` (about 290 KB), about 6 MB of entries, whose vector grows by doubling
 //!   (about 16 MB at its peak, about 10.5 MB at rest).
@@ -458,6 +461,7 @@ fn answer_mib(answer: &[SyncDown]) -> u32 {
             .iter()
             .map(|m| match &m.msg {
                 Some(torngat_proto::v1::sync_down::Msg::Put(p)) => p.json.len() + p.id.len() + 64,
+                Some(torngat_proto::v1::sync_down::Msg::Remove(r)) => r.id.len() + 64,
                 _ => 64,
             })
             .sum(),
@@ -474,8 +478,9 @@ fn mib_of(bytes: usize) -> u32 {
 /// Runs one stream of `me` (whose certificate is `cert`): collects its inventory from `up`,
 /// compares, sends the answer and the changes on `tx` until the stream ends: replaced by a newer
 /// one, "compare again", the node's identity no longer admitting its certificate (checked in the
-/// index at each wake, in the store every few seconds, and when the certificate expires), the
-/// index unavailable or this controller no longer the confirmed leader, or the node gone.
+/// index before each message of the answer and at each wake after it, in the store every few
+/// seconds once the answer is sent, and when the certificate expires, also during the answer),
+/// the index unavailable or this controller no longer the confirmed leader, or the node gone.
 pub(crate) async fn run<S>(
     cx: SyncCtx,
     me: Name,
@@ -616,7 +621,14 @@ pub(crate) async fn run<S>(
         .filter(|m| matches!(m, torngat_proto::v1::sync_down::Msg::Remove(_)))
         .count();
     let puts = p.messages.len() - removes;
-    let Some(answer) = cx.index.answer(&me, stream, &inventory, p, opened.compared) else {
+    let Some(answer) = cx.index.answer(
+        &me,
+        stream,
+        &inventory,
+        p,
+        opened.declared.rebase,
+        opened.compared,
+    ) else {
         // Replaced, or ended meanwhile: the loop below says why.
         return end_now(&cx.index, &me, stream, &out).await;
     };
@@ -636,6 +648,7 @@ pub(crate) async fn run<S>(
     tracing::info!(node = %me, stream, rebase = opened.declared.rebase, puts, removes,
         compared = opened.compared, "a node compared");
     let until = tokio::time::Instant::now() + cx.answer_deadline;
+    let expiry = expiry_of(&cert);
     let mut stopped = None;
     'answer: for m in std::iter::once(opened.start).chain(answer) {
         if opened.cancelled.load(Ordering::SeqCst) {
@@ -648,8 +661,18 @@ pub(crate) async fn run<S>(
         // again); no longer the leader, the stream ends as any other stream does then.
         loop {
             wake.seen();
-            match cx.index.serving() {
+            if expiry.is_some_and(|t| tokio::time::Instant::now() >= t)
+                && let Err(e) = identity::check_valid(&cert, OffsetDateTime::now_utc())
+            {
+                stopped = Some(Some(e));
+                break 'answer;
+            }
+            match cx.index.view(&me, &cert) {
                 View::Ready(()) => break,
+                View::Refused(e) => {
+                    stopped = Some(Some(e));
+                    break 'answer;
+                }
                 View::Wait => {
                     let woken = tokio::select! {
                         w = tokio::time::timeout_at(until, wake.changed()) => Some(w),
@@ -712,6 +735,14 @@ async fn end_now(index: &NodeIndex, me: &Name, stream: u64, out: &Tx<'_>) {
     }
 }
 
+/// When `cert` expires, with a second of margin; `None` if that cannot be read.
+fn expiry_of(cert: &[u8]) -> Option<tokio::time::Instant> {
+    torngat_pki::Validity::of(cert)
+        .ok()
+        .and_then(|v| Duration::try_from(v.not_after - OffsetDateTime::now_utc()).ok())
+        .map(|d| tokio::time::Instant::now() + d + Duration::from_secs(1))
+}
+
 /// Sends the changes queued for the stream, while this controller serves, until it ends.
 async fn follow(
     cx: &SyncCtx,
@@ -723,10 +754,7 @@ async fn follow(
     out: &Tx<'_>,
 ) {
     // When the certificate expires (with a second of margin): the stream ends then.
-    let mut expiry = torngat_pki::Validity::of(cert)
-        .ok()
-        .and_then(|v| Duration::try_from(v.not_after - OffsetDateTime::now_utc()).ok())
-        .map(|d| tokio::time::Instant::now() + d + Duration::from_secs(1));
+    let mut expiry = expiry_of(cert);
     let mut recheck =
         tokio::time::interval_at(tokio::time::Instant::now() + cx.recheck, cx.recheck);
     loop {

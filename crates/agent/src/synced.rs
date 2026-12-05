@@ -396,7 +396,9 @@ mod tests {
 
     /// A volume the node was told to delete, that the controller no longer lists (a restore, or a
     /// store changed meanwhile), is not handed to storage again: the old order to delete it is
-    /// not carried out. Storage leaves a volume it is not sent as it is.
+    /// not in the storage list any more. This covers the lists only; that storage then leaves the
+    /// volume as it is, its file kept, is `an_unlisted_volume_that_was_deleting_is_not_deleted`
+    /// (`crates/controller/tests/storage.rs`).
     #[test]
     fn an_old_delete_order_for_a_volume_no_longer_listed_is_dropped() {
         let deleting = br#"{"status":{"phase":"deleting"}}"#;

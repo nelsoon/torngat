@@ -1496,6 +1496,17 @@ fn an_answer_s_share_is_its_size_rounded_up() {
     // 64 bytes counted for each message, and the id.
     assert_eq!(answer_mib(&[put((1 << 20) - 65)]), 1);
     assert_eq!(answer_mib(&[put((1 << 20) - 64)]), 2);
+    // A `Remove` counts its id too: 4,096 of ids of 256 bytes and 64 bytes each are 1.25 MiB.
+    let remove = SyncDown {
+        seq: 1,
+        msg: Some(Msg::Remove(torngat_proto::v1::Remove {
+            kind: Kind::Instance as i32,
+            id: "x".repeat(256),
+            revision: 1,
+        })),
+    };
+    assert_eq!(answer_mib(&vec![remove.clone(); 4096]), 2);
+    assert_eq!(answer_mib(&vec![remove; 3276]), 1);
 }
 
 /// The answers' budget: what fits is sent; one more waits its turn, then ends with a retry hint;
@@ -1700,6 +1711,58 @@ async fn a_delete_during_a_lag_still_sends_its_remove() {
     fx.store.shutdown().await.unwrap();
 }
 
+/// A node that holds more storage objects than the cap of entries of unknown kinds is still
+/// compared, for its instances, while storage cannot be read: what it holds of storage is left
+/// alone and not counted as unknown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_with_many_storage_objects_is_compared_while_storage_cannot_be_read() {
+    let fx = Fx::new().await;
+    let cert = fx.node("n1").await;
+    fx.put("a", Some("n1")).await;
+    // A pool that does not decode: storage cannot be read.
+    fx.store
+        .put(
+            keys::storage_pool(&n("broken")).unwrap(),
+            b"{}".to_vec(),
+            Precondition::None,
+        )
+        .await
+        .unwrap();
+    assert!(fx.index.sync().await);
+    // More volumes than the cap of entries of unknown kinds, in pages of 1,000.
+    let volumes: Vec<Held> = (0..1_500u128)
+        .map(|i| Held {
+            kind: Kind::Volume as i32,
+            id: uuid::Uuid::from_u128(0x5000 + i).to_string(),
+            revision: 1,
+        })
+        .collect();
+    let mut p = Peer::open_with(&fx.cx, "n1", &cert, Synced::new(), |pages| {
+        for chunk in volumes.chunks(1000) {
+            pages.push(SyncUp {
+                api_version: torngat_proto::API_VERSION.into(),
+                held: chunk.to_vec(),
+                last: false,
+                history: Vec::new(),
+                kinds: Vec::new(),
+            });
+        }
+        let n = pages.len();
+        for (i, page) in pages.iter_mut().enumerate() {
+            page.last = i + 1 == n;
+        }
+    });
+    let msgs = p.compared().await;
+    assert_eq!(instance_puts(&msgs), vec![id("a")]);
+    assert!(
+        !msgs.iter().any(|m| matches!(m, Msg::Remove(_))),
+        "nothing of storage is removed"
+    );
+    assert_eq!(Counters::get(&fx.index.counters().refused), 0);
+    assert_eq!(Counters::get(&fx.index.counters().unknown_kinds), 0);
+    fx.store.shutdown().await.unwrap();
+}
+
 /// While the storage kinds cannot be read when a stream opens, the node keeps the storage objects
 /// it holds, and the digests still agree: no "compare again" in a loop.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1766,6 +1829,44 @@ async fn an_answer_stops_when_leadership_is_lost() {
         }
     };
     assert_eq!(end.code(), tonic::Code::Unavailable, "{end:?}");
+    assert!(got <= SEND_QUEUE + 1, "{got} of {}", many + 4);
+    until(|| cx.answers.available_permits() == ANSWER_BUDGET_MIB as usize).await;
+    fx.store.shutdown().await.unwrap();
+}
+
+/// An answer being sent stops when its node's identity no longer admits its certificate (the node
+/// was revoked): the stream ends with the refusal, not at the answer's deadline.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_stops_when_its_node_is_revoked() {
+    let fx = Fx::new().await;
+    let cert = fx.node("n1").await;
+    let many = SEND_QUEUE * 3;
+    for k in 0..many {
+        fx.put(&format!("x{k}"), Some("n1")).await;
+    }
+    let cx = SyncCtx {
+        send_wait: Duration::from_secs(60),
+        ..fx.cx.clone()
+    };
+    let mut p = Peer::open(&cx, "n1", &cert, Synced::new());
+    until(|| p.down.len() == SEND_QUEUE).await;
+    fx.store
+        .delete(keys::node_identity(&n("n1")).unwrap(), Precondition::None)
+        .await
+        .unwrap();
+    assert!(fx.index.sync().await);
+    let mut got = 0;
+    let end = loop {
+        match tokio::time::timeout(Duration::from_secs(30), p.down.recv())
+            .await
+            .expect("an end")
+        {
+            Some(Ok(_)) => got += 1,
+            Some(Err(s)) => break s,
+            None => panic!("ended without a status"),
+        }
+    };
+    assert_eq!(end.code(), tonic::Code::PermissionDenied, "{end:?}");
     assert!(got <= SEND_QUEUE + 1, "{got} of {}", many + 4);
     until(|| cx.answers.available_permits() == ANSWER_BUDGET_MIB as usize).await;
     fx.store.shutdown().await.unwrap();
@@ -1902,7 +2003,14 @@ async fn an_instance_placed_during_the_comparison_is_not_removed() {
     );
     let answer = fx
         .index
-        .answer(&n("n1"), opened.stream, &inventory, plan, opened.compared)
+        .answer(
+            &n("n1"),
+            opened.stream,
+            &inventory,
+            plan,
+            false,
+            opened.compared,
+        )
         .unwrap();
     assert!(
         !answer
@@ -1919,6 +2027,100 @@ async fn an_instance_placed_during_the_comparison_is_not_removed() {
     fx.store.shutdown().await.unwrap();
 }
 
+/// In a rebase the same race keeps the `Remove`: the node may hold the object at a revision of
+/// the old history above the one the restored store sends it at. Without the `Remove`, the node
+/// would refuse that `Put` once the rebase is over (stale), and every later comparison would
+/// leave the object on it at the old revision. With it, the object is dropped, then put again
+/// at the restored store's revision.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn in_a_rebase_an_instance_placed_during_the_comparison_is_removed_then_put_again() {
+    use torngat_proto::v1::{Compared, Put, Start};
+    let fx = Fx::new().await;
+    let cert = fx.node("n1").await;
+    fx.put("a", None).await;
+    assert!(fx.index.sync().await);
+    // The node holds `a` at a high revision of another (older) history.
+    let old = vec![9u8; 16];
+    let mut node = Synced::new();
+    node.open();
+    for (seq, msg) in [
+        Msg::Start(Start {
+            history: old.clone(),
+            stream: 1,
+        }),
+        Msg::Put(Put {
+            kind: Kind::Instance as i32,
+            id: id("a"),
+            revision: 1_000_000,
+            json: b"{}".to_vec(),
+        }),
+        Msg::Compared(Compared {
+            revision: 1_000_000,
+        }),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        node.apply(SyncDown {
+            seq: seq as u64 + 1,
+            msg: Some(msg),
+        })
+        .unwrap();
+    }
+    let inventory: Vec<Held> = node.open().into_iter().flat_map(|p| p.held).collect();
+    let (tx, _rx) = mpsc::channel(SEND_QUEUE);
+    let kinds = [Kind::Instance as i32];
+    let opened = fx
+        .index
+        .open_stream(&n("n1"), &cert, (&old, &kinds), &inventory, tx.downgrade())
+        .unwrap();
+    assert!(opened.declared.rebase);
+    // Placed here before the answer is made.
+    let rev = fx.put("a", Some("n1")).await;
+    assert!(rev < 1_000_000);
+    assert!(fx.index.sync().await);
+    let plan = crate::sync_plan::plan(
+        &opened.wanted,
+        &inventory,
+        &opened.declared,
+        opened.compared,
+    )
+    .unwrap();
+    let answer = fx
+        .index
+        .answer(
+            &n("n1"),
+            opened.stream,
+            &inventory,
+            plan,
+            opened.declared.rebase,
+            opened.compared,
+        )
+        .unwrap();
+    assert!(
+        answer
+            .iter()
+            .any(|d| matches!(&d.msg, Some(Msg::Remove(r)) if r.id == id("a"))),
+        "{answer:?}"
+    );
+    for d in std::iter::once(opened.start).chain(answer) {
+        node.apply(d).expect("the node takes the answer");
+    }
+    match fx.index.take(&n("n1"), opened.stream) {
+        crate::node_index::Take::Msg(d) => {
+            node.apply(d)
+                .expect("the node takes the Put after the rebase");
+        }
+        t => panic!("{t:?}"),
+    }
+    assert_eq!(
+        node.state()
+            .get(Kind::Instance, &id("a"))
+            .map(|o| o.revision),
+        Some(rev)
+    );
+    fx.store.shutdown().await.unwrap();
+}
 /// Replaces `a_node_listing_unknown_ids_fills_only_its_own_bound`: there is no bound of records
 /// per node any more. A node cannot cause anything on another node: one that lists objects it
 /// does not hold (thousands of ids, and another node's instance) gets a `Remove` for each in its

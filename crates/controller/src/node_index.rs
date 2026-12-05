@@ -1316,6 +1316,7 @@ impl NodeIndex {
 
     /// What this controller may do now, whoever asks: serve (`Ready`), wait (being built, or not
     /// confirmed lately) or nothing (unavailable, or no longer the leader).
+    #[cfg(test)]
     pub(crate) fn serving(&self) -> View {
         self.may(&self.shared.read())
     }

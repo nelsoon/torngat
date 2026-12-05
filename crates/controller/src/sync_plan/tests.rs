@@ -704,7 +704,40 @@ fn declared(kinds: &[Kind]) -> Declared {
     Declared {
         rebase: false,
         kinds: kinds.iter().copied().collect(),
+        unreadable: BTreeSet::new(),
     }
+}
+
+/// Entries of a kind the node declared and this controller cannot read now are left alone and
+/// bounded per kind, not by the cap of unknown entries: more than that cap are accepted (and
+/// neither compared nor counted as unknown), the per-kind bound is accepted, one more is refused.
+#[test]
+fn a_kind_that_cannot_be_read_now_is_bounded_per_kind_not_as_unknown() {
+    let d = Declared {
+        unreadable: BTreeSet::from([Kind::Volume]),
+        ..declared(&[Kind::Instance])
+    };
+    let w = wanted(&[(Kind::Instance, "a", 5)]);
+    let volumes = |n: usize| -> Vec<Held> {
+        (0..n)
+            .map(|i| held(Kind::Volume, &format!("v{i}"), 1))
+            .collect()
+    };
+    let p = plan(&w, &volumes(MAX_UNKNOWN_ENTRIES + 1), &d, AT).unwrap();
+    assert_eq!(p.messages, vec![put(Kind::Instance, "a", 5)]);
+    assert_eq!(p.unknown_kinds, 0);
+    assert!(plan(&w, &volumes(MAX_OBJECTS_PER_KIND), &d, AT).is_ok());
+    assert_eq!(
+        plan(&w, &volumes(MAX_OBJECTS_PER_KIND + 1), &d, AT).unwrap_err(),
+        InventoryError::TooMany
+    );
+    // Entries of a kind the node did not declare still count towards the cap of unknown ones.
+    let undeclared = declared(&[Kind::Instance]);
+    assert!(plan(&w, &volumes(MAX_UNKNOWN_ENTRIES), &undeclared, AT).is_ok());
+    assert_eq!(
+        plan(&w, &volumes(MAX_UNKNOWN_ENTRIES + 1), &undeclared, AT).unwrap_err(),
+        InventoryError::TooMany
+    );
 }
 
 #[test]

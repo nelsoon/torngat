@@ -1441,11 +1441,12 @@ async fn an_instance_not_wanted_is_removed_at_a_comparison_and_its_volume_stays(
     a_comparison_removes_the_instance_and_keeps_its_disks(false).await;
 }
 
-/// A volume the node was told to delete, that the controller no longer knows when the node could
-/// carry the deletion out (here the storage pass cannot list the open volumes meanwhile, so it
-/// stops before any volume; a restore of an older backup leaves the same), is not deleted: the
-/// node is sent its removal, and storage leaves a volume it is not sent as it is (reported in its
-/// pool as unknown). Only a volume the controller lists as deleting now is deleted.
+/// A volume the node was told to delete, that the controller no longer knows before the node
+/// could carry the deletion out (here the volume's file is put aside and a directory stands in its
+/// place, so each attempt fails, and the node says so in the volume's status; a restore of an older
+/// backup leaves the same), is not deleted: the node is sent its removal, and storage leaves a
+/// volume it is not sent as it is (reported in its pool as unknown), also once the deletion could
+/// be made again. Only a volume the controller lists as deleting now is deleted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_unlisted_volume_that_was_deleting_is_not_deleted() {
     use torngat_agent::storage::FakeCrypt;
@@ -1468,15 +1469,23 @@ async fn an_unlisted_volume_that_was_deleting_is_not_deleted() {
     })
     .await;
     let file = root.path().join("data").join(format!("{uid}.img"));
+    let aside = root.path().join(format!("{uid}.aside"));
     assert!(file.exists());
-    // The node cannot carry a deletion out for now; it is told to delete the volume.
-    crypt.state().fail = true;
+    // Each deletion of it fails for now (a directory cannot be opened to write, also by root).
+    std::fs::rename(&file, &aside).unwrap();
+    std::fs::create_dir(&file).unwrap();
     change_volume(&e, "v1", |v| {
         v.metadata.delete_time = Some(time::OffsetDateTime::now_utc());
         v.status.phase = VolumePhase::Deleting;
     })
     .await;
-    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    // The node got the order and tried: its report says why it could not.
+    until("the node tried to delete it", || async {
+        volume_now(&e, "v1")
+            .await
+            .is_some_and(|v| v.status.message.as_deref().is_some_and(|m| !m.is_empty()))
+    })
+    .await;
     // The controller no longer knows it.
     e.store
         .delete(
@@ -1497,8 +1506,10 @@ async fn an_unlisted_volume_that_was_deleting_is_not_deleted() {
         },
     )
     .await;
-    // The node can again: two passes later (one every 10 s at most), it is still there.
-    crypt.state().fail = false;
+    // The deletion could be made again: two passes later (one every 10 s at most), it is still
+    // there.
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::rename(&aside, &file).unwrap();
     tokio::time::sleep(torngat_agent::STORAGE_RETRY * 2).await;
     assert!(file.exists(), "not deleted");
     e.store.shutdown().await.unwrap();

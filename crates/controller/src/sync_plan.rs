@@ -87,8 +87,12 @@ pub struct Declared {
     /// The node's history is not empty and differs from the controller's: the comparison is a
     /// rebase.
     pub rebase: bool,
-    /// The kinds the node handles (kinds this controller does not know are dropped).
+    /// The kinds the node handles that this controller compares (kinds this controller does not
+    /// know are dropped, and so are those in `unreadable`).
     pub kinds: BTreeSet<Kind>,
+    /// Kinds the node handles that this controller cannot read now: what the node lists of them
+    /// is left alone (not compared, not sent, not removed), bounded per kind like any kind.
+    pub unreadable: BTreeSet<Kind>,
 }
 
 impl Declared {
@@ -97,6 +101,7 @@ impl Declared {
         Self {
             rebase: !first.history.is_empty() && first.history != current_history,
             kinds: first.kinds.iter().filter_map(|k| known_kind(*k)).collect(),
+            unreadable: BTreeSet::new(),
         }
     }
 
@@ -105,6 +110,7 @@ impl Declared {
         Self {
             rebase,
             kinds: KNOWN_KINDS.into_iter().collect(),
+            unreadable: BTreeSet::new(),
         }
     }
 }
@@ -190,8 +196,11 @@ pub struct Plan {
     pub undeclared: u64,
 }
 
-/// Checks an inventory from a node and indexes its entries of declared kinds by `(kind, id)`.
-/// Also counts the other entries (unknown or undeclared kinds).
+/// Checks an inventory from a node and indexes its entries of the kinds compared by `(kind, id)`.
+/// Also counts the entries of kinds this controller does not know or the node did not declare
+/// (at most [`MAX_UNKNOWN_ENTRIES`]). Entries of a kind declared but unreadable now are left out
+/// of both, and bounded per kind ([`MAX_OBJECTS_PER_KIND`]) as the compared kinds are; the whole
+/// is bounded by the sum of those bounds.
 fn index_inventory<'a>(
     inventory: &'a [Held],
     declared: &Declared,
@@ -210,7 +219,10 @@ fn index_inventory<'a>(
         if !seen.insert((h.kind, h.id.as_str())) {
             return Err(InventoryError::Duplicate);
         }
-        let Some(kind) = known_kind(h.kind).filter(|k| declared.kinds.contains(k)) else {
+        let kind = known_kind(h.kind);
+        let compared = kind.filter(|k| declared.kinds.contains(k));
+        let unreadable = kind.filter(|k| declared.unreadable.contains(k));
+        let Some(kind) = compared.or(unreadable) else {
             others += 1;
             if others > MAX_UNKNOWN_ENTRIES {
                 return Err(InventoryError::TooMany);
@@ -227,7 +239,9 @@ fn index_inventory<'a>(
         if *n > MAX_OBJECTS_PER_KIND {
             return Err(InventoryError::TooMany);
         }
-        by_key.insert((kind, h.id.clone()), h);
+        if compared.is_some() {
+            by_key.insert((kind, h.id.clone()), h);
+        }
     }
     Ok((by_key, others as u64))
 }
