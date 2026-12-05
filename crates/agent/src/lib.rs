@@ -947,7 +947,7 @@ impl Kept {
     /// call after the marker was written does nothing. A failure is logged and does not stop the
     /// daemon (the node keeps its work); it is tried again at the next session's first comparison.
     /// Without the marker a boot on trial falls back after the boot check's time.
-    pub fn mark_ready(&self) {
+    fn mark_ready(&self) {
         use std::sync::atomic::Ordering::SeqCst;
         if let Some(p) = &self.0.ready
             && !self.0.ready_written.load(SeqCst)
