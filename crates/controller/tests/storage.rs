@@ -1441,6 +1441,54 @@ async fn an_instance_not_wanted_is_removed_at_a_comparison_and_its_volume_stays(
     a_comparison_removes_the_instance_and_keeps_its_disks(false).await;
 }
 
+/// An instance deleted while its node does not answer stays, deleting, and keeps its volume
+/// (attached to it, open on the node); once the node is back (a restarted agent), it stops the
+/// instance and reports it stopped, the instance is removed, and only then its volume is closed
+/// on the node and released.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deleting_instance_keeps_its_volume_until_its_node_stopped_it() {
+    use torngat_agent::storage::{FakeCrypt, mapping};
+    use torngat_api::compute::Instance;
+    let e = env(Vec::new(), false).await;
+    let root = tempfile::TempDir::new().unwrap();
+    let crypt = FakeCrypt::default();
+    let runtime = torngat_agent::FakeRuntime::default();
+    let cfg = node_cfg(&e, "n1", "active").await;
+    let first = agent(cfg.clone(), &root, &runtime, &crypt).await;
+    let (i1, v1) = running_with_a_volume(&e, &runtime, &crypt, &root.path().join("data")).await;
+    let key = keys::instance(&scope(), &n("i1")).unwrap();
+
+    // The node stops answering; its instance runs on.
+    first.abort();
+    let _ = first.await;
+    common::mark_deleting(&e.store, &key).await;
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    let held = read::<Instance>(&e, key.clone()).await;
+    assert!(
+        held.is_some_and(|i| i.metadata.delete_time.is_some()),
+        "still deleting"
+    );
+    let v = volume_now(&e, "v1").await.unwrap();
+    assert_eq!(v.status.attached_to, Some(i1), "still its volume");
+    assert!(runtime.disks(i1).is_some());
+
+    // Back: stopped, reported, removed; then its volume is closed and released.
+    let _second = agent(cfg, &root, &runtime, &crypt).await;
+    until("i1 stopped and removed", || async {
+        runtime.disks(i1).is_none() && read::<Instance>(&e, key.clone()).await.is_none()
+    })
+    .await;
+    until("its volume closed and released", || async {
+        let v = volume_now(&e, "v1").await.unwrap();
+        v.status.attached_to.is_none()
+            && !v.status.open
+            && !crypt.state().open.contains_key(&mapping(v1))
+    })
+    .await;
+    assert_eq!(runtime.starts(i1), 1, "never started again");
+    e.store.shutdown().await.unwrap();
+}
+
 /// A volume the node was told to delete, that the controller no longer knows before the node
 /// could carry the deletion out (here the volume's file is put aside and a directory stands in its
 /// place, so each attempt fails, and the node says so in the volume's status; a restore of an older

@@ -179,6 +179,22 @@ impl TestNet {
         node.ok_or_else(|| Unreachable::new(&std::io::Error::other("node down")))
     }
 
+    /// Carries one call of the application from `from` to `to` (what the peer service will carry,
+    /// such as a read index asked of the leader), under the same cuts, losses and delays as Raft's
+    /// messages: a lost request runs nothing, a lost answer leaves the call done but unanswered,
+    /// and a node that is down is unreachable.
+    pub async fn call<T>(
+        &self,
+        from: NodeId,
+        to: NodeId,
+        call: impl Future<Output = T>,
+    ) -> Result<T, Unreachable<TypeConfig>> {
+        self.request(from, to).await?;
+        let out = call.await;
+        self.respond(from, to).await?;
+        Ok(out)
+    }
+
     /// Returns the response of a request that `from` sent to `to`, subject to the same faults.
     async fn respond(&self, from: NodeId, to: NodeId) -> Result<(), Unreachable<TypeConfig>> {
         let (delay, _) = self.hop(to, from, false)?;

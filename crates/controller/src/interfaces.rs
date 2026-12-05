@@ -4,7 +4,8 @@
 //! router's), or a provider network's pool. It is recorded in that network's status with
 //! compare-and-swap, so that no address is given twice, and kept as long as the instance lists the
 //! network. Networks are read before instances: an address is released only if its instance is
-//! not in a list read after it.
+//! not in a list read after it. An instance being deleted is in that list until its node reported
+//! it stopped (`crate::deletes`): its address is not given to another before.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
@@ -134,7 +135,11 @@ pub async fn interfaces_once(ctl: &Controller) -> Result<usize, ScheduleError> {
         }
     }
     let mut count = 0;
-    for (inst, _) in &instances {
+    // One being deleted keeps the addresses it has (in `wanted`, above) and gets no more.
+    for (inst, _) in instances
+        .iter()
+        .filter(|(i, _)| i.metadata.delete_time.is_none())
+    {
         let r = async {
             let scope = &inst.metadata.scope;
             let mut out = Vec::new();

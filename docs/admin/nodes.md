@@ -84,8 +84,9 @@ fields of the node's spec (`profile`, `unschedulable`) cannot be changed with th
 the [target host version](#target-host-version).
 
 Removing a role means the node stops doing that role's work. For `compute` that will drain the node once draining
-exists; until then `set-roles` is **refused while any instance is assigned to the node** (whatever its state): delete
-the instances first, or wait for draining. Removing `compute` from a node with no instance, adding roles and
+exists; until then `set-roles` is **refused while any instance is assigned to the node** (whatever its state, one that is
+`deleting` too): delete the instances first and wait until they are gone (a `deleting` instance goes once the node has
+stopped it), or wait for draining. Removing `compute` from a node with no instance, adding roles and
 removing the other roles are not refused. The scheduler reads the roles once per pass and places every pending instance of that pass from that reading, and
 a pass is not bounded in time. So after you remove `compute`, the pass that was running can still place **any number**
 of instances (with their volumes) on the node; the check does not see them. Nothing is lost: look at the node's
@@ -203,7 +204,8 @@ DELETE /v1/platform/nodes/<name>
 ```
 
 - Refused for the node the controller runs on.
-- Refused while anything is on the node: storage pools, instances, host networks, or an image it is importing. Move or
+- Refused while anything is on the node: storage pools, instances (also one that is `deleting`: it goes once this node has
+  stopped it), host networks, or an image it is importing. Move or
   delete them first; the message says what is left.
 - Then it is decommissioned (nothing more is placed there) and checked again; if something was placed on it in
   between, it is put back as it was and the removal is refused. Then its identity goes (it can no longer connect to
@@ -240,6 +242,13 @@ is down; only changes (new instances, keys, disks) wait for it.
   `systemctl stop` waits for the unit's stop timeout (two minutes) before the kernel ends it. Instances keep running, and their volumes
   stay open: they run in units of their own. A storage or network tool the node was running when it stopped gets the
   same treatment from systemd as before: a request to stop, and two minutes before it is killed.
+- The controller's store answers every call within a bound: 5 seconds for a read, 10 for a write. A store that cannot
+  answer by then (for example because its disk stalls) makes the API answer 503 `UNAVAILABLE` and tells nodes to try
+  again, instead of making them wait. A write answered this way may still be carried out once the store recovers: read
+  the object first before you repeat a change or a create (its etag tells you whether a change was made; a create
+  repeated after it was made answers `ALREADY_EXISTS`).
+- If the store stops by a fault (a disk error, data it refuses), `torngatd` stops too, with the error
+  `store stopped by a fault: ...` in its log and exit status 1, and systemd starts it again. Instances keep running.
 - If a node's join is interrupted by a controller stop after its join token was used, `torngatd join` says so: the
   node may not be enrolled. Run `torngatd join` again on it; if the token is refused, make a new join token.
 - A node cut off from the controller is usually back within two minutes of the network coming back: its connection

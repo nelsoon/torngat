@@ -54,7 +54,23 @@ Improvement Proposals ([AIP](https://google.aip.dev)). Mutations that take time 
   its runtime (`exit_now`), so the agent's tasks and the tools they run are left to systemd as
   before. A call that meets the stopping store answers `UNAVAILABLE` (`StoreError::Closed`:
   Raft's "stopped" after `Store::shutdown` was called; Raft stopping by itself stays an internal
-  error). The agent role exits at once on a stop signal.
+  error). The agent role exits at once on a stop signal. Raft stopping by itself on a controller
+  (a storage error, a snapshot the store refuses) also stops `torngatd run`, through the same stop
+  order, with status 1 (`Store::fatal`), so that systemd starts it again; until then the store
+  answers nothing, local reads included.
+- Store calls are bounded (`crates/store`): a read waits at most `READ_TIMEOUT` (5 s) for the
+  leader's read index and its own replica's apply, a write at most `WRITE_TIMEOUT` (10 s) to be
+  committed and applied; past that, or without a quorum, they answer `StoreError::Unavailable`
+  (`UNAVAILABLE` on the control endpoint, 503 on the API). For a write that is an unknown outcome,
+  never a refusal: the entry may still be committed. A leader whose disk stalls keeps leading;
+  only its calls answer `Unavailable`.
+- Reads are up to date by default. The leader reads behind its own read index (a quorum confirms
+  it still leads, then it waits for its apply). Another replica will read the same way: the peer
+  service (not built yet) asks the leader for a read index (`Store::read_index`) and the replica
+  waits until it has applied it (`Store::linearized`, openraft's follower read), one read per index.
+  A replica's local state without the leader (`Store::local_view`, with its applied index as the
+  revision, and `Store::local_get` for the peer transport's authorization) may be behind by any
+  amount; only the callers the design allows use it, and a test pins them by file.
 - Controllers use the same resource API as external clients, never the store directly.
 - Each agent holds one `Sync` stream (`control.proto`) of what is wanted on its node, object by
   object, each kind on its own (instances, pools, volumes, volume types, images, the image
@@ -93,6 +109,20 @@ Improvement Proposals ([AIP](https://google.aip.dev)). Mutations that take time 
   Heartbeats are answered from the same index (no key read; one leadership confirmation serves
   the heartbeats queued together), and reports that change nothing (`Register`,
   `ReportInstance`) write nothing, so a reconnecting agent costs no Raft writes.
+- An instance is deleted in two steps, so that what it holds is freed only once it no longer
+  runs. `DELETE` on an instance placed on a node marks it (`metadata.delete_time` and a new
+  generation; the API shows phase `deleting`) and answers an operation that waits for that
+  node; the instance stays in its node's `Sync` set, and nothing changes it any more. The agent
+  treats it as stopped: it never starts it, stops it if it runs (a clean stop, then a hard stop;
+  its taps go), and reports it `stopped` at the generation it saw. On that report, and only for
+  that generation or a later one, the controller's pass (`crates/controller/src/deletes.rs`)
+  completes the operation and removes the object; then, as for any instance that is gone, the
+  interface pass releases its addresses, the disks pass its volumes once the node closed them
+  (its boot disk deleted if it was to be), and the node gets its `Remove`. Until then its
+  address is given to no other instance, its volumes stay attached to it, and the scheduler
+  never places it and counts it on its node. A node that does not answer keeps the instance
+  deleting, with all of that held; nothing forces it yet. An instance with no node runs nowhere
+  and is removed at once.
 - Storage, network and device drivers talk to the agent over versioned gRPC contracts, so drivers
   can live outside this repository.
 

@@ -1717,8 +1717,9 @@ async fn a_cut_off_leader_stops_serving() {
         !matches!(index.view(&n("n1"), &cert), View::Ready(_)),
         "not serving"
     );
-    // Refused by the store, which answers a read on a leader without a quorum with an error
-    // (`INTERNAL`, as for every other control RPC's read there), or not in time (`UNAVAILABLE`).
+    // Refused by the store, which answers a read on a leader without a quorum `Unavailable`
+    // (`UNAVAILABLE`, as for every other control RPC's read there); `INTERNAL` stays allowed for
+    // a Raft fault meanwhile.
     let r = crate::service::heartbeat_check(&index, &leader, &n("n1"), &cert).await;
     let code = r.unwrap_err().code();
     assert!(

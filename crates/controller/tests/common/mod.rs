@@ -140,6 +140,47 @@ pub fn n(s: &str) -> Name {
     Name::new(s).unwrap()
 }
 
+/// Changes the stored instance at `key` with `f`, again if something else wrote it meanwhile.
+pub async fn change_instance(
+    store: &Store,
+    key: &torngat_store::Key,
+    f: impl Fn(&mut serde_json::Value),
+) {
+    loop {
+        let cur = store.get(key).await.unwrap().unwrap();
+        let mut v: serde_json::Value = serde_json::from_slice(&cur.value).unwrap();
+        f(&mut v);
+        let pre = Precondition::Revision(cur.revision);
+        match store
+            .put(key.clone(), serde_json::to_vec(&v).unwrap(), pre)
+            .await
+        {
+            Ok(_) => return,
+            Err(torngat_store::StoreError::PreconditionFailed { .. }) => continue,
+            Err(e) => panic!("{e}"),
+        }
+    }
+}
+
+/// Marks the instance at `key` for deletion as the API does: `delete_time` and a new generation.
+pub async fn mark_deleting(store: &Store, key: &torngat_store::Key) {
+    change_instance(store, key, |v| {
+        v["metadata"]["delete_time"] = serde_json::json!("2026-12-04T00:00:00Z");
+        let g = v["metadata"]["generation"].as_u64().unwrap();
+        v["metadata"]["generation"] = serde_json::json!(g + 1);
+    })
+    .await;
+}
+
+/// What the instance's node reported, as `ReportInstance` stores it.
+pub async fn reported(store: &Store, key: &torngat_store::Key, phase: &str, observed: u64) {
+    change_instance(store, key, |v| {
+        v["status"]["phase"] = serde_json::json!(phase);
+        v["status"]["observed_generation"] = serde_json::json!(observed);
+    })
+    .await;
+}
+
 impl Env {
     /// Creates a token as the API would, returning its text.
     pub async fn token(
