@@ -1491,9 +1491,10 @@ fn an_answer_s_share_is_its_size_rounded_up() {
         revision: 1,
         json: vec![b'x'; json].into(),
     };
-    // 64 bytes counted for each message, and the id.
-    assert_eq!(answer_mib(&[put((1 << 20) - 65)]), 1);
-    assert_eq!(answer_mib(&[put((1 << 20) - 64)]), 2);
+    // 64 bytes counted for each message, and the id; 64 more for the `Compared`.
+    assert_eq!(answer_mib(&[]), 1);
+    assert_eq!(answer_mib(&[put((1 << 20) - 129)]), 1);
+    assert_eq!(answer_mib(&[put((1 << 20) - 128)]), 2);
     // A `Remove` counts its id too: 4,096 of ids of 256 bytes and 64 bytes each are 1.25 MiB.
     let remove = Change::Remove {
         kind: Kind::Instance,

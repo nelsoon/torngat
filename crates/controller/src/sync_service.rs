@@ -33,38 +33,43 @@
 //!   had it: the index's own bytes, a reference, not a copy), and each protocol message is built,
 //!   its JSON copied into it, when it is about to be sent. So at most the messages the transport
 //!   holds ([`SEND_QUEUE`]) and the one being sent are built at once
-//!   (`an_answer_is_built_as_it_is_sent`). The node gets each object as of the snapshot, then the
+//!   (`an_answer_is_built_as_it_is_sent`), besides what the HTTP/2 layer has already taken
+//!   (bounded by its flow-control window). The node gets each object as of the snapshot, then the
 //!   changes queued since, as before (`an_object_changed_while_its_answer_is_sent_is_sent_as_of_the_snapshot`).
 //!   The extra memory an answer can make the controller hold besides its list is the versions the
 //!   index replaced while the answer still references them: at most one per object it sends, so
 //!   at most its JSON, and only for objects that changed between its snapshot and their message.
-//! - **The bound**, at the limits: inventories, 8 × 141,000 entries × about 300 bytes (an id of
-//!   at most 256 bytes and the entry), 340 MB; plans, 8 × about 170 MB, 1.36 GB: while it is
-//!   planned, the snapshot (a map of about 15 MB that shares the index's bytes) and the
-//!   inventory's index (141,000 ids of at most 256 bytes, about 50 MB), both dropped once it is
-//!   planned; and its list of at most 280,000 entries (a `Put` per object of the seven kinds
-//!   wanted, a `Remove` per object listed), each of at most 64 bytes and an id of at most 256
-//!   bytes, 90 MB, with the vector's spare room (it grows by doubling), up to 16 MB more. Answers
-//!   being sent, 1 GiB (1.07 GB), each counted as its JSON, its ids and 64 bytes an entry, so
-//!   that the versions it keeps alive and the messages it has built are in its share. About
-//!   2.8 GB in all, plus the `SyncUp` pages being decoded, only in streams that hold an
-//!   inventory permit (at most 8 at once): each at most `MAX_SYNC_UP_BYTES` (about 290 KB),
-//!   about 6 MB of entries, whose vector grows by doubling (about 16 MB at its peak, about
-//!   10.5 MB at rest); plus the versions kept alive by plans that wait for their share (up to
-//!   [`PLAN_WAIT`] each; the budget counts them from then on): at most one version per object
-//!   each plan sends, so at most its JSON (256 MiB), and in all at most the JSON of the objects
-//!   the index replaced within those 30 s: at R bytes a second of objects replaced, R × 30 s
-//!   (10 MB/s: 300 MB); 8 × 256 MiB (2.1 GB) only if every object of 8 maximal plans is
-//!   replaced within their wait. Before answers were built as they are sent, a plan copied its
-//!   JSON out of the index: 4 plans of about 420 MB each (370 MB, as these docs counted it then,
-//!   without the inventory's index), about 3.1 GB in all.
+//! - **The bound**, at the limits: about 2.1 GB in all, plus at most 4 × 256 MiB (1.07 GB) of
+//!   old versions pinned by plans that wait for their share (below). Inventories, 8 × 141,000
+//!   entries × about 300 bytes (an id of at most 256 bytes and the entry), 340 MB; plans, 4 ×
+//!   about 170 MB, 0.68 GB: while it is computed, the snapshot (a map of about 15 MB that shares
+//!   the index's bytes, dropped right after `plan`) and the inventory's index (141,000 ids of at
+//!   most 256 bytes, about 50 MB, made and dropped within `plan`; the inventory itself is held,
+//!   and counted with the inventories, until `NodeIndex::answer`); then its list of at most
+//!   280,000 entries (a `Put` per object of the seven kinds wanted, a `Remove` per object
+//!   listed), each of at most 64 bytes and an id of at most 256 bytes, 90 MB, with the vector's
+//!   spare room (it grows by doubling), up to 16 MB more: about 105 MB. Answers being sent,
+//!   1 GiB (1.07 GB), each counted as its JSON, its ids and 64 bytes an entry and its
+//!   `Compared`, so that the versions it keeps alive and the messages it has built are in its
+//!   share. Plus the `SyncUp` pages being decoded, only in streams that hold an inventory permit
+//!   (at most 8 at once): each at most `MAX_SYNC_UP_BYTES` (about 290 KB), about 6 MB of
+//!   entries, whose vector grows by doubling (about 16 MB at its peak, about 10.5 MB at rest).
+//!   The pinned old versions: a plan that waits for its share (up to [`PLAN_WAIT`]; the budget
+//!   counts them from then on) keeps at most one version per object it sends, so at most its
+//!   JSON (256 MiB), and all of them together at most the JSON of the objects the index replaced
+//!   within those 30 s: at R bytes a second of objects replaced, R × 30 s (10 MB/s: 300 MB);
+//!   4 × 256 MiB only if every object of 4 maximal plans is replaced within their wait. Before
+//!   answers were built as they are sent, a plan copied its JSON out of the index: 4 plans of
+//!   about 420 MB each (370 MB, as these docs counted it then, without the inventory's index),
+//!   about 3.1 GB in all.
 //! - **For each open stream**, in addition to that bound, the index keeps what it sent the node
 //!   (the digest's map: an id and a revision per object the node is to hold) and the changes queued
 //!   for it, from its opening on, while its answer is sent too: at most 20,000 and 64 MiB (counted
 //!   as their ids, 64 bytes each and their JSON, which they share with the index: at most that),
 //!   for as long as its node keeps reading (a message not taken within 5 s ends the stream); and
 //!   the messages built and not yet taken by its transport, at most [`SEND_QUEUE`] and the one
-//!   being sent, each of at most `MAX_OBJECT_BYTES` (1 MiB) of JSON: about 17 MiB.
+//!   being sent, each of at most `MAX_OBJECT_BYTES` (1 MiB) of JSON: about 17 MiB, besides what
+//!   the HTTP/2 layer has already taken (bounded by its flow-control window).
 //!
 //! A stream ends with `ABORTED` and "compare again" when the controller wants a new comparison:
 //! its queue overflowed, a change was not taken in time, the digests differ or the node stalled
@@ -113,9 +118,10 @@ pub const MAX_INVENTORIES: usize = 8;
 /// Longest wait for a page of an inventory (the first counted from the stream's turn).
 pub const PAGE_IDLE: Duration = Duration::from_secs(10);
 
-/// Most comparisons planned at once (each about 170 MB at the limits while it is planned, then
-/// about 105 MB until its answer holds its share: see the module docs).
-pub const MAX_PLANS: usize = 8;
+/// Most comparisons planned at once (each about 170 MB at the limits while it is computed, then
+/// about 105 MB until its answer holds its share: see the module docs). `plan` runs on the
+/// runtime's worker threads: more at once could take every worker of a small controller.
+pub const MAX_PLANS: usize = 4;
 
 /// MiB of answers being sent, in all (each counted as `answer_mib` says).
 pub const ANSWER_BUDGET_MIB: u32 = 1024;
@@ -478,12 +484,13 @@ impl Drop for Reading {
     }
 }
 
-/// An answer's share of [`ANSWER_BUDGET_MIB`] in MiB, rounded up, at least one: for each message
-/// 64 bytes, its id and its JSON (`Change::size`). The JSON is shared with the index until the
-/// message is built; it is counted as the most the answer can keep alive (versions the index
-/// replaced meanwhile) or copy (messages built and not yet taken by the transport).
+/// An answer's share of [`ANSWER_BUDGET_MIB`] in MiB, rounded up, at least one: 64 bytes for its
+/// `Compared`, and for each other message 64 bytes, its id and its JSON (`Change::size`). The JSON
+/// is shared with the index until the message is built; it is counted as the most the answer can
+/// keep alive (versions the index replaced meanwhile) or copy (messages built and not yet taken
+/// by the transport).
 fn answer_mib(answer: &[Change]) -> u32 {
-    mib_of(answer.iter().map(Change::size).sum())
+    mib_of(64 + answer.iter().map(Change::size).sum::<usize>())
 }
 
 /// `bytes` in MiB, rounded up, between one and [`ANSWER_BUDGET_MIB`].
