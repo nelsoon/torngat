@@ -792,8 +792,9 @@ fn take_lock(disk: &mut impl Disk) -> Result<(), StageError> {
 /// slot holds the record's version complete: that version may have been tried. A slot that does
 /// not hold it complete (empty, half emptied, half labelled, half written) never had a boot image
 /// for it, so it cannot have been tried, and is cleaned whatever the boot id says. So is a
-/// complete slot whose only boot image of the version is an empty file, with a record not marked
-/// installed (see [`BootFile`]).
+/// complete slot with a record not marked installed and no non-empty boot image of the version,
+/// with or without an empty file or a temporary file (a cut during the write of the boot image,
+/// see [`BootFile`]).
 ///
 /// The slot is emptied when it holds, whole or in part, the record's version, or is half emptied
 /// or half labelled, or holds a complete image of another version that has no boot image (it
@@ -839,14 +840,13 @@ fn cancel_steps(disk: &mut impl Disk) -> Result<Version, StageError> {
     let on_boot = disk.boot_images()?;
     check_boot_dir(&on_boot)?;
     let names: Vec<String> = on_boot.iter().map(|f| f.name.clone()).collect();
-    // A boot image of the record's version that is a file of size 0 (a vfat rename cut by a power
-    // loss) cannot boot: the version was never tried when that is all there is and the record
-    // does not say the boot image was installed.
-    let never_booted = !record.installed
-        && ukis_of(live(&on_boot), record.version).next().is_none()
-        && ukis_of(names.iter().map(String::as_str), record.version)
-            .next()
-            .is_some();
+    // A version that has no boot image (none at all, or only a file of size 0 left by a vfat rename
+    // cut by a power loss, which cannot boot) was never started, whatever the boot id says, as
+    // long as the record does not say the boot image was installed: a record marked installed is
+    // never bypassed. The write cut before the rename leaves a slot complete and only a temporary
+    // file beside.
+    let never_booted =
+        !record.installed && ukis_of(live(&on_boot), record.version).next().is_none();
     if record.boot_id != booted.boot_id
         && held.version == Some(record.version)
         && !held.partial
