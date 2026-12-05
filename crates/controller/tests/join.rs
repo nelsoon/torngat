@@ -12,7 +12,6 @@ use torngat_api::Name;
 use torngat_controller::keys;
 use torngat_pki::{CaHash, JoinToken};
 use torngat_proto::API_VERSION;
-use torngat_proto::v1::join_client::JoinClient;
 use torngat_proto::v1::{JoinRequest, RootDisk, TpmJoinRequest};
 use torngat_store::Precondition;
 
@@ -291,30 +290,25 @@ async fn begin_tpm_join(e: &Env, token: &str, root_disk: i32) -> (tonic::Code, S
         .unwrap()
         .der()
         .to_vec();
-    let tls = tonic::transport::ClientTlsConfig::new()
-        .ca_certificate(tonic::transport::Certificate::from_pem(e.ca.cert_pem()))
-        .domain_name(torngat_pki::CONTROLLER_NAME);
-    let ch = tonic::transport::Channel::from_shared(format!("https://{}", e.join))
-        .unwrap()
-        .tls_config(tls)
-        .unwrap()
-        .connect()
-        .await
-        .unwrap();
-    let s = JoinClient::new(ch)
-        .begin_tpm_join(TpmJoinRequest {
-            api_version: API_VERSION.into(),
-            token_id: t.id().into(),
-            token_secret: t.secret().to_vec(),
-            node_name: "n2".into(),
-            csr_der: csr,
-            ek_cert_der: b"not a certificate".to_vec(),
-            ak_public: vec![],
-            node_key_public: vec![],
-            root_disk,
-        })
-        .await
-        .unwrap_err();
+    let s = common::join_client(
+        &e.join,
+        e.ca.cert_pem().as_bytes(),
+        std::net::Ipv4Addr::LOCALHOST,
+    )
+    .await
+    .begin_tpm_join(TpmJoinRequest {
+        api_version: API_VERSION.into(),
+        token_id: t.id().into(),
+        token_secret: t.secret().to_vec(),
+        node_name: "n2".into(),
+        csr_der: csr,
+        ek_cert_der: b"not a certificate".to_vec(),
+        ak_public: vec![],
+        node_key_public: vec![],
+        root_disk,
+    })
+    .await
+    .unwrap_err();
     (s.code(), s.message().to_owned())
 }
 
