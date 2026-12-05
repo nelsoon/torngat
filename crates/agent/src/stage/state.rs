@@ -179,6 +179,11 @@ mod tests {
         assert_eq!(say(&held, &record("2026.2.0", true), None), None);
         // The boot image was not installed: the write did not finish.
         assert_eq!(say(&held, &record("2026.2.0", false), Some(SAME)), broken);
+        // The same after the machine started again: whatever the boot partition holds (an empty
+        // file under the boot image's name included), a record that is not marked installed means
+        // the write did not finish, and the version was never tried.
+        assert_eq!(say(&held, &record("2026.2.0", false), Some(LATER)), broken);
+        assert_eq!(say(&held, &record("2026.2.0", false), None), broken);
         // The other slot does not hold the version complete.
         for other in [SlotImage::Empty, SlotImage::Unknown, img("2026.3.0")] {
             assert_eq!(

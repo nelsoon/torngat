@@ -33,8 +33,8 @@
 //! The bundle states the disk layout it needs in the signed `.osrel` section of its UKI, as one
 //! line `TORNGAT_LAYOUT=1` (bare value, exactly once, like no other key); a missing line, a
 //! second one and any other value are refused, so the statement is covered by the signature and
-//! cannot be changed by whoever carries the bundle. The image build does not write this line
-//! yet (a later change to `image/`): until it does, no real image passes this check.
+//! cannot be changed by whoever carries the bundle. The image build writes it
+//! (`image/mkosi.postinst.chroot`; `tests/scripts.rs` fails if it stops).
 //!
 //! A development-signed UKI or verity signature on a node whose certificate is not a development
 //! one is refused explicitly ([`Refusal::DevelopmentSigner`]), before the signer is compared with

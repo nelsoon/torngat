@@ -848,6 +848,25 @@ async fn create(
     Ok(())
 }
 
+/// What `instance delete` says of the operation it got: an instance on a node stays, being
+/// deleted, until its node has stopped it; one that was on none is gone at once.
+fn instance_delete_text(name: &Name, op: &Value) -> String {
+    let id = op["id"].as_str().unwrap_or("?");
+    let text = if op["done"] == true && op["error"].is_null() {
+        format!("instance {name} removed at once (operation {id}, done)")
+    } else {
+        let wait = op["message"]
+            .as_str()
+            .map(|m| format!(": {m}"))
+            .unwrap_or_default();
+        format!(
+            "instance {name} is being deleted (operation {id}{wait}); follow it with: \
+             torngat api GET /v1/operations/{id}"
+        )
+    };
+    output::sanitize(text.as_bytes())
+}
+
 /// What a change answered (an operation, an object), if anything.
 fn answer(body: &[u8]) {
     if let Ok(v) = serde_json::from_slice::<Value>(body)
@@ -962,6 +981,16 @@ async fn run(cli: &Cli) -> Result<(), String> {
         Command::Volume(VolumeCmd::Resize { name, size_gib }) => {
             let path = VOLUME.item_path(project, name)?;
             patch_spec(c, &path, |spec| spec["size_gib"] = json!(size_gib)).await
+        }
+        Command::Instance(InstanceCmd::Crud(Crud::Delete(a))) => {
+            let path = INSTANCE.item_path(project, &a.name)?;
+            let op = parse(&c.request("DELETE", &path, None).await?)?;
+            if cli.output == Some(Format::Json) {
+                print_json(&op);
+            } else {
+                print(&format!("{}\n", instance_delete_text(&a.name, &op)));
+            }
+            Ok(())
         }
         Command::Instance(InstanceCmd::Crud(k)) => crud(c, &INSTANCE, cli, k).await,
         Command::Instance(InstanceCmd::Create(a)) => {
@@ -1207,6 +1236,29 @@ mod tests {
             spec["disks"],
             json!([{"volume": "data-1"}, {"volume": "data-2"}])
         );
+    }
+
+    #[test]
+    fn instance_delete_says_what_happened() {
+        let id = "0192f0a0-0000-7000-8000-000000000001";
+        let done = json!({"id": id, "target": "t", "done": true});
+        assert_eq!(
+            instance_delete_text(&n("vm-1"), &done),
+            format!("instance vm-1 removed at once (operation {id}, done)")
+        );
+        let waiting = json!({"id": id, "target": "t", "done": false,
+            "message": "waiting for the instance's node to stop it"});
+        assert_eq!(
+            instance_delete_text(&n("vm-1"), &waiting),
+            format!(
+                "instance vm-1 is being deleted (operation {id}: waiting for the instance's \
+                 node to stop it); follow it with: torngat api GET /v1/operations/{id}"
+            )
+        );
+        // An operation that is done with an error is not "removed".
+        let failed = json!({"id": id, "target": "t", "done": true,
+            "error": {"code": "CANCELLED", "message": "x"}});
+        assert!(instance_delete_text(&n("vm-1"), &failed).contains("being deleted"));
     }
 
     #[test]

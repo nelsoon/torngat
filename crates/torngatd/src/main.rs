@@ -992,6 +992,12 @@ async fn run(
     join_addr: SocketAddr,
     driver: torngat_agent::storage::Builtin,
 ) -> Res<()> {
+    // First of all: a marker of an earlier run of the daemon in this boot says nothing about this
+    // one, and the store, the keys and the listeners below can take a while. The agent clears it
+    // again when it starts.
+    if let Err(e) = torngat_agent::ready::clear(Path::new(torngat_agent::ready::READY_FILE)) {
+        tracing::error!(error = %e, "cannot remove the ready marker");
+    }
     let cfg = node_config(&data)?;
     let ident = data.join("identity");
     // Re-assert permissions in case an older version or an operator loosened/tightened them.
@@ -1258,6 +1264,7 @@ async fn agent<R: torngat_agent::Runtime, D: torngat_agent::storage::Drivers>(
         Cryptsetup,
         torngat_agent::import::QemuImg::default(),
         network,
+        Some(torngat_agent::ready::READY_FILE.into()),
     )
     .await;
 }

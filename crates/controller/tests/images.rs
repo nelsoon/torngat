@@ -486,6 +486,7 @@ async fn the_agent_imports_images() {
         crypt.clone(),
         tool,
         torngat_agent::net::Off,
+        None,
     ));
     let o = object(
         "data",

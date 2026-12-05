@@ -130,6 +130,11 @@ torngat instance delete vm-1
   `--platform-image` for the platform's. `--disk` attaches an existing volume and may be repeated, as may
   `--ssh-key-file` (one key per line).
 - `--stopped` creates the instance stopped.
+- `instance delete` does not remove an instance that is on a node at once: it prints `instance vm-1 is being deleted
+  (operation ID: waiting for the instance's node to stop it)` and how to follow the operation. The instance stays, with
+  the phase `deleting` in `instance list` and `instance get`, until its node has stopped it. An instance that was on no node
+  is removed at once: `instance vm-1 removed at once (operation ID, done)`. With `-o json` the operation is printed.
+  If the node is down, the instance stays `deleting` until it is back: see [troubleshooting](troubleshooting.md).
 - `instance start`, `instance stop` and `volume resize` read the object, change one field and send it back with its etag. If someone else
   changed it in between, they try again, up to 3 more times.
 - `console` prints the end of the serial console log. Control characters are shown as `^X`, so that a guest cannot
