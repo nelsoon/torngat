@@ -700,6 +700,42 @@ power_cut() { # NAME COND [EXTRA-SLEEP-SECONDS [STILL]]
   wait_up 600 "$1"
   [ "$(boot_id)" != "$old" ] || fail "$1: the machine did not restart"
 }
+# The files of the boot partition, "size start-of-SHA-256 name" each.
+esp_files() {
+  guest "ls /efi/EFI >/dev/null; cd $esp && for f in * .[!.]*; do [ -f \"\$f\" ] && printf '%s %s %s\n' \"\$(stat -c %s \"\$f\")\" \"\$(sha256sum <\"\$f\" | cut -c1-16)\" \"\$f\"; done; true"
+}
+# The labels of the three partitions of the slot that starts at partition N.
+slot_labels() { labels | awk -v a="$1" '$1 >= a && $1 < a + 3 { print $2 }' | xargs; }
+# After a restart, a stage that never reached a boot entry that can start (a cut during the partitions, the labels
+# or the boot image's write, up to the rename and the syncs after it) has never been started: `cancel` cleans it,
+# temporary file included, and changes nothing of the running version (its three labels, its boot image and every
+# other file on the boot partition); the other slot's three labels are _empty afterwards.
+cancel_cleans() { # NAME
+  local before after run other lbefore out
+  run=$(first_part "$(booted_slot)"); other=$(first_part "$(other_slot)")
+  before=$(esp_files); lbefore=$(slot_labels "$run")
+  out=$(guest "torngatd host-update cancel" 2>&1) || fail "$1: cancel refused a stage that never reached a boot entry that can start: $out"
+  [[ $out == *"Cancelled $W"* ]] || fail "$1: cancel did not say it cancelled $W: $out"
+  after=$(esp_files)
+  [ "$(slot_labels "$other")" = "_empty _empty _empty" ] || fail "$1: after cancel the other slot is not empty: $(labels | xargs)"
+  ! grep -q -e '\.stage-' -e "torngat_$W" <<<"$after" || fail "$1: cancel left a file of $W on the boot partition: $(echo $after)"
+  # What stays: the running slot's labels and every file that is not a file of $W (the fillers of scenario 12 too).
+  [ "$(grep -v -e '\.stage-' -e "torngat_$W" <<<"$before")" = "$after" ] ||
+    fail "$1: cancel changed a file of the running version or another file on the boot partition: before: $(echo $before) after: $(echo $after)"
+  [ "$lbefore" = "$(slot_labels "$run")" ] || fail "$1: cancel changed the labels of the running slot: $lbefore, now $(slot_labels "$run")"
+  ok "$1: cancel cleaned it ($out); the running slot's labels ($lbefore) and every file of the running version are as before. Files before: $(echo $before | cut -c1-400) after: $(echo $after | cut -c1-400)"
+}
+# The opposite: the node started the new version (its boot entry was complete): `cancel` refuses and changes nothing.
+cancel_refuses() { # NAME
+  local before after out
+  before="$(esp_files)
+$(labels)"
+  if out=$(guest "torngatd host-update cancel" 2>&1); then fail "$1: cancel was accepted while the node runs the new version: $out"; fi
+  after="$(esp_files)
+$(labels)"
+  [ "$before" = "$after" ] || fail "$1: a refused cancel changed something: before: $(echo $before) after: $(echo $after)"
+  ok "$1: cancel refused and changed nothing ($(sed -E 's/\x1b\[[0-9;]*m//g' <<<"$out" | tail -1 | cut -c1-160))"
+}
 after_cut() { # NAME
   local v want have
   v=$(running)
@@ -724,13 +760,13 @@ after_cut() { # NAME
   fi
   esp_check "$1"
   if [ "$v" = "$V" ]; then
-    out=$(guest "torngatd host-update stage /root/update-$W" 2>&1) && ok "$1: stage succeeds again: $out" || check "$1: stage after the cut: $out"
-    out=$(guest "torngatd host-update cancel" 2>&1) && ok "$1: cancel works: $out" || check "$1: cancel after the cut: $out"
+    cancel_cleans "$1"
+    out=$(guest "torngatd host-update stage /root/update-$W" 2>&1) && ok "$1: stage succeeds again: $out" || fail "$1: stage after the cancel: $out"
+    out=$(guest "torngatd host-update cancel" 2>&1) && ok "$1: cancel works: $out" || fail "$1: cancel after the stage: $out"
   else
-    out=$(guest "torngatd host-update cancel" 2>&1) && ok "$1: cancel works: $out" || {
-      note "$1: cancel said: $out"
-      out=$(guest "torngatd host-update stage /root/update-$W" 2>&1) && ok "$1: stage succeeds instead: $out" || fail "$1: neither cancel nor stage works: $out"
-    }
+    # The cut let the node start $W (its boot entry was complete): it may have been tried, so `cancel` refuses.
+    cancel_refuses "$1"
+    out=$(guest "torngatd host-update stage /root/update-$W" 2>&1) && ok "$1: stage says: $out" || note "$1: stage refused: $out"
   fi
   guest "torngatd host-update cancel" >/dev/null 2>&1 || true
 }
@@ -1209,12 +1245,12 @@ cut12() { # NAME SYSCALL WHEN WANT-FSYNCS-AFTER-RENAME FILLERS
   if [ "$v" != "$V" ]; then
     check "$name: the node started $W from the cut state (state: $state): the remaining cuts need $V again (restore the start state)"
     esp_healthy "$name"
+    cancel_refuses "$name"
     out=$(guest "torngatd host-update stage /root/update-$W" 2>&1) && note "$name: stage said: $out" || note "$name: stage refused: $out"
-    out=$(guest "torngatd host-update cancel" 2>&1) && note "$name: cancel: $out" || note "$name: cancel said: $out"
     drop_fillers
     return 1
   fi
-  out=$(guest "torngatd host-update cancel" 2>&1) && note "$name: cancel: $out" || note "$name: cancel said: $out"
+  cancel_cleans "$name"
   out=$(stage "$W") || fail "$name: stage after the cut: $out"
   ok "$name: stage again: $out"
   tr=$(mktemp -p "$scratch")
