@@ -8,6 +8,7 @@ mod append;
 mod cluster;
 mod roles;
 mod sockets;
+mod stored;
 mod unit;
 
 use std::collections::BTreeMap;

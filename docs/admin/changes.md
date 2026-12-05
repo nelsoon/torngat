@@ -26,6 +26,22 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## Standby controllers: the role and the store's members
+
+A node can be given the role `standby-controller` (see [Standby controllers](nodes.md#standby-controllers)). In this
+version the role records the node as a member of the controllers' store, shown in `status.member`; the node does not
+hold a copy of the store yet. `torngatd init` records its node as the first member.
+
+- A cluster made by an earlier version has no record of its members: the role is refused there (make the cluster
+  again with this version, as for any change before the first release).
+- A node that is a member cannot be removed until its membership is `removed`, which a later version does.
+- Node status shows, besides the membership, the address the node's connection to the controller comes from
+  (`status.control_address`).
+- `torngatd restore` brings back the memberships of the backup as they were.
+
+Going back to the previous version: it ignores the role's records and `status.member`, and refuses to read a node
+that has the role `standby-controller` (it does not know that role): take the role away before going back.
+
 ## Connections resist later decryption by a quantum computer
 
 Every TLS connection of the platform (nodes to the controller, joining, the API and the `torngat` CLI, image

@@ -7,8 +7,8 @@
 //! removal (the leader that wrote it refuses at once). A roster that cannot tell answers
 //! `None`, which refuses everything.
 //!
-//! The member records and the reconciler that writes them come later; until then a
-//! [`StaticRoster`] holds what its owner gives it (and the tests use it).
+//! A running member reads the member records (`torngat_members`) as this replica applied them
+//! ([`crate::StoredRoster`]); a [`StaticRoster`] holds what its owner gives it (the tests).
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, PoisonError, RwLock};

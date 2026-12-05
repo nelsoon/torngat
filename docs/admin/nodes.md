@@ -63,6 +63,7 @@ A node does what its roles say; its roles are set by an administrator alone, nev
 | Role | Effect |
 |---|---|
 | `compute` | instances are placed on the node |
+| `standby-controller` | the node becomes a member of the controllers' store that never votes nor leads ([Standby controllers](#standby-controllers)) |
 | `controller`, `storage`, `gateway` | names with no effect today: which machine runs the controller is decided at `torngatd init` and in its local configuration, not by this role |
 
 **A node that joins has no role.** It shows in `torngat node list` once it has connected, and no instance is placed on it
@@ -91,6 +92,51 @@ removing the other roles are not refused. The scheduler reads the roles once per
 a pass is not bounded in time. So after you remove `compute`, the pass that was running can still place **any number**
 of instances (with their volumes) on the node; the check does not see them. Nothing is lost: look at the node's
 instances again after the command.
+
+## Standby controllers
+
+The controllers keep the cluster's state in a store that their members copy. `torngatd init` makes the first node
+its first member: a controller, member 1. The role `standby-controller` makes another node a member that never votes
+nor leads:
+
+```sh
+torngat node set-roles n2 compute,standby-controller                       # address: see below
+torngat node set-roles n2 compute,standby-controller --peer-address 10.0.0.2  # port 7445 by default
+torngat node get n2                                                         # status.member
+torngat node set-roles n2 compute                                           # takes it away
+```
+
+In this version the role records the membership and nothing more: the node does not hold a copy of the store yet,
+and nothing listens on its peer port.
+
+Each member has a number of its own, never given to another member, also after it leaves. `node get` shows the
+node's membership in `status.member`:
+
+| Field | Meaning |
+|---|---|
+| `id` | its number |
+| `kind` | `controller`, or `non_voting` for a standby controller |
+| `state` | `adding` when the role was given; `removing` once it is taken away. Later versions move it on (`learner`, `ready`, `voter`, `removed`) |
+| `address` | where the other members reach it (`ip:port`) |
+| `since` | when it entered its state |
+
+The address is the one given with `--peer-address` (`spec.peer_address` in the API), or else the address the node's
+connection to the controller comes from (`status.control_address`, as the controller sees it), at port 7445. Give it
+when the node reaches the controller through address translation, or from another network than the one the members
+use. It cannot be changed while the node is a member.
+
+Giving the role is refused, and nothing changes, for a node that:
+
+- is not `active`, or not enrolled;
+- holds its key in a file while the cluster requires TPMs ([TPM policy](#add-a-node));
+- has no address to use: none given, and its connection's address is unknown or one that other machines cannot reach
+  (loopback);
+- also has the role `controller`, or is member 1;
+- is still being removed (`state` `removing`): give the role again once it is removed;
+- is in a cluster made by a version without memberships (no member can be added there).
+
+A node that is a member (whatever its state but `removed`) cannot be [removed](#remove-a-node): take its role away
+first. A member that is taken away stays `removing` until a later version removes it.
 
 ## Target host version
 
@@ -205,7 +251,8 @@ DELETE /v1/platform/nodes/<name>
 
 - Refused for the node the controller runs on.
 - Refused while anything is on the node: storage pools, instances (also one that is `deleting`: it goes once this node has
-  stopped it), host networks, or an image it is importing. Move or
+  stopped it), host networks, an image it is importing, or a membership of the controllers' store that is not
+  `removed` ([Standby controllers](#standby-controllers)). Move or
   delete them first; the message says what is left.
 - Then it is decommissioned (nothing more is placed there) and checked again; if something was placed on it in
   between, it is put back as it was and the removal is refused. Then its identity goes (it can no longer connect to

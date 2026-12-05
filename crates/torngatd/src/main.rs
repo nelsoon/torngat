@@ -431,9 +431,10 @@ async fn open_store(data: &Path, cluster: Cluster) -> Res<torngat_store::Store> 
     private_dir(&dir)?;
     let file = dir.join(torngat_store::cluster::FILE);
     let uid = ClusterUid::read(&dir).map_err(|e| format!("{}: {e}", file.display()))?;
+    // Its Raft id is the first member's, as its member record says.
     let store = torngat_store::Store::open(
         &dir,
-        1,
+        torngat_members::FIRST_ID,
         torngat_store::default_config(),
         torngat_store::nonet::NoNetwork,
     )
@@ -463,13 +464,16 @@ async fn open_store(data: &Path, cluster: Cluster) -> Res<torngat_store::Store> 
                 .map_err(|e| format!("{}: {e}", file.display()))?;
         }
         store
-            .initialize(BTreeMap::from([(1, torngat_store::Node::default())]))
+            .initialize(BTreeMap::from([(
+                torngat_members::FIRST_ID,
+                torngat_store::Node::default(),
+            )]))
             .await?;
     }
     store
         .raft()
         .wait(Some(Duration::from_secs(30)))
-        .current_leader(1, "single node leader")
+        .current_leader(torngat_members::FIRST_ID, "single node leader")
         .await?;
     Ok(store)
 }
@@ -583,6 +587,20 @@ async fn init(
             )
             .await?;
         torngat_controller::identity::enroll(&store, &name, &my_identity).await?;
+        // This node is the store's first member (Raft id 1, as the store was opened), a
+        // controller voter; the next member takes id 2. No peer address yet: nothing listens on
+        // the peer port.
+        torngat_members::init_first(
+            &store,
+            torngat_members::NewMember {
+                node: name.clone(),
+                kind: torngat_api::node::MemberKind::Controller,
+                address: None,
+                spki_sha256: my_identity.spki_sha256.clone(),
+            },
+            time::OffsetDateTime::now_utc(),
+        )
+        .await?;
         // The store's history: every node's `Sync` stream names it.
         torngat_controller::sync_history::ensure_history(&store).await?;
         // Server-side, so that the agent's registration only finds it and keeps its roles.

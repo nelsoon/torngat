@@ -2315,3 +2315,358 @@ async fn version() {
     assert_eq!(v["error"]["status"], "UNAUTHENTICATED");
     e.store.shutdown().await.unwrap();
 }
+/// What a role that makes a member needs on a node: an identity (`storage`: `file` or `tpm`),
+/// its phase and the address its control connection came from (`None`: none seen).
+async fn member_candidate(
+    store: &Store,
+    n: &str,
+    storage: &str,
+    phase: &str,
+    control: Option<&str>,
+) {
+    add_node(store, n).await;
+    edit(store, &["nodes", n], "platform", |v| {
+        v["status"]["phase"] = json!(phase);
+        if let Some(a) = control {
+            v["status"]["control_address"] = json!(a);
+        }
+    })
+    .await;
+    let ident = json!({
+        "spki_sha256": "cd".repeat(32),
+        "key_storage": storage,
+        "issue_time": "2027-01-01T00:00:00Z",
+        "not_after": "2028-01-01T00:00:00Z",
+    });
+    store
+        .put(
+            torngat_store::Key::new("platform", ["nodeidentities", n]).unwrap(),
+            serde_json::to_vec(&ident).unwrap(),
+            torngat_store::Precondition::Absent,
+        )
+        .await
+        .unwrap();
+}
+
+/// The store's first member, as `torngatd init` records it.
+async fn first_member(store: &Store) {
+    torngat_members::init_first(
+        store,
+        torngat_members::NewMember {
+            node: torngat_api::Name::new("c0").unwrap(),
+            kind: torngat_api::node::MemberKind::Controller,
+            address: None,
+            spki_sha256: "00".repeat(32),
+        },
+        time::OffsetDateTime::now_utc(),
+    )
+    .await
+    .unwrap();
+}
+
+/// Writes the cluster's node key policy.
+async fn tpm_required(store: &Store, required: bool) {
+    store
+        .put(
+            torngat_store::Key::new("platform", ["settings", "tpm"]).unwrap(),
+            serde_json::to_vec(&json!({ "required": required })).unwrap(),
+            torngat_store::Precondition::None,
+        )
+        .await
+        .unwrap();
+}
+
+/// Sets `n`'s spec (read first, its etag sent back).
+async fn set_spec(e: &Env, n: &str, spec: Value) -> (StatusCode, Value) {
+    let uri = format!("/v1/platform/nodes/{n}");
+    let (_, cur) = call(&e.app, "GET", &uri, None, true).await;
+    let b = json!({"etag": cur["metadata"]["etag"], "spec": spec});
+    call(&e.app, "PATCH", &uri, Some(b), true).await
+}
+
+fn refused(r: (StatusCode, Value), status: &str, words: &str) {
+    let (s, v) = r;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["error"]["status"], status, "{v}");
+    let m = v["error"]["message"].as_str().unwrap();
+    assert!(m.contains(words), "{words:?} not in {m:?}");
+}
+
+/// The node's member record that is not removed, as the store holds it.
+async fn record_of(store: &Store, n: &str) -> Option<(u64, torngat_members::Record)> {
+    let m = torngat_members::read(store).await.unwrap();
+    m.current(&torngat_api::Name::new(n).unwrap())
+        .unwrap()
+        .map(|(id, _, r)| (id, r.clone()))
+}
+
+/// The role `standby-controller` makes a member record (state `adding`, a new Raft id, the peer
+/// address given or the control connection's), shown in node status; taking it away marks the
+/// record `removing`. Refused: a store without the id counter, a node not active, not enrolled,
+/// with a file key while TPMs are required, without an address that can be defaulted (none, or
+/// loopback), also a controller, already a controller member, changing a member's address, given
+/// back while being removed. The refusals leave the nodes and the records as they were. A node
+/// with a member record is not removed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_standby_controller_role_makes_and_ends_a_member_record() {
+    use torngat_api::node::{MemberKind, MemberState};
+    let e = env().await;
+    let standby = json!({"roles": ["compute", "standby-controller"]});
+    tpm_required(&e.store, false).await;
+    // A store made without member records: no member can be made.
+    member_candidate(&e.store, "n1", "file", "active", Some("10.0.0.5")).await;
+    refused(
+        set_spec(&e, "n1", standby.clone()).await,
+        "FAILED_PRECONDITION",
+        "Raft id counter",
+    );
+    first_member(&e.store).await;
+
+    // Not active.
+    edit(&e.store, &["nodes", "n1"], "platform", |v| {
+        v["status"]["phase"] = json!("provisioning");
+    })
+    .await;
+    refused(
+        set_spec(&e, "n1", standby.clone()).await,
+        "FAILED_PRECONDITION",
+        "not active",
+    );
+    edit(&e.store, &["nodes", "n1"], "platform", |v| {
+        v["status"]["phase"] = json!("active");
+    })
+    .await;
+    // Not enrolled.
+    member_candidate(&e.store, "n2", "file", "active", Some("10.0.0.6")).await;
+    e.store
+        .delete(
+            torngat_store::Key::new("platform", ["nodeidentities", "n2"]).unwrap(),
+            torngat_store::Precondition::None,
+        )
+        .await
+        .unwrap();
+    refused(
+        set_spec(&e, "n2", standby.clone()).await,
+        "FAILED_PRECONDITION",
+        "not enrolled",
+    );
+    // A file key while TPMs are required; a TPM key is taken then.
+    tpm_required(&e.store, true).await;
+    refused(
+        set_spec(&e, "n1", standby.clone()).await,
+        "FAILED_PRECONDITION",
+        "file",
+    );
+    member_candidate(&e.store, "t1", "tpm", "active", Some("10.0.0.8")).await;
+    let (s, v) = set_spec(&e, "t1", standby.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["status"]["member"]["id"], 2, "{v}");
+    tpm_required(&e.store, false).await;
+    // No address to default to: none seen, or loopback; and a given one others cannot reach.
+    member_candidate(&e.store, "n3", "file", "active", None).await;
+    refused(
+        set_spec(&e, "n3", standby.clone()).await,
+        "INVALID_ARGUMENT",
+        "peer address",
+    );
+    edit(&e.store, &["nodes", "n3"], "platform", |v| {
+        v["status"]["control_address"] = json!("127.0.0.1");
+    })
+    .await;
+    refused(
+        set_spec(&e, "n3", standby.clone()).await,
+        "INVALID_ARGUMENT",
+        "peer address",
+    );
+    refused(
+        set_spec(
+            &e,
+            "n3",
+            json!({"roles": ["standby-controller"], "peer_address": "127.0.0.1:7445"}),
+        )
+        .await,
+        "INVALID_ARGUMENT",
+        "peer address",
+    );
+    // Both controller roles.
+    refused(
+        set_spec(
+            &e,
+            "n1",
+            json!({"roles": ["controller", "standby-controller"]}),
+        )
+        .await,
+        "INVALID_ARGUMENT",
+        "not both",
+    );
+    // The refusals left the nodes and the records as they were.
+    for n in ["n1", "n2", "n3"] {
+        assert_eq!(record_of(&e.store, n).await, None, "{n}");
+        let (_, v) = call(
+            &e.app,
+            "GET",
+            &format!("/v1/platform/nodes/{n}"),
+            None,
+            true,
+        )
+        .await;
+        assert_eq!(v["spec"]["roles"], json!(["compute"]), "{n}");
+        assert!(v["status"].get("member").is_none(), "{v}");
+    }
+
+    // Given: a record with the next id, at the control connection's address, for the key of the
+    // node's identity; shown by get and list.
+    let (s, v) = set_spec(&e, "n1", standby.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (id, r) = record_of(&e.store, "n1").await.unwrap();
+    assert_eq!(id, 3);
+    assert_eq!(
+        (r.kind, r.state, r.address),
+        (
+            MemberKind::NonVoting,
+            MemberState::Adding,
+            Some("10.0.0.5:7445".parse().unwrap())
+        )
+    );
+    assert_eq!(r.spki_sha256, "cd".repeat(32));
+    let (_, v) = call(&e.app, "GET", "/v1/platform/nodes/n1", None, true).await;
+    let m = &v["status"]["member"];
+    assert_eq!(
+        (&m["id"], &m["kind"], &m["state"], &m["address"]),
+        (
+            &json!(3),
+            &json!("non_voting"),
+            &json!("adding"),
+            &json!("10.0.0.5:7445")
+        )
+    );
+    let (_, v) = call(&e.app, "GET", "/v1/platform/nodes", None, true).await;
+    let listed = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["metadata"]["name"] == "n1")
+        .unwrap()
+        .clone();
+    assert_eq!(listed["status"]["member"]["id"], 3);
+    // Given again: the same record.
+    let (s, v) = set_spec(&e, "n1", standby.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(record_of(&e.store, "n1").await.unwrap().0, 3);
+    // Its address does not change.
+    refused(
+        set_spec(
+            &e,
+            "n1",
+            json!({"roles": ["standby-controller"], "peer_address": "10.0.0.9:7445"}),
+        )
+        .await,
+        "FAILED_PRECONDITION",
+        "cannot change",
+    );
+    // A node with a member record is not removed.
+    let (s, v) = call(&e.app, "DELETE", "/v1/platform/nodes/n1", None, true).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert!(v.to_string().contains("member record"), "{v}");
+    // The first member, a controller, is not made a standby.
+    member_candidate(&e.store, "c0", "file", "active", Some("10.0.0.10")).await;
+    refused(
+        set_spec(&e, "c0", standby.clone()).await,
+        "FAILED_PRECONDITION",
+        "controller",
+    );
+
+    // Taken away: the record is marked removing, and still shown; the role is not given back
+    // until the record is removed.
+    let (s, v) = set_spec(&e, "n1", json!({"roles": ["compute"]})).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["status"]["member"]["state"], "removing", "{v}");
+    let (id, removing) = record_of(&e.store, "n1").await.unwrap();
+    assert_eq!(id, 3);
+    assert_eq!(
+        removing,
+        torngat_members::Record {
+            state: MemberState::Removing,
+            since: removing.since,
+            ..r.clone()
+        }
+    );
+    refused(
+        set_spec(&e, "n1", standby.clone()).await,
+        "FAILED_PRECONDITION",
+        "being removed",
+    );
+    // Removed (as the reconciler will do): given back, a new record with a new id, at the
+    // address given; the removed one is kept as it was.
+    torngat_members::set_state(
+        &e.store,
+        3,
+        &[MemberState::Removing],
+        MemberState::Removed,
+        time::OffsetDateTime::now_utc(),
+    )
+    .await
+    .unwrap();
+    let key = torngat_members::record_key(3).unwrap();
+    let tombstone = e.store.get(&key).await.unwrap();
+    let (_, v) = call(&e.app, "GET", "/v1/platform/nodes/n1", None, true).await;
+    assert!(v["status"].get("member").is_none(), "{v}");
+    let (s, v) = set_spec(
+        &e,
+        "n1",
+        json!({"roles": ["standby-controller"], "peer_address": "10.0.0.7:7446"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (id, r) = record_of(&e.store, "n1").await.unwrap();
+    assert_eq!((id, r.address), (4, Some("10.0.0.7:7446".parse().unwrap())));
+    assert_eq!(e.store.get(&key).await.unwrap(), tombstone);
+    e.store.shutdown().await.unwrap();
+}
+
+/// Updates of one node's roles at once, giving and taking the role: never two records of the
+/// node that are not removed; the next update brings the record in line with the roles.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_role_updates_keep_one_member_record_per_node() {
+    let e = env().await;
+    first_member(&e.store).await;
+    tpm_required(&e.store, false).await;
+    member_candidate(&e.store, "n1", "file", "active", Some("10.0.0.5")).await;
+    let mut tasks = Vec::new();
+    for i in 0..12 {
+        let app = e.app.clone();
+        tasks.push(tokio::spawn(async move {
+            let roles = if i % 3 == 2 {
+                json!(["compute"])
+            } else {
+                json!(["compute", "standby-controller"])
+            };
+            // No etag: each update applies to the node as it is then.
+            let b = json!({"spec": {"roles": roles}});
+            call(&app, "PATCH", "/v1/platform/nodes/n1", Some(b), true).await
+        }));
+    }
+    for t in tasks {
+        let (s, v) = t.await.unwrap();
+        // Refused while a taken role's record is being removed, or after lost compare-and-swaps.
+        assert!(
+            [
+                StatusCode::OK,
+                StatusCode::BAD_REQUEST,
+                StatusCode::CONFLICT
+            ]
+            .contains(&s),
+            "{s}: {v}"
+        );
+    }
+    // One record at most that is not removed (`current` fails on two).
+    let m = torngat_members::read(&e.store).await.unwrap();
+    m.current(&torngat_api::Name::new("n1").unwrap()).unwrap();
+    // Taken away last: the record follows.
+    let (s, v) = set_spec(&e, "n1", json!({"roles": ["compute"]})).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    if let Some((_, r)) = record_of(&e.store, "n1").await {
+        assert_eq!(r.state, torngat_api::node::MemberState::Removing);
+    }
+    e.store.shutdown().await.unwrap();
+}

@@ -70,8 +70,9 @@ Improvement Proposals ([AIP](https://google.aip.dev)). Mutations that take time 
   (`Store::read_index`) and the replica waits until it has applied it (`Store::linearized`,
   openraft's follower read), one read per index.
   A replica's local state without the leader (`Store::local_view`, with its applied index as the
-  revision, and `Store::local_get` for the peer transport's authorization) may be behind by any
-  amount; only the callers the design allows use it, and a test pins them by file.
+  revision, and `Store::local_get`; both for the peer transport's authorization, the first for its
+  member list) may be behind by any amount; only the callers the design allows use it, and a test
+  pins them by file.
 - Controllers use the same resource API as external clients, never the store directly.
 - Each agent holds one `Sync` stream (`control.proto`) of what is wanted on its node, object by
   object, each kind on its own (instances, pools, volumes, volume types, images, the image
@@ -167,12 +168,28 @@ of the model from day one.
   classical ones, so that recorded traffic resists later decryption by a quantum computer;
   signatures and certificates stay classical (ECDSA P-256). One function decides the TLS backend
   (rustls on aws-lc-rs) and that list for every configuration (`crates/pki/src/tls.rs`).
+- The members of the store's Raft group are recorded in the store (`crates/members`): a counter of
+  Raft ids (`platform/raft/nextid`), and a record per member (`platform/raft/members/<id>`: its node,
+  its kind, `controller` or `non_voting`, its state, from `adding` to `removed`, its peer address, the
+  key recorded for its node, since when). Ids are never given twice, a node has at most one record
+  that is not removed, and a removed record is kept for good, unchanged; the store has single-key
+  compare-and-swap writes only, and the crate's documentation says how these hold under concurrent
+  writers. `torngatd init` records its node as member 1, a controller voter. An administrator makes
+  a node a non-voting member with the role `standby-controller` (`PATCH
+  /v1/platform/nodes/{node}`, `crates/apiserver/src/members.rs`): the API makes its record (`adding`,
+  a new id, the peer address given or, by default, the address its control connection comes from,
+  which the controller records in the node's status at `Register`), and marks it `removing` when the
+  role is taken away. Raft's membership does not follow the records yet (the reconciler comes
+  next). Node status shows the record (`status.member`).
 - Members of the store's Raft group (controllers and standbys) get member certificates from the
   cluster CA, for 30 days each: a peer certificate `<node>.peer.torngat` (server and client
   authentication, for the node's own key, held in its TPM), and `<node>.controller.torngat` and
   `api.torngat` (server authentication only, keys of their own). Node certificates stay client
   authentication only. Members speak TLS 1.3 to each other; the dialer checks the exact peer name
   and the key recorded for that node, the listener the peer profile (`crates/pki/src/member.rs`).
+  A node asks for them on its control connection (`IssueMemberCertificates`): only with a member
+  record that is not removed, for the key of the certificate it authenticated with, which must be
+  the record's; the peer certificate alone for now.
 - Members speak to each other on their peer port (`crates/peer`, `proto/peer.proto` in
   `crates/proto`): Raft travels in three services, each with its own bound on a message's size
   (`Replication`: appends; `Snapshot`: snapshots in chunks, with their length and SHA-256;
@@ -187,8 +204,10 @@ of the model from day one.
   session) is valid on the replica's clock, names a member that is not removed, carries its
   recorded key, and that member is in Raft's membership with the role the call needs (a standby
   never votes nor leads); an append is then checked entry by entry before Raft sees it. The member
-  records it reads come through a `Roster` (the records themselves come later). Not wired into
-  `torngatd` yet: nothing listens on the peer port.
+  records it reads come through a `Roster`: in a running member `StoredRoster`
+  (`crates/peer/src/stored.rs`), the records as this replica applied them, read again at each
+  change of them, so a change of kind or a removal counts there only once this replica has applied
+  it. Not wired into `torngatd` yet: nothing listens on the peer port.
 - Operator access to tenant data requires a time-limited, tenant-visible approval.
 
 ## Host OS and lifecycle

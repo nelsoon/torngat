@@ -161,6 +161,9 @@ pub fn collect(agent_version: &str) -> NodeStatus {
         held_certificate_expire_time: None,
         // Filled by the session (`host::collect`), which can wait for the programs it runs.
         host: None,
+        // Server-set.
+        control_address: None,
+        member: None,
     }
 }
 

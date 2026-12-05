@@ -1,0 +1,469 @@
+//! Member records of the store's Raft group: who the members are, by Raft id.
+//!
+//! Two kinds of values, each a small JSON value that carries a format version (a value of another
+//! version or shape is refused, never read as something else):
+//!
+//! - `platform/raft/nextid`: the next Raft id ([`NextId`]). `torngatd init` takes id 1 and leaves
+//!   2. Only ever raised.
+//! - `platform/raft/members/<id>`: the member that has Raft id `<id>` ([`Record`]): its node, its
+//!   kind, its state, its peer address, the SHA-256 of the public key recorded for it, and since
+//!   when it is in that state.
+//!
+//! The rules every write here keeps, with single-key compare-and-swap writes only (the store has
+//! no transaction):
+//!
+//! 1. **An id is never used twice.** A record is created only with "absent" as its precondition,
+//!    and no record is ever deleted (nothing in this crate deletes): a key once written stays.
+//! 2. **The counter goes past an id only once that id's record exists.** A creator writes the
+//!    record at the counter's value first, then raises the counter from the revision it read; a
+//!    creator that finds a record at the counter's value raises the counter past it (the creator
+//!    that wrote it may have stopped in between) and tries again.
+//! 3. **One record that is not removed per node.** A creator reads the counter and every record in
+//!    one linearizable view, and creates only if no record of that node is there but removed ones.
+//!    Two creators for one node cannot both succeed: the one with the larger id read the counter
+//!    above the other's id, so (rule 2) after the other's record existed, and its view (taken with
+//!    that counter value) holds that record.
+//! 4. **A removed record never changes again** ([`MemberState::Removed`] is a tombstone): a state
+//!    change of a removed record is refused, and one is made only by compare-and-swap on the
+//!    revision read.
+//!
+//! These hold under concurrent writers and through a leader change: each write is one Raft entry
+//! applied in log order, and a write whose answer is lost (`Unavailable`, a leader change) is read
+//! back at the next attempt (its record is then the node's own, which [`create`]'s caller takes as
+//! done).
+//!
+//! The roles of a node (`standby-controller`) say what the node should be; the records say what
+//! the store's Raft group is made of. The API makes a record when an administrator gives the role,
+//! and marks it [`MemberState::Removing`] when the role is taken away; Raft's own membership
+//! follows them later (the reconciler), and only the reconciler moves a record on from there.
+
+#![forbid(unsafe_code)]
+
+use std::net::SocketAddr;
+
+use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
+use torngat_api::Name;
+use torngat_api::node::{MemberKind, MemberState, MemberStatus};
+use torngat_store::{Key, KeyError, NodeId, Precondition, Prefix, Store, StoreError, Versioned};
+
+/// The format version of both values.
+pub const VERSION: u32 = 1;
+
+/// The Raft id of the cluster's first member, the controller `torngatd init` makes.
+pub const FIRST_ID: NodeId = 1;
+
+/// Attempts of a write that other writers keep from happening (compare-and-swap conflicts).
+const ATTEMPTS: usize = 16;
+
+/// The counter: `platform/raft/nextid`.
+pub fn next_id_key() -> Result<Key, KeyError> {
+    Key::new("platform", ["raft", "nextid"])
+}
+
+/// The record of member `id`: `platform/raft/members/<id>`.
+pub fn record_key(id: NodeId) -> Result<Key, KeyError> {
+    Key::new("platform", ["raft", "members", &id.to_string()])
+}
+
+/// Every record, removed ones included.
+pub fn records_prefix() -> Result<Prefix, KeyError> {
+    Prefix::new("platform", ["raft", "members"])
+}
+
+/// The counter and every record: what one view of the members reads.
+pub fn raft_prefix() -> Result<Prefix, KeyError> {
+    Prefix::new("platform", ["raft"])
+}
+
+/// The Raft id in a record's key, if `key` is one.
+pub fn id_of(key: &Key) -> Option<NodeId> {
+    let rest = key.as_str().strip_prefix("platform/raft/members/")?;
+    // Decimal, as `record_key` writes it: no sign, no leading zero, no other text.
+    if rest.is_empty() || (rest.len() > 1 && rest.starts_with('0')) {
+        return None;
+    }
+    rest.bytes()
+        .all(|b| b.is_ascii_digit())
+        .then(|| rest.parse().ok())
+        .flatten()
+}
+
+/// A member of the store's Raft group, as its record holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Record {
+    pub node: Name,
+    pub kind: MemberKind,
+    pub state: MemberState,
+    /// Its peer listener. `None` only for a member made without one (`torngatd init` without an
+    /// address): such a member takes no part in the peer transport until it has one.
+    pub address: Option<SocketAddr>,
+    /// SHA-256 (lowercase hex) of the public key recorded for the node when the record was made
+    /// (its identity's `spki_sha256`): a member certificate is only ever for that key.
+    pub spki_sha256: String,
+    /// When it entered `state`.
+    pub since: OffsetDateTime,
+}
+
+impl Record {
+    /// Not [`MemberState::Removed`].
+    pub fn is_current(&self) -> bool {
+        self.state != MemberState::Removed
+    }
+
+    /// What node status shows of it.
+    pub fn status(&self, id: NodeId) -> MemberStatus {
+        MemberStatus {
+            id,
+            kind: self.kind,
+            state: self.state,
+            address: self.address,
+            since: self.since,
+        }
+    }
+}
+
+/// The stored form of a [`Record`].
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecordValue {
+    version: u32,
+    node: Name,
+    kind: MemberKind,
+    state: MemberState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    address: Option<SocketAddr>,
+    spki_sha256: String,
+    #[serde(with = "time::serde::rfc3339")]
+    since: OffsetDateTime,
+}
+
+/// The stored form of the counter.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NextIdValue {
+    version: u32,
+    next: NodeId,
+}
+
+/// A value that is not one this version reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("a member record or the Raft id counter is not in a form this version reads")]
+pub struct FormatError;
+
+/// Whether `s` is a SHA-256 in lowercase hex.
+fn sha256_hex(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+pub fn encode(r: &Record) -> Result<Vec<u8>, FormatError> {
+    if !sha256_hex(&r.spki_sha256) {
+        return Err(FormatError);
+    }
+    serde_json::to_vec(&RecordValue {
+        version: VERSION,
+        node: r.node.clone(),
+        kind: r.kind,
+        state: r.state,
+        address: r.address,
+        spki_sha256: r.spki_sha256.clone(),
+        since: r.since,
+    })
+    .map_err(|_| FormatError)
+}
+
+pub fn decode(value: &[u8]) -> Result<Record, FormatError> {
+    let v: RecordValue = serde_json::from_slice(value).map_err(|_| FormatError)?;
+    if v.version != VERSION || !sha256_hex(&v.spki_sha256) {
+        return Err(FormatError);
+    }
+    Ok(Record {
+        node: v.node,
+        kind: v.kind,
+        state: v.state,
+        address: v.address,
+        spki_sha256: v.spki_sha256,
+        since: v.since,
+    })
+}
+
+pub fn encode_next_id(next: NodeId) -> Result<Vec<u8>, FormatError> {
+    serde_json::to_vec(&NextIdValue {
+        version: VERSION,
+        next,
+    })
+    .map_err(|_| FormatError)
+}
+
+pub fn decode_next_id(value: &[u8]) -> Result<NodeId, FormatError> {
+    let v: NextIdValue = serde_json::from_slice(value).map_err(|_| FormatError)?;
+    // Id 0 is never a member's (openraft's ids start at 1 here, `FIRST_ID`).
+    (v.version == VERSION && v.next > FIRST_ID)
+        .then_some(v.next)
+        .ok_or(FormatError)
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum MemberError {
+    /// The node already has a record that is not removed.
+    #[error("node {node} is already member {id}")]
+    AlreadyMember { node: Name, id: NodeId },
+    /// No counter: the store was made by a version that kept no member records.
+    #[error(
+        "the store has no Raft id counter (made by a version without member records): no member can be added"
+    )]
+    NoCounter,
+    #[error("member {0} has no record")]
+    NoRecord(NodeId),
+    /// A removed record never changes again.
+    #[error("member {0} is removed")]
+    Removed(NodeId),
+    /// The record is not in the state the change was made from.
+    #[error("member {id} is {state:?}")]
+    State { id: NodeId, state: MemberState },
+    /// A value this version does not read: nothing is decided from it.
+    #[error("member record {key} cannot be read: {error}")]
+    Format { key: String, error: FormatError },
+    /// More than one record of a node is not removed: rule 3 was broken by something else than
+    /// this crate. Nothing is decided for that node.
+    #[error("node {0} has more than one member record that is not removed")]
+    Duplicate(Name),
+    /// Other writers kept changing the records.
+    #[error("the member records kept changing: try again")]
+    Contended,
+    #[error(transparent)]
+    Key(#[from] KeyError),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+}
+
+/// The counter and every record, from one view of the store.
+#[derive(Debug, Clone, Default)]
+pub struct Members {
+    /// The counter's value and its revision (or why it does not decode); `None` if there is none.
+    next: Option<Result<(NodeId, u64), FormatError>>,
+    /// Each record's id, revision and content (or why it does not decode), in id order.
+    records: Vec<(NodeId, u64, Result<Record, FormatError>)>,
+}
+
+impl Members {
+    /// The members in `rows` (what a read of [`raft_prefix`] gives). Rows of other keys are left
+    /// out.
+    pub fn from_rows(rows: impl IntoIterator<Item = (Key, Versioned)>) -> Self {
+        let mut m = Members::default();
+        let Ok(counter) = next_id_key() else {
+            return m;
+        };
+        for (k, v) in rows {
+            if k == counter {
+                m.next = Some(decode_next_id(&v.value).map(|n| (n, v.revision)));
+            } else if let Some(id) = id_of(&k) {
+                m.records.push((id, v.revision, decode(&v.value)));
+            }
+        }
+        m.records.sort_by_key(|(id, _, _)| *id);
+        m
+    }
+
+    /// Every record that decodes, removed ones included, with its id.
+    pub fn records(&self) -> impl Iterator<Item = (NodeId, &Record)> {
+        self.records
+            .iter()
+            .filter_map(|(id, _, r)| r.as_ref().ok().map(|r| (*id, r)))
+    }
+
+    /// The ids of the records that do not decode.
+    pub fn unreadable(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.records
+            .iter()
+            .filter(|(_, _, r)| r.is_err())
+            .map(|(id, _, _)| *id)
+    }
+
+    /// The record of `node` that is not removed, with its id and revision; `None` if it has none.
+    /// An error when that cannot be told: a record does not decode (it could be that node's), or
+    /// the node has more than one.
+    pub fn current(&self, node: &Name) -> Result<Option<(NodeId, u64, &Record)>, MemberError> {
+        let mut found = None;
+        for (id, rev, r) in &self.records {
+            match r {
+                Err(e) => return Err(format_error(record_key(*id)?.as_str())(*e)),
+                Ok(r) if &r.node == node && r.is_current() => {
+                    if found.is_some() {
+                        return Err(MemberError::Duplicate(node.clone()));
+                    }
+                    found = Some((*id, *rev, r));
+                }
+                Ok(_) => {}
+            }
+        }
+        Ok(found)
+    }
+
+    /// The counter (the next id) and its revision: an error without one, or when it does not
+    /// decode (no member can be made then).
+    pub fn counter(&self) -> Result<(NodeId, u64), MemberError> {
+        self.next
+            .ok_or(MemberError::NoCounter)?
+            .map_err(format_error(next_id_key()?.as_str()))
+    }
+
+    /// The highest id that has a record.
+    fn highest(&self) -> Option<NodeId> {
+        self.records.last().map(|(id, _, _)| *id)
+    }
+}
+
+/// A [`MemberError::Format`] about `key` (or what is being written).
+fn format_error(key: &str) -> impl FnOnce(FormatError) -> MemberError + '_ {
+    move |error| MemberError::Format {
+        key: key.to_owned(),
+        error,
+    }
+}
+
+/// The counter and every record, by a linearizable read (one view).
+pub async fn read(store: &Store) -> Result<Members, MemberError> {
+    let (rows, _) = store.read_prefixes(&[raft_prefix()?]).await?;
+    Ok(Members::from_rows(rows))
+}
+
+/// What a new member is made with.
+#[derive(Debug, Clone)]
+pub struct NewMember {
+    pub node: Name,
+    pub kind: MemberKind,
+    pub address: Option<SocketAddr>,
+    /// The node's recorded key (its identity's `spki_sha256`).
+    pub spki_sha256: String,
+}
+
+/// Writes the first member's record (id [`FIRST_ID`], a controller voter) and the counter after
+/// it, for a store that has neither (`torngatd init`, `restore` of a store made before records
+/// existed). The record first: the counter never goes past an id without its record (rule 2).
+pub async fn init_first(
+    store: &Store,
+    first: NewMember,
+    now: OffsetDateTime,
+) -> Result<(), MemberError> {
+    let record = Record {
+        node: first.node,
+        kind: MemberKind::Controller,
+        state: MemberState::Voter,
+        address: first.address,
+        spki_sha256: first.spki_sha256,
+        since: now,
+    };
+    let value = encode(&record).map_err(format_error("new record"))?;
+    store
+        .put(record_key(FIRST_ID)?, value, Precondition::Absent)
+        .await?;
+    let next = encode_next_id(FIRST_ID + 1).map_err(format_error("counter"))?;
+    store
+        .put(next_id_key()?, next, Precondition::Absent)
+        .await?;
+    Ok(())
+}
+
+/// Makes `new` a member in state [`MemberState::Adding`] with a new Raft id, unless its node
+/// already has a record that is not removed ([`MemberError::AlreadyMember`], whatever its kind:
+/// the caller decides whether that one will do). The id.
+pub async fn create(
+    store: &Store,
+    new: &NewMember,
+    now: OffsetDateTime,
+) -> Result<NodeId, MemberError> {
+    let record = Record {
+        node: new.node.clone(),
+        kind: new.kind,
+        state: MemberState::Adding,
+        address: new.address,
+        spki_sha256: new.spki_sha256.clone(),
+        since: now,
+    };
+    let value = encode(&record).map_err(format_error("new record"))?;
+    for _ in 0..ATTEMPTS {
+        let members = read(store).await?;
+        if let Some((id, _, _)) = members.current(&new.node)? {
+            return Err(MemberError::AlreadyMember {
+                node: new.node.clone(),
+                id,
+            });
+        }
+        let (next, rev) = members.counter()?;
+        // A record at or past the counter: its creator stopped before raising the counter (or is
+        // about to). Raise it past that record, then read again.
+        if let Some(high) = members.highest().filter(|h| *h >= next) {
+            raise(store, rev, high + 1).await?;
+            continue;
+        }
+        match store
+            .put(record_key(next)?, value.clone(), Precondition::Absent)
+            .await
+        {
+            Ok(_) => {
+                // Another writer may have raised it already: either way it is past `next` now
+                // or will be at the next creator's repair.
+                raise(store, rev, next + 1).await?;
+                return Ok(next);
+            }
+            // Another creator took this id first.
+            Err(StoreError::PreconditionFailed { .. }) => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(MemberError::Contended)
+}
+
+/// Raises the counter from the revision read to `to`; a counter changed since is left as it is
+/// (whoever changed it raised it).
+async fn raise(store: &Store, rev: u64, to: NodeId) -> Result<(), MemberError> {
+    let value = encode_next_id(to).map_err(format_error("counter"))?;
+    match store
+        .put(next_id_key()?, value, Precondition::Revision(rev))
+        .await
+    {
+        Ok(_) | Err(StoreError::PreconditionFailed { .. }) => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Moves member `id` from one of `from` to `to`, with a compare-and-swap on the record read. A
+/// removed record is never changed ([`MemberError::Removed`]); a record in no state of `from` is
+/// left as it is ([`MemberError::State`]). Returns the record as written.
+pub async fn set_state(
+    store: &Store,
+    id: NodeId,
+    from: &[MemberState],
+    to: MemberState,
+    now: OffsetDateTime,
+) -> Result<Record, MemberError> {
+    let key = record_key(id)?;
+    for _ in 0..ATTEMPTS {
+        let v = store.get(&key).await?.ok_or(MemberError::NoRecord(id))?;
+        let mut r = decode(&v.value).map_err(format_error(key.as_str()))?;
+        if !r.is_current() {
+            return Err(MemberError::Removed(id));
+        }
+        if !from.contains(&r.state) {
+            return Err(MemberError::State { id, state: r.state });
+        }
+        r.state = to;
+        r.since = now;
+        let value = encode(&r).map_err(format_error(key.as_str()))?;
+        match store
+            .put(key.clone(), value, Precondition::Revision(v.revision))
+            .await
+        {
+            Ok(_) => return Ok(r),
+            Err(StoreError::PreconditionFailed { .. }) => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(MemberError::Contended)
+}
+
+#[cfg(test)]
+mod tests;
