@@ -11,6 +11,8 @@
 //!   its controller certificate `<node>.controller.torngat` and its API certificate `api.torngat`
 //!   (server authentication, keys of their own); and the TLS 1.3 between members, whose dialer pins
 //!   the member's name and recorded key.
+//! - [`tls`]: the one place that decides the TLS backend (aws-lc-rs) and the key exchanges (the
+//!   hybrid X25519 + ML-KEM-768 first, then the classical ones) of every TLS configuration.
 //! - [`token`]: single-use join tokens. The cluster stores a SHA-256 of the secret, never the
 //!   secret. The token text also pins the CA, so a joining node can authenticate the controller
 //!   before it sends the secret. Renewal tokens ([`RenewalToken`]) give a node that is already
@@ -24,6 +26,7 @@
 
 pub mod ca;
 pub mod member;
+pub mod tls;
 pub mod token;
 
 use serde::{Deserialize, Serialize};

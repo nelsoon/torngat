@@ -74,13 +74,11 @@ impl Api {
                 .add(CertificateDer::from(c))
                 .map_err(|e| format!("{}: {e}", ca_file.display()))?;
         }
-        let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .map_err(|e| e.to_string())?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+        let mut config = rustls::ClientConfig::builder_with_provider(torngat_pki::tls::provider())
+            .with_safe_default_protocol_versions()
+            .map_err(|e| e.to_string())?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
         let token = zeroize::Zeroizing::new(read(token_file)?);
         let token = std::str::from_utf8(&token).map_err(|_| "the token file is not text")?;

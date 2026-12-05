@@ -20,9 +20,16 @@ static() {
   ! grep -qE 'Requesting program interpreter|\(NEEDED\)' <<<"$headers"
 }
 cd "$repo"
+# AWS-LC (aws-lc-sys, the crypto of rustls) built from its source in Cargo.lock, never a system
+# install its build script would otherwise look for (OPENSSL_DIR, pkg-config): =0 turns that
+# search off and makes an AWS_LC_SYS_SYSTEM_DIR an error. The per-target forms take precedence
+# over this one, so they are cleared.
+export AWS_LC_SYS_USE_SYSTEM=0
+unset AWS_LC_SYS_USE_SYSTEM_x86_64_unknown_linux_gnu AWS_LC_SYS_USE_SYSTEM_x86_64_unknown_linux_musl
 cargo build --release --locked -p torngatd
-# The C and assembly in the CLI's dependencies (ring, for rustls) with Debian's musl-gcc (package
-# musl-tools), named here rather than left to cc-rs's search of PATH.
+# The C and assembly in the CLI's dependencies (AWS-LC through aws-lc-sys, for rustls; ring, for
+# rcgen) with Debian's musl-gcc (package musl-tools), named here rather than left to cc-rs's search
+# of PATH.
 CC_x86_64_unknown_linux_musl=musl-gcc cargo build --release --locked -p torngat-cli --target "$musl"
 cli=target/$musl/release/torngat
 static "$cli" || die "$cli is not a static executable"

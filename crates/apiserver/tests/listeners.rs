@@ -39,17 +39,15 @@ async fn server(listener: Listener) -> Server {
     let state = testing::state(&store, dir.path());
     let ca = Ca::generate().unwrap();
     let api = ca.issue_server(ServerRole::Api).unwrap();
-    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(
-        certs(api.chain_pem.as_bytes()),
-        PrivateKeyDer::from_pem_slice(api.key_pem.unwrap().as_bytes()).unwrap(),
-    )
-    .unwrap();
+    let config = rustls::ServerConfig::builder_with_provider(torngat_pki::tls::provider())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            certs(api.chain_pem.as_bytes()),
+            PrivateKeyDer::from_pem_slice(api.key_pem.unwrap().as_bytes()).unwrap(),
+        )
+        .unwrap();
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
@@ -74,13 +72,11 @@ impl Server {
         roots
             .add(CertificateDer::from(self.ca.cert_der().to_vec()))
             .unwrap();
-        let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+        let config = rustls::ClientConfig::builder_with_provider(torngat_pki::tls::provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
         let tcp = TcpStream::connect(self.addr).await.unwrap();
         tokio_rustls::TlsConnector::from(Arc::new(config))
             .connect(ServerName::try_from(torngat_pki::API_NAME).unwrap(), tcp)

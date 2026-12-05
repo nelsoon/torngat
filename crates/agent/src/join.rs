@@ -17,7 +17,7 @@ use std::time::Duration;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
-use tonic::transport::{Certificate, Channel, ClientTlsConfig};
+use tonic::transport::Channel;
 use torngat_api::Name;
 use torngat_pki::{CONTROLLER_NAME, CaHash, JoinToken, RenewalToken};
 use torngat_proto::API_VERSION;
@@ -143,7 +143,7 @@ impl ServerCertVerifier for PinnedCa {
 
 /// Finds the cluster CA behind `addr` (`host:port` of the join endpoint), checked against `pin`.
 pub async fn discover_ca(addr: &str, pin: CaHash) -> Result<CertificateDer<'static>, JoinError> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = torngat_pki::tls::provider();
     let verifier = Arc::new(PinnedCa {
         pin,
         provider: provider.clone(),
@@ -188,21 +188,49 @@ async fn join_channel(addr: &str, pin: CaHash) -> Result<(JoinClient<Channel>, S
     Ok((channel_trusting(addr, ca_pem.as_bytes()).await?, ca_pem))
 }
 
-/// A channel to the join endpoint at `addr`, trusting only the CA certificate(s) in `ca_pem`.
+/// A channel to the join endpoint at `addr`, trusting only the CA certificate(s) in `ca_pem`. TLS
+/// is done here, with the workspace's provider (`torngat_pki::tls`), as tonic's own TLS did it
+/// (ALPN `h2` required, certificates that do not parse left out), so tonic sees plain HTTP/2.
 async fn channel_trusting(addr: &str, ca_pem: &[u8]) -> Result<JoinClient<Channel>, JoinError> {
-    let tls = ClientTlsConfig::new()
-        .ca_certificate(Certificate::from_pem(ca_pem))
-        .domain_name(CONTROLLER_NAME);
-    let channel = Channel::from_shared(format!("https://{addr}"))
-        .map_err(|e| JoinError::Connect(e.to_string()))?
-        .tls_config(tls)
-        .map_err(|e| JoinError::Connect(e.to_string()))?
+    let tls = trusting(ca_pem)?;
+    let addr = addr.to_owned();
+    let connector = tower::service_fn(move |_: tonic::codegen::http::Uri| {
+        let (tls, addr) = (tls.clone(), addr.clone());
+        async move {
+            let tcp = crate::dial(&addr).await?;
+            let name = ServerName::try_from(CONTROLLER_NAME).map_err(std::io::Error::other)?;
+            let stream = tls.connect(name, tcp).await?;
+            if stream.get_ref().1.alpn_protocol() != Some(b"h2") {
+                return Err(std::io::Error::other("HTTP/2 was not negotiated"));
+            }
+            Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(stream))
+        }
+    });
+    let channel = tonic::transport::Endpoint::from_static("http://join.invalid")
         .connect_timeout(TIMEOUT)
         .timeout(TIMEOUT)
-        .connect()
+        .connect_with_connector(connector)
         .await
         .map_err(|e| JoinError::Connect(e.to_string()))?;
     Ok(JoinClient::new(channel))
+}
+
+/// TLS to the join endpoint, trusting only the CA certificate(s) in `ca_pem`, for
+/// [`CONTROLLER_NAME`], with ALPN `h2`.
+fn trusting(ca_pem: &[u8]) -> Result<tokio_rustls::TlsConnector, JoinError> {
+    use rustls::pki_types::pem::PemObject;
+    let certs = CertificateDer::pem_slice_iter(ca_pem)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| JoinError::Connect(format!("CA certificate: {e}")))?;
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add_parsable_certificates(certs);
+    let mut config = rustls::ClientConfig::builder_with_provider(torngat_pki::tls::provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| JoinError::Connect(e.to_string()))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"h2".to_vec()];
+    Ok(tokio_rustls::TlsConnector::from(Arc::new(config)))
 }
 
 fn refused(s: tonic::Status) -> JoinError {
