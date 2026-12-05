@@ -48,7 +48,7 @@ While the cluster requires TPMs, the controller refuses to let such a node join:
 
 The join token is not used up. `--allow-unsealed-root` does not change this. Only these two cases are refused.
 The check relies on what the node says about itself: a machine that does not run the platform image, a node of the
-previous release, or a node someone modified states nothing, and is not refused. It catches a mistake, not a
+previous release, or a node someone modified reports no unsealed root, and is not refused. It catches a mistake, not a
 machine prepared to lie. Nodes that joined before keep working.
 
 ## Recovery key
