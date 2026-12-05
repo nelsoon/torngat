@@ -107,18 +107,22 @@ Per seed it starts 3 voters (even seeds) or 5 voters (odd seeds) with the log an
 on disk, snapshotting every 20 entries, and runs 2-4 concurrent clients against whichever node
 they believe leads. Clients do compare-and-swap counter increments (read, then put value+1 on
 the revision read) and blind puts, creates and deletes. A third of their reads are made on any
-node behind the leader's read index, as a member that is not the leader will serve them: the
+voter behind the leader's read index, as a member that is not the leader will serve them: the
 index is asked of the believed leader over the simulated network (with its cuts, losses and
-delays), then the node waits until it has applied it and reads. After about a quarter of their
-operations they also take a view of a random node's local state (`Store::local_view`). "Any
-node" is any node started so far: voters, learners, nodes removed from the membership and spares
-not added. The store's own bounds are 1 s for a read and 1.5 s for a write, within the
-clients' 2 s, so that clients meet the store's `Unavailable`. A nemesis meanwhile isolates nodes (often
-the leader), partitions the cluster, heals, stops and restarts nodes from their directories,
-stalls a replica's state machine for 0.2-2.5 s (as a frozen disk: entries commit, nothing is
-applied, writes answer `Unavailable` and commit later), and
-changes message loss (0-5% of requests and responses) and delay (0-50 ms). It aims at the
-members of the moment, learners included.
+delays), then the voter waits until it has applied it and reads. After about a quarter of their
+operations they also take a view of a random voter's local state (`Store::local_view`). On top of
+these, from draws of their own (so that voters get as many as before membership changes), each
+operation is followed a third of the time by a read behind a read index, and a quarter of the
+time by a view, on a node that is not a voter: a learner, a node removed from the membership, or
+a spare not added. The store's own bounds are 1 s for a read and 1.5 s for a write, within the
+clients' 2 s, so that clients meet the store's `Unavailable`. A nemesis meanwhile isolates nodes
+(often the leader), partitions the cluster, heals, stops and restarts nodes from their
+directories, stalls a replica's state machine for 0.2-2.5 s (as a frozen disk: entries commit,
+nothing is applied, writes answer `Unavailable` and commit later), and changes message loss
+(0-5% of requests and responses) and delay (0-50 ms). Its draws aim at the voters of the moment
+exactly as they did at a fixed membership (for a given seed, the same number of isolates,
+partitions, restarts and stalls of voters). Faults on nodes that are not voters (isolate,
+restart, stall) come from draws of their own, on top.
 
 A second nemesis changes the membership at the same time, as the controllers' reconciler will:
 every change goes to the leader through `change_membership_if`, conditioned on the membership it
@@ -157,15 +161,15 @@ checks:
    none above it is there), and a replica's applied index never goes back. Every source of
    revisions (watchers, acknowledged writes, reads, views, the final state) agrees on what each
    revision wrote, and no change known from any of them at or below a view's applied index is
-   missing from that view (a put may be missing only if a delete of unknown revision could have
-   followed it). A view may be behind by any amount: the store does not bound a view's staleness
+   missing from that view (a put may be missing only if a delete of unknown outcome, invoked
+   before the view was taken, could have followed it). A view may be behind by any amount: the store does not bound a view's staleness
    (its callers will).
-7. Membership: every member ends with the same membership; an acknowledged change made exactly
-   the membership it asked for; the final membership is the last acknowledged one, or one that a
-   later change of unknown outcome could have left (its target, or the joint membership on the
-   way); a node id that left the membership never comes back; and a node removed by an
-   acknowledged change serves nothing begun after its removal committed (no write, no read, no
-   read index).
+7. Membership: every member ends with the same committed membership, read once every member has
+   applied the final write; an acknowledged change made exactly the membership it asked for; the
+   final membership is the last acknowledged one, or one that a later change of unknown outcome
+   could have left (its target, or the joint membership on the way); a node id that left the
+   membership never comes back; and a node removed by an acknowledged change serves nothing begun
+   after its removal committed (no write, no read, no read index).
 
 Every write is classified as acknowledged, definitely failed (precondition failed, or refused by
 a non-leader before anything was appended) or unknown (timeout, the store's `Unavailable`, Raft
@@ -181,7 +185,7 @@ entries per append) on top of the simulation's own timing. The seed variables ap
 ### Running
 
 ```sh
-cargo test -p torngat-store --test sim -- --nocapture   # seeds 0..8, about 12 s on 8+ cores
+cargo test -p torngat-store --test sim -- --nocapture   # seeds 0..8, both tests, about 13 s on 12 cores
 TORNGAT_SIM_SEEDS=64 cargo test -p torngat-store --test sim -- --nocapture
 TORNGAT_SIM_SEED=17 cargo test -p torngat-store --test sim -- --nocapture
 TORNGAT_SIM_SEED=17 TORNGAT_SIM_DETERMINISM=1 cargo test -p torngat-store --test sim -- --nocapture
@@ -192,7 +196,8 @@ Seeds run in parallel, one per CPU; `TORNGAT_SIM_THREADS=1` runs them one after 
 (about 50 s per test for the default seeds in a debug build).
 
 Each seed prints a summary: operations acknowledged, failed and unknown, reads behind a read index
-(and how many on learners), restarts, watch resets (snapshot installs, lag or restarts), the last
+and local views by the role of the node (voter, learner, outside the membership), the nemesis's
+faults by kind and by the role of their target, watch resets (snapshot installs, lag or restarts), the last
 term (elections), the snapshot index per member, membership changes acknowledged, failed and
 unknown, the final voters and learners, the nodes outside the final membership and the messages
 the network refused because their sender or receiver was removed. A failure panics with

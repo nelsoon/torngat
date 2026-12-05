@@ -61,8 +61,10 @@ struct Inner {
     /// Nodes removed from the cluster: every message from or to one is refused, as the peer
     /// service refuses a member whose record says `removed`. Never undone (ids are not reused).
     removed: BTreeSet<NodeId>,
-    /// Messages refused because one end was removed.
-    refused: u64,
+    /// Messages refused because one end was removed, by sender.
+    refused: BTreeMap<NodeId, u64>,
+    /// Vote and pre-vote requests delivered, by sender.
+    votes: BTreeMap<NodeId, u64>,
 }
 
 /// Shared routing table. Clone it into every node's network factory.
@@ -128,7 +130,30 @@ impl TestNet {
 
     /// How many messages were refused so far because their sender or receiver was removed.
     pub fn refused(&self) -> u64 {
-        self.lock().refused
+        self.lock().refused.values().sum()
+    }
+
+    /// How many messages that `from` sent were refused so far because it, or their receiver,
+    /// was removed.
+    pub fn refused_from(&self, from: NodeId) -> u64 {
+        self.lock().refused.get(&from).copied().unwrap_or(0)
+    }
+
+    /// How many vote and pre-vote requests from `from` were delivered so far: what can move
+    /// another node's term.
+    pub fn votes_delivered(&self, from: NodeId) -> u64 {
+        self.lock().votes.get(&from).copied().unwrap_or(0)
+    }
+
+    /// Sends a vote or pre-vote request: [`Self::request`], counted once delivered.
+    async fn vote_request(
+        &self,
+        from: NodeId,
+        to: NodeId,
+    ) -> Result<Raft, Unreachable<TypeConfig>> {
+        let raft = self.request(from, to).await?;
+        *self.lock().votes.entry(from).or_default() += 1;
+        Ok(raft)
     }
 
     /// Makes every message, request and response alike, fail as unreachable with probability
@@ -178,7 +203,7 @@ impl TestNet {
             }
         }
         if g.removed.contains(&from) || g.removed.contains(&to) {
-            g.refused += 1;
+            *g.refused.entry(from).or_default() += 1;
             return Err(Unreachable::new(&std::io::Error::other("removed")));
         }
         if g.cut.contains(&(from, to)) {
@@ -277,7 +302,7 @@ impl RaftNetworkV2<TypeConfig> for Conn {
         rpc: VoteRequest<TypeConfig>,
         _o: RPCOption,
     ) -> Result<VoteResponse<TypeConfig>, RpcError> {
-        let raft = self.net.request(self.from, self.to).await?;
+        let raft = self.net.vote_request(self.from, self.to).await?;
         let res = raft.vote(rpc).await.map_err(unreachable)?;
         self.net.respond(self.from, self.to).await?;
         Ok(res)
@@ -288,7 +313,7 @@ impl RaftNetworkV2<TypeConfig> for Conn {
         rpc: VoteRequest<TypeConfig>,
         _o: RPCOption,
     ) -> Result<VoteResponse<TypeConfig>, RpcError> {
-        let raft = self.net.request(self.from, self.to).await?;
+        let raft = self.net.vote_request(self.from, self.to).await?;
         let res = raft.pre_vote(rpc).await.map_err(unreachable)?;
         self.net.respond(self.from, self.to).await?;
         Ok(res)

@@ -158,8 +158,8 @@ struct Read {
     node: NodeId,
     /// For a read behind a read index, the node that gave the index.
     leader: Option<NodeId>,
-    /// Whether the node that read was a learner (in its own view) when the read began.
-    learner: bool,
+    /// What the node that read was when the read began.
+    role: Role,
     invoke: u64,
     done: u64,
     /// Revision and value the linearizable read returned (`None`: key absent).
@@ -170,6 +170,9 @@ struct Read {
 #[derive(Debug, Clone)]
 struct Local {
     replica: NodeId,
+    /// What the replica was when the view was taken, and the logical clock then.
+    role: Role,
+    at: u64,
     applied: Option<u64>,
     /// Key, revision and value of every row.
     rows: Vec<(String, u64, Vec<u8>)>,
@@ -180,12 +183,19 @@ struct History {
     writes: Vec<Write>,
     /// Linearizable reads: on the leader, and on any replica behind a read index.
     reads: Vec<Read>,
-    /// How many of `reads` were made behind a read index.
-    member_reads: usize,
     /// In the order taken, which on each replica is the order of its applied state.
     locals: Vec<Local>,
     /// Membership changes, in the order made (one at a time).
     changes: Vec<Change>,
+}
+
+/// What a node is in the latest committed membership.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Role {
+    Voter,
+    Learner,
+    /// Removed, or a spare not added (yet).
+    Outside,
 }
 
 /// A Raft membership: its voter sets (two during a joint change) and every node (voters and
@@ -284,6 +294,8 @@ struct Sim {
     /// Logical clock ordering invocations and completions across clients.
     clock: AtomicU64,
     schedule: Mutex<Vec<String>>,
+    /// How many faults of each kind the nemesis made, by the role of their target.
+    faults: Mutex<BTreeMap<String, usize>>,
     /// The Raft settings of every replica.
     config: fn() -> Config,
 }
@@ -320,6 +332,35 @@ impl Sim {
             .max_by(|a, b| a.log_id().cmp(b.log_id()))
             .map(|m| Members::of(m.membership()))
             .unwrap_or_default()
+    }
+
+    /// The voters of [`Self::membership`] (both sets of a joint membership).
+    fn voters_now(&self) -> Vec<NodeId> {
+        self.membership().all_voters().into_iter().collect()
+    }
+
+    /// Started nodes that are not voters now: learners, removed nodes, spares not added.
+    fn non_voters_now(&self) -> Vec<NodeId> {
+        let voters = self.membership().all_voters();
+        self.started()
+            .into_iter()
+            .filter(|id| !voters.contains(id))
+            .collect()
+    }
+
+    fn role(&self, id: NodeId) -> Role {
+        let m = self.membership();
+        if m.all_voters().contains(&id) {
+            Role::Voter
+        } else if m.nodes.contains(&id) {
+            Role::Learner
+        } else {
+            Role::Outside
+        }
+    }
+
+    fn count_fault(&self, what: &str) {
+        *lock(&self.faults).entry(what.to_owned()).or_default() += 1;
     }
 
     /// The live members of [`Self::membership`]: a removed node may still name a leader it
@@ -368,6 +409,8 @@ impl Sim {
             .collect();
         Some(Local {
             replica: id,
+            role: self.role(id),
+            at: self.tick(),
             applied,
             rows,
         })
@@ -416,6 +459,44 @@ impl Sim {
     fn note(&self, line: String) {
         lock(&self.schedule).push(line);
     }
+
+    /// A read on `member`, as a member that is not the leader serves one: the read index is
+    /// asked of `leader` over the simulated network (cuts, losses and delays apply), then the
+    /// member waits until it has applied it and reads. Recorded and checked as a leader's read
+    /// is, if it succeeds.
+    async fn read_behind_index(
+        &self,
+        member: &Store,
+        leader: &Store,
+        name: &str,
+    ) -> Result<Option<(u64, Vec<u8>)>, StoreError> {
+        let role = self.role(member.id());
+        let invoke = self.tick();
+        let deadline = tokio::time::Instant::now() + CLIENT_TIMEOUT;
+        let read = async {
+            let index = self
+                .net
+                .call(member.id(), leader.id(), leader.read_index())
+                .await
+                .map_err(|_| StoreError::Unavailable)??;
+            member.linearized(index, deadline).await?.get(&key(name))
+        };
+        let v = tokio::time::timeout_at(deadline, read)
+            .await
+            .map_err(|_| StoreError::Unavailable)??;
+        let seen = v.map(|v| (v.revision, v.value));
+        let done = self.tick();
+        lock(&self.hist).reads.push(Read {
+            key: name.to_owned(),
+            node: member.id(),
+            leader: Some(leader.id()),
+            role,
+            invoke,
+            done,
+            seen: seen.clone(),
+        });
+        Ok(seen)
+    }
 }
 
 /// The effective membership of `s` (possibly not committed yet) and its log id.
@@ -451,6 +532,9 @@ struct Client {
     rng: SplitMix64,
     /// What to do next. Never consumed by outcome-dependent code, so a seed fixes it.
     plan: SplitMix64,
+    /// Reads and views on nodes that are not voters: extra operations, from a stream of their
+    /// own, so that `plan` and `rng` aim at voters as they did before membership changes.
+    extra: SplitMix64,
     sim: Arc<Sim>,
     hint: NodeId,
     /// Operation intents, hashed to measure reproducibility.
@@ -465,16 +549,16 @@ impl Client {
             id,
             rng,
             plan: SplitMix64::new(seed ^ 0x5EED),
+            extra: SplitMix64::new(seed ^ 0xE87A),
             sim,
             hint,
             intents: Vec::new(),
         }
     }
 
-    /// Any node started so far: members, learners included, and nodes no longer (or not yet)
-    /// members, which must answer nothing a member would.
+    /// Any voter of the moment.
     fn random_node(&mut self) -> NodeId {
-        let ids = self.sim.started();
+        let ids = self.sim.voters_now();
         ids[self.rng.below(ids.len() as u64) as usize]
     }
 
@@ -560,7 +644,7 @@ impl Client {
                     key: name.to_owned(),
                     node: store.id(),
                     leader: None,
-                    learner: false,
+                    role: Role::Voter,
                     invoke,
                     done: self.sim.tick(),
                     seen: seen.clone(),
@@ -586,42 +670,48 @@ impl Client {
         let member_id = self.random_node();
         let member = self.sim.store(member_id)?;
         let leader = self.target()?;
-        let net = self.sim.net.clone();
-        let learner = !membership_of(&member).1.all_voters().contains(&member_id);
-        let invoke = self.sim.tick();
-        let deadline = tokio::time::Instant::now() + CLIENT_TIMEOUT;
-        let read = async {
-            let index = net
-                .call(member_id, leader.id(), leader.read_index())
-                .await
-                .map_err(|_| StoreError::Unavailable)??;
-            member.linearized(index, deadline).await?.get(&key(name))
-        };
-        match tokio::time::timeout_at(deadline, read).await {
-            Ok(Ok(v)) => {
-                let seen = v.map(|v| (v.revision, v.value));
-                let done = self.sim.tick();
-                let mut hist = lock(&self.sim.hist);
-                hist.reads.push(Read {
-                    key: name.to_owned(),
-                    node: member_id,
-                    leader: Some(leader.id()),
-                    learner,
-                    invoke,
-                    done,
-                    seen: seen.clone(),
-                });
-                hist.member_reads += 1;
-                Some(seen)
-            }
-            Ok(Err(StoreError::NotLeader { leader })) => {
+        match self.sim.read_behind_index(&member, &leader, name).await {
+            Ok(seen) => Some(seen),
+            Err(StoreError::NotLeader { leader }) => {
                 self.reroute(leader);
                 None
             }
-            _ => {
+            Err(_) => {
                 self.reroute(None);
                 None
             }
+        }
+    }
+
+    /// The extra operations of one step, on a node that is not a voter (if there is one): a
+    /// third of the time a read behind the believed leader's read index, a quarter of the time
+    /// a view. They change neither `plan` nor `rng`, nor where the client goes next.
+    async fn extra(&mut self) {
+        let (read, view, k, x, y) = (
+            self.extra.below(3) == 0,
+            self.extra.below(4) == 0,
+            self.extra.below((COUNTERS + BLIND_KEYS) as u64) as usize,
+            self.extra.next_u64(),
+            self.extra.next_u64(),
+        );
+        let others = self.sim.non_voters_now();
+        if others.is_empty() {
+            return;
+        }
+        let pick = |x: u64| others[(x % others.len() as u64) as usize];
+        if read
+            && let (Some(member), Some(leader)) =
+                (self.sim.store(pick(x)), self.sim.store(self.hint))
+        {
+            let name = if k < COUNTERS {
+                counter_name(k)
+            } else {
+                blind_name(k - COUNTERS)
+            };
+            let _ = self.sim.read_behind_index(&member, &leader, &name).await;
+        }
+        if view && let Some(local) = self.sim.view(pick(y)) {
+            lock(&self.sim.hist).locals.push(local);
         }
     }
 
@@ -690,6 +780,7 @@ impl Client {
             if self.rng.below(4) == 0 {
                 self.local_view();
             }
+            self.extra().await;
             tokio::time::sleep(Duration::from_millis(think)).await;
         }
         self.intents
@@ -700,6 +791,10 @@ impl Client {
 
 async fn nemesis(sim: Arc<Sim>, mut rng: SplitMix64) {
     let mut cut_steps = 0;
+    // Faults on nodes that are not voters: extra draws from a stream of their own, so that the
+    // draws above aim at the voters exactly as they did before membership changes.
+    let mut extra = SplitMix64::new(rng.clone().next_u64() ^ 0x1EA4);
+    let mut restarts = Vec::new();
     for step in 0..NEMESIS_STEPS {
         let pause = 200 + rng.below(300);
         tokio::time::sleep(Duration::from_millis(pause)).await;
@@ -710,10 +805,10 @@ async fn nemesis(sim: Arc<Sim>, mut rng: SplitMix64) {
             rng.next_u64(),
             rng.next_u64(),
         );
-        // Aimed at the members of the moment (voters and learners), as they change.
-        let members: Vec<NodeId> = sim.membership().nodes.into_iter().collect();
-        let n = members.len() as u64;
-        let pick = |x: u64| members[(x % n) as usize];
+        // Aimed at the voters of the moment, as they change.
+        let voters = sim.voters_now();
+        let n = voters.len() as u64;
+        let pick = |x: u64| voters[(x % n) as usize];
         // Cuts never last more than a few steps: a majority must be able to talk eventually.
         let roll = if cut_steps >= 4 { 35 } else { roll };
         let line = match roll {
@@ -724,10 +819,11 @@ async fn nemesis(sim: Arc<Sim>, mut rng: SplitMix64) {
                 };
                 sim.net.isolate(target);
                 cut_steps += 1;
+                sim.count_fault("voter isolate");
                 format!("{step} isolate {target}")
             }
             20..=34 => {
-                let mut order = members.clone();
+                let mut order = voters.clone();
                 let mut r = SplitMix64::new(a);
                 for i in (1..order.len()).rev() {
                     order.swap(i, r.below(i as u64 + 1) as usize);
@@ -736,6 +832,7 @@ async fn nemesis(sim: Arc<Sim>, mut rng: SplitMix64) {
                 let (left, right) = order.split_at(split);
                 sim.net.partition(&[left, right]);
                 cut_steps += 1;
+                sim.count_fault("voter partition");
                 format!("{step} partition {left:?} | {right:?}")
             }
             35..=49 => {
@@ -747,6 +844,7 @@ async fn nemesis(sim: Arc<Sim>, mut rng: SplitMix64) {
                 let target = pick(a);
                 let down = Duration::from_millis(100 + b % 900);
                 sim.crash_restart(target, down).await;
+                sim.count_fault("voter restart");
                 format!("{step} restart {target} down {}ms", down.as_millis())
             }
             65..=84 => {
@@ -767,11 +865,49 @@ async fn nemesis(sim: Arc<Sim>, mut rng: SplitMix64) {
                     s.stall_apply_until(tokio::time::Instant::now() + stall)
                         .unwrap();
                 }
+                sim.count_fault("voter stall");
                 format!("{step} stall {target} {}ms", stall.as_millis())
             }
             _ => format!("{step} nothing"),
         };
         sim.note(line);
+
+        let (roll, a, b) = (extra.below(100), extra.next_u64(), extra.next_u64());
+        let others = sim.non_voters_now();
+        if others.is_empty() {
+            continue;
+        }
+        let target = others[(a % others.len() as u64) as usize];
+        let what = match roll {
+            0..=14 => {
+                sim.net.isolate(target);
+                "isolate"
+            }
+            15..=34 => {
+                // In a task of its own, so that the voters' faults keep their pace.
+                let down = Duration::from_millis(100 + b % 900);
+                let sim = sim.clone();
+                restarts.push(tokio::spawn(async move {
+                    sim.crash_restart(target, down).await
+                }));
+                "restart"
+            }
+            35..=44 => {
+                let stall = Duration::from_millis(200 + b % 2300);
+                if let Some(s) = sim.store(target) {
+                    s.stall_apply_until(tokio::time::Instant::now() + stall)
+                        .unwrap();
+                }
+                "stall"
+            }
+            _ => continue,
+        };
+        let role = format!("{:?}", sim.role(target)).to_lowercase();
+        sim.count_fault(&format!("{role} {what}"));
+        sim.note(format!("{step} {role} {what} {target}"));
+    }
+    for r in restarts {
+        r.await.unwrap();
     }
 }
 
@@ -1116,6 +1252,7 @@ async fn run_seed(seed: u64, config: fn() -> Config) -> Report {
         hist: Mutex::default(),
         clock: AtomicU64::new(1),
         schedule: Mutex::default(),
+        faults: Mutex::default(),
         config,
     });
     for v in &voters {
@@ -1180,22 +1317,37 @@ async fn run_seed(seed: u64, config: fn() -> Config) -> Report {
     let mut dumps = BTreeMap::new();
     let mut term = 0;
     let mut snapshots = Vec::new();
-    let fin = sim.membership();
+    // Every member applies the final write first; only then are the final membership and each
+    // member's own (committed) membership read, together, so that an entry applied late on one
+    // member cannot make them differ. If the membership moved meanwhile, again.
+    let (fin, members) = loop {
+        let fin = sim.membership();
+        let mut members = Vec::new();
+        for id in &fin.nodes {
+            let s = sim
+                .store(*id)
+                .unwrap_or_else(|| panic!("sim seed {seed}: member {id} is still down"));
+            s.raft()
+                .wait(Some(CONVERGE_TIMEOUT))
+                .applied_index_at_least(Some(barrier_rev), "final write applied")
+                .await
+                .unwrap_or_else(|e| panic!("sim seed {seed}: node {id} did not converge: {e}"));
+            members.push(s);
+        }
+        if sim.membership() == fin {
+            break (fin, members);
+        }
+    };
     let mut seen = BTreeMap::new();
-    for id in &fin.nodes {
-        let s = sim
-            .store(*id)
-            .unwrap_or_else(|| panic!("sim seed {seed}: member {id} is still down"));
-        s.raft()
-            .wait(Some(CONVERGE_TIMEOUT))
-            .applied_index_at_least(Some(barrier_rev), "final write applied")
-            .await
-            .unwrap_or_else(|e| panic!("sim seed {seed}: node {} did not converge: {e}", s.id()));
-        dumps.insert(s.id(), s.local_dump().unwrap());
-        seen.insert(s.id(), membership_of(&s).1);
+    for s in &members {
         let m = s.raft().metrics().borrow_watched().clone();
+        seen.insert(
+            s.id(),
+            Members::of(m.committed_membership_config.membership()),
+        );
         term = term.max(m.current_term);
         snapshots.push(m.snapshot.map_or(0, |l| l.index));
+        dumps.insert(s.id(), s.local_dump().unwrap());
     }
     let outside: Vec<NodeId> = sim
         .started()
@@ -1237,22 +1389,26 @@ async fn run_seed(seed: u64, config: fn() -> Config) -> Report {
         .flatten()
         .filter(|i| **i == Item::Reset)
         .count();
-    let restarts = schedule.iter().filter(|l| l.contains(" restart ")).count();
-    let stalls = schedule.iter().filter(|l| l.contains(" stall ")).count();
     let changes = |f: fn(&Outcome) -> bool| hist.changes.iter().filter(|c| f(&c.outcome)).count();
+    let mut index_reads: BTreeMap<Role, usize> = BTreeMap::new();
+    for r in hist.reads.iter().filter(|r| r.leader.is_some()) {
+        *index_reads.entry(r.role).or_default() += 1;
+    }
+    let mut views: BTreeMap<Role, usize> = BTreeMap::new();
+    for l in &hist.locals {
+        *views.entry(l.role).or_default() += 1;
+    }
+    let faults = lock(&sim.faults).clone();
     eprintln!(
         "sim seed {seed}: {} voters, {:.1}s virtual, writes acked {acked} failed {failed} \
-         unknown {unknown}, reads {} ({} behind a read index, {} of them on learners), local \
-         views {}, restarts {restarts}, disk stalls {stalls}, watch streams/resets {resets}, last \
-         term {term}, snapshot index per member {snapshots:?}, last revision {barrier_rev}; \
-         membership changes acked {} failed {} unknown {}, final voters {:?} learners {:?}, \
-         outside {outside:?}, messages refused {refused}",
+         unknown {unknown}, reads {} (behind a read index {index_reads:?}), local views \
+         {views:?}, faults {faults:?}, watch streams/resets {resets}, last term {term}, snapshot \
+         index per member {snapshots:?}, last revision {barrier_rev}; membership changes acked \
+         {} failed {} unknown {}, final voters {:?} learners {:?}, outside {outside:?}, \
+         messages refused {refused}",
         voters.len(),
         virtual_start.elapsed().as_secs_f64(),
         hist.reads.len(),
-        hist.member_reads,
-        hist.reads.iter().filter(|r| r.learner).count(),
-        hist.locals.len(),
         changes(|o| matches!(o, Outcome::Acked(_))),
         changes(|o| *o == Outcome::Failed),
         changes(|o| *o == Outcome::Unknown),
@@ -1330,8 +1486,8 @@ impl Completed {
 ///    revision known from any source (watchers, acknowledged writes, reads, other views, the
 ///    final state), on which all sources must agree: no known change at or below the view's
 ///    applied index is missing from it (a put may be missing only if a delete of unknown
-///    revision could have followed it). A view may be behind by any amount: the store bounds
-///    its staleness only in its callers (not yet).
+///    outcome, invoked before the view was taken, could have followed it). A view may be
+///    behind by any amount: the store bounds its staleness only in its callers (not yet).
 ///
 /// Reads behind a read index on any replica, learners included, are in `hist.reads` and checked
 /// by 4, as the leader's are.
@@ -1659,10 +1815,11 @@ fn check(
     for (rev, (key, value)) in &facts {
         known.entry(key).or_default().insert(*rev, *value);
     }
-    let unknown_delete = |name: &str| {
+    // A delete of `name` of unknown outcome (and revision) invoked before `at`.
+    let unknown_delete = |name: &str, at: u64| {
         by_key.get(name).is_some_and(|ws| {
             ws.iter()
-                .any(|w| w.value.is_none() && w.outcome == Outcome::Unknown)
+                .any(|w| w.value.is_none() && w.outcome == Outcome::Unknown && w.invoke < at)
         })
     };
     for l in &hist.locals {
@@ -1678,7 +1835,7 @@ fn check(
                 (Some((rev, value)), Some((at, change))) => {
                     *rev >= *at && (*rev > *at || *change == Some(*value))
                 }
-                (None, Some((_, Some(_)))) => unknown_delete(name),
+                (None, Some((_, Some(_)))) => unknown_delete(name, l.at),
                 _ => true,
             };
             ensure!(
@@ -1707,7 +1864,7 @@ fn check(
 
 /// Verifies the membership changes, panicking with the seed on the first violation:
 ///
-/// 7. Membership: every member ends with the same membership; an acknowledged change made
+/// 7. Membership: every member ends with the same committed membership; an acknowledged change made
 ///    exactly the membership it asked for; the final membership is the last acknowledged one,
 ///    or one that a change of unknown outcome made after it could have left (its target, or the
 ///    joint configuration on the way); a node id that left the membership never comes back
