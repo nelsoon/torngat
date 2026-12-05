@@ -312,14 +312,42 @@ impl Authority {
     }
 
     /// Whether a connection from `ip` may start a TLS handshake: the address of a member that is
-    /// not removed (or of the bootstrap leader, while this replica knows no membership).
-    pub(crate) fn admits_source(&self, ip: std::net::IpAddr) -> bool {
-        if self.roster.members().is_some_and(|m| m.admits(ip)) {
+    /// not removed (or of the bootstrap leader, while this replica knows no membership). On a miss
+    /// once this replica knows voters, the records are read again first ([`Roster::refresh`]):
+    /// a member it has just learned of (its first data) is not refused for a copy not yet read.
+    pub(crate) async fn admits_source(&self, ip: std::net::IpAddr) -> bool {
+        let admits = |r: &Self| r.roster.members().is_some_and(|m| m.admits(ip));
+        if admits(self) {
             return true;
         }
-        self.standing(None)
-            .and_then(|(_, knows)| self.bootstrapping(knows))
+        let Some((_, knows)) = self.standing(None) else {
+            return false;
+        };
+        if knows {
+            self.roster.refresh().await;
+            return admits(self);
+        }
+        self.bootstrapping(knows)
             .is_some_and(|b| crate::members::same_ip(b.address.ip(), ip))
+    }
+
+    /// [`Authority::admit_as`], reading the records again once when the caller has no record and
+    /// this replica knows voters ([`Roster::refresh`]), then deciding again from them: the answer
+    /// still comes only from the stored records, and the bootstrap rule is unchanged.
+    pub(crate) async fn admit_refreshing(
+        &self,
+        certs: Option<&[CertificateDer<'_>]>,
+        call: Call,
+        who: &mut Who,
+    ) -> Result<Caller, Refusal> {
+        match self.admit_as(certs, call, who) {
+            Err(Refusal::NotMember) if self.standing(None).is_some_and(|(_, knows)| knows) => {
+                self.roster.refresh().await;
+                *who = Who::Unknown;
+                self.admit_as(certs, call, who)
+            }
+            r => r,
+        }
     }
 
     /// Who may make `call` with the client certificate chain `certs`: checks 1 to 5 of the
@@ -470,19 +498,17 @@ impl Gate {
     }
 
     /// The call's caller and places, or why it is refused and who asked (as far as known).
-    fn admit<B>(
+    async fn admit(
         &self,
-        req: &http::Request<B>,
+        call: Option<Call>,
+        certs: Option<Arc<Vec<CertificateDer<'static>>>>,
         who: &mut Who,
     ) -> Result<(Call, Caller, Places), Refusal> {
-        let call = Call::from_path(req.uri().path()).ok_or(Refusal::UnknownCall)?;
-        let certs = req
-            .extensions()
-            .get::<TlsConnectInfo<TcpConnectInfo>>()
-            .and_then(|i| i.peer_certs());
+        let call = call.ok_or(Refusal::UnknownCall)?;
         let caller = self
             .authority
-            .admit_as(certs.as_deref().map(Vec::as_slice), call, who)?;
+            .admit_refreshing(certs.as_deref().map(Vec::as_slice), call, who)
+            .await?;
         let permit = self.calls.take(caller.id)?;
         let append = match call {
             Call::Append => Some(self.appends.take(caller.id)?),
@@ -528,42 +554,42 @@ where
     }
 
     fn call(&mut self, req: http::Request<tonic::body::Body>) -> Self::Future {
-        let mut who = Who::Unknown;
-        match self.gate.admit(&req, &mut who) {
-            Ok((call, caller, places)) => {
-                self.gate
-                    .stats
-                    .admitted_calls
-                    .fetch_add(1, Ordering::Relaxed);
-                let limit = self.gate.request_timeout;
-                let mut req = match call {
-                    // A transfer has bounds of its own (the wait for each chunk, its whole time).
-                    Call::Snapshot => req,
-                    _ => req.map(|b| tonic::body::Body::new(crate::conn::Timed::new(b, limit))),
-                };
-                req.extensions_mut().insert(caller);
-                // The service that was made ready, leaving a fresh clone in its place.
-                let clone = self.inner.clone();
-                let mut inner = std::mem::replace(&mut self.inner, clone);
-                Box::pin(async move {
+        // The service that was made ready, leaving a fresh clone in its place.
+        let clone = self.inner.clone();
+        let mut inner = std::mem::replace(&mut self.inner, clone);
+        let gate = self.gate.clone();
+        let call = Call::from_path(req.uri().path());
+        let certs = req
+            .extensions()
+            .get::<TlsConnectInfo<TcpConnectInfo>>()
+            .and_then(|i| i.peer_certs());
+        Box::pin(async move {
+            let mut who = Who::Unknown;
+            match gate.admit(call, certs, &mut who).await {
+                Ok((call, caller, places)) => {
+                    gate.stats.admitted_calls.fetch_add(1, Ordering::Relaxed);
+                    let limit = gate.request_timeout;
+                    let mut req = match call {
+                        // A transfer has bounds of its own (the wait for each chunk, its whole
+                        // time).
+                        Call::Snapshot => req,
+                        _ => req.map(|b| tonic::body::Body::new(crate::conn::Timed::new(b, limit))),
+                    };
+                    req.extensions_mut().insert(caller);
                     let answer = inner.call(req).await;
                     drop(places);
                     answer
-                })
-            }
-            Err(refusal) => {
-                self.gate
-                    .stats
-                    .refused_calls
-                    .fetch_add(1, Ordering::Relaxed);
-                // Security events: at warn, once a minute per cause and caller (its Raft id, else
-                // the node its certificate names), with how many were held back since.
-                if let Some(held) = self.gate.log.due(refusal.cause(), who) {
-                    tracing::warn!(%refusal, held, "peer call refused");
                 }
-                let answer = refusal.status().into_http();
-                Box::pin(async move { Ok(answer) })
+                Err(refusal) => {
+                    gate.stats.refused_calls.fetch_add(1, Ordering::Relaxed);
+                    // Security events: at warn, once a minute per cause and caller (its Raft id,
+                    // else the node its certificate names), with how many were held back since.
+                    if let Some(held) = gate.log.due(refusal.cause(), who) {
+                        tracing::warn!(%refusal, held, "peer call refused");
+                    }
+                    Ok(refusal.status().into_http())
+                }
             }
-        }
+        })
     }
 }

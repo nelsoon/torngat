@@ -363,6 +363,11 @@ pub(crate) struct Ctx {
     pub key: torngat_agent::NodeKey,
     pub ca_der: Vec<u8>,
     pub issuer: Box<dyn Fn(NodeId) -> Issuer + Send + Sync>,
+    /// How many times its standby could not start (each is logged, then tried again).
+    pub failed_starts: Arc<std::sync::atomic::AtomicUsize>,
+    /// The last address of an instruction that differed from the section's and was not taken
+    /// (logged once per address).
+    pub ignored_address: std::sync::Mutex<Option<SocketAddr>>,
 }
 
 impl Ctx {
@@ -386,6 +391,8 @@ impl Ctx {
             issuer: Box::new(move |id| {
                 Issuer::Controller(Box::new(agent.clone()), dir.clone(), id)
             }),
+            failed_starts: Arc::default(),
+            ignored_address: std::sync::Mutex::new(None),
         })
     }
 }
@@ -427,7 +434,10 @@ impl Standby {
         let knows = torngat_peer::knows_voters(&wired.store).await;
         let bootstrap = match (knows, &m.bootstrap) {
             (Ok(true), Some(_)) => {
-                clear_bootstrap(data, m.id)?;
+                if let Err(e) = clear_bootstrap(data, m.id) {
+                    let _ = wired.store.shutdown().await;
+                    return Err(e);
+                }
                 None
             }
             (Ok(true), None) => None,
@@ -522,6 +532,8 @@ pub(crate) async fn run(
             match Standby::start(&ctx, m).await {
                 Ok(s) => standby = Some(s),
                 Err(e) => {
+                    ctx.failed_starts
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     tracing::error!(error = %e, member = m.id,
                         "this node's copy of the store cannot start: it runs as a plain node, and \
                          acts on its membership, until it can (tried again)");
@@ -647,14 +659,28 @@ pub(crate) async fn act(ctx: &Ctx, json: &[u8]) -> Res<Outcome> {
     let same_cluster = held.is_some_and(|m| m.cluster == i.cluster_uid);
     match (i.action, held.map(|m| m.id)) {
         (MemberAction::Join, Some(id)) if id == i.id && same_cluster => match held {
-            // Its address was corrected (while `adding`): the listener moves there.
-            Some(m) if m.address != i.address => {
+            // Its address was corrected (while `adding`): the listener moves there, but only
+            // while the member has no data yet (its section still names its first leader, which
+            // goes once its store knows a voter); later, a lagging controller could make it flap.
+            Some(m) if m.address != i.address && m.bootstrap.is_some() => {
                 let moved = MemberConfig {
                     address: i.address,
                     ..m.clone()
                 };
                 write_section(&ctx.data, &ctx.cfg, Some(moved))?;
                 Ok(Outcome::Moved)
+            }
+            Some(m) if m.address != i.address => {
+                let mut last = ctx
+                    .ignored_address
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if *last != i.address {
+                    *last = i.address;
+                    tracing::warn!(member = id, told = ?i.address, kept = ?m.address,
+                        "told of another peer address for this member, which has data: kept its own");
+                }
+                Ok(Outcome::Stay)
             }
             _ => Ok(Outcome::Stay),
         },
@@ -664,6 +690,10 @@ pub(crate) async fn act(ctx: &Ctx, json: &[u8]) -> Res<Outcome> {
             i.cluster_uid
         )
         .into()),
+        // An earlier membership of this cluster (ids only grow in a cluster): a lagging
+        // controller's, not taken.
+        (MemberAction::Join, Some(id)) if same_cluster && i.id < id => Ok(Outcome::Stay),
+        // Another membership: the one held is over (also of another cluster, after a restore).
         (MemberAction::Join, Some(_)) => end(ctx),
         (MemberAction::Join, None) => {
             join(ctx, &i).await?;
@@ -772,6 +802,8 @@ mod tests {
             key: torngat_agent::NodeKey::File(key.serialize_pem().into_bytes()),
             ca_der: ca.cert_der().to_vec(),
             issuer: Box::new(move |_| Issuer::Ca(ca2.clone(), name.clone())),
+            failed_starts: Arc::default(),
+            ignored_address: std::sync::Mutex::new(None),
         }
     }
 
@@ -848,14 +880,34 @@ mod tests {
         }
         assert!(act(&c, &other_cluster(MemberAction::Join)).await.is_err());
         assert!(crate::node_config(d).unwrap().member.is_some());
-        // Its own membership at a corrected address: the section takes it, nothing else changes.
+        // Its own membership at another address: kept while it has data (no first leader left in
+        // its section); taken while it has none, nothing else changing.
         let mut moved = instruction(2, 1, MemberAction::Join);
         moved.address = Some(at(7));
         let json = serde_json::to_vec(&moved).unwrap();
+        for _ in 0..2 {
+            assert_eq!(act(&c, &json).await.unwrap(), Outcome::Stay);
+            let m = crate::node_config(d).unwrap().member.unwrap();
+            assert_eq!(m.address, Some(at(2)));
+        }
+        member(d, 2, true);
+        let c = ctx(d, &ca);
         assert_eq!(act(&c, &json).await.unwrap(), Outcome::Moved);
         let m = crate::node_config(d).unwrap().member.unwrap();
         assert_eq!((m.id, m.address), (2, Some(at(7))));
         assert!(store_dir(d).exists());
+        // An earlier membership of its cluster (a lower id): stale, nothing done; of another
+        // cluster: the one held ends.
+        member(d, 5, false);
+        let c = ctx(d, &ca);
+        assert_eq!(
+            act(&c, &told(3, MemberAction::Join)).await.unwrap(),
+            Outcome::Stay
+        );
+        assert_eq!(crate::node_config(d).unwrap().member.unwrap().id, 5);
+        let elsewhere = serde_json::to_vec(&instruction(3, 9, MemberAction::Join)).unwrap();
+        assert_eq!(act(&c, &elsewhere).await.unwrap(), Outcome::Ended);
+        assert_eq!(crate::node_config(d).unwrap().member, None);
         for json in [told(2, MemberAction::Leave), told(5, MemberAction::Join)] {
             member(d, 2, false);
             let c = ctx(d, &ca);
@@ -887,14 +939,17 @@ mod tests {
         tokio::sync::watch::Sender<Option<Vec<u8>>>,
         tokio::sync::watch::Sender<bool>,
         tokio::task::JoinHandle<Res<Option<&'static str>>>,
+        Arc<std::sync::atomic::AtomicUsize>,
     );
 
-    /// Runs [`run`] for `data` as it is now.
+    /// Runs [`run`] for `data` as it is now; with the count of its standby's failed starts.
     fn running(data: &Path, ca: &Arc<Ca>) -> Running {
         let (tell, told) = tokio::sync::watch::channel(None);
         let (stop, stopped) = tokio::sync::watch::channel(false);
-        let task = tokio::spawn(run(ctx(data, ca), told, stopped));
-        (tell, stop, task)
+        let c = ctx(data, ca);
+        let failed = c.failed_starts.clone();
+        let task = tokio::spawn(run(c, told, stopped));
+        (tell, stop, task, failed)
     }
 
     async fn ended(
@@ -917,9 +972,18 @@ mod tests {
         let d = data.path();
         let ca = Arc::new(Ca::generate().unwrap());
         member(d, 2, false);
-        let (tell, _stop, task) = running(d, &ca);
-        // The copy is refused (no data, no leader), and the node runs on.
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        let (tell, _stop, task, failed) = running(d, &ca);
+        // The copy is refused (no data, no leader): the loop has reported it and waits to try
+        // again, still running.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        while failed.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            assert!(tokio::time::Instant::now() < deadline, "no failed start");
+            assert!(
+                !task.is_finished(),
+                "a standby that cannot start ends nothing"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         assert!(
             !task.is_finished(),
             "a standby that cannot start ends nothing"
@@ -930,7 +994,7 @@ mod tests {
         assert!(!store_dir(d).exists() && !d.join(MEMBER_DIR).exists());
 
         // As a plain node: a join under a new id.
-        let (tell, _stop, task) = running(d, &ca);
+        let (tell, _stop, task, _) = running(d, &ca);
         tell.send_replace(Some(told(5, MemberAction::Join)));
         assert!(ended(task).await.is_some());
         let m = crate::node_config(d).unwrap().member.unwrap();
@@ -940,7 +1004,7 @@ mod tests {
 
         // That member's copy starts: its store is opened (Raft's files made) and runs until
         // stopped.
-        let (_tell, stop, task) = running(d, &ca);
+        let (_tell, stop, task, failed) = running(d, &ca);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
         while !store_dir(d).join("sm").exists() {
             assert!(
@@ -950,6 +1014,11 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(!task.is_finished());
+        assert_eq!(
+            failed.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "it started"
+        );
         stop.send_replace(true);
         assert_eq!(ended(task).await, None);
     }
@@ -1011,6 +1080,46 @@ mod tests {
             let standby = Standby::start(&c, &m).await.unwrap();
             standby.stop().await.unwrap();
         }
+    }
+
+    /// A member with data whose section still names its first leader, and whose section cannot
+    /// be written (its state directory read-only): the start fails, and its store is shut down
+    /// on that path too (it opens again at once).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_start_that_fails_on_its_section_shuts_its_store_down() {
+        use std::os::unix::fs::PermissionsExt;
+        let data = tempfile::tempdir().unwrap();
+        let d = data.path();
+        let ca = Arc::new(Ca::generate().unwrap());
+        member(d, 2, true);
+        let s = torngat_store::Store::open(
+            store_dir(d),
+            2,
+            torngat_store::default_config(),
+            torngat_store::nonet::NoNetwork,
+        )
+        .await
+        .unwrap();
+        let node = torngat_store::Node::default;
+        s.initialize(std::collections::BTreeMap::from([(1, node()), (2, node())]))
+            .await
+            .unwrap();
+        s.shutdown().await.unwrap();
+        let c = ctx(d, &ca);
+        let m = c.cfg.member.clone().unwrap();
+        std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let started = Standby::start(&c, &m).await;
+        std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(started.is_err(), "the section cannot be written");
+        let again = torngat_store::Store::open(
+            store_dir(d),
+            2,
+            torngat_store::default_config(),
+            torngat_store::nonet::NoNetwork,
+        )
+        .await
+        .unwrap();
+        again.shutdown().await.unwrap();
     }
 
     /// The bootstrap leader is removed from the section once, and only from the membership it

@@ -228,7 +228,7 @@ fn incoming(
                 }
             };
             // Before anything is read or signed.
-            if !authority.admits_source(peer.ip()) {
+            if !authority.admits_source(peer.ip()).await {
                 Stats::count(&stats.refused_source);
                 tracing::debug!(%peer, "peer connection from no member's address: closed");
                 continue;

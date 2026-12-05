@@ -32,10 +32,28 @@ use torngat_store::{Store, StoreError};
 
 use crate::members::{Kind, Member, Roster};
 
-/// The member records as this replica applied them, kept up to date by a task.
-#[derive(Debug, Default)]
+/// The member records as this replica applied them, kept up to date by a task, and read again on
+/// a miss ([`Roster::refresh`]).
+#[derive(Default)]
 pub struct StoredRoster {
-    members: RwLock<Option<Arc<Vec<Member>>>>,
+    /// The copy, and the applied index of the view it was read from: a read never replaces a copy
+    /// read from a later view (the task's read and a refresh can finish in either order).
+    members: RwLock<Held>,
+    /// How the records are read, once the roster follows a store.
+    read: std::sync::OnceLock<Read>,
+    /// When a refresh last read the records; held while one reads, so that misses at once share
+    /// one read.
+    refreshed: tokio::sync::Mutex<Option<std::time::Instant>>,
+}
+
+/// A roster's copy of the records (`None`: refuse everything) and the applied index of the view
+/// it was read from.
+type Held = (Option<Arc<Vec<Member>>>, Option<u64>);
+
+impl std::fmt::Debug for StoredRoster {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoredRoster").finish_non_exhaustive()
+    }
 }
 
 impl Roster for StoredRoster {
@@ -43,12 +61,38 @@ impl Roster for StoredRoster {
         self.members
             .read()
             .unwrap_or_else(PoisonError::into_inner)
+            .0
             .clone()
+    }
+
+    /// Reads the records again now, unless a read finished less than [`MIN_REFRESH`] ago (the
+    /// one a concurrent miss made included): at most one read per [`MIN_REFRESH`], whoever asks.
+    /// A failed read leaves the copy as it is.
+    fn refresh(&self) -> futures::future::BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let Some(read) = self.read.get().cloned() else {
+                return;
+            };
+            let mut last = self.refreshed.lock().await;
+            if last.is_some_and(|t| t.elapsed() < MIN_REFRESH) {
+                return;
+            }
+            if let Ok(Ok((rows, index))) = tokio::task::spawn_blocking(move || read()).await {
+                self.set_view(members(rows), index);
+            }
+            *last = Some(std::time::Instant::now());
+        })
     }
 }
 
-/// How this replica's records are read: the rows under the records' prefix, or why not.
-pub(crate) type Read = Arc<dyn Fn() -> Result<torngat_store::Rows, String> + Send + Sync>;
+/// Least time between two reads of a refresh: what a caller with no record calling in a loop
+/// can make this replica read (ten views a second at most).
+pub const MIN_REFRESH: Duration = Duration::from_millis(100);
+
+/// How this replica's records are read: the rows under the records' prefix and the applied index
+/// of their view, or why not.
+pub(crate) type Read =
+    Arc<dyn Fn() -> Result<(torngat_store::Rows, Option<u64>), String> + Send + Sync>;
 
 /// The wait before a failed read is tried again with no change to wake it, doubling up to
 /// [`RETRY_MAX`].
@@ -79,7 +123,9 @@ impl StoredRoster {
     pub fn follow(self: &Arc<Self>, store: Store) {
         let watch = torngat_members::records_prefix().map(|p| store.watch(p));
         if let Ok(watch) = watch {
-            tokio::spawn(self.clone().keep(watch, Self::local_read(store)));
+            let read = Self::local_read(store);
+            let _ = self.read.set(read.clone());
+            tokio::spawn(self.clone().keep(watch, read));
         }
     }
 
@@ -89,7 +135,10 @@ impl StoredRoster {
             let prefix = torngat_members::records_prefix().map_err(|e| e.to_string())?;
             store
                 .local_view(&[prefix])
-                .map(torngat_store::LocalView::into_stale_rows)
+                .map(|v| {
+                    let index = v.applied_index();
+                    (v.into_stale_rows(), index)
+                })
                 .map_err(|e| e.to_string())
         })
     }
@@ -100,13 +149,26 @@ impl StoredRoster {
     pub(crate) fn start_reading(watch: Option<torngat_store::Watch>, read: Read) -> Arc<Self> {
         let roster = Arc::new(Self::default());
         if let Some(watch) = watch {
+            let _ = roster.read.set(read.clone());
             tokio::spawn(roster.clone().keep(watch, read));
         }
         roster
     }
 
+    /// Takes `members`, read from a view at `index`, unless the copy is from a later view.
+    fn set_view(&self, members: Vec<Member>, index: Option<u64>) {
+        let mut g = self.members.write().unwrap_or_else(PoisonError::into_inner);
+        if index >= g.1 {
+            *g = (Some(Arc::new(members)), index);
+        }
+    }
+
+    /// Replaces the copy (`None`: refuse everything), keeping the index of the last view read.
     pub(crate) fn set(&self, members: Option<Vec<Member>>) {
-        *self.members.write().unwrap_or_else(PoisonError::into_inner) = members.map(Arc::new);
+        self.members
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .0 = members.map(Arc::new);
     }
 
     /// Reads the records whenever they may have changed, until the store closes. The watch was
@@ -122,8 +184,8 @@ impl StoredRoster {
                 .map_err(|e| e.to_string())
                 .and_then(|rows| rows);
             let failed = match rows {
-                Ok(rows) => {
-                    self.set(Some(members(rows)));
+                Ok((rows, index)) => {
+                    self.set_view(members(rows), index);
                     retry = RETRY_FIRST;
                     false
                 }

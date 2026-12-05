@@ -153,8 +153,9 @@ If the recorded address is not one of the node's own, the node cannot listen the
 the peer address (it must be one of this node's own addresses): tried again in 10 s`, every 10 seconds, and the
 controller cannot send it the store (its membership stays `learner`). To correct it, take the role away, then give it
 back with the right address (`torngat node set-roles <node> <roles> --peer-address <ip>`): the node becomes a new
-member at that address. While the membership is still `adding` (seconds, once the node is connected), the address can
-also be corrected in place; the node then restarts `torngatd` once to listen there.
+member at that address. While the membership is still `adding` and the node has no copy of the data yet, the address
+can also be corrected in place; the node then restarts `torngatd` once to listen there. A node that already holds data
+keeps its address and logs that it was told of another one.
 
 ### See the members
 
@@ -166,7 +167,9 @@ when it became a member, and its peer listener's address.
 
 A standby that was off or cut off catches up by itself when it is back: the controller sends it what it missed, or a
 whole new copy. Its member certificate is renewed from the controller when it is due. If its role was taken away
-meanwhile, it is told to leave when it reconnects, and does.
+meanwhile, it is told to leave when it reconnects, and does. A node told of another membership than the one it holds
+(a new number given after its role was taken away and given back, or a membership of another cluster after a
+restore) ends the one it holds first, whatever the cluster; an older membership of the same cluster is ignored.
 
 A standby whose copy of the store is lost (its disk replaced, `/var/lib/torngat/store` deleted) does not start its
 copy again: it runs on as a plain node (its instances and the rest of its work go on) and says so in its log every 30

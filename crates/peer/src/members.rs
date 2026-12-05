@@ -44,6 +44,15 @@ pub trait Roster: Send + Sync + std::fmt::Debug + 'static {
     /// Every record, as of now; `None` when this replica cannot tell (its store has stopped),
     /// which refuses every call and every connection.
     fn members(&self) -> Option<Arc<Vec<Member>>>;
+
+    /// Reads the records again from this replica's own state, on a miss (a caller with no record
+    /// once this replica knows voters), so that records this replica has applied but its copy
+    /// does not show yet are seen. Bounded by the roster (`StoredRoster`: at most one read per
+    /// `MIN_REFRESH`, misses at once sharing it). By default nothing (records held in memory are
+    /// always current).
+    fn refresh(&self) -> futures::future::BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
 }
 
 /// Lookups in a set of records.

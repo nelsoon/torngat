@@ -384,3 +384,93 @@ async fn a_roster_whose_task_ended_refuses_everything() {
     assert!(task.await.unwrap_err().is_panic());
     assert!(roster.members().is_none());
 }
+/// A caller whose record this replica has applied, but which its roster's copy does not show yet
+/// (the task that keeps it has not read since), is taken: on a miss, once this replica knows
+/// voters, the gate reads the records again and decides again from them. The read is bounded: a
+/// caller with no record calling in a loop makes at most one read per `MIN_REFRESH`, and misses at
+/// once share one read. The bootstrap rule is not touched (this replica knows voters).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_miss_reads_the_records_again_once() {
+    use crate::Who;
+    use crate::stored::MIN_REFRESH;
+    let c = Cluster::new();
+    let now = OffsetDateTime::now_utc();
+    let (c1, n2, n9) = (
+        Cred::new(&c.ca, "c1", now),
+        Cred::new(&c.ca, "n2", now),
+        Cred::new(&c.ca, "n9", now),
+    );
+    let net = TestNet::default();
+    let dir = TempDir::new().unwrap();
+    let store = solo_store(&net, &dir, &c1).await;
+    // A roster read once, at its start, whose task is never woken again (its watch is on a
+    // prefix nothing writes): every later read is a refresh, counted.
+    let real = StoredRoster::local_read(store.clone());
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counted = reads.clone();
+    let read: crate::stored::Read = Arc::new(move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+        real()
+    });
+    let quiet = store.watch(torngat_store::Prefix::new("compute", ["nothing"]).unwrap());
+    let roster = StoredRoster::start_reading(Some(quiet), read);
+    shows(&roster, "the first member", |m| m.by_id(1).is_some()).await;
+    // Member 2 made, and a learner, after that read.
+    let id2 = torngat_members::create(&store, &new(&n2, MemberKind::NonVoting, 2), at(1))
+        .await
+        .unwrap();
+    store
+        .raft()
+        .add_learner(id2, Node::default(), false)
+        .await
+        .unwrap();
+    let gate = Authority::new(store.clone(), c.uid, roster.clone()).with_clock(c.skew.clock());
+    let n2_certs = certs(&c, &n2);
+    // The copy alone does not know it.
+    assert_eq!(
+        gate.admit(Some(&n2_certs), Call::ReadIndex),
+        Err(Refusal::NotMember)
+    );
+    tokio::time::sleep(MIN_REFRESH).await;
+    let before = reads.load(Ordering::SeqCst);
+    let mut who = Who::Unknown;
+    let caller = gate
+        .admit_refreshing(Some(&n2_certs), Call::ReadIndex, &mut who)
+        .await
+        .unwrap();
+    assert_eq!(caller.id, 2);
+    assert_eq!(reads.load(Ordering::SeqCst), before + 1, "one read");
+    // Now in the copy: no read.
+    gate.admit_refreshing(Some(&n2_certs), Call::ReadIndex, &mut who)
+        .await
+        .unwrap();
+    assert_eq!(reads.load(Ordering::SeqCst), before + 1);
+
+    // A certificate of no member, in a loop: at most one read per MIN_REFRESH.
+    let n9_certs = certs(&c, &n9);
+    let from = reads.load(Ordering::SeqCst);
+    let started = Instant::now();
+    for _ in 0..200 {
+        let r = gate
+            .admit_refreshing(Some(&n9_certs), Call::ReadIndex, &mut who)
+            .await;
+        assert_eq!(r, Err(Refusal::NotMember));
+    }
+    let bound = started.elapsed().as_millis() / MIN_REFRESH.as_millis() + 1;
+    let made = reads.load(Ordering::SeqCst) - from;
+    assert!(made as u128 <= bound, "{made} reads, at most {bound}");
+
+    // Misses at once share one read.
+    tokio::time::sleep(MIN_REFRESH).await;
+    let from = reads.load(Ordering::SeqCst);
+    let misses = (0..20).map(|_| async {
+        let mut who = Who::Unknown;
+        gate.admit_refreshing(Some(&n9_certs), Call::ReadIndex, &mut who)
+            .await
+    });
+    for r in futures::future::join_all(misses).await {
+        assert_eq!(r, Err(Refusal::NotMember));
+    }
+    assert_eq!(reads.load(Ordering::SeqCst), from + 1, "one read for all");
+    store.shutdown().await.unwrap();
+}
