@@ -54,12 +54,12 @@
 //!   node after its answer was made and before that answer's `Remove` of it is sent (within the
 //!   answer's 300 s). Each stop removes what the runtime keeps of the instance (console log, UEFI
 //!   variables): it starts again with a new console log and fresh UEFI variables.
-//! - **Kinds that cannot be read.** Outside a restore, a kind the index cannot read for a node is
+//! - **Kinds that cannot be read.** Outside a rebase, a kind the index cannot read for a node is
 //!   left out of its stream: the node goes on with the last objects of it it received (its
 //!   storage pass with its last storage objects, a volume it was told to delete included; its
-//!   networks as last sent, also after a reconnect). After a restore (a rebase), the node is not
-//!   compared at all while a kind it declared cannot be read (`INTERNAL`, compare later): it would
-//!   otherwise keep objects of the replaced history of that kind under the new one.
+//!   networks as last sent, also after a reconnect). In a rebase (after a restore, or the node holds
+//!   objects and has no history), the node is not compared at all while a kind it declared
+//!   cannot be read (`INTERNAL`, compare later): it would otherwise keep objects of the replaced history of that kind under the new one.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -704,7 +704,7 @@ impl NodeIndex {
                 "an instance of this node does not decode: compare later",
             ))),
             None if unreadable_rebase => Err(NotOpened::Refused(tonic::Status::internal(
-                "the store was restored and a kind of this node cannot be read: compare later",
+                "this node must be compared whole and a kind of it cannot be read: compare later",
             ))),
             None => Err(NotOpened::Unavailable),
         }
