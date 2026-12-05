@@ -542,6 +542,142 @@ async fn operations_complete_without_a_node_or_after_delete() {
     e.store.shutdown().await.unwrap();
 }
 
+/// An agent for `cfg` on `runtime`, with no storage.
+fn agent(cfg: AgentConfig, runtime: &FakeRuntime) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(torngat_agent::run(
+        cfg,
+        runtime.clone(),
+        torngat_agent::storage::NoDriver,
+        torngat_agent::storage::FakeCrypt::default(),
+    ))
+}
+
+/// The delete of a running instance through the API and the real agent. While its node does not
+/// answer, the instance stays `deleting`, runs on, and its operation waits, naming the node;
+/// another node's `stopped` at the delete's generation is refused and finishes nothing. Once the
+/// node is back (its agent restarted), it stops the instance and reports it stopped; the instance
+/// is then removed, its operation done, and the node forgets it; it is never started again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deleted_instance_goes_once_its_node_stopped_it() {
+    let e = env().await;
+    let runtime = FakeRuntime::default();
+    let cfg = agent_cfg(&e, "n1").await;
+    let first = agent(cfg.clone(), &runtime);
+    give_compute(&e, "n1").await;
+    let (s, _) = call(
+        &e.api,
+        "POST",
+        &format!("{BASE}?instance_id=vm-1"),
+        Some(json!({"spec": {"vcpus": 1, "memory_mib": 256}})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let one = format!("{BASE}/vm-1");
+    let vm = eventually(&e.api, &one, "running", |v| {
+        v["status"]["phase"] == "running"
+    })
+    .await;
+    let uid: uuid::Uuid = vm["metadata"]["uid"].as_str().unwrap().parse().unwrap();
+
+    first.abort();
+    let _ = first.await;
+    let (s, op) = call(&e.api, "DELETE", &one, None).await;
+    assert_eq!(s, StatusCode::OK, "{op}");
+    assert_eq!(op["done"], false);
+    assert_eq!(op["message"], "waiting for node n1 to stop the instance");
+    let op_uri = format!("/v1/operations/{}", op["id"].as_str().unwrap());
+
+    // A node that is not the instance's cannot finish it.
+    let n2 = agent_cfg(&e, "n2").await;
+    let err = control_client(&n2)
+        .await
+        .unwrap()
+        .report_instance(InstanceReport {
+            org: "acme".into(),
+            project: "web".into(),
+            name: "vm-1".into(),
+            uid: uid.to_string(),
+            phase: "stopped".into(),
+            observed_generation: 2,
+            runtime: String::new(),
+            message: String::new(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::PermissionDenied);
+    // Several passes: nothing moves while the node does not answer.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let (s, vm) = call(&e.api, "GET", &one, None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(vm["status"]["phase"], "deleting");
+    assert_eq!(vm["status"]["node"], "n1");
+    let (_, still) = call(&e.api, "GET", &op_uri, None).await;
+    assert_eq!(still, op);
+    assert_eq!(
+        runtime.running().await,
+        vec![uid],
+        "the node did not hear of it"
+    );
+
+    // Back: stopped, reported, removed.
+    let _second = agent(cfg, &runtime);
+    let done = eventually(&e.api, &op_uri, "the delete done", |v| v["done"] == true).await;
+    assert!(
+        done.get("error").is_none() && done.get("message").is_none(),
+        "{done}"
+    );
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while call(&e.api, "GET", &one, None).await.0 != StatusCode::NOT_FOUND {
+        assert!(Instant::now() < deadline, "vm-1 never removed");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(runtime.running().await.is_empty());
+    while runtime.keeps_state(uid) {
+        assert!(Instant::now() < deadline, "the node keeps vm-1's state");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(runtime.starts(uid), 1, "never started again");
+    e.store.shutdown().await.unwrap();
+}
+
+/// An instance placed on a node and deleted before the node ever got it: the node never starts
+/// it, reports it stopped at the delete's generation, and it is removed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_instance_deleted_before_its_node_got_it_is_never_started() {
+    let e = env().await;
+    let scope = torngat_api::Scope::Project {
+        org: torngat_api::Name::new("acme").unwrap(),
+        project: torngat_api::Name::new("web").unwrap(),
+    };
+    let uid = uuid::Uuid::now_v7();
+    let key = torngat_controller::keys::instance(&scope, &torngat_api::Name::new("vm-1").unwrap())
+        .unwrap();
+    // As the API leaves it: placed on n1, then marked.
+    let vm = json!({
+        "metadata": {"name": "vm-1", "scope": scope, "uid": uid, "generation": 2,
+                     "delete_time": "2026-12-04T00:00:00Z"},
+        "spec": {"vcpus": 1, "memory_mib": 256},
+        "status": {"phase": "scheduled", "node": "n1"},
+    });
+    e.store
+        .put(
+            key.clone(),
+            serde_json::to_vec(&vm).unwrap(),
+            torngat_store::Precondition::None,
+        )
+        .await
+        .unwrap();
+    let runtime = FakeRuntime::default();
+    let _agent = agent(agent_cfg(&e, "n1").await, &runtime);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while e.store.get(&key).await.unwrap().is_some() {
+        assert!(Instant::now() < deadline, "never removed");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(runtime.starts(uid), 0, "never started");
+    e.store.shutdown().await.unwrap();
+}
+
 type Ws =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
