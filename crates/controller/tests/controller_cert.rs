@@ -16,7 +16,7 @@ use torngat_proto::v1::HeartbeatRequest;
 
 /// The leaf the server at `addr` presents, with the node credentials `client` if it needs some.
 async fn served_leaf(addr: &str, ca_pem: &[u8], client: Option<(&[u8], &[u8])>) -> Vec<u8> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = torngat_pki::tls::provider();
     let mut roots = rustls::RootCertStore::empty();
     for c in CertificateDer::pem_slice_iter(ca_pem) {
         roots.add(c.unwrap()).unwrap();
@@ -96,7 +96,7 @@ async fn refused_on_the_control_port(
     client: Option<(&[u8], &[u8])>,
 ) -> bool {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = torngat_pki::tls::provider();
     let mut roots = rustls::RootCertStore::empty();
     for c in CertificateDer::pem_slice_iter(ca_pem) {
         roots.add(c.unwrap()).unwrap();

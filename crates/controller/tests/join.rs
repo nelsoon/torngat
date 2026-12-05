@@ -12,7 +12,6 @@ use torngat_controller::keys;
 use torngat_pki::{CaHash, JoinToken};
 use torngat_proto::API_VERSION;
 use torngat_proto::v1::JoinRequest;
-use torngat_proto::v1::join_client::JoinClient;
 use torngat_store::Precondition;
 
 fn fresh_key() -> String {
@@ -123,17 +122,12 @@ async fn bad_tokens_are_refused_without_burning_good_ones() {
             csr_der: csr,
         };
         async move {
-            let tls = tonic::transport::ClientTlsConfig::new()
-                .ca_certificate(tonic::transport::Certificate::from_pem(ca_pem))
-                .domain_name(torngat_pki::CONTROLLER_NAME);
-            let ch = tonic::transport::Channel::from_shared(format!("https://{addr}"))
-                .unwrap()
-                .tls_config(tls)
-                .unwrap()
-                .connect()
+            common::join_client(&addr, ca_pem.as_bytes(), std::net::Ipv4Addr::LOCALHOST)
                 .await
-                .unwrap();
-            JoinClient::new(ch).join(req).await.unwrap_err().code()
+                .join(req)
+                .await
+                .unwrap_err()
+                .code()
         }
     };
     assert_eq!(raw(b"junk".to_vec()).await, tonic::Code::InvalidArgument);

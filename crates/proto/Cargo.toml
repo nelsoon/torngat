@@ -11,7 +11,7 @@ publish = false
 [dependencies]
 prost = "0.14"
 sha2 = "0.11"
-tonic = { version = "0.14", default-features = false, features = ["codegen", "transport", "tls-ring"] }
+tonic = { version = "0.14", default-features = false, features = ["codegen", "transport", "tls-aws-lc"] }
 tonic-prost = "0.14"
 
 [build-dependencies]

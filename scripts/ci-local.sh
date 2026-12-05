@@ -3,6 +3,9 @@
 # Needs the tpm2-tss development files (pkg-config tss2-esys) and swtpm for the TPM tests.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# As CI and the release build: AWS-LC from its source, never a system install (scripts/release/build-binaries.sh).
+export AWS_LC_SYS_USE_SYSTEM=0
+unset AWS_LC_SYS_USE_SYSTEM_x86_64_unknown_linux_gnu
 if ! pkg-config --exists tss2-esys; then
   echo "ci-local: pkg-config cannot find tss2-esys (install libtss2-dev or set PKG_CONFIG_PATH)" >&2
   exit 1

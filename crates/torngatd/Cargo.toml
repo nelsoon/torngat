@@ -34,7 +34,7 @@ torngat-uploads = { path = "../uploads" }
 zeroize = { version = "1.9", features = ["serde"] }
 
 [dev-dependencies]
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 tempfile = "3.4"
 tokio = { version = "1.35", features = ["test-util"] }
 
