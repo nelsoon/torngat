@@ -281,7 +281,7 @@ pub(crate) fn bootstrap(l: &MemberLeader) -> torngat_peer::Bootstrap {
     }
 }
 
-/// Serves `listener` on `address` until `stop`, binding again after a failure.
+/// Serves `listener` on `address` until `stop`, binding again after a failure (every 10 s, logged).
 pub(crate) async fn listen(
     listener: impl Fn() -> torngat_peer::listen::PeerListener,
     address: impl Fn() -> Option<SocketAddr>,
@@ -291,27 +291,29 @@ pub(crate) async fn listen(
         let _ = s.wait_for(|v| *v).await;
     };
     loop {
-        if *stop.borrow() {
-            return;
-        }
         // The address its record gives (the first controller's once it is set).
-        let Some(addr) = address() else {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            continue;
-        };
-        match tokio::net::TcpListener::bind(addr).await {
-            Ok(tcp) => {
-                tracing::info!(%addr, "peer listener up");
-                match listener().serve(tcp, stopped(stop.clone())).await {
-                    Ok(()) => return,
-                    Err(e) => tracing::error!(%addr, error = %e, "peer listener stopped"),
+        let wait = match address() {
+            None => Duration::from_secs(1),
+            Some(addr) => {
+                match tokio::net::TcpListener::bind(addr).await {
+                    Ok(tcp) => {
+                        tracing::info!(%addr, "peer listener up");
+                        match listener().serve(tcp, stopped(stop.clone())).await {
+                            Ok(()) => return,
+                            Err(e) => tracing::error!(%addr, error = %e, "peer listener stopped"),
+                        }
+                    }
+                    Err(e) => tracing::error!(%addr, error = %e,
+                        "cannot listen on the peer address (it must be one of this node's own \
+                         addresses): tried again in 10 s"),
                 }
+                Duration::from_secs(10)
             }
-            Err(e) => {
-                tracing::error!(%addr, error = %e, "cannot listen on the peer address: tried again")
-            }
+        };
+        tokio::select! {
+            () = tokio::time::sleep(wait) => {}
+            () = stopped(stop.clone()) => return,
         }
-        tokio::time::sleep(Duration::from_secs(10)).await;
     }
 }
 
@@ -353,6 +355,41 @@ fn clear_bootstrap(data: &Path, id: NodeId) -> Res<()> {
     crate::replace_private(&data.join("node.json"), &serde_json::to_vec_pretty(&cfg)?)
 }
 
+/// What a node acts on its membership with: its state directory, `node.json` as `run` read it,
+/// its key, the cluster CA's certificate, and where member `id`'s peer certificates come from.
+pub(crate) struct Ctx {
+    pub data: PathBuf,
+    pub cfg: NodeConfig,
+    pub key: torngat_agent::NodeKey,
+    pub ca_der: Vec<u8>,
+    pub issuer: Box<dyn Fn(NodeId) -> Issuer + Send + Sync>,
+}
+
+impl Ctx {
+    /// A node's, whose peer certificates come from the controller its agent connects to.
+    pub(crate) fn of_node(
+        data: &Path,
+        cfg: &NodeConfig,
+        agent: &torngat_agent::AgentConfig,
+    ) -> Res<Self> {
+        let ca = chain_der(std::str::from_utf8(&agent.ca_pem)?)?;
+        let ca_der = ca
+            .first()
+            .ok_or("identity/ca.pem holds no certificate")?
+            .to_vec();
+        let (agent, dir) = (agent.clone(), data.to_path_buf());
+        Ok(Self {
+            data: data.to_path_buf(),
+            cfg: cfg.clone(),
+            key: agent.key.clone(),
+            ca_der,
+            issuer: Box::new(move |id| {
+                Issuer::Controller(Box::new(agent.clone()), dir.clone(), id)
+            }),
+        })
+    }
+}
+
 /// A non-voting member's store on the peer transport and its listener.
 pub(crate) struct Standby {
     pub wired: Arc<torngat_peer::Wired>,
@@ -362,42 +399,40 @@ pub(crate) struct Standby {
 
 impl Standby {
     /// Opens member `m`'s store (its cluster uid checked first) with its peer certificate (kept,
-    /// or asked of the controller), and serves its listener at its address. Its first data comes
-    /// only from the leader its section names, until its store knows a voter; then the section's
-    /// leader is removed for good. A store that knows no voter while the section names no leader
-    /// is refused: this member lost its store, and is made again through the role.
-    pub(crate) async fn start(
-        data: &Path,
-        m: &MemberConfig,
-        agent: &torngat_agent::AgentConfig,
-    ) -> Res<Self> {
+    /// or a new one), and serves its listener at its address. Its first data comes only from the
+    /// leader its section names, until its store knows a voter; then the section's leader is
+    /// removed for good. A store that knows no voter while the section names no leader is refused:
+    /// this member lost its store, and is made again through the role.
+    pub(crate) async fn start(ctx: &Ctx, m: &MemberConfig) -> Res<Self> {
+        let data = &ctx.data;
         let uid = check_cluster(data, m)?;
         let address = m
             .address
             .ok_or("node.json: a member section without a peer address")?;
-        let issuer = Issuer::Controller(Box::new(agent.clone()), data.to_path_buf(), m.id);
-        let (cert, until) = peer_cert(&issuer, &agent.key).await?;
-        let ca = chain_der(std::str::from_utf8(&agent.ca_pem)?)?;
-        let ca = ca.first().ok_or("identity/ca.pem holds no certificate")?;
+        let issuer = (ctx.issuer)(m.id);
+        let (cert, until) = peer_cert(&issuer, &ctx.key).await?;
         let wired = Arc::new(
             torngat_peer::Wired::open(
                 &store_dir(data),
                 m.id,
                 uid,
-                ca,
+                &ctx.ca_der,
                 cert.clone(),
                 torngat_store::default_config(),
             )
             .await?,
         );
-        let bootstrap = match (torngat_peer::knows_voters(&wired.store), &m.bootstrap) {
-            (true, Some(_)) => {
+        // From the state Raft loaded from the store, not its first metrics (which show no
+        // membership until its core has reported).
+        let knows = torngat_peer::knows_voters(&wired.store).await;
+        let bootstrap = match (knows, &m.bootstrap) {
+            (Ok(true), Some(_)) => {
                 clear_bootstrap(data, m.id)?;
                 None
             }
-            (true, None) => None,
-            (false, Some(l)) => Some(bootstrap(l)),
-            (false, None) => {
+            (Ok(true), None) => None,
+            (Ok(false), Some(l)) => Some(bootstrap(l)),
+            (Ok(false), None) => {
                 wired.store.shutdown().await?;
                 return Err(format!(
                     "member {} has no data and no leader to take it from (its store was lost): \
@@ -407,6 +442,10 @@ impl Standby {
                 )
                 .into());
             }
+            (Err(e), _) => {
+                let _ = wired.store.shutdown().await;
+                return Err(e.into());
+            }
         };
         if bootstrap.is_some() {
             // The latch: once the store knows a voter, the leader named is never taken again.
@@ -415,7 +454,7 @@ impl Standby {
                 let first = store
                     .raft()
                     .wait(None)
-                    .metrics(|_| torngat_peer::knows_voters(&store), "first data")
+                    .metrics(torngat_peer::wired::has_voters, "first data")
                     .await;
                 if first.is_ok()
                     && let Err(e) = clear_bootstrap(&data, id)
@@ -424,7 +463,7 @@ impl Standby {
                 }
             });
         }
-        tokio::spawn(renew(issuer, agent.key.clone(), cert, until));
+        tokio::spawn(renew(issuer, ctx.key.clone(), cert, until));
         let (stop, stopped) = tokio::sync::watch::channel(false);
         let w = wired.clone();
         let listener = tokio::spawn(listen(
@@ -448,35 +487,128 @@ impl Standby {
     }
 }
 
-/// Acts on what the controller tells this node of its membership, as it changes, until a change
-/// of membership: then why `torngatd` restarts. A failure is tried again after a while.
-pub(crate) async fn follow(
-    data: PathBuf,
-    cfg: NodeConfig,
-    agent: torngat_agent::AgentConfig,
+/// How long a standby that cannot start waits before it is tried again.
+const START_RETRY: Duration = Duration::from_secs(30);
+
+/// What [`run`] waits for next.
+enum Event {
+    Fault(torngat_store::StoreError),
+    Told,
+    Retry,
+    Stop,
+}
+
+/// This node's membership while `torngatd` runs: a non-voting member's store and listener
+/// ([`Standby`], tried again every [`START_RETRY`] while it cannot start, the node running on as
+/// a plain node meanwhile), and what the controller tells it (`told`), acted on as it changes
+/// whatever the standby does, so that a member that cannot start can still be told to leave, or
+/// to join again under a new id. Ends with why `torngatd` restarts after a change of membership
+/// (the standby stopped first, and its store and member certificates wiped when the membership
+/// ended), with `None` once `stop` is set (the standby stopped), or with a fault of the store.
+pub(crate) async fn run(
+    ctx: Ctx,
     mut told: tokio::sync::watch::Receiver<Option<Vec<u8>>>,
-) -> &'static str {
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) -> Res<Option<&'static str>> {
+    let member = of(&ctx.cfg)?.cloned();
+    let mut standby: Option<Standby> = None;
+    let mut start_at = tokio::time::Instant::now();
+    // An instruction that failed, tried again then.
+    let mut act_at: Option<tokio::time::Instant> = None;
     loop {
-        let json = told.borrow_and_update().clone();
-        if let Some(json) = json {
-            match act(&data, &cfg, &agent, &json).await {
-                Ok(Outcome::Stay) => {}
-                Ok(Outcome::Restart(why)) => return why,
+        if let Some(m) = member.as_ref().filter(|_| standby.is_none())
+            && tokio::time::Instant::now() >= start_at
+        {
+            match Standby::start(&ctx, m).await {
+                Ok(s) => standby = Some(s),
                 Err(e) => {
-                    tracing::error!(error = %e, "cannot act on this node's membership: tried again");
-                    let _ = tokio::time::timeout(RETRY, told.changed()).await;
-                    continue;
+                    tracing::error!(error = %e, member = m.id,
+                        "this node's copy of the store cannot start: it runs as a plain node, and \
+                         acts on its membership, until it can (tried again)");
+                    start_at = tokio::time::Instant::now() + START_RETRY;
                 }
             }
         }
-        if told.changed().await.is_err() {
-            return std::future::pending().await;
+        let waiting = member.is_some() && standby.is_none();
+        let event = tokio::select! {
+            e = async {
+                match &standby {
+                    Some(s) => s.wired.store.fatal().await,
+                    None => std::future::pending().await,
+                }
+            } => Event::Fault(e),
+            r = told.changed() => match r {
+                Ok(()) => Event::Told,
+                // The agent is gone: `run_node` ends with it.
+                Err(_) => std::future::pending().await,
+            },
+            () = tokio::time::sleep_until(start_at), if waiting => Event::Retry,
+            () = async {
+                match act_at {
+                    Some(t) => tokio::time::sleep_until(t).await,
+                    None => std::future::pending().await,
+                }
+            } => Event::Told,
+            () = async {
+                let _ = stop.wait_for(|s| *s).await;
+            } => Event::Stop,
+        };
+        match event {
+            Event::Fault(e) => {
+                if let Some(s) = standby.take() {
+                    let _ = s.stop().await;
+                }
+                return Err(format!("store stopped by a fault: {e}").into());
+            }
+            Event::Stop => {
+                if let Some(s) = standby.take() {
+                    s.stop().await?;
+                }
+                return Ok(None);
+            }
+            Event::Retry => continue,
+            Event::Told => {}
+        }
+        act_at = None;
+        let Some(json) = told.borrow_and_update().clone() else {
+            continue;
+        };
+        match act(&ctx, &json).await {
+            Ok(Outcome::Stay) => {}
+            Ok(Outcome::Joined) => return Ok(Some("this node became a member of the store")),
+            Ok(Outcome::Moved) => {
+                leave_running(standby.take()).await?;
+                return Ok(Some("this member's peer address was corrected"));
+            }
+            Ok(Outcome::Ended) => {
+                leave(standby.take(), &ctx.data).await?;
+                return Ok(Some("this node's membership of the store ended"));
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "cannot act on this node's membership: tried again");
+                act_at = Some(tokio::time::Instant::now() + RETRY);
+            }
         }
     }
 }
 
+/// After its section was written away: stops `standby`, if it runs, then removes the store and
+/// the member certificates.
+pub(crate) async fn leave(standby: Option<Standby>, data: &Path) -> Res<()> {
+    leave_running(standby).await?;
+    wipe(data)
+}
+
+/// Stops `standby`, if it runs.
+async fn leave_running(standby: Option<Standby>) -> Res<()> {
+    match standby {
+        Some(s) => s.stop().await,
+        None => Ok(()),
+    }
+}
+
 /// Removes this node's store and member certificates (its membership is gone, or was never
-/// complete). Its section must be gone from `node.json` first.
+/// complete). Its section must be gone from `node.json` first, and its store stopped.
 pub(crate) fn wipe(data: &Path) -> Res<()> {
     for dir in [store_dir(data), data.join(MEMBER_DIR)] {
         match std::fs::remove_dir_all(&dir) {
@@ -488,65 +620,76 @@ pub(crate) fn wipe(data: &Path) -> Res<()> {
     Ok(())
 }
 
-/// What the daemon does after an instruction.
+/// What an instruction changed.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Outcome {
-    /// Nothing changes.
+    /// Nothing.
     Stay,
-    /// This node's membership changed on disk: `torngatd` restarts to run as it now is.
-    Restart(&'static str),
+    /// This node is a new member (its section written): `torngatd` restarts to run as one.
+    Joined,
+    /// Its peer address was corrected (its section written): `torngatd` restarts to listen there.
+    Moved,
+    /// This node's membership ended (its section written away): its standby is stopped, its store
+    /// and member certificates wiped, and `torngatd` restarts as a plain node.
+    Ended,
 }
 
-/// Acts on `json`, what the controller tells this node of its membership, given `node.json` as
-/// `cfg` (never on a controller node, whose membership `init` and `restore` make).
-pub(crate) async fn act(
-    data: &Path,
-    cfg: &NodeConfig,
-    agent: &torngat_agent::AgentConfig,
-    json: &[u8],
-) -> Res<Outcome> {
-    if cfg.role == Role::Controller {
+/// Acts on `json`, what the controller tells this node of its membership (never on a controller
+/// node, whose membership `init` and `restore` make). A leave, or a join of the membership this
+/// node holds, counts only in this node's cluster; a join of another id ends the membership held.
+pub(crate) async fn act(ctx: &Ctx, json: &[u8]) -> Res<Outcome> {
+    if ctx.cfg.role == Role::Controller {
         return Ok(Outcome::Stay);
     }
     let i: MemberInstruction = serde_json::from_slice(json)?;
     i.validate()?;
-    let current = cfg.member.as_ref().map(|m| m.id);
-    match (i.action, current) {
-        (MemberAction::Join, Some(id)) if id == i.id => Ok(Outcome::Stay),
+    let held = ctx.cfg.member.as_ref();
+    let same_cluster = held.is_some_and(|m| m.cluster == i.cluster_uid);
+    match (i.action, held.map(|m| m.id)) {
+        (MemberAction::Join, Some(id)) if id == i.id && same_cluster => match held {
+            // Its address was corrected (while `adding`): the listener moves there.
+            Some(m) if m.address != i.address => {
+                let moved = MemberConfig {
+                    address: i.address,
+                    ..m.clone()
+                };
+                write_section(&ctx.data, &ctx.cfg, Some(moved))?;
+                Ok(Outcome::Moved)
+            }
+            _ => Ok(Outcome::Stay),
+        },
+        (MemberAction::Join, Some(id)) if id == i.id => Err(format!(
+            "told to be member {id} of cluster {}, while this node is member {id} of another \
+             cluster: nothing done",
+            i.cluster_uid
+        )
+        .into()),
+        (MemberAction::Join, Some(_)) => end(ctx),
         (MemberAction::Join, None) => {
-            join(data, cfg, agent, &i).await?;
-            Ok(Outcome::Restart("this node became a member of the store"))
+            join(ctx, &i).await?;
+            Ok(Outcome::Joined)
         }
-        // Its membership is removed, or it holds another one than the one it is told of.
-        (MemberAction::Leave, Some(id)) if id == i.id => end(data, cfg),
-        (MemberAction::Join, Some(_)) => end(data, cfg),
+        (MemberAction::Leave, Some(id)) if id == i.id && same_cluster => end(ctx),
         (MemberAction::Leave, _) => Ok(Outcome::Stay),
     }
 }
 
-/// Ends this node's membership: its section first, then its store and member certificates.
-fn end(data: &Path, cfg: &NodeConfig) -> Res<Outcome> {
-    write_section(data, cfg, None)?;
-    wipe(data)?;
-    Ok(Outcome::Restart(
-        "this node's membership of the store ended",
-    ))
+/// Ends this node's membership on disk: its section is written away (the store and member
+/// certificates are wiped once the standby stopped: [`leave`]).
+fn end(ctx: &Ctx) -> Res<Outcome> {
+    write_section(&ctx.data, &ctx.cfg, None)?;
+    Ok(Outcome::Ended)
 }
 
 /// Makes this node member `i.id`: its peer certificate, an empty store directory with the cluster
 /// uid, then its section (written last: what is left of a crash before it is wiped at the next
 /// start).
-async fn join(
-    data: &Path,
-    cfg: &NodeConfig,
-    agent: &torngat_agent::AgentConfig,
-    i: &MemberInstruction,
-) -> Res<()> {
+async fn join(ctx: &Ctx, i: &MemberInstruction) -> Res<()> {
+    let data = &ctx.data;
     let uid = parse_uid(&i.cluster_uid).ok_or("an instruction without a cluster uid")?;
     // Whatever an earlier membership left.
     wipe(data)?;
-    let issuer = Issuer::Controller(Box::new(agent.clone()), data.to_path_buf(), i.id);
-    issuer.issue(&agent.key).await?;
+    (ctx.issuer)(i.id).issue(&ctx.key).await?;
     let dir = store_dir(data);
     crate::private_dir(&dir)?;
     uid.create(&dir)
@@ -559,7 +702,7 @@ async fn join(
         address: i.address,
         bootstrap: i.leader.clone(),
     };
-    write_section(data, cfg, Some(member))?;
+    write_section(data, &ctx.cfg, Some(member))?;
     tracing::info!(
         member = i.id,
         "this node is now a non-voting member of the store: restarting"
@@ -569,11 +712,15 @@ async fn join(
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use super::*;
 
     fn uid(b: u8) -> ClusterUid {
         ClusterUid::from_bytes([b; 16])
+    }
+
+    fn at(k: u8) -> SocketAddr {
+        SocketAddr::from(([192, 0, 2, k], 7445))
     }
 
     /// A store of another cluster than the member section's, or one without its uid, never
@@ -612,90 +759,258 @@ mod tests {
         }
     }
 
-    fn agent() -> torngat_agent::AgentConfig {
-        torngat_agent::AgentConfig {
-            controller_url: "https://192.0.2.1:7443".into(),
-            controller_name: torngat_pki::CONTROLLER_NAME.into(),
-            ca_pem: Vec::new(),
-            cert_pem: Vec::new(),
-            key: torngat_agent::NodeKey::File(Vec::new()),
-            cert_path: None,
-            reconnect: torngat_agent::backoff::Policy::AGENT,
-            member: None,
+    /// A context for `node.json` as it is in `data` now, whose peer certificates come from `ca`
+    /// (in place of the controller), for a new file key.
+    fn ctx(data: &Path, ca: &Arc<Ca>) -> Ctx {
+        let cfg = crate::node_config(data).unwrap();
+        let key = torngat_pki::ca::node_key().unwrap();
+        let ca2 = ca.clone();
+        let name = cfg.name.clone();
+        Ctx {
+            data: data.to_path_buf(),
+            cfg,
+            key: torngat_agent::NodeKey::File(key.serialize_pem().into_bytes()),
+            ca_der: ca.cert_der().to_vec(),
+            issuer: Box::new(move |_| Issuer::Ca(ca2.clone(), name.clone())),
+        }
+    }
+
+    fn instruction(id: NodeId, cluster: u8, action: MemberAction) -> MemberInstruction {
+        let join = action == MemberAction::Join;
+        MemberInstruction {
+            id,
+            cluster_uid: uid(cluster).to_string(),
+            kind: MemberKind::NonVoting,
+            action,
+            address: join.then(|| at(2)),
+            leader: join.then(|| MemberLeader {
+                id: 1,
+                node: Name::new("ctl").unwrap(),
+                address: at(1),
+                spki_sha256: "ab".repeat(32),
+            }),
         }
     }
 
     fn told(id: NodeId, action: MemberAction) -> Vec<u8> {
-        let join = action == MemberAction::Join;
-        let i = MemberInstruction {
-            id,
-            cluster_uid: uid(1).to_string(),
-            kind: MemberKind::NonVoting,
-            action,
-            address: join.then(|| SocketAddr::from(([192, 0, 2, 2], 7445))),
-            leader: join.then(|| MemberLeader {
-                id: 1,
-                node: Name::new("ctl").unwrap(),
-                address: SocketAddr::from(([192, 0, 2, 1], 7445)),
-                spki_sha256: "ab".repeat(32),
-            }),
-        };
-        serde_json::to_vec(&i).unwrap()
+        serde_json::to_vec(&instruction(id, 1, action)).unwrap()
     }
 
-    /// Member 2 of the cluster, as its section and its store directory hold it.
-    fn member_two(data: &Path) -> NodeConfig {
+    /// Member `id` of cluster 1, as its section and its store directory hold it (an empty store:
+    /// with `bootstrap`, a new member; without, one that lost its store).
+    fn member(data: &Path, id: NodeId, bootstrap: bool) {
         let m = MemberConfig {
             version: VERSION,
-            id: 2,
+            id,
             cluster: uid(1).to_string(),
             kind: MemberKind::NonVoting,
-            address: Some(SocketAddr::from(([192, 0, 2, 2], 7445))),
-            bootstrap: None,
+            address: Some(at(2)),
+            bootstrap: instruction(id, 1, MemberAction::Join)
+                .leader
+                .filter(|_| bootstrap),
         };
-        let cfg = node(Some(m), Role::Agent);
         wipe(data).unwrap();
+        let cfg = node(Some(m), Role::Agent);
         write_section(data, &cfg, cfg.member.clone()).unwrap();
         let dir = store_dir(data);
         crate::private_dir(&dir).unwrap();
         uid(1).create(&dir).unwrap();
         crate::private_dir(&data.join(MEMBER_DIR)).unwrap();
-        cfg
+    }
+
+    fn plain(data: &Path) {
+        wipe(data).unwrap();
+        let cfg = node(None, Role::Agent);
+        write_section(data, &cfg, None).unwrap();
     }
 
     /// What a member does with what it is told: its own membership again changes nothing; its
-    /// removal, or another membership than its own, ends it (its section first, then its store
-    /// and member certificates), and it restarts as a plain node; a leave of another id changes
-    /// nothing; a controller node takes no instruction.
+    /// removal, or another membership than its own, ends it (its section written away; the store
+    /// is wiped once the standby stopped); a leave of another id, or of its id in another cluster,
+    /// changes nothing; a join of its own id in another cluster is refused; a controller node
+    /// takes no instruction.
     #[tokio::test]
-    async fn a_member_leaves_only_its_own_membership_and_wipes_its_store() {
+    async fn a_member_leaves_only_its_own_membership_in_its_own_cluster() {
         let data = tempfile::tempdir().unwrap();
         let d = data.path();
-        let cfg = member_two(d);
-        let a = agent();
-        for json in [told(2, MemberAction::Join), told(3, MemberAction::Leave)] {
-            assert_eq!(act(d, &cfg, &a, &json).await.unwrap(), Outcome::Stay);
+        let ca = Arc::new(Ca::generate().unwrap());
+        member(d, 2, false);
+        let c = ctx(d, &ca);
+        let other_cluster = |a| serde_json::to_vec(&instruction(2, 9, a)).unwrap();
+        for json in [
+            told(2, MemberAction::Join),
+            told(3, MemberAction::Leave),
+            other_cluster(MemberAction::Leave),
+        ] {
+            assert_eq!(act(&c, &json).await.unwrap(), Outcome::Stay);
             assert!(crate::node_config(d).unwrap().member.is_some());
             assert!(store_dir(d).exists());
         }
+        assert!(act(&c, &other_cluster(MemberAction::Join)).await.is_err());
+        assert!(crate::node_config(d).unwrap().member.is_some());
+        // Its own membership at a corrected address: the section takes it, nothing else changes.
+        let mut moved = instruction(2, 1, MemberAction::Join);
+        moved.address = Some(at(7));
+        let json = serde_json::to_vec(&moved).unwrap();
+        assert_eq!(act(&c, &json).await.unwrap(), Outcome::Moved);
+        let m = crate::node_config(d).unwrap().member.unwrap();
+        assert_eq!((m.id, m.address), (2, Some(at(7))));
+        assert!(store_dir(d).exists());
         for json in [told(2, MemberAction::Leave), told(5, MemberAction::Join)] {
-            let cfg = member_two(d);
-            let out = act(d, &cfg, &a, &json).await.unwrap();
-            assert!(matches!(out, Outcome::Restart(_)), "{out:?}");
+            member(d, 2, false);
+            let c = ctx(d, &ca);
+            assert_eq!(act(&c, &json).await.unwrap(), Outcome::Ended);
             assert_eq!(crate::node_config(d).unwrap().member, None);
-            assert!(!store_dir(d).exists() && !d.join(MEMBER_DIR).exists());
+            // Wiped only once its standby has stopped: `leave`.
+            assert!(store_dir(d).exists());
         }
         // Not a member: a leave changes nothing.
-        let plain = node(None, Role::Agent);
-        let out = act(d, &plain, &a, &told(2, MemberAction::Leave)).await;
-        assert_eq!(out.unwrap(), Outcome::Stay);
+        plain(d);
+        let c = ctx(d, &ca);
+        assert_eq!(
+            act(&c, &told(2, MemberAction::Leave)).await.unwrap(),
+            Outcome::Stay
+        );
+        // An instruction not of its form: refused, nothing done.
+        assert!(act(&c, b"{}").await.is_err());
         // A controller node: nothing, whatever it is told.
         let ctl = node(Some(MemberConfig::first(uid(1))), Role::Controller);
+        write_section(d, &ctl, ctl.member.clone()).unwrap();
+        let c = ctx(d, &ca);
         for json in [told(2, MemberAction::Leave), told(2, MemberAction::Join)] {
-            assert_eq!(act(d, &ctl, &a, &json).await.unwrap(), Outcome::Stay);
+            assert_eq!(act(&c, &json).await.unwrap(), Outcome::Stay);
         }
-        // An instruction not of its form: refused, nothing done.
-        assert!(act(d, &plain, &a, b"{}").await.is_err());
+    }
+
+    /// A running [`run`]: the sender of instructions, the stop and the task.
+    type Running = (
+        tokio::sync::watch::Sender<Option<Vec<u8>>>,
+        tokio::sync::watch::Sender<bool>,
+        tokio::task::JoinHandle<Res<Option<&'static str>>>,
+    );
+
+    /// Runs [`run`] for `data` as it is now.
+    fn running(data: &Path, ca: &Arc<Ca>) -> Running {
+        let (tell, told) = tokio::sync::watch::channel(None);
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(run(ctx(data, ca), told, stopped));
+        (tell, stop, task)
+    }
+
+    async fn ended(
+        task: tokio::task::JoinHandle<Res<Option<&'static str>>>,
+    ) -> Option<&'static str> {
+        tokio::time::timeout(Duration::from_secs(20), task)
+            .await
+            .expect("run ends")
+            .unwrap()
+            .unwrap()
+    }
+
+    /// A member that lost its store does not start its copy, and keeps running and acting on what
+    /// it is told: told to leave, it wipes its store and member directory and restarts as a plain
+    /// node; told then to join under a new id, it becomes that member, whose copy starts (empty,
+    /// from its leader).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_member_that_lost_its_store_still_leaves_and_joins_again() {
+        let data = tempfile::tempdir().unwrap();
+        let d = data.path();
+        let ca = Arc::new(Ca::generate().unwrap());
+        member(d, 2, false);
+        let (tell, _stop, task) = running(d, &ca);
+        // The copy is refused (no data, no leader), and the node runs on.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            !task.is_finished(),
+            "a standby that cannot start ends nothing"
+        );
+        tell.send_replace(Some(told(2, MemberAction::Leave)));
+        assert!(ended(task).await.is_some());
+        assert_eq!(crate::node_config(d).unwrap().member, None);
+        assert!(!store_dir(d).exists() && !d.join(MEMBER_DIR).exists());
+
+        // As a plain node: a join under a new id.
+        let (tell, _stop, task) = running(d, &ca);
+        tell.send_replace(Some(told(5, MemberAction::Join)));
+        assert!(ended(task).await.is_some());
+        let m = crate::node_config(d).unwrap().member.unwrap();
+        assert_eq!((m.id, m.address), (5, Some(at(2))));
+        assert!(m.bootstrap.is_some());
+        assert_eq!(ClusterUid::read(&store_dir(d)).unwrap(), Some(uid(1)));
+
+        // That member's copy starts: its store is opened (Raft's files made) and runs until
+        // stopped.
+        let (_tell, stop, task) = running(d, &ca);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        while !store_dir(d).join("sm").exists() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the copy never opened"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!task.is_finished());
+        stop.send_replace(true);
+        assert_eq!(ended(task).await, None);
+    }
+
+    /// A member told to leave while its copy runs stops the copy (its store closed) before the
+    /// store and the member directory are removed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_member_that_leaves_stops_its_store_before_wiping_it() {
+        let data = tempfile::tempdir().unwrap();
+        let d = data.path();
+        let ca = Arc::new(Ca::generate().unwrap());
+        member(d, 2, true);
+        let c = ctx(d, &ca);
+        let m = c.cfg.member.clone().unwrap();
+        let standby = Standby::start(&c, &m).await.unwrap();
+        let store = standby.wired.store.clone();
+        assert_eq!(
+            act(&c, &told(2, MemberAction::Leave)).await.unwrap(),
+            Outcome::Ended
+        );
+        leave(Some(standby), d).await.unwrap();
+        let k = torngat_store::Key::new("compute", ["x"]).unwrap();
+        let closed = store
+            .put(k, Vec::new(), torngat_store::Precondition::None)
+            .await;
+        assert!(
+            matches!(closed, Err(torngat_store::StoreError::Closed)),
+            "{closed:?}"
+        );
+        assert!(!store_dir(d).exists() && !d.join(MEMBER_DIR).exists());
+    }
+
+    /// A member whose store has data starts again without its leader, read from the state Raft
+    /// loaded (not from its first metrics, which show no membership): never taken for one that
+    /// lost its store. Opened again and again right after the store opens.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_member_with_data_is_never_taken_for_one_that_lost_its_store() {
+        let data = tempfile::tempdir().unwrap();
+        let d = data.path();
+        let ca = Arc::new(Ca::generate().unwrap());
+        member(d, 2, false);
+        // Its store knows voters (openraft initializes only a membership with this replica in it).
+        let s = torngat_store::Store::open(
+            store_dir(d),
+            2,
+            torngat_store::default_config(),
+            torngat_store::nonet::NoNetwork,
+        )
+        .await
+        .unwrap();
+        let node = torngat_store::Node::default;
+        s.initialize(std::collections::BTreeMap::from([(1, node()), (2, node())]))
+            .await
+            .unwrap();
+        s.shutdown().await.unwrap();
+        let c = ctx(d, &ca);
+        let m = c.cfg.member.clone().unwrap();
+        for _ in 0..10 {
+            let standby = Standby::start(&c, &m).await.unwrap();
+            standby.stop().await.unwrap();
+        }
     }
 
     /// The bootstrap leader is removed from the section once, and only from the membership it
@@ -704,16 +1019,7 @@ mod tests {
     fn the_bootstrap_leader_is_cleared_for_its_membership_only() {
         let data = tempfile::tempdir().unwrap();
         let d = data.path();
-        let mut cfg = member_two(d);
-        if let Some(m) = cfg.member.as_mut() {
-            m.bootstrap = Some(MemberLeader {
-                id: 1,
-                node: Name::new("ctl").unwrap(),
-                address: SocketAddr::from(([192, 0, 2, 1], 7445)),
-                spki_sha256: "ab".repeat(32),
-            });
-        }
-        write_section(d, &cfg, cfg.member.clone()).unwrap();
+        member(d, 2, true);
         clear_bootstrap(d, 3).unwrap();
         assert!(
             crate::node_config(d)

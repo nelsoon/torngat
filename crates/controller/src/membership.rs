@@ -23,7 +23,11 @@
 //!   membership no longer has it, its record is `removed`, for good. A record that a restore
 //!   marked `removing` is never added: only `adding` records are.
 //!
-//! A learner in Raft's membership with no current record is taken out of it. Voters are never
+//! A record goes to `removed` only while no change of Raft's membership is in progress. A
+//! `learner` or `ready` record whose member Raft no longer has is added again under the same
+//! checks (nothing here removes a member whose record is current, so this is a repair; a node
+//! that no longer passes the checks is logged at each pass until its role is taken away). A
+//! learner in Raft's membership with no current record is taken out of it. Voters are never
 //! changed here. A record this version cannot read stops every step (it could be anyone's).
 //!
 //! What the gate of the peer transport sees changes only through what Raft committed and its
@@ -144,11 +148,23 @@ pub fn plan(
             // A voter being removed is not this release's (a controller takes part in its own
             // removal, which comes with controllers' changes).
             MemberState::Removing if raft.voters.contains(&id) => {}
-            MemberState::Removing => records.push(Step::Removed(id)),
+            // Only once no change is in progress: an add still in flight could commit after.
+            MemberState::Removing if raft.settled => records.push(Step::Removed(id)),
+            MemberState::Removing => {}
             MemberState::Adding if r.kind == MemberKind::NonVoting => {
                 if raft.has(id) {
                     records.push(Step::Learner(id));
                 } else if r.address.is_some() && may_join(id, r) {
+                    additions.push(Step::Add(id));
+                }
+            }
+            // A learner that Raft no longer has (nothing here removes one whose record is current):
+            // added again, under the same checks as a new one; its record stays as it is, and its
+            // node takes the data it misses from the leader.
+            MemberState::Learner | MemberState::Ready
+                if r.kind == MemberKind::NonVoting && !raft.has(id) =>
+            {
+                if r.address.is_some() && may_join(id, r) {
                     additions.push(Step::Add(id));
                 }
             }
@@ -233,8 +249,20 @@ pub async fn reconcile_once(
     // The nodes that may be added, read only for the records that would be.
     let mut joinable = BTreeSet::new();
     for (id, r) in members.records() {
-        if r.state == MemberState::Adding && !raft.has(id) && may_join(store, r).await? {
+        let wanted = matches!(
+            r.state,
+            MemberState::Adding | MemberState::Learner | MemberState::Ready
+        ) && r.kind == MemberKind::NonVoting;
+        if !wanted || raft.has(id) {
+            continue;
+        }
+        if may_join(store, r).await? {
             joinable.insert(id);
+        } else if r.state != MemberState::Adding {
+            // Not left silent: a member whose node no longer passes the checks waits here.
+            tracing::warn!(member = id, state = ?r.state,
+                "a member is not in the store's Raft group, and its node cannot be added back \
+                 (not active, or enrolled with another key): take its role away to remove it");
         }
     }
     let steps = plan(&members, &raft, |id, _| joinable.contains(&id));

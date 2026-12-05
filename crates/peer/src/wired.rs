@@ -9,7 +9,6 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use openraft::async_runtime::WatchReceiver;
 use torngat_pki::PeerCert;
 use torngat_store::{ClusterUid, NodeId, Store, StoreError};
 
@@ -85,10 +84,26 @@ impl Wired {
 }
 
 /// Whether `store`'s Raft knows a voter: a replica that does has had its first data, and its
-/// bootstrap leader is never taken again.
-pub fn knows_voters(store: &Store) -> bool {
-    let m = store.raft().metrics();
-    let m = m.borrow_watched();
+/// bootstrap leader is never taken again. Read from the state Raft loaded from the store (its
+/// core's), not from its metrics, which show no membership until the core first reports: right
+/// after the store opened they would take a replica with data for an empty one.
+pub async fn knows_voters(store: &Store) -> Result<bool, StoreError> {
+    store
+        .raft()
+        .with_raft_state(|st| {
+            st.membership_state
+                .effective()
+                .membership()
+                .get_joint_config()
+                .iter()
+                .any(|c| !c.is_empty())
+        })
+        .await
+        .map_err(|e| StoreError::Raft(e.to_string()))
+}
+
+/// Whether Raft's metrics `m` show a voter (for a wait on the metrics, once the core reports).
+pub fn has_voters(m: &openraft::RaftMetrics<torngat_store::TypeConfig>) -> bool {
     m.membership_config
         .membership()
         .get_joint_config()

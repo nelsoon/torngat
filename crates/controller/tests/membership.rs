@@ -360,7 +360,7 @@ async fn a_standby_is_added_to_a_one_controller_cluster_gets_a_snapshot_and_foll
     s.raft().trigger().purge_log(log).await.unwrap();
 
     let mut standby = c.start(2, Some(c.bootstrap())).await;
-    assert!(!torngat_peer::knows_voters(standby.store()));
+    assert!(!torngat_peer::knows_voters(standby.store()).await.unwrap());
     let steps = reconcile_until(leader.store(), 2, MemberState::Ready).await;
     assert_eq!(
         steps,
@@ -373,7 +373,7 @@ async fn a_standby_is_added_to_a_one_controller_cluster_gets_a_snapshot_and_foll
         snapshot >= log,
         "caught up by a snapshot: {snapshot} < {log}"
     );
-    assert!(torngat_peer::knows_voters(standby.store()));
+    assert!(torngat_peer::knows_voters(standby.store()).await.unwrap());
     let (raft, _) = RaftView::of(leader.store());
     assert_eq!(
         (raft.voters, raft.learners),

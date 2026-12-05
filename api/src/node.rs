@@ -144,13 +144,16 @@ fn lower_hex(s: &str, n: usize) -> bool {
 impl MemberInstruction {
     /// Checks what a node acts on: ids not 0 and never the first member's (1, made by `init`), a
     /// uid and a key hash of their form, a join of a non-voting member with its own address and a
-    /// leader other than itself, a leave without either.
+    /// leader other than itself, both addresses ones other members can reach ([`peer_address`]),
+    /// a leave without either.
     pub fn validate(&self) -> Result<(), InventoryError> {
         let ok = self.id > 1
             && lower_hex(&self.cluster_uid, 32)
             && match (self.action, &self.leader, self.address) {
-                (MemberAction::Join, Some(l), Some(_)) => {
+                (MemberAction::Join, Some(l), Some(a)) => {
                     self.kind == MemberKind::NonVoting
+                        && peer_address(a)
+                        && peer_address(l.address)
                         && l.id > 0
                         && l.id != self.id
                         && lower_hex(&l.spki_sha256, 64)
@@ -1384,6 +1387,18 @@ mod tests {
             },
             MemberInstruction {
                 leader: i.leader.clone().map(|l| MemberLeader { id: 2, ..l }),
+                ..i.clone()
+            },
+            // Addresses other members cannot reach: its own, its leader's.
+            MemberInstruction {
+                address: Some(std::net::SocketAddr::from(([127, 0, 0, 2], 7445))),
+                ..i.clone()
+            },
+            MemberInstruction {
+                leader: i.leader.clone().map(|l| MemberLeader {
+                    address: std::net::SocketAddr::from(([0, 0, 0, 0], 7445)),
+                    ..l
+                }),
                 ..i.clone()
             },
             // A leave with a leader.

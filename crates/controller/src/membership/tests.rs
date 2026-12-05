@@ -172,3 +172,32 @@ fn an_unreadable_record_stops_every_step() {
     let m = Members::from_rows(rows);
     assert_eq!(plan(&m, &raft(&[2]), yes), vec![]);
 }
+
+/// A record goes to `removed` only while no change of Raft's membership is in progress: an add of
+/// that member still in flight could commit after it.
+#[test]
+fn a_member_is_marked_removed_only_once_no_change_is_in_progress() {
+    let m = members(&[(2, standby("s2", MemberState::Removing))]);
+    let unsettled = RaftView {
+        settled: false,
+        ..raft(&[])
+    };
+    assert_eq!(plan(&m, &unsettled, yes), vec![]);
+    assert_eq!(plan(&m, &raft(&[]), yes), vec![Step::Removed(2)]);
+}
+
+/// A `learner` or `ready` record whose member Raft no longer has is added again, under the same
+/// checks as a new member; its record is not moved.
+#[test]
+fn a_learner_raft_no_longer_has_is_added_again() {
+    for state in [MemberState::Learner, MemberState::Ready] {
+        let m = members(&[(2, standby("s2", state))]);
+        assert_eq!(plan(&m, &raft(&[]), yes), vec![Step::Add(2)], "{state:?}");
+        assert_eq!(plan(&m, &raft(&[]), no), vec![], "{state:?}");
+        let unsettled = RaftView {
+            settled: false,
+            ..raft(&[])
+        };
+        assert_eq!(plan(&m, &unsettled, yes), vec![], "{state:?}");
+    }
+}

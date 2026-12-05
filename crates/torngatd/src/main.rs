@@ -1273,9 +1273,10 @@ async fn run(
     exit_now(stop_result(result, stopped))
 }
 
-/// `run` on a node that is not a controller: the agent, and on a non-voting member of the store
-/// its store on the peer transport and its peer listener. What the controller tells it of its
-/// membership is acted on as it comes ([`member::act`]); a change of membership restarts it.
+/// `run` on a node that is not a controller: the agent, and its membership of the store
+/// ([`member::run`]: a non-voting member's store and peer listener, and what the controller tells
+/// it). The agent runs whatever the membership does: a standby that cannot start leaves the node a
+/// plain node that still acts on what it is told. A change of membership restarts `torngatd`.
 async fn run_node(
     data: PathBuf,
     cfg: NodeConfig,
@@ -1283,8 +1284,8 @@ async fn run_node(
     runtime: torngat_agent::qemu::QemuRuntime,
     driver: torngat_agent::storage::Builtin,
 ) -> Res<()> {
-    let m = member::of(&cfg)?.cloned();
-    if m.is_none() {
+    let member = member::of(&cfg)?.map(|m| m.id);
+    if member.is_none() {
         // What a membership that ended, or never completed, may have left.
         member::wipe(&data)?;
     }
@@ -1296,25 +1297,21 @@ async fn run_node(
             changed
         });
     }));
-    let standby = match &m {
-        Some(m) => Some(member::Standby::start(&data, m, &agent_cfg).await?),
-        None => None,
-    };
-    tracing::info!(node = %cfg.name, member = ?m.as_ref().map(|m| m.id),
-        "torngatd running (agent)");
+    let ctx = member::Ctx::of_node(&data, &cfg, &agent_cfg)?;
+    tracing::info!(node = %cfg.name, ?member, "torngatd running (agent)");
     // A task of its own: on a stop signal it is not dropped (which would kill its tools), the
     // process ends around it (`exit_now`).
-    let agent = tokio::spawn(agent(agent_cfg.clone(), runtime, driver));
-    let fatal = async {
-        match &standby {
-            Some(s) => s.wired.store.fatal().await,
-            None => std::future::pending().await,
-        }
-    };
+    let agent = tokio::spawn(agent(agent_cfg, runtime, driver));
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let mut membership = tokio::spawn(member::run(ctx, instructions, stopped));
     let result: Res<()> = tokio::select! {
         r = agent => Err(format!("agent stopped: {r:?}").into()),
-        why = member::follow(data.clone(), cfg.clone(), agent_cfg, instructions) => Err(why.into()),
-        e = fatal => Err(format!("store stopped by a fault: {e}").into()),
+        r = &mut membership => match r {
+            Ok(Ok(Some(why))) => Err(why.into()),
+            Ok(Ok(None)) => Ok(()),
+            Ok(Err(e)) => Err(e),
+            Err(e) => Err(format!("membership stopped: {e}").into()),
+        },
         () = stop_signal() => {
             tracing::info!("shutting down");
             Ok(())
@@ -1323,10 +1320,22 @@ async fn run_node(
     if let Err(e) = &result {
         tracing::error!(error = %e, "torngatd stopping");
     }
-    let Some(standby) = standby else {
+    // The standby's store, if one runs, stops before the process ends.
+    let _ = stop.send(true);
+    if membership.is_finished() {
         exit_now(result);
-    };
-    let stopped = race_stop(standby.stop(), stop_signal(), STOP_LIMIT).await;
+    }
+    let stopped = race_stop(
+        async {
+            match membership.await {
+                Ok(r) => r.map(|_| ()).map_err(|e| e.to_string()),
+                Err(e) => Err(e.to_string()),
+            }
+        },
+        stop_signal(),
+        STOP_LIMIT,
+    )
+    .await;
     exit_now(stop_result(result, stopped))
 }
 
