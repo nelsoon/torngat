@@ -476,7 +476,9 @@ async fn a_read_index_answer_serves_the_request_it_answers_only() {
         index: index.clone(),
     };
     let d = dialer(uid);
-    let (n1, n2) = ([1; 16], [2; 16]);
+    // Random, as a request's nonce is in `read`: two requests never share one.
+    let n1 = torngat_pki::random::<16>().unwrap();
+    let n2 = torngat_pki::random::<16>().unwrap();
     d.accept_read_index(1, PEER_PROTOCOL, &n1, reply(envelope(&uid, 1, 2), n1))
         .unwrap();
     // The same answer for a second request.
