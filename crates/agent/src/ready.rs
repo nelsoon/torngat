@@ -1,11 +1,12 @@
-//! The ready marker: `/run/torngat/ready`, an empty file the daemon writes once it has registered
-//! with its controller.
+//! The ready marker: `/run/torngat/ready`, an empty file the daemon writes once, at the first
+//! completed comparison of its run: the first `Compared` of the `Sync` stream that the node accepts.
+//! Registering with the controller is not enough.
 //!
 //! The image's boot check waits for it on a node that has joined, so a new host image is marked good
-//! only when the node can do its job (reach its controller), not merely when it booted. Nothing in
-//! it is secret and nothing reads its contents: only that it exists. It lives under `/run`, so it
-//! never survives a reboot, and the daemon removes it when it starts: a daemon restarted during a
-//! trial boot must register again before the boot counts as good.
+//! only when the node can do its job (reach its controller and synchronise with it), not merely when
+//! it booted. Nothing in it is secret and nothing reads its contents: only that it exists. It lives
+//! under `/run`, so it never survives a reboot, and the daemon removes it when it starts: a daemon
+//! restarted during a trial boot must complete a comparison again before the boot counts as good.
 
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -14,7 +15,7 @@ use std::path::{Path, PathBuf};
 pub const READY_FILE: &str = "/run/torngat/ready";
 
 /// Removes a marker left by an earlier run of the daemon. A failure to remove one is returned: a stale
-/// marker would let the boot check pass for a daemon that has not registered.
+/// marker would let the boot check pass for a daemon that has not completed a comparison.
 pub fn clear(path: &Path) -> std::io::Result<()> {
     match std::fs::remove_file(path) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),

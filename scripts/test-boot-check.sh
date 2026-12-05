@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Table test for what the image's boot check waits for (waiting_for in
 # image/mkosi.extra/usr/lib/torngat/boot-check): on a node that has joined, the ready marker that
-# torngatd writes after it registered; on a node that has not, nothing of it. It runs the script's
+# torngatd writes after its first completed comparison with its controller; on a node that has not, nothing of it. It runs the script's
 # own function (extracted, with its paths moved under a temporary tree and systemctl replaced).
 # Usage: scripts/test-boot-check.sh
 set -euo pipefail
@@ -39,7 +39,7 @@ touch "$T/run/torngat/ready"
 report "" "$(waiting_for)" "not joined, marker: healthy"
 
 reset; touch "$T/var/lib/torngat/node.json"
-report "torngatd to register with its controller" "$(waiting_for)" "joined, no marker: not healthy"
+report "torngatd to complete a comparison with its controller" "$(waiting_for)" "joined, no marker: not healthy"
 touch "$T/run/torngat/ready"
 report "" "$(waiting_for)" "joined, marker: healthy"
 ACTIVE=no
