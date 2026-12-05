@@ -154,7 +154,8 @@ enum NodeCmd {
         roles: Roles,
     },
     /// Set the host OS image version a node is meant to run (`year.release.revision`), or `none`
-    /// to clear it. Only the target is recorded and shown: nothing installs it yet
+    /// to clear it. The target is recorded and shown; it does not install anything: the node's
+    /// `torngatd host-update stage` writes an image only when it is exactly this version
     SetHostVersion {
         #[arg(value_parser = parse_name)]
         name: Name,

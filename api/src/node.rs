@@ -147,11 +147,15 @@ pub enum HostUpdate {
     /// The node runs `version` on trial (its first boot): it is kept only if it comes up
     /// healthy, otherwise the node boots the previous version by itself.
     Trial { version: String },
+    /// `version` is written to the other slot and will be tried at the next boot: nothing has
+    /// booted it yet.
+    Staged { version: String },
     /// The node runs `version`, which came up healthy and was kept.
     Confirmed { version: String },
     /// `version` was tried and not kept: the node runs the previous one. `reason` is a short
     /// lowercase token (`not_marked_good`: the trial boot did not mark the new version good,
-    /// whatever the cause).
+    /// whatever the cause; `write_interrupted`: writing it to the slot did not finish, so it
+    /// has no boot entry and was never tried).
     Failed { version: String, reason: String },
     /// The node could not tell: what it read contradicted itself, or it could not read how this
     /// boot went. `reason` is a short lowercase token (`boot_unreadable`, `update_inconsistent`,
@@ -412,6 +416,9 @@ impl HostStatus {
             (HostUpdate::Failed { version, .. }, Some(r)) if r == version => Err(
                 InventoryError::HostInconsistent("a failed update is of the version that runs"),
             ),
+            (HostUpdate::Staged { version }, Some(r)) if r == version => Err(
+                InventoryError::HostInconsistent("a staged update is of the version that runs"),
+            ),
             _ => Ok(()),
         }
     }
@@ -433,6 +440,7 @@ impl HostUpdate {
         match self {
             Self::None | Self::Unknown { .. } => None,
             Self::Trial { version }
+            | Self::Staged { version }
             | Self::Confirmed { version }
             | Self::Failed { version, .. } => Some(version),
         }
@@ -930,6 +938,37 @@ mod tests {
                 h.last_update = HostUpdate::Trial {
                     version: "2026.1.0".into(),
                 }
+            }),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn host_status_staged_and_write_interrupted() {
+        let with = |u: HostUpdate| {
+            let mut h = host();
+            h.last_update = u;
+            with_host(h)
+        };
+        let staged = |v: &str| HostUpdate::Staged { version: v.into() };
+        assert_eq!(with(staged("2026.2.0")), Ok(()));
+        assert_eq!(
+            serde_json::to_value(staged("2026.2.0")).ok(),
+            Some(serde_json::json!({"state": "staged", "version": "2026.2.0"}))
+        );
+        // Not a version, and the version that runs.
+        assert_eq!(
+            with(staged("2026.2.0\u{1b}")),
+            Err(InventoryError::BadHostVersion)
+        );
+        assert!(matches!(
+            with(staged("2026.1.0")),
+            Err(InventoryError::HostInconsistent(_))
+        ));
+        assert_eq!(
+            with(HostUpdate::Failed {
+                version: "2026.2.0".into(),
+                reason: "write_interrupted".into()
             }),
             Ok(())
         );

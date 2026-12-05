@@ -21,6 +21,10 @@ pub enum StatusFault {
         "host status contradicts itself: a failed update is not newer than the version that runs"
     )]
     FailedNotNewer,
+    #[error(
+        "host status contradicts itself: a staged update is not newer than the version that runs"
+    )]
+    StagedNotNewer,
 }
 
 impl StatusFault {
@@ -30,6 +34,7 @@ impl StatusFault {
             Self::Form(_) => "form",
             Self::NotARelease => "not_a_release",
             Self::FailedNotNewer => "failed_not_newer",
+            Self::StagedNotNewer => "staged_not_newer",
         }
     }
 }
@@ -40,17 +45,21 @@ impl StatusFault {
 /// that.)
 // decides-nothing: begin
 pub fn check(h: &torngat_api::node::HostStatus) -> Result<(), StatusFault> {
-    use torngat_api::node::HostUpdate;
+    use torngat_api::node::HostUpdate::{Failed, Staged};
     h.validate()?;
     if !h.versions().all(|v| Version::parse(v).is_some()) {
         return Err(StatusFault::NotARelease);
     }
-    if let (HostUpdate::Failed { version, .. }, Some(running)) = (&h.last_update, &h.os_version)
-        && Version::parse(version) <= Version::parse(running)
-    {
-        return Err(StatusFault::FailedNotNewer);
+    // A staged or failed update is newer than the running version (all parse: checked above).
+    let (update, fault) = match &h.last_update {
+        Failed { version, .. } => (version, StatusFault::FailedNotNewer),
+        Staged { version } => (version, StatusFault::StagedNotNewer),
+        _ => return Ok(()),
+    };
+    match &h.os_version {
+        Some(running) if Version::parse(update) <= Version::parse(running) => Err(fault),
+        _ => Ok(()),
     }
-    Ok(())
 }
 // decides-nothing: end
 
@@ -116,6 +125,32 @@ mod tests {
         let mut h = host("2026.1.0", "2026.2.0");
         h.os_version = None;
         assert_eq!(check(&h), Ok(()));
+    }
+
+    #[test]
+    fn a_staged_update_is_newer_than_the_running_version() {
+        let staged = |os: &str, v: &str| HostStatus {
+            os_version: Some(os.into()),
+            last_update: HostUpdate::Staged { version: v.into() },
+            ..Default::default()
+        };
+        assert_eq!(check(&staged("2026.1.0", "2026.2.0")), Ok(()));
+        // The API refuses the running version itself; this check, an older one.
+        assert_eq!(
+            check(&staged("2026.2.0", "2026.1.0")),
+            Err(StatusFault::StagedNotNewer)
+        );
+        assert_eq!(
+            check(&staged("2026.2.0", "2026.1.0")).unwrap_err().class(),
+            "staged_not_newer"
+        );
+        let h = HostStatus {
+            last_update: HostUpdate::Staged {
+                version: "2026.01.0".into(),
+            },
+            ..Default::default()
+        };
+        assert_eq!(check(&h), Err(StatusFault::NotARelease));
     }
 
     #[test]

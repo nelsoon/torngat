@@ -21,8 +21,21 @@ const SLOT: [(Uuid, u64); 3] = [
     (USR_VERITY, 256 * MIB),
     (USR_VERITY_SIG, 16 * 1024),
 ];
-/// What `systemd-sysupdate` labels a partition it may write.
-const EMPTY: &str = "_empty";
+/// The sizes in bytes of a slot's data, hash and signature partitions: what the files of an update
+/// must have.
+pub const SLOT_SIZES: [u64; 3] = [SLOT[0].1, SLOT[1].1, SLOT[2].1];
+/// What `systemd-sysupdate` labels a partition it may write: the label of an empty slot.
+pub const EMPTY: &str = "_empty";
+
+/// The three labels of a slot that holds `version`, in the order of its partitions.
+pub fn labels(version: Version) -> [String; 3] {
+    let data = format!("torngat_{version}");
+    [
+        data.clone(),
+        format!("{data}_verity"),
+        format!("{data}_verity_sig"),
+    ]
+}
 
 /// One GPT entry, as the caller read it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

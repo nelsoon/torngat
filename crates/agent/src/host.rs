@@ -1,6 +1,8 @@
 //! What host image and platform this node runs, and how its last host update went
 //! (`NodeStatus::host`), read from where the host image records it. Read only: files any user can
-//! read and three of the image's own programs that only read; nothing is written.
+//! read and three of the image's own programs that only read; [`read_status`] writes nothing. The
+//! node daemon's [`collect`] deletes the stage record of a version once it is confirmed; no
+//! command that only shows the status ([`describe`]) does.
 //!
 //! On a machine that is not the host image (its os-release has no `VARIANT_ID=torngat-host`)
 //! nothing is reported. Each part that cannot be read is left out, never guessed.
@@ -29,6 +31,16 @@
 //! before it is sent. A part that contradicts the rest is left out and the last update says why
 //! (`unknown`, [`UPDATE_INCONSISTENT`] or [`SLOTS_INCONSISTENT`]): the
 //! controller refuses a `Register` whole, and what could be read is still worth showing.
+//!
+//! The record of the stage command (`/var/lib/torngat/host-update.json`, see [`crate::stage`]) is
+//! read too, with the kernel's boot id (`/proc/sys/kernel/random/boot_id`; the boot partition is
+//! not readable here): a record that says the boot image is installed, for a version that waits in
+//! the other slot and that was written in this same boot (the record holds the boot id it was
+//! written in; a different one means the machine has started since), is `staged`; one that does
+//! not say so, or whose slot does not hold the version complete, is `failed` with
+//! [`WRITE_INTERRUPTED`]; a version that a boot started since and that is not kept is `failed`
+//! with [`NOT_MARKED_GOOD`], as without a record. The only write, by [`collect`] alone: once the
+//! version of the record is confirmed, the record is deleted.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -41,6 +53,9 @@ use torngat_hostupdate::layout::{self, SlotImage, Slots};
 use torngat_hostupdate::{Partition, RootHash, Slot, Version, osrel, status};
 use uuid::Uuid;
 
+use crate::stage::record::{RECORD_PATH, Record, valid_boot_id};
+use crate::stage::state::{Pending, pending};
+
 /// Largest file read here (os-release, a udev record, the command line are well under it).
 const MAX_FILE: u64 = 16 * 1024;
 /// How long one of the image's programs may take.
@@ -49,6 +64,9 @@ const PROGRAM_TIMEOUT: Duration = Duration::from_secs(10);
 /// the cause: a failed boot check, a TPM refusal, a timeout, a power cut), so the node booted the
 /// previous one.
 pub const NOT_MARKED_GOOD: &str = "not_marked_good";
+/// The reason of a failed update that was never tried: writing it to the slot did not finish (the
+/// record of the stage command is there, and the slot does not hold the version with a boot entry).
+pub const WRITE_INTERRUPTED: &str = "write_interrupted";
 /// Unknown: the image's programs could not say what this boot is, and nothing was read before
 /// (or not for [`UNREADABLE_LOOKS`] looks in a row).
 pub const BOOT_UNREADABLE: &str = "boot_unreadable";
@@ -78,6 +96,8 @@ pub struct Facts {
     pub running: Option<Version>,
     pub platform: Option<Version>,
     pub slots: Option<Slots>,
+    /// What the stage record says, if there is one that applies.
+    pub pending: Option<Pending>,
 }
 
 /// What the agent remembers between looks, across sessions: the last update read with a known
@@ -90,16 +110,63 @@ pub struct Memory {
 }
 
 /// The status of the host image under `root` (`/` but in tests), or `None` on a machine that is
-/// not the host image.
-pub async fn collect(root: &Path, memory: &Mutex<Memory>) -> Option<HostStatus> {
+/// not the host image. Writes nothing.
+pub async fn read_status(root: &Path, memory: &Mutex<Memory>) -> Option<HostStatus> {
     // sysfs, udev and /proc reads block: off the async workers.
     let r = root.to_path_buf();
     let facts = tokio::task::spawn_blocking(move || facts(&r))
         .await
         .ok()??;
     let boot = boot(root).await;
-    let mut m = memory.lock().unwrap_or_else(PoisonError::into_inner);
-    Some(m.status(&facts, boot))
+    let status = memory
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .status(&facts, boot);
+    Some(status)
+}
+
+/// [`read_status`], and, when the version of the stage record is confirmed, the record is deleted:
+/// only the node daemon forgets it.
+pub async fn collect(root: &Path, memory: &Mutex<Memory>) -> Option<HostStatus> {
+    let status = read_status(root, memory).await?;
+    if let HostUpdate::Confirmed { version } = &status.last_update {
+        forget_record(root, version);
+    }
+    Some(status)
+}
+
+/// What `torngatd host-update status` prints: the versions this node runs and holds, and how the
+/// last update went, as node status says it. Read only: it never deletes the record.
+pub async fn describe(root: &Path) -> String {
+    use std::fmt::Write as _;
+    let Some(status) = read_status(root, &Mutex::new(Memory::default())).await else {
+        return "This machine is not a Torngat host image.\n".into();
+    };
+    let or_unknown = |v: &Option<String>| v.clone().unwrap_or_else(|| "unknown".into());
+    let mut out = String::new();
+    let _ = writeln!(out, "Running:     {}", or_unknown(&status.os_version));
+    let _ = writeln!(out, "Platform:    {}", or_unknown(&status.platform_version));
+    if let Some(s) = &status.slots {
+        for (name, which, contents) in [("A", SlotName::A, &s.a), ("B", SlotName::B, &s.b)] {
+            let held = match contents {
+                SlotContents::Empty => "empty".to_string(),
+                SlotContents::Image { version } => version.clone(),
+                SlotContents::Unknown => "not complete".to_string(),
+            };
+            let booted = if s.booted == which { " (booted)" } else { "" };
+            let _ = writeln!(out, "Slot {name}:      {held}{booted}");
+        }
+    }
+    let last = match &status.last_update {
+        HostUpdate::None => "none".to_string(),
+        HostUpdate::Trial { version } => format!("trial {version}"),
+        HostUpdate::Staged { version } => format!("staged {version}: the next boot tries it"),
+        HostUpdate::Confirmed { version } => format!("confirmed {version}"),
+        HostUpdate::Failed { version, reason } => format!("FAILED {version} ({reason})"),
+        HostUpdate::Unknown { reason } => format!("unknown ({reason})"),
+    };
+    let _ = writeln!(out, "Last update: {last}");
+    out
 }
 
 fn file(root: &Path, path: impl AsRef<Path>) -> Option<Vec<u8>> {
@@ -128,15 +195,48 @@ pub fn facts(root: &Path) -> Option<Facts> {
     if osrel::one_value(&os_release, "VARIANT_ID") != Some("torngat-host") {
         return None;
     }
+    let running = osrel::one_value(&os_release, "IMAGE_VERSION").and_then(Version::parse);
+    let slots = slots(root);
     Some(Facts {
-        running: osrel::one_value(&os_release, "IMAGE_VERSION").and_then(Version::parse),
+        running,
         platform: version_in(
             root,
             "usr/lib/extension-release.d/extension-release.torngat-platform",
             "SYSEXT_VERSION_ID",
         ),
-        slots: slots(root),
+        slots,
+        pending: running
+            .zip(slots)
+            .and_then(|(r, s)| pending_update(root, r, s)),
     })
+}
+
+/// The record of the stage command (what it says is not trusted beyond showing: a record that
+/// cannot be read, or of a format this version does not know, is no record).
+fn record(root: &Path) -> Option<Record> {
+    Record::parse(&file(root, RECORD_PATH)?).ok()
+}
+
+/// The kernel's id of the boot of `root` (`/proc/sys/kernel/random/boot_id`): new at every boot.
+pub(crate) fn boot_id(root: &Path) -> Option<String> {
+    let id = text(root, "proc/sys/kernel/random/boot_id")?;
+    let id = id.trim_end();
+    valid_boot_id(id).then(|| id.to_owned())
+}
+
+/// What the record says about the other slot, given what runs and what the slots hold.
+fn pending_update(root: &Path, running: Version, slots: Slots) -> Option<Pending> {
+    pending(&record(root)?, running, &slots, boot_id(root).as_deref())
+}
+
+/// Deletes the stage record when it is of `version`, which is confirmed: the update is done.
+fn forget_record(root: &Path, version: &str) {
+    if record(root).is_some_and(|r| r.version.to_string() == version)
+        && let Err(e) = std::fs::remove_file(root.join(RECORD_PATH))
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(error = %e, "host status: cannot delete the record of a confirmed update");
+    }
 }
 
 fn unknown(reason: &str) -> HostUpdate {
@@ -155,7 +255,7 @@ impl Memory {
         let update = match boot {
             Some(_) => {
                 self.unreadable = 0;
-                let u = last_update(facts.running, facts.slots, boot);
+                let u = last_update(facts.running, facts.slots, boot, facts.pending);
                 self.update = Some(u.clone());
                 u
             }
@@ -223,8 +323,12 @@ fn api_slots(s: Slots) -> HostSlots {
     }
 }
 
-/// How the last update went, from what this boot is and what the slots hold:
+/// How the last update went, from what this boot is, what the slots hold and what the stage
+/// record says (`pending`):
 /// - a trial boot: `trial` of the running version, `confirmed` once it was marked good;
+/// - the record names a version that waits in the other slot with its boot image never tried:
+///   `staged`; one the write of which did not finish (the slot does not hold it complete, or has
+///   no boot image for it): `failed`, [`WRITE_INTERRUPTED`];
 /// - otherwise, the other slot holds a newer version than the running one: that version was
 ///   tried and not kept (`failed`, [`NOT_MARKED_GOOD`]). Not exact: an operator who starts the
 ///   older image by hand from the boot menu after a kept update gets `failed` too;
@@ -236,6 +340,7 @@ pub fn last_update(
     running: Option<Version>,
     slots: Option<Slots>,
     boot: Option<Boot>,
+    pending: Option<Pending>,
 ) -> HostUpdate {
     let Some(running) = running else {
         return HostUpdate::None;
@@ -250,18 +355,28 @@ pub fn last_update(
             HostUpdate::Trial { version }
         };
     }
+    match pending {
+        Some(Pending::Staged(v)) => {
+            return HostUpdate::Staged {
+                version: v.to_string(),
+            };
+        }
+        Some(Pending::Interrupted(v)) => {
+            return HostUpdate::Failed {
+                version: v.to_string(),
+                reason: WRITE_INTERRUPTED.into(),
+            };
+        }
+        None => {}
+    }
     let other = slots.map(|s| match s.booted {
         Slot::A => s.b,
         Slot::B => s.a,
     });
     match other {
         // Also shown, wrongly, when an operator starts the older image by hand from the boot
-        // menu after a kept update (the older signed image stays on the boot partition).
-        // TODO(#87, the part that writes a slot): this inference is wrong once a slot can be
-        // written without booting it (an update staged, the reboot later): the newer version is
-        // then waiting, not failed. That part must record the staged update (its version, in
-        // state it writes before the slot) and report `staged` from it here, and keep `failed`
-        // for a newer version that was booted and not kept.
+        // menu after a kept update (the older signed image stays on the boot partition). A
+        // version waiting to be tried is `staged`, from the record, before it gets here.
         Some(SlotImage::Image(v)) if v > running => HostUpdate::Failed {
             version: v.to_string(),
             reason: NOT_MARKED_GOOD.into(),
@@ -290,28 +405,30 @@ struct Part {
     size: u64,
 }
 
-/// The two `/usr` slots of the disk the running `/usr` is on, if it is layout 1.
-fn slots(root: &Path) -> Option<Slots> {
-    let booted = RootHash::from_cmdline(&file(root, "proc/cmdline")?).ok()?;
+/// The entries of the directory `dir` under `root`, sorted.
+fn names(root: &Path, dir: &Path) -> Option<Vec<String>> {
+    let mut v: Vec<String> = std::fs::read_dir(root.join(dir))
+        .ok()?
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    v.sort();
+    Some(v)
+}
+
+/// The name of the disk (`sda`) the running `/usr` is on: the one that has, as partitions, what the
+/// dm-verity device `usr` is built on.
+pub(crate) fn boot_disk(root: &Path) -> Option<String> {
     let block = PathBuf::from("sys/block");
-    let names = |dir: &Path| -> Option<Vec<String>> {
-        let mut v: Vec<String> = std::fs::read_dir(root.join(dir))
-            .ok()?
-            .flatten()
-            .filter_map(|e| e.file_name().into_string().ok())
-            .collect();
-        v.sort();
-        Some(v)
-    };
-    let disks = names(&block)?;
+    let disks = names(root, &block)?;
     // The dm-verity device `/usr` is mounted from, and the partitions under it.
     let usr = disks.iter().find(|d| {
         d.starts_with("dm-")
             && text(root, block.join(d).join("dm/name")).as_deref() == Some("usr\n")
     })?;
-    let under = names(&block.join(usr).join("slaves"))?;
+    let under = names(root, &block.join(usr).join("slaves"))?;
     // Their disk: the one that has them all as partitions.
-    let disk = disks.iter().find(|d| {
+    disks.into_iter().find(|d| {
         !under.is_empty()
             && under.iter().all(|p| {
                 root.join(&block)
@@ -320,9 +437,16 @@ fn slots(root: &Path) -> Option<Slots> {
                     .join("partition")
                     .is_file()
             })
-    })?;
+    })
+}
+
+/// The two `/usr` slots of the disk the running `/usr` is on, if it is layout 1.
+fn slots(root: &Path) -> Option<Slots> {
+    let booted = RootHash::from_cmdline(&file(root, "proc/cmdline")?).ok()?;
+    let block = PathBuf::from("sys/block");
+    let disk = &boot_disk(root)?;
     let mut parts = Vec::new();
-    for p in names(&block.join(disk))? {
+    for p in names(root, &block.join(disk))? {
         let dir = block.join(disk).join(&p);
         let Some(number) = text(root, dir.join("partition")) else {
             continue;
@@ -401,7 +525,7 @@ fn exit_answer(code: Option<i32>, no: i32) -> Option<bool> {
 }
 
 /// What this boot is, from the image's own programs; `None` when one of them could not tell.
-async fn boot(root: &Path) -> Option<Boot> {
+pub(crate) async fn boot(root: &Path) -> Option<Boot> {
     let program = |name: &str| root.join("usr/lib/torngat").join(name);
     let trial = answer(&program("trial-boot"), &[], 1, PROGRAM_TIMEOUT).await?;
     let counted = answer(
@@ -441,8 +565,8 @@ pub struct Target {
 /// channel opened with the node's own identity. The controller answers only from the node's own
 /// record; the text it sends must be a release version, or the answer is refused.
 ///
-/// Nothing calls this outside tests yet: the command that stages a host image will, and will
-/// install only this exact version (issue 87).
+/// Called by the stage command (`torngatd host-update stage`), which installs only this exact
+/// version, and asks again before it installs the boot image.
 pub async fn target(
     client: &mut torngat_proto::v1::control_client::ControlClient<tonic::transport::Channel>,
 ) -> Result<Target, crate::AgentError> {
@@ -589,6 +713,131 @@ mod tests {
         counted: false,
         blessed: false,
     };
+
+    /// The boot the stage command ran in, and a later one.
+    const BOOT: &str = "3f1c9e0a-5b7d-4c2e-9a41-0d8e6f2b7a15";
+    const LATER_BOOT: &str = "9b2d4c6e-1a3f-4e5d-8c7b-6a5f4e3d2c1b";
+
+    /// The record of the stage command, as it writes it.
+    fn put_record(root: &Path, version: &str, installed: bool) {
+        let record = Record {
+            version: v(version),
+            generation: 1,
+            time: time::OffsetDateTime::from_unix_timestamp(1_796_205_600).unwrap(),
+            boot_id: BOOT.into(),
+            installed,
+        };
+        put(
+            root,
+            RECORD_PATH,
+            std::str::from_utf8(&record.to_bytes()).unwrap(),
+        );
+    }
+
+    fn boot_id_is(root: &Path, id: &str) {
+        put(root, "proc/sys/kernel/random/boot_id", &format!("{id}\n"));
+    }
+
+    #[test]
+    fn the_stage_record_tells_staged_from_failed() {
+        let state = |t: &tempfile::TempDir| {
+            let h = read(t.path(), Some(NORMAL)).unwrap();
+            assert_eq!(h.validate(), Ok(()));
+            assert_eq!(status::check(&h), Ok(()));
+            h.last_update
+        };
+        let failed = |reason: &str| HostUpdate::Failed {
+            version: "2026.2.0".into(),
+            reason: reason.into(),
+        };
+        // Written, its boot image installed, and no boot since: staged.
+        let t = node("2026.1.0", labels("2026.2.0"));
+        put_record(t.path(), "2026.2.0", true);
+        boot_id_is(t.path(), BOOT);
+        assert_eq!(
+            state(&t),
+            HostUpdate::Staged {
+                version: "2026.2.0".into()
+            }
+        );
+        // The node started since: the version was tried and not kept.
+        boot_id_is(t.path(), LATER_BOOT);
+        assert_eq!(state(&t), failed(NOT_MARKED_GOOD));
+        // The boot id is not known, or not one: nothing is said of the record, as without one.
+        std::fs::remove_file(t.path().join("proc/sys/kernel/random/boot_id")).unwrap();
+        assert_eq!(state(&t), failed(NOT_MARKED_GOOD));
+        boot_id_is(t.path(), "not a boot id");
+        assert_eq!(state(&t), failed(NOT_MARKED_GOOD));
+        // The boot image is not installed: the write did not finish.
+        boot_id_is(t.path(), BOOT);
+        put_record(t.path(), "2026.2.0", false);
+        assert_eq!(state(&t), failed(WRITE_INTERRUPTED));
+        // An empty slot with a record: the same.
+        let t = node("2026.1.0", empty());
+        put_record(t.path(), "2026.2.0", true);
+        boot_id_is(t.path(), BOOT);
+        assert_eq!(state(&t), failed(WRITE_INTERRUPTED));
+        // Without the record, a newer version in the other slot is a failed trial, as it was.
+        let t = node("2026.1.0", labels("2026.2.0"));
+        boot_id_is(t.path(), BOOT);
+        assert_eq!(state(&t), failed(NOT_MARKED_GOOD));
+        // A record of a format this version does not know is no record.
+        put(
+            t.path(),
+            RECORD_PATH,
+            r#"{"format":2,"version":"2026.2.0","generation":1,"time":"2026-12-02T10:00:00Z"}"#,
+        );
+        assert_eq!(state(&t), failed(NOT_MARKED_GOOD));
+    }
+
+    /// `describe` and `read_status` leave the record of a confirmed version; `collect` (the
+    /// daemon's) deletes it.
+    #[tokio::test]
+    async fn only_the_daemon_forgets_the_record_of_a_confirmed_version() {
+        // Not a trial, the booted entry has no counter, the other slot holds an older version:
+        // the running version is `confirmed`.
+        let t = node("2026.1.0", labels("2025.12.3"));
+        for name in ["trial-boot", "loader-var"] {
+            put(
+                t.path(),
+                &format!("usr/lib/torngat/{name}"),
+                "#!/bin/sh\nexit 1\n",
+            );
+            let p = t.path().join("usr/lib/torngat").join(name);
+            std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+                .unwrap();
+        }
+        put_record(t.path(), "2026.1.0", true);
+        let path = t.path().join(RECORD_PATH);
+        let confirmed = HostUpdate::Confirmed {
+            version: "2026.1.0".into(),
+        };
+        let memory = Mutex::new(Memory::default());
+        let status = read_status(t.path(), &memory).await.unwrap();
+        assert_eq!(status.last_update, confirmed);
+        assert!(path.exists(), "read_status deleted the record");
+        assert!(describe(t.path()).await.contains("confirmed 2026.1.0"));
+        assert!(path.exists(), "describe deleted the record");
+        let status = collect(t.path(), &memory).await.unwrap();
+        assert_eq!(status.last_update, confirmed);
+        assert!(
+            !path.exists(),
+            "collect keeps the record of a confirmed version"
+        );
+    }
+
+    #[test]
+    fn the_record_of_a_confirmed_version_is_deleted_and_no_other() {
+        let t = node("2026.1.0", empty());
+        put_record(t.path(), "2026.2.0", true);
+        let path = t.path().join(RECORD_PATH);
+        forget_record(t.path(), "2026.1.0");
+        assert!(path.exists(), "another version is confirmed");
+        forget_record(t.path(), "2026.2.0");
+        assert!(!path.exists());
+        // Nothing to delete is no error.
+        forget_record(t.path(), "2026.2.0");
+    }
 
     #[test]
     fn reads_what_the_host_image_records() {
@@ -974,20 +1223,20 @@ mod tests {
         let older = slots(img("2026.2.0"), img("2026.1.0"));
         let at = |version: &str| version.to_string();
         assert_eq!(
-            last_update(running, older, Some(trial)),
+            last_update(running, older, Some(trial), None),
             HostUpdate::Trial {
                 version: at("2026.2.0")
             }
         );
         assert_eq!(
-            last_update(running, older, Some(kept)),
+            last_update(running, older, Some(kept), None),
             HostUpdate::Confirmed {
                 version: at("2026.2.0")
             }
         );
         // A later boot of the kept version (no counter left).
         assert_eq!(
-            last_update(running, older, Some(NORMAL)),
+            last_update(running, older, Some(NORMAL), None),
             HostUpdate::Confirmed {
                 version: at("2026.2.0")
             }
@@ -997,31 +1246,85 @@ mod tests {
             counted: true,
             ..NORMAL
         };
-        assert_eq!(last_update(running, older, Some(by_hand)), HostUpdate::None);
-        assert_eq!(last_update(running, older, None), HostUpdate::None);
+        assert_eq!(
+            last_update(running, older, Some(by_hand), None),
+            HostUpdate::None
+        );
+        assert_eq!(last_update(running, older, None, None), HostUpdate::None);
         // Fallback: the newer version is in the other slot (slot B, or slot A when B is booted).
         let failed = HostUpdate::Failed {
             version: at("2026.3.0"),
             reason: NOT_MARKED_GOOD.into(),
         };
         let newer = slots(img("2026.2.0"), img("2026.3.0"));
-        assert_eq!(last_update(running, newer, Some(NORMAL)), failed);
-        assert_eq!(last_update(running, newer, None), failed);
+        assert_eq!(last_update(running, newer, Some(NORMAL), None), failed);
+        assert_eq!(last_update(running, newer, None, None), failed);
         let on_b = Some(Slots {
             booted: Slot::B,
             a: img("2026.3.0"),
             b: img("2026.2.0"),
         });
-        assert_eq!(last_update(running, on_b, Some(by_hand)), failed);
+        assert_eq!(last_update(running, on_b, Some(by_hand), None), failed);
         // Nothing to say.
         for other in [SlotImage::Empty, SlotImage::Unknown] {
             assert_eq!(
-                last_update(running, slots(img("2026.2.0"), other), Some(NORMAL)),
+                last_update(running, slots(img("2026.2.0"), other), Some(NORMAL), None),
                 HostUpdate::None
             );
         }
-        assert_eq!(last_update(running, None, Some(NORMAL)), HostUpdate::None);
-        assert_eq!(last_update(None, newer, Some(trial)), HostUpdate::None);
+        assert_eq!(
+            last_update(running, None, Some(NORMAL), None),
+            HostUpdate::None
+        );
+        assert_eq!(
+            last_update(None, newer, Some(trial), None),
+            HostUpdate::None
+        );
+    }
+
+    #[test]
+    fn the_last_update_from_the_stage_record() {
+        use crate::stage::state::Pending;
+        let img = |s: &str| SlotImage::Image(v(s));
+        let on_a = |b: SlotImage| {
+            Some(Slots {
+                booted: Slot::A,
+                a: img("2026.1.0"),
+                b,
+            })
+        };
+        let running = Some(v("2026.1.0"));
+        let staged = Some(Pending::Staged(v("2026.2.0")));
+        let broken = Some(Pending::Interrupted(v("2026.2.0")));
+        let slots = on_a(img("2026.2.0"));
+        // Waiting in the other slot with its try: not a failure of a boot that never happened.
+        assert_eq!(
+            last_update(running, slots, Some(NORMAL), staged),
+            HostUpdate::Staged {
+                version: "2026.2.0".into()
+            }
+        );
+        assert_eq!(
+            last_update(running, on_a(SlotImage::Empty), Some(NORMAL), broken),
+            HostUpdate::Failed {
+                version: "2026.2.0".into(),
+                reason: WRITE_INTERRUPTED.into()
+            }
+        );
+        // The record does not hide a trial, and without it a newer version is a failed trial.
+        let trial = Boot {
+            trial: true,
+            counted: true,
+            blessed: false,
+        };
+        assert!(matches!(
+            last_update(running, slots, Some(trial), staged),
+            HostUpdate::Trial { .. }
+        ));
+        assert!(matches!(
+            last_update(running, slots, Some(NORMAL), None),
+            HostUpdate::Failed { reason, .. } if reason == NOT_MARKED_GOOD
+        ));
     }
 
     #[test]

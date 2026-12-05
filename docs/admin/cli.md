@@ -73,12 +73,13 @@ has none and gets no instance until it has `compute` (see [Roles](nodes.md#roles
 [Roles](nodes.md#roles)).
 `node set-roles` keeps a node's target host version; `node set-host-version <node> none` clears it.
 `node set-host-version` records the host image version a node is meant to run, beside the version it reports (`TARGET`, `-`
-for none; see [Target host version](nodes.md#target-host-version)). In this version nothing installs it yet: it is
-only stored and shown, and the update command comes next. A version that is not `year.release.revision` is refused.
+for none; see [Target host version](nodes.md#target-host-version)). It is what `torngatd host-update stage` on the node
+writes, and only that exact version ([Updating a node's operating system](changes.md#updating-a-nodes-operating-system)).
+A version that is not `year.release.revision` is refused.
 `node list` also shows when each node's certificate expires, with `WARNING` when its renewal has not succeeded and
 expiry is near; `node get` shows it in `status.certificate` (see [Certificates](nodes.md#certificates)).
 It also shows the operating system and platform versions each node runs (`OS`, `PLATFORM`) and its last update of
-the operating system (`HOST UPDATE`, `FAILED <version>` when a new version was tried and not kept); `node get` shows
+the operating system (`HOST UPDATE`: `staged <version>` when a new version waits for the next start, `FAILED <version>` when one was tried and not kept or its write did not finish); `node get` shows
 them in `status.host` (see [A node's host image and last update](changes.md#a-nodes-host-image-and-last-update)).
 `node renewal-token` makes a one-time token that gives a node whose certificate has expired a new one (`torngatd
 renew` on that node, see [A node whose certificate has expired](nodes.md#a-node-whose-certificate-has-expired)). It
