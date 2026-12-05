@@ -3,7 +3,8 @@
 //! An instance carries `status.pending_operation` until it first reaches its desired power state
 //! (or fails). Each pass completes the operation record (creating it if the API server has not
 //! written it yet), then clears the link. Both steps are idempotent, so a crash or store error at
-//! any point is repaired by the next pass.
+//! any point is repaired by the next pass. An instance being deleted carries its delete's operation
+//! there instead, which [`crate::deletes`] finishes.
 
 use torngat_api::compute::{Instance, InstancePhase, PowerState};
 use torngat_api::operation::{Operation, OperationError};
@@ -65,6 +66,10 @@ pub async fn complete_operations_once(ctl: &Controller) -> Result<usize, Schedul
         let Ok(mut inst) = serde_json::from_slice::<Instance>(&v.value) else {
             continue;
         };
+        // Its operation is the delete's, finished by `crate::deletes`.
+        if inst.metadata.delete_time.is_some() {
+            continue;
+        }
         let Some(op_id) = inst.status.pending_operation else {
             continue;
         };
@@ -83,6 +88,7 @@ pub async fn complete_operations_once(ctl: &Controller) -> Result<usize, Schedul
                 target,
                 done: true,
                 error,
+                message: None,
             },
         )
         .await?;

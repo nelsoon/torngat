@@ -7,7 +7,8 @@
 //!   instance has a node: placed on that node first if it was not placed yet. Local volumes bind
 //!   instances to their node, so the scheduler takes them into account ([`Needs`]).
 //! - A volume is released when its instance is gone or no longer lists it, and only once its node
-//!   closed it (`status.open`): the instance's VM may still be stopping.
+//!   closed it (`status.open`): the instance's VM may still be stopping. An instance being deleted
+//!   is not gone: it is removed only once its node reported it stopped (`crate::deletes`).
 //! - If an instance or volume does not decode, nothing is released or deleted.
 
 use std::collections::{BTreeMap, HashMap};
@@ -384,7 +385,13 @@ pub async fn disks_once(ctl: &Controller) -> Result<(Option<World>, usize), Sche
     let by_uid: BTreeMap<Uuid, &Instance> =
         w.instances.iter().map(|i| (i.metadata.uid, i)).collect();
 
-    for inst in &w.instances {
+    // One being deleted keeps what it has (its volumes stay attached to it until it is gone) and
+    // gets nothing more.
+    for inst in w
+        .instances
+        .iter()
+        .filter(|i| i.metadata.delete_time.is_none())
+    {
         let r = async {
             let mut n = boot_disk(ctl, &w, inst).await?;
             if let Some(node) = &inst.status.node {

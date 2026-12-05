@@ -1,6 +1,7 @@
 //! Minimal scheduler: place each pending, desired-running instance on the live compute node with
 //! the most free memory that can fit it, and where its volumes are or fit. Topology-aware placement
-//! (claims, NUMA) comes later.
+//! (claims, NUMA) comes later. An instance being deleted is never placed nor moved, and counts on
+//! its node until it is removed.
 
 use std::collections::HashMap;
 
@@ -85,12 +86,17 @@ async fn schedule_with(
         let Ok(i) = serde_json::from_slice::<Instance>(&v.value) else {
             continue;
         };
+        // One being deleted counts on its node until it is removed, and is never placed.
         match &i.status.node {
             Some(n) => {
                 *used.entry(n.clone()).or_default() += i.spec.memory_mib;
                 *count.entry(n.clone()).or_default() += 1;
             }
-            None if i.spec.power_state == PowerState::Running => pending.push((k, v.revision, i)),
+            None if i.spec.power_state == PowerState::Running
+                && i.metadata.delete_time.is_none() =>
+            {
+                pending.push((k, v.revision, i));
+            }
             None => {}
         }
     }
@@ -203,6 +209,57 @@ mod tests {
         assert_eq!(schedule_with(&ctl, None, 2).await.unwrap(), 2);
         assert_eq!(schedule_with(&ctl, None, 2).await.unwrap(), 0, "full");
         assert_eq!(schedule_with(&ctl, None, 3).await.unwrap(), 1);
+        store.shutdown().await.unwrap();
+    }
+
+    /// An instance being deleted is never placed, and one on a node counts there until it is
+    /// removed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_deleting_instance_is_never_placed_and_counts_on_its_node() {
+        let (_dir, store) = store().await;
+        let ctl = Controller::new(
+            store.clone(),
+            Arc::new(torngat_keys::PlatformKey::generate().unwrap()),
+        );
+        let node = json!({
+            "metadata": {"name": "n1", "scope": torngat_api::Scope::Platform, "uid": uuid::Uuid::now_v7(), "generation": 1},
+            "spec": {"roles": ["compute"]},
+            "status": {"phase": "active", "inventory": {"arch": "x86_64", "numa_nodes": [{"id": 0, "cpus": [0], "memory_bytes": 1u64 << 40}]}},
+        });
+        store
+            .put(
+                keys::node(&n("n1")).unwrap(),
+                serde_json::to_vec(&node).unwrap(),
+                Precondition::None,
+            )
+            .await
+            .unwrap();
+        ctl.live.touch(&n("n1"));
+        let deleting = |name: &str, node: Option<&str>| {
+            let mut v: serde_json::Value =
+                serde_json::from_slice(&instance(name, node, &[])).unwrap();
+            v["metadata"]["delete_time"] = json!("2026-12-04T00:00:00Z");
+            serde_json::to_vec(&v).unwrap()
+        };
+        let ikey = crate::node_index::tests::ikey;
+        for (name, node) in [("on", Some("n1")), ("nowhere", None)] {
+            store
+                .put(ikey(name), deleting(name, node), Precondition::None)
+                .await
+                .unwrap();
+        }
+        assert_eq!(schedule_with(&ctl, None, 2).await.unwrap(), 0, "not placed");
+        let nowhere = store.get(&ikey("nowhere")).await.unwrap().unwrap();
+        let nowhere: Instance = serde_json::from_slice(&nowhere.value).unwrap();
+        assert_eq!(nowhere.status.node, None);
+        // n1 holds one of two: one more fits, not two.
+        for name in ["a", "b"] {
+            store
+                .put(ikey(name), instance(name, None, &[]), Precondition::None)
+                .await
+                .unwrap();
+        }
+        assert_eq!(schedule_with(&ctl, None, 2).await.unwrap(), 1);
         store.shutdown().await.unwrap();
     }
 }
