@@ -427,7 +427,7 @@ impl Client {
                 .call(member_id, leader.id(), leader.read_index())
                 .await
                 .map_err(|_| StoreError::Unavailable)??;
-            member.linearized(&index, deadline).await?.get(&key(name))
+            member.linearized(index, deadline).await?.get(&key(name))
         };
         match tokio::time::timeout_at(deadline, read).await {
             Ok(Ok(v)) => {

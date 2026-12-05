@@ -953,10 +953,11 @@ async fn a_read_through_a_read_index_sees_every_write_acknowledged_before_it() {
     let soon = || tokio::time::Instant::now() + Duration::from_secs(5);
 
     let r1 = put_on_leader(&stores, None, key("ri"), b"v1").await;
-    let index = leader.read_index().await.unwrap();
-    assert!(index.index() >= r1);
     for s in &stores {
-        let v = s.linearized(&index, soon()).await.unwrap().get(&key("ri"));
+        // One index per read.
+        let index = leader.read_index().await.unwrap();
+        assert!(index.index() >= r1);
+        let v = s.linearized(index, soon()).await.unwrap().get(&key("ri"));
         assert_eq!(v.unwrap().unwrap().revision, r1, "replica {}", s.id());
     }
 
@@ -969,17 +970,19 @@ async fn a_read_through_a_read_index_sees_every_write_acknowledged_before_it() {
     assert!(index.index() >= r2);
     let started = Instant::now();
     let deadline = tokio::time::Instant::now() + Duration::from_millis(300);
-    let r = lagging.linearized(&index, deadline).await;
+    let r = lagging.linearized(index, deadline).await;
     assert!(matches!(r, Err(StoreError::Unavailable)), "{r:?}");
     let took = started.elapsed();
     assert!(
         took >= Duration::from_millis(290) && took < Duration::from_secs(2),
         "{took:?}"
     );
-    // Back in, it waits for the write and then reads it, with the same index.
+    // Back in, with a new index, it waits for the write and then reads it.
     net.heal();
+    let index = leader.read_index().await.unwrap();
+    assert!(index.index() >= r2);
     let v = lagging
-        .linearized(&index, soon())
+        .linearized(index, soon())
         .await
         .unwrap()
         .get(&key("ri"));
@@ -1001,12 +1004,13 @@ async fn a_read_through_a_read_index_sees_every_write_acknowledged_before_it() {
     assert!(old.read_index().await.is_err());
     let deadline = tokio::time::Instant::now() + Duration::from_millis(300);
     assert!(matches!(
-        old.linearized(&index, deadline).await,
+        old.linearized(index, deadline).await,
         Err(StoreError::Unavailable)
     ));
     net.heal();
     for s in &stores {
-        let v = s.linearized(&index, soon()).await.unwrap().get(&key("ri"));
+        let index = new.read_index().await.unwrap();
+        let v = s.linearized(index, soon()).await.unwrap().get(&key("ri"));
         let v = v.unwrap().unwrap();
         assert_eq!((v.revision, v.value.as_slice()), (r3, &b"v3"[..]));
     }
@@ -1077,6 +1081,33 @@ async fn a_cut_off_leader_answers_unavailable_within_the_bound() {
     }
 }
 
+/// A leader cut off from its quorum learns it from openraft within its lease
+/// (`election_timeout_max`, 1.2 s: `QuorumNotEnough`), and the store answers that `Unavailable`
+/// at once, well before its own read bound (here 3 s): the mapping, not the deadline, answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_read_without_a_quorum_is_unavailable_before_the_read_bound() {
+    let net = TestNet::default();
+    let dirs: Vec<TempDir> = (0..3).map(|_| TempDir::new().unwrap()).collect();
+    let bound = Duration::from_secs(3);
+    let stores = three(&net, &dirs, bound).await;
+    put_on_leader(&stores, None, key("nq"), b"0").await;
+    let (leader, _) = leader_and_others(&stores, None).await;
+    net.isolate(leader.id());
+    let started = Instant::now();
+    let r = leader.get(&key("nq")).await;
+    let took = started.elapsed();
+    assert!(matches!(r, Err(StoreError::Unavailable)), "{r:?}");
+    assert!(took < Duration::from_secs(2), "{took:?}");
+    let started = Instant::now();
+    let r = leader.read_index().await;
+    let took = started.elapsed();
+    assert!(matches!(r, Err(StoreError::Unavailable)), "{r:?}");
+    assert!(took < Duration::from_secs(2), "{took:?}");
+    net.heal();
+    for s in &stores {
+        s.shutdown().await.unwrap();
+    }
+}
 /// With its state machine stalled (as a frozen disk would), a write is committed but not
 /// applied: it answers `Unavailable` at its bound and not before, a read cannot wait for it
 /// either, and once the disk is back the write is there: `Unavailable` was not a refusal.
@@ -1093,7 +1124,8 @@ async fn a_write_on_a_stalled_disk_is_unavailable_in_time_and_commits_later() {
         .await
         .unwrap();
 
-    let stall = Duration::from_millis(1500);
+    // Long enough that the read after the write still meets the stall under load.
+    let stall = Duration::from_secs(3);
     s.stall_apply_until(tokio::time::Instant::now() + stall)
         .unwrap();
     let started = Instant::now();
@@ -1134,7 +1166,7 @@ async fn a_read_index_is_ready_at_its_index_and_not_one_before() {
     let (_, applied, _) = s.progress();
     assert_eq!(index.index(), applied);
     let now = tokio::time::Instant::now();
-    let v = s.linearized(&index, now).await.unwrap().get(&key("n"));
+    let v = s.linearized(index, now).await.unwrap().get(&key("n"));
     assert_eq!(v.unwrap().unwrap().value, b"1");
 
     // One entry committed and not applied: the index is one past what this replica applied.
@@ -1157,12 +1189,15 @@ async fn a_read_index_is_ready_at_its_index_and_not_one_before() {
     assert_eq!(s.progress().1, applied);
     let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
     assert!(matches!(
-        s.linearized(&index, deadline).await,
+        s.linearized(index, deadline).await,
         Err(StoreError::Unavailable)
     ));
+    // Once the entry is applied, a new index at the same position is ready.
     writer.await.unwrap().unwrap();
+    let index = s.read_index().await.unwrap();
+    assert_eq!(index.index(), applied + 1);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    let v = s.linearized(&index, deadline).await;
+    let v = s.linearized(index, deadline).await;
     assert_eq!(v.unwrap().get(&key("n")).unwrap().unwrap().value, b"2");
     s.shutdown().await.unwrap();
 }

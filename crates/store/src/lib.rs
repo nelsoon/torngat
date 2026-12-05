@@ -442,13 +442,23 @@ impl Store {
     /// [`Store::op_counts`]. Errors: [`StoreError::NotLeader`] at once on a replica that does not
     /// lead (definite), [`StoreError::Unavailable`] when no quorum answers in time.
     pub async fn read_index(&self) -> Result<ReadIndex, StoreError> {
-        self.read_index_by(tokio::time::Instant::now() + self.read_timeout)
-            .await
+        let linearizer = self
+            .leader_linearizer(tokio::time::Instant::now() + self.read_timeout)
+            .await?;
+        Ok(ReadIndex {
+            noop: *linearizer.noop_log_id(),
+            committed: linearizer.committed().copied(),
+        })
     }
 
-    async fn read_index_by(&self, deadline: tokio::time::Instant) -> Result<ReadIndex, StoreError> {
+    /// openraft's `Linearizer` for a read on this replica, which must be the leader: given once a
+    /// quorum has acknowledged, after the call began, that it still leads; by `deadline`.
+    async fn leader_linearizer(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<Linearizer<TypeConfig>, StoreError> {
         self.check_open()?;
-        let linearizer = tokio::time::timeout_at(
+        tokio::time::timeout_at(
             deadline,
             self.raft.get_read_linearizer(ReadPolicy::ReadIndex),
         )
@@ -462,10 +472,6 @@ impl Store {
             // lease): no answer, not a negative one.
             Some(LinearizableReadError::QuorumNotEnough(_)) => StoreError::Unavailable,
             _ => self.raft_err(e),
-        })?;
-        Ok(ReadIndex {
-            noop: *linearizer.noop_log_id(),
-            committed: linearizer.committed().copied(),
         })
     }
 
@@ -474,34 +480,48 @@ impl Store {
     /// began), then gives one read of this replica, which then holds every write acknowledged
     /// before the read began (openraft's "follower read": its `Linearizer`, rebuilt here).
     ///
+    /// The index is taken by value, and a [`ReadIndex`] is neither `Copy` nor `Clone`: one index
+    /// serves one read (a later read needs a new index, or it could miss writes acknowledged
+    /// since).
+    ///
     /// On any replica that receives Raft's log: a follower, a learner, the leader itself. Never
     /// blocks past `deadline`: [`StoreError::Unavailable`] then (a replica cut off from the
     /// leader, or too far behind). An index that no leader could have given is refused
     /// ([`StoreError::Raft`]).
     pub async fn linearized(
         &self,
-        index: &ReadIndex,
+        index: ReadIndex,
         deadline: tokio::time::Instant,
     ) -> Result<Linearized, StoreError> {
         self.check_open()?;
-        #[cfg(feature = "test-util")]
-        self.ops
-            .reads
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        self.await_applied(index, deadline).await?;
+        self.count_read();
+        index.check()?;
+        let linearizer = Linearizer::<TypeConfig>::new(self.id, index.noop, index.committed, None);
+        self.await_ready(linearizer, deadline).await?;
+        self.reader()
+    }
+
+    /// One read of this replica, once it may answer it.
+    fn reader(&self) -> Result<Linearized, StoreError> {
         Ok(Linearized {
             sm: self.serving_sm()?,
         })
     }
 
-    /// Waits until this replica has applied up to `index`, or `deadline`.
-    async fn await_applied(
+    /// Counts a read asked of this store ([`Store::op_counts`]).
+    fn count_read(&self) {
+        #[cfg(feature = "test-util")]
+        self.ops
+            .reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Waits until this replica has applied what `linearizer` requires, or `deadline`.
+    async fn await_ready(
         &self,
-        index: &ReadIndex,
+        linearizer: Linearizer<TypeConfig>,
         deadline: tokio::time::Instant,
     ) -> Result<(), StoreError> {
-        index.check()?;
-        let linearizer = Linearizer::<TypeConfig>::new(self.id, index.noop, index.committed, None);
         let wait = deadline.saturating_duration_since(tokio::time::Instant::now());
         match linearizer.try_await_ready(&self.raft, Some(wait)).await {
             Ok(Ok(_)) => Ok(()),
@@ -511,11 +531,14 @@ impl Store {
         }
     }
 
-    /// A linearizable read on this replica, which must be the leader, within [`READ_TIMEOUT`].
+    /// A linearizable read on this replica, which must be the leader, within [`READ_TIMEOUT`]:
+    /// openraft's own `Linearizer`, which knows what this replica has applied already.
     async fn linearize(&self) -> Result<Linearized, StoreError> {
         let deadline = tokio::time::Instant::now() + self.read_timeout;
-        let index = self.read_index_by(deadline).await?;
-        self.linearized(&index, deadline).await
+        self.count_read();
+        let linearizer = self.leader_linearizer(deadline).await?;
+        self.await_ready(linearizer, deadline).await?;
+        self.reader()
     }
 
     /// Confirms that this replica is the leader (ReadIndex: a quorum acknowledges it, the same
@@ -524,8 +547,8 @@ impl Store {
     /// [`READ_TIMEOUT`]. Reads no key: not counted as a read by [`Store::op_counts`].
     pub async fn confirm_leader(&self) -> Result<(), StoreError> {
         let deadline = tokio::time::Instant::now() + self.read_timeout;
-        let index = self.read_index_by(deadline).await?;
-        self.await_applied(&index, deadline).await
+        let linearizer = self.leader_linearizer(deadline).await?;
+        self.await_ready(linearizer, deadline).await
     }
 
     /// [`Store::confirm_leader`] with a bound on each of its two steps, telling a definite answer
@@ -542,11 +565,11 @@ impl Store {
             StoreError::Closed => Unconfirmed::Closed,
             e => Unconfirmed::Stopped(e.to_string()),
         };
-        let index = self
-            .read_index_by(tokio::time::Instant::now() + quorum)
+        let linearizer = self
+            .leader_linearizer(tokio::time::Instant::now() + quorum)
             .await
             .map_err(|e| unconfirmed(e, Unconfirmed::QuorumLate))?;
-        self.await_applied(&index, tokio::time::Instant::now() + apply)
+        self.await_ready(linearizer, tokio::time::Instant::now() + apply)
             .await
             .map_err(|e| unconfirmed(e, Unconfirmed::ApplyLate))
     }
@@ -801,9 +824,25 @@ impl std::fmt::Debug for LocalRead {
 /// It is what openraft's `Linearizer` keeps of the leader's confirmation: the log id of the
 /// leader's first entry in its term (its no-op) and its commit log id when the read was
 /// confirmed. The replica that reads rebuilds the `Linearizer` from both and waits for the larger
-/// (openraft 0.10.1, `Linearizer::new` and `try_await_ready`). Encoded with serde for the peer
-/// service, which carries it from the leader to the member. It names log positions only.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// (openraft 0.10.1, `Linearizer::new` and `try_await_ready`). It names log positions only.
+///
+/// One index serves one read: it is neither `Copy` nor `Clone`, and [`Store::linearized`] takes
+/// it by value. A read made later with an old index could miss writes acknowledged since. That
+/// stops reuse inside one process only: the type stays serializable, so an encoded index can be
+/// decoded again as many times as anyone likes.
+///
+/// Encoded with serde for the peer service (a later change), which carries it from the leader to
+/// the member. Rules for that crossing, which this type cannot enforce:
+/// - the call is bound to the cluster uid, and an index is accepted only from the leader in this
+///   replica's own membership, authenticated and authorized as such;
+/// - one index per read, asked after the read began, in the answer to that one request: never
+///   cached, batched for several reads, or reused;
+/// - the member, not the leader, sets the deadline of its wait.
+///
+/// An index from anyone else is a stale read waiting to happen: a forged or replayed low index is
+/// "ready" at once and the read misses every write after it. A forged high one only makes the
+/// read wait and answer [`StoreError::Unavailable`].
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadIndex {
     noop: LogIdOf<TypeConfig>,
     committed: Option<LogIdOf<TypeConfig>>,
@@ -1038,6 +1077,24 @@ mod tests {
             let bytes = rmp_serde::to_vec_named(&ri).unwrap();
             assert_eq!(rmp_serde::from_slice::<ReadIndex>(&bytes).unwrap(), ri);
         }
+    }
+
+    /// One read per index: a `ReadIndex` is neither `Clone` nor `Copy` (which needs `Clone`), so
+    /// once given by value to `Store::linearized` it cannot serve another read. The probe takes
+    /// its inherent constant only where its bound holds (the `does_impl` pattern), and is checked
+    /// on a type that is `Clone`. Both are checked when this test compiles.
+    #[test]
+    fn a_read_index_cannot_be_copied_or_cloned() {
+        struct Probe<T>(std::marker::PhantomData<T>);
+        trait NotClone {
+            const CLONE: bool = false;
+        }
+        impl<T> NotClone for Probe<T> {}
+        impl<T: Clone> Probe<T> {
+            const CLONE: bool = true;
+        }
+        const { assert!(Probe::<LogIdOf<TypeConfig>>::CLONE, "the probe sees Clone") };
+        const { assert!(!Probe::<ReadIndex>::CLONE, "ReadIndex must not be Clone") };
     }
 
     #[test]
