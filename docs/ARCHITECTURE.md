@@ -174,7 +174,9 @@ of the model from day one.
   key recorded for its node, since when). Ids are never given twice, a node has at most one record
   that is not removed, and a removed record is kept for good, unchanged; the store has single-key
   compare-and-swap writes only, and the crate's documentation says how these hold under concurrent
-  writers. `torngatd init` records its node as member 1, a controller voter. An administrator makes
+  writers. `torngatd init` records its node as member 1, a controller voter, at the peer address
+  given with `--peer-address` (without one, no other member can be added); `torngatd restore`
+  keeps the backup's records and makes member 1 the restored node, for its new key. An administrator makes
   a node a non-voting member with the role `standby-controller` (`PATCH
   /v1/platform/nodes/{node}`, `crates/apiserver/src/members.rs`): the API makes its record (`adding`,
   a new id, the peer address given or, by default, the address its control connection comes from,

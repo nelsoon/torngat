@@ -151,6 +151,16 @@ pub async fn restore(data: PathBuf, file: PathBuf, tpm_device: String) -> Res<()
         Some(v) => serde_json::from_slice(v)?,
         None => TpmPolicy::default(),
     };
+    // The backup's members must be ones this version restores (one controller, member 1 of this
+    // node, or none at all): checked before anything is written.
+    let rows = b.store.iter().map(|(k, v)| {
+        let v = torngat_store::Versioned {
+            revision: 0,
+            value: v.clone(),
+        };
+        (k.clone(), v)
+    });
+    torngat_members::Members::from_rows(rows).restorable(&b.name)?;
     let key_cfg = node_key::for_controller(policy.required, &tpm_device)?;
     for pem in &b.tpm_roots {
         torngat_pki::pem_certs(pem.as_bytes())?;
@@ -187,6 +197,14 @@ pub async fn restore(data: PathBuf, file: PathBuf, tpm_device: String) -> Res<()
         torngat_controller::sync_history::replace_history(&store).await?;
         // This machine's own key replaces the old controller's.
         torngat_controller::identity::enroll(&store, &b.name, &identity).await?;
+        // Its membership of the store: member 1, now for that key.
+        torngat_members::restore_first(
+            &store,
+            &b.name,
+            &identity.spki_sha256,
+            time::OffsetDateTime::now_utc(),
+        )
+        .await?;
         Res::Ok(())
     }
     .await;

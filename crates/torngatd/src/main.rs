@@ -114,6 +114,11 @@ enum Cmd {
         /// later with `torngat node set-roles`.
         #[arg(long, value_enum, value_delimiter = ',', default_values_t = [NodeRole::Controller, NodeRole::Compute])]
         roles: Vec<NodeRole>,
+        /// Where the cluster's other controllers will reach this one (`ip` or `ip:port`, port
+        /// 7445 by default): recorded with this node's membership of the store. Without it, no
+        /// other controller or standby controller can be added to the cluster.
+        #[arg(long, value_parser = torngat_api::node::parse_peer_address)]
+        peer_address: Option<SocketAddr>,
     },
     /// Enroll this node into an existing cluster.
     Join {
@@ -557,6 +562,7 @@ async fn init(
     tpm_device: String,
     tpm_ca: Vec<PathBuf>,
     roles: Vec<NodeRole>,
+    peer_address: Option<SocketAddr>,
 ) -> Res<()> {
     let name = node_name(&name)?;
     fresh_controller(&data)?;
@@ -588,14 +594,14 @@ async fn init(
             .await?;
         torngat_controller::identity::enroll(&store, &name, &my_identity).await?;
         // This node is the store's first member (Raft id 1, as the store was opened), a
-        // controller voter; the next member takes id 2. No peer address yet: nothing listens on
-        // the peer port.
+        // controller voter; the next member takes id 2. Without a peer address it takes no part
+        // in the peer transport, and no other member can be added.
         torngat_members::init_first(
             &store,
             torngat_members::NewMember {
                 node: name.clone(),
                 kind: torngat_api::node::MemberKind::Controller,
-                address: None,
+                address: peer_address,
                 spki_sha256: my_identity.spki_sha256.clone(),
             },
             time::OffsetDateTime::now_utc(),
@@ -643,6 +649,13 @@ async fn init(
     println!("Cluster created; this node is {name}.");
     println!("  CA:          {}", ca.hash());
     println!("  Node key:    {key_cfg}");
+    match peer_address {
+        Some(a) => println!("  Peer address: {a} (member 1 of the store)"),
+        None => println!(
+            "  Peer address: none (member 1 of the store): no other controller or standby \
+             controller can be added; give --peer-address to init to allow it"
+        ),
+    }
     println!(
         "  Roles:       {}",
         roles
@@ -1357,9 +1370,10 @@ async fn main_async() -> Res<()> {
             tpm_ca,
             allow_unsealed_root,
             roles,
+            peer_address,
         } => {
             check_root_sealed(allow_unsealed_root)?;
-            init(data, name, tpm, tpm_device, tpm_ca, roles).await
+            init(data, name, tpm, tpm_device, tpm_ca, roles, peer_address).await
         }
         Cmd::NewRecoveryCode { data } => new_recovery_code(data).await,
         Cmd::Restore {

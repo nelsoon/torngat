@@ -9,6 +9,10 @@
 instances at once. `--roles controller` (or any comma-separated list of the [roles below](#roles)) chooses
 otherwise.
 
+`torngatd init --peer-address <ip>[:<port>]` (port 7445 by default) records where the cluster's other controllers
+will reach this one. It cannot be added later: without it, no [standby controller](#standby-controllers) or other
+controller can be added to the cluster (`init` says so when it ends).
+
 ## Names
 
 Every node needs its own name: lowercase letters, digits and `-`, starting with a letter. A name can be used again once
@@ -96,8 +100,9 @@ instances again after the command.
 ## Standby controllers
 
 The controllers keep the cluster's state in a store that their members copy. `torngatd init` makes the first node
-its first member: a controller, member 1. The role `standby-controller` makes another node a member that never votes
-nor leads:
+its first member: a controller, member 1, at the address given with `--peer-address`. `torngat node get <first
+node>` shows it in `status.member`; without an `address` there, no other member can be added (make the cluster again
+with `--peer-address`). The role `standby-controller` makes another node a member that never votes nor leads:
 
 ```sh
 torngat node set-roles n2 compute,standby-controller                       # address: see below
@@ -134,7 +139,8 @@ Giving the role is refused, and nothing changes, for a node that:
   (loopback);
 - also has the role `controller`, or is member 1;
 - is still being removed (`state` `removing`): give the role again once it is removed;
-- is in a cluster made by a version without memberships (no member can be added there).
+- is in a cluster made by a version without memberships (no member can be added there);
+- is in a cluster whose first member has no peer address (`torngatd init` without `--peer-address`).
 
 A node that is a member (whatever its state but `removed`) cannot be [removed](#remove-a-node): take its role away
 first. A member that is taken away stays `removing` until a later version removes it.

@@ -500,3 +500,191 @@ async fn the_rules_hold_through_a_leader_change() {
         s.shutdown().await.unwrap();
     }
 }
+
+/// One replica, leading, empty: a store a restore writes into.
+async fn empty(dir: &Path) -> Store {
+    let net = TestNet::default();
+    let s = open(&net, dir, 1, torngat_store::READ_TIMEOUT).await;
+    s.initialize(BTreeMap::from([(1, Node::default())]))
+        .await
+        .unwrap();
+    s.raft()
+        .wait(Some(Duration::from_secs(10)))
+        .current_leader(1, "leader")
+        .await
+        .unwrap();
+    s
+}
+
+/// What the store holds under the records' prefix, key by key (revisions left out: a restore
+/// writes the backup's values anew).
+async fn raft_values(s: &Store) -> BTreeMap<String, Vec<u8>> {
+    s.read_prefixes(&[raft_prefix().unwrap()])
+        .await
+        .unwrap()
+        .0
+        .into_iter()
+        .map(|(k, v)| (k.as_str().to_owned(), v.value))
+        .collect()
+}
+
+/// Writes `values` as a restore writes a backup's keys.
+async fn write_backup(s: &Store, values: &BTreeMap<String, Vec<u8>>) {
+    for (k, v) in values {
+        s.put(
+            Key::try_from(k.clone()).unwrap(),
+            v.clone(),
+            Precondition::Absent,
+        )
+        .await
+        .unwrap();
+    }
+}
+
+/// A restore of a backup of this release: member 1 is the restored node with its new key, state
+/// voter, its address kept; every other record (a removed one byte for byte, a non-voting member)
+/// and the counter are as the backup has them, so no id is given again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restore_gives_member_1_the_new_key_and_keeps_everything_else() {
+    let dir = TempDir::new().unwrap();
+    let old = one(dir.path()).await;
+    let gone = create(&old, &new("n2"), at(1)).await.unwrap();
+    for (from, to) in [
+        (MemberState::Adding, MemberState::Removing),
+        (MemberState::Removing, MemberState::Removed),
+    ] {
+        set_state(&old, gone, &[from], to, at(2)).await.unwrap();
+    }
+    let standby = create(&old, &new("n3"), at(3)).await.unwrap();
+    let backup = raft_values(&old).await;
+    old.shutdown().await.unwrap();
+
+    let dir = TempDir::new().unwrap();
+    let s = empty(dir.path()).await;
+    write_backup(&s, &backup).await;
+    let key = "ef".repeat(32);
+    restore_first(&s, &name("c1"), &key, at(10)).await.unwrap();
+    let after = raft_values(&s).await;
+    let m = read(&s).await.unwrap();
+    let (id, _, first) = m.current(&name("c1")).unwrap().unwrap();
+    assert_eq!(id, FIRST_ID);
+    assert_eq!(
+        (first.kind, first.state, &first.spki_sha256, first.since),
+        (MemberKind::Controller, MemberState::Voter, &key, at(10))
+    );
+    assert_eq!(first.address, new("c1").address, "its address is kept");
+    for k in [
+        record_key(gone).unwrap(),
+        record_key(standby).unwrap(),
+        next_id_key().unwrap(),
+    ] {
+        assert_eq!(after[k.as_str()], backup[k.as_str()], "{k}");
+    }
+    assert_eq!(after.len(), backup.len());
+    // The next member takes the id after the backup's, never one given before.
+    assert_eq!(create(&s, &new("n4"), at(11)).await.unwrap(), standby + 1);
+    s.shutdown().await.unwrap();
+}
+
+/// A backup made before member records existed: the restore makes the counter and member 1, as
+/// `init` does (without a peer address).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restore_of_a_backup_without_records_makes_member_1() {
+    let dir = TempDir::new().unwrap();
+    let s = empty(dir.path()).await;
+    restore_first(&s, &name("c1"), &"ef".repeat(32), at(1))
+        .await
+        .unwrap();
+    let m = read(&s).await.unwrap();
+    assert_eq!(m.counter().unwrap().0, 2);
+    let (id, _, first) = m.current(&name("c1")).unwrap().unwrap();
+    assert_eq!((id, first.address.is_none()), (FIRST_ID, true));
+    assert_eq!(first.spki_sha256, "ef".repeat(32));
+    s.shutdown().await.unwrap();
+}
+
+/// Members a restore of one controller cannot take are refused, with nothing written: member 1
+/// of another node, member 1 removed, another controller, records without a counter, a record
+/// that cannot be read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restore_refuses_members_it_cannot_take() {
+    let refused = async |backup: BTreeMap<String, Vec<u8>>, why: &str| {
+        let dir = TempDir::new().unwrap();
+        let s = empty(dir.path()).await;
+        write_backup(&s, &backup).await;
+        let r = restore_first(&s, &name("c1"), &"ef".repeat(32), at(9)).await;
+        assert!(
+            matches!(r, Err(MemberError::Restore(_) | MemberError::Format { .. })),
+            "{why}: {r:?}"
+        );
+        assert!(
+            Members::from_rows(backup.iter().map(|(k, v)| (
+                Key::try_from(k.clone()).unwrap(),
+                Versioned {
+                    revision: 0,
+                    value: v.clone()
+                }
+            )))
+            .restorable(&name("c1"))
+            .is_err(),
+            "{why}: refused before anything is written too"
+        );
+        assert_eq!(raft_values(&s).await, backup, "{why}: nothing written");
+        s.shutdown().await.unwrap();
+    };
+    let record = |node: &str, kind, state| {
+        encode(&Record {
+            node: name(node),
+            kind,
+            state,
+            address: None,
+            spki_sha256: "ab".repeat(32),
+            since: at(0),
+        })
+        .unwrap()
+    };
+    let backup = |records: &[(NodeId, Vec<u8>)], counter: Option<NodeId>| {
+        let mut b: BTreeMap<String, Vec<u8>> = records
+            .iter()
+            .map(|(id, v)| (record_key(*id).unwrap().as_str().to_owned(), v.clone()))
+            .collect();
+        if let Some(n) = counter {
+            b.insert(
+                next_id_key().unwrap().as_str().to_owned(),
+                encode_next_id(n).unwrap(),
+            );
+        }
+        b
+    };
+    use MemberKind::*;
+    use MemberState::*;
+    refused(
+        backup(&[(1, record("other", Controller, Voter))], Some(2)),
+        "member 1 of another node",
+    )
+    .await;
+    refused(
+        backup(&[(1, record("c1", Controller, Removed))], Some(2)),
+        "member 1 removed",
+    )
+    .await;
+    refused(
+        backup(
+            &[
+                (1, record("c1", Controller, Voter)),
+                (2, record("c2", Controller, Voter)),
+            ],
+            Some(3),
+        ),
+        "two controllers",
+    )
+    .await;
+    refused(
+        backup(&[(1, record("c1", Controller, Voter))], None),
+        "records without a counter",
+    )
+    .await;
+    let mut unreadable = backup(&[(1, record("c1", Controller, Voter))], Some(3));
+    unreadable.insert(record_key(2).unwrap().as_str().to_owned(), b"{}".to_vec());
+    refused(unreadable, "a record that cannot be read").await;
+}

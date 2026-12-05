@@ -141,6 +141,26 @@ pub fn peer_address(a: std::net::SocketAddr) -> bool {
     a.port() != 0 && !ip.is_unspecified() && !ip.is_loopback() && !ip.is_multicast()
 }
 
+/// A member's peer address as an operator writes it: `ip:port`, or `ip` at [`PEER_PORT`]; one
+/// that passes [`peer_address`], or why not.
+pub fn parse_peer_address(s: &str) -> Result<std::net::SocketAddr, String> {
+    let a = s
+        .parse()
+        .or_else(|_| {
+            s.parse::<std::net::IpAddr>()
+                .map(|ip| std::net::SocketAddr::new(ip, PEER_PORT))
+        })
+        .map_err(|_| format!("{s:?} is not an address (ip or ip:port)"))?;
+    if peer_address(a) {
+        Ok(a)
+    } else {
+        Err(format!(
+            "{s:?} is not an address other members can reach (not loopback, unspecified or \
+             multicast, port not 0)"
+        ))
+    }
+}
+
 /// Lifecycle states of a node.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

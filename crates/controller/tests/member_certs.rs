@@ -226,3 +226,33 @@ async fn an_unchanged_registration_writes_nothing() {
     assert_eq!(e.store.get(&key).await.unwrap().unwrap(), first);
     e.store.shutdown().await.unwrap();
 }
+
+/// A restored controller (member 1 of the backup, recorded for the old machine's key) gets its
+/// member certificates for its new key once the restore rewrote its record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restored_controller_gets_member_certificates_for_its_new_key() {
+    let e = env(Vec::new(), false).await;
+    let n1 = node_cfg(&e, "n1", "active").await;
+    let spki = torngat_pki::spki_sha256(&leaf(&n1)).unwrap();
+    // The backup's record: member 1, n1, the old machine's key.
+    torngat_members::init_first(
+        &e.store,
+        NewMember {
+            node: n("n1"),
+            kind: MemberKind::Controller,
+            address: Some("10.0.0.1:7445".parse().unwrap()),
+            spki_sha256: "00".repeat(32),
+        },
+        OffsetDateTime::now_utc(),
+    )
+    .await
+    .unwrap();
+    torngat_members::restore_first(&e.store, &n("n1"), &spki, OffsetDateTime::now_utc())
+        .await
+        .unwrap();
+    let got = ask(&n1, "n1").await.unwrap();
+    assert_eq!(got.member_id, 1);
+    let chain = torngat_pki::pem_certs(got.peer_chain_pem.as_bytes()).unwrap();
+    assert_eq!(torngat_pki::spki_sha256(&chain[0]).unwrap(), spki);
+    e.store.shutdown().await.unwrap();
+}

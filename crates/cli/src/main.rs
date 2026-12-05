@@ -212,24 +212,8 @@ fn member_address_note(answer: &[u8]) -> Option<String> {
     ))
 }
 
-/// A member's peer address: `ip:port`, or `ip` at the peer port.
-fn parse_peer_address(s: &str) -> Result<std::net::SocketAddr, String> {
-    let a = s
-        .parse()
-        .or_else(|_| {
-            s.parse::<std::net::IpAddr>()
-                .map(|ip| std::net::SocketAddr::new(ip, torngat_api::node::PEER_PORT))
-        })
-        .map_err(|_| format!("{s:?} is not an address (ip or ip:port)"))?;
-    if torngat_api::node::peer_address(a) {
-        Ok(a)
-    } else {
-        Err(format!(
-            "{s:?} is not an address other members can reach (not loopback, unspecified or \
-             multicast, port not 0)"
-        ))
-    }
-}
+// A member's peer address: `ip:port`, or `ip` at the peer port (the API's rule).
+use torngat_api::node::parse_peer_address;
 
 #[derive(Subcommand, Debug)]
 enum PoolCmd {

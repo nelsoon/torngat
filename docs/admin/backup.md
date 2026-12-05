@@ -70,3 +70,9 @@ The cluster is then as it was at the backup:
 - The keys of volumes deleted since then come back. Delete old backups that you no longer need.
 - Join tokens do not come back: make new ones.
 - Settings are those of then, such as whether nodes need a TPM.
+- Memberships of the controllers' store ([Standby controllers](nodes.md#standby-controllers)) are those of then. The
+  restored controller stays member 1, now for its new identity, with the peer address it had: if the restored machine
+  has another address, the other members cannot reach it there. A backup made by a version without memberships gets
+  member 1 without a peer address, so no other member can be added. Taken-away memberships stay as they were.
+- A backup whose memberships are not one controller, member 1, of the controller being restored is refused before
+  anything is written (a backup of several controllers: their restore comes in a later version).

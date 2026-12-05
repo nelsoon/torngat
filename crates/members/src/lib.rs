@@ -233,6 +233,9 @@ pub enum MemberError {
     /// Other writers kept changing the records.
     #[error("the member records kept changing: try again")]
     Contended,
+    /// A restored store whose members are not one controller, member 1, of the restored node.
+    #[error("the backup's members cannot be restored by this version: {0}")]
+    Restore(String),
     #[error(transparent)]
     Key(#[from] KeyError),
     #[error(transparent)]
@@ -308,6 +311,45 @@ impl Members {
         self.next
             .ok_or(MemberError::NoCounter)?
             .map_err(format_error(next_id_key()?.as_str()))
+    }
+
+    /// Whether a restore of `node` can take these members ([`restore_first`]'s rules): `None` when
+    /// there are none (no counter, no record), else member 1's revision and record. Run on a
+    /// backup's rows before a restore writes anything, and again on the restored store.
+    pub fn restorable(&self, node: &Name) -> Result<Option<(u64, &Record)>, MemberError> {
+        if self.next.is_none() {
+            return if self.records.is_empty() {
+                Ok(None)
+            } else {
+                Err(MemberError::Restore(
+                    "it has member records but no Raft id counter".into(),
+                ))
+            };
+        }
+        self.counter()?;
+        if let Some(id) = self.unreadable().next() {
+            return Err(format_error(record_key(id)?.as_str())(FormatError));
+        }
+        let controllers: Vec<_> = self
+            .records
+            .iter()
+            .filter_map(|(id, rev, r)| r.as_ref().ok().map(|r| (*id, *rev, r)))
+            .filter(|(_, _, r)| r.is_current() && r.kind == MemberKind::Controller)
+            .collect();
+        let [(FIRST_ID, rev, first)] = controllers[..] else {
+            let ids: Vec<_> = controllers.iter().map(|(id, _, _)| *id).collect();
+            return Err(MemberError::Restore(format!(
+                "its controllers that are not removed are members {ids:?}, not member {FIRST_ID} \
+                 alone"
+            )));
+        };
+        if &first.node != node {
+            return Err(MemberError::Restore(format!(
+                "member {FIRST_ID} is node {}, not the restored node {node}",
+                first.node
+            )));
+        }
+        Ok(Some((rev, first)))
     }
 
     /// The highest id that has a record.
@@ -463,6 +505,48 @@ pub async fn set_state(
         }
     }
     Err(MemberError::Contended)
+}
+
+/// After `torngatd restore` has written a backup's keys into a new store: makes member
+/// [`FIRST_ID`] the restored controller, `node`, with the key the restore enrolled it with
+/// (`spki_sha256`, a new one), so that its member certificates are for that key.
+///
+/// - A backup without a counter (made before member records existed) and without records: the
+///   counter and member 1 are made as `init` makes them, without a peer address.
+/// - A backup whose only controller that is not removed is member 1 of `node`: that record gets
+///   the new key, state `voter` and a new `since`, by compare-and-swap; it keeps its peer address.
+///   Every other record (removed ones, non-voting members) and the counter stay as the backup has
+///   them: the counter is never lowered, no id is taken again, no record deleted.
+/// - Anything else (records without a counter, a record that cannot be read, member 1 removed or
+///   of another node, other controllers) is refused, and nothing is written: making the restored
+///   controller a new member and the old ones removed comes with the restore of several
+///   controllers.
+pub async fn restore_first(
+    store: &Store,
+    node: &Name,
+    spki_sha256: &str,
+    now: OffsetDateTime,
+) -> Result<(), MemberError> {
+    let members = read(store).await?;
+    let Some((rev, first)) = members.restorable(node)? else {
+        let first = NewMember {
+            node: node.clone(),
+            kind: MemberKind::Controller,
+            address: None,
+            spki_sha256: spki_sha256.into(),
+        };
+        return init_first(store, first, now).await;
+    };
+    let record = Record {
+        state: MemberState::Voter,
+        spki_sha256: spki_sha256.into(),
+        since: now,
+        ..first.clone()
+    };
+    let key = record_key(FIRST_ID)?;
+    let value = encode(&record).map_err(format_error(key.as_str()))?;
+    store.put(key, value, Precondition::Revision(rev)).await?;
+    Ok(())
 }
 
 #[cfg(test)]

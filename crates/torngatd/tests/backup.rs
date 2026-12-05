@@ -10,6 +10,10 @@ use std::time::{Duration, Instant};
 
 mod common;
 
+fn json(v: impl serde::Serialize) -> serde_json::Value {
+    serde_json::to_value(v).unwrap()
+}
+
 fn torngatd(args: &[&str], data: &Path, input: &str) -> Output {
     let mut c = Command::new(env!("CARGO_BIN_EXE_torngatd"))
         .args(args)
@@ -112,6 +116,13 @@ impl Running {
         v["items"][0]["metadata"]["update_time"].clone()
     }
 
+    /// The node's membership of the store, as its status shows it.
+    fn member(&self) -> serde_json::Value {
+        let v: serde_json::Value =
+            serde_json::from_str(&self.get("/v1/platform/nodes/n1")).unwrap();
+        v["status"]["member"].clone()
+    }
+
     fn post(&self, path: &str, body: &str) {
         let (status, b) = self.send(&self.token, "POST", path, body);
         assert_eq!(status, 200, "{path} {}", String::from_utf8_lossy(&b));
@@ -168,6 +179,11 @@ fn backup_and_restore() {
     );
     let registered = r.registered();
     assert!(registered.is_string());
+    let member = r.member();
+    assert_eq!(
+        (&member["id"], &member["state"]),
+        (&json(1), &json("voter"))
+    );
     let volumes = r.get(VOLUMES);
     let backup = r.backup();
     assert_eq!(r.send("wrong", "GET", "/v1/platform/backup", "").0, 401);
@@ -260,6 +276,14 @@ fn backup_and_restore() {
         v
     };
     assert!(r.registered().is_string());
+    // Still member 1, its record rewritten by the restore (for the new key: `crates/members`).
+    let restored = r.member();
+    assert_eq!(
+        (&restored["id"], &restored["kind"]),
+        (&json(1), &json("controller"))
+    );
+    assert_eq!(restored["state"], "voter");
+    assert_ne!(restored["since"], member["since"], "{restored}");
     assert_eq!(strip(&r.get(VOLUMES)), strip(&volumes));
     assert!(!r.get(TOKENS).contains("created by init"));
     assert_eq!(r.send(&old_token, "GET", TOKENS, "").0, 401);

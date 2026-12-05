@@ -152,6 +152,16 @@ pub(crate) async fn check_roles(st: &AppState, old: &Node, new: &NodeSpec) -> Re
 async fn joins(st: &AppState, node: &Node, members: &Members) -> Result<NewMember, ApiError> {
     let name = &node.metadata.name;
     members.counter().map_err(member_err)?;
+    // A member that the others cannot reach: nothing could join it.
+    if let Some((id, _)) = members
+        .records()
+        .find(|(_, r)| r.is_current() && r.kind == MemberKind::Controller && r.address.is_none())
+    {
+        return Err(ApiError::FailedPrecondition(format!(
+            "member {id} of the store, a controller, has no peer address (given with `torngatd \
+             init --peer-address`): no other member can be added"
+        )));
+    }
     if node.status.phase != NodePhase::Active {
         return Err(ApiError::FailedPrecondition(format!(
             "node {name} is not active: only an active node can become a member of the store"
