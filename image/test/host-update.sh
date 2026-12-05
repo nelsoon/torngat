@@ -42,6 +42,13 @@
 #              when this machine has them) before the node's own checks.
 #   S12_POINTS scenario 12 only: which cut points to run, any of "rename fsync1 fsync2" (default all three:
 #              right after the boot image's rename, after the first fsync after it, after the second)
+#   S12_FILLS  scenario 12 only: which filler counts to run, by index into "0 F1 F2 F3" (0 is no filler file;
+#              F1..F3 are computed from the boot partition's directory so that the temporary and the final name
+#              of the boot image do not lie in one directory sector). Default "0 1 2 3". Each cut that leaves the
+#              directory a cluster longer changes the next cut's numbers: restore the node's disk between cuts
+#              and give one point and one count per run.
+#   S12_PROBE  scenario 12 only: with this set, no cut is made: for each count above 0 one whole `stage` is made
+#              and the directory is read back, to check that the two names are where the computation said.
 #   BOOT_WAIT  seconds to wait for a boot, also one that falls back (default 1500)
 #   ATTEMPTS   how many cuts to try at each point of scenario 5 (default 3)
 #
@@ -937,7 +944,8 @@ scenario_11() {
   table=$(guest "lsblk -rno PARTUUID,PARTLABEL $(disk)") || fail "cannot read the partition table"
   names=$(boot_image_names)
   [ -n "$names" ] || fail "11: no boot image on the node"
-  while read -r img; do
+  # A for loop over the names, not `while read`: the ssh in the body would read the rest of the names from stdin.
+  for img in $names; do
     ver=${img#torngat_}; ver=${ver%.efi}; ver=${ver%%+*}
     h=$(usrhash_on_node "$img")
     [ -n "$h" ] || fail "11: no usrhash in the .cmdline of $img"
@@ -947,7 +955,7 @@ scenario_11() {
     [ "$ld" = "torngat_$ver" ] || fail "11: $img: the partition with PARTUUID $d (half of its usrhash) is labelled '${ld:-none}', not torngat_$ver"
     [ "$lv" = "torngat_${ver}_verity" ] || fail "11: $img: the partition with PARTUUID $v (the other half) is labelled '${lv:-none}', not torngat_${ver}_verity"
     ok "11: $img: usrhash $h is the data partition $d (labelled $ld) and the verity partition $v (labelled $lv)"
-  done <<<"$names"
+  done
   # 3. the boot menu holds no entry for R
   expect_no_entry "$R" "11"
   ok "11: bootctl list shows no entry for $R: $(echo $ENTRIES)"
@@ -966,33 +974,89 @@ scenario_11() {
   esp_check "11"
 }
 
-# The directory entries FAT uses for the names in $esp (and . and ..): one per name that fits 8.3 in
-# capitals, else one plus one per 13 characters (the long name's entries). Names are not reused from
-# holes here: the count assumes the entries of a directory with no gaps.
-dir_slots() {
-  local n=2 name list
-  list=$(guest "ls /efi/EFI >/dev/null; ls -A $esp") || fail "cannot list $esp"
-  while IFS= read -r name; do
-    [ -n "$name" ] || continue
-    if [[ $name =~ ^[A-Z0-9_~\$-]{1,8}(\.[A-Z0-9_~\$-]{1,3})?$ ]]; then n=$((n + 1)); else n=$((n + 1 + (${#name} + 12) / 13)); fi
-  done <<<"$list"
-  echo "$n"
+# The directory EFI/Linux of the boot partition, read from the node's device (the file system is unmounted
+# first, so that the device holds what the kernel wrote): "N slots bytes-per-sector" (the directory's size
+# in 32-byte entries and the file system's own sector size, which is what the kernel writes the directory
+# in: not the device's), then "G first-slot slots name" for each name in use (a long name takes its
+# long-name entries plus one) and "L slot text" for each deleted long-name entry (what is left of the names
+# that were there). A boot partition made by systemd-repart has 4096-byte sectors on a device with 512.
+dir_map() {
+  guest systemctl stop efi.mount >/dev/null 2>&1 || fail "cannot unmount the boot partition"
+  guest "perl - $(pdev 1)" <<'EOF' || fail "cannot read the directory of the boot partition"
+use strict;
+my $dev = shift; open(my $f, '<', $dev) or die "$dev: $!"; binmode $f;
+sub rd { my ($o, $n) = @_; seek($f, $o, 0); read($f, my $b, $n) == $n or die "short read at $o"; $b }
+my $bs = rd(0, 512);
+my ($bps, $spc, $rsv, $nf) = (unpack('v', substr($bs, 11, 2)), ord(substr($bs, 13, 1)), unpack('v', substr($bs, 14, 2)), ord(substr($bs, 16, 1)));
+my ($fsz, $root) = (unpack('V', substr($bs, 36, 4)), unpack('V', substr($bs, 44, 4)));
+my ($fat, $data, $cs) = ($rsv * $bps, ($rsv + $nf * $fsz) * $bps, $spc * $bps);
+sub chain { my $c = shift; my @l; while ($c >= 2 && $c < 0x0FFFFFF8) { push @l, $c; $c = unpack('V', rd($fat + 4 * $c, 4)) & 0x0FFFFFFF; last if @l > 100000 } @l }
+sub dirbytes { join '', map { rd($data + ($_ - 2) * $cs, $cs) } chain(shift) }
+sub find {
+  my ($d, $name) = @_;
+  for (my $i = 0; $i < length($d); $i += 32) {
+    my $e = substr($d, $i, 32); my $b = ord($e);
+    last if $b == 0; next if $b == 0xE5 || ord(substr($e, 11, 1)) == 0x0F;
+    return (unpack('v', substr($e, 20, 2)) << 16) | unpack('v', substr($e, 26, 2)) if substr($e, 0, 11) eq $name;
+  }
+  die "no $name";
 }
-# The number of one-entry filler files for which the temporary name's entries (4: ".stage-torngat_V+1.efi.tmp")
-# and the final name's (3) of the boot image fall in two directory sectors: the temporary name starts at
-# entry a = E + F (E the entries in use) and the final name's entries follow at a+4..a+6, so a sector boundary
-# M (a multiple of the sector's entries) with a+4 <= M <= a+6 separates them: F = M-6-E, M-5-E, M-4-E.
-filler_counts() { # prints "0 F1 F2 F3"
-  local ss eps e m j out=0
-  ss=$(guest "blockdev --getss $(pdev 1)") || fail "cannot read the logical sector size of the boot partition"
-  [[ $ss =~ ^[0-9]+$ ]] && [ "$ss" -ge 32 ] || fail "the logical sector size '$ss' is not a number"
-  eps=$((ss / 32))
-  e=$(dir_slots)
-  m=$eps
-  while [ $((m - 6 - e)) -lt 1 ]; do m=$((m + eps)); done
-  for j in 0 1 2; do out="$out $((m - 6 + j - e))"; done
-  note "12: logical sector $ss bytes = $eps directory entries; $e entries in use in $esp; fillers to try: $out (a sector boundary at entry $m)" >&2
-  echo "$out"
+my $d = dirbytes(find(dirbytes(find(dirbytes($root), 'EFI        ')), 'LINUX      '));
+my $n = length($d) / 32;
+print "N $n $bps\n";
+my ($lfn, $start) = ('', -1);
+for my $i (0 .. $n - 1) {
+  my $e = substr($d, $i * 32, 32); my $b = ord($e); my $attr = ord(substr($e, 11, 1));
+  last if $b == 0;
+  my $text = '';
+  if ($attr == 0x0F) { for my $o (1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30) { my $c = unpack('v', substr($e, $o, 2)); last if $c == 0 || $c == 0xFFFF; $text .= chr($c) } }
+  if ($b == 0xE5) { print "L $i $text\n" if $attr == 0x0F; ($lfn, $start) = ('', -1); next }
+  if ($attr == 0x0F) { $start = $i if $start < 0; $lfn = $text . $lfn; next }
+  my $name = $lfn ne '' ? $lfn : do { my ($s, $x) = (substr($e, 0, 8), substr($e, 8, 3)); $s =~ s/ +$//; $x =~ s/ +$//; $x ne '' ? "$s.$x" : $s };
+  my $s = $start < 0 ? $i : $start;
+  print "G $s ", $i - $s + 1, " $name\n"; ($lfn, $start) = ('', -1);
+}
+EOF
+}
+# The numbers of one-entry filler files (F1.TXT ...) for which the temporary name's entries (4:
+# ".stage-torngat_V+1.efi.tmp") and the final name's (3) of the boot image do not lie in the same directory
+# sector: the temporary name is whole in one, the final name's last entry is in the next (its first entries may
+# still be in the first: a name takes the first run of free entries, across a sector's end). The kernel puts a
+# new name in the first run of free entries (deleted ones too) of the directory, and a rename adds the new name
+# before it removes the old one. The model: the fillers go first (the old boot image of the other slot is still
+# there), then `stage` removes that image, then the temporary name, then the final name. Sets FILLS ("0 F1 F2 F3": 0, then the first three that split) and PRED (one line
+# "F temporary-slot final-slot" for each), from the directory as it is now: call it in the main shell.
+FILLS=0
+PRED=
+filler_counts() {
+  local map old
+  map=$(dir_map)
+  old=$(labels | sed -n "/^$(first_part "$(other_slot)") /s/^[0-9]* torngat_//p")
+  PRED=$(awk -v old="$old" '
+    function alloc(len,   i, j, run, st) {
+      for (i = 0; ; i++) {
+        if (i in u) { run = 0; continue }
+        if (run == 0) st = i
+        if (++run == len) { for (j = st; j < st + len; j++) u[j] = 1; return st }
+      }
+    }
+    $1 == "N" { eps = $3 / 32 }
+    $1 == "G" { g++; gs[g] = $2; gc[g] = $3; nm = $4; for (i = 5; i <= NF; i++) nm = nm " " $i; gn[g] = nm }
+    END {
+      pat = ""
+      if (old != "") { o = old; gsub(/\./, "\\.", o); pat = "^torngat_" o "(\\+[0-9]+(-[0-9]+)?)?\\.efi$" }
+      for (F = 0; F < 4 * eps && found < 3; F++) {
+        delete u
+        for (g in gs) for (j = gs[g]; j < gs[g] + gc[g]; j++) u[j] = 1
+        for (k = 0; k < F; k++) alloc(1)
+        for (g in gs) if (pat != "" && gn[g] ~ pat) for (j = gs[g]; j < gs[g] + gc[g]; j++) delete u[j]
+        t = alloc(4); f = alloc(3)
+        if (int(t / eps) == int((t + 3) / eps) && int((f + 2) / eps) != int(t / eps)) { print F, t, f; found++ }
+      }
+    }' <<<"$map")
+  [ -n "$PRED" ] || fail "12: no number of filler files puts the two names in different directory sectors (the directory: $(echo $map | cut -c1-300))"
+  FILLS="0 $(awk '{printf "%s ", $1}' <<<"$PRED")"
+  note "12: $(sed -n 's/^N \([0-9]*\) \([0-9]*\)$/the directory has \1 entries, in sectors of \2 bytes/p' <<<"$map"); the old boot image of the other slot ('${old:-none}') is removed first; fillers to try: $FILLS (temporary name at entry, final name at entry, per number: $(awk '{printf "%s: %s, %s; ", $1, $2, $3}' <<<"$PRED"))"
 }
 make_fillers() { # N
   [ "$1" -eq 0 ] && return 0
@@ -1076,6 +1140,24 @@ trace_points() { # FILE
       if (!seen && index($0, tmp) && index($0, fin)) { seen = 1; sn = name; sc = c[name] } }
     END { if (seen) print sn, sc, f + 0, a + 0 }' "$1"
 }
+# S12_PROBE: with F fillers, one whole `stage` (no cut): are the temporary and the final name where
+# filler_counts said (entries of the directory), read back from the device? This checks the model.
+probe12() { # F
+  local out m t f want_t want_f
+  read -r _ want_t want_f <<<"$(awk -v F="$1" '$1 == F' <<<"$PRED")"
+  guest "torngatd host-update cancel" >/dev/null 2>&1 || true
+  drop_fillers
+  make_fillers "$1"
+  out=$(stage "$W") || fail "12: probe: stage with $1 fillers: $out"
+  m=$(dir_map)
+  f=$(awk -v n="torngat_$W+1.efi" '$1 == "G" { nm = $4; for (i = 5; i <= NF; i++) nm = nm " " $i; if (nm == n) print $2 }' <<<"$m")
+  t=$(awk '$1 == "L" && $3 == "efi.tmp" { printf "%s ", $2 }' <<<"$m")
+  [ "$f" = "$want_f" ] || fail "12: probe, $1 fillers: the final name is at entry '$f', the model said $want_f ($(echo $m | cut -c1-300))"
+  [[ " $t" == *" $want_t "* ]] || fail "12: probe, $1 fillers: no deleted long-name entry of the temporary name at entry $want_t (found at: ${t:-none}): $(echo $m | cut -c1-300)"
+  ok "12: probe, $1 fillers: the temporary name was at entry $want_t and the final name is at entry $f, as modelled (not the same sector)"
+  guest "torngatd host-update cancel" >/dev/null 2>&1 || true
+  drop_fillers
+}
 cut_points=
 # One cut: $W staged under strace, stopped by SIGSTOP at the injected point, the machine cut, the checks.
 cut12() { # NAME SYSCALL WHEN WANT-FSYNCS-AFTER-RENAME FILLERS
@@ -1095,12 +1177,13 @@ cut12() { # NAME SYSCALL WHEN WANT-FSYNCS-AFTER-RENAME FILLERS
   rm -f "$tr"
   read -r _ _ _ res <<<"$pts"
   [ "${res:-x}" = "$4" ] || fail "$name: the stop is not at the planned place: $res fsyncs after the boot image's rename, not $4 ($pts)"
-  note "$name: stopped with $4 fsyncs done after the boot image's rename; boot partition (page cache): $(guest "ls -laA --time-style=+ $esp | tail -n +4" | xargs)"
+  note "$name: stopped with $4 fsyncs done after the boot image's rename; boot partition (page cache): $(guest "ls /efi/EFI >/dev/null; ls -laA --time-style=+ $esp | tail -n +4" | xargs)"
   # The cut.
   if [ -n "${VM_KILL_AND_COPY:-}" ]; then
     out=$(sh -c "$VM_KILL_AND_COPY") || fail "VM_KILL_AND_COPY failed"
     raw=$(tail -n 1 <<<"$out")
     [ -f "$raw" ] || fail "$name: VM_KILL_AND_COPY did not print the path of a copy ('$raw')"
+    note "$name: the raw copy of the boot partition, read from the disk before anything booted again: $raw"
     fsck_file "$name, the raw copy before any boot" "$raw"
     state=$(raw_state "$raw")
     [ -z "$state" ] || note "$name: the raw copy before any boot: $state"
@@ -1125,7 +1208,9 @@ cut12() { # NAME SYSCALL WHEN WANT-FSYNCS-AFTER-RENAME FILLERS
   rm -f "$tr"
   if [ "$v" != "$V" ]; then
     check "$name: the node started $W from the cut state (state: $state): the remaining cuts need $V again (restore the start state)"
-    guest "torngatd host-update cancel" >/dev/null 2>&1 || true
+    esp_healthy "$name"
+    out=$(guest "torngatd host-update stage /root/update-$W" 2>&1) && note "$name: stage said: $out" || note "$name: stage refused: $out"
+    out=$(guest "torngatd host-update cancel" 2>&1) && note "$name: cancel: $out" || note "$name: cancel said: $out"
     drop_fillers
     return 1
   fi
@@ -1157,19 +1242,33 @@ scenario_12() {
   cuts_skipped=0
   cut_states=
   local out p tracef pts sys cnt before after fill space need
-  # One traced run without injection: where the boot image's rename is among the stage's calls.
-  guest "rm -f /root/trace.lab; $STRACE --seccomp-bpf -qq -e trace=fsync,rename,renameat,renameat2 -o /root/trace.lab torngatd host-update stage /root/update-$W >/root/stage.out 2>&1" ||
-    fail "12: the traced stage failed: $(guest cat /root/stage.out | tail -2 | xargs)"
+  # Traced runs without injection: where the boot image's rename is among the stage's calls. The first one
+  # finds the other slot as it was (it may hold an older version, whose removal takes calls of its own) and
+  # leaves it empty by its cancel, as every cut starts; the second is the one counted.
   tracef="$scratch/trace0"
-  guest "cat /root/trace.lab" >"$tracef"
-  guest "torngatd host-update cancel" >/dev/null 2>&1 || true
+  for _ in 1 2; do
+    guest "rm -f /root/trace.lab; $STRACE --seccomp-bpf -qq -e trace=fsync,rename,renameat,renameat2 -o /root/trace.lab torngatd host-update stage /root/update-$W >/root/stage.out 2>&1" ||
+      fail "12: the traced stage failed: $(guest cat /root/stage.out | tail -2 | xargs)"
+    guest "cat /root/trace.lab" >"$tracef"
+    guest "torngatd host-update cancel" >/dev/null 2>&1 || true
+  done
   pts=$(trace_points "$tracef")
   [ -n "$pts" ] || fail "12: the trace holds no rename of .stage-torngat_$W+1.efi.tmp to torngat_$W+1.efi (the stage's calls are traced on its main thread only): $(head -c 600 "$tracef" | xargs)"
   read -r sys cnt before after <<<"$pts"
   [ "$after" -ge 2 ] || fail "12: fewer than two fsyncs after the boot image's rename ($after): the order this scenario tests is not there"
   note "12: the boot image's rename is $sys number $cnt; $before fsyncs come before it, $after after it"
-  local points="${S12_POINTS:-rename fsync1 fsync2}" fills
-  fills=$(filler_counts)
+  local points="${S12_POINTS:-rename fsync1 fsync2}" fills= i idx
+  filler_counts
+  idx=($FILLS)
+  for i in ${S12_FILLS:-0 1 2 3}; do
+    [ -n "${idx[i]:-}" ] || fail "12: S12_FILLS names $i: only 0 to $((${#idx[@]} - 1)) exist ($FILLS)"
+    fills="$fills ${idx[i]}"
+  done
+  if [ -n "${S12_PROBE:-}" ]; then
+    for fill in $fills; do [ "$fill" = 0 ] || probe12 "$fill"; done
+    scratch_rm
+    return 0
+  fi
   need=$(($(stat -c %s "$BUNDLES/$W"/*.efi) / 1048576 * 2 + 32))
   for p in $points; do
     case $p in
