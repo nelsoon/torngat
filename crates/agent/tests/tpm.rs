@@ -85,3 +85,120 @@ fn attestation_verifies_with_the_controller_side_code() {
             .is_err()
     );
 }
+
+/// A TPM key presents a member's peer certificate as a TLS server: a dialer that pins the member's
+/// name and recorded key connects over a real socket, the TPM signs the full handshake, and a
+/// resumed connection needs no signature (the TPM signs about ten a second).
+#[test]
+fn a_tpm_key_serves_a_peer_certificate_and_signs_only_full_handshakes() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use torngat_agent::tpm::{Sign, TlsKey, TpmError};
+
+    /// The TPM key, counting its signatures.
+    #[derive(Debug)]
+    struct Counting(TpmKey, Arc<AtomicUsize>);
+    impl rcgen::PublicKeyData for Counting {
+        fn der_bytes(&self) -> &[u8] {
+            self.0.der_bytes()
+        }
+        fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
+            rcgen::PublicKeyData::algorithm(&self.0)
+        }
+    }
+    impl Sign for Counting {
+        fn sign(&self, msg: &[u8]) -> Result<Vec<u8>, TpmError> {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            Sign::sign(&self.0, msg)
+        }
+    }
+
+    let _one = TPM
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(tcti) = tcti() else { return };
+    let (key, _) = TpmKey::create(&tcti).unwrap();
+    let ca = torngat_pki::Ca::generate().unwrap();
+    let now = time::OffsetDateTime::now_utc();
+    let chain = |issued: &torngat_pki::Issued| -> Vec<rustls::pki_types::CertificateDer<'static>> {
+        vec![
+            issued.cert_der.clone().into(),
+            ca.cert_der().to_vec().into(),
+        ]
+    };
+    // m1's peer certificate, for its TPM key.
+    let m1 = torngat_api::Name::new("m1").unwrap();
+    let spki = rcgen::PublicKeyData::subject_public_key_info(&key);
+    let peer = ca.sign_peer(&m1, &spki, now).unwrap();
+    let signed = Arc::new(AtomicUsize::new(0));
+    let tls_key = Arc::new(TlsKey(Arc::new(Counting(key, signed.clone()))));
+    let server_cert = Arc::new(torngat_pki::PeerCert::new(chain(&peer), tls_key.clone()).unwrap());
+    let server = torngat_pki::member::peer_server_config(ca.cert_der(), server_cert).unwrap();
+    // A certificate that is not the TPM key's is refused for it.
+    let other = torngat_pki::ca::node_key().unwrap();
+    let not_its = ca
+        .sign_peer(
+            &m1,
+            &rcgen::PublicKeyData::subject_public_key_info(&other),
+            now,
+        )
+        .unwrap();
+    assert!(torngat_pki::PeerCert::new(chain(&not_its), tls_key).is_err());
+
+    // m2 dials m1 with a file key.
+    let m2_key = torngat_pki::ca::node_key().unwrap();
+    let m2 = ca
+        .sign_peer(
+            &torngat_api::Name::new("m2").unwrap(),
+            &rcgen::PublicKeyData::subject_public_key_info(&m2_key),
+            now,
+        )
+        .unwrap();
+    let m2_cert = Arc::new(
+        torngat_pki::PeerCert::new(
+            chain(&m2),
+            torngat_agent::NodeKey::File(m2_key.serialize_pem().into_bytes())
+                .tls_key(&rustls::crypto::ring::default_provider())
+                .unwrap(),
+        )
+        .unwrap(),
+    );
+    let client = torngat_pki::member::peer_client_config(
+        ca.cert_der(),
+        m2_cert,
+        &m1,
+        &torngat_pki::spki_sha256(&peer.cert_der).unwrap(),
+    )
+    .unwrap();
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+        tokio::spawn(async move {
+            loop {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut tls = acceptor.accept(tcp).await.unwrap();
+                tls.write_all(b"ok").await.unwrap();
+                tls.flush().await.unwrap();
+            }
+        });
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client));
+        let mut kinds = Vec::new();
+        for _ in 0..3 {
+            let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let name = rustls::pki_types::ServerName::try_from("m1.peer.torngat").unwrap();
+            let mut tls = connector.connect(name, tcp).await.unwrap();
+            let mut b = [0u8; 2];
+            // Reading also takes the session tickets the server sent after the handshake.
+            tls.read_exact(&mut b).await.unwrap();
+            assert_eq!(&b, b"ok");
+            kinds.push(tls.get_ref().1.handshake_kind());
+        }
+        use rustls::HandshakeKind::{Full, Resumed};
+        assert_eq!(kinds, [Some(Full), Some(Resumed), Some(Resumed)]);
+    });
+    assert_eq!(signed.load(Ordering::SeqCst), 1, "the TPM signed only once");
+}

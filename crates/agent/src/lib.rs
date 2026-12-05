@@ -159,7 +159,10 @@ impl NodeKey {
         }
     }
 
-    fn tls_key(
+    /// The key as rustls signs with it: as the node's client key, and as a member's peer key
+    /// (`torngat_pki::PeerCert`). A TPM key signs in the TPM (slowly: call off the async runtime
+    /// for a full handshake).
+    pub fn tls_key(
         &self,
         provider: &rustls::crypto::CryptoProvider,
     ) -> Result<std::sync::Arc<dyn rustls::sign::SigningKey>, AgentError> {

@@ -485,8 +485,9 @@ impl rcgen::SigningKey for TpmKey {
     }
 }
 
-/// What signs with the node key: the TPM in this process, or a helper process holding it.
-pub trait Sign: Send + Sync + std::fmt::Debug {
+/// What signs with the node key: the TPM in this process, or a helper process holding it. Its
+/// public key is the TPM key's.
+pub trait Sign: rcgen::PublicKeyData + Send + Sync + std::fmt::Debug {
     /// Signs SHA-256(`msg`); returns a DER ECDSA signature.
     fn sign(&self, msg: &[u8]) -> Result<Vec<u8>, TpmError>;
 }
@@ -497,7 +498,9 @@ impl Sign for TpmKey {
     }
 }
 
-/// The key as a rustls client-authentication key.
+/// The key as a rustls signing key: for client authentication (the node's control connection),
+/// and for a member's peer certificate, as client and as server (`torngat_pki::PeerCert`). It
+/// signs in the TPM; the private key never leaves it.
 #[derive(Debug)]
 pub struct TlsKey(pub Arc<dyn Sign>);
 
@@ -513,6 +516,11 @@ impl rustls::sign::SigningKey for TlsKey {
 
     fn algorithm(&self) -> rustls::SignatureAlgorithm {
         rustls::SignatureAlgorithm::ECDSA
+    }
+
+    /// So that a certificate can be checked against the key before it is presented.
+    fn public_key(&self) -> Option<rustls::pki_types::SubjectPublicKeyInfoDer<'_>> {
+        Some(self.0.subject_public_key_info().into())
     }
 }
 

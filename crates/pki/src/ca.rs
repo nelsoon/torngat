@@ -21,7 +21,7 @@ pub const CA_LIFETIME: Duration = Duration::days(3650);
 /// thirds of it have passed ([`renew_due`]).
 pub const LEAF_LIFETIME: Duration = Duration::days(365);
 /// Tolerated clock skew between nodes when a certificate starts being valid.
-const BACKDATE: Duration = Duration::minutes(5);
+pub(crate) const BACKDATE: Duration = Duration::minutes(5);
 /// Largest CSR accepted.
 pub const MAX_CSR: usize = 4096;
 
@@ -158,7 +158,7 @@ pub fn renew_due(v: &Validity, now: OffsetDateTime) -> bool {
     now >= v.renew_time()
 }
 
-fn validity(p: &mut CertificateParams, v: Validity) -> OffsetDateTime {
+pub(crate) fn validity(p: &mut CertificateParams, v: Validity) -> OffsetDateTime {
     p.not_before = v.not_before;
     p.not_after = v.not_after;
     p.not_after
@@ -168,7 +168,10 @@ fn now_for(lifetime: Duration) -> Validity {
     Validity::starting(OffsetDateTime::now_utc(), lifetime)
 }
 
-fn leaf_params(san: &str, eku: ExtendedKeyUsagePurpose) -> Result<CertificateParams, PkiError> {
+pub(crate) fn leaf_params(
+    san: &str,
+    ekus: &[ExtendedKeyUsagePurpose],
+) -> Result<CertificateParams, PkiError> {
     let mut p = CertificateParams::new(Vec::<String>::new())?;
     p.subject_alt_names = vec![SanType::DnsName(san.try_into()?)];
     let mut dn = DistinguishedName::new();
@@ -176,7 +179,7 @@ fn leaf_params(san: &str, eku: ExtendedKeyUsagePurpose) -> Result<CertificatePar
     p.distinguished_name = dn;
     p.is_ca = IsCa::ExplicitNoCa;
     p.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-    p.extended_key_usages = vec![eku];
+    p.extended_key_usages = ekus.to_vec();
     p.use_authority_key_identifier_extension = true;
     p.serial_number = Some(serial()?);
     Ok(p)
@@ -271,7 +274,7 @@ impl Ca {
         CaHash(sha256(&self.cert_der))
     }
 
-    fn sign(
+    pub(crate) fn sign(
         &self,
         p: &CertificateParams,
         public: &impl PublicKeyData,
@@ -295,7 +298,7 @@ impl Ca {
     /// Issues a server certificate for `role` with a new key.
     pub fn issue_server(&self, role: ServerRole) -> Result<Issued, PkiError> {
         let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
-        let mut p = leaf_params(role.dns_name(), ExtendedKeyUsagePurpose::ServerAuth)?;
+        let mut p = leaf_params(role.dns_name(), &[ExtendedKeyUsagePurpose::ServerAuth])?;
         let na = validity(&mut p, now_for(LEAF_LIFETIME));
         self.sign(&p, &key, Some(key.serialize_pem()), na)
     }
@@ -309,7 +312,7 @@ impl Ca {
         v: Validity,
     ) -> Result<Issued, PkiError> {
         let key = parse_node_key(key_pem)?;
-        let mut p = leaf_params(role.dns_name(), ExtendedKeyUsagePurpose::ServerAuth)?;
+        let mut p = leaf_params(role.dns_name(), &[ExtendedKeyUsagePurpose::ServerAuth])?;
         let na = validity(&mut p, v);
         self.sign(&p, &key, None, na)
     }
@@ -344,7 +347,7 @@ impl Ca {
 
 /// Parses and checks a node CSR: size, signature (proof of key possession), P-256 key encoded
 /// canonically.
-fn parse_csr(csr_der: &[u8]) -> Result<CertificateSigningRequestParams, PkiError> {
+pub(crate) fn parse_csr(csr_der: &[u8]) -> Result<CertificateSigningRequestParams, PkiError> {
     if csr_der.len() > MAX_CSR {
         return Err(PkiError::BadCsr);
     }
@@ -378,7 +381,7 @@ use x509_parser::prelude::FromDer;
 fn node_params(node: &Name) -> Result<CertificateParams, PkiError> {
     leaf_params(
         &format!("{node}{NODE_SAN_SUFFIX}"),
-        ExtendedKeyUsagePurpose::ClientAuth,
+        &[ExtendedKeyUsagePurpose::ClientAuth],
     )
 }
 
