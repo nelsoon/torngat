@@ -65,6 +65,13 @@ pub(crate) fn body(data: &[u8]) -> Result<&[u8], FormatError> {
     }
 }
 
+/// Whether `data` starts as snapshot data of the format this release reads ([`VERSION`]),
+/// without decoding the rest. For the peer transport, which refuses another format before it
+/// hands the data to Raft: a snapshot the state machine refuses stops this replica's Raft core.
+pub fn check_header(data: &[u8]) -> Result<(), FormatError> {
+    body(data).map(|_| ())
+}
+
 /// Encodes every key and value in format [`VERSION`].
 pub(crate) fn encode(kvs: &BTreeMap<String, Versioned>) -> io::Result<Vec<u8>> {
     let mut out = Vec::with_capacity(HEADER_LEN);
@@ -239,5 +246,26 @@ mod tests {
         let mut longer = full.clone();
         longer.push(0xc0);
         assert!(decode(&longer).is_err());
+    }
+
+    /// The transport's check before Raft sees the data: the header only, the body unread.
+    #[test]
+    fn the_header_check_takes_only_this_format() {
+        let full = hex(FORMAT_1);
+        assert_eq!(check_header(&full), Ok(()));
+        // A body the decoder would refuse still has the right header: the store checks it.
+        assert_eq!(
+            check_header(&[MAGIC.as_slice(), &[VERSION, 0xc1]].concat()),
+            Ok(())
+        );
+        let mut v2 = full.clone();
+        v2[MAGIC.len()] = 2;
+        assert_eq!(check_header(&v2), Err(FormatError::UnknownVersion(2)));
+        assert_eq!(
+            check_header(&hex(UNVERSIONED)),
+            Err(FormatError::Unversioned)
+        );
+        assert_eq!(check_header(b"junk"), Err(FormatError::NotASnapshot));
+        assert_eq!(check_header(MAGIC), Err(FormatError::Malformed));
     }
 }
