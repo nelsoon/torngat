@@ -9,8 +9,9 @@
 #   image/build.sh --check-keys [--dev] [--keys DIR]
 #
 #   --torngatd PATH         torngatd binary built for Debian 13 (cargo build --release -p torngatd)
-#   --version V             image and extension version (default: the workspace version). The release
-#                           name is always the workspace's (workspace.metadata.torngat.release-name).
+#   --version V             image and extension version, a release version like 2026.1.0
+#                           (default: the workspace version). The release name is always the
+#                           workspace's (workspace.metadata.torngat.release-name).
 #   --authorized-keys FILE  SSH public keys allowed to log in as root
 #   --zfs                   compile the ZFS kernel modules and include ZFS (see README.md: do not give
 #                           such an image to others without legal advice)
@@ -48,6 +49,12 @@ version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' "$he
 read_release_name() { sed -n '/^[[:space:]]*\[workspace\.metadata\.torngat\][[:space:]]*\(#.*\)\{0,1\}$/,/^[[:space:]]*\[/s/^[[:space:]]*release-name[[:space:]]*=[[:space:]]*"\([^"]*\)"[[:space:]]*\(#.*\)\{0,1\}$/\1/p' "$1"; }
 valid_release_name() { local LC_ALL=C; [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$ ]]; }
 release_name=$(read_release_name "$here/../Cargo.toml")
+# The version: a release version, as `Version::parse` in crates/hostupdate/src/version.rs reads it (the
+# same grammar as valid_version in scripts/release/lib.sh): an update names the boot image
+# torngat_<version>.efi and the node parses the name back, so any other version would build an image
+# whose later updates the node cannot read. crates/hostupdate/tests/scripts.rs runs this definition and
+# the parser on the same cases.
+valid_version() { local LC_ALL=C; [[ $1 =~ ^[0-9]{4}\.[1-9][0-9]{0,2}\.(0|[1-9][0-9]{0,3})$ ]]; }
 dev=
 zfs=
 keys_file=
@@ -66,6 +73,7 @@ while [ $# -gt 0 ]; do
     *) echo "build.sh: unknown argument $1" >&2; exit 2 ;;
   esac
 done
+valid_version "$version" || die "the version must be a release version, year.release.revision (a four-digit year, the release of that year from 1, the revision from 0, no leading zeros), like 2026.1.0: '$version'"
 valid_release_name "$release_name" || die "release-name in Cargo.toml is missing, defined twice or not valid (1 to 32 of letters, digits, '.', '_', '-', the first a letter or digit): '$release_name'"
 if [ -z "$check_keys" ]; then
   : "${bin:?--torngatd is required}"
@@ -276,6 +284,18 @@ mkosi "${args[@]}" -f build
 # any initrd and command line.
 # The ESP is the first partition.
 offset=$(sfdisk -J "$out/torngat_$version.raw" | jq '.partitiontable.partitions[0].start * 512')
+# The boot image goes on the ESP under the name an update gives it, torngat_<version>.efi (no boot
+# counter): mkosi names it torngat-<kernel version>-<usr hash>.efi, which `torngatd host-update` does not
+# read as a boot image (stage and cancel would miss it, and refuse to run while it is there). The name
+# is neither signed nor measured; only the directory entry changes, not the file. There must be exactly
+# one boot image, and the check at the end of this step requires it under that name.
+esp_img=$out/torngat_$version.raw@@$offset
+built=$(mdir -b -i "$esp_img" ::/EFI/Linux) || die "cannot list EFI/Linux on the ESP of the image"
+[ "$(wc -l <<<"$built")" = 1 ] && [[ $built == ::/EFI/Linux/*.efi ]] ||
+  die "the ESP must hold exactly one boot image in EFI/Linux, as a .efi file: $(echo $built)"
+[ "$built" = "::/EFI/Linux/torngat_$version.efi" ] ||
+  mren -i "$esp_img" "$built" "::/EFI/Linux/torngat_$version.efi" ||
+  die "cannot rename the boot image on the ESP to torngat_$version.efi"
 mkdir "$extra/esp"
 mcopy -s -i "$out/torngat_$version.raw@@$offset" '::/*' "$extra/esp"
 signed_by_us() { sbverify --cert "$cert" "$1" >/dev/null 2>&1; }
@@ -362,8 +382,10 @@ for i in 0 1 2; do
     cmp -s -n $((a_size[i] * 512)) -i 0:$((a_start[i] * 512)) "$f" "$raw" ||
     die "${f##*/} is missing or not partition $((i + 2)) of the image"
 done
-[ "${#ukis[@]}" = 1 ] && cmp -s "$out/torngat_$version.efi" "${ukis[0]}" ||
-  die "$out/torngat_$version.efi is missing or not the UKI on the ESP"
+# The exported file is the one on the ESP, under the same name (the one an update gives it).
+[ "${#ukis[@]}" = 1 ] && [ "${ukis[0]##*/}" = "torngat_$version.efi" ] &&
+  cmp -s "$out/torngat_$version.efi" "${ukis[0]}" ||
+  die "$out/torngat_$version.efi is missing, or is not the UKI on the ESP, or that is not named torngat_$version.efi"
 # What is in /usr and the initrd: the watchdog, no units that update by themselves, and the test
 # switch in a --dev image only (check-usr.sh). /usr is read from the bundle's copy of slot A, the same
 # bytes as above; of the UKI's initrd only what check-usr.sh reads is extracted.

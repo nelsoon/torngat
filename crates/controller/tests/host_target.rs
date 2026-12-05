@@ -282,3 +282,25 @@ async fn the_stage_commands_client_reads_the_target() {
     );
     e.store.shutdown().await.unwrap();
 }
+
+/// An explicit clear (`"host_version": ""`) on a node that has no target, without an etag: the
+/// code accepts it as a no-op (it changes nothing, so no etag is needed), and the node still has
+/// no target.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_clear_without_an_etag_on_a_node_with_no_target_is_accepted_and_changes_nothing() {
+    let e = env(Vec::new(), false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let api = torngat_apiserver::router(state(&e.store, dir.path()));
+    let cfg = node_cfg(&e, "n1", "active").await;
+    let uri = "/v1/platform/nodes/n1";
+    let (s, cur) = call(&api, "GET", uri, None).await;
+    assert_eq!(s, StatusCode::OK);
+    let mut spec = cur["spec"].clone();
+    spec["host_version"] = json!("");
+    let (s, v) = call(&api, "PATCH", uri, Some(json!({"spec": spec}))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["spec"]["host_version"], Value::Null, "{v}");
+    assert_eq!(stored(&e, "n1").await.spec.host_version, None);
+    assert_eq!(target(&cfg).await, None);
+    e.store.shutdown().await.unwrap();
+}

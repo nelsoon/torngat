@@ -21,6 +21,7 @@ pub mod metadata;
 pub mod net;
 pub mod qemu;
 pub mod qmp;
+pub mod ready;
 pub mod router;
 pub mod runtime;
 pub mod stage;
@@ -356,11 +357,13 @@ pub async fn run<R: Runtime, D: Drivers, C: Crypt>(
         crypt,
         import::QemuImg::default(),
         net::Off,
+        None,
     )
     .await;
 }
 
-/// [`run`], with `tool` for images and `network` for the node's networks.
+/// [`run`], with `tool` for images, `network` for the node's networks and the ready marker at
+/// `ready_file` (`None`: no marker; see [`ready`]).
 pub async fn run_with<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: net::Network>(
     mut cfg: AgentConfig,
     runtime: R,
@@ -368,7 +371,12 @@ pub async fn run_with<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N:
     crypt: C,
     tool: T,
     mut network: N,
+    ready_file: Option<std::path::PathBuf>,
 ) {
+    // Before anything else, so no early return leaves a marker of an earlier run: it says nothing
+    // about this one.
+    let kept = Kept::new("/".into(), ready_file);
+    kept.clear_ready();
     let setup = Connector::new(&cfg).and_then(|c| Ok((c, cluster_uid(&cfg.ca_pem)?)));
     let (mut connector, cluster) = match setup {
         Ok(c) => c,
@@ -386,7 +394,6 @@ pub async fn run_with<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N:
     // When the controller last asked for a new comparison that was opened at once.
     let mut quick: Option<std::time::Instant> = None;
     let mut compare_again = false;
-    let kept = Kept::default();
     // The certificate file as it was before the last attempt.
     let mut before = cert_stamp(&cfg);
     loop {
@@ -883,27 +890,60 @@ struct KeptState {
     host_root: std::path::PathBuf,
     /// Looks the refresh finished (each: the host status, and the full inventory when due).
     looks: std::sync::atomic::AtomicU64,
+    /// The ready marker ([`ready`]), written after each successful `Register`; `None`: none is kept.
+    ready: Option<std::path::PathBuf>,
     /// What the node holds from the controller. Held by the one session that runs.
     synced: tokio::sync::Mutex<Synced>,
 }
 
 impl Default for Kept {
     fn default() -> Self {
-        Self::with_host_root("/".into())
+        Self::new("/".into(), None)
     }
 }
 
 impl Kept {
     /// Reads the host status under `root` instead of `/` (tests).
     pub fn with_host_root(host_root: std::path::PathBuf) -> Self {
+        Self::new(host_root, None)
+    }
+
+    /// Like [`Kept::with_host_root`], keeping the ready marker at `ready` (tests).
+    pub fn with_ready_file(host_root: std::path::PathBuf, ready: std::path::PathBuf) -> Self {
+        Self::new(host_root, Some(ready))
+    }
+
+    fn new(host_root: std::path::PathBuf, ready: Option<std::path::PathBuf>) -> Self {
         Self(std::sync::Arc::new(KeptState {
             disks: Default::default(),
             host: Default::default(),
             reported_host: Default::default(),
             host_root,
             looks: Default::default(),
+            ready,
             synced: Default::default(),
         }))
+    }
+
+    /// Removes the ready marker: the daemon has not registered yet. A failure is logged; the marker
+    /// is rewritten at the next registration.
+    pub fn clear_ready(&self) {
+        if let Some(p) = &self.0.ready
+            && let Err(e) = ready::clear(p)
+        {
+            tracing::error!(error = %e, path = %p.display(), "cannot remove the ready marker");
+        }
+    }
+
+    /// Writes the ready marker: the controller has the node's status. A failure is logged and does
+    /// not stop the daemon (the node keeps its work); it is tried again at the next registration.
+    /// Without the marker a boot on trial falls back after the boot check's time.
+    fn mark_ready(&self) {
+        if let Some(p) = &self.0.ready
+            && let Err(e) = ready::mark(p)
+        {
+            tracing::error!(error = %e, path = %p.display(), "cannot write the ready marker");
+        }
     }
 
     /// How many looks the refresh finished (tests and diagnostics).
@@ -927,6 +967,7 @@ impl Kept {
         if let Ok(mut h) = self.0.reported_host.lock() {
             *h = Some(status.host.clone());
         }
+        self.mark_ready();
     }
 }
 
@@ -1559,6 +1600,39 @@ mod tests {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let tcp = dial(&l.local_addr().unwrap().to_string()).await.unwrap();
         assert!(tcp.nodelay().unwrap());
+    }
+
+    /// `run_with` removes a marker of an earlier run before any early return: with credentials it
+    /// cannot use it returns at once, and the stale marker must be gone.
+    #[tokio::test]
+    async fn run_with_clears_a_stale_ready_marker_before_it_returns_early() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("ready");
+        ready::mark(&marker).unwrap();
+        let cfg = AgentConfig {
+            controller_url: "https://127.0.0.1:1".into(),
+            controller_name: "controller.torngat".into(),
+            ca_pem: Vec::new(),
+            cert_pem: Vec::new(),
+            key: NodeKey::File(Vec::new()),
+            cert_path: None,
+            reconnect: backoff::Policy::AGENT,
+        };
+        let root = tempfile::tempdir().unwrap();
+        run_with(
+            cfg,
+            FakeRuntime::default(),
+            storage::FileDriver::new(root.path(), 1 << 30, false),
+            storage::FakeCrypt::default(),
+            import::FakeImageTool::default(),
+            net::Off,
+            Some(marker.clone()),
+        )
+        .await;
+        assert!(
+            !marker.exists(),
+            "the stale marker survived an early return"
+        );
     }
 
     #[test]

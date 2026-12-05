@@ -66,7 +66,9 @@ sudo image/build.sh --dev --torngatd target/release/torngatd --authorized-keys ~
 This is a lab image (`--dev`, with development keys it creates); a release build, without `--dev`,
 needs the release keys (see [Signing keys](#signing-keys)). It writes
 `image/out/torngat_<version>.raw` (the disk image) and `image/out/torngat-platform_<version>.raw` (the extension, also preinstalled in the image),
-and what an update of the host installs: the UKI, `torngat_<version>.efi`, and the three partitions of
+and what an update of the host installs: the UKI, `torngat_<version>.efi` (the same file as the one on the
+image's boot partition, which `build.sh` renames from the image tool's `torngat-<kernel version>-<usr hash>.efi` to this name, and
+checks), and the three partitions of
 `/usr` slot A, `torngat_<version>.<type>.<partition UUID, 32 hex digits>.raw` (types `usr-x86-64`,
 `usr-x86-64-verity`, `usr-x86-64-verity-sig`). `build.sh` checks that these are the image's own,
 the layout above, the 75% limit, the UKI's command line (`check-cmdline.sh`: `root=`, `panic=30`,
@@ -297,6 +299,17 @@ platform until the file is removed.
 
 ## Trial boots and fallback
 
+Every boot image on the ESP is named `torngat_<version>.efi`, with a boot counter while it is on trial
+(the image's own, which `build.sh` renames, and the ones an update installs): `torngatd host-update stage` and
+`cancel` decide from these names, and refuse to run, changing nothing, while a file ending in `.efi` in
+`EFI/Linux` has another name (rename it to its version's name if it is a boot image of this system, remove it if
+not), or while a temporary file of an update (`.stage-torngat_<version>….efi.tmp`) sits beside a boot image file
+of the same version (any boot counter, or none) and size (a power cut can leave the two sharing their data:
+repair the partition with `fsck.vfat` from a rescue system first, and if the refusal remains after the repair,
+remove the temporary file). An image built before this naming rule has its first boot image as
+`torngat-<kernel version>-<usr hash>.efi`: a node installed from one is installed again from a current image;
+never rename onto a file that exists.
+
 An update installs its UKI with a boot counter of one try, `torngat_<version>+1.efi`. systemd-boot
 boots the newest entry and counts the try (`+0-1`); the next boot starts the previous entry unless
 this one was marked good by then. systemd-boot sets `LoaderBootCountPath` (volatile) to the new name
@@ -313,7 +326,9 @@ rename the counters and so choose which of the signed images on it boots. In a t
 - `torngat-boot-check.service` (in `/usr`, required by `boot-complete.target`, which only a trial boot
   starts) waits until the root was unlocked by the TPM (or, on a machine without one, by its key
   file), the platform extension is merged, systemd-networkd and Open vSwitch are active, and on a
-  node that is set up `torngatd` too, all for 30 seconds in a row without `torngatd` restarting. Then
+  node that is set up `torngatd` too, and `/run/torngat/ready` (which `torngatd` writes once it has
+  registered with its controller, and removes as the first thing `torngatd run` does and again when the agent starts; empty, under `/run`), all for 30
+  seconds in a row without `torngatd` restarting. A node that is not set up needs neither. Then
   `systemd-bless-boot` marks the entry good (it loses its counter). A failure of the check, or 15
   minutes of it without success, reboots; a shutdown or reboot asked for meanwhile stays what it was.
   If marking it good fails (the ESP cannot be written), the console and the journal say so
@@ -358,6 +373,11 @@ a power cut; a failed mark-good; waits forever in the system and in the initrd; 
 left that asks for the recovery key as a normal boot; on a machine without a TPM, a UKI marked good
 and a failed check that falls back; and, with two disks, that `/efi` is the boot partition booted
 from, and that a copy of the image attached later keeps it from being mounted. About 90 minutes.
+
+`image/test/host-update.sh` is the lab test of `torngatd host-update` on a real machine that runs the
+image (not a VM it starts): a trial that succeeds and one that fails, both slot directions, power cuts
+during `stage`, the table and the written slot checked. Its header says how to build the three versions it
+needs from the same tree (`build.sh --version`) and what it reads from the environment.
 
 ## Extension trust
 
@@ -458,7 +478,6 @@ are created noDA; a lockout fails the test.
 - Secure Boot key enrollment through a BMC.
 - The image certificate as the kernel's only trust for extensions and modules (our own kernel
   build): the kernel still trusts Debian's own keys, and with `--zfs` the firmware's `db`.
-- The boot check does not yet wait for `torngatd` to have registered with its controller.
 - `torngatd host-update stage` (writes an update into the other `/usr` slot and installs its UKI
   with one try) is tested on files only. It has not run on a real disk: that is the lab test.
   It needs `sfdisk` (package `fdisk`, in `mkosi.conf` for it) and `veritysetup`.

@@ -24,8 +24,10 @@ waiting_for() {
   # A node that is set up (torngatd's own condition).
   if [ -e /var/lib/torngat/node.json ]; then
     systemctl -q is-active torngatd.service || { echo "torngatd to be active"; return; }
-    # Next (#87): /run/torngat/ready, which torngatd will write once it registered with its
-    # controller. Further conditions on a node that is set up go here too.
+    # torngatd writes /run/torngat/ready once it registered with its controller (and removes it at
+    # its start): a new image is marked good only when the node can reach its controller. Under
+    # /run, so a marker never comes from an earlier boot.
+    [ -e /run/torngat/ready ] || { echo "torngatd to register with its controller"; return; }
   fi
 }
 
