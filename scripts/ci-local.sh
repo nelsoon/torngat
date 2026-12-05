@@ -18,6 +18,12 @@ cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo clippy -p torngatd --no-default-features --locked -- -D warnings
 eval "$(scripts/swtpm.sh start)"
 trap 'scripts/swtpm.sh stop' EXIT
-cargo test --workspace --all-features --locked
+if cargo nextest --version >/dev/null 2>&1; then
+  cargo nextest run --workspace --all-features --locked
+  cargo test --workspace --all-features --locked --doc
+else
+  echo "ci-local: cargo-nextest is not installed (cargo install cargo-nextest --locked): running cargo test, as CI does not" >&2
+  cargo test --workspace --all-features --locked
+fi
 cargo deny check
 echo "ci-local: all checks passed"
