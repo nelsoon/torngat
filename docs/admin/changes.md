@@ -26,6 +26,38 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## Connections resist later decryption by a quantum computer
+
+Every TLS connection of the platform (nodes to the controller, joining, the API and the `torngat` CLI, image
+downloads) now offers a post-quantum key exchange first: X25519 combined with ML-KEM-768
+(NIST FIPS 203). Traffic recorded today between two programs of this version cannot be decrypted later by a quantum
+computer. Nothing to do: certificates, keys, join tokens and files on disk are as before. Certificates and signatures
+stay classical: they protect against someone impersonating a node or a controller today, and are planned to change
+separately.
+
+What each connection uses while two versions run side by side (during an update, a node updated before its
+controller, or an older CLI):
+
+| Both ends | Key exchange |
+|---|---|
+| this version | X25519 + ML-KEM-768 |
+| one end of the previous version | X25519, as before (classical) |
+| one end that speaks only TLS 1.2 | X25519, P-256 or P-384, as before (classical) |
+| an image server on the Internet | what that server supports: many offer only classical exchanges |
+
+Every mix connects. Only a connection whose two ends run this version gets the post-quantum protection, so update
+every controller, node and copy of the CLI to get it on every connection. The first connection of a running program
+to a peer that it last saw on the previous version, and that has been updated since, takes one more round trip; the
+next ones do not.
+
+TLS 1.2: `torngatd` (the controller's endpoints, the API, the node's connections and image downloads) accepts TLS 1.2
+and 1.3, as before; the `torngat` CLI speaks TLS 1.3 only, as before. The post-quantum exchange exists in TLS 1.3
+only.
+
+The first message of each handshake is about 1.2 KB larger and can span two network packets. Firewalls or proxies
+that inspect TLS must accept that; an image server behind a device that does not cannot be downloaded from, with no fallback
+to a classical exchange.
+
 ## Deleting an instance takes two steps (breaking)
 
 Until now `DELETE` on an instance removed it at once, whatever its node was doing. Now an instance that is on a node

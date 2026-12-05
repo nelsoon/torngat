@@ -12,7 +12,9 @@ publish = false
 getrandom = "0.4"
 pem = "4"
 rcgen = { version = "0.14", features = ["x509-parser"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+# The signature algorithms of `tls::provider`, as aws-lc-rs implements them (rustls' own dependency).
+rustls-webpki = { version = "0.103", default-features = false, features = ["aws-lc-rs", "std"] }
 serde.workspace = true
 sha2 = "0.11"
 subtle = "2.6"
@@ -23,8 +25,10 @@ zeroize = "1.9"
 torngat-api = { path = "../../api" }
 
 [dev-dependencies]
-# TLS 1.2 too, to show that members refuse it.
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# TLS 1.2 too, to show that members refuse it; ring, the backend of the previous release, to show
+# that a peer of that release still connects (tests only: no TLS configuration of the workspace is
+# built with it, `tls::tests`).
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "ring", "std", "tls12"] }
 serde_json.workspace = true
 tempfile = "3.4"
 

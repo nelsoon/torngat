@@ -825,6 +825,54 @@ async fn over_tls_the_server_is_verified_against_the_cluster_ca() {
 /// The CA file holds exactly one certificate: the operator checks the fingerprint of one, so a
 /// second root added to the file (before or after it) would be trusted unchecked. Refused before
 /// anything is sent, the token included.
+/// The CLI and the API's listener (the controller's TLS) settle on the hybrid key exchange
+/// X25519 + ML-KEM-768 (`torngat_pki::tls`), on every connection of a command.
+#[tokio::test(flavor = "multi_thread")]
+async fn over_tls_the_cli_and_the_api_negotiate_the_hybrid_key_exchange() {
+    use std::sync::{Arc, Mutex};
+    use tokio_stream::StreamExt;
+    use torngat_pki::{Ca, ServerRole};
+    let e = Env::new().await;
+    let ca = Ca::generate().unwrap();
+    std::fs::write(e.dir.path().join("ca.pem"), ca.cert_pem()).unwrap();
+    let issued = ca.issue_server(ServerRole::Api).unwrap();
+    let key = issued.key_pem.unwrap();
+    let slot = Arc::new(
+        torngat_controller::CertSlot::from_pem(issued.chain_pem.as_bytes(), key.as_bytes())
+            .unwrap(),
+    );
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("https://{}", l.local_addr().unwrap());
+    let groups = Arc::new(Mutex::new(Vec::new()));
+    let seen = groups.clone();
+    let conns = torngat_controller::tls::api_incoming(l, slot)
+        .unwrap()
+        .map(move |c| {
+            if let Ok(s) = &c {
+                let group = s.get_ref().1.negotiated_key_exchange_group();
+                seen.lock().unwrap().push(group.map(|g| g.name()));
+            }
+            c
+        });
+    let state = testing::state(&e.store, e.dir.path());
+    tokio::spawn(torngat_apiserver::serve_tls(
+        conns,
+        state,
+        Listener::Network,
+    ));
+
+    let o = e.list_over_tls(&url, "ca.pem").await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let groups = groups.lock().unwrap();
+    assert!(!groups.is_empty());
+    assert!(
+        groups
+            .iter()
+            .all(|g| *g == Some(rustls::NamedGroup::X25519MLKEM768)),
+        "{groups:?}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn over_tls_a_ca_file_with_two_certificates_is_refused() {
     use tokio::io::AsyncReadExt;

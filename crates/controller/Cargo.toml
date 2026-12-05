@@ -23,10 +23,10 @@ thiserror.workspace = true
 time.workspace = true
 tokio = { version = "1.35", features = ["sync", "time", "rt", "macros", "net"] }
 tokio-stream = { version = "0.1", features = ["net"] }
-tonic = { version = "0.14", default-features = false, features = ["transport", "tls-ring", "server", "router"] }
+tonic = { version = "0.14", default-features = false, features = ["transport", "tls-aws-lc", "server", "router"] }
 tower = { version = "0.5", features = ["limit", "load-shed"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
 tracing = "0.1"
 uuid.workspace = true
 x509-parser = "0.18"
@@ -44,10 +44,13 @@ torngat-uploads = { path = "../uploads" }
 futures = "0.3"
 axum = { version = "0.8", default-features = false }
 http-body-util = "0.1"
+hyper-util = { version = "0.1", features = ["tokio"] }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect"] }
 tower = { version = "0.5", features = ["util"] }
-tonic = { version = "0.14", default-features = false, features = ["transport", "tls-ring", "channel"] }
+tonic = { version = "0.14", default-features = false, features = ["transport", "tls-aws-lc", "channel"] }
 pem = "4"
+# ring, the backend of the previous release, for a peer of that release in `tests/key_exchange.rs`.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "ring", "std"] }
 rcgen = "0.14"
 tempfile = "3.4"
 tokio = { version = "1.35", features = ["rt-multi-thread", "macros", "test-util"] }

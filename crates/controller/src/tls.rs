@@ -17,7 +17,6 @@
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
-use rustls::crypto::CryptoProvider;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::{ClientHello, ResolvesServerCert, WebPkiClientVerifier};
@@ -25,6 +24,7 @@ use rustls::sign::CertifiedKey;
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::server::TlsStream;
 use torngat_pki::Validity;
+use torngat_pki::tls::provider;
 
 /// Bounds on the TLS handshakes in progress on one endpoint.
 #[derive(Debug, Clone, Copy)]
@@ -43,10 +43,6 @@ pub enum TlsError {
     Pem,
     #[error("client verifier: {0}")]
     Verifier(String),
-}
-
-fn provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
 }
 
 /// The certificate chain and key the controller presents. The key is never shown.
