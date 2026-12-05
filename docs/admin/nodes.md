@@ -84,8 +84,9 @@ fields of the node's spec (`profile`, `unschedulable`) cannot be changed with th
 the [target host version](#target-host-version).
 
 Removing a role means the node stops doing that role's work. For `compute` that will drain the node once draining
-exists; until then `set-roles` is **refused while any instance is assigned to the node** (whatever its state): delete
-the instances first, or wait for draining. Removing `compute` from a node with no instance, adding roles and
+exists; until then `set-roles` is **refused while any instance is assigned to the node** (whatever its state, one that is
+`deleting` too): delete the instances first and wait until they are gone (a `deleting` instance goes once the node has
+stopped it), or wait for draining. Removing `compute` from a node with no instance, adding roles and
 removing the other roles are not refused. The scheduler reads the roles once per pass and places every pending instance of that pass from that reading, and
 a pass is not bounded in time. So after you remove `compute`, the pass that was running can still place **any number**
 of instances (with their volumes) on the node; the check does not see them. Nothing is lost: look at the node's
@@ -203,7 +204,8 @@ DELETE /v1/platform/nodes/<name>
 ```
 
 - Refused for the node the controller runs on.
-- Refused while anything is on the node: storage pools, instances, host networks, or an image it is importing. Move or
+- Refused while anything is on the node: storage pools, instances (also one that is `deleting`: it goes once this node has
+  stopped it), host networks, or an image it is importing. Move or
   delete them first; the message says what is left.
 - Then it is decommissioned (nothing more is placed there) and checked again; if something was placed on it in
   between, it is put back as it was and the removal is refused. Then its identity goes (it can no longer connect to

@@ -4,12 +4,14 @@
 //! - Keeps node liveness as soft state in memory (never in Raft).
 //! - Schedules pending instances onto live compute nodes.
 //! - Applies agent reports to instance status and completes create operations.
+//! - Removes a deleted instance once its node reported it stopped (`deletes`).
 //!
 //! Agents are less trusted than controllers: every agent-reported value is validated, and an
 //! agent may only report on instances assigned to it.
 
 #![forbid(unsafe_code)]
 
+mod deletes;
 mod disks;
 pub mod identity;
 mod images;
@@ -36,6 +38,7 @@ use torngat_api::Name;
 use torngat_keys::PlatformKey;
 use torngat_store::Store;
 
+pub use deletes::finish_deletes_once;
 pub use disks::disks_once;
 pub use images::images_once;
 pub use join::{JoinService, expire_join_tokens_once, serve_join};
@@ -113,6 +116,10 @@ impl Controller {
         const CERTIFICATES_EVERY: Duration = Duration::from_secs(24 * 3600);
         let mut last_certificates: Option<Instant> = None;
         loop {
+            // First, so that this round's disks and interface passes release what it held.
+            if let Err(e) = finish_deletes_once(&self).await {
+                tracing::warn!(error = %e, "instance delete pass failed");
+            }
             let world = match disks::disks_once(&self).await {
                 Ok((w, 0)) => w,
                 // What it changed (such as a boot disk it made) is read again.

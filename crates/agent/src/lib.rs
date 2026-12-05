@@ -1388,7 +1388,8 @@ async fn console_output<R: Runtime>(runtime: &R, c: &ConsoleOutputRequest) -> no
 }
 
 /// Brings the runtime in line with the assigned set and reports changes. An instance starts once
-/// `disks` has them all, and a running one gets those added or grown since; returns whether one
+/// `disks` has them all, and a running one gets those added or grown since; one being deleted
+/// (`metadata.delete_time`) is stopped as a stopped one is, never started; returns whether one
 /// should be looked at again soon (it waits for its disks, failed to start, or the runtime could
 /// not tell whether it runs).
 pub async fn reconcile<R: Runtime>(
@@ -1422,7 +1423,14 @@ pub async fn reconcile<R: Runtime>(
     for inst in assigned {
         let uid = inst.metadata.uid;
         let gen_ = inst.metadata.generation;
-        let (phase, message) = match inst.spec.power_state {
+        // Being deleted: it must not run. Stopped (never started), and reported stopped at the
+        // generation that carries the delete, which is what lets the controller remove it.
+        let power = if inst.metadata.delete_time.is_some() {
+            PowerState::Stopped
+        } else {
+            inst.spec.power_state
+        };
+        let (phase, message) = match power {
             // Disks added or grown while it runs.
             PowerState::Running if running.contains(&uid) => {
                 let d = disks(inst);

@@ -320,8 +320,9 @@ impl FakeNode {
 }
 
 /// Reports each instance once per generation and session, as the agent does after it reconciled
-/// (running if it should run, stopped otherwise). A refused report concerns that instance only;
-/// another error ends the session.
+/// (running if it should run, stopped otherwise: also once it is being deleted, so that the
+/// controller can remove it). A refused report concerns that instance only; another error ends
+/// the session.
 async fn report(
     client: &mut ControlClient<Channel>,
     instances: &[Instance],
@@ -329,10 +330,7 @@ async fn report(
     stats: &Stats,
 ) -> Result<(), End> {
     for i in instances {
-        let phase = match i.spec.power_state {
-            PowerState::Running => "running",
-            PowerState::Stopped => "stopped",
-        };
+        let phase = phase(i);
         let now = (i.metadata.generation, phase);
         if reported.get(&i.metadata.uid) == Some(&now) {
             continue;
@@ -357,6 +355,16 @@ async fn report(
         }
     }
     Ok(())
+}
+
+/// What the agent reports of `i` once it reconciled it: stopped if it should not run (also once it
+/// is being deleted), running otherwise.
+fn phase(i: &Instance) -> &'static str {
+    match i.spec.power_state {
+        _ if i.metadata.delete_time.is_some() => "stopped",
+        PowerState::Running => "running",
+        PowerState::Stopped => "stopped",
+    }
 }
 
 fn instance_report(i: &Instance, phase: &str, message: String) -> InstanceReport {
@@ -478,5 +486,22 @@ mod tests {
             .sum();
         assert_eq!(mib, 640 * 1024);
         assert!(s.held_certificate_expire_time.is_some());
+    }
+
+    /// An instance being deleted is reported stopped, at its generation, whatever its power state:
+    /// what lets the controller remove it.
+    #[test]
+    fn an_instance_being_deleted_is_reported_stopped() {
+        let mut i: Instance = serde_json::from_value(serde_json::json!({
+            "metadata": {"name": "a", "scope": {"kind": "project", "org": "acme", "project": "web"},
+                         "uid": uuid::Uuid::now_v7(), "generation": 2},
+            "spec": {"vcpus": 1, "memory_mib": 64},
+        }))
+        .unwrap();
+        assert_eq!(phase(&i), "running");
+        i.metadata.delete_time = Some(OffsetDateTime::now_utc());
+        assert_eq!(phase(&i), "stopped");
+        let r = instance_report(&i, phase(&i), String::new());
+        assert_eq!((r.phase.as_str(), r.observed_generation), ("stopped", 2));
     }
 }

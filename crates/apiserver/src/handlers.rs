@@ -8,7 +8,7 @@ use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
-use torngat_api::compute::{Instance, InstanceSpec, InstanceStatus};
+use torngat_api::compute::{Instance, InstancePhase, InstanceSpec, InstanceStatus};
 use torngat_api::meta::Cell;
 use torngat_api::node::{Node, NodePhase, NodeSpec, NodeStatus, Role};
 use torngat_api::operation::Operation;
@@ -16,7 +16,7 @@ use torngat_api::{Etag, Name, Object, ObjectMeta, Scope};
 use torngat_store::{Key, Precondition, Prefix, StoreError, Versioned};
 use uuid::Uuid;
 
-use crate::crud::{Kind, Update};
+use crate::crud::{CAS_RETRIES, Kind, Update};
 use crate::{ApiError, AppState};
 
 const DEFAULT_PAGE: usize = 100;
@@ -138,6 +138,7 @@ pub async fn create_instance(
         target: target.clone(),
         done: false,
         error: None,
+        message: None,
     };
 
     // Idempotency (AIP-155): claim the request_id *before* creating anything, so concurrent or
@@ -255,6 +256,7 @@ async fn replay(st: &AppState, k: &Key, target: &str) -> Result<Operation, ApiEr
                 target: target.to_owned(),
                 done: false,
                 error: None,
+                message: None,
             };
             put_op_if_absent(st, &op).await?;
             get_op(st, rec.operation).await
@@ -276,7 +278,15 @@ pub async fn get_instance(
 ) -> Result<Json<Instance>, ApiError> {
     load_instance(&st, &org, &project, &instance)
         .await
-        .map(Json)
+        .map(|i| Json(shown(i)))
+}
+
+/// An instance as the API shows it: `deleting` while its delete waits for its node.
+fn shown(mut i: Instance) -> Instance {
+    if i.metadata.delete_time.is_some() {
+        i.status.phase = InstancePhase::Deleting;
+    }
+    i
 }
 
 pub(crate) async fn load_instance(
@@ -315,10 +325,12 @@ pub async fn list_instances(
 ) -> Result<Json<ListResponse<Instance>>, ApiError> {
     let scope = project_scope(&org, &project)?;
     let q = query(q)?;
-    list(&st, q, &instances_prefix(&scope)?, |n| {
+    let Json(mut page) = list(&st, q, &instances_prefix(&scope)?, |n| {
         instance_key(&scope, n)
     })
-    .await
+    .await?;
+    page.items = page.items.into_iter().map(shown).collect();
+    Ok(Json(page))
 }
 
 /// One page of the objects directly below `prefix`. `key` is the key of a name under it.
@@ -385,6 +397,10 @@ pub async fn update_instance(
         return Err(ApiError::Aborted("etag mismatch; re-read and retry".into()));
     }
     let mut obj: Instance = decode(cur)?;
+    // As for every kind deleted in steps: nothing changes it once its delete started.
+    if obj.metadata.delete_time.is_some() {
+        return Err(ApiError::FailedPrecondition("being deleted".into()));
+    }
     if let Some(labels) = upd.labels {
         obj.metadata.labels = labels;
     }
@@ -414,58 +430,140 @@ pub struct DeleteQuery {
     pub(crate) etag: Option<String>,
 }
 
+/// Deletes an instance in two steps. One that has a node is marked (`metadata.delete_time`, a new
+/// generation that its node sees) and stays, holding its addresses and volumes, until its node
+/// reports it stopped at that generation; the controller then removes it
+/// (`torngat_controller::deletes`). One without a node runs nowhere and is removed at once. The
+/// answer is the delete's operation; a second delete answers the same one.
 pub async fn delete_instance(
     State(st): State<AppState>,
     Path((org, project, instance)): Path<(String, String, String)>,
     q: Result<Query<DeleteQuery>, QueryRejection>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Json<Operation>, ApiError> {
     let scope = project_scope(&org, &project)?;
     let n = name("instance", &instance)?;
     let q = query(q)?;
     let key = instance_key(&scope, &n)?;
-    let cur = st
-        .store
-        .get(&key)
-        .await?
-        .ok_or_else(|| ApiError::NotFound(resource_path(&scope, "instances", &n)))?;
-    let pre = match q.etag {
-        Some(e) => Precondition::Revision(parse_etag(&Etag(e))?),
-        None => Precondition::Revision(cur.revision),
-    };
-    let pending = serde_json::from_slice::<Instance>(&cur.value)
-        .ok()
-        .and_then(|i| i.status.pending_operation);
-    st.store.delete(key, pre).await.map_err(|e| match e {
-        StoreError::PreconditionFailed { current: None } => {
-            ApiError::NotFound(resource_path(&scope, "instances", &n))
+    let target = resource_path(&scope, "instances", &n);
+    let sent = q.etag.map(Etag);
+    let mut attempts = if sent.is_some() { 1 } else { CAS_RETRIES };
+    loop {
+        attempts -= 1;
+        let cur = st
+            .store
+            .get(&key)
+            .await?
+            .ok_or_else(|| ApiError::NotFound(target.clone()))?;
+        let rev = cur.revision;
+        let etag = crate::crud::check_etag(sent.as_ref(), &cur);
+        // One that does not decode may run somewhere: it is not removed blindly.
+        let mut inst: Instance = decode(cur)?;
+        // Already being deleted: whatever etag, nothing changes.
+        if inst.metadata.delete_time.is_some() {
+            return deleting(&st, &inst, target).await.map(Json);
         }
-        e => e.into(),
-    })?;
-    // A create still in flight ends now, cancelled.
-    if let Some(id) = pending {
-        let op = Operation {
-            id,
-            target: resource_path(&scope, "instances", &n),
-            done: true,
-            error: Some(torngat_api::operation::OperationError {
-                code: "CANCELLED".into(),
-                message: "the instance was deleted".into(),
-            }),
-        };
-        let k = store_key("ops", &["operations", &id.hyphenated().to_string()])?;
-        // Never overwrite an operation that already finished.
-        let pre = match st.store.get(&k).await? {
-            Some(v) if serde_json::from_slice::<Operation>(&v.value).is_ok_and(|o| o.done) => None,
-            Some(v) => Some(Precondition::Revision(v.revision)),
-            None => Some(Precondition::Absent),
-        };
-        if let Some(pre) = pre
-            && let Err(e) = st.store.put(k, serde_json::to_vec(&op)?, pre).await
-        {
-            tracing::warn!(error = %e, "could not cancel operation of deleted instance");
+        etag?;
+        // A create still in flight ends now, cancelled: before the write that replaces its link,
+        // so that no outcome of that write leaves it pending (again on a retry: it is idempotent).
+        if let Some(id) = inst.status.pending_operation {
+            cancel(&st, id, &target).await?;
         }
+        let written = match inst.status.node.clone() {
+            None => {
+                st.store
+                    .delete(key.clone(), Precondition::Revision(rev))
+                    .await
+            }
+            Some(_) => {
+                inst.metadata.delete_time = Some(now());
+                inst.metadata.update_time = inst.metadata.delete_time;
+                // The generation its node sees, and reports stopped at.
+                inst.metadata.generation += 1;
+                inst.metadata.etag = None;
+                inst.status.pending_operation = Some(Uuid::now_v7());
+                st.store
+                    .put(
+                        key.clone(),
+                        serde_json::to_vec(&inst)?,
+                        Precondition::Revision(rev),
+                    )
+                    .await
+            }
+        };
+        match written {
+            Ok(_) => {}
+            Err(StoreError::PreconditionFailed { current: None }) => {
+                return Err(ApiError::NotFound(target));
+            }
+            // Changed meanwhile (placed, reported on): read again.
+            Err(StoreError::PreconditionFailed { .. }) if attempts > 0 => continue,
+            Err(e) => return Err(e.into()),
+        }
+        if inst.status.node.is_none() {
+            let op = Operation {
+                id: Uuid::now_v7(),
+                target,
+                done: true,
+                error: None,
+                message: None,
+            };
+            put_op_if_absent(&st, &op).await?;
+            return Ok(Json(op));
+        }
+        return deleting(&st, &inst, target).await.map(Json);
     }
-    Ok(Json(serde_json::json!({})))
+}
+
+/// What a delete's operation says while it waits. It does not name the node: tenants are not told
+/// where their instances run.
+const WAITING: &str = "waiting for the instance's node to stop it";
+
+/// The operation of `inst`'s delete, under way. Read; written only if it is missing (a first
+/// delete that could not write it).
+async fn deleting(st: &AppState, inst: &Instance, target: String) -> Result<Operation, ApiError> {
+    let Some(id) = inst.status.pending_operation else {
+        return Err(ApiError::Internal("a delete without its operation".into()));
+    };
+    match get_op(st, id).await {
+        Err(ApiError::NotFound(_)) => {}
+        found => return found,
+    }
+    let op = Operation {
+        id,
+        target,
+        done: false,
+        error: None,
+        message: inst.status.node.as_ref().map(|_| WAITING.to_owned()),
+    };
+    put_op_if_absent(st, &op).await?;
+    get_op(st, id).await
+}
+
+/// Ends the create operation `id` as cancelled, unless it already finished.
+async fn cancel(st: &AppState, id: Uuid, target: &str) -> Result<(), ApiError> {
+    let op = Operation {
+        id,
+        target: target.to_owned(),
+        done: true,
+        error: Some(torngat_api::operation::OperationError {
+            code: "CANCELLED".into(),
+            message: "the instance was deleted".into(),
+        }),
+        message: None,
+    };
+    let k = store_key("ops", &["operations", &id.hyphenated().to_string()])?;
+    // Never overwrite an operation that already finished.
+    let pre = match st.store.get(&k).await? {
+        Some(v) if serde_json::from_slice::<Operation>(&v.value).is_ok_and(|o| o.done) => None,
+        Some(v) => Some(Precondition::Revision(v.revision)),
+        None => Some(Precondition::Absent),
+    };
+    if let Some(pre) = pre
+        && let Err(e) = st.store.put(k, serde_json::to_vec(&op)?, pre).await
+    {
+        tracing::warn!(error = %e, "could not cancel operation of deleted instance");
+    }
+    Ok(())
 }
 
 // ---------- operations ----------

@@ -1,0 +1,380 @@
+//! The second step of an instance's delete: its removal.
+//!
+//! The API marks an instance it deletes (`metadata.delete_time`, and a new generation); the
+//! instance stays in its node's wanted set, with its addresses and volumes, and its node stops it
+//! and reports it `stopped` at that generation. This pass removes it then, and only then: its
+//! operation done first, then the object, with a compare-and-swap on the revision whose status it
+//! read. A done operation is the decision: a pass that stopped between the two writes (a crash, a
+//! lost race, a store error) leaves the object to a later pass, which removes it whatever its
+//! status says by then, so a done operation always ends with the object gone. Once the object is
+//! gone, the interface pass releases its addresses and the disks pass its
+//! volumes (deleting its boot disk if it was to be), as for any instance that is gone, and the
+//! node gets the instance's `Remove` (`crate::node_index`).
+//!
+//! What finishes a delete is the instance's own status, which only its node writes
+//! (`ReportInstance`, refused from any other node): a report from before the delete is at an older
+//! generation, and a node that never reports keeps its own instance deleting, its address and
+//! volumes held, and nothing else. An instance without a node runs nowhere and is removed at once
+//! (the API does so itself; this pass only for one marked otherwise). The reads are linearizable
+//! and the writes conditional, so only the confirmed leader removes anything, and a new leader
+//! finishes what the last one did not.
+
+use torngat_api::compute::{Instance, InstancePhase};
+use torngat_api::operation::Operation;
+use torngat_store::{Precondition, StoreError};
+
+use crate::scheduler::{ScheduleError, list_all};
+use crate::{Controller, keys, ops};
+
+/// Whether the delete of `i` (marked) is confirmed: it has no node, or its node reported it
+/// stopped at the generation that carries the delete, or later.
+fn confirmed(i: &Instance) -> bool {
+    i.status.node.is_none()
+        || (i.status.phase == InstancePhase::Stopped
+            && i.status.observed_generation >= i.metadata.generation)
+}
+
+/// One pass. Returns how many instances it removed. Each instance on its own: one whose step
+/// fails (its operation record does not decode, a store error) is tried again at the next pass,
+/// and does not hold back the others' deletes; the failures are logged once per pass.
+pub async fn finish_deletes_once(ctl: &Controller) -> Result<usize, ScheduleError> {
+    let mut removed = 0;
+    let mut failed = 0;
+    let mut first = None;
+    for (key, v) in list_all(&ctl.store, &keys::all_instances()?).await? {
+        // One that does not decode is left: it may be anything.
+        let Ok(inst) = serde_json::from_slice::<Instance>(&v.value) else {
+            continue;
+        };
+        if inst.metadata.delete_time.is_none() {
+            continue;
+        }
+        match finish_one(ctl, key, v.revision, &inst).await {
+            Ok(true) => {
+                tracing::info!(instance = %inst.metadata.uid, "deleted instance removed");
+                removed += 1;
+            }
+            Ok(false) => {}
+            Err(e) => {
+                failed += 1;
+                first.get_or_insert((inst.metadata.uid, e));
+            }
+        }
+    }
+    if let Some((uid, e)) = first {
+        tracing::warn!(failed, instance = %uid, error = %e,
+            "instance deletes not finished: tried again at the next pass");
+    }
+    Ok(removed)
+}
+
+/// Removes the instance at `key` (read at `revision`) if its delete is decided: confirmed by its
+/// node, or its operation already done, which only this pass writes, after a confirmation (a
+/// pass that wrote it may have stopped before the removal). The operation is done first: once the
+/// object is gone, it is done; until then, a later pass removes the object. Whether it removed it.
+async fn finish_one(
+    ctl: &Controller,
+    key: torngat_store::Key,
+    revision: u64,
+    inst: &Instance,
+) -> Result<bool, ScheduleError> {
+    let op = inst.status.pending_operation;
+    let decided = confirmed(inst)
+        || match op {
+            Some(id) => ops::is_done(ctl, id).await?,
+            None => false,
+        };
+    if !decided {
+        return Ok(false);
+    }
+    if let Some(id) = op {
+        let op = Operation {
+            id,
+            target: ops::target(inst),
+            done: true,
+            error: None,
+            message: None,
+        };
+        if !ops::finish(ctl, op).await? {
+            return Ok(false);
+        }
+    }
+    match ctl
+        .store
+        .delete(key, Precondition::Revision(revision))
+        .await
+    {
+        Ok(_) => Ok(true),
+        // Changed since it was read: the next pass looks again.
+        Err(StoreError::PreconditionFailed { .. }) => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use serde_json::{Value, json};
+    use tempfile::TempDir;
+    use torngat_store::testnet::TestNet;
+    use torngat_store::{Store, default_config};
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::node_index::tests::{ikey, instance, store};
+
+    fn ctl(store: &Store) -> Controller {
+        Controller::new(
+            store.clone(),
+            Arc::new(torngat_keys::PlatformKey::generate().unwrap()),
+        )
+    }
+
+    /// Instance `name` on `node`, as the API marks it for deletion (generation 2, which carries
+    /// the delete, and its operation), with what its node last reported.
+    fn deleting(name: &str, node: Option<&str>, phase: &str, observed: u64, op: Uuid) -> Vec<u8> {
+        let mut v: Value = serde_json::from_slice(&instance(name, node, &[])).unwrap();
+        v["metadata"]["generation"] = json!(2);
+        v["metadata"]["delete_time"] = json!("2026-12-04T00:00:00Z");
+        v["status"]["phase"] = json!(phase);
+        v["status"]["observed_generation"] = json!(observed);
+        v["status"]["pending_operation"] = json!(op);
+        serde_json::to_vec(&v).unwrap()
+    }
+
+    async fn op_done(store: &Store, op: Uuid) -> bool {
+        match store.get(&keys::operation(op).unwrap()).await.unwrap() {
+            Some(v) => serde_json::from_slice::<Operation>(&v.value).unwrap().done,
+            None => false,
+        }
+    }
+
+    /// The object goes only once its node reported it stopped at the generation that carries the
+    /// delete: not on a `stopped` from before the delete (an older generation), nor on another
+    /// phase at that generation, nor for an instance that is not being deleted; then its
+    /// operation is done first. One without a node goes at once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_instance_goes_only_once_its_node_reported_it_stopped_at_the_delete() {
+        let (_dir, store) = store().await;
+        let ctl = ctl(&store);
+        let op = Uuid::now_v7();
+        let put = |v: Vec<u8>| store.put(ikey("a"), v, Precondition::None);
+        for (phase, observed) in [
+            // Stale: the node's word from before the delete.
+            ("stopped", 1),
+            ("running", 2),
+            ("stopping", 2),
+            ("failed", 2),
+        ] {
+            put(deleting("a", Some("n1"), phase, observed, op))
+                .await
+                .unwrap();
+            assert_eq!(
+                finish_deletes_once(&ctl).await.unwrap(),
+                0,
+                "{phase} {observed}"
+            );
+            assert!(store.get(&ikey("a")).await.unwrap().is_some());
+            assert!(!op_done(&store, op).await);
+        }
+        // Stopped, but not being deleted.
+        let mut kept: Value = serde_json::from_slice(&instance("b", Some("n1"), &[])).unwrap();
+        kept["status"]["phase"] = json!("stopped");
+        store
+            .put(
+                ikey("b"),
+                serde_json::to_vec(&kept).unwrap(),
+                Precondition::None,
+            )
+            .await
+            .unwrap();
+
+        put(deleting("a", Some("n1"), "stopped", 2, op))
+            .await
+            .unwrap();
+        assert_eq!(finish_deletes_once(&ctl).await.unwrap(), 1);
+        assert!(store.get(&ikey("a")).await.unwrap().is_none());
+        assert!(op_done(&store, op).await);
+        assert!(store.get(&ikey("b")).await.unwrap().is_some());
+
+        // No node: nothing runs it.
+        let op2 = Uuid::now_v7();
+        store
+            .put(
+                ikey("c"),
+                deleting("c", None, "pending", 0, op2),
+                Precondition::None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(finish_deletes_once(&ctl).await.unwrap(), 1);
+        assert!(store.get(&ikey("c")).await.unwrap().is_none());
+        assert!(op_done(&store, op2).await);
+        assert_eq!(finish_deletes_once(&ctl).await.unwrap(), 0);
+        store.shutdown().await.unwrap();
+    }
+
+    /// One delete that cannot be finished (its operation record does not decode) does not hold
+    /// back another's: the pass goes on, and tries it again later.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_delete_that_fails_does_not_hold_back_the_others() {
+        let (_dir, store) = store().await;
+        let ctl = ctl(&store);
+        let (bad, good) = (Uuid::now_v7(), Uuid::now_v7());
+        store
+            .put(
+                keys::operation(bad).unwrap(),
+                b"not an operation".to_vec(),
+                Precondition::None,
+            )
+            .await
+            .unwrap();
+        // `a` is read before `b`.
+        for (name, op) in [("a", bad), ("b", good)] {
+            store
+                .put(
+                    ikey(name),
+                    deleting(name, Some("n1"), "stopped", 2, op),
+                    Precondition::None,
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(finish_deletes_once(&ctl).await.unwrap(), 1);
+        assert!(store.get(&ikey("a")).await.unwrap().is_some());
+        assert!(store.get(&ikey("b")).await.unwrap().is_none());
+        assert!(op_done(&store, good).await);
+        store.shutdown().await.unwrap();
+    }
+
+    /// A pass that wrote the operation done and stopped before the removal (a crash, a lost race):
+    /// the next pass removes the object, also if its status no longer says `stopped` by then, so
+    /// the operation never says done while the instance stays. An operation not done is never
+    /// taken for a decision.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_operation_done_always_ends_with_the_object_gone() {
+        let (_dir, store) = store().await;
+        let ctl = ctl(&store);
+        let op = Uuid::now_v7();
+        // Its node's word changed after the operation was written done.
+        store
+            .put(
+                ikey("a"),
+                deleting("a", Some("n1"), "failed", 2, op),
+                Precondition::None,
+            )
+            .await
+            .unwrap();
+        let pending = |done: bool| Operation {
+            id: op,
+            target: "orgs/acme/projects/web/instances/a".into(),
+            done,
+            error: None,
+            message: None,
+        };
+        store
+            .put(
+                keys::operation(op).unwrap(),
+                serde_json::to_vec(&pending(false)).unwrap(),
+                Precondition::None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(finish_deletes_once(&ctl).await.unwrap(), 0, "not decided");
+        store
+            .put(
+                keys::operation(op).unwrap(),
+                serde_json::to_vec(&pending(true)).unwrap(),
+                Precondition::None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(finish_deletes_once(&ctl).await.unwrap(), 1);
+        assert!(store.get(&ikey("a")).await.unwrap().is_none());
+        store.shutdown().await.unwrap();
+    }
+
+    /// A leader change between the delete and its end: the delete is marked and the node's
+    /// `stopped` written through one leader, which is then cut off before its pass removes the
+    /// instance; the new leader's pass finishes it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_new_leader_finishes_a_delete_the_last_one_did_not() {
+        let net = TestNet::default();
+        let dirs: Vec<TempDir> = (0..3).map(|_| TempDir::new().unwrap()).collect();
+        let mut stores = Vec::new();
+        for (i, d) in dirs.iter().enumerate() {
+            let id = i as u64 + 1;
+            let s = Store::open(d.path(), id, default_config(), net.factory(id))
+                .await
+                .unwrap();
+            net.register(id, s.raft().clone());
+            stores.extend([s]);
+        }
+        stores[0]
+            .initialize(
+                (1..=3)
+                    .map(|id| (id, torngat_store::Node::default()))
+                    .collect(),
+            )
+            .await
+            .unwrap();
+        let leader = |not: Option<u64>| {
+            let stores = stores.clone();
+            async move {
+                tokio::time::timeout(Duration::from_secs(30), async {
+                    loop {
+                        if let Some(s) = stores
+                            .iter()
+                            .find(|s| s.believes_leader() && Some(s.id()) != not)
+                        {
+                            return s.clone();
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                })
+                .await
+                .expect("a leader")
+            }
+        };
+        let first = leader(None).await;
+        let op = Uuid::now_v7();
+        first
+            .put(
+                ikey("a"),
+                deleting("a", Some("n1"), "running", 1, op),
+                Precondition::None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(finish_deletes_once(&ctl(&first)).await.unwrap(), 0);
+        // The node's report, through the same leader.
+        first
+            .put(
+                ikey("a"),
+                deleting("a", Some("n1"), "stopped", 2, op),
+                Precondition::None,
+            )
+            .await
+            .unwrap();
+
+        net.isolate(first.id());
+        let next = leader(Some(first.id())).await;
+        let end = tokio::time::Instant::now() + Duration::from_secs(30);
+        // Until the new leader serves (its first reads can be refused while it takes over).
+        loop {
+            match finish_deletes_once(&ctl(&next)).await {
+                Ok(1) => break,
+                r => assert!(tokio::time::Instant::now() < end, "never finished: {r:?}"),
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(next.get(&ikey("a")).await.unwrap().is_none());
+        assert!(op_done(&next, op).await);
+        for s in &stores {
+            s.shutdown().await.unwrap();
+        }
+    }
+}

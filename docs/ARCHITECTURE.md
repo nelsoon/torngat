@@ -93,6 +93,20 @@ Improvement Proposals ([AIP](https://google.aip.dev)). Mutations that take time 
   Heartbeats are answered from the same index (no key read; one leadership confirmation serves
   the heartbeats queued together), and reports that change nothing (`Register`,
   `ReportInstance`) write nothing, so a reconnecting agent costs no Raft writes.
+- An instance is deleted in two steps, so that what it holds is freed only once it no longer
+  runs. `DELETE` on an instance placed on a node marks it (`metadata.delete_time` and a new
+  generation; the API shows phase `deleting`) and answers an operation that waits for that
+  node; the instance stays in its node's `Sync` set, and nothing changes it any more. The agent
+  treats it as stopped: it never starts it, stops it if it runs (a clean stop, then a hard stop;
+  its taps go), and reports it `stopped` at the generation it saw. On that report, and only for
+  that generation or a later one, the controller's pass (`crates/controller/src/deletes.rs`)
+  completes the operation and removes the object; then, as for any instance that is gone, the
+  interface pass releases its addresses, the disks pass its volumes once the node closed them
+  (its boot disk deleted if it was to be), and the node gets its `Remove`. Until then its
+  address is given to no other instance, its volumes stay attached to it, and the scheduler
+  never places it and counts it on its node. A node that does not answer keeps the instance
+  deleting, with all of that held; nothing forces it yet. An instance with no node runs nowhere
+  and is removed at once.
 - Storage, network and device drivers talk to the agent over versioned gRPC contracts, so drivers
   can live outside this repository.
 

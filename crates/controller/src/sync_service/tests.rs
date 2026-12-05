@@ -866,7 +866,10 @@ async fn a_remove_that_does_not_reach_the_node_is_repaired_by_a_comparison() {
 
 /// Random creates, moves, deletes, disconnects and reconnects of three nodes, instances only (the
 /// other kinds go through the same placement and comparison, and have the tests above); a node
-/// that comes back sometimes also lists an instance it does not hold. After each step every
+/// that comes back sometimes also lists an instance it does not hold. Deletes are also made in
+/// their two steps (marked, the instance staying on its node with its `delete_time`; then its
+/// node's `stopped` at that generation, and the controller's pass), and an instance on a node
+/// leaves the store only at the second. After each step every
 /// connected node holds exactly the instances the store puts on it, and no message was refused
 /// (stale, out of order or malformed: `Peer::next` applies each with `expect`). What a node does
 /// with a volume, an image or a pool it is no longer sent is its storage pass, not this protocol:
@@ -904,6 +907,11 @@ async fn random_history(seed: u64) {
     }
     let mut away: Vec<Option<Synced>> = vec![None, None, None];
     let mut removes = 0;
+    // For the second step of a delete.
+    let ctl = crate::Controller::new(
+        fx.store.clone(),
+        Arc::new(torngat_keys::PlatformKey::generate().unwrap()),
+    );
     for step in 0..30 {
         let name = format!("i{}", next(8));
         match next(10) {
@@ -914,8 +922,43 @@ async fn random_history(seed: u64) {
                 };
                 fx.put(&name, node).await;
             }
-            4..=5 => {
+            4 => {
                 fx.delete(&name).await;
+            }
+            // A delete through its two steps: marked (it stays on its node, which gets it with
+            // its `delete_time`), then, once its node reported it stopped at that generation,
+            // removed by the controller's pass.
+            5 => {
+                if let Some(v) = fx.store.get(&ikey(&name)).await.unwrap() {
+                    let mut o: serde_json::Value = serde_json::from_slice(&v.value).unwrap();
+                    let generation = o["metadata"]["generation"].as_u64().unwrap();
+                    let on_node = !o["status"]["node"].is_null();
+                    if o["metadata"]["delete_time"].is_null() {
+                        o["metadata"]["delete_time"] = serde_json::json!("2026-12-04T00:00:00Z");
+                        o["metadata"]["generation"] = serde_json::json!(generation + 1);
+                    } else {
+                        o["status"]["phase"] = serde_json::json!("stopped");
+                        o["status"]["observed_generation"] = serde_json::json!(generation);
+                    }
+                    let confirmed = !o["metadata"]["delete_time"].is_null()
+                        && o["status"]["phase"] == "stopped"
+                        && o["status"]["observed_generation"] == o["metadata"]["generation"];
+                    fx.store
+                        .put(
+                            ikey(&name),
+                            serde_json::to_vec(&o).unwrap(),
+                            Precondition::Revision(v.revision),
+                        )
+                        .await
+                        .unwrap();
+                    crate::finish_deletes_once(&ctl).await.unwrap();
+                    let gone = fx.store.get(&ikey(&name)).await.unwrap().is_none();
+                    assert_eq!(
+                        gone,
+                        confirmed || !on_node,
+                        "seed {seed} step {step}: {name} goes only once its node stopped it"
+                    );
+                }
             }
             6 => {
                 let k = next(3) as usize;
@@ -2012,6 +2055,12 @@ async fn an_answer_stops_when_its_node_is_revoked() {
 async fn an_answer_stops_when_its_certificate_expires() {
     let fx = Fx::new().await;
     fx.node("n1").await;
+    // The slow setup comes first; the short certificate is issued just before the stream opens,
+    // so its 1 to 2 s do not depend on how long the setup took.
+    let many = SEND_QUEUE * 4;
+    for k in 0..many {
+        fx.put(&format!("x{k}"), Some("n1")).await;
+    }
     // Another key for n1, with a certificate of 2 s (whole seconds, as X.509 holds them).
     let key = torngat_pki::ca::node_key().unwrap();
     let csr = torngat_pki::ca::node_csr(&key).unwrap();
@@ -2028,10 +2077,6 @@ async fn an_answer_stops_when_its_certificate_expires() {
         )
         .await
         .unwrap();
-    let many = SEND_QUEUE * 4;
-    for k in 0..many {
-        fx.put(&format!("x{k}"), Some("n1")).await;
-    }
     assert!(fx.index.sync().await);
     let cx = SyncCtx {
         send_wait: Duration::from_secs(60),
