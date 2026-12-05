@@ -297,28 +297,41 @@ pub(crate) fn not_marked_good(boot: crate::host::Boot) -> bool {
     boot.counted && !boot.blessed
 }
 
+/// A dropped disk releases its lock, as [`Disk::unlock`] does.
+impl Drop for SystemDisk {
+    fn drop(&mut self) {
+        self.unlock();
+    }
+}
+
+/// The lock file at `path`, exclusively locked without waiting; `None` if another holder has it.
+fn try_lock(path: &Path) -> Result<Option<File>, DiskError> {
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| DiskError::io(path.display(), &e))?;
+    match rustix::fs::flock(&file, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(Some(file)),
+        Err(rustix::io::Errno::WOULDBLOCK) => Ok(None),
+        Err(e) => Err(DiskError(format!("{}: {e}", path.display()))),
+    }
+}
+
 impl Disk for SystemDisk {
     fn lock(&mut self) -> Result<bool, DiskError> {
-        let path = Path::new("/").join(LOCK_PATH);
-        let file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(&path)
-            .map_err(|e| DiskError::io(path.display(), &e))?;
-        match rustix::fs::flock(&file, FlockOperation::NonBlockingLockExclusive) {
-            Ok(()) => {
-                self.lock = Some(file);
-                Ok(true)
-            }
-            Err(rustix::io::Errno::WOULDBLOCK) => Ok(false),
-            Err(e) => Err(DiskError(format!("{}: {e}", path.display()))),
-        }
+        self.lock = try_lock(&Path::new("/").join(LOCK_PATH))?;
+        Ok(self.lock.is_some())
     }
 
     fn unlock(&mut self) {
-        self.lock = None;
+        // Unlocked, not only closed: a `flock` lasts while any copy of the descriptor is open, for
+        // example in a child process between its fork and its exec.
+        if let Some(file) = self.lock.take() {
+            let _ = rustix::fs::flock(&file, FlockOperation::Unlock);
+        }
     }
 
     fn preflight(&mut self, target: Slot) -> Result<(), DiskError> {
@@ -573,7 +586,25 @@ fn target_error(e: crate::AgentError) -> TargetError {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::panic, clippy::unwrap_used)]
-    use super::{TargetError, replace_file, target_error, trailing_number};
+    use super::{SystemDisk, TargetError, replace_file, target_error, trailing_number, try_lock};
+    use crate::stage::Disk;
+
+    #[test]
+    fn unlock_releases_the_lock_while_a_copy_of_the_descriptor_is_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("host-update.lock");
+        let file = try_lock(&path).unwrap().unwrap();
+        assert!(try_lock(&path).unwrap().is_none(), "held");
+        // A copy, as a child between fork and exec holds: closing the descriptor is not enough.
+        let _copy = file.try_clone().unwrap();
+        let mut disk = SystemDisk {
+            device: "/dev/null".into(),
+            nodes: Vec::new(),
+            lock: Some(file),
+        };
+        disk.unlock();
+        assert!(try_lock(&path).unwrap().is_some(), "released");
+    }
 
     #[test]
     fn an_old_controller_is_told_from_a_failure() {

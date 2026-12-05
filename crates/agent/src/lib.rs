@@ -1801,7 +1801,7 @@ mod tests {
     /// names a storage or unit tool.
     #[test]
     fn no_drop_in_the_agent_runs_a_tool() {
-        const REVIEWED: [&str; 7] = [
+        const REVIEWED: [&str; 8] = [
             "Aborting",    // aborts a task of this process
             "Attached",    // counts a console session
             "Attestation", // flushes TPM handles
@@ -1809,6 +1809,7 @@ mod tests {
             "Counted",     // counts metadata requests
             "FileDisk",    // tests only: unlocks its lock file
             "Hub",         // aborts its console tasks
+            "SystemDisk",  // unlocks its lock file; runs no tool
         ];
         const TOOLS: [&str; 9] = [
             "Command::new",
