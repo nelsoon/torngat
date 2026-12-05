@@ -587,24 +587,36 @@ async fn a_deleted_instance_goes_once_its_node_stopped_it() {
     assert_eq!(op["message"], "waiting for the instance's node to stop it");
     let op_uri = format!("/v1/operations/{}", op["id"].as_str().unwrap());
 
-    // A node that is not the instance's cannot finish it.
+    let stopped_at = |observed_generation| InstanceReport {
+        org: "acme".into(),
+        project: "web".into(),
+        name: "vm-1".into(),
+        uid: uid.to_string(),
+        phase: "stopped".into(),
+        observed_generation,
+        runtime: String::new(),
+        message: String::new(),
+    };
+    // A node that is not the instance's cannot finish it: authenticated, it is refused as not the
+    // instance's node (an unenrolled one would be refused before, with another message).
     let n2 = agent_cfg(&e, "n2").await;
     let err = control_client(&n2)
         .await
         .unwrap()
-        .report_instance(InstanceReport {
-            org: "acme".into(),
-            project: "web".into(),
-            name: "vm-1".into(),
-            uid: uid.to_string(),
-            phase: "stopped".into(),
-            observed_generation: 2,
-            runtime: String::new(),
-            message: String::new(),
-        })
+        .report_instance(stopped_at(2))
         .await
         .unwrap_err();
     assert_eq!(err.code(), tonic::Code::PermissionDenied);
+    assert_eq!(err.message(), "instance is not assigned to this node");
+    // Its own node cannot finish it with a generation the instance never had: capped to the
+    // delete's, it would pass for a confirmation.
+    let err = control_client(&cfg)
+        .await
+        .unwrap()
+        .report_instance(stopped_at(3))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err:?}");
     // Several passes: nothing moves while the node does not answer.
     tokio::time::sleep(Duration::from_millis(1500)).await;
     let (s, vm) = call(&e.api, "GET", &one, None).await;
@@ -637,6 +649,65 @@ async fn a_deleted_instance_goes_once_its_node_stopped_it() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert_eq!(runtime.starts(uid), 1, "never started again");
+    e.store.shutdown().await.unwrap();
+}
+
+/// A delete whose stop fails on the node: the node reports the instance `failed`, never
+/// `stopped`, and the instance stays deleting, its operation waiting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_that_fails_is_reported_failed_and_finishes_nothing() {
+    let e = env().await;
+    let runtime = FakeRuntime::default();
+    let _agent = agent(agent_cfg(&e, "n1").await, &runtime);
+    give_compute(&e, "n1").await;
+    let (s, _) = call(
+        &e.api,
+        "POST",
+        &format!("{BASE}?instance_id=nostop-1"),
+        Some(json!({"spec": {"vcpus": 1, "memory_mib": 256}})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let one = format!("{BASE}/nostop-1");
+    let vm = eventually(&e.api, &one, "running", |v| {
+        v["status"]["phase"] == "running"
+    })
+    .await;
+    let (s, op) = call(&e.api, "DELETE", &one, None).await;
+    assert_eq!(s, StatusCode::OK, "{op}");
+    let scope = torngat_api::Scope::Project {
+        org: torngat_api::Name::new("acme").unwrap(),
+        project: torngat_api::Name::new("web").unwrap(),
+    };
+    let key =
+        torngat_controller::keys::instance(&scope, &torngat_api::Name::new("nostop-1").unwrap())
+            .unwrap();
+    // As the node reported it (the API shows `deleting`).
+    let stored = || async {
+        let v = e.store.get(&key).await.unwrap().unwrap();
+        serde_json::from_slice::<Value>(&v.value).unwrap()
+    };
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let v = stored().await;
+        if v["status"]["phase"] == "failed" && v["status"]["observed_generation"] == 2 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "never reported failed: {v}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(stored().await["status"]["phase"], "failed");
+    let (_, still) = call(
+        &e.api,
+        "GET",
+        &format!("/v1/operations/{}", op["id"].as_str().unwrap()),
+        None,
+    )
+    .await;
+    assert_eq!(still["done"], false);
+    let uid: uuid::Uuid = vm["metadata"]["uid"].as_str().unwrap().parse().unwrap();
+    assert_eq!(runtime.running().await, vec![uid], "it runs on");
     e.store.shutdown().await.unwrap();
 }
 

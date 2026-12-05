@@ -654,8 +654,8 @@ mod tests {
     }
 
     /// An instance being deleted gets nothing more from the disks pass: no boot disk is made for
-    /// it, no volume attached to it, no message; the same instance not being deleted gets its boot
-    /// disk (and is told why its data volume cannot be attached).
+    /// it, no volume attached to it, no message. Each check has its control: the same instances,
+    /// not being deleted, get their boot disk, their volume attached and their message.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_deleting_instance_gets_no_boot_disk_and_no_volume() {
         let (_dir, store) = crate::node_index::tests::store().await;
@@ -664,59 +664,94 @@ mod tests {
             std::sync::Arc::new(torngat_keys::PlatformKey::generate().unwrap()),
         );
         let scope: Scope = serde_json::from_value(project()).unwrap();
+        let put = |key: torngat_store::Key, v: serde_json::Value| {
+            store.put(key, serde_json::to_vec(&v).unwrap(), Precondition::None)
+        };
+        // A volume ready on a pool of n1.
+        let pool: StoragePool = obj(
+            "p1",
+            json!({"kind": "platform"}),
+            json!({"node": "n1", "driver": "lvm", "source": "data"}),
+            json!({"claimed": true, "ready": true}),
+        );
+        put(
+            keys::storage_pool(&n("p1")).unwrap(),
+            serde_json::to_value(&pool).unwrap(),
+        )
+        .await
+        .unwrap();
         let data: Volume = obj(
             "data",
             project(),
             json!({"volume_type": "fast", "size_gib": 1}),
-            json!({}),
+            json!({"phase": "ready", "pool": {"name": "p1", "uid": pool.metadata.uid}}),
         );
         let vkey = keys::volume(&scope, &n("data")).unwrap();
-        store
-            .put(
-                vkey.clone(),
-                serde_json::to_vec(&data).unwrap(),
-                Precondition::None,
-            )
+        put(vkey.clone(), serde_json::to_value(&data).unwrap())
             .await
             .unwrap();
-        let mut web = serde_json::to_value(obj::<Instance>(
-            "web",
-            project(),
-            json!({"vcpus": 1, "memory_mib": 64,
-                   "boot_disk": {"volume_type": "fast", "size_gib": 2},
-                   "disks": [{"volume": "data"}]}),
-            json!({"phase": "running", "node": "n1"}),
-        ))
-        .unwrap();
-        web["metadata"]["delete_time"] = json!("2026-12-04T00:00:00Z");
-        let ikey = keys::instance(&scope, &n("web")).unwrap();
-        let put = |v: &serde_json::Value| {
-            store.put(
-                ikey.clone(),
-                serde_json::to_vec(v).unwrap(),
-                Precondition::None,
-            )
-        };
-        put(&web).await.unwrap();
+        // `web` would get a boot disk, `app` the volume, `bad` a message.
+        let specs = [
+            (
+                "web",
+                json!({"boot_disk": {"volume_type": "fast", "size_gib": 2}}),
+            ),
+            ("app", json!({"disks": [{"volume": "data"}]})),
+            ("bad", json!({"disks": [{"volume": "missing"}]})),
+        ];
+        let mut insts = Vec::new();
+        for (name, extra) in specs {
+            let mut spec = json!({"vcpus": 1, "memory_mib": 64});
+            spec.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let mut v = serde_json::to_value(obj::<Instance>(
+                name,
+                project(),
+                spec,
+                json!({"phase": "running", "node": "n1"}),
+            ))
+            .unwrap();
+            v["metadata"]["delete_time"] = json!("2026-12-04T00:00:00Z");
+            insts.extend([(keys::instance(&scope, &n(name)).unwrap(), v)]);
+        }
+        let app_uid: Uuid = serde_json::from_value(insts[1].1["metadata"]["uid"].clone()).unwrap();
+        for (k, v) in &insts {
+            put(k.clone(), v.clone()).await.unwrap();
+        }
         let boot = keys::volume(&scope, &n("web-boot")).unwrap();
+        let read = |k: torngat_store::Key| {
+            let store = store.clone();
+            async move { store.get(&k).await.unwrap().map(|v| v.value) }
+        };
+        let attached = || async {
+            let v: Volume = serde_json::from_slice(&read(vkey.clone()).await.unwrap()).unwrap();
+            v.status.attached_to
+        };
+        let message = || async {
+            let i: Instance =
+                serde_json::from_slice(&read(insts[2].0.clone()).await.unwrap()).unwrap();
+            i.status.message
+        };
 
         disks_once(&ctl).await.unwrap();
-        assert!(store.get(&boot).await.unwrap().is_none(), "no boot disk");
-        let v: Volume =
-            serde_json::from_slice(&store.get(&vkey).await.unwrap().unwrap().value).unwrap();
-        assert_eq!(v.status.attached_to, None);
-        let i: Instance =
-            serde_json::from_slice(&store.get(&ikey).await.unwrap().unwrap().value).unwrap();
-        assert_eq!(i.status.message, None);
+        assert!(read(boot.clone()).await.is_none(), "no boot disk");
+        assert_eq!(attached().await, None, "no volume attached");
+        assert_eq!(message().await, None, "no message");
 
-        // The control: not being deleted, it gets its boot disk.
-        web["metadata"]
-            .as_object_mut()
-            .unwrap()
-            .remove("delete_time");
-        put(&web).await.unwrap();
+        // The control: the same, not being deleted.
+        for (k, v) in &insts {
+            let mut v = v.clone();
+            v["metadata"].as_object_mut().unwrap().remove("delete_time");
+            put(k.clone(), v).await.unwrap();
+        }
         disks_once(&ctl).await.unwrap();
-        assert!(store.get(&boot).await.unwrap().is_some(), "its boot disk");
+        assert!(read(boot).await.is_some(), "its boot disk");
+        assert_eq!(attached().await, Some(app_uid), "its volume attached");
+        assert_eq!(
+            message().await.as_deref(),
+            Some("there is no volume missing")
+        );
         store.shutdown().await.unwrap();
     }
 
