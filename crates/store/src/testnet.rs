@@ -1,4 +1,5 @@
-//! In-process network for multi-node tests, with link partitions and seeded message faults.
+//! In-process network for multi-node tests, with link partitions, seeded message faults, leader
+//! transfer, and the refusal of members removed from the cluster.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -10,7 +11,8 @@ use openraft::errors::{ReplicationClosed, StreamingError, Unreachable};
 use openraft::network::RPCOption;
 use openraft::network::v2::RaftNetworkV2;
 use openraft::raft::{
-    AppendEntriesRequest, AppendResult, SnapshotResponse, VoteRequest, VoteResponse,
+    AppendEntriesRequest, AppendResult, SnapshotResponse, TransferLeaderRequest,
+    TransferLeaderResponse, VoteRequest, VoteResponse,
 };
 use openraft::{OptionalSend, RaftNetworkFactory};
 
@@ -56,6 +58,11 @@ struct Inner {
     /// Directed links that drop every message.
     cut: BTreeSet<(NodeId, NodeId)>,
     faults: Option<Faults>,
+    /// Nodes removed from the cluster: every message from or to one is refused, as the peer
+    /// service refuses a member whose record says `removed`. Never undone (ids are not reused).
+    removed: BTreeSet<NodeId>,
+    /// Messages refused because one end was removed.
+    refused: u64,
 }
 
 /// Shared routing table. Clone it into every node's network factory.
@@ -111,6 +118,19 @@ impl TestNet {
         self.lock().cut.clear();
     }
 
+    /// Marks `node` as removed from the cluster, for good: from now on every message it sends,
+    /// and every message sent to it, Raft's and [`Self::call`]'s alike, is refused (as
+    /// unreachable), as the peer service refuses a member whose record is `removed`. It may keep
+    /// running; it can no longer reach, or be reached by, anyone. [`Self::heal`] does not undo it.
+    pub fn remove(&self, node: NodeId) {
+        self.lock().removed.insert(node);
+    }
+
+    /// How many messages were refused so far because their sender or receiver was removed.
+    pub fn refused(&self) -> u64 {
+        self.lock().refused
+    }
+
     /// Makes every message, request and response alike, fail as unreachable with probability
     /// `drop_per_mille` / 1000 and otherwise delays it by a random duration in `[0, max_delay]`.
     /// A dropped response leaves the request applied but unacknowledged. The choices come from a
@@ -156,6 +176,10 @@ impl TestNet {
             if max > 0 {
                 delay = Duration::from_micros(f.rng.below(max.saturating_add(1)));
             }
+        }
+        if g.removed.contains(&from) || g.removed.contains(&to) {
+            g.refused += 1;
+            return Err(Unreachable::new(&std::io::Error::other("removed")));
         }
         if g.cut.contains(&(from, to)) {
             return Err(Unreachable::new(&std::io::Error::other("partitioned")));
@@ -282,6 +306,23 @@ impl RaftNetworkV2<TypeConfig> for Conn {
             .install_full_snapshot(vote, snapshot)
             .await
             .map_err(|e| StreamingError::from(Unreachable::new(&e)))?;
+        self.net.respond(self.from, self.to).await?;
+        Ok(res)
+    }
+
+    /// Carries a leader's hand-over (`Raft::trigger().transfer_leader`) to its target, which
+    /// then campaigns at once instead of after an election timeout. openraft's default refuses
+    /// it, which leaves the old leader to step down and campaign itself.
+    async fn transfer_leader(
+        &mut self,
+        req: TransferLeaderRequest<TypeConfig>,
+        _o: RPCOption,
+    ) -> Result<TransferLeaderResponse<TypeConfig>, RpcError> {
+        let raft = self.net.request(self.from, self.to).await?;
+        let res = raft
+            .handle_transfer_leader(req)
+            .await
+            .map_err(unreachable)?;
         self.net.respond(self.from, self.to).await?;
         Ok(res)
     }

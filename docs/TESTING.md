@@ -101,42 +101,78 @@ time); CPU, memory and file descriptors from `/proc`.
 
 `crates/store/tests/sim.rs` is a seeded simulation of the replicated store. Upstream openraft is
 fuzzed separately; this test covers our integration: preconditions, revisions, the fjall state
-machine, snapshots, watches and restarts.
+machine, snapshots, watches, restarts, reads behind a read index and membership changes.
 
 Per seed it starts 3 voters (even seeds) or 5 voters (odd seeds) with the log and state machine
 on disk, snapshotting every 20 entries, and runs 2-4 concurrent clients against whichever node
 they believe leads. Clients do compare-and-swap counter increments (read, then put value+1 on
 the revision read) and blind puts, creates and deletes. A third of their reads are made on any
-replica behind the leader's read index, as a member that is not the leader will serve them: the
+node behind the leader's read index, as a member that is not the leader will serve them: the
 index is asked of the believed leader over the simulated network (with its cuts, losses and
-delays), then the replica waits until it has applied it and reads. After about a quarter of their
-operations they also take a view of a random replica's local state (`Store::local_view`). The
-store's own bounds are 1 s for a read and 1.5 s for a write, within the clients' 2 s, so that
-clients meet the store's `Unavailable`. A nemesis meanwhile isolates nodes (often
+delays), then the node waits until it has applied it and reads. After about a quarter of their
+operations they also take a view of a random node's local state (`Store::local_view`). "Any
+node" is any node started so far: voters, learners, nodes removed from the membership and spares
+not added. The store's own bounds are 1 s for a read and 1.5 s for a write, within the
+clients' 2 s, so that clients meet the store's `Unavailable`. A nemesis meanwhile isolates nodes (often
 the leader), partitions the cluster, heals, stops and restarts nodes from their directories,
 stalls a replica's state machine for 0.2-2.5 s (as a frozen disk: entries commit, nothing is
 applied, writes answer `Unavailable` and commit later), and
-changes message loss (0-5% of requests and responses) and delay (0-50 ms). At the end it heals, waits for all replicas to
-apply the same index and checks:
+changes message loss (0-5% of requests and responses) and delay (0-50 ms). It aims at the
+members of the moment, learners included.
 
-1. Convergence: every replica holds identical keys, values and revisions.
+A second nemesis changes the membership at the same time, as the controllers' reconciler will:
+every change goes to the leader through `change_membership_if`, conditioned on the membership it
+was planned from. Each seed has 3 spare node ids above its voters, used once each (ids are never
+reused). Its 10 steps start with one of each kind, in this order: add a spare as a learner (half
+the time restarted at once, while its snapshot is on its way), add another, promote a learner to
+voter, replace a voter by a learner in one change (joint consensus; half the time the leader is
+crashed while the change is in flight), demote a voter to learner (only above three voters),
+remove a learner (or a voter above three) for good, move leadership to another voter (leader
+transfer); the later steps are drawn. A joint membership left by an interrupted change is first
+settled on its last voter set. The leader never commits its own removal: leadership moves first.
+A step that finds no leader, or whose change was refused before anything was appended, tries
+again up to 5 times. A node removed by an acknowledged change keeps running, and the test network
+refuses every message from or to it from then on, as the peer service refuses a member whose
+record says `removed`.
+
+At the end it heals, waits for every member of the final membership to apply the same index and
+checks:
+
+1. Convergence: every member holds identical keys, values and revisions. Nodes outside the final
+   membership (removed, or never added) are checked by 6 as a view of their own state.
 2. Durability: the last acknowledged write of every key is present at its revision, or was
    superseded by a later write or delete that the history can explain.
 3. Counters: acked increments <= final value <= acked + unknown; on each replica's watch stream
    counter values rise by exactly one between resets.
 4. Revisions: acknowledged revisions are unique and respect real-time order; a linearizable read,
-   on the leader or on any replica behind a read index, never goes behind an acknowledged write
-   that completed before it began; watchers saw each acknowledged write at its revision, and
-   replicas agree on the event at every revision.
+   on the leader or on any node behind a read index (learners included), never goes behind an
+   acknowledged write that completed before it began, nor behind the revision that a read of the
+   same key that completed before it began returned (a revision written by a write of unknown
+   outcome included); watchers saw each acknowledged write at its revision, and replicas agree on
+   the event at every revision.
 5. Watches: revisions strictly increase between resets (lag, snapshot install or restart), and
    no acknowledged put inside a segment's revision range is missing from it.
 6. Local views: no row's revision is above the view's applied index, every row was written, each
    view is the state as of its applied index (no change any watcher saw at or below it is missing,
-   none above it is there), and a replica's applied index never goes back.
+   none above it is there), and a replica's applied index never goes back. Every source of
+   revisions (watchers, acknowledged writes, reads, views, the final state) agrees on what each
+   revision wrote, and no change known from any of them at or below a view's applied index is
+   missing from that view (a put may be missing only if a delete of unknown revision could have
+   followed it). A view may be behind by any amount: the store does not bound a view's staleness
+   (its callers will).
+7. Membership: every member ends with the same membership; an acknowledged change made exactly
+   the membership it asked for; the final membership is the last acknowledged one, or one that a
+   later change of unknown outcome could have left (its target, or the joint membership on the
+   way); a node id that left the membership never comes back; and a node removed by an
+   acknowledged change serves nothing begun after its removal committed (no write, no read, no
+   read index).
 
 Every write is classified as acknowledged, definitely failed (precondition failed, or refused by
 a non-leader before anything was appended) or unknown (timeout, the store's `Unavailable`, Raft
 error, shutdown); unknown writes may or may not have been applied and the checks allow for both.
+A membership change is definitely failed only when the leader refused it (not the leader, a
+change in progress, a precondition) and its membership did not move; otherwise, and whenever the
+leader was crashed during it, it is unknown.
 
 A second test, `simulation_with_production_settings`, runs the same seeds and checks the same
 invariants with the production Raft settings that matter between replicas (pre-vote on, at most 16
@@ -149,14 +185,21 @@ cargo test -p torngat-store --test sim -- --nocapture   # seeds 0..8, about 12 s
 TORNGAT_SIM_SEEDS=64 cargo test -p torngat-store --test sim -- --nocapture
 TORNGAT_SIM_SEED=17 cargo test -p torngat-store --test sim -- --nocapture
 TORNGAT_SIM_SEED=17 TORNGAT_SIM_DETERMINISM=1 cargo test -p torngat-store --test sim -- --nocapture
+TORNGAT_SIM_SEED=17 TORNGAT_SIM_SCHEDULE=1 cargo test -p torngat-store --test sim -- --nocapture --exact simulation
 ```
 
 Seeds run in parallel, one per CPU; `TORNGAT_SIM_THREADS=1` runs them one after another
-(about 40 s for the default seeds in a debug build).
+(about 50 s per test for the default seeds in a debug build).
 
-Each seed prints a summary: operations acknowledged, failed and unknown, restarts, watch resets
-(snapshot installs, lag or restarts), the last term (elections) and snapshot index per node. A failure panics with `sim seed N: invariant violated: ...`; rerun with
-`TORNGAT_SIM_SEED=N`.
+Each seed prints a summary: operations acknowledged, failed and unknown, reads behind a read index
+(and how many on learners), restarts, watch resets (snapshot installs, lag or restarts), the last
+term (elections), the snapshot index per member, membership changes acknowledged, failed and
+unknown, the final voters and learners, the nodes outside the final membership and the messages
+the network refused because their sender or receiver was removed. A failure panics with
+`sim seed N: invariant violated: ...`; rerun with `TORNGAT_SIM_SEED=N`, and add
+`TORNGAT_SIM_SCHEDULE=1` to print what both nemeses did (`N membership ...` lines are the
+membership nemesis, with each change's outcome and, when refused, why), before any check runs;
+`--exact simulation` or `--exact simulation_with_production_settings` runs one of the two tests.
 
 ### Reproducing a failure
 
@@ -167,9 +210,12 @@ meets which fault decision depends on task interleaving. Interleavings and histo
 reproducible, only schedules.
 A failing seed usually fails again but not always; run it several times, and a loop over a
 neighbouring range of seeds finds more. `TORNGAT_SIM_DETERMINISM=1` runs the first selected seed
-twice and prints how much of the schedule and history repeated. In practice the nemesis schedule
-and every client's planned operations repeat exactly (an isolate aimed at "the leader" depends on
-who leads at that moment), while the outcomes, and therefore the history, differ between runs.
+twice and prints how much of the schedule and history repeated. In practice every client's
+planned operations and both nemeses' draws repeat exactly, while the outcomes, and therefore the
+history, differ between runs. What a nemesis step aims at depends on the moment: an isolate aimed
+at "the leader", any step aimed at a member (the members change), and every membership step
+(which change applies, and to which node, depends on the membership it finds), so schedules
+repeat less once memberships diverge.
 
 ### Time
 
@@ -187,7 +233,10 @@ with more elections and unknown outcomes.
 - Power loss and torn writes on disk: nodes are stopped gracefully (`Store::shutdown`) and
   restarted from the same directory; fsync is never cut short.
 - Corruption of files at rest.
-- Membership changes under faults (the voter set is fixed), and reads on learners.
+- Removing the leader itself (the nemesis moves leadership first, as the reconciler will), and
+  reusing a node id.
+- Member records and the peer service's own refusal of a removed member: the test network
+  stands in for it.
 - The peer service: a read index travels between replicas as a plain call on the simulated
   network, not through the real transport.
 - Raft itself (openraft is fuzzed upstream).
