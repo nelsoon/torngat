@@ -1,0 +1,23 @@
+# cargo-nextest settings (CI and, when installed, scripts/ci-local.sh). nextest runs every test in
+# its own process and several test programs at once, where `cargo test` runs the programs one
+# after the other and the tests of one program as threads of one process.
+#
+# Nothing is retried and nothing is skipped: the same tests run as with `cargo test`, and
+# `#[ignore]` tests stay ignored.
+
+[test-groups]
+# One software TPM (scripts/swtpm.sh, one port) serves every TPM test, and a TPM without a
+# resource manager has room for very few loaded objects: one TPM test at a time.
+swtpm = { max-threads = 1 }
+
+# agent/tests/tpm.rs guards the TPM with a process-wide mutex, which does not hold between
+# processes; torngatd's tpm_helper and the controller's join_tpm use the same TPM.
+[[profile.default.overrides]]
+filter = '(package(torngat-agent) & binary(=tpm)) | (package(torngatd) & binary(=tpm_helper)) | (package(torngat-controller) & binary(=join_tpm))'
+test-group = 'swtpm'
+
+# The store simulation runs one seed per CPU in its own threads and paces a simulated clock with
+# real sleeps: it is sensitive to a loaded machine, so it runs with the whole machine to itself.
+[[profile.default.overrides]]
+filter = 'package(torngat-store) & binary(=sim)'
+threads-required = 'num-cpus'
