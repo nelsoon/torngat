@@ -42,9 +42,14 @@ use x509_parser::prelude::{GeneralName, X509Certificate};
 use crate::ca::{Ca, Issued, Validity, leaf_params, parse_csr, validity};
 use crate::{API_NAME, PkiError, digest_eq};
 
-/// Lifetime of every member certificate (owner's decision). There is no revocation, so a member
-/// that is removed or demoted keeps what it holds until it expires; the member asks again after
-/// two thirds of it, and the leader checks again that it is still a member.
+/// Lifetime of every member certificate (owner's decision). There is no revocation; the member
+/// asks again after two thirds of it, and the leader checks again that it is still a member. This
+/// bounds what a removed or demoted member keeps only where each call is checked: a resumed TLS
+/// session keeps the certificate of its first handshake, and rustls' listener checks neither the
+/// session's age nor that certificate's validity, and gives each resumption fresh tickets, so a
+/// member that keeps resuming keeps its first certificate past its expiry. The peer listener's
+/// caller checks, at each call, the presented certificate's validity on the controller's clock,
+/// the membership and the recorded key.
 pub const MEMBER_LIFETIME: Duration = Duration::days(30);
 /// Suffix of peer certificate names: `<node>.peer.torngat`.
 pub const PEER_SAN_SUFFIX: &str = ".peer.torngat";
@@ -346,12 +351,15 @@ impl PeerCert {
         })
     }
 
-    /// Presents `chain` (a renewed certificate, for the same key) from the next handshake on; open
-    /// connections keep theirs. Refused, keeping what it had, if it is not a peer certificate for
-    /// that key.
+    /// Presents `chain` (a renewed certificate, for the same key and member) from the next
+    /// handshake on; open connections keep theirs. Refused, keeping what it had, if it is not a
+    /// peer certificate for that key and that member's name.
     pub fn replace(&self, chain: Vec<CertificateDer<'static>>) -> Result<(), PkiError> {
-        let key = self.get().key.clone();
-        let new = peer_certified(chain, key)?;
+        let current = self.get();
+        let new = peer_certified(chain, current.key.clone())?;
+        if peer_name(new.end_entity_cert()?)? != peer_name(current.end_entity_cert()?)? {
+            return Err(PkiError::BadCertificate);
+        }
         *self.current.write().unwrap_or_else(PoisonError::into_inner) = new;
         Ok(())
     }

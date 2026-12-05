@@ -120,12 +120,23 @@ fn misissued(
     (ca.sign(&p, &key, None, na).unwrap(), key)
 }
 
+/// A clock the test moves.
 #[derive(Debug)]
-struct At(UnixTime);
+struct Clock(std::sync::Mutex<UnixTime>);
 
-impl TimeProvider for At {
+impl Clock {
+    fn new(t: OffsetDateTime) -> Arc<Self> {
+        Arc::new(Self(std::sync::Mutex::new(unix(t))))
+    }
+
+    fn set(&self, t: OffsetDateTime) {
+        *self.0.lock().unwrap() = unix(t);
+    }
+}
+
+impl TimeProvider for Clock {
     fn current_time(&self) -> Option<UnixTime> {
-        Some(self.0)
+        Some(*self.0.lock().unwrap())
     }
 }
 
@@ -136,7 +147,7 @@ fn unix(t: OffsetDateTime) -> UnixTime {
 }
 
 fn at_time(t: OffsetDateTime) -> Arc<dyn TimeProvider> {
-    Arc::new(At(unix(t)))
+    Clock::new(t)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -670,9 +681,8 @@ fn members_speak_tls13_only() {
             )))),
     );
     assert_eq!(
-        refused(handshake(&c, &old_server, "m1.peer.torngat")).0,
-        Side::Server,
-        "the server finds no version in common"
+        refused(handshake(&c, &old_server, "m1.peer.torngat")),
+        (Side::Server, "incompatible")
     );
 }
 
@@ -801,10 +811,15 @@ fn a_peer_cert_holds_a_peer_certificate_for_its_key_only() {
         .unwrap();
     cert.replace(chain(&ca, &renewed)).unwrap();
     assert_eq!(dial(), renewed.cert_der);
-    // Another key's certificate, or another profile, is refused and the slot keeps what it had.
+    // Another key's certificate, another profile, or another member's name over the same key, is
+    // refused and the slot keeps what it had.
     let other = Member::new(&ca, "m1", now);
     assert!(cert.replace(chain(&ca, &other.issued)).is_err());
     assert!(cert.replace(chain(&ca, &node)).is_err());
+    let renamed = ca
+        .sign_peer(&name("m9"), &m1.key.subject_public_key_info(), now)
+        .unwrap();
+    assert!(cert.replace(chain(&ca, &renamed)).is_err());
     assert_eq!(dial(), renewed.cert_der);
     assert_eq!(format!("{cert:?}"), "PeerCert { .. }");
 }
@@ -917,4 +932,73 @@ fn no_verifier_accepts_a_server_by_its_chain_alone() {
     );
     // The scan sees the ones it knows of.
     assert_eq!(found, REVIEWED);
+}
+
+/// What rustls does on resumption, which the peer listener's caller must make up for: the listener
+/// checks neither a resumed session's age nor its certificate's validity, and each resumption gets
+/// fresh tickets carrying the first certificate. Only the dialer drops a ticket, 24 hours after it
+/// got it by its own clock (the lifetime the listener gives tickets it keeps itself). So a member
+/// that resumes at least once a day keeps its first certificate past its expiry.
+#[test]
+fn a_resumed_session_keeps_its_first_certificate_past_its_expiry() {
+    let ca = Ca::generate().unwrap();
+    let issued_at = at(T);
+    let v = Validity::starting(issued_at, MEMBER_LIFETIME);
+    let (m1, m2) = (
+        Member::new(&ca, "m1", issued_at),
+        Member::new(&ca, "m2", issued_at),
+    );
+    let (server_clock, client_clock) = (Clock::new(issued_at), Clock::new(issued_at));
+    let s =
+        Arc::new(peer_server_config_at(ca.cert_der(), m1.cert(&ca), server_clock.clone()).unwrap());
+    let client = |clock: Arc<Clock>| {
+        Arc::new(
+            peer_client_config_at(ca.cert_der(), m2.cert(&ca), &m1.node, &m1.spki(), clock)
+                .unwrap(),
+        )
+    };
+    let c = client(client_clock.clone());
+    let (first, _) = handshake(&c, &s, "m1.peer.torngat").unwrap();
+    assert_eq!(first.handshake_kind(), Some(HandshakeKind::Full));
+    let resumed_with_the_first_certificate = |when: &str| {
+        let (client, server) = handshake(&c, &s, "m1.peer.torngat").unwrap();
+        assert_eq!(
+            client.handshake_kind(),
+            Some(HandshakeKind::Resumed),
+            "{when}"
+        );
+        assert_eq!(
+            server.peer_certificates().unwrap()[0].as_ref(),
+            m2.issued.cert_der.as_slice(),
+            "{when}"
+        );
+    };
+
+    // The listener's clock alone moves (the dialer's ticket is an hour old by its own): a day before
+    // and a day after the certificates expire, the listener resumes the session.
+    client_clock.set(issued_at + Duration::hours(1));
+    for now in [
+        v.not_after - Duration::days(1),
+        v.not_after + Duration::days(1),
+    ] {
+        server_clock.set(now);
+        resumed_with_the_first_certificate(&format!("listener at {now}"));
+    }
+
+    // Both clocks move, a resumption every 20 hours: each one renews the dialer's tickets, so the
+    // session outlives its certificates.
+    let mut now = issued_at + Duration::hours(1);
+    while now <= v.not_after + Duration::days(1) {
+        now += Duration::hours(20);
+        server_clock.set(now);
+        client_clock.set(now);
+        resumed_with_the_first_certificate(&format!("both at {now}"));
+    }
+
+    // A full handshake then is refused: the listener's certificate has expired.
+    let fresh = client(client_clock.clone());
+    assert_eq!(
+        refused(handshake(&fresh, &s, "m1.peer.torngat")),
+        (Side::Client, "expired")
+    );
 }
