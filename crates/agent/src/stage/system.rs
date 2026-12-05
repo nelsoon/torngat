@@ -322,8 +322,14 @@ fn try_lock(path: &Path) -> Result<Option<File>, DiskError> {
 
 impl Disk for SystemDisk {
     fn lock(&mut self) -> Result<bool, DiskError> {
-        self.lock = try_lock(&Path::new("/").join(LOCK_PATH))?;
-        Ok(self.lock.is_some())
+        // A lock already held is kept when a second call is refused.
+        match try_lock(&Path::new("/").join(LOCK_PATH))? {
+            Some(file) => {
+                self.lock = Some(file);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
     }
 
     fn unlock(&mut self) {
