@@ -165,7 +165,9 @@ pub async fn restore(
         };
         (k.clone(), v)
     });
-    torngat_members::Members::from_rows(rows).restorable(&b.name)?;
+    let backup_has_members = torngat_members::Members::from_rows(rows)
+        .restorable(&b.name)?
+        .is_some();
     let key_cfg = node_key::for_controller(policy.required, &tpm_device)?;
     for pem in &b.tpm_roots {
         torngat_pki::pem_certs(pem.as_bytes())?;
@@ -230,9 +232,12 @@ pub async fn restore(
         data.join("admin-token").display()
     );
     match address {
+        Some(a) if backup_has_members && peer_address.is_none() => println!(
+            "Member 1 of the store (this controller) has the peer address {a}, the backup's."
+        ),
         Some(a) => println!(
-            "Member 1 of the store (this controller) has the peer address {a} (the backup's, \
-             unless --peer-address gave another)."
+            "Member 1 of the store (this controller) has the peer address {a}, given with \
+             --peer-address."
         ),
         None => println!(
             "Member 1 of the store (this controller) has no peer address: set it once with \

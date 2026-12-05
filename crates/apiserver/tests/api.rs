@@ -2864,6 +2864,21 @@ async fn a_member_s_address_is_corrected_only_while_adding() {
     )
     .await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    // Not in the update that takes the role away.
+    refused(
+        set_spec(
+            &e,
+            "n1",
+            json!({"roles": [], "peer_address": "192.0.2.12:7445"}),
+        )
+        .await,
+        "FAILED_PRECONDITION",
+        "takes its role away",
+    );
+    assert_eq!(
+        record_of(&e.store, "n1").await.unwrap().1.state,
+        MemberState::Adding
+    );
     // Past `adding` (as the reconciler will move it): fixed.
     torngat_members::set_state(
         &e.store,
@@ -2886,5 +2901,37 @@ async fn a_member_s_address_is_corrected_only_while_adding() {
         "cannot change",
     );
     assert_eq!(record_of(&e.store, "n1").await, before);
+
+    // An address that passed the update's check while the record was `adding` and reached the
+    // record only after it moved on (the node's spec written with it): the update is refused, the
+    // record keeps its address, and the spec is set back to it.
+    edit(&e.store, &["nodes", "n1"], "platform", |v| {
+        v["spec"]["peer_address"] = json!("192.0.2.13:7445");
+    })
+    .await;
+    let (s, v) = set_spec(
+        &e,
+        "n1",
+        json!({"roles": roles, "peer_address": "192.0.2.13:7445"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["error"]["status"], "FAILED_PRECONDITION");
+    let m = v["error"]["message"].as_str().unwrap();
+    assert!(
+        m.contains("192.0.2.13:7445 was not applied") && m.contains("keeps 192.0.2.10:7445"),
+        "{m}"
+    );
+    assert_eq!(record_of(&e.store, "n1").await, before);
+    let (_, v) = call(&e.app, "GET", "/v1/platform/nodes/n1", None, true).await;
+    assert_eq!(v["spec"]["peer_address"], "192.0.2.10:7445", "{v}");
+    // From then on, spec and record agree: an update goes through.
+    let (s, v) = set_spec(
+        &e,
+        "n1",
+        json!({"roles": roles, "peer_address": "192.0.2.10:7445"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
     e.store.shutdown().await.unwrap();
 }

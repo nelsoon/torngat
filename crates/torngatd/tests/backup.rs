@@ -238,7 +238,7 @@ fn backup_and_restore() {
         &format!("{}\nyes\n", first.to_lowercase()),
     ));
     assert!(
-        said.contains("has the peer address 192.0.2.20:7445"),
+        said.contains("has the peer address 192.0.2.20:7445, given with --peer-address"),
         "{said}"
     );
     refused(
@@ -314,7 +314,7 @@ fn backup_and_restore() {
         &format!("{first}\nyes\n"),
     ));
     assert!(
-        said.contains("has the peer address 192.0.2.20:7445"),
+        said.contains("has the peer address 192.0.2.20:7445, the backup's"),
         "{said}"
     );
 

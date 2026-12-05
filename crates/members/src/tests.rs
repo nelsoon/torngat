@@ -681,6 +681,22 @@ async fn an_address_changes_only_while_adding_or_once_on_a_controller_without_on
         })
     ));
     assert_eq!(s.get(&record_key(id).unwrap()).await.unwrap(), before);
+    // A controller without an address that is not a voter (here being removed) gets none: the
+    // once-fill is member 1's, a voter.
+    let mut controller = new("c2");
+    controller.kind = MemberKind::Controller;
+    controller.address = None;
+    let c2 = create(&s, &controller, at(3)).await.unwrap();
+    set_state(&s, c2, &[MemberState::Adding], MemberState::Removing, at(4))
+        .await
+        .unwrap();
+    assert!(matches!(
+        set_address(&s, c2, a).await,
+        Err(MemberError::AddressFixed {
+            state: MemberState::Removing,
+            ..
+        })
+    ));
     s.shutdown().await.unwrap();
 }
 
@@ -706,35 +722,33 @@ async fn a_restore_of_a_backup_without_records_makes_member_1() {
 /// current records of one node, records without a counter, a record that cannot be read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restore_refuses_members_it_cannot_take() {
-    let refused = async |backup: BTreeMap<String, Vec<u8>>, why: &str| {
-        let dir = TempDir::new().unwrap();
-        let s = empty(dir.path()).await;
-        write_backup(&s, &backup).await;
-        let r = restore_first(&s, &name("c1"), &"ef".repeat(32), None, at(9)).await;
-        assert!(
-            matches!(
-                r,
-                Err(MemberError::Restore(_)
-                    | MemberError::Format { .. }
-                    | MemberError::Duplicate(_))
-            ),
-            "{why}: {r:?}"
-        );
-        assert!(
-            Members::from_rows(backup.iter().map(|(k, v)| (
-                Key::try_from(k.clone()).unwrap(),
-                Versioned {
-                    revision: 0,
-                    value: v.clone()
-                }
-            )))
+    // Each case with the error it must get, from the restore and from the check made before
+    // anything is written alike: no case passes on another one's error.
+    let refused =
+        async |backup: BTreeMap<String, Vec<u8>>, why: &str, expected: fn(&MemberError) -> bool| {
+            let dir = TempDir::new().unwrap();
+            let s = empty(dir.path()).await;
+            write_backup(&s, &backup).await;
+            let r = restore_first(&s, &name("c1"), &"ef".repeat(32), None, at(9)).await;
+            assert!(r.as_ref().is_err_and(expected), "{why}: {r:?}");
+            let checked = Members::from_rows(backup.iter().map(|(k, v)| {
+                (
+                    Key::try_from(k.clone()).unwrap(),
+                    Versioned {
+                        revision: 0,
+                        value: v.clone(),
+                    },
+                )
+            }))
             .restorable(&name("c1"))
-            .is_err(),
-            "{why}: refused before anything is written too"
-        );
-        assert_eq!(raft_values(&s).await, backup, "{why}: nothing written");
-        s.shutdown().await.unwrap();
-    };
+            .map(|_| ());
+            assert!(
+                checked.as_ref().is_err_and(expected),
+                "{why}: refused before anything is written too: {checked:?}"
+            );
+            assert_eq!(raft_values(&s).await, backup, "{why}: nothing written");
+            s.shutdown().await.unwrap();
+        };
     let record = |node: &str, kind, state| {
         encode(&Record {
             node: name(node),
@@ -764,11 +778,14 @@ async fn a_restore_refuses_members_it_cannot_take() {
     refused(
         backup(&[(1, record("other", Controller, Voter))], Some(2)),
         "member 1 of another node",
+        |e| matches!(e, MemberError::Restore(m) if m.contains("not the restored node")),
     )
     .await;
+    // Member 1 removed: no controller is left that is not removed.
     refused(
         backup(&[(1, record("c1", Controller, Removed))], Some(2)),
         "member 1 removed",
+        |e| matches!(e, MemberError::Restore(m) if m.contains("members [], not member 1 alone")),
     )
     .await;
     refused(
@@ -780,20 +797,28 @@ async fn a_restore_refuses_members_it_cannot_take() {
             Some(3),
         ),
         "two controllers",
+        |e| matches!(e, MemberError::Restore(m) if m.contains("members [1, 2]")),
     )
     .await;
     refused(
         backup(&[(1, record("c1", Controller, Voter))], None),
         "records without a counter",
+        |e| matches!(e, MemberError::Restore(m) if m.contains("no Raft id counter")),
     )
     .await;
     let mut unreadable = backup(&[(1, record("c1", Controller, Voter))], Some(3));
     unreadable.insert(record_key(2).unwrap().as_str().to_owned(), b"{}".to_vec());
-    refused(unreadable, "a record that cannot be read").await;
+    refused(
+        unreadable,
+        "a record that cannot be read",
+        |e| matches!(e, MemberError::Format { key, .. } if key == "platform/raft/members/2"),
+    )
+    .await;
     for state in [Removing, Adding] {
         refused(
             backup(&[(1, record("c1", Controller, state))], Some(2)),
             "member 1 not a voter",
+            |e| matches!(e, MemberError::Restore(m) if m.contains("not a voter")),
         )
         .await;
     }
@@ -807,6 +832,7 @@ async fn a_restore_refuses_members_it_cannot_take() {
             Some(4),
         ),
         "two current records of one node",
+        |e| matches!(e, MemberError::Duplicate(n) if n.as_str() == "n2"),
     )
     .await;
 }

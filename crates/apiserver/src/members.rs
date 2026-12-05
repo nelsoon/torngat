@@ -123,12 +123,20 @@ pub(crate) async fn check_roles(st: &AppState, old: &Node, new: &NodeSpec) -> Re
     let members = read(st).await?;
     let current = members.current(node).map_err(member_err)?;
     // A peer address given for a member is a correction of its record: only while it may take
-    // one (`adding`, or once on a controller that has none).
+    // one (`adding`, or once on a controller voter that has none), and not in the update that
+    // takes a non-voting member's role away (its record is marked removing by it).
     if let (Some((id, _, r)), Some(a)) = (current, new.peer_address)
         && Some(a) != r.address
-        && !r.address_may_change()
     {
-        return Err(member_err(MemberError::AddressFixed { id, state: r.state }));
+        if !r.address_may_change() {
+            return Err(member_err(MemberError::AddressFixed { id, state: r.state }));
+        }
+        if r.kind == MemberKind::NonVoting && wants != Some(r.kind) {
+            return Err(ApiError::FailedPrecondition(format!(
+                "the peer address of member {id} cannot change in the update that takes its \
+                 role away"
+            )));
+        }
     }
     let Some(kind) = wants else {
         return Ok(());
@@ -207,6 +215,34 @@ async fn joins(st: &AppState, node: &Node, members: &Members) -> Result<NewMembe
     })
 }
 
+/// Writes `node` (read at `rev`) with `address` as its `spec.peer_address`, by compare-and-swap:
+/// `false` if it changed since it was read.
+async fn spec_address(
+    st: &AppState,
+    mut node: Node,
+    rev: u64,
+    address: Option<std::net::SocketAddr>,
+) -> Result<bool, ApiError> {
+    node.spec.peer_address = address;
+    node.metadata.generation += 1;
+    node.metadata.update_time = Some(OffsetDateTime::now_utc());
+    node.metadata.etag = None;
+    let key = node_key(&node.metadata.name)?;
+    match st
+        .store
+        .put(
+            key,
+            serde_json::to_vec(&node)?,
+            torngat_store::Precondition::Revision(rev),
+        )
+        .await
+    {
+        Ok(_) => Ok(true),
+        Err(torngat_store::StoreError::PreconditionFailed { .. }) => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// Makes `node`'s member record follow its roles as they are now: a record made for a role that
 /// makes one, its peer address set to the one asked for while the record may take it, a
 /// non-voting record marked `removing` once no role wants it, or once the node is gone or being
@@ -215,9 +251,9 @@ async fn joins(st: &AppState, node: &Node, members: &Members) -> Result<NewMembe
 /// last read, once they agree with the roles.
 pub(crate) async fn follow_roles(st: &AppState, node: &Name) -> Result<Members, ApiError> {
     for _ in 0..ROUNDS {
-        let n: Option<Node> = match st.store.get(&node_key(node)?).await? {
-            Some(v) => Some(serde_json::from_slice(&v.value)?),
-            None => None,
+        let (n, rev): (Option<Node>, u64) = match st.store.get(&node_key(node)?).await? {
+            Some(v) => (Some(serde_json::from_slice(&v.value)?), v.revision),
+            None => (None, 0),
         };
         // A node that is gone or being removed wants no membership.
         let live = n
@@ -235,11 +271,30 @@ pub(crate) async fn follow_roles(st: &AppState, node: &Name) -> Result<Members, 
         {
             match torngat_members::set_address(&st.store, id, a).await {
                 Ok(_) => tracing::info!(%node, member = id, address = %a, "member address set"),
-                // Moved on meanwhile: read again.
+                // Moved on meanwhile: read again (the step below answers it).
                 Err(MemberError::AddressFixed { .. } | MemberError::Removed(_)) => {}
                 Err(e) => return Err(member_err(e)),
             }
             continue;
+        }
+        // An address asked for that the record did not take (it left `adding` between the
+        // update's check and here): the node's spec is set back to the record's address, so that
+        // the two never differ, and the update is told it was not applied.
+        if let (Some(n), Some((id, _, r))) = (live, current)
+            && let Some(a) = n.spec.peer_address
+            && r.address != Some(a)
+        {
+            if !spec_address(st, n.clone(), rev, r.address).await? {
+                continue;
+            }
+            let kept = r
+                .address
+                .map_or_else(|| "none".to_owned(), |k| k.to_string());
+            return Err(ApiError::FailedPrecondition(format!(
+                "the peer address {a} was not applied: member {id} is {:?} and keeps {kept}; \
+                 spec.peer_address of node {node} was set back to it",
+                r.state
+            )));
         }
         match (wants, current) {
             (Some(_), None) => {

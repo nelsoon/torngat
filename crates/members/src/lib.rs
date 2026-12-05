@@ -112,10 +112,12 @@ impl Record {
     }
 
     /// Whether its peer address may be set now ([`set_address`]): while it is `adding`, or once
-    /// on a controller that has none.
+    /// on a controller voter that has none (member 1 made without one).
     pub fn address_may_change(&self) -> bool {
         self.state == MemberState::Adding
-            || (self.kind == MemberKind::Controller && self.address.is_none() && self.is_current())
+            || (self.kind == MemberKind::Controller
+                && self.address.is_none()
+                && self.state == MemberState::Voter)
     }
 
     /// What node status shows of it.

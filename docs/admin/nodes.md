@@ -149,14 +149,17 @@ While the membership is `adding`, its address can be corrected with the same com
 torngat node set-roles n2 compute,standby-controller --peer-address 10.0.1.2
 ```
 
-Once it has moved on (any other state), its address cannot change: the call is refused and says so.
+Once it has moved on (any other state), its address cannot change: the call is refused and says so. A different
+`--peer-address` is refused on a member being removed, and also in the same call that takes its role away. If a
+correction reaches the membership only after it has moved on, the call is refused, says which address the member keeps,
+and the node's `spec.peer_address` is set back to that address.
 
 Giving the role is refused, and nothing changes, for a node that:
 
 - is not `active`, or not enrolled;
 - holds its key in a file while the cluster requires TPMs ([TPM policy](#add-a-node));
 - has no address to use: none given, and its connection's address is unknown or one that other machines cannot reach
-  (loopback, link-local);
+  (loopback, link-local, broadcast, the unspecified address);
 - also has the role `controller`, or is member 1;
 - is still being removed (`state` `removing`): give the role again once it is removed;
 - is in a cluster made by a version without memberships (no member can be added there);

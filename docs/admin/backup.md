@@ -47,7 +47,8 @@ A backup opens only whole and unchanged. Test restoring from time to time, on a 
    systemctl start torngatd
    ```
 
-If it fails halfway, remove what it made in `/var/lib/torngat` before trying again.
+If it fails halfway, remove what it made in `/var/lib/torngat` before trying again: a restore that stopped part-way
+(also one that was refused after it started writing) leaves a data directory that it will not run over.
 
 The controller keeps its name, and gets a new identity, a new admin token and new certificates for its endpoints and
 its API (the backup holds the cluster's CA, not those keys). Clients keep the same CA file. Other nodes connect again
