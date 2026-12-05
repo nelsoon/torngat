@@ -24,11 +24,13 @@
 7. Set the node up. On the first one:
 
    ```sh
-   torngatd init --name n1
+   torngatd init --name n1 --peer-address <its address>
    systemctl start torngatd
    ```
 
-   Store the recovery code that it shows: it opens [backups](backup.md).
+   Store the recovery code that it shows: it opens [backups](backup.md). `--peer-address` is where other controllers
+   will reach this one. It can be left out and set once later, before adding standby controllers (see
+   [Nodes](nodes.md)).
 
    On the others, see [nodes](nodes.md). `torngatd` starts by itself at every boot from then on.
 

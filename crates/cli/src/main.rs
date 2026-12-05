@@ -143,15 +143,22 @@ enum NodeCmd {
         #[arg(long)]
         ttl_seconds: Option<u64>,
     },
-    /// Set the roles of a node (controller, compute, storage, gateway), replacing its roles: a
-    /// node that joined has none and gets no instance until it has `compute`. `none` removes all
-    /// roles. Removing `compute` is refused while an instance is assigned to the node
+    /// Set the roles of a node (controller, compute, storage, gateway, standby-controller),
+    /// replacing its roles: a node that joined has none and gets no instance until it has
+    /// `compute`. `none` removes all roles. Removing `compute` is refused while an instance is
+    /// assigned to the node. `standby-controller` makes the node a non-voting member of the
+    /// store (shown as `status.member`)
     SetRoles {
         #[arg(value_parser = parse_name)]
         name: Name,
         /// Comma-separated role names, or `none`
         #[arg(value_parser = parse_roles)]
         roles: Roles,
+        /// The address other members reach the node's peer listener at (`ip` or `ip:port`, port
+        /// 7445 by default), when a role makes it a member of the store. Default: the address
+        /// its control connection comes from
+        #[arg(long, value_parser = parse_peer_address)]
+        peer_address: Option<std::net::SocketAddr>,
     },
     /// Set the host OS image version a node is meant to run (`year.release.revision`), or `none`
     /// to clear it. The target is recorded and shown; it does not install anything: the node's
@@ -175,12 +182,44 @@ fn parse_roles(s: &str) -> Result<Roles, String> {
     s.split(',')
         .map(|r| {
             serde_json::from_value(json!(r)).map_err(|_| {
-                format!("unknown role {r:?}: controller, compute, storage, gateway, or none")
+                let known: Vec<String> = torngat_api::node::Role::ALL
+                    .iter()
+                    .filter_map(|r| serde_json::to_value(r).ok())
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect();
+                format!("unknown role {r:?}: {}, or none", known.join(", "))
             })
         })
         .collect::<Result<_, _>>()
         .map(Roles)
 }
+
+/// What `set-roles` tells when the node's member address was not given: the one recorded for a
+/// member still `adding` (by default the address the node's connection to the controller comes
+/// from, as the controller sees it), so that an address seen through address translation or a
+/// proxy is noticed while it can still be corrected. `None` for any other answer.
+fn member_address_note(answer: &[u8]) -> Option<String> {
+    let v: Value = serde_json::from_slice(answer).ok()?;
+    let m = v.pointer("/status/member")?;
+    if m.get("state")?.as_str()? != "adding" {
+        return None;
+    }
+    let address = m.get("address")?.as_str()?;
+    let id = m.get("id")?.as_u64()?;
+    let node = v.pointer("/metadata/name")?.as_str()?;
+    Some(output::sanitize(
+        format!(
+            "member {id} of the store, recorded at {address} (unless given, the address the node's \
+             connection to the controller comes from); if the other members reach it elsewhere, \
+             correct it while it is adding: torngat node set-roles {node} <roles> --peer-address \
+             <ip[:port]>"
+        )
+        .as_bytes(),
+    ))
+}
+
+// A member's peer address: `ip:port`, or `ip` at the peer port (the API's rule).
+use torngat_api::node::parse_peer_address;
 
 #[derive(Subcommand, Debug)]
 enum PoolCmd {
@@ -879,6 +918,15 @@ fn answer(body: &[u8]) {
 /// Reads an object, changes its spec and sends it back with its etag; again if someone else
 /// changed it meanwhile (`409`).
 async fn patch_spec(c: &Client, path: &str, change: impl Fn(&mut Value)) -> Result<(), String> {
+    patch_spec_answer(c, path, change).await.map(drop)
+}
+
+/// [`patch_spec`], with the server's answer (already printed).
+async fn patch_spec_answer(
+    c: &Client,
+    path: &str,
+    change: impl Fn(&mut Value),
+) -> Result<Vec<u8>, String> {
     let mut last: Option<ApiError> = None;
     for _ in 0..RMW_TRIES {
         let obj = parse(&c.request("GET", path, None).await?)?;
@@ -889,7 +937,7 @@ async fn patch_spec(c: &Client, path: &str, change: impl Fn(&mut Value)) -> Resu
         {
             Ok(out) => {
                 answer(&out);
-                return Ok(());
+                return Ok(out);
             }
             Err(e) if e.status == 409 => last = Some(e),
             Err(e) => return Err(e.into()),
@@ -941,10 +989,26 @@ async fn run(cli: &Cli) -> Result<(), String> {
             out,
             ttl_seconds,
         }) => renewal_token(c, name, out, *ttl_seconds).await,
-        Command::Node(NodeCmd::SetRoles { name, roles }) => {
+        Command::Node(NodeCmd::SetRoles {
+            name,
+            roles,
+            peer_address,
+        }) => {
             let path = NODE.item_path(project, name)?;
             let roles: std::collections::BTreeSet<_> = roles.0.iter().collect();
-            patch_spec(c, &path, |spec| spec["roles"] = json!(roles)).await
+            let out = patch_spec_answer(c, &path, |spec| {
+                spec["roles"] = json!(roles);
+                if let Some(a) = peer_address {
+                    spec["peer_address"] = json!(a);
+                }
+            })
+            .await?;
+            if peer_address.is_none()
+                && let Some(note) = member_address_note(&out)
+            {
+                eprintln!("{note}");
+            }
+            Ok(())
         }
         Command::Node(NodeCmd::SetHostVersion { name, version }) => {
             let path = NODE.item_path(project, name)?;
@@ -1151,6 +1215,79 @@ mod tests {
         match Cli::try_parse_from(argv).unwrap().command {
             Command::Instance(InstanceCmd::Create(a)) => *a,
             _ => panic!("not a create"),
+        }
+    }
+
+    /// `set-roles` takes every role the API knows, the non-voting controller's by its one name,
+    /// and names them all when it refuses one; `--peer-address` takes an address other members
+    /// can reach, at the peer port when none is given.
+    #[test]
+    fn roles_and_peer_addresses() {
+        use torngat_api::node::Role;
+        let r = parse_roles("compute,standby-controller").unwrap();
+        assert_eq!(r.0, [Role::Compute, Role::StandbyController]);
+        let e = parse_roles("standby").unwrap_err();
+        assert!(
+            e.contains("controller, compute, storage, gateway, standby-controller, or none"),
+            "{e}"
+        );
+        assert_eq!(
+            parse_peer_address("10.0.0.2").unwrap(),
+            "10.0.0.2:7445".parse::<std::net::SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            parse_peer_address("[2001:db8::2]:7446").unwrap(),
+            "[2001:db8::2]:7446"
+                .parse::<std::net::SocketAddr>()
+                .unwrap()
+        );
+        assert_eq!(
+            parse_peer_address("2001:db8::2").unwrap().port(),
+            torngat_api::node::PEER_PORT
+        );
+        let note = member_address_note(
+            br#"{"metadata":{"name":"n2"},"status":{"member":{"id":2,"address":"10.0.0.2:7445","state":"adding"}}}"#,
+        )
+        .unwrap();
+        assert!(
+            note.contains("member 2")
+                && note.contains("10.0.0.2:7445")
+                && note.contains("set-roles n2 <roles> --peer-address"),
+            "{note}"
+        );
+        // A member past `adding` cannot be corrected: no hint to do it.
+        assert_eq!(
+            member_address_note(
+                br#"{"metadata":{"name":"n2"},"status":{"member":{"id":2,"address":"10.0.0.2:7445","state":"removing"}}}"#,
+            ),
+            None
+        );
+        assert_eq!(member_address_note(br#"{"status":{}}"#), None);
+        assert_eq!(member_address_note(b"not json"), None);
+        for bad in [
+            "",
+            "host",
+            "127.0.0.1",
+            "0.0.0.0:7445",
+            "10.0.0.2:0",
+            "10.0.0.2:x",
+        ] {
+            assert!(parse_peer_address(bad).is_err(), "{bad}");
+        }
+        let argv = [
+            "torngat",
+            "node",
+            "set-roles",
+            "n2",
+            "standby-controller",
+            "--peer-address",
+            "10.0.0.2",
+        ];
+        match Cli::try_parse_from(argv).unwrap().command {
+            Command::Node(NodeCmd::SetRoles { peer_address, .. }) => {
+                assert_eq!(peer_address, Some("10.0.0.2:7445".parse().unwrap()));
+            }
+            _ => panic!("not set-roles"),
         }
     }
 

@@ -556,15 +556,17 @@ fn local_get_is_called_only_where_allowed() {
     assert!(!uses("my_local_get(") && !uses("local_get_all()") && !uses("local_getx"));
 }
 
-/// `local_view` is not linearizable: it may only serve the per-node index on a member and API
-/// reads a client asked to be local (the design's list). No caller exists yet: the change that
-/// adds one adds its file here by name. The simulation checks what it returns.
+/// `local_view` is not linearizable: it may only serve the per-node index on a member, API reads
+/// a client asked to be local (the design's list), and the peer transport's member list (its
+/// authorization, as `local_get`). The change that adds a caller adds its file here by name. The
+/// simulation checks what it returns.
 #[test]
 fn local_view_is_called_only_where_allowed() {
-    const ALLOWED: [&str; 3] = [
+    const ALLOWED: [&str; 4] = [
         "crates/store/src/lib.rs",
         "crates/store/tests/sim.rs",
         "crates/store/tests/store.rs",
+        "crates/peer/src/stored.rs",
     ];
     let found = files_using("local_view");
     assert!(

@@ -47,7 +47,8 @@ A backup opens only whole and unchanged. Test restoring from time to time, on a 
    systemctl start torngatd
    ```
 
-If it fails halfway, remove what it made in `/var/lib/torngat` before trying again.
+If it fails halfway, remove what it made in `/var/lib/torngat` before trying again: a restore that stopped part-way
+(also one that was refused after it started writing) leaves a data directory that it will not run over.
 
 The controller keeps its name, and gets a new identity, a new admin token and new certificates for its endpoints and
 its API (the backup holds the cluster's CA, not those keys). Clients keep the same CA file. Other nodes connect again
@@ -70,3 +71,11 @@ The cluster is then as it was at the backup:
 - The keys of volumes deleted since then come back. Delete old backups that you no longer need.
 - Join tokens do not come back: make new ones.
 - Settings are those of then, such as whether nodes need a TPM.
+- Memberships of the controllers' store ([Standby controllers](nodes.md#standby-controllers)): the restored
+  controller stays member 1, now for its new identity. It keeps the peer address it had, unless you give
+  `torngatd restore --peer-address <ip>[:<port>]` (a machine with another address); restore prints which address it
+  has. A backup made by a version without memberships gets member 1 without a peer address unless you give one; set it
+  once later otherwise. The other memberships of then (standby controllers) are on their way out (`removing`): the
+  restored cluster is a new one, and those nodes hold the old one's state. Taken-away memberships stay as they were.
+- A backup whose memberships are not one controller, member 1, of the controller being restored, a voter, is refused
+  before anything is written (a backup of several controllers: their restore comes in a later version).

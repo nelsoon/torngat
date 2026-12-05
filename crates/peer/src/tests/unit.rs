@@ -566,6 +566,27 @@ fn records_are_found_by_name_id_and_address() {
     assert!(!records.admits(ip(9)));
 }
 
+/// Two records of one node that are not removed (which this crate's writers never make): the
+/// node is found by neither, so every call of it is refused, as `IssueMemberCertificates` refuses
+/// it; a removed record beside them changes nothing.
+#[test]
+fn a_node_with_two_current_records_is_found_by_neither() {
+    use crate::members::Records;
+    let one = member(1, Kind::Controller);
+    let two = Member {
+        id: 5,
+        ..member(1, Kind::Standby)
+    };
+    let gone = Member {
+        id: 7,
+        removed: true,
+        ..member(1, Kind::Controller)
+    };
+    for records in [vec![one.clone(), two.clone()], vec![gone, two, one]] {
+        assert_eq!(records.by_name(&name("m1")), None);
+    }
+}
+
 /// A log line about a member that no retry repairs goes out once a minute per cause and member.
 #[test]
 fn a_repeated_log_line_goes_out_once_a_minute() {

@@ -26,6 +26,42 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## Standby controllers: the role and the store's members
+
+A node can be given the role `standby-controller` (see [Standby controllers](nodes.md#standby-controllers)). In this
+version the role records the node as a member of the controllers' store, shown in `status.member`; the node does not
+hold a copy of the store yet. `torngatd init` records its node as the first member, at the address given with
+`--peer-address`; without it, set it once later (`torngat node set-roles <first node> <its roles> --peer-address
+<ip>`) before adding members. A standby's address is by default the node's address as the controller sees its
+connection (give it behind address translation or a proxy), and can be corrected while the membership is `adding`.
+
+- A cluster made by an earlier version has no record of its members: the role is refused there (make the cluster
+  again with this version, as for any change before the first release).
+- A node that is a member cannot be removed until its membership is `removed`, which a later version does.
+- Node status shows, besides the membership, the address the node's connection to the controller comes from
+  (`status.control_address`).
+- `torngatd restore` brings back the memberships of the backup, with the restored controller as member 1 for its new
+  identity (at `--peer-address` if given), and the other memberships on their way out; a backup made before
+  memberships existed gets member 1 without a peer address, unless given (see [Restore](backup.md#restore)).
+- A controller membership being removed (`removing`) that has no peer address keeps new members from being added until
+  a later version finishes its removal.
+- A backup taken by this version and restored by the previous one: member 1 keeps the dead controller's key (the
+  previous version does not rewrite it), and once rolled forward to this version it fails closed (no member
+  certificate for the restored node): restore it again with this version.
+
+Going back to the previous version: **take the role `standby-controller` away from every node first.** The previous
+version ignores the memberships and the new status fields, but it does not know that role, so it cannot read a node
+that holds it, and then:
+
+- the API fails on that node (`node get`, and `node set-roles` too, so the role can no longer be taken away there) and
+  on every page of `node list` that includes it;
+- the controller's pass that gives and frees instances' addresses fails at every pass, for every instance of the
+  cluster;
+- that node's registration, certificate renewal (also with a renewal token), volume keys and target host version are
+  refused, and no instance is placed on it.
+
+Other nodes keep their connections, heartbeats, volume keys and placements.
+
 ## Connections resist later decryption by a quantum computer
 
 Every TLS connection of the platform (nodes to the controller, joining, the API and the `torngat` CLI, image

@@ -694,15 +694,18 @@ pub async fn update_node(
                 )));
             }
         }
-        Ok(())
+        crate::members::check_roles(&st, &old, &new).await
     };
-    let node = NODES.update(&st, &Scope::Platform, &n, upd, check).await?;
+    let Json(mut node) = NODES.update(&st, &Scope::Platform, &n, upd, check).await?;
     let change = changed.into_inner().unwrap_or_else(PoisonError::into_inner);
     if let Some((old, new)) = change {
         let text = |v: Option<String>| v.unwrap_or_else(|| "none".into());
         tracing::info!(node = %n, old = %text(old), new = %text(new), "host target changed");
     }
-    Ok(node)
+    // The member record follows the roles written (and any written since).
+    let members = crate::members::follow_roles(&st, &n).await?;
+    with_server_status(&st, &mut node, &members).await?;
+    Ok(Json(node))
 }
 
 pub async fn get_node(
@@ -716,8 +719,21 @@ pub async fn get_node(
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("platform/nodes/{n}")))?;
     let mut node: Node = decode(v)?;
-    with_certificate(&st, &mut node).await?;
+    with_server_status(&st, &mut node, &crate::members::read(&st).await?).await?;
     Ok(Json(node))
+}
+
+/// Shows what the server keeps of a node apart from its record: its certificate, from its
+/// identity (the newest certificate issued to it), and its member record of the store (from
+/// `members`), whatever the stored status says.
+async fn with_server_status(
+    st: &AppState,
+    node: &mut Node,
+    members: &torngat_members::Members,
+) -> Result<(), ApiError> {
+    (node.status.member, node.status.member_error) =
+        crate::members::status(members, &node.metadata.name);
+    with_certificate(st, node).await
 }
 
 /// Shows the node's certificate from its identity (the newest certificate issued to it): server
@@ -764,6 +780,10 @@ async fn on_node(st: &AppState, n: &Name) -> Result<Vec<&'static str>, ApiError>
     .await?
     {
         found.push("images being imported");
+    }
+    // A member of the store's Raft group leaves it first (its record removed, kept for good).
+    if crate::members::is_member(st, n).await? {
+        found.push("a member record of the store (take its standby-controller role away)");
     }
     Ok(found)
 }
@@ -937,8 +957,9 @@ pub async fn list_nodes(
     let prefix =
         Prefix::new("platform", ["nodes"]).map_err(|e| ApiError::Internal(e.to_string()))?;
     let Json(mut page) = list::<NodeSpec, NodeStatus>(&st, q, &prefix, node_key).await?;
+    let members = crate::members::read(&st).await?;
     for node in &mut page.items {
-        with_certificate(&st, node).await?;
+        with_server_status(&st, node, &members).await?;
     }
     Ok(Json(page))
 }
