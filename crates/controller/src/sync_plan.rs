@@ -14,6 +14,10 @@
 //!   controller sent it, the bounded queue of changes still to send, and the heartbeat check
 //!   ([`Outgoing::check`]). [`CompareSpacing`] spaces the comparisons the controller orders.
 //!
+//! A plan, an answer and the queue hold [`Change`]s, whose JSON is the caller's own bytes
+//! ([`Json`], shared, not copied); each protocol message is built when it is taken out to be sent
+//! ([`Answer`], [`Outgoing::take_next`]), and only then is its JSON copied, into that message.
+//!
 //! # What is sent at all
 //!
 //! Before anything is compared, the wanted set is cut down to what the node can take
@@ -55,6 +59,7 @@
 //! out), a `Remove` takes the object out.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
 use std::time::Duration;
 
 use torngat_proto::sync::{
@@ -70,6 +75,10 @@ pub const MAX_UNKNOWN_ENTRIES: usize = 1_000;
 
 /// An object of a node: its kind and id (the id is empty for the two single-object kinds).
 pub type ObjectKey = (Kind, String);
+
+/// An object's JSON as a plan, an answer and the queue hold it: shared with whoever gave it (the
+/// node index's own bytes), copied only into the message that carries it, when that is sent.
+pub type Json = Arc<[u8]>;
 
 /// An object the controller wants on a node.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -192,9 +201,10 @@ pub enum Fault {
 /// The outcome of a comparison.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Plan {
-    /// The message bodies to send, in order, after `Start` and before `Compared`: `Put` and
-    /// `Remove`. Inventory entries first (by kind, then id), then what the node lacks.
-    pub messages: Vec<Msg>,
+    /// What to send, in order, after `Start` and before `Compared`: `Put` and `Remove`.
+    /// Inventory entries first (by kind, then id), then what the node lacks. A `Put` holds the
+    /// wanted object's JSON as given (shared, not copied).
+    pub messages: Vec<Change>,
     /// To log; nothing was sent for these.
     pub faults: Vec<Fault>,
     /// Objects the node holds that the controller wants there but will not send
@@ -339,13 +349,13 @@ fn deliverable<'a, J: AsRef<[u8]>>(
     d
 }
 
-fn put_msg<J: AsRef<[u8]>>(key: &ObjectKey, w: &Wanted<J>) -> Msg {
-    Msg::Put(Put {
-        kind: key.0 as i32,
+fn put_of<J: Clone + Into<Json>>(key: &ObjectKey, w: &Wanted<J>) -> Change {
+    Change::Put {
+        kind: key.0,
         id: key.1.clone(),
         revision: w.revision,
-        json: w.json.as_ref().to_vec(),
-    })
+        json: w.json.clone().into(),
+    }
 }
 
 /// The comparison of a node's inventory with what the controller wants. See the module docs for
@@ -361,8 +371,9 @@ fn put_msg<J: AsRef<[u8]>>(key: &ObjectKey, w: &Wanted<J>) -> Msg {
 /// - An `Err` is a refusal of the stream; nothing was planned.
 ///
 /// The plan and the wanted map given to [`Outgoing::begin`] must come from the same snapshot of
-/// the store.
-pub fn plan<J: AsRef<[u8]>>(
+/// the store. Each `Put` holds its object's JSON as `wanted` holds it: for [`Json`], the same
+/// bytes (a reference, not a copy).
+pub fn plan<J: AsRef<[u8]> + Clone + Into<Json>>(
     wanted: &BTreeMap<ObjectKey, Wanted<J>>,
     inventory: &[Held],
     declared: &Declared,
@@ -394,7 +405,7 @@ pub fn plan<J: AsRef<[u8]>>(
             } else if h.revision < w.revision || rebase {
                 // In a rebase equal revisions of two histories can hold different objects, so
                 // every object the node lists is sent again.
-                plan.messages.push(put_msg(key, w));
+                plan.messages.push(put_of(key, w));
             }
         } else if !rebase && h.revision > revision {
             // The node would refuse a `Remove` below what it holds.
@@ -405,29 +416,30 @@ pub fn plan<J: AsRef<[u8]>>(
                 compared: revision,
             });
         } else {
-            plan.messages.push(Msg::Remove(Remove {
-                kind: key.0 as i32,
+            plan.messages.push(Change::Remove {
+                kind: key.0,
                 id: key.1.clone(),
                 revision,
-            }));
+            });
         }
     }
     for (key, w) in &d.wanted {
         if !held.contains_key(*key) {
-            plan.messages.push(put_msg(key, w));
+            plan.messages.push(put_of(key, w));
         }
     }
     Ok(plan)
 }
 
-/// A change to send after the comparison.
+/// A message to send, in a comparison's answer or after it, as it waits to be sent: its JSON is
+/// shared, and the protocol message is built only when it is taken out (`Change::into_msg`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Change {
     Put {
         kind: Kind,
         id: String,
         revision: u64,
-        json: Vec<u8>,
+        json: Json,
     },
     Remove {
         kind: Kind,
@@ -443,11 +455,36 @@ impl Change {
         }
     }
 
-    /// What it costs in the queue, in bytes.
-    fn size(&self) -> usize {
+    /// What it is counted for while it waits, in bytes: 64 for itself (it is at most that:
+    /// `a_change_is_at_most_64_bytes_besides_its_id_and_json`), its id, and its JSON: shared,
+    /// so counted as the most it can keep alive (a version the index replaced meanwhile) or, once
+    /// built, copy.
+    pub fn size(&self) -> usize {
         match self {
             Change::Put { id, json, .. } => 64 + id.len() + json.len(),
             Change::Remove { id, .. } => 64 + id.len(),
+        }
+    }
+
+    /// The protocol message, built now: a `Put`'s JSON is copied into it here, once.
+    fn into_msg(self) -> Msg {
+        match self {
+            Change::Put {
+                kind,
+                id,
+                revision,
+                json,
+            } => Msg::Put(Put {
+                kind: kind as i32,
+                id,
+                revision,
+                json: json.to_vec(),
+            }),
+            Change::Remove { kind, id, revision } => Msg::Remove(Remove {
+                kind: kind as i32,
+                id,
+                revision,
+            }),
         }
     }
 
@@ -620,16 +657,19 @@ impl Outgoing {
         })))
     }
 
-    /// Numbers the messages of a [`Plan`] and the closing `Compared` at `revision`. The digest
-    /// does not move: it is already that of the wanted set the plan brings the node to.
-    pub fn answer(&mut self, bodies: Vec<Msg>, revision: u64) -> Vec<SyncDown> {
-        let out: Vec<SyncDown> = bodies
-            .into_iter()
-            .chain([Msg::Compared(Compared { revision })])
-            .map(|m| self.number(m))
-            .collect();
+    /// Numbers the messages of a [`Plan`] and the closing `Compared` at `revision`: the answer
+    /// takes the numbers that follow the last one, and each of its messages is built as it is
+    /// taken out of the [`Answer`]. The digest does not move: it is already that of the wanted
+    /// set the plan brings the node to.
+    pub fn answer(&mut self, bodies: Vec<Change>, revision: u64) -> Answer {
+        let seq = self.seq;
+        self.seq += bodies.len() as u64 + 1;
         self.compared_seq = Some(self.seq);
-        out
+        Answer {
+            bodies: bodies.into_iter(),
+            seq,
+            compared: Some(Compared { revision }),
+        }
     }
 
     /// Queues a change for sending. On overflow (count or bytes) the queue is cleared and the
@@ -672,36 +712,17 @@ impl Outgoing {
             return Ok(None);
         };
         self.pending_bytes = self.pending_bytes.saturating_sub(change.size());
-        let msg = match change {
+        match &change {
             Change::Put {
-                kind,
-                id,
-                revision,
-                json,
-            } => {
-                if let Some(old) = self.wanted.insert((kind, id.clone()), revision) {
-                    xor(&mut self.digest, &leaf(kind, &id, old));
+                kind, id, revision, ..
+            } => self.hold(*kind, id, *revision),
+            Change::Remove { kind, id, .. } => {
+                if let Some(old) = self.wanted.remove(&(*kind, id.clone())) {
+                    xor(&mut self.digest, &leaf(*kind, id, old));
                 }
-                xor(&mut self.digest, &leaf(kind, &id, revision));
-                Msg::Put(Put {
-                    kind: kind as i32,
-                    id,
-                    revision,
-                    json,
-                })
             }
-            Change::Remove { kind, id, revision } => {
-                if let Some(old) = self.wanted.remove(&(kind, id.clone())) {
-                    xor(&mut self.digest, &leaf(kind, &id, old));
-                }
-                Msg::Remove(Remove {
-                    kind: kind as i32,
-                    id,
-                    revision,
-                })
-            }
-        };
-        Ok(Some(self.number(msg)))
+        }
+        Ok(Some(self.number(change.into_msg())))
     }
 
     /// Checks a heartbeat's `stream`, `seq` and `digest` (as the node sent them) against this
@@ -784,6 +805,42 @@ impl Outgoing {
             seq: self.seq,
             msg: Some(msg),
         }
+    }
+}
+
+/// The messages of a comparison's answer, numbered, then its `Compared` ([`Outgoing::answer`]).
+/// Each is built when it is taken (the iterator's `next`): until then the answer holds only its
+/// [`Change`]s, whose JSON is shared with whoever made the plan, and a message taken out drops
+/// that reference.
+#[derive(Debug)]
+pub struct Answer {
+    bodies: std::vec::IntoIter<Change>,
+    /// The `seq` of the last message taken.
+    seq: u64,
+    /// The closing `Compared`, until it is taken.
+    compared: Option<Compared>,
+}
+
+impl Answer {
+    /// What is still to be taken, `Compared` aside.
+    pub fn bodies(&self) -> &[Change] {
+        self.bodies.as_slice()
+    }
+}
+
+impl Iterator for Answer {
+    type Item = SyncDown;
+
+    fn next(&mut self) -> Option<SyncDown> {
+        let msg = match self.bodies.next() {
+            Some(c) => c.into_msg(),
+            None => Msg::Compared(self.compared.take()?),
+        };
+        self.seq += 1;
+        Some(SyncDown {
+            seq: self.seq,
+            msg: Some(msg),
+        })
     }
 }
 

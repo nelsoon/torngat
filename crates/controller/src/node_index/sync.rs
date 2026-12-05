@@ -64,16 +64,16 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use tokio::sync::Notify;
-use torngat_proto::v1::sync_down::Msg;
 use torngat_proto::v1::{HeartbeatRequest, Held, Kind as PKind, SyncDown};
 
 use super::*;
 use crate::sync_plan::{
-    Change, CompareSpacing, Declared, Enqueued, Fault, Outgoing, Plan, Verdict, Wanted,
+    Answer, Change, CompareSpacing, Declared, Enqueued, Fault, Outgoing, Plan, Verdict, Wanted,
 };
 
-/// The JSON of an object, shared between the index and the snapshots of its streams.
-pub(crate) type Bytes = Arc<[u8]>;
+/// The JSON of an object, shared between the index, the snapshots of its streams, their answers
+/// and their queues.
+pub(crate) type Bytes = crate::sync_plan::Json;
 
 /// Most changes queued for one stream.
 pub(crate) const MAX_PENDING: usize = 20_000;
@@ -396,8 +396,8 @@ impl State {
             .filter(|(k, _)| wanted.unavailable.contains(&k.0))
             .map(|(k, p)| (k.clone(), *p))
             .collect();
-        // What changed, with the revision it is sent at (the bytes are shared, copied only for a
-        // stream that sends them).
+        // What changed, with the revision it is sent at (the bytes are shared, also in the queue:
+        // copied only into the message, when it is sent).
         let mut changed: Vec<(&ObjectKey, u64, &Bytes)> = Vec::new();
         for (key, (row, json)) in &wanted.objects {
             let p = match old.get(key) {
@@ -432,7 +432,7 @@ impl State {
                     kind: key.0,
                     id: key.1.clone(),
                     revision,
-                    json: json.to_vec(),
+                    json: json.clone(),
                 };
                 enqueue(node, slot, change, counters);
             }
@@ -720,6 +720,10 @@ impl NodeIndex {
     /// (`rebase`): there the node may hold it at a revision of the old history above the one of
     /// that `Put`, which it would refuse once the rebase is over; the `Remove` is kept, and the
     /// object is stopped and started again.
+    ///
+    /// The answer is built as it is sent ([`Answer`]): it holds the plan's changes, whose JSON is
+    /// the snapshot's (shared with the index, or kept alive if the index replaced it since), so
+    /// the node gets every object as of the snapshot, then the changes queued since.
     pub(crate) fn answer(
         &self,
         node: &Name,
@@ -728,7 +732,7 @@ impl NodeIndex {
         plan: Plan,
         rebase: bool,
         compared: u64,
-    ) -> Option<Vec<SyncDown>> {
+    ) -> Option<Answer> {
         let mut guard = self.shared.write();
         let st = &mut *guard;
         let placed = st.sync.placed.get(node);
@@ -738,18 +742,17 @@ impl NodeIndex {
         }
         let mut messages = plan.messages;
         messages.retain(|m| {
-            let Msg::Remove(r) = m else { return true };
-            if rebase {
-                return true;
-            }
-            let Some(kind) = torngat_proto::sync::known_kind(r.kind) else {
+            let Change::Remove { kind, id, .. } = m else {
                 return true;
             };
-            if !placed.is_some_and(|p| p.contains_key(&(kind, r.id.clone()))) {
+            if rebase || !placed.is_some_and(|p| p.contains_key(&(*kind, id.clone()))) {
                 return true;
             }
-            if let Some(h) = inventory.iter().find(|h| h.kind == r.kind && h.id == r.id) {
-                slot.out.hold(kind, &h.id, h.revision);
+            if let Some(h) = inventory
+                .iter()
+                .find(|h| h.kind == *kind as i32 && h.id == *id)
+            {
+                slot.out.hold(*kind, &h.id, h.revision);
             }
             false
         });
@@ -849,6 +852,20 @@ impl NodeIndex {
         let st = self.shared.read();
         let slot = st.sync.slots.get(node)?;
         (slot.out.pending() == 0).then(|| slot.out.seq())
+    }
+
+    /// How many of the objects wanted on `node` have their bytes also held outside the index (by
+    /// an answer or a queued change: shared, not copied). Tests: an answer is not built whole.
+    #[cfg(test)]
+    pub(crate) fn shared_outside(&self, node: &Name) -> usize {
+        let st = self.shared.read();
+        // The index's row and the clone `wanted_rows` makes: two.
+        st.world
+            .wanted_rows(node)
+            .objects
+            .values()
+            .filter(|(_, b)| Arc::strong_count(b) > 2)
+            .count()
     }
 
     /// How what is placed on `node` differs from what the index wants there now (its rows, of the

@@ -274,13 +274,13 @@ impl Sim {
             u64::from(extra_kind) + self.unknown_listed(n, &inventory)
         );
         for m in &p.messages {
-            if let Msg::Remove(r) = m {
-                let k = (known_kind(r.kind).unwrap(), r.id.clone());
+            if let Change::Remove { kind, id, revision } = m {
+                let k = (*kind, id.clone());
                 assert!(
                     !wanted.contains_key(&k),
                     "a Remove planned for {k:?}, which the store wants there"
                 );
-                assert_eq!(r.revision, store.rev, "at the comparison's revision");
+                assert_eq!(*revision, store.rev, "at the comparison's revision");
             }
         }
         let l = &mut self.links[n];
@@ -398,7 +398,7 @@ impl Sim {
                 kind: k.0,
                 id: k.1,
                 revision: self.store.rev,
-                json,
+                json: json.into(),
             },
         );
         true
@@ -440,7 +440,7 @@ impl Sim {
                             kind: (sk.1).0,
                             id: (sk.1).1,
                             revision: self.store.rev,
-                            json,
+                            json: json.into(),
                         },
                     );
                 }

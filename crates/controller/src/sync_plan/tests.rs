@@ -16,21 +16,21 @@ fn held(kind: Kind, id: &str, revision: u64) -> Held {
     }
 }
 
-fn put(kind: Kind, id: &str, revision: u64) -> Msg {
-    Msg::Put(Put {
-        kind: kind as i32,
+fn put(kind: Kind, id: &str, revision: u64) -> Change {
+    Change::Put {
+        kind,
         id: id.into(),
         revision,
-        json: format!("{id}@{revision}").into_bytes(),
-    })
+        json: format!("{id}@{revision}").into_bytes().into(),
+    }
 }
 
-fn remove(kind: Kind, id: &str, revision: u64) -> Msg {
-    Msg::Remove(Remove {
-        kind: kind as i32,
+fn remove(kind: Kind, id: &str, revision: u64) -> Change {
+    Change::Remove {
+        kind,
         id: id.into(),
         revision,
-    })
+    }
 }
 
 type WantedSet = BTreeMap<ObjectKey, Wanted<Vec<u8>>>;
@@ -304,7 +304,7 @@ fn put_change(kind: Kind, id: &str, revision: u64) -> Change {
         kind,
         id: id.into(),
         revision,
-        json: b"{}".to_vec(),
+        json: Json::from(b"{}".as_slice()),
     }
 }
 
@@ -316,16 +316,86 @@ fn remove_change(kind: Kind, id: &str, revision: u64) -> Change {
     }
 }
 
+/// A plan holds each wanted object's JSON as the caller's own bytes: the same allocation, not a
+/// copy.
+#[test]
+fn a_plan_holds_the_wanted_json_not_a_copy() {
+    let w: BTreeMap<ObjectKey, Wanted<Json>> = [("a", 5), ("b", 6)]
+        .into_iter()
+        .map(|(id, revision)| {
+            let json = Json::from(format!("{id}@{revision}").as_bytes());
+            (key(Kind::Instance, id), Wanted { revision, json })
+        })
+        .collect();
+    let p = plan(
+        &w,
+        &[held(Kind::Instance, "a", 1)],
+        &Declared::all_kinds(false),
+        AT,
+    )
+    .unwrap();
+    assert_eq!(p.messages.len(), 2);
+    for m in &p.messages {
+        let Change::Put { kind, id, json, .. } = m else {
+            panic!("{m:?}")
+        };
+        assert!(Arc::ptr_eq(json, &w[&(*kind, id.clone())].json), "{id}");
+    }
+}
+
+/// An answer builds each message when it is taken: until then it holds the change (a reference
+/// to the JSON), and a message taken drops that reference and carries its own copy. Numbers are
+/// those of an answer built whole.
+#[test]
+fn an_answer_builds_each_message_as_it_is_taken() {
+    let mut o = Outgoing::new(8, 1 << 20, 3);
+    begin(&mut o, &[1], []).unwrap();
+    let json = Json::from(b"{\"a\":1}".as_slice());
+    let put = |id: &str| Change::Put {
+        kind: Kind::Instance,
+        id: id.into(),
+        revision: 4,
+        json: json.clone(),
+    };
+    let mut answer = o.answer(vec![put("a"), put("b")], 9);
+    assert_eq!(o.seq(), 4, "the answer's numbers are taken at once");
+    assert_eq!(Arc::strong_count(&json), 3, "two references, no message");
+    let first = answer.next().unwrap();
+    assert_eq!(first.seq, 2);
+    assert!(matches!(msg(&first), Msg::Put(p) if p.id == "a" && p.json == *json));
+    assert_eq!(
+        Arc::strong_count(&json),
+        2,
+        "the message taken holds a copy"
+    );
+    assert_eq!(answer.bodies().len(), 1);
+    let rest: Vec<SyncDown> = answer.collect();
+    assert_eq!(rest.iter().map(|d| d.seq).collect::<Vec<_>>(), vec![3, 4]);
+    assert!(matches!(msg(&rest[1]), Msg::Compared(c) if c.revision == 9));
+    assert_eq!(Arc::strong_count(&json), 1);
+}
+
+/// What `Change::size` counts for a change besides its id and JSON (64 bytes) is at least what
+/// it takes.
+#[test]
+fn a_change_is_at_most_64_bytes_besides_its_id_and_json() {
+    assert!(std::mem::size_of::<Change>() <= 64);
+    assert_eq!(remove(Kind::Pool, "p", 1).size(), 64 + 1);
+    assert_eq!(put(Kind::Pool, "p", 1).size(), 64 + 1 + "p@1".len());
+}
+
 #[test]
 fn numbering_starts_with_start_at_one() {
     let mut o = Outgoing::new(8, 1 << 20, 3);
     let s = begin(&mut o, &[1], [(key(Kind::Instance, "a"), 3)]).unwrap();
     assert_eq!(s.seq, 1);
     assert!(matches!(msg(&s), Msg::Start(st) if st.history == [1]));
-    let answer = o.answer(
-        vec![put(Kind::Instance, "b", 4), remove(Kind::Pool, "p", 9)],
-        9,
-    );
+    let answer: Vec<SyncDown> = o
+        .answer(
+            vec![put(Kind::Instance, "b", 4), remove(Kind::Pool, "p", 9)],
+            9,
+        )
+        .collect();
     assert_eq!(
         answer.iter().map(|d| d.seq).collect::<Vec<_>>(),
         vec![2, 3, 4]
@@ -414,7 +484,7 @@ fn the_byte_bound_is_at_least_one_largest_change() {
         kind: Kind::Image,
         id: "x".repeat(MAX_ID_BYTES),
         revision: 2,
-        json: vec![0; MAX_OBJECT_BYTES],
+        json: vec![0; MAX_OBJECT_BYTES].into(),
     };
     assert_eq!(big.size(), MIN_PENDING_BYTES);
     assert_eq!(o.enqueue(big), Enqueued::Queued);
@@ -980,7 +1050,7 @@ fn the_queue_has_a_byte_bound_too() {
         kind: Kind::Pool,
         id: id.into(),
         revision: 2,
-        json: vec![0; n],
+        json: vec![0; n].into(),
     };
     assert_eq!(o.enqueue(big("a", SIX_TENTHS)), Enqueued::Queued);
     assert_eq!(o.enqueue(big("b", SIX_TENTHS)), Enqueued::CompareAgain);
