@@ -1,0 +1,838 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::SocketAddr;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use tempfile::TempDir;
+use torngat_store::testnet::TestNet;
+use torngat_store::{Node, default_config};
+
+use super::*;
+
+fn name(s: &str) -> Name {
+    Name::new(s).unwrap()
+}
+
+fn at(s: i64) -> OffsetDateTime {
+    OffsetDateTime::from_unix_timestamp(s).unwrap()
+}
+
+fn new(node: &str) -> NewMember {
+    NewMember {
+        node: name(node),
+        kind: MemberKind::NonVoting,
+        address: Some("10.0.0.2:7445".parse().unwrap()),
+        spki_sha256: "ab".repeat(32),
+    }
+}
+
+async fn open(net: &TestNet, dir: &Path, id: NodeId, timeouts: Duration) -> Store {
+    let s = Store::open(dir, id, default_config(), net.factory(id))
+        .await
+        .unwrap()
+        .with_timeouts(timeouts, timeouts);
+    net.register(id, s.raft().clone());
+    s
+}
+
+/// One replica, leading, with the first member and the counter as `init` writes them.
+async fn one(dir: &Path) -> Store {
+    let net = TestNet::default();
+    let s = open(&net, dir, 1, torngat_store::READ_TIMEOUT).await;
+    s.initialize(BTreeMap::from([(1, Node::default())]))
+        .await
+        .unwrap();
+    s.raft()
+        .wait(Some(Duration::from_secs(10)))
+        .current_leader(1, "leader")
+        .await
+        .unwrap();
+    init_first(&s, new("c1"), at(0)).await.unwrap();
+    s
+}
+
+/// Known answers: only ever added to. A change here is a change of an at-rest format.
+#[test]
+fn stored_forms_known_answers() {
+    let r = Record {
+        node: name("n2"),
+        kind: MemberKind::NonVoting,
+        state: MemberState::Adding,
+        address: Some("10.0.0.2:7445".parse().unwrap()),
+        spki_sha256: "ab".repeat(32),
+        since: at(1_798_761_600),
+    };
+    let text = format!(
+        r#"{{"version":1,"node":"n2","kind":"non_voting","state":"adding","address":"10.0.0.2:7445","spki_sha256":"{}","since":"2027-01-01T00:00:00Z"}}"#,
+        "ab".repeat(32)
+    );
+    assert_eq!(String::from_utf8(encode(&r).unwrap()).unwrap(), text);
+    assert_eq!(decode(text.as_bytes()).unwrap(), r);
+    // Without an address (the first member made without one), and an IPv6 address.
+    let first = Record {
+        node: name("c1"),
+        kind: MemberKind::Controller,
+        state: MemberState::Voter,
+        address: None,
+        ..r.clone()
+    };
+    let text = format!(
+        r#"{{"version":1,"node":"c1","kind":"controller","state":"voter","spki_sha256":"{}","since":"2027-01-01T00:00:00Z"}}"#,
+        "ab".repeat(32)
+    );
+    assert_eq!(String::from_utf8(encode(&first).unwrap()).unwrap(), text);
+    assert_eq!(decode(text.as_bytes()).unwrap(), first);
+    let v6 = Record {
+        address: Some("[2001:db8::2]:7445".parse().unwrap()),
+        state: MemberState::Removed,
+        ..r
+    };
+    let text = String::from_utf8(encode(&v6).unwrap()).unwrap();
+    assert!(
+        text.contains(r#""address":"[2001:db8::2]:7445""#) && text.contains(r#""state":"removed""#)
+    );
+    assert_eq!(decode(text.as_bytes()).unwrap(), v6);
+    // The counter.
+    assert_eq!(
+        String::from_utf8(encode_next_id(2).unwrap()).unwrap(),
+        r#"{"version":1,"next":2}"#
+    );
+    assert_eq!(decode_next_id(br#"{"version":1,"next":7}"#), Ok(7));
+    // The keys.
+    assert_eq!(next_id_key().unwrap().as_str(), "platform/raft/nextid");
+    assert_eq!(record_key(12).unwrap().as_str(), "platform/raft/members/12");
+}
+
+#[test]
+fn other_versions_and_shapes_are_refused() {
+    let good = |f: &str, v: &str| {
+        let mut m: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&format!(
+            r#"{{"version":1,"node":"n2","kind":"non_voting","state":"adding","spki_sha256":"{}","since":"2027-01-01T00:00:00Z"}}"#,
+            "ab".repeat(32)
+        ))
+        .unwrap();
+        if v.is_empty() {
+            m.remove(f);
+        } else {
+            m.insert(f.into(), serde_json::from_str(v).unwrap());
+        }
+        serde_json::to_vec(&m).unwrap()
+    };
+    assert!(decode(&good("version", "1")).is_ok());
+    for (field, value) in [
+        ("version", "2"),
+        ("version", ""),
+        ("node", r#""N2""#),
+        ("node", r#""a.b""#),
+        ("kind", r#""standby""#),
+        ("state", r#""gone""#),
+        ("address", r#""10.0.0.2""#),
+        ("spki_sha256", r#""AB""#),
+        ("spki_sha256", &format!(r#""{}""#, "AB".repeat(32))),
+        ("spki_sha256", &format!(r#""{}""#, "ab".repeat(31))),
+        ("since", r#""yesterday""#),
+        ("more", "1"),
+    ] {
+        assert_eq!(
+            decode(&good(field, value)),
+            Err(FormatError),
+            "{field}: {value}"
+        );
+    }
+    for bad in [
+        r#"{"version":2,"next":2}"#,
+        r#"{"version":1,"next":1}"#,
+        r#"{"version":1,"next":0}"#,
+        r#"{"version":1,"next":2,"more":1}"#,
+        r#"{"next":2}"#,
+        "{}",
+    ] {
+        assert_eq!(decode_next_id(bad.as_bytes()), Err(FormatError), "{bad}");
+    }
+    // A record with a key that is not a SHA-256 is not written either.
+    let mut r = decode(&good("version", "1")).unwrap();
+    r.spki_sha256 = "x".into();
+    assert_eq!(encode(&r), Err(FormatError));
+}
+
+#[test]
+fn ids_are_read_only_from_record_keys_in_decimal() {
+    let k = |s: &str| Key::try_from(s.to_owned()).unwrap();
+    assert_eq!(id_of(&k("platform/raft/members/1")), Some(1));
+    assert_eq!(id_of(&k("platform/raft/members/120")), Some(120));
+    for other in [
+        "platform/raft/members/01",
+        "platform/raft/members/0x1",
+        "platform/raft/members/1-2",
+        "platform/raft/members/99999999999999999999999",
+        "platform/raft/nextid",
+        "platform/raft/members",
+        "platform/raft/members/1/x",
+        "platform/nodes/1",
+    ] {
+        assert_eq!(id_of(&k(other)), None, "{other}");
+    }
+}
+
+/// `init` takes id 1 and leaves 2; the next member takes 2, the one after 3.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn init_takes_the_first_id_and_members_take_the_next_ones() {
+    let dir = TempDir::new().unwrap();
+    let s = one(dir.path()).await;
+    let m = read(&s).await.unwrap();
+    assert_eq!(m.counter().unwrap().0, 2);
+    let (id, _, r) = m.current(&name("c1")).unwrap().unwrap();
+    assert_eq!(
+        (id, r.kind, r.state),
+        (1, MemberKind::Controller, MemberState::Voter)
+    );
+    assert_eq!(create(&s, &new("n2"), at(1)).await.unwrap(), 2);
+    assert_eq!(create(&s, &new("n3"), at(2)).await.unwrap(), 3);
+    assert_eq!(read(&s).await.unwrap().counter().unwrap().0, 4);
+    // `init` again finds them: nothing is replaced.
+    assert!(init_first(&s, new("other"), at(3)).await.is_err());
+    s.shutdown().await.unwrap();
+}
+
+/// A store without a counter (made before member records existed) gets no member.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_store_without_a_counter_gets_no_member() {
+    let dir = TempDir::new().unwrap();
+    let net = TestNet::default();
+    let s = open(&net, dir.path(), 1, torngat_store::READ_TIMEOUT).await;
+    s.initialize(BTreeMap::from([(1, Node::default())]))
+        .await
+        .unwrap();
+    s.raft()
+        .wait(Some(Duration::from_secs(10)))
+        .current_leader(1, "leader")
+        .await
+        .unwrap();
+    assert!(matches!(
+        create(&s, &new("n2"), at(1)).await,
+        Err(MemberError::NoCounter)
+    ));
+    assert!(read(&s).await.unwrap().records().next().is_none());
+    s.shutdown().await.unwrap();
+}
+
+/// A removed record is a tombstone: it never changes again, a new record of its node takes a new
+/// id, and nothing in this crate deletes a key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removed_record_is_never_changed_replaced_or_deleted() {
+    let dir = TempDir::new().unwrap();
+    let s = one(dir.path()).await;
+    let id = create(&s, &new("n2"), at(1)).await.unwrap();
+    // One record that is not removed per node.
+    assert!(matches!(
+        create(&s, &new("n2"), at(2)).await,
+        Err(MemberError::AlreadyMember { id: i, .. }) if i == id
+    ));
+    // `adding` is only where a record starts.
+    assert!(matches!(
+        set_state(
+            &s,
+            id,
+            &[MemberState::Removing],
+            MemberState::Removed,
+            at(2)
+        )
+        .await,
+        Err(MemberError::State {
+            state: MemberState::Adding,
+            ..
+        })
+    ));
+    set_state(&s, id, &[MemberState::Adding], MemberState::Removing, at(3))
+        .await
+        .unwrap();
+    // Removing still counts as the node's record.
+    assert!(matches!(
+        create(&s, &new("n2"), at(4)).await,
+        Err(MemberError::AlreadyMember { .. })
+    ));
+    set_state(
+        &s,
+        id,
+        &[MemberState::Removing],
+        MemberState::Removed,
+        at(5),
+    )
+    .await
+    .unwrap();
+    let before = s.get(&record_key(id).unwrap()).await.unwrap().unwrap();
+    for to in [
+        MemberState::Adding,
+        MemberState::Learner,
+        MemberState::Voter,
+        MemberState::Removing,
+        MemberState::Removed,
+    ] {
+        assert!(matches!(
+            set_state(&s, id, &[MemberState::Removed], to, at(6)).await,
+            Err(MemberError::Removed(i)) if i == id
+        ));
+    }
+    // The node is a member again only under a new id; the tombstone is as it was.
+    let again = create(&s, &new("n2"), at(7)).await.unwrap();
+    assert!(again > id);
+    let after = s.get(&record_key(id).unwrap()).await.unwrap().unwrap();
+    assert_eq!(after, before);
+    assert_eq!(decode(&after.value).unwrap().state, MemberState::Removed);
+    let m = read(&s).await.unwrap();
+    assert_eq!(m.current(&name("n2")).unwrap().unwrap().0, again);
+    s.shutdown().await.unwrap();
+
+    // No delete here: a source check of this crate's code (its tests aside).
+    let src = include_str!("lib.rs");
+    let code = &src[..src.find("#[cfg(test)]").unwrap()];
+    assert!(!code.contains(".delete("), "this crate deletes a key");
+    assert!(code.contains("Precondition::Absent"));
+}
+
+/// A creator that stopped after writing its record and before raising the counter: the next
+/// creator raises the counter past that record and takes the id after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_record_left_at_the_counter_is_stepped_over() {
+    let dir = TempDir::new().unwrap();
+    let s = one(dir.path()).await;
+    let left = Record {
+        node: name("n2"),
+        kind: MemberKind::NonVoting,
+        state: MemberState::Adding,
+        address: None,
+        spki_sha256: "cd".repeat(32),
+        since: at(1),
+    };
+    s.put(
+        record_key(2).unwrap(),
+        encode(&left).unwrap(),
+        Precondition::Absent,
+    )
+    .await
+    .unwrap();
+    assert_eq!(create(&s, &new("n3"), at(2)).await.unwrap(), 3);
+    // And the one that stopped is the node's record: its node gets no second one.
+    assert!(matches!(
+        create(&s, &new("n2"), at(3)).await,
+        Err(MemberError::AlreadyMember { id: 2, .. })
+    ));
+    assert_eq!(read(&s).await.unwrap().counter().unwrap().0, 4);
+    s.shutdown().await.unwrap();
+}
+
+/// A record this version cannot read stops every creation (it could be the node's own), and is
+/// shown as unreadable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unreadable_record_stops_creation() {
+    let dir = TempDir::new().unwrap();
+    let s = one(dir.path()).await;
+    s.put(record_key(2).unwrap(), b"{}".to_vec(), Precondition::Absent)
+        .await
+        .unwrap();
+    assert!(matches!(
+        create(&s, &new("n3"), at(2)).await,
+        Err(MemberError::Format { .. })
+    ));
+    assert_eq!(
+        read(&s).await.unwrap().unreadable().collect::<Vec<_>>(),
+        [2]
+    );
+    s.shutdown().await.unwrap();
+}
+
+/// Many creators at once, on one replica: every id is given once, each node gets one record (the
+/// creators of one node: one wins, the others are told its id), and the counter is past them all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn concurrent_creators_never_share_an_id_nor_a_node() {
+    let dir = TempDir::new().unwrap();
+    let s = one(dir.path()).await;
+    let mut tasks = Vec::new();
+    for i in 0..24 {
+        let s = s.clone();
+        // Twelve nodes of their own, and twelve creators of one shared node.
+        let node = if i % 2 == 0 {
+            format!("n{i}")
+        } else {
+            "shared".into()
+        };
+        tasks.push(tokio::spawn(async move {
+            loop {
+                match create(&s, &new(&node), at(i)).await {
+                    Ok(id) => return (node, id, true),
+                    Err(MemberError::AlreadyMember { id, .. }) => return (node, id, false),
+                    // So many writers at once that this one lost every round: as a client would.
+                    Err(MemberError::Contended) => continue,
+                    Err(e) => panic!("{node}: {e}"),
+                }
+            }
+        }));
+    }
+    let mut won: Vec<(String, NodeId)> = Vec::new();
+    let mut shared = BTreeSet::new();
+    for t in tasks {
+        let (node, id, created) = t.await.unwrap();
+        if node == "shared" {
+            shared.insert(id);
+        }
+        if created {
+            won.push((node, id));
+        }
+    }
+    check(&read(&s).await.unwrap(), 14);
+    assert_eq!(shared.len(), 1, "every creator of one node is told one id");
+    let ids: BTreeSet<NodeId> = won.iter().map(|(_, id)| *id).collect();
+    assert_eq!(ids.len(), won.len(), "an id given twice: {won:?}");
+    assert_eq!(won.iter().filter(|(n, _)| n == "shared").count(), 1);
+    s.shutdown().await.unwrap();
+}
+
+/// The rules over a whole view: each record's id once (the keys), one record that is not removed
+/// per node, `nodes` nodes in all, and the counter past every id.
+fn check(m: &Members, nodes: usize) {
+    let mut per_node: BTreeMap<Name, usize> = BTreeMap::new();
+    for (_, r) in m.records() {
+        *per_node.entry(r.node.clone()).or_default() += usize::from(r.is_current());
+    }
+    assert_eq!(m.unreadable().count(), 0);
+    assert_eq!(per_node.len(), nodes, "{per_node:?}");
+    assert!(per_node.values().all(|n| *n == 1), "{per_node:?}");
+    for n in per_node.keys() {
+        m.current(n).unwrap().unwrap();
+    }
+    let (next, _) = m.counter().unwrap();
+    assert!(m.highest().unwrap() < next, "the counter is past every id");
+}
+
+/// The leader among `stores`, other than `exclude`.
+async fn leader(stores: &[Store], exclude: Option<NodeId>) -> Store {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        for s in stores {
+            if Some(s.id()) != exclude
+                && s.raft().is_leader()
+                && s.raft().current_leader().await == Some(s.id())
+            {
+                return s.clone();
+            }
+        }
+        assert!(Instant::now() < deadline, "no leader");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Concurrent creators on three replicas while the leader is cut off and another is elected (half
+/// of them start before the cut, half while it lasts, so that some write to the old leader and get
+/// no answer): writes whose answer was lost are read back, and the rules hold over the result: no
+/// id given twice, one record per node, the counter past every id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn the_rules_hold_through_a_leader_change() {
+    let net = TestNet::default();
+    let dirs: Vec<TempDir> = (0..3).map(|_| TempDir::new().unwrap()).collect();
+    let mut stores = Vec::new();
+    for (i, d) in dirs.iter().enumerate() {
+        stores.push(open(&net, d.path(), i as NodeId + 1, Duration::from_secs(1)).await);
+    }
+    stores[0]
+        .initialize((1..=3).map(|id| (id, Node::default())).collect())
+        .await
+        .unwrap();
+    let first = leader(&stores, None).await;
+    init_first(&first, new("c1"), at(0)).await.unwrap();
+
+    let spawn = |i: i64| {
+        let stores = stores.clone();
+        let node = if i % 3 == 0 {
+            "shared".to_owned()
+        } else {
+            format!("n{i}")
+        };
+        tokio::spawn(async move {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            loop {
+                let s = leader(&stores, None).await;
+                match create(&s, &new(&node), at(i)).await {
+                    Ok(id) => return (node, id, true),
+                    Err(MemberError::AlreadyMember { id, .. }) => return (node, id, false),
+                    // No answer, or no longer the leader: the outcome is read back next time.
+                    Err(MemberError::Store(_) | MemberError::Contended) => {
+                        assert!(Instant::now() < deadline, "{node}: never written");
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    Err(e) => panic!("{node}: {e}"),
+                }
+            }
+        })
+    };
+    let mut tasks: Vec<_> = (0..9).map(spawn).collect();
+    // Cut the leader off while they run; more creators come while it is cut off; then it is back.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    net.isolate(first.id());
+    tasks.extend((9..18).map(spawn));
+    let second = leader(&stores, Some(first.id())).await;
+    assert_ne!(second.id(), first.id());
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    net.heal();
+
+    let mut shared = BTreeSet::new();
+    let mut won = Vec::new();
+    for t in tasks {
+        let (node, id, created) = t.await.unwrap();
+        if node == "shared" {
+            shared.insert(id);
+        }
+        if created {
+            won.push(id);
+        }
+    }
+    let m = read(&leader(&stores, None).await).await.unwrap();
+    // 12 nodes of their own, the shared one and the first member.
+    check(&m, 14);
+    assert_eq!(
+        shared.len(),
+        1,
+        "one record for the shared node: {shared:?}"
+    );
+    let distinct: BTreeSet<_> = won.iter().collect();
+    assert_eq!(distinct.len(), won.len(), "an id given twice: {won:?}");
+    for s in &stores {
+        s.shutdown().await.unwrap();
+    }
+}
+
+/// One replica, leading, empty: a store a restore writes into.
+async fn empty(dir: &Path) -> Store {
+    let net = TestNet::default();
+    let s = open(&net, dir, 1, torngat_store::READ_TIMEOUT).await;
+    s.initialize(BTreeMap::from([(1, Node::default())]))
+        .await
+        .unwrap();
+    s.raft()
+        .wait(Some(Duration::from_secs(10)))
+        .current_leader(1, "leader")
+        .await
+        .unwrap();
+    s
+}
+
+/// What the store holds under the records' prefix, key by key (revisions left out: a restore
+/// writes the backup's values anew).
+async fn raft_values(s: &Store) -> BTreeMap<String, Vec<u8>> {
+    s.read_prefixes(&[raft_prefix().unwrap()])
+        .await
+        .unwrap()
+        .0
+        .into_iter()
+        .map(|(k, v)| (k.as_str().to_owned(), v.value))
+        .collect()
+}
+
+/// Writes `values` as a restore writes a backup's keys.
+async fn write_backup(s: &Store, values: &BTreeMap<String, Vec<u8>>) {
+    for (k, v) in values {
+        s.put(
+            Key::try_from(k.clone()).unwrap(),
+            v.clone(),
+            Precondition::Absent,
+        )
+        .await
+        .unwrap();
+    }
+}
+
+/// A restore of a backup of this release: member 1 is the restored node with its new key, state
+/// voter, its address kept; every other record (a removed one byte for byte, a non-voting member)
+/// and the counter are as the backup has them, so no id is given again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restore_gives_member_1_the_new_key_and_ends_the_other_members() {
+    let dir = TempDir::new().unwrap();
+    let old = one(dir.path()).await;
+    let gone = create(&old, &new("n2"), at(1)).await.unwrap();
+    for (from, to) in [
+        (MemberState::Adding, MemberState::Removing),
+        (MemberState::Removing, MemberState::Removed),
+    ] {
+        set_state(&old, gone, &[from], to, at(2)).await.unwrap();
+    }
+    let standby = create(&old, &new("n3"), at(3)).await.unwrap();
+    let leaving = create(&old, &new("n5"), at(4)).await.unwrap();
+    set_state(
+        &old,
+        leaving,
+        &[MemberState::Adding],
+        MemberState::Removing,
+        at(5),
+    )
+    .await
+    .unwrap();
+    let backup = raft_values(&old).await;
+    old.shutdown().await.unwrap();
+
+    let dir = TempDir::new().unwrap();
+    let s = empty(dir.path()).await;
+    write_backup(&s, &backup).await;
+    let key = "ef".repeat(32);
+    let address = restore_first(&s, &name("c1"), &key, None, at(10))
+        .await
+        .unwrap();
+    let after = raft_values(&s).await;
+    let m = read(&s).await.unwrap();
+    let (id, _, first) = m.current(&name("c1")).unwrap().unwrap();
+    assert_eq!(id, FIRST_ID);
+    assert_eq!(
+        (first.kind, first.state, &first.spki_sha256, first.since),
+        (MemberKind::Controller, MemberState::Voter, &key, at(10))
+    );
+    assert_eq!(first.address, new("c1").address, "its address is kept");
+    assert_eq!(address, first.address);
+    // The tombstone, a member already removing and the counter are as in the backup.
+    for k in [
+        record_key(gone).unwrap(),
+        record_key(leaving).unwrap(),
+        next_id_key().unwrap(),
+    ] {
+        assert_eq!(after[k.as_str()], backup[k.as_str()], "{k}");
+    }
+    // The old cluster's non-voting member is on its way out.
+    let (sid, _, r) = m.current(&name("n3")).unwrap().unwrap();
+    assert_eq!((sid, r.state), (standby, MemberState::Removing));
+    assert_eq!(after.len(), backup.len());
+    // The next member takes the id after the backup's, never one given before.
+    assert_eq!(create(&s, &new("n4"), at(11)).await.unwrap(), leaving + 1);
+    s.shutdown().await.unwrap();
+}
+
+/// `restore --peer-address`: the restored member 1 takes the address given (a machine with
+/// another address), and so does a member 1 made for a backup without records.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restore_takes_the_peer_address_given() {
+    let given: SocketAddr = "192.0.2.20:7446".parse().unwrap();
+    let dir = TempDir::new().unwrap();
+    let old = one(dir.path()).await;
+    let backup = raft_values(&old).await;
+    old.shutdown().await.unwrap();
+    let dir = TempDir::new().unwrap();
+    let s = empty(dir.path()).await;
+    write_backup(&s, &backup).await;
+    let got = restore_first(&s, &name("c1"), &"ef".repeat(32), Some(given), at(10))
+        .await
+        .unwrap();
+    assert_eq!(got, Some(given));
+    let m = read(&s).await.unwrap();
+    assert_eq!(
+        m.current(&name("c1")).unwrap().unwrap().2.address,
+        Some(given)
+    );
+    s.shutdown().await.unwrap();
+
+    let dir = TempDir::new().unwrap();
+    let s = empty(dir.path()).await;
+    restore_first(&s, &name("c1"), &"ef".repeat(32), Some(given), at(1))
+        .await
+        .unwrap();
+    let m = read(&s).await.unwrap();
+    assert_eq!(
+        m.current(&name("c1")).unwrap().unwrap().2.address,
+        Some(given)
+    );
+    s.shutdown().await.unwrap();
+}
+
+/// A member's address is set while it is `adding`, and once on a controller that has none; in
+/// any other state, or a second time on that controller, it is refused and the record is as it
+/// was; an address other members cannot reach is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_address_changes_only_while_adding_or_once_on_a_controller_without_one() {
+    let a: SocketAddr = "192.0.2.5:7445".parse().unwrap();
+    let b: SocketAddr = "192.0.2.6:7445".parse().unwrap();
+    let dir = TempDir::new().unwrap();
+    let s = empty(dir.path()).await;
+    let mut first = new("c1");
+    first.address = None;
+    init_first(&s, first, at(0)).await.unwrap();
+    // Member 1 without an address: set once, then fixed.
+    assert_eq!(set_address(&s, FIRST_ID, a).await.unwrap().address, Some(a));
+    assert!(matches!(
+        set_address(&s, FIRST_ID, b).await,
+        Err(MemberError::AddressFixed {
+            state: MemberState::Voter,
+            ..
+        })
+    ));
+    // A member adding: corrected, again and again; once removing, fixed.
+    let id = create(&s, &new("n2"), at(1)).await.unwrap();
+    assert_eq!(set_address(&s, id, a).await.unwrap().address, Some(a));
+    assert_eq!(set_address(&s, id, b).await.unwrap().address, Some(b));
+    assert!(matches!(
+        set_address(&s, id, "127.0.0.1:7445".parse().unwrap()).await,
+        Err(MemberError::BadAddress)
+    ));
+    set_state(&s, id, &[MemberState::Adding], MemberState::Removing, at(2))
+        .await
+        .unwrap();
+    let before = s.get(&record_key(id).unwrap()).await.unwrap();
+    assert!(matches!(
+        set_address(&s, id, a).await,
+        Err(MemberError::AddressFixed {
+            state: MemberState::Removing,
+            ..
+        })
+    ));
+    assert_eq!(s.get(&record_key(id).unwrap()).await.unwrap(), before);
+    // A controller without an address that is not a voter (here being removed) gets none: the
+    // once-fill is member 1's, a voter.
+    let mut controller = new("c2");
+    controller.kind = MemberKind::Controller;
+    controller.address = None;
+    let c2 = create(&s, &controller, at(3)).await.unwrap();
+    set_state(&s, c2, &[MemberState::Adding], MemberState::Removing, at(4))
+        .await
+        .unwrap();
+    assert!(matches!(
+        set_address(&s, c2, a).await,
+        Err(MemberError::AddressFixed {
+            state: MemberState::Removing,
+            ..
+        })
+    ));
+    s.shutdown().await.unwrap();
+}
+
+/// A backup made before member records existed: the restore makes the counter and member 1, as
+/// `init` does (without a peer address).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restore_of_a_backup_without_records_makes_member_1() {
+    let dir = TempDir::new().unwrap();
+    let s = empty(dir.path()).await;
+    restore_first(&s, &name("c1"), &"ef".repeat(32), None, at(1))
+        .await
+        .unwrap();
+    let m = read(&s).await.unwrap();
+    assert_eq!(m.counter().unwrap().0, 2);
+    let (id, _, first) = m.current(&name("c1")).unwrap().unwrap();
+    assert_eq!((id, first.address.is_none()), (FIRST_ID, true));
+    assert_eq!(first.spki_sha256, "ef".repeat(32));
+    s.shutdown().await.unwrap();
+}
+
+/// Members a restore of one controller cannot take are refused, with nothing written: member 1
+/// of another node, member 1 removed, removing or adding (only a voter), another controller, two
+/// current records of one node, records without a counter, a record that cannot be read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restore_refuses_members_it_cannot_take() {
+    // Each case with the error it must get, from the restore and from the check made before
+    // anything is written alike: no case passes on another one's error.
+    let refused =
+        async |backup: BTreeMap<String, Vec<u8>>, why: &str, expected: fn(&MemberError) -> bool| {
+            let dir = TempDir::new().unwrap();
+            let s = empty(dir.path()).await;
+            write_backup(&s, &backup).await;
+            let r = restore_first(&s, &name("c1"), &"ef".repeat(32), None, at(9)).await;
+            assert!(r.as_ref().is_err_and(expected), "{why}: {r:?}");
+            let checked = Members::from_rows(backup.iter().map(|(k, v)| {
+                (
+                    Key::try_from(k.clone()).unwrap(),
+                    Versioned {
+                        revision: 0,
+                        value: v.clone(),
+                    },
+                )
+            }))
+            .restorable(&name("c1"))
+            .map(|_| ());
+            assert!(
+                checked.as_ref().is_err_and(expected),
+                "{why}: refused before anything is written too: {checked:?}"
+            );
+            assert_eq!(raft_values(&s).await, backup, "{why}: nothing written");
+            s.shutdown().await.unwrap();
+        };
+    let record = |node: &str, kind, state| {
+        encode(&Record {
+            node: name(node),
+            kind,
+            state,
+            address: None,
+            spki_sha256: "ab".repeat(32),
+            since: at(0),
+        })
+        .unwrap()
+    };
+    let backup = |records: &[(NodeId, Vec<u8>)], counter: Option<NodeId>| {
+        let mut b: BTreeMap<String, Vec<u8>> = records
+            .iter()
+            .map(|(id, v)| (record_key(*id).unwrap().as_str().to_owned(), v.clone()))
+            .collect();
+        if let Some(n) = counter {
+            b.insert(
+                next_id_key().unwrap().as_str().to_owned(),
+                encode_next_id(n).unwrap(),
+            );
+        }
+        b
+    };
+    use MemberKind::*;
+    use MemberState::*;
+    refused(
+        backup(&[(1, record("other", Controller, Voter))], Some(2)),
+        "member 1 of another node",
+        |e| matches!(e, MemberError::Restore(m) if m.contains("not the restored node")),
+    )
+    .await;
+    // Member 1 removed: no controller is left that is not removed.
+    refused(
+        backup(&[(1, record("c1", Controller, Removed))], Some(2)),
+        "member 1 removed",
+        |e| matches!(e, MemberError::Restore(m) if m.contains("members [], not member 1 alone")),
+    )
+    .await;
+    refused(
+        backup(
+            &[
+                (1, record("c1", Controller, Voter)),
+                (2, record("c2", Controller, Voter)),
+            ],
+            Some(3),
+        ),
+        "two controllers",
+        |e| matches!(e, MemberError::Restore(m) if m.contains("members [1, 2]")),
+    )
+    .await;
+    refused(
+        backup(&[(1, record("c1", Controller, Voter))], None),
+        "records without a counter",
+        |e| matches!(e, MemberError::Restore(m) if m.contains("no Raft id counter")),
+    )
+    .await;
+    let mut unreadable = backup(&[(1, record("c1", Controller, Voter))], Some(3));
+    unreadable.insert(record_key(2).unwrap().as_str().to_owned(), b"{}".to_vec());
+    refused(
+        unreadable,
+        "a record that cannot be read",
+        |e| matches!(e, MemberError::Format { key, .. } if key == "platform/raft/members/2"),
+    )
+    .await;
+    for state in [Removing, Adding] {
+        refused(
+            backup(&[(1, record("c1", Controller, state))], Some(2)),
+            "member 1 not a voter",
+            |e| matches!(e, MemberError::Restore(m) if m.contains("not a voter")),
+        )
+        .await;
+    }
+    refused(
+        backup(
+            &[
+                (1, record("c1", Controller, Voter)),
+                (2, record("n2", NonVoting, Adding)),
+                (3, record("n2", NonVoting, Learner)),
+            ],
+            Some(4),
+        ),
+        "two current records of one node",
+        |e| matches!(e, MemberError::Duplicate(n) if n.as_str() == "n2"),
+    )
+    .await;
+}

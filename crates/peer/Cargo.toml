@@ -29,6 +29,7 @@ tonic = { version = "0.14", default-features = false, features = ["transport", "
 tower = { version = "0.5", features = ["util"] }
 tracing = "0.1"
 torngat-api = { path = "../../api" }
+torngat-members = { path = "../members" }
 torngat-pki = { path = "../pki" }
 torngat-proto = { path = "../proto" }
 torngat-store = { path = "../store" }

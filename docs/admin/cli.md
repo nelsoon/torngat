@@ -65,6 +65,7 @@ torngat node get n2
 torngat node delete n2
 torngat node renewal-token n2 --out n2.renewal-token [--ttl-seconds 3600]
 torngat node set-roles n2 compute        # or controller,compute; none removes all roles
+torngat node set-roles n2 compute,standby-controller [--peer-address 10.0.0.2[:7445]]
 torngat node set-host-version n2 2026.2.0   # none clears it
 ```
 
@@ -72,6 +73,9 @@ torngat node set-host-version n2 2026.2.0   # none clears it
 has none and gets no instance until it has `compute` (see [Roles](nodes.md#roles)). Unknown role names are refused, and so is removing `compute` while an instance is assigned to the node (see
 [Roles](nodes.md#roles)).
 `node set-roles` keeps a node's target host version; `node set-host-version <node> none` clears it.
+`standby-controller` makes the node a member of the controllers' store; `--peer-address` is where the other members
+reach it (see [Standby controllers](nodes.md#standby-controllers)); without it, `set-roles` prints the address it took.
+`node get` shows the membership in `status.member`.
 `node set-host-version` records the host image version a node is meant to run, beside the version it reports (`TARGET`, `-`
 for none; see [Target host version](nodes.md#target-host-version)). It is what `torngatd host-update stage` on the node
 writes, and only that exact version ([Updating a node's operating system](changes.md#updating-a-nodes-operating-system)).

@@ -7,8 +7,8 @@
 //! removal (the leader that wrote it refuses at once). A roster that cannot tell answers
 //! `None`, which refuses everything.
 //!
-//! The member records and the reconciler that writes them come later; until then a
-//! [`StaticRoster`] holds what its owner gives it (and the tests use it).
+//! A running member reads the member records (`torngat_members`) as this replica applied them
+//! ([`crate::StoredRoster`]); a [`StaticRoster`] holds what its owner gives it (the tests).
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, PoisonError, RwLock};
@@ -48,7 +48,8 @@ pub trait Roster: Send + Sync + std::fmt::Debug + 'static {
 
 /// Lookups in a set of records.
 pub(crate) trait Records {
-    /// The record of `node` that is not removed, else a removed one, else none.
+    /// The record of `node` that is not removed, else a removed one, else none; none also when
+    /// two of its records are not removed (fail closed).
     fn by_name(&self, node: &Name) -> Option<&Member>;
     /// The record of `id` (removed or not).
     fn by_id(&self, id: NodeId) -> Option<&Member>;
@@ -58,10 +59,14 @@ pub(crate) trait Records {
 
 impl Records for [Member] {
     fn by_name(&self, node: &Name) -> Option<&Member> {
-        // `false` (not removed) first.
-        self.iter()
-            .filter(|m| &m.node == node)
-            .min_by_key(|m| m.removed)
+        let mut current = self.iter().filter(|m| &m.node == node && !m.removed);
+        match (current.next(), current.next()) {
+            (Some(m), None) => Some(m),
+            // Two records that are not removed for one node: which one holds cannot be told,
+            // so neither does (the node is refused as one without a record).
+            (Some(_), Some(_)) => None,
+            (None, _) => self.iter().find(|m| &m.node == node),
+        }
     }
 
     fn by_id(&self, id: NodeId) -> Option<&Member> {

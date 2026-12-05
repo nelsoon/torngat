@@ -19,11 +19,90 @@ pub enum Role {
     Compute,
     Storage,
     Gateway,
+    /// A copy of the store that never votes nor leads: the node becomes a non-voting member of
+    /// the store's Raft group ([`MemberKind::NonVoting`]). Its name is this one string, here only.
+    #[serde(rename = "standby-controller")]
+    StandbyController,
+}
+
+impl Role {
+    /// Every role, in order.
+    pub const ALL: [Role; 5] = [
+        Role::Controller,
+        Role::Compute,
+        Role::Storage,
+        Role::Gateway,
+        Role::StandbyController,
+    ];
+
+    /// The kind of store member this role makes of a node, if it makes one through the API.
+    /// `controller` does not yet: the first controller is made by `torngatd init`.
+    pub fn member_kind(self) -> Option<MemberKind> {
+        match self {
+            Role::StandbyController => Some(MemberKind::NonVoting),
+            Role::Controller | Role::Compute | Role::Storage | Role::Gateway => None,
+        }
+    }
+}
+
+/// The port of a member's peer listener when the address given for it has none.
+pub const PEER_PORT: u16 = 7445;
+
+/// What a member of the store's Raft group may do. Recorded in its member record, never in a
+/// certificate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemberKind {
+    /// May vote and lead.
+    Controller,
+    /// A copy of the store: never votes nor leads.
+    NonVoting,
+}
+
+/// Where a member of the store's Raft group is in its life. `removed` is for good: the record is
+/// kept (its Raft id is never used again) and never changes again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemberState {
+    /// Recorded, not yet in the Raft group.
+    Adding,
+    /// In the Raft group without a vote.
+    Learner,
+    /// A learner ready to vote.
+    Ready,
+    /// In the Raft group with a vote.
+    Voter,
+    /// Being taken out of the Raft group.
+    Removing,
+    /// Out of the Raft group for good.
+    Removed,
+}
+
+/// A node's member record, as node status shows it. Server-set (read from the record): never
+/// taken from the agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemberStatus {
+    /// Its Raft id, never used for another member.
+    pub id: u64,
+    pub kind: MemberKind,
+    pub state: MemberState,
+    /// Its peer listener (`ip:port`), when one is recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<std::net::SocketAddr>,
+    /// When it entered its state.
+    #[serde(with = "time::serde::rfc3339")]
+    pub since: time::OffsetDateTime,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct NodeSpec {
     pub roles: BTreeSet<Role>,
+    /// The address (`ip:port`) of the node's peer listener when it becomes a member of the store's
+    /// Raft group (a role such as `standby-controller`), set by an administrator. `None`: the
+    /// address the node's control connection comes from ([`NodeStatus::control_address`]), at
+    /// port [`PEER_PORT`]. Read when the member record is made; never from what a node reports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_address: Option<std::net::SocketAddr>,
     /// Name of the `NodeProfile` (image flavour, kernel cmdline, reserved CPUs). `None` = default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<crate::Name>,
@@ -41,10 +120,50 @@ impl NodeSpec {
     /// Validates what an administrator sets: the target host version is version text, bounded.
     /// The release grammar itself is the version type's, outside this crate.
     pub fn validate(&self) -> Result<(), InventoryError> {
-        match &self.host_version {
-            Some(v) if !version_text(v) => Err(InventoryError::BadHostVersion),
-            _ => Ok(()),
+        if let Some(v) = &self.host_version
+            && !version_text(v)
+        {
+            return Err(InventoryError::BadHostVersion);
         }
+        if let Some(a) = self.peer_address
+            && !peer_address(a)
+        {
+            return Err(InventoryError::BadPeerAddress);
+        }
+        Ok(())
+    }
+}
+
+/// Whether `a` can be a member's peer listener as other members reach it: a unicast address that
+/// is not loopback, unspecified, the IPv4 broadcast address nor link-local (169.254.0.0/16,
+/// fe80::/10: valid on one link only, and without its zone), and a port.
+pub fn peer_address(a: std::net::SocketAddr) -> bool {
+    use std::net::IpAddr;
+    let ip = a.ip().to_canonical();
+    let special = match ip {
+        IpAddr::V4(v4) => v4.is_broadcast() || v4.is_link_local(),
+        IpAddr::V6(v6) => v6.is_unicast_link_local(),
+    };
+    a.port() != 0 && !ip.is_unspecified() && !ip.is_loopback() && !ip.is_multicast() && !special
+}
+
+/// A member's peer address as an operator writes it: `ip:port`, or `ip` at [`PEER_PORT`]; one
+/// that passes [`peer_address`], or why not.
+pub fn parse_peer_address(s: &str) -> Result<std::net::SocketAddr, String> {
+    let a = s
+        .parse()
+        .or_else(|_| {
+            s.parse::<std::net::IpAddr>()
+                .map(|ip| std::net::SocketAddr::new(ip, PEER_PORT))
+        })
+        .map_err(|_| format!("{s:?} is not an address (ip or ip:port)"))?;
+    if peer_address(a) {
+        Ok(a)
+    } else {
+        Err(format!(
+            "{s:?} is not an address other members can reach (not loopback, unspecified or \
+             multicast, port not 0)"
+        ))
     }
 }
 
@@ -87,6 +206,19 @@ pub struct NodeStatus {
     /// host image.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<HostStatus>,
+    /// The address the node's last registration came from, as the controller saw its control
+    /// connection. Server-set: never taken from the agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_address: Option<std::net::IpAddr>,
+    /// The node's member record in the store's Raft group, if it has one that is not removed.
+    /// Server-set: shown from the record, never taken from the agent nor stored with the node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member: Option<MemberStatus>,
+    /// Why the node's membership cannot be told (a member record that cannot be read, which could
+    /// be this node's): [`NodeStatus::member`] is then absent whether or not the node is a member.
+    /// Server-set: never taken from the agent nor stored with the node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_error: Option<String>,
 }
 
 /// What a node runs, as it reports it. Each part is absent when the node could not read it. Every
@@ -307,6 +439,10 @@ pub enum InventoryError {
     BadHostReason,
     #[error("host status contradicts itself: {0}")]
     HostInconsistent(&'static str),
+    #[error(
+        "peer address must be an ip:port that other members can reach (not loopback, unspecified or multicast, port not 0)"
+    )]
+    BadPeerAddress,
 }
 
 /// True if `s` is short and free of control characters (safe to store, index and log).
@@ -846,6 +982,103 @@ mod tests {
         let back: NodeSpec = serde_json::from_value(serde_json::json!({"roles": []}))
             .unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(back.host_version, None);
+    }
+
+    /// The non-voting controller role's name is one string, and the member kinds and states are
+    /// the names stored in member records and shown in node status (an at-rest and API form:
+    /// only ever added to).
+    #[test]
+    fn roles_and_member_names_on_the_wire() {
+        let text = |v: serde_json::Value| v.as_str().map(str::to_owned).unwrap_or_default();
+        let names: Vec<String> = Role::ALL
+            .iter()
+            .map(|r| text(serde_json::to_value(r).unwrap_or_else(|e| unreachable!("{e}"))))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "controller",
+                "compute",
+                "storage",
+                "gateway",
+                "standby-controller"
+            ]
+        );
+        for r in Role::ALL {
+            let back: Role = serde_json::from_value(serde_json::to_value(r).unwrap_or_default())
+                .unwrap_or_else(|e| unreachable!("{e}"));
+            assert_eq!(back, r);
+        }
+        assert_eq!(
+            Role::StandbyController.member_kind(),
+            Some(MemberKind::NonVoting)
+        );
+        assert!(
+            Role::ALL
+                .iter()
+                .filter(|r| **r != Role::StandbyController)
+                .all(|r| r.member_kind().is_none())
+        );
+        let kinds = [MemberKind::Controller, MemberKind::NonVoting]
+            .map(|k| text(serde_json::to_value(k).unwrap_or_default()));
+        assert_eq!(kinds, ["controller", "non_voting"]);
+        use MemberState::*;
+        let states = [Adding, Learner, Ready, Voter, Removing, Removed]
+            .map(|s| text(serde_json::to_value(s).unwrap_or_default()));
+        assert_eq!(
+            states,
+            ["adding", "learner", "ready", "voter", "removing", "removed"]
+        );
+    }
+
+    /// A peer address is one other members can reach: unicast, not loopback nor unspecified, a
+    /// port. Absent, it is not serialized: a spec without one reads and writes as before.
+    #[test]
+    fn a_peer_address_is_reachable_unicast_with_a_port() {
+        let spec = |a: &str| NodeSpec {
+            peer_address: Some(a.parse().unwrap_or_else(|e| unreachable!("{a}: {e}"))),
+            ..Default::default()
+        };
+        for good in [
+            "10.0.0.2:7445",
+            "[2001:db8::2]:7445",
+            "192.0.2.1:1",
+            // Just outside the link-local ranges and the broadcast address.
+            "169.253.255.255:7445",
+            "169.255.0.0:7445",
+            "255.255.255.254:7445",
+            "[fe7f:ffff::1]:7445",
+            "[fec0::1]:7445",
+        ] {
+            assert_eq!(spec(good).validate(), Ok(()), "{good}");
+        }
+        for bad in [
+            "127.0.0.1:7445",
+            "[::1]:7445",
+            "[::ffff:127.0.0.1]:7445",
+            "0.0.0.0:7445",
+            "[::]:7445",
+            "224.0.0.1:7445",
+            "10.0.0.2:0",
+            "255.255.255.255:7445",
+            "[::ffff:255.255.255.255]:7445",
+            "169.254.0.0:7445",
+            "169.254.255.255:7445",
+            "[::ffff:169.254.1.1]:7445",
+            "[fe80::1]:7445",
+            "[febf:ffff::1]:7445",
+        ] {
+            assert_eq!(
+                spec(bad).validate(),
+                Err(InventoryError::BadPeerAddress),
+                "{bad}"
+            );
+        }
+        let v = serde_json::to_value(NodeSpec::default()).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(v.get("peer_address").is_none());
+        let v = serde_json::to_value(NodeStatus::default()).unwrap_or_else(|e| unreachable!("{e}"));
+        assert!(v.get("control_address").is_none() && v.get("member").is_none());
+        assert!(v.get("member_error").is_none());
     }
 
     #[test]

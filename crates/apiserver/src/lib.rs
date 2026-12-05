@@ -28,6 +28,7 @@ mod error;
 mod handlers;
 mod images;
 mod join_tokens;
+mod members;
 mod networks;
 mod renewal_tokens;
 mod settings;

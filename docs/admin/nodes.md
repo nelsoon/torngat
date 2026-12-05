@@ -9,6 +9,16 @@
 instances at once. `--roles controller` (or any comma-separated list of the [roles below](#roles)) chooses
 otherwise.
 
+`torngatd init --peer-address <ip>[:<port>]` (port 7445 by default) records where the cluster's other controllers
+will reach this one. Without it, no [standby controller](#standby-controllers) or other controller can be added until
+you set it once, later (`init` says so when it ends):
+
+```sh
+torngat node set-roles n1 controller,compute --peer-address 10.0.0.1   # the first node's roles, kept
+```
+
+Once set, it cannot change.
+
 ## Names
 
 Every node needs its own name: lowercase letters, digits and `-`, starting with a letter. A name can be used again once
@@ -68,6 +78,7 @@ A node does what its roles say; its roles are set by an administrator alone, nev
 | Role | Effect |
 |---|---|
 | `compute` | instances are placed on the node |
+| `standby-controller` | the node becomes a member of the controllers' store that never votes nor leads ([Standby controllers](#standby-controllers)) |
 | `controller`, `storage`, `gateway` | names with no effect today: which machine runs the controller is decided at `torngatd init` and in its local configuration, not by this role |
 
 **A node that joins has no role.** It shows in `torngat node list` once it has connected, and no instance is placed on it
@@ -96,6 +107,78 @@ removing the other roles are not refused. The scheduler reads the roles once per
 a pass is not bounded in time. So after you remove `compute`, the pass that was running can still place **any number**
 of instances (with their volumes) on the node; the check does not see them. Nothing is lost: look at the node's
 instances again after the command.
+
+## Standby controllers
+
+The controllers keep the cluster's state in a store that their members copy. `torngatd init` makes the first node
+its first member: a controller, member 1, at the address given with `--peer-address`. `torngat node get <first
+node>` shows it in `status.member`; without an `address` there, no other member can be added until you set it, once
+(see above). The role `standby-controller` makes another node a member that never votes nor leads:
+
+```sh
+torngat node set-roles n2 compute,standby-controller                       # address: see below
+torngat node set-roles n2 compute,standby-controller --peer-address 10.0.0.2  # port 7445 by default
+torngat node get n2                                                         # status.member
+torngat node set-roles n2 compute                                           # takes it away
+```
+
+In this version the role records the membership and nothing more: the node does not hold a copy of the store yet,
+and nothing listens on its peer port.
+
+Each member has a number of its own, never given to another member, also after it leaves. `node get` shows the
+node's membership in `status.member`:
+
+| Field | Meaning |
+|---|---|
+| `id` | its number |
+| `kind` | `controller`, or `non_voting` for a standby controller |
+| `state` | `adding` when the role was given; `removing` once it is taken away. Later versions move it on (`learner`, `ready`, `voter`, `removed`) |
+| `address` | where the other members reach it (`ip:port`) |
+| `since` | when it entered its state |
+
+The address is the one given with `--peer-address` (`spec.peer_address` in the API), or else the address the node's
+connection to the controller comes from, as the controller sees that connection (`status.control_address`), at port
+7445: never what the node reports about itself. **Behind address translation or a proxy between the node and the
+controller, that is the translator's or the proxy's address, not the node's: give the address explicitly.** Give it too
+when the members use a network of their own. Without `--peer-address`, `set-roles` prints the address that was
+recorded.
+
+While the membership is `adding`, its address can be corrected with the same command:
+
+```sh
+torngat node set-roles n2 compute,standby-controller --peer-address 10.0.1.2
+```
+
+Once it has moved on (any other state), its address cannot change: the call is refused and says so. A different
+`--peer-address` is refused on a member being removed, and also in the same call that takes its role away. If a
+correction reaches the membership only after it has moved on, the call is refused, says which address the member keeps,
+and the node's `spec.peer_address` is set back to that address.
+
+Giving the role is refused, and nothing changes, for a node that:
+
+- is not `active`, or not enrolled;
+- holds its key in a file while the cluster requires TPMs ([TPM policy](#add-a-node));
+- has no address to use: none given, and its connection's address is unknown or one that other machines cannot reach
+  (loopback, link-local, broadcast, the unspecified address);
+- also has the role `controller`, or is member 1;
+- is still being removed (`state` `removing`): give the role again once it is removed;
+- is in a cluster made by a version without memberships (no member can be added there);
+- is in a cluster whose first member has no peer address (`torngatd init` without `--peer-address`): set it first
+  (see above).
+
+A node that is a member (whatever its state but `removed`) cannot be [removed](#remove-a-node): take its role away
+first. A member that is taken away stays `removing` until a later version removes it.
+
+When two changes of a node's roles cross, or the node changes between the check and the membership being made, the
+roles can be stored without the membership they ask for. The call is then refused, and says so:
+
+- "the roles of node … were stored, but no member of the store was made: …": the reason follows (the node is no longer
+  `active`, no address can be used). Take the role away, or set the roles again once the reason is gone.
+- "node … holds the role, but its member record … is being removed": the role was taken away by another change in the
+  meantime. Wait until the membership is removed, then set the roles again.
+
+If `status.member_error` shows on the nodes, a membership record cannot be read (written by another version, or
+damaged): no node's membership can be told, and no member can be added until it is repaired.
 
 ## Target host version
 
@@ -210,7 +293,8 @@ DELETE /v1/platform/nodes/<name>
 
 - Refused for the node the controller runs on.
 - Refused while anything is on the node: storage pools, instances (also one that is `deleting`: it goes once this node has
-  stopped it), host networks, or an image it is importing. Move or
+  stopped it), host networks, an image it is importing, or a membership of the controllers' store that is not
+  `removed` ([Standby controllers](#standby-controllers)). Move or
   delete them first; the message says what is left.
 - Then it is decommissioned (nothing more is placed there) and checked again; if something was placed on it in
   between, it is put back as it was and the removal is refused. Then its identity goes (it can no longer connect to
