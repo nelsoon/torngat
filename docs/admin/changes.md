@@ -28,16 +28,22 @@ node; without them no update can be made.
 
 ## Standby controllers: the role and the store's members
 
-A node can be given the role `standby-controller` (see [Standby controllers](nodes.md#standby-controllers)). In this
-version the role records the node as a member of the controllers' store, shown in `status.member`; the node does not
-hold a copy of the store yet. `torngatd init` records its node as the first member, at the address given with
+A node can be given the role `standby-controller` (see [Standby controllers](nodes.md#standby-controllers)). The node
+becomes a member of the controllers' store, shown in `status.member`, and holds a copy of the store that follows the
+controller's; taking the role away removes the member and its copy. Members speak to each other on port 7445 (allow it
+between their peer addresses). `torngatd init` records its node as the first member, at the address given with
 `--peer-address`; without it, set it once later (`torngat node set-roles <first node> <its roles> --peer-address
 <ip>`) before adding members. A standby's address is by default the node's address as the controller sees its
 connection (give it behind address translation or a proxy), and can be corrected while the membership is `adding`.
 
 - A cluster made by an earlier version has no record of its members: the role is refused there (make the cluster
   again with this version, as for any change before the first release).
-- A node that is a member cannot be removed until its membership is `removed`, which a later version does.
+- A node that is a member cannot be removed until its membership is `removed`: take its role away first, and wait
+  until `status.member` is gone (seconds).
+- A controller set up by an earlier version is not run by this one (`node.json` has no membership section): set it
+  up again, as for any change before the first release. `torngatd init` and `torngatd restore` write that section.
+- `node.json` of every controller, and of a node that is a standby controller, holds its membership: the previous
+  version does not read it, and does not start there.
 - Node status shows, besides the membership, the address the node's connection to the controller comes from
   (`status.control_address`).
 - `torngatd restore` brings back the memberships of the backup, with the restored controller as member 1 for its new

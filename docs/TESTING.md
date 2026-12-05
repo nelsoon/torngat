@@ -23,6 +23,13 @@ request timeouts, snapshot size, wait and rate, connection caps) are shortened i
 reach them, each passing case kept well apart from its bound for loaded runners; the defaults are
 pinned by `the_bounds_are_pinned`.
 
+The membership reconciler's tests (`crates/controller/tests/membership.rs`) run the same way, with
+the stores wired as `torngatd` wires them (`torngat_peer::Wired`: the transport's dialer as the Raft
+network, the store's own member records as the member list): one store and one listener per member,
+each in a directory of its own, so that a member can be stopped and started again from it at its
+address. The reconciler's passes are run by the test (`membership::reconcile_once`) until a record
+reaches the state waited for, within a bound.
+
 The store's write-budget measurement (writes/s of a single fsyncing replica) is an example, not a
 test: `cargo run -p torngat-store --example write_budget --release` (optional `STORM_WRITES=n`).
 
