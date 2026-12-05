@@ -358,12 +358,14 @@ async fn a_token_gives_one_certificate_whether_the_certificate_expired_or_not() 
     let r = identity::redeem(&e.store, &e.ca, &token, &csr_of(&cfg), now()).await;
     assert!(matches!(r, Err(identity::ResignError::BadToken)), "{r:?}");
 
-    // Expired at `now`, in time just before.
-    let text = token_made_at(&e, "n1", now() - DAY, DAY).await;
+    // Expired at `at`, in time just before. One clock reading: every instant derives from it, so a
+    // slow machine cannot move "just before" past the expiry.
+    let at = now();
+    let text = token_made_at(&e, "n1", at - DAY, DAY).await;
     let token = RenewalToken::parse(&text).unwrap();
-    let r = identity::redeem(&e.store, &e.ca, &token, &csr_of(&cfg), now()).await;
+    let r = identity::redeem(&e.store, &e.ca, &token, &csr_of(&cfg), at).await;
     assert!(matches!(r, Err(identity::ResignError::BadToken)), "{r:?}");
-    let just_before = now() - time::Duration::seconds(1);
+    let just_before = at - time::Duration::seconds(1);
     identity::redeem(&e.store, &e.ca, &token, &csr_of(&cfg), just_before)
         .await
         .unwrap();
