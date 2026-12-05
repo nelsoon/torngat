@@ -1,0 +1,618 @@
+//! Real TLS 1.3 on loopback sockets, between stores in this process, with software keys. Each
+//! refusal has its own test; the positive ones run three stores (and a learner) over the sockets.
+
+use std::time::Duration;
+
+use futures::StreamExt;
+use openraft::alias::{LogIdOf, SnapshotMetaOf, VoteOf};
+use openraft::impls::leader_id_adv::LeaderId;
+use rustls::pki_types::CertificateDer;
+use time::OffsetDateTime;
+use tonic::{Code, Request};
+use torngat_pki::MemberServer;
+use torngat_proto::peer::v1::peer_client::PeerClient;
+use torngat_proto::peer::v1::{RaftRequest, ReadIndexRequest, SnapshotChunk};
+use torngat_store::TypeConfig;
+
+use super::*;
+use crate::auth::Refusal;
+use crate::*;
+
+/// Member 1 listening alone. Its store's voters are 1 and 2 (no quorum: never the leader, so a
+/// read index it is asked for answers "not the leader" once the call was authorized). Members 2
+/// and 3 have records; 3 is not in Raft's membership.
+pub(super) async fn solo(limits: Limits) -> Cluster {
+    solo_at(limits, PEER_PROTOCOL).await
+}
+
+pub(super) async fn solo_at(limits: Limits, protocol: u32) -> Cluster {
+    let mut c = Cluster::new();
+    c.limits = limits;
+    c.protocol = protocol;
+    for id in 1..=3 {
+        c.add(id, Kind::Controller).await;
+    }
+    c.start(1, None).await;
+    init_voters(c.store(1), &[1, 2]).await;
+    c
+}
+
+/// What member `id` uses to dial member `to`: the pki crate's peer configuration.
+pub(super) fn peer_config(c: &Cluster, id: NodeId, to: NodeId) -> Arc<rustls::ClientConfig> {
+    h2(torngat_pki::member::peer_client_config(
+        c.ca.cert_der(),
+        c.creds[&id].cert(&c.ca),
+        &c.creds[&to].node,
+        &c.creds[&to].spki(),
+    )
+    .unwrap())
+}
+
+/// A connection to member `to`'s listener with `config`, from `127.0.0.<source>`.
+pub(super) fn dial(
+    c: &Cluster,
+    config: &Arc<rustls::ClientConfig>,
+    to: NodeId,
+    source: u8,
+) -> Channel {
+    channel(
+        config.clone(),
+        &c.creds[&to].node,
+        c.record(to).address,
+        Some(ip(source)),
+    )
+}
+
+/// What an authorized read index request to member 1 (which never leads) gets.
+pub(super) fn authorized(r: Result<ReadIndexReply, tonic::Status>) {
+    let s = r.unwrap_err();
+    assert_eq!(
+        (s.code(), s.message()),
+        (Code::FailedPrecondition, "not the leader"),
+        "{s:?}"
+    );
+}
+
+pub(super) fn refused_with(r: Result<ReadIndexReply, tonic::Status>, refusal: Refusal) {
+    let s = r.unwrap_err();
+    let want = refusal.status();
+    assert_eq!(
+        (s.code(), s.message()),
+        (want.code(), want.message()),
+        "{s:?}"
+    );
+}
+
+/// Waits (up to 5 s) for `cond`.
+pub(super) async fn until(what: &str, cond: impl Fn() -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !cond() {
+        assert!(tokio::time::Instant::now() < deadline, "{what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+pub(super) fn get(c: &std::sync::atomic::AtomicU64) -> u64 {
+    c.load(Ordering::Relaxed)
+}
+
+/// What a refused client presents (a description, its chain and key or none) and why the listener
+/// refuses it.
+type Case<'a> = (
+    &'static str,
+    Option<(Vec<CertificateDer<'static>>, &'a KeyPair)>,
+    &'static str,
+);
+
+/// The TLS of the peer listener takes only a peer certificate of this cluster's CA, valid on the
+/// clock, with client authentication: no certificate, a node certificate (for the member's own
+/// key), a member's controller or API certificate, another cluster's peer certificate and an
+/// expired peer certificate are each refused in the handshake.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_listener_takes_only_a_valid_peer_certificate_of_its_cluster() {
+    let c = solo(Limits::DEFAULT).await;
+    let stats = &c.nodes[&1].stats;
+    authorized(
+        ask_read_index(
+            dial(&c, &peer_config(&c, 2, 1), 1, 2),
+            envelope(&c.uid, 2, 1),
+        )
+        .await,
+    );
+    let m2 = &c.creds[&2];
+    let now = OffsetDateTime::now_utc();
+    let own = torngat_pki::ca::node_key().unwrap();
+    let csr = |k: &KeyPair| torngat_pki::ca::node_csr(k).unwrap();
+    let node = c.ca.sign_node_csr(&csr(&m2.key), &m2.node).unwrap();
+    let controller =
+        c.ca.sign_member_csr(MemberServer::Controller, &m2.node, &csr(&own), now)
+            .unwrap();
+    let api =
+        c.ca.sign_member_csr(MemberServer::Api, &m2.node, &csr(&own), now)
+            .unwrap();
+    let other_ca = Ca::generate().unwrap();
+    let other = other_ca
+        .sign_peer(&m2.node, &m2.key.subject_public_key_info(), now)
+        .unwrap();
+    let expired =
+        c.ca.sign_peer(
+            &m2.node,
+            &m2.key.subject_public_key_info(),
+            now - time::Duration::days(31),
+        )
+        .unwrap();
+    let cases: Vec<Case<'_>> = vec![
+        ("no certificate", None, "peer sent no certificates"),
+        (
+            "a node certificate",
+            Some((chain(&c.ca, &node), &m2.key)),
+            "NotValidForName",
+        ),
+        (
+            "a controller certificate",
+            Some((chain(&c.ca, &controller), &own)),
+            "extended key usage",
+        ),
+        (
+            "an API certificate",
+            Some((chain(&c.ca, &api), &own)),
+            "extended key usage",
+        ),
+        (
+            "another cluster's",
+            Some((chain(&other_ca, &other), &m2.key)),
+            "BadSignature",
+        ),
+        (
+            "an expired one",
+            Some((chain(&c.ca, &expired), &m2.key)),
+            "certificate expired",
+        ),
+    ];
+    for (what, client, why) in cases {
+        let (failed, full) = (get(&stats.handshakes_failed), get(&stats.full_handshakes));
+        let config = h2(any_client(&c.ca, client));
+        let r = ask_read_index(dial(&c, &config, 1, 2), envelope(&c.uid, 2, 1)).await;
+        assert!(r.is_err(), "{what}");
+        until(what, || get(&stats.handshakes_failed) == failed + 1).await;
+        assert_eq!(get(&stats.full_handshakes), full, "{what}");
+        let error = stats.last_handshake_error().unwrap_or_default();
+        assert!(error.contains(why), "{what}: {error}");
+    }
+    assert_eq!(get(&stats.refused_calls), 0, "nothing reached a call");
+}
+
+/// Every call checks the certificate its connection presented, on this replica's clock: an
+/// expired one is refused on the connection it was valid on, on a session resumed with it, and on
+/// a full handshake that rustls' clock still takes; a member whose recorded key changed is refused
+/// on its open connection; a member outside Raft's membership is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_call_checks_the_certificate_its_member_and_its_key() {
+    let c = solo(Limits::DEFAULT).await;
+    let stats = &c.nodes[&1].stats;
+    let config = peer_config(&c, 2, 1);
+    let open = dial(&c, &config, 1, 2);
+    let ask = |ch: &Channel| ask_read_index(ch.clone(), envelope(&c.uid, 2, 1));
+    authorized(ask(&open).await);
+    assert_eq!(get(&stats.full_handshakes), 1);
+
+    // Past the certificate's end on this replica's clock.
+    c.skew
+        .set(torngat_pki::MEMBER_LIFETIME + time::Duration::hours(1));
+    refused_with(ask(&open).await, Refusal::Expired);
+    let resumed = dial(&c, &config, 1, 2);
+    refused_with(ask(&resumed).await, Refusal::Expired);
+    assert_eq!(get(&stats.resumed_handshakes), 1, "a resumed session");
+    let full = dial(&c, &peer_config(&c, 2, 1), 1, 2);
+    refused_with(ask(&full).await, Refusal::Expired);
+    assert_eq!(
+        get(&stats.full_handshakes),
+        2,
+        "a full handshake, which rustls took"
+    );
+    // And before its start.
+    c.skew.set(-time::Duration::hours(1));
+    refused_with(ask(&open).await, Refusal::Expired);
+    c.skew.set(time::Duration::ZERO);
+    authorized(ask(&open).await);
+
+    // The recorded key changes: the open connection is refused at its next call.
+    let spki = c.record(2).spki_sha256;
+    let new_key = Cred::new(&c.ca, "m2", OffsetDateTime::now_utc()).spki();
+    c.change(2, |m| m.spki_sha256 = new_key);
+    refused_with(ask(&open).await, Refusal::KeyChanged);
+    c.change(2, |m| m.spki_sha256 = spki.clone());
+    authorized(ask(&open).await);
+
+    // Member 3 has a record but is not in Raft's membership.
+    let m3 = dial(&c, &peer_config(&c, 3, 1), 1, 3);
+    refused_with(
+        ask_read_index(m3, envelope(&c.uid, 3, 1)).await,
+        Refusal::NotInMembership,
+    );
+
+    // A member with no record at all (a valid peer certificate of this CA).
+    let stranger = Cred::new(&c.ca, "m7", OffsetDateTime::now_utc());
+    let config7 = h2(torngat_pki::member::peer_client_config(
+        c.ca.cert_der(),
+        stranger.cert(&c.ca),
+        &c.creds[&1].node,
+        &c.creds[&1].spki(),
+    )
+    .unwrap());
+    refused_with(
+        ask_read_index(dial(&c, &config7, 1, 2), envelope(&c.uid, 7, 1)).await,
+        Refusal::NotMember,
+    );
+}
+
+/// A removed member is refused at its next call: on its open connection, on a session resumed
+/// from another member's address (its own is no longer taken before TLS), and on a full
+/// handshake.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removed_member_is_refused_on_new_and_resumed_sessions() {
+    let c = solo(Limits::DEFAULT).await;
+    let stats = &c.nodes[&1].stats;
+    let config = peer_config(&c, 2, 1);
+    let open = dial(&c, &config, 1, 2);
+    let ask = |ch: Channel| ask_read_index(ch, envelope(&c.uid, 2, 1));
+    authorized(ask(open.clone()).await);
+    c.change(2, |m| m.removed = true);
+    refused_with(ask(open).await, Refusal::Removed);
+    // Its own address is closed before TLS.
+    let refused = get(&stats.refused_source);
+    assert!(ask(dial(&c, &config, 1, 2)).await.is_err());
+    until("closed before TLS", || {
+        get(&stats.refused_source) == refused + 1
+    })
+    .await;
+    // From member 3's address: resumed, then a full handshake.
+    let resumed_before = get(&stats.resumed_handshakes);
+    refused_with(ask(dial(&c, &config, 1, 3)).await, Refusal::Removed);
+    assert_eq!(get(&stats.resumed_handshakes), resumed_before + 1);
+    let full_before = get(&stats.full_handshakes);
+    refused_with(
+        ask(dial(&c, &peer_config(&c, 2, 1), 1, 3)).await,
+        Refusal::Removed,
+    );
+    assert_eq!(get(&stats.full_handshakes), full_before + 1);
+}
+
+/// A connection from an address that is no member's is closed before TLS: the listener's key
+/// signs nothing for it. From a member's address the handshake runs (one signature).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_members_addresses_reach_the_handshake() {
+    let mut c = Cluster::new();
+    for id in 1..=2 {
+        c.add(id, Kind::Controller).await;
+    }
+    let (cert, signed) = c.creds[&1].counting_cert(&c.ca);
+    c.start_with_cert(1, None, cert).await;
+    init_voters(c.store(1), &[1, 2]).await;
+    let stats = c.stats(1);
+    let config = peer_config(&c, 2, 1);
+    assert!(
+        ask_read_index(dial(&c, &config, 1, 9), envelope(&c.uid, 2, 1))
+            .await
+            .is_err()
+    );
+    until("closed before TLS", || get(&stats.refused_source) == 1).await;
+    assert_eq!(
+        signed.load(Ordering::SeqCst),
+        0,
+        "the key signed for a stranger"
+    );
+    assert_eq!(get(&stats.handshakes_failed), 0);
+    authorized(ask_read_index(dial(&c, &config, 1, 2), envelope(&c.uid, 2, 1)).await);
+    assert_eq!(signed.load(Ordering::SeqCst), 1);
+}
+
+/// Whether the server has closed `s` within `within`.
+async fn closed(s: &mut tokio::net::TcpStream, within: Duration) -> bool {
+    use tokio::io::AsyncReadExt;
+    let mut b = [0u8; 64];
+    matches!(
+        tokio::time::timeout(within, s.read(&mut b)).await,
+        Ok(Ok(0) | Err(_))
+    )
+}
+
+async fn connect_from(source: u8, to: SocketAddr) -> tokio::net::TcpStream {
+    crate::dial::tcp_connect(to, Some(ip(source)))
+        .await
+        .unwrap()
+}
+
+/// [`MAX_HANDSHAKES`] silent connections from a member's address are held; one more is closed at
+/// once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn handshakes_in_progress_are_capped_at_n() {
+    let c = solo(Limits::DEFAULT).await;
+    let stats = c.stats(1);
+    let to = c.record(1).address;
+    let mut held = Vec::new();
+    for _ in 0..MAX_HANDSHAKES {
+        held.push(connect_from(2, to).await);
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(get(&stats.shed), 0);
+    let mut one_more = connect_from(2, to).await;
+    assert!(
+        closed(&mut one_more, Duration::from_secs(2)).await,
+        "n + 1 closed"
+    );
+    assert_eq!(get(&stats.shed), 1);
+    for s in &mut held {
+        assert!(!closed(s, Duration::from_millis(50)).await, "n held");
+    }
+    // Once they end, a member gets through again.
+    drop(held);
+    let config = peer_config(&c, 2, 1);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match ask_read_index(dial(&c, &config, 1, 2), envelope(&c.uid, 2, 1)).await {
+            Err(s) if s.message() == "not the leader" => break,
+            r => assert!(tokio::time::Instant::now() < deadline, "{r:?}"),
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// A handshake that has not ended at its timeout is closed then, and not before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_handshake_is_closed_at_its_timeout() {
+    let c = solo(Limits {
+        handshake_timeout: Duration::from_secs(1),
+        ..Limits::DEFAULT
+    })
+    .await;
+    let mut silent = connect_from(2, c.record(1).address).await;
+    assert!(
+        !closed(&mut silent, Duration::from_millis(600)).await,
+        "closed before"
+    );
+    assert!(
+        closed(&mut silent, Duration::from_secs(3)).await,
+        "not closed at its timeout"
+    );
+    assert_eq!(get(&c.stats(1).handshakes_timed_out), 1);
+}
+
+/// A raw client of member 2's, over its peer certificate.
+fn raw(c: &Cluster) -> PeerClient<Channel> {
+    PeerClient::new(dial(c, &peer_config(c, 2, 1), 1, 2)).max_encoding_message_size(usize::MAX)
+}
+
+/// A request whose encoded form is exactly `size` bytes.
+fn request_of(uid: &ClusterUid, size: usize) -> RaftRequest {
+    let mut r = RaftRequest {
+        envelope: Some(envelope(uid, 2, 1)),
+        body: Vec::new(),
+    };
+    let base = prost::Message::encoded_len(&r);
+    r.body = vec![0; size - base - 8];
+    while prost::Message::encoded_len(&r) < size {
+        r.body.push(0);
+    }
+    assert_eq!(prost::Message::encoded_len(&r), size);
+    r
+}
+
+/// The `Peer` service decodes a message of [`MAX_MESSAGE_BYTES`] (its body is then refused as
+/// malformed) and refuses one byte more before decoding it; the `Cluster` service likewise at
+/// [`MAX_CLUSTER_MESSAGE_BYTES`].
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn message_sizes_are_bounded_at_n() {
+    let c = solo(Limits::DEFAULT).await;
+    let s = raw(&c)
+        .append_entries(request_of(&c.uid, MAX_MESSAGE_BYTES))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (s.code(), s.message()),
+        (Code::InvalidArgument, "malformed body")
+    );
+    let s = raw(&c)
+        .append_entries(request_of(&c.uid, MAX_MESSAGE_BYTES + 1))
+        .await
+        .unwrap_err();
+    assert_eq!(s.code(), Code::OutOfRange, "{s:?}");
+
+    let read = |size: usize| {
+        let mut r = ReadIndexRequest {
+            envelope: Some(envelope(&c.uid, 2, 1)),
+            nonce: Vec::new(),
+        };
+        while prost::Message::encoded_len(&r) < size {
+            r.nonce.push(1);
+        }
+        assert_eq!(prost::Message::encoded_len(&r), size);
+        let ch = dial(&c, &peer_config(&c, 2, 1), 1, 2);
+        async move { ClusterClient::new(ch).read_index(r).await }
+    };
+    let s = read(MAX_CLUSTER_MESSAGE_BYTES).await.unwrap_err();
+    assert_eq!(
+        (s.code(), s.message()),
+        (Code::InvalidArgument, "a nonce of another length")
+    );
+    let s = read(MAX_CLUSTER_MESSAGE_BYTES + 1).await.unwrap_err();
+    assert_eq!(s.code(), Code::OutOfRange, "{s:?}");
+}
+
+/// A snapshot's head from member 2, as leader of term 1, up to index 5.
+fn head(from: NodeId) -> Vec<u8> {
+    let vote = VoteOf::<TypeConfig>::new_committed(1, from);
+    let meta = SnapshotMetaOf::<TypeConfig> {
+        last_log_id: Some(LogIdOf::<TypeConfig>::new(
+            LeaderId {
+                term: 1,
+                node_id: from,
+            },
+            5,
+        )),
+        last_membership: Default::default(),
+    };
+    crate::service::encode(&(&vote, &meta)).unwrap()
+}
+
+/// A snapshot transfer of chunks of `sizes` bytes, `gap` apart, then held open if `hold`.
+fn transfer(
+    uid: &ClusterUid,
+    from: NodeId,
+    sizes: &[usize],
+    gap: Duration,
+    hold: bool,
+) -> impl futures::Stream<Item = SnapshotChunk> + Send + use<> {
+    let mut first = Some((envelope(uid, from, 1), head(from)));
+    let msgs: Vec<SnapshotChunk> = sizes
+        .iter()
+        .map(|n| {
+            let (e, h) = first.take().map_or((None, vec![]), |(e, h)| (Some(e), h));
+            SnapshotChunk {
+                envelope: e,
+                head: h,
+                data: vec![0; *n],
+            }
+        })
+        .collect();
+    let s = futures::stream::iter(msgs).then(move |m| async move {
+        tokio::time::sleep(gap).await;
+        m
+    });
+    let tail = if hold {
+        futures::stream::pending().boxed()
+    } else {
+        futures::stream::empty().boxed()
+    };
+    s.chain(tail)
+}
+
+/// Snapshot transfers: a chunk of [`MAX_SNAPSHOT_CHUNK_BYTES`] is taken and one byte more is not;
+/// a snapshot at its bound is taken (then refused for its data, which is no snapshot) and one
+/// byte more is not; the wait for the next chunk is bounded; one transfer at a time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn snapshot_transfers_are_bounded_at_n() {
+    let mib = MAX_SNAPSHOT_CHUNK_BYTES;
+    let c = solo(Limits {
+        max_snapshot: 3 * mib,
+        snapshot_idle: Duration::from_millis(1000),
+        ..Limits::DEFAULT
+    })
+    .await;
+    let send = |sizes: &[usize], gap: Duration| {
+        let mut client = raw(&c);
+        let s = transfer(&c.uid, 2, sizes, gap, false);
+        async move { client.install_snapshot(Request::new(s)).await.unwrap_err() }
+    };
+    let zero = Duration::ZERO;
+    let is = |s: tonic::Status, code: Code, text: &str| {
+        assert_eq!(s.code(), code, "{s:?}");
+        assert!(s.message().contains(text), "{s:?}");
+    };
+    is(
+        send(&[mib, mib, mib], zero).await,
+        Code::InvalidArgument,
+        "not torngat snapshot data",
+    );
+    is(
+        send(&[mib + 1], zero).await,
+        Code::InvalidArgument,
+        "a snapshot chunk of more than",
+    );
+    is(
+        send(&[mib, mib, mib, 1], zero).await,
+        Code::InvalidArgument,
+        "a snapshot of more than",
+    );
+    // The wait for the next chunk: within the bound, then past it.
+    is(
+        send(&[1, 1, 1], Duration::from_millis(200)).await,
+        Code::InvalidArgument,
+        "not torngat",
+    );
+    is(
+        send(&[1, 1], Duration::from_millis(2500)).await,
+        Code::DeadlineExceeded,
+        "no snapshot data",
+    );
+    is(
+        send(&[], zero).await,
+        Code::InvalidArgument,
+        "an empty snapshot transfer",
+    );
+    // A head that names another leader than the caller.
+    let mut client = raw(&c);
+    let s = client
+        .install_snapshot(Request::new(transfer(&c.uid, 2, &[1], zero, false).map(
+            |mut m| {
+                if !m.head.is_empty() {
+                    m.head = head(3);
+                }
+                m
+            },
+        )))
+        .await
+        .unwrap_err();
+    is(s, Code::InvalidArgument, "names another sender");
+
+    // One transfer at a time: a second is refused while the first is held open, and taken once
+    // the first has ended.
+    let mut held = raw(&c);
+    let s = transfer(&c.uid, 2, &[1], zero, true);
+    let first = tokio::spawn(async move { held.install_snapshot(Request::new(s)).await });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    is(
+        send(&[1], zero).await,
+        Code::ResourceExhausted,
+        "being received already",
+    );
+    first.abort();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let s = send(&[1], zero).await;
+        if s.code() == Code::InvalidArgument {
+            is(s, Code::InvalidArgument, "not torngat snapshot data");
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{s:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// [`MAX_IN_FLIGHT_PER_MEMBER`] calls of one member are in progress at once over its
+/// connections (here eight snapshot transfers that send nothing, on one connection, whose own
+/// limit is as many streams); one more, on another connection, is refused; once they end, it is
+/// taken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn calls_in_progress_per_member_are_capped_at_n() {
+    let c = solo(Limits::DEFAULT).await;
+    let stats = c.stats(1);
+    let channel = dial(&c, &peer_config(&c, 2, 1), 1, 2);
+    let mut calls = Vec::new();
+    for _ in 0..MAX_IN_FLIGHT_PER_MEMBER {
+        let mut client = PeerClient::new(channel.clone());
+        calls.push(tokio::spawn(async move {
+            client
+                .install_snapshot(Request::new(futures::stream::pending::<SnapshotChunk>()))
+                .await
+        }));
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(get(&stats.refused_calls), 0, "n taken");
+    let other = peer_config(&c, 2, 1);
+    refused_with(
+        ask_read_index(dial(&c, &other, 1, 2), envelope(&c.uid, 2, 1)).await,
+        Refusal::Busy,
+    );
+    for call in &calls {
+        call.abort();
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+    loop {
+        match ask_read_index(dial(&c, &other, 1, 2), envelope(&c.uid, 2, 1)).await {
+            Err(s) if s.message() == "not the leader" => break,
+            r => assert!(tokio::time::Instant::now() < deadline, "{r:?}"),
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}

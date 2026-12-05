@@ -1,0 +1,77 @@
+// Protocol between the members of the store's Raft group (controllers and standbys), on their
+// peer port, over TLS 1.3 with peer certificates (`crates/peer`). Not the controller-agent
+// protocol (`control.proto`).
+//
+// Every request and every answer carries an `Envelope`. The receiver of a request checks it
+// against the caller its TLS certificate names, after the call itself was authorized and before
+// the body is decoded (`crates/peer/src/auth.rs`).
+//
+// Bodies are openraft's own request and response types in MessagePack (named fields), as the
+// store encodes its state: no hand-written mirror of openraft's types that would drift on an
+// openraft upgrade. An openraft upgrade that changes their encoding takes a new protocol number.
+
+syntax = "proto3";
+
+package torngat.peer.v1;
+
+// Who a message is from and for.
+message Envelope {
+  // The peer protocol number the sender speaks. A request's receiver accepts its own number and
+  // the previous one, and answers in the number of the request.
+  uint32 protocol = 1;
+  // The cluster uid of the sender's store (16 bytes).
+  bytes cluster_uid = 2;
+  // The sender's Raft node id.
+  uint64 from_id = 3;
+  // The receiver's Raft node id.
+  uint64 to_id = 4;
+}
+
+// An openraft request: `AppendEntriesRequest`, `VoteRequest` (for a vote and a pre-vote) or
+// `TransferLeaderRequest`.
+message RaftRequest {
+  Envelope envelope = 1;
+  bytes body = 2;
+}
+
+// The openraft answer to a `RaftRequest`, or to a whole snapshot.
+message RaftReply {
+  Envelope envelope = 1;
+  bytes body = 2;
+}
+
+// One message of a snapshot transfer. The first carries the envelope and the head (openraft's
+// vote and snapshot meta); every message carries at most one chunk of the snapshot's data.
+message SnapshotChunk {
+  Envelope envelope = 1;
+  bytes head = 2;
+  bytes data = 3;
+}
+
+// Raft between members.
+service Peer {
+  rpc AppendEntries(RaftRequest) returns (RaftReply);
+  rpc Vote(RaftRequest) returns (RaftReply);
+  rpc PreVote(RaftRequest) returns (RaftReply);
+  rpc TransferLeader(RaftRequest) returns (RaftReply);
+  rpc InstallSnapshot(stream SnapshotChunk) returns (RaftReply);
+}
+
+// A read index asked of the leader, for one read on the member that asks.
+message ReadIndexRequest {
+  Envelope envelope = 1;
+  // 16 random bytes of the asker, given back in the answer to this one request.
+  bytes nonce = 2;
+}
+
+message ReadIndexReply {
+  Envelope envelope = 1;
+  bytes nonce = 2;
+  // The store's `ReadIndex`, MessagePack.
+  bytes index = 3;
+}
+
+// What members ask of each other beside Raft.
+service Cluster {
+  rpc ReadIndex(ReadIndexRequest) returns (ReadIndexReply);
+}

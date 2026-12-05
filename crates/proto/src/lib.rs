@@ -88,6 +88,43 @@ pub mod v1 {
     }
 }
 
+/// Protocol between the members of the store's Raft group (`proto/peer.proto`), served and
+/// called by `crates/peer`.
+pub mod peer {
+    pub mod v1 {
+        tonic::include_proto!("torngat.peer.v1");
+
+        // Bodies are Raft's log entries and snapshots, which hold the store's values: never shown.
+        impl std::fmt::Debug for RaftRequest {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct("RaftRequest")
+                    .field("envelope", &self.envelope)
+                    .field("body", &self.body.len())
+                    .finish()
+            }
+        }
+
+        impl std::fmt::Debug for RaftReply {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct("RaftReply")
+                    .field("envelope", &self.envelope)
+                    .field("body", &self.body.len())
+                    .finish()
+            }
+        }
+
+        impl std::fmt::Debug for SnapshotChunk {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct("SnapshotChunk")
+                    .field("envelope", &self.envelope)
+                    .field("head", &self.head.len())
+                    .field("data", &self.data.len())
+                    .finish()
+            }
+        }
+    }
+}
+
 /// Contract with storage drivers (`proto/storage.proto`).
 pub mod storage {
     pub mod v1 {
@@ -146,6 +183,41 @@ mod tests {
         let d = format!("{r:?}");
         assert!(!d.contains(&secret) && !d.contains("torngatr1"), "{d}");
         assert!(d.contains("v1alpha1") && d.contains("csr_der: 3"), "{d}");
+    }
+
+    /// Raft's messages between members carry the store's values (log entries, snapshots): their
+    /// `Debug` shows lengths only.
+    #[test]
+    fn peer_messages_never_show_their_bodies() {
+        use super::peer::v1::{Envelope, RaftReply, RaftRequest, SnapshotChunk};
+        let envelope = Some(Envelope {
+            protocol: 1,
+            cluster_uid: vec![7; 16],
+            from_id: 2,
+            to_id: 3,
+        });
+        let request = RaftRequest {
+            envelope: envelope.clone(),
+            body: SECRET.to_vec(),
+        };
+        let reply = RaftReply {
+            envelope: envelope.clone(),
+            body: SECRET.to_vec(),
+        };
+        let chunk = SnapshotChunk {
+            envelope,
+            head: SECRET.to_vec(),
+            data: SECRET.to_vec(),
+        };
+        for d in [
+            format!("{request:?}"),
+            format!("{reply:?}"),
+            format!("{chunk:?}"),
+        ] {
+            assert!(!d.contains(&shown(&SECRET)), "{d}");
+            assert!(!d.contains("165"), "{d}");
+            assert!(d.contains("from_id: 2") && d.contains("32"), "{d}");
+        }
     }
 
     #[test]

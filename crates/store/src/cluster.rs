@@ -38,6 +38,11 @@ impl ClusterUid {
         Self(bytes)
     }
 
+    /// The 16 bytes, as the peer transport carries them in every message between members.
+    pub fn as_bytes(&self) -> &[u8; 16] {
+        &self.0
+    }
+
     /// The uid in the store directory `dir`; `None` if it has no file. A file that is not a
     /// regular file, or whose content is not valid, is `InvalidData`; any other I/O error keeps
     /// its own kind and text.
