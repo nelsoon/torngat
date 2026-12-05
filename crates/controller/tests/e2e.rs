@@ -553,7 +553,7 @@ fn agent(cfg: AgentConfig, runtime: &FakeRuntime) -> tokio::task::JoinHandle<()>
 }
 
 /// The delete of a running instance through the API and the real agent. While its node does not
-/// answer, the instance stays `deleting`, runs on, and its operation waits, naming the node;
+/// answer, the instance stays `deleting`, runs on, and its operation waits for its node;
 /// another node's `stopped` at the delete's generation is refused and finishes nothing. Once the
 /// node is back (its agent restarted), it stops the instance and reports it stopped; the instance
 /// is then removed, its operation done, and the node forgets it; it is never started again.
@@ -584,7 +584,7 @@ async fn a_deleted_instance_goes_once_its_node_stopped_it() {
     let (s, op) = call(&e.api, "DELETE", &one, None).await;
     assert_eq!(s, StatusCode::OK, "{op}");
     assert_eq!(op["done"], false);
-    assert_eq!(op["message"], "waiting for node n1 to stop the instance");
+    assert_eq!(op["message"], "waiting for the instance's node to stop it");
     let op_uri = format!("/v1/operations/{}", op["id"].as_str().unwrap());
 
     // A node that is not the instance's cannot finish it.
