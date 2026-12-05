@@ -91,6 +91,15 @@ pub struct FileDisk {
     pub log: Vec<String>,
 }
 
+/// A dropped disk releases its lock, as a dropped [`SystemDisk`] does, through [`Disk::unlock`].
+///
+/// [`SystemDisk`]: super::system::SystemDisk
+impl Drop for FileDisk {
+    fn drop(&mut self) {
+        self.unlock();
+    }
+}
+
 impl std::fmt::Debug for FileDisk {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FileDisk")
@@ -242,6 +251,12 @@ impl FileDisk {
         self.put_boot_image(name, b"");
     }
 
+    /// A copy of the lock's descriptor: what a process started by another thread holds until its
+    /// `exec`.
+    pub fn copy_of_lock(&self) -> std::fs::File {
+        self.lock.as_ref().unwrap().try_clone().unwrap()
+    }
+
     pub fn put_boot_image(&self, name: &str, bytes: &[u8]) {
         std::fs::write(self.dir.join("esp").join(name), bytes).unwrap();
     }
@@ -355,7 +370,12 @@ impl Disk for FileDisk {
     }
 
     fn unlock(&mut self) {
-        self.lock = None;
+        // Unlocked, not only closed: a process another thread starts (the tests run in parallel
+        // in one process) holds a copy of every descriptor until its `exec`, and a `flock` lasts
+        // while a copy is open.
+        if let Some(file) = self.lock.take() {
+            let _ = rustix::fs::flock(&file, rustix::fs::FlockOperation::Unlock);
+        }
     }
 
     fn preflight(&mut self, target: Slot) -> Result<(), DiskError> {
