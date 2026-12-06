@@ -2,8 +2,9 @@
 
 `torngatd init` makes the first node, the controller, and writes on it, in `/var/lib/torngat`:
 
-- `admin-token`: full access to the API. The cluster keeps what checks it, so editing this file changes nothing; a
-  [restore](backup.md#restore) makes a new one. Keep a copy somewhere safe: without it no backup can be taken;
+- `admin-token`: full access to the API. The cluster keeps what checks it, so editing this file changes nothing; to
+  replace the token, also when this file is lost, stop `torngatd` and run `torngatd new-admin-token`
+  ([New admin token](changes.md#new-admin-token));
 - `join-token`: for one node, for 24 hours.
 
 `torngatd init` gives this first node the roles `controller` and `compute`, so that a single machine runs
