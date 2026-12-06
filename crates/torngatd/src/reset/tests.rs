@@ -368,6 +368,10 @@ impl Leader {
     async fn compact(&self) -> u64 {
         let s = self.store();
         let (log, _, _) = s.progress();
+        // A snapshot covers what is applied when it is built, and the reconciler may just have
+        // appended an entry (a learner added) not applied yet: without this wait the snapshot
+        // can stop short of `log`, and no other one is built.
+        applied(s, log).await;
         s.raft().trigger().snapshot().await.unwrap();
         s.raft()
             .wait(Some(Duration::from_secs(20)))
