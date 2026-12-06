@@ -10,8 +10,8 @@
 //!   (instances run in units of their own and are not touched). From then on `run` opens its store
 //!   on the peer transport and its listener. The leader named is taken once: the section's
 //!   `bootstrap` is removed for good once the store knows a voter, and a member whose section has
-//!   none and whose store knows no voter (it lost its store) does not start Raft: it is made a
-//!   member again through the role (a new Raft id).
+//!   none and whose store knows no voter (it lost its store) does not start Raft: it is renewed
+//!   (`torngat member renew`) and joins again under a new Raft id.
 //! - A node told that its membership is removed writes its section away first, then wipes its
 //!   store and its member certificates, and restarts as a plain node. A store directory left
 //!   without a section (a crash in between) is wiped when `run` starts.
@@ -84,6 +84,38 @@ impl MemberConfig {
     }
 }
 
+/// `node.json`'s mark of a membership whose copy `torngatd member reset` cleared
+/// (`cleared_member`): a join of that cluster at that id or a lower one is stale, so that a reset
+/// made while the cluster still holds the member's record does not make the node join again under
+/// the id whose log it no longer has. A join of another cluster, or of a higher id of that
+/// cluster, is taken and removes the mark. Same version as the member section.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Cleared {
+    pub version: u32,
+    /// The cluster uid of the membership cleared (32 lowercase hex digits).
+    pub cluster: String,
+    /// Its Raft id.
+    pub id: NodeId,
+}
+
+impl Cleared {
+    /// The mark of member `m`'s copy, cleared.
+    pub(crate) fn of(m: &MemberConfig) -> Self {
+        Self {
+            version: VERSION,
+            cluster: m.cluster.clone(),
+            id: m.id,
+        }
+    }
+
+    /// Whether a join of `cluster` at `id` is one of the cleared membership's (stale). A mark of
+    /// another version never reaches here: `node.json` with one is refused at start ([`of`]).
+    fn covers(&self, cluster: &str, id: NodeId) -> bool {
+        self.cluster == cluster && id <= self.id
+    }
+}
+
 /// A cluster uid written as 32 lowercase hex digits.
 fn parse_uid(s: &str) -> Option<ClusterUid> {
     if s.len() != 32 || !s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
@@ -97,8 +129,21 @@ fn parse_uid(s: &str) -> Option<ClusterUid> {
 }
 
 /// The member section of `cfg`, checked: of this version, a uid, a controller's on a controller
-/// node and a non-voting member's on any other. A controller node must have one.
+/// node and a non-voting member's on any other. A controller node must have one. A mark of a
+/// cleared membership (`cleared_member`) of another version is refused.
 pub(crate) fn of(cfg: &NodeConfig) -> Res<Option<&MemberConfig>> {
+    // A mark of a cleared membership that this release does not read is refused, as a member
+    // section of another version is: a join it should have kept out would be taken.
+    if let Some(c) = &cfg.cleared_member
+        && c.version != VERSION
+    {
+        return Err(format!(
+            "node.json: the mark of a cleared membership (cleared_member) has version {}, \
+             unknown to this release (it reads {VERSION})",
+            c.version
+        )
+        .into());
+    }
     let Some(m) = &cfg.member else {
         return match cfg.role {
             Role::Controller => Err(
@@ -147,7 +192,7 @@ pub(crate) fn check_cluster(data: &Path, m: &MemberConfig) -> Res<ClusterUid> {
         .into()),
         None => Err(format!(
             "{}: the store has no cluster uid (it was lost or never made): Raft is not started; \
-             this member must be made again (its role taken away, then given back)",
+             renew this member (`torngat member renew <node>` on the controller)",
             dir.display()
         )
         .into()),
@@ -411,8 +456,13 @@ pub(crate) struct Ctx {
     /// Addresses of instructions that differed from the section's and were not taken, each logged
     /// once ([`first_time`]).
     pub ignored_addresses: std::sync::Mutex<Vec<Option<SocketAddr>>>,
-    /// Joins of another cluster (its uid and the id told) refused, each logged once.
+    /// Joins of another cluster, or of a cleared membership (its uid and the id told) refused,
+    /// each logged once.
     pub ignored_joins: std::sync::Mutex<Vec<(String, NodeId)>>,
+    /// Tests only: instructions name loopback addresses, which [`MemberInstruction::validate`]
+    /// refuses; they are checked with a reachable address in their place.
+    #[cfg(test)]
+    pub on_loopback: bool,
 }
 
 impl Ctx {
@@ -439,6 +489,8 @@ impl Ctx {
             failed_starts: Arc::default(),
             ignored_addresses: std::sync::Mutex::default(),
             ignored_joins: std::sync::Mutex::default(),
+            #[cfg(test)]
+            on_loopback: false,
         })
     }
 }
@@ -499,7 +551,7 @@ impl Standby {
     /// or a new one), and serves its listener at its address. Its first data comes only from the
     /// leader its section names, until its store knows a voter; then the section's leader is
     /// removed for good. A store that knows no voter while the section names no leader is refused:
-    /// this member lost its store, and is made again through the role.
+    /// this member lost its store, and is renewed (a new Raft id).
     pub(crate) async fn start(ctx: &Ctx, m: &MemberConfig) -> Res<Self> {
         let data = &ctx.data;
         let uid = check_cluster(data, m)?;
@@ -549,8 +601,8 @@ impl Standby {
                 wired.store.shutdown().await?;
                 return Err(format!(
                     "member {} has no data and no leader to take it from (its store was lost): \
-                     Raft is not started; make it a member again (take its role away, then give \
-                     it back)",
+                     Raft is not started; renew it (`torngat member renew <node>` on the \
+                     controller)",
                     m.id
                 )
                 .into());
@@ -738,7 +790,7 @@ pub(crate) async fn run(
 /// the member certificates.
 pub(crate) async fn leave(standby: Option<Standby>, data: &Path) -> Res<()> {
     leave_running(standby).await?;
-    wipe(data)
+    wipe(data).map(drop)
 }
 
 /// Stops `standby`, if it runs.
@@ -749,17 +801,27 @@ async fn leave_running(standby: Option<Standby>) -> Res<()> {
     }
 }
 
+/// The directories of this node's membership: its store and its member certificates.
+pub(crate) fn member_dirs(data: &Path) -> [PathBuf; 2] {
+    [store_dir(data), data.join(MEMBER_DIR)]
+}
+
 /// Removes this node's store and member certificates (its membership is gone, or was never
-/// complete). Its section must be gone from `node.json` first, and its store stopped.
-pub(crate) fn wipe(data: &Path) -> Res<()> {
-    for dir in [store_dir(data), data.join(MEMBER_DIR)] {
+/// complete). Its section must be gone from `node.json` first, and its store stopped. The
+/// directories it removed.
+pub(crate) fn wipe(data: &Path) -> Res<Vec<PathBuf>> {
+    let mut removed = Vec::new();
+    for dir in member_dirs(data) {
         match std::fs::remove_dir_all(&dir) {
-            Ok(()) => tracing::warn!(dir = %dir.display(), "removed (no longer a member)"),
+            Ok(()) => {
+                tracing::warn!(dir = %dir.display(), "removed (no longer a member)");
+                removed.extend([dir]);
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(format!("{}: {e}", dir.display()).into()),
         }
     }
-    Ok(())
+    Ok(removed)
 }
 
 /// What an instruction changed.
@@ -783,8 +845,7 @@ pub(crate) async fn act(ctx: &Ctx, json: &[u8]) -> Res<Outcome> {
     if ctx.cfg.role == Role::Controller {
         return Ok(Outcome::Stay);
     }
-    let i: MemberInstruction = serde_json::from_slice(json)?;
-    i.validate()?;
+    let i = instruction(ctx, json)?;
     let held = ctx.cfg.member.as_ref();
     let same_cluster = held.is_some_and(|m| m.cluster == i.cluster_uid);
     match (i.action, held.map(|m| m.id)) {
@@ -818,6 +879,23 @@ pub(crate) async fn act(ctx: &Ctx, json: &[u8]) -> Res<Outcome> {
         (MemberAction::Join, Some(id)) if i.id < id => Ok(Outcome::Stay),
         // A later membership of this cluster: the one held is over.
         (MemberAction::Join, Some(_)) => end(ctx),
+        // The membership whose copy was cleared here (`torngatd member reset`), still current in
+        // its cluster: joining it again under that id, with no log, is not taken.
+        (MemberAction::Join, None)
+            if ctx
+                .cfg
+                .cleared_member
+                .as_ref()
+                .is_some_and(|c| c.covers(&i.cluster_uid, i.id)) =>
+        {
+            if first_time(&ctx.ignored_joins, (i.cluster_uid.clone(), i.id)) {
+                tracing::warn!(told = i.id, cluster = %i.cluster_uid,
+                    "told to join a membership whose copy was cleared on this node \
+                     (`torngatd member reset`): not taken; give it a new one with \
+                     `torngat member renew <node>` on the controller");
+            }
+            Ok(Outcome::Stay)
+        }
         (MemberAction::Join, None) => {
             join(ctx, &i).await?;
             Ok(Outcome::Joined)
@@ -825,6 +903,26 @@ pub(crate) async fn act(ctx: &Ctx, json: &[u8]) -> Res<Outcome> {
         (MemberAction::Leave, Some(id)) if id == i.id && same_cluster => end(ctx),
         (MemberAction::Leave, _) => Ok(Outcome::Stay),
     }
+}
+
+/// `json` as an instruction, checked ([`MemberInstruction::validate`]).
+fn instruction(ctx: &Ctx, json: &[u8]) -> Res<MemberInstruction> {
+    let i: MemberInstruction = serde_json::from_slice(json)?;
+    #[cfg(test)]
+    if ctx.on_loopback {
+        let reachable = SocketAddr::from(([192, 0, 2, 1], 7445));
+        let mut checked = i.clone();
+        checked.address = checked.address.map(|_| reachable);
+        if let Some(l) = checked.leader.as_mut() {
+            l.address = SocketAddr::from(([192, 0, 2, 2], 7445));
+        }
+        checked.validate()?;
+        return Ok(i);
+    }
+    #[cfg(not(test))]
+    let _ = ctx;
+    i.validate()?;
+    Ok(i)
 }
 
 /// Ends this node's membership on disk: its section is written away (the store and member
@@ -837,7 +935,7 @@ fn end(ctx: &Ctx) -> Res<Outcome> {
 /// Makes this node member `i.id`: its peer certificate, an empty store directory with the cluster
 /// uid, then its section (written last: what is left of a crash before it is wiped at the next
 /// start).
-async fn join(ctx: &Ctx, i: &MemberInstruction) -> Res<()> {
+pub(crate) async fn join(ctx: &Ctx, i: &MemberInstruction) -> Res<()> {
     let data = &ctx.data;
     let uid = parse_uid(&i.cluster_uid).ok_or("an instruction without a cluster uid")?;
     // Whatever an earlier membership left.
@@ -855,7 +953,12 @@ async fn join(ctx: &Ctx, i: &MemberInstruction) -> Res<()> {
         address: i.address,
         bootstrap: i.leader.clone(),
     };
-    write_section(data, &ctx.cfg, Some(member))?;
+    // A membership taken: the mark of a cleared one goes.
+    let cfg = NodeConfig {
+        cleared_member: None,
+        ..ctx.cfg.clone()
+    };
+    write_section(data, &cfg, Some(member))?;
     tracing::info!(
         member = i.id,
         "this node is now a non-voting member of the store: restarting"
@@ -984,6 +1087,7 @@ mod tests {
             controller: Some("192.0.2.1:7443".into()),
             key: crate::node_key::KeyConfig::File,
             member,
+            cleared_member: None,
         }
     }
 
@@ -1003,6 +1107,7 @@ mod tests {
             failed_starts: Arc::default(),
             ignored_addresses: std::sync::Mutex::default(),
             ignored_joins: std::sync::Mutex::default(),
+            on_loopback: false,
         }
     }
 
@@ -1351,6 +1456,49 @@ mod tests {
         assert_eq!((m.address, m.bootstrap), (Some(at(2)), None));
     }
 
+    /// A standby back after its peer certificate expired does not present it: the one kept on
+    /// disk is used only while it is valid, otherwise a new one is asked of the controller (here
+    /// unreachable: the start fails and is tried again, as `run` does).
+    #[tokio::test]
+    async fn an_expired_peer_certificate_is_not_kept() {
+        let data = tempfile::tempdir().unwrap();
+        let d = data.path();
+        let ca = Ca::generate().unwrap();
+        let key = torngat_pki::ca::node_key().unwrap();
+        let key = torngat_agent::NodeKey::File(key.serialize_pem().into_bytes());
+        let agent = torngat_agent::AgentConfig {
+            controller_url: "https://127.0.0.1:1".into(),
+            controller_name: torngat_pki::CONTROLLER_NAME.into(),
+            ca_pem: ca.cert_pem().as_bytes().to_vec(),
+            cert_pem: Vec::new(),
+            key: key.clone(),
+            cert_path: None,
+            reconnect: torngat_agent::backoff::Policy::AGENT,
+            member: None,
+        };
+        let issuer = Issuer::Controller(Box::new(agent), d.to_path_buf(), 2);
+        let s2 = Name::new("s2").unwrap();
+        let kept = |at: OffsetDateTime| {
+            let issued = ca.sign_peer(&s2, &key.spki().unwrap(), at).unwrap();
+            crate::private_dir(&d.join(MEMBER_DIR)).unwrap();
+            crate::replace_private(
+                &d.join(MEMBER_DIR).join(PEER_FILE),
+                issued.chain_pem.as_bytes(),
+            )
+            .unwrap();
+        };
+        let now = OffsetDateTime::now_utc();
+        kept(now);
+        let (_, until) = peer_cert(&issuer, &key).await.unwrap();
+        assert!(until > now, "a valid one is kept");
+        kept(now - time::Duration::days(31));
+        assert!(issuer.kept().is_none());
+        assert!(
+            peer_cert(&issuer, &key).await.is_err(),
+            "an expired one is not used: a new one is asked for"
+        );
+    }
+
     /// The bootstrap leader is removed from the section once, and only from the membership it
     /// was written for.
     #[test]
@@ -1385,6 +1533,104 @@ mod tests {
         ] {
             assert_eq!(parse_uid(bad), None, "{bad:?}");
         }
+    }
+
+    /// A node whose copy was cleared (`torngatd member reset`) as member 3 of cluster 1 does not
+    /// join member 3 again, nor an earlier id there (logged once); it joins a later id of that
+    /// cluster, and any id of another cluster, and the mark then goes.
+    #[tokio::test]
+    async fn a_cleared_membership_is_not_joined_again() {
+        let data = tempfile::tempdir().unwrap();
+        let d = data.path();
+        let ca = Arc::new(Ca::generate().unwrap());
+        let marked = |d: &Path| {
+            plain(d);
+            let cfg = NodeConfig {
+                cleared_member: Some(Cleared {
+                    version: VERSION,
+                    cluster: uid(1).to_string(),
+                    id: 3,
+                }),
+                ..node(None, Role::Agent)
+            };
+            write_section(d, &cfg, None).unwrap();
+        };
+        marked(d);
+        let c = ctx(d, &ca);
+        for id in [3, 2, 3] {
+            assert_eq!(
+                act(&c, &told(id, MemberAction::Join)).await.unwrap(),
+                Outcome::Stay
+            );
+            assert!(crate::node_config(d).unwrap().member.is_none());
+            assert!(!store_dir(d).exists());
+        }
+        assert_eq!(c.ignored_joins.lock().unwrap().len(), 2, "each logged once");
+        for json in [
+            told(4, MemberAction::Join),
+            serde_json::to_vec(&instruction(3, 9, MemberAction::Join)).unwrap(),
+        ] {
+            marked(d);
+            let c = ctx(d, &ca);
+            assert_eq!(act(&c, &json).await.unwrap(), Outcome::Joined);
+            let cfg = crate::node_config(d).unwrap();
+            assert!(cfg.member.is_some() && cfg.cleared_member.is_none());
+        }
+    }
+
+    /// A mark of a cleared membership of a version this release does not read fails closed:
+    /// `node.json` is refused at start (`of`), as a member section of another version is, so no
+    /// join it should keep out is ever taken.
+    #[test]
+    fn a_mark_of_another_version_is_refused_at_start() {
+        let mark = |version| Cleared {
+            version,
+            cluster: uid(1).to_string(),
+            id: 3,
+        };
+        let cfg = NodeConfig {
+            cleared_member: Some(mark(2)),
+            ..node(None, Role::Agent)
+        };
+        let e = of(&cfg).unwrap_err().to_string();
+        assert!(
+            e.contains("cleared_member") && e.contains("version 2"),
+            "{e}"
+        );
+        let cfg = NodeConfig {
+            cleared_member: Some(mark(VERSION)),
+            ..node(None, Role::Agent)
+        };
+        assert!(of(&cfg).unwrap().is_none());
+    }
+
+    /// The mark of a cleared membership in `node.json`, version 1. Known answer: only ever added
+    /// to.
+    #[test]
+    fn the_cleared_member_mark_known_answer() {
+        let c = Cleared::of(&MemberConfig {
+            id: 4,
+            kind: MemberKind::NonVoting,
+            ..MemberConfig::first(ClusterUid::from_bytes([0x22; 16]))
+        });
+        let json = serde_json::to_string(&c).unwrap();
+        assert_eq!(
+            json,
+            r#"{"version":1,"cluster":"22222222222222222222222222222222","id":4}"#
+        );
+        assert_eq!(serde_json::from_str::<Cleared>(&json).unwrap(), c);
+        assert!(serde_json::from_str::<Cleared>(&json.replace('}', r#","x":1}"#)).is_err());
+        let cfg = NodeConfig {
+            cleared_member: Some(c),
+            ..node(None, Role::Agent)
+        };
+        let text = serde_json::to_string(&cfg).unwrap();
+        assert!(text.contains(r#""cleared_member":{"version":1,"#), "{text}");
+        let plain = serde_json::to_string(&node(None, Role::Agent)).unwrap();
+        assert!(
+            !plain.contains("cleared_member"),
+            "absent when there is none"
+        );
     }
 
     /// The member section's stored form, version 1. Known answer: only ever added to.

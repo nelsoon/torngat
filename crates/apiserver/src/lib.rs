@@ -115,6 +115,12 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/version", get(get_version))
         .route("/v1/operations/{id}", get(get_operation))
         .route("/v1/platform/nodes", get(list_nodes))
+        .route("/v1/platform/members", get(members::list))
+        // `{node}:renew`
+        .route(
+            "/v1/platform/members/{node}",
+            axum::routing::post(members::renew),
+        )
         .route(
             "/v1/platform/nodes/{node}",
             get(get_node)
@@ -138,6 +144,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/v1/platform/settings/level",
             get(settings::get_level).put(settings::put_level),
+        )
+        .route(
+            "/v1/platform/settings/boot",
+            get(settings::get_boot).put(settings::put_boot),
         )
         .route(
             "/v1/platform/settings/images",

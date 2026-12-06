@@ -29,6 +29,99 @@ pub struct LevelHold {
     pub hold: bool,
 }
 
+/// Most certificates in each list of [`BootSettings`].
+pub const MAX_BOOT_SIGNERS: usize = 64;
+
+/// Body of `GET` and `PUT /v1/platform/settings/boot`: whether nodes must prove what they booted,
+/// and the Secure Boot certificates accepted, each as the SHA-256 of its DER encoding (64
+/// lowercase hex digits).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BootSettings {
+    /// A node must prove, at join, that it booted with Secure Boot on through components accepted
+    /// by `boot` signers only.
+    pub required: bool,
+    /// Certificates accepted in the firmware's PK, KEK and db: every certificate there must be
+    /// one of its list.
+    #[serde(default)]
+    pub pk: Vec<String>,
+    #[serde(default)]
+    pub kek: Vec<String>,
+    #[serde(default)]
+    pub db: Vec<String>,
+    /// Certificates (db entries) accepted to verify the boot components (boot loader, kernel
+    /// image, option ROMs): every component must be verified by one of them.
+    #[serde(default)]
+    pub boot: Vec<String>,
+    /// The setting's version, as `GET` gives it. Sent back with `PUT`, the change is made only if
+    /// the setting has not changed since (`409` otherwise); left out, it is made whatever.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etag: Option<crate::Etag>,
+}
+
+impl BootSettings {
+    /// Why this setting, if it is required, refuses every join or holds a signer that can never
+    /// count; `None` when it does neither or is not required.
+    pub fn problem(&self) -> Option<&'static str> {
+        if !self.required {
+            return None;
+        }
+        if self.pk.is_empty() || self.kek.is_empty() || self.db.is_empty() {
+            return Some(
+                "boot proof is required and pk, kek or db accepts no certificate: every join \
+                 would be refused",
+            );
+        }
+        if self.boot.is_empty() {
+            return Some(
+                "boot proof is required and no certificate is accepted for boot: every join \
+                 would be refused",
+            );
+        }
+        if self.boot.iter().any(|b| !self.db.contains(b)) {
+            return Some(
+                "a certificate accepted for boot is not accepted in db: it can never verify a \
+                 boot component (accept it in db too, or remove it)",
+            );
+        }
+        None
+    }
+
+    /// Each list at most [`MAX_BOOT_SIGNERS`] SHA-256 digests in lowercase hex, none twice; and,
+    /// when required, no [`BootSettings::problem`].
+    pub fn validate(&self) -> Result<(), String> {
+        for (name, list) in [
+            ("pk", &self.pk),
+            ("kek", &self.kek),
+            ("db", &self.db),
+            ("boot", &self.boot),
+        ] {
+            if list.len() > MAX_BOOT_SIGNERS {
+                return Err(format!("{name}: at most {MAX_BOOT_SIGNERS} certificates"));
+            }
+            for (i, h) in list.iter().enumerate() {
+                if !is_sha256_hex(h) {
+                    return Err(format!(
+                        "{name}: each entry is the SHA-256 of a certificate, 64 lowercase hex digits"
+                    ));
+                }
+                if list[..i].contains(h) {
+                    return Err(format!("{name}: {h} is listed twice"));
+                }
+            }
+        }
+        match self.problem() {
+            Some(p) => Err(p.into()),
+            None => Ok(()),
+        }
+    }
+}
+
+/// 64 lowercase hex digits.
+pub fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// Default of [`ImageSettings::max_image_gib`].
 pub const DEFAULT_MAX_IMAGE_GIB: u64 = 64;
 
@@ -72,5 +165,89 @@ impl ImageSettings {
 
     pub fn max_image_bytes(&self) -> u64 {
         self.max_image_gib.saturating_mul(crate::storage::GIB)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn boot_settings_take_bounded_sha256_lists() {
+        let h = |c: char| c.to_string().repeat(64);
+        let ok = BootSettings {
+            required: true,
+            pk: vec![h('a')],
+            kek: vec![h('b'), h('c')],
+            db: vec![h('0')],
+            boot: vec![h('0')],
+            etag: None,
+        };
+        assert_eq!(ok.validate(), Ok(()));
+        // Required, a setting that refuses every join, or with a boot signer outside db: refused.
+        // Not required, it is taken (it is being filled in).
+        for (bad, words) in [
+            (
+                BootSettings {
+                    boot: vec![],
+                    ..ok.clone()
+                },
+                "every join",
+            ),
+            (
+                BootSettings {
+                    pk: vec![],
+                    ..ok.clone()
+                },
+                "every join",
+            ),
+            (
+                BootSettings {
+                    db: vec![],
+                    ..ok.clone()
+                },
+                "every join",
+            ),
+            (
+                BootSettings {
+                    boot: vec![h('1')],
+                    ..ok.clone()
+                },
+                "not accepted in db",
+            ),
+        ] {
+            assert!(
+                matches!(bad.validate(), Err(e) if e.contains(words)),
+                "{bad:?}"
+            );
+            let optional = BootSettings {
+                required: false,
+                ..bad
+            };
+            assert_eq!(optional.problem(), None);
+            assert_eq!(optional.validate(), Ok(()));
+        }
+        for bad in [
+            BootSettings {
+                pk: vec!["A".repeat(64)],
+                ..ok.clone()
+            },
+            BootSettings {
+                db: vec!["a".repeat(63)],
+                ..ok.clone()
+            },
+            BootSettings {
+                boot: vec![h('1'), h('1')],
+                ..ok.clone()
+            },
+            BootSettings {
+                kek: (0..=MAX_BOOT_SIGNERS)
+                    .map(|i| format!("{i:064x}"))
+                    .collect(),
+                ..ok.clone()
+            },
+        ] {
+            assert!(bad.validate().is_err(), "{bad:?}");
+        }
     }
 }

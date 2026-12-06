@@ -235,3 +235,19 @@ async fn register_cannot_carry_or_keep_roles() {
     }
     e.store.shutdown().await.unwrap();
 }
+
+/// A node's boot check is server-set (`docs/SECURITY-NOTES.md`, **boot proof**): what a node
+/// reports of it is never stored with the node, so the API shows only the controller's record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn register_cannot_set_a_boot_check() {
+    let e = env(Vec::new(), false).await;
+    let cfg = join_and_run(&e, "n2", FakeRuntime::default()).await;
+    let mut c = torngat_agent::connect(&cfg).await.unwrap();
+    let claim = json!({"agent_version": "9.9.9", "boot": {"time": "2026-12-01T10:00:00Z",
+        "result": "passed", "pcr7": "00".repeat(32), "pcr11": "00".repeat(32)}});
+    register(&mut c, claim).await.unwrap();
+    let node = stored(&e, "n2").await;
+    assert_eq!(node.status.agent_version.as_deref(), Some("9.9.9"));
+    assert_eq!(node.status.boot, None);
+    e.store.shutdown().await.unwrap();
+}

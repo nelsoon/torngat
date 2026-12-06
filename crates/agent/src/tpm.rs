@@ -11,32 +11,39 @@
 //! lock the node out of its key.
 //!
 //! The same TPM proves all this to the controller at join (see `torngat-attest`): an attestation
-//! key under the endorsement key certifies the node key.
+//! key (AK), whose credential the endorsement key activates, certifies the node key. The AK is
+//! made under the same storage root key as the node key and kept (its blob beside the node key's,
+//! `identity/ak.tpmkey`), so that the node can later quote what it booted with it: PCR 7 and PCR
+//! 11 of the SHA-256 bank over the controller's nonce, with its boot event log ([`TpmKey::quote`]).
 
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use tss_esapi::Context;
-use tss_esapi::abstraction::{ak, ek};
+use tss_esapi::abstraction::ek;
 use tss_esapi::attributes::{ObjectAttributesBuilder, SessionAttributesBuilder};
 use tss_esapi::constants::SessionType;
 use tss_esapi::constants::tss::{TPM2_RH_NULL, TPM2_ST_HASHCHECK};
 use tss_esapi::handles::{AuthHandle, KeyHandle, ObjectHandle, SessionHandle};
 use tss_esapi::interface_types::algorithm::{
-    AsymmetricAlgorithm, HashingAlgorithm, PublicAlgorithm, SignatureSchemeAlgorithm,
+    AsymmetricAlgorithm, HashingAlgorithm, PublicAlgorithm,
 };
 use tss_esapi::interface_types::ecc::EccCurve;
 use tss_esapi::interface_types::resource_handles::Hierarchy;
-use tss_esapi::interface_types::session_handles::PolicySession;
+use tss_esapi::interface_types::session_handles::{AuthSession, PolicySession};
 use tss_esapi::structures::{
     Auth, Data, Digest, EccPoint, EccScheme, EncryptedSecret, HashScheme, HashcheckTicket,
-    IdObject, KeyDerivationFunctionScheme, Private, Public, PublicBuilder,
-    PublicEccParametersBuilder, Signature, SignatureScheme, SymmetricDefinition,
+    IdObject, KeyDerivationFunctionScheme, PcrSelectionList, PcrSlot, Private, Public,
+    PublicBuilder, PublicEccParametersBuilder, Signature, SignatureScheme, SymmetricDefinition,
     SymmetricDefinitionObject,
 };
 use tss_esapi::tcti_ldr::TctiNameConf;
 use tss_esapi::traits::{Marshall, UnMarshall};
 use tss_esapi::tss2_esys::TPMT_TK_HASHCHECK;
+
+#[cfg(feature = "tpm-test-util")]
+pub mod test_util;
 
 #[derive(Debug, thiserror::Error)]
 pub enum TpmError {
@@ -149,6 +156,124 @@ fn node_key_template() -> Result<Public, TpmError> {
         .build()?)
 }
 
+/// The attestation key: an ECDSA P-256 key that signs only structures the TPM makes itself
+/// (restricted: quotes, certifications), fixed to this TPM and its parent, made inside it, with
+/// no authorization value, noDA (as the node key) and no policy. Made under the storage root key,
+/// so that it loads again without the endorsement hierarchy. The controller checks these
+/// attributes at join (`torngat_attest::begin`). Pinned by `the_attestation_key_template_is_pinned`.
+fn ak_template() -> Result<Public, TpmError> {
+    let attrs = ObjectAttributesBuilder::new()
+        .with_fixed_tpm(true)
+        .with_fixed_parent(true)
+        .with_sensitive_data_origin(true)
+        .with_user_with_auth(true)
+        .with_no_da(true)
+        .with_restricted(true)
+        .with_sign_encrypt(true)
+        .build()?;
+    Ok(PublicBuilder::new()
+        .with_public_algorithm(PublicAlgorithm::Ecc)
+        .with_name_hashing_algorithm(HashingAlgorithm::Sha256)
+        .with_object_attributes(attrs)
+        .with_ecc_parameters(
+            PublicEccParametersBuilder::new()
+                .with_symmetric(SymmetricDefinitionObject::Null)
+                .with_ecc_scheme(EccScheme::EcDsa(HashScheme::new(HashingAlgorithm::Sha256)))
+                .with_curve(EccCurve::NistP256)
+                .with_is_signing_key(true)
+                .with_restricted(true)
+                .with_key_derivation_function_scheme(KeyDerivationFunctionScheme::Null)
+                .build()?,
+        )
+        .with_ecc_unique_identifier(EccPoint::default())
+        .build()?)
+}
+
+/// What a node sends to prove its boot ([`TpmKey::quote`]).
+#[derive(Clone)]
+pub struct BootQuote {
+    /// Marshalled `TPMS_ATTEST` and `TPMT_SIGNATURE` of `TPM2_Quote`.
+    pub quote: Vec<u8>,
+    pub signature: Vec<u8>,
+    /// PCR 7 and PCR 11 (SHA-256 bank), read with the quote.
+    pub pcr7: [u8; 32],
+    pub pcr11: [u8; 32],
+    /// Marshalled `TPMT_PUBLIC` of the attestation key that signed it.
+    pub ak_public: Vec<u8>,
+}
+
+impl std::fmt::Debug for BootQuote {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BootQuote")
+            .field("quote", &self.quote.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// The boot event log at `path`, for a proof: at most one byte more than the controller takes (so
+/// that it can say the log is too large), empty when there is none (no TPM log, as in a virtual
+/// machine without one) or it cannot be read.
+pub fn read_event_log(path: &Path) -> Vec<u8> {
+    use std::io::Read as _;
+    let limit = torngat_attest::boot::MAX_LOG_BYTES as u64 + 1;
+    let mut out = Vec::new();
+    match std::fs::File::open(path).and_then(|f| f.take(limit).read_to_end(&mut out)) {
+        Ok(_) => out,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => {
+            tracing::warn!(path = %path.display(), error = %e, "cannot read the boot event log");
+            Vec::new()
+        }
+    }
+}
+
+/// PCR 7 and PCR 11 of the SHA-256 bank.
+fn quoted_pcrs() -> Result<PcrSelectionList, TpmError> {
+    Ok(PcrSelectionList::builder()
+        .with_selection(HashingAlgorithm::Sha256, &[PcrSlot::Slot7, PcrSlot::Slot11])
+        .build()?)
+}
+
+/// The TPM's PCR update counter, PCR 7 and PCR 11.
+fn read_pcrs(ctx: &mut Context) -> Result<(u32, [u8; 32], [u8; 32]), TpmError> {
+    let selection = quoted_pcrs()?;
+    let (counter, _, digests) = ctx.execute_without_session(|c| c.pcr_read(selection))?;
+    let to32 = |d: &Digest| <[u8; 32]>::try_from(d.value()).map_err(|_| other("PCR value size"));
+    match digests.value() {
+        [pcr7, pcr11] => Ok((counter, to32(pcr7)?, to32(pcr11)?)),
+        _ => Err(other("the TPM did not read PCR 7 and PCR 11")),
+    }
+}
+
+/// `TPM2_Quote` of PCR 7 and PCR 11 by `ak` over `nonce`, with the PCR values read around it:
+/// done again (three times at most) if the PCRs changed meanwhile (the update counter moved).
+fn quote_with(
+    ctx: &mut Context,
+    ak: KeyHandle,
+    ak_public: &[u8],
+    nonce: &[u8],
+) -> Result<BootQuote, TpmError> {
+    for _ in 0..3 {
+        let (before, pcr7, pcr11) = read_pcrs(ctx)?;
+        let selection = quoted_pcrs()?;
+        let qualifying = Data::try_from(nonce.to_vec())?;
+        let (attest, sig) = ctx.execute_with_session(Some(AuthSession::Password), |c| {
+            c.quote(ak, qualifying, SignatureScheme::Null, selection)
+        })?;
+        let (after, _, _) = read_pcrs(ctx)?;
+        if before == after {
+            return Ok(BootQuote {
+                quote: attest.marshall()?,
+                signature: sig.marshall()?,
+                pcr7,
+                pcr11,
+                ak_public: ak_public.to_vec(),
+            });
+        }
+    }
+    Err(other("the PCRs kept changing while they were quoted"))
+}
+
 fn pad32(b: &[u8]) -> Result<[u8; 32], TpmError> {
     if b.len() > 32 {
         return Err(other("coordinate too long"));
@@ -161,6 +286,65 @@ fn pad32(b: &[u8]) -> Result<[u8; 32], TpmError> {
 struct Inner {
     ctx: Context,
     key: KeyHandle,
+    /// The attestation key, once made or loaded, and its marshalled `TPMT_PUBLIC`.
+    ak: Option<(KeyHandle, Vec<u8>)>,
+}
+
+impl Inner {
+    /// Makes an attestation key under the storage root key and keeps it loaded (replacing one
+    /// loaded before); its blob, to save.
+    fn create_ak(&mut self) -> Result<Vec<u8>, TpmError> {
+        self.flush_ak();
+        let template = ak_template()?;
+        let ctx = &mut self.ctx;
+        let parent = srk(ctx)?;
+        let made = (|| {
+            let created = ctx.execute_with_nullauth_session(|c| {
+                c.create(parent, template, None, None, None, None)
+            })?;
+            let blob = encode_blob(&created.out_public, &created.out_private)?;
+            let public = created.out_public.marshall()?;
+            let ak = ctx.execute_with_nullauth_session(|c| {
+                c.load(parent, created.out_private, created.out_public)
+            })?;
+            Ok::<_, TpmError>((ak, public, blob))
+        })();
+        let flushed = ctx.flush_context(parent.into());
+        let (ak, public, blob) = made?;
+        flushed?;
+        self.ak = Some((ak, public));
+        Ok(blob)
+    }
+
+    /// Loads an attestation key blob made by [`Inner::create_ak`] (replacing one loaded before).
+    fn load_ak(&mut self, blob: &[u8]) -> Result<(), TpmError> {
+        let (public, private) = decode_blob(blob)?;
+        let marshalled = public.marshall()?;
+        self.flush_ak();
+        let ctx = &mut self.ctx;
+        let parent = srk(ctx)?;
+        let ak = ctx.execute_with_nullauth_session(|c| c.load(parent, private, public));
+        let flushed = ctx.flush_context(parent.into());
+        let ak = ak?;
+        flushed?;
+        self.ak = Some((ak, marshalled));
+        Ok(())
+    }
+
+    /// A TPM has few object slots: an attestation key no longer used leaves it.
+    fn flush_ak(&mut self) {
+        if let Some((ak, _)) = self.ak.take() {
+            let _ = self.ctx.flush_context(ak.into());
+        }
+    }
+
+    fn quote(&mut self, nonce: &[u8]) -> Result<BootQuote, TpmError> {
+        let (ak, public) = self
+            .ak
+            .clone()
+            .ok_or_else(|| other("no attestation key: join again to make one"))?;
+        quote_with(&mut self.ctx, ak, &public, nonce)
+    }
 }
 
 /// A loaded TPM node key. Cheap to clone; signing is serialized on one TPM context.
@@ -171,6 +355,10 @@ pub struct TpmKey {
     public: Public,
     /// Uncompressed SEC1 point.
     point: Vec<u8>,
+    /// Where the attestation key made at join is saved, if it is ([`TpmKey::with_ak_file`]).
+    ak_file: Option<PathBuf>,
+    /// Where the boot event log is read from ([`crate::BOOT_EVENT_LOG`] unless set).
+    event_log: PathBuf,
 }
 
 impl std::fmt::Debug for TpmKey {
@@ -259,10 +447,51 @@ impl TpmKey {
     fn wrap(ctx: Context, key: KeyHandle, tcti: &str, public: Public) -> Result<Self, TpmError> {
         Ok(Self {
             point: point_of(&public)?,
-            inner: Arc::new(Mutex::new(Inner { ctx, key })),
+            inner: Arc::new(Mutex::new(Inner { ctx, key, ak: None })),
             tcti: tcti.to_owned(),
             public,
+            ak_file: None,
+            event_log: PathBuf::from(crate::BOOT_EVENT_LOG),
         })
+    }
+
+    /// Saves the attestation key a join makes to `path` (the node key's protections: mode 0600,
+    /// replaced whole), before the join's answer is sent: a join whose answer is lost and that is
+    /// resumed keeps the key the controller recorded.
+    pub fn with_ak_file(mut self, path: PathBuf) -> Self {
+        self.ak_file = Some(path);
+        self
+    }
+
+    pub(crate) fn ak_file(&self) -> Option<&Path> {
+        self.ak_file.as_deref()
+    }
+
+    /// Reads the boot event log from `path` rather than [`crate::BOOT_EVENT_LOG`].
+    pub fn with_event_log(mut self, path: PathBuf) -> Self {
+        self.event_log = path;
+        self
+    }
+
+    pub fn event_log(&self) -> &Path {
+        &self.event_log
+    }
+
+    /// Loads the attestation key saved at join (its blob).
+    pub fn load_ak(&self, blob: &[u8]) -> Result<(), TpmError> {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .load_ak(blob)
+    }
+
+    /// Quotes PCR 7 and PCR 11 with the attestation key over `nonce` (the boot event log is the
+    /// caller's to read: [`read_event_log`]).
+    pub fn quote(&self, nonce: &[u8]) -> Result<BootQuote, TpmError> {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .quote(nonce)
     }
 
     /// The key's public part as the TPM describes it (marshalled `TPMT_PUBLIC`).
@@ -300,51 +529,37 @@ impl TpmKey {
         csr_of(self)
     }
 
-    /// Attests this key for a join: reads the EK certificate and creates an attestation key.
+    /// Attests this key for a join: reads the EK certificate, makes a new attestation key (kept
+    /// loaded in this key's TPM context, replacing any other) and loads the EK.
     pub fn attest(&self) -> Result<Attestation, TpmError> {
         let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        let ctx = &mut g.ctx;
-        let ek_cert = ek::retrieve_ek_pubcert(ctx, AsymmetricAlgorithm::Rsa.try_into()?)?;
-        let ek = ek::create_ek_object(ctx, AsymmetricAlgorithm::Rsa, None)?;
-        let with_ek = |ctx: &mut Context| -> Result<(KeyHandle, Vec<u8>), TpmError> {
-            let created = ak::create_ak(
-                ctx,
-                ek,
-                HashingAlgorithm::Sha256,
-                SignatureSchemeAlgorithm::EcDsa,
-                None,
-                None,
-            )?;
-            let ak_public = created.out_public.marshall()?;
-            let ak = ak::load_ak(ctx, ek, None, created.out_private, created.out_public)?;
-            Ok((ak, ak_public))
-        };
-        let (ak, ak_public) = match with_ek(ctx) {
-            Ok(v) => v,
-            Err(e) => {
-                // Never leave the EK loaded: a TPM has few object slots.
-                let _ = ctx.flush_context(ek.into());
-                return Err(e);
-            }
-        };
+        let ek_cert = ek::retrieve_ek_pubcert(&mut g.ctx, AsymmetricAlgorithm::Rsa.try_into()?)?;
+        let ak_blob = g.create_ak()?;
+        let ak_public =
+            g.ak.as_ref()
+                .map(|(_, p)| p.clone())
+                .ok_or_else(|| other("no attestation key"))?;
+        let ek = ek::create_ek_object(&mut g.ctx, AsymmetricAlgorithm::Rsa, None)?;
         Ok(Attestation {
             key: self.clone(),
             ek,
-            ak,
             ek_cert,
             ak_public,
+            ak_blob,
         })
     }
 }
 
-/// An attestation in progress: the EK and AK stay loaded until it is dropped.
+/// An attestation in progress: the EK stays loaded until it is dropped (the attestation key stays
+/// loaded in the key's TPM context after it).
 pub struct Attestation {
     key: TpmKey,
     ek: KeyHandle,
-    ak: KeyHandle,
     pub ek_cert: Vec<u8>,
     /// Marshalled `TPMT_PUBLIC` of the attestation key.
     pub ak_public: Vec<u8>,
+    /// The attestation key's blob, to keep beside the node key's.
+    pub ak_blob: Vec<u8>,
 }
 
 impl std::fmt::Debug for Attestation {
@@ -360,6 +575,8 @@ pub struct Answer {
     /// Marshalled `TPMS_ATTEST` and `TPMT_SIGNATURE` of the AK certifying the node key.
     pub certify_attest: Vec<u8>,
     pub certify_signature: Vec<u8>,
+    /// The AK's quote of the boot over the same nonce, or why the TPM could not make one.
+    pub boot: Result<BootQuote, String>,
 }
 
 impl Attestation {
@@ -376,25 +593,18 @@ impl Attestation {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let key = g.key;
+        let (ak, _) = g.ak.clone().ok_or_else(|| other("no attestation key"))?;
         let ctx = &mut g.ctx;
 
         // Sessions are always flushed, whatever fails: a TPM has few session slots.
         let mut sessions = Vec::new();
-        let secret = activate(
-            ctx,
-            &mut sessions,
-            self.ak,
-            self.ek,
-            id_object,
-            encrypted_secret,
-        );
+        let secret = activate(ctx, &mut sessions, ak, self.ek, id_object, encrypted_secret);
         ctx.clear_sessions();
         for sess in sessions {
             let _ = ctx.flush_context(SessionHandle::from(sess).into());
         }
         let secret = secret?;
 
-        let ak = self.ak;
         let (attest, sig) = ctx.execute_with_sessions(
             (
                 Some(tss_esapi::interface_types::session_handles::AuthSession::Password),
@@ -410,10 +620,15 @@ impl Attestation {
                 )
             },
         )?;
+        let boot = g
+            .quote(nonce)
+            .inspect_err(|e| tracing::warn!(error = %e, "cannot quote the boot for the join"))
+            .map_err(|e| e.to_string());
         Ok(Answer {
             activated_secret: secret.value().to_vec(),
             certify_attest: attest.marshall()?,
             certify_signature: sig.marshall()?,
+            boot,
         })
     }
 }
@@ -473,7 +688,6 @@ impl Drop for Attestation {
             .inner
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let _ = g.ctx.flush_context(self.ak.into());
         let _ = g.ctx.flush_context(self.ek.into());
     }
 }
@@ -589,5 +803,53 @@ mod tests {
             )
         );
         assert_eq!(unique, EccPoint::default());
+    }
+
+    /// The attestation key's settings are a security decision (`docs/SECURITY-NOTES.md`, boot
+    /// proof): restricted signing only (it signs only what the TPM makes: quotes,
+    /// certifications), fixed to the TPM and its parent, made inside it, no authorization value,
+    /// noDA, no policy, ECDSA P-256 with SHA-256. Changing one must be deliberate.
+    #[test]
+    fn the_attestation_key_template_is_pinned() {
+        let Public::Ecc {
+            object_attributes: a,
+            name_hashing_algorithm,
+            auth_policy,
+            parameters,
+            unique,
+        } = ak_template().unwrap()
+        else {
+            panic!("the attestation key is not an ECC key");
+        };
+        // fixedTPM 1, fixedParent 4, sensitiveDataOrigin 5, userWithAuth 6, noDA 10,
+        // restricted 16, sign 18; none else (no decrypt, adminWithPolicy, stClear).
+        let bits = |b: &[u32]| b.iter().map(|i| 1u32 << i).sum::<u32>();
+        assert_eq!(u32::from(a), bits(&[1, 4, 5, 6, 10, 16, 18]));
+        assert!(
+            auth_policy.value().is_empty(),
+            "the attestation key has a policy"
+        );
+        assert_eq!(name_hashing_algorithm, HashingAlgorithm::Sha256);
+        assert_eq!(
+            parameters,
+            tss_esapi::structures::PublicEccParameters::new(
+                SymmetricDefinitionObject::Null,
+                EccScheme::EcDsa(HashScheme::new(HashingAlgorithm::Sha256)),
+                EccCurve::NistP256,
+                KeyDerivationFunctionScheme::Null,
+            )
+        );
+        assert_eq!(unique, EccPoint::default());
+        // And the controller takes it as an attestation key.
+        let public = ak_template().unwrap().marshall().unwrap();
+        let parsed = torngat_attest::wire::EccPublic::parse(&public).unwrap();
+        use torngat_attest::wire::attr;
+        assert!(parsed.has(
+            attr::RESTRICTED
+                | attr::SIGN
+                | attr::FIXED_TPM
+                | attr::FIXED_PARENT
+                | attr::SENSITIVE_DATA_ORIGIN
+        ));
     }
 }

@@ -73,6 +73,84 @@ The answer's `token` is what the node needs: write it to a file only root can re
 | List, revoke tokens | `GET /v1/platform/joinTokens`, `DELETE /v1/platform/joinTokens/{id}` |
 | Renewal token for a node whose certificate expired | `POST /v1/platform/nodes/{node}:renewalToken` ([below](#a-node-whose-certificate-has-expired)) |
 | Allow nodes without a TPM | `PUT /v1/platform/settings/tpm` with `{"required": false}` (weaker) |
+| Boot proof setting | `GET`, `PUT /v1/platform/settings/boot` ([Boot proof](#boot-proof)) |
+
+## Boot proof
+
+With its TPM as witness, a node proves to the controller what it booted: Secure Boot was on, the firmware's Secure
+Boot lists (PK, KEK, db) held only certificates you accept, and every boot component (boot loader, kernel image, option
+ROMs) was verified by a certificate you accept for booting, and by nothing else. The node's TPM signs the values of
+PCR 7 and PCR 11 over a fresh number the controller chose, with a key the join proved to be in that TPM, and the node
+sends its boot event log; the controller checks that the log gives the PCR 7 the TPM signed, then reads the Secure
+Boot state from it.
+
+It is checked when a node joins. While boot proof is **required**, a node that cannot prove its boot, or whose boot is
+not accepted, is refused and its token kept. While it is not required, the node joins anyway and the result is shown.
+
+The setting is at `/v1/platform/settings/boot`:
+
+```json
+{"required": true, "pk": ["<sha256>"], "kek": ["<sha256>", "..."], "db": ["..."], "boot": ["..."]}
+```
+
+Each list holds the SHA-256 of a certificate's DER encoding (64 lowercase hex digits), at most 64 per list: `pk`, `kek`
+and `db` are the certificates accepted in the firmware's list of that name (every certificate there must be in its list;
+an entry that is not a certificate, such as an image hash in db, is not accepted); `boot` are the certificates accepted
+to verify boot components (each must also be in db). `torngatd init` records those of its own machine's boot, prints the SHA-256 and
+the subject of each (so that you can tell a vendor's certificate from a test key), and makes boot proof required when TPMs are; on a machine without Secure Boot or without a boot event log it makes
+it optional and says so (`--boot-proof required` refuses instead, `--boot-proof optional` never requires it). A boot
+event log that is there but cannot be read (or is larger than 1 MiB, or does not parse) stops `init` while TPMs are
+required: fix it, or choose `--boot-proof optional`. A cluster made before
+boot proof has no setting: it then counts as required when TPMs are, with nothing accepted, so no node can join until
+you set it (see [Updates and changes](changes.md#boot-proof-at-join)).
+
+Change it with the CLI ([cli](cli.md#boot-proof)), for instance when you rotate a Secure Boot key: accept the new
+certificate before any node boots with it, and stop accepting the old one once none does.
+
+```sh
+torngat boot show
+torngat boot add-signer db --cert new-db.pem       # or --sha256 <hex>; lists: pk, kek, db, boot
+torngat boot add-signer boot --cert new-db.pem
+torngat boot remove-signer boot --cert old-db.pem
+torngat boot set-required true                     # or false
+```
+
+While boot proof is required, a change that would refuse every join (a list that accepts nothing) or that accepts a
+certificate for boot without accepting it in db is refused, and `torngat boot show` says when the setting as it stands
+refuses every join. To fill the setting in from nothing, set it not required first, add the certificates, then require
+it. Each command reads the setting and writes it back only if nobody changed it meanwhile: if someone did, it is
+refused (`409`), and you run it again. A node whose key is in a file cannot prove its boot: while boot proof is required,
+such a node cannot join.
+
+What a certificate in `boot` accepts, in practice: every boot component that certificate ever signed, older versions
+included, since the revocation list (`dbx`) is not judged. A certificate you add for add-in cards (their option ROMs)
+accepts every boot loader it signed too. Machines that boot through an intermediate loader with its own list of keys
+(a loader that verifies the kernel against keys other than db) are refused, with the reason `unsupported_log`.
+
+`torngat node get <node>` shows the last check in `status.boot`: `time`, `result` (`passed`, `failed`, `cannot_prove`
+or `no_answer`), `reason` when it did not pass, and, when the TPM vouched for them, `pcr7`, `pcr11` (hex) and the TPM's
+`reset_count`, `restart_count` and `clock_safe`. PCR 11 (what the operating system's own boot measured) and the counters
+are shown and judged by nothing: `passed` does not cover them. Only
+administrators can read it. `cannot_prove` means the node has no TPM key, joined before boot proof (join it again to
+give it one), or runs a release that cannot answer. The reasons are listed in
+[troubleshooting](troubleshooting.md#boot-proof).
+
+What a check proves is the boot as it was when the TPM signed: not what was done on the node since (root on the node
+can still change it while it runs), not which signed version of the operating system booted, and nothing about the
+revocation list (`dbx`). Nodes are not checked again by themselves yet, and a failed check does nothing more than show
+it. The controller's own machine is not checked: you set it up yourself.
+
+The check also trusts that the machine's firmware started the TPM and recorded this boot in it. Where it does not,
+someone with root on the node can write the values the check reads and present a matching log, and the node passes:
+
+- TPM support turned off in the firmware, or a separate TPM module the firmware does not use;
+- firmware that leaves the TPM's values cleared after the machine sleeps and wakes (a known kind of firmware bug: keep
+  the firmware up to date);
+- a machine started in legacy (non-UEFI) mode.
+
+Keep TPM support on in every node's firmware, boot in UEFI mode only, and keep the firmware updated. Accepting only
+certain TPM makers for controllers, and using the TPM's reset and restart counts to notice a TPM cleared without a
+reboot, are not built yet.
 
 ## Roles
 
@@ -166,10 +244,34 @@ keeps its address and logs that it was told of another one.
 controller's log says each step (`member record moved`, `changing the store's Raft membership`); the standby's says
 when it became a member, and its peer listener's address.
 
+`torngat member list` shows every member with its health, as the controller that leads the store sees it:
+
+```sh
+torngat member list
+ID  NODE  KIND        STATE  PEER ADDRESS   RAFT     BEHIND  LAST CONTACT
+1   n1    controller  voter  10.0.0.1:7445  leader   0       -
+2   n2    non_voting  ready  10.0.0.2:7445  learner  0       0.1s
+```
+
+| Column | Meaning |
+|---|---|
+| `ID`, `NODE`, `KIND`, `STATE`, `PEER ADDRESS` | its membership, as in `status.member` (removed members are not listed) |
+| `RAFT` | `leader`, `voter`, `learner` (a standby that receives the store), or `not in raft` (being added, or taken out) |
+| `BEHIND` | how many changes of the store it has not confirmed yet: the leader's last change minus the last one the member confirmed |
+| `LAST CONTACT` | how long ago it last answered the leader (`-`: not since the leader took over) |
+
+Only the leader knows the last three columns: when the controller that answers is not the leader, they are empty
+and the command says so. The expiry of member certificates is not shown (the controller does not keep it); a
+standby's log says when it renews its certificate. Only the administrator can see the list (`GET
+/v1/platform/members`, `-o json` for the full answer).
+
 ### When a member was away
 
 A standby that was off or cut off catches up by itself when it is back: the controller sends it what it missed, or a
-whole new copy. Its member certificate is renewed from the controller when it is due. If its role was taken away
+whole new copy. Its member certificate is renewed from the controller when it is due; one that expired while the
+standby was away (30 days) is not used: the standby asks the controller for a new one when it starts. That needs its
+node certificate: if that expired too (a year), give the node a new one first with a renewal token
+(see [A node whose certificate has expired](#a-node-whose-certificate-has-expired)). If its role was taken away
 meanwhile, it is told to leave when it reconnects, and does. A standby drops its copy only when its own cluster tells it
 to: when it leaves there, or when that cluster gives it a new number (its role taken away and given back), and an older
 number of the same cluster is ignored. Anything another cluster tells it (after a restore, for example) is refused and
@@ -177,15 +279,60 @@ logged, and its copy is kept.
 
 A standby whose copy of the store is lost (its disk replaced, `/var/lib/torngat/store` deleted) does not start its
 copy again: it runs on as a plain node (its instances and the rest of its work go on) and says so in its log every 30
-seconds. To repair it, take its role away: the node is told to leave, removes what is left of its copy and its member
-certificate, and restarts `torngatd` once as a plain node. Then give the role back: it becomes a new member, with a new
-number, and gets a whole new copy. The same applies to a standby whose copy cannot start for another reason that its log
-names, as long as the cluster it belongs to is the one the controller runs.
+seconds. To repair it, [renew it](#give-a-standby-a-fresh-copy) from the controller. The same applies to a standby
+whose copy cannot start for another reason that its log names, as long as the cluster it belongs to is the one the
+controller runs.
 
-After a [restore](backup.md#restore), the standbys of the old cluster belong to a cluster that no longer runs: the
-restored one marks their memberships `removed`, but what it tells them is refused, so they keep their copy of the old
-store on disk and their peer listener (which no member of the new cluster calls). This version has no command that
-clears them; the way that works is to reinstall such a node and join it again.
+After a [restore](backup.md#restore), the standbys of the old cluster hold a copy of a cluster that no longer runs,
+and what the restored cluster tells them is refused. The restore keeps the role only on those you name
+(`--keep-standby`), and the restored controller makes each a member again with a new number; it prints them all:
+[clear the copy](#clear-a-standbys-copy) of each kept one, and it joins the restored cluster.
+
+### Give a standby a fresh copy
+
+To give a standby a fresh copy of the store inside the cluster (its copy is lost, damaged, or you want it started
+anew), renew it from the controller; the node keeps running:
+
+```sh
+torngat member renew n2
+torngat member list          # its old number goes, a new one comes, then `ready`
+```
+
+Its membership ends (`removing`, then `removed`), and, as the node still has the role `standby-controller`, the
+controller makes it a member again under a new number, with the same checks as when the role is given (the node active,
+enrolled, a peer address). The node wipes its copy, restarts `torngatd` once (its instances keep running), and receives
+a whole new copy, then every change. Refused for a node without the role, for a controller, while its membership is
+already being removed (wait for it), and for a node that could not be made a member again now (not active, not
+enrolled, a key in a file while the cluster requires TPMs, no peer address): the message says why, and nothing changes.
+Other changes of the node work during a renewal (its target host version, its other roles), except giving the role
+`standby-controller` back after it was taken away: that is refused while the old membership is still being removed. If the node stops passing those
+checks during the renewal, its membership ends and no new one is made until it passes them again: the controller's log
+says why (`a node holds the role standby-controller but cannot become a member now`), and `torngat member list` no
+longer lists it; fix the cause, or take the role away. To end a standby's membership for good, take its role away
+instead.
+
+### Clear a standby's copy
+
+`torngatd member reset` is for a copy that belongs to another cluster (after a restore) or to a cluster that is gone.
+Inside a running cluster, use [`torngat member renew`](#give-a-standby-a-fresh-copy) instead. Run as root on the
+standby with `torngatd` stopped, it deletes the node's copy of the store and its member certificate, and the node's
+membership in `/var/lib/torngat/node.json`:
+
+```sh
+systemctl stop torngatd
+torngatd member reset
+systemctl start torngatd
+```
+
+It prints what it removed (`/var/lib/torngat/store`, `/var/lib/torngat/member`, and the membership). Nothing else is
+touched: the node's identity and key, its instances, volumes and pools stay as they are. It is refused while
+`torngatd` runs, on a controller (its store is the cluster's: a controller is set up again with
+[`torngatd restore`](backup.md#restore)), and when there is nothing to clear. Nothing can run it from another machine.
+
+After the start, the node runs as a plain node, and joins the cluster that makes it a member under a new number (after
+a restore: the restored cluster). It keeps a note of the membership it cleared: if that membership is still current in
+its cluster (the reset was run instead of a renewal), the node does not join it again, and says in its log to run
+`torngat member renew <node>` on the controller; once renewed, it joins under the new number.
 
 Each member has a number of its own, never given to another member, also after it leaves. `node get` shows the
 node's membership in `status.member`:
@@ -213,8 +360,10 @@ torngat node set-roles n2 compute,standby-controller --peer-address 10.0.1.2
 
 Once it has moved on (any other state), its address cannot change: the call is refused and says so. A different
 `--peer-address` is refused on a member being removed, and also in the same call that takes its role away. If a
-correction reaches the membership only after it has moved on, the call is refused, says which address the member keeps,
-and the node's `spec.peer_address` is set back to that address.
+correction reaches the membership only after it has moved on, the call is refused, says which address the member
+keeps, and nothing of that call is saved (its roles and other settings stay as they were): send it again without the
+address. If another change of the node came in between, that change stays, and only the node's `spec.peer_address` is
+set back to the address the member keeps.
 
 Giving the role is refused, and nothing changes, for a node that:
 

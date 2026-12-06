@@ -8,6 +8,10 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
+[features]
+# Test helpers (`testing`): a software attestation key and TPM structures. Tests only.
+test-util = []
+
 [dependencies]
 aes = "0.9"
 cfb-mode = "0.9"
@@ -19,6 +23,8 @@ sha2 = "0.11"
 subtle = "2.6"
 thiserror.workspace = true
 time.workspace = true
+torngat-api = { path = "../../api" }
+torngat-boottrust = { path = "../boottrust" }
 torngat-pki = { path = "../pki" }
 x509-parser = { version = "0.18", features = ["verify"] }
 

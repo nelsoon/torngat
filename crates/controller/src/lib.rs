@@ -11,6 +11,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod boot;
 mod deletes;
 mod disks;
 pub mod identity;
@@ -90,6 +91,8 @@ pub struct Controller {
     /// The store's cluster uid: with it, nodes are told of their membership of the store's Raft
     /// group in their `Sync` stream.
     cluster: Option<torngat_store::ClusterUid>,
+    /// Nonces sent for boot proofs ([`boot::prove_boot`]), each used once and briefly.
+    boot_nonces: Arc<torngat_attest::boot::Nonces>,
 }
 
 impl Controller {
@@ -102,6 +105,7 @@ impl Controller {
             uploads: None,
             ca: None,
             cluster: None,
+            boot_nonces: Arc::default(),
         }
     }
 

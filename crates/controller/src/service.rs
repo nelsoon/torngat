@@ -135,6 +135,8 @@ impl Report {
             control_address: None,
             member: None,
             member_error: None,
+            // Server-set: shown from the controller's record of the node's last boot check.
+            boot: None,
             // decides-nothing: begin
             host: None,
         };

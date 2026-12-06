@@ -105,6 +105,48 @@ to go back to the previous release, and `level unhold` lets it rise again once e
 print the level as stored afterwards. The level itself cannot be set: the controller that leads raises it, and never
 lowers it (see [The cluster level](changes.md#the-cluster-level)). Only an administrator can use these commands.
 
+## Members of the store
+
+```sh
+torngat member list
+torngat member list -o json
+torngat member renew n2
+```
+
+`member list` shows every member of the controllers' store that is not removed: its number, node, kind, state and
+peer address, and, from the controller that leads the store, its place there (`RAFT`), how many changes it is behind
+(`BEHIND`) and when it last answered (`LAST CONTACT`). On a controller that does not lead, those three columns are
+empty and the command says why. Member certificates' expiry is not shown. See
+[See the members](nodes.md#see-the-members).
+
+`member renew <node>` gives a standby controller a fresh copy of the store, from the controller, while everything
+runs: its membership ends and it becomes a member again under a new number (see
+[Give a standby a fresh copy](nodes.md#give-a-standby-a-fresh-copy)). It is refused for a node without the role
+`standby-controller`, for a controller, and while the membership is already being removed.
+
+On a standby controller itself, with `torngatd` stopped, `torngatd member reset` clears a copy of another cluster
+(after a restore) or of a cluster that is gone (see
+[Clear a standby's copy](nodes.md#clear-a-standbys-copy)).
+
+## Boot proof
+
+```sh
+torngat boot show
+torngat boot add-signer <pk|kek|db|boot> --cert <file>      # a PEM or DER certificate
+torngat boot add-signer <pk|kek|db|boot> --sha256 <hex>     # or the SHA-256 of its DER encoding
+torngat boot remove-signer <pk|kek|db|boot> --cert <file>
+torngat boot set-required <true|false>
+```
+
+`boot show` prints the boot proof setting: whether nodes must prove what they booted when they join, and the Secure
+Boot certificates accepted in each list (see [Boot proof](nodes.md#boot-proof)). `add-signer` and `remove-signer`
+read the setting, change one list and write it back whole; the other lists and `required` are kept. `set-required`
+changes `required` only. Each writes only if the setting has not changed since it was read; otherwise it is refused and
+changes nothing: run it again. Adding a certificate already in the list, or removing one that is not, is refused and
+changes nothing. A file that is not one certificate is refused. While boot proof is required, a change that would refuse
+every join is refused; `boot show` prints a note on standard error when the setting refuses every join. `node get`
+shows a node's last check in `status.boot`.
+
 ## Storage
 
 ```sh

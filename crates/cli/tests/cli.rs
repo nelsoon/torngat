@@ -695,6 +695,7 @@ async fn renewal_tokens_go_to_a_new_private_file_never_to_the_screen() {
         not_after: time::OffsetDateTime::UNIX_EPOCH,
         ek_sha256: None,
         renewal_token: None,
+        ak_sha256: None,
     };
     e.store
         .put(
@@ -999,5 +1000,99 @@ async fn over_tls_the_token_is_never_sent_without_a_verified_handshake() {
         !got.windows(TOKEN.len()).any(|w| w == TOKEN.as_bytes()),
         "the token crossed the connection"
     );
+    e.store.shutdown().await.unwrap();
+}
+
+/// `torngat boot add-signer` / `remove-signer` (key rotation): a certificate file (PEM or DER) or
+/// its SHA-256, into or out of one list of the boot setting; the other lists are kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn boot_signers_are_added_and_removed() {
+    let e = Env::new().await;
+    let ca = torngat_pki::Ca::generate().unwrap();
+    let pem = e.dir.path().join("signer.pem");
+    std::fs::write(&pem, ca.cert_pem()).unwrap();
+    let der = e.dir.path().join("signer.der");
+    std::fs::write(&der, ca.cert_der()).unwrap();
+    let hash = torngat_pki::hex_sha256(ca.cert_der());
+    let other = "ab".repeat(32);
+
+    // No setting yet: required (as TPMs are), nothing accepted, said plainly.
+    let o = e.run(&["boot", "show"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(o.json()["boot"], json!([]));
+    assert!(
+        o.stderr.contains("every join would be refused"),
+        "{}",
+        o.stderr
+    );
+    // While required, a change that leaves it refusing every join is refused: filled in while
+    // not required.
+    let o = e
+        .run(&["boot", "add-signer", "db", "--cert", pem.to_str().unwrap()])
+        .await;
+    assert_ne!(o.code, 0);
+    assert!(o.stderr.contains("every join"), "{}", o.stderr);
+    let o = e.run(&["boot", "set-required", "false"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(o.json()["required"], json!(false));
+    let o = e
+        .run(&["boot", "add-signer", "db", "--cert", pem.to_str().unwrap()])
+        .await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(o.json()["db"], json!([hash]));
+    let o = e
+        .run(&["boot", "add-signer", "boot", "--sha256", &other])
+        .await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(o.json()["boot"], json!([other]));
+    assert_eq!(o.json()["db"], json!([hash]), "the other lists are kept");
+    // Twice: refused, nothing changed.
+    let o = e
+        .run(&["boot", "add-signer", "db", "--cert", der.to_str().unwrap()])
+        .await;
+    assert_ne!(o.code, 0);
+    assert!(o.stderr.contains("already accepted"), "{}", o.stderr);
+    // A file that is not a certificate, a hash that is not one.
+    let junk = e.dir.path().join("junk");
+    std::fs::write(&junk, b"junk").unwrap();
+    let o = e
+        .run(&[
+            "boot",
+            "add-signer",
+            "kek",
+            "--cert",
+            junk.to_str().unwrap(),
+        ])
+        .await;
+    assert_ne!(o.code, 0);
+    let o = e
+        .run(&["boot", "add-signer", "kek", "--sha256", "AB"])
+        .await;
+    assert_ne!(o.code, 0);
+    // Removed by its DER file.
+    let o = e
+        .run(&[
+            "boot",
+            "remove-signer",
+            "db",
+            "--cert",
+            der.to_str().unwrap(),
+        ])
+        .await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(o.json()["db"], json!([]));
+    let o = e
+        .run(&["boot", "remove-signer", "db", "--sha256", &other])
+        .await;
+    assert!(o.stderr.contains("is not accepted"), "{}", o.stderr);
+    // Required again once every list accepts what boots.
+    for (list, h) in [("pk", &hash), ("kek", &hash), ("db", &other)] {
+        let o = e.run(&["boot", "add-signer", list, "--sha256", h]).await;
+        assert_eq!(o.code, 0, "{}", o.stderr);
+    }
+    let o = e.run(&["boot", "set-required", "true"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(o.json()["required"], json!(true));
+    assert!(!o.stderr.contains("note:"), "{}", o.stderr);
     e.store.shutdown().await.unwrap();
 }
