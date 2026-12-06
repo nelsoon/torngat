@@ -840,7 +840,9 @@ async fn a_member_below_the_cluster_level_is_not_added() {
 
 /// A stored cluster level that does not decode holds adds only: a member being taken away still
 /// goes out of Raft and ends `removed`, and a record `adding` (whose node passes every other check
-/// and reports a recent release) is not added; every pass succeeds.
+/// and reports a recent release) is not added; every pass succeeds. The record `adding` is the one
+/// the reconciler makes itself for the node, which still holds the role (`follow_roles`): a member
+/// made that way passes the same level gate as any other.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_unreadable_level_holds_adds_and_not_removals() {
     let c = Cluster::new().await;
@@ -863,18 +865,28 @@ async fn an_unreadable_level_holds_adds_and_not_removals() {
         .await
         .unwrap();
     let steps = reconcile_until(&s, 2, MemberState::Removed).await;
-    assert_eq!(steps, vec![Step::Remove(2), Step::Removed(2)]);
+    // The node still holds the role: in the pass that ended member 2, the records follow it and
+    // the same node is made a member again.
+    assert_eq!(
+        steps,
+        vec![Step::Remove(2), Step::Removed(2), Step::Made(3)]
+    );
 
-    // The same node made a member again: `adding`, id 3, not added while the level is unreadable.
+    // That member: `adding`, id 3, not added while the level is unreadable.
     let node = c.creds[&2].node.clone();
+    let members = torngat_members::read(&s).await.unwrap();
+    let (id, _, r) = members.current(&node).unwrap().unwrap();
+    assert_eq!(
+        (id, r.state, r.kind, r.address, r.spki_sha256.as_str()),
+        (
+            3,
+            MemberState::Adding,
+            MemberKind::NonVoting,
+            Some(c.addresses[&2]),
+            c.creds[&2].spki.as_str()
+        )
+    );
     report(&s, &node, Some("2099.1.0")).await;
-    let again = NewMember {
-        node,
-        kind: MemberKind::NonVoting,
-        address: Some(c.addresses[&2]),
-        spki_sha256: c.creds[&2].spki.clone(),
-    };
-    assert_eq!(torngat_members::create(&s, &again, at).await.unwrap(), 3);
     let before = stored(&s, 3).await;
     for _ in 0..3 {
         let steps = membership::reconcile_once(&s, OffsetDateTime::now_utc())
