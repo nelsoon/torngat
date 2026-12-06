@@ -425,6 +425,9 @@ What happens then, by itself, once the node is connected:
 4. The node reports that it holds them; the controller compares that with its own keys and marks the membership
    `ready`. A `ready` controller does not vote in this version.
 
+A node made a controller holds the cluster's CA key and platform key as files readable by root only; more than one
+controller is for testing in this version.
+
 The keys are given once per membership. A node asks at most once a minute, and after a refusal it waits a minute,
 then longer, before it asks again. `torngat member list` says, under the table, what each controller member waits
 for. Each refusal is in the controller's log (`controller keys refused`) and in the node's log, with its reason: see

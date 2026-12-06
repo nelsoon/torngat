@@ -201,6 +201,8 @@ booted. It does not vote in this version (see [More controllers](nodes.md#more-c
 
 - The node must hold its key in its TPM, and the cluster's boot setting must name certificates in its `boot` and `db`
   lists. Otherwise `torngat node set-roles` refuses the role and says why.
+- A node made a controller holds the cluster's CA key and platform key as files readable by root only; more than one
+  controller is for testing in this version.
 - A standby controller given `controller` in place of its role keeps its membership and number.
 - Taking `controller` away from the first controller is refused (not possible in this version). Taking it away from
   another controller member removes its membership; the node deletes its copy and the keys.
