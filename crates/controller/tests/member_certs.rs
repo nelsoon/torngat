@@ -281,8 +281,8 @@ async fn a_restored_controller_gets_member_certificates_for_its_new_key() {
         &Default::default(),
         OffsetDateTime::now_utc(),
     )
-        .await
-        .unwrap();
+    .await
+    .unwrap();
     let got = ask(&n1, "n1").await.unwrap();
     assert_eq!(got.member_id, 1);
     let chain = torngat_pki::pem_certs(got.peer_chain_pem.as_bytes()).unwrap();
@@ -336,7 +336,10 @@ async fn a_returning_standby_gets_a_new_peer_certificate() {
         .unwrap()
         .remove(0);
     let v = Validity::of(&peer).unwrap();
-    assert!(v.contains(now) && v.not_after > now + time::Duration::days(29), "{v:?}");
+    assert!(
+        v.contains(now) && v.not_after > now + time::Duration::days(29),
+        "{v:?}"
+    );
     assert_eq!(torngat_pki::spki_der(&peer).unwrap(), spki_der);
 
     // Its node certificate expired too: no call gets through.

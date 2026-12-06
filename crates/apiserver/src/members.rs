@@ -77,7 +77,11 @@ pub(crate) async fn list(
     axum::extract::State(st): axum::extract::State<AppState>,
 ) -> Result<axum::Json<MemberList>, ApiError> {
     let members = read(&st).await?;
-    Ok(axum::Json(health(&members, &st.store.group(), st.store.id())))
+    Ok(axum::Json(health(
+        &members,
+        &st.store.group(),
+        st.store.id(),
+    )))
 }
 
 /// The member list of [`list`], from `members` and what replica `me`'s Raft says (`group`).
@@ -578,9 +582,9 @@ mod tests {
         // Answered by member 2: no Raft field, and why.
         let l = health(&members, &group, 2);
         assert!(
-            l.members
-                .iter()
-                .all(|m| m.raft_role.is_none() && m.behind.is_none() && m.last_contact_ms.is_none())
+            l.members.iter().all(|m| m.raft_role.is_none()
+                && m.behind.is_none()
+                && m.last_contact_ms.is_none())
         );
         assert!(l.raft_note.unwrap().contains("not the leader (member 1)"));
     }
@@ -658,9 +662,15 @@ mod tests {
         };
         write(4).await;
         // The reconciler moves the record on before the update's record step.
-        torngat_members::set_state(&store, id, &[MemberState::Adding], MemberState::Learner, now)
-            .await
-            .unwrap();
+        torngat_members::set_state(
+            &store,
+            id,
+            &[MemberState::Adding],
+            MemberState::Learner,
+            now,
+        )
+        .await
+        .unwrap();
         let record = store
             .get(&torngat_members::record_key(id).unwrap())
             .await
@@ -670,12 +680,11 @@ mod tests {
             generation: 4,
         };
         let e = follow_roles(&st, &n1, Some(&undo)).await.unwrap_err();
-        let ApiError::FailedPrecondition(m) = e else {
-            panic!("{e:?}")
-        };
         assert!(
-            m.contains("192.0.2.6:7445 was not applied") && m.contains("nothing of this update"),
-            "{m}"
+            matches!(&e, ApiError::FailedPrecondition(m)
+                if m.contains("192.0.2.6:7445 was not applied")
+                    && m.contains("nothing of this update")),
+            "{e:?}"
         );
         let (after, _) = read().await;
         assert_eq!(after.spec, old.spec, "roles and address as before");
@@ -691,7 +700,10 @@ mod tests {
         // the address is set back, the other update's roles kept.
         write(6).await;
         let e = follow_roles(&st, &n1, Some(&undo)).await.unwrap_err();
-        assert!(matches!(&e, ApiError::FailedPrecondition(m) if m.contains("set back")), "{e:?}");
+        assert!(
+            matches!(&e, ApiError::FailedPrecondition(m) if m.contains("set back")),
+            "{e:?}"
+        );
         let (after, _) = read().await;
         assert!(after.spec.roles.contains(&Role::Compute));
         assert_eq!(after.spec.peer_address, Some(a));

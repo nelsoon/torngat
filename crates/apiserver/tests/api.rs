@@ -2989,11 +2989,19 @@ async fn the_member_list_is_for_administrators_and_shows_raft_as_the_leader_sees
     let (s, v) = call(&e.app, "GET", MEMBERS, None, true).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(v["leader"], 1, "{v}");
-    assert!(v.get("raft_note").is_none() && v.get("unreadable").is_none(), "{v}");
+    assert!(
+        v.get("raft_note").is_none() && v.get("unreadable").is_none(),
+        "{v}"
+    );
     let m = v["members"].as_array().unwrap();
     assert_eq!(m.len(), 2, "the removed record is not listed: {v}");
     assert_eq!(
-        (&m[0]["id"], &m[0]["node"], &m[0]["raft_role"], &m[0]["behind"]),
+        (
+            &m[0]["id"],
+            &m[0]["node"],
+            &m[0]["raft_role"],
+            &m[0]["behind"]
+        ),
         (&json!(1), &json!("c0"), &json!("leader"), &json!(0))
     );
     assert_eq!(

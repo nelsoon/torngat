@@ -351,11 +351,17 @@ fn a_restore_at_another_address_sets_the_node_s_own_peer_address() {
     let first = code(&ok(torngatd(&init, &a, "")));
     // The node's settings with `edit` applied to its spec, sent back with its etag.
     let set = |r: &Running, edit: &dyn Fn(&mut serde_json::Value)| {
-        let mut n: serde_json::Value = serde_json::from_str(&r.get("/v1/platform/nodes/n1")).unwrap();
+        let mut n: serde_json::Value =
+            serde_json::from_str(&r.get("/v1/platform/nodes/n1")).unwrap();
         let mut spec = n["spec"].take();
         edit(&mut spec);
         let body = serde_json::json!({"etag": n["metadata"]["etag"], "spec": spec});
-        r.send(&r.token, "PATCH", "/v1/platform/nodes/n1", &body.to_string())
+        r.send(
+            &r.token,
+            "PATCH",
+            "/v1/platform/nodes/n1",
+            &body.to_string(),
+        )
     };
     let r = run(&a);
     r.wait_node();

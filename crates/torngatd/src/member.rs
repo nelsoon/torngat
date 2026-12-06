@@ -1250,8 +1250,11 @@ mod tests {
         let kept = |at: OffsetDateTime| {
             let issued = ca.sign_peer(&s2, &key.spki().unwrap(), at).unwrap();
             crate::private_dir(&d.join(MEMBER_DIR)).unwrap();
-            crate::replace_private(&d.join(MEMBER_DIR).join(PEER_FILE), issued.chain_pem.as_bytes())
-                .unwrap();
+            crate::replace_private(
+                &d.join(MEMBER_DIR).join(PEER_FILE),
+                issued.chain_pem.as_bytes(),
+            )
+            .unwrap();
         };
         let now = OffsetDateTime::now_utc();
         kept(now);

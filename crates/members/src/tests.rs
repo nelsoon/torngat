@@ -704,9 +704,16 @@ async fn a_restore_takes_the_peer_address_given() {
     let dir = TempDir::new().unwrap();
     let s = empty(dir.path()).await;
     write_backup(&s, &backup).await;
-    let got = restore_first(&s, &name("c1"), &"ef".repeat(32), Some(given), &BTreeMap::new(), at(10))
-        .await
-        .unwrap();
+    let got = restore_first(
+        &s,
+        &name("c1"),
+        &"ef".repeat(32),
+        Some(given),
+        &BTreeMap::new(),
+        at(10),
+    )
+    .await
+    .unwrap();
     assert_eq!(got.address, Some(given));
     let m = read(&s).await.unwrap();
     assert_eq!(
@@ -717,9 +724,16 @@ async fn a_restore_takes_the_peer_address_given() {
 
     let dir = TempDir::new().unwrap();
     let s = empty(dir.path()).await;
-    restore_first(&s, &name("c1"), &"ef".repeat(32), Some(given), &BTreeMap::new(), at(1))
-        .await
-        .unwrap();
+    restore_first(
+        &s,
+        &name("c1"),
+        &"ef".repeat(32),
+        Some(given),
+        &BTreeMap::new(),
+        at(1),
+    )
+    .await
+    .unwrap();
     let m = read(&s).await.unwrap();
     assert_eq!(
         m.current(&name("c1")).unwrap().unwrap().2.address,
@@ -794,9 +808,16 @@ async fn an_address_changes_only_while_adding_or_once_on_a_controller_without_on
 async fn a_restore_of_a_backup_without_records_makes_member_1() {
     let dir = TempDir::new().unwrap();
     let s = empty(dir.path()).await;
-    restore_first(&s, &name("c1"), &"ef".repeat(32), None, &BTreeMap::new(), at(1))
-        .await
-        .unwrap();
+    restore_first(
+        &s,
+        &name("c1"),
+        &"ef".repeat(32),
+        None,
+        &BTreeMap::new(),
+        at(1),
+    )
+    .await
+    .unwrap();
     let m = read(&s).await.unwrap();
     assert_eq!(m.counter().unwrap().0, 2);
     let (id, _, first) = m.current(&name("c1")).unwrap().unwrap();
@@ -817,7 +838,15 @@ async fn a_restore_refuses_members_it_cannot_take() {
             let dir = TempDir::new().unwrap();
             let s = empty(dir.path()).await;
             write_backup(&s, &backup).await;
-            let r = restore_first(&s, &name("c1"), &"ef".repeat(32), None, &BTreeMap::new(), at(9)).await;
+            let r = restore_first(
+                &s,
+                &name("c1"),
+                &"ef".repeat(32),
+                None,
+                &BTreeMap::new(),
+                at(9),
+            )
+            .await;
             assert!(r.as_ref().is_err_and(expected), "{why}: {r:?}");
             let checked = Members::from_rows(backup.iter().map(|(k, v)| {
                 (

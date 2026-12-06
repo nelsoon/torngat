@@ -638,7 +638,10 @@ async fn after_a_restore_a_reset_standby_joins_under_its_new_id_and_follows() {
     .await
     .unwrap();
     let backup_key = Key::new("compute", ["members", "backup"]).unwrap();
-    assert!(read.get(&backup_key).unwrap().is_some(), "the backup's data");
+    assert!(
+        read.get(&backup_key).unwrap().is_some(),
+        "the backup's data"
+    );
     let m = torngat_members::read(&s).await.unwrap();
     let old_state = m
         .records()
