@@ -575,8 +575,8 @@ pub struct Answer {
     /// Marshalled `TPMS_ATTEST` and `TPMT_SIGNATURE` of the AK certifying the node key.
     pub certify_attest: Vec<u8>,
     pub certify_signature: Vec<u8>,
-    /// The AK's quote of the boot over the same nonce; `None` if the TPM could not make one.
-    pub boot: Option<BootQuote>,
+    /// The AK's quote of the boot over the same nonce, or why the TPM could not make one.
+    pub boot: Result<BootQuote, String>,
 }
 
 impl Attestation {
@@ -623,7 +623,7 @@ impl Attestation {
         let boot = g
             .quote(nonce)
             .inspect_err(|e| tracing::warn!(error = %e, "cannot quote the boot for the join"))
-            .ok();
+            .map_err(|e| e.to_string());
         Ok(Answer {
             activated_secret: secret.value().to_vec(),
             certify_attest: attest.marshall()?,

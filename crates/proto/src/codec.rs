@@ -6,7 +6,9 @@
 //! ([`MAX_SYNC_UP_BYTES`]), and protobuf lets a few bytes stand for an entry (an empty `Held` is
 //! two bytes): decoded, a 4 MiB page of empty entries would be about two million of them. So a
 //! `SyncUp` over its bound is refused here (`INVALID_ARGUMENT`), on its length, before prost
-//! allocates anything for it. Every other message keeps the service's limit.
+//! allocates anything for it. The join messages other than `TpmJoinAnswer` keep 16 KiB
+//! ([`MAX_JOIN_MESSAGE_BYTES`]), the join endpoint's limit before its transport limit was raised
+//! for the boot log that `TpmJoinAnswer` carries. Every other message keeps the service's limit.
 
 use std::any::TypeId;
 use std::marker::PhantomData;
@@ -25,10 +27,26 @@ use crate::sync::{INVENTORY_PAGE, MAX_HISTORY_BYTES, MAX_ID_BYTES};
 pub const MAX_SYNC_UP_BYTES: usize =
     INVENTORY_PAGE * (MAX_ID_BYTES + 24) + MAX_HISTORY_BYTES + 4096;
 
+/// Most bytes of a join message other than `TpmJoinAnswer`, whose transport limit is raised for
+/// the boot event log it carries: what the join endpoint took before (a CSR is well under 1 KiB,
+/// an EK certificate a few KiB), so that the raised limit serves that one message only.
+pub const MAX_JOIN_MESSAGE_BYTES: usize = 16 * 1024;
+
 /// The most bytes a message of type `U` may have to be decoded.
 pub fn max_bytes<U: 'static>() -> usize {
-    if TypeId::of::<U>() == TypeId::of::<crate::v1::SyncUp>() {
+    use crate::v1::{JoinRequest, RenewWithTokenRequest, ResumeJoinRequest, TpmJoinRequest};
+    let t = TypeId::of::<U>();
+    if t == TypeId::of::<crate::v1::SyncUp>() {
         MAX_SYNC_UP_BYTES
+    } else if [
+        TypeId::of::<JoinRequest>(),
+        TypeId::of::<TpmJoinRequest>(),
+        TypeId::of::<ResumeJoinRequest>(),
+        TypeId::of::<RenewWithTokenRequest>(),
+    ]
+    .contains(&t)
+    {
+        MAX_JOIN_MESSAGE_BYTES
     } else {
         usize::MAX
     }
@@ -129,5 +147,20 @@ mod tests {
             usize::MAX,
             "other messages keep the transport's"
         );
+    }
+
+    /// The join endpoint's transport limit is raised for the boot log of `TpmJoinAnswer` only:
+    /// every other join message keeps 16 KiB, checked before decoding.
+    #[test]
+    fn only_the_tpm_join_answer_takes_a_boot_log() {
+        use crate::v1::{
+            JoinRequest, RenewWithTokenRequest, ResumeJoinRequest, TpmJoinAnswer, TpmJoinRequest,
+        };
+        assert_eq!(max_bytes::<JoinRequest>(), MAX_JOIN_MESSAGE_BYTES);
+        assert_eq!(max_bytes::<TpmJoinRequest>(), MAX_JOIN_MESSAGE_BYTES);
+        assert_eq!(max_bytes::<ResumeJoinRequest>(), MAX_JOIN_MESSAGE_BYTES);
+        assert_eq!(max_bytes::<RenewWithTokenRequest>(), MAX_JOIN_MESSAGE_BYTES);
+        assert_eq!(max_bytes::<TpmJoinAnswer>(), usize::MAX);
+        assert_eq!(MAX_JOIN_MESSAGE_BYTES, 16 * 1024);
     }
 }

@@ -51,9 +51,11 @@ use crate::identity::{self, EnrollError, ResignError};
 use crate::keys;
 use crate::service::{RENEWAL_INTERVAL, internal, store_err};
 
-/// Largest join request accepted: a CSR is well under 1 KiB, an EK certificate a few KiB, and the
-/// boot proof of `FinishTpmJoin` carries the node's boot event log, up to
-/// [`torngat_attest::boot::MAX_LOG_BYTES`] (1 MiB), with room for the rest.
+/// Largest join message accepted by the transport: the answer of `FinishTpmJoin` carries the
+/// node's boot event log, up to [`torngat_attest::boot::MAX_LOG_BYTES`] (1 MiB), with room for the
+/// rest. Every other join message is refused over
+/// [`torngat_proto::codec::MAX_JOIN_MESSAGE_BYTES`] (16 KiB) before it is decoded: a CSR is well
+/// under 1 KiB, an EK certificate a few KiB.
 pub const MAX_JOIN_REQUEST: usize = torngat_attest::boot::MAX_LOG_BYTES + 64 * 1024;
 /// How long after enrolling a node may fetch its certificate again without a token (lost answer).
 pub const RETRY_WINDOW: time::Duration = time::Duration::hours(1);
@@ -612,6 +614,8 @@ impl Join for JoinService {
             &ident,
         )
         .await?;
+        // Shown in status only, and written after the enrollment (not with it): its absence
+        // proves nothing (`boot::record`).
         let check = boot.map(|(_, c)| c);
         crate::boot::record(&self.store, &pending.node, check.as_ref()).await;
         tracing::info!(node = %pending.node, token = %pending.token_rec.id, ?peer, key = "tpm",

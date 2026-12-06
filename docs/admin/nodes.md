@@ -93,9 +93,11 @@ The setting is at `/v1/platform/settings/boot`:
 Each list holds the SHA-256 of a certificate's DER encoding (64 lowercase hex digits), at most 64 per list: `pk`, `kek`
 and `db` are the certificates accepted in the firmware's list of that name (every certificate there must be in its list;
 an entry that is not a certificate, such as an image hash in db, is not accepted); `boot` are the certificates accepted
-to verify boot components (each must also be in db). `torngatd init` records those of its own machine's boot and makes
-boot proof required when TPMs are; on a machine without Secure Boot or without a boot event log it makes it optional and
-says so (`--boot-proof required` refuses instead, `--boot-proof optional` never requires it). A cluster made before
+to verify boot components (each must also be in db). `torngatd init` records those of its own machine's boot, prints the SHA-256 of
+each, and makes boot proof required when TPMs are; on a machine without Secure Boot or without a boot event log it makes
+it optional and says so (`--boot-proof required` refuses instead, `--boot-proof optional` never requires it). A boot
+event log that is there but cannot be read (or is larger than 1 MiB, or does not parse) stops `init` while TPMs are
+required: fix it, or choose `--boot-proof optional`. A cluster made before
 boot proof has no setting: it then counts as required when TPMs are, with nothing accepted, so no node can join until
 you set it (see [Updates and changes](changes.md#boot-proof-at-join)).
 

@@ -281,9 +281,11 @@ pub fn signers_of(log: &[u8]) -> Result<Signers, BootReason> {
 pub const NONCE_TTL: Duration = Duration::from_secs(120);
 pub const MAX_NONCES: usize = 256;
 
-/// Nonces sent for boot proofs and not answered yet: each taken once, within [`NONCE_TTL`]; at
-/// most [`MAX_NONCES`] at a time. Nonces are not secret (they travel in the clear in the request);
-/// what matters is that each is fresh and used once.
+/// Nonces sent for boot proofs whose requests have not ended. What ties an answer to its request
+/// is [`check`]'s comparison of the quote's qualifying data with the nonce sent for it; this store
+/// bounds how many requests are outstanding ([`MAX_NONCES`]) and how old a nonce may be
+/// ([`NONCE_TTL`]), and [`Nonces::redeem`] takes a nonce out, so that it is not good again.
+/// Nonces are not secret (they travel in the clear in the request).
 #[derive(Debug, Default)]
 pub struct Nonces {
     issued: Mutex<Vec<([u8; 32], Instant)>>,

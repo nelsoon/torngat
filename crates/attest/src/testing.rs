@@ -186,3 +186,20 @@ impl SoftAk {
         }
     }
 }
+
+/// A credential for the object named `name` under the trusted EK `ek`, made with the controller's
+/// own [`crate::credential::make_credential`] but without [`crate::begin`]'s checks of the key: for
+/// a test that shows what a TPM does with a key `begin` would refuse. The secret, and the
+/// challenge as a node gets it.
+pub fn credential_for(ek: &crate::Endorsement, name: &[u8]) -> ([u8; 32], crate::Challenge) {
+    let secret = torngat_pki::random::<32>().unwrap();
+    let blob = crate::credential::make_credential(&ek.key, name, &secret).unwrap();
+    (
+        secret,
+        crate::Challenge {
+            id_object: blob.id_object,
+            encrypted_secret: blob.encrypted_secret,
+            nonce: [0; 32],
+        },
+    )
+}

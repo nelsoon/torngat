@@ -107,8 +107,9 @@ pub(crate) fn at_join(
     let Some(q) = boot else {
         if policy.required {
             return Err(Status::failed_precondition(
-                "this cluster requires boot proof, and the node sent none: join it with a \
-                 torngatd of this release",
+                "this cluster requires boot proof, and the node sent none: its TPM could not \
+                 quote its boot (the node's join error says why), or it runs a torngatd release \
+                 without boot proof",
             ));
         }
         return Ok(None);
@@ -125,7 +126,10 @@ pub(crate) fn at_join(
 }
 
 /// Records `check` as `node`'s last, or removes its record (a node that joined without a proof:
-/// no check of an earlier node of that name stays shown). Status only: a failure is logged.
+/// no check of an earlier node of that name stays shown). Status only: a failure is logged. At
+/// join it is a write of its own after the enrollment, so a node can be enrolled without its
+/// record: a missing record means "not checked, or the record was lost", and nothing may decide
+/// from its absence (a check that matters is made again, `prove_boot`).
 pub(crate) async fn record(store: &Store, node: &Name, check: Option<&BootCheck>) {
     let written = async {
         let key = keys::boot_record(node)?;
@@ -450,5 +454,96 @@ mod tests {
         );
         assert!(started.elapsed() >= std::time::Duration::from_secs(10));
         assert_eq!(recorded(&ctl, &n("n1")).await, Some(check));
+    }
+    #[tokio::test]
+    async fn too_many_checks_waiting_is_no_answer_busy() {
+        let (_dir, ctl) = controller().await;
+        let ak = Arc::new(SoftAk::new());
+        enroll(&ctl, &n("n1"), KeyStorage::Tpm, Some(&ak)).await;
+        serve(&ctl, &n("n1"), quoting(ak.clone(), None, BOOT_LOG));
+        // Every nonce taken by checks still waiting: no new check starts.
+        let now = Instant::now();
+        let mut held = Vec::new();
+        while let Some(nonce) = ctl.boot_nonces.issue(now).unwrap() {
+            held.extend([nonce]);
+        }
+        let check = prove_boot(&ctl, &n("n1")).await.unwrap();
+        assert_eq!(
+            (check.result, check.reason),
+            (BootResult::NoAnswer, Some(BootReason::Busy))
+        );
+        for nonce in &held {
+            assert!(ctl.boot_nonces.redeem(nonce, now));
+        }
+        // Too many requests waiting for the node's answers: the link refuses another.
+        let (_opened, _silent) = ctl.links.open(&n("n1"));
+        for _ in 0..16 {
+            let links = ctl.links.clone();
+            tokio::spawn(async move {
+                let _ = links
+                    .console_output(&n("n1"), uuid::Uuid::now_v7(), 1)
+                    .await;
+            });
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let check = prove_boot(&ctl, &n("n1")).await.unwrap();
+        assert_eq!(
+            (check.result, check.reason),
+            (BootResult::NoAnswer, Some(BootReason::Busy))
+        );
+    }
+
+    /// An answer whose nonce was taken before it came (taken twice, or past its time) is no proof
+    /// of now, even when the quote is over that nonce.
+    #[tokio::test]
+    async fn an_answer_for_a_nonce_taken_already_fails() {
+        let (_dir, ctl) = controller().await;
+        let ak = Arc::new(SoftAk::new());
+        enroll(&ctl, &n("n1"), KeyStorage::Tpm, Some(&ak)).await;
+        let nonces = ctl.boot_nonces.clone();
+        let quote = quoting(ak.clone(), None, BOOT_LOG);
+        serve(&ctl, &n("n1"), move |sent| {
+            assert!(nonces.redeem(&sent, Instant::now()));
+            quote(sent)
+        });
+        let check = prove_boot(&ctl, &n("n1")).await.unwrap();
+        assert_eq!(
+            (check.result, check.reason, check.pcr7),
+            (BootResult::Failed, Some(BootReason::Nonce), None)
+        );
+    }
+
+    /// An attestation key description that does not parse, even one whose digest is the
+    /// recorded one.
+    #[tokio::test]
+    async fn an_attestation_key_that_does_not_parse_fails() {
+        let (_dir, ctl) = controller().await;
+        let now = OffsetDateTime::now_utc();
+        let ident = NodeIdentity {
+            spki_sha256: "00".repeat(32),
+            key_storage: KeyStorage::Tpm,
+            issue_time: now,
+            not_after: now + time::Duration::days(365),
+            ek_sha256: None,
+            renewal_token: None,
+            ak_sha256: Some(torngat_attest::boot::ak_sha256(b"not a TPMT_PUBLIC")),
+        };
+        crate::identity::enroll(&ctl.store, &n("n1"), &ident)
+            .await
+            .unwrap();
+        let ak = Arc::new(SoftAk::new());
+        let quote = quoting(ak, None, BOOT_LOG);
+        serve(&ctl, &n("n1"), move |sent| {
+            let mut a = quote(sent);
+            if let Some(node_answer::Answer::BootQuote(q)) = &mut a {
+                q.ak_public = b"not a TPMT_PUBLIC".to_vec();
+            }
+            a
+        });
+        let check = prove_boot(&ctl, &n("n1")).await.unwrap();
+        assert_eq!(
+            (check.result, check.reason),
+            (BootResult::Failed, Some(BootReason::AttestationKey))
+        );
     }
 }

@@ -163,8 +163,18 @@ pub fn begin(
             && k.ecdsa_hash.is_none_or(|h| h == wire::TPM_ALG_SHA256)
     };
     let ak = EccPublic::parse(ak_public)?;
-    // The AK must be restricted (it only signs TPM-generated structures) with an explicit scheme.
-    if !ok(&ak, true) || ak.ecdsa_hash.is_none() {
+    // The AK must be restricted (it only signs TPM-generated structures) with an explicit scheme,
+    // and authorized as the node makes it: by its (empty) authorization value only, no policy.
+    // The activation's proof does not rest on this (a TPM refuses to activate an object whose
+    // private part it does not hold, whatever its policy: `TPM_RC_AUTH_UNAVAILABLE`, pinned by
+    // `a_key_whose_private_part_is_not_in_this_tpm_cannot_activate_a_credential`); it keeps
+    // the AK to the one shape the node makes.
+    if !ok(&ak, true)
+        || ak.ecdsa_hash.is_none()
+        || ak.has_policy
+        || !ak.has(attr::USER_WITH_AUTH)
+        || ak.has(attr::ADMIN_WITH_POLICY)
+    {
         return Err(AttestError::Failed("attestation key attributes"));
     }
     let node = EccPublic::parse(node_public)?;
@@ -453,5 +463,32 @@ mod tests {
             begin(&ek, &loose, &t.node_public, &csr_spki(&t.node)).unwrap_err(),
             AttestError::Failed("attestation key attributes")
         );
+        // An AK with a policy, one that needs a policy for its administrative role, one that
+        // cannot be used with its authorization value: not the AK the node makes.
+        let restricted = attr::RESTRICTED
+            | attr::SIGN
+            | attr::FIXED_TPM
+            | attr::FIXED_PARENT
+            | attr::SENSITIVE_DATA_ORIGIN;
+        let mut with_policy = ecc_public(restricted | attr::USER_WITH_AUTH, true, &ax, &ay);
+        // authPolicy: a TPM2B_DIGEST after nameAlg (2), type (2) and the attributes (4).
+        with_policy.splice(8..10, [0, 32].into_iter().chain([7u8; 32]));
+        for bad in [
+            with_policy,
+            ecc_public(
+                restricted | attr::USER_WITH_AUTH | attr::ADMIN_WITH_POLICY,
+                true,
+                &ax,
+                &ay,
+            ),
+            ecc_public(restricted, true, &ax, &ay),
+        ] {
+            assert_eq!(
+                begin(&ek, &bad, &t.node_public, &csr_spki(&t.node)).unwrap_err(),
+                AttestError::Failed("attestation key attributes")
+            );
+        }
+        // The AK the node makes passes.
+        assert!(begin(&ek, &t.ak_public, &t.node_public, &csr_spki(&t.node)).is_ok());
     }
 }

@@ -13,7 +13,7 @@ publish = false
 tpm = ["dep:tss-esapi", "dep:p256", "dep:torngat-attest"]
 # Tests only: a software TPM's PCR 7 extended with a real boot's events (`tpm::TpmKey::test_boot_log`).
 # Never in a release build.
-tpm-test-util = ["tpm", "dep:torngat-boottrust"]
+tpm-test-util = ["tpm", "dep:torngat-boottrust", "torngat-attest/test-util"]
 
 [dependencies]
 p256 = { version = "0.14", default-features = false, features = ["ecdsa"], optional = true }

@@ -280,3 +280,270 @@ fn a_real_quote_verifies_with_the_controller_side_code() {
     bad[last] ^= 1;
     assert!(again.load_ak(&bad).is_err());
 }
+
+/// What the join's proof rests on (`docs/SECURITY-NOTES.md`, node identity / join): a credential
+/// made for an attestation key's name is given back only by a TPM that holds that key's private
+/// part. A key whose public part alone is loaded (`TPM2_LoadExternal`, as someone would load an
+/// attestation key that lives in another TPM or in software, to activate its credential with this
+/// TPM's EK) is refused, with the attributes `begin` checks, in the null and the owner hierarchy,
+/// whatever authorization the caller uses: the empty password, an HMAC session, or a policy
+/// session for the policy the caller chose for that key (`begin` refuses such keys too, but the
+/// proof does not rest on that). With the private part loaded, the same flows give the secret back.
+#[cfg(feature = "tpm-test-util")]
+#[test]
+fn a_key_whose_private_part_is_not_in_this_tpm_cannot_activate_a_credential() {
+    use std::str::FromStr;
+    use tss_esapi::attributes::{ObjectAttributesBuilder, SessionAttributesBuilder};
+    use tss_esapi::constants::{CommandCode, SessionType};
+    use tss_esapi::handles::{AuthHandle, KeyHandle, SessionHandle};
+    use tss_esapi::interface_types::algorithm::{HashingAlgorithm, PublicAlgorithm};
+    use tss_esapi::interface_types::ecc::EccCurve;
+    use tss_esapi::interface_types::resource_handles::Hierarchy;
+    use tss_esapi::interface_types::session_handles::{AuthSession, PolicySession};
+    use tss_esapi::structures::{
+        Digest, EccParameter, EccPoint, EccScheme, EncryptedSecret, HashScheme, IdObject,
+        KeyDerivationFunctionScheme, Public, PublicBuilder, PublicEccParametersBuilder,
+        SymmetricDefinition, SymmetricDefinitionObject,
+    };
+    use tss_esapi::traits::Marshall;
+
+    let _one = TPM
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(tcti) = tcti() else { return };
+    // The node key and EK the challenge is made for, as `begin` takes them.
+    let (key, _) = TpmKey::create(&tcti).unwrap();
+    let node_public = key.public_marshalled().unwrap();
+    let csr_spki = torngat_pki::ca::csr_spki_sha256(&key.csr().unwrap()).unwrap();
+    drop(key);
+    let ek_cert = torngat_agent::tpm::ek_certificate(&tcti).unwrap();
+    let ek = torngat_attest::verify_endorsement(&ek_cert, &anchors(), None).unwrap();
+
+    // PolicyCommandCode(ActivateCredential): SHA-256(0^32 || TPM_CC_PolicyCommandCode || code).
+    let pcc = {
+        use sha2::Digest as _;
+        let mut h = sha2::Sha256::new();
+        h.update([0u8; 32]);
+        h.update(0x0000_016Cu32.to_be_bytes());
+        h.update(0x0000_0147u32.to_be_bytes());
+        Digest::try_from(h.finalize().to_vec()).unwrap()
+    };
+    // (name, admin with policy, user with auth, policy): our template, then policies the caller
+    // could choose (`begin` does not look at them).
+    let variants = [
+        ("our template", false, true, None),
+        ("policy, adminWithPolicy", true, true, Some(pcc.clone())),
+        ("policy, no adminWithPolicy", false, true, Some(pcc.clone())),
+        ("policy only", true, false, Some(pcc.clone())),
+    ];
+    let template = |admin: bool, user: bool, policy: &Option<Digest>, point: EccPoint| -> Public {
+        let attrs = ObjectAttributesBuilder::new()
+            .with_fixed_tpm(true)
+            .with_fixed_parent(true)
+            .with_sensitive_data_origin(true)
+            .with_user_with_auth(user)
+            .with_admin_with_policy(admin)
+            .with_no_da(true)
+            .with_restricted(true)
+            .with_sign_encrypt(true)
+            .build()
+            .unwrap();
+        let mut b = PublicBuilder::new()
+            .with_public_algorithm(PublicAlgorithm::Ecc)
+            .with_name_hashing_algorithm(HashingAlgorithm::Sha256)
+            .with_object_attributes(attrs)
+            .with_ecc_parameters(
+                PublicEccParametersBuilder::new()
+                    .with_symmetric(SymmetricDefinitionObject::Null)
+                    .with_ecc_scheme(EccScheme::EcDsa(HashScheme::new(HashingAlgorithm::Sha256)))
+                    .with_curve(EccCurve::NistP256)
+                    .with_is_signing_key(true)
+                    .with_restricted(true)
+                    .with_key_derivation_function_scheme(KeyDerivationFunctionScheme::Null)
+                    .build()
+                    .unwrap(),
+            )
+            .with_ecc_unique_identifier(point);
+        if let Some(p) = policy {
+            b = b.with_auth_policy(p.clone());
+        }
+        b.build().unwrap()
+    };
+
+    let mut ctx =
+        tss_esapi::Context::new(tss_esapi::tcti_ldr::TctiNameConf::from_str(&tcti).unwrap())
+            .unwrap();
+    let (attrs, mask) = SessionAttributesBuilder::new().build();
+    let start = |ctx: &mut tss_esapi::Context, kind| {
+        let s = ctx
+            .start_auth_session(
+                None,
+                None,
+                None,
+                kind,
+                SymmetricDefinition::AES_128_CFB,
+                HashingAlgorithm::Sha256,
+            )
+            .unwrap()
+            .unwrap();
+        ctx.tr_sess_set_attributes(s, attrs, mask).unwrap();
+        s
+    };
+    // Activates `challenge` for the object `ak` with the EK `ekh`, authorizing `ak` as `how`.
+    let activate = |ctx: &mut tss_esapi::Context,
+                    ak: KeyHandle,
+                    ekh: KeyHandle,
+                    how: &str,
+                    c: &torngat_attest::Challenge|
+     -> Result<Vec<u8>, String> {
+        let ak_session = match how {
+            "password" => AuthSession::Password,
+            "hmac" => start(ctx, SessionType::Hmac),
+            _ => {
+                let s = start(ctx, SessionType::Policy);
+                ctx.policy_command_code(
+                    PolicySession::try_from(s).unwrap(),
+                    CommandCode::ActivateCredential,
+                )
+                .unwrap();
+                s
+            }
+        };
+        let hmac = start(ctx, SessionType::Hmac);
+        let ek_policy = start(ctx, SessionType::Policy);
+        ctx.execute_with_session(Some(hmac), |c| {
+            c.policy_secret(
+                PolicySession::try_from(ek_policy).unwrap(),
+                AuthHandle::Endorsement,
+                Default::default(),
+                Default::default(),
+                Default::default(),
+                None,
+            )
+        })
+        .unwrap();
+        ctx.set_sessions((Some(ak_session), Some(ek_policy), None));
+        let r = ctx.activate_credential(
+            ak,
+            ekh,
+            IdObject::try_from(c.id_object.clone()).unwrap(),
+            EncryptedSecret::try_from(c.encrypted_secret.clone()).unwrap(),
+        );
+        ctx.clear_sessions();
+        for s in [
+            Some(hmac),
+            Some(ek_policy),
+            (how != "password").then_some(ak_session),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let _ = ctx.flush_context(SessionHandle::from(s).into());
+        }
+        r.map(|d| d.value().to_vec()).map_err(|e| format!("{e}"))
+    };
+
+    let ekh = tss_esapi::abstraction::ek::create_ek_object(
+        &mut ctx,
+        tss_esapi::interface_types::algorithm::AsymmetricAlgorithm::Rsa,
+        None,
+    )
+    .unwrap();
+    for (name, admin, user, policy) in &variants {
+        // An attestation key made outside this TPM: only its public part comes here.
+        let soft = torngat_pki::ca::node_key().unwrap();
+        let raw = soft.public_key_raw();
+        let point = EccPoint::new(
+            EccParameter::try_from(raw[1..33].to_vec()).unwrap(),
+            EccParameter::try_from(raw[33..65].to_vec()).unwrap(),
+        );
+        let public = template(*admin, *user, policy, point);
+        let ak_public = public.marshall().unwrap();
+        // The controller's own credential code, for this key's name (`begin` passes our template
+        // and refuses the others).
+        let ak_name = torngat_attest::wire::EccPublic::parse(&ak_public)
+            .unwrap()
+            .name;
+        let (_, challenge) = torngat_attest::testing::credential_for(&ek, &ak_name);
+        assert_eq!(
+            torngat_attest::begin(&ek, &ak_public, &node_public, &csr_spki).is_ok(),
+            *name == "our template"
+        );
+        for hierarchy in [Hierarchy::Null, Hierarchy::Owner] {
+            let ext = match ctx.load_external_public(public.clone(), hierarchy) {
+                Ok(h) => h,
+                Err(e) => {
+                    eprintln!("{name}, {hierarchy:?}: LoadExternal refused: {e}");
+                    continue;
+                }
+            };
+            for how in ["password", "hmac", "policy"] {
+                let r = activate(&mut ctx, ext, ekh, how, &challenge);
+                eprintln!("{name}, {hierarchy:?}, {how}: {r:?}");
+                assert!(r.is_err(), "{name}, {hierarchy:?}, {how}: activated");
+            }
+            ctx.flush_context(ext.into()).unwrap();
+        }
+    }
+
+    // Control: the same flows with the private part loaded give the secret back, so the refusals
+    // above are the TPM's rule, not a fault of this test.
+    let srk = ctx
+        .execute_with_nullauth_session(|c| {
+            let attrs = ObjectAttributesBuilder::new()
+                .with_fixed_tpm(true)
+                .with_fixed_parent(true)
+                .with_sensitive_data_origin(true)
+                .with_user_with_auth(true)
+                .with_no_da(true)
+                .with_restricted(true)
+                .with_decrypt(true)
+                .build()?;
+            let public = PublicBuilder::new()
+                .with_public_algorithm(PublicAlgorithm::Ecc)
+                .with_name_hashing_algorithm(HashingAlgorithm::Sha256)
+                .with_object_attributes(attrs)
+                .with_ecc_parameters(
+                    PublicEccParametersBuilder::new_restricted_decryption_key(
+                        SymmetricDefinitionObject::AES_128_CFB,
+                        EccCurve::NistP256,
+                    )
+                    .build()?,
+                )
+                .with_ecc_unique_identifier(EccPoint::default())
+                .build()?;
+            c.create_primary(Hierarchy::Owner, public, None, None, None, None)
+        })
+        .unwrap()
+        .key_handle;
+    for ((name, admin, user, policy), how) in [(&variants[0], "password"), (&variants[1], "policy")]
+    {
+        let created = ctx
+            .execute_with_nullauth_session(|c| {
+                c.create(
+                    srk,
+                    template(*admin, *user, policy, EccPoint::default()),
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            })
+            .unwrap();
+        let ak = ctx
+            .execute_with_nullauth_session(|c| {
+                c.load(srk, created.out_private, created.out_public.clone())
+            })
+            .unwrap();
+        let ak_public = created.out_public.marshall().unwrap();
+        let ak_name = torngat_attest::wire::EccPublic::parse(&ak_public)
+            .unwrap()
+            .name;
+        let (secret, challenge) = torngat_attest::testing::credential_for(&ek, &ak_name);
+        let r = activate(&mut ctx, ak, ekh, how, &challenge);
+        assert_eq!(r.as_deref(), Ok(&secret[..]), "control {name}, {how}");
+        ctx.flush_context(ak.into()).unwrap();
+    }
+    ctx.flush_context(srk.into()).unwrap();
+    ctx.flush_context(ekh.into()).unwrap();
+}

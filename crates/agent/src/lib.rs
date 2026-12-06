@@ -1357,8 +1357,11 @@ async fn answer_requests<R: Runtime>(
         return std::future::pending().await;
     };
     let hubs = hub::Hubs::default();
-    // Console sessions end with the controller session.
+    // Console sessions and a boot proof in progress end with the controller session.
     let mut sessions = tokio::task::JoinSet::new();
+    // Set while the TPM quotes for a boot proof (until the TPM call returns, also past the
+    // answer's timeout): one at a time.
+    let proving = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     while let Some(r) = requests.message().await? {
         while sessions.try_join_next().is_some() {}
         let answer = match r.request {
@@ -1379,7 +1382,25 @@ async fn answer_requests<R: Runtime>(
                     Err(a) => *a,
                 }
             }
-            Some(node_request::Request::ProveBoot(p)) => prove_boot(key, p.nonce).await,
+            // Beside the other requests: a slow TPM does not hold back console requests.
+            Some(node_request::Request::ProveBoot(p)) => {
+                if proving.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    tracing::warn!("a boot proof is already in progress: this one is refused");
+                    node_answer::Answer::Failed(Failed {})
+                } else {
+                    let (key, answers, id) = (key.clone(), answers.clone(), r.id);
+                    let done = ProofDone(proving.clone());
+                    sessions.spawn(async move {
+                        let answer = prove_boot(key, p.nonce, done).await;
+                        let a = NodeAnswer {
+                            id,
+                            answer: Some(answer),
+                        };
+                        let _ = answers.send(a).await;
+                    });
+                    continue;
+                }
+            }
             // From a newer controller.
             None => node_answer::Answer::Failed(Failed {}),
         };
@@ -1495,14 +1516,27 @@ async fn console_session(
 /// qualifying data.
 const BOOT_NONCE: std::ops::RangeInclusive<usize> = 16..=64;
 
+/// Clears the "boot proof in progress" flag when dropped: once the TPM call is over.
+struct ProofDone(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for ProofDone {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// The node's proof of its boot over `nonce` ([`NodeKey::prove_boot`]), or `Failed` when it has
-/// none (a file key, no attestation key, a TPM error: said in this node's log only).
-async fn prove_boot(key: &NodeKey, nonce: Vec<u8>) -> node_answer::Answer {
+/// none (a file key, no attestation key, a TPM error: said in this node's log only). `done` is
+/// dropped when the TPM call returns, which may be after the answer (a TPM that hangs): the
+/// signatures of the node key wait behind it meanwhile, in the same TPM helper.
+async fn prove_boot(key: NodeKey, nonce: Vec<u8>, done: ProofDone) -> node_answer::Answer {
     if !BOOT_NONCE.contains(&nonce.len()) {
         return node_answer::Answer::Failed(Failed {});
     }
-    let key = key.clone();
-    let quote = tokio::task::spawn_blocking(move || key.prove_boot(&nonce));
+    let quote = tokio::task::spawn_blocking(move || {
+        let _done = done;
+        key.prove_boot(&nonce)
+    });
     // Shorter than the controller waits.
     match tokio::time::timeout(Duration::from_secs(8), quote).await {
         Ok(Ok(Ok(q))) => node_answer::Answer::BootQuote(q),
@@ -1511,7 +1545,10 @@ async fn prove_boot(key: &NodeKey, nonce: Vec<u8>) -> node_answer::Answer {
             node_answer::Answer::Failed(Failed {})
         }
         _ => {
-            tracing::warn!("cannot prove the boot: the TPM did not answer in time");
+            tracing::warn!(
+                "cannot prove the boot: the TPM did not answer within 8 seconds (the quote goes \
+                 on; no other boot proof starts until it ends)"
+            );
             node_answer::Answer::Failed(Failed {})
         }
     }
@@ -1890,7 +1927,7 @@ mod tests {
     /// names a storage or unit tool.
     #[test]
     fn no_drop_in_the_agent_runs_a_tool() {
-        const REVIEWED: [&str; 8] = [
+        const REVIEWED: [&str; 9] = [
             "Aborting",    // aborts a task of this process
             "Attached",    // counts a console session
             "Attestation", // flushes TPM handles
@@ -1898,6 +1935,7 @@ mod tests {
             "Counted",     // counts metadata requests
             "FileDisk",    // tests only: unlocks its lock file
             "Hub",         // aborts its console tasks
+            "ProofDone",   // clears the "boot proof in progress" flag; runs no tool
             "SystemDisk",  // unlocks its lock file; runs no tool
         ];
         const TOOLS: [&str; 9] = [

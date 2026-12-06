@@ -24,6 +24,7 @@ pub mod attr {
     pub const FIXED_PARENT: u32 = 1 << 4;
     pub const SENSITIVE_DATA_ORIGIN: u32 = 1 << 5;
     pub const USER_WITH_AUTH: u32 = 1 << 6;
+    pub const ADMIN_WITH_POLICY: u32 = 1 << 7;
     pub const RESTRICTED: u32 = 1 << 16;
     pub const DECRYPT: u32 = 1 << 17;
     pub const SIGN: u32 = 1 << 18;
@@ -75,6 +76,8 @@ impl<'a> Reader<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EccPublic {
     pub attributes: u32,
+    /// Whether the key has an authorization policy (`authPolicy` not empty).
+    pub has_policy: bool,
     /// Signing scheme hash if a scheme is set (`TPM_ALG_ECDSA` only).
     pub ecdsa_hash: Option<u16>,
     /// Whether a symmetric algorithm is set (storage keys only).
@@ -105,7 +108,7 @@ impl EccPublic {
             return Err(AttestError::Unsupported("name algorithm"));
         }
         let attributes = r.u32()?;
-        let _auth_policy = r.tpm2b()?;
+        let has_policy = !r.tpm2b()?.is_empty();
         // TPMS_ECC_PARMS
         let sym = r.u16()?;
         let has_symmetric = sym != TPM_ALG_NULL;
@@ -132,6 +135,7 @@ impl EccPublic {
         name.extend_from_slice(&Sha256::digest(raw));
         Ok(Self {
             attributes,
+            has_policy,
             ecdsa_hash,
             has_symmetric,
             x,

@@ -437,22 +437,23 @@ async fn tpm_join(
     // The boot proof, by the attestation key over the challenge's nonce: the controller records
     // that key, so it is saved first (a resumed join keeps it). Without a quote, nothing is sent
     // and the key is not kept: the controller records none.
-    let boot = match ans.boot {
-        Some(q) => {
+    let (boot, not_quoted) = match ans.boot {
+        Ok(q) => {
             if let Some(path) = key.ak_file() {
                 crate::replace_private(path, &att_blob)
                     .map_err(|e| JoinError::Key(format!("{}: {e}", path.display())))?;
             }
-            Some(BootQuote {
+            let quote = BootQuote {
                 quote: q.quote,
                 signature: q.signature,
                 pcr7: q.pcr7.to_vec(),
                 pcr11: q.pcr11.to_vec(),
                 event_log: blocking(|| crate::tpm::read_event_log(key.event_log())),
                 ak_public: Vec::new(),
-            })
+            };
+            (Some(quote), None)
         }
-        None => None,
+        Err(e) => (None, Some(e)),
     };
     Ok(client
         .finish_tpm_join(TpmJoinAnswer {
@@ -463,7 +464,14 @@ async fn tpm_join(
             boot,
         })
         .await
-        .map_err(refused)?
+        // A refusal says what this node could not do itself: the controller only sees no proof.
+        .map_err(|s| match &not_quoted {
+            Some(e) => JoinError::Refused(format!(
+                "{} (this node could not quote its boot: {e})",
+                s.message()
+            )),
+            None => refused(s),
+        })?
         .into_inner()
         .cert_chain_pem)
 }
