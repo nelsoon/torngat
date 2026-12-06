@@ -446,22 +446,6 @@ impl Ctx {
 /// How often a member reads the cluster level from its own replica.
 pub(crate) const LEVEL_EVERY: Duration = Duration::from_secs(5);
 
-/// The level stored in this replica's applied state (`None`: it has none yet), which a follower
-/// can read.
-async fn local_level(store: &torngat_store::Store) -> Res<Option<torngat_members::level::Stored>> {
-    let s = store.clone();
-    let read = tokio::task::spawn_blocking(move || {
-        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
-            s.local_get(&torngat_members::level::key()?)?
-                .into_stale_value(),
-        )
-    })
-    .await??;
-    Ok(read
-        .map(|v| torngat_members::level::decode(&v.value))
-        .transpose()?)
-}
-
 /// Makes `protocol`'s active number the one the level stored in `store` maps to. A store without
 /// a level (or one this version does not read) leaves the number as it is: the lowest the member
 /// accepts, which `Wired::open` sets before Raft starts ([`torngat_peer::Protocol::start_low`]).
@@ -469,7 +453,7 @@ pub(crate) async fn apply_level(
     store: &torngat_store::Store,
     protocol: &torngat_peer::Protocol,
 ) -> Res<()> {
-    if let Some(stored) = local_level(store).await? {
+    if let Some(stored) = torngat_peer::stored_level(store).await? {
         protocol.set_active(torngat_members::level::peer_protocol(stored.level))?;
     }
     Ok(())
@@ -538,7 +522,7 @@ impl Standby {
         // A level this release's peer numbers cannot match: refused. A replica with no level yet
         // (its first join) asks nothing.
         let own = wired.dialer.protocol().own();
-        match local_level(&wired.store).await {
+        match torngat_peer::stored_level(&wired.store).await {
             Ok(Some(stored)) => {
                 if let Err(e) = crate::check_peer_number(own, stored.level) {
                     let _ = wired.store.shutdown().await;

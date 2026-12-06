@@ -415,6 +415,28 @@ impl StoredRoster {
     }
 }
 
+/// The cluster level stored in this replica's applied state (`None`: it has none yet), read
+/// without asking the leader, so a follower can read it. The read runs off the runtime's threads.
+///
+/// A stale read is safe here: the level is never lowered, so a stale value is the same as the
+/// current one or lower, and a lower level maps to the same peer protocol number or a lower one,
+/// which every member accepts. The number it gives is never one a member does not accept.
+pub async fn stored_level(
+    store: &Store,
+) -> Result<Option<torngat_members::level::Stored>, Box<dyn std::error::Error + Send + Sync>> {
+    let s = store.clone();
+    let read = tokio::task::spawn_blocking(move || {
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
+            s.local_get(&torngat_members::level::key()?)?
+                .into_stale_value(),
+        )
+    })
+    .await??;
+    Ok(read
+        .map(|v| torngat_members::level::decode(&v.value))
+        .transpose()?)
+}
+
 /// What the transport knows of the records in `rows`.
 fn members(rows: torngat_store::Rows) -> Vec<Member> {
     let found = torngat_members::Members::from_rows(rows);

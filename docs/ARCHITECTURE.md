@@ -70,8 +70,8 @@ Improvement Proposals ([AIP](https://google.aip.dev)). Mutations that take time 
   (`Store::read_index`) and the replica waits until it has applied it (`Store::linearized`,
   openraft's follower read), one read per index.
   A replica's local state without the leader (`Store::local_view`, with its applied index as the
-  revision, and `Store::local_get`; both for the peer transport's authorization, the first for its
-  member list) may be behind by any amount; only the callers the design allows use it, and a test
+  revision, and `Store::local_get`; both for the peer transport, the first for its authorization (its
+  member list), the second for its protocol number (the stored level)) may be behind by any amount; only the callers the design allows use it, and a test
   pins them by file.
 - Controllers use the same resource API as external clients, never the store directly.
 - Each agent holds one `Sync` stream (`control.proto`) of what is wanted on its node, object by

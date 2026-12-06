@@ -83,7 +83,7 @@ use std::time::{Duration, Instant};
 
 pub use auth::{Authority, Bootstrap, Clock, Refusal};
 pub use members::{Kind, Member, Roster, StaticRoster};
-pub use stored::StoredRoster;
+pub use stored::{StoredRoster, stored_level};
 pub use wired::{Wired, knows_voters};
 
 /// The peer protocol number of this release: the encoding of openraft 0.10.1's messages in
