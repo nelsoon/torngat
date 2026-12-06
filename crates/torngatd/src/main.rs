@@ -531,13 +531,17 @@ async fn new_admin_token_cmd(data: PathBuf) -> Res<()> {
     let store = open_offline(&data, Alone::OnlyVoter).await?;
     // Only now, the store's lock held: another run is not in progress.
     if next.exists() {
-        store.shutdown().await?;
-        return Err(format!(
+        let said = format!(
             "{} is there: an earlier new-admin-token was interrupted, and that file may hold the \
              token the store checks. {}",
             next.display(),
             which_token(&token, &next),
-        )
+        );
+        // The instruction first, whatever stopping the store does.
+        return Err(match store.shutdown().await {
+            Ok(()) => said,
+            Err(s) => format!("{said} (stopping the store failed too: {s})"),
+        }
         .into());
     }
     let replaced = async {
@@ -1047,8 +1051,11 @@ async fn open_offline(data: &Path, alone: Alone) -> Res<torngat_store::Store> {
             .map_err(|e| format!("this controller could not lead its store alone ({e})").into())
     };
     if let Err(e) = ready.await {
-        store.shutdown().await?;
-        return Err(e);
+        // The refusal first, whatever stopping the store does.
+        return Err(match store.shutdown().await {
+            Ok(()) => e,
+            Err(s) => format!("{e} (stopping the store failed too: {s})").into(),
+        });
     }
     Ok(store)
 }
