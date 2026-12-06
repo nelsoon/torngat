@@ -543,7 +543,8 @@ async fn write_backup(s: &Store, values: &BTreeMap<String, Vec<u8>>) {
 }
 
 /// A restore of a backup of this release: member 1 is the restored node with its new key, state
-/// voter, its address kept; every other record (a removed one byte for byte, a non-voting member)
+/// voter, its address kept; a standby is ended (`removed`), kept or not, and no member is made
+/// (the running leader's reconciler makes a kept one again); a removed record, one being removed
 /// and the counter are as the backup has them, so no id is given again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restore_gives_member_1_the_new_key_and_ends_the_other_members() {
@@ -574,12 +575,8 @@ async fn a_restore_gives_member_1_the_new_key_and_ends_the_other_members() {
     let s = empty(dir.path()).await;
     write_backup(&s, &backup).await;
     let key = "ef".repeat(32);
-    // n3's identity in the backup holds another key than its record (the rule: a new record
-    // takes the identity's).
-    let n3_key = "cd".repeat(32);
-    let identities = BTreeMap::from([(name("n3"), n3_key.clone())]);
     let keep = BTreeSet::from([name("n3")]);
-    let restored = restore_first(&s, &name("c1"), &key, None, &identities, &keep, at(10))
+    let restored = restore_first(&s, &name("c1"), &key, None, &keep, at(10))
         .await
         .unwrap();
     let after = raft_values(&s).await;
@@ -592,46 +589,36 @@ async fn a_restore_gives_member_1_the_new_key_and_ends_the_other_members() {
     );
     assert_eq!(first.address, new("c1").address, "its address is kept");
     assert_eq!(restored.address, first.address);
-    // The tombstone and a member already removing are as in the backup.
-    for k in [record_key(gone).unwrap(), record_key(leaving).unwrap()] {
+    // The tombstone, a member already removing and the counter are as in the backup.
+    for k in [
+        record_key(gone).unwrap(),
+        record_key(leaving).unwrap(),
+        next_id_key().unwrap(),
+    ] {
         assert_eq!(after[k.as_str()], backup[k.as_str()], "{k}");
     }
-    // The old cluster's non-voting member is ended, and its node is a member again under the
-    // next id, `adding`, at its address, for its identity's key.
+    // The old cluster's non-voting member is ended, kept or not: restore makes no member.
     let old = decode(&after[record_key(standby).unwrap().as_str()]).unwrap();
     assert_eq!((old.state, old.since), (MemberState::Removed, at(10)));
-    let (sid, _, r) = m.current(&name("n3")).unwrap().unwrap();
-    assert_eq!(sid, leaving + 1, "a new id, never one given before");
-    assert_eq!(
-        (r.kind, r.state, r.address, &r.spki_sha256),
-        (
-            MemberKind::NonVoting,
-            MemberState::Adding,
-            new("n3").address,
-            &n3_key
-        )
-    );
+    assert!(m.current(&name("n3")).unwrap().is_none());
     assert_eq!(
         restored.standbys,
         vec![RestoredStandby {
             node: name("n3"),
             old: standby,
             kept: true,
-            new: Some(sid),
         }]
     );
-    assert_eq!(m.counter().unwrap().0, leaving + 2);
-    assert_eq!(after.len(), backup.len() + 1);
-    // The next member takes the id after those, never one given before.
-    assert_eq!(create(&s, &new("n4"), at(11)).await.unwrap(), leaving + 2);
+    assert_eq!(after.len(), backup.len());
+    // The next member takes the id after the backup's, never one given before.
+    assert_eq!(create(&s, &new("n4"), at(11)).await.unwrap(), leaving + 1);
     s.shutdown().await.unwrap();
 }
 
-/// A standby of the backup whose node has no identity in the backup (which the API never leaves:
-/// a member's node is not removed): its record is ended and no new one is made; the restore goes
-/// on. A removed record stays as it was, byte for byte, also once restored again.
+/// A standby ended by a restore stays removed, byte for byte, when the restored cluster's backup is
+/// restored again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_restore_ends_a_standby_without_an_identity_and_makes_no_new_record() {
+async fn a_tombstone_made_by_a_restore_stays_as_it_is_when_restored_again() {
     let dir = TempDir::new().unwrap();
     let old = one(dir.path()).await;
     let lost = create(&old, &new("n2"), at(1)).await.unwrap();
@@ -647,26 +634,16 @@ async fn a_restore_ends_a_standby_without_an_identity_and_makes_no_new_record() 
     let dir = TempDir::new().unwrap();
     let s = empty(dir.path()).await;
     write_backup(&s, &backup).await;
-    let restored = restore_first(
+    restore_first(
         &s,
         &name("c1"),
         &"ef".repeat(32),
         None,
-        &BTreeMap::new(),
         &BTreeSet::from([name("n2")]),
         at(5),
     )
     .await
     .unwrap();
-    assert_eq!(
-        restored.standbys,
-        vec![RestoredStandby {
-            node: name("n2"),
-            old: lost,
-            kept: true,
-            new: None,
-        }]
-    );
     let m = read(&s).await.unwrap();
     assert!(m.current(&name("n2")).unwrap().is_none());
     assert_eq!(m.counter().unwrap().0, lost + 1, "no id taken");
@@ -678,7 +655,6 @@ async fn a_restore_ends_a_standby_without_an_identity_and_makes_no_new_record() 
     );
     s.shutdown().await.unwrap();
 
-    // A backup of the restored cluster, restored again: the tombstone is kept as it is.
     let dir = TempDir::new().unwrap();
     let s = empty(dir.path()).await;
     write_backup(&s, &ended).await;
@@ -687,7 +663,6 @@ async fn a_restore_ends_a_standby_without_an_identity_and_makes_no_new_record() 
         &name("c1"),
         &"ab".repeat(32),
         None,
-        &BTreeMap::new(),
         &BTreeSet::new(),
         at(9),
     )
@@ -697,9 +672,9 @@ async fn a_restore_ends_a_standby_without_an_identity_and_makes_no_new_record() 
     s.shutdown().await.unwrap();
 }
 
-/// The standbys the operator does not name are ended (`removed`) and get no new record; a name
-/// that is not a standby of the backup (a node without a record, one being removed, member 1)
-/// refuses the restore before anything is written.
+/// Every standby is ended, named or not, and reported as kept or not; a name that is not a standby
+/// of the backup (a node without a record, one being removed, member 1) refuses the restore before
+/// anything is written.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restore_keeps_only_the_standbys_named() {
     let dir = TempDir::new().unwrap();
@@ -718,22 +693,12 @@ async fn a_restore_keeps_only_the_standbys_named() {
     .unwrap();
     let backup = raft_values(&old).await;
     old.shutdown().await.unwrap();
-    let identities = BTreeMap::from([(name("n2"), "cd".repeat(32)), (name("n3"), "cd".repeat(32))]);
     for bad in ["n9", "n4", "c1"] {
         let dir = TempDir::new().unwrap();
         let s = empty(dir.path()).await;
         write_backup(&s, &backup).await;
         let keep = BTreeSet::from([name("n2"), name(bad)]);
-        let r = restore_first(
-            &s,
-            &name("c1"),
-            &"ef".repeat(32),
-            None,
-            &identities,
-            &keep,
-            at(5),
-        )
-        .await;
+        let r = restore_first(&s, &name("c1"), &"ef".repeat(32), None, &keep, at(5)).await;
         assert!(
             matches!(&r, Err(MemberError::Restore(m)) if m.contains(bad) && m.contains("not a standby")),
             "{bad}: {r:?}"
@@ -759,18 +724,9 @@ async fn a_restore_keeps_only_the_standbys_named() {
     let s = empty(dir.path()).await;
     write_backup(&s, &backup).await;
     let keep = BTreeSet::from([name("n2")]);
-    let r = restore_first(
-        &s,
-        &name("c1"),
-        &"ef".repeat(32),
-        None,
-        &identities,
-        &keep,
-        at(5),
-    )
-    .await
-    .unwrap();
-    let again = leaving + 1;
+    let r = restore_first(&s, &name("c1"), &"ef".repeat(32), None, &keep, at(5))
+        .await
+        .unwrap();
     assert_eq!(
         r.standbys,
         vec![
@@ -778,18 +734,19 @@ async fn a_restore_keeps_only_the_standbys_named() {
                 node: name("n2"),
                 old: kept,
                 kept: true,
-                new: Some(again),
             },
             RestoredStandby {
                 node: name("n3"),
                 old: dropped,
                 kept: false,
-                new: None,
             },
         ]
     );
     let m = read(&s).await.unwrap();
-    assert_eq!(m.current(&name("n2")).unwrap().unwrap().0, again);
+    assert!(
+        m.current(&name("n2")).unwrap().is_none(),
+        "restore makes no member"
+    );
     assert!(
         m.current(&name("n3")).unwrap().is_none(),
         "not kept: no member"
@@ -821,7 +778,6 @@ async fn a_restore_takes_the_peer_address_given() {
         &name("c1"),
         &"ef".repeat(32),
         Some(given),
-        &BTreeMap::new(),
         &BTreeSet::new(),
         at(10),
     )
@@ -842,7 +798,6 @@ async fn a_restore_takes_the_peer_address_given() {
         &name("c1"),
         &"ef".repeat(32),
         Some(given),
-        &BTreeMap::new(),
         &BTreeSet::new(),
         at(1),
     )
@@ -927,7 +882,6 @@ async fn a_restore_of_a_backup_without_records_makes_member_1() {
         &name("c1"),
         &"ef".repeat(32),
         None,
-        &BTreeMap::new(),
         &BTreeSet::new(),
         at(1),
     )
@@ -958,7 +912,6 @@ async fn a_restore_refuses_members_it_cannot_take() {
                 &name("c1"),
                 &"ef".repeat(32),
                 None,
-                &BTreeMap::new(),
                 &BTreeSet::new(),
                 at(9),
             )

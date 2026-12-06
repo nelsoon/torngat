@@ -2685,11 +2685,11 @@ async fn store_roles(store: &Store, n: &str, roles: Value) {
     .await;
 }
 
-/// Roles and record that disagree after a race are refused, not answered as done: the role held
-/// while its record is `removing` (an update that took the role away marked it after one that
-/// gave it back had passed its check), and the role stored while no member could be made (the
-/// node left `active` in between). The node keeps the roles written, the records are as they
-/// were, and setting the roles again once the cause is gone makes the member.
+/// The role stored while no member could be made (the node left `active` in between) is refused,
+/// not answered as done; the node keeps the roles written, the records are as they were, and
+/// setting the roles again once the cause is gone makes the member. The role held while its record
+/// is `removing` (a renewal, or updates that crossed) is not refused to an update that does not
+/// give the role now: once the record is removed, the leader's reconciler makes the new member.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_role_left_without_its_member_is_refused_not_answered_as_done() {
     use torngat_api::node::MemberState;
@@ -2698,7 +2698,9 @@ async fn a_role_left_without_its_member_is_refused_not_answered_as_done() {
     tpm_required(&e.store, false).await;
     let standby = json!({"roles": ["compute", "standby-controller"]});
 
-    // The role held, its record on its way out.
+    // The role held, its record on its way out (a renewal, or updates that crossed): an update
+    // that does not give the role now is done (the reconciler makes the new member once the record
+    // is removed); the roles and the record stay as they were.
     member_candidate(&e.store, "n1", "file", "active", Some("10.0.0.5")).await;
     let (s, v) = set_spec(&e, "n1", standby.clone()).await;
     assert_eq!(s, StatusCode::OK, "{v}");
@@ -2712,11 +2714,8 @@ async fn a_role_left_without_its_member_is_refused_not_answered_as_done() {
     )
     .await
     .unwrap();
-    refused(
-        set_spec(&e, "n1", standby.clone()).await,
-        "FAILED_PRECONDITION",
-        "being removed",
-    );
+    let (s, v) = set_spec(&e, "n1", standby.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
     let (_, v) = call(&e.app, "GET", "/v1/platform/nodes/n1", None, true).await;
     assert_eq!(v["spec"]["roles"], standby["roles"]);
     assert_eq!(v["status"]["member"]["state"], "removing");
@@ -3068,6 +3067,25 @@ async fn renewing_a_member_is_for_a_standby_and_marks_its_record_removing() {
         "FAILED_PRECONDITION",
         "is a controller",
     );
+    // A node that would not pass the role's checks now (not active): refused with the reason,
+    // nothing written.
+    edit(&e.store, &["nodes", "n1"], "platform", |v| {
+        v["status"]["phase"] = json!("provisioning");
+    })
+    .await;
+    refused(
+        call(&e.app, "POST", &renew("n1"), None, true).await,
+        "FAILED_PRECONDITION",
+        "could not be made a member again: node n1 is not active",
+    );
+    assert_eq!(
+        record_of(&e.store, "n1").await.unwrap().1.state,
+        MemberState::Adding
+    );
+    edit(&e.store, &["nodes", "n1"], "platform", |v| {
+        v["status"]["phase"] = json!("active");
+    })
+    .await;
     let (s, v) = call(&e.app, "POST", &renew("n1"), None, true).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!((&v["id"], &v["state"]), (&json!(id), &json!("removing")));
@@ -3076,8 +3094,20 @@ async fn renewing_a_member_is_for_a_standby_and_marks_its_record_removing() {
     refused(
         call(&e.app, "POST", &renew("n1"), None, true).await,
         "FAILED_PRECONDITION",
-        "Removing",
+        "already being removed",
     );
+    assert_eq!(record_of(&e.store, "n1").await, before);
+    // Another update of the node during the renewal (its target host version) is done, and
+    // changes nothing else: the roles and the record as they were.
+    let (s, v) = set_spec(
+        &e,
+        "n1",
+        json!({"roles": ["standby-controller"], "host_version": "2026.1.0"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["spec"]["roles"], json!(["standby-controller"]));
+    assert_eq!(v["status"]["member"]["state"], "removing");
     assert_eq!(record_of(&e.store, "n1").await, before);
     let (s, _) = call(&e.app, "POST", "/v1/platform/members/n1", None, true).await;
     assert_eq!(s, StatusCode::NOT_FOUND, "only the :renew method");

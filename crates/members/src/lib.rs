@@ -582,8 +582,7 @@ pub async fn set_state(
 pub struct Restored {
     /// The address of the restored member 1, if it has one.
     pub address: Option<SocketAddr>,
-    /// The backup's standbys, in id order: each was ended; one the operator kept was made a
-    /// member again under a new id, unless the backup holds no identity for its node.
+    /// The backup's standbys, in id order: each was ended (`removed`).
     pub standbys: Vec<RestoredStandby>,
 }
 
@@ -593,10 +592,9 @@ pub struct RestoredStandby {
     pub node: Name,
     /// Its id in the backup (its record now `removed`).
     pub old: NodeId,
-    /// Whether the operator named it to be kept.
+    /// Whether the operator named it to be kept: its node keeps the role, and the running
+    /// leader's reconciler makes it a member again (a new id) once it passes the role's checks.
     pub kept: bool,
-    /// Its new id (a record `adding`), if kept and the backup holds an identity for its node.
-    pub new: Option<NodeId>,
 }
 
 /// After `torngatd restore` has written a backup's keys into a new store: makes member
@@ -610,16 +608,14 @@ pub struct RestoredStandby {
 ///   (the restored machine's), else it keeps the backup's. Each standby of the backup (a
 ///   non-voting record `adding`, `learner` or `ready`) is ended (`removed`, by compare-and-swap):
 ///   the restored cluster has a new cluster uid and a Raft group of member 1 alone, and those
-///   nodes hold Raft state of the old one. A standby the operator named in `keep` is made a
-///   member again under a new id ([`create`]: state `adding`, the same address and kind, and the
-///   key of the node's identity in the backup, `identities`; none for a node without one there),
-///   which it joins once it has cleared its old copy (`torngatd member reset`); the caller takes
-///   the role away from the others, so that role and record agree. A name in `keep` that is not a
-///   standby of the backup is refused before anything is written ([`Members::keepable`]). A
-///   record already `removing` is left as it is (the role was taken away: the reconciler ends
-///   it). Removed records stay as the backup has them; the counter is only raised by `create`: no
-///   id is taken again, no record deleted, at most one record not removed per node (the old one
-///   is removed before the new one is made).
+///   nodes hold Raft state of the old one. Restore makes no member: the caller keeps the role
+///   `standby-controller` only on the nodes named in `keep` and takes it away from every other
+///   node, and the running leader's reconciler makes a kept one a member again (a new id) under
+///   the role's checks, once it passes them; the node joins it once it has cleared its old copy
+///   (`torngatd member reset`). A name in `keep` that is not a standby of the backup is refused
+///   before anything is written ([`Members::keepable`]). A record already `removing` is left as it
+///   is (the reconciler ends it). Removed records and the counter stay as the backup has them: no
+///   id is taken again, no record deleted.
 /// - Anything else (records without a counter, a record that cannot be read, member 1 not a voter
 ///   or of another node, other controllers, two current records of one node) is refused, and
 ///   nothing is written: making the restored controller a new member and the old ones removed
@@ -629,7 +625,6 @@ pub async fn restore_first(
     node: &Name,
     spki_sha256: &str,
     address: Option<SocketAddr>,
-    identities: &std::collections::BTreeMap<Name, String>,
     keep: &BTreeSet<Name>,
     now: OffsetDateTime,
 ) -> Result<Restored, MemberError> {
@@ -662,23 +657,10 @@ pub async fn restore_first(
     for (id, r) in members.standbys() {
         set_state(store, id, &[r.state], MemberState::Removed, now).await?;
         let kept = keep.contains(&r.node);
-        let new = match identities.get(&r.node).filter(|_| kept) {
-            Some(key) => {
-                let again = NewMember {
-                    node: r.node.clone(),
-                    kind: r.kind,
-                    address: r.address,
-                    spki_sha256: key.clone(),
-                };
-                Some(create(store, &again, now).await?)
-            }
-            None => None,
-        };
         standbys.push(RestoredStandby {
             node: r.node,
             old: id,
             kept,
-            new,
         });
     }
     Ok(Restored {

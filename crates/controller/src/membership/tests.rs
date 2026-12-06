@@ -201,3 +201,16 @@ fn a_learner_raft_no_longer_has_is_added_again() {
         assert_eq!(plan(&m, &unsettled, yes), vec![], "{state:?}");
     }
 }
+
+/// A node that holds the role and cannot become a member is logged once per reason: the same
+/// reason again is not, another one is, and once it became a member a later refusal is again.
+#[test]
+fn a_refused_member_is_logged_once_per_node_and_reason() {
+    let n = Name::new("refused-node").unwrap();
+    assert!(refused_first_time(&n, "not active"));
+    assert!(!refused_first_time(&n, "not active"));
+    assert!(refused_first_time(&n, "not enrolled"));
+    assert!(!refused_first_time(&n, "not enrolled"));
+    forget_refusal(&n);
+    assert!(refused_first_time(&n, "not enrolled"));
+}

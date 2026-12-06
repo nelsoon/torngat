@@ -253,6 +253,8 @@ impl Cluster {
         let v = leader.get(&k).await.unwrap().unwrap();
         let mut n: torngat_api::node::Node = serde_json::from_slice(&v.value).unwrap();
         n.status.phase = NodePhase::Active;
+        // The address an administrator gave with the role.
+        n.spec.peer_address = Some(self.addresses[&2]);
         leader
             .put(
                 k,
@@ -831,5 +833,24 @@ async fn the_records_follow_the_roles() {
             .unwrap()
             .is_none()
     );
+    leader.stop().await;
+}
+
+/// An add is not made for a node whose role was taken away after the pass planned it: the node is
+/// read again just before the change, and must still hold the role; Raft's membership stays as it
+/// was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_add_is_not_made_for_a_node_that_no_longer_holds_the_role() {
+    let c = Cluster::new().await;
+    let mut leader = c.first().await;
+    c.standby_record(leader.store()).await;
+    let s = leader.store();
+    let (_, membership) = RaftView::of(s);
+    take_role(s, &c.creds[&2].node).await;
+    membership::apply(s, Step::Add(2), membership, OffsetDateTime::now_utc())
+        .await
+        .unwrap();
+    let (raft, _) = RaftView::of(s);
+    assert_eq!(raft.learners, BTreeSet::new());
     leader.stop().await;
 }

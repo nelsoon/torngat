@@ -79,9 +79,11 @@ The cluster is then as it was at the backup:
 - Standby controllers of then: you choose which ones the restored cluster keeps, by name, with
   `--keep-standby <node>` (once per standby). A standby removed since the backup was made is then not let back in by
   the restore. Restore prints every standby the backup has, kept or not, and refuses a name that is not one of them
-  before it writes anything. Every old membership ends (`removed`). A kept standby becomes a member of the restored
-  cluster again, with a new number; one not kept loses its role `standby-controller` (give it again later to make it
-  a standby). The restored cluster is a new one, and those nodes hold the old one's copy of the store, which they keep,
+  before it writes anything. Every old membership ends (`removed`). Every node not named loses its role
+  `standby-controller`, whatever state its membership was in (give the role again later to make it a standby). A kept
+  standby keeps the role, and the restored controller, once it runs, makes it a member again with a new number, with
+  the same checks as when the role is given (the node active, enrolled, its key in its TPM when the cluster requires
+  it, a peer address); `torngat member list` shows it. The restored cluster is a new one, and those nodes hold the old one's copy of the store, which they keep,
   refusing what the restored cluster tells them, until it is cleared. On each kept standby, clear its copy
   ([Clear a standby's copy](nodes.md#clear-a-standbys-copy)); clear the others' too, to free their disk:
 
@@ -91,9 +93,10 @@ The cluster is then as it was at the backup:
   systemctl start torngatd
   ```
 
-  A kept one then joins the restored cluster and receives a whole new copy. A kept standby whose node has no identity
-  in the backup gets no new membership (restore says so): take its role away, or join the node again. Memberships that
-  were being taken away stay so, and end by themselves.
+  A kept one then joins the restored cluster and receives a whole new copy. A kept standby that does not pass those
+  checks gets no new membership until it does: the controller's log says why (`a node holds the role
+  standby-controller but cannot become a member now`); fix the cause, or take its role away. Memberships that were
+  being taken away stay so, and end by themselves.
 
   ```sh
   torngatd restore --backup torngat-backup --keep-standby n2 --keep-standby n3

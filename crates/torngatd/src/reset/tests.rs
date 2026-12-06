@@ -348,6 +348,13 @@ impl Leader {
             .unwrap();
     }
 
+    /// Stops its reconciler's loop (its listener and store run on).
+    fn pause(&mut self) {
+        for t in self.tasks.drain(1..) {
+            t.abort();
+        }
+    }
+
     /// Runs the reconciler's loop on it, as `torngatd run` does (a pass every 100 ms).
     fn reconcile(&mut self) {
         let store = self.store().clone();
@@ -491,6 +498,8 @@ async fn standby_record_of(leader: &Store, node: &str, spki: &str, addr: SocketA
     let v = leader.get(&k).await.unwrap().unwrap();
     let mut n: torngat_api::node::Node = serde_json::from_slice(&v.value).unwrap();
     n.status.phase = NodePhase::Active;
+    // The address an administrator gave with the role.
+    n.spec.peer_address = Some(addr);
     leader
         .put(
             k,
@@ -585,6 +594,31 @@ async fn after_a_restore_a_reset_standby_joins_under_its_new_id_and_follows() {
     member::write_section(d, &node(None, Role::Agent), None).unwrap();
     let standby = join_and_start(d, &ca, &key, &old.join(old_id, old_uid, standby_at)).await;
     record_state(old.store(), old_id, MemberState::Ready).await;
+    // Its reconciler stopped, the old cluster holds two more nodes with the role and no standby
+    // record: s4's record being removed (mid-renewal), s5's records all removed.
+    old.pause();
+    let at = OffsetDateTime::now_utc();
+    let (_, spki4) = node_key(&ca, &name("s4"));
+    let s4 = standby_record_of(old.store(), "s4", &spki4, address(ip(5)).await).await;
+    torngat_members::set_state(
+        old.store(),
+        s4,
+        &[MemberState::Adding],
+        MemberState::Removing,
+        at,
+    )
+    .await
+    .unwrap();
+    let (_, spki5) = node_key(&ca, &name("s5"));
+    let s5 = standby_record_of(old.store(), "s5", &spki5, address(ip(6)).await).await;
+    for (from, to) in [
+        (MemberState::Adding, MemberState::Removing),
+        (MemberState::Removing, MemberState::Removed),
+    ] {
+        torngat_members::set_state(old.store(), s5, &[from], to, at)
+            .await
+            .unwrap();
+    }
     let written = put(old.store(), "backup").await;
     applied(&standby.wired.store, written).await;
     let backup: Vec<_> = old
@@ -623,34 +657,55 @@ async fn after_a_restore_a_reset_standby_joins_under_its_new_id_and_follows() {
     )
     .await
     .unwrap();
-    let new_id = old_id + 2;
     assert_eq!(
-        filled.standbys,
+        filled.members.standbys,
         vec![
             torngat_members::RestoredStandby {
                 node: name("s2"),
                 old: old_id,
                 kept: true,
-                new: Some(new_id),
             },
             torngat_members::RestoredStandby {
                 node: name("s3"),
                 old: old_id + 1,
                 kept: false,
-                new: None,
             },
         ]
     );
-    // Not kept: its role taken away in the restored store, so that no member is made for it.
-    let k = torngat_controller::keys::node(&name("s3")).unwrap();
-    let n3: torngat_api::node::Node =
-        serde_json::from_slice(&s.get(&k).await.unwrap().unwrap().value).unwrap();
-    assert!(
-        !n3.spec
+    // Every node not named loses the role, whatever its records: s3 (a standby), s4 (being
+    // removed), s5 (all removed). Restore made no member.
+    assert_eq!(filled.roles_taken, vec![name("s3"), name("s4"), name("s5")]);
+    let not_kept = ["s3", "s4", "s5"];
+    let holds = async |n: &str| {
+        let k = torngat_controller::keys::node(&name(n)).unwrap();
+        let node: torngat_api::node::Node =
+            serde_json::from_slice(&s.get(&k).await.unwrap().unwrap().value).unwrap();
+        node.spec
             .roles
             .contains(&torngat_api::node::Role::StandbyController)
+    };
+    for n in not_kept {
+        assert!(!holds(n).await, "{n}");
+    }
+    assert!(holds("s2").await, "kept");
+    assert!(
+        current_ids(&s, "s2").await.is_empty(),
+        "restore makes no member"
     );
+    // The running leader's reconciler makes the kept one a member again, under the role's checks.
     restored.reconcile();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let new_id = loop {
+        if let [id] = current_ids(&s, "s2").await[..] {
+            break id;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no member made for s2"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert!(new_id > s5, "a new id, never one given before");
     let mut last = 0;
     for i in 0..20 {
         last = put(&s, &format!("r{i}")).await;
@@ -689,10 +744,15 @@ async fn after_a_restore_a_reset_standby_joins_under_its_new_id_and_follows() {
         .find(|(i, _)| *i == old_id)
         .map(|(_, r)| r.state);
     assert_eq!(old_state, Some(MemberState::Removed));
-    assert!(
-        current_ids(&s, "s3").await.is_empty(),
-        "not kept: no member"
-    );
+    // After the reconciler's many passes: none of the nodes not kept became a member again, and
+    // none holds the role.
+    for n in not_kept {
+        assert!(
+            current_ids(&s, n).await.is_empty(),
+            "{n}: not kept, no member"
+        );
+        assert!(!holds(n).await, "{n}");
+    }
     assert!(restored.running().await);
     standby.stop().await.unwrap();
     restored.stop().await;
@@ -959,10 +1019,51 @@ async fn a_renewed_standby_gets_a_new_id_takes_a_snapshot_and_follows() {
     let r = Renewal::new().await;
     let compacted = r.leader.compact().await;
     assert!(compacted >= r.last);
+    // A writer runs from before the renewal until the new member follows: every write succeeds
+    // (`put` fails the test on any error but a retried "unavailable"), and none is lost.
+    let leader = r.leader.store().clone();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer = tokio::spawn({
+        let (leader, stop) = (leader.clone(), stop.clone());
+        async move {
+            let mut written = Vec::new();
+            let mut i = 0;
+            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                let k = format!("during{i}");
+                let rev = put(&leader, &k).await;
+                written.extend([(k, rev)]);
+                i += 1;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            written
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
     let (id, rec) = r.renew().await.unwrap();
     assert_eq!((id, rec.state), (r.first, MemberState::Removing));
+    // The standby's store is held by its membership loop, which does not expose it: that it took
+    // a snapshot follows from the leader's side. Its log was compacted (purged) up to `compacted`
+    // before the new member joined with an empty store, so the new member can hold the log up to
+    // there only by a snapshot.
     let new = r.completes(r.first, compacted).await;
     assert!(new > r.first, "a new id, never one given before");
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    let written = writer.await.unwrap();
+    assert!(
+        written.len() > 5,
+        "writes made during the renewal: {}",
+        written.len()
+    );
+    for (k, rev) in &written {
+        let v = leader
+            .get(&Key::new("compute", ["members", k]).unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(v.revision, *rev, "{k} kept");
+    }
+    let (_, last) = written.last().unwrap();
+    follows(&leader, new, *last).await;
     r.stop().await;
 }
 

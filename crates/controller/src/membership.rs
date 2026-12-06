@@ -231,12 +231,18 @@ async fn read<T: serde::de::DeserializeOwned>(
     Ok(v.and_then(|v| serde_json::from_slice(&v.value).ok()))
 }
 
-/// Whether `record`'s node may become a member now: its node record exists and is active, and
-/// its identity holds the key the record holds.
+/// Whether `record`'s node may become a member now: its node record exists, is active and holds
+/// the role `standby-controller`, and its identity holds the key the record holds.
 async fn may_join(store: &Store, record: &Record) -> Result<bool, ReconcileError> {
     let node: Option<torngat_api::node::Node> =
         read(store, &crate::keys::node(&record.node)?).await?;
-    if node.is_none_or(|n| n.status.phase != NodePhase::Active) {
+    if node.is_none_or(|n| {
+        n.status.phase != NodePhase::Active
+            || !n
+                .spec
+                .roles
+                .contains(&torngat_api::node::Role::StandbyController)
+    }) {
         return Ok(false);
     }
     let identity: Option<torngat_pki::NodeIdentity> =
@@ -296,7 +302,8 @@ pub async fn reconcile_once(
             // Not left silent: a member whose node no longer passes the checks waits here.
             tracing::warn!(member = id, state = ?r.state,
                 "a member is not in the store's Raft group, and its node cannot be added back \
-                 (not active, or enrolled with another key): take its role away to remove it");
+                 (not active, enrolled with another key, or without the role): take its role away \
+                 to remove it");
         }
     }
     let mut steps = plan(&members, &raft, |id, _| joinable.contains(&id));
@@ -306,6 +313,36 @@ pub async fn reconcile_once(
     }
     steps.extend(follow_roles(store, now).await?);
     Ok(steps)
+}
+
+/// The latest reason each node that holds the role could not be made a member, so that it is
+/// logged once per node and reason (at most [`REFUSALS_KEPT`] nodes remembered; past that, all
+/// are forgotten and logged again).
+static REFUSALS: std::sync::Mutex<BTreeMap<torngat_api::Name, String>> =
+    std::sync::Mutex::new(BTreeMap::new());
+const REFUSALS_KEPT: usize = 1024;
+
+/// Whether `why` is new for `node` (then remembered).
+fn refused_first_time(node: &torngat_api::Name, why: &str) -> bool {
+    let mut seen = REFUSALS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if seen.get(node).is_some_and(|w| w == why) {
+        return false;
+    }
+    if seen.len() >= REFUSALS_KEPT {
+        seen.clear();
+    }
+    seen.insert(node.clone(), why.to_owned());
+    true
+}
+
+/// `node` became a member: a later refusal is logged again.
+fn forget_refusal(node: &torngat_api::Name) {
+    REFUSALS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(node);
 }
 
 /// What a node's record makes of its roles here: `Some(true)` it holds the role and is not being
@@ -328,8 +365,9 @@ async fn holds_role(
 
 /// Makes the records follow the nodes' roles (see the module's documentation), from the records
 /// as read now: a new member for each node that holds the role, has a non-voting record and none
-/// that is not removed, and passes the checks of the role's grant (at the address of its latest
-/// membership, unless the node's `spec.peer_address` names one); `removing` for each current
+/// that is not removed, and passes the checks of the role's grant (its address chosen as at the
+/// grant: `spec.peer_address`, else its control connection's; a refusal logged at warn once per
+/// node and reason); `removing` for each current
 /// non-voting record (`adding`, `learner` or `ready`) whose node no longer holds the role or is
 /// being removed. Nothing while a record cannot be read, and nothing for a node whose record is
 /// missing or does not decode. Each write confirms the leadership first and keeps the records'
@@ -353,28 +391,27 @@ pub async fn follow_roles(store: &Store, now: OffsetDateTime) -> Result<Vec<Step
         };
         match current {
             None => {
-                let Some((true, mut n)) = holds_role(store, &node).await? else {
+                let Some((true, n)) = holds_role(store, &node).await? else {
                     continue;
                 };
-                // The same address as its latest membership, unless an administrator set one.
-                let latest = members
-                    .records()
-                    .filter(|(_, r)| r.node == node && r.kind == MemberKind::NonVoting)
-                    .last()
-                    .and_then(|(_, r)| r.address);
-                n.spec.peer_address = n.spec.peer_address.or(latest);
                 let new = match torngat_members::admit::admissible(store, &n, &members).await {
                     Ok(new) if new.kind == MemberKind::NonVoting => new,
                     Ok(_) => continue,
                     Err(e) => {
-                        tracing::debug!(%node, error = %e,
-                            "a node holds the role but cannot become a member now");
+                        let why = e.to_string();
+                        if refused_first_time(&node, &why) {
+                            tracing::warn!(%node, error = %why,
+                                "a node holds the role standby-controller but cannot become a \
+                                 member now: it will when it passes the role's checks (or take \
+                                 the role away)");
+                        }
                         continue;
                     }
                 };
                 confirm(store).await?;
                 match torngat_members::create(store, &new, now).await {
                     Ok(id) => {
+                        forget_refusal(&node);
                         tracing::info!(%node, member = id, "member record made for the role (adding)");
                         steps.push(Step::Made(id));
                     }

@@ -197,7 +197,10 @@ pub async fn restore(
     let store = open_store(&data, Cluster::New, torngat_members::FIRST_ID).await?;
     let filled = fill(&store, b.store, &b.name, &identity, peer_address, &keep).await;
     store.shutdown().await?;
-    let torngat_members::Restored { address, standbys } = filled?;
+    let Filled {
+        members: torngat_members::Restored { address, standbys },
+        roles_taken,
+    } = filled?;
 
     let cfg = NodeConfig {
         role: Role::Controller,
@@ -228,41 +231,55 @@ pub async fn restore(
         ),
     }
     println!("The other nodes connect again if this machine has the old controller's address.");
-    print_standbys(&standbys);
+    print_standbys(&standbys, &roles_taken);
     Ok(())
 }
 
-/// Says what became of the backup's standby controllers, kept or not, and which ones need
-/// `torngatd member reset`.
-fn print_standbys(standbys: &[torngat_members::RestoredStandby]) {
-    if standbys.is_empty() {
-        return;
+/// Says what became of the backup's standby controllers, kept or not, and of the role on the
+/// nodes not kept, and which ones need `torngatd member reset`.
+fn print_standbys(standbys: &[torngat_members::RestoredStandby], roles_taken: &[Name]) {
+    if !standbys.is_empty() {
+        println!("Standby controllers of the backup (each membership ended):");
     }
-    println!("Standby controllers of the backup:");
     for s in standbys {
-        let what = match (s.kept, s.new) {
-            (true, Some(new)) => format!(
-                "kept: member {new} of the restored cluster; on it, stop torngatd, run \
-                 `torngatd member reset`, then start it"
-            ),
-            (true, None) => "kept, but the backup has no identity for that node: no member made; \
-                 join the node again, or take its role away"
-                .to_owned(),
-            (false, _) => "not kept (--keep-standby): its membership ended and its role \
-                 standby-controller taken away; on it, run `torngatd member reset` to clear its \
-                 old copy"
-                .to_owned(),
+        let what = if s.kept {
+            "kept: once this controller runs, it makes the node a member again under a new number, \
+             when the node passes the role's checks; on the node, stop torngatd, run `torngatd \
+             member reset`, then start it"
+        } else {
+            "not kept (--keep-standby): its role standby-controller taken away; on the node, run \
+             `torngatd member reset` to clear its old copy"
         };
         println!("    {} (member {} of the backup): {what}", s.node, s.old);
     }
+    let others: Vec<&str> = roles_taken
+        .iter()
+        .filter(|n| !standbys.iter().any(|s| &s.node == *n))
+        .map(Name::as_str)
+        .collect();
+    if !others.is_empty() {
+        println!(
+            "The role standby-controller was also taken away from these nodes, which held it \
+             without a current membership: {}",
+            others.join(", ")
+        );
+    }
+}
+
+/// What [`fill`] did to the members and the roles.
+pub(crate) struct Filled {
+    pub members: torngat_members::Restored,
+    /// The nodes whose role `standby-controller` was taken away (not named in `keep`).
+    pub roles_taken: Vec<Name>,
 }
 
 /// Writes a backup's keys (`rows`) into the restored store and makes this machine its controller,
 /// `name`, enrolled with `identity`: a new history, this machine's identity in place of the old
 /// controller's, member 1 for its new key at `peer_address` if given (also as its node's
-/// `spec.peer_address`); the backup's standbys ended, those named in `keep` made members again
-/// under new ids (for the key of their node's identity in the backup), and the others' role
-/// `standby-controller` taken away, so that role and record agree.
+/// `spec.peer_address`); the backup's standbys ended; and the role `standby-controller` kept only
+/// on the nodes named in `keep`, taken away from every other node that holds it, whatever its
+/// records. Restore makes no member: the running leader's reconciler makes a kept standby one
+/// again, under the role's checks.
 pub(crate) async fn fill(
     store: &Store,
     rows: Vec<(Key, Vec<u8>)>,
@@ -270,9 +287,9 @@ pub(crate) async fn fill(
     identity: &torngat_pki::NodeIdentity,
     peer_address: Option<std::net::SocketAddr>,
     keep: &std::collections::BTreeSet<Name>,
-) -> Res<torngat_members::Restored> {
+) -> Res<Filled> {
     let me = keys::node_identity(name)?;
-    let identities = identity_keys(&rows)?;
+    let holders = role_holders(&rows)?;
     for (k, v) in rows {
         if restored(&k, &me)? {
             store.put(k, v, Precondition::Absent).await?;
@@ -288,7 +305,6 @@ pub(crate) async fn fill(
         name,
         &identity.spki_sha256,
         peer_address,
-        &identities,
         keep,
         OffsetDateTime::now_utc(),
     )
@@ -301,26 +317,38 @@ pub(crate) async fn fill(
         })
         .await?;
     }
-    for s in members.standbys.iter().filter(|s| !s.kept) {
-        edit_spec(store, &s.node, |spec| {
+    let mut roles_taken = Vec::new();
+    for node in holders.into_iter().filter(|n| !keep.contains(n)) {
+        edit_spec(store, &node, |spec| {
             spec.roles
                 .remove(&torngat_api::node::Role::StandbyController)
         })
         .await?;
+        roles_taken.extend([node]);
     }
-    Ok(members)
+    Ok(Filled {
+        members,
+        roles_taken,
+    })
 }
 
-/// The key of each node's identity in a backup's `rows` (`spki_sha256`, by node name). An
-/// identity that does not decode is left out: its node is treated as one without an identity.
-fn identity_keys(rows: &[(Key, Vec<u8>)]) -> Res<std::collections::BTreeMap<Name, String>> {
-    let prefix = keys::node_identities()?;
-    let mut found = std::collections::BTreeMap::new();
+/// The nodes of a backup's `rows` that hold the role `standby-controller`. A node record that
+/// does not decode refuses the restore: whether it holds the role cannot be told.
+fn role_holders(rows: &[(Key, Vec<u8>)]) -> Res<Vec<Name>> {
+    let prefix = keys::nodes()?;
+    let mut found = Vec::new();
     for (k, v) in rows.iter().filter(|(k, _)| k.has_prefix(&prefix)) {
-        let node = k.as_str().rsplit('/').next().map(Name::new);
-        let identity = serde_json::from_slice::<torngat_pki::NodeIdentity>(v);
-        if let (Some(Ok(node)), Ok(i)) = (node, identity) {
-            found.insert(node, i.spki_sha256);
+        let n: torngat_api::node::Node = serde_json::from_slice(v).map_err(|e| {
+            format!(
+                "{}: a node record of the backup cannot be read: {e}",
+                k.as_str()
+            )
+        })?;
+        if n.spec
+            .roles
+            .contains(&torngat_api::node::Role::StandbyController)
+        {
+            found.extend([n.metadata.name]);
         }
     }
     Ok(found)

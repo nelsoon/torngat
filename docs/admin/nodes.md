@@ -203,9 +203,9 @@ whose copy cannot start for another reason that its log names, as long as the cl
 controller runs.
 
 After a [restore](backup.md#restore), the standbys of the old cluster hold a copy of a cluster that no longer runs,
-and what the restored cluster tells them is refused. The restore keeps those you name (`--keep-standby`), each a member
-of the restored cluster again with a new number, and prints them all: [clear the copy](#clear-a-standbys-copy) of each
-kept one, and it joins the restored cluster.
+and what the restored cluster tells them is refused. The restore keeps the role only on those you name
+(`--keep-standby`), and the restored controller makes each a member again with a new number; it prints them all:
+[clear the copy](#clear-a-standbys-copy) of each kept one, and it joins the restored cluster.
 
 ### Give a standby a fresh copy
 
@@ -220,8 +220,14 @@ torngat member list          # its old number goes, a new one comes, then `ready
 Its membership ends (`removing`, then `removed`), and, as the node still has the role `standby-controller`, the
 controller makes it a member again under a new number, with the same checks as when the role is given (the node active,
 enrolled, a peer address). The node wipes its copy, restarts `torngatd` once (its instances keep running), and receives
-a whole new copy, then every change. Refused for a node without the role, for a controller, and while its membership is
-already being removed (wait for it). To end a standby's membership for good, take its role away instead.
+a whole new copy, then every change. Refused for a node without the role, for a controller, while its membership is
+already being removed (wait for it), and for a node that could not be made a member again now (not active, not
+enrolled, a key in a file while the cluster requires TPMs, no peer address): the message says why, and nothing changes.
+Other changes of the node (its roles, its target host version) work during a renewal. If the node stops passing those
+checks during the renewal, its membership ends and no new one is made until it passes them again: the controller's log
+says why (`a node holds the role standby-controller but cannot become a member now`), and `torngat member list` no
+longer lists it; fix the cause, or take the role away. To end a standby's membership for good, take its role away
+instead.
 
 ### Clear a standby's copy
 

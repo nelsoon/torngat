@@ -178,9 +178,10 @@ of the model from day one.
   given with `--peer-address` (without one, no other member can be added until it is set, once,
   through the API); `torngatd restore` keeps the backup's records, makes member 1 the restored
   node, for its new key (at `--peer-address` if given, also as the node's `spec.peer_address`),
-  and ends each standby of the backup (`removed`): those the operator names (`--keep-standby`)
-  are made members again under a new id (`adding`, for the key of their identity in the backup)
-  and join once they cleared their old copy (`torngatd member reset`); the others lose the role. A member's address can be corrected while its record is
+  and ends each standby of the backup (`removed`); it makes no standby member: the role stays only
+  on the nodes the operator names (`--keep-standby`), every other node loses it, and the running
+  leader's reconciler makes a kept one a member again under a new id with the grant's checks; it
+  joins once it cleared its old copy (`torngatd member reset`). A member's address can be corrected while its record is
   `adding`; a correction that reaches the record too late refuses, and undoes, the whole update. An administrator makes
   a node a non-voting member with the role `standby-controller` (`PATCH
   /v1/platform/nodes/{node}`, `crates/apiserver/src/members.rs`): the API makes its record (`adding`,

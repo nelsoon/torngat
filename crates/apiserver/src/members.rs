@@ -152,8 +152,10 @@ const RENEW: &str = ":renew";
 /// marks it `removed`, and, as the node still holds the role, makes it a new member; the node,
 /// told of a later membership of its cluster, wipes its copy and joins under the new id. Refused
 /// for a node that does not exist, is being removed, does not hold the role `standby-controller`,
-/// has no current record, is a controller, or whose record is already being removed. The record
-/// as now written (`removing`).
+/// would not pass the checks of the role's grant now (so that the reconciler can make the new
+/// member: `torngat_members::admit::admissible`, with the reason; nothing written), has no current
+/// record, is a controller, or whose record is already being removed. The record as now written
+/// (`removing`).
 pub(crate) async fn renew(
     axum::extract::State(st): axum::extract::State<AppState>,
     axum::extract::Path(path): axum::extract::Path<String>,
@@ -179,9 +181,31 @@ pub(crate) async fn renew(
              membership is renewed"
         )));
     }
+    // The new member is made under these checks: refused now, with the reason, rather than left
+    // with the role and no membership.
+    let members = read(&st).await?;
+    if let Some((id, _, r)) = members.current(&n).map_err(member_err)?
+        && r.kind == MemberKind::Controller
+    {
+        return Err(member_err(MemberError::Controller(id)));
+    }
+    joins(&st, &found, &members).await.map_err(|e| match e {
+        ApiError::InvalidArgument(m) | ApiError::FailedPrecondition(m) => {
+            ApiError::FailedPrecondition(format!(
+                "node {n} cannot be renewed: it could not be made a member again: {m}"
+            ))
+        }
+        e => e,
+    })?;
     let (id, r) = torngat_members::renew(&st.store, &n, OffsetDateTime::now_utc())
         .await
-        .map_err(member_err)?;
+        .map_err(|e| match e {
+            MemberError::State { id, .. } => ApiError::FailedPrecondition(format!(
+                "member {id} of node {n} is already being removed (a renewal, or its role taken \
+                 away, under way): try again once it has ended"
+            )),
+            e => member_err(e),
+        })?;
     tracing::info!(node = %n, member = id, "member renewed: marked removing, a new member follows");
     Ok(axum::Json(r.status(id)))
 }
@@ -427,13 +451,20 @@ pub(crate) async fn follow_roles(
             }
             // The role is held while its record is on its way out: an update that took the role
             // away marked it after this one, which gave the role back, passed its check.
+            // The role is held while its record is on its way out (a renewal, or the role taken
+            // away and given back by updates that crossed): once it is removed, the reconciler
+            // makes the new member. Refused only to an update that gave the role now, which would
+            // otherwise be answered as done with no member under way.
             (Some(kind), Some((id, _, r)))
-                if r.kind == kind && r.state == MemberState::Removing =>
+                if r.kind == kind
+                    && r.state == MemberState::Removing
+                    && undo.is_some_and(|u| {
+                        torngat_members::admit::wanted(&u.before.roles).is_none()
+                    }) =>
             {
                 return Err(ApiError::FailedPrecondition(format!(
-                    "node {node} holds the role, but its member record {id} is being removed (the \
-                     role was taken away meanwhile): wait until the record is removed, then set \
-                     the roles again"
+                    "node {node} holds the role, but its member record {id} is still being \
+                     removed (renewed, or its role taken away): try again once it has ended"
                 )));
             }
             _ => return Ok(members),
