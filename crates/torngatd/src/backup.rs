@@ -517,6 +517,7 @@ mod tests {
             (keys::node_identity(&n1).unwrap(), true),
             (keys::image_settings().unwrap(), true),
             (keys::boot_policy().unwrap(), true),
+            (keys::boot_record(&n1).unwrap(), true),
         ] {
             assert_eq!(restored(&key, &me).unwrap(), kept, "{}", key.as_str());
         }

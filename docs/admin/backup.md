@@ -9,7 +9,7 @@ It does **not** have the data on volumes, nor the admin token.
 
 - Store it away from the cluster, and not with the backups. **Whoever has both a backup and the code controls the
   cluster.**
-- Lost, or on a cluster that has none: stop `torngatd` (instances keep running) and make another. Earlier backups still need the old one.
+- Lost, or on a cluster that has none: stop `torngatd` (instances keep running) and make another. Earlier backups still need the old one. It is refused while `torngatd` runs.
 
   ```sh
   systemctl stop torngatd

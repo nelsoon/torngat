@@ -194,10 +194,10 @@ fn backup_and_restore() {
     for secret in [&platform[..], b"acme", b"PRIVATE KEY"] {
         assert!(!backup.windows(secret.len()).any(|w| w == secret));
     }
-    // Not while it runs.
+    // Not while it runs: the daemon holds the state directory.
     refused(
         torngatd(&["new-recovery-code"], &a, ""),
-        "is torngatd running?",
+        "torngatd is running on this state directory (stop it first)",
     );
     let old_token = r.token.clone();
     drop(r);

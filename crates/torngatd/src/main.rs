@@ -413,8 +413,8 @@ fn node_name(raw: &str) -> Res<Name> {
 
 /// Holds `data`, the node's state directory, for as long as the file returned is open: an
 /// exclusive `flock` on the directory itself, which `run` holds while the daemon runs (released
-/// with the process) and `member reset` takes before it changes anything. Refused while another
-/// process holds it.
+/// with the process) and `member reset` and `new-recovery-code` take before they read or change
+/// anything. Refused while another process holds it.
 fn hold_state(data: &Path) -> Res<std::fs::File> {
     let dir = std::fs::File::open(data).map_err(|e| format!("{}: {e}", data.display()))?;
     match dir.try_lock() {
@@ -850,6 +850,8 @@ fn read_line() -> Res<zeroize::Zeroizing<String>> {
 }
 
 async fn new_recovery_code(data: PathBuf) -> Res<()> {
+    // As `run` and `member reset`: refused while a daemon holds the state directory.
+    let _running = hold_state(&data)?;
     let cfg: NodeConfig = serde_json::from_slice(&std::fs::read(data.join("node.json"))?)?;
     if cfg.role != Role::Controller {
         return Err("this node is not a controller".into());
@@ -1824,6 +1826,21 @@ mod tests {
     /// `run` refuses a store set up before the admin token's digest and the TPM vendor roots were
     /// kept there (alpha: no migration), and one that holds them in a form this version does not
     /// read, with what to do; it takes a store that holds both as `init` writes them.
+    /// `new-recovery-code` takes the state directory as `run` and `member reset` do: refused,
+    /// before it reads or writes anything, while another process (a running daemon) holds it.
+    #[tokio::test]
+    async fn a_new_recovery_code_is_refused_while_the_state_directory_is_held() {
+        let data = tempfile::tempdir().unwrap();
+        let running = hold_state(data.path()).unwrap();
+        let e = new_recovery_code(data.path().to_path_buf())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("torngatd is running"), "{e}");
+        assert_eq!(std::fs::read_dir(data.path()).unwrap().count(), 0);
+        drop(running);
+    }
+
     #[tokio::test]
     async fn a_store_without_the_stored_settings_is_refused() {
         use torngat_store::Precondition;
