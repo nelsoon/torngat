@@ -11,8 +11,9 @@
 //! 3. this controller is the confirmed leader (`Store::confirm_leader`);
 //! 4. the caller's member record is a controller's, `learner` (so not removed), and caught up: the
 //!    leader's own Raft metrics (`Store::group`) say it matched the leader's log to within
-//!    [`CAUGHT_UP`] entries (never the node's word);
-//! 5. its node key is held in its TPM;
+//!    [`CAUGHT_UP`] entries (never the node's word); its node is `active` and holds the role
+//!    `controller`;
+//! 5. its node key is held in its TPM, and is the key its member record holds;
 //! 6. the cluster's boot setting names certificates in its `boot` and `db` lists, whatever
 //!    `required` says;
 //! 7. the keys were never given to this record (its `keys_sent` mark);
@@ -20,8 +21,11 @@
 //!    that call counts; failed, cannot prove, no answer and a timeout are refusals, and the stored
 //!    record of an earlier check is never read for this;
 //! 9. after the proof: its identity is read again and holds the same key, the same attestation key
-//!    and the same storage; the node's `Requests` stream is still the one that carried the proof;
-//!    and this controller is confirmed as the leader again.
+//!    and the same storage; its member record is read again and is the same id, still a
+//!    controller's `learner` never given the keys, for that key; its node is still `active` with
+//!    the role `controller`; the boot setting's lists are still set; the node's `Requests` stream
+//!    is still the one that carried the proof; and this controller is confirmed as the leader
+//!    again.
 //!
 //! Then the record is marked (`keys_sent`, compare-and-swap, through Raft: a replica that no longer
 //! leads cannot write it), and only then the keys are sent, on the call's own connection. The mark
@@ -34,8 +38,8 @@ use std::time::Instant;
 use time::OffsetDateTime;
 use tonic::Status;
 use torngat_api::Name;
-use torngat_api::node::{BootResult, ControllerKeys, MemberKind, MemberState};
-use torngat_members::MemberError;
+use torngat_api::node::{BootResult, ControllerKeys, MemberKind, MemberState, NodePhase, Role};
+use torngat_members::{MemberError, Record};
 use torngat_pki::{KeyStorage, NodeIdentity};
 use torngat_proto::v1::ControllerSecrets;
 use torngat_store::{NodeId, StoreError};
@@ -94,6 +98,13 @@ pub enum Refusal {
     ConnectionChanged,
     #[error("this node's member record changed while its boot was proved: ask again")]
     RecordChanged,
+    #[error(
+        "this node's member record is for another key than the one its identity holds: take the \
+         role controller away from the node and give it again"
+    )]
+    OtherKey,
+    #[error("this node is not active, or does not hold the role controller")]
+    NotEligible,
 }
 
 impl Refusal {
@@ -107,6 +118,8 @@ impl Refusal {
             | Refusal::NotController
             | Refusal::FileKey
             | Refusal::AlreadyGiven
+            | Refusal::OtherKey
+            | Refusal::NotEligible
             | Refusal::Proof(_) => Status::permission_denied(m),
             Refusal::NotLearner(_)
             | Refusal::Behind
@@ -173,6 +186,48 @@ async fn identity(ctl: &Controller, node: &Name) -> Result<NodeIdentity, NotGive
     serde_json::from_slice(&v.value).map_err(|e| NotGiven::Failed(internal(e)))
 }
 
+/// `node`'s current member record, with its id.
+async fn current_record(ctl: &Controller, node: &Name) -> Result<(NodeId, Record), NotGiven> {
+    let members = torngat_members::read(&ctl.store)
+        .await
+        .map_err(member_failure)?;
+    match members.current(node).map_err(member_failure)? {
+        Some((id, _, r)) => Ok((id, r.clone())),
+        None => Err(Refusal::NotMember.into()),
+    }
+}
+
+/// Its node is active and holds the role `controller`.
+async fn eligible(ctl: &Controller, node: &Name) -> Result<(), NotGiven> {
+    let key = keys::node(node).map_err(|e| NotGiven::Failed(internal(e)))?;
+    let n: Option<torngat_api::node::Node> = match ctl.store.get(&key).await {
+        Ok(Some(v)) => {
+            Some(serde_json::from_slice(&v.value).map_err(|e| NotGiven::Failed(internal(e)))?)
+        }
+        Ok(None) => None,
+        Err(e) => return Err(store_failure(e)),
+    };
+    let ok = n.is_some_and(|n| {
+        n.status.phase == NodePhase::Active && n.spec.roles.contains(&Role::Controller)
+    });
+    if ok {
+        Ok(())
+    } else {
+        Err(Refusal::NotEligible.into())
+    }
+}
+
+/// The cluster's boot setting names certificates in its `boot` and `db` lists.
+async fn boot_lists(ctl: &Controller) -> Result<(), NotGiven> {
+    let policy = boot::policy(&ctl.store)
+        .await
+        .map_err(|e| NotGiven::Failed(e.into()))?;
+    if policy.boot.is_empty() || policy.db.is_empty() {
+        return Err(Refusal::NoBootLists.into());
+    }
+    Ok(())
+}
+
 /// The member that checks 3 to 9 cleared: what [`send`] marks and sends to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cleared {
@@ -183,13 +238,8 @@ pub struct Cleared {
 pub async fn clear(ctl: &Controller, node: &Name) -> Result<Cleared, NotGiven> {
     // 3. The confirmed leader.
     confirm(ctl).await?;
-    // 4. Its record: a controller's, learner, caught up.
-    let members = torngat_members::read(&ctl.store)
-        .await
-        .map_err(member_failure)?;
-    let Some((id, _, record)) = members.current(node).map_err(member_failure)? else {
-        return Err(Refusal::NotMember.into());
-    };
+    // 4. Its record: a controller's, learner, caught up; and its node active with the role.
+    let (id, record) = current_record(ctl, node).await?;
     if record.kind != MemberKind::Controller {
         return Err(Refusal::NotController.into());
     }
@@ -204,18 +254,17 @@ pub async fn clear(ctl: &Controller, node: &Name) -> Result<Cleared, NotGiven> {
     if matched.is_none_or(|m| group.last_log.saturating_sub(m) > CAUGHT_UP) {
         return Err(Refusal::Behind.into());
     }
-    // 5. A TPM-held node key.
+    eligible(ctl, node).await?;
+    // 5. A TPM-held node key, the one its record holds.
     let before = identity(ctl, node).await?;
     if before.key_storage != KeyStorage::Tpm {
         return Err(Refusal::FileKey.into());
     }
-    // 6. Boot and db lists that name certificates.
-    let policy = boot::policy(&ctl.store)
-        .await
-        .map_err(|e| NotGiven::Failed(e.into()))?;
-    if policy.boot.is_empty() || policy.db.is_empty() {
-        return Err(Refusal::NoBootLists.into());
+    if !torngat_pki::digest_eq(&record.spki_sha256, &before.spki_sha256) {
+        return Err(Refusal::OtherKey.into());
     }
+    // 6. Boot and db lists that name certificates.
+    boot_lists(ctl).await?;
     // 7. Never given to this record.
     if record.keys_sent.is_some() {
         return Err(Refusal::AlreadyGiven.into());
@@ -234,7 +283,8 @@ pub async fn clear(ctl: &Controller, node: &Name) -> Result<Cleared, NotGiven> {
             return Err(Refusal::Proof(why).into());
         }
     };
-    // 9. After the proof: the same identity, the same connection, still the leader.
+    // 9. After the proof: the same identity, the same record for its key, its node still active
+    // with the role, the lists still set, the same connection, still the leader.
     let after = identity(ctl, node).await?;
     let same = after.key_storage == before.key_storage
         && torngat_pki::digest_eq(&after.spki_sha256, &before.spki_sha256)
@@ -245,6 +295,19 @@ pub async fn clear(ctl: &Controller, node: &Name) -> Result<Cleared, NotGiven> {
     if !same {
         return Err(Refusal::IdentityChanged.into());
     }
+    let (again, now) = current_record(ctl, node).await?;
+    let unchanged = again == id
+        && now.kind == MemberKind::Controller
+        && now.state == MemberState::Learner
+        && now.keys_sent.is_none();
+    if !unchanged {
+        return Err(Refusal::RecordChanged.into());
+    }
+    if !torngat_pki::digest_eq(&now.spki_sha256, &after.spki_sha256) {
+        return Err(Refusal::OtherKey.into());
+    }
+    eligible(ctl, node).await?;
+    boot_lists(ctl).await?;
     if ctl.links.stream_of(node) != Some(stream) {
         return Err(Refusal::ConnectionChanged.into());
     }
@@ -490,6 +553,15 @@ mod tests {
         .unwrap();
         let ak = Arc::new(SoftAk::new());
         enroll(&leader, KeyStorage::Tpm, &ak).await;
+        // Its node: active, with the role `controller`.
+        crate::service::create_first_node(
+            &leader,
+            &c2(),
+            std::collections::BTreeSet::from([Role::Controller]),
+        )
+        .await
+        .unwrap();
+        edit_node(&leader, |n| n.status.phase = NodePhase::Active).await;
         let ca = Arc::new(Ca::generate().unwrap());
         let platform = Arc::new(torngat_keys::PlatformKey::generate().unwrap());
         let ctl = Controller::new(leader, platform.clone()).with_ca(ca.clone());
@@ -504,6 +576,18 @@ mod tests {
             ak,
             _dirs: dirs,
         }
+    }
+
+    /// Rewrites `c2`'s node record with `change`.
+    async fn edit_node(store: &Store, change: impl FnOnce(&mut torngat_api::node::Node)) {
+        let k = keys::node(&c2()).unwrap();
+        let v = store.get(&k).await.unwrap().unwrap();
+        let mut n: torngat_api::node::Node = serde_json::from_slice(&v.value).unwrap();
+        change(&mut n);
+        store
+            .put(k, serde_json::to_vec(&n).unwrap(), Precondition::None)
+            .await
+            .unwrap();
     }
 
     /// Waits until the leader's metrics show member 2 matched `index`.
@@ -1023,6 +1107,110 @@ mod tests {
         }
     }
 
+    /// Check 5, the key: a member record for another key than the one the node's identity holds
+    /// (an identity made anew for the same name, its record not): refused before the proof.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_keys_go_only_to_a_record_for_the_identity_s_key() {
+        let f = fixture().await;
+        let (s1, s2) = (f.ctl.store.clone(), f.ctl.store.clone());
+        refused_then_given(
+            &f,
+            || async move { edit_record(&s1, |r| r.spki_sha256 = "ee".repeat(32)).await },
+            Refusal::OtherKey,
+            true,
+            || async move { edit_record(&s2, |r| r.spki_sha256 = "02".repeat(32)).await },
+        )
+        .await;
+    }
+
+    /// Check 4, the node: not active, or without the role `controller` (taken away, or a standby's
+    /// role given in its place by updates that crossed): refused before the proof.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_keys_go_only_to_an_active_node_that_holds_the_role() {
+        let changes: [fn(&mut torngat_api::node::Node); 2] = [
+            |n| n.status.phase = NodePhase::Maintenance,
+            |n| n.spec.roles = std::collections::BTreeSet::from([Role::StandbyController]),
+        ];
+        for change in changes {
+            let f = fixture().await;
+            let (s1, s2) = (f.ctl.store.clone(), f.ctl.store.clone());
+            refused_then_given(
+                &f,
+                || async move { edit_node(&s1, change).await },
+                Refusal::NotEligible,
+                true,
+                || async move {
+                    edit_node(&s2, |n| {
+                        n.status.phase = NodePhase::Active;
+                        n.spec.roles = std::collections::BTreeSet::from([Role::Controller]);
+                    })
+                    .await
+                },
+            )
+            .await;
+        }
+    }
+
+    /// Check 9, after the proof: what changed while the proof was in flight, each read again
+    /// before the mark: the record's key, the node's role, the boot setting's lists. Refused after
+    /// the proof, nothing marked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn what_changed_during_the_proof_is_seen_before_the_mark() {
+        for which in ["record", "role", "lists"] {
+            let f = fixture().await;
+            let store = f.ctl.store.clone();
+            let asked = serve(
+                &f.ctl,
+                move || {
+                    let store = store.clone();
+                    async move {
+                        match which {
+                            "record" => {
+                                edit_record(&store, |r| r.spki_sha256 = "ee".repeat(32)).await
+                            }
+                            "role" => {
+                                edit_node(&store, |n| n.spec.roles.clear()).await;
+                            }
+                            _ => boot_setting(&store, "db").await,
+                        }
+                    }
+                },
+                quoting(f.ak.clone()),
+            );
+            let want = match which {
+                "record" => Refusal::OtherKey,
+                "role" => Refusal::NotEligible,
+                _ => Refusal::NoBootLists,
+            };
+            refused(pull(&f.ctl).await, want);
+            assert_eq!(asked.load(Ordering::SeqCst), 1, "{which}");
+            unmarked(&f).await;
+        }
+    }
+
+    /// The role taken away between the checks and the mark (the API marks the record
+    /// `removing`): the mark is refused, nothing is sent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_role_taken_away_before_the_mark_sends_nothing() {
+        let f = fixture().await;
+        serve_well(&f);
+        let cleared = clear(&f.ctl, &c2()).await.unwrap();
+        torngat_members::set_state(
+            &f.ctl.store,
+            2,
+            &[MemberState::Learner],
+            MemberState::Removing,
+            OffsetDateTime::now_utc(),
+        )
+        .await
+        .unwrap();
+        match send(&f.ctl, cleared).await {
+            Err(NotGiven::Refused(r)) => assert_eq!(r, Refusal::RecordChanged),
+            other => panic!("{:?}", other.map(|_| "given")),
+        }
+        unmarked(&f).await;
+    }
+
     /// The base64 of `b` (standard alphabet, padded), as a PEM body or an encoder would show it.
     fn base64(b: &[u8]) -> String {
         const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -1090,6 +1278,8 @@ mod tests {
             Refusal::IdentityChanged,
             Refusal::ConnectionChanged,
             Refusal::RecordChanged,
+            Refusal::OtherKey,
+            Refusal::NotEligible,
         ] {
             shown.push(format!("{r} {r:?} {:?}", r.status()));
             shown.push(format!("{:?}", NotGiven::Refused(r)));
@@ -1112,13 +1302,6 @@ mod tests {
     async fn a_controller_that_reports_the_leaders_ids_is_ready() {
         let f = fixture().await;
         let s = f.ctl.store.clone();
-        crate::service::create_first_node(
-            &s,
-            &c2(),
-            std::collections::BTreeSet::from([torngat_api::node::Role::Controller]),
-        )
-        .await
-        .unwrap();
         let report = |ids: Option<ControllerKeys>| {
             let s = s.clone();
             async move {

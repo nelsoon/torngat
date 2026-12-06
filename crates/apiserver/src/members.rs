@@ -296,7 +296,9 @@ pub(crate) async fn check_roles(st: &AppState, old: &Node, new: &NodeSpec) -> Re
         }
         if r.kind != kind {
             return Err(ApiError::FailedPrecondition(format!(
-                "node {node} is already member {id} of the store as a controller"
+                "node {node} is already member {id} of the store as a controller: take the role \
+                 controller away first (a controller becomes a standby again only under a new \
+                 number)"
             )));
         }
         let adds = torngat_members::admit::wanted(&old.spec.roles).is_none();
@@ -461,9 +463,12 @@ pub(crate) async fn follow_roles(
                     Err(e) => return Err(member_err(e)),
                 }
             }
-            // A controller that never voted, whose role was taken away: ended as a standby is.
-            (None, Some((id, _, r)))
-                if r.kind == MemberKind::Controller
+            // A controller that never voted whose node no longer holds the role `controller` (taken
+            // away, or `standby-controller` given in its place by updates that crossed): ended as
+            // a standby is.
+            (w, Some((id, _, r)))
+                if w != Some(MemberKind::Controller)
+                    && r.kind == MemberKind::Controller
                     && matches!(
                         r.state,
                         MemberState::Adding | MemberState::Learner | MemberState::Ready
@@ -607,6 +612,59 @@ mod tests {
             let (_, _, r) = members.current(n).unwrap().unwrap();
             assert_eq!(r.state, MemberState::Removing, "{n}");
         }
+        store.shutdown().await.unwrap();
+    }
+
+    /// Updates that crossed (one made a standby a controller, the other gave `standby-controller`
+    /// back) leave a controller record whose node holds `standby-controller`: the next update's
+    /// rule marks it `removing`, never a standby's record made of it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_controller_record_whose_node_holds_the_standby_role_is_ended() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = crate::testing::open_store(dir.path()).await;
+        let st = crate::testing::state(&store, dir.path());
+        let now = OffsetDateTime::now_utc();
+        let member = |node: &str, kind| NewMember {
+            node: Name::new(node).unwrap(),
+            kind,
+            address: Some("10.0.0.5:7445".parse().unwrap()),
+            spki_sha256: "cd".repeat(32),
+        };
+        torngat_members::init_first(&store, member("c0", MemberKind::Controller), now)
+            .await
+            .unwrap();
+        let n2 = Name::new("n2").unwrap();
+        let node = serde_json::json!({
+            "metadata": {"name": "n2", "scope": {"kind": "platform"}},
+            "spec": {"roles": ["standby-controller"]},
+            "status": {"phase": "active"},
+        });
+        store
+            .put(
+                node_key(&n2).unwrap(),
+                serde_json::to_vec(&node).unwrap(),
+                torngat_store::Precondition::Absent,
+            )
+            .await
+            .unwrap();
+        let id = torngat_members::create(&store, &member("n2", MemberKind::Controller), now)
+            .await
+            .unwrap();
+        torngat_members::set_state(
+            &store,
+            id,
+            &[MemberState::Adding],
+            MemberState::Learner,
+            now,
+        )
+        .await
+        .unwrap();
+        let members = follow_roles(&st, &n2, None).await.unwrap();
+        let (same, _, r) = members.current(&n2).unwrap().unwrap();
+        assert_eq!(
+            (same, r.kind, r.state),
+            (id, MemberKind::Controller, MemberState::Removing)
+        );
         store.shutdown().await.unwrap();
     }
 
