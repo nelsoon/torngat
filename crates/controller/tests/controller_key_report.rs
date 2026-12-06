@@ -24,13 +24,56 @@ fn ident(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
-/// The code without its comment lines and from its first `#[cfg(test)]` on.
+/// The code without its comment lines and without its test modules: each `mod` item under a
+/// `#[cfg(...)]` that names `test` (`mod tests;`, or `mod tests { ... }` to its matching brace).
+/// Other items under such an attribute (a test helper) stay scanned.
 fn code(text: &str) -> String {
-    let text = &text[..text.find("#[cfg(test)]").unwrap_or(text.len())];
-    text.lines()
+    let text = text
+        .lines()
         .filter(|l| !l.trim_start().starts_with("//"))
         .collect::<Vec<_>>()
-        .join("\n")
+        .join("\n");
+    let mut kept: Vec<&str> = Vec::new();
+    let mut rest = text.as_str();
+    while let Some(at) = rest.find("#[cfg(") {
+        let attr_end = rest[at..].find(")]").map_or(rest.len(), |e| at + e + 2);
+        let item = rest[attr_end..].trim_start();
+        let module = rest[at..attr_end].contains("test")
+            && (item.starts_with("mod ") || item.starts_with("pub mod "));
+        if !module {
+            kept.extend([&rest[..attr_end]]);
+            rest = &rest[attr_end..];
+            continue;
+        }
+        kept.extend([&rest[..at]]);
+        let start = rest.len() - item.len();
+        let end = match (item.find(';'), item.find('{')) {
+            (Some(s), o) if o.is_none_or(|o| s < o) => start + s + 1,
+            (_, Some(o)) => start + o + matching_brace(&item[o..]),
+            _ => rest.len(),
+        };
+        rest = &rest[end.min(rest.len())..];
+    }
+    kept.extend([rest]);
+    kept.concat()
+}
+
+/// The length of `text` (which starts with `{`) up to and with its matching `}`, or all of it.
+fn matching_brace(text: &str) -> usize {
+    let mut depth = 0usize;
+    for (i, c) in text.char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return i + 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    text.len()
 }
 
 /// The name of the `fn` or `struct` that holds each place `controller_keys` is named as a
@@ -113,7 +156,7 @@ fn controller_key_ids_are_read_only_by_the_ready_step() {
 }
 
 /// The matcher: a field is found with the item that holds it; module paths, other words and
-/// comment lines are not; test code is cut.
+/// comment lines are not; test modules are cut, and only they.
 #[test]
 fn the_scan_finds_fields_not_paths() {
     let src = "use crate::controller_keys::give;\nmod controller_keys;\n\
@@ -121,6 +164,14 @@ fn the_scan_finds_fields_not_paths() {
                struct Report { controller_keys: Option<X> }\n\
                // fn other() { s.controller_keys }\n\
                fn set_controller_keys() {}\n\
-               #[cfg(test)]\nfn t() { s.controller_keys }";
+               #[cfg(test)]\nmod tests { fn t() { s.controller_keys } }";
     assert_eq!(fields_named(&code(src)), ["ready_once", "Report"]);
+    // A reader after an early test helper (an item under `#[cfg(test)]` that is not the test
+    // module) is still found; a test module, inline or in its own file, is not scanned.
+    let src = "#[cfg(test)]\nfn helper() {}\n\
+               fn decide() { node.status.controller_keys }\n\
+               #[cfg(test)]\nmod tests;\n\
+               fn after() { s.controller_keys }\n\
+               #[cfg(all(test, feature = \"x\"))]\nmod tests { fn t() { s.controller_keys } }";
+    assert_eq!(fields_named(&code(src)), ["decide", "after"]);
 }
