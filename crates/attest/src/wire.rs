@@ -12,6 +12,11 @@ pub const TPM_ALG_ECC: u16 = 0x0023;
 pub const TPM_ECC_NIST_P256: u16 = 0x0003;
 pub const TPM_GENERATED_VALUE: u32 = 0xff54_4347;
 pub const TPM_ST_ATTEST_CERTIFY: u16 = 0x8017;
+pub const TPM_ST_ATTEST_QUOTE: u16 = 0x8018;
+/// Most `TPMS_PCR_SELECTION`s in a `TPML_PCR_SELECTION` (`HASH_COUNT` of the TCG algorithm
+/// registry is smaller), and most bytes of one's `pcrSelect` (`PCR_SELECT_MAX` is 3 for 24 PCRs).
+const MAX_PCR_SELECTIONS: u32 = 16;
+const MAX_PCR_SELECT_BYTES: u8 = 32;
 
 /// `TPMA_OBJECT` bits.
 pub mod attr {
@@ -19,6 +24,7 @@ pub mod attr {
     pub const FIXED_PARENT: u32 = 1 << 4;
     pub const SENSITIVE_DATA_ORIGIN: u32 = 1 << 5;
     pub const USER_WITH_AUTH: u32 = 1 << 6;
+    pub const ADMIN_WITH_POLICY: u32 = 1 << 7;
     pub const RESTRICTED: u32 = 1 << 16;
     pub const DECRYPT: u32 = 1 << 17;
     pub const SIGN: u32 = 1 << 18;
@@ -70,6 +76,8 @@ impl<'a> Reader<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EccPublic {
     pub attributes: u32,
+    /// Whether the key has an authorization policy (`authPolicy` not empty).
+    pub has_policy: bool,
     /// Signing scheme hash if a scheme is set (`TPM_ALG_ECDSA` only).
     pub ecdsa_hash: Option<u16>,
     /// Whether a symmetric algorithm is set (storage keys only).
@@ -100,7 +108,7 @@ impl EccPublic {
             return Err(AttestError::Unsupported("name algorithm"));
         }
         let attributes = r.u32()?;
-        let _auth_policy = r.tpm2b()?;
+        let has_policy = !r.tpm2b()?.is_empty();
         // TPMS_ECC_PARMS
         let sym = r.u16()?;
         let has_symmetric = sym != TPM_ALG_NULL;
@@ -127,6 +135,7 @@ impl EccPublic {
         name.extend_from_slice(&Sha256::digest(raw));
         Ok(Self {
             attributes,
+            has_policy,
             ecdsa_hash,
             has_symmetric,
             x,
@@ -193,6 +202,73 @@ impl CertifyInfo {
     }
 }
 
+/// The parts of a `TPMS_ATTEST` of type quote (`TPM_ST_ATTEST_QUOTE`, from `TPM2_Quote`) that
+/// matter: TPM 2.0 Library Part 2, `TPMS_ATTEST`, `TPMS_QUOTE_INFO`, `TPML_PCR_SELECTION`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuoteInfo {
+    /// `extraData`: the qualifying data (the verifier's nonce).
+    pub extra_data: Vec<u8>,
+    /// `pcrSelect`: each `TPMS_PCR_SELECTION` as its hash algorithm and its `pcrSelect` bitmap.
+    pub selections: Vec<(u16, Vec<u8>)>,
+    /// `pcrDigest`: the digest of the selected PCRs' values, in selection order, with the signing
+    /// scheme's hash.
+    pub pcr_digest: Vec<u8>,
+    /// `clockInfo`: `resetCount` (TPM resets, power cycles included, since the TPM was last
+    /// cleared), `restartCount` (resumes and restarts since the last reset), and `safe` (the
+    /// clock never went back since it was last reported).
+    pub reset_count: u32,
+    pub restart_count: u32,
+    pub safe: bool,
+}
+
+impl QuoteInfo {
+    pub fn parse(raw: &[u8]) -> Result<Self, AttestError> {
+        let mut r = Reader(raw);
+        if r.u32()? != TPM_GENERATED_VALUE {
+            return Err(AttestError::Malformed);
+        }
+        if r.u16()? != TPM_ST_ATTEST_QUOTE {
+            return Err(AttestError::Unsupported("attestation type"));
+        }
+        let _qualified_signer = r.tpm2b()?;
+        let extra_data = r.tpm2b()?.to_vec();
+        // TPMS_CLOCK_INFO, then firmwareVersion
+        let _clock = r.u64()?;
+        let reset_count = r.u32()?;
+        let restart_count = r.u32()?;
+        let safe = match r.u8()? {
+            0 => false,
+            1 => true,
+            _ => return Err(AttestError::Malformed),
+        };
+        let _firmware = r.u64()?;
+        // TPMS_QUOTE_INFO: TPML_PCR_SELECTION, then TPM2B_DIGEST
+        let count = r.u32()?;
+        if count > MAX_PCR_SELECTIONS {
+            return Err(AttestError::Malformed);
+        }
+        let mut selections = Vec::new();
+        for _ in 0..count {
+            let hash = r.u16()?;
+            let size = r.u8()?;
+            if size > MAX_PCR_SELECT_BYTES {
+                return Err(AttestError::Malformed);
+            }
+            selections.push((hash, r.take(usize::from(size))?.to_vec()));
+        }
+        let pcr_digest = r.tpm2b()?.to_vec();
+        r.end()?;
+        Ok(Self {
+            extra_data,
+            selections,
+            pcr_digest,
+            reset_count,
+            restart_count,
+            safe,
+        })
+    }
+}
+
 /// An ECDSA-SHA256 `TPMT_SIGNATURE`.
 pub fn parse_ecdsa_signature(raw: &[u8]) -> Result<p256::ecdsa::Signature, AttestError> {
     let mut r = Reader(raw);
@@ -209,58 +285,10 @@ pub fn parse_ecdsa_signature(raw: &[u8]) -> Result<p256::ecdsa::Signature, Attes
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
-
-    /// Marshals a P-256 `TPMT_PUBLIC` (test helper, mirrors what a TPM produces).
-    pub fn ecc_public(attributes: u32, ecdsa: bool, x: &[u8; 32], y: &[u8; 32]) -> Vec<u8> {
-        let mut v = Vec::new();
-        v.extend_from_slice(&TPM_ALG_ECC.to_be_bytes());
-        v.extend_from_slice(&TPM_ALG_SHA256.to_be_bytes());
-        v.extend_from_slice(&attributes.to_be_bytes());
-        v.extend_from_slice(&0u16.to_be_bytes()); // authPolicy
-        v.extend_from_slice(&TPM_ALG_NULL.to_be_bytes()); // symmetric
-        if ecdsa {
-            v.extend_from_slice(&TPM_ALG_ECDSA.to_be_bytes());
-            v.extend_from_slice(&TPM_ALG_SHA256.to_be_bytes());
-        } else {
-            v.extend_from_slice(&TPM_ALG_NULL.to_be_bytes());
-        }
-        v.extend_from_slice(&TPM_ECC_NIST_P256.to_be_bytes());
-        v.extend_from_slice(&TPM_ALG_NULL.to_be_bytes()); // kdf
-        v.extend_from_slice(&32u16.to_be_bytes());
-        v.extend_from_slice(x);
-        v.extend_from_slice(&32u16.to_be_bytes());
-        v.extend_from_slice(y);
-        v
-    }
-
-    pub fn certify_attest(extra: &[u8], name: &[u8]) -> Vec<u8> {
-        let mut v = Vec::new();
-        v.extend_from_slice(&TPM_GENERATED_VALUE.to_be_bytes());
-        v.extend_from_slice(&TPM_ST_ATTEST_CERTIFY.to_be_bytes());
-        v.extend_from_slice(&0u16.to_be_bytes());
-        v.extend_from_slice(&(extra.len() as u16).to_be_bytes());
-        v.extend_from_slice(extra);
-        v.extend_from_slice(&[0u8; 8 + 4 + 4 + 1 + 8]);
-        v.extend_from_slice(&(name.len() as u16).to_be_bytes());
-        v.extend_from_slice(name);
-        v.extend_from_slice(&0u16.to_be_bytes());
-        v
-    }
-
-    pub fn ecdsa_signature(sig: &p256::ecdsa::Signature) -> Vec<u8> {
-        let (r, s) = sig.split_bytes();
-        let mut v = Vec::new();
-        v.extend_from_slice(&TPM_ALG_ECDSA.to_be_bytes());
-        v.extend_from_slice(&TPM_ALG_SHA256.to_be_bytes());
-        v.extend_from_slice(&32u16.to_be_bytes());
-        v.extend_from_slice(&r);
-        v.extend_from_slice(&32u16.to_be_bytes());
-        v.extend_from_slice(&s);
-        v
-    }
+    use crate::testing::{certify_attest, ecc_public, quote_attest};
 
     #[test]
     fn parsers_are_exact() {
@@ -284,5 +312,27 @@ pub(crate) mod tests {
         let mut bad = a.clone();
         bad[0] = 0;
         assert!(CertifyInfo::parse(&bad).is_err());
+
+        let q = quote_attest(b"nonce", &[(TPM_ALG_SHA256, &[0x80, 0x08, 0x00])], &[5; 32]);
+        let info = QuoteInfo::parse(&q).unwrap();
+        assert_eq!(info.extra_data, b"nonce");
+        assert_eq!(info.selections, [(TPM_ALG_SHA256, vec![0x80, 0x08, 0x00])]);
+        assert_eq!(info.pcr_digest, [5; 32]);
+        assert_eq!(
+            (info.reset_count, info.restart_count, info.safe),
+            (3, 5, true)
+        );
+        assert!(QuoteInfo::parse(&q[..q.len() - 1]).is_err());
+        let mut longer = q.clone();
+        longer.extend_from_slice(&[0]);
+        assert!(QuoteInfo::parse(&longer).is_err());
+        // A certification is not a quote, nor a quote a certification.
+        assert!(QuoteInfo::parse(&a).is_err());
+        assert!(CertifyInfo::parse(&q).is_err());
+        // A selection count beyond any TPM's is refused before anything is read for it.
+        let mut many = q.clone();
+        let at = 4 + 2 + 2 + 2 + 5 + 25;
+        many[at..at + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert!(QuoteInfo::parse(&many).is_err());
     }
 }

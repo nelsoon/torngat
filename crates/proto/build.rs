@@ -21,6 +21,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // The credential challenge and what the TPM recovered from it.
             "torngat.control.v1.TpmChallenge",
             "torngat.control.v1.TpmJoinAnswer",
+            // Up to a megabyte of boot log.
+            "torngat.control.v1.BootQuote",
         ])
         .compile_protos(&["proto/control.proto"], &["proto"])?;
     // Between members (`crates/peer`): bounds are the peer server's own, set per service there.

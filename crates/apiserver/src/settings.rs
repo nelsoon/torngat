@@ -3,11 +3,12 @@
 use axum::Json;
 use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
-use torngat_api::settings::{ImageSettings, TpmSettings};
-use torngat_pki::{TPM_POLICY_KEY, TpmPolicy};
-use torngat_store::{Key, Precondition};
+use torngat_api::Etag;
+use torngat_api::settings::{BootSettings, ImageSettings, TpmSettings};
+use torngat_pki::{BOOT_POLICY_KEY, BOOT_POLICY_VERSION, BootPolicy, TPM_POLICY_KEY, TpmPolicy};
+use torngat_store::{Key, Precondition, StoreError};
 
-use crate::handlers::body;
+use crate::handlers::{body, etag, parse_etag};
 use crate::{ApiError, AppState};
 
 fn tpm_key() -> Result<Key, ApiError> {
@@ -45,6 +46,83 @@ pub async fn put_tpm(
         tracing::warn!("TPM requirement disabled: file-key nodes may join");
     }
     Ok(Json(req))
+}
+
+fn boot_key() -> Result<Key, ApiError> {
+    Key::new(BOOT_POLICY_KEY.0, BOOT_POLICY_KEY.1).map_err(|e| ApiError::Internal(e.to_string()))
+}
+
+/// The cluster's boot policy and the etag of its record (`"0"`: no record yet). A missing record
+/// means as required as TPMs are, nothing accepted (`BootPolicy::missing`).
+async fn boot_policy(st: &AppState) -> Result<(BootPolicy, Etag), ApiError> {
+    match st.store.get(&boot_key()?).await? {
+        Some(v) => Ok((
+            BootPolicy::decode(&v.value).map_err(ApiError::Internal)?,
+            etag(v.revision),
+        )),
+        None => Ok((BootPolicy::missing(&tpm_policy(st).await?), etag(0))),
+    }
+}
+
+fn boot_settings(p: BootPolicy, etag: Etag) -> BootSettings {
+    BootSettings {
+        required: p.required,
+        pk: p.pk.into_iter().collect(),
+        kek: p.kek.into_iter().collect(),
+        db: p.db.into_iter().collect(),
+        boot: p.boot.into_iter().collect(),
+        etag: Some(etag),
+    }
+}
+
+pub async fn get_boot(State(st): State<AppState>) -> Result<Json<BootSettings>, ApiError> {
+    let (policy, etag) = boot_policy(&st).await?;
+    Ok(Json(boot_settings(policy, etag)))
+}
+
+/// Replaces the setting. With an `etag` (as `GET` gives it), only if the setting has not changed
+/// since (`"0"`: only if there is no record yet), otherwise `409`: a read, change and write (`torngat
+/// boot add-signer`) loses no change made meanwhile. Without one, unconditionally.
+pub async fn put_boot(
+    State(st): State<AppState>,
+    b: Result<Json<BootSettings>, JsonRejection>,
+) -> Result<Json<BootSettings>, ApiError> {
+    let req = body(b)?;
+    req.validate().map_err(ApiError::InvalidArgument)?;
+    let precondition = match &req.etag {
+        None => Precondition::None,
+        Some(e) => match parse_etag(e)? {
+            0 => Precondition::Absent,
+            rev => Precondition::Revision(rev),
+        },
+    };
+    let policy = BootPolicy {
+        version: BOOT_POLICY_VERSION,
+        required: req.required,
+        pk: req.pk.into_iter().collect(),
+        kek: req.kek.into_iter().collect(),
+        db: req.db.into_iter().collect(),
+        boot: req.boot.into_iter().collect(),
+    };
+    let rev = st
+        .store
+        .put(boot_key()?, serde_json::to_vec(&policy)?, precondition)
+        .await
+        .map_err(|e| match e {
+            StoreError::PreconditionFailed { .. } => {
+                ApiError::Aborted("the boot setting changed; read it again and retry".into())
+            }
+            e => e.into(),
+        })?;
+    tracing::info!(
+        required = policy.required,
+        pk = policy.pk.len(),
+        kek = policy.kek.len(),
+        db = policy.db.len(),
+        boot = policy.boot.len(),
+        "boot policy changed"
+    );
+    Ok(Json(boot_settings(policy, etag(rev))))
 }
 
 fn images_key() -> Result<Key, ApiError> {

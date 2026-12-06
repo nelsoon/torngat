@@ -337,7 +337,16 @@ message NodeRequest {
   oneof request {
     ConsoleOutputRequest console_output = 2;
     OpenConsoleRequest open_console = 3;
+    // Added after the first release: a node of that release answers Failed (it does not know it).
+    ProveBootRequest prove_boot = 4;
   }
+}
+// Asks the node to prove what it booted: a TPM2_Quote by its attestation key over PCR 7 and PCR 11
+// (SHA-256 bank), with `nonce` as qualifying data, and its boot event log. Answered BootQuote, or
+// Failed when it cannot (no TPM key, no attestation key, a TPM error).
+message ProveBootRequest {
+  // At least 16 random bytes, used once.
+  bytes nonce = 1;
 }
 // Opens a console session on an instance: the node opens a Console stream for it, then answers.
 message OpenConsoleRequest {
@@ -365,7 +374,26 @@ message NodeAnswer {
     // The Console stream is open.
     ConsoleOpened console_opened = 4;
     ConsoleRefused console_refused = 5;
+    // To ProveBootRequest.
+    BootQuote boot_quote = 6;
   }
+}
+// A node's proof of what it booted. Untrusted until the controller checked it (torngat-attest,
+// `boot`): every field is bounded there.
+message BootQuote {
+  // Marshalled TPMS_ATTEST and TPMT_SIGNATURE from TPM2_Quote by the node's attestation key over
+  // PCR 7 and PCR 11 of the SHA-256 bank, the nonce as qualifying data.
+  bytes quote = 1;
+  bytes signature = 2;
+  // The values of PCR 7 and PCR 11 (SHA-256 bank) the node read with the quote, 32 bytes each.
+  bytes pcr7 = 3;
+  bytes pcr11 = 4;
+  // The TCG2 boot event log (binary_bios_measurements), at most 1 MiB is accepted; empty when
+  // the node has none.
+  bytes event_log = 5;
+  // Marshalled TPMT_PUBLIC of the attestation key: in answers to ProveBootRequest only (at join
+  // the controller has it from TpmJoinRequest).
+  bytes ak_public = 6;
 }
 message ConsoleOpened {}
 message ConsoleRefused {
@@ -496,6 +524,11 @@ message TpmJoinAnswer {
   // Marshalled TPMS_ATTEST and TPMT_SIGNATURE from TPM2_Certify.
   bytes certify_attest = 3;
   bytes certify_signature = 4;
+  // The node's proof of its boot, by the attestation key of this join, over the challenge's nonce.
+  // Added after the first release: absent from a node of that release, which a cluster requiring
+  // boot proof refuses; a controller of that release ignores it. A node that sends it keeps the
+  // attestation key, which the controller then records.
+  BootQuote boot = 5;
 }
 
 message JoinResponse {

@@ -7,7 +7,9 @@
 //!
 //! They talk over the child's standard input and output, in frames: one byte of kind, four of
 //! length (big endian), then the bytes. The first request loads the key blob; each next one signs
-//! a message. The child ends when its input closes (the parent is gone).
+//! a message, loads the attestation key's blob, or quotes PCR 7 and PCR 11 with that key over a
+//! nonce (boot proof; the parent reads the boot event log itself). The child ends when its input
+//! closes (the parent is gone).
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -17,7 +19,7 @@ use std::sync::{Mutex, PoisonError};
 use tss_esapi::structures::Public;
 use tss_esapi::traits::UnMarshall;
 
-use crate::tpm::{TpmError, TpmKey, point_of};
+use crate::tpm::{BootQuote, TpmError, TpmKey, point_of};
 
 /// Load a key blob (request); its marshalled public part (answer).
 const LOAD: u8 = b'L';
@@ -25,6 +27,12 @@ const LOADED: u8 = b'K';
 /// Sign a message (request); a DER ECDSA signature (answer).
 const SIGN: u8 = b'S';
 const SIGNED: u8 = b'G';
+/// Load the attestation key's blob (request); done (answer, empty).
+const LOAD_AK: u8 = b'A';
+const AK_LOADED: u8 = b'a';
+/// Quote PCR 7 and PCR 11 over a nonce (request); the quote ([`encode_quote`], answer).
+const QUOTE: u8 = b'Q';
+const QUOTED: u8 = b'q';
 /// Failed (answer): the reason, as text.
 const FAILED: u8 = b'E';
 /// Largest frame either side accepts: key blobs and TLS messages are far smaller.
@@ -68,6 +76,47 @@ fn read_frame(r: &mut impl Read) -> std::io::Result<Option<(u8, Vec<u8>)>> {
     Ok(Some((head[0], body)))
 }
 
+/// A quote in a frame: each part with a 16-bit length (big endian), in [`BootQuote`]'s order.
+fn encode_quote(q: &BootQuote) -> Result<Vec<u8>, TpmError> {
+    let mut v = Vec::new();
+    for part in [
+        q.quote.as_slice(),
+        &q.signature,
+        &q.pcr7,
+        &q.pcr11,
+        &q.ak_public,
+    ] {
+        let n =
+            u16::try_from(part.len()).map_err(|_| TpmError::Helper("quote too large".into()))?;
+        v.extend_from_slice(&n.to_be_bytes());
+        v.extend_from_slice(part);
+    }
+    Ok(v)
+}
+
+fn decode_quote(b: &[u8]) -> Result<BootQuote, TpmError> {
+    let bad = || TpmError::Helper("malformed quote".into());
+    let mut rest = b;
+    let mut take = || -> Result<Vec<u8>, TpmError> {
+        let (n, tail) = rest.split_first_chunk::<2>().ok_or_else(bad)?;
+        let n = usize::from(u16::from_be_bytes(*n));
+        let part = tail.get(..n).ok_or_else(bad)?;
+        rest = &tail[n..];
+        Ok(part.to_vec())
+    };
+    let (quote, signature, pcr7, pcr11, ak_public) = (take()?, take()?, take()?, take()?, take()?);
+    if !rest.is_empty() {
+        return Err(bad());
+    }
+    Ok(BootQuote {
+        quote,
+        signature,
+        pcr7: pcr7.try_into().map_err(|_| bad())?,
+        pcr11: pcr11.try_into().map_err(|_| bad())?,
+        ak_public,
+    })
+}
+
 /// The helper's side: answers requests on `rx` with the TPM at `tcti` until `rx` ends.
 pub fn serve(tcti: &str, mut rx: impl Read, mut tx: impl Write) -> Result<(), TpmError> {
     let mut key: Option<TpmKey> = None;
@@ -79,6 +128,11 @@ pub fn serve(tcti: &str, mut rx: impl Read, mut tx: impl Write) -> Result<(), Tp
                 Ok((LOADED, public))
             }),
             (SIGN, Some(k)) => k.sign(&body).map(|s| (SIGNED, s)),
+            (LOAD_AK, Some(k)) => k.load_ak(&body).map(|()| (AK_LOADED, Vec::new())),
+            (QUOTE, Some(k)) => k
+                .quote(&body)
+                .and_then(|q| encode_quote(&q))
+                .map(|q| (QUOTED, q)),
             _ => Err(TpmError::Other("unexpected request".into())),
         };
         match answer {
@@ -133,6 +187,9 @@ pub struct TpmHelper {
     exe: PathBuf,
     tcti: String,
     blob: Vec<u8>,
+    /// The attestation key's blob, once given ([`TpmHelper::load_ak`]): loaded again into a
+    /// helper started again.
+    ak: Mutex<Option<Vec<u8>>>,
     /// Marshalled `TPMT_PUBLIC`, as the helper first gave it: a restarted helper must agree.
     public: Vec<u8>,
     /// Uncompressed SEC1 point.
@@ -180,6 +237,7 @@ impl TpmHelper {
             exe: exe.to_owned(),
             tcti: tcti.to_owned(),
             blob: blob.to_vec(),
+            ak: Mutex::new(None),
             point: point_of(&parsed)?,
             public,
             conn: Mutex::new(Some(conn)),
@@ -194,20 +252,53 @@ impl TpmHelper {
     /// Signs SHA-256(`msg`); returns a DER ECDSA signature. A helper that died is started again
     /// (once per signature).
     pub fn sign(&self, msg: &[u8]) -> Result<Vec<u8>, TpmError> {
+        self.request(SIGN, msg, SIGNED)
+    }
+
+    /// Loads the attestation key saved at join (its blob) into the helper, and again into any
+    /// helper started later.
+    pub fn load_ak(&self, blob: &[u8]) -> Result<(), TpmError> {
+        let mut g = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(c) = g.as_mut() {
+            call(&mut c.rx, &mut c.tx, LOAD_AK, blob, AK_LOADED)?;
+        }
+        *self.ak.lock().unwrap_or_else(PoisonError::into_inner) = Some(blob.to_vec());
+        Ok(())
+    }
+
+    /// Quotes PCR 7 and PCR 11 with the attestation key over `nonce` (see [`TpmKey::quote`]).
+    pub fn quote(&self, nonce: &[u8]) -> Result<BootQuote, TpmError> {
+        decode_quote(&self.request(QUOTE, nonce, QUOTED)?)
+    }
+
+    /// One request to the helper; one that died is started again (once per request), with the
+    /// node key and, if it was given, the attestation key.
+    fn request(&self, kind: u8, body: &[u8], want: u8) -> Result<Vec<u8>, TpmError> {
         let mut g = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
         let mut again = true;
         loop {
             if g.is_none() {
-                let (conn, public) = connect(&self.exe, &self.tcti, &self.blob)?;
+                let (mut conn, public) = connect(&self.exe, &self.tcti, &self.blob)?;
                 if public != self.public {
                     return Err(TpmError::Helper("the key changed".into()));
+                }
+                // The node key works without it: a refused attestation key fails quotes only.
+                let ak = self
+                    .ak
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
+                if let Some(ak) = ak
+                    && let Err(e) = call(&mut conn.rx, &mut conn.tx, LOAD_AK, &ak, AK_LOADED)
+                {
+                    tracing::warn!(error = %e, "the restarted TPM helper refused the attestation key");
                 }
                 *g = Some(conn);
             }
             let Some(c) = g.as_mut() else {
                 return Err(TpmError::Helper("not running".into()));
             };
-            match call(&mut c.rx, &mut c.tx, SIGN, msg, SIGNED) {
+            match call(&mut c.rx, &mut c.tx, kind, body, want) {
                 // One that cannot be talked to any more is replaced; one that answered with a
                 // failure is fine.
                 Err(TpmError::Helper(e)) => {
@@ -277,6 +368,51 @@ mod tests {
         assert!(read_frame(&mut &buf[..7]).is_err());
         // In the header too.
         assert!(read_frame(&mut &buf[..3]).is_err());
+    }
+
+    #[test]
+    fn a_quote_crosses_the_pipe_whole_and_bounded() {
+        let q = BootQuote {
+            quote: vec![1; 145],
+            signature: vec![2; 72],
+            pcr7: [7; 32],
+            pcr11: [11; 32],
+            ak_public: vec![3; 90],
+        };
+        let b = encode_quote(&q).unwrap();
+        let back = decode_quote(&b).unwrap();
+        assert_eq!(
+            (
+                back.quote,
+                back.signature,
+                back.pcr7,
+                back.pcr11,
+                back.ak_public
+            ),
+            (
+                q.quote.clone(),
+                q.signature.clone(),
+                q.pcr7,
+                q.pcr11,
+                q.ak_public.clone()
+            )
+        );
+        assert!(decode_quote(&b[..b.len() - 1]).is_err());
+        let mut longer = b.clone();
+        longer.extend_from_slice(&[0]);
+        assert!(decode_quote(&longer).is_err());
+        // A PCR value that is not 32 bytes.
+        let mut short = b.clone();
+        short[2 + 145 + 2 + 72 + 1] = 31;
+        assert!(decode_quote(&short).is_err());
+        // Quoting and loading an attestation key need the node key first.
+        for kind in [QUOTE, LOAD_AK] {
+            let mut req = Vec::new();
+            write_frame(&mut req, kind, b"x").unwrap();
+            let mut out = Vec::new();
+            serve("device:/nonexistent", req.as_slice(), &mut out).unwrap();
+            assert_eq!(read_frame(&mut out.as_slice()).unwrap().unwrap().0, FAILED);
+        }
     }
 
     #[test]
