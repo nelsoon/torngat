@@ -26,6 +26,31 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## New admin token
+
+`torngatd new-admin-token` replaces the admin token, also when the file holding it was lost. It works only while
+the controller is the only voting controller of the cluster (standby controllers do not count). On the controller, as
+root, with `torngatd` stopped (instances keep running):
+
+```sh
+systemctl stop torngatd
+torngatd new-admin-token
+systemctl start torngatd
+```
+
+It writes the new token to `/var/lib/torngat/admin-token` (mode 0600, readable by root only) and prints only that
+path; the old token is refused from then on. Copy the new one wherever you kept the old.
+
+- It refuses, and changes nothing, while `torngatd` runs, on a node that is not the controller, on a controller set
+  up by an earlier version, and when the cluster has more than one voting controller: replacing the token is not
+  possible on such a cluster yet.
+- It writes the new token to `admin-token.new` first, then makes the cluster take it, then renames the file to
+  `admin-token`. If it is cut off in between, the next run stops and says so: start `torngatd` and try the token in
+  `admin-token.new`; if it is taken, move `admin-token.new` to `admin-token`; if it is refused, remove
+  `admin-token.new` (and run `torngatd new-admin-token` again if `admin-token` is missing or you still want a new
+  token). It gives the same instruction when the cluster did not confirm the change, or when a step after
+  it failed.
+
 ## The admin token and the TPM vendor roots are kept in the cluster
 
 The cluster keeps the TPM vendor roots (the CA certificates given to `torngatd init --tpm-ca`) and the admin token's
@@ -41,9 +66,8 @@ which the old token no longer works.
 - A backup made by an earlier version is not restored: `torngatd restore` refuses it, with the same explanation,
   before it writes anything. Make a new backup once the controller is set up again.
 - The admin token can no longer be changed by editing `/var/lib/torngat/admin-token` and restarting `torngatd`: what
-  counts is what the cluster keeps. The way to a new token is a restore, which makes one. If the token file is lost,
-  no new backup can be taken (backups are made through the API): restore the latest backup you have, which makes a
-  new token.
+  counts is what the cluster keeps. To replace it (also when the file is lost), stop `torngatd` on the controller
+  and run `torngatd new-admin-token`: see [New admin token](#new-admin-token).
 - TPM makers' certificates can no longer be added after `torngatd init` (`/var/lib/torngat/pki/tpm-roots` is no longer
   written or read). For a TPM whose maker's certificate the cluster does not have, make its join token for that TPM
   (its pin from `torngatd tpm-pin`, as `ek_sha256`).
