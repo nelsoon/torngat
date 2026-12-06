@@ -161,6 +161,26 @@ fn a_reset_is_refused_on_a_controller() {
     }
 }
 
+/// A node that holds a key a controller holds (the CA's key or the platform key, given to it as a
+/// controller member) is never reset, whatever its section says: refused, nothing changed.
+#[test]
+fn a_reset_is_refused_on_a_node_that_holds_a_controller_key() {
+    for key in ["pki/ca.key", "keys/platform.key"] {
+        let data = tempfile::tempdir().unwrap();
+        let d = data.path();
+        let cfg = node(Some(section(2, MemberKind::NonVoting)), Role::Agent);
+        standby_state(d, &cfg);
+        let p = d.join(key);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, "key").unwrap();
+        let (json, before) = (std::fs::read(d.join("node.json")).unwrap(), files(d));
+        let e = reset(d).unwrap_err().to_string();
+        assert!(e.contains("never reset") && e.contains(key), "{e}");
+        assert_eq!(std::fs::read(d.join("node.json")).unwrap(), json);
+        assert!(files(d) == before, "nothing changed");
+    }
+}
+
 /// While `torngatd` runs on the state directory (it holds it), or while a store holds the store
 /// directory open, a reset is refused and changes nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

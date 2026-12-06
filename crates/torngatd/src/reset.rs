@@ -48,6 +48,20 @@ pub(crate) fn reset(data: &Path) -> Res<Reset> {
                 .into(),
         );
     }
+    // The keys a leader needs, given to this node as a controller member: never reset away (its
+    // membership ends, and they with it, when the role controller is taken away).
+    if let Some(f) = torngat_agent::controller_keys::key_files(data)
+        .iter()
+        .find(|f| f.exists())
+    {
+        return Err(format!(
+            "this node holds {}, a key a controller holds (it is, or was, a controller member): \
+             it is never reset; take the role controller away from it (its membership ends and \
+             the keys are removed)",
+            f.display()
+        )
+        .into());
+    }
     let store = member::store_dir(data);
     let _store = torngat_store::lock(&store)
         .map_err(|e| format!("{e}: is torngatd running? Stop it before `torngatd member reset`"))?;

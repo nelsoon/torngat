@@ -352,6 +352,11 @@ async fn a_standby_becomes_a_controller_only_once_it_holds_a_copy() {
             .map(|(i, _, r)| (i, r.clone())),
         Some((id, r))
     );
+    // A controller's membership is not renewed.
+    assert!(matches!(
+        renew(&s, &name("n1"), at(6)).await,
+        Err(MemberError::Controller(i)) if i == id
+    ));
     // A controller already, the first member (a voter), one being removed, a removed one.
     assert!(matches!(
         make_controller(&s, id, at(6)).await,

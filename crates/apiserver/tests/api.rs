@@ -2806,12 +2806,16 @@ async fn the_controller_role_makes_a_controller_record_under_its_checks() {
             ..standby
         }
     );
-    // A controller is not made a standby again by a role.
+    // A controller is not made a standby again by a role, nor renewed.
     refused(
         set_spec(&e, "s1", json!({"roles": ["standby-controller"]})).await,
         "FAILED_PRECONDITION",
         "as a controller",
     );
+    let (s, v) = call(&e.app, "POST", "/v1/platform/members/s1:renew", None, true).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["error"]["status"], "FAILED_PRECONDITION", "{v}");
+    assert_eq!(record_of(&e.store, "s1").await, Some((sid, made.clone())));
 
     // The first member, a voter holding the role: taking it away is refused, nothing changes.
     member_candidate(&e.store, "c0", "tpm", "active", Some("10.0.0.10")).await;
