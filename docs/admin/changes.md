@@ -60,9 +60,9 @@ once (its instances keep running).
   memberships existed gets member 1 without a peer address, unless given (see [Restore](backup.md#restore)).
 - **Before updating to this version** a cluster that was restored from a backup by an earlier version: that restore
   left the role `standby-controller` on the old standbys while it ended their memberships, and this version makes
-  every node that holds the role a member again by itself (it gives a standby a fresh copy that way: `torngat member
-  renew`). First take the role away from every node that holds it and has no membership, or one that is `removing`
-  (`torngat node list`, and `status.member` in `torngat node get <node>`).
+  every node that holds the role a member again by itself. First take the role away from every node that holds it and
+  has no membership, or one that is `removing` (`torngat node list`, and `status.member` in
+  `torngat node get <node>`).
 - A controller membership being removed (`removing`) that has no peer address keeps new members from being added until
   a later version finishes its removal.
 - A backup taken by this version and restored by the previous one: member 1 keeps the dead controller's key (the
