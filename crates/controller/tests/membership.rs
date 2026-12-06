@@ -472,6 +472,27 @@ async fn a_learner_is_added_only_for_an_active_node_enrolled_with_its_records_ke
     leader.stop().await;
 }
 
+/// An add planned before the member's role was taken away is not made: the record is read again
+/// just before the change, and Raft's membership stays as it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_add_planned_before_a_removal_is_not_made() {
+    let c = Cluster::new().await;
+    let mut leader = c.first().await;
+    c.standby_record(leader.store()).await;
+    let s = leader.store();
+    let (_, membership) = RaftView::of(s);
+    let at = OffsetDateTime::now_utc();
+    torngat_members::set_state(s, 2, &[MemberState::Adding], MemberState::Removing, at)
+        .await
+        .unwrap();
+    membership::apply(s, Step::Add(2), membership, at)
+        .await
+        .unwrap();
+    let (raft, _) = RaftView::of(s);
+    assert_eq!(raft.learners, BTreeSet::new());
+    leader.stop().await;
+}
+
 /// Member 1 restarts (its store and listener, from its directory) right after the reconciler
 /// added the standby to Raft, before its record says so: the next passes start from what the
 /// store and Raft say, and the add completes.

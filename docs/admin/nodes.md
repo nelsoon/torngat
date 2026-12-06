@@ -167,16 +167,22 @@ when it became a member, and its peer listener's address.
 
 A standby that was off or cut off catches up by itself when it is back: the controller sends it what it missed, or a
 whole new copy. Its member certificate is renewed from the controller when it is due. If its role was taken away
-meanwhile, it is told to leave when it reconnects, and does. A node told of another membership than the one it holds
-(a new number given after its role was taken away and given back, or a membership of another cluster after a
-restore) ends the one it holds first, whatever the cluster; an older membership of the same cluster is ignored.
+meanwhile, it is told to leave when it reconnects, and does. A standby drops its copy only when its own cluster tells it
+to: when it leaves there, or when that cluster gives it a new number (its role taken away and given back), and an older
+number of the same cluster is ignored. Anything another cluster tells it (after a restore, for example) is refused and
+logged, and its copy is kept.
 
 A standby whose copy of the store is lost (its disk replaced, `/var/lib/torngat/store` deleted) does not start its
 copy again: it runs on as a plain node (its instances and the rest of its work go on) and says so in its log every 30
 seconds. To repair it, take its role away: the node is told to leave, removes what is left of its copy and its member
 certificate, and restarts `torngatd` once as a plain node. Then give the role back: it becomes a new member, with a new
 number, and gets a whole new copy. The same applies to a standby whose copy cannot start for another reason that its log
-names (a copy of another cluster, for example).
+names, as long as the cluster it belongs to is the one the controller runs.
+
+After a [restore](backup.md#restore), the standbys of the old cluster belong to a cluster that no longer runs: the
+restored one marks their memberships `removed`, but what it tells them is refused, so they keep their copy of the old
+store on disk and their peer listener (which no member of the new cluster calls). This version has no command that
+clears them; the way that works is to reinstall such a node and join it again.
 
 Each member has a number of its own, never given to another member, also after it leaves. `node get` shows the
 node's membership in `status.member`:

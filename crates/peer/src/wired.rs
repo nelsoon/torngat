@@ -28,6 +28,8 @@ pub struct Wired {
     cluster: ClusterUid,
     ca_der: Vec<u8>,
     cert: Arc<PeerCert>,
+    /// The replica's bootstrap latch, for every listener made for it.
+    latch: Arc<crate::auth::BootstrapEnded>,
 }
 
 impl Wired {
@@ -59,17 +61,35 @@ impl Wired {
             cluster,
             ca_der: ca_der.to_vec(),
             cert,
+            latch: Arc::default(),
         })
     }
 
     /// This member's listener. `bootstrap`: the leader its instruction named, from which alone it
-    /// takes its first data, until this replica knows a voter (then never again).
+    /// takes its first data, until this replica knows a voter (then never again, for every
+    /// listener made for this replica: they share one latch).
     pub fn listener(&self, bootstrap: Option<Bootstrap>) -> PeerListener {
-        let mut authority = Authority::new(self.store.clone(), self.cluster, self.roster.clone());
+        PeerListener::new(
+            Arc::new(self.authority(bootstrap)),
+            &self.ca_der,
+            self.cert.clone(),
+        )
+    }
+
+    /// The replica's bootstrap latch (tests).
+    #[cfg(test)]
+    pub(crate) fn latch(&self) -> &crate::auth::BootstrapEnded {
+        &self.latch
+    }
+
+    /// The authorization of this member's listener ([`Wired::listener`]).
+    pub(crate) fn authority(&self, bootstrap: Option<Bootstrap>) -> Authority {
+        let mut authority = Authority::new(self.store.clone(), self.cluster, self.roster.clone())
+            .with_latch(self.latch.clone());
         if let Some(b) = bootstrap {
             authority = authority.with_bootstrap(b);
         }
-        PeerListener::new(Arc::new(authority), &self.ca_der, self.cert.clone())
+        authority
     }
 
     /// This member's own record as this replica applied it, if it has one that is not removed.

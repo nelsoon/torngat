@@ -18,8 +18,10 @@
 //! included.
 //!
 //! On a miss, the gate asks for the records to be read again at once ([`Roster::refresh`]): at
-//! most one read is started per [`MIN_REFRESH`], whoever asks and whether or not the one who
-//! asked waits for it, and misses at once wait for the one in progress.
+//! most one refresh (a bounded wait for the store to apply its membership, then one read) starts
+//! per [`MIN_REFRESH`], whoever asks and whether or not the one who asked waits for it; misses at
+//! once wait for the one in progress, and no read starts while another runs. The source filter
+//! before TLS never waits: it starts a refresh in the background ([`Roster::refresh_soon`]).
 //!
 //! What a record becomes: its id, node, key and kind (`controller`, or `non_voting` as a
 //! [`Kind::Standby`]); `removed` for a [`MemberState::Removed`] record. A record without an
@@ -45,12 +47,36 @@ pub struct StoredRoster {
     read: std::sync::OnceLock<Read>,
     /// Waits until the store has applied its effective membership, once the roster follows one.
     caught_up: std::sync::OnceLock<CaughtUp>,
-    /// When a refresh last started a read; held while it reads, so that misses at once wait for
-    /// that one read.
+    /// When a refresh last started (its wait, then its read); held while it waits and reads, so
+    /// that misses at once wait for that one.
     refreshed: tokio::sync::Mutex<Option<std::time::Instant>>,
-    /// The least time between two reads a refresh starts ([`MIN_REFRESH`]; tests set another).
+    /// The least time between two refreshes that start ([`MIN_REFRESH`]; tests set another).
     every: Duration,
+    /// The longest a refresh waits for the store to apply its membership ([`CATCH_UP`]).
+    catch_up: Duration,
+    /// A read is running (its caller may have given up): no other starts meanwhile.
+    reading: Arc<std::sync::atomic::AtomicBool>,
+    /// A refresh started for the source filter has not ended: no other is started.
+    soon: Arc<std::sync::atomic::AtomicBool>,
     log: crate::LogLimit,
+}
+
+/// Holds [`StoredRoster::reading`] for the life of one read, released when the read ends, whether
+/// or not its caller still waits for it.
+struct Reading(Arc<std::sync::atomic::AtomicBool>);
+
+impl Reading {
+    /// The place of the one read, if no read is running.
+    fn start(flag: &Arc<std::sync::atomic::AtomicBool>) -> Option<Self> {
+        let busy = flag.swap(true, std::sync::atomic::Ordering::SeqCst);
+        (!busy).then(|| Self(flag.clone()))
+    }
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl Default for StoredRoster {
@@ -86,11 +112,18 @@ impl Roster for StoredRoster {
             .clone()
     }
 
-    /// Reads the records again now, unless a read was started less than `every` ago (by a
-    /// concurrent miss too): at most one read started per `every`, whoever asks. Its time is taken
-    /// before the read starts, so a caller that gives up during the read (its call reset) does not
-    /// let the next miss start another one early. Nothing once the keeping task has ended. A
-    /// failed read leaves the copy as it is, and is logged.
+    /// Reads the records again now, unless a refresh started less than `every` ago (by a
+    /// concurrent miss too): at most one refresh, so one wait and one read, starts per `every`,
+    /// whoever asks. Its time is taken before it waits, so a caller that gives up during the wait
+    /// or the read (its call reset) does not let the next miss start another one early; and a read
+    /// still running, its caller gone, keeps any other from starting. It first waits, at most
+    /// `catch_up`, for the store to apply its membership (starting no read). Nothing once the
+    /// keeping task has ended, also when it ends during the wait. A failed read leaves the copy as
+    /// it is, and is logged.
+    fn refresh_soon(self: Arc<Self>) {
+        self.start_refresh();
+    }
+
     fn refresh(&self) -> futures::future::BoxFuture<'_, ()> {
         Box::pin(async move {
             let Some(read) = self.read.get().cloned() else {
@@ -103,12 +136,22 @@ impl Roster for StoredRoster {
             if last.is_some_and(|t| t.elapsed() < self.every) {
                 return;
             }
+            *last = Some(std::time::Instant::now());
             // Starts no read: the records the membership names are there to read once applied.
             if let Some(caught_up) = self.caught_up.get() {
-                caught_up().await;
+                let _ = tokio::time::timeout(self.catch_up, caught_up()).await;
             }
-            *last = Some(std::time::Instant::now());
-            let failed = match tokio::task::spawn_blocking(move || read()).await {
+            if self.ended() {
+                return;
+            }
+            let Some(reading) = Reading::start(&self.reading) else {
+                return;
+            };
+            let read = move || {
+                let _reading = reading;
+                read()
+            };
+            let failed = match tokio::task::spawn_blocking(read).await {
                 Ok(Ok((rows, index))) => {
                     self.set_view(members(rows), index);
                     return;
@@ -121,6 +164,28 @@ impl Roster for StoredRoster {
                     "member records cannot be read again on a miss: the copy is kept");
             }
         })
+    }
+}
+
+impl StoredRoster {
+    /// The source filter's miss: a refresh started on a task of its own, never waited for (the
+    /// accept loop must not wait), at most one at a time; the connection is decided from the copy
+    /// as it is, and a dialer that is refused tries again.
+    fn start_refresh(self: &Arc<Self>) {
+        let busy = self.soon.swap(true, std::sync::atomic::Ordering::SeqCst);
+        if busy || self.ended() {
+            if !busy {
+                self.soon.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+            return;
+        }
+        let roster = self.clone();
+        tokio::spawn(async move {
+            roster.refresh().await;
+            roster
+                .soon
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+        });
     }
 }
 
@@ -165,6 +230,9 @@ impl StoredRoster {
             caught_up: std::sync::OnceLock::new(),
             refreshed: tokio::sync::Mutex::new(None),
             every,
+            catch_up: CATCH_UP,
+            reading: Arc::default(),
+            soon: Arc::default(),
             log: crate::LogLimit::default(),
         }
     }
@@ -252,7 +320,24 @@ impl StoredRoster {
         read: Read,
         every: Duration,
     ) -> Arc<Self> {
-        let roster = Arc::new(Self::refreshing_every(every));
+        Self::start_reading_with(watch, read, every, None)
+    }
+
+    /// [`StoredRoster::start_reading_every`], its refreshes first waiting for `caught_up` (at
+    /// most its bound).
+    #[cfg(test)]
+    pub(crate) fn start_reading_with(
+        watch: Option<torngat_store::Watch>,
+        read: Read,
+        every: Duration,
+        caught_up: Option<(CaughtUp, Duration)>,
+    ) -> Arc<Self> {
+        let mut roster = Self::refreshing_every(every);
+        if let Some((wait, bound)) = caught_up {
+            let _ = roster.caught_up.set(wait);
+            roster.catch_up = bound;
+        }
+        let roster = Arc::new(roster);
         if let Some(watch) = watch {
             let _ = roster.read.set(read.clone());
             tokio::spawn(roster.clone().keep(watch, read));

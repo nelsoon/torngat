@@ -492,6 +492,16 @@ struct Counted {
 }
 
 fn counted_roster(store: &Store, every: Duration, slow: Option<Arc<AtomicBool>>) -> Counted {
+    counted_roster_with(store, every, slow, None)
+}
+
+/// [`counted_roster`], its refreshes first waiting for `caught_up` (at most its bound).
+fn counted_roster_with(
+    store: &Store,
+    every: Duration,
+    slow: Option<Arc<AtomicBool>>,
+    caught_up: Option<(crate::stored::CaughtUp, Duration)>,
+) -> Counted {
     let real = StoredRoster::local_read(store.clone());
     let reads = Arc::new(AtomicUsize::new(0));
     let counted = reads.clone();
@@ -504,7 +514,7 @@ fn counted_roster(store: &Store, every: Duration, slow: Option<Arc<AtomicBool>>)
     });
     let quiet = store.watch(torngat_store::Prefix::new("compute", ["nothing"]).unwrap());
     Counted {
-        roster: StoredRoster::start_reading_every(Some(quiet), read, every),
+        roster: StoredRoster::start_reading_with(Some(quiet), read, every, caught_up),
         reads,
     }
 }
@@ -594,9 +604,235 @@ async fn an_ended_roster_stays_refusing_after_a_refresh() {
             .admit_refreshing(Some(&certs(&c, &c1)), Call::ReadIndex, &mut who)
             .await;
         assert_eq!(got, Err(Refusal::Unavailable));
-        assert!(!gate.admits_source(ip(1)).await);
+        assert!(!gate.admits_source(ip(1)));
     }
     assert_eq!(r.reads.load(Ordering::SeqCst), reads, "no read");
+    assert!(r.roster.members().is_none());
+    store.shutdown().await.unwrap();
+}
+
+/// A wait for the membership to be applied that never ends.
+fn never() -> crate::stored::CaughtUp {
+    Arc::new(|| Box::pin(std::future::pending()))
+}
+
+/// A wait for the membership to be applied that ends once `done` is set.
+fn until_set(done: Arc<AtomicBool>) -> crate::stored::CaughtUp {
+    Arc::new(move || {
+        let done = done.clone();
+        Box::pin(async move {
+            while !done.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+    })
+}
+
+/// A refresh waits for the store to apply its membership before it reads: a wait that ends lets
+/// the read see the records applied by then; a wait that never ends is cut at its bound, and the
+/// read is made then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refresh_reads_once_the_membership_is_applied_or_at_its_bound() {
+    let c = Cluster::new();
+    let now = OffsetDateTime::now_utc();
+    let (c1, n2) = (Cred::new(&c.ca, "c1", now), Cred::new(&c.ca, "n2", now));
+    let net = TestNet::default();
+    let dir = TempDir::new().unwrap();
+    let store = solo_store(&net, &dir, &c1).await;
+
+    // A wait that ends when told: no read before, the read after sees member 2.
+    let done = Arc::new(AtomicBool::new(false));
+    let r = counted_roster_with(
+        &store,
+        Duration::ZERO,
+        None,
+        Some((until_set(done.clone()), Duration::from_secs(3600))),
+    );
+    shows(&r.roster, "the first member", |m| m.by_id(1).is_some()).await;
+    torngat_members::create(&store, &new(&n2, MemberKind::NonVoting, 2), at(1))
+        .await
+        .unwrap();
+    let from = r.reads.load(Ordering::SeqCst);
+    let roster = r.roster.clone();
+    let refresh = tokio::spawn(async move { roster.refresh().await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        r.reads.load(Ordering::SeqCst),
+        from,
+        "no read while it waits"
+    );
+    done.store(true, Ordering::SeqCst);
+    refresh.await.unwrap();
+    assert_eq!(r.reads.load(Ordering::SeqCst), from + 1);
+    assert!(r.roster.members().unwrap().by_id(2).is_some());
+
+    // A wait that never ends: cut at its bound, then the read.
+    let bound = Duration::from_millis(300);
+    let r = counted_roster_with(&store, Duration::ZERO, None, Some((never(), bound)));
+    shows(&r.roster, "the first member", |m| m.by_id(1).is_some()).await;
+    let from = r.reads.load(Ordering::SeqCst);
+    let started = Instant::now();
+    r.roster.refresh().await;
+    assert!(started.elapsed() >= bound, "{:?}", started.elapsed());
+    assert_eq!(r.reads.load(Ordering::SeqCst), from + 1);
+    store.shutdown().await.unwrap();
+}
+
+/// The source filter decides at once, from the copy, while a refresh waits (for ever, here) for
+/// the membership to be applied: a member's address is taken, a stranger's refused, and the
+/// strangers start no read meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_source_filter_never_waits_for_a_refresh() {
+    let c = Cluster::new();
+    let now = OffsetDateTime::now_utc();
+    let (c1, n9) = (Cred::new(&c.ca, "c1", now), Cred::new(&c.ca, "n9", now));
+    let net = TestNet::default();
+    let dir = TempDir::new().unwrap();
+    let store = solo_store(&net, &dir, &c1).await;
+    let r = counted_roster_with(
+        &store,
+        Duration::ZERO,
+        None,
+        Some((never(), Duration::from_secs(3600))),
+    );
+    shows(&r.roster, "the first member", |m| m.by_id(1).is_some()).await;
+    let gate =
+        Arc::new(Authority::new(store.clone(), c.uid, r.roster.clone()).with_clock(c.skew.clock()));
+    let from = r.reads.load(Ordering::SeqCst);
+    // A miss whose refresh waits for ever, holding the refresh.
+    let (g, n9_certs) = (gate.clone(), certs(&c, &n9));
+    let waiting = tokio::spawn(async move {
+        let mut who = crate::Who::Unknown;
+        g.admit_refreshing(Some(&n9_certs), Call::ReadIndex, &mut who)
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let started = Instant::now();
+    for _ in 0..1000 {
+        assert!(!gate.admits_source(ip(9)), "a stranger");
+        assert!(gate.admits_source(ip(1)), "a member");
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(r.reads.load(Ordering::SeqCst), from, "no read meanwhile");
+    assert!(!waiting.is_finished());
+    waiting.abort();
+    store.shutdown().await.unwrap();
+}
+
+/// A read still running after its caller gave up keeps any other from starting, also once the
+/// interval has passed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_read_still_running_keeps_another_from_starting() {
+    let c = Cluster::new();
+    let now = OffsetDateTime::now_utc();
+    let (c1, n9) = (Cred::new(&c.ca, "c1", now), Cred::new(&c.ca, "n9", now));
+    let net = TestNet::default();
+    let dir = TempDir::new().unwrap();
+    let store = solo_store(&net, &dir, &c1).await;
+    let slow = Arc::new(AtomicBool::new(false));
+    let every = Duration::from_millis(50);
+    let r = counted_roster(&store, every, Some(slow.clone()));
+    shows(&r.roster, "the first member", |m| m.by_id(1).is_some()).await;
+    let gate =
+        Arc::new(Authority::new(store.clone(), c.uid, r.roster.clone()).with_clock(c.skew.clock()));
+    let n9_certs = certs(&c, &n9);
+    slow.store(true, Ordering::SeqCst);
+    let from = r.reads.load(Ordering::SeqCst);
+    let (g, first_certs) = (gate.clone(), n9_certs.clone());
+    let first = tokio::spawn(async move {
+        let mut who = crate::Who::Unknown;
+        g.admit_refreshing(Some(&first_certs), Call::ReadIndex, &mut who)
+            .await
+    });
+    reads_reach(&r.reads, from + 1).await;
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    // Past the interval, the first read (500 ms) still running.
+    tokio::time::sleep(every * 2).await;
+    let mut who = crate::Who::Unknown;
+    let second = gate
+        .admit_refreshing(Some(&n9_certs), Call::ReadIndex, &mut who)
+        .await;
+    assert_eq!(second, Err(Refusal::NotMember));
+    assert_eq!(r.reads.load(Ordering::SeqCst), from + 1, "no second read");
+    store.shutdown().await.unwrap();
+}
+
+/// The bootstrap latch is one per replica: a listener made again for a replica whose latch has
+/// closed takes no bootstrap leader, even while the replica knows no voter.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_bootstrap_latch_is_one_per_replica() {
+    let c = Cluster::new();
+    let now = OffsetDateTime::now_utc();
+    let (c1, n2) = (Cred::new(&c.ca, "c1", now), Cred::new(&c.ca, "n2", now));
+    let dir = TempDir::new().unwrap();
+    let wired = crate::Wired::open(
+        dir.path(),
+        2,
+        c.uid,
+        c.ca.cert_der(),
+        n2.cert(&c.ca),
+        torngat_store::default_config(),
+    )
+    .await
+    .unwrap();
+    // An empty replica: its roster reads no record.
+    shows(&wired.roster, "an empty copy", |m| m.is_empty()).await;
+    let leader = Member {
+        id: 1,
+        node: c1.node.clone(),
+        address: address(1),
+        spki_sha256: c1.spki(),
+        kind: Kind::Controller,
+        removed: false,
+    };
+    let bootstrap = || crate::Bootstrap {
+        leader: leader.clone(),
+    };
+    let first = wired.authority(Some(bootstrap()));
+    assert_eq!(
+        first.admit(Some(&certs(&c, &c1)), Call::Append).unwrap().id,
+        1
+    );
+    // The latch closes (as when this replica first knows a voter).
+    assert!(wired.latch().knows(true));
+    let again = wired.authority(Some(bootstrap()));
+    assert_eq!(
+        again.admit(Some(&certs(&c, &c1)), Call::Append),
+        Err(Refusal::NotMember)
+    );
+    wired.store.shutdown().await.unwrap();
+}
+
+/// A refresh that is waiting for the membership to be applied when the task that keeps the roster
+/// ends starts no read afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refresh_waiting_when_the_task_ends_starts_no_read() {
+    let c = Cluster::new();
+    let c1 = Cred::new(&c.ca, "c1", OffsetDateTime::now_utc());
+    let net = TestNet::default();
+    let dir = TempDir::new().unwrap();
+    let store = solo_store(&net, &dir, &c1).await;
+    let done = Arc::new(AtomicBool::new(false));
+    let r = counted_roster_with(
+        &store,
+        Duration::ZERO,
+        None,
+        Some((until_set(done.clone()), Duration::from_secs(3600))),
+    );
+    shows(&r.roster, "the first member", |m| m.by_id(1).is_some()).await;
+    let from = r.reads.load(Ordering::SeqCst);
+    let roster = r.roster.clone();
+    let refresh = tokio::spawn(async move { roster.refresh().await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    drop(crate::stored::RefuseOnEnd(r.roster.clone()));
+    done.store(true, Ordering::SeqCst);
+    refresh.await.unwrap();
+    assert_eq!(r.reads.load(Ordering::SeqCst), from, "no read");
     assert!(r.roster.members().is_none());
     store.shutdown().await.unwrap();
 }

@@ -53,6 +53,10 @@ pub trait Roster: Send + Sync + std::fmt::Debug + 'static {
     fn refresh(&self) -> futures::future::BoxFuture<'_, ()> {
         Box::pin(async {})
     }
+
+    /// [`Roster::refresh`] started in the background, never waited for (the accept loop's miss).
+    /// By default nothing.
+    fn refresh_soon(self: Arc<Self>) {}
 }
 
 /// Lookups in a set of records.

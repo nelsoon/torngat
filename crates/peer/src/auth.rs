@@ -176,8 +176,9 @@ pub struct Authority {
     cluster: ClusterUid,
     roster: Arc<dyn Roster>,
     bootstrap: Option<Bootstrap>,
-    /// Set for good once this replica has known a voter: bootstrap never comes back.
-    ended: BootstrapEnded,
+    /// Set for good once this replica has known a voter: bootstrap never comes back. Shared by
+    /// every authority of one replica ([`Authority::with_latch`]).
+    ended: Arc<BootstrapEnded>,
     clock: Clock,
     protocol: Protocol,
 }
@@ -255,7 +256,7 @@ impl Authority {
             cluster,
             roster,
             bootstrap: None,
-            ended: BootstrapEnded::default(),
+            ended: Arc::default(),
             clock: Arc::new(OffsetDateTime::now_utc),
             protocol: Protocol::current(),
         }
@@ -264,6 +265,13 @@ impl Authority {
     /// Names the leader this replica takes its first data from (its promotion's instruction).
     pub fn with_bootstrap(mut self, bootstrap: Bootstrap) -> Self {
         self.bootstrap = Some(bootstrap);
+        self
+    }
+
+    /// The replica's latch, shared with its other authorities (a listener made again keeps it):
+    /// once one has seen a voter, none takes a bootstrap leader again.
+    pub(crate) fn with_latch(mut self, latch: Arc<BootstrapEnded>) -> Self {
+        self.ended = latch;
         self
     }
 
@@ -312,20 +320,21 @@ impl Authority {
     }
 
     /// Whether a connection from `ip` may start a TLS handshake: the address of a member that is
-    /// not removed (or of the bootstrap leader, while this replica knows no membership). On a miss
-    /// once this replica knows voters, the records are read again first ([`Roster::refresh`]):
-    /// a member it has just learned of (its first data) is not refused for a copy not yet read.
-    pub(crate) async fn admits_source(&self, ip: std::net::IpAddr) -> bool {
-        let admits = |r: &Self| r.roster.members().is_some_and(|m| m.admits(ip));
-        if admits(self) {
+    /// not removed (or of the bootstrap leader, while this replica knows no membership). Decided
+    /// at once from the copy, never waiting (the accept loop calls it): on a miss once this replica
+    /// knows voters, a refresh is started in the background ([`Roster::refresh_soon`]), so that a
+    /// member this replica has just learned of (its first data) is taken when its dialer tries
+    /// again.
+    pub(crate) fn admits_source(&self, ip: std::net::IpAddr) -> bool {
+        if self.roster.members().is_some_and(|m| m.admits(ip)) {
             return true;
         }
         let Some((_, knows)) = self.standing(None) else {
             return false;
         };
         if knows {
-            self.roster.refresh().await;
-            return admits(self);
+            self.roster.clone().refresh_soon();
+            return false;
         }
         self.bootstrapping(knows)
             .is_some_and(|b| crate::members::same_ip(b.address.ip(), ip))

@@ -229,6 +229,25 @@ async fn may_join(store: &Store, record: &Record) -> Result<bool, ReconcileError
     Ok(identity.is_some_and(|i| torngat_pki::digest_eq(&i.spki_sha256, &record.spki_sha256)))
 }
 
+/// Whether member `id` is one to add now, as its record and its node are read now: a current
+/// non-voting record `adding`, `learner` or `ready`, with an address, whose node may join
+/// ([`may_join`]).
+async fn addable(store: &Store, id: NodeId) -> Result<bool, ReconcileError> {
+    let Some(v) = store.get(&torngat_members::record_key(id)?).await? else {
+        return Ok(false);
+    };
+    let Ok(r) = torngat_members::decode(&v.value) else {
+        return Ok(false);
+    };
+    let wanted = r.kind == MemberKind::NonVoting
+        && matches!(
+            r.state,
+            MemberState::Adding | MemberState::Learner | MemberState::Ready
+        )
+        && r.address.is_some();
+    Ok(wanted && may_join(store, &r).await?)
+}
+
 /// Confirms that this replica leads ([`ReconcileError::NotLeader`] when it does not).
 async fn confirm(store: &Store) -> Result<(), ReconcileError> {
     store.confirm_leader().await.map_err(|e| match e {
@@ -296,7 +315,15 @@ pub async fn apply(
         Step::Learner(id) => return set(id, MemberState::Adding, MemberState::Learner).await,
         Step::Ready(id) => return set(id, MemberState::Learner, MemberState::Ready).await,
         Step::Removed(id) => return set(id, MemberState::Removing, MemberState::Removed).await,
-        Step::Add(id) => ChangeMembers::AddNodes(BTreeMap::from([(id, Node::default())])),
+        Step::Add(id) => {
+            // Read again just before the change: a record moved on since the pass read it (its
+            // role taken away: `removing`) or a node that no longer passes is not added.
+            if !addable(store, id).await? {
+                tracing::info!(member = id, "no longer to be added: skipped");
+                return Ok(());
+            }
+            ChangeMembers::AddNodes(BTreeMap::from([(id, Node::default())]))
+        }
         Step::Remove(id) => ChangeMembers::RemoveNodes(BTreeSet::from([id])),
     };
     let precondition = Precondition::LastMembershipLogId {

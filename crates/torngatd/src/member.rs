@@ -337,22 +337,65 @@ pub(crate) fn write_section(
     crate::replace_private(&data.join("node.json"), &serde_json::to_vec_pretty(&cfg)?)
 }
 
-/// Removes the bootstrap leader from member `id`'s section, if `node.json` still holds that
-/// membership: from now on the member takes data only from the voters its store knows.
-fn clear_bootstrap(data: &Path, id: NodeId) -> Res<()> {
+/// Changes the member section of `node.json` as it is on disk now (not as `run` read it), under
+/// the lock every write of the section takes: `change` says whether to write, and what to answer.
+/// `None` without a section.
+fn update_section<T>(
+    data: &Path,
+    change: impl FnOnce(&mut MemberConfig) -> (bool, T),
+) -> Res<Option<T>> {
     let _held = SECTION
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut cfg = crate::node_config(data)?;
-    let Some(m) = cfg
-        .member
-        .as_mut()
-        .filter(|m| m.id == id && m.bootstrap.is_some())
-    else {
-        return Ok(());
+    let Some(m) = cfg.member.as_mut() else {
+        return Ok(None);
     };
-    m.bootstrap = None;
-    crate::replace_private(&data.join("node.json"), &serde_json::to_vec_pretty(&cfg)?)
+    let (write, answer) = change(m);
+    if write {
+        crate::replace_private(&data.join("node.json"), &serde_json::to_vec_pretty(&cfg)?)?;
+    }
+    Ok(Some(answer))
+}
+
+/// Removes the bootstrap leader from member `id`'s section, if `node.json` still holds that
+/// membership: from now on the member takes data only from the voters its store knows.
+fn clear_bootstrap(data: &Path, id: NodeId) -> Res<()> {
+    update_section(data, |m| {
+        let clear = m.id == id && m.bootstrap.is_some();
+        if clear {
+            m.bootstrap = None;
+        }
+        (clear, ())
+    })?;
+    Ok(())
+}
+
+/// What a corrected address did to member `id`'s section ([`correct_address`]).
+#[derive(Debug, PartialEq, Eq)]
+enum Address {
+    /// The section has that address already, or another membership.
+    Same,
+    /// The section takes it: the member has no data yet.
+    Moved,
+    /// The member has data (its first leader is gone from its section): it keeps this one.
+    Kept(Option<SocketAddr>),
+}
+
+/// Member `id` told that its address is `address`: taken only while its section still names its
+/// first leader (it has no data yet), decided from the section on disk.
+fn correct_address(data: &Path, id: NodeId, address: Option<SocketAddr>) -> Res<Address> {
+    let answer = update_section(data, |m| {
+        if m.id != id || m.address == address {
+            (false, Address::Same)
+        } else if m.bootstrap.is_some() {
+            m.address = address;
+            (true, Address::Moved)
+        } else {
+            (false, Address::Kept(m.address))
+        }
+    })?;
+    Ok(answer.unwrap_or(Address::Same))
 }
 
 /// What a node acts on its membership with: its state directory, `node.json` as `run` read it,
@@ -366,8 +409,10 @@ pub(crate) struct Ctx {
     /// How many times its standby could not start (each is logged, then tried again).
     pub failed_starts: Arc<std::sync::atomic::AtomicUsize>,
     /// Addresses of instructions that differed from the section's and were not taken, each logged
-    /// once (at most [`IGNORED_ADDRESSES`] remembered: past that, forgotten and logged again).
+    /// once ([`first_time`]).
     pub ignored_addresses: std::sync::Mutex<Vec<Option<SocketAddr>>>,
+    /// Joins of another cluster (its uid and the id told) refused, each logged once.
+    pub ignored_joins: std::sync::Mutex<Vec<(String, NodeId)>>,
 }
 
 impl Ctx {
@@ -393,6 +438,7 @@ impl Ctx {
             }),
             failed_starts: Arc::default(),
             ignored_addresses: std::sync::Mutex::default(),
+            ignored_joins: std::sync::Mutex::default(),
         })
     }
 }
@@ -500,8 +546,24 @@ impl Standby {
 /// How long a standby that cannot start waits before it is tried again.
 const START_RETRY: Duration = Duration::from_secs(30);
 
-/// How many addresses told and not taken a member remembers, to log each once.
-const IGNORED_ADDRESSES: usize = 8;
+/// How many instructions not taken (of each sort) a member remembers, to log each once.
+const IGNORED: usize = 8;
+
+/// Whether `item` is not among those remembered in `seen` (then remembered): at most [`IGNORED`]
+/// are kept, all forgotten past that.
+fn first_time<T: PartialEq>(seen: &std::sync::Mutex<Vec<T>>, item: T) -> bool {
+    let mut seen = seen
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if seen.contains(&item) {
+        return false;
+    }
+    if seen.len() >= IGNORED {
+        seen.clear();
+    }
+    seen.extend([item]);
+    true
+}
 
 /// What [`run`] waits for next.
 enum Event {
@@ -661,45 +723,35 @@ pub(crate) async fn act(ctx: &Ctx, json: &[u8]) -> Res<Outcome> {
     let held = ctx.cfg.member.as_ref();
     let same_cluster = held.is_some_and(|m| m.cluster == i.cluster_uid);
     match (i.action, held.map(|m| m.id)) {
-        (MemberAction::Join, Some(id)) if id == i.id && same_cluster => match held {
-            // Its address was corrected (while `adding`): the listener moves there, but only
-            // while the member has no data yet (its section still names its first leader, which
-            // goes once its store knows a voter); later, a lagging controller could make it flap.
-            Some(m) if m.address != i.address && m.bootstrap.is_some() => {
-                let moved = MemberConfig {
-                    address: i.address,
-                    ..m.clone()
-                };
-                write_section(&ctx.data, &ctx.cfg, Some(moved))?;
-                Ok(Outcome::Moved)
-            }
-            Some(m) if m.address != i.address => {
-                let mut told = ctx
-                    .ignored_addresses
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if !told.contains(&i.address) {
-                    if told.len() >= IGNORED_ADDRESSES {
-                        told.clear();
+        // Its address was corrected (while `adding`): the listener moves there, but only while the
+        // member has no data yet (its section still names its first leader, which goes once its
+        // store knows a voter); later, a lagging controller could make it flap.
+        (MemberAction::Join, Some(id)) if id == i.id && same_cluster => {
+            match correct_address(&ctx.data, id, i.address)? {
+                Address::Same => Ok(Outcome::Stay),
+                Address::Moved => Ok(Outcome::Moved),
+                Address::Kept(kept) => {
+                    if first_time(&ctx.ignored_addresses, i.address) {
+                        tracing::warn!(member = id, told = ?i.address, ?kept,
+                            "told of another peer address for this member, which has data: kept its own");
                     }
-                    told.extend([i.address]);
-                    tracing::warn!(member = id, told = ?i.address, kept = ?m.address,
-                        "told of another peer address for this member, which has data: kept its own");
+                    Ok(Outcome::Stay)
                 }
-                Ok(Outcome::Stay)
             }
-            _ => Ok(Outcome::Stay),
-        },
-        (MemberAction::Join, Some(id)) if id == i.id => Err(format!(
-            "told to be member {id} of cluster {}, while this node is member {id} of another \
-             cluster: nothing done",
-            i.cluster_uid
-        )
-        .into()),
+        }
+        // A join of another cluster, whatever its id: refused, the replica and its section kept
+        // (a replica is wiped only on an instruction of its own cluster).
+        (MemberAction::Join, Some(id)) if !same_cluster => {
+            if first_time(&ctx.ignored_joins, (i.cluster_uid.clone(), i.id)) {
+                tracing::warn!(member = id, told = i.id, cluster = %i.cluster_uid,
+                    "told to join another cluster while a member of this node's own: refused, its replica kept");
+            }
+            Ok(Outcome::Stay)
+        }
         // An earlier membership of this cluster (ids only grow in a cluster): a lagging
         // controller's, not taken.
-        (MemberAction::Join, Some(id)) if same_cluster && i.id < id => Ok(Outcome::Stay),
-        // Another membership: the one held is over (also of another cluster, after a restore).
+        (MemberAction::Join, Some(id)) if i.id < id => Ok(Outcome::Stay),
+        // A later membership of this cluster: the one held is over.
         (MemberAction::Join, Some(_)) => end(ctx),
         (MemberAction::Join, None) => {
             join(ctx, &i).await?;
@@ -810,6 +862,7 @@ mod tests {
             issuer: Box::new(move |_| Issuer::Ca(ca2.clone(), name.clone())),
             failed_starts: Arc::default(),
             ignored_addresses: std::sync::Mutex::default(),
+            ignored_joins: std::sync::Mutex::default(),
         }
     }
 
@@ -865,8 +918,8 @@ mod tests {
     /// What a member does with what it is told: its own membership again changes nothing; its
     /// removal, or another membership than its own, ends it (its section written away; the store
     /// is wiped once the standby stopped); a leave of another id, or of its id in another cluster,
-    /// changes nothing; a join of its own id in another cluster is refused; a controller node
-    /// takes no instruction.
+    /// changes nothing; a join of another cluster, whatever its id, is refused, its replica and
+    /// section kept as they are (owner's decision); a controller node takes no instruction.
     #[tokio::test]
     async fn a_member_leaves_only_its_own_membership_in_its_own_cluster() {
         let data = tempfile::tempdir().unwrap();
@@ -884,8 +937,13 @@ mod tests {
             assert!(crate::node_config(d).unwrap().member.is_some());
             assert!(store_dir(d).exists());
         }
-        assert!(act(&c, &other_cluster(MemberAction::Join)).await.is_err());
-        assert!(crate::node_config(d).unwrap().member.is_some());
+        let section = std::fs::read(d.join("node.json")).unwrap();
+        assert_eq!(
+            act(&c, &other_cluster(MemberAction::Join)).await.unwrap(),
+            Outcome::Stay
+        );
+        assert_eq!(std::fs::read(d.join("node.json")).unwrap(), section);
+        assert!(store_dir(d).exists() && d.join(MEMBER_DIR).exists());
         // Its own membership at another address: kept while it has data (no first leader left in
         // its section); taken while it has none, nothing else changing.
         let mut moved = instruction(2, 1, MemberAction::Join);
@@ -902,8 +960,9 @@ mod tests {
         let m = crate::node_config(d).unwrap().member.unwrap();
         assert_eq!((m.id, m.address), (2, Some(at(7))));
         assert!(store_dir(d).exists());
-        // An earlier membership of its cluster (a lower id): stale, nothing done; of another
-        // cluster: the one held ends.
+        // An earlier membership of its cluster (a lower id): stale, nothing done; another
+        // membership of another cluster: refused, the replica and its section kept (owner's
+        // decision: a replica is wiped only on an instruction of its own cluster).
         member(d, 5, false);
         let c = ctx(d, &ca);
         assert_eq!(
@@ -911,9 +970,11 @@ mod tests {
             Outcome::Stay
         );
         assert_eq!(crate::node_config(d).unwrap().member.unwrap().id, 5);
+        let section = std::fs::read(d.join("node.json")).unwrap();
         let elsewhere = serde_json::to_vec(&instruction(3, 9, MemberAction::Join)).unwrap();
-        assert_eq!(act(&c, &elsewhere).await.unwrap(), Outcome::Ended);
-        assert_eq!(crate::node_config(d).unwrap().member, None);
+        assert_eq!(act(&c, &elsewhere).await.unwrap(), Outcome::Stay);
+        assert_eq!(std::fs::read(d.join("node.json")).unwrap(), section);
+        assert!(store_dir(d).exists() && d.join(MEMBER_DIR).exists());
         for json in [told(2, MemberAction::Leave), told(5, MemberAction::Join)] {
             member(d, 2, false);
             let c = ctx(d, &ca);
@@ -1126,6 +1187,28 @@ mod tests {
         .await
         .unwrap();
         again.shutdown().await.unwrap();
+    }
+
+    /// An address correction decides from the section on disk, not from `node.json` as `run`
+    /// read it: once the first leader's name is gone (the member has data), a correction neither
+    /// moves the member nor writes the name back.
+    #[tokio::test]
+    async fn an_address_correction_reads_the_section_on_disk() {
+        let data = tempfile::tempdir().unwrap();
+        let d = data.path();
+        let ca = Arc::new(Ca::generate().unwrap());
+        member(d, 2, true);
+        // As `run` read it: with its first leader.
+        let c = ctx(d, &ca);
+        assert!(c.cfg.member.as_ref().unwrap().bootstrap.is_some());
+        // Its store knows a voter since: the name goes.
+        clear_bootstrap(d, 2).unwrap();
+        let mut moved = instruction(2, 1, MemberAction::Join);
+        moved.address = Some(at(7));
+        let json = serde_json::to_vec(&moved).unwrap();
+        assert_eq!(act(&c, &json).await.unwrap(), Outcome::Stay);
+        let m = crate::node_config(d).unwrap().member.unwrap();
+        assert_eq!((m.address, m.bootstrap), (Some(at(2)), None));
     }
 
     /// The bootstrap leader is removed from the section once, and only from the membership it
