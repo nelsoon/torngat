@@ -78,12 +78,18 @@ The cluster is then as it was at the backup:
   1 without a peer address unless you give one; set it once later otherwise.
 - Standby controllers of then: you choose which ones the restored cluster keeps, by name, with
   `--keep-standby <node>` (once per standby). A standby removed since the backup was made is then not let back in by
-  the restore. Restore prints every standby the backup has, kept or not, and refuses a name that is not one of them
-  before it writes anything. Every old membership ends (`removed`). Every node not named loses its role
+  the restore. Restore prints every standby the backup has, kept or not. Before it writes anything, it refuses a name
+  that is not one of them, a name whose node no longer holds the role `standby-controller` in the backup (give it the
+  role after the restore instead), and a backup holding a node record it cannot read (`a node record of the backup
+  cannot be read`: whether that node holds the role cannot be told; restore an earlier backup, or repair that record
+  in the old cluster and make a new backup). Every old membership ends (`removed`). Every node not named loses its role
   `standby-controller`, whatever state its membership was in (give the role again later to make it a standby). A kept
   standby keeps the role, and the restored controller, once it runs, makes it a member again with a new number, with
   the same checks as when the role is given (the node active, enrolled, its key in its TPM when the cluster requires
-  it, a peer address); `torngat member list` shows it. The restored cluster is a new one, and those nodes hold the old one's copy of the store, which they keep,
+  it, a peer address); `torngat member list` shows it. Its peer address is the one the backup holds for it (the node's
+  `spec.peer_address`, else the address its connection to the controller comes from); if the node has moved, set its
+  address with the role (`torngat node set-roles <node> <its roles> --peer-address <ip>`) before it becomes a member,
+  or while its membership is still `adding`. The restored cluster is a new one, and those nodes hold the old one's copy of the store, which they keep,
   refusing what the restored cluster tells them, until it is cleared. On each kept standby, clear its copy
   ([Clear a standby's copy](nodes.md#clear-a-standbys-copy)); clear the others' too, to free their disk:
 

@@ -443,3 +443,65 @@ fn a_restore_refuses_a_standby_to_keep_that_the_backup_does_not_have() {
     );
     assert!(!b.exists(), "nothing written");
 }
+
+/// A backup holding a node record that cannot be read: restore refuses it before its prompt
+/// (whether that node holds the role standby-controller cannot be told), and writes nothing.
+#[test]
+fn a_restore_refuses_a_backup_with_a_node_record_it_cannot_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a");
+    let init = [
+        "init",
+        "--name",
+        "n1",
+        "--tpm",
+        "optional",
+        "--tpm-device",
+        "none",
+        "--allow-unsealed-root",
+    ];
+    let first = code(&ok(torngatd(&init, &a, "")));
+    // A node record no version reads, written into the controller's store while it is stopped.
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let s = torngat_store::Store::open(
+            a.join("store"),
+            1,
+            torngat_store::default_config(),
+            torngat_store::nonet::NoNetwork,
+        )
+        .await
+        .unwrap();
+        s.raft()
+            .wait(Some(Duration::from_secs(30)))
+            .current_leader(1, "leader")
+            .await
+            .unwrap();
+        s.put(
+            torngat_store::Key::new("platform", ["nodes", "n9"]).unwrap(),
+            b"{\"not\": \"a node\"}".to_vec(),
+            torngat_store::Precondition::None,
+        )
+        .await
+        .unwrap();
+        s.shutdown().await.unwrap();
+    });
+    let r = run(&a);
+    let file = dir.path().join("backup");
+    std::fs::write(&file, r.backup()).unwrap();
+    drop(r);
+    let b = dir.path().join("b");
+    let args = [
+        "restore",
+        "--backup",
+        file.to_str().unwrap(),
+        "--tpm-device",
+        "none",
+        "--allow-unsealed-root",
+    ];
+    refused(
+        torngatd(&args, &b, &format!("{first}\nyes\n")),
+        "platform/nodes/n9: a node record of the backup cannot be read",
+    );
+    assert!(!b.exists(), "nothing written");
+}

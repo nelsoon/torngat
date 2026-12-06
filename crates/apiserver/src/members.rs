@@ -449,8 +449,6 @@ pub(crate) async fn follow_roles(
                     Err(e) => return Err(member_err(e)),
                 }
             }
-            // The role is held while its record is on its way out: an update that took the role
-            // away marked it after this one, which gave the role back, passed its check.
             // The role is held while its record is on its way out (a renewal, or the role taken
             // away and given back by updates that crossed): once it is removed, the reconciler
             // makes the new member. Refused only to an update that gave the role now, which would
@@ -720,6 +718,94 @@ mod tests {
         let (after, _) = read().await;
         assert!(after.spec.roles.contains(&Role::Compute));
         assert_eq!(after.spec.peer_address, Some(a));
+        store.shutdown().await.unwrap();
+    }
+
+    /// The race arm of `follow_roles`: the node holds the role while its record is `removing`.
+    /// Refused when the update gave the role now (its spec before had none: it would be answered
+    /// as done with no member under way); done when the update kept the role (the reconciler
+    /// makes the new member once the record is removed). Nothing is written either way.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_role_held_while_its_record_is_removing_is_refused_only_to_an_update_giving_it() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = crate::testing::open_store(dir.path()).await;
+        let st = crate::testing::state(&store, dir.path());
+        let now = OffsetDateTime::now_utc();
+        torngat_members::init_first(
+            &store,
+            NewMember {
+                node: Name::new("c0").unwrap(),
+                kind: MemberKind::Controller,
+                address: Some("10.0.0.1:7445".parse().unwrap()),
+                spki_sha256: "00".repeat(32),
+            },
+            now,
+        )
+        .await
+        .unwrap();
+        let n1 = Name::new("n1").unwrap();
+        let node = serde_json::json!({
+            "metadata": {"name": "n1", "scope": {"kind": "platform"}, "generation": 4},
+            "spec": {"roles": ["compute", "standby-controller"]},
+            "status": {"phase": "active"},
+        });
+        store
+            .put(
+                node_key(&n1).unwrap(),
+                serde_json::to_vec(&node).unwrap(),
+                torngat_store::Precondition::Absent,
+            )
+            .await
+            .unwrap();
+        let id = torngat_members::create(
+            &store,
+            &NewMember {
+                node: n1.clone(),
+                kind: MemberKind::NonVoting,
+                address: Some("192.0.2.5:7445".parse().unwrap()),
+                spki_sha256: "cd".repeat(32),
+            },
+            now,
+        )
+        .await
+        .unwrap();
+        torngat_members::set_state(
+            &store,
+            id,
+            &[MemberState::Adding],
+            MemberState::Removing,
+            now,
+        )
+        .await
+        .unwrap();
+        let written = || async {
+            (
+                store.get(&node_key(&n1).unwrap()).await.unwrap(),
+                store
+                    .get(&torngat_members::record_key(id).unwrap())
+                    .await
+                    .unwrap(),
+            )
+        };
+        let before = written().await;
+        let undo = |roles: &[Role]| Undo {
+            before: NodeSpec {
+                roles: roles.iter().copied().collect(),
+                ..Default::default()
+            },
+            generation: 4,
+        };
+        let gave = undo(&[Role::Compute]);
+        let e = follow_roles(&st, &n1, Some(&gave)).await.unwrap_err();
+        assert!(
+            matches!(&e, ApiError::FailedPrecondition(m) if m.contains("is still being removed")),
+            "{e:?}"
+        );
+        assert_eq!(written().await, before);
+        let kept = undo(&[Role::Compute, Role::StandbyController]);
+        follow_roles(&st, &n1, Some(&kept)).await.unwrap();
+        follow_roles(&st, &n1, None).await.unwrap();
+        assert_eq!(written().await, before);
         store.shutdown().await.unwrap();
     }
 }

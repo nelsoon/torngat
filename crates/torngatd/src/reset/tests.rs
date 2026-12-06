@@ -647,6 +647,8 @@ async fn after_a_restore_a_reset_standby_joins_under_its_new_id_and_follows() {
         .await
         .unwrap();
     let keep = BTreeSet::from([name("s2")]);
+    // The checks `restore` makes before its prompt, then its fill.
+    let checked = crate::backup::check(&backup, &name("c1"), &keep).unwrap();
     let filled = crate::backup::fill(
         &s,
         backup,
@@ -654,6 +656,7 @@ async fn after_a_restore_a_reset_standby_joins_under_its_new_id_and_follows() {
         &identity(&new_key.1),
         Some(new_at),
         &keep,
+        checked.holders,
     )
     .await
     .unwrap();

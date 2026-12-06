@@ -2687,38 +2687,13 @@ async fn store_roles(store: &Store, n: &str, roles: Value) {
 
 /// The role stored while no member could be made (the node left `active` in between) is refused,
 /// not answered as done; the node keeps the roles written, the records are as they were, and
-/// setting the roles again once the cause is gone makes the member. The role held while its record
-/// is `removing` (a renewal, or updates that crossed) is not refused to an update that does not
-/// give the role now: once the record is removed, the leader's reconciler makes the new member.
+/// setting the roles again once the cause is gone makes the member.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_role_left_without_its_member_is_refused_not_answered_as_done() {
-    use torngat_api::node::MemberState;
     let e = env().await;
     first_member(&e.store).await;
     tpm_required(&e.store, false).await;
     let standby = json!({"roles": ["compute", "standby-controller"]});
-
-    // The role held, its record on its way out (a renewal, or updates that crossed): an update
-    // that does not give the role now is done (the reconciler makes the new member once the record
-    // is removed); the roles and the record stay as they were.
-    member_candidate(&e.store, "n1", "file", "active", Some("10.0.0.5")).await;
-    let (s, v) = set_spec(&e, "n1", standby.clone()).await;
-    assert_eq!(s, StatusCode::OK, "{v}");
-    let (id, _) = record_of(&e.store, "n1").await.unwrap();
-    torngat_members::set_state(
-        &e.store,
-        id,
-        &[MemberState::Adding],
-        MemberState::Removing,
-        time::OffsetDateTime::now_utc(),
-    )
-    .await
-    .unwrap();
-    let (s, v) = set_spec(&e, "n1", standby.clone()).await;
-    assert_eq!(s, StatusCode::OK, "{v}");
-    let (_, v) = call(&e.app, "GET", "/v1/platform/nodes/n1", None, true).await;
-    assert_eq!(v["spec"]["roles"], standby["roles"]);
-    assert_eq!(v["status"]["member"]["state"], "removing");
 
     // The role stored, the node no longer active: no member, and the call says so.
     member_candidate(&e.store, "n2", "file", "provisioning", Some("10.0.0.6")).await;
@@ -3111,5 +3086,78 @@ async fn renewing_a_member_is_for_a_standby_and_marks_its_record_removing() {
     assert_eq!(record_of(&e.store, "n1").await, before);
     let (s, _) = call(&e.app, "POST", "/v1/platform/members/n1", None, true).await;
     assert_eq!(s, StatusCode::NOT_FOUND, "only the :renew method");
+    e.store.shutdown().await.unwrap();
+}
+
+/// The role held while its record is `removing` (a renewal, or updates that crossed): an update
+/// that keeps the role (here the same roles sent again) is done; once the record is removed, the
+/// leader's reconciler makes the new member. The roles and the record stay as they were.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_update_that_keeps_the_role_during_a_renewal_is_done() {
+    use torngat_api::node::MemberState;
+    let e = env().await;
+    first_member(&e.store).await;
+    tpm_required(&e.store, false).await;
+    let standby = json!({"roles": ["compute", "standby-controller"]});
+
+    // The role held, its record on its way out (a renewal, or updates that crossed): an update
+    // that does not give the role now is done (the reconciler makes the new member once the record
+    // is removed); the roles and the record stay as they were.
+    member_candidate(&e.store, "n1", "file", "active", Some("10.0.0.5")).await;
+    let (s, v) = set_spec(&e, "n1", standby.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (id, _) = record_of(&e.store, "n1").await.unwrap();
+    torngat_members::set_state(
+        &e.store,
+        id,
+        &[MemberState::Adding],
+        MemberState::Removing,
+        time::OffsetDateTime::now_utc(),
+    )
+    .await
+    .unwrap();
+    let (s, v) = set_spec(&e, "n1", standby.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (_, v) = call(&e.app, "GET", "/v1/platform/nodes/n1", None, true).await;
+    assert_eq!(v["spec"]["roles"], standby["roles"]);
+    assert_eq!(v["status"]["member"]["state"], "removing");
+    e.store.shutdown().await.unwrap();
+}
+
+/// An update that gives the role while the node's record is still `removing` (its role taken away
+/// a moment before, or a renewal under way) is refused by the update's check, before anything is
+/// written: the roles and the record are as they were.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_update_that_gives_the_role_while_its_record_is_removing_is_refused() {
+    use torngat_api::node::MemberState;
+    let e = env().await;
+    first_member(&e.store).await;
+    tpm_required(&e.store, false).await;
+    member_candidate(&e.store, "n1", "file", "active", Some("10.0.0.5")).await;
+    let (s, v) = set_spec(
+        &e,
+        "n1",
+        json!({"roles": ["compute", "standby-controller"]}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, v) = set_spec(&e, "n1", json!({"roles": ["compute"]})).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (id, r) = record_of(&e.store, "n1").await.unwrap();
+    assert_eq!(r.state, MemberState::Removing);
+    let before = record_of(&e.store, "n1").await;
+    refused(
+        set_spec(
+            &e,
+            "n1",
+            json!({"roles": ["compute", "standby-controller"]}),
+        )
+        .await,
+        "FAILED_PRECONDITION",
+        &format!("is still being removed from the store (member {id})"),
+    );
+    let (_, v) = call(&e.app, "GET", "/v1/platform/nodes/n1", None, true).await;
+    assert_eq!(v["spec"]["roles"], json!(["compute"]));
+    assert_eq!(record_of(&e.store, "n1").await, before);
     e.store.shutdown().await.unwrap();
 }

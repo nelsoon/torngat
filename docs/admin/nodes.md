@@ -223,7 +223,8 @@ enrolled, a peer address). The node wipes its copy, restarts `torngatd` once (it
 a whole new copy, then every change. Refused for a node without the role, for a controller, while its membership is
 already being removed (wait for it), and for a node that could not be made a member again now (not active, not
 enrolled, a key in a file while the cluster requires TPMs, no peer address): the message says why, and nothing changes.
-Other changes of the node (its roles, its target host version) work during a renewal. If the node stops passing those
+Other changes of the node work during a renewal (its target host version, its other roles), except giving the role
+`standby-controller` back after it was taken away: that is refused while the old membership is still being removed. If the node stops passing those
 checks during the renewal, its membership ends and no new one is made until it passes them again: the controller's log
 says why (`a node holds the role standby-controller but cannot become a member now`), and `torngat member list` no
 longer lists it; fix the cause, or take the role away. To end a standby's membership for good, take its role away
