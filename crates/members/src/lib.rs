@@ -6,8 +6,9 @@
 //! - `platform/raft/nextid`: the next Raft id ([`NextId`]). `torngatd init` takes id 1 and leaves
 //!   2. Only ever raised.
 //! - `platform/raft/members/<id>`: the member that has Raft id `<id>` ([`Record`]): its node, its
-//!   kind, its state, its peer address, the SHA-256 of the public key recorded for it, and since
-//!   when it is in that state.
+//!   kind, its state, its peer address, the SHA-256 of the public key recorded for it, since when
+//!   it is in that state, and, for a controller that does not vote yet, when the keys a leader
+//!   needs were given to it ([`mark_keys_sent`]: once per record).
 //!
 //! The rules every write here keeps, with single-key compare-and-swap writes only (the store has
 //! no transaction):
@@ -108,6 +109,10 @@ pub struct Record {
     pub spki_sha256: String,
     /// When it entered `state`.
     pub since: OffsetDateTime,
+    /// When the cluster CA's key and the platform key were given to it (a controller member, by
+    /// `GetControllerSecrets`), written before they are sent: they are given once per record.
+    /// `None`: never.
+    pub keys_sent: Option<OffsetDateTime>,
 }
 
 impl Record {
@@ -150,6 +155,13 @@ struct RecordValue {
     spki_sha256: String,
     #[serde(with = "time::serde::rfc3339")]
     since: OffsetDateTime,
+    /// Absent until the keys were given (a record without it is stored as before).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    keys_sent: Option<OffsetDateTime>,
 }
 
 /// The stored form of the counter.
@@ -184,6 +196,7 @@ pub fn encode(r: &Record) -> Result<Vec<u8>, FormatError> {
         address: r.address,
         spki_sha256: r.spki_sha256.clone(),
         since: r.since,
+        keys_sent: r.keys_sent,
     })
     .map_err(|_| FormatError)
 }
@@ -200,6 +213,7 @@ pub fn decode(value: &[u8]) -> Result<Record, FormatError> {
         address: v.address,
         spki_sha256: v.spki_sha256,
         since: v.since,
+        keys_sent: v.keys_sent,
     })
 }
 
@@ -265,6 +279,9 @@ pub enum MemberError {
     /// A controller's membership is not renewed here.
     #[error("member {0} is a controller: only a standby controller's membership is renewed")]
     Controller(NodeId),
+    /// The keys were given to this record already ([`mark_keys_sent`]).
+    #[error("the keys were given to member {0} already: they are given once per member record")]
+    KeysSent(NodeId),
     #[error(transparent)]
     Key(#[from] KeyError),
     #[error(transparent)]
@@ -468,6 +485,7 @@ pub async fn init_first(
         address: first.address,
         spki_sha256: first.spki_sha256,
         since: now,
+        keys_sent: None,
     };
     let value = encode(&record).map_err(format_error("new record"))?;
     store
@@ -495,6 +513,7 @@ pub async fn create(
         address: new.address,
         spki_sha256: new.spki_sha256.clone(),
         since: now,
+        keys_sent: None,
     };
     let value = encode(&record).map_err(format_error("new record"))?;
     for _ in 0..ATTEMPTS {
@@ -615,6 +634,37 @@ pub async fn make_controller(
         }
     }
     Err(MemberError::Contended)
+}
+
+/// Marks controller member `id` as given the keys a leader needs (`keys_sent`, `now`), by
+/// compare-and-swap on the record read, before they are sent: only a controller's record that is
+/// a `learner` and was never given them ([`MemberError::KeysSent`]; another kind or state:
+/// [`MemberError::State`]; removed: [`MemberError::Removed`]). So the keys are given at most once
+/// per record, also by two leaders at once: of two marks from one revision, one is refused. The
+/// record as written.
+pub async fn mark_keys_sent(
+    store: &Store,
+    id: NodeId,
+    now: OffsetDateTime,
+) -> Result<Record, MemberError> {
+    let key = record_key(id)?;
+    let v = store.get(&key).await?.ok_or(MemberError::NoRecord(id))?;
+    let mut r = decode(&v.value).map_err(format_error(key.as_str()))?;
+    if !r.is_current() {
+        return Err(MemberError::Removed(id));
+    }
+    if r.kind != MemberKind::Controller || r.state != MemberState::Learner {
+        return Err(MemberError::State { id, state: r.state });
+    }
+    if r.keys_sent.is_some() {
+        return Err(MemberError::KeysSent(id));
+    }
+    r.keys_sent = Some(now);
+    let value = encode(&r).map_err(format_error(key.as_str()))?;
+    store
+        .put(key, value, Precondition::Revision(v.revision))
+        .await?;
+    Ok(r)
 }
 
 /// What [`restore_first`] made of the backup's members.

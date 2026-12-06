@@ -60,6 +60,29 @@ service Control {
   // the caller's identity, valid for 30 days from the controller's clock. Renewal is the same
   // call. At most one a minute per node (RESOURCE_EXHAUSTED).
   rpc IssueMemberCertificates(MemberCertificatesRequest) returns (MemberCertificates);
+  // Added with controller members: the keys a leader needs (the cluster CA's key and the platform
+  // key), for the caller, once, while its member record is a controller's that does not vote yet.
+  // The controller answers only as the confirmed leader, to a caller whose record is a
+  // controller's, `learner`, caught up, never given them before, whose node key is held in its
+  // TPM, while the cluster's boot setting names boot and db certificates, and whose boot it has
+  // just proved (a fresh quote over its `Requests` stream); the caller's identity and that stream
+  // unchanged after the proof. Each refusal has its own message (FAILED_PRECONDITION,
+  // PERMISSION_DENIED, UNAVAILABLE while not the leader). At most one attempt a minute per node
+  // (RESOURCE_EXHAUSTED). A node of an earlier release never calls it; a controller of an earlier
+  // release answers UNIMPLEMENTED.
+  rpc GetControllerSecrets(ControllerSecretsRequest) returns (ControllerSecrets);
+}
+
+message ControllerSecretsRequest {
+  string api_version = 1;
+}
+
+// Never logged: its Debug shows neither key, and both are zeroed when it is dropped.
+message ControllerSecrets {
+  // The cluster CA's private key, PEM, as `pki/ca.key` holds it on the first controller.
+  bytes ca_key_pem = 1;
+  // The platform key, as `keys/platform.key` holds it (64 lowercase hex digits).
+  bytes platform_key = 2;
 }
 
 message MemberCertificatesRequest {

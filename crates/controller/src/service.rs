@@ -43,6 +43,8 @@ pub struct ControlService {
     renewals: Arc<RenewalLimit>,
     /// When each node last asked for its member certificates.
     member_certs: Arc<RenewalLimit>,
+    /// When each node last asked for the keys a leader needs (`GetControllerSecrets`).
+    controller_keys: Arc<RenewalLimit>,
     /// Why each node's host status was last not accepted, to warn once per cause.
     host_faults: Arc<HostFaults>,
     /// What reaches each node, from which its streams' sets are built.
@@ -114,6 +116,8 @@ struct Report {
     certificate: Option<torngat_api::node::NodeCertificate>,
     #[serde(default, with = "time::serde::rfc3339::option")]
     held_certificate_expire_time: Option<time::OffsetDateTime>,
+    #[serde(default)]
+    controller_keys: Option<torngat_api::node::ControllerKeys>,
     // decides-nothing: begin
     #[serde(default)]
     host: Option<Box<serde_json::value::RawValue>>,
@@ -137,6 +141,8 @@ impl Report {
             member_error: None,
             // Server-set: shown from the controller's record of the node's last boot check.
             boot: None,
+            // Untrusted, validated with the rest: compared by the leader with its own keys' ids.
+            controller_keys: self.controller_keys,
             // decides-nothing: begin
             host: None,
         };
@@ -184,6 +190,7 @@ impl ControlService {
             ctl,
             renewals: Arc::default(),
             member_certs: Arc::default(),
+            controller_keys: Arc::default(),
             host_faults: Arc::default(),
             index,
         }
@@ -1007,6 +1014,16 @@ impl Control for ControlService {
         }))
     }
 
+    async fn get_controller_secrets(
+        &self,
+        req: Request<ControllerSecretsRequest>,
+    ) -> Result<Response<ControllerSecrets>, Status> {
+        let me = identity::authenticate(&self.ctl.store, &req).await?;
+        check_version(&req.get_ref().api_version)?;
+        let given = crate::controller_keys::give(&self.ctl, &self.controller_keys, &me).await?;
+        Ok(Response::new(given))
+    }
+
     async fn get_volume_key(
         &self,
         req: Request<VolumeKeyRequest>,
@@ -1458,7 +1475,7 @@ mod tests {
             .skip(1)
             .map(|r| snake(r.split('(').next().unwrap_or_default().trim()))
             .collect();
-        assert_eq!(rpcs.len(), 15, "the Control service's RPCs: {rpcs:?}");
+        assert_eq!(rpcs.len(), 16, "the Control service's RPCs: {rpcs:?}");
 
         let src = without_comments(include_str!("service.rs"));
         let start = src

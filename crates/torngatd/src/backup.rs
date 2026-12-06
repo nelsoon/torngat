@@ -792,6 +792,7 @@ mod tests {
             address: Some("192.0.2.9:7445".parse().unwrap()),
             spki_sha256: "ab".repeat(32),
             since: OffsetDateTime::UNIX_EPOCH,
+            keys_sent: None,
         };
         (
             torngat_members::record_key(id).unwrap(),

@@ -2138,6 +2138,7 @@ fn a_node_is_told_of_its_membership_from_its_records() {
         address: at(k),
         spki_sha256: format!("{k:02x}").repeat(32),
         since: time::OffsetDateTime::UNIX_EPOCH,
+        keys_sent: None,
     };
     let ctl = record("ctl", MemberKind::Controller, MemberState::Voter, 1);
     let standby = |state| record("s2", MemberKind::NonVoting, state, 2);

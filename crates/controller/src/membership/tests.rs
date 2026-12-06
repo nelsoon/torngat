@@ -18,6 +18,7 @@ fn record(node: &str, kind: MemberKind, state: MemberState) -> Record {
         address: Some(SocketAddr::from(([192, 0, 2, 9], 7445))),
         spki_sha256: "ab".repeat(32),
         since: OffsetDateTime::UNIX_EPOCH,
+        keys_sent: None,
     }
 }
 

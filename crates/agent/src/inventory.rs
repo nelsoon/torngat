@@ -137,6 +137,27 @@ pub fn set_peer_protocol(number: u32) {
     PEER_PROTOCOL.store(number, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// The ids of the keys a leader needs that this node holds, as it reports them
+/// (`status.controller_keys`): set by the daemon once it holds and checked them (a controller
+/// member that does not vote yet), `None` otherwise.
+static CONTROLLER_KEYS: std::sync::Mutex<Option<torngat_api::node::ControllerKeys>> =
+    std::sync::Mutex::new(None);
+
+/// Sets the controller key ids reported from now on (sent within [`crate::HOST_EVERY`]).
+pub fn set_controller_keys(ids: Option<torngat_api::node::ControllerKeys>) {
+    *CONTROLLER_KEYS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = ids;
+}
+
+/// The controller key ids reported now.
+pub fn controller_keys() -> Option<torngat_api::node::ControllerKeys> {
+    CONTROLLER_KEYS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
 /// Collects this host's inventory.
 pub fn collect(agent_version: &str) -> NodeStatus {
     let arch = match std::env::consts::ARCH {
@@ -177,6 +198,7 @@ pub fn collect(agent_version: &str) -> NodeStatus {
         member: None,
         member_error: None,
         boot: None,
+        controller_keys: controller_keys(),
     }
 }
 

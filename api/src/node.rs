@@ -362,6 +362,35 @@ pub struct NodeStatus {
     /// record of the check, never taken from the agent nor stored with the node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boot: Option<BootCheck>,
+    /// What a controller member that does not vote yet holds of the keys a leader needs, as the
+    /// node reports it (untrusted: the leader compares it with its own keys' ids, so it can only
+    /// keep the node's own record from being `ready`). Absent when it holds none, or on a node of
+    /// an earlier release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controller_keys: Option<ControllerKeys>,
+}
+
+/// The ids of the keys a controller member holds (`status.controller_keys`): never the keys.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ControllerKeys {
+    /// SHA-256 (64 lowercase hex digits) of the DER of the cluster CA certificate whose key the
+    /// node holds (its key checked against that certificate on the node).
+    pub ca_sha256: String,
+    /// The id of the platform key it holds (32 lowercase hex digits), as the store records the
+    /// platform key's.
+    pub platform_key_id: String,
+}
+
+impl ControllerKeys {
+    /// Both ids of their form.
+    pub fn validate(&self) -> Result<(), InventoryError> {
+        if lower_hex(&self.ca_sha256, 64) && lower_hex(&self.platform_key_id, 32) {
+            Ok(())
+        } else {
+            Err(InventoryError::BadControllerKeys)
+        }
+    }
 }
 
 /// The last check of a node's boot (`status.boot`).
@@ -721,6 +750,8 @@ pub enum InventoryError {
     BadPeerAddress,
     #[error("a member instruction that is not of its form")]
     BadMemberInstruction,
+    #[error("controller key ids are not a SHA-256 and a platform key id in lowercase hex")]
+    BadControllerKeys,
 }
 
 /// True if `s` is short and free of control characters (safe to store, index and log).
@@ -744,6 +775,9 @@ impl NodeStatus {
         }
         if let Some(h) = &self.host {
             h.validate()?;
+        }
+        if let Some(k) = &self.controller_keys {
+            k.validate()?;
         }
         self.inventory.validate()
     }
@@ -1617,6 +1651,42 @@ mod tests {
         }
         // Not a number: refused when read.
         assert!(serde_json::from_str::<NodeStatus>(r#"{"peer_protocol":"2"}"#).is_err());
+        Ok(())
+    }
+
+    /// What a controller member reports it holds: two ids of their form, never anything else;
+    /// absent by default and left out of the wire form then.
+    #[test]
+    fn controller_key_ids_on_the_wire() -> Result<(), Box<dyn std::error::Error>> {
+        let without: NodeStatus = serde_json::from_str(r#"{"agent_version":"2026.1.0"}"#)?;
+        assert_eq!(without.controller_keys, None);
+        assert!(!serde_json::to_string(&without)?.contains("controller_keys"));
+        let text = format!(
+            r#"{{"controller_keys":{{"ca_sha256":"{}","platform_key_id":"{}"}}}}"#,
+            "ab".repeat(32),
+            "cd".repeat(16)
+        );
+        let with: NodeStatus = serde_json::from_str(&text)?;
+        assert_eq!(with.validate(), Ok(()));
+        assert!(serde_json::to_string(&with)?.ends_with(&text[1..]));
+        for (ca, id) in [
+            ("AB".repeat(32), "cd".repeat(16)),
+            ("ab".repeat(31), "cd".repeat(16)),
+            ("ab".repeat(32), "cd".repeat(17)),
+            ("ab".repeat(32), "xy".repeat(16)),
+        ] {
+            let bad = NodeStatus {
+                controller_keys: Some(ControllerKeys {
+                    ca_sha256: ca,
+                    platform_key_id: id,
+                }),
+                ..Default::default()
+            };
+            assert_eq!(bad.validate(), Err(InventoryError::BadControllerKeys));
+        }
+        assert!(
+            serde_json::from_str::<NodeStatus>(&text.replace("}}", r#","key":"x"}}"#)).is_err()
+        );
         Ok(())
     }
 

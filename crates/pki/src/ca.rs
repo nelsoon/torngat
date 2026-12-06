@@ -270,6 +270,13 @@ impl Ca {
         &self.cert_der
     }
 
+    /// The CA's signing key (PEM, as `ca.key` holds it), in memory that is zeroed when dropped:
+    /// only to give it to a controller member over its authenticated connection
+    /// (`GetControllerSecrets`), never to log or to write anywhere but a key file.
+    pub fn key_pem(&self) -> zeroize::Zeroizing<String> {
+        zeroize::Zeroizing::new(self.key_pem.clone())
+    }
+
     /// The pin a joining node checks the CA against.
     pub fn hash(&self) -> CaHash {
         CaHash(sha256(&self.cert_der))

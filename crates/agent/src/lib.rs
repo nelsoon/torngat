@@ -1103,11 +1103,14 @@ async fn refresh_inventory(
     let mut full_look = tokio::time::Instant::now();
     let mut next_look = backoff::phase(INVENTORY_EVERY, backoff::spread_seed());
     loop {
-        // First, and alone: it is quick, and a full look waits for the disks.
+        // First, and alone: it is quick, and a full look waits for the disks. The controller key
+        // ids too: they change once, when the daemon has taken the keys.
         let host = kept.host().await;
-        if host != last.host {
+        let keys = inventory::controller_keys();
+        if host != last.host || keys != last.controller_keys {
             let now = torngat_api::node::NodeStatus {
                 host: host.clone(),
+                controller_keys: keys,
                 ..last.clone()
             };
             report(&mut client, &mut last, now, &kept).await;

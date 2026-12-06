@@ -63,6 +63,7 @@ fn stored_forms_known_answers() {
         address: Some("10.0.0.2:7445".parse().unwrap()),
         spki_sha256: "ab".repeat(32),
         since: at(1_798_761_600),
+        keys_sent: None,
     };
     let text = format!(
         r#"{{"version":1,"node":"n2","kind":"non_voting","state":"adding","address":"10.0.0.2:7445","spki_sha256":"{}","since":"2027-01-01T00:00:00Z"}}"#,
@@ -84,6 +85,18 @@ fn stored_forms_known_answers() {
     );
     assert_eq!(String::from_utf8(encode(&first).unwrap()).unwrap(), text);
     assert_eq!(decode(text.as_bytes()).unwrap(), first);
+    // A controller that was given the keys (added with controller members).
+    let given = Record {
+        state: MemberState::Learner,
+        keys_sent: Some(at(1_798_761_660)),
+        ..first.clone()
+    };
+    let text = format!(
+        r#"{{"version":1,"node":"c1","kind":"controller","state":"learner","spki_sha256":"{}","since":"2027-01-01T00:00:00Z","keys_sent":"2027-01-01T00:01:00Z"}}"#,
+        "ab".repeat(32)
+    );
+    assert_eq!(String::from_utf8(encode(&given).unwrap()).unwrap(), text);
+    assert_eq!(decode(text.as_bytes()).unwrap(), given);
     let v6 = Record {
         address: Some("[2001:db8::2]:7445".parse().unwrap()),
         state: MemberState::Removed,
@@ -133,6 +146,8 @@ fn other_versions_and_shapes_are_refused() {
         ("spki_sha256", &format!(r#""{}""#, "AB".repeat(32))),
         ("spki_sha256", &format!(r#""{}""#, "ab".repeat(31))),
         ("since", r#""yesterday""#),
+        ("keys_sent", r#""yesterday""#),
+        ("keys_sent", "1"),
         ("more", "1"),
     ] {
         assert_eq!(
@@ -326,6 +341,7 @@ async fn a_standby_becomes_a_controller_only_once_it_holds_a_copy() {
                 address: new("n1").address,
                 spki_sha256: "ab".repeat(32),
                 since: at(4),
+                keys_sent: None,
             }
         }
     );
@@ -374,6 +390,70 @@ async fn a_standby_becomes_a_controller_only_once_it_holds_a_copy() {
     s.shutdown().await.unwrap();
 }
 
+/// The keys are marked given once per record, before they are sent: only on a controller's
+/// record that is a `learner`; a second mark, a standby's, a controller still `adding` or one
+/// `ready` or removed are refused and leave the record as it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_keys_are_marked_given_once_per_controller_record() {
+    let dir = TempDir::new().unwrap();
+    let s = one(dir.path()).await;
+    let standby = create(&s, &new("n1"), at(1)).await.unwrap();
+    set_state(
+        &s,
+        standby,
+        &[MemberState::Adding],
+        MemberState::Learner,
+        at(2),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        mark_keys_sent(&s, standby, at(3)).await,
+        Err(MemberError::State { .. })
+    ));
+    let controller = NewMember {
+        kind: MemberKind::Controller,
+        ..new("n2")
+    };
+    let id = create(&s, &controller, at(1)).await.unwrap();
+    assert!(matches!(
+        mark_keys_sent(&s, id, at(3)).await,
+        Err(MemberError::State { .. })
+    ));
+    set_state(&s, id, &[MemberState::Adding], MemberState::Learner, at(4))
+        .await
+        .unwrap();
+    let r = mark_keys_sent(&s, id, at(5)).await.unwrap();
+    assert_eq!(
+        (r.kind, r.state, r.keys_sent, r.since),
+        (
+            MemberKind::Controller,
+            MemberState::Learner,
+            Some(at(5)),
+            at(4)
+        )
+    );
+    let stored = s.get(&record_key(id).unwrap()).await.unwrap().unwrap();
+    assert!(matches!(
+        mark_keys_sent(&s, id, at(6)).await,
+        Err(MemberError::KeysSent(i)) if i == id
+    ));
+    assert_eq!(
+        s.get(&record_key(id).unwrap()).await.unwrap().unwrap(),
+        stored
+    );
+    // A later state keeps the mark.
+    let ready = set_state(&s, id, &[MemberState::Learner], MemberState::Ready, at(7))
+        .await
+        .unwrap();
+    assert_eq!(ready.keys_sent, Some(at(5)));
+    assert!(matches!(
+        mark_keys_sent(&s, id, at(8)).await,
+        Err(MemberError::State { .. })
+    ));
+    s.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_record_left_at_the_counter_is_stepped_over() {
     let dir = TempDir::new().unwrap();
@@ -385,6 +465,7 @@ async fn a_record_left_at_the_counter_is_stepped_over() {
         address: None,
         spki_sha256: "cd".repeat(32),
         since: at(1),
+        keys_sent: None,
     };
     s.put(
         record_key(2).unwrap(),
@@ -1023,6 +1104,7 @@ async fn a_restore_refuses_members_it_cannot_take() {
             address: None,
             spki_sha256: "ab".repeat(32),
             since: at(0),
+            keys_sent: None,
         })
         .unwrap()
     };
