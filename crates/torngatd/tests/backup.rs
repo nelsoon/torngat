@@ -394,3 +394,43 @@ fn a_restore_at_another_address_sets_the_node_s_own_peer_address() {
     });
     assert_eq!(status, 200, "{}", String::from_utf8_lossy(&b));
 }
+
+/// `restore --keep-standby` with a name that is not a standby controller of the backup (here the
+/// backup has none): refused before anything is written, the data directory left as it was.
+#[test]
+fn a_restore_refuses_a_standby_to_keep_that_the_backup_does_not_have() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a");
+    let init = [
+        "init",
+        "--name",
+        "n1",
+        "--tpm",
+        "optional",
+        "--tpm-device",
+        "none",
+        "--allow-unsealed-root",
+    ];
+    let first = code(&ok(torngatd(&init, &a, "")));
+    let r = run(&a);
+    r.wait_node();
+    let file = dir.path().join("backup");
+    std::fs::write(&file, r.backup()).unwrap();
+    drop(r);
+    let b = dir.path().join("b");
+    let args = [
+        "restore",
+        "--backup",
+        file.to_str().unwrap(),
+        "--tpm-device",
+        "none",
+        "--allow-unsealed-root",
+        "--keep-standby",
+        "n7",
+    ];
+    refused(
+        torngatd(&args, &b, &format!("{first}\nyes\n")),
+        "node n7, named to be kept, is not a standby controller of the backup",
+    );
+    assert!(!b.exists(), "nothing written");
+}

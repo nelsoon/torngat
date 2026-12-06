@@ -178,9 +178,9 @@ of the model from day one.
   given with `--peer-address` (without one, no other member can be added until it is set, once,
   through the API); `torngatd restore` keeps the backup's records, makes member 1 the restored
   node, for its new key (at `--peer-address` if given, also as the node's `spec.peer_address`),
-  and ends each standby of the backup (`removed`), making its node a member again under a new id
-  (`adding`, for the key of its identity in the backup); those nodes clear their old copy
-  (`torngatd member reset`) and join. A member's address can be corrected while its record is
+  and ends each standby of the backup (`removed`): those the operator names (`--keep-standby`)
+  are made members again under a new id (`adding`, for the key of their identity in the backup)
+  and join once they cleared their old copy (`torngatd member reset`); the others lose the role. A member's address can be corrected while its record is
   `adding`; a correction that reaches the record too late refuses, and undoes, the whole update. An administrator makes
   a node a non-voting member with the role `standby-controller` (`PATCH
   /v1/platform/nodes/{node}`, `crates/apiserver/src/members.rs`): the API makes its record (`adding`,
@@ -195,7 +195,11 @@ of the model from day one.
   a non-voting record `adding` whose node is active and enrolled with the record's key is added as a
   learner, then marked `learner`, then `ready` once caught up; a record `removing` is taken out of
   Raft (no answer of the member needed), then marked `removed`. Learners that no current record names
-  are taken out. Administrators see the members with
+  are taken out. The records follow the roles: a node that holds the role and whose records are all
+  removed gets a new member under the checks of the role's grant (one function with the API's),
+  and a record whose node lost the role is marked `removing`; so `torngat member renew` (the
+  record marked `removing`) gives a standby a fresh copy under a new id while everything runs.
+  Administrators see the members with
   their health as the leader sees it (`GET /v1/platform/members`, `torngat member list`). A node
   learns of its membership in its `Sync` stream (kind `MEMBER`,
   `torngat_api::node::MemberInstruction`, derived from the records like the node's other objects):
@@ -235,7 +239,7 @@ of the model from day one.
   `node.json` holds a member section (version, Raft id, cluster uid, kind, a non-voting member's
   address and, until its store knows a voter, the leader named in its instruction); `run` refuses a
   store whose cluster uid is not the section's, and a non-voting member whose store knows no voter
-  and whose section names no leader (it lost its store: it is made a member again through the role).
+  and whose section names no leader (it lost its store: it is renewed, `torngat member renew`, or made a member again through the role).
   A member whose store cannot start runs on as a plain node, still acting on what it is told, and
   tries its store again every 30 s.
   A node told to join gets its certificate, makes an empty store with the cluster uid, writes its

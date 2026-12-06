@@ -198,20 +198,37 @@ logged, and its copy is kept.
 
 A standby whose copy of the store is lost (its disk replaced, `/var/lib/torngat/store` deleted) does not start its
 copy again: it runs on as a plain node (its instances and the rest of its work go on) and says so in its log every 30
-seconds. To repair it, take its role away: the node is told to leave, removes what is left of its copy and its
-member certificate, and restarts `torngatd` once as a plain node. Then give the role back: it becomes a new member,
-with a new number, and gets a whole new copy. The same applies to a standby whose copy cannot start for
-another reason that its log names, as long as the cluster it belongs to is the one the controller runs.
+seconds. To repair it, [renew it](#give-a-standby-a-fresh-copy) from the controller. The same applies to a standby
+whose copy cannot start for another reason that its log names, as long as the cluster it belongs to is the one the
+controller runs.
 
 After a [restore](backup.md#restore), the standbys of the old cluster hold a copy of a cluster that no longer runs,
-and what the restored cluster tells them is refused. The restore makes each of them a member of the restored cluster
-again, with a new number, and prints their names: [clear the copy](#clear-a-standbys-copy) of each, and it joins the
-restored cluster.
+and what the restored cluster tells them is refused. The restore keeps those you name (`--keep-standby`), each a member
+of the restored cluster again with a new number, and prints them all: [clear the copy](#clear-a-standbys-copy) of each
+kept one, and it joins the restored cluster.
+
+### Give a standby a fresh copy
+
+To give a standby a fresh copy of the store inside the cluster (its copy is lost, damaged, or you want it started
+anew), renew it from the controller; the node keeps running:
+
+```sh
+torngat member renew n2
+torngat member list          # its old number goes, a new one comes, then `ready`
+```
+
+Its membership ends (`removing`, then `removed`), and, as the node still has the role `standby-controller`, the
+controller makes it a member again under a new number, with the same checks as when the role is given (the node active,
+enrolled, a peer address). The node wipes its copy, restarts `torngatd` once (its instances keep running), and receives
+a whole new copy, then every change. Refused for a node without the role, for a controller, and while its membership is
+already being removed (wait for it). To end a standby's membership for good, take its role away instead.
 
 ### Clear a standby's copy
 
-`torngatd member reset`, run as root on the standby with `torngatd` stopped, deletes the node's copy of the store and
-its member certificate, and the node's membership in `/var/lib/torngat/node.json`:
+`torngatd member reset` is for a copy that belongs to another cluster (after a restore) or to a cluster that is gone.
+Inside a running cluster, use [`torngat member renew`](#give-a-standby-a-fresh-copy) instead. Run as root on the
+standby with `torngatd` stopped, it deletes the node's copy of the store and its member certificate, and the node's
+membership in `/var/lib/torngat/node.json`:
 
 ```sh
 systemctl stop torngatd
@@ -224,8 +241,10 @@ touched: the node's identity and key, its instances, volumes and pools stay as t
 `torngatd` runs, on a controller (its store is the cluster's: a controller is set up again with
 [`torngatd restore`](backup.md#restore)), and when there is nothing to clear. Nothing can run it from another machine.
 
-After the start, the node runs as a plain node, and becomes a member again if the controller makes it one (after
-a restore: under its new number).
+After the start, the node runs as a plain node, and joins the cluster that makes it a member under a new number (after
+a restore: the restored cluster). It keeps a note of the membership it cleared: if that membership is still current in
+its cluster (the reset was run instead of a renewal), the node does not join it again, and says in its log to run
+`torngat member renew <node>` on the controller; once renewed, it joins under the new number.
 
 Each member has a number of its own, never given to another member, also after it leaves. `node get` shows the
 node's membership in `status.member`:

@@ -3024,3 +3024,62 @@ async fn the_member_list_is_for_administrators_and_shows_raft_as_the_leader_sees
     assert_eq!(v["unreadable"], json!([9]));
     e.store.shutdown().await.unwrap();
 }
+
+/// `POST /v1/platform/members/{node}:renew`: administrator only; for a node that holds the role
+/// `standby-controller`, its record is marked `removing` (the reconciler then makes it a new
+/// member). Refused, nothing changed: no token, an unknown node, a node without the role, a
+/// controller, a record already being removed (also the same renewal sent again).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn renewing_a_member_is_for_a_standby_and_marks_its_record_removing() {
+    use torngat_api::node::MemberState;
+    let e = env().await;
+    first_member(&e.store).await;
+    tpm_required(&e.store, false).await;
+    member_candidate(&e.store, "n1", "file", "active", Some("10.0.0.5")).await;
+    let (s, v) = set_spec(&e, "n1", json!({ "roles": ["standby-controller"] })).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (id, _) = record_of(&e.store, "n1").await.unwrap();
+    let renew = |n: &str| format!("/v1/platform/members/{n}:renew");
+    let (s, _) = call(&e.app, "POST", &renew("n1"), None, false).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        record_of(&e.store, "n1").await.unwrap().1.state,
+        MemberState::Adding
+    );
+    let (s, _) = call(&e.app, "POST", &renew("n9"), None, true).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    // A node without the role, and the controller's own node (member 1, no such role).
+    member_candidate(&e.store, "n2", "file", "active", Some("10.0.0.6")).await;
+    add_node(&e.store, "c0").await;
+    for n in ["n2", "c0"] {
+        refused(
+            call(&e.app, "POST", &renew(n), None, true).await,
+            "FAILED_PRECONDITION",
+            "does not hold the role standby-controller",
+        );
+    }
+    // A controller member holding the role is refused by the record's kind.
+    edit(&e.store, &["nodes", "c0"], "platform", |v| {
+        v["spec"]["roles"] = json!(["standby-controller"]);
+    })
+    .await;
+    refused(
+        call(&e.app, "POST", &renew("c0"), None, true).await,
+        "FAILED_PRECONDITION",
+        "is a controller",
+    );
+    let (s, v) = call(&e.app, "POST", &renew("n1"), None, true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!((&v["id"], &v["state"]), (&json!(id), &json!("removing")));
+    let before = record_of(&e.store, "n1").await;
+    assert_eq!(before.as_ref().unwrap().1.state, MemberState::Removing);
+    refused(
+        call(&e.app, "POST", &renew("n1"), None, true).await,
+        "FAILED_PRECONDITION",
+        "Removing",
+    );
+    assert_eq!(record_of(&e.store, "n1").await, before);
+    let (s, _) = call(&e.app, "POST", "/v1/platform/members/n1", None, true).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "only the :renew method");
+    e.store.shutdown().await.unwrap();
+}

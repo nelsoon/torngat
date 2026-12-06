@@ -189,6 +189,11 @@ enum Cmd {
         /// address). Without it, the backup's is kept.
         #[arg(long, value_parser = torngat_api::node::parse_peer_address)]
         peer_address: Option<SocketAddr>,
+        /// A standby controller of the backup to keep as a member of the restored cluster
+        /// (repeatable). The others are ended and lose the role `standby-controller`. Restore
+        /// prints the standbys the backup has.
+        #[arg(long = "keep-standby", value_name = "NODE")]
+        keep_standby: Vec<String>,
     },
     /// This node's membership of the store (a standby controller).
     Member {
@@ -353,6 +358,10 @@ struct NodeConfig {
     /// member ([`member::MemberConfig`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     member: Option<member::MemberConfig>,
+    /// The membership whose copy `torngatd member reset` cleared ([`member::Cleared`]): a join of
+    /// that cluster at that id or a lower one is not taken.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cleared_member: Option<member::Cleared>,
 }
 
 fn private_dir(p: &Path) -> Res<()> {
@@ -707,6 +716,7 @@ async fn init(
         controller: None,
         key: key_cfg.clone(),
         member: Some(member::MemberConfig::first(store_uid(&data)?)),
+        cleared_member: None,
     };
     write_private(&data.join("node.json"), &serde_json::to_vec_pretty(&cfg)?)?;
     let join_token = data.join("join-token");
@@ -831,6 +841,7 @@ async fn join(
         controller: Some(control_addr),
         key: key_cfg.clone(),
         member: None,
+        cleared_member: None,
     };
     write_private(&data.join("node.json"), &serde_json::to_vec_pretty(&cfg)?)?;
     println!(
@@ -1096,15 +1107,16 @@ async fn run(
     join_addr: SocketAddr,
     driver: torngat_agent::storage::Builtin,
 ) -> Res<()> {
-    // First of all: a marker of an earlier run of the daemon in this boot says nothing about this
-    // one, and the store, the keys and the listeners below can take a while. The agent clears it
-    // again when it starts.
+    // First of all, the state directory, held until the process ends: `member reset` refuses
+    // while it is, and a second daemon on the same directory does not start.
+    let _running = hold_state(&data)?;
+    // Then: a marker of an earlier run of the daemon in this boot says nothing about this one,
+    // and the store, the keys and the listeners below can take a while. The agent clears it again
+    // when it starts.
     if let Err(e) = torngat_agent::ready::clear(Path::new(torngat_agent::ready::READY_FILE)) {
         tracing::error!(error = %e, "cannot remove the ready marker");
     }
     let cfg = node_config(&data)?;
-    // Held until the process ends: `member reset` refuses while it is.
-    let _running = hold_state(&data)?;
     let ident = data.join("identity");
     // Re-assert permissions in case an older version or an operator loosened/tightened them.
     data_root(&data)?;
@@ -1563,9 +1575,14 @@ async fn main_async() -> Res<()> {
             tpm_device,
             allow_unsealed_root,
             peer_address,
+            keep_standby,
         } => {
             check_root_sealed(allow_unsealed_root)?;
-            backup::restore(data, backup, tpm_device, peer_address).await
+            let keep = keep_standby
+                .iter()
+                .map(|n| node_name(n))
+                .collect::<Res<_>>()?;
+            backup::restore(data, backup, tpm_device, peer_address, keep).await
         }
         Cmd::HostImage { cmd } => host_update(cmd).await,
         Cmd::Member {

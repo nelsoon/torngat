@@ -120,6 +120,12 @@ enum MemberCmd {
     /// List the members of the store with their health, as the leader sees it: place in Raft,
     /// entries behind the leader, time since they last answered
     List,
+    /// Give a standby controller a fresh copy of the store: its membership ends and it becomes a
+    /// member again under a new number; the node wipes its copy and takes a new one by itself
+    Renew {
+        #[arg(value_parser = parse_name)]
+        node: Name,
+    },
 }
 
 #[derive(Args, Debug)]
@@ -1004,6 +1010,20 @@ async fn run(cli: &Cli) -> Result<(), String> {
             print(&output::render(&output::MEMBERS, &items));
             for note in output::member_notes(&v) {
                 eprintln!("{note}");
+            }
+            Ok(())
+        }
+        Command::Member(MemberCmd::Renew { node }) => {
+            let path = format!("/v1/platform/members/{node}:renew");
+            let body = c.request("POST", &path, None).await?;
+            if cli.output == Some(Format::Json) {
+                answer(&body);
+            } else {
+                print(&format!(
+                    "node {node}: its membership is ending; the controller makes it a new member, \
+                     and the node takes a fresh copy of the store by itself (`torngat member \
+                     list` shows it)\n"
+                ));
             }
             Ok(())
         }

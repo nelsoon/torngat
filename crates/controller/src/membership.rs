@@ -32,6 +32,15 @@
 //!
 //! What the gate of the peer transport sees changes only through what Raft committed and its
 //! replica applied: the records are written through Raft, and Raft's membership is its own.
+//!
+//! **The records follow the roles** ([`follow_roles`], after the steps of each pass), for what
+//! changes without an update of the node (the API makes the records follow the roles at each
+//! update): a node that holds the role `standby-controller` and whose non-voting records are all
+//! removed (a renewed member: `torngat member renew`) gets a new member, a new id, under the
+//! checks the API applies when the role is given (`torngat_members::admit::admissible`, one
+//! function for both); a non-voting record whose node no longer holds the role, or is being
+//! removed, is marked `removing` (a record made while the role was being taken away). So the role
+//! and the record agree, and taking the role away ends the membership for good.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -113,6 +122,12 @@ pub enum Step {
     /// Take this learner out of Raft's membership (its record is `removing`, or it has no
     /// current record).
     Remove(NodeId),
+    /// A new member was made for a node that holds the role and has no current record
+    /// ([`follow_roles`]): its new id.
+    Made(NodeId),
+    /// The record of a node that no longer holds the role (or is being removed) was marked
+    /// `removing` ([`follow_roles`]).
+    Unwanted(NodeId),
 }
 
 impl Step {
@@ -284,10 +299,114 @@ pub async fn reconcile_once(
                  (not active, or enrolled with another key): take its role away to remove it");
         }
     }
-    let steps = plan(&members, &raft, |id, _| joinable.contains(&id));
+    let mut steps = plan(&members, &raft, |id, _| joinable.contains(&id));
     for step in &steps {
         confirm(store).await?;
         apply(store, *step, membership, now).await?;
+    }
+    steps.extend(follow_roles(store, now).await?);
+    Ok(steps)
+}
+
+/// What a node's record makes of its roles here: `Some(true)` it holds the role and is not being
+/// removed, `Some(false)` it does not hold the role or is being removed, `None` when that cannot
+/// be told (no node record, one that does not decode).
+async fn holds_role(
+    store: &Store,
+    node: &torngat_api::Name,
+) -> Result<Option<(bool, torngat_api::node::Node)>, ReconcileError> {
+    let n: Option<torngat_api::node::Node> = read(store, &crate::keys::node(node)?).await?;
+    Ok(n.map(|n| {
+        let holds = n
+            .spec
+            .roles
+            .contains(&torngat_api::node::Role::StandbyController)
+            && n.status.phase != NodePhase::Decommissioned;
+        (holds, n)
+    }))
+}
+
+/// Makes the records follow the nodes' roles (see the module's documentation), from the records
+/// as read now: a new member for each node that holds the role, has a non-voting record and none
+/// that is not removed, and passes the checks of the role's grant (at the address of its latest
+/// membership, unless the node's `spec.peer_address` names one); `removing` for each current
+/// non-voting record (`adding`, `learner` or `ready`) whose node no longer holds the role or is
+/// being removed. Nothing while a record cannot be read, and nothing for a node whose record is
+/// missing or does not decode. Each write confirms the leadership first and keeps the records'
+/// rules (`create` reads one view, `set_state` is a compare-and-swap from the state read).
+pub async fn follow_roles(store: &Store, now: OffsetDateTime) -> Result<Vec<Step>, ReconcileError> {
+    let members = torngat_members::read(store).await?;
+    if members.unreadable().next().is_some() {
+        return Ok(Vec::new());
+    }
+    let mut steps = Vec::new();
+    let nodes: BTreeSet<_> = members
+        .records()
+        .filter(|(_, r)| r.kind == MemberKind::NonVoting)
+        .map(|(_, r)| r.node.clone())
+        .collect();
+    for node in nodes {
+        let current = match members.current(&node) {
+            Ok(c) => c,
+            // Two current records: nothing is decided for that node.
+            Err(_) => continue,
+        };
+        match current {
+            None => {
+                let Some((true, mut n)) = holds_role(store, &node).await? else {
+                    continue;
+                };
+                // The same address as its latest membership, unless an administrator set one.
+                let latest = members
+                    .records()
+                    .filter(|(_, r)| r.node == node && r.kind == MemberKind::NonVoting)
+                    .last()
+                    .and_then(|(_, r)| r.address);
+                n.spec.peer_address = n.spec.peer_address.or(latest);
+                let new = match torngat_members::admit::admissible(store, &n, &members).await {
+                    Ok(new) if new.kind == MemberKind::NonVoting => new,
+                    Ok(_) => continue,
+                    Err(e) => {
+                        tracing::debug!(%node, error = %e,
+                            "a node holds the role but cannot become a member now");
+                        continue;
+                    }
+                };
+                confirm(store).await?;
+                match torngat_members::create(store, &new, now).await {
+                    Ok(id) => {
+                        tracing::info!(%node, member = id, "member record made for the role (adding)");
+                        steps.push(Step::Made(id));
+                    }
+                    Err(MemberError::AlreadyMember { .. }) => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            Some((id, _, r))
+                if r.kind == MemberKind::NonVoting
+                    && matches!(
+                        r.state,
+                        MemberState::Adding | MemberState::Learner | MemberState::Ready
+                    ) =>
+            {
+                let Some((false, _)) = holds_role(store, &node).await? else {
+                    continue;
+                };
+                confirm(store).await?;
+                match torngat_members::set_state(store, id, &[r.state], MemberState::Removing, now)
+                    .await
+                {
+                    Ok(_) => {
+                        tracing::info!(%node, member = id,
+                            "member record marked removing: its node no longer holds the role");
+                        steps.push(Step::Unwanted(id));
+                    }
+                    Err(MemberError::State { .. } | MemberError::Removed(_)) => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            Some(_) => {}
+        }
     }
     Ok(steps)
 }
@@ -315,6 +434,8 @@ pub async fn apply(
         Step::Learner(id) => return set(id, MemberState::Adding, MemberState::Learner).await,
         Step::Ready(id) => return set(id, MemberState::Learner, MemberState::Ready).await,
         Step::Removed(id) => return set(id, MemberState::Removing, MemberState::Removed).await,
+        // Made by `follow_roles`, never planned.
+        Step::Made(_) | Step::Unwanted(_) => return Ok(()),
         Step::Add(id) => {
             // Read again just before the change: a record moved on since the pass read it (its
             // role taken away: `removing`) or a node that no longer passes is not added.

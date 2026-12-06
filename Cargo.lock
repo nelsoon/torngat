@@ -3550,6 +3550,7 @@ dependencies = [
  "time",
  "tokio",
  "torngat-api",
+ "torngat-pki",
  "torngat-store",
  "tracing",
 ]

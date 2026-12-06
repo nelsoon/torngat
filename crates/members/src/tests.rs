@@ -578,7 +578,8 @@ async fn a_restore_gives_member_1_the_new_key_and_ends_the_other_members() {
     // takes the identity's).
     let n3_key = "cd".repeat(32);
     let identities = BTreeMap::from([(name("n3"), n3_key.clone())]);
-    let restored = restore_first(&s, &name("c1"), &key, None, &identities, at(10))
+    let keep = BTreeSet::from([name("n3")]);
+    let restored = restore_first(&s, &name("c1"), &key, None, &identities, &keep, at(10))
         .await
         .unwrap();
     let after = raft_values(&s).await;
@@ -615,6 +616,7 @@ async fn a_restore_gives_member_1_the_new_key_and_ends_the_other_members() {
         vec![RestoredStandby {
             node: name("n3"),
             old: standby,
+            kept: true,
             new: Some(sid),
         }]
     );
@@ -651,6 +653,7 @@ async fn a_restore_ends_a_standby_without_an_identity_and_makes_no_new_record() 
         &"ef".repeat(32),
         None,
         &BTreeMap::new(),
+        &BTreeSet::from([name("n2")]),
         at(5),
     )
     .await
@@ -660,6 +663,7 @@ async fn a_restore_ends_a_standby_without_an_identity_and_makes_no_new_record() 
         vec![RestoredStandby {
             node: name("n2"),
             old: lost,
+            kept: true,
             new: None,
         }]
     );
@@ -684,11 +688,119 @@ async fn a_restore_ends_a_standby_without_an_identity_and_makes_no_new_record() 
         &"ab".repeat(32),
         None,
         &BTreeMap::new(),
+        &BTreeSet::new(),
         at(9),
     )
     .await
     .unwrap();
     assert_eq!(raft_values(&s).await[k.as_str()], ended[k.as_str()]);
+    s.shutdown().await.unwrap();
+}
+
+/// The standbys the operator does not name are ended (`removed`) and get no new record; a name
+/// that is not a standby of the backup (a node without a record, one being removed, member 1)
+/// refuses the restore before anything is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restore_keeps_only_the_standbys_named() {
+    let dir = TempDir::new().unwrap();
+    let old = one(dir.path()).await;
+    let kept = create(&old, &new("n2"), at(1)).await.unwrap();
+    let dropped = create(&old, &new("n3"), at(1)).await.unwrap();
+    let leaving = create(&old, &new("n4"), at(1)).await.unwrap();
+    set_state(
+        &old,
+        leaving,
+        &[MemberState::Adding],
+        MemberState::Removing,
+        at(2),
+    )
+    .await
+    .unwrap();
+    let backup = raft_values(&old).await;
+    old.shutdown().await.unwrap();
+    let identities = BTreeMap::from([(name("n2"), "cd".repeat(32)), (name("n3"), "cd".repeat(32))]);
+    for bad in ["n9", "n4", "c1"] {
+        let dir = TempDir::new().unwrap();
+        let s = empty(dir.path()).await;
+        write_backup(&s, &backup).await;
+        let keep = BTreeSet::from([name("n2"), name(bad)]);
+        let r = restore_first(
+            &s,
+            &name("c1"),
+            &"ef".repeat(32),
+            None,
+            &identities,
+            &keep,
+            at(5),
+        )
+        .await;
+        assert!(
+            matches!(&r, Err(MemberError::Restore(m)) if m.contains(bad) && m.contains("not a standby")),
+            "{bad}: {r:?}"
+        );
+        let checked = Members::from_rows(backup.iter().map(|(k, v)| {
+            (
+                Key::try_from(k.clone()).unwrap(),
+                Versioned {
+                    revision: 0,
+                    value: v.clone(),
+                },
+            )
+        }))
+        .keepable(&keep);
+        assert!(
+            checked.is_err(),
+            "{bad}: refused before anything is written too"
+        );
+        assert_eq!(raft_values(&s).await, backup, "{bad}: nothing written");
+        s.shutdown().await.unwrap();
+    }
+    let dir = TempDir::new().unwrap();
+    let s = empty(dir.path()).await;
+    write_backup(&s, &backup).await;
+    let keep = BTreeSet::from([name("n2")]);
+    let r = restore_first(
+        &s,
+        &name("c1"),
+        &"ef".repeat(32),
+        None,
+        &identities,
+        &keep,
+        at(5),
+    )
+    .await
+    .unwrap();
+    let again = leaving + 1;
+    assert_eq!(
+        r.standbys,
+        vec![
+            RestoredStandby {
+                node: name("n2"),
+                old: kept,
+                kept: true,
+                new: Some(again),
+            },
+            RestoredStandby {
+                node: name("n3"),
+                old: dropped,
+                kept: false,
+                new: None,
+            },
+        ]
+    );
+    let m = read(&s).await.unwrap();
+    assert_eq!(m.current(&name("n2")).unwrap().unwrap().0, again);
+    assert!(
+        m.current(&name("n3")).unwrap().is_none(),
+        "not kept: no member"
+    );
+    let after = raft_values(&s).await;
+    let k = record_key(leaving).unwrap();
+    assert_eq!(
+        after[k.as_str()],
+        backup[k.as_str()],
+        "a record being removed stays as it is"
+    );
     s.shutdown().await.unwrap();
 }
 
@@ -710,6 +822,7 @@ async fn a_restore_takes_the_peer_address_given() {
         &"ef".repeat(32),
         Some(given),
         &BTreeMap::new(),
+        &BTreeSet::new(),
         at(10),
     )
     .await
@@ -730,6 +843,7 @@ async fn a_restore_takes_the_peer_address_given() {
         &"ef".repeat(32),
         Some(given),
         &BTreeMap::new(),
+        &BTreeSet::new(),
         at(1),
     )
     .await
@@ -814,6 +928,7 @@ async fn a_restore_of_a_backup_without_records_makes_member_1() {
         &"ef".repeat(32),
         None,
         &BTreeMap::new(),
+        &BTreeSet::new(),
         at(1),
     )
     .await
@@ -844,6 +959,7 @@ async fn a_restore_refuses_members_it_cannot_take() {
                 &"ef".repeat(32),
                 None,
                 &BTreeMap::new(),
+                &BTreeSet::new(),
                 at(9),
             )
             .await;

@@ -95,6 +95,7 @@ refused for the controller's own node, whose certificate `torngatd run` renews w
 ```sh
 torngat member list
 torngat member list -o json
+torngat member renew n2
 ```
 
 `member list` shows every member of the controllers' store that is not removed: its number, node, kind, state and
@@ -103,7 +104,13 @@ peer address, and, from the controller that leads the store, its place there (`R
 empty and the command says why. Member certificates' expiry is not shown. See
 [See the members](nodes.md#see-the-members).
 
-On a standby controller itself, with `torngatd` stopped, `torngatd member reset` clears its copy of the store (see
+`member renew <node>` gives a standby controller a fresh copy of the store, from the controller, while everything
+runs: its membership ends and it becomes a member again under a new number (see
+[Give a standby a fresh copy](nodes.md#give-a-standby-a-fresh-copy)). It is refused for a node without the role
+`standby-controller`, for a controller, and while the membership is already being removed.
+
+On a standby controller itself, with `torngatd` stopped, `torngatd member reset` clears a copy of another cluster
+(after a restore) or of a cluster that is gone (see
 [Clear a standby's copy](nodes.md#clear-a-standbys-copy)).
 
 ## Storage

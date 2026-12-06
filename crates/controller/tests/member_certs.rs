@@ -279,6 +279,7 @@ async fn a_restored_controller_gets_member_certificates_for_its_new_key() {
         &spki,
         None,
         &Default::default(),
+        &Default::default(),
         OffsetDateTime::now_utc(),
     )
     .await

@@ -76,10 +76,14 @@ The cluster is then as it was at the backup:
   `torngatd restore --peer-address <ip>[:<port>]` (a machine with another address), which also becomes the node's own
   `spec.peer_address`; restore prints which address it has. A backup made by a version without memberships gets member
   1 without a peer address unless you give one; set it once later otherwise.
-- Standby controllers of then keep their role, and each becomes a member of the restored cluster again, with a new
-  number (its old membership is `removed`): the restored cluster is a new one, and those nodes hold the old one's copy
-  of the store, which they keep, refusing what the restored cluster tells them, until it is cleared. Restore prints
-  their names. On each, clear its copy ([Clear a standby's copy](nodes.md#clear-a-standbys-copy)):
+- Standby controllers of then: you choose which ones the restored cluster keeps, by name, with
+  `--keep-standby <node>` (once per standby). A standby removed since the backup was made is then not let back in by
+  the restore. Restore prints every standby the backup has, kept or not, and refuses a name that is not one of them
+  before it writes anything. Every old membership ends (`removed`). A kept standby becomes a member of the restored
+  cluster again, with a new number; one not kept loses its role `standby-controller` (give it again later to make it
+  a standby). The restored cluster is a new one, and those nodes hold the old one's copy of the store, which they keep,
+  refusing what the restored cluster tells them, until it is cleared. On each kept standby, clear its copy
+  ([Clear a standby's copy](nodes.md#clear-a-standbys-copy)); clear the others' too, to free their disk:
 
   ```sh
   systemctl stop torngatd
@@ -87,8 +91,12 @@ The cluster is then as it was at the backup:
   systemctl start torngatd
   ```
 
-  It then joins the restored cluster and receives a whole new copy. A standby whose node has no identity in the backup
-  gets no new membership (restore says so): take its role away, or join the node again and give the role back.
-  Memberships that were being taken away stay so, and end by themselves.
+  A kept one then joins the restored cluster and receives a whole new copy. A kept standby whose node has no identity
+  in the backup gets no new membership (restore says so): take its role away, or join the node again. Memberships that
+  were being taken away stay so, and end by themselves.
+
+  ```sh
+  torngatd restore --backup torngat-backup --keep-standby n2 --keep-standby n3
+  ```
 - A backup whose memberships are not one controller, member 1, of the controller being restored, a voter, is refused
   before anything is written (a backup of several controllers: their restore comes in a later version).

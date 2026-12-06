@@ -1,5 +1,6 @@
 //! `torngatd member reset`: clears this node's copy of the store, on this machine only, with the
-//! daemon stopped.
+//! daemon stopped: for a copy of another cluster (after a restore) or of a cluster that is gone.
+//! Inside a running cluster, a standby gets a fresh copy with `torngat member renew` instead.
 //!
 //! It removes the member section of `node.json` and wipes the store directory and the member
 //! directory (`store/`, `member/`), as a node does when it is told to leave
@@ -11,8 +12,10 @@
 //! `torngatd` runs on the state directory ([`crate::hold_state`]) or a store holds the store
 //! directory open (`torngat_store::lock`), and when there is nothing to reset.
 //!
-//! After the next start the node is a plain node, and acts on what the controller tells it of its
-//! membership.
+//! It leaves a mark in `node.json` ([`member::Cleared`]: the cluster uid and the id cleared):
+//! after the next start the node is a plain node, and a join of that cluster at that id or a lower
+//! one is not taken (a reset made while that cluster still holds the record does nothing harmful:
+//! the operator renews the member); a join of another cluster or of a higher id is taken.
 
 use std::path::{Path, PathBuf};
 
@@ -31,6 +34,7 @@ pub(crate) struct Reset {
 
 /// Resets the node whose state is in `data` (see the module's documentation).
 pub(crate) fn reset(data: &Path) -> Res<Reset> {
+    let _running = crate::hold_state(data)?;
     let cfg = crate::node_config(data)?;
     if cfg.role == Role::Controller
         || cfg
@@ -44,7 +48,6 @@ pub(crate) fn reset(data: &Path) -> Res<Reset> {
                 .into(),
         );
     }
-    let _running = crate::hold_state(data)?;
     let store = member::store_dir(data);
     let _store = torngat_store::lock(&store)
         .map_err(|e| format!("{e}: is torngatd running? Stop it before `torngatd member reset`"))?;
@@ -60,9 +63,13 @@ pub(crate) fn reset(data: &Path) -> Res<Reset> {
         .member
         .as_ref()
         .map(|m| (m.id, m.cluster.clone(), m.kind));
-    // As a leave: the section first, then the directories.
-    if section.is_some() {
-        member::write_section(data, &cfg, None)?;
+    // As a leave: the section first (with the mark of what it held), then the directories.
+    if let Some(m) = &cfg.member {
+        let marked = crate::NodeConfig {
+            cleared_member: Some(member::Cleared::of(m)),
+            ..cfg.clone()
+        };
+        member::write_section(data, &marked, None)?;
     }
     let wiped = member::wipe(data)?;
     Ok(Reset { section, wiped })
@@ -80,8 +87,9 @@ pub(crate) fn run(data: &Path) -> Res<()> {
         println!("Removed {}.", d.display());
     }
     println!(
-        "Start torngatd again: the node runs as a plain node, and becomes a member of the store \
-         again if the controller makes it one."
+        "Start torngatd again: the node runs as a plain node. It joins a cluster that makes it a \
+         member under another id (a restored cluster, or after `torngat member renew <node>`); \
+         it does not join the membership cleared here again."
     );
     Ok(())
 }

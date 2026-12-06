@@ -139,6 +139,7 @@ pub async fn restore(
     file: PathBuf,
     tpm_device: String,
     peer_address: Option<std::net::SocketAddr>,
+    keep: std::collections::BTreeSet<Name>,
 ) -> Res<()> {
     fresh_controller(&data)?;
     eprint!("Recovery code: ");
@@ -165,9 +166,10 @@ pub async fn restore(
         };
         (k.clone(), v)
     });
-    let backup_has_members = torngat_members::Members::from_rows(rows)
-        .restorable(&b.name)?
-        .is_some();
+    let backup_members = torngat_members::Members::from_rows(rows);
+    let backup_has_members = backup_members.restorable(&b.name)?.is_some();
+    // Only standbys of the backup can be kept: any other name refuses the restore.
+    backup_members.keepable(&keep)?;
     let key_cfg = node_key::for_controller(policy.required, &tpm_device)?;
     for pem in &b.tpm_roots {
         torngat_pki::pem_certs(pem.as_bytes())?;
@@ -193,7 +195,7 @@ pub async fn restore(
     let identity = set_up_controller(&data, &ca, &b.name, &key_cfg, &roots)?;
 
     let store = open_store(&data, Cluster::New, torngat_members::FIRST_ID).await?;
-    let filled = fill(&store, b.store, &b.name, &identity, peer_address).await;
+    let filled = fill(&store, b.store, &b.name, &identity, peer_address, &keep).await;
     store.shutdown().await?;
     let torngat_members::Restored { address, standbys } = filled?;
 
@@ -203,6 +205,7 @@ pub async fn restore(
         controller: None,
         key: key_cfg,
         member: Some(crate::member::MemberConfig::first(crate::store_uid(&data)?)),
+        cleared_member: None,
     };
     write_private(&data.join("node.json"), &serde_json::to_vec_pretty(&cfg)?)?;
     println!(
@@ -229,42 +232,44 @@ pub async fn restore(
     Ok(())
 }
 
-/// Says which standby controllers of the backup need `torngatd member reset`.
+/// Says what became of the backup's standby controllers, kept or not, and which ones need
+/// `torngatd member reset`.
 fn print_standbys(standbys: &[torngat_members::RestoredStandby]) {
-    let again: Vec<_> = standbys
-        .iter()
-        .filter_map(|s| s.new.map(|new| (s, new)))
-        .collect();
-    if !again.is_empty() {
-        println!(
-            "Standby controllers of the backup, each made a member of the restored cluster again \
-             under a new id. On each, stop torngatd, run `torngatd member reset`, then start it:"
-        );
-        for (s, new) in again {
-            println!("    {} (member {}, now member {new})", s.node, s.old);
-        }
+    if standbys.is_empty() {
+        return;
     }
-    for s in standbys.iter().filter(|s| s.new.is_none()) {
-        println!(
-            "Standby controller {} (member {}) was ended: the backup has no identity for that \
-             node. Its role stays: take it away, or join the node again, then give it back. On \
-             that node, run `torngatd member reset` with torngatd stopped.",
-            s.node, s.old
-        );
+    println!("Standby controllers of the backup:");
+    for s in standbys {
+        let what = match (s.kept, s.new) {
+            (true, Some(new)) => format!(
+                "kept: member {new} of the restored cluster; on it, stop torngatd, run \
+                 `torngatd member reset`, then start it"
+            ),
+            (true, None) => "kept, but the backup has no identity for that node: no member made; \
+                 join the node again, or take its role away"
+                .to_owned(),
+            (false, _) => "not kept (--keep-standby): its membership ended and its role \
+                 standby-controller taken away; on it, run `torngatd member reset` to clear its \
+                 old copy"
+                .to_owned(),
+        };
+        println!("    {} (member {} of the backup): {what}", s.node, s.old);
     }
 }
 
 /// Writes a backup's keys (`rows`) into the restored store and makes this machine its controller,
 /// `name`, enrolled with `identity`: a new history, this machine's identity in place of the old
 /// controller's, member 1 for its new key at `peer_address` if given (also as its node's
-/// `spec.peer_address`), and the backup's standbys made members again under new ids, for the key
-/// of their node's identity in the backup.
+/// `spec.peer_address`); the backup's standbys ended, those named in `keep` made members again
+/// under new ids (for the key of their node's identity in the backup), and the others' role
+/// `standby-controller` taken away, so that role and record agree.
 pub(crate) async fn fill(
     store: &Store,
     rows: Vec<(Key, Vec<u8>)>,
     name: &Name,
     identity: &torngat_pki::NodeIdentity,
     peer_address: Option<std::net::SocketAddr>,
+    keep: &std::collections::BTreeSet<Name>,
 ) -> Res<torngat_members::Restored> {
     let me = keys::node_identity(name)?;
     let identities = identity_keys(&rows)?;
@@ -284,11 +289,24 @@ pub(crate) async fn fill(
         &identity.spki_sha256,
         peer_address,
         &identities,
+        keep,
         OffsetDateTime::now_utc(),
     )
     .await?;
     if let Some(a) = peer_address {
-        set_peer_address(store, name, a).await?;
+        edit_spec(store, name, |spec| {
+            let changed = spec.peer_address != Some(a);
+            spec.peer_address = Some(a);
+            changed
+        })
+        .await?;
+    }
+    for s in members.standbys.iter().filter(|s| !s.kept) {
+        edit_spec(store, &s.node, |spec| {
+            spec.roles
+                .remove(&torngat_api::node::Role::StandbyController)
+        })
+        .await?;
     }
     Ok(members)
 }
@@ -308,19 +326,23 @@ fn identity_keys(rows: &[(Key, Vec<u8>)]) -> Res<std::collections::BTreeMap<Name
     Ok(found)
 }
 
-/// Sets `node`'s `spec.peer_address` to `address` (its member record's, given with `restore
-/// --peer-address`), by compare-and-swap, so that its settings and its record agree. A store
-/// without that node's record is left as it is.
-async fn set_peer_address(store: &Store, node: &Name, address: std::net::SocketAddr) -> Res<()> {
+/// Changes `node`'s spec in the restored store with `change` (which says whether it changed
+/// anything), by compare-and-swap, so that its settings and its member record agree: its peer
+/// address given with `restore --peer-address`, the role of a standby not kept. A store without
+/// that node's record is left as it is.
+async fn edit_spec(
+    store: &Store,
+    node: &Name,
+    change: impl FnOnce(&mut torngat_api::node::NodeSpec) -> bool,
+) -> Res<()> {
     let key = keys::node(node)?;
     let Some(v) = store.get(&key).await? else {
         return Ok(());
     };
     let mut n: torngat_api::node::Node = serde_json::from_slice(&v.value)?;
-    if n.spec.peer_address == Some(address) {
+    if !change(&mut n.spec) {
         return Ok(());
     }
-    n.spec.peer_address = Some(address);
     n.metadata.generation += 1;
     n.metadata.update_time = Some(OffsetDateTime::now_utc());
     store

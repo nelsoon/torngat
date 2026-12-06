@@ -33,6 +33,28 @@ fn ip(k: u8) -> IpAddr {
     IpAddr::V4(Ipv4Addr::new(127, 0, 0, k))
 }
 
+/// The role that makes a node a standby controller, as an administrator gives it.
+fn standby_role() -> BTreeSet<torngat_api::node::Role> {
+    BTreeSet::from([torngat_api::node::Role::StandbyController])
+}
+
+/// Takes `node`'s roles away on `store`, as an administrator does before its record is marked
+/// `removing` (the API's update): the reconciler then makes it no new member.
+async fn take_role(store: &Store, node: &Name) {
+    let k = torngat_controller::keys::node(node).unwrap();
+    let v = store.get(&k).await.unwrap().unwrap();
+    let mut n: torngat_api::node::Node = serde_json::from_slice(&v.value).unwrap();
+    n.spec.roles.clear();
+    store
+        .put(
+            k,
+            serde_json::to_vec(&n).unwrap(),
+            Precondition::Revision(v.revision),
+        )
+        .await
+        .unwrap();
+}
+
 fn key(k: &str) -> Key {
     Key::new("compute", ["members", k]).unwrap()
 }
@@ -214,7 +236,17 @@ impl Cluster {
     /// record (`adding`, id 2) at its address.
     async fn standby_record(&self, leader: &Store) {
         let cred = &self.creds[&2];
-        torngat_controller::create_first_node(leader, &cred.node, BTreeSet::new())
+        // File keys accepted, as the API requires of a standby enrolled with one.
+        let (space, path) = torngat_pki::TPM_POLICY_KEY;
+        leader
+            .put(
+                Key::new(space, path).unwrap(),
+                br#"{"required":false}"#.to_vec(),
+                Precondition::None,
+            )
+            .await
+            .unwrap();
+        torngat_controller::create_first_node(leader, &cred.node, standby_role())
             .await
             .unwrap();
         let k = torngat_controller::keys::node(&cred.node).unwrap();
@@ -426,7 +458,7 @@ async fn a_learner_is_added_only_for_an_active_node_enrolled_with_its_records_ke
     // No node record.
     assert_eq!(membership::reconcile_once(s, at).await.unwrap(), none);
     // A node, not active.
-    torngat_controller::create_first_node(s, &cred.node, BTreeSet::new())
+    torngat_controller::create_first_node(s, &cred.node, standby_role())
         .await
         .unwrap();
     assert_eq!(membership::reconcile_once(s, at).await.unwrap(), none);
@@ -482,6 +514,7 @@ async fn an_add_planned_before_a_removal_is_not_made() {
     let s = leader.store();
     let (_, membership) = RaftView::of(s);
     let at = OffsetDateTime::now_utc();
+    take_role(s, &c.creds[&2].node).await;
     torngat_members::set_state(s, 2, &[MemberState::Adding], MemberState::Removing, at)
         .await
         .unwrap();
@@ -549,7 +582,8 @@ async fn each_reconciler_step_run_again_is_a_no_op() {
         Vec::<Step>::new()
     );
 
-    // Removed, then the removal's steps again.
+    // Removed (its role taken away), then the removal's steps again.
+    take_role(s, &c.creds[&2].node).await;
     torngat_members::set_state(s, 2, &[MemberState::Ready], MemberState::Removing, at)
         .await
         .unwrap();
@@ -586,6 +620,7 @@ async fn a_removed_standby_ends_removed_and_is_refused() {
     let mut standby = c.start(2, Some(c.bootstrap())).await;
     reconcile_until(leader.store(), 2, MemberState::Ready).await;
     let at = OffsetDateTime::now_utc();
+    take_role(leader.store(), &c.creds[&2].node).await;
     torngat_members::set_state(
         leader.store(),
         2,
@@ -644,6 +679,7 @@ async fn an_unreachable_member_being_removed_still_ends_removed() {
     let at = OffsetDateTime::now_utc();
     let m = torngat_members::read(leader.store()).await.unwrap();
     let from = state(&m, 2).unwrap();
+    take_role(leader.store(), &c.creds[&2].node).await;
     torngat_members::set_state(leader.store(), 2, &[from], MemberState::Removing, at)
         .await
         .unwrap();
@@ -701,4 +737,99 @@ async fn read_index(
         .await
         .map(tonic::Response::into_inner)
         .map_err(|s| s.to_string())
+}
+
+/// The records follow the roles (`membership::follow_roles`, in each pass): a node that holds the
+/// role and whose records are all removed (a renewed member) gets a new member, a new id, under
+/// the checks of the role's grant, and only while it passes them (not while it is not active);
+/// a record whose node lost the role is marked `removing`, and then, the role gone, no new member
+/// is made: taking the role away ends the membership for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_records_follow_the_roles() {
+    let c = Cluster::new().await;
+    let mut leader = c.first().await;
+    c.standby_record(leader.store()).await;
+    let s = leader.store();
+    let node = &c.creds[&2].node;
+    let at = OffsetDateTime::now_utc();
+    // A renewal that completed: the record removed, the role held.
+    for (from, to) in [
+        (MemberState::Adding, MemberState::Removing),
+        (MemberState::Removing, MemberState::Removed),
+    ] {
+        torngat_members::set_state(s, 2, &[from], to, at)
+            .await
+            .unwrap();
+    }
+    // Not active: no new member while it does not pass the grant's checks.
+    let k = torngat_controller::keys::node(node).unwrap();
+    let v = s.get(&k).await.unwrap().unwrap();
+    let mut n: torngat_api::node::Node = serde_json::from_slice(&v.value).unwrap();
+    n.status.phase = NodePhase::Joining;
+    s.put(
+        k.clone(),
+        serde_json::to_vec(&n).unwrap(),
+        Precondition::Revision(v.revision),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !membership::reconcile_once(s, at)
+            .await
+            .unwrap()
+            .iter()
+            .any(|st| matches!(st, Step::Made(_)))
+    );
+    let v = s.get(&k).await.unwrap().unwrap();
+    n.status.phase = NodePhase::Active;
+    s.put(
+        k,
+        serde_json::to_vec(&n).unwrap(),
+        Precondition::Revision(v.revision),
+    )
+    .await
+    .unwrap();
+    let steps = membership::reconcile_once(s, at).await.unwrap();
+    assert!(steps.contains(&Step::Made(3)), "{steps:?}");
+    let m = torngat_members::read(s).await.unwrap();
+    let (id, _, r) = m.current(node).unwrap().unwrap();
+    assert_eq!(
+        (id, r.state, r.address, r.spki_sha256.as_str()),
+        (
+            3,
+            MemberState::Adding,
+            Some(c.addresses[&2]),
+            c.creds[&2].spki.as_str()
+        )
+    );
+    // Again: nothing more (one current record).
+    assert!(
+        !membership::reconcile_once(s, at)
+            .await
+            .unwrap()
+            .iter()
+            .any(|st| matches!(st, Step::Made(_)))
+    );
+    // The role taken away (a record made while it was being taken away): marked removing, then
+    // removed, and no new member after.
+    take_role(s, node).await;
+    let steps = membership::reconcile_once(s, at).await.unwrap();
+    assert!(steps.contains(&Step::Unwanted(3)), "{steps:?}");
+    reconcile_until(s, 3, MemberState::Removed).await;
+    for _ in 0..3 {
+        let steps = membership::reconcile_once(s, at).await.unwrap();
+        assert!(
+            !steps.iter().any(|st| matches!(st, Step::Made(_))),
+            "{steps:?}"
+        );
+    }
+    assert!(
+        torngat_members::read(s)
+            .await
+            .unwrap()
+            .current(node)
+            .unwrap()
+            .is_none()
+    );
+    leader.stop().await;
 }
