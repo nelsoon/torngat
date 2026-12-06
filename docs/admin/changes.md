@@ -64,10 +64,17 @@ torngat level hold      # keep the level from rising
 torngat level unhold    # let it rise again
 ```
 
-Hold the level before updating the controllers if you want to be able to go back to the previous release: while the
-level is held, a member that goes back to the previous release is still understood by the others. Take the hold off
-once the update has proved itself; the level then rises as soon as every member runs the new release. A level that has
-risen is not lowered by going back: restore only with a release that is at least the level shown.
+Today no level changes what the members send to each other: every level uses the same protocol. The hold exists so
+that a later release, which may change what the members say to each other at a higher level, can be taken back: hold
+the level before updating the controllers, and take the hold off once the update has proved itself; the level then
+rises as soon as every member runs the new release. A level that has risen is not lowered by going back, and a
+controller refuses to start on, or to restore a backup of, a level above its own release: the message names both
+releases, and you use a release at least that of the level.
+
+A controller or standby whose node reports an older release, or none, keeps the level where it is for as long as it
+does: if the level seems stuck, `torngat node list` shows each node's agent version; update the node, or take its
+role away. A standby controller is not added to the cluster (its record stays `adding`) while its node reports a
+release below the level or none; the controller's log says so once.
 
 - **After this update an existing controller does not start**: its store holds no level, and `torngatd run` stops with
   the message about a controller set up by an earlier version, as for [the admin token and the TPM vendor

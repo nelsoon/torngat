@@ -702,3 +702,90 @@ async fn read_index(
         .map(tonic::Response::into_inner)
         .map_err(|s| s.to_string())
 }
+
+/// The node of member `name`'s record reports `version` (none: no version).
+async fn report(store: &Store, node: &Name, version: Option<&str>) {
+    let k = torngat_controller::keys::node(node).unwrap();
+    let v = store.get(&k).await.unwrap().unwrap();
+    let mut n: torngat_api::node::Node = serde_json::from_slice(&v.value).unwrap();
+    n.status.agent_version = version.map(str::to_owned);
+    store
+        .put(
+            k,
+            serde_json::to_vec(&n).unwrap(),
+            Precondition::Revision(v.revision),
+        )
+        .await
+        .unwrap();
+}
+
+/// Whether a node may be added at a level: its release is known and at least the level.
+#[test]
+fn a_node_may_be_added_only_at_or_above_the_level() {
+    use torngat_controller::membership::may_be_added_at;
+    use torngat_members::level::Level;
+    let l = Level::new(2026, 2);
+    assert!(may_be_added_at(l, Some("2026.2.0")));
+    assert!(may_be_added_at(l, Some("2026.2.7")));
+    assert!(may_be_added_at(l, Some("2026.3.0")));
+    assert!(may_be_added_at(l, Some("2027.1.0")));
+    assert!(!may_be_added_at(l, Some("2026.1.9")));
+    assert!(!may_be_added_at(l, Some("2025.9.0")));
+    assert!(!may_be_added_at(l, Some("nonsense")));
+    assert!(!may_be_added_at(l, None));
+    // A store with no level asks nothing.
+    assert!(may_be_added_at(None, None));
+}
+
+/// With a cluster level, a record stays `adding` while its node reports no release, an unreadable
+/// one or one below the level, and is added once it reports the level or more. A replica that is
+/// not the leader runs no level pass: it is refused and writes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_below_the_cluster_level_is_not_added() {
+    let c = Cluster::new().await;
+    let mut leader = c.first().await;
+    let s = leader.store().clone();
+    torngat_members::level::write_first(&s, torngat_members::level::Level::new(2026, 2).unwrap())
+        .await
+        .unwrap();
+    c.standby_record(&s).await;
+    let node = c.creds[&2].node.clone();
+    let mut standby = c.start(2, Some(c.bootstrap())).await;
+    let before = stored(&s, 2).await;
+    for report_as in [None, Some("garbage"), Some("2026.1.4")] {
+        report(&s, &node, report_as).await;
+        for _ in 0..3 {
+            let steps = membership::reconcile_once(&s, OffsetDateTime::now_utc())
+                .await
+                .unwrap();
+            assert!(steps.is_empty(), "{report_as:?}: {steps:?}");
+        }
+        assert_eq!(stored(&s, 2).await, before, "{report_as:?}: still adding");
+        let (raft, _) = RaftView::of(&s);
+        assert_eq!(raft.learners, BTreeSet::new());
+    }
+    report(&s, &node, Some("2026.2.0")).await;
+    let steps = reconcile_until(&s, 2, MemberState::Ready).await;
+    assert_eq!(steps, vec![Step::Add(2), Step::Learner(2), Step::Ready(2)]);
+
+    // A replica that does not lead: no level pass, nothing written.
+    let own = torngat_members::level::Level::new(2026, 3).unwrap();
+    let r = torngat_controller::level::level_once(standby.store(), own).await;
+    assert!(
+        matches!(
+            r,
+            Err(torngat_controller::level::PassError::Store(
+                StoreError::NotLeader { .. }
+            ))
+        ),
+        "{:?}",
+        r.err()
+    );
+    let after = torngat_members::level::read(&s).await.unwrap().unwrap().0;
+    assert_eq!(
+        after.level,
+        torngat_members::level::Level::new(2026, 2).unwrap()
+    );
+    standby.stop().await;
+    leader.stop().await;
+}

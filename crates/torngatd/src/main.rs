@@ -591,13 +591,19 @@ fn check_stored_settings(s: StoredSettings<'_>, what: &str) -> Res<()> {
         .is_none_or(|r| torngat_controller::tpm_roots::decode(r).is_err())
     {
         "the TPM vendor roots"
-    } else if s
-        .level
-        .is_none_or(|l| torngat_members::level::decode(l).is_err())
-    {
-        "the cluster level"
+    } else if let Some(stored) = s.level.and_then(|l| torngat_members::level::decode(l).ok()) {
+        // A store of a later release than this one: its members have moved on.
+        return match torngat_controller::level::own() {
+            Some(own) if stored.level > own => Err(format!(
+                "{what} holds the cluster level {}, above this release ({own}): use a release of \
+                 at least {}",
+                stored.level, stored.level
+            )
+            .into()),
+            _ => Ok(()),
+        };
     } else {
-        return Ok(());
+        "the cluster level"
     };
     Err(format!(
         "{what} does not hold {missing} in a form this version reads: it was made by an earlier \
@@ -1173,9 +1179,11 @@ async fn run(
         return Err(e);
     }
     // The peer protocol's active number follows the cluster level.
+    member::start_low(wired.dialer.protocol());
     tokio::spawn(member::follow_level(
         store.clone(),
         wired.dialer.protocol().clone(),
+        member::LEVEL_EVERY,
     ));
 
     let platform_key = Arc::new(load_platform_key(&store, &data).await?);
@@ -1823,6 +1831,40 @@ mod tests {
         .unwrap();
         stored_settings(&s).await.unwrap();
         s.shutdown().await.unwrap();
+    }
+
+    /// A level above this release is refused, naming both, by the check that `run` and `restore`
+    /// share; this release's own level and a lower one are taken.
+    #[test]
+    fn a_level_above_this_release_is_refused() {
+        use torngat_members::level::{Level, Stored, encode};
+        let digest = torngat_apiserver::auth::TokenDigest::of(&"t".repeat(40))
+            .unwrap()
+            .encode()
+            .unwrap();
+        let roots = torngat_controller::tpm_roots::encode(&[]).unwrap();
+        let own = torngat_controller::level::own().unwrap();
+        let check = |level: Level| {
+            let level = encode(&Stored { level, hold: false }).unwrap();
+            check_stored_settings(
+                StoredSettings {
+                    digest: Some(&digest),
+                    roots: Some(&roots),
+                    level: Some(&level),
+                },
+                "the backup",
+            )
+        };
+        check(own).unwrap();
+        check(Level::new(2000, 1).unwrap()).unwrap();
+        let above = Level::new(9999, 999).unwrap();
+        let e = check(above).unwrap_err().to_string();
+        assert!(
+            e.starts_with("the backup holds the cluster level 9999.999, above this release (")
+                && e.contains(&own.to_string())
+                && e.ends_with("use a release of at least 9999.999"),
+            "{e}"
+        );
     }
 
     /// The cluster uid is made once with the cluster and kept; an initialized store without one,

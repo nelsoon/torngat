@@ -436,6 +436,52 @@ mod tests {
         r
     }
 
+    /// A backup whose cluster level is above this release is refused by `restore`, before anything
+    /// is written.
+    #[tokio::test]
+    async fn a_backup_of_a_later_level_is_refused_by_restore_before_anything_is_written() {
+        use torngat_members::level::{Level, Stored, encode as level};
+        let digest = torngat_apiserver::auth::TokenDigest::of(&"t".repeat(40)).unwrap();
+        let above = Level::new(9999, 999).unwrap();
+        let b = Contents {
+            version: CONTENTS_VERSION,
+            create_time: OffsetDateTime::UNIX_EPOCH,
+            name: Name::new("c1").unwrap(),
+            ca_pem: "ca".into(),
+            ca_key: Zeroizing::new("key".into()),
+            platform_key: Zeroizing::new("platform".into()),
+            store: vec![
+                (
+                    torngat_apiserver::auth::admin_token_key().unwrap(),
+                    digest.encode().unwrap(),
+                ),
+                (
+                    torngat_controller::tpm_roots::key().unwrap(),
+                    torngat_controller::tpm_roots::encode(&[]).unwrap(),
+                ),
+                (
+                    torngat_members::level::key().unwrap(),
+                    level(&Stored {
+                        level: above,
+                        hold: false,
+                    })
+                    .unwrap(),
+                ),
+            ],
+        };
+        let data = tempfile::tempdir().unwrap();
+        let target = data.path().join("restored");
+        let e = restore_contents(&encode(&b).unwrap(), &target)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.starts_with("the backup holds the cluster level 9999.999, above this release")
+                && e.ends_with("use a release of at least 9999.999"),
+            "{e}"
+        );
+    }
+
     /// A backup of the previous version (no version in its contents, its TPM vendor roots as a
     /// field of their own, no admin token digest or roots in its store) is refused by `restore`
     /// for its version, with what it costs to go on, before anything is written. One of version

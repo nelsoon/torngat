@@ -40,6 +40,7 @@ use openraft::async_runtime::WatchReceiver;
 use openraft::{ChangeMembers, Precondition};
 use time::OffsetDateTime;
 use torngat_api::node::{MemberKind, MemberState, NodePhase};
+use torngat_members::level::Level;
 use torngat_members::{MemberError, Members, Record};
 use torngat_store::{Node, NodeId, Store, StoreError, TypeConfig};
 
@@ -201,6 +202,8 @@ pub enum ReconcileError {
     Store(#[from] StoreError),
     #[error(transparent)]
     Key(#[from] torngat_store::KeyError),
+    #[error(transparent)]
+    Level(#[from] torngat_members::level::LevelError),
     #[error("raft: {0}")]
     Raft(String),
     #[error("the change of Raft's membership did not answer in time (it may still be committed)")]
@@ -216,13 +219,54 @@ async fn read<T: serde::de::DeserializeOwned>(
     Ok(v.and_then(|v| serde_json::from_slice(&v.value).ok()))
 }
 
-/// Whether `record`'s node may become a member now: its node record exists and is active, and
-/// its identity holds the key the record holds.
-async fn may_join(store: &Store, record: &Record) -> Result<bool, ReconcileError> {
+/// Whether a node that reported `agent_version` may be added to the group at `level`: its
+/// release is known and at least the level (a store with no level, as only a test has, asks
+/// nothing). A member below the level would send in a number the others no longer take.
+pub fn may_be_added_at(level: Option<Level>, agent_version: Option<&str>) -> bool {
+    level.is_none_or(|l| agent_version.and_then(crate::level::of_version) >= Some(l))
+}
+
+/// The stored cluster level, if the store has one.
+async fn stored_level(store: &Store) -> Result<Option<Level>, ReconcileError> {
+    Ok(torngat_members::level::read(store)
+        .await?
+        .map(|(s, _)| s.level))
+}
+
+/// Members whose add waits for their node's release, so that it is logged once.
+static WAITING_FOR_RELEASE: std::sync::Mutex<BTreeSet<NodeId>> =
+    std::sync::Mutex::new(BTreeSet::new());
+
+/// Whether `record`'s node may become a member now: its node record exists and is active, its
+/// identity holds the key the record holds, and, for a record that is `adding`, its reported
+/// release is at least the cluster `level` ([`may_be_added_at`]; the record stays `adding`
+/// until it is).
+async fn may_join(
+    store: &Store,
+    id: NodeId,
+    record: &Record,
+    level: Option<Level>,
+) -> Result<bool, ReconcileError> {
     let node: Option<torngat_api::node::Node> =
         read(store, &crate::keys::node(&record.node)?).await?;
-    if node.is_none_or(|n| n.status.phase != NodePhase::Active) {
+    let Some(node) = node.filter(|n| n.status.phase == NodePhase::Active) else {
         return Ok(false);
+    };
+    if record.state == MemberState::Adding {
+        let allowed = may_be_added_at(level, node.status.agent_version.as_deref());
+        let mut waiting = WAITING_FOR_RELEASE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if allowed {
+            waiting.remove(&id);
+        } else {
+            if waiting.insert(id) {
+                tracing::warn!(member = id, node = %record.node,
+                    "a member is not added: its node reports no release, or one below the \
+                     cluster level");
+            }
+            return Ok(false);
+        }
     }
     let identity: Option<torngat_pki::NodeIdentity> =
         read(store, &crate::keys::node_identity(&record.node)?).await?;
@@ -245,7 +289,8 @@ async fn addable(store: &Store, id: NodeId) -> Result<bool, ReconcileError> {
             MemberState::Adding | MemberState::Learner | MemberState::Ready
         )
         && r.address.is_some();
-    Ok(wanted && may_join(store, &r).await?)
+    let level = stored_level(store).await?;
+    Ok(wanted && may_join(store, id, &r, level).await?)
 }
 
 /// Confirms that this replica leads ([`ReconcileError::NotLeader`] when it does not).
@@ -267,6 +312,7 @@ pub async fn reconcile_once(
     let (raft, membership) = RaftView::of(store);
     // The nodes that may be added, read only for the records that would be.
     let mut joinable = BTreeSet::new();
+    let level = stored_level(store).await?;
     for (id, r) in members.records() {
         let wanted = matches!(
             r.state,
@@ -275,7 +321,7 @@ pub async fn reconcile_once(
         if !wanted || raft.has(id) {
             continue;
         }
-        if may_join(store, r).await? {
+        if may_join(store, id, r, level).await? {
             joinable.insert(id);
         } else if r.state != MemberState::Adding {
             // Not left silent: a member whose node no longer passes the checks waits here.
