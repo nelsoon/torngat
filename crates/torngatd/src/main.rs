@@ -420,8 +420,9 @@ fn node_name(raw: &str) -> Res<Name> {
 
 /// Holds `data`, the node's state directory, for as long as the file returned is open: an
 /// exclusive `flock` on the directory itself, which `run` holds while the daemon runs (released
-/// with the process) and `member reset` and `new-recovery-code` take before they read or change
-/// anything. Refused while another process holds it.
+/// with the process) and `member reset` and the offline commands of a controller
+/// (`new-recovery-code`, `new-admin-token`, through [`open_offline`]) take before they read or
+/// change anything. Refused while another process holds it.
 fn hold_state(data: &Path) -> Res<std::fs::File> {
     let dir = std::fs::File::open(data).map_err(|e| format!("{}: {e}", data.display()))?;
     match dir.try_lock() {
@@ -2270,6 +2271,21 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let running = hold_state(data.path()).unwrap();
         let e = new_recovery_code(data.path().to_path_buf())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("torngatd is running"), "{e}");
+        assert_eq!(std::fs::read_dir(data.path()).unwrap().count(), 0);
+        drop(running);
+    }
+
+    /// `new-admin-token` too, through the same [`open_offline`]: nothing read or written while
+    /// the state directory is held.
+    #[tokio::test]
+    async fn a_new_admin_token_is_refused_while_the_state_directory_is_held() {
+        let data = tempfile::tempdir().unwrap();
+        let running = hold_state(data.path()).unwrap();
+        let e = new_admin_token_cmd(data.path().to_path_buf())
             .await
             .unwrap_err()
             .to_string();
