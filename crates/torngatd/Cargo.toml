@@ -16,6 +16,7 @@ tpm = ["torngat-agent/tpm"]
 [dependencies]
 clap = { version = "4.5", features = ["derive"] }
 rmp-serde = "1.3"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 serde.workspace = true
 serde_json.workspace = true
 time.workspace = true
@@ -29,6 +30,7 @@ torngat-attest = { path = "../attest" }
 torngat-controller = { path = "../controller" }
 torngat-keys = { path = "../keys" }
 torngat-members = { path = "../members" }
+torngat-peer = { path = "../peer" }
 torngat-pki = { path = "../pki" }
 torngat-store = { path = "../store" }
 torngat-uploads = { path = "../uploads" }

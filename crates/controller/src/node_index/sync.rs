@@ -185,6 +185,9 @@ pub(crate) struct SyncSide {
     placed: HashMap<Name, BTreeMap<ObjectKey, Placed>>,
     /// Each node's networks object as last computed, with its revision.
     networks: HashMap<Name, (Bytes, u64)>,
+    /// The cluster uid and this controller's Raft id, for what nodes are told of their membership
+    /// of the store ([`World::member_of`]); `None`: nothing is (a controller started without them).
+    pub(crate) member: Option<(torngat_store::ClusterUid, torngat_store::NodeId)>,
     pub(crate) slots: HashMap<Name, Slot>,
     spacing: HashMap<Name, CompareSpacing>,
     next_stream: u64,
@@ -198,6 +201,7 @@ impl Default for SyncSide {
         Self {
             placed: HashMap::new(),
             networks: HashMap::new(),
+            member: None,
             slots: HashMap::new(),
             spacing: HashMap::new(),
             next_stream: start.max(1),
@@ -387,6 +391,20 @@ impl State {
             }
             None => {
                 wanted.unavailable.insert(PKind::Networks);
+            }
+        }
+        // What it is told of its membership of the store: at its records' revisions.
+        if let Some((uid, own)) = self.sync.member {
+            match self.world.member_of(node, own, uid) {
+                Ok(Some((rev, json))) => {
+                    wanted
+                        .objects
+                        .insert((PKind::Member, String::new()), (rev, json.into()));
+                }
+                Ok(None) => {}
+                Err(()) => {
+                    wanted.unavailable.insert(PKind::Member);
+                }
             }
         }
         let old = self.sync.placed.remove(node).unwrap_or_default();
@@ -884,7 +902,9 @@ impl NodeIndex {
         let got: BTreeMap<ObjectKey, u64> = placed
             .into_iter()
             .flatten()
-            .filter(|(k, _)| k.0 != PKind::Networks && !w.unavailable.contains(&k.0))
+            .filter(|(k, _)| {
+                ![PKind::Networks, PKind::Member].contains(&k.0) && !w.unavailable.contains(&k.0)
+            })
             .map(|(k, p)| (k.clone(), p.row))
             .collect();
         let want: BTreeMap<ObjectKey, u64> = w

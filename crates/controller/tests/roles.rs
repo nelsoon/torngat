@@ -70,6 +70,7 @@ async fn join_and_run(e: &Env, name: &str, runtime: FakeRuntime) -> AgentConfig 
         key: NodeKey::File(key.into_bytes()),
         cert_path: None,
         reconnect: torngat_agent::backoff::Policy::AGENT,
+        member: None,
     };
     tokio::spawn(torngat_agent::run(
         cfg.clone(),

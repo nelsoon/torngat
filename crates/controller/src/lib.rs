@@ -20,6 +20,7 @@ pub mod join;
 pub mod keys;
 pub mod links;
 pub mod member_certs;
+pub mod membership;
 mod node_index;
 mod ops;
 mod scheduler;
@@ -84,6 +85,9 @@ pub struct Controller {
     pub uploads: Option<torngat_uploads::Uploads>,
     /// The cluster CA, if this controller renews node certificates.
     ca: Option<Arc<torngat_pki::Ca>>,
+    /// The store's cluster uid: with it, nodes are told of their membership of the store's Raft
+    /// group in their `Sync` stream.
+    cluster: Option<torngat_store::ClusterUid>,
 }
 
 impl Controller {
@@ -95,7 +99,14 @@ impl Controller {
             platform_key,
             uploads: None,
             ca: None,
+            cluster: None,
         }
+    }
+
+    /// Tells nodes of their membership of the store's Raft group, in the cluster `uid`.
+    pub fn with_cluster(mut self, uid: torngat_store::ClusterUid) -> Self {
+        self.cluster = Some(uid);
+        self
     }
 
     /// Renews node certificates with `ca` (`RenewCertificate`).

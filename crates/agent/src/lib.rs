@@ -199,7 +199,14 @@ pub struct AgentConfig {
     pub cert_path: Option<std::path::PathBuf>,
     /// How long to wait before each connection attempt ([`backoff::Policy::AGENT`]).
     pub reconnect: backoff::Policy,
+    /// Given what the controller tells this node of its membership of the store's Raft group
+    /// (JSON of `torngat_api::node::MemberInstruction`, `None` for nothing), after each complete
+    /// comparison and each change. The agent does nothing else with it: the daemon acts on it.
+    pub member: Option<MemberHook>,
 }
+
+/// What the agent hands the daemon of the node's membership ([`AgentConfig::member`]).
+pub type MemberHook = std::sync::Arc<dyn Fn(Option<Vec<u8>>) + Send + Sync>;
 
 impl std::fmt::Debug for AgentConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -343,6 +350,21 @@ pub(crate) async fn dial(addr: &str) -> std::io::Result<tokio::net::TcpStream> {
 /// Opens the mTLS control channel to the controller (one-off; [`run`] keeps a [`Connector`]).
 pub async fn connect(cfg: &AgentConfig) -> Result<ControlClient<Channel>, AgentError> {
     Connector::new(cfg)?.connect().await
+}
+
+/// This node's member certificates (`IssueMemberCertificates`): its peer certificate chain (PEM,
+/// the cluster CA's certificate last), for the key of its node certificate, and its Raft id as its
+/// member record holds it. Refused unless the node has a member record that is not removed.
+pub async fn member_certificates(cfg: &AgentConfig) -> Result<(String, u64), AgentError> {
+    let answer = connect(cfg)
+        .await?
+        .issue_member_certificates(torngat_proto::v1::MemberCertificatesRequest {
+            api_version: torngat_proto::API_VERSION.into(),
+            node: String::new(),
+        })
+        .await?
+        .into_inner();
+    Ok((answer.peer_chain_pem, answer.member_id))
 }
 
 /// Runs the agent forever, reconnecting on errors after a wait of [`AgentConfig::reconnect`]; the
@@ -1225,6 +1247,9 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                         assigned = lists.storage.as_ref().and_then(|s| {
                             storage::Assigned::decode(s, storage::Assigned::instances(&instances))
                         });
+                        if let Some(hook) = &cfg.member {
+                            hook(lists.member.clone());
+                        }
                         // Not held, or undecodable: the networks stay as they are.
                         if let Some(n) = &lists.networks {
                             match serde_json::from_slice(n) {
@@ -1676,6 +1701,7 @@ mod tests {
             key: NodeKey::File(Vec::new()),
             cert_path: None,
             reconnect: backoff::Policy::AGENT,
+            member: None,
         };
         let root = tempfile::tempdir().unwrap();
         run_with(
@@ -1721,6 +1747,7 @@ mod tests {
             key: NodeKey::File(key.serialize_pem().into_bytes()),
             cert_path: None,
             reconnect: backoff::Policy::AGENT,
+            member: None,
         };
         assert!(renewed_cert(&cfg).is_none(), "no file to look at");
         cfg.cert_path = Some(path.clone());
@@ -1913,6 +1940,7 @@ mod tests {
                     key: NodeKey::File(key.serialize_pem().into_bytes()),
                     cert_path: Some(path.clone()),
                     reconnect: backoff::Policy::AGENT,
+                    member: None,
                 },
                 path,
                 ca,

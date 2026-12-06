@@ -2118,3 +2118,105 @@ async fn a_node_is_wanted_only_what_is_its_own_kind_by_kind() {
     );
     store.shutdown().await.unwrap();
 }
+/// What a node is told of its membership of the store's Raft group, from its records alone: a
+/// non-voting member `adding`, `learner` or `ready` joins, with its address and this controller
+/// (the leader) as its leader, at the larger of the two records' revisions; a member being removed
+/// is told nothing; a node whose records are all removed leaves, for its latest; a controller, a
+/// node without a record and a leader without an address get nothing; a record that does not
+/// decode, or two current records of one node, leave what the node is told unknown.
+#[test]
+fn a_node_is_told_of_its_membership_from_its_records() {
+    use torngat_api::node::{MemberAction, MemberInstruction, MemberKind, MemberState};
+    use torngat_members::Record;
+    let layout = Layout::new().unwrap();
+    let uid = torngat_store::ClusterUid::from_bytes([7; 16]);
+    let at = |k: u8| Some(std::net::SocketAddr::from(([192, 0, 2, k], 7445)));
+    let record = |node: &str, kind, state, k: u8| Record {
+        node: n(node),
+        kind,
+        state,
+        address: at(k),
+        spki_sha256: format!("{k:02x}").repeat(32),
+        since: time::OffsetDateTime::UNIX_EPOCH,
+    };
+    let ctl = record("ctl", MemberKind::Controller, MemberState::Voter, 1);
+    let standby = |state| record("s2", MemberKind::NonVoting, state, 2);
+    let row = |id: u64, value: Vec<u8>| {
+        let v = Versioned {
+            revision: id * 10,
+            value,
+        };
+        (torngat_members::record_key(id).unwrap(), v)
+    };
+    let world = |records: &[(u64, &Record)]| {
+        let rows = records
+            .iter()
+            .map(|(id, r)| row(*id, torngat_members::encode(r).unwrap()))
+            .collect();
+        World::build(&layout, rows, HashMap::new(), 0)
+    };
+    let told = |w: &World, node: &str| {
+        w.member_of(&n(node), 1, uid).map(|o| {
+            o.map(|(rev, json)| {
+                let i: MemberInstruction = serde_json::from_slice(&json).unwrap();
+                i.validate().unwrap();
+                (rev, i)
+            })
+        })
+    };
+    for state in [
+        MemberState::Adding,
+        MemberState::Learner,
+        MemberState::Ready,
+    ] {
+        let s = standby(state);
+        let w = world(&[(1, &ctl), (2, &s)]);
+        let (rev, i) = told(&w, "s2").unwrap().unwrap();
+        assert_eq!((rev, i.id, i.action), (20, 2, MemberAction::Join));
+        assert_eq!(i.cluster_uid, uid.to_string());
+        assert_eq!(i.address, at(2));
+        let l = i.leader.unwrap();
+        assert_eq!((l.id, l.node, l.address), (1, n("ctl"), at(1).unwrap()));
+        assert_eq!(l.spki_sha256, ctl.spki_sha256);
+        // The leader's record is newer: its revision.
+        let w = world(&[(3, &ctl), (2, &s)]);
+        assert_eq!(w.member_of(&n("s2"), 3, uid).unwrap().unwrap().0, 30);
+        // The controller itself, a node without a record: nothing.
+        assert_eq!(told(&w, "ctl"), Ok(None));
+        assert_eq!(told(&w, "other"), Ok(None));
+        // Another controller id than this one's: no leader to name, nothing.
+        assert_eq!(w.member_of(&n("s2"), 9, uid), Ok(None));
+    }
+    let removing = standby(MemberState::Removing);
+    assert_eq!(told(&world(&[(1, &ctl), (2, &removing)]), "s2"), Ok(None));
+    let removed = standby(MemberState::Removed);
+    let (rev, i) = told(&world(&[(1, &ctl), (2, &removed)]), "s2")
+        .unwrap()
+        .unwrap();
+    assert_eq!((rev, i.id, i.action), (20, 2, MemberAction::Leave));
+    let (_, i) = told(&world(&[(1, &ctl), (2, &removed), (4, &removed)]), "s2")
+        .unwrap()
+        .unwrap();
+    assert_eq!((i.id, i.action), (4, MemberAction::Leave), "its latest");
+    // Removed, then a member again under a new id: it joins as that one.
+    let adding = standby(MemberState::Adding);
+    let (_, i) = told(&world(&[(1, &ctl), (2, &removed), (5, &adding)]), "s2")
+        .unwrap()
+        .unwrap();
+    assert_eq!((i.id, i.action), (5, MemberAction::Join));
+    // A leader without an address: nothing.
+    let mut bare = ctl.clone();
+    bare.address = None;
+    assert_eq!(told(&world(&[(1, &bare), (2, &adding)]), "s2"), Ok(None));
+    // Two current records of one node, or one that does not decode: unknown.
+    assert_eq!(
+        told(&world(&[(1, &ctl), (2, &adding), (3, &adding)]), "s2"),
+        Err(())
+    );
+    let rows = vec![
+        row(1, torngat_members::encode(&ctl).unwrap()),
+        row(8, b"{}".to_vec()),
+    ];
+    let w = World::build(&layout, rows, HashMap::new(), 0);
+    assert_eq!(told(&w, "s2"), Err(()));
+}

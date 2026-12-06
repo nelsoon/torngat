@@ -124,6 +124,7 @@ fn node(ca: &Ca, addr: &str) -> torngat_agent::AgentConfig {
         key: torngat_agent::NodeKey::File(issued.key_pem.unwrap().into_bytes()),
         cert_path: None,
         reconnect: torngat_agent::backoff::Policy::AGENT,
+        member: None,
     }
 }
 

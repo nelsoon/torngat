@@ -76,6 +76,8 @@ The cluster is then as it was at the backup:
   `torngatd restore --peer-address <ip>[:<port>]` (a machine with another address); restore prints which address it
   has. A backup made by a version without memberships gets member 1 without a peer address unless you give one; set it
   once later otherwise. The other memberships of then (standby controllers) are on their way out (`removing`): the
-  restored cluster is a new one, and those nodes hold the old one's state. Taken-away memberships stay as they were.
+  restored cluster is a new one, and those nodes hold the old one's state. They keep that copy, and their peer
+  listener, until cleared: see [Standby controllers](nodes.md#when-a-member-was-away). Taken-away memberships stay as
+  they were.
 - A backup whose memberships are not one controller, member 1, of the controller being restored, a voter, is refused
   before anything is written (a backup of several controllers: their restore comes in a later version).

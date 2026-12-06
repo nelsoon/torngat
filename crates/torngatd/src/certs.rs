@@ -344,7 +344,9 @@ mod tests {
         std::fs::create_dir(&pki).unwrap();
         std::fs::create_dir(&ident).unwrap();
         write(&pki, &ca, controller);
-        let store = crate::open_store(dir, crate::Cluster::New).await.unwrap();
+        let store = crate::open_store(dir, crate::Cluster::New, 1)
+            .await
+            .unwrap();
         let name = Name::new("c1").unwrap();
         let key = torngat_pki::ca::node_key().unwrap();
         let csr = torngat_pki::ca::node_csr(&key).unwrap();

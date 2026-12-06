@@ -14,14 +14,16 @@
 //! State directory layout. The root is 0711 (others may traverse, not list: the unprivileged QEMU
 //! user must reach `instances/`); everything secret is in 0700 directories as 0600 files:
 //! ```text
-//! node.json           role, node name, controller address (written last: marks setup done)
+//! node.json           role, node name, controller address, membership of the store (written last:
+//!                     marks setup done)
 //! identity/           ca.pem, node.pem (chain), and node.key or node.tpmkey (TPM-wrapped blob)
 //! pki/                ca.pem, ca.key, controller.pem (chain), controller.key, api.pem (chain),
 //!                     api.key, tpm-roots/*.pem (vendor CAs trusted for TPM endorsement
 //!                     certificates) — controller only
 //! keys/               platform.key, which every volume depends on — controller only
 //! admin-token         bootstrap admin token for the API — controller only
-//! store/              replicated store, and its cluster uid (`cluster`) — controller only
+//! store/              replicated store, and its cluster uid (`cluster`) — members of the store only
+//! member/             peer.pem, a non-voting member's peer certificate — those members only
 //! instances/          workload runtime state
 //! ```
 
@@ -41,6 +43,7 @@ use torngat_pki::{Ca, JoinToken, ServerRole, TpmPolicy};
 
 mod backup;
 mod certs;
+mod member;
 mod node_key;
 use node_key::{DEFAULT_TCTI, KeyConfig, TpmMode};
 
@@ -318,7 +321,7 @@ enum Role {
 }
 
 /// `node.json`.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NodeConfig {
     role: Role,
@@ -327,6 +330,10 @@ struct NodeConfig {
     controller: Option<String>,
     #[serde(default)]
     key: KeyConfig,
+    /// Its membership of the store's Raft group: every controller, and a node made a non-voting
+    /// member ([`member::MemberConfig`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    member: Option<member::MemberConfig>,
 }
 
 fn private_dir(p: &Path) -> Res<()> {
@@ -433,20 +440,25 @@ enum Cluster {
     Existing,
 }
 
-/// Opens this controller's store, the only voter of its cluster. The cluster uid file is checked
-/// before anything else. Only `Cluster::New` makes a cluster, and makes its uid before the store
-/// is initialized, so that an initialized store always has one; with `Cluster::Existing` a store
-/// that is not initialized is refused, and so is an initialized one without its uid file.
-async fn open_store(data: &Path, cluster: Cluster) -> Res<torngat_store::Store> {
+/// Opens this controller's store, the only voter of its cluster, as Raft id `id` (its member
+/// record's: the first member's for `init` and `restore`, which make it), without a network. The
+/// cluster uid file is checked before anything else. Only `Cluster::New` makes a cluster, and
+/// makes its uid before the store is initialized, so that an initialized store always has one;
+/// with `Cluster::Existing` a store that is not initialized is refused, and so is an initialized
+/// one without its uid file.
+async fn open_store(
+    data: &Path,
+    cluster: Cluster,
+    id: torngat_store::NodeId,
+) -> Res<torngat_store::Store> {
     use torngat_store::ClusterUid;
     let dir = data.join("store");
     private_dir(&dir)?;
     let file = dir.join(torngat_store::cluster::FILE);
     let uid = ClusterUid::read(&dir).map_err(|e| format!("{}: {e}", file.display()))?;
-    // Its Raft id is the first member's, as its member record says.
     let store = torngat_store::Store::open(
         &dir,
-        torngat_members::FIRST_ID,
+        id,
         torngat_store::default_config(),
         torngat_store::nonet::NoNetwork,
     )
@@ -476,18 +488,27 @@ async fn open_store(data: &Path, cluster: Cluster) -> Res<torngat_store::Store> 
                 .map_err(|e| format!("{}: {e}", file.display()))?;
         }
         store
-            .initialize(BTreeMap::from([(
-                torngat_members::FIRST_ID,
-                torngat_store::Node::default(),
-            )]))
+            .initialize(BTreeMap::from([(id, torngat_store::Node::default())]))
             .await?;
     }
+    leading(&store).await?;
+    Ok(store)
+}
+
+/// Waits until `store`, the one voter of its cluster, leads.
+async fn leading(store: &torngat_store::Store) -> Res<()> {
     store
         .raft()
         .wait(Some(Duration::from_secs(30)))
-        .current_leader(torngat_members::FIRST_ID, "single node leader")
+        .current_leader(store.id(), "single node leader")
         .await?;
-    Ok(store)
+    Ok(())
+}
+
+/// The cluster uid of the store in `data`, which `init` and `restore` have just made.
+fn store_uid(data: &Path) -> Res<torngat_store::ClusterUid> {
+    torngat_store::ClusterUid::read(&member::store_dir(data))?
+        .ok_or_else(|| "the store has no cluster uid".into())
 }
 
 fn platform_key_path(data: &Path) -> PathBuf {
@@ -589,7 +610,7 @@ async fn init(
     let ca = Ca::generate()?;
     let my_identity = set_up_controller(&data, &ca, &name, &key_cfg, &roots)?;
 
-    let store = open_store(&data, Cluster::New).await?;
+    let store = open_store(&data, Cluster::New, torngat_members::FIRST_ID).await?;
     let setup = async {
         let platform_key = load_platform_key(&store, &data).await?;
         let code = backup::new_code(&store, &platform_key).await?;
@@ -649,6 +670,7 @@ async fn init(
         name: name.clone(),
         controller: None,
         key: key_cfg.clone(),
+        member: Some(member::MemberConfig::first(store_uid(&data)?)),
     };
     write_private(&data.join("node.json"), &serde_json::to_vec_pretty(&cfg)?)?;
     let join_token = data.join("join-token");
@@ -722,7 +744,9 @@ async fn new_recovery_code(data: PathBuf) -> Res<()> {
     if cfg.role != Role::Controller {
         return Err("this node is not a controller".into());
     }
-    let store = open_store(&data, Cluster::Existing)
+    let m = member::of(&cfg)?.ok_or("this node is not a member of the store")?;
+    member::check_cluster(&data, m)?;
+    let store = open_store(&data, Cluster::Existing, m.id)
         .await
         .map_err(|e| format!("cannot open the store, is torngatd running? ({e})"))?;
     let made = async {
@@ -770,6 +794,7 @@ async fn join(
         name: name.clone(),
         controller: Some(control_addr),
         key: key_cfg.clone(),
+        member: None,
     };
     write_private(&data.join("node.json"), &serde_json::to_vec_pretty(&cfg)?)?;
     println!(
@@ -873,6 +898,7 @@ fn agent_config(
         key: node_key::load(ident, &cfg.key)?,
         cert_path: Some(ident.join("node.pem")),
         reconnect: torngat_agent::backoff::Policy::AGENT,
+        member: None,
     })
 }
 
@@ -1051,17 +1077,7 @@ async fn run(
     let agent_cfg = agent_config(&ident, &cfg, controller_url(&cfg, control)?)?;
 
     if cfg.role == Role::Agent {
-        tracing::info!(node = %cfg.name, "torngatd running (agent)");
-        // A task of its own: on a stop signal it is not dropped (which would kill its tools), the
-        // process ends around it (`exit_now`).
-        let agent = tokio::spawn(agent(agent_cfg, runtime, driver));
-        tokio::select! {
-            r = agent => return Err(format!("agent stopped: {r:?}").into()),
-            () = stop_signal() => {
-                tracing::info!("shutting down");
-                exit_now(Ok(()));
-            }
-        }
+        return run_node(data, cfg, agent_cfg, runtime, driver).await;
     }
 
     let pki = data.join("pki");
@@ -1070,7 +1086,33 @@ async fn run(
     let anchors = tpm_anchors(&pki.join("tpm-roots"))?;
     let token = std::fs::read_to_string(data.join("admin-token"))?;
     let token = torngat_apiserver::AdminToken::new(token.trim())?;
-    let store = open_store(&data, Cluster::Existing).await?;
+    // Member 1 of the store: its store on the peer transport, which it takes part in once its
+    // record has a peer address. A store of another cluster never starts Raft.
+    let m = member::of(&cfg)?
+        .ok_or("this controller has no member section")?
+        .clone();
+    let uid = member::check_cluster(&data, &m)?;
+    let issuer = member::Issuer::Ca(ca.clone(), cfg.name.clone());
+    let (peer_cert, peer_until) = member::peer_cert(&issuer, &agent_cfg.key).await?;
+    let wired = Arc::new(
+        torngat_peer::Wired::open(
+            &member::store_dir(&data),
+            m.id,
+            uid,
+            ca.cert_der(),
+            peer_cert.clone(),
+            torngat_store::default_config(),
+        )
+        .await?,
+    );
+    let store = wired.store.clone();
+    if !store.raft().is_initialized().await? {
+        store.shutdown().await?;
+        return Err(
+            "the store is not initialized: this is not a controller that was set up".into(),
+        );
+    }
+    leading(&store).await?;
 
     let platform_key = Arc::new(load_platform_key(&store, &data).await?);
     // Image uploads, until their node has them.
@@ -1079,7 +1121,8 @@ async fn run(
     let uploads = torngat_uploads::Uploads::new(uploads_dir);
     let ctl = torngat_controller::Controller::new(store.clone(), platform_key.clone())
         .with_uploads(uploads.clone())
-        .with_ca(ca.clone());
+        .with_ca(ca.clone())
+        .with_cluster(uid);
     let backups = Arc::new(backup::Backups {
         store: store.clone(),
         platform_key,
@@ -1142,6 +1185,25 @@ async fn run(
         stop,
     ));
     let renewer = tokio::spawn(renewer.run());
+    let (stop_peer, peer_stopped) = tokio::sync::watch::channel(false);
+    let peer = {
+        let (w, own) = (wired.clone(), wired.clone());
+        tokio::spawn(member::listen(
+            move || w.listener(None),
+            move || own.own().map(|m| m.address),
+            peer_stopped,
+        ))
+    };
+    let peer_renewer = tokio::spawn(member::renew(
+        issuer,
+        agent_cfg.key.clone(),
+        peer_cert,
+        peer_until,
+    ));
+    let members = tokio::spawn(torngat_controller::membership::run(
+        store.clone(),
+        Duration::from_secs(1),
+    ));
     let links = ctl.links.clone();
     let scheduler = tokio::spawn(ctl.run_scheduler(Duration::from_millis(500)));
     let agent = tokio::spawn(agent(agent_cfg, runtime, driver));
@@ -1176,6 +1238,8 @@ async fn run(
         r = &mut joiner => Err(format!("join endpoint stopped: {r:?}").into()),
         r = scheduler => Err(format!("scheduler stopped: {r:?}").into()),
         r = renewer => Err(format!("certificate renewal stopped: {r:?}").into()),
+        r = peer_renewer => Err(format!("peer certificate renewal stopped: {r:?}").into()),
+        r = members => Err(format!("membership reconciler stopped: {r:?}").into()),
         r = agent => Err(format!("agent stopped: {r:?}").into()),
         // Raft stopped on this replica by a fault (a storage error, a snapshot it refused): the
         // store answers nothing any more, so the daemon stops as it does for any other component,
@@ -1195,6 +1259,8 @@ async fn run(
     // whose store is stopping. The store last. The agent's task goes on meanwhile, untouched.
     let stopping = async {
         let _ = stop_servers.send(true);
+        let _ = stop_peer.send(true);
+        let _ = peer.await;
         for server in [controller, joiner] {
             // One that ended has been awaited above.
             if !server.is_finished() {
@@ -1204,6 +1270,72 @@ async fn run(
         store.shutdown().await
     };
     let stopped = race_stop(stopping, stop_signal(), STOP_LIMIT).await;
+    exit_now(stop_result(result, stopped))
+}
+
+/// `run` on a node that is not a controller: the agent, and its membership of the store
+/// ([`member::run`]: a non-voting member's store and peer listener, and what the controller tells
+/// it). The agent runs whatever the membership does: a standby that cannot start leaves the node a
+/// plain node that still acts on what it is told. A change of membership restarts `torngatd`.
+async fn run_node(
+    data: PathBuf,
+    cfg: NodeConfig,
+    mut agent_cfg: torngat_agent::AgentConfig,
+    runtime: torngat_agent::qemu::QemuRuntime,
+    driver: torngat_agent::storage::Builtin,
+) -> Res<()> {
+    let member = member::of(&cfg)?.map(|m| m.id);
+    if member.is_none() {
+        // What a membership that ended, or never completed, may have left.
+        member::wipe(&data)?;
+    }
+    let (told, instructions) = tokio::sync::watch::channel(None::<Vec<u8>>);
+    agent_cfg.member = Some(Arc::new(move |json| {
+        told.send_if_modified(|v| {
+            let changed = *v != json;
+            *v = json;
+            changed
+        });
+    }));
+    let ctx = member::Ctx::of_node(&data, &cfg, &agent_cfg)?;
+    tracing::info!(node = %cfg.name, ?member, "torngatd running (agent)");
+    // A task of its own: on a stop signal it is not dropped (which would kill its tools), the
+    // process ends around it (`exit_now`).
+    let agent = tokio::spawn(agent(agent_cfg, runtime, driver));
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let mut membership = tokio::spawn(member::run(ctx, instructions, stopped));
+    let result: Res<()> = tokio::select! {
+        r = agent => Err(format!("agent stopped: {r:?}").into()),
+        r = &mut membership => match r {
+            Ok(Ok(Some(why))) => Err(why.into()),
+            Ok(Ok(None)) => Ok(()),
+            Ok(Err(e)) => Err(e),
+            Err(e) => Err(format!("membership stopped: {e}").into()),
+        },
+        () = stop_signal() => {
+            tracing::info!("shutting down");
+            Ok(())
+        }
+    };
+    if let Err(e) = &result {
+        tracing::error!(error = %e, "torngatd stopping");
+    }
+    // The standby's store, if one runs, stops before the process ends.
+    let _ = stop.send(true);
+    if membership.is_finished() {
+        exit_now(result);
+    }
+    let stopped = race_stop(
+        async {
+            match membership.await {
+                Ok(r) => r.map(|_| ()).map_err(|e| e.to_string()),
+                Err(e) => Err(e.to_string()),
+            }
+        },
+        stop_signal(),
+        STOP_LIMIT,
+    )
+    .await;
     exit_now(stop_result(result, stopped))
 }
 
@@ -1576,28 +1708,28 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let dir = data.path().join("store");
         let k = Key::new("compute", ["a"]).unwrap();
-        let s = open_store(data.path(), Cluster::New).await.unwrap();
+        let s = open_store(data.path(), Cluster::New, 1).await.unwrap();
         s.put(k.clone(), b"1".to_vec(), Precondition::Absent)
             .await
             .unwrap();
         s.shutdown().await.unwrap();
         let uid = ClusterUid::read(&dir).unwrap().unwrap();
 
-        let s = open_store(data.path(), Cluster::Existing).await.unwrap();
+        let s = open_store(data.path(), Cluster::Existing, 1).await.unwrap();
         s.shutdown().await.unwrap();
         assert_eq!(ClusterUid::read(&dir).unwrap(), Some(uid));
 
         // An initialized store without its file is refused, and nothing makes a new one; put the
         // file back and it opens, data intact.
         std::fs::remove_file(dir.join(torngat_store::cluster::FILE)).unwrap();
-        let e = open_store(data.path(), Cluster::Existing)
+        let e = open_store(data.path(), Cluster::Existing, 1)
             .await
             .unwrap_err()
             .to_string();
         assert!(e.contains("initialized but has no cluster uid file"), "{e}");
         assert_eq!(ClusterUid::read(&dir).unwrap(), None);
         uid.create(&dir).unwrap();
-        let s = open_store(data.path(), Cluster::Existing).await.unwrap();
+        let s = open_store(data.path(), Cluster::Existing, 1).await.unwrap();
         assert_eq!(s.get(&k).await.unwrap().unwrap().value, b"1");
         s.shutdown().await.unwrap();
         assert_eq!(ClusterUid::read(&dir).unwrap(), Some(uid));
@@ -1607,7 +1739,7 @@ mod tests {
             "torngat-cluster 1 x\n",
         )
         .unwrap();
-        let e = open_store(data.path(), Cluster::Existing)
+        let e = open_store(data.path(), Cluster::Existing, 1)
             .await
             .unwrap_err()
             .to_string();
@@ -1626,7 +1758,7 @@ mod tests {
         private_dir(&dir).unwrap();
         let uid = ClusterUid::from_bytes([9; 16]);
         uid.create(&dir).unwrap();
-        let s = open_store(data.path(), Cluster::New).await.unwrap();
+        let s = open_store(data.path(), Cluster::New, 1).await.unwrap();
         s.shutdown().await.unwrap();
         assert_eq!(ClusterUid::read(&dir).unwrap(), Some(uid));
     }
@@ -1638,14 +1770,14 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let dir = data.path().join("store");
         let file = dir.join(torngat_store::cluster::FILE);
-        let e = open_store(data.path(), Cluster::Existing)
+        let e = open_store(data.path(), Cluster::Existing, 1)
             .await
             .unwrap_err()
             .to_string();
         assert!(e.contains("not initialized"), "{e}");
         assert!(!file.exists());
         // Nothing was initialized: opening it again as a new cluster works from the start.
-        let s = open_store(data.path(), Cluster::New).await.unwrap();
+        let s = open_store(data.path(), Cluster::New, 1).await.unwrap();
         s.shutdown().await.unwrap();
         assert!(file.exists());
     }
@@ -1660,7 +1792,7 @@ mod tests {
         private_dir(&dir).unwrap();
         let uid = ClusterUid::from_bytes([7; 16]);
         uid.create(&dir).unwrap();
-        let e = open_store(data.path(), Cluster::Existing)
+        let e = open_store(data.path(), Cluster::Existing, 1)
             .await
             .unwrap_err()
             .to_string();
