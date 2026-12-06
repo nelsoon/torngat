@@ -82,7 +82,7 @@ pub struct Changes {
 }
 
 /// The variables whose PCR 7 events are allowed, by GUID and name.
-const ALLOWED_VARIABLES: [(Guid, &str); 9] = [
+pub(crate) const ALLOWED_VARIABLES: [(Guid, &str); 9] = [
     (EFI_GLOBAL_VARIABLE, "SecureBoot"),
     (EFI_GLOBAL_VARIABLE, "PK"),
     (EFI_GLOBAL_VARIABLE, "KEK"),
@@ -366,7 +366,7 @@ fn authority_digest(signature_data: &[u8]) -> [u8; 32] {
     )])
 }
 
-fn check_digest_form(e: &Event, what: &'static str) -> Result<()> {
+pub(crate) fn check_digest_form(e: &Event, what: &'static str) -> Result<()> {
     if sha256(&[&e.data]) == e.sha256 {
         Ok(())
     } else {

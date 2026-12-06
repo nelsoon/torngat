@@ -11,8 +11,8 @@ use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 use torngat_api::Name;
 use torngat_proto::v1::{
-    ConsoleOutputRequest, NodeAnswer, NodeRequest, OpenConsoleRequest, console_refused::Reason,
-    node_answer, node_request,
+    BootQuote, ConsoleOutputRequest, NodeAnswer, NodeRequest, OpenConsoleRequest, ProveBootRequest,
+    console_refused::Reason, node_answer, node_request,
 };
 use uuid::Uuid;
 
@@ -104,6 +104,12 @@ impl Links {
     /// The id of `node`'s open stream, if it has one: a new one for each of its sessions.
     pub fn stream_of(&self, node: &Name) -> Option<u64> {
         self.lock().get(node).map(|l| l.stream)
+    }
+
+    /// Requests waiting for `node`'s answers (for tests).
+    #[cfg(test)]
+    pub(crate) fn pending(&self, node: &Name) -> usize {
+        self.lock().get(node).map_or(0, |l| lock(&l.pending).len())
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<Name, Link>> {
@@ -203,6 +209,22 @@ impl Links {
                 Reason::NoConsole => LinkError::NoConsole,
                 Reason::Unspecified => LinkError::Failed,
             }),
+            _ => Err(LinkError::Failed),
+        }
+    }
+
+    /// Asks `node` for a proof of its boot over `nonce` ([`crate::boot::prove_boot`] checks it).
+    /// `Failed` when the node could not answer or does not know the request (an older release).
+    pub(crate) async fn prove_boot(
+        &self,
+        node: &Name,
+        nonce: &[u8],
+    ) -> Result<BootQuote, LinkError> {
+        let request = node_request::Request::ProveBoot(ProveBootRequest {
+            nonce: nonce.to_vec(),
+        });
+        match self.ask(node, request).await?.answer {
+            Some(node_answer::Answer::BootQuote(q)) => Ok(q),
             _ => Err(LinkError::Failed),
         }
     }

@@ -10,6 +10,8 @@
 //!   policy, then PCR 7 literal and PCRs 12, 13, 15 zero), and which token is for which state.
 //! - [`pe`]: the signer certificate of a PE image's Authenticode signature.
 //! - [`trust`]: whether the firmware's db and dbx admit a signer certificate.
+//! - [`state`]: the Secure Boot state a log's PCR 7 events describe (on or off, PK, KEK, db, and
+//!   the db entries that verified images), for a verifier that judges it.
 //!
 //! # What it does not verify, and what the caller must
 //!
@@ -17,7 +19,9 @@
 //!   Authenticode signature or image hash, not a certificate chain, not the signed PCR policy.
 //!   The firmware checks `.auth` and image signatures, the TPM checks the policy signature, and
 //!   `systemd-cryptenroll` and `cryptsetup` do all sealing. This crate only parses and hashes.
-//! - **The event log is not authenticated.** [`eventlog::Log::replay`] says what the log claims.
+//! - **The event log is not authenticated.** [`eventlog::Log::replay`] says what the log claims;
+//!   [`state::secure_boot_state`] says what its PCR 7 events claim, and is worth something only
+//!   once the caller has compared that replay with a PCR 7 value the TPM vouches for (a quote).
 //! - **Before enrolling a slot for a prediction**, the caller ensures: the log's replay equals the
 //!   TPM's real PCR 7; this boot's root was opened by a TPM slot whose literal PCR 7 equals that
 //!   value (never after a recovery-key unlock, which would approve an unapproved starting state);
@@ -76,6 +80,7 @@ pub mod pe;
 pub mod policy;
 pub mod predict;
 mod read;
+pub mod state;
 pub mod trust;
 
 /// GUIDs, in the usual text form; the firmware stores them little-endian
