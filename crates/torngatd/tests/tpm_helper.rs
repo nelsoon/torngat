@@ -17,6 +17,10 @@ fn the_helper_signs_with_the_node_key() {
     };
     let (key, blob) = TpmKey::create(&tcti).unwrap();
     let public = key.public_marshalled().unwrap();
+    // The attestation key a join makes and keeps, for boot proof.
+    let att = key.attest().unwrap();
+    let (ak_public, ak_blob) = (att.ak_public.clone(), att.ak_blob.clone());
+    drop(att);
     // Not open here while the helper uses the TPM (a TPM without a resource manager).
     drop(key);
 
@@ -44,6 +48,32 @@ fn the_helper_signs_with_the_node_key() {
     );
     drop(tls);
 
+    // Boot proof through the helper: it quotes with the attestation key it was given. The quote
+    // passes the controller's checks of a quote (structure, signature by that key, nonce): it is
+    // refused only at the boot log, which this software TPM has none of.
+    assert!(
+        helper.quote(&[1; 32]).is_err(),
+        "no attestation key given yet"
+    );
+    helper.load_ak(&ak_blob).unwrap();
+    let ak = torngat_attest::wire::EccPublic::parse(&ak_public).unwrap();
+    let quoted = |nonce: &[u8]| {
+        let q = helper.quote(nonce).unwrap();
+        assert_eq!(q.ak_public, ak_public);
+        let ev = torngat_attest::boot::Evidence {
+            quote: &q.quote,
+            signature: &q.signature,
+            pcr7: &q.pcr7,
+            pcr11: &q.pcr11,
+            log: &[],
+        };
+        let policy = torngat_pki::BootPolicy::missing(&torngat_pki::TpmPolicy { required: true });
+        torngat_attest::boot::check(&ak, nonce, &ev, &policy)
+            .unwrap_err()
+            .reason
+    };
+    assert_eq!(quoted(&[2; 32]), torngat_api::node::BootReason::NoLog);
+
     // A helper that dies is started again at the next signature, with the same key.
     let pid = helper.helper_pid().unwrap();
     assert!(
@@ -53,13 +83,29 @@ fn the_helper_signs_with_the_node_key() {
             .unwrap()
             .success()
     );
+    // What the kernel's resource manager does on a node when a process holding the TPM dies: the
+    // software TPM has none, and room for three objects (the node key and the attestation key
+    // stay loaded in the killed helper).
+    // (A killed process's connection is closed at once; it stays a zombie until reaped.)
+    assert_eq!(
+        torngat_agent::tpm::test_util::flush_transient_objects(&tcti).unwrap(),
+        2
+    );
     let again = helper.csr().unwrap();
     assert_eq!(
         torngat_pki::ca::csr_spki_sha256(&again).unwrap(),
         torngat_pki::ca::csr_spki_sha256(&csr).unwrap()
     );
     assert_ne!(helper.helper_pid(), Some(pid));
+    // And with the attestation key.
+    assert_eq!(quoted(&[3; 32]), torngat_api::node::BootReason::NoLog);
+    // Dropping it kills the helper (and waits for it): its objects are flushed as above, so that
+    // the software TPM is left as it was found.
     drop(helper);
+    assert_eq!(
+        torngat_agent::tpm::test_util::flush_transient_objects(&tcti).unwrap(),
+        2
+    );
 
     // A blob it cannot load: refused, and told as such.
     let mut bad = blob.clone();

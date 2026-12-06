@@ -271,6 +271,7 @@ impl Cluster {
             not_after: now + time::Duration::days(365),
             ek_sha256: None,
             renewal_token: None,
+            ak_sha256: None,
         };
         torngat_controller::identity::enroll(leader, &cred.node, &identity)
             .await
@@ -482,6 +483,7 @@ async fn a_learner_is_added_only_for_an_active_node_enrolled_with_its_records_ke
         not_after: at + time::Duration::days(365),
         ek_sha256: None,
         renewal_token: None,
+        ak_sha256: None,
     };
     torngat_controller::identity::enroll(s, &cred.node, &identity("cd".repeat(32)))
         .await

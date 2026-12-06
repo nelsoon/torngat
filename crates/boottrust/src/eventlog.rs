@@ -182,6 +182,39 @@ impl Log {
     }
 }
 
+/// Writes `events` as a crypto-agile log with the SHA-256 bank only (the inverse of [`parse`] for
+/// such a log): for logs built by tests and tools, never read from a machine. Each event's size
+/// must fit the format's 32 bits.
+pub fn encode(events: &[Event]) -> Vec<u8> {
+    let mut spec = SPEC_ID_SIGNATURE.to_vec();
+    // platformClass 0, specVersionMinor 0, specVersionMajor 2, specErrata 0, uintnSize 2.
+    spec.extend_from_slice(&[0, 0, 0, 0, 0, 2, 0, 2]);
+    spec.extend_from_slice(&1u32.to_le_bytes());
+    spec.extend_from_slice(&TPM_ALG_SHA256.to_le_bytes());
+    spec.extend_from_slice(&32u16.to_le_bytes());
+    spec.push(0); // vendorInfoSize
+    let mut out = Vec::new();
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&EV_NO_ACTION.to_le_bytes());
+    out.extend_from_slice(&[0; 20]);
+    out.extend_from_slice(&(spec.len() as u32).to_le_bytes());
+    out.extend_from_slice(&spec);
+    for e in events {
+        out.extend_from_slice(&e.pcr.to_le_bytes());
+        out.extend_from_slice(&e.event_type.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&TPM_ALG_SHA256.to_le_bytes());
+        out.extend_from_slice(&e.sha256);
+        out.extend_from_slice(
+            &u32::try_from(e.data.len())
+                .unwrap_or(u32::MAX)
+                .to_le_bytes(),
+        );
+        out.extend_from_slice(&e.data);
+    }
+    out
+}
+
 fn startup_locality(e: &Event) -> Option<u8> {
     match e.data.as_slice() {
         [sig @ .., locality]
@@ -328,6 +361,31 @@ mod tests {
             parse(&log(&algs, &[])),
             Err(Error::Malformed("event log: Spec ID algorithm count"))
         );
+    }
+
+    #[test]
+    fn an_encoded_log_parses_back_to_its_events() {
+        let events = vec![
+            Event {
+                pcr: 7,
+                event_type: EV_SEPARATOR,
+                sha256: crate::sha256(&[&[0; 4]]),
+                data: vec![0; 4],
+            },
+            Event {
+                pcr: 4,
+                event_type: 1,
+                sha256: [9; 32],
+                data: b"x".to_vec(),
+            },
+        ];
+        let log = parse(&encode(&events)).unwrap();
+        assert_eq!(log.events(), events.as_slice());
+        assert_eq!(
+            log.replay(7),
+            crate::sha256(&[&[0; 32], &crate::sha256(&[&[0; 4]])])
+        );
+        assert!(parse(&encode(&[])).unwrap().events().is_empty());
     }
 
     #[test]

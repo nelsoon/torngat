@@ -349,6 +349,140 @@ pub struct NodeStatus {
     /// Server-set: never taken from the agent nor stored with the node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub member_error: Option<String>,
+    /// The last check of what the node booted, with its TPM as witness: when, its result, why it
+    /// did not pass, and the PCR values the TPM quoted. Server-set: shown from the controller's
+    /// record of the check, never taken from the agent nor stored with the node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot: Option<BootCheck>,
+}
+
+/// The last check of a node's boot (`status.boot`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BootCheck {
+    #[serde(with = "time::serde::rfc3339")]
+    pub time: time::OffsetDateTime,
+    pub result: BootResult,
+    /// Why it did not pass: absent when it passed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<BootReason>,
+    /// PCR 7 and PCR 11 (SHA-256 bank, lowercase hex) as the TPM quoted them: present only when
+    /// the quote's signature and digest vouch for them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pcr7: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pcr11: Option<String>,
+    /// The TPM's reset and restart counts and its clock's `safe` flag, as the quote gave them
+    /// (present with the PCR values). Shown, not judged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock_safe: Option<bool>,
+}
+
+/// The result of a check of a node's boot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BootResult {
+    /// The TPM vouched for a boot with Secure Boot on, through components accepted by this
+    /// platform's signers only.
+    Passed,
+    /// The node answered, and its answer does not prove such a boot.
+    Failed,
+    /// The node cannot answer: it holds its key in a file, it has no attestation key on record
+    /// (joined before boot proof), or it does not know the request (an older release).
+    CannotProve,
+    /// The node did not answer in time, or is not connected.
+    NoAnswer,
+}
+
+/// Why a check of a node's boot did not pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BootReason {
+    /// The quote is not a TPM quote that parses.
+    MalformedQuote,
+    /// The quote is not over exactly PCR 7 and PCR 11 of the SHA-256 bank.
+    PcrSelection,
+    /// The quote comes with another attestation key than the one recorded for the node.
+    AttestationKey,
+    /// The quote's signature does not verify under the node's attestation key.
+    Signature,
+    /// The quote is not over the nonce the controller sent (stale, replayed or another's).
+    Nonce,
+    /// The node sent no boot event log.
+    NoLog,
+    /// The boot event log is larger than accepted.
+    LogTooLarge,
+    /// The boot event log does not parse.
+    MalformedLog,
+    /// The boot event log does not replay to the PCR 7 value the TPM quoted.
+    LogMismatch,
+    /// The PCR values the node stated are not those the TPM quoted.
+    DigestMismatch,
+    /// The log's PCR 7 events are not ones the check knows, or not each logged once.
+    UnsupportedLog,
+    /// Secure Boot was off.
+    SecureBootOff,
+    /// PK holds a certificate this platform does not accept, or an entry that is not one.
+    ForeignPk,
+    /// KEK holds a certificate this platform does not accept, or an entry that is not one.
+    ForeignKek,
+    /// db holds a certificate this platform does not accept, or an entry that is not one.
+    ForeignDb,
+    /// A boot component was accepted by a signer this platform does not accept for boot.
+    ForeignSigner,
+    /// The node holds its key in a file: it has no TPM to vouch for its boot.
+    FileKey,
+    /// No attestation key is recorded for the node (it joined before boot proof).
+    NoAttestationKey,
+    /// The node could not answer, or does not know the request (an older release).
+    NotAnswered,
+    /// The node is not connected to this controller.
+    NotConnected,
+    /// The node did not answer within 10 seconds.
+    TimedOut,
+    /// Too many checks are waiting for an answer: try again.
+    Busy,
+}
+
+impl BootReason {
+    /// The reason in words, for people.
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::MalformedQuote => "the TPM quote does not parse",
+            Self::PcrSelection => "the TPM quote is not over PCR 7 and PCR 11 (SHA-256)",
+            Self::AttestationKey => {
+                "the quote comes with another attestation key than the node's recorded one"
+            }
+            Self::Signature => "the quote's signature does not verify",
+            Self::Nonce => "the quote is not over the nonce the controller sent",
+            Self::NoLog => "the node sent no boot event log",
+            Self::LogTooLarge => "the boot event log is larger than 1 MiB",
+            Self::MalformedLog => "the boot event log does not parse",
+            Self::LogMismatch => "the boot event log does not replay to the quoted PCR 7",
+            Self::DigestMismatch => "the PCR values stated are not those the TPM quoted",
+            Self::UnsupportedLog => {
+                "the boot event log's PCR 7 events are not ones the check knows"
+            }
+            Self::SecureBootOff => "Secure Boot was off",
+            Self::ForeignPk => "PK holds a certificate this platform does not accept",
+            Self::ForeignKek => "KEK holds a certificate this platform does not accept",
+            Self::ForeignDb => "db holds a certificate this platform does not accept",
+            Self::ForeignSigner => {
+                "a boot component was accepted by a signer this platform does not accept"
+            }
+            Self::FileKey => "the node holds its key in a file",
+            Self::NoAttestationKey => {
+                "no attestation key is recorded for the node: join it again with this release"
+            }
+            Self::NotAnswered => "the node could not answer, or runs an older release",
+            Self::NotConnected => "the node is not connected to this controller",
+            Self::TimedOut => "the node did not answer within 10 seconds",
+            Self::Busy => "too many checks are waiting: try again",
+        }
+    }
 }
 
 /// What a node runs, as it reports it. Each part is absent when the node could not read it. Every

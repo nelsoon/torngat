@@ -737,8 +737,8 @@ pub async fn get_node(
 }
 
 /// Shows what the server keeps of a node apart from its record: its certificate, from its
-/// identity (the newest certificate issued to it), and its member record of the store (from
-/// `members`), whatever the stored status says.
+/// identity (the newest certificate issued to it), its member record of the store (from
+/// `members`), and the last check of its boot, whatever the stored status says.
 async fn with_server_status(
     st: &AppState,
     node: &mut Node,
@@ -746,7 +746,20 @@ async fn with_server_status(
 ) -> Result<(), ApiError> {
     (node.status.member, node.status.member_error) =
         crate::members::status(members, &node.metadata.name);
+    node.status.boot = st
+        .store
+        .get(&boot_record_key(&node.metadata.name)?)
+        .await?
+        .and_then(|v| torngat_pki::BootRecord::decode(&v.value).ok())
+        .map(|r| r.check());
     with_certificate(st, node).await
+}
+
+/// The last check of a node's boot (`torngat_pki::BootRecord`). Same layout as the controller's
+/// `keys::boot_record`.
+pub(crate) fn boot_record_key(n: &Name) -> Result<Key, ApiError> {
+    let (keyspace, path) = torngat_pki::boot_record_path(n);
+    store_key(keyspace, &path)
 }
 
 /// Shows the node's certificate from its identity (the newest certificate issued to it): server
@@ -913,6 +926,8 @@ async fn remove_node(
         remove(&st, identity).await?;
         tracing::info!(node = %n, "node identity revoked");
     }
+    // A node that joins again under this name starts without a check of its boot.
+    remove(&st, boot_record_key(&n)?).await?;
     remove(&st, key).await?;
     tracing::info!(node = %n, "node removed");
     Ok(())

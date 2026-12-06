@@ -1,7 +1,7 @@
 //! Storage key layout shared with the API server (must stay identical).
 
 use torngat_api::{Name, Scope};
-use torngat_pki::TPM_POLICY_KEY;
+use torngat_pki::{BOOT_POLICY_KEY, TPM_POLICY_KEY};
 use torngat_store::{Key, KeyError, Prefix};
 use uuid::Uuid;
 
@@ -49,6 +49,17 @@ pub fn join_tokens() -> Result<Prefix, KeyError> {
 /// The cluster's node key policy ([`torngat_pki::TpmPolicy`]).
 pub fn tpm_policy() -> Result<Key, KeyError> {
     Key::new(TPM_POLICY_KEY.0, TPM_POLICY_KEY.1)
+}
+
+/// The cluster's boot policy ([`torngat_pki::BootPolicy`]).
+pub fn boot_policy() -> Result<Key, KeyError> {
+    Key::new(BOOT_POLICY_KEY.0, BOOT_POLICY_KEY.1)
+}
+
+/// The last check of a node's boot ([`torngat_pki::BootRecord`]).
+pub fn boot_record(name: &Name) -> Result<Key, KeyError> {
+    let (keyspace, path) = torngat_pki::boot_record_path(name);
+    Key::new(keyspace, path)
 }
 
 /// The image settings ([`torngat_api::settings::ImageSettings`]).
