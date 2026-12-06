@@ -32,6 +32,15 @@
 //!
 //! What the gate of the peer transport sees changes only through what Raft committed and its
 //! replica applied: the records are written through Raft, and Raft's membership is its own.
+//!
+//! **The records follow the roles** ([`follow_roles`], after the steps of each pass), for what
+//! changes without an update of the node (the API makes the records follow the roles at each
+//! update): a node that holds the role `standby-controller` and whose non-voting records are all
+//! removed (a renewed member: `torngat member renew`) gets a new member, a new id, under the
+//! checks the API applies when the role is given (`torngat_members::admit::admissible`, one
+//! function for both); a non-voting record whose node no longer holds the role, or is being
+//! removed, is marked `removing` (a record made while the role was being taken away). So the role
+//! and the record agree, and taking the role away ends the membership for good.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -113,6 +122,12 @@ pub enum Step {
     /// Take this learner out of Raft's membership (its record is `removing`, or it has no
     /// current record).
     Remove(NodeId),
+    /// A new member was made for a node that holds the role and has no current record
+    /// ([`follow_roles`]): its new id.
+    Made(NodeId),
+    /// The record of a node that no longer holds the role (or is being removed) was marked
+    /// `removing` ([`follow_roles`]).
+    Unwanted(NodeId),
 }
 
 impl Step {
@@ -216,12 +231,18 @@ async fn read<T: serde::de::DeserializeOwned>(
     Ok(v.and_then(|v| serde_json::from_slice(&v.value).ok()))
 }
 
-/// Whether `record`'s node may become a member now: its node record exists and is active, and
-/// its identity holds the key the record holds.
+/// Whether `record`'s node may become a member now: its node record exists, is active and holds
+/// the role `standby-controller`, and its identity holds the key the record holds.
 async fn may_join(store: &Store, record: &Record) -> Result<bool, ReconcileError> {
     let node: Option<torngat_api::node::Node> =
         read(store, &crate::keys::node(&record.node)?).await?;
-    if node.is_none_or(|n| n.status.phase != NodePhase::Active) {
+    if node.is_none_or(|n| {
+        n.status.phase != NodePhase::Active
+            || !n
+                .spec
+                .roles
+                .contains(&torngat_api::node::Role::StandbyController)
+    }) {
         return Ok(false);
     }
     let identity: Option<torngat_pki::NodeIdentity> =
@@ -281,14 +302,156 @@ pub async fn reconcile_once(
             // Not left silent: a member whose node no longer passes the checks waits here.
             tracing::warn!(member = id, state = ?r.state,
                 "a member is not in the store's Raft group, and its node cannot be added back \
-                 (not active, or enrolled with another key): take its role away to remove it");
+                 (not active, enrolled with another key, or without the role): take its role away \
+                 to remove it");
         }
     }
-    let steps = plan(&members, &raft, |id, _| joinable.contains(&id));
+    let mut steps = plan(&members, &raft, |id, _| joinable.contains(&id));
     for step in &steps {
         confirm(store).await?;
         apply(store, *step, membership, now).await?;
     }
+    steps.extend(follow_roles(store, now).await?);
+    Ok(steps)
+}
+
+/// The nodes that hold the role and could not be made a member at the last completed pass, with
+/// why: a refusal is logged when it is not in this set (new, or with another reason), and the set
+/// is replaced at the end of each completed pass by that pass's refusals, as a wait set would be.
+/// So a node refused again after it was made a member, or after a pass in which it was not
+/// refused, is logged again; the set holds no more than the nodes refused now.
+static REFUSED: std::sync::Mutex<BTreeMap<torngat_api::Name, String>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+/// The refusals of `now` (a completed pass) that `before` (the previous pass) did not hold: those
+/// to log.
+fn new_refusals<'a>(
+    before: &BTreeMap<torngat_api::Name, String>,
+    now: &'a BTreeMap<torngat_api::Name, String>,
+) -> Vec<(&'a torngat_api::Name, &'a String)> {
+    now.iter()
+        .filter(|(n, w)| before.get(*n) != Some(*w))
+        .collect()
+}
+
+/// What a node's record makes of its roles here.
+enum Holds {
+    /// It holds the role and is not being removed.
+    Yes(Box<torngat_api::node::Node>),
+    /// It does not hold the role, is being removed, or has no node record (gone).
+    No,
+    /// Its node record does not decode: nothing is decided.
+    Unknown,
+}
+
+async fn holds_role(store: &Store, node: &torngat_api::Name) -> Result<Holds, ReconcileError> {
+    let Some(v) = store.get(&crate::keys::node(node)?).await? else {
+        return Ok(Holds::No);
+    };
+    let Ok(n) = serde_json::from_slice::<torngat_api::node::Node>(&v.value) else {
+        return Ok(Holds::Unknown);
+    };
+    let holds = n
+        .spec
+        .roles
+        .contains(&torngat_api::node::Role::StandbyController)
+        && n.status.phase != NodePhase::Decommissioned;
+    Ok(if holds {
+        Holds::Yes(Box::new(n))
+    } else {
+        Holds::No
+    })
+}
+
+/// Makes the records follow the nodes' roles (see the module's documentation), from the records
+/// as read now: a new member for each node that holds the role, has a non-voting record and none
+/// that is not removed, and passes the checks of the role's grant (its address chosen as at the
+/// grant: `spec.peer_address`, else its control connection's; a refusal logged at warn while it
+/// is new to the previous pass's refusals, [`REFUSED`]); `removing` for each current
+/// non-voting record (`adding`, `learner` or `ready`) whose node no longer holds the role or is
+/// being removed, or whose node record is gone. Nothing while a record cannot be read, and nothing
+/// for a node whose node record does not decode. Each write confirms the leadership first and
+/// keeps the records'
+/// rules (`create` reads one view, `set_state` is a compare-and-swap from the state read).
+pub async fn follow_roles(store: &Store, now: OffsetDateTime) -> Result<Vec<Step>, ReconcileError> {
+    let members = torngat_members::read(store).await?;
+    if members.unreadable().next().is_some() {
+        return Ok(Vec::new());
+    }
+    let mut steps = Vec::new();
+    let mut refused = BTreeMap::new();
+    let nodes: BTreeSet<_> = members
+        .records()
+        .filter(|(_, r)| r.kind == MemberKind::NonVoting)
+        .map(|(_, r)| r.node.clone())
+        .collect();
+    for node in nodes {
+        let current = match members.current(&node) {
+            Ok(c) => c,
+            // Two current records: nothing is decided for that node.
+            Err(_) => continue,
+        };
+        match current {
+            None => {
+                let Holds::Yes(n) = holds_role(store, &node).await? else {
+                    continue;
+                };
+                let new =
+                    match torngat_members::admit::admissible(store, n.as_ref(), &members).await {
+                        Ok(new) if new.kind == MemberKind::NonVoting => new,
+                        Ok(_) => continue,
+                        Err(e) => {
+                            refused.insert(node.clone(), e.to_string());
+                            continue;
+                        }
+                    };
+                confirm(store).await?;
+                match torngat_members::create(store, &new, now).await {
+                    Ok(id) => {
+                        tracing::info!(%node, member = id, "member record made for the role (adding)");
+                        steps.push(Step::Made(id));
+                    }
+                    Err(MemberError::AlreadyMember { .. }) => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            Some((id, _, r))
+                if r.kind == MemberKind::NonVoting
+                    && matches!(
+                        r.state,
+                        MemberState::Adding | MemberState::Learner | MemberState::Ready
+                    ) =>
+            {
+                // A node record that is gone counts as one that does not hold the role: a
+                // record made while its node was being deleted ends.
+                let Holds::No = holds_role(store, &node).await? else {
+                    continue;
+                };
+                confirm(store).await?;
+                match torngat_members::set_state(store, id, &[r.state], MemberState::Removing, now)
+                    .await
+                {
+                    Ok(_) => {
+                        tracing::info!(%node, member = id,
+                            "member record marked removing: its node no longer holds the role");
+                        steps.push(Step::Unwanted(id));
+                    }
+                    Err(MemberError::State { .. } | MemberError::Removed(_)) => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            Some(_) => {}
+        }
+    }
+    let mut last = REFUSED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (node, why) in new_refusals(&last, &refused) {
+        tracing::warn!(%node, error = %why,
+            "a node holds the role standby-controller but cannot become a member now: it will \
+             when it passes the role's checks (or take the role away)");
+    }
+    *last = refused;
     Ok(steps)
 }
 
@@ -315,6 +478,8 @@ pub async fn apply(
         Step::Learner(id) => return set(id, MemberState::Adding, MemberState::Learner).await,
         Step::Ready(id) => return set(id, MemberState::Learner, MemberState::Ready).await,
         Step::Removed(id) => return set(id, MemberState::Removing, MemberState::Removed).await,
+        // Made by `follow_roles`, never planned.
+        Step::Made(_) | Step::Unwanted(_) => return Ok(()),
         Step::Add(id) => {
             // Read again just before the change: a record moved on since the pass read it (its
             // role taken away: `removing`) or a node that no longer passes is not added.

@@ -15,6 +15,7 @@ thiserror.workspace = true
 time.workspace = true
 tracing = "0.1"
 torngat-api = { path = "../../api" }
+torngat-pki = { path = "../pki" }
 torngat-store = { path = "../store" }
 
 [dev-dependencies]

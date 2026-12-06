@@ -171,6 +171,83 @@ async fn shutdown_releases_directory() {
     }
 }
 
+/// The store's directory lock (`torngat_store::lock`) is refused while a store holds the directory
+/// open, and taken before it was ever opened and once it has shut down; while held, the store does
+/// not open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_directory_lock_is_refused_while_the_store_is_open() {
+    let dir = TempDir::new().unwrap();
+    let net = TestNet::default();
+    drop(torngat_store::lock(dir.path()).unwrap());
+    let s = open(&net, dir.path(), 1).await;
+    let e = torngat_store::lock(dir.path()).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::WouldBlock, "{e}");
+    s.shutdown().await.unwrap();
+    net.unregister(1);
+    let held = torngat_store::lock(dir.path()).unwrap();
+    assert!(
+        Store::open(dir.path(), 1, default_config(), net.factory(1))
+            .await
+            .is_err(),
+        "a held directory does not open"
+    );
+    drop(held);
+    let s = open(&net, dir.path(), 1).await;
+    s.shutdown().await.unwrap();
+}
+
+/// The group as the leader sees it: voters, learners, its last log, and each learner's matched
+/// index and time since its last acknowledgement; a replica that does not lead shows no
+/// followers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_group_view_shows_each_member_as_the_leader_sees_it() {
+    let net = TestNet::default();
+    let dirs: Vec<TempDir> = (0..2).map(|_| TempDir::new().unwrap()).collect();
+    let s1 = open(&net, dirs[0].path(), 1).await;
+    let s2 = open(&net, dirs[1].path(), 2).await;
+    s1.initialize(members(&[1])).await.unwrap();
+    wait_leader(&[&s1], None).await;
+    s1.raft()
+        .add_learner(2, Node::default(), true)
+        .await
+        .unwrap();
+    let r = s1
+        .put(key("g"), b"1".to_vec(), Precondition::None)
+        .await
+        .unwrap();
+    s2.raft()
+        .wait(Some(Duration::from_secs(15)))
+        .applied_index_at_least(Some(r), "learner")
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let g = loop {
+        let g = s1.group();
+        if g.followers.get(&2).is_some_and(|(m, _)| *m >= Some(r)) {
+            break g;
+        }
+        assert!(Instant::now() < deadline, "{g:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(g.leader, Some(1));
+    assert_eq!(
+        (g.voters.clone(), g.learners.clone()),
+        ([1].into_iter().collect(), [2].into_iter().collect())
+    );
+    assert!(g.last_log >= r);
+    let (_, contact) = g.followers[&2];
+    assert!(
+        contact.is_some_and(|c| c < Duration::from_secs(10)),
+        "{g:?}"
+    );
+    assert!(!g.followers.contains_key(&1), "not itself");
+    let follower = s2.group();
+    assert_eq!(follower.leader, Some(1));
+    assert!(follower.followers.is_empty());
+    s2.shutdown().await.unwrap();
+    s1.shutdown().await.unwrap();
+}
+
 /// Writes while the store stops (Raft stopped by `shutdown`, the store not released yet) and
 /// after it has shut down answer `Closed` (what callers treat as "try again"), not a Raft error.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

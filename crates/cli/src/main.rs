@@ -82,6 +82,9 @@ enum Command {
     /// Nodes
     #[command(subcommand)]
     Node(NodeCmd),
+    /// Members of the store (controllers and standby controllers)
+    #[command(subcommand)]
+    Member(MemberCmd),
     /// Storage pools
     #[command(subcommand)]
     Pool(PoolCmd),
@@ -113,6 +116,19 @@ enum Command {
         /// File with the JSON body, or - for standard input
         #[arg(long)]
         data: Option<String>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum MemberCmd {
+    /// List the members of the store with their health, as the leader sees it: place in Raft,
+    /// entries behind the leader, time since they last answered
+    List,
+    /// Give a standby controller a fresh copy of the store: its membership ends and it becomes a
+    /// member again under a new number; the node wipes its copy and takes a new one by itself
+    Renew {
+        #[arg(value_parser = parse_name)]
+        node: Name,
     },
 }
 
@@ -1111,6 +1127,33 @@ async fn run(cli: &Cli) -> Result<(), String> {
     let project = cli.project.as_deref();
     match &cli.command {
         Command::Node(NodeCmd::Crud(k)) => crud(c, &NODE, cli, k).await,
+        Command::Member(MemberCmd::List) => {
+            let v = parse(&c.request("GET", "/v1/platform/members", None).await?)?;
+            if cli.output == Some(Format::Json) {
+                print_json(&v);
+                return Ok(());
+            }
+            let items = v["members"].as_array().cloned().unwrap_or_default();
+            print(&output::render(&output::MEMBERS, &items));
+            for note in output::member_notes(&v) {
+                eprintln!("{note}");
+            }
+            Ok(())
+        }
+        Command::Member(MemberCmd::Renew { node }) => {
+            let path = format!("/v1/platform/members/{node}:renew");
+            let body = c.request("POST", &path, None).await?;
+            if cli.output == Some(Format::Json) {
+                answer(&body);
+            } else {
+                print(&format!(
+                    "node {node}: its membership is ending; the controller makes it a new member, \
+                     and the node takes a fresh copy of the store by itself (`torngat member \
+                     list` shows it)\n"
+                ));
+            }
+            Ok(())
+        }
         Command::Node(NodeCmd::RenewalToken {
             name,
             out,
