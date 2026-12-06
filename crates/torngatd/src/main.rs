@@ -8,6 +8,8 @@
 //! - `run`: run whatever this node was set up as (controller node: store, API server, controller,
 //!   join endpoint and agent; other nodes: agent only).
 //! - `restore`: set this machine up from a backup of the controller.
+//! - `member reset`: clear this node's copy of the store (a standby controller), with the daemon
+//!   stopped.
 //! - `new-recovery-code`: make the code that opens later backups.
 //! - `tpm-pin`: print this machine's TPM endorsement key pin, to pre-register it on a join token.
 //!
@@ -45,6 +47,7 @@ mod backup;
 mod certs;
 mod member;
 mod node_key;
+mod reset;
 use node_key::{DEFAULT_TCTI, KeyConfig, TpmMode};
 
 /// Default ports: control (mTLS, agents), join (server-only TLS, enrollment) and the API on the
@@ -187,6 +190,11 @@ enum Cmd {
         #[arg(long, value_parser = torngat_api::node::parse_peer_address)]
         peer_address: Option<SocketAddr>,
     },
+    /// This node's membership of the store (a standby controller).
+    Member {
+        #[command(subcommand)]
+        cmd: MemberCmd,
+    },
     /// Answer instances' DHCP on the datapath's DHCP port (run by the agent, sandboxed).
     DhcpServer {
         /// The tap on the node's bridge.
@@ -258,6 +266,17 @@ enum Cmd {
         /// How long a guest has to shut down.
         #[arg(long, default_value_t = 90)]
         timeout_secs: u64,
+    },
+}
+
+#[derive(Subcommand)]
+enum MemberCmd {
+    /// Clear this node's copy of the store, with torngatd stopped (root only): removes the member
+    /// section of node.json and the store and member directories; nothing else. Refused on a
+    /// controller. After a restore, run it on each standby controller the restore names.
+    Reset {
+        #[arg(long, default_value = "/var/lib/torngat")]
+        data: PathBuf,
     },
 }
 
@@ -374,6 +393,23 @@ fn write_private(path: &Path, data: &[u8]) -> Res<()> {
 
 fn node_name(raw: &str) -> Res<Name> {
     Name::new(raw).map_err(|e| format!("invalid node name {raw:?}: {e}").into())
+}
+
+/// Holds `data`, the node's state directory, for as long as the file returned is open: an
+/// exclusive `flock` on the directory itself, which `run` holds while the daemon runs (released
+/// with the process) and `member reset` takes before it changes anything. Refused while another
+/// process holds it.
+fn hold_state(data: &Path) -> Res<std::fs::File> {
+    let dir = std::fs::File::open(data).map_err(|e| format!("{}: {e}", data.display()))?;
+    match dir.try_lock() {
+        Ok(()) => Ok(dir),
+        Err(std::fs::TryLockError::WouldBlock) => Err(format!(
+            "{}: torngatd is running on this state directory (stop it first)",
+            data.display()
+        )
+        .into()),
+        Err(std::fs::TryLockError::Error(e)) => Err(format!("{}: {e}", data.display()).into()),
+    }
 }
 
 /// Refuses to set up over an existing state directory.
@@ -1067,6 +1103,8 @@ async fn run(
         tracing::error!(error = %e, "cannot remove the ready marker");
     }
     let cfg = node_config(&data)?;
+    // Held until the process ends: `member reset` refuses while it is.
+    let _running = hold_state(&data)?;
     let ident = data.join("identity");
     // Re-assert permissions in case an older version or an operator loosened/tightened them.
     data_root(&data)?;
@@ -1530,6 +1568,9 @@ async fn main_async() -> Res<()> {
             backup::restore(data, backup, tpm_device, peer_address).await
         }
         Cmd::HostImage { cmd } => host_update(cmd).await,
+        Cmd::Member {
+            cmd: MemberCmd::Reset { data },
+        } => reset::run(&data),
         Cmd::DhcpServer { tap, leases } => Ok(torngat_agent::dhcp::serve(&tap, &leases).await?),
         Cmd::MetadataServer { listen, table } => {
             Ok(torngat_agent::metadata::serve(listen, &table).await?)

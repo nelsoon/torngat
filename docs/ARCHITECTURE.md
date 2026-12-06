@@ -177,8 +177,11 @@ of the model from day one.
   writers. `torngatd init` records its node as member 1, a controller voter, at the peer address
   given with `--peer-address` (without one, no other member can be added until it is set, once,
   through the API); `torngatd restore` keeps the backup's records, makes member 1 the restored
-  node, for its new key (at `--peer-address` if given), and marks the old cluster's other members
-  `removing`. A member's address can be corrected while its record is `adding`. An administrator makes
+  node, for its new key (at `--peer-address` if given, also as the node's `spec.peer_address`),
+  and ends each standby of the backup (`removed`), making its node a member again under a new id
+  (`adding`, for the key of its identity in the backup); those nodes clear their old copy
+  (`torngatd member reset`) and join. A member's address can be corrected while its record is
+  `adding`; a correction that reaches the record too late refuses, and undoes, the whole update. An administrator makes
   a node a non-voting member with the role `standby-controller` (`PATCH
   /v1/platform/nodes/{node}`, `crates/apiserver/src/members.rs`): the API makes its record (`adding`,
   a new id, the peer address given or, by default, the address its control connection comes from,
@@ -192,7 +195,9 @@ of the model from day one.
   a non-voting record `adding` whose node is active and enrolled with the record's key is added as a
   learner, then marked `learner`, then `ready` once caught up; a record `removing` is taken out of
   Raft (no answer of the member needed), then marked `removed`. Learners that no current record names
-  are taken out. A node learns of its membership in its `Sync` stream (kind `MEMBER`,
+  are taken out. Administrators see the members with
+  their health as the leader sees it (`GET /v1/platform/members`, `torngat member list`). A node
+  learns of its membership in its `Sync` stream (kind `MEMBER`,
   `torngat_api::node::MemberInstruction`, derived from the records like the node's other objects):
   join, as member `id` of the cluster uid, at its recorded address, with the leader's identity and
   peer address; or leave, once its records are all removed.

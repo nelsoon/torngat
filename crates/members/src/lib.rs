@@ -35,7 +35,8 @@
 //! The roles of a node (`standby-controller`) say what the node should be; the records say what
 //! the store's Raft group is made of. The API makes a record when an administrator gives the role,
 //! and marks it [`MemberState::Removing`] when the role is taken away; Raft's own membership
-//! follows them later (the reconciler), and only the reconciler moves a record on from there.
+//! follows them later (the reconciler), and only the reconciler moves a record on from there
+//! (apart from `torngatd restore`, offline: [`restore_first`]).
 
 #![forbid(unsafe_code)]
 
@@ -384,11 +385,18 @@ impl Members {
         Ok(Some((rev, first)))
     }
 
-    /// The records that are not removed, other than member [`FIRST_ID`]: their id and state.
-    fn others_current(&self) -> Vec<(NodeId, MemberState)> {
+    /// The non-voting records whose node holds the role (`adding`, `learner`, `ready`: not
+    /// removed, not being removed), with their id: the standbys a restore makes again.
+    fn standbys(&self) -> Vec<(NodeId, Record)> {
         self.records()
-            .filter(|(id, r)| *id != FIRST_ID && r.is_current())
-            .map(|(id, r)| (id, r.state))
+            .filter(|(_, r)| {
+                r.kind == MemberKind::NonVoting
+                    && matches!(
+                        r.state,
+                        MemberState::Adding | MemberState::Learner | MemberState::Ready
+                    )
+            })
+            .map(|(id, r)| (id, r.clone()))
             .collect()
     }
 
@@ -547,6 +555,26 @@ pub async fn set_state(
     Err(MemberError::Contended)
 }
 
+/// What [`restore_first`] made of the backup's members.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Restored {
+    /// The address of the restored member 1, if it has one.
+    pub address: Option<SocketAddr>,
+    /// The backup's standbys, in id order: each was ended, and made a member again under a new id
+    /// unless the backup holds no identity for its node.
+    pub standbys: Vec<RestoredStandby>,
+}
+
+/// A standby of the backup, ended by a restore ([`restore_first`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoredStandby {
+    pub node: Name,
+    /// Its id in the backup (its record now `removed`).
+    pub old: NodeId,
+    /// Its new id (a record `adding`), or `None` when the backup holds no identity for its node.
+    pub new: Option<NodeId>,
+}
+
 /// After `torngatd restore` has written a backup's keys into a new store: makes member
 /// [`FIRST_ID`] the restored controller, `node`, with the key the restore enrolled it with
 /// (`spki_sha256`, a new one), so that its member certificates are for that key.
@@ -555,24 +583,29 @@ pub async fn set_state(
 ///   counter and member 1 are made as `init` makes them, at `address` if one is given.
 /// - A backup whose only controller that is not removed is member 1 of `node`, a voter: that
 ///   record gets the new key and a new `since`, by compare-and-swap, and `address` if one is given
-///   (the restored machine's), else it keeps the backup's. Every other record that is not removed
-///   (non-voting members, whatever their state) is marked `removing`, each by compare-and-swap:
-///   the restored cluster has a new cluster uid, and those nodes hold Raft state of the old one.
-///   Removed records and the counter stay as the backup has them: the counter is never lowered, no
-///   id is taken again, no record deleted.
+///   (the restored machine's), else it keeps the backup's. Each non-voting record whose node holds
+///   the role (`adding`, `learner` or `ready`) is ended (`removed`, by compare-and-swap) and its
+///   node made a member again under a new id ([`create`]: state `adding`, the same address and
+///   kind, and the key of the node's identity in the backup, `identities`): the restored cluster
+///   has a new cluster uid and a Raft group of member 1 alone, and those nodes hold Raft state of
+///   the old one, which they clear (`torngatd member reset`) before they join under the new id. A
+///   node with no identity in the backup gets no new record. A record already `removing` is left
+///   as it is (the role was taken away: the reconciler ends it). Removed records stay as the
+///   backup has them; the counter is only raised by `create`: no id is taken again, no record
+///   deleted, at most one record not removed per node (the old one is removed before the new one
+///   is made).
 /// - Anything else (records without a counter, a record that cannot be read, member 1 not a voter
 ///   or of another node, other controllers, two current records of one node) is refused, and
 ///   nothing is written: making the restored controller a new member and the old ones removed
 ///   comes with the restore of several controllers.
-///
-/// The address of the restored member 1, if it has one.
 pub async fn restore_first(
     store: &Store,
     node: &Name,
     spki_sha256: &str,
     address: Option<SocketAddr>,
+    identities: &std::collections::BTreeMap<Name, String>,
     now: OffsetDateTime,
-) -> Result<Option<SocketAddr>, MemberError> {
+) -> Result<Restored, MemberError> {
     let members = read(store).await?;
     let Some((rev, first)) = members.restorable(node)? else {
         let first = NewMember {
@@ -582,7 +615,10 @@ pub async fn restore_first(
             spki_sha256: spki_sha256.into(),
         };
         init_first(store, first, now).await?;
-        return Ok(address);
+        return Ok(Restored {
+            address,
+            standbys: Vec::new(),
+        });
     };
     let record = Record {
         spki_sha256: spki_sha256.into(),
@@ -593,12 +629,31 @@ pub async fn restore_first(
     let key = record_key(FIRST_ID)?;
     let value = encode(&record).map_err(format_error(key.as_str()))?;
     store.put(key, value, Precondition::Revision(rev)).await?;
-    for (id, state) in members.others_current() {
-        if state != MemberState::Removing {
-            set_state(store, id, &[state], MemberState::Removing, now).await?;
-        }
+    let mut standbys = Vec::new();
+    for (id, r) in members.standbys() {
+        set_state(store, id, &[r.state], MemberState::Removed, now).await?;
+        let new = match identities.get(&r.node) {
+            Some(key) => {
+                let again = NewMember {
+                    node: r.node.clone(),
+                    kind: r.kind,
+                    address: r.address,
+                    spki_sha256: key.clone(),
+                };
+                Some(create(store, &again, now).await?)
+            }
+            None => None,
+        };
+        standbys.push(RestoredStandby {
+            node: r.node,
+            old: id,
+            new,
+        });
     }
-    Ok(record.address)
+    Ok(Restored {
+        address: record.address,
+        standbys,
+    })
 }
 
 /// Sets member `id`'s peer address to `address`, by compare-and-swap on the record read: while

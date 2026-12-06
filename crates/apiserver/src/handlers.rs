@@ -626,7 +626,13 @@ pub async fn update_node(
     // The target before and after, when a check let a change of it through; logged once the
     // write has succeeded.
     let changed = std::sync::Mutex::new(None::<(Option<String>, Option<String>)>);
+    // The spec this update replaces, when it writes one: undone if its peer address is refused
+    // after the write (`members::follow_roles`).
+    let before = std::sync::Mutex::new(None::<NodeSpec>);
     let check = async |old: Node, new: NodeSpec| {
+        if let Ok(mut b) = before.lock() {
+            *b = Some(old.spec.clone());
+        }
         if old.status.phase == NodePhase::Decommissioned {
             return Err(ApiError::FailedPrecondition(format!(
                 "node {} is being removed",
@@ -703,7 +709,14 @@ pub async fn update_node(
         tracing::info!(node = %n, old = %text(old), new = %text(new), "host target changed");
     }
     // The member record follows the roles written (and any written since).
-    let members = crate::members::follow_roles(&st, &n).await?;
+    let undo = before
+        .into_inner()
+        .unwrap_or_else(PoisonError::into_inner)
+        .map(|before| crate::members::Undo {
+            before,
+            generation: node.metadata.generation,
+        });
+    let members = crate::members::follow_roles(&st, &n, undo.as_ref()).await?;
     with_server_status(&st, &mut node, &members).await?;
     Ok(Json(node))
 }

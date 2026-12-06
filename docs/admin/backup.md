@@ -73,11 +73,22 @@ The cluster is then as it was at the backup:
 - Settings are those of then, such as whether nodes need a TPM.
 - Memberships of the controllers' store ([Standby controllers](nodes.md#standby-controllers)): the restored
   controller stays member 1, now for its new identity. It keeps the peer address it had, unless you give
-  `torngatd restore --peer-address <ip>[:<port>]` (a machine with another address); restore prints which address it
-  has. A backup made by a version without memberships gets member 1 without a peer address unless you give one; set it
-  once later otherwise. The other memberships of then (standby controllers) are on their way out (`removing`): the
-  restored cluster is a new one, and those nodes hold the old one's state. They keep that copy, and their peer
-  listener, until cleared: see [Standby controllers](nodes.md#when-a-member-was-away). Taken-away memberships stay as
-  they were.
+  `torngatd restore --peer-address <ip>[:<port>]` (a machine with another address), which also becomes the node's own
+  `spec.peer_address`; restore prints which address it has. A backup made by a version without memberships gets member
+  1 without a peer address unless you give one; set it once later otherwise.
+- Standby controllers of then keep their role, and each becomes a member of the restored cluster again, with a new
+  number (its old membership is `removed`): the restored cluster is a new one, and those nodes hold the old one's copy
+  of the store, which they keep, refusing what the restored cluster tells them, until it is cleared. Restore prints
+  their names. On each, clear its copy ([Clear a standby's copy](nodes.md#clear-a-standbys-copy)):
+
+  ```sh
+  systemctl stop torngatd
+  torngatd member reset
+  systemctl start torngatd
+  ```
+
+  It then joins the restored cluster and receives a whole new copy. A standby whose node has no identity in the backup
+  gets no new membership (restore says so): take its role away, or join the node again and give the role back.
+  Memberships that were being taken away stay so, and end by themselves.
 - A backup whose memberships are not one controller, member 1, of the controller being restored, a voter, is refused
   before anything is written (a backup of several controllers: their restore comes in a later version).

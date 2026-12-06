@@ -673,7 +673,7 @@ pub(crate) async fn run(
 /// the member certificates.
 pub(crate) async fn leave(standby: Option<Standby>, data: &Path) -> Res<()> {
     leave_running(standby).await?;
-    wipe(data)
+    wipe(data).map(drop)
 }
 
 /// Stops `standby`, if it runs.
@@ -684,17 +684,27 @@ async fn leave_running(standby: Option<Standby>) -> Res<()> {
     }
 }
 
+/// The directories of this node's membership: its store and its member certificates.
+pub(crate) fn member_dirs(data: &Path) -> [PathBuf; 2] {
+    [store_dir(data), data.join(MEMBER_DIR)]
+}
+
 /// Removes this node's store and member certificates (its membership is gone, or was never
-/// complete). Its section must be gone from `node.json` first, and its store stopped.
-pub(crate) fn wipe(data: &Path) -> Res<()> {
-    for dir in [store_dir(data), data.join(MEMBER_DIR)] {
+/// complete). Its section must be gone from `node.json` first, and its store stopped. The
+/// directories it removed.
+pub(crate) fn wipe(data: &Path) -> Res<Vec<PathBuf>> {
+    let mut removed = Vec::new();
+    for dir in member_dirs(data) {
         match std::fs::remove_dir_all(&dir) {
-            Ok(()) => tracing::warn!(dir = %dir.display(), "removed (no longer a member)"),
+            Ok(()) => {
+                tracing::warn!(dir = %dir.display(), "removed (no longer a member)");
+                removed.extend([dir]);
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(format!("{}: {e}", dir.display()).into()),
         }
     }
-    Ok(())
+    Ok(removed)
 }
 
 /// What an instruction changed.
@@ -772,7 +782,7 @@ fn end(ctx: &Ctx) -> Res<Outcome> {
 /// Makes this node member `i.id`: its peer certificate, an empty store directory with the cluster
 /// uid, then its section (written last: what is left of a crash before it is wiped at the next
 /// start).
-async fn join(ctx: &Ctx, i: &MemberInstruction) -> Res<()> {
+pub(crate) async fn join(ctx: &Ctx, i: &MemberInstruction) -> Res<()> {
     let data = &ctx.data;
     let uid = parse_uid(&i.cluster_uid).ok_or("an instruction without a cluster uid")?;
     // Whatever an earlier membership left.
@@ -1209,6 +1219,46 @@ mod tests {
         assert_eq!(act(&c, &json).await.unwrap(), Outcome::Stay);
         let m = crate::node_config(d).unwrap().member.unwrap();
         assert_eq!((m.address, m.bootstrap), (Some(at(2)), None));
+    }
+
+    /// A standby back after its peer certificate expired does not present it: the one kept on
+    /// disk is used only while it is valid, otherwise a new one is asked of the controller (here
+    /// unreachable: the start fails and is tried again, as `run` does).
+    #[tokio::test]
+    async fn an_expired_peer_certificate_is_not_kept() {
+        let data = tempfile::tempdir().unwrap();
+        let d = data.path();
+        let ca = Ca::generate().unwrap();
+        let key = torngat_pki::ca::node_key().unwrap();
+        let key = torngat_agent::NodeKey::File(key.serialize_pem().into_bytes());
+        let agent = torngat_agent::AgentConfig {
+            controller_url: "https://127.0.0.1:1".into(),
+            controller_name: torngat_pki::CONTROLLER_NAME.into(),
+            ca_pem: ca.cert_pem().as_bytes().to_vec(),
+            cert_pem: Vec::new(),
+            key: key.clone(),
+            cert_path: None,
+            reconnect: torngat_agent::backoff::Policy::AGENT,
+            member: None,
+        };
+        let issuer = Issuer::Controller(Box::new(agent), d.to_path_buf(), 2);
+        let s2 = Name::new("s2").unwrap();
+        let kept = |at: OffsetDateTime| {
+            let issued = ca.sign_peer(&s2, &key.spki().unwrap(), at).unwrap();
+            crate::private_dir(&d.join(MEMBER_DIR)).unwrap();
+            crate::replace_private(&d.join(MEMBER_DIR).join(PEER_FILE), issued.chain_pem.as_bytes())
+                .unwrap();
+        };
+        let now = OffsetDateTime::now_utc();
+        kept(now);
+        let (_, until) = peer_cert(&issuer, &key).await.unwrap();
+        assert!(until > now, "a valid one is kept");
+        kept(now - time::Duration::days(31));
+        assert!(issuer.kept().is_none());
+        assert!(
+            peer_cert(&issuer, &key).await.is_err(),
+            "an expired one is not used: a new one is asked for"
+        );
     }
 
     /// The bootstrap leader is removed from the section once, and only from the membership it

@@ -193,31 +193,9 @@ pub async fn restore(
     let identity = set_up_controller(&data, &ca, &b.name, &key_cfg, &roots)?;
 
     let store = open_store(&data, Cluster::New, torngat_members::FIRST_ID).await?;
-    let filled = async {
-        let me = keys::node_identity(&b.name)?;
-        for (k, v) in b.store {
-            if restored(&k, &me)? {
-                store.put(k, v, Precondition::Absent).await?;
-            }
-        }
-        // A new history: nodes take this store's revisions, which are lower than theirs.
-        torngat_controller::sync_history::replace_history(&store).await?;
-        // This machine's own key replaces the old controller's.
-        torngat_controller::identity::enroll(&store, &b.name, &identity).await?;
-        // Its membership of the store: member 1, now for that key.
-        let address = torngat_members::restore_first(
-            &store,
-            &b.name,
-            &identity.spki_sha256,
-            peer_address,
-            time::OffsetDateTime::now_utc(),
-        )
-        .await?;
-        Res::Ok(address)
-    }
-    .await;
+    let filled = fill(&store, b.store, &b.name, &identity, peer_address).await;
     store.shutdown().await?;
-    let address = filled?;
+    let torngat_members::Restored { address, standbys } = filled?;
 
     let cfg = NodeConfig {
         role: Role::Controller,
@@ -247,6 +225,111 @@ pub async fn restore(
         ),
     }
     println!("The other nodes connect again if this machine has the old controller's address.");
+    print_standbys(&standbys);
+    Ok(())
+}
+
+/// Says which standby controllers of the backup need `torngatd member reset`.
+fn print_standbys(standbys: &[torngat_members::RestoredStandby]) {
+    let again: Vec<_> = standbys
+        .iter()
+        .filter_map(|s| s.new.map(|new| (s, new)))
+        .collect();
+    if !again.is_empty() {
+        println!(
+            "Standby controllers of the backup, each made a member of the restored cluster again \
+             under a new id. On each, stop torngatd, run `torngatd member reset`, then start it:"
+        );
+        for (s, new) in again {
+            println!("    {} (member {}, now member {new})", s.node, s.old);
+        }
+    }
+    for s in standbys.iter().filter(|s| s.new.is_none()) {
+        println!(
+            "Standby controller {} (member {}) was ended: the backup has no identity for that \
+             node. Its role stays: take it away, or join the node again, then give it back. On \
+             that node, run `torngatd member reset` with torngatd stopped.",
+            s.node, s.old
+        );
+    }
+}
+
+/// Writes a backup's keys (`rows`) into the restored store and makes this machine its controller,
+/// `name`, enrolled with `identity`: a new history, this machine's identity in place of the old
+/// controller's, member 1 for its new key at `peer_address` if given (also as its node's
+/// `spec.peer_address`), and the backup's standbys made members again under new ids, for the key
+/// of their node's identity in the backup.
+pub(crate) async fn fill(
+    store: &Store,
+    rows: Vec<(Key, Vec<u8>)>,
+    name: &Name,
+    identity: &torngat_pki::NodeIdentity,
+    peer_address: Option<std::net::SocketAddr>,
+) -> Res<torngat_members::Restored> {
+    let me = keys::node_identity(name)?;
+    let identities = identity_keys(&rows)?;
+    for (k, v) in rows {
+        if restored(&k, &me)? {
+            store.put(k, v, Precondition::Absent).await?;
+        }
+    }
+    // A new history: nodes take this store's revisions, which are lower than theirs.
+    torngat_controller::sync_history::replace_history(store).await?;
+    // This machine's own key replaces the old controller's.
+    torngat_controller::identity::enroll(store, name, identity).await?;
+    // Its membership of the store: member 1, now for that key.
+    let members = torngat_members::restore_first(
+        store,
+        name,
+        &identity.spki_sha256,
+        peer_address,
+        &identities,
+        OffsetDateTime::now_utc(),
+    )
+    .await?;
+    if let Some(a) = peer_address {
+        set_peer_address(store, name, a).await?;
+    }
+    Ok(members)
+}
+
+/// The key of each node's identity in a backup's `rows` (`spki_sha256`, by node name). An
+/// identity that does not decode is left out: its node is treated as one without an identity.
+fn identity_keys(rows: &[(Key, Vec<u8>)]) -> Res<std::collections::BTreeMap<Name, String>> {
+    let prefix = keys::node_identities()?;
+    let mut found = std::collections::BTreeMap::new();
+    for (k, v) in rows.iter().filter(|(k, _)| k.has_prefix(&prefix)) {
+        let node = k.as_str().rsplit('/').next().map(Name::new);
+        let identity = serde_json::from_slice::<torngat_pki::NodeIdentity>(v);
+        if let (Some(Ok(node)), Ok(i)) = (node, identity) {
+            found.insert(node, i.spki_sha256);
+        }
+    }
+    Ok(found)
+}
+
+/// Sets `node`'s `spec.peer_address` to `address` (its member record's, given with `restore
+/// --peer-address`), by compare-and-swap, so that its settings and its record agree. A store
+/// without that node's record is left as it is.
+async fn set_peer_address(store: &Store, node: &Name, address: std::net::SocketAddr) -> Res<()> {
+    let key = keys::node(node)?;
+    let Some(v) = store.get(&key).await? else {
+        return Ok(());
+    };
+    let mut n: torngat_api::node::Node = serde_json::from_slice(&v.value)?;
+    if n.spec.peer_address == Some(address) {
+        return Ok(());
+    }
+    n.spec.peer_address = Some(address);
+    n.metadata.generation += 1;
+    n.metadata.update_time = Some(OffsetDateTime::now_utc());
+    store
+        .put(
+            key,
+            serde_json::to_vec(&n)?,
+            Precondition::Revision(v.revision),
+        )
+        .await?;
     Ok(())
 }
 

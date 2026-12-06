@@ -2935,3 +2935,84 @@ async fn a_member_s_address_is_corrected_only_while_adding() {
     assert_eq!(s, StatusCode::OK, "{v}");
     e.store.shutdown().await.unwrap();
 }
+
+/// The member list is the administrator's only: without the token, with another token, or with a
+/// bearer value of another kind (a join token's form), it is refused and shows nothing. For the
+/// administrator: each record that is not removed, with its place in Raft as this controller (the
+/// leader) sees it; a member not in Raft yet has no lag; a removed record is not listed; a record
+/// that cannot be read is named.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_member_list_is_for_administrators_and_shows_raft_as_the_leader_sees_it() {
+    use torngat_api::node::MemberState;
+    let e = env().await;
+    // The test store's own Raft id is 1: member 1 is this controller.
+    first_member(&e.store).await;
+    let standby = |n: &str| torngat_members::NewMember {
+        node: torngat_api::Name::new(n).unwrap(),
+        kind: torngat_api::node::MemberKind::NonVoting,
+        address: Some("192.0.2.7:7445".parse().unwrap()),
+        spki_sha256: "cd".repeat(32),
+    };
+    let now = time::OffsetDateTime::now_utc();
+    let s2 = torngat_members::create(&e.store, &standby("n2"), now)
+        .await
+        .unwrap();
+    let s3 = torngat_members::create(&e.store, &standby("n3"), now)
+        .await
+        .unwrap();
+    for (from, to) in [
+        (MemberState::Adding, MemberState::Removing),
+        (MemberState::Removing, MemberState::Removed),
+    ] {
+        torngat_members::set_state(&e.store, s3, &[from], to, now)
+            .await
+            .unwrap();
+    }
+    const MEMBERS: &str = "/v1/platform/members";
+    let (s, v) = call(&e.app, "GET", MEMBERS, None, false).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "{v}");
+    assert!(v.get("members").is_none(), "{v}");
+    for bearer in [
+        "Bearer wrong-token-wrong-token-wrong-token",
+        "Bearer torngat1.abcdefgh.0123456789abcdef0123456789abcdef",
+    ] {
+        let req = Request::builder()
+            .uri(MEMBERS)
+            .header("authorization", bearer)
+            .body(Body::empty())
+            .unwrap();
+        let resp = e.app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        assert!(!String::from_utf8_lossy(&body).contains("192.0.2.7"));
+    }
+    let (s, v) = call(&e.app, "GET", MEMBERS, None, true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["leader"], 1, "{v}");
+    assert!(v.get("raft_note").is_none() && v.get("unreadable").is_none(), "{v}");
+    let m = v["members"].as_array().unwrap();
+    assert_eq!(m.len(), 2, "the removed record is not listed: {v}");
+    assert_eq!(
+        (&m[0]["id"], &m[0]["node"], &m[0]["raft_role"], &m[0]["behind"]),
+        (&json!(1), &json!("c0"), &json!("leader"), &json!(0))
+    );
+    assert_eq!(
+        (&m[1]["id"], &m[1]["state"], &m[1]["raft_role"]),
+        (&json!(s2), &json!("adding"), &json!("not_in_raft"))
+    );
+    assert_eq!(m[1]["address"], "192.0.2.7:7445");
+    assert!(m[1].get("behind").is_none() && m[1].get("last_contact_ms").is_none());
+    // A record this version cannot read: named, not hidden.
+    e.store
+        .put(
+            torngat_members::record_key(9).unwrap(),
+            b"{}".to_vec(),
+            torngat_store::Precondition::Absent,
+        )
+        .await
+        .unwrap();
+    let (s, v) = call(&e.app, "GET", MEMBERS, None, true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["unreadable"], json!([9]));
+    e.store.shutdown().await.unwrap();
+}

@@ -330,3 +330,61 @@ fn backup_and_restore() {
     );
     ok(torngatd(&args, &d, &format!("{second}\nyes\n")));
 }
+
+/// `restore --peer-address` writes the restored node's own `spec.peer_address` with its member
+/// record's: settings and record agree, so a later change of that node (its roles, with the spec
+/// read back as it is) is taken, not refused for an address it did not mean to change.
+#[test]
+fn a_restore_at_another_address_sets_the_node_s_own_peer_address() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a");
+    let init = [
+        "init",
+        "--name",
+        "n1",
+        "--tpm",
+        "optional",
+        "--tpm-device",
+        "none",
+        "--allow-unsealed-root",
+    ];
+    let first = code(&ok(torngatd(&init, &a, "")));
+    // The node's settings with `edit` applied to its spec, sent back with its etag.
+    let set = |r: &Running, edit: &dyn Fn(&mut serde_json::Value)| {
+        let mut n: serde_json::Value = serde_json::from_str(&r.get("/v1/platform/nodes/n1")).unwrap();
+        let mut spec = n["spec"].take();
+        edit(&mut spec);
+        let body = serde_json::json!({"etag": n["metadata"]["etag"], "spec": spec});
+        r.send(&r.token, "PATCH", "/v1/platform/nodes/n1", &body.to_string())
+    };
+    let r = run(&a);
+    r.wait_node();
+    // Member 1's address, set once through the API: its node's settings hold it too.
+    let (status, b) = set(&r, &|s| s["peer_address"] = json("192.0.2.10:7445"));
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&b));
+    let file = dir.path().join("backup");
+    std::fs::write(&file, r.backup()).unwrap();
+    drop(r);
+
+    let b = dir.path().join("b");
+    let args = [
+        "restore",
+        "--backup",
+        file.to_str().unwrap(),
+        "--tpm-device",
+        "none",
+        "--allow-unsealed-root",
+        "--peer-address",
+        "192.0.2.20",
+    ];
+    ok(torngatd(&args, &b, &format!("{first}\nyes\n")));
+    let r = run(&b);
+    let n: serde_json::Value = serde_json::from_str(&r.get("/v1/platform/nodes/n1")).unwrap();
+    assert_eq!(n["spec"]["peer_address"], "192.0.2.20:7445", "{n}");
+    assert_eq!(n["status"]["member"]["address"], "192.0.2.20:7445", "{n}");
+    // A change of its roles, the rest of its settings sent back as read: taken.
+    let (status, b) = set(&r, &|s| {
+        s["roles"] = json(["controller", "compute", "storage"]);
+    });
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&b));
+}

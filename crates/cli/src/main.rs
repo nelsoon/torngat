@@ -82,6 +82,9 @@ enum Command {
     /// Nodes
     #[command(subcommand)]
     Node(NodeCmd),
+    /// Members of the store (controllers and standby controllers)
+    #[command(subcommand)]
+    Member(MemberCmd),
     /// Storage pools
     #[command(subcommand)]
     Pool(PoolCmd),
@@ -110,6 +113,13 @@ enum Command {
         #[arg(long)]
         data: Option<String>,
     },
+}
+
+#[derive(Subcommand, Debug)]
+enum MemberCmd {
+    /// List the members of the store with their health, as the leader sees it: place in Raft,
+    /// entries behind the leader, time since they last answered
+    List,
 }
 
 #[derive(Args, Debug)]
@@ -984,6 +994,19 @@ async fn run(cli: &Cli) -> Result<(), String> {
     let project = cli.project.as_deref();
     match &cli.command {
         Command::Node(NodeCmd::Crud(k)) => crud(c, &NODE, cli, k).await,
+        Command::Member(MemberCmd::List) => {
+            let v = parse(&c.request("GET", "/v1/platform/members", None).await?)?;
+            if cli.output == Some(Format::Json) {
+                print_json(&v);
+                return Ok(());
+            }
+            let items = v["members"].as_array().cloned().unwrap_or_default();
+            print(&output::render(&output::MEMBERS, &items));
+            for note in output::member_notes(&v) {
+                eprintln!("{note}");
+            }
+            Ok(())
+        }
         Command::Node(NodeCmd::RenewalToken {
             name,
             out,

@@ -90,6 +90,22 @@ renew` on that node, see [A node whose certificate has expired](nodes.md#a-node-
 writes the token to `--out`, a file it makes with mode 0600 (it refuses one that exists), and never prints it. It is
 refused for the controller's own node, whose certificate `torngatd run` renews when it starts.
 
+## Members of the store
+
+```sh
+torngat member list
+torngat member list -o json
+```
+
+`member list` shows every member of the controllers' store that is not removed: its number, node, kind, state and
+peer address, and, from the controller that leads the store, its place there (`RAFT`), how many changes it is behind
+(`BEHIND`) and when it last answered (`LAST CONTACT`). On a controller that does not lead, those three columns are
+empty and the command says why. Member certificates' expiry is not shown. See
+[See the members](nodes.md#see-the-members).
+
+On a standby controller itself, with `torngatd` stopped, `torngatd member reset` clears its copy of the store (see
+[Clear a standby's copy](nodes.md#clear-a-standbys-copy)).
+
 ## Storage
 
 ```sh

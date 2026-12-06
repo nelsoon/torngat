@@ -19,7 +19,8 @@ use std::net::SocketAddr;
 use time::OffsetDateTime;
 use torngat_api::Name;
 use torngat_api::node::{
-    MemberKind, MemberState, MemberStatus, Node, NodePhase, NodeSpec, PEER_PORT, Role,
+    MemberHealth, MemberKind, MemberList, MemberState, MemberStatus, Node, NodePhase, NodeSpec,
+    PEER_PORT, RaftRole, Role,
 };
 use torngat_members::{MemberError, Members, NewMember};
 use torngat_pki::{KeyStorage, NodeIdentity};
@@ -64,6 +65,78 @@ pub(crate) fn status(members: &Members, node: &Name) -> (Option<MemberStatus>, O
     match members.current(node) {
         Ok(found) => (found.map(|(id, _, r)| r.status(id)), None),
         Err(e) => (None, Some(e.to_string())),
+    }
+}
+
+/// `GET /v1/platform/members` (operator API, behind the administrator's token like every route):
+/// each member record that is not removed, with its place in Raft's membership, how far it is
+/// behind the leader and when it last answered, from this controller's Raft metrics when it is
+/// the leader. Elsewhere the Raft fields are left out, and `raft_note` says why. Member
+/// certificates' expiry is not recorded by the controller, so it is not shown.
+pub(crate) async fn list(
+    axum::extract::State(st): axum::extract::State<AppState>,
+) -> Result<axum::Json<MemberList>, ApiError> {
+    let members = read(&st).await?;
+    Ok(axum::Json(health(&members, &st.store.group(), st.store.id())))
+}
+
+/// The member list of [`list`], from `members` and what replica `me`'s Raft says (`group`).
+fn health(
+    members: &Members,
+    group: &torngat_store::GroupView,
+    me: torngat_store::NodeId,
+) -> MemberList {
+    let leads = group.leader == Some(me);
+    let raft_note = (!leads).then(|| {
+        let leader = group
+            .leader
+            .map_or_else(|| "none known".to_owned(), |l| format!("member {l}"));
+        format!(
+            "this controller is not the leader ({leader}): only the leader knows each member's \
+             place in Raft and how far behind it is"
+        )
+    });
+    let list = members
+        .records()
+        .filter(|(_, r)| r.is_current())
+        .map(|(id, r)| {
+            let mut m = MemberHealth {
+                id,
+                node: r.node.clone(),
+                kind: r.kind,
+                state: r.state,
+                address: r.address,
+                since: r.since,
+                raft_role: None,
+                behind: None,
+                last_contact_ms: None,
+            };
+            if leads {
+                m.raft_role = Some(if id == me {
+                    RaftRole::Leader
+                } else if group.voters.contains(&id) {
+                    RaftRole::Voter
+                } else if group.learners.contains(&id) {
+                    RaftRole::Learner
+                } else {
+                    RaftRole::NotInRaft
+                });
+                if id == me {
+                    m.behind = Some(0);
+                } else if let Some((matched, contact)) = group.followers.get(&id) {
+                    m.behind = Some(group.last_log.saturating_sub(matched.unwrap_or(0)));
+                    m.last_contact_ms =
+                        contact.map(|c| u64::try_from(c.as_millis()).unwrap_or(u64::MAX));
+                }
+            }
+            m
+        })
+        .collect();
+    MemberList {
+        members: list,
+        leader: group.leader,
+        raft_note,
+        unreadable: members.unreadable().collect(),
     }
 }
 
@@ -215,15 +288,23 @@ async fn joins(st: &AppState, node: &Node, members: &Members) -> Result<NewMembe
     })
 }
 
-/// Writes `node` (read at `rev`) with `address` as its `spec.peer_address`, by compare-and-swap:
-/// `false` if it changed since it was read.
-async fn spec_address(
+/// What an update of a node wrote, so that it can be undone ([`follow_roles`]): the spec it
+/// replaced, and the generation it wrote.
+#[derive(Debug, Clone)]
+pub(crate) struct Undo {
+    pub before: NodeSpec,
+    pub generation: u64,
+}
+
+/// Writes `node` (read at `rev`) with `spec`, by compare-and-swap: `false` if it changed since it
+/// was read.
+async fn write_spec(
     st: &AppState,
     mut node: Node,
     rev: u64,
-    address: Option<std::net::SocketAddr>,
+    spec: NodeSpec,
 ) -> Result<bool, ApiError> {
-    node.spec.peer_address = address;
+    node.spec = spec;
     node.metadata.generation += 1;
     node.metadata.update_time = Some(OffsetDateTime::now_utc());
     node.metadata.etag = None;
@@ -249,7 +330,16 @@ async fn spec_address(
 /// removed (a record made while a removal of the node ran its checks). Reads again after each
 /// change, so that an update that changed the roles in between is followed too. The records as
 /// last read, once they agree with the roles.
-pub(crate) async fn follow_roles(st: &AppState, node: &Name) -> Result<Members, ApiError> {
+///
+/// A peer address that the record no longer takes (it left `adding` after the update's check)
+/// refuses the update that wrote it: `undo` (that update's write) is undone, the node's spec put
+/// back as it was before it, if nothing changed the spec since (its generation is the one written);
+/// otherwise only its address is set back to the record's.
+pub(crate) async fn follow_roles(
+    st: &AppState,
+    node: &Name,
+    undo: Option<&Undo>,
+) -> Result<Members, ApiError> {
     for _ in 0..ROUNDS {
         let (n, rev): (Option<Node>, u64) = match st.store.get(&node_key(node)?).await? {
             Some(v) => (Some(serde_json::from_slice(&v.value)?), v.revision),
@@ -284,16 +374,34 @@ pub(crate) async fn follow_roles(st: &AppState, node: &Name) -> Result<Members, 
             && let Some(a) = n.spec.peer_address
             && r.address != Some(a)
         {
-            if !spec_address(st, n.clone(), rev, r.address).await? {
+            // This update's own write, still as it wrote it: undone whole.
+            let whole = undo.filter(|u| u.generation == n.metadata.generation);
+            let spec = match whole {
+                Some(u) => u.before.clone(),
+                None => NodeSpec {
+                    peer_address: r.address,
+                    ..n.spec.clone()
+                },
+            };
+            if !write_spec(st, n.clone(), rev, spec).await? {
                 continue;
             }
             let kept = r
                 .address
                 .map_or_else(|| "none".to_owned(), |k| k.to_string());
-            return Err(ApiError::FailedPrecondition(format!(
-                "the peer address {a} was not applied: member {id} is {:?} and keeps {kept}; \
-                 spec.peer_address of node {node} was set back to it",
+            let why = format!(
+                "the peer address {a} was not applied: member {id} is {:?} and keeps {kept}",
                 r.state
+            );
+            if whole.is_some() {
+                tracing::info!(%node, member = id, "node update undone: its peer address was not applied");
+                return Err(ApiError::FailedPrecondition(format!(
+                    "{why}; nothing of this update of node {node} was saved (its spec is as it \
+                     was before): send it again without the address, or with {kept}"
+                )));
+            }
+            return Err(ApiError::FailedPrecondition(format!(
+                "{why}; spec.peer_address of node {node} was set back to it"
             )));
         }
         match (wants, current) {
@@ -408,10 +516,185 @@ mod tests {
             .await
             .unwrap();
         for n in [&gone, &leaving] {
-            let members = follow_roles(&st, n).await.unwrap();
+            let members = follow_roles(&st, n, None).await.unwrap();
             let (_, _, r) = members.current(n).unwrap().unwrap();
             assert_eq!(r.state, MemberState::Removing, "{n}");
         }
+        store.shutdown().await.unwrap();
+    }
+
+    /// The list on the leader: each member's role in Raft, its lag behind the leader's last log
+    /// and the time since it last answered. On another controller: no Raft field, and a note
+    /// naming the leader.
+    #[test]
+    fn the_member_list_shows_raft_only_as_the_leader_sees_it() {
+        use std::collections::{BTreeMap, BTreeSet};
+        use std::time::Duration;
+        let at = |id: u64, node: &str, kind, state| {
+            let r = torngat_members::Record {
+                node: Name::new(node).unwrap(),
+                kind,
+                state,
+                address: Some("192.0.2.9:7445".parse().unwrap()),
+                spki_sha256: "ab".repeat(32),
+                since: OffsetDateTime::UNIX_EPOCH,
+            };
+            (
+                torngat_members::record_key(id).unwrap(),
+                torngat_store::Versioned {
+                    revision: id,
+                    value: torngat_members::encode(&r).unwrap(),
+                },
+            )
+        };
+        let members = Members::from_rows([
+            at(1, "c1", MemberKind::Controller, MemberState::Voter),
+            at(2, "s2", MemberKind::NonVoting, MemberState::Ready),
+            at(3, "s3", MemberKind::NonVoting, MemberState::Learner),
+            at(4, "s4", MemberKind::NonVoting, MemberState::Removing),
+        ]);
+        let group = torngat_store::GroupView {
+            leader: Some(1),
+            voters: BTreeSet::from([1]),
+            learners: BTreeSet::from([2, 3]),
+            last_log: 100,
+            followers: BTreeMap::from([
+                (2, (Some(98), Some(Duration::from_millis(40)))),
+                (3, (None, None)),
+            ]),
+        };
+        let l = health(&members, &group, 1);
+        let row = |m: &MemberHealth| (m.id, m.raft_role, m.behind, m.last_contact_ms);
+        assert_eq!(
+            l.members.iter().map(row).collect::<Vec<_>>(),
+            vec![
+                (1, Some(RaftRole::Leader), Some(0), None),
+                (2, Some(RaftRole::Learner), Some(2), Some(40)),
+                (3, Some(RaftRole::Learner), Some(100), None),
+                (4, Some(RaftRole::NotInRaft), None, None),
+            ]
+        );
+        assert_eq!((l.leader, l.raft_note), (Some(1), None));
+        // Answered by member 2: no Raft field, and why.
+        let l = health(&members, &group, 2);
+        assert!(
+            l.members
+                .iter()
+                .all(|m| m.raft_role.is_none() && m.behind.is_none() && m.last_contact_ms.is_none())
+        );
+        assert!(l.raft_note.unwrap().contains("not the leader (member 1)"));
+    }
+
+    /// An update that wrote new roles and a peer address, whose record left `adding` between the
+    /// update's check and its write reaching the record: the whole update is refused and undone
+    /// (the node's spec is as it was before, roles included), and the message says so. When the
+    /// node's spec was written again since (another update), only its address is set back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_late_refused_address_undoes_the_whole_update() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = crate::testing::open_store(dir.path()).await;
+        let st = crate::testing::state(&store, dir.path());
+        let now = OffsetDateTime::now_utc();
+        let a: SocketAddr = "192.0.2.5:7445".parse().unwrap();
+        let b: SocketAddr = "192.0.2.6:7445".parse().unwrap();
+        torngat_members::init_first(
+            &store,
+            NewMember {
+                node: Name::new("c0").unwrap(),
+                kind: MemberKind::Controller,
+                address: Some("10.0.0.1:7445".parse().unwrap()),
+                spki_sha256: "00".repeat(32),
+            },
+            now,
+        )
+        .await
+        .unwrap();
+        let n1 = Name::new("n1").unwrap();
+        let key = node_key(&n1).unwrap();
+        let node = serde_json::json!({
+            "metadata": {"name": "n1", "scope": {"kind": "platform"}, "generation": 3},
+            "spec": {"roles": ["standby-controller"], "peer_address": a},
+            "status": {"phase": "active"},
+        });
+        store
+            .put(
+                key.clone(),
+                serde_json::to_vec(&node).unwrap(),
+                torngat_store::Precondition::Absent,
+            )
+            .await
+            .unwrap();
+        let read = async || -> (Node, u64) {
+            let v = store.get(&key).await.unwrap().unwrap();
+            (serde_json::from_slice(&v.value).unwrap(), v.revision)
+        };
+        let (old, _) = read().await;
+        let id = torngat_members::create(
+            &store,
+            &NewMember {
+                node: n1.clone(),
+                kind: MemberKind::NonVoting,
+                address: Some(a),
+                spki_sha256: "cd".repeat(32),
+            },
+            now,
+        )
+        .await
+        .unwrap();
+        // The update's write: `compute` added and address `b` (its check passed while `adding`).
+        let write = async |generation: u64| {
+            let (mut n, rev) = read().await;
+            n.spec.roles.insert(Role::Compute);
+            n.spec.peer_address = Some(b);
+            n.metadata.generation = generation;
+            store
+                .put(
+                    key.clone(),
+                    serde_json::to_vec(&n).unwrap(),
+                    torngat_store::Precondition::Revision(rev),
+                )
+                .await
+                .unwrap();
+        };
+        write(4).await;
+        // The reconciler moves the record on before the update's record step.
+        torngat_members::set_state(&store, id, &[MemberState::Adding], MemberState::Learner, now)
+            .await
+            .unwrap();
+        let record = store
+            .get(&torngat_members::record_key(id).unwrap())
+            .await
+            .unwrap();
+        let undo = Undo {
+            before: old.spec.clone(),
+            generation: 4,
+        };
+        let e = follow_roles(&st, &n1, Some(&undo)).await.unwrap_err();
+        let ApiError::FailedPrecondition(m) = e else {
+            panic!("{e:?}")
+        };
+        assert!(
+            m.contains("192.0.2.6:7445 was not applied") && m.contains("nothing of this update"),
+            "{m}"
+        );
+        let (after, _) = read().await;
+        assert_eq!(after.spec, old.spec, "roles and address as before");
+        assert_eq!(
+            store
+                .get(&torngat_members::record_key(id).unwrap())
+                .await
+                .unwrap(),
+            record
+        );
+
+        // Another update wrote the spec since (generation 6, not the one this update wrote): only
+        // the address is set back, the other update's roles kept.
+        write(6).await;
+        let e = follow_roles(&st, &n1, Some(&undo)).await.unwrap_err();
+        assert!(matches!(&e, ApiError::FailedPrecondition(m) if m.contains("set back")), "{e:?}");
+        let (after, _) = read().await;
+        assert!(after.spec.roles.contains(&Role::Compute));
+        assert_eq!(after.spec.peer_address, Some(a));
         store.shutdown().await.unwrap();
     }
 }
