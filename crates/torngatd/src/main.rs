@@ -1823,9 +1823,6 @@ mod tests {
         assert!(e.contains("127.0.0.1:8080"), "{e}");
     }
 
-    /// `run` refuses a store set up before the admin token's digest and the TPM vendor roots were
-    /// kept there (alpha: no migration), and one that holds them in a form this version does not
-    /// read, with what to do; it takes a store that holds both as `init` writes them.
     /// `new-recovery-code` takes the state directory as `run` and `member reset` do: refused,
     /// before it reads or writes anything, while another process (a running daemon) holds it.
     #[tokio::test]
@@ -1841,6 +1838,9 @@ mod tests {
         drop(running);
     }
 
+    /// `run` refuses a store set up before the admin token's digest and the TPM vendor roots were
+    /// kept there (alpha: no migration), and one that holds them in a form this version does not
+    /// read, with what to do; it takes a store that holds both as `init` writes them.
     #[tokio::test]
     async fn a_store_without_the_stored_settings_is_refused() {
         use torngat_store::Precondition;
