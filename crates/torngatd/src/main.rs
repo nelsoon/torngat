@@ -556,6 +556,15 @@ fn set_up_controller(
     Ok(identity)
 }
 
+/// Makes a new admin token in the file `admin-token` of `data` (0600; `init`, and `restore`, which
+/// replaces the backup's): its digest, for the store.
+fn new_admin_token(data: &Path) -> Res<torngat_apiserver::auth::TokenDigest> {
+    let admin = zeroize::Zeroizing::new(torngat_pki::random_secret()?);
+    let digest = torngat_apiserver::auth::TokenDigest::of(&admin)?;
+    write_private(&data.join("admin-token"), admin.as_bytes())?;
+    Ok(digest)
+}
+
 /// Refuses a store (`what`: this controller's, or a backup's) without the settings that a
 /// controller set up by an earlier version does not have there: the admin token's digest
 /// (`digest`) and the TPM vendor roots (`roots`), each as stored, or in a form this version does
@@ -623,13 +632,11 @@ async fn init(
         );
     }
     torngat_controller::tpm_roots::encode(&roots).map_err(|e| format!("--tpm-ca: {e}"))?;
-    let admin = zeroize::Zeroizing::new(torngat_pki::random_secret()?);
-    let digest = torngat_apiserver::auth::TokenDigest::of(&admin)?;
 
     data_root(&data)?;
     let ca = Ca::generate()?;
     let my_identity = set_up_controller(&data, &ca, &name, &key_cfg)?;
-    write_private(&data.join("admin-token"), admin.as_bytes())?;
+    let digest = new_admin_token(&data)?;
 
     let store = open_store(&data, Cluster::New, torngat_members::FIRST_ID).await?;
     let setup = async {
@@ -1241,8 +1248,8 @@ async fn run(
                 let rt = tokio::runtime::Handle::current();
                 tokio::task::spawn_blocking(move || rt.block_on(backups.make()))
                     .await
-                    .map_err(|e| e.to_string())?
-                    .map_err(|e| e.to_string())
+                    .map_err(|e| torngat_apiserver::ApiError::Internal(e.to_string()))?
+                    .map_err(backup::api_error)
             }
         }),
     };

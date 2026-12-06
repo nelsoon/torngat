@@ -14,14 +14,22 @@ use torngat_store::{Key, Precondition, Store};
 use zeroize::Zeroizing;
 
 use crate::{
-    Cluster, NodeConfig, Res, Role, check_stored_settings, data_root, fresh_controller, node_key,
-    open_store, platform_key_path, private_dir, read_line, set_up_controller, write_private,
+    Cluster, NodeConfig, Res, Role, check_stored_settings, data_root, fresh_controller,
+    new_admin_token, node_key, open_store, platform_key_path, private_dir, read_line,
+    set_up_controller, write_private,
 };
 
-/// A new field needs a default, so that older backups still open.
+/// The version of a backup's contents (inside the sealed envelope, whose own format is
+/// `torngat_keys`'). 0 is a backup made before contents had one.
+const CONTENTS_VERSION: u32 = 1;
+
+/// What a sealed backup holds. A new field needs a default, so that older backups still open.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Contents {
+    /// [`CONTENTS_VERSION`] when made; missing (0) in a backup made before versions.
+    #[serde(default)]
+    version: u32,
     #[serde(with = "time::serde::rfc3339")]
     create_time: OffsetDateTime,
     /// Name of the controller.
@@ -57,6 +65,7 @@ impl Backups {
         let text =
             |p: PathBuf| std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()));
         let contents = Contents {
+            version: CONTENTS_VERSION,
             create_time: OffsetDateTime::now_utc(),
             name: self.name.clone(),
             ca_pem: text(pki.join("ca.pem"))?,
@@ -97,6 +106,16 @@ fn encode(contents: &Contents) -> Res<Zeroizing<Vec<u8>>> {
     Ok(out)
 }
 
+/// What the API answers for a backup that was not made: a store error as the API maps every
+/// other one (`NotLeader` and `Unavailable` are `503`: try again, elsewhere or later), anything
+/// else an internal error.
+pub fn api_error(e: Box<dyn std::error::Error + Send + Sync>) -> torngat_apiserver::ApiError {
+    match e.downcast::<torngat_store::StoreError>() {
+        Ok(e) => torngat_apiserver::ApiError::from(*e),
+        Err(e) => torngat_apiserver::ApiError::Internal(e.to_string()),
+    }
+}
+
 /// Makes a new recovery code, for backups made from now on.
 pub async fn new_code(store: &Store, platform_key: &PlatformKey) -> Res<RecoveryCode> {
     let code = RecoveryCode::generate()?;
@@ -124,8 +143,32 @@ pub fn print_code(code: &RecoveryCode) -> Res<()> {
 /// Opens a backup and shows what it is.
 fn open(file: &Path, code: &RecoveryCode) -> Res<Contents> {
     let sealed = std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?;
-    let plain = code.open(sealed)?;
-    Ok(rmp_serde::from_slice(&plain)?)
+    decode(&code.open(sealed)?)
+}
+
+/// A backup's contents, of [`CONTENTS_VERSION`] only: one made before versions, or by a later
+/// version, is refused with what it is, never read as something else.
+fn decode(plain: &[u8]) -> Res<Contents> {
+    #[derive(Deserialize)]
+    struct Version {
+        #[serde(default)]
+        version: u32,
+    }
+    let v: Version = rmp_serde::from_slice(plain)?;
+    match v.version {
+        CONTENTS_VERSION => Ok(rmp_serde::from_slice(plain)?),
+        0 => Err(
+            "the backup was made by an earlier version, which this one does not restore: \
+                  set the controller up again (torngatd init); see the operator documentation, \
+                  \"Updates and changes\""
+                .into(),
+        ),
+        n => Err(format!(
+            "the backup's contents are of version {n}, made by a later version of torngatd: \
+             restore it with that version"
+        )
+        .into()),
+    }
 }
 
 /// Whether a key of the backup is written to the restored store: not the old controller's
@@ -196,6 +239,9 @@ pub async fn restore(
     platform_key.save(&path)?;
     PlatformKey::sync(&path)?;
     let identity = set_up_controller(&data, &ca, &b.name, &key_cfg)?;
+    // A new admin token, as `init` makes one: the backup's digest is replaced, so the old token
+    // (on the old controller's disk) no longer opens the API.
+    let digest = new_admin_token(&data)?;
 
     let store = open_store(&data, Cluster::New, torngat_members::FIRST_ID).await?;
     let filled = async {
@@ -207,6 +253,13 @@ pub async fn restore(
         }
         // A new history: nodes take this store's revisions, which are lower than theirs.
         torngat_controller::sync_history::replace_history(&store).await?;
+        store
+            .put(
+                torngat_apiserver::auth::admin_token_key()?,
+                digest.encode()?,
+                Precondition::None,
+            )
+            .await?;
         // This machine's own key replaces the old controller's.
         torngat_controller::identity::enroll(&store, &b.name, &identity).await?;
         // Its membership of the store: member 1, now for that key.
@@ -233,9 +286,7 @@ pub async fn restore(
     };
     write_private(&data.join("node.json"), &serde_json::to_vec_pretty(&cfg)?)?;
     println!(
-        "Restored controller {}. Its admin token is the backup's, the one `torngatd init` made: \
-         this machine has no copy of it. For the CLI's default, copy it to {} (mode 0600), or \
-         give it with --token-file.",
+        "Restored controller {}. New admin token: {}",
         b.name,
         data.join("admin-token").display()
     );
@@ -277,13 +328,77 @@ mod tests {
         ] {
             assert_eq!(restored(&key, &me).unwrap(), kept, "{}", key.as_str());
         }
-        // The admin token's digest and the TPM vendor roots are restored with the store.
+        // The TPM vendor roots are restored with the store, and so is the admin token's digest
+        // (which the restore then replaces with a new token's).
         for key in [
             torngat_apiserver::auth::admin_token_key().unwrap(),
             torngat_controller::tpm_roots::key().unwrap(),
         ] {
             assert!(restored(&key, &me).unwrap(), "{}", key.as_str());
         }
+    }
+
+    /// Known answers: only ever added to. A change here is a change of an at-rest format. The
+    /// contents of a backup (inside the sealed envelope) as MessagePack with field names, version
+    /// first; a version this one does not know is refused, a later one too.
+    #[test]
+    fn backup_contents_known_answer() {
+        let text = "87a776657273696f6e01ab6372656174655f74696d65b4313937302d30312d30315430303a3030\
+                    3a30305aa46e616d65a26331a663615f70656da26361a663615f6b6579a36b6579ac706c617466\
+                    6f726d5f6b6579a2706ba573746f72659192aa706c6174666f726d2f619101";
+        let c = Contents {
+            version: CONTENTS_VERSION,
+            create_time: OffsetDateTime::UNIX_EPOCH,
+            name: Name::new("c1").unwrap(),
+            ca_pem: "ca".into(),
+            ca_key: Zeroizing::new("key".into()),
+            platform_key: Zeroizing::new("pk".into()),
+            tpm_roots: Vec::new(),
+            store: vec![(Key::new("platform", ["a"]).unwrap(), vec![1])],
+        };
+        let bytes = encode(&c).unwrap();
+        let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hex, text);
+        let back = decode(&bytes).unwrap();
+        assert_eq!(
+            (back.version, back.name.as_str(), back.store.len()),
+            (1, "c1", 1)
+        );
+        // A later version: refused, whatever else it holds.
+        let mut later = bytes.to_vec();
+        later[9] = 2;
+        let e = decode(&later).err().unwrap().to_string();
+        assert!(e.contains("of version 2, made by a later version"), "{e}");
+    }
+
+    /// A backup is made only by the confirmed leader: a store that refuses the confirmation (a
+    /// leader just deposed, whose reads still succeed) gets no backup, and the API answers `503`
+    /// (try again), not an internal error.
+    #[tokio::test]
+    async fn a_backup_is_made_only_by_the_confirmed_leader() {
+        let data = tempfile::tempdir().unwrap();
+        let store = open_store(data.path(), Cluster::New, 1).await.unwrap();
+        let b = Backups {
+            store: store.clone(),
+            platform_key: Arc::new(PlatformKey::generate().unwrap()),
+            data: data.path().to_path_buf(),
+            name: Name::new("c1").unwrap(),
+        };
+        store.refuse_confirmations(true);
+        let e = api_error(b.make().await.unwrap_err());
+        assert!(
+            matches!(e, torngat_apiserver::ApiError::Unavailable),
+            "{e:?}"
+        );
+        // Confirmed: it reads on (no recovery code here, so no backup).
+        store.refuse_confirmations(false);
+        assert!(b.make().await.unwrap().is_none());
+        let e = api_error("not a store error".into());
+        assert!(
+            matches!(e, torngat_apiserver::ApiError::Internal(_)),
+            "{e:?}"
+        );
+        store.shutdown().await.unwrap();
     }
 
     /// A backup of the previous version (its TPM vendor roots as PEM files beside the store, no
@@ -314,7 +429,15 @@ mod tests {
             store: vec![(node.clone(), b"{}".to_vec())],
         };
         let bytes = rmp_serde::to_vec_named(&old).unwrap();
+        // Refused as a whole for its contents' version (none: before versions)...
+        let e = decode(&bytes).err().unwrap().to_string();
+        assert!(
+            e.starts_with("the backup was made by an earlier version"),
+            "{e}"
+        );
+        // ...and, read field by field, for what its store lacks.
         let b: Contents = rmp_serde::from_slice(&bytes).unwrap();
+        assert_eq!(b.version, 0);
         assert_eq!(b.tpm_roots.len(), 1);
         let find = |b: &Contents, key: Key| {
             b.store
@@ -350,8 +473,9 @@ mod tests {
             torngat_controller::tpm_roots::encode(&[]).unwrap(),
         ));
         b.tpm_roots.clear();
+        b.version = CONTENTS_VERSION;
         check(&b).unwrap();
-        let again: Contents = rmp_serde::from_slice(&encode(&b).unwrap()).unwrap();
+        let again = decode(&encode(&b).unwrap()).unwrap();
         check(&again).unwrap();
         let text = String::from_utf8_lossy(&encode(&b).unwrap()).into_owned();
         assert!(!text.contains("tpm_roots"), "no field for files");

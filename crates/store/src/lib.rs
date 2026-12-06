@@ -172,6 +172,9 @@ pub struct Store {
     /// Reads and writes asked of this store (all its clones), for tests.
     #[cfg(feature = "test-util")]
     ops: Arc<OpCounts>,
+    /// [`Store::refuse_confirmations`]: every [`Store::confirm_leader`] answers `NotLeader`.
+    #[cfg(feature = "test-util")]
+    refuse_confirmations: Arc<AtomicBool>,
 }
 
 /// How many reads and writes a [`Store`] was asked for ([`Store::op_counts`]).
@@ -238,7 +241,17 @@ impl Store {
             write_timeout: WRITE_TIMEOUT,
             #[cfg(feature = "test-util")]
             ops: Arc::default(),
+            #[cfg(feature = "test-util")]
+            refuse_confirmations: Arc::default(),
         })
+    }
+
+    /// Makes [`Store::confirm_leader`] answer `NotLeader` on this store and its clones (or not),
+    /// while its reads and writes still succeed: a leader just deposed, which a read made before
+    /// still served. For the tests of the leadership guard.
+    #[cfg(feature = "test-util")]
+    pub fn refuse_confirmations(&self, refuse: bool) {
+        self.refuse_confirmations.store(refuse, Ordering::SeqCst);
     }
 
     /// This store with other bounds than [`READ_TIMEOUT`] and [`WRITE_TIMEOUT`] (clones made
@@ -654,6 +667,10 @@ impl Store {
     /// the call, so that a watcher draining its queue afterwards holds them all. Within
     /// [`READ_TIMEOUT`]. Reads no key: not counted as a read by [`Store::op_counts`].
     pub async fn confirm_leader(&self) -> Result<(), StoreError> {
+        #[cfg(feature = "test-util")]
+        if self.refuse_confirmations.load(Ordering::SeqCst) {
+            return Err(StoreError::NotLeader { leader: None });
+        }
         let deadline = tokio::time::Instant::now() + self.read_timeout;
         let linearizer = self.leader_linearizer(deadline).await?;
         self.await_ready(linearizer, deadline).await

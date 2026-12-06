@@ -291,7 +291,8 @@ impl AdminToken {
     }
 
     /// Whether `presented` is the token. An error when the digest cannot be read now (the store
-    /// does not answer: `503`), or is missing or unreadable (`500`): never a match.
+    /// does not answer: `503`), or is missing or unreadable (`500`): never a match, and counted
+    /// against the caller's address as a refusal is.
     async fn matches(&self, store: &Store, presented: &str) -> Result<bool, ApiError> {
         let digest = self
             .0
@@ -329,16 +330,9 @@ pub async fn require_admin(
         .map(|(_, t)| t.trim());
     let ok = match presented {
         None => false,
-        Some(t) => match state.token.matches(&state.store, t).await {
-            Ok(ok) => ok,
-            Err(e) => {
-                // Not looked at: no refusal of the caller's.
-                if let (Some(l), Some(r)) = (limited, reserved) {
-                    l.limit.release(r);
-                }
-                return Err(e);
-            }
-        },
+        // A token that cannot be checked now (the store does not answer) keeps its place in the
+        // caller's count, as a refusal does: a store outage gives no free tries.
+        Some(t) => state.token.matches(&state.store, t).await?,
     };
     if !ok {
         // The reservation is kept: it counts the refusal.

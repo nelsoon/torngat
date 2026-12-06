@@ -155,6 +155,29 @@ async fn refused_requests_are_limited_per_address() {
     s.store.shutdown().await.unwrap();
 }
 
+/// While the store cannot answer, a token cannot be checked (`503`), and such a request still
+/// counts against its address as a refusal: an outage gives no free tries, and past the limit the
+/// address gets `429` without the store being asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unchecked_tokens_count_against_the_address_while_the_store_cannot_answer() {
+    let s = server(Listener::Network).await;
+    s.store.shutdown().await.unwrap();
+    for i in 0..MAX_REFUSALS {
+        let bad = format!("wrong-token-{i}-wrong-token-wrong-token");
+        assert_eq!(
+            s.send(&get(&bad)).await.unwrap(),
+            "HTTP/1.1 503 Service Unavailable",
+            "request {i}"
+        );
+    }
+    assert_eq!(
+        s.send(&get("wrong-token-again-wrong-token-wrong"))
+            .await
+            .unwrap(),
+        "HTTP/1.1 429 Too Many Requests"
+    );
+}
+
 /// The loopback listener (TLS too) has no refusal limit: it stays the way in from the controller
 /// itself, and every user of an SSH tunnel arrives there as 127.0.0.1.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

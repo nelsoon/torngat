@@ -28,17 +28,15 @@ node; without them no update can be made.
 
 ## The admin token and the TPM vendor roots are kept in the cluster
 
-The cluster keeps the admin token's digest and the TPM vendor roots (the CA certificates given to `torngatd init
---tpm-ca`) in its own state, so that its backups carry them. The admin token itself is still only in
-`/var/lib/torngat/admin-token` on the machine where `torngatd init` ran.
+The cluster keeps the TPM vendor roots (the CA certificates given to `torngatd init --tpm-ca`) and the admin token's
+digest (what checks the token, not the token) in its own state; backups carry them. The admin token works as before:
+`torngatd init` writes it to `/var/lib/torngat/admin-token`, and `torngatd restore` makes a new one there, after
+which the old token no longer works.
 
 - A controller set up by an earlier version is not run by this one: `torngatd run` stops and says to set the
   controller up again. Set it up again with `torngatd init`, as for any change before the first release.
 - A backup made by an earlier version is not restored: `torngatd restore` refuses it, and says why, before it writes
   anything. Make a new backup once the controller is set up again.
-- A restored controller keeps the backup's admin token: the token that `torngatd init` made keeps working, and the
-  restored machine has no copy of it. Copy yours to `/var/lib/torngat/admin-token` (mode 0600, readable by root
-  only) for the CLI's default, or give it with `--token-file`. Before, a restore made a new token.
 - `/var/lib/torngat/pki/tpm-roots` is no longer written or read.
 
 ## An older platform extension is refused

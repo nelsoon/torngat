@@ -10,7 +10,9 @@ use tokio::sync::Semaphore;
 
 use crate::{ApiError, AppState};
 
-type Made = Result<Option<Vec<u8>>, String>;
+/// A backup, `None` without a recovery code, or why it was not made: a store that cannot answer
+/// now (`NotLeader`, `Unavailable`) is `503`, so the client tries again.
+type Made = Result<Option<Vec<u8>>, ApiError>;
 type Make = dyn Fn() -> Pin<Box<dyn Future<Output = Made> + Send>> + Send + Sync;
 
 /// Makes backups, encrypted for the recovery code; `None` if there is no code.
@@ -53,8 +55,7 @@ pub async fn get_backup(State(st): State<AppState>) -> Result<impl IntoResponse,
         making.await
     })
     .await
-    .map_err(|e| ApiError::Internal(e.to_string()))?
-    .map_err(ApiError::Internal)?;
+    .map_err(|e| ApiError::Internal(e.to_string()))??;
     let backup = made.ok_or_else(|| {
         ApiError::FailedPrecondition(
             "there is no recovery code: run `torngatd new-recovery-code`".into(),

@@ -1693,3 +1693,55 @@ async fn a_cached_value_is_read_again_after_its_age_and_never_kept_on_failure() 
     ));
     assert!(!format!("{cached:?}").contains("two"));
 }
+
+/// While the store does not answer, callers of a cached value do not queue one failing read
+/// after another: those waiting when a read fails get its error, and 50 callers at once end
+/// within about one read's bound, not 50 of them. No older value is served meanwhile; once the
+/// store answers again, the value is read again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn callers_of_a_cached_value_share_a_failed_read() {
+    use std::sync::Arc;
+    use torngat_store::Cached;
+    let net = TestNet::default();
+    let dir = TempDir::new().unwrap();
+    let bound = Duration::from_millis(500);
+    let s = open(&net, dir.path(), 1).await.with_timeouts(bound, bound);
+    s.initialize(members(&[1])).await.unwrap();
+    wait_leader(&[&s], None).await;
+    s.put(key("setting"), b"one".to_vec(), Precondition::None)
+        .await
+        .unwrap();
+    let cached = Arc::new(Cached::with_max_age(key("setting"), Duration::ZERO));
+    let decode = |v: Option<&[u8]>| v.map(<[u8]>::to_vec);
+    assert_eq!(
+        *cached.get(&s, decode).await.unwrap(),
+        Some(b"one".to_vec())
+    );
+    // A write committed but not applied: every read waits for it, up to its bound.
+    let stall = Duration::from_secs(4);
+    s.stall_apply_until(tokio::time::Instant::now() + stall)
+        .unwrap();
+    let r = s
+        .put(key("setting"), b"two".to_vec(), Precondition::None)
+        .await;
+    assert!(matches!(r, Err(StoreError::Unavailable)), "{r:?}");
+    let started = Instant::now();
+    let calls: Vec<_> = (0..50)
+        .map(|_| {
+            let (c, s) = (cached.clone(), s.clone());
+            tokio::spawn(async move { c.get(&s, decode).await })
+        })
+        .collect();
+    for c in calls {
+        let r = c.await.unwrap();
+        assert!(matches!(r, Err(StoreError::Unavailable)), "{r:?}");
+    }
+    let took = started.elapsed();
+    assert!(took < 3 * bound + Duration::from_millis(500), "{took:?}");
+    tokio::time::sleep(stall).await;
+    assert_eq!(
+        *cached.get(&s, decode).await.unwrap(),
+        Some(b"two".to_vec())
+    );
+    s.shutdown().await.unwrap();
+}

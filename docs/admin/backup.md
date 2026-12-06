@@ -1,7 +1,7 @@
 # Back up and restore the cluster
 
 A backup has the cluster's CA, its platform key and its store: nodes, projects, instances, volumes, wrapped volume keys.
-It does **not** have the data on volumes, nor the admin token (only what checks it).
+It does **not** have the data on volumes, nor the admin token.
 
 ## Recovery code
 
@@ -50,10 +50,8 @@ A backup opens only whole and unchanged. Test restoring from time to time, on a 
 If it fails halfway, remove what it made in `/var/lib/torngat` before trying again: a restore that stopped part-way
 (also one that was refused after it started writing) leaves a data directory that it will not run over.
 
-The controller keeps its name and its admin token, and gets a new identity and new certificates for its endpoints
-and its API (the backup holds the cluster's CA, not those keys). The admin token is the one `torngatd init` made, and
-the restored machine has no copy of it: copy yours to `/var/lib/torngat/admin-token` (mode 0600, readable by root
-only) for the CLI's default, or give it with `--token-file`. Clients keep the same CA file. Other nodes connect again
+The controller keeps its name, and gets a new identity, a new admin token and new certificates for its endpoints and
+its API (the backup holds the cluster's CA, not those keys). Clients keep the same CA file. Other nodes connect again
 by themselves, because the cluster's certificate authority is the backup's. A restored controller is a new cluster:
 its store gets a new cluster identity, which the controller keeps for good.
 
@@ -81,7 +79,6 @@ The cluster is then as it was at the backup:
   restored cluster is a new one, and those nodes hold the old one's state. They keep that copy, and their peer
   listener, until cleared: see [Standby controllers](nodes.md#when-a-member-was-away). Taken-away memberships stay as
   they were.
-- A backup made by an earlier version, which does not carry the admin token's check and the TPM makers'
-  certificates, is refused before anything is written.
+- A backup made by an earlier version is refused before anything is written.
 - A backup whose memberships are not one controller, member 1, of the controller being restored, a voter, is refused
   before anything is written (a backup of several controllers: their restore comes in a later version).

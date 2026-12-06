@@ -241,7 +241,6 @@ fn backup_and_restore() {
         said.contains("has the peer address 192.0.2.20:7445, given with --peer-address"),
         "{said}"
     );
-    assert!(said.contains("Its admin token is the backup's"), "{said}");
     refused(
         torngatd(&args, &b, &format!("{first}\nyes\n")),
         "already holds",
@@ -252,11 +251,7 @@ fn backup_and_restore() {
     );
     let same = |f: &str| std::fs::read(a.join(f)).unwrap() == std::fs::read(b.join(f)).unwrap();
     assert!(same("pki/ca.pem") && same("pki/ca.key"));
-    assert!(!same("identity/node.key"));
-    // The admin token is the backup's (its digest is in the store): the restored machine has no
-    // copy of it, and the operator brings theirs, as for the CLI on any other machine.
-    assert!(!b.join("admin-token").exists());
-    std::fs::write(b.join("admin-token"), &old_token).unwrap();
+    assert!(!same("identity/node.key") && !same("admin-token"));
     // The API's key is not in the backup: the restored controller has a new one, and a
     // certificate for it from the same CA.
     assert!(!same("pki/api.key") && !same("pki/api.pem"));
@@ -299,11 +294,7 @@ fn backup_and_restore() {
     assert_ne!(restored["since"], member["since"], "{restored}");
     assert_eq!(strip(&r.get(VOLUMES)), strip(&volumes));
     assert!(!r.get(TOKENS).contains("created by init"));
-    assert_eq!(
-        r.send(&old_token, "GET", TOKENS, "").0,
-        200,
-        "the backup's token"
-    );
+    assert_eq!(r.send(&old_token, "GET", TOKENS, "").0, 401);
     assert_eq!(r.send("wrong", "GET", TOKENS, "").0, 401);
     // Backups of the restored cluster open with the same code.
     let again = dir.path().join("again");

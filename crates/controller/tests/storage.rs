@@ -182,6 +182,22 @@ async fn only_the_node_that_has_the_volume_gets_its_key() {
     e.store.shutdown().await.unwrap();
 }
 
+/// A just-deposed leader (its store still reads and writes, but refuses the leadership
+/// confirmation) gives no volume key: `UNAVAILABLE`, and the same key once confirmed again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_volume_key_is_given_only_by_the_confirmed_leader() {
+    let e = env_with(Vec::new(), false, false).await;
+    let mut n1 = node(&e, "n1", "active").await;
+    let p = pool(&e, "n1-data", "n1").await;
+    let v = volume(&e, &scope(), "a", &p).await;
+    let a = key(&mut n1, &v).await.unwrap();
+    e.store.refuse_confirmations(true);
+    assert_eq!(key(&mut n1, &v).await, Err(Code::Unavailable));
+    e.store.refuse_confirmations(false);
+    assert_eq!(key(&mut n1, &v).await, Ok(a));
+    e.store.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn states() {
     // States are set by hand: no background passes.

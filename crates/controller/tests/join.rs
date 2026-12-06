@@ -407,3 +407,32 @@ async fn a_tpm_join_fails_closed_when_the_roots_cannot_be_read() {
     assert!(e.token_exists(&text).await);
     e.store.shutdown().await.unwrap();
 }
+
+/// A just-deposed leader (its store still reads and writes, but refuses the leadership
+/// confirmation) signs no node certificate: a join is refused ("retry") and its token kept, a
+/// resumed join too; once confirmed again both work.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn joins_are_signed_only_by_the_confirmed_leader() {
+    let e = env(Vec::new(), false).await;
+    let key = fresh_key();
+    let first = e.token(None, DAY, None).await;
+    join_with(&e.join, &first, &n("n2"), &key, false)
+        .await
+        .unwrap();
+    let text = e.token(None, DAY, None).await;
+    e.store.refuse_confirmations(true);
+    let retry = |r: Result<Enrolled, JoinError>| match r {
+        Err(JoinError::Refused(m)) => assert_eq!(m, "retry"),
+        Err(e) => panic!("{e}"),
+        Ok(_) => panic!("a certificate from a leader not confirmed"),
+    };
+    retry(join(&e.join, &text, &n("n3")).await);
+    assert!(e.token_exists(&text).await);
+    retry(join_with(&e.join, &first, &n("n2"), &key, true).await);
+    e.store.refuse_confirmations(false);
+    join_with(&e.join, &first, &n("n2"), &key, true)
+        .await
+        .unwrap();
+    join(&e.join, &text, &n("n3")).await.unwrap();
+    e.store.shutdown().await.unwrap();
+}
