@@ -406,19 +406,13 @@ async fn a_controller_member_proves_its_boot_and_takes_the_keys() {
         torngat_agent::storage::FakeCrypt::default(),
     ));
     e.wait_active("c2").await;
-    // The role `controller`, and its record as the API makes it (`adding`, id 2).
+    // The role `controller` (again if the node's registration wrote its record meanwhile), and
+    // its record as the API makes it (`adding`, id 2).
     let nk = torngat_controller::keys::node(&n("c2")).unwrap();
-    let v = e.store.get(&nk).await.unwrap().unwrap();
-    let mut node: torngat_api::node::Node = serde_json::from_slice(&v.value).unwrap();
-    node.spec.roles = std::collections::BTreeSet::from([Role::Controller]);
-    e.store
-        .put(
-            nk.clone(),
-            serde_json::to_vec(&node).unwrap(),
-            torngat_store::Precondition::Revision(v.revision),
-        )
-        .await
-        .unwrap();
+    common::change_instance(&e.store, &nk, |v| {
+        v["spec"]["roles"] = serde_json::json!([Role::Controller]);
+    })
+    .await;
     let id = torngat_members::create(
         &e.store,
         &torngat_members::NewMember {
