@@ -156,9 +156,19 @@ impl Cluster {
             .await
             .unwrap(),
         );
-        let tcp = tokio::net::TcpListener::bind(self.addresses[&id])
-            .await
-            .unwrap();
+        // A member started again binds its address again: the listener it had stopped releases its
+        // socket from a task of its own, a moment after it stops.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let tcp = loop {
+            match tokio::net::TcpListener::bind(self.addresses[&id]).await {
+                Ok(tcp) => break tcp,
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                    assert!(tokio::time::Instant::now() < deadline, "{e}");
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(e) => panic!("{e}"),
+            }
+        };
         let listener = wired.listener(bootstrap);
         let stats = listener.stats();
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();

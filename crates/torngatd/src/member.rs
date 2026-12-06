@@ -365,9 +365,9 @@ pub(crate) struct Ctx {
     pub issuer: Box<dyn Fn(NodeId) -> Issuer + Send + Sync>,
     /// How many times its standby could not start (each is logged, then tried again).
     pub failed_starts: Arc<std::sync::atomic::AtomicUsize>,
-    /// The last address of an instruction that differed from the section's and was not taken
-    /// (logged once per address).
-    pub ignored_address: std::sync::Mutex<Option<SocketAddr>>,
+    /// Addresses of instructions that differed from the section's and were not taken, each logged
+    /// once (at most [`IGNORED_ADDRESSES`] remembered: past that, forgotten and logged again).
+    pub ignored_addresses: std::sync::Mutex<Vec<Option<SocketAddr>>>,
 }
 
 impl Ctx {
@@ -392,7 +392,7 @@ impl Ctx {
                 Issuer::Controller(Box::new(agent.clone()), dir.clone(), id)
             }),
             failed_starts: Arc::default(),
-            ignored_address: std::sync::Mutex::new(None),
+            ignored_addresses: std::sync::Mutex::default(),
         })
     }
 }
@@ -499,6 +499,9 @@ impl Standby {
 
 /// How long a standby that cannot start waits before it is tried again.
 const START_RETRY: Duration = Duration::from_secs(30);
+
+/// How many addresses told and not taken a member remembers, to log each once.
+const IGNORED_ADDRESSES: usize = 8;
 
 /// What [`run`] waits for next.
 enum Event {
@@ -671,12 +674,15 @@ pub(crate) async fn act(ctx: &Ctx, json: &[u8]) -> Res<Outcome> {
                 Ok(Outcome::Moved)
             }
             Some(m) if m.address != i.address => {
-                let mut last = ctx
-                    .ignored_address
+                let mut told = ctx
+                    .ignored_addresses
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if *last != i.address {
-                    *last = i.address;
+                if !told.contains(&i.address) {
+                    if told.len() >= IGNORED_ADDRESSES {
+                        told.clear();
+                    }
+                    told.extend([i.address]);
                     tracing::warn!(member = id, told = ?i.address, kept = ?m.address,
                         "told of another peer address for this member, which has data: kept its own");
                 }
@@ -803,7 +809,7 @@ mod tests {
             ca_der: ca.cert_der().to_vec(),
             issuer: Box::new(move |_| Issuer::Ca(ca2.clone(), name.clone())),
             failed_starts: Arc::default(),
-            ignored_address: std::sync::Mutex::new(None),
+            ignored_addresses: std::sync::Mutex::default(),
         }
     }
 

@@ -1,6 +1,7 @@
 //! The roster of a running member, read from the member records of its own replica
 //! ([`crate::StoredRoster`]), behind the gate.
 
+use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use torngat_api::node::{MemberKind, MemberState};
@@ -460,9 +461,12 @@ async fn a_miss_reads_the_records_again_once() {
     let made = reads.load(Ordering::SeqCst) - from;
     assert!(made as u128 <= bound, "{made} reads, at most {bound}");
 
-    // Misses at once share one read.
-    tokio::time::sleep(MIN_REFRESH).await;
-    let from = reads.load(Ordering::SeqCst);
+    // Misses at once wait for one read: on a roster whose reads start at most once an hour, so
+    // that only the first miss can start one, however slow the machine.
+    let once = counted_roster(&store, Duration::from_secs(3600), None);
+    shows(&once.roster, "the first member", |m| m.by_id(1).is_some()).await;
+    let gate = Authority::new(store.clone(), c.uid, once.roster.clone()).with_clock(c.skew.clock());
+    let from = once.reads.load(Ordering::SeqCst);
     let misses = (0..20).map(|_| async {
         let mut who = Who::Unknown;
         gate.admit_refreshing(Some(&n9_certs), Call::ReadIndex, &mut who)
@@ -471,6 +475,128 @@ async fn a_miss_reads_the_records_again_once() {
     for r in futures::future::join_all(misses).await {
         assert_eq!(r, Err(Refusal::NotMember));
     }
-    assert_eq!(reads.load(Ordering::SeqCst), from + 1, "one read for all");
+    assert_eq!(
+        once.reads.load(Ordering::SeqCst),
+        from + 1,
+        "one read for all"
+    );
+    store.shutdown().await.unwrap();
+}
+
+/// A roster read by a counted read (slowed down while `slow` is set), whose task is never woken
+/// again (its watch is on a prefix nothing writes), and whose refreshes start a read at most once
+/// per `every`.
+struct Counted {
+    roster: Arc<StoredRoster>,
+    reads: Arc<AtomicUsize>,
+}
+
+fn counted_roster(store: &Store, every: Duration, slow: Option<Arc<AtomicBool>>) -> Counted {
+    let real = StoredRoster::local_read(store.clone());
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counted = reads.clone();
+    let read: crate::stored::Read = Arc::new(move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+        if slow.as_ref().is_some_and(|s| s.load(Ordering::SeqCst)) {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        real()
+    });
+    let quiet = store.watch(torngat_store::Prefix::new("compute", ["nothing"]).unwrap());
+    Counted {
+        roster: StoredRoster::start_reading_every(Some(quiet), read, every),
+        reads,
+    }
+}
+
+/// Waits (up to 10 s) until `reads` is at least `n`.
+async fn reads_reach(reads: &AtomicUsize, n: usize) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while reads.load(Ordering::SeqCst) < n {
+        assert!(Instant::now() < deadline, "no read started");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// A miss whose caller gives up during the read (its call reset: its future dropped) still counts
+/// as the read started: the next miss, within the interval, starts none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_read_started_counts_also_when_its_caller_gives_up() {
+    let c = Cluster::new();
+    let now = OffsetDateTime::now_utc();
+    let (c1, n9) = (Cred::new(&c.ca, "c1", now), Cred::new(&c.ca, "n9", now));
+    let net = TestNet::default();
+    let dir = TempDir::new().unwrap();
+    let store = solo_store(&net, &dir, &c1).await;
+    let slow = Arc::new(AtomicBool::new(false));
+    let r = counted_roster(&store, Duration::from_secs(3600), Some(slow.clone()));
+    shows(&r.roster, "the first member", |m| m.by_id(1).is_some()).await;
+    let gate =
+        Arc::new(Authority::new(store.clone(), c.uid, r.roster.clone()).with_clock(c.skew.clock()));
+    let n9_certs = certs(&c, &n9);
+    slow.store(true, Ordering::SeqCst);
+    let from = r.reads.load(Ordering::SeqCst);
+    let (g, certs9) = (gate.clone(), n9_certs.clone());
+    let first = tokio::spawn(async move {
+        let mut who = crate::Who::Unknown;
+        g.admit_refreshing(Some(&certs9), Call::ReadIndex, &mut who)
+            .await
+    });
+    reads_reach(&r.reads, from + 1).await;
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    let mut who = crate::Who::Unknown;
+    let second = gate
+        .admit_refreshing(Some(&n9_certs), Call::ReadIndex, &mut who)
+        .await;
+    assert_eq!(second, Err(Refusal::NotMember));
+    assert_eq!(r.reads.load(Ordering::SeqCst), from + 1, "no second read");
+    store.shutdown().await.unwrap();
+}
+
+/// Once the task that keeps the roster has ended, a refresh stores nothing, also one whose read
+/// was in progress then, and starts no read: every call through the gate and every source
+/// address before TLS is refused, a member's too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ended_roster_stays_refusing_after_a_refresh() {
+    let c = Cluster::new();
+    let c1 = Cred::new(&c.ca, "c1", OffsetDateTime::now_utc());
+    let net = TestNet::default();
+    let dir = TempDir::new().unwrap();
+    let store = solo_store(&net, &dir, &c1).await;
+    let slow = Arc::new(AtomicBool::new(false));
+    let r = counted_roster(&store, Duration::ZERO, Some(slow.clone()));
+    shows(&r.roster, "the first member", |m| m.by_id(1).is_some()).await;
+    let gate = Authority::new(store.clone(), c.uid, r.roster.clone()).with_clock(c.skew.clock());
+    // A refresh in progress (its read slowed down) when the task ends.
+    slow.store(true, Ordering::SeqCst);
+    let from = r.reads.load(Ordering::SeqCst);
+    let roster = r.roster.clone();
+    let in_flight = tokio::spawn(async move { roster.refresh().await });
+    reads_reach(&r.reads, from + 1).await;
+    let guard = crate::stored::RefuseOnEnd(r.roster.clone());
+    let task = tokio::spawn(async move {
+        let _guard = guard;
+        panic!("the task that keeps the roster fails");
+    });
+    assert!(task.await.unwrap_err().is_panic());
+    in_flight.await.unwrap();
+    assert!(
+        r.roster.members().is_none(),
+        "the read in flight stored nothing"
+    );
+    // Misses now: refused, and no read started.
+    slow.store(false, Ordering::SeqCst);
+    let reads = r.reads.load(Ordering::SeqCst);
+    let mut who = crate::Who::Unknown;
+    for _ in 0..3 {
+        let got = gate
+            .admit_refreshing(Some(&certs(&c, &c1)), Call::ReadIndex, &mut who)
+            .await;
+        assert_eq!(got, Err(Refusal::Unavailable));
+        assert!(!gate.admits_source(ip(1)).await);
+    }
+    assert_eq!(r.reads.load(Ordering::SeqCst), reads, "no read");
+    assert!(r.roster.members().is_none());
     store.shutdown().await.unwrap();
 }

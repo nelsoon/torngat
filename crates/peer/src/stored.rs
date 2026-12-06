@@ -14,7 +14,12 @@
 //! Until the first read, once the store has closed, once the task has ended in any way (a panic
 //! included), and from a failed read until a read succeeds (tried again after 100 ms, doubling up
 //! to 5 s, without waiting for a change), it answers `None`, which refuses every call and every
-//! connection.
+//! connection. Once the task has ended this is for good: nothing stores a copy again, a refresh
+//! included.
+//!
+//! On a miss, the gate asks for the records to be read again at once ([`Roster::refresh`]): at
+//! most one read is started per [`MIN_REFRESH`], whoever asks and whether or not the one who
+//! asked waits for it, and misses at once wait for the one in progress.
 //!
 //! What a record becomes: its id, node, key and kind (`controller`, or `non_voting` as a
 //! [`Kind::Standby`]); `removed` for a [`MemberState::Removed`] record. A record without an
@@ -34,21 +39,37 @@ use crate::members::{Kind, Member, Roster};
 
 /// The member records as this replica applied them, kept up to date by a task, and read again on
 /// a miss ([`Roster::refresh`]).
-#[derive(Default)]
 pub struct StoredRoster {
-    /// The copy, and the applied index of the view it was read from: a read never replaces a copy
-    /// read from a later view (the task's read and a refresh can finish in either order).
-    members: RwLock<Held>,
+    held: RwLock<Held>,
     /// How the records are read, once the roster follows a store.
     read: std::sync::OnceLock<Read>,
-    /// When a refresh last read the records; held while one reads, so that misses at once share
-    /// one read.
+    /// Waits until the store has applied its effective membership, once the roster follows one.
+    caught_up: std::sync::OnceLock<CaughtUp>,
+    /// When a refresh last started a read; held while it reads, so that misses at once wait for
+    /// that one read.
     refreshed: tokio::sync::Mutex<Option<std::time::Instant>>,
+    /// The least time between two reads a refresh starts ([`MIN_REFRESH`]; tests set another).
+    every: Duration,
+    log: crate::LogLimit,
 }
 
-/// A roster's copy of the records (`None`: refuse everything) and the applied index of the view
-/// it was read from.
-type Held = (Option<Arc<Vec<Member>>>, Option<u64>);
+impl Default for StoredRoster {
+    fn default() -> Self {
+        Self::refreshing_every(MIN_REFRESH)
+    }
+}
+
+/// A roster's copy of the records, under one lock.
+#[derive(Debug, Default)]
+struct Held {
+    /// `None`: refuse everything.
+    members: Option<Arc<Vec<Member>>>,
+    /// The applied index of the view the copy was read from: a read never replaces a copy read
+    /// from a later view (the task's read and a refresh can finish in either order).
+    index: Option<u64>,
+    /// The task that keeps the copy has ended: `members` stays `None` for good.
+    ended: bool,
+}
 
 impl std::fmt::Debug for StoredRoster {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -58,35 +79,61 @@ impl std::fmt::Debug for StoredRoster {
 
 impl Roster for StoredRoster {
     fn members(&self) -> Option<Arc<Vec<Member>>> {
-        self.members
+        self.held
             .read()
             .unwrap_or_else(PoisonError::into_inner)
-            .0
+            .members
             .clone()
     }
 
-    /// Reads the records again now, unless a read finished less than [`MIN_REFRESH`] ago (the
-    /// one a concurrent miss made included): at most one read per [`MIN_REFRESH`], whoever asks.
-    /// A failed read leaves the copy as it is.
+    /// Reads the records again now, unless a read was started less than `every` ago (by a
+    /// concurrent miss too): at most one read started per `every`, whoever asks. Its time is taken
+    /// before the read starts, so a caller that gives up during the read (its call reset) does not
+    /// let the next miss start another one early. Nothing once the keeping task has ended. A
+    /// failed read leaves the copy as it is, and is logged.
     fn refresh(&self) -> futures::future::BoxFuture<'_, ()> {
         Box::pin(async move {
             let Some(read) = self.read.get().cloned() else {
                 return;
             };
-            let mut last = self.refreshed.lock().await;
-            if last.is_some_and(|t| t.elapsed() < MIN_REFRESH) {
+            if self.ended() {
                 return;
             }
-            if let Ok(Ok((rows, index))) = tokio::task::spawn_blocking(move || read()).await {
-                self.set_view(members(rows), index);
+            let mut last = self.refreshed.lock().await;
+            if last.is_some_and(|t| t.elapsed() < self.every) {
+                return;
+            }
+            // Starts no read: the records the membership names are there to read once applied.
+            if let Some(caught_up) = self.caught_up.get() {
+                caught_up().await;
             }
             *last = Some(std::time::Instant::now());
+            let failed = match tokio::task::spawn_blocking(move || read()).await {
+                Ok(Ok((rows, index))) => {
+                    self.set_view(members(rows), index);
+                    return;
+                }
+                Ok(Err(e)) => e,
+                Err(e) => e.to_string(),
+            };
+            if let Some(held) = self.log.due("refresh failed", crate::Who::Unknown) {
+                tracing::warn!(error = %failed, held,
+                    "member records cannot be read again on a miss: the copy is kept");
+            }
         })
     }
 }
 
-/// Least time between two reads of a refresh: what a caller with no record calling in a loop
-/// can make this replica read (ten views a second at most).
+/// Waits, at most [`CATCH_UP`], until the store's state machine has applied the entry of its
+/// effective membership: a replica that installs a snapshot knows the snapshot's membership (its
+/// voters) before its state machine holds the snapshot's records, and a read then would find none.
+pub(crate) type CaughtUp = Arc<dyn Fn() -> futures::future::BoxFuture<'static, ()> + Send + Sync>;
+
+/// The longest a refresh waits for the store to apply its membership before it reads anyway.
+pub const CATCH_UP: Duration = Duration::from_secs(2);
+
+/// Least time between two reads a refresh starts: what a caller with no record calling in a loop
+/// can make this replica read (ten views a second at most, whether or not it waits for them).
 pub const MIN_REFRESH: Duration = Duration::from_millis(100);
 
 /// How this replica's records are read: the rows under the records' prefix and the applied index
@@ -105,11 +152,39 @@ pub(crate) struct RefuseOnEnd(pub(crate) Arc<StoredRoster>);
 
 impl Drop for RefuseOnEnd {
     fn drop(&mut self) {
-        self.0.set(None);
+        self.0.end();
     }
 }
 
 impl StoredRoster {
+    /// An empty roster whose refreshes start a read at most once per `every`.
+    pub(crate) fn refreshing_every(every: Duration) -> Self {
+        Self {
+            held: RwLock::default(),
+            read: std::sync::OnceLock::new(),
+            caught_up: std::sync::OnceLock::new(),
+            refreshed: tokio::sync::Mutex::new(None),
+            every,
+            log: crate::LogLimit::default(),
+        }
+    }
+
+    /// Whether the task that keeps the copy has ended.
+    fn ended(&self) -> bool {
+        self.held
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .ended
+    }
+
+    /// The keeping task has ended: the copy goes, and nothing stores one again (under the lock
+    /// every store takes, so a read in progress cannot store after this).
+    pub(crate) fn end(&self) {
+        let mut g = self.held.write().unwrap_or_else(PoisonError::into_inner);
+        g.ended = true;
+        g.members = None;
+    }
+
     /// A roster of `store`'s records, kept by a task on the current runtime, which ends when the
     /// store closes (the roster then answers `None`).
     pub fn start(store: Store) -> Arc<Self> {
@@ -123,10 +198,30 @@ impl StoredRoster {
     pub fn follow(self: &Arc<Self>, store: Store) {
         let watch = torngat_members::records_prefix().map(|p| store.watch(p));
         if let Ok(watch) = watch {
-            let read = Self::local_read(store);
+            let read = Self::local_read(store.clone());
             let _ = self.read.set(read.clone());
+            let _ = self.caught_up.set(Self::applied_membership(store));
             tokio::spawn(self.clone().keep(watch, read));
         }
+    }
+
+    /// The wait until `store` has applied its effective membership's entry ([`CaughtUp`]).
+    fn applied_membership(store: Store) -> CaughtUp {
+        Arc::new(move || {
+            let store = store.clone();
+            Box::pin(async move {
+                let applied = |m: &openraft::RaftMetrics<torngat_store::TypeConfig>| {
+                    let want = m.membership_config.log_id().as_ref().map(|l| l.index);
+                    want <= m.last_applied.as_ref().map(|l| l.index)
+                };
+                // Past the bound (or once Raft stopped), the read is made as it is.
+                let _ = store
+                    .raft()
+                    .wait(Some(CATCH_UP))
+                    .metrics(applied, "the membership applied")
+                    .await;
+            })
+        })
     }
 
     /// The read of `store`'s records as this replica applied them.
@@ -147,7 +242,17 @@ impl StoredRoster {
     /// change, and again after a failed read; without a watch it refuses everything for good.
     #[cfg(test)]
     pub(crate) fn start_reading(watch: Option<torngat_store::Watch>, read: Read) -> Arc<Self> {
-        let roster = Arc::new(Self::default());
+        Self::start_reading_every(watch, read, MIN_REFRESH)
+    }
+
+    /// [`StoredRoster::start_reading`], its refreshes starting a read at most once per `every`.
+    #[cfg(test)]
+    pub(crate) fn start_reading_every(
+        watch: Option<torngat_store::Watch>,
+        read: Read,
+        every: Duration,
+    ) -> Arc<Self> {
+        let roster = Arc::new(Self::refreshing_every(every));
         if let Some(watch) = watch {
             let _ = roster.read.set(read.clone());
             tokio::spawn(roster.clone().keep(watch, read));
@@ -155,20 +260,23 @@ impl StoredRoster {
         roster
     }
 
-    /// Takes `members`, read from a view at `index`, unless the copy is from a later view.
+    /// Takes `members`, read from a view at `index`, unless the copy is from a later view or the
+    /// keeping task has ended.
     fn set_view(&self, members: Vec<Member>, index: Option<u64>) {
-        let mut g = self.members.write().unwrap_or_else(PoisonError::into_inner);
-        if index >= g.1 {
-            *g = (Some(Arc::new(members)), index);
+        let mut g = self.held.write().unwrap_or_else(PoisonError::into_inner);
+        if !g.ended && index >= g.index {
+            g.members = Some(Arc::new(members));
+            g.index = index;
         }
     }
 
-    /// Replaces the copy (`None`: refuse everything), keeping the index of the last view read.
+    /// Replaces the copy (`None`: refuse everything), keeping the index of the last view read;
+    /// nothing once the keeping task has ended.
     pub(crate) fn set(&self, members: Option<Vec<Member>>) {
-        self.members
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .0 = members.map(Arc::new);
+        let mut g = self.held.write().unwrap_or_else(PoisonError::into_inner);
+        if !g.ended {
+            g.members = members.map(Arc::new);
+        }
     }
 
     /// Reads the records whenever they may have changed, until the store closes. The watch was
