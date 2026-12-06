@@ -5,7 +5,8 @@
 //!
 //! - **A member's release** is the year and release of the `agent_version` its node last
 //!   reported (`year.release.revision`; the agent is the daemon's own, so it is the version of
-//!   the binary that runs there). That is the node's word, untrusted like every report; what a
+//!   the binary that runs there), unless its last host update is a trial boot, a failed one or
+//!   unknown ([`member_release`]). That is the node's word, untrusted like every report; what a
 //!   wrong one can do is bounded by the next rule.
 //! - **The target** is the lowest release of the current members (records of
 //!   `torngat_members` that are not removed) and never above this leader's own release.
@@ -49,6 +50,32 @@ pub enum PassError {
     Store(#[from] StoreError),
 }
 
+/// The release a member's node counts as, or `None` when it holds the level: the release of the
+/// `agent_version` it reported, unless its last host update says the release is not settled.
+/// By the node's `status.host.last_update`:
+/// - `Trial` (the first boot of a new image, not yet kept): holds, since the node falls back to
+///   the old image if the trial fails;
+/// - `Failed` (a version was tried and not kept) and `Unknown` (the node could not tell how this
+///   boot went): hold, a report that cannot be trusted to name the release that stays;
+/// - `None`, `Staged` (written, not booted: the node still runs what it reported) and
+///   `Confirmed`: count;
+/// - no host status at all (a node that does not report one, as a node not run from the image):
+///   counts, there is nothing that says otherwise.
+// decides-nothing: begin (read only to hold the level, never to raise it or to act on a node)
+pub fn member_release(node: &Node) -> Option<Level> {
+    use torngat_api::node::HostUpdate;
+    if let Some(host) = &node.status.host
+        && matches!(
+            host.last_update,
+            HostUpdate::Trial { .. } | HostUpdate::Failed { .. } | HostUpdate::Unknown { .. }
+        )
+    {
+        return None;
+    }
+    of_version(node.status.agent_version.as_deref()?)
+}
+// decides-nothing: end
+
 /// The level every member runs, as `reports` (one per current member: its release, or `None`
 /// when it does not report) say, never above `own`: `None` when there is no member or one does
 /// not report.
@@ -79,10 +106,7 @@ pub async fn level_once(store: &Store, own: Level) -> Result<Option<Level>, Pass
     for (_, record) in members.records().filter(|(_, r)| r.is_current()) {
         let node = store.get(&crate::keys::node(&record.node)?).await?;
         let node = node.and_then(|v| serde_json::from_slice::<Node>(&v.value).ok());
-        reports.push(
-            node.and_then(|n| n.status.agent_version)
-                .and_then(|v| of_version(&v)),
-        );
+        reports.push(node.as_ref().and_then(member_release));
     }
     let Some(to) = target(own, reports).filter(|to| *to > stored.level) else {
         return Ok(None);

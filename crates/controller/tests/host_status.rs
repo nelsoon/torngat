@@ -549,10 +549,11 @@ fn destructures_host(code: &str) -> bool {
 /// host status (`HostStatus`, `HostUpdate`, `HostSlots`, `SlotContents`, `SlotName`, the field
 /// `.host`, `"host"`, `/status/host`, `last_update`, `os_version`, `platform_version`, `"slots"`,
 /// `/slots`, or `host` inside a `NodeStatus { … }`) except inside `decides-nothing` regions, which
-/// are exactly six, each at most [`MAX_REGION_LINES`] lines: the shared check
+/// are exactly seven, each at most [`MAX_REGION_LINES`] lines: the shared check
 /// (`crates/hostupdate/src/status.rs`) and, in `crates/controller/src/service.rs`,
 /// `host_versions`, `accept_host`, the `host` field of `Report` and its line in `Report::split`,
-/// and their use in the `Register` handler. A new use fails here; it needs a
+/// and their use in the `Register` handler, and, in `crates/controller/src/level.rs`,
+/// `member_release` (read only to hold the cluster level). A new use fails here; it needs a
 /// reason, and a change to the "node host status" entry of `docs/SECURITY-NOTES.md`.
 #[test]
 fn nothing_decides_from_host_status() {
@@ -638,8 +639,9 @@ fn nothing_decides_from_host_status() {
     }
     let service = workspace.join("crates/controller/src/service.rs");
     let shared = workspace.join("crates/hostupdate/src/status.rs");
+    let level = workspace.join("crates/controller/src/level.rs");
     regions.sort();
-    let mut want = vec![shared];
+    let mut want = vec![shared, level];
     want.extend(std::iter::repeat_n(service, 5));
     want.sort();
     assert_eq!(regions, want, "the exempt regions");

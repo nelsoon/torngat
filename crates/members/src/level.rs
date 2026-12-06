@@ -55,6 +55,16 @@ impl std::fmt::Display for Level {
     }
 }
 
+/// The peer protocol number a level asks members to send in (a member accepts its own number and
+/// the one before). Every level so far maps to number 1: the first release that changes the wire
+/// form maps its level to the next.
+///
+/// Literals, not the peer crate's constant: when a later release raises that constant, a level
+/// that has not been raised must still map to 1.
+pub fn peer_protocol(_level: Level) -> u32 {
+    1
+}
+
 /// What the store holds: the level, and whether an administrator keeps it from rising.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Stored {

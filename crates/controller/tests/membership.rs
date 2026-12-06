@@ -725,16 +725,25 @@ fn a_node_may_be_added_only_at_or_above_the_level() {
     use torngat_controller::membership::may_be_added_at;
     use torngat_members::level::Level;
     let l = Level::new(2026, 2);
-    assert!(may_be_added_at(l, Some("2026.2.0")));
-    assert!(may_be_added_at(l, Some("2026.2.7")));
-    assert!(may_be_added_at(l, Some("2026.3.0")));
-    assert!(may_be_added_at(l, Some("2027.1.0")));
-    assert!(!may_be_added_at(l, Some("2026.1.9")));
-    assert!(!may_be_added_at(l, Some("2025.9.0")));
-    assert!(!may_be_added_at(l, Some("nonsense")));
-    assert!(!may_be_added_at(l, None));
+    assert!(may_be_added_at(l, Some("2026.2.0"), None));
+    assert!(may_be_added_at(l, Some("2026.2.7"), None));
+    assert!(may_be_added_at(l, Some("2026.3.0"), None));
+    assert!(may_be_added_at(l, Some("2027.1.0"), None));
+    assert!(!may_be_added_at(l, Some("2026.1.9"), None));
+    assert!(!may_be_added_at(l, Some("2025.9.0"), None));
+    assert!(!may_be_added_at(l, Some("nonsense"), None));
+    assert!(!may_be_added_at(l, None, None));
     // A store with no level asks nothing.
-    assert!(may_be_added_at(None, None));
+    assert!(may_be_added_at(None, None, None));
+    // The reported peer number must accept the level's (1 today): a node that reports none counts
+    // as 1, 2 accepts 1, 3 does not.
+    let ok = Some("2026.2.0");
+    assert!(may_be_added_at(l, ok, None));
+    assert!(may_be_added_at(l, ok, Some(1)));
+    assert!(may_be_added_at(l, ok, Some(2)));
+    assert!(!may_be_added_at(l, ok, Some(3)));
+    assert!(!may_be_added_at(l, ok, Some(0)));
+    assert!(!may_be_added_at(l, Some("2026.1.9"), Some(2)));
 }
 
 /// With a cluster level, a record stays `adding` while its node reports no release, an unreadable

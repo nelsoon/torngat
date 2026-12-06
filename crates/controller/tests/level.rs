@@ -39,6 +39,21 @@ async fn node(store: &Store, name: &str, version: Option<&str>) {
         .unwrap();
 }
 
+/// The node `name` reports `2026.2.0` and `last_update` as its last host update.
+async fn node_with_update(store: &Store, name: &str, last_update: serde_json::Value) {
+    let node = json!({"metadata": {"name": name, "scope": {"kind": "platform"}},
+        "spec": {"roles": ["compute"]},
+        "status": {"agent_version": "2026.2.0", "host": {"last_update": last_update}}});
+    store
+        .put(
+            torngat_controller::keys::node(&n(name)).unwrap(),
+            serde_json::to_vec(&node).unwrap(),
+            Precondition::None,
+        )
+        .await
+        .unwrap();
+}
+
 /// A current member (a record) for the node `name`.
 async fn member(store: &Store, name: &str, kind: MemberKind, first: bool) {
     let new = torngat_members::NewMember {
@@ -187,6 +202,64 @@ async fn only_the_confirmed_leader_raises_the_level() {
     );
     assert_eq!(stored(s).await, before, "nothing written");
     s.refuse_confirmations(false);
+    assert_eq!(level_once(s, own).await.unwrap(), Some(own));
+    e.store.shutdown().await.unwrap();
+}
+
+/// A node on a trial boot of a new image already reports the new release, but holds the level:
+/// the trial may fail and the node go back. The same node confirmed counts. Each other last
+/// update as `member_release` decides: failed and unknown hold; none and staged count.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_on_a_trial_boot_holds_the_level() {
+    let e = env_with(Vec::new(), false, false).await;
+    let s = &e.store;
+    cluster(s).await;
+    node(s, "c1", Some("2026.2.0")).await;
+    let own = lv(2026, 2);
+    let v = "2026.2.0";
+    for update in [
+        json!({"state": "trial", "version": v}),
+        json!({"state": "failed", "version": v, "reason": "not_marked_good"}),
+        json!({"state": "unknown", "reason": "boot_unreadable"}),
+    ] {
+        node_with_update(s, "s1", update.clone()).await;
+        assert_eq!(level_once(s, own).await.unwrap(), None, "{update}");
+        assert_eq!(stored(s).await.0.level, lv(2026, 1), "{update}");
+    }
+    // The same node confirmed, or with nothing to say, or with another version staged: counts.
+    for update in [
+        json!({"state": "confirmed", "version": v}),
+        json!({"state": "none"}),
+        json!({"state": "staged", "version": "2026.3.0"}),
+    ] {
+        node_with_update(s, "s1", update.clone()).await;
+        assert_eq!(level_once(s, own).await.unwrap(), Some(own), "{update}");
+        // Start again from the lower level, as the next case needs.
+        s.delete(level::key().unwrap(), Precondition::None)
+            .await
+            .unwrap();
+        level::write_first(s, lv(2026, 1)).await.unwrap();
+    }
+    e.store.shutdown().await.unwrap();
+}
+
+/// A member record that cannot be read holds the level.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unreadable_member_record_holds_the_level() {
+    let e = env_with(Vec::new(), false, false).await;
+    let s = &e.store;
+    cluster(s).await;
+    node(s, "c1", Some("2026.2.0")).await;
+    node(s, "s1", Some("2026.2.0")).await;
+    let own = lv(2026, 2);
+    let key = torngat_members::record_key(2).unwrap();
+    let good = s.get(&key).await.unwrap().unwrap();
+    s.put(key.clone(), b"{}".to_vec(), Precondition::None)
+        .await
+        .unwrap();
+    assert_eq!(level_once(s, own).await.unwrap(), None);
+    assert_eq!(stored(s).await.0.level, lv(2026, 1));
+    s.put(key, good.value, Precondition::None).await.unwrap();
     assert_eq!(level_once(s, own).await.unwrap(), Some(own));
     e.store.shutdown().await.unwrap();
 }

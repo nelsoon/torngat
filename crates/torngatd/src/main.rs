@@ -807,7 +807,7 @@ fn check_stored_settings(s: StoredSettings<'_>, what: &str) -> Res<()> {
                 stored.level, stored.level
             )
             .into()),
-            _ => Ok(()),
+            _ => check_peer_number(torngat_peer::PEER_PROTOCOL, stored.level),
         };
     } else {
         "the cluster level"
@@ -817,6 +817,20 @@ fn check_stored_settings(s: StoredSettings<'_>, what: &str) -> Res<()> {
          version, which this one does not take. {SET_UP_AGAIN}"
     )
     .into())
+}
+
+/// Refuses a stored `level` whose peer protocol number this member (peer numbers `own` and
+/// `own - 1`) does not accept: it would not understand the other members, nor they it.
+pub(crate) fn check_peer_number(own: u32, level: torngat_members::level::Level) -> Res<()> {
+    let wanted = torngat_members::level::peer_protocol(level);
+    torngat_peer::accepts(own, wanted).map_err(|_| {
+        format!(
+            "the cluster level {level} asks members to speak peer protocol {wanted}, which this \
+             release (protocol {own}) does not accept: update one release at a time, and release \
+             the hold on the level before the next update"
+        )
+        .into()
+    })
 }
 
 /// What a refusal of a controller or a backup of an earlier version says it costs to go on.
@@ -1398,6 +1412,8 @@ async fn run(
     if let Err(e) = torngat_agent::ready::clear(Path::new(torngat_agent::ready::READY_FILE)) {
         tracing::error!(error = %e, "cannot remove the ready marker");
     }
+    // What the node's status says of the peer transport it speaks.
+    torngat_agent::inventory::set_peer_protocol(torngat_peer::PEER_PROTOCOL);
     let cfg = node_config(&data)?;
     let ident = data.join("identity");
     // Re-assert permissions in case an older version or an operator loosened/tightened them.
@@ -2266,6 +2282,23 @@ mod tests {
         .unwrap();
         stored_settings(&s).await.unwrap();
         s.shutdown().await.unwrap();
+    }
+
+    /// A level whose peer number this member does not accept is refused: own 3 against a level
+    /// that maps to 1, but not own 2 or own 1.
+    #[test]
+    fn a_level_whose_peer_number_is_not_accepted_is_refused() {
+        let level = torngat_members::level::Level::new(2026, 1).unwrap();
+        let e = check_peer_number(3, level).unwrap_err().to_string();
+        assert!(
+            e.contains("2026.1")
+                && e.contains("protocol 1")
+                && e.contains("protocol 3")
+                && e.contains("one release at a time"),
+            "{e}"
+        );
+        check_peer_number(2, level).unwrap();
+        check_peer_number(1, level).unwrap();
     }
 
     /// A level above this release is refused, naming both, by the check that `run` and `restore`

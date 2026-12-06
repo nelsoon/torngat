@@ -95,10 +95,21 @@ rises as soon as every member runs the new release. A level that has risen is no
 controller refuses to start on, or to restore a backup of, a level above its own release: the message names both
 releases, and you use a release at least that of the level.
 
+The level does not rise while a member's node is on a trial boot of a new host image (see [Two copies of the operating
+system](#two-copies-of-the-operating-system)), or while its last update failed or is unknown: it rises once the new
+image is kept. Update one release at a time, and take the hold off (`torngat level unhold`) before the next update.
+
+**A controller does not start: "holds the cluster level X, above this release"**: the cluster's level rose to a release
+newer than the one this controller now runs, usually because the machine went back to the previous host image after the
+level rose. Start the newer boot entry from the boot menu (the machine keeps both copies of the image), or install the
+newer release; a controller never lowers the level. A message that says the level asks for a peer protocol this release
+does not accept means the same: the controller is more than one release behind, and has to be updated one release at a
+time.
+
 A controller or standby whose node reports an older release, or none, keeps the level where it is for as long as it
 does: if the level seems stuck, `torngat node list` shows each node's agent version; update the node, or take its
 role away. A standby controller is not added to the cluster (its record stays `adding`) while its node reports a
-release below the level or none; the controller's log says so once.
+release below the level or none, or a peer protocol number (`status.peer_protocol` in `torngat node get`; a node that does not report one counts as 1) that does not accept the level's; the controller's log says so once.
 
 - **After this update an existing controller does not start**: its store holds no level, and `torngatd run` stops with
   the message about a controller set up by an earlier version, as for [the admin token and the TPM vendor

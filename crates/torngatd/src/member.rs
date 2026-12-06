@@ -443,27 +443,12 @@ impl Ctx {
     }
 }
 
-/// The peer protocol number the cluster level asks for: the one mapping from a level to a number
-/// (a member sends in it, and accepts its own number and the one before). Every level so far
-/// maps to number 1: the first release that changes the wire form maps its level to the next.
-///
-/// A literal, not [`torngat_peer::PEER_PROTOCOL`]: when a later release raises that constant, a
-/// level that has not been raised must still map to 1.
-pub(crate) fn peer_protocol(_level: torngat_members::level::Level) -> u32 {
-    1
-}
-
 /// How often a member reads the cluster level from its own replica.
 pub(crate) const LEVEL_EVERY: Duration = Duration::from_secs(5);
 
-/// Makes `protocol`'s active number the one the level stored in `store` maps to. The read is of
-/// this replica's applied state, so it works on a follower; a store without a level (or one this
-/// version does not read) leaves the number as it is: the lowest the member accepts, which
-/// `Wired::open` sets before Raft starts ([`torngat_peer::Protocol::start_low`]).
-pub(crate) async fn apply_level(
-    store: &torngat_store::Store,
-    protocol: &torngat_peer::Protocol,
-) -> Res<()> {
+/// The level stored in this replica's applied state (`None`: it has none yet), which a follower
+/// can read.
+async fn local_level(store: &torngat_store::Store) -> Res<Option<torngat_members::level::Stored>> {
     let s = store.clone();
     let read = tokio::task::spawn_blocking(move || {
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
@@ -472,9 +457,20 @@ pub(crate) async fn apply_level(
         )
     })
     .await??;
-    if let Some(v) = read {
-        let stored = torngat_members::level::decode(&v.value)?;
-        protocol.set_active(peer_protocol(stored.level))?;
+    Ok(read
+        .map(|v| torngat_members::level::decode(&v.value))
+        .transpose()?)
+}
+
+/// Makes `protocol`'s active number the one the level stored in `store` maps to. A store without
+/// a level (or one this version does not read) leaves the number as it is: the lowest the member
+/// accepts, which `Wired::open` sets before Raft starts ([`torngat_peer::Protocol::start_low`]).
+pub(crate) async fn apply_level(
+    store: &torngat_store::Store,
+    protocol: &torngat_peer::Protocol,
+) -> Res<()> {
+    if let Some(stored) = local_level(store).await? {
+        protocol.set_active(torngat_members::level::peer_protocol(stored.level))?;
     }
     Ok(())
 }
@@ -539,6 +535,19 @@ impl Standby {
             )
             .await?,
         );
+        // A level this release's peer numbers cannot match: refused. A replica with no level yet
+        // (its first join) asks nothing.
+        let own = wired.dialer.protocol().own();
+        match local_level(&wired.store).await {
+            Ok(Some(stored)) => {
+                if let Err(e) = crate::check_peer_number(own, stored.level) {
+                    let _ = wired.store.shutdown().await;
+                    return Err(e);
+                }
+            }
+            Ok(None) => {}
+            Err(e) => tracing::warn!(error = %e, "cannot read the cluster level"),
+        }
         // From the state Raft loaded from the store, not its first metrics (which show no
         // membership until its core has reported).
         let knows = torngat_peer::knows_voters(&wired.store).await;
@@ -890,7 +899,10 @@ mod tests {
         use torngat_members::level::{self, Level};
         for (year, release) in [(2026, 1), (2026, 9), (2030, 2)] {
             // Literals: a later release raising the constant does not move these levels.
-            assert_eq!(peer_protocol(Level::new(year, release).unwrap()), 1);
+            assert_eq!(
+                torngat_members::level::peer_protocol(Level::new(year, release).unwrap()),
+                1
+            );
         }
         let data = tempfile::tempdir().unwrap();
         let store = crate::open_store(data.path(), crate::Cluster::New, 1)
@@ -915,7 +927,7 @@ mod tests {
         apply_level(&store, &protocol).await.unwrap();
         assert_eq!(
             protocol.active(),
-            peer_protocol(Level::new(2026, 1).unwrap())
+            torngat_members::level::peer_protocol(Level::new(2026, 1).unwrap())
         );
         assert_eq!(protocol.active(), 1, "a level that maps to 1 stays 1");
 

@@ -222,11 +222,25 @@ async fn read<T: serde::de::DeserializeOwned>(
     Ok(v.and_then(|v| serde_json::from_slice(&v.value).ok()))
 }
 
-/// Whether a node that reported `agent_version` may be added to the group at `level`: its
-/// release is known and at least the level (a store with no level, as only a test has, asks
-/// nothing). A member below the level would send in a number the others no longer take.
-pub fn may_be_added_at(level: Option<Level>, agent_version: Option<&str>) -> bool {
-    level.is_none_or(|l| agent_version.and_then(crate::level::of_version) >= Some(l))
+/// Whether a node that reported `agent_version` and the peer protocol number `peer_protocol` may
+/// be added to the group at `level`: its release is known and at least the level, and its peer
+/// numbers accept the one the level asks for (a node that reports no number counts as 1). A store
+/// with no level, as only a test has, asks nothing. A member below the level would send in a
+/// number the others no longer take, and one that cannot accept the level's would not understand
+/// them.
+pub fn may_be_added_at(
+    level: Option<Level>,
+    agent_version: Option<&str>,
+    peer_protocol: Option<u32>,
+) -> bool {
+    level.is_none_or(|l| {
+        agent_version.and_then(crate::level::of_version) >= Some(l)
+            && torngat_peer::accepts(
+                peer_protocol.unwrap_or(1),
+                torngat_members::level::peer_protocol(l),
+            )
+            .is_ok()
+    })
 }
 
 /// Why a member's node may not join now.
@@ -234,7 +248,8 @@ pub fn may_be_added_at(level: Option<Level>, agent_version: Option<&str>) -> boo
 enum Refused {
     /// Its node is not active, or is enrolled with another key than the record's.
     Node,
-    /// A record `adding` whose node reports no release, or one below the cluster level.
+    /// A record `adding` whose node reports no release, one below the cluster level, or a peer
+    /// protocol number that does not accept the level's.
     Release,
     /// A record `adding` while the stored cluster level does not decode: no member is added.
     Level,
@@ -262,7 +277,11 @@ async fn may_join(store: &Store, record: &Record) -> Result<Result<(), Refused>,
             Err(LevelError::Format(_)) => return Ok(Err(Refused::Level)),
             Err(e) => return Err(e.into()),
         };
-        if !may_be_added_at(level, node.status.agent_version.as_deref()) {
+        if !may_be_added_at(
+            level,
+            node.status.agent_version.as_deref(),
+            node.status.peer_protocol,
+        ) {
             return Ok(Err(Refused::Release));
         }
     }
@@ -342,7 +361,7 @@ pub async fn reconcile_once(
                     let reason = if why == Refused::Level {
                         "the stored cluster level cannot be read"
                     } else {
-                        "its node reports no release, or one below the cluster level"
+                        "its node reports no release, one below the cluster level, or a peer protocol that does not accept the level's"
                     };
                     tracing::warn!(member = id, node = %r.node, "a member is not added: {reason}");
                 }

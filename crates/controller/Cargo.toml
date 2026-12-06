@@ -37,6 +37,7 @@ torngat-attest = { path = "../attest" }
 torngat-hostupdate = { path = "../hostupdate" }
 torngat-keys = { path = "../keys" }
 torngat-members = { path = "../members" }
+torngat-peer = { path = "../peer" }
 torngat-pki = { path = "../pki" }
 torngat-proto = { path = "../proto" }
 torngat-store = { path = "../store" }
@@ -60,7 +61,6 @@ torngat-agent = { path = "../agent" }
 torngat-apiserver = { path = "../apiserver", features = ["test-util"] }
 torngat-store = { path = "../store", features = ["test-util"] }
 torngat-uploads = { path = "../uploads" }
-torngat-peer = { path = "../peer" }
 serde_json.workspace = true
 
 [lints]

@@ -875,6 +875,14 @@ mod level_tests {
         assert_eq!(lv(5, 12).to_string(), "0005.12");
     }
 
+    /// Literals: a later release raising the peer crate's constant does not move these levels.
+    #[test]
+    fn a_level_maps_to_a_literal_peer_number() {
+        for (year, release) in [(2026, 1), (2026, 9), (2030, 2), (0, 1), (9999, 999)] {
+            assert_eq!(level::peer_protocol(lv(year, release)), 1);
+        }
+    }
+
     /// Another version, a missing or extra field, a level out of its bounds and anything that is
     /// not that shape are refused, never read as something else.
     #[test]
