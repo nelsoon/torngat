@@ -441,8 +441,14 @@ member certificates and the two keys, then restarts `torngatd` as a plain node. 
 controller, or from any controller that votes, is refused: it is not possible in this version. A node that held the
 keys keeps them on its disk until it hears that its membership ended; nothing takes back a key once it was copied.
 
-`torngatd member reset` is refused on a controller member and on any node that holds either key. `torngat member
-renew` is refused for a controller.
+`torngat member renew` is refused for a controller. Inside a running cluster, take the role away instead of
+clearing the node by hand. `torngatd member reset` (run on the node, with `torngatd` stopped) clears a controller
+member as it clears a standby, and also deletes the two keys it was given; it is the way to clear such a node after a
+[restore](backup.md#restore) of its cluster, which no longer reaches it (the restored cluster is a new one). It is
+refused on the first controller.
+
+After a restore of the cluster, every controller member's membership has ended and its role `controller` was taken
+away: clear each such node with `torngatd member reset`, then give it the role again if it should be a controller.
 
 ## Target host version
 

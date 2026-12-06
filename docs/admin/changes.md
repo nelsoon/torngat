@@ -207,12 +207,22 @@ booted. It does not vote in this version (see [More controllers](nodes.md#more-c
 - `torngat node set-roles <node> controller` on a node that does not pass these checks was accepted by the previous
   version and did nothing; it is refused now.
 - `torngat member list` says under the table what each controller member waits for.
-- `torngatd member reset` is refused on a node that holds either key.
+- `torngatd member reset` clears a controller member and deletes the two keys it was given; it is refused on the
+  first controller.
+- `torngatd restore` ends the memberships of the controller members of the backup and takes their role
+  `controller` away; a backup with a second voting controller is refused.
 - A node of the previous version cannot become a controller member: update it first. A controller of the previous
   version does not give the keys (it answers that it does not know the call).
-- Going back to the previous version: take the role `controller` away from every node but the first, and wait until
-  `torngat member list` no longer lists them. The previous version cannot read a membership that holds the mark of the
-  keys given.
+- Going back to the previous version: once the keys were given to one controller member, the previous version cannot
+  read that member's membership (it holds the mark of the keys given). Every member operation of the cluster then
+  stops on the previous version (adding, removing and renewing members, the member list, the peer connections that
+  check memberships), and a controller member's `torngatd` does not start on it (its membership section is a
+  controller's on a node that is not the first controller). Taking the role away does not help then: the ended
+  membership is kept for good, with its mark. Going back after a controller member was given the keys is not
+  possible in this version, not even by restoring a backup with the previous version (it refuses the same
+  membership). Before the keys were given to any controller member (`torngat member list` shows no controller member
+  that holds them or waits for its report), take the role `controller` away from every node but the first, and wait
+  until `torngat member list` no longer lists them; then go back.
 
 ## Connections resist later decryption by a quantum computer
 

@@ -107,6 +107,20 @@ The cluster is then as it was at the backup:
   ```sh
   torngatd restore --backup torngat-backup --keep-standby n2 --keep-standby n3
   ```
+- Controller members of then (nodes given the role `controller` that do not vote, see
+  [More controllers](nodes.md#more-controllers)): none is kept. Their copy of the store and the keys they may have been
+  given are of the old cluster. Each membership ends (`removed`), and every node other than the restored one loses its
+  role `controller`, whatever its membership. Restore prints them all, and you cannot name one to keep
+  (`--keep-standby` refuses it). On each such node, clear it, which also deletes the two keys it may hold:
+
+  ```sh
+  systemctl stop torngatd
+  torngatd member reset
+  systemctl start torngatd
+  ```
+
+  Then give it the role `controller` again if it should be a controller of the restored cluster: it becomes a new
+  member and takes the restored cluster's keys once, as the first time.
 - A backup made by an earlier version is refused before anything is written.
-- A backup whose memberships are not one controller, member 1, of the controller being restored, a voter, is refused
-  before anything is written (a backup of several controllers: their restore comes in a later version).
+- A backup whose memberships are not one voting controller, member 1, of the controller being restored, is refused
+  before anything is written: a backup of several voting controllers is restored in a later version.
