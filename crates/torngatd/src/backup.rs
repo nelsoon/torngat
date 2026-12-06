@@ -576,6 +576,7 @@ mod tests {
             issue_time: now,
             not_after: now + time::Duration::days(365),
             ek_sha256: None,
+            ak_sha256: None,
             renewal_token: None,
         };
         let filled = fill(
