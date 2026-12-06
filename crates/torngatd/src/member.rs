@@ -453,20 +453,13 @@ pub(crate) fn peer_protocol(_level: torngat_members::level::Level) -> u32 {
     1
 }
 
-/// A member starts sending in the lowest number it accepts (its own minus one, or 1), and rises
-/// only when the stored level maps to more ([`apply_level`]): until it has read the level, it
-/// must not send a number that a member of the previous release does not accept.
-pub(crate) fn start_low(protocol: &torngat_peer::Protocol) {
-    // Never refused: the number is the member's own or the one before it, and never 0.
-    let _ = protocol.set_active(protocol.own().saturating_sub(1).max(1));
-}
-
 /// How often a member reads the cluster level from its own replica.
 pub(crate) const LEVEL_EVERY: Duration = Duration::from_secs(5);
 
 /// Makes `protocol`'s active number the one the level stored in `store` maps to. The read is of
 /// this replica's applied state, so it works on a follower; a store without a level (or one this
-/// version does not read) leaves the number as it is.
+/// version does not read) leaves the number as it is: the lowest the member accepts, which
+/// `Wired::open` sets before Raft starts ([`torngat_peer::Protocol::start_low`]).
 pub(crate) async fn apply_level(
     store: &torngat_store::Store,
     protocol: &torngat_peer::Protocol,
@@ -546,7 +539,6 @@ impl Standby {
             )
             .await?,
         );
-        start_low(wired.dialer.protocol());
         // From the state Raft loaded from the store, not its first metrics (which show no
         // membership until its core has reported).
         let knows = torngat_peer::knows_voters(&wired.store).await;
@@ -907,13 +899,14 @@ mod tests {
         // A member of a later release (own number 2, which also accepts 1), not yet decided.
         let protocol = torngat_peer::Protocol::new(2).unwrap();
         assert_eq!(protocol.active(), 2, "the transport's own start");
-        // How a member starts: the lowest number it accepts, until the level says more.
-        start_low(&protocol);
+        // How a member starts (`Wired::open`): the lowest number it accepts, until the level says
+        // more.
+        protocol.start_low();
         assert_eq!(protocol.active(), 1);
         apply_level(&store, &protocol).await.unwrap();
         assert_eq!(protocol.active(), 1, "no level read: still the lowest");
         let first = torngat_peer::Protocol::current();
-        start_low(&first);
+        first.start_low();
         assert_eq!((first.own(), first.active()), (1, 1));
 
         level::write_first(&store, Level::new(2026, 1).unwrap())

@@ -789,3 +789,57 @@ async fn a_member_below_the_cluster_level_is_not_added() {
     standby.stop().await;
     leader.stop().await;
 }
+
+/// A stored cluster level that does not decode holds adds only: a member being taken away still
+/// goes out of Raft and ends `removed`, and a record `adding` (whose node passes every other check
+/// and reports a recent release) is not added; every pass succeeds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unreadable_level_holds_adds_and_not_removals() {
+    let c = Cluster::new().await;
+    let mut leader = c.first().await;
+    let s = leader.store().clone();
+    c.standby_record(&s).await;
+    let mut standby = c.start(2, Some(c.bootstrap())).await;
+    reconcile_until(&s, 2, MemberState::Learner).await;
+    s.put(
+        torngat_members::level::key().unwrap(),
+        b"{}".to_vec(),
+        Precondition::Absent,
+    )
+    .await
+    .unwrap();
+
+    let at = OffsetDateTime::now_utc();
+    let from = state(&torngat_members::read(&s).await.unwrap(), 2).unwrap();
+    torngat_members::set_state(&s, 2, &[from], MemberState::Removing, at)
+        .await
+        .unwrap();
+    let steps = reconcile_until(&s, 2, MemberState::Removed).await;
+    assert_eq!(steps, vec![Step::Remove(2), Step::Removed(2)]);
+
+    // The same node made a member again: `adding`, id 3, not added while the level is unreadable.
+    let node = c.creds[&2].node.clone();
+    report(&s, &node, Some("2099.1.0")).await;
+    let again = NewMember {
+        node,
+        kind: MemberKind::NonVoting,
+        address: Some(c.addresses[&2]),
+        spki_sha256: c.creds[&2].spki.clone(),
+    };
+    assert_eq!(torngat_members::create(&s, &again, at).await.unwrap(), 3);
+    let before = stored(&s, 3).await;
+    for _ in 0..3 {
+        let steps = membership::reconcile_once(&s, OffsetDateTime::now_utc())
+            .await
+            .unwrap();
+        assert!(steps.is_empty(), "{steps:?}");
+    }
+    assert_eq!(stored(&s, 3).await, before, "still adding");
+    let (raft, _) = RaftView::of(&s);
+    assert_eq!(
+        (raft.voters, raft.learners),
+        (BTreeSet::from([1]), BTreeSet::new())
+    );
+    standby.stop().await;
+    leader.stop().await;
+}

@@ -1178,8 +1178,8 @@ async fn run(
         store.shutdown().await?;
         return Err(e);
     }
-    // The peer protocol's active number follows the cluster level.
-    member::start_low(wired.dialer.protocol());
+    // The peer protocol's active number follows the cluster level (from the lowest number this
+    // member accepts, which `Wired::open` set before Raft started).
     tokio::spawn(member::follow_level(
         store.clone(),
         wired.dialer.protocol().clone(),
