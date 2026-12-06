@@ -222,11 +222,8 @@ async fn restore_with(
         Some(v) => serde_json::from_slice(v)?,
         None => TpmPolicy::default(),
     };
-    let Checked {
-        has_members: backup_has_members,
-        holders,
-        controllers,
-    } = check(&b.store, &b.name, &keep)?;
+    let checked = check(&b.store, &b.name, &keep)?;
+    let backup_has_members = checked.has_members;
     let key_cfg = node_key::for_controller(policy.required, &tpm_device)?;
     eprint!(
         "Restore controller {} as of {} (UTC)? Changes made since then are lost. \
@@ -259,8 +256,7 @@ async fn restore_with(
             &identity,
             peer_address,
             &keep,
-            holders,
-            controllers,
+            checked,
         )
         .await?;
         // The new token's digest replaces the backup's.
@@ -445,11 +441,12 @@ pub(crate) struct Filled {
 /// `name`, enrolled with `identity`: a new history, this machine's identity in place of the old
 /// controller's, member 1 for its new key at `peer_address` if given (also as its node's
 /// `spec.peer_address`); the backup's standbys ended; and the role `standby-controller` kept only
-/// on the nodes named in `keep`, taken away from every other node of `holders` (those that hold
-/// it in the backup, [`check`]), whatever its records; the backup's controller members that never
-/// voted ended, and the role `controller` taken away from every node of `controllers` (those other
-/// than `name` that hold it in the backup): none is kept. Restore makes no member: the running
-/// leader's reconciler makes a kept standby one again, under the role's checks.
+/// on the nodes named in `keep`, taken away from every other node of `checked.holders` (those
+/// that hold it in the backup, [`check`]), whatever its records; the backup's controller members
+/// that never voted ended, and the role `controller` taken away from every node of
+/// `checked.controllers` (those other than `name` that hold it in the backup): none is kept.
+/// Restore makes no member: the running leader's reconciler makes a kept standby one again, under
+/// the role's checks.
 pub(crate) async fn fill(
     store: &Store,
     rows: Vec<(Key, Vec<u8>)>,
@@ -457,8 +454,11 @@ pub(crate) async fn fill(
     identity: &torngat_pki::NodeIdentity,
     peer_address: Option<std::net::SocketAddr>,
     keep: &std::collections::BTreeSet<Name>,
-    holders: Vec<Name>,
-    controllers: Vec<Name>,
+    Checked {
+        holders,
+        controllers,
+        ..
+    }: Checked,
 ) -> Res<Filled> {
     let me = keys::node_identity(name)?;
     for (k, v) in rows {
@@ -950,18 +950,9 @@ mod tests {
             ak_sha256: None,
             renewal_token: None,
         };
-        let filled = fill(
-            &store,
-            rows,
-            &name("c1"),
-            &identity,
-            None,
-            &keep,
-            checked.holders,
-            checked.controllers,
-        )
-        .await
-        .unwrap();
+        let filled = fill(&store, rows, &name("c1"), &identity, None, &keep, checked)
+            .await
+            .unwrap();
         assert_eq!(filled.roles_taken, vec![name("c1"), name("n6")]);
         for (n, holds) in [("c1", false), ("n6", false), ("s2", true)] {
             let v = store

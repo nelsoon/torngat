@@ -710,8 +710,7 @@ async fn after_a_restore_a_reset_standby_joins_under_its_new_id_and_follows() {
         &identity(&new_key.1),
         Some(new_at),
         &keep,
-        checked.holders,
-        checked.controllers,
+        checked,
     )
     .await
     .unwrap();
