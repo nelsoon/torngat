@@ -32,6 +32,17 @@
 //!
 //! What the gate of the peer transport sees changes only through what Raft committed and its
 //! replica applied: the records are written through Raft, and Raft's membership is its own.
+//!
+//! **A learner's copy may be cleared** (`torngatd member reset` on its node): it then joins again
+//! under the same id with an empty store. At each pass the leader lets the log of each learner
+//! whose record is current and non-voting revert once ([`revertible`], openraft's
+//! `allow_next_revert`): when that learner answers with a log shorter than the leader last
+//! matched, the leader replicates to it again from nothing (a snapshot once the log is compacted),
+//! instead of stopping (openraft's debug assertion) or never finding a matching point (a release
+//! build). openraft keeps the permission in the leader's progress of that member, uses it up at
+//! the first reversion, and drops it with the leader's term, so every pass sets it again. Never
+//! for a voter or a controller record: a voter whose log reverts can lose committed entries, and
+//! one whose id comes back empty can elect itself from a past membership.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -97,6 +108,25 @@ impl RaftView {
     fn has(&self, id: NodeId) -> bool {
         self.voters.contains(&id) || self.learners.contains(&id)
     }
+}
+
+/// The learners whose log the leader lets revert once at this pass: each learner of Raft's
+/// committed membership that is not a voter there and whose record is current and of kind
+/// `non_voting`. None while a record cannot be read (it could be anyone's).
+pub fn revertible(members: &Members, raft: &RaftView) -> Vec<NodeId> {
+    if members.unreadable().next().is_some() {
+        return Vec::new();
+    }
+    members
+        .records()
+        .filter(|(id, r)| {
+            r.is_current()
+                && r.kind == MemberKind::NonVoting
+                && raft.learners.contains(id)
+                && !raft.voters.contains(id)
+        })
+        .map(|(id, _)| id)
+        .collect()
 }
 
 /// One step of one member.
@@ -283,6 +313,10 @@ pub async fn reconcile_once(
                 "a member is not in the store's Raft group, and its node cannot be added back \
                  (not active, or enrolled with another key): take its role away to remove it");
         }
+    }
+    for id in revertible(&members, &raft) {
+        // `false`: this replica no longer leads, or has no progress for it yet: nothing to allow.
+        store.allow_next_revert(id).await?;
     }
     let steps = plan(&members, &raft, |id, _| joinable.contains(&id));
     for step in &steps {

@@ -198,9 +198,10 @@ logged, and its copy is kept.
 
 A standby whose copy of the store is lost (its disk replaced, `/var/lib/torngat/store` deleted) does not start its
 copy again: it runs on as a plain node (its instances and the rest of its work go on) and says so in its log every 30
-seconds. To repair it, take its role away: the node is told to leave, removes what is left of its copy and its
-member certificate, and restarts `torngatd` once as a plain node. Then give the role back: it becomes a new member,
-with a new number, and gets a whole new copy. The same applies to a standby whose copy cannot start for
+seconds. To repair it, [clear its copy](#clear-a-standbys-copy) on the node: it becomes a member again with the same
+number and gets a whole new copy. Or take its role away: the node is told to leave, removes what is left of its copy
+and its member certificate, and restarts `torngatd` once as a plain node; then give the role back: it becomes a new
+member, with a new number, and gets a whole new copy. The same applies to a standby whose copy cannot start for
 another reason that its log names, as long as the cluster it belongs to is the one the controller runs.
 
 After a [restore](backup.md#restore), the standbys of the old cluster hold a copy of a cluster that no longer runs,
@@ -224,8 +225,10 @@ touched: the node's identity and key, its instances, volumes and pools stay as t
 `torngatd` runs, on a controller (its store is the cluster's: a controller is set up again with
 [`torngatd restore`](backup.md#restore)), and when there is nothing to clear. Nothing can run it from another machine.
 
-After the start, the node runs as a plain node, and becomes a member again if the controller makes it one (after
-a restore: under its new number).
+After the start, the node runs as a plain node. If it still has the role `standby-controller` in the cluster the
+controller runs, the controller makes it a member again with the same number: the node makes an empty copy, restarts
+`torngatd` once, and receives a whole new copy of the store, then every change. `torngat member list` shows it catch
+up. Without the role, it stays a plain node.
 
 Each member has a number of its own, never given to another member, also after it leaves. `node get` shows the
 node's membership in `status.member`:

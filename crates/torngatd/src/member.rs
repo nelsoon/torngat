@@ -10,8 +10,9 @@
 //!   (instances run in units of their own and are not touched). From then on `run` opens its store
 //!   on the peer transport and its listener. The leader named is taken once: the section's
 //!   `bootstrap` is removed for good once the store knows a voter, and a member whose section has
-//!   none and whose store knows no voter (it lost its store) does not start Raft: it is made a
-//!   member again through the role (a new Raft id).
+//!   none and whose store knows no voter (it lost its store) does not start Raft: its copy is
+//!   cleared (`torngatd member reset`, [`crate::reset`]) and it joins again under the same id, or
+//!   it is made a member again through the role (a new Raft id).
 //! - A node told that its membership is removed writes its section away first, then wipes its
 //!   store and its member certificates, and restarts as a plain node. A store directory left
 //!   without a section (a crash in between) is wiped when `run` starts.
@@ -147,7 +148,8 @@ pub(crate) fn check_cluster(data: &Path, m: &MemberConfig) -> Res<ClusterUid> {
         .into()),
         None => Err(format!(
             "{}: the store has no cluster uid (it was lost or never made): Raft is not started; \
-             this member must be made again (its role taken away, then given back)",
+             clear this node's copy (`torngatd member reset`, with torngatd stopped) to take a \
+             fresh one, or make it a member again (its role taken away, then given back)",
             dir.display()
         )
         .into()),
@@ -455,7 +457,8 @@ impl Standby {
     /// or a new one), and serves its listener at its address. Its first data comes only from the
     /// leader its section names, until its store knows a voter; then the section's leader is
     /// removed for good. A store that knows no voter while the section names no leader is refused:
-    /// this member lost its store, and is made again through the role.
+    /// this member lost its store (its copy is cleared with `torngatd member reset`, or it is made
+    /// again through the role).
     pub(crate) async fn start(ctx: &Ctx, m: &MemberConfig) -> Res<Self> {
         let data = &ctx.data;
         let uid = check_cluster(data, m)?;
@@ -492,8 +495,9 @@ impl Standby {
                 wired.store.shutdown().await?;
                 return Err(format!(
                     "member {} has no data and no leader to take it from (its store was lost): \
-                     Raft is not started; make it a member again (take its role away, then give \
-                     it back)",
+                     Raft is not started; clear this node's copy (`torngatd member reset`, with \
+                     torngatd stopped) to take a fresh one, or make it a member again (take its \
+                     role away, then give it back)",
                     m.id
                 )
                 .into());

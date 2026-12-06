@@ -277,6 +277,23 @@ impl Store {
         }
     }
 
+    /// On the leader: lets member `id`'s next log reversion through once (openraft's
+    /// `allow_next_revert`): if that member's log turns out shorter than the leader last matched
+    /// (it lost or wiped its copy), the leader starts replicating to it again from nothing, instead
+    /// of stopping (a debug build's assertion) or never finding a matching point (a release
+    /// build). Consumed by one reversion; kept by the leader's progress of that member until then,
+    /// and gone with the leader's term. `Ok(false)` when this replica does not lead or has no
+    /// progress for `id`. For a member that never votes only: a voter that loses its log can lose
+    /// committed entries.
+    pub async fn allow_next_revert(&self, id: NodeId) -> Result<bool, StoreError> {
+        self.check_open()?;
+        match self.raft.trigger().allow_next_revert(&id, true).await {
+            Ok(Ok(())) => Ok(true),
+            Ok(Err(_)) => Ok(false),
+            Err(e) => Err(StoreError::Raft(e.to_string())),
+        }
+    }
+
     /// Opens (or creates) the replica stored in `dir` and starts its Raft node. The node does
     /// nothing until it is [initialized](Store::initialize) or added to an existing cluster.
     pub async fn open<N>(
