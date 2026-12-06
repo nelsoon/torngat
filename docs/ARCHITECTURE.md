@@ -195,9 +195,7 @@ of the model from day one.
   a non-voting record `adding` whose node is active and enrolled with the record's key is added as a
   learner, then marked `learner`, then `ready` once caught up; a record `removing` is taken out of
   Raft (no answer of the member needed), then marked `removed`. Learners that no current record names
-  are taken out. At each pass the leader lets the log of each current non-voting learner revert once
-  (openraft's `allow_next_revert`, never for a voter), so that a standby whose copy was cleared
-  joins again under the same id and takes a fresh copy. Administrators see the members with
+  are taken out. Administrators see the members with
   their health as the leader sees it (`GET /v1/platform/members`, `torngat member list`). A node
   learns of its membership in its `Sync` stream (kind `MEMBER`,
   `torngat_api::node::MemberInstruction`, derived from the records like the node's other objects):
@@ -237,9 +235,7 @@ of the model from day one.
   `node.json` holds a member section (version, Raft id, cluster uid, kind, a non-voting member's
   address and, until its store knows a voter, the leader named in its instruction); `run` refuses a
   store whose cluster uid is not the section's, and a non-voting member whose store knows no voter
-  and whose section names no leader (it lost its store: its copy is cleared with `torngatd member
-  reset`, run on the node with the daemon stopped, and it joins again under the same id; or it is
-  made a member again through the role, under a new id).
+  and whose section names no leader (it lost its store: it is made a member again through the role).
   A member whose store cannot start runs on as a plain node, still acting on what it is told, and
   tries its store again every 30 s.
   A node told to join gets its certificate, makes an empty store with the cluster uid, writes its

@@ -11,10 +11,8 @@
 //! `torngatd` runs on the state directory ([`crate::hold_state`]) or a store holds the store
 //! directory open (`torngat_store::lock`), and when there is nothing to reset.
 //!
-//! After the next start the node is a plain node. If the cluster's controller still holds its
-//! current non-voting record, its instruction makes it a member again under the same id, with an
-//! empty store: the leader lets that member's log revert once (the reconciler, see
-//! `torngat_controller::membership`) and sends it a fresh copy.
+//! After the next start the node is a plain node, and acts on what the controller tells it of its
+//! membership.
 
 use std::path::{Path, PathBuf};
 
@@ -82,8 +80,8 @@ pub(crate) fn run(data: &Path) -> Res<()> {
         println!("Removed {}.", d.display());
     }
     println!(
-        "Start torngatd again: the node runs as a plain node; if it is still a standby controller, \
-         the controller makes it a member again and sends it a fresh copy of the store."
+        "Start torngatd again: the node runs as a plain node, and becomes a member of the store \
+         again if the controller makes it one."
     );
     Ok(())
 }
