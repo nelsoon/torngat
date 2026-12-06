@@ -9,7 +9,7 @@ It does **not** have the data on volumes, nor the admin token.
 
 - Store it away from the cluster, and not with the backups. **Whoever has both a backup and the code controls the
   cluster.**
-- Lost, or on a cluster that has none: stop `torngatd` (instances keep running) and make another. Earlier backups still need the old one.
+- Lost, or on a cluster that has none: stop `torngatd` (instances keep running) and make another. Earlier backups still need the old one. It is refused while `torngatd` runs.
 
   ```sh
   systemctl stop torngatd
@@ -70,7 +70,7 @@ The cluster is then as it was at the backup:
   `/var/lib/torngat`, and use a new token. One that was removed since then is accepted again.
 - The keys of volumes deleted since then come back. Delete old backups that you no longer need.
 - Join tokens do not come back: make new ones.
-- Settings are those of then, such as whether nodes need a TPM.
+- Settings are those of then, such as whether nodes need a TPM, and which TPM makers' certificates are trusted.
 - Memberships of the controllers' store ([Standby controllers](nodes.md#standby-controllers)): the restored
   controller stays member 1, now for its new identity. It keeps the peer address it had, unless you give
   `torngatd restore --peer-address <ip>[:<port>]` (a machine with another address), which also becomes the node's own
@@ -107,5 +107,6 @@ The cluster is then as it was at the backup:
   ```sh
   torngatd restore --backup torngat-backup --keep-standby n2 --keep-standby n3
   ```
+- A backup made by an earlier version is refused before anything is written.
 - A backup whose memberships are not one controller, member 1, of the controller being restored, a voter, is refused
   before anything is written (a backup of several controllers: their restore comes in a later version).

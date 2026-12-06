@@ -115,9 +115,10 @@ async fn env() -> Env {
     ));
     let links = ctl.links.clone();
     tokio::spawn(ctl.run_scheduler(Duration::from_millis(100)));
+    torngat_apiserver::testing::write_token(&store, TOKEN).await;
     let api = torngat_apiserver::router(AppState {
         store: store.clone(),
-        token: AdminToken::new(TOKEN).unwrap(),
+        token: AdminToken::stored().unwrap(),
         ca_hash: pki.ca.hash(),
         backup: torngat_apiserver::Backup::new(|| async { Ok(None) }),
         uploads: None,

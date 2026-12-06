@@ -31,6 +31,7 @@ pub mod sync_history;
 pub mod sync_plan;
 mod sync_service;
 pub mod tls;
+pub mod tpm_roots;
 pub mod volume_keys;
 
 use std::collections::HashMap;
@@ -39,7 +40,7 @@ use std::time::{Duration, Instant};
 
 use torngat_api::Name;
 use torngat_keys::PlatformKey;
-use torngat_store::Store;
+use torngat_store::{Store, StoreError};
 
 pub use deletes::finish_deletes_once;
 pub use disks::disks_once;
@@ -125,71 +126,137 @@ impl Controller {
         self
     }
 
-    /// Runs the reconcile loops (scheduling, operation completion, housekeeping) forever.
+    /// Runs the reconcile loops (scheduling, operation completion, housekeeping) forever, a round
+    /// every `every`, each only while this controller is the confirmed leader: a round starts only
+    /// once [`Store::confirm_leader`] has confirmed it (a quorum acknowledged it after the call),
+    /// and stops before its next pass once this replica no longer takes itself for the leader.
+    /// Every pass reads linearizably (refused on a replica that does not lead) and writes with a
+    /// compare-and-swap through Raft (refused on a replica that no longer leads, and never
+    /// committed from one whose term has passed), so a pass still running when leadership is lost
+    /// writes nothing that lands.
     pub async fn run_scheduler(self, every: Duration) {
-        const HOUSEKEEPING_EVERY: Duration = Duration::from_secs(60);
-        let mut last_housekeeping: Option<Instant> = None;
-        const CERTIFICATES_EVERY: Duration = Duration::from_secs(24 * 3600);
-        let mut last_certificates: Option<Instant> = None;
+        let mut last = Housekeeping::default();
+        // Whether the last confirmation failed for want of an answer: logged once until it
+        // succeeds again, not at every tick.
+        let mut unanswered = false;
         loop {
-            // First, so that this round's disks and interface passes release what it held.
-            if let Err(e) = finish_deletes_once(&self).await {
-                tracing::warn!(error = %e, "instance delete pass failed");
-            }
-            let world = match disks::disks_once(&self).await {
-                Ok((w, 0)) => w,
-                // What it changed (such as a boot disk it made) is read again.
-                Ok(_) => disks::World::read(&self.store).await.unwrap_or_else(|e| {
-                    tracing::warn!(error = %e, "cannot read instances and volumes");
-                    None
-                }),
+            match self.store.confirm_leader().await {
+                Ok(()) => {
+                    if std::mem::take(&mut unanswered) {
+                        tracing::info!("confirmed as the leader again: scheduler rounds resume");
+                    }
+                    self.round(&mut last).await;
+                }
+                // Another controller leads, or none does yet; or this one is stopping.
+                Err(StoreError::NotLeader { .. } | StoreError::Closed) => {}
                 Err(e) => {
-                    tracing::warn!(error = %e, "disks pass failed");
-                    None
-                }
-            };
-            if let Err(e) = schedule_once(&self, world.as_ref()).await {
-                tracing::warn!(error = %e, "scheduling pass failed");
-            }
-            if let Err(e) = storage::storage_once(&self).await {
-                tracing::warn!(error = %e, "storage pass failed");
-            }
-            if let Err(e) = interfaces::interfaces_once(&self).await {
-                tracing::warn!(error = %e, "interface pass failed");
-            }
-            if let Err(e) = images::images_once(&self).await {
-                tracing::warn!(error = %e, "image pass failed");
-            }
-            if let Err(e) = complete_operations_once(&self).await {
-                tracing::warn!(error = %e, "operation pass failed");
-            }
-            if last_housekeeping.is_none_or(|t| t.elapsed() >= HOUSEKEEPING_EVERY) {
-                last_housekeeping = Some(Instant::now());
-                // Expired tokens are already refused.
-                if let Err(e) = expire_join_tokens_once(&self.store).await {
-                    tracing::warn!(error = %e, "join token expiry pass failed");
-                }
-                // Also so that the previous version can read those identities again.
-                let now = time::OffsetDateTime::now_utc();
-                let max = identity::MAX_TOKEN_EXPIRIES;
-                if let Err(e) = identity::expire_renewal_tokens_once(&self.store, now, max).await {
-                    tracing::warn!(error = %e, "renewal token expiry pass failed");
-                }
-                if let Err(e) = destroy_volume_keys_once(&self.store).await {
-                    tracing::warn!(error = %e, "volume key pass failed");
-                }
-                // Once a day: nodes whose certificate renewal has not succeeded.
-                if last_certificates.is_none_or(|t| t.elapsed() >= CERTIFICATES_EVERY) {
-                    last_certificates = Some(Instant::now());
-                    let now = time::OffsetDateTime::now_utc();
-                    if let Err(e) = identity::warn_expiring_once(&self.store, now).await {
-                        tracing::warn!(error = %e, "certificate expiry pass failed");
+                    if !std::mem::replace(&mut unanswered, true) {
+                        tracing::warn!(error = %e,
+                            "not confirmed as the leader: no scheduler round until it is");
                     }
                 }
             }
             tokio::time::sleep(every).await;
         }
     }
+
+    /// One round of [`Controller::run_scheduler`], started by the confirmed leader.
+    async fn round(&self, last: &mut Housekeeping) {
+        let leads = || self.store.believes_leader();
+        // First, so that this round's disks and interface passes release what it held.
+        if let Err(e) = finish_deletes_once(self).await {
+            tracing::warn!(error = %e, "instance delete pass failed");
+        }
+        if !leads() {
+            return;
+        }
+        let world = match disks::disks_once(self).await {
+            Ok((w, 0)) => w,
+            // What it changed (such as a boot disk it made) is read again.
+            Ok(_) => disks::World::read(&self.store).await.unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "cannot read instances and volumes");
+                None
+            }),
+            Err(e) => {
+                tracing::warn!(error = %e, "disks pass failed");
+                None
+            }
+        };
+        if !leads() {
+            return;
+        }
+        if let Err(e) = schedule_once(self, world.as_ref()).await {
+            tracing::warn!(error = %e, "scheduling pass failed");
+        }
+        if !leads() {
+            return;
+        }
+        if let Err(e) = storage::storage_once(self).await {
+            tracing::warn!(error = %e, "storage pass failed");
+        }
+        if !leads() {
+            return;
+        }
+        if let Err(e) = interfaces::interfaces_once(self).await {
+            tracing::warn!(error = %e, "interface pass failed");
+        }
+        if !leads() {
+            return;
+        }
+        if let Err(e) = images::images_once(self).await {
+            tracing::warn!(error = %e, "image pass failed");
+        }
+        if !leads() {
+            return;
+        }
+        if let Err(e) = complete_operations_once(self).await {
+            tracing::warn!(error = %e, "operation pass failed");
+        }
+        if !leads()
+            || last
+                .housekeeping
+                .is_some_and(|t| t.elapsed() < HOUSEKEEPING_EVERY)
+        {
+            return;
+        }
+        last.housekeeping = Some(Instant::now());
+        // Expired tokens are already refused.
+        if let Err(e) = expire_join_tokens_once(&self.store).await {
+            tracing::warn!(error = %e, "join token expiry pass failed");
+        }
+        // Also so that the previous version can read those identities again.
+        let now = time::OffsetDateTime::now_utc();
+        let max = identity::MAX_TOKEN_EXPIRIES;
+        if let Err(e) = identity::expire_renewal_tokens_once(&self.store, now, max).await {
+            tracing::warn!(error = %e, "renewal token expiry pass failed");
+        }
+        if let Err(e) = destroy_volume_keys_once(&self.store).await {
+            tracing::warn!(error = %e, "volume key pass failed");
+        }
+        // Once a day: nodes whose certificate renewal has not succeeded.
+        if last
+            .certificates
+            .is_none_or(|t| t.elapsed() >= CERTIFICATES_EVERY)
+        {
+            last.certificates = Some(Instant::now());
+            let now = time::OffsetDateTime::now_utc();
+            if let Err(e) = identity::warn_expiring_once(&self.store, now).await {
+                tracing::warn!(error = %e, "certificate expiry pass failed");
+            }
+        }
+    }
+}
+
+/// How often the scheduler's housekeeping passes run (token expiry, destroyed volume keys).
+const HOUSEKEEPING_EVERY: Duration = Duration::from_secs(60);
+/// How often the scheduler warns of nodes whose certificate renewal has not succeeded.
+const CERTIFICATES_EVERY: Duration = Duration::from_secs(24 * 3600);
+
+/// When the scheduler's periodic passes last ran.
+#[derive(Debug, Default)]
+struct Housekeeping {
+    housekeeping: Option<Instant>,
+    certificates: Option<Instant>,
 }
 
 /// TLS for the control endpoint.

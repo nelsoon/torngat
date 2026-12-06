@@ -26,6 +26,28 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## The admin token and the TPM vendor roots are kept in the cluster
+
+The cluster keeps the TPM vendor roots (the CA certificates given to `torngatd init --tpm-ca`) and the admin token's
+digest (what checks the token, not the token) in its own state; backups carry them. The admin token works as before:
+`torngatd init` writes it to `/var/lib/torngat/admin-token`, and `torngatd restore` makes a new one there, after
+which the old token no longer works.
+
+- **After this update an existing controller does not start**: `torngatd run` stops with a message saying that the
+  controller was set up by an earlier version. Setting it up again (`torngatd init`) makes a **new cluster**, with a
+  new CA and a new platform key: every node must join it again, and the data on the old cluster's encrypted volumes
+  can no longer be read. To keep that data, stay on the earlier version (or restore with it) until the cluster can be
+  made again.
+- A backup made by an earlier version is not restored: `torngatd restore` refuses it, with the same explanation,
+  before it writes anything. Make a new backup once the controller is set up again.
+- The admin token can no longer be changed by editing `/var/lib/torngat/admin-token` and restarting `torngatd`: what
+  counts is what the cluster keeps. The way to a new token is a restore, which makes one. If the token file is lost,
+  no new backup can be taken (backups are made through the API): restore the latest backup you have, which makes a
+  new token.
+- TPM makers' certificates can no longer be added after `torngatd init` (`/var/lib/torngat/pki/tpm-roots` is no longer
+  written or read). For a TPM whose maker's certificate the cluster does not have, make its join token for that TPM
+  (its pin from `torngatd tpm-pin`, as `ek_sha256`).
+
 ## Boot proof at join
 
 A node now proves, at join, what it booted: Secure Boot on, the firmware's Secure Boot lists holding only certificates
