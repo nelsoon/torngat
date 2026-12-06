@@ -2833,6 +2833,13 @@ async fn the_controller_role_makes_a_controller_record_under_its_checks() {
         record_of(&e.store, "c0").await.unwrap().1.state,
         MemberState::Voter
     );
+    // Not removed while a member: the hint names the role of its record's kind.
+    let (s, v) = call(&e.app, "DELETE", "/v1/platform/nodes/c0", None, true).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert!(
+        v.to_string().contains("take its controller role away"),
+        "{v}"
+    );
     e.store.shutdown().await.unwrap();
 }
 

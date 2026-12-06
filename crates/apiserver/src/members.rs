@@ -57,9 +57,17 @@ pub(crate) async fn read(st: &AppState) -> Result<Members, ApiError> {
     Ok(members)
 }
 
-/// Whether `node` has a member record that is not removed (an error when that cannot be told).
-pub(crate) async fn is_member(st: &AppState, node: &Name) -> Result<bool, ApiError> {
-    Ok(read(st).await?.current(node).map_err(member_err)?.is_some())
+/// The kind of `node`'s member record that is not removed, if it has one (an error when that
+/// cannot be told).
+pub(crate) async fn member_kind(
+    st: &AppState,
+    node: &Name,
+) -> Result<Option<MemberKind>, ApiError> {
+    Ok(read(st)
+        .await?
+        .current(node)
+        .map_err(member_err)?
+        .map(|(_, _, r)| r.kind))
 }
 
 /// What node status shows of `node`'s membership: its record that is not removed, or why that
@@ -117,6 +125,7 @@ fn health(
                 raft_role: None,
                 behind: None,
                 last_contact_ms: None,
+                keys_sent: r.keys_sent,
             };
             if leads {
                 m.raft_role = Some(if id == me {

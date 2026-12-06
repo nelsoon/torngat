@@ -153,6 +153,14 @@ pub struct MemberHealth {
     /// leader).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_contact_ms: Option<u64>,
+    /// When the keys a leader needs were given to it (a controller member that does not vote;
+    /// absent: never).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    pub keys_sent: Option<time::OffsetDateTime>,
 }
 
 /// A member's place in Raft's membership.
@@ -1388,6 +1396,7 @@ mod tests {
                 raft_role: None,
                 behind: None,
                 last_contact_ms: None,
+                keys_sent: None,
             }],
             ..Default::default()
         };
@@ -1398,6 +1407,16 @@ mod tests {
         );
         let back: MemberList = serde_json::from_str(&text).unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(back, bare);
+        // A controller member given the keys: when, shown.
+        let mut given = bare.clone();
+        given.members[0].keys_sent = Some(time::OffsetDateTime::UNIX_EPOCH);
+        let text = serde_json::to_string(&given).unwrap_or_default();
+        assert!(
+            text.contains(r#""keys_sent":"1970-01-01T00:00:00Z""#),
+            "{text}"
+        );
+        let back: MemberList = serde_json::from_str(&text).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(back, given);
     }
 
     /// A peer address is one other members can reach: unicast, not loopback nor unspecified, a

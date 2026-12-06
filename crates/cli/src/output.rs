@@ -165,6 +165,11 @@ pub fn member_notes(v: &Value) -> Vec<String> {
     {
         let waits = match m.pointer("/state").and_then(Value::as_str) {
             Some("adding") => "waits to be added to the store's Raft group as a learner",
+            Some("learner") if m.pointer("/keys_sent").is_some() => {
+                "was given the keys a leader needs and its node has not reported that it holds \
+                 them: look at the node's log; if they never arrived there, take the role \
+                 controller away and give it again (a new membership, which takes them once)"
+            }
             Some("learner") => {
                 "waits for the keys a leader needs (given once it caught up and its boot is \
                  proved), then for its node to report that it holds them"
@@ -461,13 +466,16 @@ mod tests {
             json!({"id": 4, "node": "c4", "kind": "controller", "state": state,
                 "since": "2026-01-01T00:00:00Z"})
         };
+        let mut given = at("learner");
+        given["keys_sent"] = json!("2026-01-02T00:00:00Z");
         let v = json!({"members": [at("voter"), at("removing"), learner.clone(), at("adding"),
-            at("learner"), at("ready")]});
+            at("learner"), given, at("ready")]});
         let notes = member_notes(&v);
-        assert_eq!(notes.len(), 3, "{notes:?}");
+        assert_eq!(notes.len(), 4, "{notes:?}");
         assert!(notes[0].starts_with("member 4 (c4), a controller: waits to be added"));
         assert!(notes[1].contains("waits for the keys a leader needs"));
-        assert!(notes[2].contains("does not vote in this version"));
+        assert!(notes[2].contains("has not reported that it holds them"));
+        assert!(notes[3].contains("does not vote in this version"));
     }
 
     #[test]
