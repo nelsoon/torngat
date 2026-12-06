@@ -125,7 +125,8 @@ fn a_new_admin_token_replaces_the_old_one() {
     assert_eq!(r.status(&old), 200);
     r.stop();
 
-    // A file left by an interrupted run: refused with what to do, nothing changed.
+    // A file left by a run cut off before its store write: refused with what to do, nothing
+    // changed. As it says: the token in admin-token is taken, so the new file goes.
     std::fs::write(&next, "left over").unwrap();
     let e = refused(
         torngatd(&["new-admin-token"], &data),
@@ -134,13 +135,16 @@ fn a_new_admin_token_replaces_the_old_one() {
     assert!(e.contains("move") && e.contains("admin-token.new"), "{e}");
     assert_eq!(std::fs::read_to_string(&file).unwrap(), old);
     assert_eq!(std::fs::read_to_string(&next).unwrap(), "left over");
+    let r = run(&data);
+    assert_eq!(r.status(&old), 200);
+    r.stop();
     std::fs::remove_file(&next).unwrap();
 
     // Stopped: a new token, in the same file, 0600; the old one is refused from then on.
     let said = ok(torngatd(&["new-admin-token"], &data));
     let new = std::fs::read_to_string(&file).unwrap();
     assert_ne!(new, old);
-    assert!(new.len() >= 32);
+    assert_eq!(new.len(), 64, "32 random bytes, in hex");
     assert!(said.contains(&file.display().to_string()), "{said}");
     assert!(
         !said.contains(&new) && !said.contains(&old),
@@ -154,5 +158,20 @@ fn a_new_admin_token_replaces_the_old_one() {
     let r = run(&data);
     assert_eq!(r.status(&old), 401);
     assert_eq!(r.status(&new), 200);
+    r.stop();
+
+    // A run cut off after its store write, before the rename: the store checks the new token,
+    // which is only in admin-token.new (made here from the run above by moving the files back).
+    std::fs::rename(&file, &next).unwrap();
+    std::fs::write(&file, &old).unwrap();
+    refused(
+        torngatd(&["new-admin-token"], &data),
+        "an earlier new-admin-token was interrupted",
+    );
+    // As it says: the token in admin-token is refused, so the new file is moved into place.
+    let r = run(&data);
+    assert_eq!(r.status(&std::fs::read_to_string(&file).unwrap()), 401);
+    std::fs::rename(&next, &file).unwrap();
+    assert_eq!(r.status(&std::fs::read_to_string(&file).unwrap()), 200);
     r.stop();
 }

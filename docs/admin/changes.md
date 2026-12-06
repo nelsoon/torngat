@@ -28,7 +28,8 @@ node; without them no update can be made.
 
 ## New admin token
 
-`torngatd new-admin-token` replaces the admin token, also when the file holding it was lost. On the controller, as
+`torngatd new-admin-token` replaces the admin token, also when the file holding it was lost. It works only while
+the controller is the only voting controller of the cluster (standby controllers do not count). On the controller, as
 root, with `torngatd` stopped (instances keep running):
 
 ```sh
@@ -40,8 +41,9 @@ systemctl start torngatd
 It writes the new token to `/var/lib/torngat/admin-token` (mode 0600, readable by root only) and prints only that
 path; the old token is refused from then on. Copy the new one wherever you kept the old.
 
-- It refuses, and changes nothing, while `torngatd` runs, on a node that is not the controller, and on a controller
-  set up by an earlier version.
+- It refuses, and changes nothing, while `torngatd` runs, on a node that is not the controller, on a controller set
+  up by an earlier version, and when the cluster has more than one voting controller: replacing the token is not
+  possible on such a cluster yet.
 - It writes the new token to `admin-token.new` first, then makes the cluster take it, then renames the file to
   `admin-token`. If it is cut off in between, the next run stops and says so: start `torngatd`, and if the token in
   `admin-token` is refused, move `admin-token.new` to `admin-token`; otherwise remove `admin-token.new`.

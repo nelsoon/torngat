@@ -528,21 +528,14 @@ async fn open_store_unled(
 async fn new_admin_token_cmd(data: PathBuf) -> Res<()> {
     let next = data.join(ADMIN_TOKEN_NEXT);
     let token = data.join(ADMIN_TOKEN);
-    let interrupted = || -> Res<()> {
-        Err(format!(
-            "{} is there: an earlier new-admin-token was interrupted, and that file may hold the \
-             token the store checks. Start torngatd: if the token in {} is refused, move {} to \
-             {}; otherwise remove {}. Then run this again if you still want a new token",
-            next.display(),
-            token.display(),
-            next.display(),
-            token.display(),
-            next.display(),
-        )
-        .into())
-    };
     if next.exists() {
-        return interrupted();
+        return Err(format!(
+            "{} is there: an earlier new-admin-token was interrupted, and that file may hold the \
+             token the store checks. {} Then run this again if you still want a new token",
+            next.display(),
+            which_token(&token, &next),
+        )
+        .into());
     }
     let store = open_offline(&data, Alone::OnlyVoter).await?;
     let replaced = async {
@@ -560,6 +553,17 @@ async fn new_admin_token_cmd(data: PathBuf) -> Res<()> {
             );
         };
         let digest = new_admin_token(&next)?;
+        // The new file's directory entry too, before the store takes its digest: after a power
+        // loss the token in force is always in a file.
+        if let Err(e) = std::fs::File::open(&data).and_then(|d| d.sync_all()) {
+            let _ = std::fs::remove_file(&next);
+            return Err(format!(
+                "{}: {e}: the token in {} is unchanged",
+                data.display(),
+                token.display()
+            )
+            .into());
+        }
         let written = store
             .put(
                 key,
@@ -567,46 +571,102 @@ async fn new_admin_token_cmd(data: PathBuf) -> Res<()> {
                 torngat_store::Precondition::Revision(current.revision),
             )
             .await;
-        match written {
-            Ok(_) => {}
-            // Refused before anything was proposed: the old token stays in force.
-            Err(
-                e @ (torngat_store::StoreError::PreconditionFailed { .. }
-                | torngat_store::StoreError::NotLeader { .. }
-                | torngat_store::StoreError::ValueTooLarge),
-            ) => {
-                std::fs::remove_file(&next)?;
-                return Err(format!(
-                    "the store refused the new digest ({e}): the token in {} is unchanged",
-                    token.display()
-                )
-                .into());
-            }
-            Err(e) => {
-                return Err(format!(
-                    "the store did not confirm the new digest ({e}); it may still have been \
-                     written. Start torngatd: if the token in {} is refused, move {} to {}; \
-                     otherwise remove {}",
-                    token.display(),
-                    next.display(),
-                    token.display(),
-                    next.display(),
-                )
-                .into());
-            }
+        if let Err(e) = written {
+            return Err(digest_not_written(digest_write(&e), &e, &token, &next).into());
         }
-        std::fs::rename(&next, &token)?;
-        std::fs::File::open(&data)?.sync_all()?;
+        // From here the new token is in force.
+        std::fs::rename(&next, &token)
+            .and_then(|()| std::fs::File::open(&data)?.sync_all())
+            .map_err(|e| {
+                format!(
+                    "the new token is in force, and is only in {} ({e}). {}",
+                    next.display(),
+                    which_token(&token, &next)
+                )
+            })?;
         Ok(())
     }
     .await;
-    store.shutdown().await?;
-    replaced?;
-    println!(
-        "New admin token: {} (the old one is refused from now on). Start torngatd again.",
-        token.display()
-    );
-    Ok(())
+    let stopped = store.shutdown().await;
+    match (replaced, stopped) {
+        (Ok(()), stopped) => {
+            println!(
+                "New admin token: {} (the old one is refused from now on). Start torngatd again.",
+                token.display()
+            );
+            stopped.map_err(|e| {
+                format!("the token was replaced; stopping the store then failed: {e}").into()
+            })
+        }
+        (Err(e), Ok(())) => Err(e),
+        (Err(e), Err(s)) => Err(format!("{e} (stopping the store failed too: {s})").into()),
+    }
+}
+
+/// What the operator does when it is not known whether the token in force is in `token` or in
+/// `next` (`new-admin-token` interrupted, or its store write not confirmed).
+fn which_token(token: &Path, next: &Path) -> String {
+    format!(
+        "Start torngatd: if the token in {} is refused, move {} to {}; otherwise remove {}.",
+        token.display(),
+        next.display(),
+        token.display(),
+        next.display(),
+    )
+}
+
+/// What a store write of the new digest that failed with an error means for the token files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DigestWrite {
+    /// Refused before it was proposed: the old token stays in force.
+    Refused,
+    /// It may still be committed: either token may be in force.
+    Unknown,
+}
+
+/// Every error, named (no wildcard): a new one must be placed here.
+fn digest_write(e: &torngat_store::StoreError) -> DigestWrite {
+    use torngat_store::StoreError as E;
+    match e {
+        E::PreconditionFailed { .. } | E::ValueTooLarge => DigestWrite::Refused,
+        // `NotLeader` too: openraft can answer it for a proposal already in flight.
+        E::NotLeader { .. }
+        | E::Unavailable
+        | E::Closed
+        | E::Raft(_)
+        | E::Io(_)
+        | E::WatchLagged => DigestWrite::Unknown,
+    }
+}
+
+/// Acts on the files after a store write of the new digest failed with `e` (`what`, from
+/// [`digest_write`]), and says what happened: refused, `next` is removed (the old token in
+/// `token` is unchanged); unknown, `next` is kept, with what to do.
+fn digest_not_written(
+    what: DigestWrite,
+    e: &torngat_store::StoreError,
+    token: &Path,
+    next: &Path,
+) -> String {
+    match what {
+        DigestWrite::Refused => {
+            let said = format!(
+                "the store refused the new digest ({e}): the token in {} is unchanged",
+                token.display()
+            );
+            match std::fs::remove_file(next) {
+                Ok(()) => said,
+                Err(r) => format!(
+                    "{said}; {} could not be removed ({r}): remove it",
+                    next.display()
+                ),
+            }
+        }
+        DigestWrite::Unknown => format!(
+            "the store did not confirm the new digest ({e}); it may still have been written. {}",
+            which_token(token, next)
+        ),
+    }
 }
 
 /// Waits until `store`, the one voter of its cluster, leads.
@@ -1986,6 +2046,56 @@ mod tests {
             .to_string();
         assert_eq!(e, "this node is not a controller");
         assert_eq!(files(data.path()), (false, false));
+    }
+
+    /// Every store error is placed: refused before it was proposed (the new token's file is
+    /// removed, the old token is unchanged), or of unknown outcome (the file is kept, with what to
+    /// do); `NotLeader` is unknown (openraft can answer it for a proposal in flight).
+    #[test]
+    fn a_failed_digest_write_keeps_or_removes_the_new_file_by_its_outcome() {
+        use torngat_store::StoreError as E;
+        for e in [E::PreconditionFailed { current: Some(3) }, E::ValueTooLarge] {
+            assert_eq!(digest_write(&e), DigestWrite::Refused, "{e}");
+        }
+        for e in [
+            E::NotLeader { leader: None },
+            E::Unavailable,
+            E::Closed,
+            E::Raft("stopped".into()),
+            E::Io(std::io::Error::other("disk")),
+            E::WatchLagged,
+        ] {
+            assert_eq!(digest_write(&e), DigestWrite::Unknown, "{e}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (token, next) = (
+            dir.path().join(ADMIN_TOKEN),
+            dir.path().join(ADMIN_TOKEN_NEXT),
+        );
+        std::fs::write(&token, "old").unwrap();
+        std::fs::write(&next, "new").unwrap();
+        let e = E::Unavailable;
+        let said = digest_not_written(DigestWrite::Unknown, &e, &token, &next);
+        assert!(
+            said.contains("may still have been written")
+                && said.contains(&which_token(&token, &next)),
+            "{said}"
+        );
+        assert!(next.exists(), "kept");
+        let e = E::PreconditionFailed { current: Some(3) };
+        let said = digest_not_written(DigestWrite::Refused, &e, &token, &next);
+        assert!(
+            said.contains("is unchanged") && !said.contains("could not"),
+            "{said}"
+        );
+        assert!(!next.exists(), "removed");
+        assert_eq!(std::fs::read_to_string(&token).unwrap(), "old");
+        // Its removal fails (it is gone): both said.
+        let said = digest_not_written(DigestWrite::Refused, &e, &token, &next);
+        assert!(
+            said.contains("is unchanged") && said.contains("could not be removed"),
+            "{said}"
+        );
     }
 
     /// `run` refuses a store set up before the admin token's digest and the TPM vendor roots were
