@@ -25,6 +25,9 @@ matters.
   ([a node's host image and last update](docs/admin/changes.md#a-nodes-host-image-and-last-update)).
 - A node merges only a platform extension signed with its own image's key, not one signed by any
   other certificate its firmware trusts, at boot as when installing one.
+- More controllers, a first step: the role `controller` on another node makes it a controller member that holds a
+  copy of the store and, after it proved what it booted, the keys a leader needs; it does not vote yet
+  ([more controllers](docs/admin/nodes.md#more-controllers)).
 - The cluster keeps a level, the release every controller runs, which the leader raises once all
   of them run it and never lowers; `torngat level show|hold|unhold`
   ([the cluster level](docs/admin/changes.md#the-cluster-level)).

@@ -146,3 +146,29 @@ node's boot was not accepted. See [Boot proof](nodes.md#boot-proof).
 | `file_key` (`cannot_prove`) | the node's key is in a file | nothing to prove with: join it with its TPM |
 | `not_answered` (`cannot_prove`) | the node runs an older release, or its TPM could not sign | update the node; check its journal |
 | `not_connected`, `timed_out`, `busy` (`no_answer`) | the node was not connected, did not answer within 10 seconds, or too many checks were waiting | check that the node runs and reaches the controller, then ask again |
+
+## Controller members
+
+A node given the role `controller` (see [More controllers](nodes.md#more-controllers)) asks the controller for the
+two keys a leader needs. Each refusal is in the node's log (`controller member: the controller certificate or the
+keys a leader needs are not held yet`, once for each new reason) and in the controller's log (`controller keys
+refused`, with the node and the reason). The node asks again by itself, a minute later at first, then less often.
+
+| Message | What it means | What to do |
+|---|---|---|
+| "the keys were asked for less than a minute ago" | the node asked twice within a minute | nothing: it asks again later |
+| "this controller is not the confirmed leader now" | the controller is not leading the store at that moment, or lost the lead during the check | nothing: the node asks again; check `torngat member list` if it lasts |
+| "this node has no member record of the store" | the node has no membership (its role was taken away, or never given) | give it the role `controller` if it should be one |
+| "this node's member record is a standby controller's" | the node holds `standby-controller`, not `controller` | replace its role with `controller` |
+| "this node's member record is adding" (or `ready`, `voter`, `removing`) | it is not a `learner` yet, holds the keys already, or is being removed | `adding`: wait until it is added (see "not caught up" below if it lasts); `ready`: nothing to do |
+| "this node is not caught up with the leader's log" | its copy of the store is behind | wait; if it lasts, check the network between the members' peer addresses (port 7445) |
+| "this node holds its key in a file" | the node joined with a key in a file | remove the node and join it again with its TPM |
+| "the cluster's boot setting accepts no certificate in its boot or db list" | the boot setting names no certificate where a proof needs one | fill the lists in: `torngat boot add-signer` (see [Boot proof](nodes.md#boot-proof)) |
+| "the keys were given to this member record already" | the keys were sent to this membership once (the node may have lost them, or the controller stopped between marking the membership and sending them) | take the role `controller` away, wait until `torngat member list` no longer lists the node, then give it again: a new membership, which may take them once |
+| "this node's boot proof did not pass: ..." | the node could not prove what it booted, or its proof failed; the reason is the one [Boot proof](#boot-proof) explains | fix what the reason says; `torngat node get <node>` shows the check in `status.boot` |
+| "this node's identity changed while its boot was proved", "... control connection changed ...", "... member record changed ..." | something about the node changed during the check (a new certificate, a reconnection, a change of its role) | nothing: the node asks again; if it repeats, look at the node's connection and its log |
+| Node log: "the CA key given is not the key of this node's CA certificate", or "the platform key given is not the one the store records" | the keys sent do not match what the node knows of its cluster; it did not write them | do not ignore it: check that the node and the controller are of the same cluster; take the role away and investigate |
+| Node log: "... exists and holds something else: not replaced" | a key file is already on the node with another content | the node held keys of another cluster or membership: remove the node and join it again |
+| `torngat node set-roles`: "a controller must hold its node key in its TPM", "the cluster's boot setting accepts no certificate in its boot or db list", "becomes a controller only once it is a learner or ready" | the node does not pass a controller's checks yet; nothing was changed | fix the cause, then give the role again |
+| `torngat node set-roles`: "taking the role controller away from a voter is not possible in this version" | the node is a controller that votes (the first one) | nothing: it stays a controller |
+| `torngatd member reset`: "this node holds ..., a key a controller holds" | the node is, or was, a controller member | take the role `controller` away instead: the node removes the keys itself |

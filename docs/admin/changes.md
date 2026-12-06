@@ -193,6 +193,27 @@ that holds it, and then:
 
 Other nodes keep their connections, heartbeats, volume keys and placements.
 
+## More controllers: they learn and take the keys, they do not vote yet
+
+The role `controller` now has an effect on a node other than the first controller: the node becomes a controller
+member of the store, receives a copy of it, and then, once, the two keys a leader needs, after it proved what it
+booted. It does not vote in this version (see [More controllers](nodes.md#more-controllers)).
+
+- The node must hold its key in its TPM, and the cluster's boot setting must name certificates in its `boot` and `db`
+  lists. Otherwise `torngat node set-roles` refuses the role and says why.
+- A standby controller given `controller` in place of its role keeps its membership and number.
+- Taking `controller` away from the first controller is refused (not possible in this version). Taking it away from
+  another controller member removes its membership; the node deletes its copy and the keys.
+- `torngat node set-roles <node> controller` on a node that does not pass these checks was accepted by the previous
+  version and did nothing; it is refused now.
+- `torngat member list` says under the table what each controller member waits for.
+- `torngatd member reset` is refused on a node that holds either key.
+- A node of the previous version cannot become a controller member: update it first. A controller of the previous
+  version does not give the keys (it answers that it does not know the call).
+- Going back to the previous version: take the role `controller` away from every node but the first, and wait until
+  `torngat member list` no longer lists them. The previous version cannot read a membership that holds the mark of the
+  keys given.
+
 ## Connections resist later decryption by a quantum computer
 
 Every TLS connection of the platform (nodes to the controller, joining, the API and the `torngat` CLI, image

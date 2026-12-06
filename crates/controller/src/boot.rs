@@ -5,12 +5,14 @@
 //! - At join ([`at_join`]): the proof comes with the TPM join's answer, by the attestation key the
 //!   join just proved, over the challenge's nonce. A cluster that requires it refuses a join
 //!   without it or whose proof fails; otherwise the join goes on and the result is recorded.
-//! - On request ([`prove_boot`]): "prove the boot of node N now", for later work (giving keys to
-//!   a controller). The node quotes over a fresh nonce with the attestation key its identity
-//!   records; the answer is checked and recorded.
+//! - On request ([`prove_boot`], [`prove_boot_on`]): "prove the boot of node N now", before the
+//!   keys a leader needs are given to a controller member (`crate::controller_keys`). The node
+//!   quotes over a fresh nonce with the attestation key its identity records; the answer is
+//!   checked and recorded.
 //!
 //! The last check of each node is kept in its [`BootRecord`] (`platform/bootchecks/<node>`), which
-//! node status shows (`status.boot`). A failure does nothing else here.
+//! node status shows (`status.boot`); nothing decides from that record. A failure does nothing
+//! else here.
 
 use std::time::Instant;
 

@@ -152,10 +152,35 @@ pub const MEMBERS: Columns = Columns {
     },
 };
 
-/// What goes with the member list: why the Raft columns are empty (not the leader), and records
-/// that cannot be read.
+/// What goes with the member list: what each controller member that does not vote waits for, why
+/// the Raft columns are empty (not the leader), and records that cannot be read.
 pub fn member_notes(v: &Value) -> Vec<String> {
     let mut notes = Vec::new();
+    for m in v
+        .pointer("/members")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|m| m.pointer("/kind").and_then(Value::as_str) == Some("controller"))
+    {
+        let waits = match m.pointer("/state").and_then(Value::as_str) {
+            Some("adding") => "waits to be added to the store's Raft group as a learner",
+            Some("learner") => {
+                "waits for the keys a leader needs (given once it caught up and its boot is \
+                 proved), then for its node to report that it holds them"
+            }
+            Some("ready") => {
+                "holds the keys a leader needs and waits: a controller added after the first does \
+                 not vote in this version"
+            }
+            _ => continue,
+        };
+        notes.extend([format!(
+            "member {} ({}), a controller: {waits}",
+            field(m, "/id"),
+            field(m, "/node")
+        )]);
+    }
     if let Some(n) = v.pointer("/raft_note").and_then(Value::as_str) {
         notes.extend([sanitize(n.as_bytes())]);
     }
@@ -415,7 +440,7 @@ mod tests {
             "address": "192.0.2.3:7445", "since": "2026-01-01T00:00:00Z", "raft_role": "learner",
             "behind": 2, "last_contact_ms": 1500});
         assert_eq!(
-            render(&MEMBERS, &[leader, standby, learner]),
+            render(&MEMBERS, &[leader, standby, learner.clone()]),
             "ID  NODE  KIND        STATE   PEER ADDRESS    RAFT         BEHIND  LAST CONTACT\n\
              1   c1    controller  voter   192.0.2.1:7445  leader       0       -\n\
              2   s2    non_voting  adding  -               not in raft  -       -\n\
@@ -431,6 +456,18 @@ mod tests {
             ]
         );
         assert!(member_notes(&json!({"members": []})).is_empty());
+        // What each controller member that does not vote waits for; a voter and a standby: nothing.
+        let at = |state: &str| {
+            json!({"id": 4, "node": "c4", "kind": "controller", "state": state,
+                "since": "2026-01-01T00:00:00Z"})
+        };
+        let v = json!({"members": [at("voter"), at("removing"), learner.clone(), at("adding"),
+            at("learner"), at("ready")]});
+        let notes = member_notes(&v);
+        assert_eq!(notes.len(), 3, "{notes:?}");
+        assert!(notes[0].starts_with("member 4 (c4), a controller: waits to be added"));
+        assert!(notes[1].contains("waits for the keys a leader needs"));
+        assert!(notes[2].contains("does not vote in this version"));
     }
 
     #[test]

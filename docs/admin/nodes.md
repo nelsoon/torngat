@@ -160,7 +160,8 @@ A node does what its roles say; its roles are set by an administrator alone, nev
 |---|---|
 | `compute` | instances are placed on the node |
 | `standby-controller` | the node becomes a member of the controllers' store that never votes nor leads ([Standby controllers](#standby-controllers)) |
-| `controller`, `storage`, `gateway` | names with no effect today: which machine runs the controller is decided at `torngatd init` and in its local configuration, not by this role |
+| `controller` | on the first controller, set by `torngatd init`: it changes nothing there. On another node, the node becomes a controller member: it receives a copy of the store and the keys a leader needs, but it does not vote yet ([More controllers](#more-controllers)) |
+| `storage`, `gateway` | names with no effect today |
 
 **A node that joins has no role.** It shows in `torngat node list` once it has connected, and no instance is placed on it
 until you give it `compute`. A node without `compute` still receives image imports, and volumes and their keys on a
@@ -390,6 +391,58 @@ roles can be stored without the membership they ask for. The call is then refuse
 
 If `status.member_error` shows on the nodes, a membership record cannot be read (written by another version, or
 damaged): no node's membership can be told, and no member can be added until it is repaired.
+
+## More controllers
+
+The first controller is the node where you ran `torngatd init`. The role `controller` on another node makes that node a
+controller member of the store. In this version it does not vote and does not serve the API or the other nodes: it
+keeps a copy of the store, and it receives the two keys that a controller needs to lead (the key of the cluster's
+certificate authority and the platform key). It waits there. Voting comes in a later version.
+
+Before you give the role, check that the node passes these checks; the command refuses it otherwise and says why:
+
+- the node is `active` and joined with its key held in its TPM (a node that joined with a key in a file cannot become
+  a controller, whatever the cluster's TPM setting);
+- the cluster's boot setting names certificates in its `boot` and `db` lists (`torngat boot show`): the node gets the
+  keys only after it proves what it booted, and without these lists no proof can pass;
+- the node has a peer address, as for a [standby controller](#standby-controllers).
+
+```sh
+torngat node set-roles n3 compute,controller --peer-address 10.0.0.3
+torngat member list
+```
+
+What happens then, by itself, once the node is connected:
+
+1. The node becomes a member that does not vote, exactly as a standby controller does: it receives a copy of the
+   store, then every change. Its membership is `adding`, then `learner`.
+2. The node asks the controller for a certificate for its own name, for a key it makes and keeps.
+3. Once it has caught up, the node asks for the keys. The controller first asks the node, again, to prove what it
+   booted (its TPM signs it), and checks the answer. If everything holds, the controller marks the membership and sends
+   the keys. The node checks them and writes them as the first controller keeps them (`/var/lib/torngat/pki/ca.key`,
+   `/var/lib/torngat/keys/platform.key`, readable by root only). The node's log says `holds the cluster CA's key and the
+   platform key`.
+4. The node reports that it holds them; the controller compares that with its own keys and marks the membership
+   `ready`. A `ready` controller does not vote in this version.
+
+The keys are given once per membership. A node asks at most once a minute, and after a refusal it waits a minute,
+then longer, before it asks again. `torngat member list` says, under the table, what each controller member waits
+for. Each refusal is in the controller's log (`controller keys refused`) and in the node's log, with its reason: see
+[Controller members](troubleshooting.md#controller-members).
+
+A standby controller can become a controller: replace its role (`torngat node set-roles n2 compute,controller`). It
+keeps its membership and its number, once it is a `learner` or `ready`; its membership becomes a controller's
+`learner`, and it then gets the keys as above. A controller does not become a standby again: take the role away, then
+give `standby-controller` (a new membership, a new number).
+
+Taking the role `controller` away from a controller member that never voted ends its membership as for a standby: it
+is taken out of the store's group, its membership becomes `removed`, and the node deletes its copy of the store, its
+member certificates and the two keys, then restarts `torngatd` as a plain node. Taking the role away from the first
+controller, or from any controller that votes, is refused: it is not possible in this version. A node that held the
+keys keeps them on its disk until it hears that its membership ended; nothing takes back a key once it was copied.
+
+`torngatd member reset` is refused on a controller member and on any node that holds either key. `torngat member
+renew` is refused for a controller.
 
 ## Target host version
 
@@ -671,4 +724,6 @@ expired. The API refuses to make a renewal token for it, and `torngatd renew` re
 ## Not there yet
 
 - Removing a lost node: one whose pools, volumes and instances cannot be emptied.
-- More than one controller. [Back it up](backup.md), or expect to lose the cluster with it.
+- More than one controller that votes: a controller added with the role `controller` holds a copy of the store and
+  the keys, but does not vote yet, and the cluster stops when the first controller is lost.
+  [Back it up](backup.md), or expect to lose the cluster with it.
