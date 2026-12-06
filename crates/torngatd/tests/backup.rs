@@ -349,19 +349,28 @@ fn a_restore_at_another_address_sets_the_node_s_own_peer_address() {
         "--allow-unsealed-root",
     ];
     let first = code(&ok(torngatd(&init, &a, "")));
-    // The node's settings with `edit` applied to its spec, sent back with its etag.
+    // The node's settings with `edit` applied to its spec, sent back with its etag; read again
+    // and sent again when the node's own registration changed the record in between (`409`), as
+    // the CLI does.
     let set = |r: &Running, edit: &dyn Fn(&mut serde_json::Value)| {
-        let mut n: serde_json::Value =
-            serde_json::from_str(&r.get("/v1/platform/nodes/n1")).unwrap();
-        let mut spec = n["spec"].take();
-        edit(&mut spec);
-        let body = serde_json::json!({"etag": n["metadata"]["etag"], "spec": spec});
-        r.send(
-            &r.token,
-            "PATCH",
-            "/v1/platform/nodes/n1",
-            &body.to_string(),
-        )
+        let mut answer = (0, Vec::new());
+        for _ in 0..5 {
+            let mut n: serde_json::Value =
+                serde_json::from_str(&r.get("/v1/platform/nodes/n1")).unwrap();
+            let mut spec = n["spec"].take();
+            edit(&mut spec);
+            let body = serde_json::json!({"etag": n["metadata"]["etag"], "spec": spec});
+            answer = r.send(
+                &r.token,
+                "PATCH",
+                "/v1/platform/nodes/n1",
+                &body.to_string(),
+            );
+            if answer.0 != 409 {
+                break;
+            }
+        }
+        answer
     };
     let r = run(&a);
     r.wait_node();
