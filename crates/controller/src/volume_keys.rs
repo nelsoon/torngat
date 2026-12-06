@@ -230,6 +230,8 @@ async fn check_and_get(
             rec.project_key
         )));
     }
+    // Given only by the confirmed leader (leader-only work), whatever the reads above saw.
+    store.confirm_leader().await.map_err(store_err)?;
     // The record stays: from then on a missing key is never made again.
     let key = project_key.unwrap(wrapped, purpose).map_err(internal)?;
     Ok(key)

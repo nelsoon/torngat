@@ -80,7 +80,7 @@ async fn stopped_endpoints_refuse_new_connections_at_once() {
     let join = jl.local_addr().unwrap();
     let (stop_join, stop) = Stop::new();
     let _joiner = tokio::spawn(torngat_controller::serve_join(
-        torngat_controller::JoinService::new(e.store.clone(), e.ca.clone(), Vec::new()),
+        torngat_controller::JoinService::new(e.store.clone(), e.ca.clone()).unwrap(),
         jl,
         e.cert.clone(),
         stop,

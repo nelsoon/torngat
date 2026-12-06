@@ -18,10 +18,10 @@
 //!                     marks setup done)
 //! identity/           ca.pem, node.pem (chain), and node.key or node.tpmkey (TPM-wrapped blob)
 //! pki/                ca.pem, ca.key, controller.pem (chain), controller.key, api.pem (chain),
-//!                     api.key, tpm-roots/*.pem (vendor CAs trusted for TPM endorsement
-//!                     certificates) — controller only
+//!                     api.key — controller only
 //! keys/               platform.key, which every volume depends on — controller only
-//! admin-token         bootstrap admin token for the API — controller only
+//! admin-token         bootstrap admin token for the API — only where `init` made the cluster
+//!                     (the store keeps its digest; the TPM vendor roots are in the store too)
 //! store/              replicated store, and its cluster uid (`cluster`) — members of the store only
 //! member/             peer.pem, a non-voting member's peer certificate — those members only
 //! instances/          workload runtime state
@@ -527,24 +527,18 @@ async fn load_platform_key(
 /// Directories of a controller, besides the `node.json` that marks it complete.
 const CONTROLLER_STATE: [&str; 4] = ["pki", "store", "identity", "keys"];
 
-/// Writes the CA, the controller's and the API's certificates, the TPM roots, this node's identity
-/// and an admin token. The operator is the trust root, so this node is enrolled without attestation.
+/// Writes the CA, the controller's and the API's certificates and this node's identity. The
+/// operator is the trust root, so this node is enrolled without attestation.
 fn set_up_controller(
     data: &Path,
     ca: &Ca,
     name: &Name,
     key_cfg: &KeyConfig,
-    roots: &[Vec<u8>],
 ) -> Res<torngat_pki::NodeIdentity> {
     let pki = data.join("pki");
     let ident = data.join("identity");
     private_dir(&pki)?;
     private_dir(&ident)?;
-    let tpm_roots = pki.join("tpm-roots");
-    private_dir(&tpm_roots)?;
-    for (i, pem) in roots.iter().enumerate() {
-        write_private(&tpm_roots.join(format!("{i}.pem")), pem)?;
-    }
     ca.save(&pki)?;
     for role in [ServerRole::Controller, ServerRole::Api] {
         certs::issue(&pki, ca, role)?;
@@ -559,9 +553,30 @@ fn set_up_controller(
     }
     write_private(&ident.join("ca.pem"), ca.cert_pem().as_bytes())?;
     write_private(&ident.join("node.pem"), me.chain_pem.as_bytes())?;
-    let admin = torngat_pki::random_secret()?;
-    write_private(&data.join("admin-token"), admin.as_bytes())?;
     Ok(identity)
+}
+
+/// Refuses a store (`what`: this controller's, or a backup's) without the settings that a
+/// controller set up by an earlier version does not have there: the admin token's digest
+/// (`digest`) and the TPM vendor roots (`roots`), each as stored, or in a form this version does
+/// not read. `init` writes both, and a backup carries both.
+fn check_stored_settings(digest: Option<&[u8]>, roots: Option<&[u8]>, what: &str) -> Res<()> {
+    let missing = if digest
+        .and_then(torngat_apiserver::auth::TokenDigest::decode)
+        .is_none()
+    {
+        "the admin token's digest"
+    } else if roots.is_none_or(|r| torngat_controller::tpm_roots::decode(r).is_err()) {
+        "the TPM vendor roots"
+    } else {
+        return Ok(());
+    };
+    Err(format!(
+        "{what} does not hold {missing} in a form this version reads: it was made by an earlier \
+         version, which this one does not take. Set the controller up again (torngatd init); see \
+         the operator documentation, \"Updates and changes\""
+    )
+    .into())
 }
 
 /// Refuses to put secrets on a root file system that does not protect them. What it found, for
@@ -597,18 +612,24 @@ async fn init(
     fresh_controller(&data)?;
     let required = tpm == TpmRequirement::Required;
     let key_cfg = node_key::for_controller(required, &tpm_device)?;
-    // Vendor roots for TPM endorsement certificates: check them before writing anything.
+    // Vendor roots for TPM endorsement certificates: checked as the store keeps them, before
+    // anything is written.
     let mut roots = Vec::new();
     for f in &tpm_ca {
         let pem = std::fs::read(f).map_err(|e| format!("{}: {e}", f.display()))?;
-        torngat_pki::pem_certs(&pem)
-            .map_err(|_| format!("{}: expected PEM certificates", f.display()))?;
-        roots.push(pem);
+        roots.extend(
+            torngat_pki::pem_certs(&pem)
+                .map_err(|_| format!("{}: expected PEM certificates", f.display()))?,
+        );
     }
+    torngat_controller::tpm_roots::encode(&roots).map_err(|e| format!("--tpm-ca: {e}"))?;
+    let admin = zeroize::Zeroizing::new(torngat_pki::random_secret()?);
+    let digest = torngat_apiserver::auth::TokenDigest::of(&admin)?;
 
     data_root(&data)?;
     let ca = Ca::generate()?;
-    let my_identity = set_up_controller(&data, &ca, &name, &key_cfg, &roots)?;
+    let my_identity = set_up_controller(&data, &ca, &name, &key_cfg)?;
+    write_private(&data.join("admin-token"), admin.as_bytes())?;
 
     let store = open_store(&data, Cluster::New, torngat_members::FIRST_ID).await?;
     let setup = async {
@@ -621,6 +642,16 @@ async fn init(
                 torngat_store::Precondition::Absent,
             )
             .await?;
+        // The admin token's digest (the token itself is only in the file written above) and the
+        // TPM vendor roots: cluster state, which backups carry.
+        store
+            .put(
+                torngat_apiserver::auth::admin_token_key()?,
+                digest.encode()?,
+                torngat_store::Precondition::Absent,
+            )
+            .await?;
+        torngat_controller::tpm_roots::write(&store, &roots).await?;
         torngat_controller::identity::enroll(&store, &name, &my_identity).await?;
         // This node is the store's first member (Raft id 1, as the store was opened), a
         // controller voter; the next member takes id 2. Without a peer address it takes no part
@@ -973,32 +1004,6 @@ async fn renew(data: PathBuf, token_file: PathBuf, join_port: u16) -> Res<()> {
     Ok(())
 }
 
-/// The files of `pki/tpm-roots/*.pem`.
-fn read_tpm_roots(dir: &Path) -> Res<Vec<Vec<u8>>> {
-    let mut out = Vec::new();
-    let entries = match std::fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
-        Err(e) => return Err(format!("{}: {e}", dir.display()).into()),
-    };
-    for entry in entries {
-        let p = entry?.path();
-        if p.extension().is_some_and(|x| x == "pem") {
-            out.push(std::fs::read(&p)?);
-        }
-    }
-    Ok(out)
-}
-
-/// Every certificate in them.
-fn tpm_anchors(dir: &Path) -> Res<Vec<Vec<u8>>> {
-    let mut out = Vec::new();
-    for pem in read_tpm_roots(dir)? {
-        out.extend(torngat_pki::pem_certs(&pem).map_err(|e| format!("{}: {e}", dir.display()))?);
-    }
-    Ok(out)
-}
-
 /// The storage drivers: LVM, and ZFS where the node has its tools, or `--fake-storage` for every
 /// pool.
 fn storage_drivers(fake: Option<PathBuf>, gib: u64) -> torngat_agent::storage::Builtin {
@@ -1051,6 +1056,19 @@ fn consoles(links: torngat_controller::links::Links) -> torngat_apiserver::Conso
     )
 }
 
+/// [`check_stored_settings`] on this controller's store.
+async fn stored_settings(store: &torngat_store::Store) -> Res<()> {
+    let digest = store
+        .get(&torngat_apiserver::auth::admin_token_key()?)
+        .await?;
+    let roots = store.get(&torngat_controller::tpm_roots::key()?).await?;
+    check_stored_settings(
+        digest.as_ref().map(|v| v.value.as_slice()),
+        roots.as_ref().map(|v| v.value.as_slice()),
+        "this controller's store",
+    )
+}
+
 /// The API listens with TLS on `api` (loopback) and on `api_tls` (the network).
 async fn run(
     data: PathBuf,
@@ -1083,9 +1101,6 @@ async fn run(
     let pki = data.join("pki");
     private_dir(&pki)?;
     let ca = Arc::new(Ca::load(&pki)?);
-    let anchors = tpm_anchors(&pki.join("tpm-roots"))?;
-    let token = std::fs::read_to_string(data.join("admin-token"))?;
-    let token = torngat_apiserver::AdminToken::new(token.trim())?;
     // Member 1 of the store: its store on the peer transport, which it takes part in once its
     // record has a peer address. A store of another cluster never starts Raft.
     let m = member::of(&cfg)?
@@ -1113,6 +1128,11 @@ async fn run(
         );
     }
     leading(&store).await?;
+    // The admin token's digest and the TPM vendor roots are read from the store from here on.
+    if let Err(e) = stored_settings(&store).await {
+        store.shutdown().await?;
+        return Err(e);
+    }
 
     let platform_key = Arc::new(load_platform_key(&store, &data).await?);
     // Image uploads, until their node has them.
@@ -1179,7 +1199,7 @@ async fn run(
         stop.clone(),
     ));
     let mut joiner = tokio::spawn(torngat_controller::serve_join(
-        torngat_controller::JoinService::new(store.clone(), ca.clone(), anchors),
+        torngat_controller::JoinService::new(store.clone(), ca.clone())?,
         join_l,
         slot.clone(),
         stop,
@@ -1212,7 +1232,7 @@ async fn run(
         controller_node: Some(cfg.name.clone()),
         uploads: Some(uploads),
         store: store.clone(),
-        token,
+        token: torngat_apiserver::AdminToken::stored()?,
         ca_hash: ca.hash(),
         backup: torngat_apiserver::Backup::new(move || {
             let backups = backups.clone();
@@ -1698,6 +1718,47 @@ mod tests {
         let e = api_listeners(&["--api", "[::ffff:127.0.0.1]:8080"]).unwrap_err();
         assert!(e.contains("IPv4-mapped"), "{e}");
         assert!(e.contains("127.0.0.1:8080"), "{e}");
+    }
+
+    /// `run` refuses a store set up before the admin token's digest and the TPM vendor roots were
+    /// kept there (alpha: no migration), and one that holds them in a form this version does not
+    /// read, with what to do; it takes a store that holds both as `init` writes them.
+    #[tokio::test]
+    async fn a_store_without_the_stored_settings_is_refused() {
+        use torngat_store::Precondition;
+        let data = tempfile::tempdir().unwrap();
+        let s = open_store(data.path(), Cluster::New, 1).await.unwrap();
+        let refusal = |e: Box<dyn std::error::Error + Send + Sync>, what: &str| {
+            let e = e.to_string();
+            assert!(
+                e.starts_with(&format!("this controller's store does not hold {what}"))
+                    && e.contains("Set the controller up again (torngatd init)"),
+                "{e}"
+            );
+        };
+        refusal(
+            stored_settings(&s).await.unwrap_err(),
+            "the admin token's digest",
+        );
+        let digest_key = torngat_apiserver::auth::admin_token_key().unwrap();
+        s.put(digest_key.clone(), b"{}".to_vec(), Precondition::None)
+            .await
+            .unwrap();
+        refusal(
+            stored_settings(&s).await.unwrap_err(),
+            "the admin token's digest",
+        );
+        let digest = torngat_apiserver::auth::TokenDigest::of(&"t".repeat(40)).unwrap();
+        s.put(digest_key, digest.encode().unwrap(), Precondition::None)
+            .await
+            .unwrap();
+        refusal(
+            stored_settings(&s).await.unwrap_err(),
+            "the TPM vendor roots",
+        );
+        torngat_controller::tpm_roots::write(&s, &[]).await.unwrap();
+        stored_settings(&s).await.unwrap();
+        s.shutdown().await.unwrap();
     }
 
     /// The cluster uid is made once with the cluster and kept; an initialized store without one,

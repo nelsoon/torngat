@@ -14,7 +14,8 @@ use crate::{AdminToken, AppState, Backup, ConsoleError, Consoles};
 /// The admin token of [`state`].
 pub const TOKEN: &str = "test-token-0123456789-0123456789-abcdef";
 
-/// A store of one node, in `dir`, with itself as leader.
+/// A store of one node, in `dir`, with itself as leader, holding the digest of [`TOKEN`] as
+/// `torngatd init` writes it.
 pub async fn open_store(dir: &Path) -> Store {
     let net = TestNet::default();
     let store = Store::open(dir, 1, default_config(), net.factory(1))
@@ -31,14 +32,30 @@ pub async fn open_store(dir: &Path) -> Store {
         .current_leader(1, "leader")
         .await
         .unwrap();
+    write_token(&store, TOKEN).await;
     store
 }
 
-/// A state with [`TOKEN`], no backup, uploads in `dir/uploads` and consoles that are unreachable.
+/// Writes the digest of `token` as the admin token's, as `torngatd init` does.
+pub async fn write_token(store: &Store, token: &str) {
+    store
+        .put(
+            crate::auth::admin_token_key().unwrap(),
+            crate::auth::TokenDigest::of(token)
+                .unwrap()
+                .encode()
+                .unwrap(),
+            torngat_store::Precondition::None,
+        )
+        .await
+        .unwrap();
+}
+
+/// A state with the admin token of the store (written by [`open_store`]), no backup, uploads in `dir/uploads` and consoles that are unreachable.
 pub fn state(store: &Store, dir: &Path) -> AppState {
     AppState {
         store: store.clone(),
-        token: AdminToken::new(TOKEN).unwrap(),
+        token: AdminToken::stored().unwrap(),
         ca_hash: torngat_pki::CaHash([7; 32]),
         backup: Backup::new(|| async { Ok(None) }),
         uploads: Some(torngat_uploads::Uploads::new(dir.join("uploads"))),

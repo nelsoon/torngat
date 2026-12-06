@@ -111,6 +111,22 @@ Improvement Proposals ([AIP](https://google.aip.dev)). Mutations that take time 
   Heartbeats are answered from the same index (no key read; one leadership confirmation serves
   the heartbeats queued together), and reports that change nothing (`Register`,
   `ReportInstance`) write nothing, so a reconnecting agent costs no Raft writes.
+- Work that writes desired state or uses the CA or the platform key is leader-only: the
+  scheduler's rounds, the membership reconciler, node and member certificates, joins, volume
+  keys and backups each run only once `Store::confirm_leader` has confirmed, just before, that
+  this controller leads (a quorum acknowledged it after the call); a round of the scheduler also
+  stops before its next pass once the replica no longer takes itself for the leader. What was
+  past its confirmation when leadership was lost writes nothing that lands: its reads are
+  linearizable and its writes compare-and-swap through Raft, which refuses them on a replica
+  that no longer leads. Every controller renews its own certificates. The store can change its
+  voters (`Store::change_voters_if`, from the membership read) and hand leadership to a named
+  voter (`Store::transfer_leader`); nothing calls them outside tests yet.
+- Settings that every request looks at are kept in the store and read through a cache of a
+  bounded age (`torngat_store::Cached`, 5 s): the admin token's digest
+  (`platform/settings/admintoken`, checked by the API; the token itself is only in the file
+  `torngatd init` wrote) and the TPM vendor roots (`platform/settings/tpmroots`, checked by TPM
+  joins). Both are versioned values, carried by backups; a value that cannot be read refuses the
+  request.
 - An instance is deleted in two steps, so that what it holds is freed only once it no longer
   runs. `DELETE` on an instance placed on a node marks it (`metadata.delete_time` and a new
   generation; the API shows phase `deleting`) and answers an operation that waits for that

@@ -14,8 +14,8 @@ use torngat_store::{Key, Precondition, Store};
 use zeroize::Zeroizing;
 
 use crate::{
-    Cluster, NodeConfig, Res, Role, data_root, fresh_controller, node_key, open_store,
-    platform_key_path, private_dir, read_line, read_tpm_roots, set_up_controller, write_private,
+    Cluster, NodeConfig, Res, Role, check_stored_settings, data_root, fresh_controller, node_key,
+    open_store, platform_key_path, private_dir, read_line, set_up_controller, write_private,
 };
 
 /// A new field needs a default, so that older backups still open.
@@ -29,6 +29,10 @@ struct Contents {
     ca_pem: String,
     ca_key: Zeroizing<String>,
     platform_key: Zeroizing<String>,
+    /// The TPM vendor roots (PEM) of a backup made before the store kept them: still read, so
+    /// that such a backup is refused for what it lacks ([`check_stored_settings`]), never for its
+    /// shape. Never written now: the roots are in `store`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     tpm_roots: Vec<String>,
     store: Vec<(Key, Vec<u8>)>,
 }
@@ -43,6 +47,8 @@ pub struct Backups {
 
 impl Backups {
     pub async fn make(&self) -> Res<Option<Vec<u8>>> {
+        // Leader-only work: the platform key seals a copy of the whole store.
+        self.store.confirm_leader().await?;
         let Some(rec) = self.store.get(&keys::recovery()?).await? else {
             return Ok(None);
         };
@@ -56,10 +62,7 @@ impl Backups {
             ca_pem: text(pki.join("ca.pem"))?,
             ca_key: Zeroizing::new(text(pki.join("ca.key"))?),
             platform_key: self.platform_key.encode(),
-            tpm_roots: read_tpm_roots(&pki.join("tpm-roots"))?
-                .into_iter()
-                .map(String::from_utf8)
-                .collect::<Result<_, _>>()?,
+            tpm_roots: Vec::new(),
             store: self
                 .store
                 .export()
@@ -146,6 +149,12 @@ pub async fn restore(
     let ca = Ca::from_pem(&b.ca_pem, &b.ca_key)?;
     let platform_key = PlatformKey::decode(&b.platform_key)?;
     let find = |key: Key| b.store.iter().find(|(k, _)| *k == key).map(|(_, v)| v);
+    // Made by this version or later: a backup of an earlier one has neither in its store.
+    check_stored_settings(
+        find(torngat_apiserver::auth::admin_token_key()?).map(Vec::as_slice),
+        find(torngat_controller::tpm_roots::key()?).map(Vec::as_slice),
+        "the backup",
+    )?;
     // The key that the store needs, before anything is written.
     let record = find(keys::platform_key()?).ok_or("the backup has no platform key record")?;
     let record: PlatformKeyRecord = serde_json::from_slice(record)?;
@@ -169,9 +178,6 @@ pub async fn restore(
         .restorable(&b.name)?
         .is_some();
     let key_cfg = node_key::for_controller(policy.required, &tpm_device)?;
-    for pem in &b.tpm_roots {
-        torngat_pki::pem_certs(pem.as_bytes())?;
-    }
     eprint!(
         "Restore controller {} as of {} (UTC)? Changes made since then are lost. \
          The old controller must be off for good. Type yes: ",
@@ -189,8 +195,7 @@ pub async fn restore(
     let path = platform_key_path(&data);
     platform_key.save(&path)?;
     PlatformKey::sync(&path)?;
-    let roots: Vec<_> = b.tpm_roots.into_iter().map(String::into_bytes).collect();
-    let identity = set_up_controller(&data, &ca, &b.name, &key_cfg, &roots)?;
+    let identity = set_up_controller(&data, &ca, &b.name, &key_cfg)?;
 
     let store = open_store(&data, Cluster::New, torngat_members::FIRST_ID).await?;
     let filled = async {
@@ -228,7 +233,9 @@ pub async fn restore(
     };
     write_private(&data.join("node.json"), &serde_json::to_vec_pretty(&cfg)?)?;
     println!(
-        "Restored controller {}. New admin token: {}",
+        "Restored controller {}. Its admin token is the backup's, the one `torngatd init` made: \
+         this machine has no copy of it. For the CLI's default, copy it to {} (mode 0600), or \
+         give it with --token-file.",
         b.name,
         data.join("admin-token").display()
     );
@@ -270,5 +277,83 @@ mod tests {
         ] {
             assert_eq!(restored(&key, &me).unwrap(), kept, "{}", key.as_str());
         }
+        // The admin token's digest and the TPM vendor roots are restored with the store.
+        for key in [
+            torngat_apiserver::auth::admin_token_key().unwrap(),
+            torngat_controller::tpm_roots::key().unwrap(),
+        ] {
+            assert!(restored(&key, &me).unwrap(), "{}", key.as_str());
+        }
+    }
+
+    /// A backup of the previous version (its TPM vendor roots as PEM files beside the store, no
+    /// admin token digest or roots in the store) still opens, and is refused explicitly for what
+    /// it lacks, before anything is written. One of this version carries both in its store, and
+    /// no field for the files.
+    #[test]
+    fn a_backup_of_the_previous_version_is_refused_for_what_it_lacks() {
+        #[derive(Serialize)]
+        struct Previous {
+            #[serde(with = "time::serde::rfc3339")]
+            create_time: OffsetDateTime,
+            name: Name,
+            ca_pem: String,
+            ca_key: String,
+            platform_key: String,
+            tpm_roots: Vec<String>,
+            store: Vec<(Key, Vec<u8>)>,
+        }
+        let node = keys::node(&Name::new("n1").unwrap()).unwrap();
+        let old = Previous {
+            create_time: OffsetDateTime::UNIX_EPOCH,
+            name: Name::new("c1").unwrap(),
+            ca_pem: "ca".into(),
+            ca_key: "key".into(),
+            platform_key: "platform".into(),
+            tpm_roots: vec!["-----BEGIN CERTIFICATE-----\n...".into()],
+            store: vec![(node.clone(), b"{}".to_vec())],
+        };
+        let bytes = rmp_serde::to_vec_named(&old).unwrap();
+        let b: Contents = rmp_serde::from_slice(&bytes).unwrap();
+        assert_eq!(b.tpm_roots.len(), 1);
+        let find = |b: &Contents, key: Key| {
+            b.store
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| v.clone())
+        };
+        let check = |b: &Contents| {
+            check_stored_settings(
+                find(b, torngat_apiserver::auth::admin_token_key().unwrap()).as_deref(),
+                find(b, torngat_controller::tpm_roots::key().unwrap()).as_deref(),
+                "the backup",
+            )
+        };
+        let e = check(&b).unwrap_err().to_string();
+        assert!(
+            e.starts_with("the backup does not hold the admin token's digest")
+                && e.contains("Set the controller up again"),
+            "{e}"
+        );
+        // With the digest only: refused for the roots.
+        let digest = torngat_apiserver::auth::TokenDigest::of(&"t".repeat(40)).unwrap();
+        let mut b = b;
+        b.store.push((
+            torngat_apiserver::auth::admin_token_key().unwrap(),
+            digest.encode().unwrap(),
+        ));
+        let e = check(&b).unwrap_err().to_string();
+        assert!(e.contains("the TPM vendor roots"), "{e}");
+        // As this version makes it: both in the store, no field for files.
+        b.store.push((
+            torngat_controller::tpm_roots::key().unwrap(),
+            torngat_controller::tpm_roots::encode(&[]).unwrap(),
+        ));
+        b.tpm_roots.clear();
+        check(&b).unwrap();
+        let again: Contents = rmp_serde::from_slice(&encode(&b).unwrap()).unwrap();
+        check(&again).unwrap();
+        let text = String::from_utf8_lossy(&encode(&b).unwrap()).into_owned();
+        assert!(!text.contains("tpm_roots"), "no field for files");
     }
 }

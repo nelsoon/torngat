@@ -43,7 +43,7 @@ use torngat_proto::v1::{
     JoinRequest, JoinResponse, RenewWithTokenRequest, ResumeJoinRequest, TpmChallenge,
     TpmJoinAnswer, TpmJoinRequest,
 };
-use torngat_store::{Key, Precondition, Store, StoreError, Versioned};
+use torngat_store::{Cached, Key, Precondition, Store, StoreError, Versioned};
 
 use crate::identity::{self, EnrollError, ResignError};
 use crate::keys;
@@ -86,8 +86,10 @@ struct PendingJoin {
 pub struct JoinService {
     store: Store,
     ca: Arc<Ca>,
-    /// DER CA certificates trusted to issue TPM endorsement key certificates.
-    tpm_anchors: Arc<Vec<Vec<u8>>>,
+    /// The CA certificates (DER) trusted to issue TPM endorsement key certificates, as the store
+    /// keeps them ([`crate::tpm_roots`]), read again after at most
+    /// [`torngat_store::cached::MAX_AGE`]; `None` when they are missing or unreadable.
+    tpm_roots: Arc<Cached<Option<Vec<Vec<u8>>>>>,
     pending: Arc<Mutex<HashMap<String, PendingJoin>>>,
     /// `RenewWithToken` attempts, by source.
     renewal_sources: Arc<SourceLimit>,
@@ -190,21 +192,39 @@ impl SourceLimit {
 
 impl std::fmt::Debug for JoinService {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("JoinService")
-            .field("tpm_anchors", &self.tpm_anchors.len())
-            .finish_non_exhaustive()
+        f.debug_struct("JoinService").finish_non_exhaustive()
     }
 }
 
 impl JoinService {
-    pub fn new(store: Store, ca: Arc<Ca>, tpm_anchors: Vec<Vec<u8>>) -> Self {
-        Self {
+    /// Joins to the cluster of `store`, whose CA is `ca`; TPM vendor roots as the store keeps
+    /// them.
+    pub fn new(store: Store, ca: Arc<Ca>) -> Result<Self, torngat_store::KeyError> {
+        Ok(Self {
             store,
             ca,
-            tpm_anchors: Arc::new(tpm_anchors),
+            tpm_roots: Arc::new(Cached::new(crate::tpm_roots::key()?)),
             pending: Arc::default(),
             renewal_sources: Arc::default(),
+        })
+    }
+
+    /// The TPM vendor roots: refused (fail closed) when the store does not answer, or holds
+    /// none or none this version reads.
+    async fn tpm_roots(&self) -> Result<Arc<Option<Vec<Vec<u8>>>>, Status> {
+        let roots = self
+            .tpm_roots
+            .get(&self.store, |v| {
+                v.and_then(|v| crate::tpm_roots::decode(v).ok())
+            })
+            .await
+            .map_err(store_err)?;
+        if roots.is_none() {
+            return Err(internal(
+                "the TPM vendor roots are missing from the store, or unreadable",
+            ));
         }
+        Ok(roots)
     }
 
     async fn policy(&self) -> Result<TpmPolicy, Status> {
@@ -276,7 +296,11 @@ impl JoinService {
         }
     }
 
-    fn issue(&self, csr_der: &[u8], node: &Name) -> Result<Issued, Status> {
+    /// Signs a node certificate, only while this controller is the confirmed leader (leader-only
+    /// work: `Join` and `FinishTpmJoin` give it only once their writes are committed,
+    /// `ResumeJoin` right after).
+    async fn issue(&self, csr_der: &[u8], node: &Name) -> Result<Issued, Status> {
+        self.store.confirm_leader().await.map_err(store_err)?;
         self.ca
             .sign_node_csr(csr_der, node)
             .map_err(|e| Status::invalid_argument(e.to_string()))
@@ -435,7 +459,7 @@ impl Join for JoinService {
                 "this token is for one specific TPM: join with that TPM",
             ));
         }
-        let issued = self.issue(&r.csr_der, &node)?;
+        let issued = self.issue(&r.csr_der, &node).await?;
         let ident = issued.identity(KeyStorage::File).map_err(internal)?;
         self.consume_and_enroll(tkey, tv, &rec.id, &node, &ident)
             .await?;
@@ -465,7 +489,7 @@ impl Join for JoinService {
             return Err(not_found());
         }
         tracing::info!(%node, ?peer, "node certificate re-issued for its enrolled key");
-        Ok(response(self.issue(&r.csr_der, &node)?))
+        Ok(response(self.issue(&r.csr_der, &node).await?))
     }
 
     async fn renew_with_token(
@@ -525,9 +549,10 @@ impl Join for JoinService {
         let untrusted = |e: torngat_attest::AttestError| {
             Status::permission_denied(format!("TPM attestation refused: {e}"))
         };
+        let roots = self.tpm_roots().await?;
         let ek = torngat_attest::verify_endorsement(
             &r.ek_cert_der,
-            &self.tpm_anchors,
+            roots.as_deref().unwrap_or_default(),
             rec.ek_sha256.as_deref(),
         )
         .map_err(untrusted)?;
@@ -589,7 +614,7 @@ impl Join for JoinService {
         if pending.token_rec.expired(OffsetDateTime::now_utc()) {
             return Err(denied());
         }
-        let issued = self.issue(&pending.csr_der, &pending.node)?;
+        let issued = self.issue(&pending.csr_der, &pending.node).await?;
         let mut ident = issued.identity(KeyStorage::Tpm).map_err(internal)?;
         ident.ek_sha256 = Some(pending.ek_sha256.clone());
         self.consume_and_enroll(

@@ -26,6 +26,21 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## The admin token and the TPM vendor roots are kept in the cluster
+
+The cluster keeps the admin token's digest and the TPM vendor roots (the CA certificates given to `torngatd init
+--tpm-ca`) in its own state, so that its backups carry them. The admin token itself is still only in
+`/var/lib/torngat/admin-token` on the machine where `torngatd init` ran.
+
+- A controller set up by an earlier version is not run by this one: `torngatd run` stops and says to set the
+  controller up again. Set it up again with `torngatd init`, as for any change before the first release.
+- A backup made by an earlier version is not restored: `torngatd restore` refuses it, and says why, before it writes
+  anything. Make a new backup once the controller is set up again.
+- A restored controller keeps the backup's admin token: the token that `torngatd init` made keeps working, and the
+  restored machine has no copy of it. Copy yours to `/var/lib/torngat/admin-token` (mode 0600, readable by root
+  only) for the CLI's default, or give it with `--token-file`. Before, a restore made a new token.
+- `/var/lib/torngat/pki/tpm-roots` is no longer written or read.
+
 ## An older platform extension is refused
 
 `torngat-install-extension` now refuses a platform extension older than the one the node runs, and one whose

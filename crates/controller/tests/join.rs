@@ -354,3 +354,56 @@ async fn while_tpms_are_required_a_node_whose_root_is_not_sealed_is_refused() {
     assert!(e.token_exists(&text).await);
     e.store.shutdown().await.unwrap();
 }
+
+/// The TPM vendor roots are read from the store: roots that are missing or that this version does
+/// not read refuse every TPM join (fail closed: `INTERNAL`, a token pinned to the TPM too), and
+/// spend no token; roots that read again are taken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tpm_join_fails_closed_when_the_roots_cannot_be_read() {
+    let e = env(Vec::new(), false).await;
+    let text = e.token(None, DAY, None).await;
+    let pinned = e.token(None, DAY, Some("a".repeat(64))).await;
+    let roots = torngat_controller::tpm_roots::key().unwrap();
+    e.store
+        .put(
+            roots.clone(),
+            br#"{"version":2,"roots":[]}"#.to_vec(),
+            Precondition::None,
+        )
+        .await
+        .unwrap();
+    for t in [&text, &pinned] {
+        let (code, _) = begin_tpm_join(&e, t, RootDisk::NoMarker as i32).await;
+        assert_eq!(code, tonic::Code::Internal);
+        assert!(e.token_exists(t).await);
+    }
+    // Readable again (after the cached value's age): the join gets to the endorsement check.
+    e.store
+        .put(
+            roots.clone(),
+            torngat_controller::tpm_roots::encode(&[]).unwrap(),
+            Precondition::None,
+        )
+        .await
+        .unwrap();
+    let end = tokio::time::Instant::now() + torngat_store::cached::MAX_AGE * 3;
+    loop {
+        let (code, m) = begin_tpm_join(&e, &text, RootDisk::NoMarker as i32).await;
+        if code == tonic::Code::PermissionDenied {
+            assert!(m.starts_with("TPM attestation refused"), "{m}");
+            break;
+        }
+        assert_eq!(code, tonic::Code::Internal);
+        assert!(
+            tokio::time::Instant::now() < end,
+            "the roots were never read again"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    e.store.delete(roots, Precondition::None).await.unwrap();
+    tokio::time::sleep(torngat_store::cached::MAX_AGE).await;
+    let (code, _) = begin_tpm_join(&e, &text, RootDisk::NoMarker as i32).await;
+    assert_eq!(code, tonic::Code::Internal, "no roots at all: refused");
+    assert!(e.token_exists(&text).await);
+    e.store.shutdown().await.unwrap();
+}

@@ -8,6 +8,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod cached;
 pub mod cluster;
 pub mod key;
 pub mod nonet;
@@ -32,6 +33,7 @@ use openraft_log_wal::WalLogStore;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, oneshot};
 
+pub use cached::Cached;
 pub use cluster::ClusterUid;
 pub use key::{Key, KeyError, Prefix};
 pub use sm::Event;
@@ -361,6 +363,111 @@ impl Store {
     /// Access to Raft for membership changes, metrics and RPC handling.
     pub fn raft(&self) -> &Raft {
         &self.raft
+    }
+
+    /// Raft's effective membership as this replica sees it now (its metrics; no one is asked),
+    /// with the id that conditions a change made from it ([`Store::change_voters_if`]).
+    pub fn membership(&self) -> Membership {
+        let m = self.raft.metrics();
+        let m = m.borrow_watched();
+        let config = m.membership_config.membership();
+        let voters: std::collections::BTreeSet<NodeId> = config.voter_ids().collect();
+        Membership {
+            learners: config
+                .nodes()
+                .map(|(id, _)| *id)
+                .filter(|id| !voters.contains(id))
+                .collect(),
+            voters,
+            id: MembershipId(*m.membership_config.log_id()),
+        }
+    }
+
+    /// Makes `voters` the voters of Raft's membership, only if the effective membership is still
+    /// the one `from` names (openraft's `change_membership_if` with the last membership log id, as
+    /// the membership reconciler's learner changes are made). Voters taken out stay learners; each
+    /// new voter must be a learner already. On the leader, within [`WRITE_TIMEOUT`].
+    ///
+    /// Errors: [`StoreError::NotLeader`] on a replica that does not lead;
+    /// [`StoreError::PreconditionFailed`] when the membership is no longer `from` (read it again:
+    /// a change that needs a joint membership is made in two entries, and a refusal of the second
+    /// leaves the first committed); [`StoreError::Unavailable`] when it did not answer in time (it
+    /// may still be committed); [`StoreError::Raft`] for a change Raft refuses (no voter, a voter
+    /// that is not a learner, a change in progress).
+    pub async fn change_voters_if(
+        &self,
+        voters: std::collections::BTreeSet<NodeId>,
+        from: MembershipId,
+    ) -> Result<(), StoreError> {
+        self.check_open()?;
+        let precondition = openraft::Precondition::LastMembershipLogId {
+            last_membership_log_id: from.0,
+        };
+        tokio::time::timeout(
+            self.write_timeout,
+            self.raft.change_membership_if(
+                openraft::ChangeMembers::ReplaceAllVoters(voters),
+                true,
+                [precondition],
+            ),
+        )
+        .await
+        .map_err(|_| StoreError::Unavailable)?
+        .map_err(|e| match e.api_error() {
+            Some(ClientWriteError::ForwardToLeader(f)) => StoreError::NotLeader {
+                leader: f.leader_id,
+            },
+            Some(ClientWriteError::PreconditionFailed(_)) => {
+                StoreError::PreconditionFailed { current: None }
+            }
+            _ => self.raft_err(e),
+        })?;
+        Ok(())
+    }
+
+    /// Hands leadership from this replica, which must lead, to the voter `to`, and waits until
+    /// this replica knows `to` as the leader, at most `wait`. From the call on, this replica takes
+    /// no write (openraft forwards them to `to`); if `to` has not taken over within an election
+    /// timeout, this replica steps down and an election follows. `to` being this replica changes
+    /// nothing.
+    ///
+    /// Errors: [`StoreError::NotLeader`] on a replica that does not lead; [`StoreError::Raft`]
+    /// when `to` is not a voter; [`StoreError::Unavailable`] when this replica did not see `to`
+    /// lead within `wait` (another replica may lead then, or none yet).
+    pub async fn transfer_leader(&self, to: NodeId, wait: Duration) -> Result<(), StoreError> {
+        self.check_open()?;
+        if !self.believes_leader() {
+            let leader = self.raft.metrics().borrow_watched().current_leader;
+            return Err(StoreError::NotLeader { leader });
+        }
+        if to == self.id {
+            return Ok(());
+        }
+        if !self.membership().voters.contains(&to) {
+            return Err(StoreError::Raft(format!(
+                "member {to} is not a voter: leadership goes to voters only"
+            )));
+        }
+        // Raft stopped: our own stop, or a fault.
+        let stopped = |e: &dyn std::fmt::Display| {
+            self.check_open()
+                .err()
+                .unwrap_or_else(|| StoreError::Raft(e.to_string()))
+        };
+        self.raft
+            .trigger()
+            .transfer_leader(to)
+            .await
+            .map_err(|e| stopped(&e))?;
+        self.raft
+            .wait(Some(wait))
+            .current_leader(to, "leadership transferred")
+            .await
+            .map_err(|e| match e {
+                openraft::metrics::WaitError::Timeout(..) => StoreError::Unavailable,
+                e @ openraft::metrics::WaitError::ShuttingDown => stopped(&e),
+            })?;
+        Ok(())
     }
 
     /// Creates a new cluster whose voters are `members`. Call once, on one node.
@@ -758,6 +865,20 @@ impl Store {
         stopped
     }
 }
+
+/// Raft's effective membership on one replica ([`Store::membership`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Membership {
+    pub voters: std::collections::BTreeSet<NodeId>,
+    pub learners: std::collections::BTreeSet<NodeId>,
+    /// What conditions a change made from it.
+    pub id: MembershipId,
+}
+
+/// Names one effective membership of Raft (the log id of its entry), for a change conditioned on
+/// it ([`Store::change_voters_if`]). Opaque: Raft's log ids stay inside the store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MembershipId(Option<LogIdOf<TypeConfig>>);
 
 /// Why [`Store::confirm_leader_within`] did not confirm this replica as the leader.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

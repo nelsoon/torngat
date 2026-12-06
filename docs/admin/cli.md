@@ -48,7 +48,8 @@ no option to skip the check.
 - `--token-file PATH` (`TORNGAT_TOKEN_FILE`): default `/var/lib/torngat/admin-token`, which only root can read. Copy the
   token to a file of your own (mode 0600) to run as another user or on another machine, with a copy of the CA
   file. The token is never taken
-  on the command line, and never printed.
+  on the command line, and never printed. A [restored](backup.md#restore) controller has no such file: the token is
+  still the one `torngatd init` made; copy yours there, or give its file.
 - `--project ORG/PROJECT` (`TORNGAT_PROJECT`): for volumes, instances, and the images and networks of a project.
 - `-o table|json`: lists are tables by default. `get` (also `show`) always prints JSON. With `-o json`, a list is a JSON array.
 
