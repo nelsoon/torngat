@@ -452,14 +452,16 @@ mod tests {
             .await
             .unwrap();
         net.register(2, learner.raft().clone());
-        leader
-            .raft()
-            .add_learner(2, Node::default(), true)
-            .await
-            .unwrap();
+        // A write committed first: the leader's own first entry is then committed, which a change
+        // of the membership waits for.
         let policy = serde_json::to_vec(&policy_of(BOOT_LOG)).unwrap();
         leader
             .put(keys::boot_policy().unwrap(), policy, Precondition::None)
+            .await
+            .unwrap();
+        leader
+            .raft()
+            .add_learner(2, Node::default(), true)
             .await
             .unwrap();
         let now = OffsetDateTime::now_utc();
