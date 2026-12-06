@@ -1,7 +1,9 @@
 //! The Rust rules that copy a shell rule must give the same answer on the same input, so that
 //! changing one without the other fails here:
 //! - `cmdline::script_rules` and `image/check-cmdline.sh` (both modes);
-//! - `Version::parse` and `valid_version` in `scripts/release/lib.sh` and in `image/build.sh`.
+//! - `Version::parse` and `valid_version` in `scripts/release/lib.sh` and in `image/build.sh`;
+//! - `Version::parse` and its order and `valid_version` and `older` in the image's
+//!   `check-extensions` (the platform extension's version rule of `torngat-install-extension`).
 //!
 //! Each case runs the script with bash, on a fixed list and on seeded random combinations.
 
@@ -223,13 +225,25 @@ fn valid_version(v: &str) -> bool {
     status.success()
 }
 
-/// `valid_version` from `image/build.sh` on `v`: its one-line definition, loaded as
-/// `scripts/release/lib.sh` loads the release name rule (the script itself needs root).
+/// A bash program that loads the one-line definitions of `functions` from the script `$1`, as
+/// `scripts/release/lib.sh` loads the release name rule (the scripts themselves need root), then
+/// runs `then`. A function missing, or defined on more than one line, fails it with status 2.
+fn with_definitions(functions: &[&str], then: &str) -> String {
+    let mut program = String::new();
+    for f in functions {
+        program.push_str(&format!(
+            "def=$(grep -E '^{f}\\(\\) \\{{' \"$1\") && [ \"$(wc -l <<<\"$def\")\" = 1 ] && eval \"$def\" || exit 2\n"
+        ));
+    }
+    program + then
+}
+
+/// `valid_version` from `image/build.sh` on `v`.
 fn build_valid_version(v: &str) -> bool {
     let status = Command::new("bash")
         .args([
             "-c",
-            "def=$(grep -E '^valid_version\\(\\) \\{' \"$1\") && [ \"$(wc -l <<<\"$def\")\" = 1 ] && eval \"$def\" && valid_version \"$2\"",
+            &with_definitions(&["valid_version"], "valid_version \"$2\""),
             "bash",
         ])
         .arg(repo("image/build.sh"))
@@ -238,6 +252,52 @@ fn build_valid_version(v: &str) -> bool {
         .unwrap();
     assert!(matches!(status.code(), Some(0 | 1)), "{status} on {v:?}");
     status.success()
+}
+
+/// `check-extensions`' rules on each pair `(a, b)`, in one bash process: whether `a` and `b` are
+/// release versions, and, when both are, whether `a` is older than `b`.
+fn extension_rules(pairs: &[(String, String)]) -> Vec<(bool, bool, Option<bool>)> {
+    let program = with_definitions(
+        &["valid_version", "version_key", "older"],
+        "yes() { if \"$@\"; then echo 1; else echo 0; fi; }
+        while IFS= read -r -d '' a && IFS= read -r -d '' b; do
+          va=$(yes valid_version \"$a\") vb=$(yes valid_version \"$b\") o=-
+          [ \"$va$vb\" != 11 ] || o=$(yes older \"$a\" \"$b\")
+          echo \"$va $vb $o\"
+        done",
+    );
+    let mut child = Command::new("bash")
+        .args(["-c", &program, "bash"])
+        .arg(repo("image/mkosi.extra/usr/lib/torngat/check-extensions"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = Vec::new();
+    for (a, b) in pairs {
+        assert!(!a.contains('\0') && !b.contains('\0'));
+        for s in [a, b] {
+            input.extend_from_slice(s.as_bytes());
+            input.push(0);
+        }
+    }
+    child.stdin.take().unwrap().write_all(&input).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", out.status);
+    let lines: Vec<(bool, bool, Option<bool>)> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| {
+            let w: Vec<&str> = l.split(' ').collect();
+            let o = match w[2] {
+                "-" => None,
+                o => Some(o == "1"),
+            };
+            (w[0] == "1", w[1] == "1", o)
+        })
+        .collect();
+    assert_eq!(lines.len(), pairs.len());
+    lines
 }
 
 #[test]
@@ -303,6 +363,67 @@ fn versions_agree_with_the_release_scripts() {
         passed += usize::from(rust);
     }
     assert!(passed > 10, "{passed} of {}", cases.len());
+    // check-extensions' copy too (one function, for the new version and the merged one).
+    let pairs: Vec<(String, String)> = cases
+        .iter()
+        .map(|v| (v.clone(), "2026.1.0".into()))
+        .collect();
+    for ((a, _), (va, vb, _)) in pairs.iter().zip(extension_rules(&pairs)) {
+        assert_eq!(va, Version::parse(a).is_some(), "check-extensions: {a:?}");
+        assert!(vb);
+    }
+}
+
+/// The platform extension's version rule (`check-extensions --update`, run by
+/// `torngat-install-extension`) orders versions as `Version` does, the order the host image's
+/// `newer` uses: an extension is refused when it is older than the merged one, and only then.
+#[test]
+fn the_extension_version_rule_orders_as_version() {
+    let mut versions: Vec<String> = [
+        "2026.1.0",
+        "2026.1.1",
+        "2026.1.9",
+        "2026.1.10",
+        "2026.2.0",
+        "2026.9.0",
+        "2026.10.0",
+        "2026.99.9999",
+        "2026.100.0",
+        "2026.999.9999",
+        "2027.1.0",
+        "0999.1.0",
+        "1000.1.0",
+        "0000.1.0",
+        "9999.999.9999",
+    ]
+    .map(String::from)
+    .to_vec();
+    let mut rng = Rng(0x0E87_0002);
+    for _ in 0..30 {
+        // Nearby numbers, so that the parts often tie and the later ones decide.
+        let year = 2025 + rng.below(3);
+        let release = 1 + [rng.below(3), rng.below(120)][rng.below(2)];
+        let revision = [rng.below(3), rng.below(1200)][rng.below(2)];
+        versions.push(format!("{year}.{release}.{revision}"));
+    }
+    let pairs: Vec<(String, String)> = versions
+        .iter()
+        .flat_map(|a| versions.iter().map(move |b| (a.clone(), b.clone())))
+        .collect();
+    let (mut older, mut not) = (0, 0);
+    for ((a, b), (va, vb, o)) in pairs.iter().zip(extension_rules(&pairs)) {
+        let (x, y) = (Version::parse(a).unwrap(), Version::parse(b).unwrap());
+        assert!(va && vb, "{a} {b}");
+        assert_eq!(o, Some(x < y), "older {a} {b}");
+        // The host image's rule on the same pair: `newer` refuses exactly what is not above.
+        assert_eq!(
+            torngat_hostupdate::version::newer(y, a).is_ok(),
+            x < y,
+            "{a} {b}"
+        );
+        if x < y { older += 1 } else { not += 1 }
+    }
+    assert!(older > 100 && not > 100, "{older} {not}");
 }
 
 /// The os-release the image build writes (`image/mkosi.postinst.chroot`, plus the two lines mkosi
