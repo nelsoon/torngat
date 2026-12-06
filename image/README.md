@@ -304,8 +304,8 @@ image there is no floor and a warning says so, if its version cannot be read the
 with no installed file there is nothing to compare with. A check that could not be done (loop device,
 dm-verity device, mount) refuses the install as not decided. One install runs at a time (`flock` on
 `/var/lib/extensions/.torngat-install-extension.lock`). A run cut short after the new file was put in
-place leaves `torngat-platform.prev`: the next run keeps the node on what it ran (it puts that file
-back unless the new one is the one merged). The extension preinstalled in an image is the image's own version, and is used
+place leaves `torngat-platform.prev`: the next run removes it when it is a copy or can never run,
+puts it back when the file in place can never run, and otherwise stops, changing nothing. The extension preinstalled in an image is the image's own version, and is used
 only at the first boot: an OS update keeps the installed one. If the new
 image does not merge for another reason (another OS version, damaged), the previous extension is
 put back. Do not copy files into `/var/lib/extensions` by hand: `systemd-sysext`

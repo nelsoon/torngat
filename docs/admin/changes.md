@@ -283,8 +283,9 @@ operating system), the previous one is put back (or the new one removed, if ther
 command says which file is where and the command to finish by hand.
 
 If an install is cut short (a crash, a power cut) after the new file was put in place, the next run of the command
-first sorts it out: if the new file is the platform that runs, it only removes the copy of the previous one it left;
-otherwise it puts the previous one back and starts it again, so that the node runs what it ran before. Then it goes on. Do not
+first sorts it out: it removes the copy it left when that copy is the same file, or one that can never run, and puts
+the previous one back when the new one can never run. When both could run, or a file could not be checked, it stops,
+changes nothing, and says how to choose by hand. Then it goes on. Do not
 copy files into `/var/lib/extensions` yourself: a file that does not pass the checks there leaves the node without its
 platform after its next start.
 

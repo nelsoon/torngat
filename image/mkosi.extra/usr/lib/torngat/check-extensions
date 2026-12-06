@@ -30,9 +30,11 @@
 # the merged extension or that installed file, is refused. The floor is on the version label the
 # build writes, not on what the image holds.
 #
-# Exits non-zero, saying why, when one is refused: 1 for the image, 3 for its version (older, or a
-# version that cannot be read), 4 when the check could not be done (a loop device, the dm-verity
-# device or the mount failed; or the file changed since it was checked). Without
+# Exits non-zero, saying why: 5 when the file is not an extension signed for this image (the checks
+# above), 3 for its version (older, or a version that cannot be read), 4 when the check could not be
+# done (a tool it needs missing, a loop device, the dm-verity device or the mount failing, or the file
+# changed since it was checked), 1 for anything else (usage, no certificate, a command that failed
+# unexpectedly: set -e). Without
 # FILE it also asks the kernel to stop trusting the firmware's db from the next boot on (the EFI
 # variable MokIgnoreDB), and warns while it
 # still does: on the first boot, and on the boot after the variable was removed. Not on an image with
@@ -45,6 +47,9 @@ p=
 [ -z "${JOURNAL_STREAM:-}" ] || p='<4>' # a warning in the journal
 warn() { echo "${p}check-extensions: $*" >&2; }
 refuse() { echo "check-extensions: $*" >&2; exit 1; }
+# The file is not an extension signed for this image (as checked here): it can never merge. Only these
+# refusals exit 5; anything else that stops the check (a tool that could not run, a full /tmp) is 1 or 4.
+refuse_image() { echo "check-extensions: $*" >&2; exit 5; }
 refuse_version() { echo "check-extensions: $*" >&2; exit 3; }
 unreadable() { echo "check-extensions: $*: its version cannot be read, nothing was changed" >&2; exit 4; }
 not_done() { echo "check-extensions: $*: the check could not be done, nothing was changed" >&2; exit 4; }
@@ -85,19 +90,19 @@ check() { # IMAGE
   # what the image holds, unless SYSTEMD_DISSECT_VERITY_SIDECAR=0 (which the unit sets, but not root
   # running systemd-sysext by hand). Only what the image holds is checked here.
   for side in roothash roothash.p7s usrhash usrhash.p7s verity; do
-    [ ! -e "${img%.raw}.$side" ] || refuse "$img: ${img%.raw}.$side next to it: only what the image holds is checked"
+    [ ! -e "${img%.raw}.$side" ] || refuse_image "$img: ${img%.raw}.$side next to it: only what the image holds is checked"
   done
   # The partition table as systemd finds it is the one checked here. systemd takes the sector size
   # whose header (at 512, 1024, 2048 or 4096 bytes) says "EFI PART" with revision 1.0; blkid and partx
   # read the one at 512 whatever its revision. So: that one, with revision 1.0 (and 92 bytes long), and
   # no other.
-  [ "$(at 512 16 | hex)" = 4546492050415254000001005c000000 ] || refuse "$img: not a GPT image, or not only one"
+  [ "$(at 512 16 | hex)" = 4546492050415254000001005c000000 ] || refuse_image "$img: not a GPT image, or not only one"
   for off in 1024 2048 4096; do
-    [ "$(at "$off" 8 | hex)" != 4546492050415254 ] || refuse "$img: not a GPT image, or not only one"
+    [ "$(at "$off" 8 | hex)" != 4546492050415254 ] || refuse_image "$img: not a GPT image, or not only one"
   done
   # A file system at the start too would let systemd take the file as that file system.
   probe=$(blkid -p -o export -- "$img" 2>/dev/null) && grep -qx PTTYPE=gpt <<<"$probe" &&
-    ! grep -q '^TYPE=' <<<"$probe" || refuse "$img: not a GPT image, or not only one"
+    ! grep -q '^TYPE=' <<<"$probe" || refuse_image "$img: not a GPT image, or not only one"
   # And every reader takes the same partitions from it. The kernel takes the primary GPT when the
   # protective MBR and the primary header and entries are valid for it, CRCs included, and otherwise
   # tries other formats of partition table; blkid (and so partx and systemd) takes the primary GPT or,
@@ -118,9 +123,9 @@ check() { # IMAGE
     cmp -s -n 16 -i 512:$b -- "$img" "$img" && cmp -s -n 32 -i 552:$((b + 40)) -- "$img" "$img" &&
     cmp -s -n 12 -i 592:$((b + 80)) -- "$img" "$img" && cmp -s -n 16384 -i 1024:$((b - 16384)) -- "$img" "$img" &&
     cmp -s -n $((125 * 128)) -i $((1024 + 3 * 128)):0 -- "$img" /dev/zero ||
-    refuse "$img: unexpected partition table (not one GPT as systemd-repart writes it)"
-  parts=$(partx -g -r -o START,SECTORS,TYPE -- "$img" 2>/dev/null) || refuse "$img: no partition table"
-  [ "$(wc -l <<<"$parts")" = 3 ] || refuse "$img: not 3 partitions"
+    refuse_image "$img: unexpected partition table (not one GPT as systemd-repart writes it)"
+  parts=$(partx -g -r -o START,SECTORS,TYPE -- "$img" 2>/dev/null) || refuse_image "$img: no partition table"
+  [ "$(wc -l <<<"$parts")" = 3 ] || refuse_image "$img: not 3 partitions"
   while read -r start size type; do
     case ${type,,} in
       "$data") ds=$start dn=$size ;;
@@ -128,37 +133,37 @@ check() { # IMAGE
       "$sig") ss=$start sn=$size ;;
     esac
   done <<<"$parts"
-  [ -n "$ds" ] && [ -n "$hs" ] && [ -n "$ss" ] || refuse "$img: not a root, verity and signature partition"
+  [ -n "$ds" ] && [ -n "$hs" ] && [ -n "$ss" ] || refuse_image "$img: not a root, verity and signature partition"
   # systemd's own reading of the file (no loop device, nothing mounted): a signed root partition and
   # nothing else it would use.
   SYSTEMD_DISSECT_VERITY_SIDECAR=0 systemd-dissect --validate --image-policy=root=signed:=absent -- "$img" >/dev/null 2>&1 ||
-    refuse "$img: systemd does not see the partitions checked here"
+    refuse_image "$img: systemd does not see the partitions checked here"
   # As systemd-repart writes it (16 KiB): this JSON, then NULs to the end. Anything else (another key,
   # escapes, a key twice, a newline, a NUL within) is refused.
-  ((sn <= 32)) || refuse "$img: unexpected signature partition"
+  ((sn <= 32)) || refuse_image "$img: unexpected signature partition"
   at $((ss * 512)) $((sn * 512)) >"$t/part"
   json=$(tr -d '\0' <"$t/part")
   [[ $json =~ ^\{\"rootHash\":\"([0-9a-f]{64})\",\"certificateFingerprint\":\"[0-9a-f]{64}\",\"signature\":\"([A-Za-z0-9+/]+={0,2})\"\}$ ]] &&
     cmp -s "$t/part" <(printf %s "$json"; head -c $((sn * 512 - ${#json})) /dev/zero) ||
-    refuse "$img: unexpected signature partition"
+    refuse_image "$img: unexpected signature partition"
   root=${BASH_REMATCH[1]}
   printf %s "$root" >"$t/root"
-  base64 -d <<<"${BASH_REMATCH[2]}" >"$t/sig" || refuse "$img: unreadable signature"
+  base64 -d <<<"${BASH_REMATCH[2]}" >"$t/sig" || refuse_image "$img: unreadable signature"
   # -nointern: the signer must be the given certificate; -noverify: nothing is trusted beyond it.
   for c in "${certs[@]}"; do
     openssl smime -verify -binary -inform DER -in "$t/sig" -content "$t/root" -certfile "$c" -nointern \
       -noverify -out /dev/null 2>/dev/null && signer=$c && break
   done
-  [ -n "$signer" ] || refuse "$img: not signed by a certificate of this image (/usr/lib/verity.d)"
+  [ -n "$signer" ] || refuse_image "$img: not signed by a certificate of this image (/usr/lib/verity.d)"
   # The hash tree must cover the whole data partition, not a part of it (compared first: it is cheap).
   dump=$(veritysetup dump "$img" --hash-offset=$((hs * 512)) 2>/dev/null) &&
     [ "$(awk -F: '/^Data blocks:/ { b = $2 } /^Data block size:/ { s = $2 } END { print b * s }' <<<"$dump")" = $((dn * 512)) ] ||
-    refuse "$img: its signed root hash does not cover all its data"
+    refuse_image "$img: its signed root hash does not cover all its data"
   # A loop device that cannot be had or released says nothing about the image (exit 4).
   loop=$(losetup --find --show --read-only --offset $((ds * 512)) --sizelimit $((dn * 512)) -- "$img") ||
     not_done "$img: no loop device for its data"
   veritysetup verify "$loop" "$img" "$root" --hash-offset=$((hs * 512)) >/dev/null 2>&1 ||
-    refuse "$img: its data does not match its signed root hash"
+    refuse_image "$img: its data does not match its signed root hash"
   again losetup -d "$loop" || not_done "$img: cannot release the loop device $loop"
   loop=
   # For version_of: the root hash checked, and where the data and its hash tree are.
@@ -205,6 +210,10 @@ version_of() { # IMAGE
 case ${1:-} in
   --version | --update)
     [ $# -eq 2 ] && [ -f "$2" ] || refuse "usage: check-extensions [--version | --update] [FILE]"
+    # A tool that is not there would otherwise look like a file refused (exit 5).
+    for c in blkid partx systemd-dissect openssl veritysetup losetup base64 gzip od dd cmp mount umount; do
+      command -v "$c" >/dev/null || not_done "$c is missing"
+    done
     img=$(realpath -- "$2")
     check "$img"
     version_of "$img"
@@ -224,11 +233,12 @@ case ${1:-} in
       floor=$("$0" --version "$installed" 2>"$t/floor.err") || rc=$?
       why=$(tr '\n' ' ' <"$t/floor.err")
       case $rc in
-        0) what="the installed platform extension's (not merged)" ;;
-        1) warn "$installed (not merged) is not an extension signed for this image (it cannot merge), so no version floor applies: $why"
+        0) valid_version "$floor" || not_done "$installed (not merged), the version to compare with: '$floor' read"
+          what="the installed platform extension's (not merged)" ;;
+        5) warn "$installed (not merged) is not an extension signed for this image (it cannot merge), so no version floor applies: $why"
           floor= ;;
         3) refuse_version "the installed platform extension's version cannot be read ($installed, not merged): the new one cannot be compared with it; $why" ;;
-        *) not_done "$installed (not merged), the version to compare with: $why" ;;
+        *) not_done "$installed (not merged), the version to compare with (exit $rc): $why" ;;
       esac
     fi
     [ -z "$floor" ] || ! older "$version" "$floor" ||

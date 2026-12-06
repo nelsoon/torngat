@@ -50,11 +50,14 @@
 #    put back. A second run while another holds the lock is refused and changes nothing; so is a run
 #    whose version read fails (mount made to fail): not a refusal of the version, nothing left open.
 #    A run cut short after the new file was put in place (simulated: the new file in place, the
-#    previous one beside it as .prev): the next run puts the previous one back when the new one is
-#    not what runs, and only removes .prev when it is.
+#    previous one beside it as .prev): the next run removes .prev when it is the same file or can
+#    never run, puts it back when the file in place can never run, and stops, changing nothing, when
+#    both can run (before or after the merge, with nothing merged, and with a file of the same version
+#    label in place).
 #    With the newer one installed and not merged, ours is refused (the installed file is the floor);
 #    with an installed file whose version is not a release version, ours is refused; with the check
-#    of the installed file not done (its mount made to fail), ours is refused as not decided; with a
+#    of the installed file not done (its mount, or its mktemp, made to fail), ours is refused as not
+#    decided; with a
 #    foreign file installed, ours installs with a warning (no floor); with nothing installed, ours
 #    installs.
 #
@@ -495,17 +498,30 @@ merged && [ "$(merged_version)" = "$ours_v" ] && [ "$(guest "sha256sum <$ext")" 
   fail "mount: a device-mapper or loop device was left: $(guest "dmsetup ls; losetup -a" | xargs)"
 if grep -qF 'cannot release' "$work/out"; then cat "$work/out" >&2; fail "mount: a release warning"; fi
 echo "ok: torngat-install-extension says a failed version read is not a version refusal, changes nothing, leaves nothing open"
-# Cut short after the new file (newer) was put in place, before it was merged: ours, which runs, is
-# put back, even by a run that is then refused (older).
+# A run cut short with two files that can both run: the next run (here one that would be refused
+# anyway) stops before anything else and changes nothing; the operator chooses. NAME FILE-IN-PLACE.
+two_valid_leftover() {
+  local before
+  before=$(guest "sha256sum <$ext; sha256sum <$prevf; systemd-sysext status --no-pager")
+  if guest "torngat-install-extension /var/tmp/older.raw" >"$work/out" 2>&1; then fail "$1: older installed"; fi
+  grep -qF "$prevf $stop" "$work/out" && ! grep -qF 'is older than' "$work/out" || { cat "$work/out" >&2; fail "$1: unexpected outcome"; }
+  [ "$(guest "sha256sum <$ext; sha256sum <$prevf; systemd-sysext status --no-pager")" = "$before" ] || fail "$1: something changed"
+}
+stop='was left by an install cut short and is not sorted out (both files can run: which one should is not known): nothing was changed'
+# Cut short after the new file (newer) was put in place, before the merge: ours (as .prev) runs.
 prevf=/var/lib/extensions/torngat-platform.prev
 guest "cp /var/tmp/newer.raw $ext.new && ln $ext $prevf && mv $ext.new $ext"
-if guest "torngat-install-extension /var/tmp/older.raw" >"$work/out" 2>&1; then fail "leftover: older installed"; fi
-grep -qF "$prevf was left by an install cut short: putting it back as $ext" "$work/out" &&
-  grep -qF "version $older_v is older than the merged platform extension's, $ours_v" "$work/out" ||
-  { cat "$work/out" >&2; fail "leftover: unexpected outcome"; }
-merged && [ "$(merged_version)" = "$ours_v" ] && [ "$(guest "sha256sum <$ext")" = "$sum" ] && guest "! test -e $prevf" ||
-  fail "leftover: ours is not back in place and merged, or .prev is left"
-echo "ok: after an install cut short, the next run puts back the extension that ran (ours) and merges it"
+two_valid_leftover "before the merge"
+guest "mv -f $prevf $ext" # the operator's choice: ours
+merged && [ "$(merged_version)" = "$ours_v" ] && [ "$(guest "sha256sum <$ext")" = "$sum" ] || fail "before the merge: ours is not in place"
+echo "ok: after an install cut short before the merge, with two valid files, the next run stops and changes nothing"
+# The same with a file of the same version label in place (built for another OS version): the label
+# decides nothing.
+guest "cp /var/tmp/otheros.raw $ext.new && ln $ext $prevf && mv $ext.new $ext"
+two_valid_leftover "same label"
+guest "mv -f $prevf $ext"
+merged && [ "$(merged_version)" = "$ours_v" ] && [ "$(guest "sha256sum <$ext")" = "$sum" ] || fail "same label: ours is not in place"
+echo "ok: after an install cut short with a file of the same version label in place, the next run stops and changes nothing"
 for n in "a newer version" "the same version again"; do
   guest "torngat-install-extension /var/tmp/newer.raw" >"$work/out" 2>&1 || { cat "$work/out" >&2; fail "newer: not installed ($n)"; }
   grep -qF "installed /var/tmp/newer.raw (version $newer_v)" "$work/out" || { cat "$work/out" >&2; fail "newer: no version said"; }
@@ -520,14 +536,12 @@ grep -qF "version $ours_v is older than the merged platform extension's, $newer_
 merged && [ "$(merged_version)" = "$newer_v" ] && [ "$(guest "sha256sum <$ext")" = "$sum" ] ||
   fail "ours: the newer extension did not stay merged and in place"
 echo "ok: torngat-install-extension refuses an older one (ours) and the newer one stays merged"
-# Cut short after the newer one was merged, before .prev was removed: only .prev goes.
+# Cut short after the newer one was merged, before .prev was removed: two valid files again.
 guest "cp /var/tmp/ours.raw $prevf"
-if guest "torngat-install-extension /var/tmp/ours.raw" >"$work/out" 2>&1; then fail "finished leftover: ours installed"; fi
-grep -qF "$prevf was left by an install cut short after it had finished ($ext, version $newer_v, is merged): removed" "$work/out" ||
-  { cat "$work/out" >&2; fail "finished leftover: unexpected outcome"; }
-merged && [ "$(merged_version)" = "$newer_v" ] && [ "$(guest "sha256sum <$ext")" = "$sum" ] && guest "! test -e $prevf" ||
-  fail "finished leftover: the newer one is not in place and merged, or .prev is left"
-echo "ok: after an install cut short once it had finished, the next run only removes .prev"
+two_valid_leftover "after the merge"
+guest "rm $prevf" # the operator's choice: the newer one, which runs
+merged && [ "$(merged_version)" = "$newer_v" ] && [ "$(guest "sha256sum <$ext")" = "$sum" ] || fail "after the merge: the newer one is not in place"
+echo "ok: after an install cut short once it had merged, with two valid files, the next run stops and changes nothing"
 # Installed and not merged (as after a merge refused at boot): the installed file is the floor.
 guest "systemd-sysext unmerge" >/dev/null 2>&1 || fail "unmerge failed"
 if merged; then fail "still merged after unmerge"; fi
@@ -549,12 +563,21 @@ place newer
 guest "mkdir -p /run/fakebin && printf '#!/bin/sh\n[ ! -e /run/fakebin/once ] || exit 32\n: >/run/fakebin/once\nexec /usr/bin/mount \"\$@\"\n' >/run/fakebin/mount && chmod 755 /run/fakebin/mount"
 if guest "PATH=/run/fakebin:\$PATH torngat-install-extension /var/tmp/ours.raw" >"$work/out" 2>&1; then fail "floor not read: ours installed"; fi
 guest "rm -r /run/fakebin"
-grep -qF "$ext (not merged), the version to compare with:" "$work/out" &&
+grep -qF "$ext (not merged), the version to compare with (exit 4):" "$work/out" &&
   grep -qF 'the check could not be done (above); nothing was changed' "$work/out" || { cat "$work/out" >&2; fail "floor not read: unexpected outcome"; }
 [ "$(guest "sha256sum <$ext")" = "$sum" ] || fail "floor not read: the installed file changed"
 [ "$(guest "dmsetup ls | grep -c torngat-check; losetup -a | grep -v deleted | grep -c 'torngat-platform\\.raw'" | xargs)" = "0 0" ] ||
   fail "floor not read: a device-mapper or loop device was left: $(guest "dmsetup ls; losetup -a" | xargs)"
 echo "ok: with nothing merged, torngat-install-extension refuses as not decided when the installed file's check cannot be done"
+# The same when the check of the installed file stops for another reason (its mktemp, the second of
+# the run, made to fail: exit 1, which must not drop the floor).
+guest "mkdir -p /run/fakebin && printf '#!/bin/sh\n[ ! -e /run/fakebin/once ] || exit 1\n: >/run/fakebin/once\nexec /usr/bin/mktemp \"\$@\"\n' >/run/fakebin/mktemp && chmod 755 /run/fakebin/mktemp"
+if guest "PATH=/run/fakebin:\$PATH torngat-install-extension /var/tmp/ours.raw" >"$work/out" 2>&1; then fail "floor check stopped: ours installed"; fi
+guest "rm -r /run/fakebin"
+grep -qF "$ext (not merged), the version to compare with (exit 1):" "$work/out" &&
+  grep -qF 'the check could not be done (above); nothing was changed' "$work/out" || { cat "$work/out" >&2; fail "floor check stopped: unexpected outcome"; }
+[ "$(guest "sha256sum <$ext")" = "$sum" ] || fail "floor check stopped: the installed file changed"
+echo "ok: with nothing merged, torngat-install-extension refuses as not decided when the installed file's check stops for another reason"
 # A foreign file installed (not an extension signed for this image): no floor, with a warning.
 place B
 put_back
@@ -568,5 +591,38 @@ if merged; then fail "still merged without the file"; fi
 put_back
 [ "$(merged_version)" = "$ours_v" ] || fail "ours: the merged version is $(merged_version) after a first install"
 echo "ok: with nothing installed, torngat-install-extension installs ours (nothing to compare with)"
+# Leftovers with nothing merged. .prev the same file as the one in place (cut between the link and
+# the move): it goes and the run installs.
+osum=$(guest "sha256sum <$ext")
+guest "systemd-sysext unmerge >/dev/null 2>&1 && ln $ext $prevf" || fail "same file leftover: setup"
+guest "torngat-install-extension /var/tmp/ours.raw" >"$work/out" 2>&1 || { cat "$work/out" >&2; fail "same file leftover: not installed"; }
+grep -qF "$prevf was left by an install cut short (the same as $ext): removed" "$work/out" ||
+  { cat "$work/out" >&2; fail "same file leftover: unexpected outcome"; }
+merged && [ "$(merged_version)" = "$ours_v" ] && guest "! test -e $prevf" || fail "same file leftover: ours not merged, or .prev left"
+echo "ok: after an install cut short between the link and the move, the next run removes .prev and installs"
+# Both valid, nothing merged: stop, nothing changed.
+guest "systemd-sysext unmerge >/dev/null 2>&1 && cp /var/tmp/newer.raw $prevf" || fail "nothing merged leftover: setup"
+if guest "torngat-install-extension /var/tmp/ours.raw" >"$work/out" 2>&1; then fail "nothing merged leftover: installed"; fi
+grep -qF "$prevf $stop" "$work/out" || { cat "$work/out" >&2; fail "nothing merged leftover: unexpected outcome"; }
+[ "$(guest "sha256sum <$ext")" = "$osum" ] && guest "test -e $prevf" || fail "nothing merged leftover: something changed"
+guest "rm $prevf"
+echo "ok: after an install cut short with nothing merged and two valid files, the next run stops and changes nothing"
+# The file in place can never run (B): .prev (ours) is put back, with no version compared.
+place B
+guest "cp /var/tmp/ours.raw $prevf"
+guest "torngat-install-extension /var/tmp/ours.raw" >"$work/out" 2>&1 || { cat "$work/out" >&2; fail "B in place leftover: not installed"; }
+grep -qF "$prevf was left by an install cut short ($ext can never run): putting it back as $ext" "$work/out" ||
+  { cat "$work/out" >&2; fail "B in place leftover: unexpected outcome"; }
+merged && [ "$(merged_version)" = "$ours_v" ] && [ "$(guest "sha256sum <$ext")" = "$osum" ] && guest "! test -e $prevf" ||
+  fail "B in place leftover: ours not in place and merged, or .prev left"
+echo "ok: after an install cut short, when the file in place can never run, the next run puts .prev back"
+# .prev can never run (B) while the file in place can: .prev goes, and the run installs.
+guest "cp /var/tmp/B.raw $prevf"
+guest "torngat-install-extension /var/tmp/ours.raw" >"$work/out" 2>&1 || { cat "$work/out" >&2; fail "B as .prev: not installed"; }
+grep -qF "$prevf was left by an install cut short (it can never run): removed" "$work/out" ||
+  { cat "$work/out" >&2; fail "B as .prev: unexpected outcome"; }
+merged && [ "$(merged_version)" = "$ours_v" ] && [ "$(guest "sha256sum <$ext")" = "$osum" ] && guest "! test -e $prevf" ||
+  fail "B as .prev: ours not in place and merged, or .prev left"
+echo "ok: after an install cut short, when .prev can never run, the next run removes it and installs"
 done_with
 echo "PASS"
