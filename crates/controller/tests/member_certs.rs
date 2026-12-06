@@ -21,6 +21,7 @@ async fn ask(cfg: &AgentConfig, node: &str) -> Result<MemberCertificates, tonic:
     c.issue_member_certificates(MemberCertificatesRequest {
         api_version: API_VERSION.into(),
         node: node.into(),
+        controller_csr_der: Vec::new(),
     })
     .await
     .map(tonic::Response::into_inner)
@@ -355,6 +356,7 @@ async fn a_returning_standby_gets_a_new_peer_certificate() {
             .issue_member_certificates(MemberCertificatesRequest {
                 api_version: API_VERSION.into(),
                 node: String::new(),
+                controller_csr_der: Vec::new(),
             })
             .await
             .is_err(),
@@ -389,5 +391,141 @@ async fn a_returning_standby_gets_a_new_peer_certificate() {
         .unwrap();
     n2.cert_pem = std::fs::read(&path).unwrap();
     assert_eq!(ask(&n2, "").await.unwrap().member_id, id2);
+    e.store.shutdown().await.unwrap();
+}
+
+/// The controller certificate `<node>.controller.torngat`: asked for with a CSR, issued for the
+/// CSR's key (made on the node, never sent) only to a member whose record is a controller's and is
+/// a `learner` or `ready`; a standby, a controller still `adding` or one being removed is refused,
+/// and so is a CSR whose signature does not hold. Server authentication only, 30 days. Over the
+/// control connection, the answer carries it beside the peer certificate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_controller_certificate_goes_only_to_a_controller_that_learns() {
+    use torngat_controller::member_certs::issue;
+    let e = env(Vec::new(), false).await;
+    let n1 = node_cfg(&e, "n1", "active").await;
+    let cert = leaf(&n1);
+    let spki = torngat_pki::spki_sha256(&cert).unwrap();
+    let key = torngat_pki::ca::node_key().unwrap();
+    let csr = torngat_pki::ca::node_csr(&key).unwrap();
+    let now = OffsetDateTime::now_utc();
+    torngat_members::init_first(
+        &e.store,
+        NewMember {
+            node: n("c1"),
+            kind: MemberKind::Controller,
+            address: Some("10.0.0.1:7445".parse().unwrap()),
+            spki_sha256: "00".repeat(32),
+        },
+        now,
+    )
+    .await
+    .unwrap();
+    let set = |id, from, to| {
+        let store = e.store.clone();
+        async move {
+            torngat_members::set_state(&store, id, &[from], to, OffsetDateTime::now_utc())
+                .await
+                .unwrap();
+        }
+    };
+    let refused = |r: Result<torngat_controller::member_certs::Certificates, tonic::Status>,
+                   why: &str| {
+        let s = r.unwrap_err();
+        assert_eq!(s.code(), tonic::Code::PermissionDenied, "{why}: {s}");
+    };
+    // A standby, learning: no controller certificate (its peer certificate without a CSR).
+    let id = member(&e, "n1", spki.clone()).await;
+    set(id, MemberState::Adding, MemberState::Learner).await;
+    refused(
+        issue(&e.store, &e.ca, &n("n1"), &cert, &csr, now).await,
+        "a standby",
+    );
+    assert!(
+        issue(&e.store, &e.ca, &n("n1"), &cert, &[], now)
+            .await
+            .unwrap()
+            .controller
+            .is_none()
+    );
+    // A controller record still adding, then being removed: refused.
+    set(id, MemberState::Learner, MemberState::Removing).await;
+    set(id, MemberState::Removing, MemberState::Removed).await;
+    let id = torngat_members::create(
+        &e.store,
+        &NewMember {
+            node: n("n1"),
+            kind: MemberKind::Controller,
+            address: Some("10.0.0.9:7445".parse().unwrap()),
+            spki_sha256: spki.clone(),
+        },
+        now,
+    )
+    .await
+    .unwrap();
+    refused(
+        issue(&e.store, &e.ca, &n("n1"), &cert, &csr, now).await,
+        "adding",
+    );
+    // Learning: issued, for the CSR's key, under the node's controller name.
+    set(id, MemberState::Adding, MemberState::Learner).await;
+    let got = issue(&e.store, &e.ca, &n("n1"), &cert, &csr, now)
+        .await
+        .unwrap();
+    assert_eq!(got.id, id);
+    let c = got.controller.unwrap();
+    let (_, parsed) = x509_parser::parse_x509_certificate(&c.cert_der).unwrap();
+    let names: Vec<String> = parsed
+        .subject_alternative_name()
+        .unwrap()
+        .unwrap()
+        .value
+        .general_names
+        .iter()
+        .map(|g| g.to_string())
+        .collect();
+    assert_eq!(names, ["DNSName(n1.controller.torngat)"]);
+    let eku = parsed.extended_key_usage().unwrap().unwrap().value;
+    assert!(eku.server_auth && !eku.client_auth);
+    assert_eq!(
+        torngat_pki::spki_der(&c.cert_der).unwrap(),
+        rcgen::PublicKeyData::subject_public_key_info(&key)
+    );
+    let v = Validity::of(&c.cert_der).unwrap();
+    assert!(v.not_after <= now + time::Duration::days(30) + time::Duration::seconds(1));
+    // A CSR whose signature does not hold: refused as malformed.
+    let mut bad = csr.clone();
+    let last = bad.len() - 1;
+    bad[last] ^= 1;
+    let s = issue(&e.store, &e.ca, &n("n1"), &cert, &bad, now)
+        .await
+        .unwrap_err();
+    assert_eq!(s.code(), tonic::Code::InvalidArgument, "{s}");
+    // Ready: still issued. Being removed: refused.
+    set(id, MemberState::Learner, MemberState::Ready).await;
+    issue(&e.store, &e.ca, &n("n1"), &cert, &csr, now)
+        .await
+        .unwrap()
+        .controller
+        .unwrap();
+    // Over the control connection: the answer carries it.
+    let mut client = torngat_agent::connect(&n1).await.unwrap();
+    let answer = client
+        .issue_member_certificates(MemberCertificatesRequest {
+            api_version: API_VERSION.into(),
+            node: String::new(),
+            controller_csr_der: csr.clone(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let chain = torngat_pki::pem_certs(answer.controller_chain_pem.as_bytes()).unwrap();
+    assert_eq!(chain.len(), 2);
+    assert_eq!(chain[1], e.ca.cert_der());
+    set(id, MemberState::Ready, MemberState::Removing).await;
+    refused(
+        issue(&e.store, &e.ca, &n("n1"), &cert, &csr, now).await,
+        "removing",
+    );
     e.store.shutdown().await.unwrap();
 }

@@ -987,7 +987,9 @@ impl Control for ControlService {
             ));
         }
         let now = OffsetDateTime::now_utc();
-        let issued = crate::member_certs::issue(&self.ctl.store, ca, &me, &der, now).await;
+        let issued =
+            crate::member_certs::issue(&self.ctl.store, ca, &me, &der, &r.controller_csr_der, now)
+                .await;
         if let Err(e) = &issued {
             // No answer from the store is neither a certificate nor a refusal.
             if e.code() == tonic::Code::Unavailable {
@@ -995,12 +997,13 @@ impl Control for ControlService {
             }
             tracing::warn!(node = %me, error = %e.message(), "member certificates refused");
         }
-        let (id, issued) = issued?;
-        tracing::info!(node = %me, member = id, not_after = %issued.not_after,
-            "member certificates issued");
+        let issued = issued?;
+        tracing::info!(node = %me, member = issued.id, not_after = %issued.peer.not_after,
+            controller = issued.controller.is_some(), "member certificates issued");
         Ok(Response::new(MemberCertificates {
-            peer_chain_pem: issued.chain_pem,
-            member_id: id,
+            peer_chain_pem: issued.peer.chain_pem,
+            member_id: issued.id,
+            controller_chain_pem: issued.controller.map(|c| c.chain_pem).unwrap_or_default(),
         }))
     }
 
