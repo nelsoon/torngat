@@ -109,9 +109,10 @@ impl Cleared {
         }
     }
 
-    /// Whether a join of `cluster` at `id` is one of the cleared membership's (stale).
+    /// Whether a join of `cluster` at `id` is one of the cleared membership's (stale). A mark of
+    /// another version never reaches here: `node.json` with one is refused at start ([`of`]).
     fn covers(&self, cluster: &str, id: NodeId) -> bool {
-        self.version == VERSION && self.cluster == cluster && id <= self.id
+        self.cluster == cluster && id <= self.id
     }
 }
 
@@ -128,8 +129,21 @@ fn parse_uid(s: &str) -> Option<ClusterUid> {
 }
 
 /// The member section of `cfg`, checked: of this version, a uid, a controller's on a controller
-/// node and a non-voting member's on any other. A controller node must have one.
+/// node and a non-voting member's on any other. A controller node must have one. A mark of a
+/// cleared membership (`cleared_member`) of another version is refused.
 pub(crate) fn of(cfg: &NodeConfig) -> Res<Option<&MemberConfig>> {
+    // A mark of a cleared membership that this release does not read is refused, as a member
+    // section of another version is: a join it should have kept out would be taken.
+    if let Some(c) = &cfg.cleared_member
+        && c.version != VERSION
+    {
+        return Err(format!(
+            "node.json: the mark of a cleared membership (cleared_member) has version {}, \
+             unknown to this release (it reads {VERSION})",
+            c.version
+        )
+        .into());
+    }
     let Some(m) = &cfg.member else {
         return match cfg.role {
             Role::Controller => Err(
@@ -1422,6 +1436,32 @@ mod tests {
             let cfg = crate::node_config(d).unwrap();
             assert!(cfg.member.is_some() && cfg.cleared_member.is_none());
         }
+    }
+
+    /// A mark of a cleared membership of a version this release does not read fails closed:
+    /// `node.json` is refused at start (`of`), as a member section of another version is, so no
+    /// join it should keep out is ever taken.
+    #[test]
+    fn a_mark_of_another_version_is_refused_at_start() {
+        let mark = |version| Cleared {
+            version,
+            cluster: uid(1).to_string(),
+            id: 3,
+        };
+        let cfg = NodeConfig {
+            cleared_member: Some(mark(2)),
+            ..node(None, Role::Agent)
+        };
+        let e = of(&cfg).unwrap_err().to_string();
+        assert!(
+            e.contains("cleared_member") && e.contains("version 2"),
+            "{e}"
+        );
+        let cfg = NodeConfig {
+            cleared_member: Some(mark(VERSION)),
+            ..node(None, Role::Agent)
+        };
+        assert!(of(&cfg).unwrap().is_none());
     }
 
     /// The mark of a cleared membership in `node.json`, version 1. Known answer: only ever added

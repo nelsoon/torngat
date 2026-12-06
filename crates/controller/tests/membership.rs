@@ -440,8 +440,9 @@ async fn a_standby_is_added_to_a_one_controller_cluster_gets_a_snapshot_and_foll
     leader.stop().await;
 }
 
-/// A learner is added only for a node that exists, is active and is enrolled with the key its
-/// record holds: before that, a pass makes no step and Raft's membership stays as it is.
+/// A learner is added only for a node that is active and is enrolled with the key its record
+/// holds: before that, a pass makes no step and Raft's membership stays as it is. (A node that
+/// does not exist: its record ends, `a_record_whose_node_is_gone_ends`.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_learner_is_added_only_for_an_active_node_enrolled_with_its_records_key() {
     let c = Cluster::new().await;
@@ -455,14 +456,12 @@ async fn a_learner_is_added_only_for_an_active_node_enrolled_with_its_records_ke
         address: Some(c.addresses[&2]),
         spki_sha256: cred.spki.clone(),
     };
-    assert_eq!(torngat_members::create(s, &new, at).await.unwrap(), 2);
-    let none = Vec::<Step>::new();
-    // No node record.
-    assert_eq!(membership::reconcile_once(s, at).await.unwrap(), none);
-    // A node, not active.
+    // A node, not active (a record without a node record ends: `a_record_whose_node_is_gone_ends`).
     torngat_controller::create_first_node(s, &cred.node, standby_role())
         .await
         .unwrap();
+    assert_eq!(torngat_members::create(s, &new, at).await.unwrap(), 2);
+    let none = Vec::<Step>::new();
     assert_eq!(membership::reconcile_once(s, at).await.unwrap(), none);
     // Active, enrolled with another key.
     let k = torngat_controller::keys::node(&cred.node).unwrap();
@@ -852,5 +851,45 @@ async fn an_add_is_not_made_for_a_node_that_no_longer_holds_the_role() {
         .unwrap();
     let (raft, _) = RaftView::of(s);
     assert_eq!(raft.learners, BTreeSet::new());
+    leader.stop().await;
+}
+
+/// A record whose node record is gone (deleted while the reconciler made the record, or between
+/// two passes) is never added: the reconciler counts the node as one that does not hold the role,
+/// marks the record `removing`, and it ends `removed`; an `adding` one and a `learner` one alike.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_record_whose_node_is_gone_ends() {
+    let c = Cluster::new().await;
+    let mut leader = c.first().await;
+    let s = leader.store();
+    let at = OffsetDateTime::now_utc();
+    let record = |node: &str, k: u8| NewMember {
+        node: name(node),
+        kind: MemberKind::NonVoting,
+        address: Some(SocketAddr::new(ip(k), 7445)),
+        spki_sha256: "cd".repeat(32),
+    };
+    let adding = torngat_members::create(s, &record("g1", 7), at)
+        .await
+        .unwrap();
+    let learner = torngat_members::create(s, &record("g2", 8), at)
+        .await
+        .unwrap();
+    torngat_members::set_state(s, learner, &[MemberState::Adding], MemberState::Learner, at)
+        .await
+        .unwrap();
+    let steps = membership::reconcile_once(s, at).await.unwrap();
+    assert!(
+        steps.contains(&Step::Unwanted(adding)) && steps.contains(&Step::Unwanted(learner)),
+        "{steps:?}"
+    );
+    assert!(
+        !steps.iter().any(|st| matches!(st, Step::Add(_))),
+        "{steps:?}"
+    );
+    for id in [adding, learner] {
+        reconcile_until(s, id, MemberState::Removed).await;
+    }
+    assert_eq!(RaftView::of(s).0.learners, BTreeSet::new());
     leader.stop().await;
 }

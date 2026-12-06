@@ -217,7 +217,8 @@ fn stored_without_member(node: &Name, e: ApiError) -> ApiError {
         ApiError::InvalidArgument(m) | ApiError::FailedPrecondition(m) => {
             ApiError::FailedPrecondition(format!(
                 "the roles of node {node} were stored, but no member of the store was made: {m}; \
-                 take the role away, or set the roles again once that is fixed"
+                 once that is fixed, set the roles again (a node that was a member before is made \
+                 one again by the controller by itself), or take the role away"
             ))
         }
         e => e,

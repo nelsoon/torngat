@@ -334,22 +334,33 @@ fn new_refusals<'a>(
         .collect()
 }
 
-/// What a node's record makes of its roles here: `Some(true)` it holds the role and is not being
-/// removed, `Some(false)` it does not hold the role or is being removed, `None` when that cannot
-/// be told (no node record, one that does not decode).
-async fn holds_role(
-    store: &Store,
-    node: &torngat_api::Name,
-) -> Result<Option<(bool, torngat_api::node::Node)>, ReconcileError> {
-    let n: Option<torngat_api::node::Node> = read(store, &crate::keys::node(node)?).await?;
-    Ok(n.map(|n| {
-        let holds = n
-            .spec
-            .roles
-            .contains(&torngat_api::node::Role::StandbyController)
-            && n.status.phase != NodePhase::Decommissioned;
-        (holds, n)
-    }))
+/// What a node's record makes of its roles here.
+enum Holds {
+    /// It holds the role and is not being removed.
+    Yes(Box<torngat_api::node::Node>),
+    /// It does not hold the role, is being removed, or has no node record (gone).
+    No,
+    /// Its node record does not decode: nothing is decided.
+    Unknown,
+}
+
+async fn holds_role(store: &Store, node: &torngat_api::Name) -> Result<Holds, ReconcileError> {
+    let Some(v) = store.get(&crate::keys::node(node)?).await? else {
+        return Ok(Holds::No);
+    };
+    let Ok(n) = serde_json::from_slice::<torngat_api::node::Node>(&v.value) else {
+        return Ok(Holds::Unknown);
+    };
+    let holds = n
+        .spec
+        .roles
+        .contains(&torngat_api::node::Role::StandbyController)
+        && n.status.phase != NodePhase::Decommissioned;
+    Ok(if holds {
+        Holds::Yes(Box::new(n))
+    } else {
+        Holds::No
+    })
 }
 
 /// Makes the records follow the nodes' roles (see the module's documentation), from the records
@@ -358,8 +369,9 @@ async fn holds_role(
 /// grant: `spec.peer_address`, else its control connection's; a refusal logged at warn while it
 /// is new to the previous pass's refusals, [`REFUSED`]); `removing` for each current
 /// non-voting record (`adding`, `learner` or `ready`) whose node no longer holds the role or is
-/// being removed. Nothing while a record cannot be read, and nothing for a node whose record is
-/// missing or does not decode. Each write confirms the leadership first and keeps the records'
+/// being removed, or whose node record is gone. Nothing while a record cannot be read, and nothing
+/// for a node whose node record does not decode. Each write confirms the leadership first and
+/// keeps the records'
 /// rules (`create` reads one view, `set_state` is a compare-and-swap from the state read).
 pub async fn follow_roles(store: &Store, now: OffsetDateTime) -> Result<Vec<Step>, ReconcileError> {
     let members = torngat_members::read(store).await?;
@@ -381,17 +393,18 @@ pub async fn follow_roles(store: &Store, now: OffsetDateTime) -> Result<Vec<Step
         };
         match current {
             None => {
-                let Some((true, n)) = holds_role(store, &node).await? else {
+                let Holds::Yes(n) = holds_role(store, &node).await? else {
                     continue;
                 };
-                let new = match torngat_members::admit::admissible(store, &n, &members).await {
-                    Ok(new) if new.kind == MemberKind::NonVoting => new,
-                    Ok(_) => continue,
-                    Err(e) => {
-                        refused.insert(node.clone(), e.to_string());
-                        continue;
-                    }
-                };
+                let new =
+                    match torngat_members::admit::admissible(store, n.as_ref(), &members).await {
+                        Ok(new) if new.kind == MemberKind::NonVoting => new,
+                        Ok(_) => continue,
+                        Err(e) => {
+                            refused.insert(node.clone(), e.to_string());
+                            continue;
+                        }
+                    };
                 confirm(store).await?;
                 match torngat_members::create(store, &new, now).await {
                     Ok(id) => {
@@ -409,7 +422,9 @@ pub async fn follow_roles(store: &Store, now: OffsetDateTime) -> Result<Vec<Step
                         MemberState::Adding | MemberState::Learner | MemberState::Ready
                     ) =>
             {
-                let Some((false, _)) = holds_role(store, &node).await? else {
+                // A node record that is gone counts as one that does not hold the role: a
+                // record made while its node was being deleted ends.
+                let Holds::No = holds_role(store, &node).await? else {
                     continue;
                 };
                 confirm(store).await?;
