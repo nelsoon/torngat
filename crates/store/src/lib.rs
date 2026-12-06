@@ -790,11 +790,12 @@ impl Store {
     ///
     /// For the peer transport only, which must not wait for Raft and runs on followers, where
     /// [`Store::get`] fails: authorizing Raft RPCs from peers, and the peer protocol number it
-    /// takes from the stored cluster level (`torngat_peer::stored_level`, which never lowers, so a
-    /// stale value maps to the same number or a lower one). Never to answer the API, an agent, or
-    /// anything that decides from the value as if it were current: use [`Store::get`]. A test
-    /// fails if it is called from any file not named in its list; a change that adds a caller adds
-    /// its file there by name.
+    /// takes from the stored cluster level, and the standby's start-up check of its own numbers
+    /// against it (both through `torngat_peer::stored_level`: the level never lowers inside one
+    /// cluster, so a stale value maps to the same number or a lower one, never a higher one).
+    /// Never to answer the API, an agent, or anything that decides from the value as if it were
+    /// current: use [`Store::get`]. A test fails if it is called from any file not named in its
+    /// list; a change that adds a caller adds its file there by name.
     ///
     /// What it can return: the value after every entry this replica applied up to
     /// [`LocalRead::applied_index`], and after none later. That can be behind the cluster by any

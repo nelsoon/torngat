@@ -418,9 +418,20 @@ impl StoredRoster {
 /// The cluster level stored in this replica's applied state (`None`: it has none yet), read
 /// without asking the leader, so a follower can read it. The read runs off the runtime's threads.
 ///
-/// A stale read is safe here: the level is never lowered, so a stale value is the same as the
-/// current one or lower, and a lower level maps to the same peer protocol number or a lower one,
-/// which every member accepts. The number it gives is never one a member does not accept.
+/// Two callers use it: the peer protocol number a member sends in (`apply_level`), and a
+/// standby's check at start of its own peer numbers against the stored level (`check_peer_number`).
+/// A stale read is safe for both: inside one cluster the level is never lowered, so a stale value
+/// is the same as the current one or lower, and a lower level maps to the same peer protocol
+/// number or a lower one, never a higher one. For the number a member sends, that is a number
+/// every member accepts. At start, a stale level can only miss the refusal of a level the member's
+/// numbers do not match (or, if the stored numbers were more than one apart, refuse where the
+/// current level would not); it never gives a higher number.
+///
+/// "Never lowered" holds inside one cluster: a restore makes a new cluster, whose level is the
+/// backup's.
+///
+/// It must decide nothing else: it returns the whole stored value, the hold included, and any
+/// other use needs a linearizable read.
 pub async fn stored_level(
     store: &Store,
 ) -> Result<Option<torngat_members::level::Stored>, Box<dyn std::error::Error + Send + Sync>> {

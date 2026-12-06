@@ -536,8 +536,9 @@ fn files_using(ident: &str) -> Vec<String> {
 }
 
 /// `local_get` is not linearizable: it may only serve the peer transport's authorization and the
-/// peer transport's protocol number, read from the stored level. Scans the workspace's crates for any other file that uses the identifier (a call, a path, a
-/// method reference, a comment).
+/// stored level (`torngat_peer::stored_level`), which is read for the peer protocol number and for
+/// the standby's start-up check of its own numbers against it. Scans the workspace's crates for
+/// any other file that uses the identifier (a call, a path, a method reference, a comment).
 #[test]
 fn local_get_is_called_only_where_allowed() {
     // The definition, this test file (which tests it), and the peer transport's file that reads

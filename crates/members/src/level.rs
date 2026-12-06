@@ -59,6 +59,9 @@ impl std::fmt::Display for Level {
 /// the one before). Every level so far maps to number 1: the first release that changes the wire
 /// form maps its level to the next.
 ///
+/// The mapping must never give a lower number for a higher level: a stale read of the level
+/// (`torngat_peer::stored_level`) relies on it.
+///
 /// Literals, not the peer crate's constant: when a later release raises that constant, a level
 /// that has not been raised must still map to 1.
 pub fn peer_protocol(_level: Level) -> u32 {
