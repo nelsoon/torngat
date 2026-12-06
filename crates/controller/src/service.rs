@@ -44,7 +44,7 @@ pub struct ControlService {
     /// When each node last asked for its member certificates.
     member_certs: Arc<RenewalLimit>,
     /// When each node last asked for the keys a leader needs (`GetControllerSecrets`).
-    controller_keys: Arc<RenewalLimit>,
+    key_pulls: Arc<RenewalLimit>,
     /// Why each node's host status was last not accepted, to warn once per cause.
     host_faults: Arc<HostFaults>,
     /// What reaches each node, from which its streams' sets are built.
@@ -190,7 +190,7 @@ impl ControlService {
             ctl,
             renewals: Arc::default(),
             member_certs: Arc::default(),
-            controller_keys: Arc::default(),
+            key_pulls: Arc::default(),
             host_faults: Arc::default(),
             index,
         }
@@ -1020,7 +1020,7 @@ impl Control for ControlService {
     ) -> Result<Response<ControllerSecrets>, Status> {
         let me = identity::authenticate(&self.ctl.store, &req).await?;
         check_version(&req.get_ref().api_version)?;
-        let given = crate::controller_keys::give(&self.ctl, &self.controller_keys, &me).await?;
+        let given = crate::controller_keys::give(&self.ctl, &self.key_pulls, &me).await?;
         Ok(Response::new(given))
     }
 
