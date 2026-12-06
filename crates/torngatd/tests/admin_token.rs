@@ -113,12 +113,13 @@ fn a_new_admin_token_replaces_the_old_one() {
     let next = data.join("admin-token.new");
     let old = std::fs::read_to_string(&file).unwrap();
 
-    // While torngatd runs (it holds the store): refused, nothing changed.
+    // While torngatd runs (it holds the state directory, and the store): refused, nothing
+    // changed.
     let r = run(&data);
     assert_eq!(r.status(&old), 200);
     refused(
         torngatd(&["new-admin-token"], &data),
-        "cannot open the store, is torngatd running?",
+        "torngatd is running on this state directory (stop it first)",
     );
     assert!(
         std::fs::read_to_string(&file).unwrap() == old,

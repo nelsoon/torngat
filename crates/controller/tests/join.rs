@@ -436,3 +436,77 @@ async fn joins_are_signed_only_by_the_confirmed_leader() {
     join(&e.join, &text, &n("n3")).await.unwrap();
     e.store.shutdown().await.unwrap();
 }
+
+/// The join endpoint's transport limit is raised for the boot log of `FinishTpmJoin` only: every
+/// other join message over 16 KiB is refused before it is decoded (`INVALID_ARGUMENT`, "a message
+/// of more than 16384 bytes"), and a `TpmJoinAnswer` of that size is decoded and reaches its
+/// handler (here: no such challenge).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_the_tpm_join_answer_may_exceed_16_kib() {
+    use torngat_proto::v1::{RenewWithTokenRequest, ResumeJoinRequest, TpmJoinAnswer};
+    let e = env(Vec::new(), false).await;
+    let mut c = common::join_client(
+        &e.join,
+        e.ca.cert_pem().as_bytes(),
+        std::net::Ipv4Addr::LOCALHOST,
+    )
+    .await;
+    let big = vec![0x30; 17 * 1024];
+    let too_large = |s: tonic::Status| {
+        assert_eq!(s.code(), tonic::Code::InvalidArgument, "{s}");
+        assert!(
+            s.message().contains("a message of more than 16384 bytes"),
+            "{s}"
+        );
+    };
+    too_large(
+        c.join(JoinRequest {
+            api_version: API_VERSION.into(),
+            csr_der: big.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err(),
+    );
+    too_large(
+        c.begin_tpm_join(TpmJoinRequest {
+            api_version: API_VERSION.into(),
+            ek_cert_der: big.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err(),
+    );
+    too_large(
+        c.resume_join(ResumeJoinRequest {
+            api_version: API_VERSION.into(),
+            csr_der: big.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err(),
+    );
+    too_large(
+        c.renew_with_token(RenewWithTokenRequest {
+            api_version: API_VERSION.into(),
+            csr_der: big.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err(),
+    );
+    let s = c
+        .finish_tpm_join(TpmJoinAnswer {
+            challenge_id: "none".into(),
+            boot: Some(torngat_proto::v1::BootQuote {
+                event_log: big,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(s.code(), tonic::Code::PermissionDenied, "{s}");
+    assert!(s.message().contains("unknown or expired challenge"), "{s}");
+    e.store.shutdown().await.unwrap();
+}

@@ -180,6 +180,16 @@ of the model from day one.
   federated through token exchange (RFC 8693).
 - Secrets in OpenBao. Volumes encrypted by default with per-project keys.
 - Node identity backed by the TPM, mTLS between all components.
+- Boot proof (`crates/attest/src/boot.rs`, `crates/controller/src/boot.rs`): the attestation key a
+  node's join proves to live in its TPM is kept by the node (beside its node key) and recorded in
+  its identity. With it the node quotes PCR 7 and PCR 11 (SHA-256 bank) over the controller's
+  nonce and sends its boot event log; the controller checks the quote, replays the log to the
+  quoted PCR 7 (`crates/boottrust`), and judges what PCR 7's events show (Secure Boot on; PK, KEK
+  and db holding only accepted certificates; every boot component verified by a certificate
+  accepted for boot) against the cluster's setting (`platform/settings/boot`). It is done at join
+  (a cluster that requires it refuses a node that cannot prove its boot) and when the controller
+  asks (`boot::prove_boot`, over the node's `Requests` stream). The last check of each node is
+  recorded and shown in its status (`status.boot`); nothing else acts on it yet.
 - Every TLS connection offers the hybrid key exchange X25519 + ML-KEM-768 first, then the
   classical ones, so that recorded traffic resists later decryption by a quantum computer;
   signatures and certificates stay classical (ECDSA P-256). One function decides the TLS backend
@@ -193,8 +203,12 @@ of the model from day one.
   writers. `torngatd init` records its node as member 1, a controller voter, at the peer address
   given with `--peer-address` (without one, no other member can be added until it is set, once,
   through the API); `torngatd restore` keeps the backup's records, makes member 1 the restored
-  node, for its new key (at `--peer-address` if given), and marks the old cluster's other members
-  `removing`. A member's address can be corrected while its record is `adding`. An administrator makes
+  node, for its new key (at `--peer-address` if given, also as the node's `spec.peer_address`),
+  and ends each standby of the backup (`removed`); it makes no standby member: the role stays only
+  on the nodes the operator names (`--keep-standby`), every other node loses it, and the running
+  leader's reconciler makes a kept one a member again under a new id with the grant's checks; it
+  joins once it cleared its old copy (`torngatd member reset`). A member's address can be corrected while its record is
+  `adding`; a correction that reaches the record too late refuses, and undoes, the whole update. An administrator makes
   a node a non-voting member with the role `standby-controller` (`PATCH
   /v1/platform/nodes/{node}`, `crates/apiserver/src/members.rs`): the API makes its record (`adding`,
   a new id, the peer address given or, by default, the address its control connection comes from,
@@ -208,7 +222,13 @@ of the model from day one.
   a non-voting record `adding` whose node is active and enrolled with the record's key is added as a
   learner, then marked `learner`, then `ready` once caught up; a record `removing` is taken out of
   Raft (no answer of the member needed), then marked `removed`. Learners that no current record names
-  are taken out. A node learns of its membership in its `Sync` stream (kind `MEMBER`,
+  are taken out. The records follow the roles: a node that holds the role and whose records are all
+  removed gets a new member under the checks of the role's grant (one function with the API's),
+  and a record whose node lost the role is marked `removing`; so `torngat member renew` (the
+  record marked `removing`) gives a standby a fresh copy under a new id while everything runs.
+  Administrators see the members with
+  their health as the leader sees it (`GET /v1/platform/members`, `torngat member list`). A node
+  learns of its membership in its `Sync` stream (kind `MEMBER`,
   `torngat_api::node::MemberInstruction`, derived from the records like the node's other objects):
   join, as member `id` of the cluster uid, at its recorded address, with the leader's identity and
   peer address; or leave, once its records are all removed.
@@ -246,7 +266,7 @@ of the model from day one.
   `node.json` holds a member section (version, Raft id, cluster uid, kind, a non-voting member's
   address and, until its store knows a voter, the leader named in its instruction); `run` refuses a
   store whose cluster uid is not the section's, and a non-voting member whose store knows no voter
-  and whose section names no leader (it lost its store: it is made a member again through the role).
+  and whose section names no leader (it lost its store: it is renewed, `torngat member renew`, or made a member again through the role).
   A member whose store cannot start runs on as a plain node, still acting on what it is told, and
   tries its store again every 30 s.
   A node told to join gets its certificate, makes an empty store with the cluster uid, writes its

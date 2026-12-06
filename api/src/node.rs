@@ -94,6 +94,61 @@ pub struct MemberStatus {
     pub since: time::OffsetDateTime,
 }
 
+/// The members of the store's Raft group with their health (`GET /v1/platform/members`, operator
+/// API): each record that is not removed, with what the answering controller's Raft says of it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemberList {
+    pub members: Vec<MemberHealth>,
+    /// The leader the answering controller knows of (its Raft id), if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leader: Option<u64>,
+    /// Why the Raft fields are absent, when they are (the answering controller is not the leader:
+    /// only the leader knows how far each member is).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raft_note: Option<String>,
+    /// Ids of member records that cannot be read (left out of `members`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreadable: Vec<u64>,
+}
+
+/// One member of [`MemberList`]: its record, and what the leader's Raft says of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemberHealth {
+    /// Its Raft id.
+    pub id: u64,
+    pub node: crate::Name,
+    pub kind: MemberKind,
+    pub state: MemberState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<std::net::SocketAddr>,
+    /// When its record entered its state.
+    #[serde(with = "time::serde::rfc3339")]
+    pub since: time::OffsetDateTime,
+    /// Its place in Raft's membership, as the leader sees it (absent when not answered by the
+    /// leader).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raft_role: Option<RaftRole>,
+    /// How many log entries it is behind the leader: the leader's last log index minus the last
+    /// index the leader knows it holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub behind: Option<u64>,
+    /// Milliseconds since it last acknowledged the leader (absent: never, or not answered by the
+    /// leader).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_contact_ms: Option<u64>,
+}
+
+/// A member's place in Raft's membership.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RaftRole {
+    Leader,
+    Voter,
+    Learner,
+    /// Recorded, not in Raft's membership (being added, or taken out).
+    NotInRaft,
+}
+
 /// What the controller tells a node of its membership of the store's Raft group, in the node's
 /// `Sync` stream (kind `MEMBER`, one object per node). Control protocol only: never on an API
 /// route. Read from the member records, never from what a node reports.
@@ -294,6 +349,140 @@ pub struct NodeStatus {
     /// Server-set: never taken from the agent nor stored with the node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub member_error: Option<String>,
+    /// The last check of what the node booted, with its TPM as witness: when, its result, why it
+    /// did not pass, and the PCR values the TPM quoted. Server-set: shown from the controller's
+    /// record of the check, never taken from the agent nor stored with the node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot: Option<BootCheck>,
+}
+
+/// The last check of a node's boot (`status.boot`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BootCheck {
+    #[serde(with = "time::serde::rfc3339")]
+    pub time: time::OffsetDateTime,
+    pub result: BootResult,
+    /// Why it did not pass: absent when it passed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<BootReason>,
+    /// PCR 7 and PCR 11 (SHA-256 bank, lowercase hex) as the TPM quoted them: present only when
+    /// the quote's signature and digest vouch for them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pcr7: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pcr11: Option<String>,
+    /// The TPM's reset and restart counts and its clock's `safe` flag, as the quote gave them
+    /// (present with the PCR values). Shown, not judged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock_safe: Option<bool>,
+}
+
+/// The result of a check of a node's boot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BootResult {
+    /// The TPM vouched for a boot with Secure Boot on, through components accepted by this
+    /// platform's signers only.
+    Passed,
+    /// The node answered, and its answer does not prove such a boot.
+    Failed,
+    /// The node cannot answer: it holds its key in a file, it has no attestation key on record
+    /// (joined before boot proof), or it does not know the request (an older release).
+    CannotProve,
+    /// The node did not answer in time, or is not connected.
+    NoAnswer,
+}
+
+/// Why a check of a node's boot did not pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BootReason {
+    /// The quote is not a TPM quote that parses.
+    MalformedQuote,
+    /// The quote is not over exactly PCR 7 and PCR 11 of the SHA-256 bank.
+    PcrSelection,
+    /// The quote comes with another attestation key than the one recorded for the node.
+    AttestationKey,
+    /// The quote's signature does not verify under the node's attestation key.
+    Signature,
+    /// The quote is not over the nonce the controller sent (stale, replayed or another's).
+    Nonce,
+    /// The node sent no boot event log.
+    NoLog,
+    /// The boot event log is larger than accepted.
+    LogTooLarge,
+    /// The boot event log does not parse.
+    MalformedLog,
+    /// The boot event log does not replay to the PCR 7 value the TPM quoted.
+    LogMismatch,
+    /// The PCR values the node stated are not those the TPM quoted.
+    DigestMismatch,
+    /// The log's PCR 7 events are not ones the check knows, or not each logged once.
+    UnsupportedLog,
+    /// Secure Boot was off.
+    SecureBootOff,
+    /// PK holds a certificate this platform does not accept, or an entry that is not one.
+    ForeignPk,
+    /// KEK holds a certificate this platform does not accept, or an entry that is not one.
+    ForeignKek,
+    /// db holds a certificate this platform does not accept, or an entry that is not one.
+    ForeignDb,
+    /// A boot component was accepted by a signer this platform does not accept for boot.
+    ForeignSigner,
+    /// The node holds its key in a file: it has no TPM to vouch for its boot.
+    FileKey,
+    /// No attestation key is recorded for the node (it joined before boot proof).
+    NoAttestationKey,
+    /// The node could not answer, or does not know the request (an older release).
+    NotAnswered,
+    /// The node is not connected to this controller.
+    NotConnected,
+    /// The node did not answer within 10 seconds.
+    TimedOut,
+    /// Too many checks are waiting for an answer: try again.
+    Busy,
+}
+
+impl BootReason {
+    /// The reason in words, for people.
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::MalformedQuote => "the TPM quote does not parse",
+            Self::PcrSelection => "the TPM quote is not over PCR 7 and PCR 11 (SHA-256)",
+            Self::AttestationKey => {
+                "the quote comes with another attestation key than the node's recorded one"
+            }
+            Self::Signature => "the quote's signature does not verify",
+            Self::Nonce => "the quote is not over the nonce the controller sent",
+            Self::NoLog => "the node sent no boot event log",
+            Self::LogTooLarge => "the boot event log is larger than 1 MiB",
+            Self::MalformedLog => "the boot event log does not parse",
+            Self::LogMismatch => "the boot event log does not replay to the quoted PCR 7",
+            Self::DigestMismatch => "the PCR values stated are not those the TPM quoted",
+            Self::UnsupportedLog => {
+                "the boot event log's PCR 7 events are not ones the check knows"
+            }
+            Self::SecureBootOff => "Secure Boot was off",
+            Self::ForeignPk => "PK holds a certificate this platform does not accept",
+            Self::ForeignKek => "KEK holds a certificate this platform does not accept",
+            Self::ForeignDb => "db holds a certificate this platform does not accept",
+            Self::ForeignSigner => {
+                "a boot component was accepted by a signer this platform does not accept"
+            }
+            Self::FileKey => "the node holds its key in a file",
+            Self::NoAttestationKey => {
+                "no attestation key is recorded for the node: join it again with this release"
+            }
+            Self::NotAnswered => "the node could not answer, or runs an older release",
+            Self::NotConnected => "the node is not connected to this controller",
+            Self::TimedOut => "the node did not answer within 10 seconds",
+            Self::Busy => "too many checks are waiting: try again",
+        }
+    }
 }
 
 /// What a node runs, as it reports it. Each part is absent when the node could not read it. Every
@@ -1106,6 +1295,40 @@ mod tests {
             states,
             ["adding", "learner", "ready", "voter", "removing", "removed"]
         );
+    }
+
+    /// The member list's wire form: Raft roles by name, and every field that may be unknown left
+    /// out when it is (not answered by the leader, nothing unreadable).
+    #[test]
+    fn the_member_list_on_the_wire() {
+        use RaftRole::*;
+        let roles = [Leader, Voter, Learner, NotInRaft]
+            .map(|r| serde_json::to_value(r).unwrap_or_default());
+        assert_eq!(
+            roles,
+            ["leader", "voter", "learner", "not_in_raft"].map(serde_json::Value::from)
+        );
+        let bare = MemberList {
+            members: vec![MemberHealth {
+                id: 2,
+                node: crate::Name::new("n2").unwrap_or_else(|e| unreachable!("{e}")),
+                kind: MemberKind::NonVoting,
+                state: MemberState::Adding,
+                address: None,
+                since: time::OffsetDateTime::UNIX_EPOCH,
+                raft_role: None,
+                behind: None,
+                last_contact_ms: None,
+            }],
+            ..Default::default()
+        };
+        let text = serde_json::to_string(&bare).unwrap_or_default();
+        assert_eq!(
+            text,
+            r#"{"members":[{"id":2,"node":"n2","kind":"non_voting","state":"adding","since":"1970-01-01T00:00:00Z"}]}"#
+        );
+        let back: MemberList = serde_json::from_str(&text).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(back, bare);
     }
 
     /// A peer address is one other members can reach: unicast, not loopback nor unspecified, a

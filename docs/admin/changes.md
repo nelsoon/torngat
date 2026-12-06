@@ -72,6 +72,26 @@ which the old token no longer works.
   written or read). For a TPM whose maker's certificate the cluster does not have, make its join token for that TPM
   (its pin from `torngatd tpm-pin`, as `ek_sha256`).
 
+## Boot proof at join
+
+A node now proves, at join, what it booted: Secure Boot on, the firmware's Secure Boot lists holding only certificates
+you accept, and every boot component verified by a certificate you accept (see [Boot proof](nodes.md#boot-proof)). The
+node keeps the key its TPM proved at join beside its node key, and the controller records it.
+
+What to do:
+
+- A cluster made by an earlier release has no boot proof setting: it then counts as required while TPMs are, with no
+  certificate accepted, so no node can join. Before you join a node, set it: `torngat boot set-required false`, accept
+  the certificates of your boot with `torngat boot add-signer` (those you enrolled with `torngat-enroll-secure-boot`, in
+  `pk`, `kek`, `db` and `boot`), then `torngat boot set-required true`; or leave it not required to keep joining as
+  before.
+- Nodes that joined before cannot prove their boot (their check says `cannot_prove`, `no_attestation_key`). Nothing
+  refuses them today. To give one the key, [remove](nodes.md#remove-a-node) it and join it again with this release.
+- A node of an earlier release cannot prove its boot: while boot proof is required it cannot join. Install this release
+  on it first.
+- Do not go back to an earlier controller once a node has joined with boot proof: that version cannot read the node's
+  identity and refuses it (join it again after going back).
+
 ## An older platform extension is refused
 
 `torngat-install-extension` now refuses a platform extension older than the one the node runs, and one whose
@@ -101,8 +121,14 @@ once (its instances keep running).
 - Node status shows, besides the membership, the address the node's connection to the controller comes from
   (`status.control_address`).
 - `torngatd restore` brings back the memberships of the backup, with the restored controller as member 1 for its new
-  identity (at `--peer-address` if given), and the other memberships on their way out; a backup made before
+  identity (at `--peer-address` if given); the standbys' memberships end, and only the nodes named with
+  `--keep-standby` keep the role (the restored controller makes them members again); a backup made before
   memberships existed gets member 1 without a peer address, unless given (see [Restore](backup.md#restore)).
+- **Before updating to this version** a cluster that was restored from a backup by an earlier version: that restore
+  left the role `standby-controller` on the old standbys while it ended their memberships, and this version makes
+  every node that holds the role a member again by itself. First take the role away from every node that holds it and
+  has no membership, or one that is `removing` (`torngat node list`, and `status.member` in
+  `torngat node get <node>`).
 - A controller membership being removed (`removing`) that has no peer address keeps new members from being added until
   a later version finishes its removal.
 - A backup taken by this version and restored by the previous one: member 1 keeps the dead controller's key (the

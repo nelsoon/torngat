@@ -180,8 +180,9 @@ pub async fn restore(
     file: PathBuf,
     tpm_device: String,
     peer_address: Option<std::net::SocketAddr>,
+    keep: std::collections::BTreeSet<Name>,
 ) -> Res<()> {
-    restore_with(data, file, tpm_device, peer_address, read_line).await
+    restore_with(data, file, tpm_device, peer_address, keep, read_line).await
 }
 
 /// [`restore`], with the operator's answers (the recovery code, then the confirmation) from
@@ -191,6 +192,7 @@ async fn restore_with(
     file: PathBuf,
     tpm_device: String,
     peer_address: Option<std::net::SocketAddr>,
+    keep: std::collections::BTreeSet<Name>,
     mut answer: impl FnMut() -> Res<Zeroizing<String>>,
 ) -> Res<()> {
     fresh_controller(&data)?;
@@ -215,18 +217,10 @@ async fn restore_with(
         Some(v) => serde_json::from_slice(v)?,
         None => TpmPolicy::default(),
     };
-    // The backup's members must be ones this version restores (one controller, member 1 of this
-    // node, or none at all): checked before anything is written.
-    let rows = b.store.iter().map(|(k, v)| {
-        let v = torngat_store::Versioned {
-            revision: 0,
-            value: v.clone(),
-        };
-        (k.clone(), v)
-    });
-    let backup_has_members = torngat_members::Members::from_rows(rows)
-        .restorable(&b.name)?
-        .is_some();
+    let Checked {
+        has_members: backup_has_members,
+        holders,
+    } = check(&b.store, &b.name, &keep)?;
     let key_cfg = node_key::for_controller(policy.required, &tpm_device)?;
     eprint!(
         "Restore controller {} as of {} (UTC)? Changes made since then are lost. \
@@ -252,14 +246,17 @@ async fn restore_with(
 
     let store = open_store(&data, Cluster::New, torngat_members::FIRST_ID).await?;
     let filled = async {
-        let me = keys::node_identity(&b.name)?;
-        for (k, v) in b.store {
-            if restored(&k, &me)? {
-                store.put(k, v, Precondition::Absent).await?;
-            }
-        }
-        // A new history: nodes take this store's revisions, which are lower than theirs.
-        torngat_controller::sync_history::replace_history(&store).await?;
+        let filled = fill(
+            &store,
+            b.store,
+            &b.name,
+            &identity,
+            peer_address,
+            &keep,
+            holders,
+        )
+        .await?;
+        // The new token's digest replaces the backup's.
         store
             .put(
                 torngat_apiserver::auth::admin_token_key()?,
@@ -267,22 +264,14 @@ async fn restore_with(
                 Precondition::None,
             )
             .await?;
-        // This machine's own key replaces the old controller's.
-        torngat_controller::identity::enroll(&store, &b.name, &identity).await?;
-        // Its membership of the store: member 1, now for that key.
-        let address = torngat_members::restore_first(
-            &store,
-            &b.name,
-            &identity.spki_sha256,
-            peer_address,
-            time::OffsetDateTime::now_utc(),
-        )
-        .await?;
-        Res::Ok(address)
+        Res::Ok(filled)
     }
     .await;
     store.shutdown().await?;
-    let address = filled?;
+    let Filled {
+        members: torngat_members::Restored { address, standbys },
+        roles_taken,
+    } = filled?;
 
     let cfg = NodeConfig {
         role: Role::Controller,
@@ -290,6 +279,7 @@ async fn restore_with(
         controller: None,
         key: key_cfg,
         member: Some(crate::member::MemberConfig::first(crate::store_uid(&data)?)),
+        cleared_member: None,
     };
     write_private(&data.join("node.json"), &serde_json::to_vec_pretty(&cfg)?)?;
     println!(
@@ -312,6 +302,200 @@ async fn restore_with(
         ),
     }
     println!("The other nodes connect again if this machine has the old controller's address.");
+    print_standbys(&standbys, &roles_taken);
+    Ok(())
+}
+
+/// Says what became of the backup's standby controllers, kept or not, and of the role on the
+/// nodes not kept, and which ones need `torngatd member reset`.
+fn print_standbys(standbys: &[torngat_members::RestoredStandby], roles_taken: &[Name]) {
+    if !standbys.is_empty() {
+        println!("Standby controllers of the backup (each membership ended):");
+    }
+    for s in standbys {
+        let what = if s.kept {
+            "kept: once this controller runs, it makes the node a member again under a new number, \
+             when the node passes the role's checks; on the node, stop torngatd, run `torngatd \
+             member reset`, then start it"
+        } else {
+            "not kept (--keep-standby): its role standby-controller taken away; on the node, run \
+             `torngatd member reset` to clear its old copy"
+        };
+        println!("    {} (member {} of the backup): {what}", s.node, s.old);
+    }
+    let others: Vec<&str> = roles_taken
+        .iter()
+        .filter(|n| !standbys.iter().any(|s| &s.node == *n))
+        .map(Name::as_str)
+        .collect();
+    if !others.is_empty() {
+        println!(
+            "The role standby-controller was also taken away from these nodes, which held it \
+             without a current membership: {}",
+            others.join(", ")
+        );
+    }
+}
+
+/// What [`check`] found in a backup.
+#[derive(Debug)]
+pub(crate) struct Checked {
+    /// Whether the backup has member records (a backup of a version that keeps them).
+    pub has_members: bool,
+    /// The nodes that hold the role `standby-controller` ([`role_holders`]).
+    pub holders: Vec<Name>,
+}
+
+/// The checks of a backup's `rows`, made before the prompt so that a refusal writes nothing: its
+/// members are ones this version restores (one controller, member 1 of `name`, or none at all),
+/// every node record can be read (whether it holds the role must be told), and each node of
+/// `keep` is a standby of the backup whose node holds the role `standby-controller` (else it
+/// would not be made a member again).
+pub(crate) fn check(
+    rows: &[(Key, Vec<u8>)],
+    name: &Name,
+    keep: &std::collections::BTreeSet<Name>,
+) -> Res<Checked> {
+    let members = torngat_members::Members::from_rows(rows.iter().map(|(k, v)| {
+        let v = torngat_store::Versioned {
+            revision: 0,
+            value: v.clone(),
+        };
+        (k.clone(), v)
+    }));
+    let has_members = members.restorable(name)?.is_some();
+    members.keepable(keep)?;
+    let holders = role_holders(rows)?;
+    if let Some(n) = keep.iter().find(|n| !holders.contains(n)) {
+        return Err(format!(
+            "node {n}, named to be kept, does not hold the role standby-controller in the backup: \
+             it would not be made a member again (give it the role after the restore instead)"
+        )
+        .into());
+    }
+    Ok(Checked {
+        has_members,
+        holders,
+    })
+}
+
+/// What [`fill`] did to the members and the roles.
+pub(crate) struct Filled {
+    pub members: torngat_members::Restored,
+    /// The nodes whose role `standby-controller` was taken away (not named in `keep`).
+    pub roles_taken: Vec<Name>,
+}
+
+/// Writes a backup's keys (`rows`) into the restored store and makes this machine its controller,
+/// `name`, enrolled with `identity`: a new history, this machine's identity in place of the old
+/// controller's, member 1 for its new key at `peer_address` if given (also as its node's
+/// `spec.peer_address`); the backup's standbys ended; and the role `standby-controller` kept only
+/// on the nodes named in `keep`, taken away from every other node of `holders` (those that hold
+/// it in the backup, [`check`]), whatever its records. Restore makes no member: the running
+/// leader's reconciler makes a kept standby one again, under the role's checks.
+pub(crate) async fn fill(
+    store: &Store,
+    rows: Vec<(Key, Vec<u8>)>,
+    name: &Name,
+    identity: &torngat_pki::NodeIdentity,
+    peer_address: Option<std::net::SocketAddr>,
+    keep: &std::collections::BTreeSet<Name>,
+    holders: Vec<Name>,
+) -> Res<Filled> {
+    let me = keys::node_identity(name)?;
+    for (k, v) in rows {
+        if restored(&k, &me)? {
+            store.put(k, v, Precondition::Absent).await?;
+        }
+    }
+    // A new history: nodes take this store's revisions, which are lower than theirs.
+    torngat_controller::sync_history::replace_history(store).await?;
+    // This machine's own key replaces the old controller's.
+    torngat_controller::identity::enroll(store, name, identity).await?;
+    // Its membership of the store: member 1, now for that key.
+    let members = torngat_members::restore_first(
+        store,
+        name,
+        &identity.spki_sha256,
+        peer_address,
+        keep,
+        OffsetDateTime::now_utc(),
+    )
+    .await?;
+    if let Some(a) = peer_address {
+        edit_spec(store, name, |spec| {
+            let changed = spec.peer_address != Some(a);
+            spec.peer_address = Some(a);
+            changed
+        })
+        .await?;
+    }
+    let mut roles_taken = Vec::new();
+    for node in holders.into_iter().filter(|n| !keep.contains(n)) {
+        edit_spec(store, &node, |spec| {
+            spec.roles
+                .remove(&torngat_api::node::Role::StandbyController)
+        })
+        .await?;
+        roles_taken.extend([node]);
+    }
+    Ok(Filled {
+        members,
+        roles_taken,
+    })
+}
+
+/// The nodes of a backup's `rows` that hold the role `standby-controller`. A node record that
+/// does not decode refuses the restore: whether it holds the role cannot be told.
+pub(crate) fn role_holders(rows: &[(Key, Vec<u8>)]) -> Res<Vec<Name>> {
+    let prefix = keys::nodes()?;
+    let mut found = Vec::new();
+    for (k, v) in rows.iter().filter(|(k, _)| k.has_prefix(&prefix)) {
+        // The class of error only: serde's message can quote the value.
+        let n: torngat_api::node::Node = serde_json::from_slice(v).map_err(|e| {
+            format!(
+                "{}: a node record of the backup cannot be read ({:?}): the restore is refused, \
+                 as whether it holds the role standby-controller cannot be told",
+                k.as_str(),
+                e.classify()
+            )
+        })?;
+        if n.spec
+            .roles
+            .contains(&torngat_api::node::Role::StandbyController)
+        {
+            found.extend([n.metadata.name]);
+        }
+    }
+    Ok(found)
+}
+
+/// Changes `node`'s spec in the restored store with `change` (which says whether it changed
+/// anything), by compare-and-swap, so that its settings and its member record agree: its peer
+/// address given with `restore --peer-address`, the role of a standby not kept. A store without
+/// that node's record is left as it is.
+async fn edit_spec(
+    store: &Store,
+    node: &Name,
+    change: impl FnOnce(&mut torngat_api::node::NodeSpec) -> bool,
+) -> Res<()> {
+    let key = keys::node(node)?;
+    let Some(v) = store.get(&key).await? else {
+        return Ok(());
+    };
+    let mut n: torngat_api::node::Node = serde_json::from_slice(&v.value)?;
+    if !change(&mut n.spec) {
+        return Ok(());
+    }
+    n.metadata.generation += 1;
+    n.metadata.update_time = Some(OffsetDateTime::now_utc());
+    store
+        .put(
+            key,
+            serde_json::to_vec(&n)?,
+            Precondition::Revision(v.revision),
+        )
+        .await?;
     Ok(())
 }
 
@@ -332,6 +516,8 @@ mod tests {
             (keys::node(&n1).unwrap(), true),
             (keys::node_identity(&n1).unwrap(), true),
             (keys::image_settings().unwrap(), true),
+            (keys::boot_policy().unwrap(), true),
+            (keys::boot_record(&n1).unwrap(), true),
         ] {
             assert_eq!(restored(&key, &me).unwrap(), kept, "{}", key.as_str());
         }
@@ -422,9 +608,14 @@ mod tests {
         let file = dir.path().join("backup");
         std::fs::write(&file, sealed).unwrap();
         let mut answers = vec![Zeroizing::new("yes".to_owned()), code.encode().unwrap()];
-        let r = restore_with(data.to_path_buf(), file, "none".into(), None, move || {
-            answers.pop().ok_or_else(|| "no more answers".into())
-        })
+        let r = restore_with(
+            data.to_path_buf(),
+            file,
+            "none".into(),
+            None,
+            Default::default(),
+            move || answers.pop().ok_or_else(|| "no more answers".into()),
+        )
         .await;
         assert!(r.is_err() && !data.exists(), "refused, nothing written");
         r
@@ -504,5 +695,163 @@ mod tests {
         // A backup of this version has no field for the roots: they are in its store.
         let text = String::from_utf8_lossy(&encode(&b).unwrap()).into_owned();
         assert!(!text.contains("tpm_roots"));
+    }
+
+    fn name(s: &str) -> Name {
+        Name::new(s).unwrap()
+    }
+
+    /// A node record, with `roles`.
+    fn node_row(n: &str, roles: &[&str]) -> (Key, Vec<u8>) {
+        let v = serde_json::json!({
+            "metadata": {"name": n, "scope": {"kind": "platform"}},
+            "spec": {"roles": roles},
+            "status": {"phase": "active"},
+        });
+        (
+            keys::node(&name(n)).unwrap(),
+            serde_json::to_vec(&v).unwrap(),
+        )
+    }
+
+    /// A member record of `node`.
+    fn member_row(
+        id: u64,
+        node: &str,
+        kind: torngat_api::node::MemberKind,
+        state: torngat_api::node::MemberState,
+    ) -> (Key, Vec<u8>) {
+        let r = torngat_members::Record {
+            node: name(node),
+            kind,
+            state,
+            address: Some("192.0.2.9:7445".parse().unwrap()),
+            spki_sha256: "ab".repeat(32),
+            since: OffsetDateTime::UNIX_EPOCH,
+        };
+        (
+            torngat_members::record_key(id).unwrap(),
+            torngat_members::encode(&r).unwrap(),
+        )
+    }
+
+    /// A backup of controller c1 (member 1) with a standby s2 (member 2), and the node records of
+    /// `nodes`.
+    fn backup(nodes: Vec<(Key, Vec<u8>)>) -> Vec<(Key, Vec<u8>)> {
+        use torngat_api::node::{MemberKind as K, MemberState as S};
+        let mut rows = vec![
+            (
+                torngat_members::next_id_key().unwrap(),
+                torngat_members::encode_next_id(3).unwrap(),
+            ),
+            member_row(1, "c1", K::Controller, S::Voter),
+            member_row(2, "s2", K::NonVoting, S::Ready),
+        ];
+        rows.extend(nodes);
+        rows
+    }
+
+    /// The checks made before restore's prompt (so that a refusal writes nothing): a node record
+    /// that cannot be read refuses the restore (the class of error only, never the value); a name
+    /// to keep that is no standby, or whose node does not hold the role, is refused; the holders
+    /// of the role are found whatever their records.
+    #[test]
+    fn a_backup_is_checked_before_anything_is_written() {
+        let keep = |names: &[&str]| names.iter().map(|n| name(n)).collect();
+        let fine = backup(vec![
+            node_row("c1", &["controller", "standby-controller"]),
+            node_row("s2", &["standby-controller"]),
+            node_row("n6", &["compute", "standby-controller"]),
+            node_row("n7", &["compute"]),
+        ]);
+        let c = check(&fine, &name("c1"), &keep(&["s2"])).unwrap();
+        assert!(c.has_members);
+        assert_eq!(c.holders, vec![name("c1"), name("s2"), name("n6")]);
+        let e = check(&fine, &name("c1"), &keep(&["n6"]))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("named to be kept, is not a standby controller"),
+            "{e}"
+        );
+        // A standby whose node no longer holds the role.
+        let roleless = backup(vec![node_row("s2", &["compute"])]);
+        let e = check(&roleless, &name("c1"), &keep(&["s2"]))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("does not hold the role standby-controller"),
+            "{e}"
+        );
+        // A node record that cannot be read: refused, whatever is kept, its value not shown.
+        let mut bad = fine.clone();
+        bad.push((
+            keys::node(&name("n9")).unwrap(),
+            br#"{"secret-looking":1}"#.to_vec(),
+        ));
+        let e = check(&bad, &name("c1"), &keep(&[]))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("platform/nodes/n9") && e.contains("cannot be read"),
+            "{e}"
+        );
+        assert!(!e.contains("secret-looking"), "{e}");
+    }
+
+    /// The fill takes the role away from every node that holds it and is not kept, whatever its
+    /// records: a node with no member record at all, and the restored node itself; a kept one keeps
+    /// it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn every_node_not_kept_loses_the_role() {
+        let data = tempfile::tempdir().unwrap();
+        let rows = backup(vec![
+            node_row("c1", &["controller", "standby-controller"]),
+            node_row("s2", &["standby-controller"]),
+            node_row("n6", &["compute", "standby-controller"]),
+        ]);
+        let keep = [name("s2")].into_iter().collect();
+        let checked = check(&rows, &name("c1"), &keep).unwrap();
+        let store = crate::open_store(data.path(), Cluster::New, torngat_members::FIRST_ID)
+            .await
+            .unwrap();
+        let now = OffsetDateTime::now_utc();
+        let identity = torngat_pki::NodeIdentity {
+            spki_sha256: "cd".repeat(32),
+            key_storage: torngat_pki::KeyStorage::File,
+            issue_time: now,
+            not_after: now + time::Duration::days(365),
+            ek_sha256: None,
+            ak_sha256: None,
+            renewal_token: None,
+        };
+        let filled = fill(
+            &store,
+            rows,
+            &name("c1"),
+            &identity,
+            None,
+            &keep,
+            checked.holders,
+        )
+        .await
+        .unwrap();
+        assert_eq!(filled.roles_taken, vec![name("c1"), name("n6")]);
+        for (n, holds) in [("c1", false), ("n6", false), ("s2", true)] {
+            let v = store
+                .get(&keys::node(&name(n)).unwrap())
+                .await
+                .unwrap()
+                .unwrap();
+            let node: torngat_api::node::Node = serde_json::from_slice(&v.value).unwrap();
+            assert_eq!(
+                node.spec
+                    .roles
+                    .contains(&torngat_api::node::Role::StandbyController),
+                holds,
+                "{n}"
+            );
+        }
+        store.shutdown().await.unwrap();
     }
 }

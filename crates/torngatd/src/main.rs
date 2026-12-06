@@ -8,6 +8,8 @@
 //! - `run`: run whatever this node was set up as (controller node: store, API server, controller,
 //!   join endpoint and agent; other nodes: agent only).
 //! - `restore`: set this machine up from a backup of the controller.
+//! - `member reset`: clear this node's copy of the store (a standby controller), with the daemon
+//!   stopped.
 //! - `new-recovery-code`: make the code that opens later backups.
 //! - `new-admin-token`: replace the admin token (offline, on a controller that is the only voter).
 //! - `tpm-pin`: print this machine's TPM endorsement key pin, to pre-register it on a join token.
@@ -43,9 +45,11 @@ use torngat_apiserver::{Listener, serve_tls};
 use torngat_pki::{Ca, JoinToken, ServerRole, TpmPolicy};
 
 mod backup;
+mod boot;
 mod certs;
 mod member;
 mod node_key;
+mod reset;
 use node_key::{DEFAULT_TCTI, KeyConfig, TpmMode};
 
 /// Default ports: control (mTLS, agents), join (server-only TLS, enrollment) and the API on the
@@ -125,6 +129,12 @@ enum Cmd {
         /// the API (`torngat node set-roles <node> <roles> --peer-address`).
         #[arg(long, value_parser = torngat_api::node::parse_peer_address)]
         peer_address: Option<SocketAddr>,
+        /// Whether nodes must prove at join that they booted with Secure Boot on, through
+        /// components accepted by the Secure Boot certificates of this machine's own boot (which
+        /// are recorded as the accepted ones). `auto`: required when TPMs are and this machine's
+        /// boot shows them, otherwise optional.
+        #[arg(long, value_enum, default_value_t = boot::BootProof::Auto)]
+        boot_proof: boot::BootProof,
     },
     /// Enroll this node into an existing cluster.
     Join {
@@ -193,6 +203,16 @@ enum Cmd {
         /// address). Without it, the backup's is kept.
         #[arg(long, value_parser = torngat_api::node::parse_peer_address)]
         peer_address: Option<SocketAddr>,
+        /// A standby controller of the backup to keep as a member of the restored cluster
+        /// (repeatable). The others are ended and lose the role `standby-controller`. Restore
+        /// prints the standbys the backup has.
+        #[arg(long = "keep-standby", value_name = "NODE")]
+        keep_standby: Vec<String>,
+    },
+    /// This node's membership of the store (a standby controller).
+    Member {
+        #[command(subcommand)]
+        cmd: MemberCmd,
     },
     /// Answer instances' DHCP on the datapath's DHCP port (run by the agent, sandboxed).
     DhcpServer {
@@ -269,6 +289,17 @@ enum Cmd {
 }
 
 #[derive(Subcommand)]
+enum MemberCmd {
+    /// Clear this node's copy of the store, with torngatd stopped (root only): removes the member
+    /// section of node.json and the store and member directories; nothing else. Refused on a
+    /// controller. After a restore, run it on each standby controller the restore names.
+    Reset {
+        #[arg(long, default_value = "/var/lib/torngat")]
+        data: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
 enum HostUpdateCmd {
     /// Write the signed host image in DIR (the files of one version, as the build makes them) to
     /// the slot this node did not boot from, and make it the next boot, once. The version must be
@@ -341,6 +372,10 @@ struct NodeConfig {
     /// member ([`member::MemberConfig`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     member: Option<member::MemberConfig>,
+    /// The membership whose copy `torngatd member reset` cleared ([`member::Cleared`]): a join of
+    /// that cluster at that id or a lower one is not taken.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cleared_member: Option<member::Cleared>,
 }
 
 fn private_dir(p: &Path) -> Res<()> {
@@ -381,6 +416,23 @@ fn write_private(path: &Path, data: &[u8]) -> Res<()> {
 
 fn node_name(raw: &str) -> Res<Name> {
     Name::new(raw).map_err(|e| format!("invalid node name {raw:?}: {e}").into())
+}
+
+/// Holds `data`, the node's state directory, for as long as the file returned is open: an
+/// exclusive `flock` on the directory itself, which `run` holds while the daemon runs (released
+/// with the process) and `member reset` and `new-recovery-code` take before they read or change
+/// anything. Refused while another process holds it.
+fn hold_state(data: &Path) -> Res<std::fs::File> {
+    let dir = std::fs::File::open(data).map_err(|e| format!("{}: {e}", data.display()))?;
+    match dir.try_lock() {
+        Ok(()) => Ok(dir),
+        Err(std::fs::TryLockError::WouldBlock) => Err(format!(
+            "{}: torngatd is running on this state directory (stop it first)",
+            data.display()
+        )
+        .into()),
+        Err(std::fs::TryLockError::Error(e)) => Err(format!("{}: {e}", data.display()).into()),
+    }
 }
 
 /// Refuses to set up over an existing state directory.
@@ -528,7 +580,7 @@ async fn open_store_unled(
 async fn new_admin_token_cmd(data: PathBuf) -> Res<()> {
     let next = data.join(ADMIN_TOKEN_NEXT);
     let token = data.join(ADMIN_TOKEN);
-    let store = open_offline(&data, Alone::OnlyVoter).await?;
+    let (_running, store) = open_offline(&data, Alone::OnlyVoter).await?;
     // Only now, the store's lock held: another run is not in progress.
     if next.exists() {
         let said = format!(
@@ -824,7 +876,7 @@ fn check_root_sealed(allow_unsealed: bool) -> Res<DiskProtection> {
 async fn init(
     data: PathBuf,
     name: String,
-    tpm: TpmRequirement,
+    (tpm, boot_proof): (TpmRequirement, boot::BootProof),
     tpm_device: String,
     tpm_ca: Vec<PathBuf>,
     roles: Vec<NodeRole>,
@@ -834,6 +886,11 @@ async fn init(
     fresh_controller(&data)?;
     let required = tpm == TpmRequirement::Required;
     let key_cfg = node_key::for_controller(required, &tpm_device)?;
+    let (boot_policy, boot_line) = boot::for_init(
+        boot_proof,
+        required,
+        Path::new(torngat_agent::BOOT_EVENT_LOG),
+    )?;
     // Vendor roots for TPM endorsement certificates: checked as the store keeps them, before
     // anything is written.
     let mut roots = Vec::new();
@@ -859,6 +916,13 @@ async fn init(
             .put(
                 torngat_controller::keys::tpm_policy()?,
                 serde_json::to_vec(&TpmPolicy { required })?,
+                torngat_store::Precondition::Absent,
+            )
+            .await?;
+        store
+            .put(
+                torngat_controller::keys::boot_policy()?,
+                serde_json::to_vec(&boot_policy)?,
                 torngat_store::Precondition::Absent,
             )
             .await?;
@@ -922,6 +986,7 @@ async fn init(
         controller: None,
         key: key_cfg.clone(),
         member: Some(member::MemberConfig::first(store_uid(&data)?)),
+        cleared_member: None,
     };
     write_private(&data.join("node.json"), &serde_json::to_vec_pretty(&cfg)?)?;
     let join_token = data.join("join-token");
@@ -954,6 +1019,7 @@ async fn init(
             "optional (file keys allowed)"
         }
     );
+    println!("  Boot proof:  {boot_line}");
     if required && roots.is_empty() {
         println!(
             "  No TPM vendor roots (--tpm-ca): joins need a token pinned to the TPM (ek_sha256, see `torngatd tpm-pin`)."
@@ -1000,10 +1066,13 @@ enum Alone {
     OnlyVoter,
 }
 
-/// Opens a stopped controller's store for an offline command, as its one voter: refused when
-/// this node is not a controller or not a member, its store is of another cluster, cannot be
-/// opened (`torngatd` holds it) or, with [`Alone::OnlyVoter`], has more than one voter.
-async fn open_offline(data: &Path, alone: Alone) -> Res<torngat_store::Store> {
+/// Opens a stopped controller's store for an offline command, as its one voter, with the state
+/// directory held as `run` and `member reset` hold it ([`hold_state`], released when the file
+/// returned is dropped): refused when a daemon holds that directory, this node is not a
+/// controller or not a member, its store is of another cluster, cannot be opened (`torngatd`
+/// holds it) or, with [`Alone::OnlyVoter`], has more than one voter.
+async fn open_offline(data: &Path, alone: Alone) -> Res<(std::fs::File, torngat_store::Store)> {
+    let running = hold_state(data)?;
     let cfg: NodeConfig = serde_json::from_slice(&std::fs::read(data.join("node.json"))?)?;
     if cfg.role != Role::Controller {
         return Err("this node is not a controller".into());
@@ -1057,11 +1126,11 @@ async fn open_offline(data: &Path, alone: Alone) -> Res<torngat_store::Store> {
             Err(s) => format!("{e} (stopping the store failed too: {s})").into(),
         });
     }
-    Ok(store)
+    Ok((running, store))
 }
 
 async fn new_recovery_code(data: PathBuf) -> Res<()> {
-    let store = open_offline(&data, Alone::Unchecked).await?;
+    let (_running, store) = open_offline(&data, Alone::Unchecked).await?;
     let made = async {
         let platform_key = load_platform_key(&store, &data).await?;
         backup::new_code(&store, &platform_key).await
@@ -1108,6 +1177,7 @@ async fn join(
         controller: Some(control_addr),
         key: key_cfg.clone(),
         member: None,
+        cleared_member: None,
     };
     write_private(&data.join("node.json"), &serde_json::to_vec_pretty(&cfg)?)?;
     println!(
@@ -1360,9 +1430,12 @@ async fn run(
     join_addr: SocketAddr,
     driver: torngat_agent::storage::Builtin,
 ) -> Res<()> {
-    // First of all: a marker of an earlier run of the daemon in this boot says nothing about this
-    // one, and the store, the keys and the listeners below can take a while. The agent clears it
-    // again when it starts.
+    // First of all, the state directory, held until the process ends: `member reset` refuses
+    // while it is, and a second daemon on the same directory does not start.
+    let _running = hold_state(&data)?;
+    // Then: a marker of an earlier run of the daemon in this boot says nothing about this one,
+    // and the store, the keys and the listeners below can take a while. The agent clears it again
+    // when it starts.
     if let Err(e) = torngat_agent::ready::clear(Path::new(torngat_agent::ready::READY_FILE)) {
         tracing::error!(error = %e, "cannot remove the ready marker");
     }
@@ -1816,9 +1889,19 @@ async fn main_async() -> Res<()> {
             allow_unsealed_root,
             roles,
             peer_address,
+            boot_proof,
         } => {
             check_root_sealed(allow_unsealed_root)?;
-            init(data, name, tpm, tpm_device, tpm_ca, roles, peer_address).await
+            init(
+                data,
+                name,
+                (tpm, boot_proof),
+                tpm_device,
+                tpm_ca,
+                roles,
+                peer_address,
+            )
+            .await
         }
         Cmd::NewRecoveryCode { data } => new_recovery_code(data).await,
         Cmd::NewAdminToken { data } => new_admin_token_cmd(data).await,
@@ -1828,11 +1911,19 @@ async fn main_async() -> Res<()> {
             tpm_device,
             allow_unsealed_root,
             peer_address,
+            keep_standby,
         } => {
             check_root_sealed(allow_unsealed_root)?;
-            backup::restore(data, backup, tpm_device, peer_address).await
+            let keep = keep_standby
+                .iter()
+                .map(|n| node_name(n))
+                .collect::<Res<_>>()?;
+            backup::restore(data, backup, tpm_device, peer_address, keep).await
         }
         Cmd::HostImage { cmd } => host_update(cmd).await,
+        Cmd::Member {
+            cmd: MemberCmd::Reset { data },
+        } => reset::run(&data),
         Cmd::DhcpServer { tap, leases } => Ok(torngat_agent::dhcp::serve(&tap, &leases).await?),
         Cmd::MetadataServer { listen, table } => {
             Ok(torngat_agent::metadata::serve(listen, &table).await?)
@@ -2043,6 +2134,7 @@ mod tests {
             controller: None,
             key: KeyConfig::default(),
             member: Some(member::MemberConfig::first(uid)),
+            cleared_member: None,
         };
         std::fs::write(data.join("node.json"), serde_json::to_vec(&cfg).unwrap()).unwrap();
     }
@@ -2171,6 +2263,21 @@ mod tests {
     /// `run` refuses a store set up before the admin token's digest and the TPM vendor roots were
     /// kept there (alpha: no migration), and one that holds them in a form this version does not
     /// read, with what to do; it takes a store that holds both as `init` writes them.
+    /// `new-recovery-code` takes the state directory as `run` and `member reset` do: refused,
+    /// before it reads or writes anything, while another process (a running daemon) holds it.
+    #[tokio::test]
+    async fn a_new_recovery_code_is_refused_while_the_state_directory_is_held() {
+        let data = tempfile::tempdir().unwrap();
+        let running = hold_state(data.path()).unwrap();
+        let e = new_recovery_code(data.path().to_path_buf())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("torngatd is running"), "{e}");
+        assert_eq!(std::fs::read_dir(data.path()).unwrap().count(), 0);
+        drop(running);
+    }
+
     #[tokio::test]
     async fn a_store_without_the_stored_settings_is_refused() {
         use torngat_store::Precondition;

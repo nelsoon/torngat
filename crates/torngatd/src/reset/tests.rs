@@ -1,0 +1,1156 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use time::OffsetDateTime;
+use torngat_api::Name;
+use torngat_api::node::{
+    MemberAction, MemberInstruction, MemberKind, MemberLeader, MemberState, NodePhase,
+};
+use torngat_controller::membership;
+use torngat_members::NewMember;
+use torngat_peer::Wired;
+use torngat_pki::{Ca, KeyStorage, NodeIdentity};
+use torngat_store::{ClusterUid, Key, Node, NodeId, Precondition, Store, StoreError};
+
+use super::*;
+use crate::NodeConfig;
+use crate::member::{Ctx, Issuer, MemberConfig};
+
+fn name(s: &str) -> Name {
+    Name::new(s).unwrap()
+}
+
+fn uid(b: u8) -> ClusterUid {
+    ClusterUid::from_bytes([b; 16])
+}
+
+fn node(member: Option<MemberConfig>, role: Role) -> NodeConfig {
+    NodeConfig {
+        role,
+        name: name("s2"),
+        controller: Some("192.0.2.1:7443".into()),
+        key: crate::node_key::KeyConfig::File,
+        member,
+        cleared_member: None,
+    }
+}
+
+fn section(id: NodeId, kind: MemberKind) -> MemberConfig {
+    MemberConfig {
+        version: member::VERSION,
+        id,
+        cluster: uid(1).to_string(),
+        kind,
+        address: Some("192.0.2.2:7445".parse().unwrap()),
+        bootstrap: None,
+    }
+}
+
+/// Every file under `dir`, with its content, but `node.json`.
+fn files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut out = BTreeMap::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                todo.extend([p]);
+            } else if p != dir.join("node.json") {
+                out.insert(p.clone(), std::fs::read(&p).unwrap());
+            }
+        }
+    }
+    out
+}
+
+/// A node's state directory as a standby controller has it: `node.json` with `cfg`, its identity
+/// and key, an instance's runtime state, a storage pool's files, and its store and member
+/// directories.
+fn standby_state(dir: &Path, cfg: &NodeConfig) {
+    member::write_section(dir, cfg, cfg.member.clone()).unwrap();
+    for (f, content) in [
+        ("identity/node.key", "key"),
+        ("identity/node.pem", "certificate"),
+        ("identity/ca.pem", "ca"),
+        ("instances/i1/state.json", "{}"),
+        ("pools/data/v1.img", "volume"),
+        ("store/cluster", "torngat-cluster 1 x\n"),
+        ("store/sm/data", "rows"),
+        ("member/peer.pem", "peer"),
+    ] {
+        let p = dir.join(f);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, content).unwrap();
+    }
+}
+
+/// A reset removes the member section of `node.json` and the store and member directories, and
+/// nothing else: the node's identity and key, its instances' state and its storage are kept byte
+/// for byte, and `node.json` keeps everything but its member section.
+#[test]
+fn a_reset_removes_the_section_and_the_member_directories_only() {
+    let data = tempfile::tempdir().unwrap();
+    let d = data.path();
+    let cfg = node(Some(section(2, MemberKind::NonVoting)), Role::Agent);
+    standby_state(d, &cfg);
+    let before = files(d);
+    let r = reset(d).unwrap();
+    assert_eq!(
+        r.section,
+        Some((2, uid(1).to_string(), MemberKind::NonVoting))
+    );
+    assert_eq!(r.wiped, member::member_dirs(d).to_vec());
+    // Its section gone, the mark of the membership it held there.
+    let after = crate::node_config(d).unwrap();
+    let marked = NodeConfig {
+        cleared_member: Some(member::Cleared::of(&section(2, MemberKind::NonVoting))),
+        ..node(None, Role::Agent)
+    };
+    assert_eq!(
+        serde_json::to_value(&after).unwrap(),
+        serde_json::to_value(marked).unwrap()
+    );
+    let kept: BTreeMap<_, _> = before
+        .into_iter()
+        .filter(|(p, _)| !member::member_dirs(d).iter().any(|m| p.starts_with(m)))
+        .collect();
+    assert!(files(d) == kept, "every other file kept byte for byte");
+    assert!(!d.join("store").exists() && !d.join("member").exists());
+    // Done: nothing is left to reset.
+    let e = reset(d).unwrap_err().to_string();
+    assert!(e.contains("nothing to reset"), "{e}");
+}
+
+/// What a crash between a leave's two steps leaves (directories without a section) is reset; a
+/// node with neither is refused, saying there is nothing to reset, with nothing changed.
+#[test]
+fn a_reset_clears_leftovers_and_refuses_when_there_is_nothing() {
+    let data = tempfile::tempdir().unwrap();
+    let d = data.path();
+    let cfg = node(None, Role::Agent);
+    member::write_section(d, &cfg, None).unwrap();
+    std::fs::create_dir_all(d.join("store")).unwrap();
+    let r = reset(d).unwrap();
+    assert_eq!((r.section, r.wiped), (None, vec![d.join("store")]));
+    let json = std::fs::read(d.join("node.json")).unwrap();
+    let e = reset(d).unwrap_err().to_string();
+    assert!(e.contains("nothing to reset"), "{e}");
+    assert_eq!(std::fs::read(d.join("node.json")).unwrap(), json);
+}
+
+/// A controller is never reset: a controller node (its store is the cluster's), and a member
+/// section of a controller on any node. Nothing is changed.
+#[test]
+fn a_reset_is_refused_on_a_controller() {
+    for cfg in [
+        node(Some(section(1, MemberKind::Controller)), Role::Controller),
+        node(Some(section(1, MemberKind::Controller)), Role::Agent),
+    ] {
+        let data = tempfile::tempdir().unwrap();
+        let d = data.path();
+        standby_state(d, &cfg);
+        let (json, before) = (std::fs::read(d.join("node.json")).unwrap(), files(d));
+        let e = reset(d).unwrap_err().to_string();
+        assert!(e.contains("is a controller"), "{e}");
+        assert_eq!(std::fs::read(d.join("node.json")).unwrap(), json);
+        assert!(files(d) == before, "nothing changed");
+    }
+}
+
+/// While `torngatd` runs on the state directory (it holds it), or while a store holds the store
+/// directory open, a reset is refused and changes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reset_is_refused_while_torngatd_runs_or_the_store_is_open() {
+    let data = tempfile::tempdir().unwrap();
+    let d = data.path();
+    let cfg = node(Some(section(2, MemberKind::NonVoting)), Role::Agent);
+    standby_state(d, &cfg);
+    std::fs::remove_dir_all(d.join("store")).unwrap();
+    let store = Store::open(
+        member::store_dir(d),
+        2,
+        torngat_store::default_config(),
+        torngat_store::nonet::NoNetwork,
+    )
+    .await
+    .unwrap();
+    let json = std::fs::read(d.join("node.json")).unwrap();
+    let e = reset(d).unwrap_err().to_string();
+    assert!(e.contains("is torngatd running"), "{e}");
+    // The open store writes its own files: the section and both directories are still there.
+    assert_eq!(std::fs::read(d.join("node.json")).unwrap(), json);
+    assert!(member::member_dirs(d).iter().all(|m| m.exists()));
+    store.shutdown().await.unwrap();
+    let before = files(d);
+    let running = crate::hold_state(d).unwrap();
+    let e = reset(d).unwrap_err().to_string();
+    assert!(e.contains("torngatd is running"), "{e}");
+    assert_eq!(std::fs::read(d.join("node.json")).unwrap(), json);
+    assert!(files(d) == before, "nothing changed");
+    drop(running);
+    reset(d).unwrap();
+}
+
+// ---------- on sockets: a leader and a standby on the real peer transport ----------
+
+fn ip(k: u8) -> IpAddr {
+    IpAddr::V4(Ipv4Addr::new(127, 0, 0, k))
+}
+
+/// A free port on `ip`, picked once.
+async fn address(ip: IpAddr) -> SocketAddr {
+    let tcp = tokio::net::TcpListener::bind(SocketAddr::new(ip, 0))
+        .await
+        .unwrap();
+    tcp.local_addr().unwrap()
+}
+
+/// A member's key: as `torngatd` holds it, and the SHA-256 of its public key.
+fn node_key(ca: &Ca, node: &Name) -> (torngat_agent::NodeKey, String) {
+    let key = torngat_pki::ca::node_key().unwrap();
+    let key = torngat_agent::NodeKey::File(key.serialize_pem().into_bytes());
+    let issued = ca
+        .sign_peer(node, &key.spki().unwrap(), OffsetDateTime::now_utc())
+        .unwrap();
+    (key, torngat_pki::spki_sha256(&issued.cert_der).unwrap())
+}
+
+/// A controller, member 1 of cluster `uid`, on its store in its own directory with its listener
+/// at `addr`, and the reconciler's loop running on it as `torngatd run` runs it.
+struct Leader {
+    node: Name,
+    spki: String,
+    addr: SocketAddr,
+    wired: Arc<Wired>,
+    ca: Arc<Ca>,
+    uid: ClusterUid,
+    key: torngat_agent::NodeKey,
+    dir: tempfile::TempDir,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl Leader {
+    fn store(&self) -> &Store {
+        &self.wired.store
+    }
+
+    /// Opens member 1 of `uid` at `addr`, with a log compacted at each snapshot, for `key`.
+    async fn open(
+        ca: &Arc<Ca>,
+        uid: ClusterUid,
+        addr: SocketAddr,
+        (key, spki): &(torngat_agent::NodeKey, String),
+    ) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let store_dir = dir.path().join("store");
+        std::fs::create_dir_all(&store_dir).unwrap();
+        uid.create(&store_dir).unwrap();
+        Self::start(ca, uid, addr, key.clone(), spki, dir).await
+    }
+
+    /// Starts member 1's store from `dir` and its listener at `addr` (bound again while the one
+    /// it had stopped is releasing it).
+    async fn start(
+        ca: &Arc<Ca>,
+        uid: ClusterUid,
+        addr: SocketAddr,
+        key: torngat_agent::NodeKey,
+        spki: &str,
+        dir: tempfile::TempDir,
+    ) -> Self {
+        let node = name("c1");
+        let issuer = Issuer::Ca(ca.clone(), node.clone());
+        let (cert, _) = member::peer_cert(&issuer, &key).await.unwrap();
+        let mut config = torngat_store::default_config();
+        config.max_in_snapshot_log_to_keep = 0;
+        let wired = Arc::new(
+            Wired::open(
+                &dir.path().join("store"),
+                1,
+                uid,
+                ca.cert_der(),
+                cert,
+                config,
+            )
+            .await
+            .unwrap(),
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let tcp = loop {
+            match tokio::net::TcpListener::bind(addr).await {
+                Ok(tcp) => break tcp,
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                    assert!(tokio::time::Instant::now() < deadline, "{e}");
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(e) => panic!("{e}"),
+            }
+        };
+        let listener = wired.listener(None);
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let serve = tokio::spawn(async move {
+            let _ = listener
+                .serve(tcp, async {
+                    let _ = stopped.await;
+                })
+                .await;
+        });
+        Self {
+            node,
+            spki: spki.into(),
+            addr,
+            wired,
+            ca: ca.clone(),
+            uid,
+            key,
+            dir,
+            stop: Some(stop),
+            tasks: vec![serve],
+        }
+    }
+
+    /// Stops it (its reconciler, its listener, its store) and starts it again from its
+    /// directory, leading again, with its reconciler.
+    async fn restart(&mut self) {
+        self.stop().await;
+        let dir = std::mem::replace(&mut self.dir, tempfile::tempdir().unwrap());
+        let (ca, key, spki) = (self.ca.clone(), self.key.clone(), self.spki.clone());
+        *self = Self::start(&ca, self.uid, self.addr, key, &spki, dir).await;
+        self.store()
+            .raft()
+            .wait(Some(Duration::from_secs(20)))
+            .current_leader(1, "leader again")
+            .await
+            .unwrap();
+        self.reconcile();
+    }
+
+    /// Initializes it as the only voter, leading, with its member record, as `init` does.
+    async fn init(&self) {
+        let s = self.store();
+        s.initialize(BTreeMap::from([(1, Node::default())]))
+            .await
+            .unwrap();
+        leading(s).await;
+        let first = NewMember {
+            node: self.node.clone(),
+            kind: MemberKind::Controller,
+            address: Some(self.addr),
+            spki_sha256: self.spki.clone(),
+        };
+        torngat_members::init_first(s, first, OffsetDateTime::now_utc())
+            .await
+            .unwrap();
+    }
+
+    /// Stops its reconciler's loop (its listener and store run on).
+    fn pause(&mut self) {
+        for t in self.tasks.drain(1..) {
+            t.abort();
+        }
+    }
+
+    /// Runs the reconciler's loop on it, as `torngatd run` does (a pass every 100 ms).
+    fn reconcile(&mut self) {
+        let store = self.store().clone();
+        self.tasks.extend([tokio::spawn(membership::run(
+            store,
+            Duration::from_millis(100),
+        ))]);
+    }
+
+    /// Takes a snapshot and drops the log it covers: a member that joins now gets the snapshot.
+    async fn compact(&self) -> u64 {
+        let s = self.store();
+        let (log, _, _) = s.progress();
+        // A snapshot covers what is applied when it is built, and the reconciler may just have
+        // appended an entry (a learner added) not applied yet: without this wait the snapshot
+        // can stop short of `log`, and no other one is built.
+        applied(s, log).await;
+        s.raft().trigger().snapshot().await.unwrap();
+        s.raft()
+            .wait(Some(Duration::from_secs(20)))
+            .metrics(|m| m.snapshot.map(|l| l.index) >= Some(log), "snapshot")
+            .await
+            .unwrap();
+        s.raft().trigger().purge_log(log).await.unwrap();
+        log
+    }
+
+    /// The instruction its standby `id` at `addr` is told: join this cluster, this leader named.
+    fn join(&self, id: NodeId, uid: ClusterUid, addr: SocketAddr) -> MemberInstruction {
+        MemberInstruction {
+            id,
+            cluster_uid: uid.to_string(),
+            kind: MemberKind::NonVoting,
+            action: MemberAction::Join,
+            address: Some(addr),
+            leader: Some(MemberLeader {
+                id: 1,
+                node: self.node.clone(),
+                address: self.addr,
+                spki_sha256: self.spki.clone(),
+            }),
+        }
+    }
+
+    /// Whether it still leads and writes (its Raft did not stop on a fault).
+    async fn running(&self) -> bool {
+        put(self.store(), "still").await > 0 && self.store().group().leader == Some(1)
+    }
+
+    async fn stop(&mut self) {
+        if let Some(s) = self.stop.take() {
+            let _ = s.send(());
+        }
+        for t in self.tasks.drain(..) {
+            t.abort();
+        }
+        let _ = self.store().shutdown().await;
+    }
+}
+
+/// Waits (up to 20 s) until `store` leads and has committed an entry of its own term.
+async fn leading(store: &Store) {
+    store
+        .raft()
+        .wait(Some(Duration::from_secs(20)))
+        .current_leader(store.id(), "leader")
+        .await
+        .unwrap();
+    put(store, "first").await;
+}
+
+/// Writes `k` on the leader `store`, again while it answers "unavailable" (a loaded machine).
+async fn put(store: &Store, k: &str) -> u64 {
+    let key = Key::new("compute", ["members", k]).unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        match store
+            .put(key.clone(), k.as_bytes().to_vec(), Precondition::None)
+            .await
+        {
+            Ok(r) => return r,
+            Err(e @ (StoreError::Unavailable | StoreError::NotLeader { .. })) => {
+                assert!(tokio::time::Instant::now() < deadline, "{e}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+}
+
+/// Waits (up to 30 s) until `store` has applied `index`.
+async fn applied(store: &Store, index: u64) {
+    store
+        .raft()
+        .wait(Some(Duration::from_secs(30)))
+        .applied_index_at_least(Some(index), "applied")
+        .await
+        .unwrap();
+}
+
+/// Waits (up to 30 s) until member `id`'s record is `want` on `leader`.
+async fn record_state(leader: &Store, id: NodeId, want: MemberState) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let m = torngat_members::read(leader).await.unwrap();
+        let state = m.records().find(|(i, _)| *i == id).map(|(_, r)| r.state);
+        if state == Some(want) {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "member {id} never reached {want:?}: {state:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The standby `s2`'s node as the API makes it on `leader`: active, enrolled with `spki`; and its
+/// record (`adding`) at `addr`. Its id.
+async fn standby_record(leader: &Store, spki: &str, addr: SocketAddr) -> NodeId {
+    standby_record_of(leader, "s2", spki, addr).await
+}
+
+/// [`standby_record`] for the node `node`.
+async fn standby_record_of(leader: &Store, node: &str, spki: &str, addr: SocketAddr) -> NodeId {
+    let node = name(node);
+    // File keys accepted, as the API requires of a standby enrolled with one.
+    let (space, path) = torngat_pki::TPM_POLICY_KEY;
+    leader
+        .put(
+            Key::new(space, path).unwrap(),
+            br#"{"required":false}"#.to_vec(),
+            Precondition::None,
+        )
+        .await
+        .unwrap();
+    torngat_controller::create_first_node(
+        leader,
+        &node,
+        BTreeSet::from([torngat_api::node::Role::StandbyController]),
+    )
+    .await
+    .unwrap();
+    let k = torngat_controller::keys::node(&node).unwrap();
+    let v = leader.get(&k).await.unwrap().unwrap();
+    let mut n: torngat_api::node::Node = serde_json::from_slice(&v.value).unwrap();
+    n.status.phase = NodePhase::Active;
+    // The address an administrator gave with the role.
+    n.spec.peer_address = Some(addr);
+    leader
+        .put(
+            k,
+            serde_json::to_vec(&n).unwrap(),
+            Precondition::Revision(v.revision),
+        )
+        .await
+        .unwrap();
+    torngat_controller::identity::enroll(leader, &node, &identity(spki))
+        .await
+        .unwrap();
+    let new = NewMember {
+        node,
+        kind: MemberKind::NonVoting,
+        address: Some(addr),
+        spki_sha256: spki.into(),
+    };
+    torngat_members::create(leader, &new, OffsetDateTime::now_utc())
+        .await
+        .unwrap()
+}
+
+fn identity(spki: &str) -> NodeIdentity {
+    let now = OffsetDateTime::now_utc();
+    NodeIdentity {
+        spki_sha256: spki.into(),
+        key_storage: KeyStorage::File,
+        issue_time: now,
+        not_after: now + time::Duration::days(365),
+        ek_sha256: None,
+        ak_sha256: None,
+        renewal_token: None,
+    }
+}
+
+/// The standby `s2` in `data`: its `node.json` as `node.json` is on disk now, `key`, and its peer
+/// certificates from `ca` (in place of the controller).
+fn ctx(data: &Path, ca: &Arc<Ca>, key: &torngat_agent::NodeKey) -> Ctx {
+    let cfg = crate::node_config(data).unwrap();
+    let (ca2, node) = (ca.clone(), cfg.name.clone());
+    Ctx {
+        data: data.to_path_buf(),
+        cfg,
+        key: key.clone(),
+        ca_der: ca.cert_der().to_vec(),
+        issuer: Box::new(move |_| Issuer::Ca(ca2.clone(), node.clone())),
+        failed_starts: Arc::default(),
+        ignored_addresses: std::sync::Mutex::default(),
+        ignored_joins: std::sync::Mutex::default(),
+        on_loopback: true,
+    }
+}
+
+/// The standby joins as `i` (what `torngatd` does on that instruction: its certificate, an empty
+/// store with the cluster uid, its section), then starts its copy as `torngatd run` does.
+async fn join_and_start(
+    data: &Path,
+    ca: &Arc<Ca>,
+    key: &torngat_agent::NodeKey,
+    i: &MemberInstruction,
+) -> member::Standby {
+    member::join(&ctx(data, ca, key), i).await.unwrap();
+    let c = ctx(data, ca, key);
+    let m = c.cfg.member.clone().unwrap();
+    assert_eq!(m.id, i.id);
+    member::Standby::start(&c, &m).await.unwrap()
+}
+
+/// After a restore, a standby of the backup is a member of the restored cluster under a new id
+/// (its old record removed). Reset, it joins under that new id, takes a snapshot of the restored
+/// store and follows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn after_a_restore_a_reset_standby_joins_under_its_new_id_and_follows() {
+    let ca = Arc::new(Ca::generate().unwrap());
+    let (old_uid, new_uid) = (uid(7), uid(8));
+    let standby_at = address(ip(2)).await;
+    let mut old = Leader::open(
+        &ca,
+        old_uid,
+        address(ip(1)).await,
+        &node_key(&ca, &name("c1")),
+    )
+    .await;
+    old.init().await;
+    let (key, spki) = node_key(&ca, &name("s2"));
+    let old_id = standby_record(old.store(), &spki, standby_at).await;
+    // Another standby, which the restore will not keep (off: it never joins).
+    let (_, spki3) = node_key(&ca, &name("s3"));
+    standby_record_of(old.store(), "s3", &spki3, address(ip(4)).await).await;
+    old.reconcile();
+    let data = tempfile::tempdir().unwrap();
+    let d = data.path();
+    member::write_section(d, &node(None, Role::Agent), None).unwrap();
+    let standby = join_and_start(d, &ca, &key, &old.join(old_id, old_uid, standby_at)).await;
+    record_state(old.store(), old_id, MemberState::Ready).await;
+    // Its reconciler stopped, the old cluster holds two more nodes with the role and no standby
+    // record: s4's record being removed (mid-renewal), s5's records all removed.
+    old.pause();
+    let at = OffsetDateTime::now_utc();
+    let (_, spki4) = node_key(&ca, &name("s4"));
+    let s4 = standby_record_of(old.store(), "s4", &spki4, address(ip(5)).await).await;
+    torngat_members::set_state(
+        old.store(),
+        s4,
+        &[MemberState::Adding],
+        MemberState::Removing,
+        at,
+    )
+    .await
+    .unwrap();
+    let (_, spki5) = node_key(&ca, &name("s5"));
+    let s5 = standby_record_of(old.store(), "s5", &spki5, address(ip(6)).await).await;
+    for (from, to) in [
+        (MemberState::Adding, MemberState::Removing),
+        (MemberState::Removing, MemberState::Removed),
+    ] {
+        torngat_members::set_state(old.store(), s5, &[from], to, at)
+            .await
+            .unwrap();
+    }
+    let written = put(old.store(), "backup").await;
+    applied(&standby.wired.store, written).await;
+    let backup: Vec<_> = old
+        .store()
+        .export()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(k, v)| (k, v.value))
+        .collect();
+    // The old controller is off for good.
+    old.stop().await;
+
+    // Restored on another machine (a new key, a new address), as `torngatd restore` fills it.
+    let new_at = address(ip(3)).await;
+    let new_key = node_key(&ca, &name("c1"));
+    let mut restored = Leader::open(&ca, new_uid, new_at, &new_key).await;
+    let s = restored.store().clone();
+    s.initialize(BTreeMap::from([(1, Node::default())]))
+        .await
+        .unwrap();
+    // As `restore` opens it: leading, nothing written yet.
+    s.raft()
+        .wait(Some(Duration::from_secs(20)))
+        .current_leader(1, "leader")
+        .await
+        .unwrap();
+    let keep = BTreeSet::from([name("s2")]);
+    // The checks `restore` makes before its prompt, then its fill.
+    let checked = crate::backup::check(&backup, &name("c1"), &keep).unwrap();
+    let filled = crate::backup::fill(
+        &s,
+        backup,
+        &name("c1"),
+        &identity(&new_key.1),
+        Some(new_at),
+        &keep,
+        checked.holders,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        filled.members.standbys,
+        vec![
+            torngat_members::RestoredStandby {
+                node: name("s2"),
+                old: old_id,
+                kept: true,
+            },
+            torngat_members::RestoredStandby {
+                node: name("s3"),
+                old: old_id + 1,
+                kept: false,
+            },
+        ]
+    );
+    // Every node not named loses the role, whatever its records: s3 (a standby), s4 (being
+    // removed), s5 (all removed). Restore made no member.
+    assert_eq!(filled.roles_taken, vec![name("s3"), name("s4"), name("s5")]);
+    let not_kept = ["s3", "s4", "s5"];
+    let holds = async |n: &str| {
+        let k = torngat_controller::keys::node(&name(n)).unwrap();
+        let node: torngat_api::node::Node =
+            serde_json::from_slice(&s.get(&k).await.unwrap().unwrap().value).unwrap();
+        node.spec
+            .roles
+            .contains(&torngat_api::node::Role::StandbyController)
+    };
+    for n in not_kept {
+        assert!(!holds(n).await, "{n}");
+    }
+    assert!(holds("s2").await, "kept");
+    assert!(
+        current_ids(&s, "s2").await.is_empty(),
+        "restore makes no member"
+    );
+    // The running leader's reconciler makes the kept one a member again, under the role's checks.
+    restored.reconcile();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let new_id = loop {
+        if let [id] = current_ids(&s, "s2").await[..] {
+            break id;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no member made for s2"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert!(new_id > s5, "a new id, never one given before");
+    let mut last = 0;
+    for i in 0..20 {
+        last = put(&s, &format!("r{i}")).await;
+    }
+    let compacted = restored.compact().await;
+
+    // The standby still holds the old cluster's copy: reset, then told to join the restored
+    // cluster under its new id.
+    standby.stop().await.unwrap();
+    reset(d).unwrap();
+    let standby = join_and_start(d, &ca, &key, &restored.join(new_id, new_uid, standby_at)).await;
+    record_state(&s, new_id, MemberState::Ready).await;
+    applied(&standby.wired.store, last).await;
+    let (_, _, snapshot) = standby.wired.store.progress();
+    assert!(
+        snapshot >= compacted,
+        "a snapshot: {snapshot} < {compacted}"
+    );
+    let after = put(&s, "after").await;
+    applied(&standby.wired.store, after).await;
+    let read = torngat_peer::read::ReadIndexClient::new(
+        standby.wired.dialer.clone(),
+        standby.wired.store.clone(),
+    )
+    .read(tokio::time::Instant::now() + Duration::from_secs(5))
+    .await
+    .unwrap();
+    let backup_key = Key::new("compute", ["members", "backup"]).unwrap();
+    assert!(
+        read.get(&backup_key).unwrap().is_some(),
+        "the backup's data"
+    );
+    let m = torngat_members::read(&s).await.unwrap();
+    let old_state = m
+        .records()
+        .find(|(i, _)| *i == old_id)
+        .map(|(_, r)| r.state);
+    assert_eq!(old_state, Some(MemberState::Removed));
+    // After the reconciler's many passes: none of the nodes not kept became a member again, and
+    // none holds the role.
+    for n in not_kept {
+        assert!(
+            current_ids(&s, n).await.is_empty(),
+            "{n}: not kept, no member"
+        );
+        assert!(!holds(n).await, "{n}");
+    }
+    assert!(restored.running().await);
+    standby.stop().await.unwrap();
+    restored.stop().await;
+}
+
+// ---------- renew: a fresh copy within the cluster, from the administrator's side ----------
+
+/// What the controller tells `node` of its membership, from `leader`'s records: a stand-in for the
+/// controller's own derivation (`node_index`), which is tested there: join for a non-voting record
+/// `adding`, `learner` or `ready`, leave once every record of the node is removed, nothing else.
+async fn told(leader: &Store, node: &Name, uid: ClusterUid) -> Option<Vec<u8>> {
+    let m = torngat_members::read(leader).await.ok()?;
+    let (_, first) = m
+        .records()
+        .find(|(id, _)| *id == torngat_members::FIRST_ID)?;
+    let i = match m.current(node).ok()? {
+        Some((id, _, r))
+            if r.kind == MemberKind::NonVoting
+                && matches!(
+                    r.state,
+                    MemberState::Adding | MemberState::Learner | MemberState::Ready
+                ) =>
+        {
+            MemberInstruction {
+                id,
+                cluster_uid: uid.to_string(),
+                kind: r.kind,
+                action: MemberAction::Join,
+                address: r.address,
+                leader: Some(MemberLeader {
+                    id: torngat_members::FIRST_ID,
+                    node: first.node.clone(),
+                    address: first.address?,
+                    spki_sha256: first.spki_sha256.clone(),
+                }),
+            }
+        }
+        Some(_) => return None,
+        None => {
+            let (id, r) = m.records().filter(|(_, r)| &r.node == node).last()?;
+            MemberInstruction {
+                id,
+                cluster_uid: uid.to_string(),
+                kind: r.kind,
+                action: MemberAction::Leave,
+                address: None,
+                leader: None,
+            }
+        }
+    };
+    serde_json::to_vec(&i).ok()
+}
+
+/// The standby `s2` as `torngatd run` runs it: its membership loop (`member::run`), started again
+/// from `node.json` whenever it ends for a change of membership (the daemon restarts), fed with
+/// what the controller tells it (`told`, from the leader in `leader`, read every 100 ms).
+struct NodeLoop {
+    stop: tokio::sync::watch::Sender<bool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl NodeLoop {
+    fn start(
+        data: &Path,
+        ca: &Arc<Ca>,
+        key: &torngat_agent::NodeKey,
+        leader: Arc<std::sync::Mutex<(Store, ClusterUid)>>,
+    ) -> Self {
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let (data, ca, key) = (data.to_path_buf(), ca.clone(), key.clone());
+        let task = tokio::spawn(async move {
+            loop {
+                if *stopped.borrow() {
+                    return;
+                }
+                let c = ctx(&data, &ca, &key);
+                if c.cfg.member.is_none() {
+                    // What `run` does at its start on a plain node.
+                    member::wipe(&data).unwrap();
+                }
+                let (tell, told_rx) = tokio::sync::watch::channel(None);
+                let leader = leader.clone();
+                let node = c.cfg.name.clone();
+                let feed = tokio::spawn(async move {
+                    loop {
+                        let (l, cluster) = leader.lock().unwrap().clone();
+                        let now = told(&l, &node, cluster).await;
+                        tell.send_if_modified(|v| {
+                            let changed = *v != now;
+                            *v = now;
+                            changed
+                        });
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                });
+                let ended = member::run(c, told_rx, stopped.clone()).await;
+                feed.abort();
+                match ended {
+                    Ok(Some(_)) => continue,
+                    Ok(None) => return,
+                    Err(e) => {
+                        eprintln!("membership loop: {e}");
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                    }
+                }
+            }
+        });
+        Self { stop, task }
+    }
+
+    async fn stop(self) {
+        self.stop.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(20), self.task)
+            .await
+            .expect("the membership loop stops")
+            .unwrap();
+    }
+}
+
+/// Waits (up to 30 s) until the leader `leader` knows member `id` holds its log up to `index`.
+async fn follows(leader: &Store, id: NodeId, index: u64) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let g = leader.group();
+        if g.followers.get(&id).is_some_and(|(m, _)| *m >= Some(index)) {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "member {id} never reached {index}: {g:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The ids of `node`'s records on `leader` that are not removed.
+async fn current_ids(leader: &Store, node: &str) -> Vec<NodeId> {
+    let m = torngat_members::read(leader).await.unwrap();
+    m.records()
+        .filter(|(_, r)| r.node.as_str() == node && r.is_current())
+        .map(|(id, _)| id)
+        .collect()
+}
+
+/// Waits (up to 30 s) until `node` has a current record other than `old` that is `ready`: its id.
+async fn renewed(leader: &Store, node: &str, old: NodeId) -> NodeId {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let m = torngat_members::read(leader).await.unwrap();
+        let found = m
+            .records()
+            .find(|(id, r)| *id > old && r.node.as_str() == node && r.state == MemberState::Ready);
+        if let Some((id, _)) = found {
+            return id;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no new member after {old}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// A cluster for the renewal tests: member 1 leading with its reconciler, the standby `s2`'s
+/// record, and its node running its membership loop, a member with data (`ready`, following).
+struct Renewal {
+    ca: Arc<Ca>,
+    cluster: ClusterUid,
+    leader: Leader,
+    shared: Arc<std::sync::Mutex<(Store, ClusterUid)>>,
+    key: torngat_agent::NodeKey,
+    data: tempfile::TempDir,
+    node: Option<NodeLoop>,
+    first: NodeId,
+    last: u64,
+}
+
+impl Renewal {
+    async fn new() -> Self {
+        let ca = Arc::new(Ca::generate().unwrap());
+        let cluster = uid(7);
+        let (leader_at, standby_at) = (address(ip(1)).await, address(ip(2)).await);
+        let mut leader = Leader::open(&ca, cluster, leader_at, &node_key(&ca, &name("c1"))).await;
+        leader.init().await;
+        let (key, spki) = node_key(&ca, &name("s2"));
+        let first = standby_record(leader.store(), &spki, standby_at).await;
+        leader.reconcile();
+        let data = tempfile::tempdir().unwrap();
+        member::write_section(data.path(), &node(None, Role::Agent), None).unwrap();
+        let shared = Arc::new(std::sync::Mutex::new((leader.store().clone(), cluster)));
+        let node = NodeLoop::start(data.path(), &ca, &key, shared.clone());
+        record_state(leader.store(), first, MemberState::Ready).await;
+        let mut last = 0;
+        for i in 0..20 {
+            last = put(leader.store(), &format!("k{i}")).await;
+        }
+        follows(leader.store(), first, last).await;
+        Self {
+            ca,
+            cluster,
+            leader,
+            shared,
+            key,
+            data,
+            node: Some(node),
+            first,
+            last,
+        }
+    }
+
+    /// The renewal an administrator asks for (`torngat member renew s2`).
+    async fn renew(
+        &self,
+    ) -> Result<(NodeId, torngat_members::Record), torngat_members::MemberError> {
+        torngat_members::renew(self.leader.store(), &name("s2"), OffsetDateTime::now_utc()).await
+    }
+
+    /// After a renewal of member `old`: it ends `removed`, the node is member `new` (its section
+    /// says so), which holds the log up to `from` (a snapshot, when the log was compacted before
+    /// it joined) and follows a write made now; one current record; the leader writes on. `new`.
+    async fn completes(&self, old: NodeId, from: u64) -> NodeId {
+        let s = self.leader.store();
+        record_state(s, old, MemberState::Removed).await;
+        let new = renewed(s, "s2", old).await;
+        follows(s, new, from).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        while crate::node_config(self.data.path())
+            .unwrap()
+            .member
+            .map(|m| m.id)
+            != Some(new)
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the node is not member {new}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let after = put(s, "after").await;
+        follows(s, new, after).await;
+        assert_eq!(current_ids(s, "s2").await, vec![new], "one current record");
+        assert!(
+            self.leader.running().await,
+            "the leader's Raft did not stop"
+        );
+        new
+    }
+
+    async fn stop(mut self) {
+        if let Some(n) = self.node.take() {
+            n.stop().await;
+        }
+        self.leader.stop().await;
+    }
+}
+
+/// A standby with data is renewed while everything runs: its record ends `removed`, the
+/// reconciler makes it a new member (a new id) as its node still holds the role, and the node,
+/// told of that later membership of its cluster, wipes its copy, joins under the new id, takes a
+/// snapshot (the leader's log was compacted before it joined) and follows. The leader runs
+/// throughout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_renewed_standby_gets_a_new_id_takes_a_snapshot_and_follows() {
+    let r = Renewal::new().await;
+    let compacted = r.leader.compact().await;
+    assert!(compacted >= r.last);
+    // A writer runs from before the renewal until the new member follows: every write succeeds
+    // (`put` fails the test on any error but a retried "unavailable"), and none is lost.
+    let leader = r.leader.store().clone();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer = tokio::spawn({
+        let (leader, stop) = (leader.clone(), stop.clone());
+        async move {
+            let mut written = Vec::new();
+            let mut i = 0;
+            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                let k = format!("during{i}");
+                let rev = put(&leader, &k).await;
+                written.extend([(k, rev)]);
+                i += 1;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            written
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (id, rec) = r.renew().await.unwrap();
+    assert_eq!((id, rec.state), (r.first, MemberState::Removing));
+    // The standby's store is held by its membership loop, which does not expose it: that it took
+    // a snapshot follows from the leader's side. Its log was compacted (purged) up to `compacted`
+    // before the new member joined with an empty store, so the new member can hold the log up to
+    // there only by a snapshot.
+    let new = r.completes(r.first, compacted).await;
+    assert!(new > r.first, "a new id, never one given before");
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    let written = writer.await.unwrap();
+    assert!(
+        written.len() > 5,
+        "writes made during the renewal: {}",
+        written.len()
+    );
+    for (k, rev) in &written {
+        let v = leader
+            .get(&Key::new("compute", ["members", k]).unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(v.revision, *rev, "{k} kept");
+    }
+    let (_, last) = written.last().unwrap();
+    follows(&leader, new, *last).await;
+    r.stop().await;
+}
+
+/// The leader restarts right after the renewal (its reconciler, store and listener stopped, then
+/// started again from its directory): the next leader's passes complete it from what the store
+/// and Raft say.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_leader_restart_in_the_middle_of_a_renewal_completes_it() {
+    let mut r = Renewal::new().await;
+    r.renew().await.unwrap();
+    r.leader.restart().await;
+    *r.shared.lock().unwrap() = (r.leader.store().clone(), r.cluster);
+    let last = r.last;
+    r.completes(r.first, last).await;
+    r.stop().await;
+}
+
+/// Renewing twice: the second renewal while the first is under way is refused (the record is
+/// being removed) and changes nothing; a renewal of the new member, once ready, renews again.
+/// Each time one current record, under a higher id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn renewing_twice_ends_with_one_current_record() {
+    let r = Renewal::new().await;
+    r.renew().await.unwrap();
+    let again = r.renew().await;
+    assert!(
+        matches!(
+            again,
+            Err(torngat_members::MemberError::State {
+                state: MemberState::Removing,
+                ..
+            })
+        ),
+        "{again:?}"
+    );
+    let second = r.completes(r.first, r.last).await;
+    let (id, _) = r.renew().await.unwrap();
+    assert_eq!(id, second);
+    let third = r.completes(second, r.last).await;
+    assert!(third > second && second > r.first);
+    r.stop().await;
+}
+
+/// `torngatd member reset` run while the cluster still holds the standby's record (the wrong
+/// command for a fresh copy in a running cluster) is harmless: the node does not join that
+/// membership again (its mark in `node.json`), the leader and the record are not disturbed; after
+/// `torngat member renew` it joins under the new id, and the mark goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reset_in_its_own_cluster_waits_for_a_renewal() {
+    let mut r = Renewal::new().await;
+    r.node.take().unwrap().stop().await;
+    reset(r.data.path()).unwrap();
+    let mark = crate::node_config(r.data.path()).unwrap().cleared_member;
+    assert_eq!(
+        mark.map(|c| (c.cluster, c.id)),
+        Some((r.cluster.to_string(), r.first))
+    );
+    r.node = Some(NodeLoop::start(
+        r.data.path(),
+        &r.ca,
+        &r.key,
+        r.shared.clone(),
+    ));
+    // Told to join under the id it cleared, for a while: not taken.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let cfg = crate::node_config(r.data.path()).unwrap();
+    assert!(cfg.member.is_none() && cfg.cleared_member.is_some());
+    assert!(!member::store_dir(r.data.path()).exists());
+    assert_eq!(current_ids(r.leader.store(), "s2").await, vec![r.first]);
+    assert!(r.leader.running().await);
+    // Renewed: it joins under the new id; the mark goes.
+    r.renew().await.unwrap();
+    let last = r.last;
+    r.completes(r.first, last).await;
+    assert!(
+        crate::node_config(r.data.path())
+            .unwrap()
+            .cleared_member
+            .is_none()
+    );
+    r.stop().await;
+}

@@ -273,12 +273,121 @@ async fn a_restored_controller_gets_member_certificates_for_its_new_key() {
     )
     .await
     .unwrap();
-    torngat_members::restore_first(&e.store, &n("n1"), &spki, None, OffsetDateTime::now_utc())
-        .await
-        .unwrap();
+    torngat_members::restore_first(
+        &e.store,
+        &n("n1"),
+        &spki,
+        None,
+        &Default::default(),
+        OffsetDateTime::now_utc(),
+    )
+    .await
+    .unwrap();
     let got = ask(&n1, "n1").await.unwrap();
     assert_eq!(got.member_id, 1);
     let chain = torngat_pki::pem_certs(got.peer_chain_pem.as_bytes()).unwrap();
     assert_eq!(torngat_pki::spki_sha256(&chain[0]).unwrap(), spki);
+    e.store.shutdown().await.unwrap();
+}
+
+/// A standby that comes back after its peer certificate expired (30 days) asks on its control
+/// connection and gets a new one, valid now, for its key: issuance looks only at its node
+/// certificate and its record (here `ready`, as a standby that was away keeps it), never at what
+/// it held. One whose node certificate expired too cannot ask (its control connection is refused)
+/// until it has a new node certificate (a renewal token, `torngatd renew`); then it gets one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_returning_standby_gets_a_new_peer_certificate() {
+    let e = env(Vec::new(), false).await;
+    torngat_members::init_first(
+        &e.store,
+        NewMember {
+            node: n("c1"),
+            kind: MemberKind::Controller,
+            address: Some("10.0.0.1:7445".parse().unwrap()),
+            spki_sha256: "00".repeat(32),
+        },
+        OffsetDateTime::now_utc(),
+    )
+    .await
+    .unwrap();
+    let ready = async |node: &str, cfg: &AgentConfig| {
+        let id = member(&e, node, torngat_pki::spki_sha256(&leaf(cfg)).unwrap()).await;
+        for (from, to) in [
+            (MemberState::Adding, MemberState::Learner),
+            (MemberState::Learner, MemberState::Ready),
+        ] {
+            torngat_members::set_state(&e.store, id, &[from], to, OffsetDateTime::now_utc())
+                .await
+                .unwrap();
+        }
+        id
+    };
+    // What it held: a peer certificate issued 31 days ago, expired.
+    let n1 = node_cfg(&e, "n1", "active").await;
+    let id1 = ready("n1", &n1).await;
+    let spki_der = torngat_pki::spki_der(&leaf(&n1)).unwrap();
+    let month_ago = OffsetDateTime::now_utc() - time::Duration::days(31);
+    let held = e.ca.sign_peer(&n("n1"), &spki_der, month_ago).unwrap();
+    let now = OffsetDateTime::now_utc();
+    assert!(!Validity::of(&held.cert_der).unwrap().contains(now));
+    let got = ask(&n1, "").await.unwrap();
+    assert_eq!(got.member_id, id1);
+    let peer = torngat_pki::pem_certs(got.peer_chain_pem.as_bytes())
+        .unwrap()
+        .remove(0);
+    let v = Validity::of(&peer).unwrap();
+    assert!(
+        v.contains(now) && v.not_after > now + time::Duration::days(29),
+        "{v:?}"
+    );
+    assert_eq!(torngat_pki::spki_der(&peer).unwrap(), spki_der);
+
+    // Its node certificate expired too: no call gets through.
+    let expired = Validity {
+        not_before: now - time::Duration::days(400),
+        not_after: now - time::Duration::days(35),
+    };
+    let mut n2 = common::node_cfg_valid(&e, "n2", "active", expired).await;
+    let id2 = ready("n2", &n2).await;
+    let refused = match torngat_agent::connect(&n2).await {
+        Err(_) => true,
+        Ok(mut c) => c
+            .issue_member_certificates(MemberCertificatesRequest {
+                api_version: API_VERSION.into(),
+                node: String::new(),
+            })
+            .await
+            .is_err(),
+    };
+    assert!(refused, "an expired node certificate asks nothing");
+    // The way back for its node certificate (a renewal token), then the same call.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("node.pem");
+    std::fs::write(&path, &n2.cert_pem).unwrap();
+    n2.cert_path = Some(path.clone());
+    let app = torngat_apiserver::router(torngat_apiserver::testing::state(&e.store, dir.path()));
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/v1/platform/nodes/n2:renewalToken")
+        .header(
+            "authorization",
+            format!("Bearer {}", torngat_apiserver::testing::TOKEN),
+        )
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from("{}"))
+        .unwrap();
+    let resp = tower::ServiceExt::oneshot(app, req).await.unwrap();
+    assert_eq!(resp.status(), axum::http::StatusCode::OK);
+    let body = http_body_util::BodyExt::collect(resp.into_body())
+        .await
+        .unwrap()
+        .to_bytes();
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let token = torngat_pki::RenewalToken::parse(v["token"].as_str().unwrap()).unwrap();
+    torngat_agent::join::renew_with_token(&e.join, &n2, &token)
+        .await
+        .unwrap();
+    n2.cert_pem = std::fs::read(&path).unwrap();
+    assert_eq!(ask(&n2, "").await.unwrap().member_id, id2);
     e.store.shutdown().await.unwrap();
 }

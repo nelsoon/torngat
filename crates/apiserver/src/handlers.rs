@@ -626,7 +626,13 @@ pub async fn update_node(
     // The target before and after, when a check let a change of it through; logged once the
     // write has succeeded.
     let changed = std::sync::Mutex::new(None::<(Option<String>, Option<String>)>);
+    // The spec this update replaces, when it writes one: undone if its peer address is refused
+    // after the write (`members::follow_roles`).
+    let before = std::sync::Mutex::new(None::<NodeSpec>);
     let check = async |old: Node, new: NodeSpec| {
+        if let Ok(mut b) = before.lock() {
+            *b = Some(old.spec.clone());
+        }
         if old.status.phase == NodePhase::Decommissioned {
             return Err(ApiError::FailedPrecondition(format!(
                 "node {} is being removed",
@@ -703,7 +709,14 @@ pub async fn update_node(
         tracing::info!(node = %n, old = %text(old), new = %text(new), "host target changed");
     }
     // The member record follows the roles written (and any written since).
-    let members = crate::members::follow_roles(&st, &n).await?;
+    let undo = before
+        .into_inner()
+        .unwrap_or_else(PoisonError::into_inner)
+        .map(|before| crate::members::Undo {
+            before,
+            generation: node.metadata.generation,
+        });
+    let members = crate::members::follow_roles(&st, &n, undo.as_ref()).await?;
     with_server_status(&st, &mut node, &members).await?;
     Ok(Json(node))
 }
@@ -724,8 +737,8 @@ pub async fn get_node(
 }
 
 /// Shows what the server keeps of a node apart from its record: its certificate, from its
-/// identity (the newest certificate issued to it), and its member record of the store (from
-/// `members`), whatever the stored status says.
+/// identity (the newest certificate issued to it), its member record of the store (from
+/// `members`), and the last check of its boot, whatever the stored status says.
 async fn with_server_status(
     st: &AppState,
     node: &mut Node,
@@ -733,7 +746,20 @@ async fn with_server_status(
 ) -> Result<(), ApiError> {
     (node.status.member, node.status.member_error) =
         crate::members::status(members, &node.metadata.name);
+    node.status.boot = st
+        .store
+        .get(&boot_record_key(&node.metadata.name)?)
+        .await?
+        .and_then(|v| torngat_pki::BootRecord::decode(&v.value).ok())
+        .map(|r| r.check());
     with_certificate(st, node).await
+}
+
+/// The last check of a node's boot (`torngat_pki::BootRecord`). Same layout as the controller's
+/// `keys::boot_record`.
+pub(crate) fn boot_record_key(n: &Name) -> Result<Key, ApiError> {
+    let (keyspace, path) = torngat_pki::boot_record_path(n);
+    store_key(keyspace, &path)
 }
 
 /// Shows the node's certificate from its identity (the newest certificate issued to it): server
@@ -900,6 +926,8 @@ async fn remove_node(
         remove(&st, identity).await?;
         tracing::info!(node = %n, "node identity revoked");
     }
+    // A node that joins again under this name starts without a check of its boot.
+    remove(&st, boot_record_key(&n)?).await?;
     remove(&st, key).await?;
     tracing::info!(node = %n, "node removed");
     Ok(())
