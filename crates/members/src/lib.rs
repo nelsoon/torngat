@@ -39,6 +39,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod level;
+
 use std::net::SocketAddr;
 
 use serde::{Deserialize, Serialize};

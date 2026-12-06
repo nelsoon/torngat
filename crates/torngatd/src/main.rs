@@ -565,18 +565,37 @@ fn new_admin_token(data: &Path) -> Res<torngat_apiserver::auth::TokenDigest> {
     Ok(digest)
 }
 
+/// The settings of a store as stored (`None`: not there), for [`check_stored_settings`].
+pub(crate) struct StoredSettings<'a> {
+    /// The admin token's digest.
+    pub digest: Option<&'a [u8]>,
+    /// The TPM vendor roots.
+    pub roots: Option<&'a [u8]>,
+    /// The cluster level.
+    pub level: Option<&'a [u8]>,
+}
+
 /// Refuses a store (`what`: this controller's, or a backup's) without the settings that a
-/// controller set up by an earlier version does not have there: the admin token's digest
-/// (`digest`) and the TPM vendor roots (`roots`), each as stored, or in a form this version does
-/// not read. `init` writes both, and a backup carries both.
-fn check_stored_settings(digest: Option<&[u8]>, roots: Option<&[u8]>, what: &str) -> Res<()> {
-    let missing = if digest
+/// controller set up by an earlier version does not have there, or with one in a form this
+/// version does not read: the admin token's digest, the TPM vendor roots and the cluster level.
+/// `init` writes all three, and a backup carries them (`restore` keeps the backup's level).
+fn check_stored_settings(s: StoredSettings<'_>, what: &str) -> Res<()> {
+    let missing = if s
+        .digest
         .and_then(torngat_apiserver::auth::TokenDigest::decode)
         .is_none()
     {
         "the admin token's digest"
-    } else if roots.is_none_or(|r| torngat_controller::tpm_roots::decode(r).is_err()) {
+    } else if s
+        .roots
+        .is_none_or(|r| torngat_controller::tpm_roots::decode(r).is_err())
+    {
         "the TPM vendor roots"
+    } else if s
+        .level
+        .is_none_or(|l| torngat_members::level::decode(l).is_err())
+    {
+        "the cluster level"
     } else {
         return Ok(());
     };
@@ -665,6 +684,9 @@ async fn init(
             )
             .await?;
         torngat_controller::tpm_roots::write(&store, &roots).await?;
+        // The cluster level starts at this release: the only member runs it.
+        let level = torngat_controller::level::own().ok_or("this build has no release version")?;
+        torngat_members::level::write_first(&store, level).await?;
         torngat_controller::identity::enroll(&store, &name, &my_identity).await?;
         // This node is the store's first member (Raft id 1, as the store was opened), a
         // controller voter; the next member takes id 2. Without a peer address it takes no part
@@ -1075,9 +1097,13 @@ async fn stored_settings(store: &torngat_store::Store) -> Res<()> {
         .get(&torngat_apiserver::auth::admin_token_key()?)
         .await?;
     let roots = store.get(&torngat_controller::tpm_roots::key()?).await?;
+    let level = store.get(&torngat_members::level::key()?).await?;
     check_stored_settings(
-        digest.as_ref().map(|v| v.value.as_slice()),
-        roots.as_ref().map(|v| v.value.as_slice()),
+        StoredSettings {
+            digest: digest.as_ref().map(|v| v.value.as_slice()),
+            roots: roots.as_ref().map(|v| v.value.as_slice()),
+            level: level.as_ref().map(|v| v.value.as_slice()),
+        },
         "this controller's store",
     )
 }
@@ -1146,6 +1172,11 @@ async fn run(
         store.shutdown().await?;
         return Err(e);
     }
+    // The peer protocol's active number follows the cluster level.
+    tokio::spawn(member::follow_level(
+        store.clone(),
+        wired.dialer.protocol().clone(),
+    ));
 
     let platform_key = Arc::new(load_platform_key(&store, &data).await?);
     // Image uploads, until their node has them.
@@ -1733,9 +1764,10 @@ mod tests {
         assert!(e.contains("127.0.0.1:8080"), "{e}");
     }
 
-    /// `run` refuses a store set up before the admin token's digest and the TPM vendor roots were
+    /// `run` refuses a store set up before the admin token's digest, the TPM vendor roots and the
+    /// cluster level were
     /// kept there (alpha: no migration), and one that holds them in a form this version does not
-    /// read, with what to do; it takes a store that holds both as `init` writes them.
+    /// read, with what to do; it takes a store that holds all three as `init` writes them.
     #[tokio::test]
     async fn a_store_without_the_stored_settings_is_refused() {
         use torngat_store::Precondition;
@@ -1771,6 +1803,24 @@ mod tests {
             "the TPM vendor roots",
         );
         torngat_controller::tpm_roots::write(&s, &[]).await.unwrap();
+        refusal(stored_settings(&s).await.unwrap_err(), "the cluster level");
+        let level_key = torngat_members::level::key().unwrap();
+        s.put(level_key, b"{}".to_vec(), Precondition::Absent)
+            .await
+            .unwrap();
+        refusal(stored_settings(&s).await.unwrap_err(), "the cluster level");
+        let own = torngat_controller::level::own().unwrap();
+        s.put(
+            torngat_members::level::key().unwrap(),
+            torngat_members::level::encode(&torngat_members::level::Stored {
+                level: own,
+                hold: false,
+            })
+            .unwrap(),
+            Precondition::None,
+        )
+        .await
+        .unwrap();
         stored_settings(&s).await.unwrap();
         s.shutdown().await.unwrap();
     }

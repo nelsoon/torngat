@@ -836,3 +836,131 @@ async fn a_restore_refuses_members_it_cannot_take() {
     )
     .await;
 }
+
+mod level_tests {
+    use super::*;
+    use crate::level::{self, Level, LevelError, Stored};
+
+    fn lv(y: u16, r: u16) -> Level {
+        Level::new(y, r).unwrap()
+    }
+
+    /// Known answers: only ever added to. A change here is a change of an at-rest format.
+    #[test]
+    fn the_stored_level_known_answers() {
+        assert_eq!(level::key().unwrap().as_str(), "platform/settings/level");
+        for (stored, text) in [
+            (
+                Stored {
+                    level: lv(2026, 1),
+                    hold: false,
+                },
+                r#"{"version":1,"year":2026,"release":1,"hold":false}"#,
+            ),
+            (
+                Stored {
+                    level: lv(2026, 12),
+                    hold: true,
+                },
+                r#"{"version":1,"year":2026,"release":12,"hold":true}"#,
+            ),
+        ] {
+            assert_eq!(
+                String::from_utf8(level::encode(&stored).unwrap()).unwrap(),
+                text
+            );
+            assert_eq!(level::decode(text.as_bytes()).unwrap(), stored);
+        }
+        assert_eq!(lv(2026, 1).to_string(), "2026.1");
+        assert_eq!(lv(5, 12).to_string(), "0005.12");
+    }
+
+    /// Another version, a missing or extra field, a level out of its bounds and anything that is
+    /// not that shape are refused, never read as something else.
+    #[test]
+    fn other_versions_and_shapes_of_the_level_are_refused() {
+        for bad in [
+            r#"{"version":2,"year":2026,"release":1,"hold":false}"#,
+            r#"{"version":0,"year":2026,"release":1,"hold":false}"#,
+            r#"{"year":2026,"release":1,"hold":false}"#,
+            r#"{"version":1,"year":2026,"release":1}"#,
+            r#"{"version":1,"year":2026,"hold":false}"#,
+            r#"{"version":1,"year":2026,"release":1,"hold":false,"more":1}"#,
+            r#"{"version":1,"year":2026,"release":0,"hold":false}"#,
+            r#"{"version":1,"year":2026,"release":1000,"hold":false}"#,
+            r#"{"version":1,"year":10000,"release":1,"hold":false}"#,
+            r#"{"version":1,"year":-1,"release":1,"hold":false}"#,
+            r#"{"version":1,"year":2026,"release":1,"hold":"no"}"#,
+            r#"{"version":1,"year":"2026","release":1,"hold":false}"#,
+            r#"{"version":1,"year":2026,"release":1,"hold":false} x"#,
+            "[]",
+            "null",
+            "",
+        ] {
+            assert_eq!(
+                level::decode(bad.as_bytes()),
+                Err(level::FormatError),
+                "{bad}"
+            );
+        }
+        assert!(Level::new(10_000, 1).is_none() && Level::new(2026, 0).is_none());
+        assert!(Level::new(2026, 1000).is_none());
+        assert!(Level::new(9999, 999).is_some() && Level::new(0, 1).is_some());
+        assert!(lv(2026, 12) > lv(2026, 2) && lv(2027, 1) > lv(2026, 999));
+    }
+
+    /// Writes are by compare-and-swap and never lower: made once and only by `init`, raised
+    /// only above, refused on a stale revision or while held, and a hold keeps the level.
+    #[tokio::test]
+    async fn the_level_is_made_once_raised_only_and_changed_by_compare_and_swap() {
+        let dir = TempDir::new().unwrap();
+        let s = one(dir.path()).await;
+        assert!(level::read(&s).await.unwrap().is_none());
+        assert!(matches!(
+            level::set_hold(&s, true).await,
+            Err(LevelError::Missing)
+        ));
+        level::write_first(&s, lv(2026, 2)).await.unwrap();
+        assert!(
+            level::write_first(&s, lv(2026, 3)).await.is_err(),
+            "made once"
+        );
+        let (st, rev) = level::read(&s).await.unwrap().unwrap();
+        assert_eq!((st.level, st.hold), (lv(2026, 2), false));
+
+        // Not above: nothing written.
+        for to in [lv(2026, 2), lv(2026, 1), lv(2025, 9)] {
+            assert!(!level::raise(&s, st, rev, to).await.unwrap());
+        }
+        assert_eq!(level::read(&s).await.unwrap().unwrap(), (st, rev));
+        // Above: written; the same revision again is stale.
+        assert!(level::raise(&s, st, rev, lv(2026, 3)).await.unwrap());
+        assert!(
+            !level::raise(&s, st, rev, lv(2026, 4)).await.unwrap(),
+            "stale"
+        );
+        let (now, rev2) = level::read(&s).await.unwrap().unwrap();
+        assert_eq!(now.level, lv(2026, 3));
+
+        // Held: kept, not raised; the level stays.
+        assert_eq!(level::set_hold(&s, true).await.unwrap().level, lv(2026, 3));
+        let (held, rev3) = level::read(&s).await.unwrap().unwrap();
+        assert!(held.hold && rev3 > rev2);
+        assert!(!level::raise(&s, held, rev3, lv(2027, 1)).await.unwrap());
+        // Setting what is set writes nothing.
+        level::set_hold(&s, true).await.unwrap();
+        assert_eq!(level::read(&s).await.unwrap().unwrap(), (held, rev3));
+        level::set_hold(&s, false).await.unwrap();
+        let (open, rev4) = level::read(&s).await.unwrap().unwrap();
+        assert_eq!((open.level, open.hold), (lv(2026, 3), false));
+        assert!(level::raise(&s, open, rev4, lv(2027, 1)).await.unwrap());
+
+        // A value this version does not read is an error, and nothing is decided from it.
+        s.put(level::key().unwrap(), b"{}".to_vec(), Precondition::None)
+            .await
+            .unwrap();
+        assert!(matches!(level::read(&s).await, Err(LevelError::Format(_))));
+        assert!(level::set_hold(&s, true).await.is_err());
+        s.shutdown().await.unwrap();
+    }
+}

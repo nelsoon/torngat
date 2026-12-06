@@ -48,6 +48,33 @@ which the old token no longer works.
   written or read). For a TPM whose maker's certificate the cluster does not have, make its join token for that TPM
   (its pin from `torngatd tpm-pin`, as `ek_sha256`).
 
+## The cluster level
+
+The cluster keeps a **level**: the release, `year.release` (for example `2026.1`), that every controller and standby
+controller of the cluster runs. `torngatd init` sets it to its own release. The controller that leads raises it, within
+a minute, once every current member reports that release or a higher one; a member that has not reported a version
+(its node is not known, has not reported, or reports something that is not a version) keeps the level where it is, and
+so does a member that is down, which counts as the release it last reported. The level is never lowered, and a
+controller never raises it above its own release. Today the level decides one thing: the number of the protocol that
+the controllers and standbys use between themselves.
+
+```sh
+torngat level show      # {"level": "2026.1", "hold": false}
+torngat level hold      # keep the level from rising
+torngat level unhold    # let it rise again
+```
+
+Hold the level before updating the controllers if you want to be able to go back to the previous release: while the
+level is held, a member that goes back to the previous release is still understood by the others. Take the hold off
+once the update has proved itself; the level then rises as soon as every member runs the new release. A level that has
+risen is not lowered by going back: restore only with a release that is at least the level shown.
+
+- **After this update an existing controller does not start**: its store holds no level, and `torngatd run` stops with
+  the message about a controller set up by an earlier version, as for [the admin token and the TPM vendor
+  roots](#the-admin-token-and-the-tpm-vendor-roots-are-kept-in-the-cluster) (the same cost: setting it up again makes
+  a new cluster). A backup made before this update is refused by `torngatd restore` for the same reason. A restore
+  keeps the level the backup holds.
+
 ## An older platform extension is refused
 
 `torngat-install-extension` now refuses a platform extension older than the one the node runs, and one whose

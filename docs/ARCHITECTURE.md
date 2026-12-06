@@ -127,6 +127,18 @@ Improvement Proposals ([AIP](https://google.aip.dev)). Mutations that take time 
   `torngatd init` wrote) and the TPM vendor roots (`platform/settings/tpmroots`, checked by TPM
   joins). Both are versioned values, carried by backups; a value that cannot be read refuses the
   request.
+- The cluster level (`platform/settings/level`, `crates/members/src/level.rs`) is the release,
+  `year.release`, that every member of the store's Raft group runs: a versioned value
+  `{"version":1,"year":2026,"release":1,"hold":false}` carried by backups, made by `torngatd init` for
+  its own release, and kept as it is by `restore`. The confirmed leader raises it
+  (`crates/controller/src/level.rs`, a pass of the scheduler's housekeeping, each minute) to the
+  lowest release that the nodes of the current members (member records not removed) reported as
+  their `agent_version`, never above its own release, and only if every member reported one; it
+  never lowers it, and writes by compare-and-swap on the revision it read. An administrator can
+  keep it from rising (`hold`, in the same value, so a rise decided before the hold cannot be
+  written after it): `GET` and `PUT /v1/platform/settings/level`, `torngat level`. Its first use:
+  each member reads it from its own replica every 5 s and sets the peer protocol's active number
+  to the one `member::peer_protocol` maps it to (number 1 for every level so far).
 - An instance is deleted in two steps, so that what it holds is freed only once it no longer
   runs. `DELETE` on an instance placed on a node marks it (`metadata.delete_time` and a new
   generation; the API shows phase `deleting`) and answers an operation that waits for that
@@ -228,8 +240,7 @@ of the model from day one.
   to a member that is not the leader. Each message has an envelope (peer protocol number, cluster
   uid, sender and receiver Raft ids); bodies are openraft's types in MessagePack. A member
   supports its own protocol number and the previous one, answers in the request's, and sends in
-  the cluster's active number, which the store will set (raised only once every controller
-  supports the new one). Before TLS the listener takes only
+  the cluster's active number, which follows the cluster level (below). Before TLS the listener takes only
   members' addresses and a bounded number of handshakes; every call is then authorized from this
   replica's own state, before its body is read: the certificate presented (also on a resumed
   session) is valid on the replica's clock, names a member that is not removed, carries its

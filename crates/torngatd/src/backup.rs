@@ -14,7 +14,7 @@ use torngat_store::{Key, Precondition, Store};
 use zeroize::Zeroizing;
 
 use crate::{
-    Cluster, NodeConfig, Res, Role, SET_UP_AGAIN, check_stored_settings, data_root,
+    Cluster, NodeConfig, Res, Role, SET_UP_AGAIN, StoredSettings, check_stored_settings, data_root,
     fresh_controller, new_admin_token, node_key, open_store, platform_key_path, private_dir,
     read_line, set_up_controller, write_private,
 };
@@ -197,10 +197,14 @@ async fn restore_with(
     eprint!("Recovery code: ");
     let b = open(&file, &RecoveryCode::parse(&answer()?)?)?;
     let find = |key: Key| b.store.iter().find(|(k, _)| *k == key).map(|(_, v)| v);
-    // A version 1 backup without them was not made by this version: refused too.
+    // A version 1 backup without them was not made by this version: refused too. The backup's
+    // level is kept as it is (written below with the rest of its store).
     check_stored_settings(
-        find(torngat_apiserver::auth::admin_token_key()?).map(Vec::as_slice),
-        find(torngat_controller::tpm_roots::key()?).map(Vec::as_slice),
+        StoredSettings {
+            digest: find(torngat_apiserver::auth::admin_token_key()?).map(Vec::as_slice),
+            roots: find(torngat_controller::tpm_roots::key()?).map(Vec::as_slice),
+            level: find(torngat_members::level::key()?).map(Vec::as_slice),
+        },
         "the backup",
     )?;
     let ca = Ca::from_pem(&b.ca_pem, &b.ca_key)?;
@@ -340,6 +344,8 @@ mod tests {
         for key in [
             torngat_apiserver::auth::admin_token_key().unwrap(),
             torngat_controller::tpm_roots::key().unwrap(),
+            // The cluster level is the backup's own: the restore keeps it.
+            torngat_members::level::key().unwrap(),
         ] {
             assert!(restored(&key, &me).unwrap(), "{}", key.as_str());
         }
@@ -499,6 +505,18 @@ mod tests {
             .to_string();
         assert!(
             e.starts_with("the backup does not hold the TPM vendor roots"),
+            "{e}"
+        );
+        b.store.extend([(
+            torngat_controller::tpm_roots::key().unwrap(),
+            torngat_controller::tpm_roots::encode(&[]).unwrap(),
+        )]);
+        let e = restore_contents(&encode(&b).unwrap(), &target)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.starts_with("the backup does not hold the cluster level"),
             "{e}"
         );
         // A backup of this version has no field for the roots: they are in its store.

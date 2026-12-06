@@ -770,6 +770,46 @@ async fn tpm_policy_can_be_read_and_changed() {
     e.store.shutdown().await.unwrap();
 }
 
+/// The cluster level is for administrators only, and only its hold can be set: the level itself
+/// is the leader's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_cluster_level_can_be_read_and_held_by_an_administrator() {
+    let e = env().await;
+    const L: &str = "/v1/platform/settings/level";
+    for (m, body) in [("GET", None), ("PUT", Some(json!({"hold": true})))] {
+        let (s, _) = call(&e.app, m, L, body, false).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED, "{m}");
+    }
+    let (s, v) = call(&e.app, "GET", L, None, true).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v, json!({"level": "2026.1", "hold": false}));
+
+    let (s, v) = call(&e.app, "PUT", L, Some(json!({"hold": true})), true).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v, json!({"level": "2026.1", "hold": true}));
+    let (_, v) = call(&e.app, "GET", L, None, true).await;
+    assert_eq!(v, json!({"level": "2026.1", "hold": true}));
+    let (s, v) = call(&e.app, "PUT", L, Some(json!({"hold": false})), true).await;
+    assert_eq!(
+        (s, v),
+        (StatusCode::OK, json!({"level": "2026.1", "hold": false}))
+    );
+
+    // The level cannot be set through the API, and nothing else is taken.
+    for bad in [
+        json!({"hold": true, "level": "2030.1"}),
+        json!({"level": "2030.1"}),
+        json!({}),
+        json!({"hold": "yes"}),
+    ] {
+        let (s, _) = call(&e.app, "PUT", L, Some(bad.clone()), true).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}");
+    }
+    let (_, v) = call(&e.app, "GET", L, None, true).await;
+    assert_eq!(v, json!({"level": "2026.1", "hold": false}));
+    e.store.shutdown().await.unwrap();
+}
+
 const POOLS: &str = "/v1/platform/storagePools";
 const TYPES: &str = "/v1/platform/volumeTypes";
 const UID: &str = "0193a000-0000-7000-8000-000000000001";

@@ -136,6 +136,10 @@ pub fn router(state: AppState) -> Router {
             get(settings::get_tpm).put(settings::put_tpm),
         )
         .route(
+            "/v1/platform/settings/level",
+            get(settings::get_level).put(settings::put_level),
+        )
+        .route(
             "/v1/platform/settings/images",
             get(settings::get_images).put(settings::put_images),
         )

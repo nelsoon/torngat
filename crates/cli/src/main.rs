@@ -98,6 +98,9 @@ enum Command {
     Image(ImageArgs),
     /// Networks (the project's, or host or provider networks with --kind)
     Network(NetworkArgs),
+    /// The cluster level, and the hold that keeps it from rising
+    #[command(subcommand)]
+    Level(LevelCmd),
     /// The version of this client and of the server
     Version,
     /// A raw API call: prints the answer
@@ -110,6 +113,16 @@ enum Command {
         #[arg(long)]
         data: Option<String>,
     },
+}
+
+#[derive(Subcommand, Debug)]
+enum LevelCmd {
+    /// Show the level (the release every member of the store runs) and whether it is held
+    Show,
+    /// Keep the level from rising, for example to be able to go back to the previous release
+    Hold,
+    /// Let the level rise again, once every member runs a higher release
+    Unhold,
 }
 
 #[derive(Args, Debug)]
@@ -946,6 +959,21 @@ async fn patch_spec_answer(
     Err(last.map_or_else(|| "no tries".to_string(), String::from))
 }
 
+/// `level show`, `level hold`, `level unhold`: the answer is the level as stored after.
+async fn level(c: &Client, cmd: &LevelCmd) -> Result<(), String> {
+    const PATH: &str = "/v1/platform/settings/level";
+    let out = match cmd {
+        LevelCmd::Show => c.request("GET", PATH, None).await?,
+        LevelCmd::Hold | LevelCmd::Unhold => {
+            let body = json!({"hold": matches!(cmd, LevelCmd::Hold)});
+            c.request("PUT", PATH, Some(body.to_string().into_bytes()))
+                .await?
+        }
+    };
+    print_json(&parse(&out)?);
+    Ok(())
+}
+
 /// Prints the client's version and, if the server answers, the server's.
 async fn version(cli: &Cli) {
     use torngat_api::version::{NAME, VERSION, VersionInfo};
@@ -1020,6 +1048,7 @@ async fn run(cli: &Cli) -> Result<(), String> {
             let version = if version == "none" { "" } else { version };
             patch_spec(c, &path, |spec| spec["host_version"] = json!(version)).await
         }
+        Command::Level(cmd) => level(c, cmd).await,
         Command::Pool(PoolCmd::Crud(k)) => crud(c, &POOL, cli, k).await,
         Command::Pool(PoolCmd::Create {
             name,
@@ -1723,6 +1752,27 @@ mod tests {
             e.contains("--egress does not apply to a network of a project"),
             "{e}"
         );
+    }
+
+    #[test]
+    fn level_commands() {
+        assert!(matches!(
+            parsed(&["level", "show"]),
+            Command::Level(LevelCmd::Show)
+        ));
+        assert!(matches!(
+            parsed(&["level", "hold"]),
+            Command::Level(LevelCmd::Hold)
+        ));
+        assert!(matches!(
+            parsed(&["level", "unhold"]),
+            Command::Level(LevelCmd::Unhold)
+        ));
+        for bad in [&["level"][..], &["level", "set"], &["level", "hold", "now"]] {
+            let mut v = vec!["torngat"];
+            v.extend_from_slice(bad);
+            assert!(Cli::try_parse_from(v).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

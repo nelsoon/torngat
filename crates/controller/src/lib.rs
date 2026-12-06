@@ -18,6 +18,7 @@ mod images;
 mod interfaces;
 pub mod join;
 pub mod keys;
+pub mod level;
 pub mod links;
 pub mod member_certs;
 pub mod membership;
@@ -229,6 +230,13 @@ impl Controller {
         if let Err(e) = destroy_volume_keys_once(&self.store).await {
             tracing::warn!(error = %e, "volume key pass failed");
         }
+        if let Some(own) = level::own() {
+            match level::level_once(&self.store, own).await {
+                Ok(Some(to)) => tracing::info!(level = %to, "the cluster level was raised"),
+                Ok(None) => {}
+                Err(e) => tracing::warn!(error = %e, "cluster level pass failed"),
+            }
+        }
         // Once a day: nodes whose certificate renewal has not succeeded.
         if last
             .certificates
@@ -243,7 +251,7 @@ impl Controller {
     }
 }
 
-/// How often the scheduler's housekeeping passes run (token expiry, destroyed volume keys).
+/// How often the scheduler's housekeeping passes run (token expiry, destroyed volume keys, the cluster level).
 const HOUSEKEEPING_EVERY: Duration = Duration::from_secs(60);
 /// How often the scheduler warns of nodes whose certificate renewal has not succeeded.
 const CERTIFICATES_EVERY: Duration = Duration::from_secs(24 * 3600);
