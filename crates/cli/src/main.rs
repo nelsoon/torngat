@@ -98,6 +98,10 @@ enum Command {
     Image(ImageArgs),
     /// Networks (the project's, or host or provider networks with --kind)
     Network(NetworkArgs),
+    /// Boot proof: whether nodes must prove what they booted, and the Secure Boot certificates
+    /// accepted
+    #[command(subcommand)]
+    Boot(BootCmd),
     /// The version of this client and of the server
     Version,
     /// A raw API call: prints the answer
@@ -169,6 +173,129 @@ enum NodeCmd {
         /// A release version such as 2026.2.0, or `none`
         version: String,
     },
+}
+
+#[derive(Subcommand, Debug)]
+enum BootCmd {
+    /// Show the setting (`/v1/platform/settings/boot`)
+    Show,
+    /// Accept a Secure Boot certificate in a list (key rotation: add the new certificate before
+    /// any node boots with it, remove the old one once none does)
+    AddSigner(SignerArgs),
+    /// Stop accepting a Secure Boot certificate in a list
+    RemoveSigner(SignerArgs),
+    /// Whether nodes must prove their boot to join (`true` or `false`)
+    SetRequired {
+        #[arg(action = clap::ArgAction::Set)]
+        required: bool,
+    },
+}
+
+#[derive(Args, Debug)]
+struct SignerArgs {
+    /// pk, kek or db: certificates accepted in the firmware's list of that name; boot:
+    /// certificates accepted to verify boot components (boot loader, kernel image, option ROMs)
+    #[arg(value_enum)]
+    list: SignerList,
+    /// The certificate, a PEM or DER file
+    #[arg(long, required_unless_present = "sha256", conflicts_with = "sha256")]
+    cert: Option<PathBuf>,
+    /// Or the SHA-256 of its DER encoding, 64 lowercase hex digits
+    #[arg(long)]
+    sha256: Option<String>,
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+enum SignerList {
+    Pk,
+    Kek,
+    Db,
+    Boot,
+}
+
+impl SignerList {
+    fn field(self) -> &'static str {
+        match self {
+            Self::Pk => "pk",
+            Self::Kek => "kek",
+            Self::Db => "db",
+            Self::Boot => "boot",
+        }
+    }
+}
+
+/// The SHA-256 the boot setting lists a certificate by: of its DER encoding.
+fn signer_sha256(a: &SignerArgs) -> Result<String, String> {
+    if let Some(h) = &a.sha256 {
+        if !torngat_api::settings::is_sha256_hex(h) {
+            return Err("--sha256: 64 lowercase hex digits".into());
+        }
+        return Ok(h.clone());
+    }
+    let Some(path) = &a.cert else {
+        return Err("give --cert or --sha256".into());
+    };
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let der = match torngat_pki::pem_certs(&bytes) {
+        Ok(certs) => match <[Vec<u8>; 1]>::try_from(certs) {
+            Ok([der]) => der,
+            Err(_) => return Err(format!("{}: one certificate, please", path.display())),
+        },
+        Err(_) => bytes,
+    };
+    torngat_pki::spki_der(&der).map_err(|_| format!("{}: not a certificate", path.display()))?;
+    Ok(torngat_pki::hex_sha256(&der))
+}
+
+const BOOT_SETTING: &str = "/v1/platform/settings/boot";
+
+/// The boot setting, read; `change` applied; written back whole with the etag read, so that a
+/// change made by someone else meanwhile is refused (`409`) rather than lost. Prints it, and says
+/// when it refuses every join.
+async fn change_boot(
+    c: &Client,
+    change: impl FnOnce(&mut Value) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut setting = parse(&c.request("GET", BOOT_SETTING, None).await?)?;
+    change(&mut setting)?;
+    let body = serde_json::to_vec(&setting).map_err(|e| e.to_string())?;
+    let written = parse(&c.request("PUT", BOOT_SETTING, Some(body)).await?)?;
+    print_boot(&written);
+    Ok(())
+}
+
+/// Prints the boot setting, and on standard error what is wrong with it if it is required and
+/// refuses every join.
+fn print_boot(setting: &Value) {
+    print_json(setting);
+    if let Ok(s) = serde_json::from_value::<torngat_api::settings::BootSettings>(setting.clone())
+        && let Some(problem) = s.problem()
+    {
+        eprintln!("note: {problem}");
+    }
+}
+
+/// Adds (`add`) or removes the signer of `a` in the boot setting.
+async fn change_signer(c: &Client, a: &SignerArgs, add: bool) -> Result<(), String> {
+    let hash = signer_sha256(a)?;
+    let field = a.list.field();
+    change_boot(c, |setting| {
+        let list = setting
+            .get_mut(field)
+            .and_then(Value::as_array_mut)
+            .ok_or("the boot setting has no such list")?;
+        let at = list.iter().position(|v| v.as_str() == Some(&hash));
+        match (add, at) {
+            (true, None) => list.extend([json!(hash)]),
+            (false, Some(i)) => {
+                list.remove(i);
+            }
+            (true, Some(_)) => return Err(format!("{hash} is already accepted in {field}")),
+            (false, None) => return Err(format!("{hash} is not accepted in {field}")),
+        }
+        Ok(())
+    })
+    .await
 }
 
 /// The roles of `node set-roles`, checked against the names the API knows.
@@ -1020,6 +1147,19 @@ async fn run(cli: &Cli) -> Result<(), String> {
             let version = if version == "none" { "" } else { version };
             patch_spec(c, &path, |spec| spec["host_version"] = json!(version)).await
         }
+        Command::Boot(BootCmd::Show) => {
+            print_boot(&parse(&c.request("GET", BOOT_SETTING, None).await?)?);
+            Ok(())
+        }
+        Command::Boot(BootCmd::SetRequired { required }) => {
+            change_boot(c, |setting| {
+                setting["required"] = json!(required);
+                Ok(())
+            })
+            .await
+        }
+        Command::Boot(BootCmd::AddSigner(a)) => change_signer(c, a, true).await,
+        Command::Boot(BootCmd::RemoveSigner(a)) => change_signer(c, a, false).await,
         Command::Pool(PoolCmd::Crud(k)) => crud(c, &POOL, cli, k).await,
         Command::Pool(PoolCmd::Create {
             name,

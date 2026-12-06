@@ -42,6 +42,7 @@ use torngat_apiserver::{Listener, serve_tls};
 use torngat_pki::{Ca, JoinToken, ServerRole, TpmPolicy};
 
 mod backup;
+mod boot;
 mod certs;
 mod member;
 mod node_key;
@@ -124,6 +125,12 @@ enum Cmd {
         /// the API (`torngat node set-roles <node> <roles> --peer-address`).
         #[arg(long, value_parser = torngat_api::node::parse_peer_address)]
         peer_address: Option<SocketAddr>,
+        /// Whether nodes must prove at join that they booted with Secure Boot on, through
+        /// components accepted by the Secure Boot certificates of this machine's own boot (which
+        /// are recorded as the accepted ones). `auto`: required when TPMs are and this machine's
+        /// boot shows them, otherwise optional.
+        #[arg(long, value_enum, default_value_t = boot::BootProof::Auto)]
+        boot_proof: boot::BootProof,
     },
     /// Enroll this node into an existing cluster.
     Join {
@@ -587,7 +594,7 @@ fn check_root_sealed(allow_unsealed: bool) -> Res<DiskProtection> {
 async fn init(
     data: PathBuf,
     name: String,
-    tpm: TpmRequirement,
+    (tpm, boot_proof): (TpmRequirement, boot::BootProof),
     tpm_device: String,
     tpm_ca: Vec<PathBuf>,
     roles: Vec<NodeRole>,
@@ -597,6 +604,11 @@ async fn init(
     fresh_controller(&data)?;
     let required = tpm == TpmRequirement::Required;
     let key_cfg = node_key::for_controller(required, &tpm_device)?;
+    let (boot_policy, boot_line) = boot::for_init(
+        boot_proof,
+        required,
+        Path::new(torngat_agent::BOOT_EVENT_LOG),
+    )?;
     // Vendor roots for TPM endorsement certificates: check them before writing anything.
     let mut roots = Vec::new();
     for f in &tpm_ca {
@@ -618,6 +630,13 @@ async fn init(
             .put(
                 torngat_controller::keys::tpm_policy()?,
                 serde_json::to_vec(&TpmPolicy { required })?,
+                torngat_store::Precondition::Absent,
+            )
+            .await?;
+        store
+            .put(
+                torngat_controller::keys::boot_policy()?,
+                serde_json::to_vec(&boot_policy)?,
                 torngat_store::Precondition::Absent,
             )
             .await?;
@@ -703,6 +722,7 @@ async fn init(
             "optional (file keys allowed)"
         }
     );
+    println!("  Boot proof:  {boot_line}");
     if required && roots.is_empty() {
         println!(
             "  No TPM vendor roots (--tpm-ca): joins need a token pinned to the TPM (ek_sha256, see `torngatd tpm-pin`)."
@@ -1514,9 +1534,19 @@ async fn main_async() -> Res<()> {
             allow_unsealed_root,
             roles,
             peer_address,
+            boot_proof,
         } => {
             check_root_sealed(allow_unsealed_root)?;
-            init(data, name, tpm, tpm_device, tpm_ca, roles, peer_address).await
+            init(
+                data,
+                name,
+                (tpm, boot_proof),
+                tpm_device,
+                tpm_ca,
+                roles,
+                peer_address,
+            )
+            .await
         }
         Cmd::NewRecoveryCode { data } => new_recovery_code(data).await,
         Cmd::Restore {
