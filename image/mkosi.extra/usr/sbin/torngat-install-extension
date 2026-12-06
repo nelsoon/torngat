@@ -8,7 +8,7 @@
 # not merge (wrong OS version, damaged), the previous one is put back: systemd-sysext refuses the
 # whole refresh when any image fails, so a bad file left in /var/lib/extensions would leave the host
 # without the platform, even after a reboot. A run that was cut short (a crash, a power cut) after
-# the new file was put in place leaves the previous one as $prev: the next run sorts that out first.
+# the previous file was linked as $prev leaves it there: the next run sorts that out first.
 set -eu
 [ $# -eq 1 ] || { echo "usage: torngat-install-extension FILE" >&2; exit 2; }
 dir=/var/lib/extensions
@@ -28,37 +28,23 @@ refresh() {
 # an extension built for another OS version (ID, VERSION_ID), which would leave nothing merged: the
 # install compares this with the version it put in place.
 merged_version() { sed -n 's/^SYSEXT_VERSION_ID=//p' /usr/lib/extension-release.d/extension-release.torngat-platform 2>/dev/null || true; }
+# Commands printed for the operator: each can be pasted as it is and stops at the first failure.
+merge_cmd="systemctl reset-failed systemd-sysext && systemctl restart systemd-sysext && systemctl try-restart torngatd"
+why_not="journalctl -u systemd-sysext says why it does not merge."
 # Putting the previous file back failed: say what is where, keep what is left, stop.
-merge_cmd="systemctl reset-failed systemd-sysext; systemctl restart systemd-sysext"
-stuck() { # WHAT WHERE-THINGS-ARE TO-FINISH-BY-HAND
-  echo "torngat-install-extension: $1 failed: $2. The node may run without its platform extension. To finish by hand: $3" >&2
+stuck() { # WHAT WHERE-THINGS-ARE COMMAND [HINT]
+  printf 'torngat-install-extension: %s failed: %s. The node may run without its platform extension. %s\nTo finish by hand:\n  %s\n' \
+    "$1" "$2" "${4:-}" "$3" >&2
   exit 1
 }
-back_by_hand="mv -f $prev $cur && $merge_cmd"
 # torngatd is restarted on the way out (also after a refusal) once an extension was put in place.
 restart=
 trap '[ -z "$restart" ] || systemctl try-restart torngatd.service || true' EXIT
-# Whether FILE can run, into $can: yes (it passes check-extensions --version), no (it never can: not
-# an extension signed for this image, exit 5, or no readable version, exit 3), or "exit N" (the
-# check could not be done: nothing can be decided from it).
-can_run() { # FILE
-  local_rc=0
-  /usr/lib/torngat/check-extensions --version "$1" >/dev/null || local_rc=$?
-  case $local_rc in 0) can=yes ;; 5 | 3) can=no ;; *) can="exit $local_rc" ;; esac
-}
-put_back() { # WHY
-  echo "torngat-install-extension: $prev was left by an install cut short ($1): putting it back as $cur and merging it again" >&2
-  mv -f "$prev" "$cur" || stuck "putting $prev back" "$cur is the file of the install cut short, $prev the previous one" "$back_by_hand"
-  restart=1
-  refresh || stuck "merging $cur again" "$cur is the previous extension, put back" "$merge_cmd; journalctl -u systemd-sysext says why it does not merge"
-}
-drop_prev() { # WHY
-  echo "torngat-install-extension: $prev was left by an install cut short ($1): removed" >&2
-  rm -f "$prev"
-}
-cannot_sort() { # WHY
-  die "$prev was left by an install cut short and is not sorted out ($1): nothing was changed. Keep the one that should run: mv -f $prev $cur (the previous one) or rm $prev (the one in place), then $merge_cmd"
-}
+
+# The argument first: a bad one changes nothing. A regular file (cp would read a pipe or a device
+# without end) of at most 1 GiB (the extension is a few tens of MiB).
+[ -f "$1" ] || die "$1 is not a regular file"
+[ "$(stat -L -c %s -- "$1")" -le $((1 << 30)) ] || die "$1 is larger than 1 GiB: not an extension"
 
 # One run at a time, for the whole run (the lock goes with the process): two would share the
 # incoming file, and one could install what the other checked, or read a floor the other changes.
@@ -69,41 +55,31 @@ flock -n 9 || rc=$?
 [ $rc -ne 1 ] || die "another torngat-install-extension is running: nothing was changed; run it again once that one has ended"
 [ $rc -eq 0 ] || die "cannot lock $lock (flock exit $rc): nothing was changed"
 
-# A run cut short after the previous file was linked as $prev left it there. Nothing on the node
-# tells reliably which of the two runs (the previous image's dm-verity device stays mapped after a
-# refresh, and a version label proves nothing), so the rule deletes a file only when the other one
-# can run, and otherwise asks:
-#   - $prev the same file or the same bytes as $cur: $prev goes (cut between the link and the move);
-#   - $cur missing, or never able to run: $prev, what was there before, is put back, with no version
-#     compared;
-#   - $prev never able to run while $cur can: $prev goes;
-#   - both able to run, or a check not done: stop, nothing changed, the commands to choose by hand.
-if [ -e "$prev" ]; then
-  if [ "$prev" -ef "$cur" ] || cmp -s -- "$prev" "$cur"; then
-    drop_prev "the same as $cur"
-  elif [ ! -e "$cur" ]; then
-    put_back "$cur is missing"
+# A run cut short after the previous file was linked as $prev left it there. No check of either file
+# decides anything (a check can fail for reasons the file did not cause, and the node cannot tell
+# reliably which of the two runs): the same file or the same bytes as $cur, $prev goes; no file in
+# place, $prev is put back and merged; anything else, stop with nothing changed.
+if [ -e "$prev" ] || [ -L "$prev" ]; then
+  if [ -L "$prev" ] || [ ! -f "$prev" ]; then
+    die "$prev is not a regular file (a leftover, or put there by hand): nothing was changed. Look at it, then remove it:
+  rm $prev"
+  elif [ "$prev" -ef "$cur" ] || cmp -s -- "$prev" "$cur"; then
+    echo "torngat-install-extension: $prev was left by an install cut short (the same as $cur): removed" >&2
+    rm -f "$prev"
+  elif [ ! -e "$cur" ] && [ ! -L "$cur" ]; then
+    echo "torngat-install-extension: $prev was left by an install cut short (no file in place): putting it back as $cur and merging it again" >&2
+    mv -f "$prev" "$cur" || stuck "putting $prev back" "$prev is the previous extension, nothing is in place" "mv -f $prev $cur && $merge_cmd"
+    restart=1
+    refresh || stuck "merging $cur again" "$cur is the previous extension, put back" "$merge_cmd" "$why_not"
   else
-    can_run "$cur"
-    case $can in
-      no) put_back "$cur can never run" ;;
-      yes)
-        can_run "$prev"
-        case $can in
-          no) drop_prev "it can never run" ;;
-          yes) cannot_sort "both files can run: which one should is not known" ;;
-          *) cannot_sort "the check of $prev could not be done ($can)" ;;
-        esac
-        ;;
-      *) cannot_sort "the check of $cur could not be done ($can)" ;;
-    esac
+    die "$prev was left by an install cut short, beside another $cur: nothing was changed. Keep the one that should run (torngat node list shows the version that runs).
+To keep the previous one:
+  mv -f $prev $cur && $merge_cmd
+To keep the one in place:
+  rm $prev"
   fi
 fi
 
-# Before copying: a regular file (cp would read a pipe or a device without end) of at most 1 GiB (the
-# extension is a few tens of MiB).
-[ -f "$1" ] || die "$1 is not a regular file"
-[ "$(stat -L -c %s -- "$1")" -le $((1 << 30)) ] || die "$1 is larger than 1 GiB: not an extension"
 # A file next to the extension that systemd-sysext run by hand would take a root hash, its signature
 # or a hash tree from, instead of what the image holds: the merge refuses it (check-extensions).
 for s in roothash roothash.p7s usrhash usrhash.p7s verity; do
@@ -126,8 +102,7 @@ if [ $rc -ne 0 ]; then
   rm -f "$tmp"
   [ $rc -ne 3 ] || die "$1 is not installed: its version is refused (above); nothing was changed"
   [ $rc -ne 4 ] || die "$1 is not installed: the check could not be done (above); nothing was changed"
-  [ $rc -ne 5 ] || die "$1 is not an extension signed for this image"
-  die "$1 is not installed: the check failed (check-extensions exit $rc, above); nothing was changed"
+  die "$1 is not installed: refused by the check (above); nothing was changed"
 fi
 [ ! -e "$cur" ] || ln "$cur" "$prev" || { rm -f "$tmp"; die "cannot keep the previous extension as $prev: nothing was changed"; }
 restart=1
@@ -136,12 +111,12 @@ status=0
 if ! refresh || [ "$(merged_version)" != "$version" ]; then
   if [ -e "$prev" ]; then
     echo "torngat-install-extension: $1 does not merge; putting the previous extension back" >&2
-    mv -f "$prev" "$cur" || stuck "putting the previous extension back" "$cur is $1, which does not merge, and $prev the previous one" "$back_by_hand"
+    mv -f "$prev" "$cur" || stuck "putting the previous extension back" "$cur is $1, which does not merge, and $prev the previous one" "mv -f $prev $cur && $merge_cmd"
   else
     echo "torngat-install-extension: $1 does not merge; removing it (there was no previous extension)" >&2
     rm -f "$cur" || stuck "removing $1" "$cur is $1, which does not merge (there was no previous extension)" "rm -f $cur && $merge_cmd"
   fi
-  refresh || stuck "merging again after the rollback" "$cur is the previous extension, or absent if there was none" "$merge_cmd; journalctl -u systemd-sysext says why it does not merge"
+  refresh || stuck "merging again after the rollback" "$cur is the previous extension, or absent if there was none" "$merge_cmd" "$why_not"
   status=1
 fi
 rm -f "$prev"

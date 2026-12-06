@@ -50,16 +50,15 @@
 #    put back. A second run while another holds the lock is refused and changes nothing; so is a run
 #    whose version read fails (mount made to fail): not a refusal of the version, nothing left open.
 #    A run cut short after the new file was put in place (simulated: the new file in place, the
-#    previous one beside it as .prev): the next run removes .prev when it is the same file or can
-#    never run, puts it back when the file in place can never run, and stops, changing nothing, when
-#    both can run (before or after the merge, with nothing merged, and with a file of the same version
-#    label in place).
+#    previous one beside it as .prev): the next run removes .prev when it is the same file, puts it
+#    back and merges it when no file is in place, stops naming it when it is not a regular file, and
+#    otherwise stops, changing nothing (two different files: before or after the merge, with nothing
+#    merged, with a file of the same version label in place, with either file one that can never
+#    run). A bad argument is refused before a leftover is looked at.
 #    With the newer one installed and not merged, ours is refused (the installed file is the floor);
-#    with an installed file whose version is not a release version, ours is refused; with the check
-#    of the installed file not done (its mount, or its mktemp, made to fail), ours is refused as not
-#    decided; with a
-#    foreign file installed, ours installs with a warning (no floor); with nothing installed, ours
-#    installs.
+#    an installed file whose check fails for any reason (its version not a release version, its
+#    mount or its mktemp made to fail, a foreign file) refuses ours, nothing changed; once the foreign
+#    file is removed, and with nothing installed, ours installs.
 #
 #   SSH_KEY=KEY CERT=FILE KEY=FILE image/test/extensions.sh IMAGE
 #   KEY: the private key of CERT (a development key: --dev builds make it in their key directory),
@@ -163,7 +162,9 @@ restart_refused() { # WHAT MESSAGE
   if merged; then fail "$1: something is merged"; fi
   echo "ok: the merge refuses $1"
 }
-put_back() { guest "torngat-install-extension /var/tmp/ours.raw" >"$work/out" 2>&1 || { cat "$work/out" >&2; fail "ours: not installed"; }; merged || fail "ours: not merged"; }
+# Ours installed again, as an operator does after a file put in place by hand: that file removed
+# first (an installed file that cannot be checked refuses every install until it is removed).
+put_back() { guest "rm -f $ext && torngat-install-extension /var/tmp/ours.raw" >"$work/out" 2>&1 || { cat "$work/out" >&2; fail "ours: not installed"; }; merged || fail "ours: not merged"; }
 # The partitions (number, start, size) of /var/tmp/NAME.raw as the kernel makes them on a loop device
 # (once udev is done with it: it reads the table again), and as partx (blkid) reads them.
 kernel_parts() { guest "l=\$(losetup -f --show -r -P /var/tmp/$1.raw) && udevadm settle && for p in /sys/class/block/\${l##*/}/\${l##*/}p*; do
@@ -177,6 +178,11 @@ warned() { local out; out=$(guest "journalctl -b -u systemd-sysext -o cat"); gre
 start node "$work/setup.fd"
 expect_up "first boot"
 merged || fail "our extension is not merged at the first boot"
+# The boot's check ran with its temporary files in a root-only directory on the root file system, and
+# left nothing there.
+[ "$(guest "stat -c '%a %U %F' /var/lib/torngat-check; ls -A /var/lib/torngat-check | wc -l")" = "$(printf '700 root directory\n0')" ] ||
+  fail "the check's temporary directory: $(guest "stat -c '%a %U %F' /var/lib/torngat-check; ls -A /var/lib/torngat-check" | xargs)"
+echo "ok: the boot's check keeps its temporary files in /var/lib/torngat-check (root only) and leaves none"
 guest "test -e $mok" || fail "MokIgnoreDB not set"
 warned 'MokIgnoreDB was missing: set' || fail "no warning that MokIgnoreDB was set"
 [ "$(platform_keys)" != empty ] || fail "the kernel trusts no db certificate at the first boot: the controls below would prove nothing"
@@ -498,8 +504,8 @@ merged && [ "$(merged_version)" = "$ours_v" ] && [ "$(guest "sha256sum <$ext")" 
   fail "mount: a device-mapper or loop device was left: $(guest "dmsetup ls; losetup -a" | xargs)"
 if grep -qF 'cannot release' "$work/out"; then cat "$work/out" >&2; fail "mount: a release warning"; fi
 echo "ok: torngat-install-extension says a failed version read is not a version refusal, changes nothing, leaves nothing open"
-# A run cut short with two files that can both run: the next run (here one that would be refused
-# anyway) stops before anything else and changes nothing; the operator chooses. NAME FILE-IN-PLACE.
+# A run cut short with two different files: the next run (here one that would be refused anyway)
+# stops before anything else and changes nothing; the operator chooses. NAME.
 two_valid_leftover() {
   local before
   before=$(guest "sha256sum <$ext; sha256sum <$prevf; systemd-sysext status --no-pager")
@@ -507,7 +513,7 @@ two_valid_leftover() {
   grep -qF "$prevf $stop" "$work/out" && ! grep -qF 'is older than' "$work/out" || { cat "$work/out" >&2; fail "$1: unexpected outcome"; }
   [ "$(guest "sha256sum <$ext; sha256sum <$prevf; systemd-sysext status --no-pager")" = "$before" ] || fail "$1: something changed"
 }
-stop='was left by an install cut short and is not sorted out (both files can run: which one should is not known): nothing was changed'
+stop="was left by an install cut short, beside another $ext: nothing was changed"
 # Cut short after the new file (newer) was put in place, before the merge: ours (as .prev) runs.
 prevf=/var/lib/extensions/torngat-platform.prev
 guest "cp /var/tmp/newer.raw $ext.new && ln $ext $prevf && mv $ext.new $ext"
@@ -550,11 +556,13 @@ grep -qF "version $ours_v is older than the installed platform extension's (not 
   { cat "$work/out" >&2; fail "ours over the installed newer one: unexpected refusal"; }
 [ "$(guest "sha256sum <$ext")" = "$sum" ] || fail "ours over the installed newer one: the installed file changed"
 echo "ok: with nothing merged, torngat-install-extension refuses one older than the installed file"
-# An installed file whose version is not a release version: refused, as a merged one would be.
+# An installed file whose check fails, for whatever reason, refuses every install until it is
+# removed. First: its version is not a release version.
+unchecked="the installed platform extension ($ext, not merged) could not be checked, so the new one cannot be compared with it"
 place notrelease
 nsum=$(guest "sha256sum <$ext")
 if guest "torngat-install-extension /var/tmp/ours.raw" >"$work/out" 2>&1; then fail "notrelease installed: ours installed"; fi
-grep -qF "the installed platform extension's version cannot be read ($ext, not merged)" "$work/out" &&
+grep -qF "$unchecked" "$work/out" && grep -qF "remove it first: rm $ext" "$work/out" &&
   grep -qF 'its version is refused' "$work/out" || { cat "$work/out" >&2; fail "notrelease installed: unexpected refusal"; }
 [ "$(guest "sha256sum <$ext")" = "$nsum" ] || fail "notrelease installed: the installed file changed"
 echo "ok: with nothing merged, torngat-install-extension refuses while the installed file's version cannot be read"
@@ -563,28 +571,33 @@ place newer
 guest "mkdir -p /run/fakebin && printf '#!/bin/sh\n[ ! -e /run/fakebin/once ] || exit 32\n: >/run/fakebin/once\nexec /usr/bin/mount \"\$@\"\n' >/run/fakebin/mount && chmod 755 /run/fakebin/mount"
 if guest "PATH=/run/fakebin:\$PATH torngat-install-extension /var/tmp/ours.raw" >"$work/out" 2>&1; then fail "floor not read: ours installed"; fi
 guest "rm -r /run/fakebin"
-grep -qF "$ext (not merged), the version to compare with (exit 4):" "$work/out" &&
-  grep -qF 'the check could not be done (above); nothing was changed' "$work/out" || { cat "$work/out" >&2; fail "floor not read: unexpected outcome"; }
+grep -qF "$unchecked" "$work/out" && grep -qF 'cannot mount its data' "$work/out" &&
+  grep -qF 'its version is refused' "$work/out" || { cat "$work/out" >&2; fail "floor not read: unexpected outcome"; }
 [ "$(guest "sha256sum <$ext")" = "$sum" ] || fail "floor not read: the installed file changed"
 [ "$(guest "dmsetup ls | grep -c torngat-check; losetup -a | grep -v deleted | grep -c 'torngat-platform\\.raw'" | xargs)" = "0 0" ] ||
   fail "floor not read: a device-mapper or loop device was left: $(guest "dmsetup ls; losetup -a" | xargs)"
-echo "ok: with nothing merged, torngat-install-extension refuses as not decided when the installed file's check cannot be done"
+echo "ok: with nothing merged, torngat-install-extension refuses when the installed file's check cannot be done"
 # The same when the check of the installed file stops for another reason (its mktemp, the second of
-# the run, made to fail: exit 1, which must not drop the floor).
+# the run, made to fail).
 guest "mkdir -p /run/fakebin && printf '#!/bin/sh\n[ ! -e /run/fakebin/once ] || exit 1\n: >/run/fakebin/once\nexec /usr/bin/mktemp \"\$@\"\n' >/run/fakebin/mktemp && chmod 755 /run/fakebin/mktemp"
 if guest "PATH=/run/fakebin:\$PATH torngat-install-extension /var/tmp/ours.raw" >"$work/out" 2>&1; then fail "floor check stopped: ours installed"; fi
 guest "rm -r /run/fakebin"
-grep -qF "$ext (not merged), the version to compare with (exit 1):" "$work/out" &&
-  grep -qF 'the check could not be done (above); nothing was changed' "$work/out" || { cat "$work/out" >&2; fail "floor check stopped: unexpected outcome"; }
+grep -qF "$unchecked" "$work/out" && grep -qF 'no temporary directory in /var/lib/torngat-check' "$work/out" &&
+  grep -qF 'its version is refused' "$work/out" || { cat "$work/out" >&2; fail "floor check stopped: unexpected outcome"; }
 [ "$(guest "sha256sum <$ext")" = "$sum" ] || fail "floor check stopped: the installed file changed"
-echo "ok: with nothing merged, torngat-install-extension refuses as not decided when the installed file's check stops for another reason"
-# A foreign file installed (not an extension signed for this image): no floor, with a warning.
+echo "ok: with nothing merged, torngat-install-extension refuses when the installed file's check stops for another reason"
+# A foreign file installed (not an extension signed for this image): refused the same way; once it
+# is removed, ours installs.
 place B
+bsum=$(guest "sha256sum <$ext")
+if guest "torngat-install-extension /var/tmp/ours.raw" >"$work/out" 2>&1; then fail "B installed: ours installed"; fi
+grep -qF "$unchecked" "$work/out" && grep -qF 'not signed by a certificate of this image' "$work/out" ||
+  { cat "$work/out" >&2; fail "B installed: unexpected refusal"; }
+[ "$(guest "sha256sum <$ext")" = "$bsum" ] || fail "B installed: the installed file changed"
+guest "rm $ext"
 put_back
-grep -qF "$ext (not merged) is not an extension signed for this image (it cannot merge), so no version floor applies" "$work/out" ||
-  { cat "$work/out" >&2; fail "B installed: no warning"; }
-[ "$(merged_version)" = "$ours_v" ] || fail "ours: the merged version is $(merged_version) over B"
-echo "ok: with a foreign file installed, torngat-install-extension installs ours and warns that no floor applies"
+[ "$(merged_version)" = "$ours_v" ] || fail "ours: the merged version is $(merged_version) after B was removed"
+echo "ok: with a foreign file installed, torngat-install-extension refuses until it is removed, then installs ours"
 # Nothing installed: nothing to compare with.
 guest "rm $ext && systemctl reset-failed systemd-sysext; systemctl restart systemd-sysext" || fail "unmerging failed"
 if merged; then fail "still merged without the file"; fi
@@ -607,22 +620,43 @@ grep -qF "$prevf $stop" "$work/out" || { cat "$work/out" >&2; fail "nothing merg
 [ "$(guest "sha256sum <$ext")" = "$osum" ] && guest "test -e $prevf" || fail "nothing merged leftover: something changed"
 guest "rm $prevf"
 echo "ok: after an install cut short with nothing merged and two valid files, the next run stops and changes nothing"
-# The file in place can never run (B): .prev (ours) is put back, with no version compared.
+# A file in place that can never run (B), ours as .prev, nothing merged: no check decides, the run
+# stops and changes nothing.
 place B
 guest "cp /var/tmp/ours.raw $prevf"
-guest "torngat-install-extension /var/tmp/ours.raw" >"$work/out" 2>&1 || { cat "$work/out" >&2; fail "B in place leftover: not installed"; }
-grep -qF "$prevf was left by an install cut short ($ext can never run): putting it back as $ext" "$work/out" ||
-  { cat "$work/out" >&2; fail "B in place leftover: unexpected outcome"; }
-merged && [ "$(merged_version)" = "$ours_v" ] && [ "$(guest "sha256sum <$ext")" = "$osum" ] && guest "! test -e $prevf" ||
-  fail "B in place leftover: ours not in place and merged, or .prev left"
-echo "ok: after an install cut short, when the file in place can never run, the next run puts .prev back"
-# .prev can never run (B) while the file in place can: .prev goes, and the run installs.
+two_valid_leftover "B in place"
+guest "mv -f $prevf $ext && systemctl reset-failed systemd-sysext; systemctl restart systemd-sysext" # the operator's choice
+merged && [ "$(merged_version)" = "$ours_v" ] && [ "$(guest "sha256sum <$ext")" = "$osum" ] || fail "B in place: ours not back"
+echo "ok: after an install cut short with a file in place that can never run, the next run stops and changes nothing"
+# .prev that can never run (B) beside ours: the same.
 guest "cp /var/tmp/B.raw $prevf"
-guest "torngat-install-extension /var/tmp/ours.raw" >"$work/out" 2>&1 || { cat "$work/out" >&2; fail "B as .prev: not installed"; }
-grep -qF "$prevf was left by an install cut short (it can never run): removed" "$work/out" ||
-  { cat "$work/out" >&2; fail "B as .prev: unexpected outcome"; }
+two_valid_leftover "B as .prev"
+guest "rm $prevf"
+echo "ok: after an install cut short with a .prev that can never run, the next run stops and changes nothing"
+# No file in place (cut after .prev was made and the file in place removed by hand, say): .prev is
+# put back and merged, and the run goes on.
+guest "mv $ext $prevf && systemctl reset-failed systemd-sysext; systemctl restart systemd-sysext"
+if merged; then fail "no file in place: still merged"; fi
+guest "torngat-install-extension /var/tmp/ours.raw" >"$work/out" 2>&1 || { cat "$work/out" >&2; fail "no file in place: not installed"; }
+grep -qF "$prevf was left by an install cut short (no file in place): putting it back as $ext and merging it again" "$work/out" ||
+  { cat "$work/out" >&2; fail "no file in place: unexpected outcome"; }
 merged && [ "$(merged_version)" = "$ours_v" ] && [ "$(guest "sha256sum <$ext")" = "$osum" ] && guest "! test -e $prevf" ||
-  fail "B as .prev: ours not in place and merged, or .prev left"
-echo "ok: after an install cut short, when .prev can never run, the next run removes it and installs"
+  fail "no file in place: ours not in place and merged, or .prev left"
+echo "ok: after an install cut short with no file in place, the next run puts .prev back and merges it"
+# A .prev that is not a regular file (a dangling link): named, nothing changed.
+guest "ln -s /nonexistent $prevf"
+if guest "torngat-install-extension /var/tmp/ours.raw" >"$work/out" 2>&1; then fail "dangling .prev: installed"; fi
+grep -qF "$prevf is not a regular file (a leftover, or put there by hand): nothing was changed" "$work/out" ||
+  { cat "$work/out" >&2; fail "dangling .prev: unexpected outcome"; }
+merged && [ "$(guest "sha256sum <$ext")" = "$osum" ] && guest "test -L $prevf" || fail "dangling .prev: something changed"
+guest "rm $prevf"
+echo "ok: a .prev that is not a regular file stops the next run, named, and nothing changes"
+# A bad argument changes nothing, even with a leftover there.
+guest "cp /var/tmp/newer.raw $prevf"
+if guest "torngat-install-extension /var/tmp/missing.raw" >"$work/out" 2>&1; then fail "bad argument: succeeded"; fi
+grep -qF '/var/tmp/missing.raw is not a regular file' "$work/out" && ! grep -qF 'install cut short' "$work/out" ||
+  { cat "$work/out" >&2; fail "bad argument: unexpected outcome"; }
+guest "test -e $prevf && rm $prevf"
+echo "ok: a bad argument is refused before a leftover is looked at"
 done_with
 echo "PASS"

@@ -299,13 +299,14 @@ image once it passed the checks (through dm-verity, under the root hash it just 
 from the file name), and from the merged `/usr`, and compares them as `Version` in
 `crates/hostupdate` does. The same version again is accepted; a version that is not one line
 `year.release.revision`, in either, is refused. With no platform extension merged, the installed
-file is compared with (checked and read the same way): if it is not an extension signed for this
-image there is no floor and a warning says so, if its version cannot be read the install is refused;
-with no installed file there is nothing to compare with. A check that could not be done (loop device,
+file is compared with (checked and read the same way); a check of it that fails, for any reason,
+refuses every install until it is removed. With no installed file there is nothing to compare with. A check that could not be done (loop device,
 dm-verity device, mount) refuses the install as not decided. One install runs at a time (`flock` on
 `/var/lib/extensions/.torngat-install-extension.lock`). A run cut short after the new file was put in
-place leaves `torngat-platform.prev`: the next run removes it when it is a copy or can never run,
-puts it back when the file in place can never run, and otherwise stops, changing nothing. The extension preinstalled in an image is the image's own version, and is used
+place leaves `torngat-platform.prev`: the next run removes it when it is the same file or bytes as
+the one in place, puts it back when nothing is in place, and otherwise stops, changing nothing. No
+check of either file decides. The check's temporary files are in `/var/lib/torngat-check` (root
+only, on the root file system), not in `/tmp` or `/run`, which others can fill. The extension preinstalled in an image is the image's own version, and is used
 only at the first boot: an OS update keeps the installed one. If the new
 image does not merge for another reason (another OS version, damaged), the previous extension is
 put back. Do not copy files into `/var/lib/extensions` by hand: `systemd-sysext`
