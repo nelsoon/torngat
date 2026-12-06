@@ -71,6 +71,7 @@ impl Issued {
             not_after: self.not_after,
             ek_sha256: None,
             renewal_token: None,
+            ak_sha256: None,
         })
     }
 }

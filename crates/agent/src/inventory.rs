@@ -165,6 +165,7 @@ pub fn collect(agent_version: &str) -> NodeStatus {
         control_address: None,
         member: None,
         member_error: None,
+        boot: None,
     }
 }
 

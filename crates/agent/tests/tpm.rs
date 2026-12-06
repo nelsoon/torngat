@@ -212,3 +212,71 @@ fn a_tpm_key_serves_a_peer_certificate_and_signs_only_full_handshakes() {
     });
     assert_eq!(signed.load(Ordering::SeqCst), 1, "the TPM signed only once");
 }
+
+/// A quote of a real (software) TPM, by the attestation key of a join, over PCR 7 (extended with a
+/// real boot's events, `TpmKey::test_boot_log`) and PCR 11, verifies with the controller's check
+/// against the boot's own signers; another nonce does not. The key's blob loads again (as `run`
+/// does) and quotes with the same key; a key without one cannot quote.
+#[cfg(feature = "tpm-test-util")]
+#[test]
+fn a_real_quote_verifies_with_the_controller_side_code() {
+    use torngat_attest::boot::{Evidence, check, signers_of};
+    use torngat_attest::wire::EccPublic;
+    let _one = TPM
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(tcti) = tcti() else { return };
+    let (key, node_blob) = TpmKey::create(&tcti).unwrap();
+    assert!(key.quote(&[1; 32]).is_err(), "no attestation key yet");
+    let att = key.attest().unwrap();
+    let (ak_public, ak_blob) = (att.ak_public.clone(), att.ak_blob.clone());
+    drop(att);
+    let log = key.test_boot_log().unwrap();
+    let signers = signers_of(&log).unwrap();
+    let policy = torngat_pki::BootPolicy {
+        version: torngat_pki::BOOT_POLICY_VERSION,
+        required: true,
+        pk: signers.pk,
+        kek: signers.kek,
+        db: signers.db,
+        boot: signers.boot,
+    };
+    let ak = EccPublic::parse(&ak_public).unwrap();
+    let verify = |q: &torngat_agent::tpm::BootQuote, nonce: &[u8]| {
+        check(
+            &ak,
+            nonce,
+            &Evidence {
+                quote: &q.quote,
+                signature: &q.signature,
+                pcr7: &q.pcr7,
+                pcr11: &q.pcr11,
+                log: &log,
+            },
+            &policy,
+        )
+    };
+    let nonce = torngat_pki::random::<32>().unwrap();
+    let q = key.quote(&nonce).unwrap();
+    assert_eq!(q.ak_public, ak_public);
+    let quoted = verify(&q, &nonce).unwrap();
+    assert_eq!((quoted.pcr7, quoted.pcr11), (q.pcr7, q.pcr11));
+    assert_eq!(
+        verify(&q, &[0; 32]).unwrap_err().reason,
+        torngat_api::node::BootReason::Nonce
+    );
+    drop(key);
+
+    // As `torngatd run` loads it: the node key's blob, then the attestation key's.
+    let again = TpmKey::load(&tcti, &node_blob).unwrap();
+    again.load_ak(&ak_blob).unwrap();
+    let nonce = torngat_pki::random::<32>().unwrap();
+    let q = again.quote(&nonce).unwrap();
+    assert_eq!(q.ak_public, ak_public);
+    verify(&q, &nonce).unwrap();
+    // A damaged attestation key blob is refused.
+    let mut bad = ak_blob.clone();
+    let last = bad.len() - 1;
+    bad[last] ^= 1;
+    assert!(again.load_ak(&bad).is_err());
+}

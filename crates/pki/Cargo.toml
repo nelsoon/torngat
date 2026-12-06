@@ -16,6 +16,7 @@ rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", 
 # The signature algorithms of `tls::provider`, as aws-lc-rs implements them (rustls' own dependency).
 rustls-webpki = { version = "0.103", default-features = false, features = ["aws-lc-rs", "std"] }
 serde.workspace = true
+serde_json.workspace = true
 sha2 = "0.11"
 subtle = "2.6"
 thiserror.workspace = true

@@ -12,10 +12,22 @@
 //!    fixed-parent, generated inside the TPM. Its public key must be the one in the CSR.
 //!
 //! Flow: [`begin`] → send [`Challenge`] → node activates and certifies → [`Pending::finish`].
+//!
+//! The AK is not tied to the EK as its parent: the node makes it under the same storage root key
+//! as its node key, so that it can load it again later without the endorsement hierarchy. The
+//! activation still proves it lives in the TPM of the checked EK: `TPM2_ActivateCredential` (TPM
+//! 2.0 Library Part 3, "TPM2_ActivateCredential"; Part 1, "Credential Protection") returns the
+//! secret only when the EK's private part decrypts the seed **and** an object with the name the
+//! credential was made for is loaded in that same TPM; the name covers the AK's attributes, which
+//! [`begin`] requires to be fixed to the TPM. The node keeps the AK to quote its boot later
+//! ([`boot`]).
 
 #![forbid(unsafe_code)]
 
+pub mod boot;
 pub mod credential;
+#[cfg(any(test, feature = "test-util"))]
+pub mod testing;
 pub mod wire;
 
 use rsa::PublicKey;
@@ -181,6 +193,18 @@ pub fn begin(
 }
 
 impl Pending {
+    /// The attestation key the challenge is for: proven to live in the node's TPM once
+    /// [`Pending::finish`] passed.
+    pub fn ak(&self) -> &EccPublic {
+        &self.ak
+    }
+
+    /// The nonce sent with the challenge: qualifying data of the certification and of the boot
+    /// quote alike (each a `TPMS_ATTEST` of its own type, so one cannot stand for the other).
+    pub fn nonce(&self) -> &[u8; 32] {
+        &self.nonce
+    }
+
     /// Checks the node's answer: the activated secret, and the AK's certification of the node key
     /// (marshalled `TPMS_ATTEST` and `TPMT_SIGNATURE`).
     pub fn finish(
@@ -212,8 +236,8 @@ impl Pending {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
-    use super::wire::tests::{certify_attest, ecc_public, ecdsa_signature};
     use super::*;
+    use crate::testing::{certify_attest, ecc_public, ecdsa_signature};
     use aes::cipher::KeyIvInit;
     use hmac::{KeyInit, Mac};
     use p256::ecdsa::SigningKey;

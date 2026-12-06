@@ -98,6 +98,12 @@ pub struct NodeIdentity {
     /// most one certificate; gone with the identity when the node is removed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub renewal_token: Option<RenewalTokenRecord>,
+    /// For TPM keys joined with boot proof: SHA-256 (hex) of the marshalled `TPMT_PUBLIC` of the
+    /// attestation key the join proved to live in the node's TPM (the digest of its TPM name),
+    /// which the node keeps to quote its boot. Absent for nodes joined before boot proof and for
+    /// file keys, so that such an identity is stored byte for byte as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ak_sha256: Option<String>,
 }
 
 /// How long the certificate a node holds may stay behind the newest one issued to it, past its
@@ -159,6 +165,112 @@ impl Default for TpmPolicy {
     /// Secure by default: a cluster without a recorded policy requires TPMs.
     fn default() -> Self {
         Self { required: true }
+    }
+}
+
+/// Store location of the cluster [`BootPolicy`]: keyspace and path segments.
+pub const BOOT_POLICY_KEY: (&str, [&str; 2]) = ("platform", ["settings", "boot"]);
+/// The one version of [`BootPolicy`] this release writes and reads.
+pub const BOOT_POLICY_VERSION: u32 = 1;
+
+/// Cluster policy on what nodes booted (`platform/settings/boot`). Server-written only. Each list
+/// holds the SHA-256 (lowercase hex) of the DER encoding of the Secure Boot certificates accepted
+/// there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BootPolicy {
+    /// [`BOOT_POLICY_VERSION`]; a record of another version is refused, never guessed at.
+    pub version: u32,
+    /// A node must prove its boot at join.
+    pub required: bool,
+    /// Accepted in the firmware's PK, KEK and db: every certificate there must be in its list.
+    pub pk: std::collections::BTreeSet<String>,
+    pub kek: std::collections::BTreeSet<String>,
+    pub db: std::collections::BTreeSet<String>,
+    /// Accepted to verify boot components (the db entries the firmware measures as authorities).
+    pub boot: std::collections::BTreeSet<String>,
+}
+
+impl BootPolicy {
+    /// The policy of a cluster without a record: required when TPMs are (`tpm`), and no
+    /// certificate accepted, so that no node proves its boot until an administrator names them.
+    pub fn missing(tpm: &TpmPolicy) -> Self {
+        Self {
+            version: BOOT_POLICY_VERSION,
+            required: tpm.required,
+            pk: Default::default(),
+            kek: Default::default(),
+            db: Default::default(),
+            boot: Default::default(),
+        }
+    }
+
+    /// Reads a stored record: only [`BOOT_POLICY_VERSION`].
+    pub fn decode(b: &[u8]) -> Result<Self, String> {
+        let p: Self = serde_json::from_slice(b).map_err(|e| e.to_string())?;
+        if p.version != BOOT_POLICY_VERSION {
+            return Err(format!("boot policy version {} is not known", p.version));
+        }
+        Ok(p)
+    }
+}
+
+/// Store location of a node's last [`BootRecord`]: `platform/bootchecks/<node>`.
+pub fn boot_record_path(node: &torngat_api::Name) -> (&'static str, [&str; 2]) {
+    ("platform", ["bootchecks", node.as_str()])
+}
+/// The one version of [`BootRecord`] this release writes and reads.
+pub const BOOT_RECORD_VERSION: u32 = 1;
+
+/// The last check of a node's boot, as the controller keeps it (`status.boot` shows it).
+/// Server-written only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BootRecord {
+    /// [`BOOT_RECORD_VERSION`].
+    pub version: u32,
+    #[serde(with = "time::serde::rfc3339")]
+    pub time: OffsetDateTime,
+    pub result: torngat_api::node::BootResult,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<torngat_api::node::BootReason>,
+    /// PCR 7 and PCR 11 (lowercase hex), only when the quote vouches for them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pcr7: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pcr11: Option<String>,
+}
+
+impl BootRecord {
+    pub fn new(check: &torngat_api::node::BootCheck) -> Self {
+        Self {
+            version: BOOT_RECORD_VERSION,
+            time: check.time,
+            result: check.result,
+            reason: check.reason,
+            pcr7: check.pcr7.clone(),
+            pcr11: check.pcr11.clone(),
+        }
+    }
+
+    /// Reads a stored record: only [`BOOT_RECORD_VERSION`].
+    pub fn decode(b: &[u8]) -> Result<Self, String> {
+        let r: Self = serde_json::from_slice(b).map_err(|e| e.to_string())?;
+        if r.version != BOOT_RECORD_VERSION {
+            return Err(format!("boot record version {} is not known", r.version));
+        }
+        Ok(r)
+    }
+
+    /// As node status shows it.
+    pub fn check(&self) -> torngat_api::node::BootCheck {
+        torngat_api::node::BootCheck {
+            time: self.time,
+            result: self.result,
+            reason: self.reason,
+            pcr7: self.pcr7.clone(),
+            pcr11: self.pcr11.clone(),
+        }
     }
 }
 
@@ -281,6 +393,7 @@ mod tests {
             not_after: at(0) + ca::LEAF_LIFETIME,
             ek_sha256: None,
             renewal_token: None,
+            ak_sha256: None,
         };
         let warn_from = ident.not_after - ca::LEAF_LIFETIME / 6;
         let s = ident.certificate_status(warn_from - time::Duration::seconds(1), None);
@@ -315,6 +428,7 @@ mod tests {
             not_after: Validity::starting(renewed_at, ca::LEAF_LIFETIME).not_after,
             ek_sha256: None,
             renewal_token: None,
+            ak_sha256: None,
         };
         let held = Some(old.not_after);
         // Within the grace: the node reports what it holds about every half hour.
@@ -343,6 +457,74 @@ mod tests {
             ..ident.clone()
         };
         assert!(fresh.certificate_status(late, held_late).warning);
+    }
+
+    /// Known-answer vector (only ever added to): an identity with the attestation key of a join
+    /// with boot proof. Without the key it is stored as before
+    /// (`an_identity_without_a_renewal_token_is_stored_as_before`).
+    #[test]
+    fn an_identity_with_an_attestation_key_known_answer() {
+        let v1 = r#"{"spki_sha256":"00","key_storage":"tpm","issue_time":"2026-01-01T00:00:00Z","not_after":"2027-01-01T00:00:00Z","ek_sha256":"11","ak_sha256":"2222222222222222222222222222222222222222222222222222222222222222"}"#;
+        let ident: NodeIdentity = serde_json::from_str(v1).unwrap();
+        assert_eq!(ident.ak_sha256.as_deref(), Some(&*"2".repeat(64)));
+        assert_eq!(ident.key_storage, KeyStorage::Tpm);
+        assert_eq!(serde_json::to_string(&ident).unwrap(), v1);
+        let without = NodeIdentity {
+            ak_sha256: None,
+            ..ident
+        };
+        assert!(
+            !serde_json::to_string(&without)
+                .unwrap()
+                .contains("ak_sha256")
+        );
+    }
+
+    /// Known-answer vectors of the boot policy (version 1; only ever added to): read and written
+    /// byte for byte; another version is refused.
+    #[test]
+    fn the_boot_policy_known_answer() {
+        let v1 =
+            r#"{"version":1,"required":true,"pk":["aa"],"kek":["bb","cc"],"db":[],"boot":["dd"]}"#;
+        let p = BootPolicy::decode(v1.as_bytes()).unwrap();
+        assert!(p.required);
+        assert_eq!(p.kek.iter().collect::<Vec<_>>(), ["bb", "cc"]);
+        assert!(p.db.is_empty());
+        assert_eq!(serde_json::to_string(&p).unwrap(), v1);
+        let v2 = v1.replace(r#""version":1"#, r#""version":2"#);
+        assert!(BootPolicy::decode(v2.as_bytes()).is_err());
+        let extra = v1.replace(r#""boot":["dd"]"#, r#""boot":["dd"],"x":1"#);
+        assert!(BootPolicy::decode(extra.as_bytes()).is_err());
+        // No record: as required as TPMs are, and nothing accepted.
+        for required in [true, false] {
+            let m = BootPolicy::missing(&TpmPolicy { required });
+            assert_eq!(m.required, required);
+            assert!(m.pk.is_empty() && m.kek.is_empty() && m.db.is_empty() && m.boot.is_empty());
+        }
+    }
+
+    /// Known-answer vectors of a node's boot record (version 1; only ever added to).
+    #[test]
+    fn the_boot_record_known_answer() {
+        use torngat_api::node::{BootReason, BootResult};
+        let passed = r#"{"version":1,"time":"2026-12-01T10:00:00Z","result":"passed","pcr7":"77","pcr11":"bb"}"#;
+        let r = BootRecord::decode(passed.as_bytes()).unwrap();
+        assert_eq!((r.result, r.reason), (BootResult::Passed, None));
+        assert_eq!(serde_json::to_string(&r).unwrap(), passed);
+        assert_eq!(BootRecord::new(&r.check()), r);
+        let failed = r#"{"version":1,"time":"2026-12-01T10:00:00Z","result":"failed","reason":"foreign_signer","pcr7":"77","pcr11":"bb"}"#;
+        let r = BootRecord::decode(failed.as_bytes()).unwrap();
+        assert_eq!(
+            (r.result, r.reason),
+            (BootResult::Failed, Some(BootReason::ForeignSigner))
+        );
+        assert_eq!(serde_json::to_string(&r).unwrap(), failed);
+        let cannot = r#"{"version":1,"time":"2026-12-01T10:00:00Z","result":"cannot_prove","reason":"no_attestation_key"}"#;
+        let r = BootRecord::decode(cannot.as_bytes()).unwrap();
+        assert_eq!(r.pcr7, None);
+        assert_eq!(serde_json::to_string(&r).unwrap(), cannot);
+        let v2 = cannot.replace(r#""version":1"#, r#""version":2"#);
+        assert!(BootRecord::decode(v2.as_bytes()).is_err());
     }
 
     #[test]
@@ -375,6 +557,7 @@ mod tests {
             not_after: at(5_000),
             ek_sha256: None,
             renewal_token: Some(rec.clone()),
+            ak_sha256: None,
         };
         assert!(!ident.drop_expired_renewal_token(at(1_099)));
         assert_eq!(ident.renewal_token, Some(rec));

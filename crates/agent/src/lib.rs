@@ -92,6 +92,8 @@ fn multi_thread() -> bool {
 
 /// Default TPM: the kernel's resource manager.
 pub const DEFAULT_TPM_TCTI: &str = "device:/dev/tpmrm0";
+/// Where the kernel exposes the firmware's TCG2 boot event log.
+pub const BOOT_EVENT_LOG: &str = "/sys/kernel/security/tpm0/binary_bios_measurements";
 
 /// The node's private key.
 #[derive(Clone)]
@@ -179,6 +181,38 @@ impl NodeKey {
             )))),
             #[cfg(feature = "tpm")]
             NodeKey::TpmHelper(k) => Ok(std::sync::Arc::new(tpm::TlsKey(k.clone()))),
+        }
+    }
+
+    /// This node's proof of its boot over `nonce`: its attestation key's quote of PCR 7 and PCR
+    /// 11, and its boot event log. Only a TPM key with the attestation key of its join has one.
+    /// Slow (the TPM): call off the async runtime.
+    pub fn prove_boot(&self, nonce: &[u8]) -> Result<BootQuote, String> {
+        #[cfg(feature = "tpm")]
+        let proof = |q: tpm::BootQuote, log: &std::path::Path| BootQuote {
+            quote: q.quote,
+            signature: q.signature,
+            pcr7: q.pcr7.to_vec(),
+            pcr11: q.pcr11.to_vec(),
+            event_log: tpm::read_event_log(log),
+            ak_public: q.ak_public,
+        };
+        match self {
+            NodeKey::File(_) => {
+                let _ = nonce;
+                Err("the node key is in a file: there is no TPM to vouch for the boot".into())
+            }
+            #[cfg(feature = "tpm")]
+            NodeKey::Tpm(k) => Ok(proof(
+                k.quote(nonce).map_err(|e| e.to_string())?,
+                k.event_log(),
+            )),
+            #[cfg(feature = "tpm")]
+            // Read by this process, not the helper.
+            NodeKey::TpmHelper(k) => Ok(proof(
+                k.quote(nonce).map_err(|e| e.to_string())?,
+                std::path::Path::new(BOOT_EVENT_LOG),
+            )),
         }
     }
 }
@@ -1299,7 +1333,7 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
         };
         tokio::select! {
             r = result => r,
-            r = answer_requests(runtime, &client_for_requests, requests.as_mut(), &answers) => r,
+            r = answer_requests(runtime, &cfg.key, &client_for_requests, requests.as_mut(), &answers) => r,
         }
     }
     .await;
@@ -1314,6 +1348,7 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
 /// session, as the sync stream does); never ends without a stream.
 async fn answer_requests<R: Runtime>(
     runtime: &R,
+    key: &NodeKey,
     client: &ControlClient<Channel>,
     requests: Option<&mut tonic::Streaming<NodeRequest>>,
     answers: &tokio::sync::mpsc::Sender<NodeAnswer>,
@@ -1341,9 +1376,10 @@ async fn answer_requests<R: Runtime>(
                         ));
                         continue;
                     }
-                    Err(a) => a,
+                    Err(a) => *a,
                 }
             }
+            Some(node_request::Request::ProveBoot(p)) => prove_boot(key, p.nonce).await,
             // From a newer controller.
             None => node_answer::Answer::Failed(Failed {}),
         };
@@ -1362,11 +1398,11 @@ async fn open_console<R: Runtime>(
     runtime: &R,
     hubs: &hub::Hubs,
     c: &OpenConsoleRequest,
-) -> Result<hub::Attached, node_answer::Answer> {
+) -> Result<hub::Attached, Box<node_answer::Answer>> {
     use console_refused::Reason;
     use hub::AttachError;
     let Ok(uid) = Uuid::parse_str(&c.uid) else {
-        return Err(node_answer::Answer::Failed(Failed {}));
+        return Err(Box::new(node_answer::Answer::Failed(Failed {})));
     };
     let connect = || async {
         tokio::time::timeout(Duration::from_secs(5), runtime.console(uid))
@@ -1375,9 +1411,8 @@ async fn open_console<R: Runtime>(
     };
     let refused =
         |r: Reason| node_answer::Answer::ConsoleRefused(ConsoleRefused { reason: r.into() });
-    hubs.attach(uid, c.write, connect)
-        .await
-        .map_err(|e| match e {
+    hubs.attach(uid, c.write, connect).await.map_err(|e| {
+        Box::new(match e {
             AttachError::Taken => refused(Reason::Taken),
             AttachError::Full => refused(Reason::Full),
             AttachError::NoConsole => refused(Reason::NoConsole),
@@ -1386,6 +1421,7 @@ async fn open_console<R: Runtime>(
                 node_answer::Answer::Failed(Failed {})
             }
         })
+    })
 }
 
 /// How long typed input may wait for the guest to take it before the session ends.
@@ -1452,6 +1488,32 @@ async fn console_session(
     tokio::select! {
         () = output => {}
         () = typed => {}
+    }
+}
+
+/// Nonces taken for a boot proof: the controller sends 32 bytes; a TPM takes at most 64 as
+/// qualifying data.
+const BOOT_NONCE: std::ops::RangeInclusive<usize> = 16..=64;
+
+/// The node's proof of its boot over `nonce` ([`NodeKey::prove_boot`]), or `Failed` when it has
+/// none (a file key, no attestation key, a TPM error: said in this node's log only).
+async fn prove_boot(key: &NodeKey, nonce: Vec<u8>) -> node_answer::Answer {
+    if !BOOT_NONCE.contains(&nonce.len()) {
+        return node_answer::Answer::Failed(Failed {});
+    }
+    let key = key.clone();
+    let quote = tokio::task::spawn_blocking(move || key.prove_boot(&nonce));
+    // Shorter than the controller waits.
+    match tokio::time::timeout(Duration::from_secs(8), quote).await {
+        Ok(Ok(Ok(q))) => node_answer::Answer::BootQuote(q),
+        Ok(Ok(Err(e))) => {
+            tracing::warn!(error = %e, "cannot prove the boot");
+            node_answer::Answer::Failed(Failed {})
+        }
+        _ => {
+            tracing::warn!("cannot prove the boot: the TPM did not answer in time");
+            node_answer::Answer::Failed(Failed {})
+        }
     }
 }
 

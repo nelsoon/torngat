@@ -88,7 +88,22 @@ pub mod v1 {
             f.debug_struct("TpmJoinAnswer")
                 .field("challenge_id", &self.challenge_id)
                 .field("activated_secret", &"<redacted>")
+                .field("boot", &self.boot)
                 .finish_non_exhaustive()
+        }
+    }
+
+    // A boot log is up to a megabyte: its length only.
+    impl std::fmt::Debug for BootQuote {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("BootQuote")
+                .field("quote", &self.quote.len())
+                .field("signature", &self.signature.len())
+                .field("pcr7", &self.pcr7.len())
+                .field("pcr11", &self.pcr11.len())
+                .field("event_log", &self.event_log.len())
+                .field("ak_public", &self.ak_public.len())
+                .finish()
         }
     }
 }
@@ -306,6 +321,84 @@ mod tests {
         }
     }
 
+    /// `TpmJoinAnswer` as the release before boot proof defined it.
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct PreviousTpmJoinAnswer {
+        #[prost(string, tag = "1")]
+        challenge_id: String,
+        #[prost(bytes = "vec", tag = "2")]
+        activated_secret: Vec<u8>,
+        #[prost(bytes = "vec", tag = "3")]
+        certify_attest: Vec<u8>,
+        #[prost(bytes = "vec", tag = "4")]
+        certify_signature: Vec<u8>,
+    }
+
+    /// A node of the previous release sends no boot proof (read as absent); a controller of that
+    /// release reads this release's answer as before. A request of a kind it does not know reaches
+    /// a node of that release as no request, which it answers `Failed`.
+    #[test]
+    fn boot_proof_is_read_by_the_previous_release_and_from_it() {
+        use super::v1::{BootQuote, NodeRequest, ProveBootRequest, node_request};
+        use prost::Message;
+        let previous = PreviousTpmJoinAnswer {
+            challenge_id: "c1".into(),
+            activated_secret: vec![1; 32],
+            certify_attest: vec![2],
+            certify_signature: vec![3],
+        };
+        let read = TpmJoinAnswer::decode(previous.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(read.boot, None);
+        assert_eq!(read.challenge_id, "c1");
+        let current = TpmJoinAnswer {
+            challenge_id: "c1".into(),
+            activated_secret: vec![1; 32],
+            certify_attest: vec![2],
+            certify_signature: vec![3],
+            boot: Some(BootQuote {
+                quote: vec![4],
+                event_log: vec![5; 10],
+                ..Default::default()
+            }),
+        };
+        let read = PreviousTpmJoinAnswer::decode(current.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(read, previous);
+
+        /// `NodeRequest` as the release before boot proof defined it (its other kinds left out).
+        #[derive(Clone, PartialEq, prost::Message)]
+        struct PreviousNodeRequest {
+            #[prost(uint64, tag = "1")]
+            id: u64,
+        }
+        let asked = NodeRequest {
+            id: 9,
+            request: Some(node_request::Request::ProveBoot(ProveBootRequest {
+                nonce: vec![7; 32],
+            })),
+        };
+        let read = PreviousNodeRequest::decode(asked.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(read.id, 9);
+        let back =
+            NodeRequest::decode(PreviousNodeRequest { id: 9 }.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(back.request, None);
+    }
+
+    #[test]
+    fn a_boot_quote_shows_lengths_only() {
+        use super::v1::BootQuote;
+        let q = BootQuote {
+            quote: SECRET.to_vec(),
+            signature: SECRET.to_vec(),
+            pcr7: SECRET.to_vec(),
+            pcr11: SECRET.to_vec(),
+            event_log: vec![0xa5; 4096],
+            ak_public: SECRET.to_vec(),
+        };
+        let d = format!("{q:?}");
+        assert!(!d.contains("165"), "{d}");
+        assert!(d.contains("event_log: 4096"), "{d}");
+    }
+
     #[test]
     fn tpm_challenges_and_answers_never_show_their_secrets() {
         let challenge = TpmChallenge {
@@ -319,6 +412,7 @@ mod tests {
             activated_secret: SECRET.to_vec(),
             certify_attest: vec![],
             certify_signature: vec![],
+            boot: None,
         };
         for d in [format!("{challenge:?}"), format!("{answer:?}")] {
             assert!(!d.contains(&shown(&SECRET)), "{d}");

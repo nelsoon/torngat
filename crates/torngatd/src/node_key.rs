@@ -10,6 +10,10 @@ use crate::{Res, replace_private};
 
 pub use torngat_agent::DEFAULT_TPM_TCTI as DEFAULT_TCTI;
 
+/// The attestation key's blob, in `identity/`.
+#[cfg(feature = "tpm")]
+pub const AK_FILE: &str = "ak.tpmkey";
+
 /// Recorded in `node.json`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -17,7 +21,8 @@ pub enum KeyConfig {
     /// `identity/node.key`, PKCS#8 PEM (lower assurance).
     #[default]
     File,
-    /// `identity/node.tpmkey`: a blob only this TPM can load.
+    /// `identity/node.tpmkey`: a blob only this TPM can load; beside it, once joined with boot
+    /// proof, `identity/ak.tpmkey`, the attestation key's (the same protections).
     Tpm { tcti: String },
 }
 
@@ -102,11 +107,13 @@ pub fn create_or_resume(ident: &Path, cfg: &KeyConfig) -> Res<(NodeKey, bool)> {
         KeyConfig::Tpm { tcti } => {
             use torngat_agent::tpm::TpmKey;
             let path = ident.join("node.tpmkey");
+            // The attestation key a join makes is kept beside the node key.
+            let ak = ident.join(AK_FILE);
             // Only a missing or damaged blob means "no key yet"; a TPM error is reported, so a
             // transient failure never replaces a key that may already be enrolled.
             match std::fs::read(&path) {
                 Ok(b) => match TpmKey::load(tcti, &b) {
-                    Ok(k) => return Ok((NodeKey::Tpm(k), true)),
+                    Ok(k) => return Ok((NodeKey::Tpm(k.with_ak_file(ak)), true)),
                     Err(torngat_agent::tpm::TpmError::BadBlob) => {}
                     Err(e) => {
                         return Err(format!(
@@ -121,7 +128,7 @@ pub fn create_or_resume(ident: &Path, cfg: &KeyConfig) -> Res<(NodeKey, bool)> {
             }
             let (k, blob) = TpmKey::create(tcti)?;
             replace_private(&path, &blob)?;
-            Ok((NodeKey::Tpm(k), false))
+            Ok((NodeKey::Tpm(k.with_ak_file(ak)), false))
         }
         #[cfg(not(feature = "tpm"))]
         KeyConfig::Tpm { .. } => Err("this torngatd was built without TPM support".into()),
@@ -155,6 +162,20 @@ pub fn load(ident: &Path, cfg: &KeyConfig) -> Res<NodeKey> {
                         path.display()
                     )
                 })?;
+            // The attestation key of the join, for boot proof: a node joined before it has none,
+            // and one that is refused still runs (it cannot prove its boot, and says so).
+            match std::fs::read(ident.join(AK_FILE)) {
+                Ok(ak) => {
+                    if let Err(e) = key.load_ak(&ak) {
+                        tracing::warn!(file = %ident.join(AK_FILE).display(), error = %e,
+                            "the TPM refused the attestation key: this node cannot prove its \
+                             boot until it joins again");
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => tracing::warn!(file = %ident.join(AK_FILE).display(), error = %e,
+                    "cannot read the attestation key"),
+            }
             Ok(NodeKey::TpmHelper(std::sync::Arc::new(key)))
         }
         #[cfg(not(feature = "tpm"))]

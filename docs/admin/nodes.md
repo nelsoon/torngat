@@ -70,6 +70,59 @@ The answer's `token` is what the node needs: write it to a file only root can re
 | List, revoke tokens | `GET /v1/platform/joinTokens`, `DELETE /v1/platform/joinTokens/{id}` |
 | Renewal token for a node whose certificate expired | `POST /v1/platform/nodes/{node}:renewalToken` ([below](#a-node-whose-certificate-has-expired)) |
 | Allow nodes without a TPM | `PUT /v1/platform/settings/tpm` with `{"required": false}` (weaker) |
+| Boot proof setting | `GET`, `PUT /v1/platform/settings/boot` ([Boot proof](#boot-proof)) |
+
+## Boot proof
+
+With its TPM as witness, a node proves to the controller what it booted: Secure Boot was on, the firmware's Secure
+Boot lists (PK, KEK, db) held only certificates you accept, and every boot component (boot loader, kernel image, option
+ROMs) was verified by a certificate you accept for booting, and by nothing else. The node's TPM signs the values of
+PCR 7 and PCR 11 over a fresh number the controller chose, with a key the join proved to be in that TPM, and the node
+sends its boot event log; the controller checks that the log gives the PCR 7 the TPM signed, then reads the Secure
+Boot state from it.
+
+It is checked when a node joins. While boot proof is **required**, a node that cannot prove its boot, or whose boot is
+not accepted, is refused and its token kept. While it is not required, the node joins anyway and the result is shown.
+
+The setting is at `/v1/platform/settings/boot`:
+
+```json
+{"required": true, "pk": ["<sha256>"], "kek": ["<sha256>", "..."], "db": ["..."], "boot": ["..."]}
+```
+
+Each list holds the SHA-256 of a certificate's DER encoding (64 lowercase hex digits), at most 64 per list: `pk`, `kek`
+and `db` are the certificates accepted in the firmware's list of that name (every certificate there must be in its list;
+an entry that is not a certificate, such as an image hash in db, is not accepted); `boot` are the certificates accepted
+to verify boot components (each must also be in db). `torngatd init` records those of its own machine's boot and makes
+boot proof required when TPMs are; on a machine without Secure Boot or without a boot event log it makes it optional and
+says so (`--boot-proof required` refuses instead, `--boot-proof optional` never requires it). A cluster made before
+boot proof has no setting: it then counts as required when TPMs are, with nothing accepted, so no node can join until
+you set it (see [Updates and changes](changes.md#boot-proof-at-join)).
+
+Change it with the CLI ([cli](cli.md#boot-proof)), for instance when you rotate a Secure Boot key: accept the new
+certificate before any node boots with it, and stop accepting the old one once none does.
+
+```sh
+torngat boot show
+torngat boot add-signer db --cert new-db.pem       # or --sha256 <hex>; lists: pk, kek, db, boot
+torngat boot add-signer boot --cert new-db.pem
+torngat boot remove-signer boot --cert old-db.pem
+```
+
+To require it, or not: `torngat boot show > boot.json`, change `required` in the file, and put the whole setting
+back with `torngat api PUT /v1/platform/settings/boot --data boot.json`. A node whose key is in a file cannot prove its boot: while
+boot proof is required, such a node cannot join.
+
+`torngat node get <node>` shows the last check in `status.boot`: `time`, `result` (`passed`, `failed`, `cannot_prove`
+or `no_answer`), `reason` when it did not pass, and `pcr7`, `pcr11` (hex) when the TPM vouched for them. Only
+administrators can read it. `cannot_prove` means the node has no TPM key, joined before boot proof (join it again to
+give it one), or runs a release that cannot answer. The reasons are listed in
+[troubleshooting](troubleshooting.md#boot-proof).
+
+What a check proves is the boot as it was when the TPM signed: not what was done on the node since (root on the node
+can still change it while it runs), not which signed version of the operating system booted, and nothing about the
+revocation list (`dbx`). Nodes are not checked again by themselves yet, and a failed check does nothing more than show
+it. The controller's own machine is not checked: you set it up yourself.
 
 ## Roles
 

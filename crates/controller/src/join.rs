@@ -7,7 +7,9 @@
 //!   (`torngat-attest`): the TPM's endorsement key is trusted (vendor anchor, or a pin on the
 //!   token), an attestation key in that TPM answers a credential challenge, and certifies the node
 //!   key as non-exportable. While the cluster requires TPMs, a node that says its root file
-//!   system is not sealed to its TPM is refused first ([`check_root_disk`]).
+//!   system is not sealed to its TPM is refused first ([`check_root_disk`]). The same attestation
+//!   key quotes the node's boot ([`crate::boot::at_join`]): while the cluster requires boot proof,
+//!   a join without one, or whose proof fails, is refused; the key is recorded in the identity.
 //!
 //! Order matters. Everything that can be checked without side effects is checked before the token
 //! is consumed: a malformed or unproven request never burns a token. Then:
@@ -49,8 +51,10 @@ use crate::identity::{self, EnrollError, ResignError};
 use crate::keys;
 use crate::service::{RENEWAL_INTERVAL, internal, store_err};
 
-/// Largest join request accepted (a CSR is well under 1 KiB, an EK certificate a few KiB).
-pub const MAX_JOIN_REQUEST: usize = 16 * 1024;
+/// Largest join request accepted: a CSR is well under 1 KiB, an EK certificate a few KiB, and the
+/// boot proof of `FinishTpmJoin` carries the node's boot event log, up to
+/// [`torngat_attest::boot::MAX_LOG_BYTES`] (1 MiB), with room for the rest.
+pub const MAX_JOIN_REQUEST: usize = torngat_attest::boot::MAX_LOG_BYTES + 64 * 1024;
 /// How long after enrolling a node may fetch its certificate again without a token (lost answer).
 pub const RETRY_WINDOW: time::Duration = time::Duration::hours(1);
 /// Join requests handled at once across all callers; more are shed.
@@ -427,6 +431,11 @@ impl Join for JoinService {
                 "this cluster requires TPM-held node keys",
             ));
         }
+        if crate::boot::policy(&self.store).await?.required {
+            return Err(Status::failed_precondition(
+                "this cluster requires boot proof, which needs a TPM-held node key",
+            ));
+        }
         let (tkey, tv, rec) = self
             .check_token(&r.token_id, &r.token_secret, &node)
             .await?;
@@ -585,6 +594,8 @@ impl Join for JoinService {
             .attest
             .finish(&r.activated_secret, &r.certify_attest, &r.certify_signature)
             .map_err(|e| Status::permission_denied(format!("TPM attestation refused: {e}")))?;
+        let boot_policy = crate::boot::policy(&self.store).await?;
+        let boot = crate::boot::at_join(&boot_policy, &pending.attest, r.boot.as_ref())?;
         // The token must still be valid now, not only when the challenge began.
         if pending.token_rec.expired(OffsetDateTime::now_utc()) {
             return Err(denied());
@@ -592,6 +603,7 @@ impl Join for JoinService {
         let issued = self.issue(&pending.csr_der, &pending.node)?;
         let mut ident = issued.identity(KeyStorage::Tpm).map_err(internal)?;
         ident.ek_sha256 = Some(pending.ek_sha256.clone());
+        ident.ak_sha256 = boot.as_ref().map(|(ak, _)| ak.clone());
         self.consume_and_enroll(
             pending.token_key,
             pending.token,
@@ -600,8 +612,10 @@ impl Join for JoinService {
             &ident,
         )
         .await?;
+        let check = boot.map(|(_, c)| c);
+        crate::boot::record(&self.store, &pending.node, check.as_ref()).await;
         tracing::info!(node = %pending.node, token = %pending.token_rec.id, ?peer, key = "tpm",
-            ek = %pending.ek_sha256, "node enrolled");
+            ek = %pending.ek_sha256, boot = ?check.map(|c| (c.result, c.reason)), "node enrolled");
         Ok(response(issued))
     }
 }

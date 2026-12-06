@@ -1,6 +1,7 @@
 //! TPM enrollment end to end, against a real (software) TPM: attested join, then mTLS with the
-//! TPM-held key. Needs `--features tpm-tests` and `TORNGAT_TEST_TCTI` / `TORNGAT_TEST_EK_CA`
-//! (`eval "$(scripts/swtpm.sh start)"`); skipped without them.
+//! TPM-held key; and boot proof, at join and on request. Needs `--features tpm-tests` and
+//! `TORNGAT_TEST_TCTI` / `TORNGAT_TEST_EK_CA` (`eval "$(scripts/swtpm.sh start)"`); skipped
+//! without them.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -11,6 +12,7 @@ use torngat_agent::inventory::DiskProtection;
 use torngat_agent::join::{JoinError, join as join_as};
 use torngat_agent::tpm::TpmKey;
 use torngat_agent::{AgentConfig, FakeRuntime, NodeKey};
+use torngat_api::node::{BootReason, BootResult};
 use torngat_pki::KeyStorage;
 
 fn anchors() -> Vec<Vec<u8>> {
@@ -19,6 +21,27 @@ fn anchors() -> Vec<Vec<u8>> {
 }
 
 const HOUR: time::Duration = time::Duration::hours(1);
+
+/// A TPM without a resource manager serves one connection with few object slots: one test at a
+/// time in this program (nextest runs the TPM tests one at a time, `.config/nextest.toml`).
+static TPM: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Sets the cluster's boot policy.
+async fn set_boot_policy(store: &torngat_store::Store, policy: &torngat_pki::BootPolicy) {
+    store
+        .put(
+            torngat_controller::keys::boot_policy().unwrap(),
+            serde_json::to_vec(policy).unwrap(),
+            torngat_store::Precondition::None,
+        )
+        .await
+        .unwrap();
+}
+
+/// Boot proof not required (and nothing accepted).
+fn not_required() -> torngat_pki::BootPolicy {
+    torngat_pki::BootPolicy::missing(&torngat_pki::TpmPolicy { required: false })
+}
 
 /// Joins from a host whose root file system is sealed (or that is not the platform image).
 async fn join(
@@ -31,9 +54,9 @@ async fn join(
     join_as(addr, token, node, key, resume, DiskProtection::NoMarker).await
 }
 
-// One test: a TPM without a resource manager serves one connection with few object slots.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn tpm_join_and_mtls_with_the_tpm_key() {
+    let _one = TPM.lock().await;
     let Ok(tcti) = std::env::var("TORNGAT_TEST_TCTI") else {
         eprintln!("TORNGAT_TEST_TCTI not set: skipping TPM test");
         return;
@@ -41,8 +64,10 @@ async fn tpm_join_and_mtls_with_the_tpm_key() {
     let (key, _blob) = TpmKey::create(&tcti).unwrap();
     let key = NodeKey::Tpm(key);
 
-    // Vendor anchors configured.
+    // Vendor anchors configured. This software TPM's boot is not what is tested here (see
+    // `boot_proof_at_join_and_on_request`): boot proof is not required.
     let e = env(anchors(), true).await;
+    set_boot_policy(&e.store, &not_required()).await;
     // TPMs are required: a node that says its root file system is not sealed is refused before
     // the challenge, and the token survives.
     let text = e.token(None, HOUR, None).await;
@@ -96,6 +121,7 @@ async fn tpm_join_and_mtls_with_the_tpm_key() {
 
     // Pre-registered hardware: no vendor anchors, but the token pins this TPM's EK.
     let e2 = env(Vec::new(), true).await;
+    set_boot_policy(&e2.store, &not_required()).await;
     let unpinned = e2.token(None, HOUR, None).await;
     let err = join(&e2.join, &unpinned, &n("n3"), &key, false)
         .await
@@ -110,5 +136,181 @@ async fn tpm_join_and_mtls_with_the_tpm_key() {
         .unwrap();
     assert_eq!(e2.identity("n3").await.ek_sha256, Some(ek));
     e2.store.shutdown().await.unwrap();
+    e.store.shutdown().await.unwrap();
+}
+
+/// Boot proof with a real (software) TPM whose PCR 7 holds a real boot (`test_boot_log`): while
+/// required, a join without a proof is refused, and one whose boot is not accepted; one whose boot
+/// is accepted joins, with its attestation key recorded and the check shown. Not required, a join
+/// whose boot is not accepted goes through, its check recorded as failed. Then the controller asks
+/// the running node to prove its boot again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn boot_proof_at_join_and_on_request() {
+    use torngat_proto::v1::join_client::JoinClient;
+    use torngat_proto::v1::{RootDisk, TpmJoinAnswer, TpmJoinRequest};
+    let _one = TPM.lock().await;
+    let Ok(tcti) = std::env::var("TORNGAT_TEST_TCTI") else {
+        eprintln!("TORNGAT_TEST_TCTI not set: skipping TPM test");
+        return;
+    };
+    let (tpm_key, _blob) = TpmKey::create(&tcti).unwrap();
+    let log = tpm_key.test_boot_log().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("log"), &log).unwrap();
+    let tpm_key = tpm_key.with_event_log(dir.path().join("log"));
+    let key = NodeKey::Tpm(tpm_key.clone());
+    let e = env(anchors(), true).await;
+    let accepted = torngat_attest::testing::policy_of(&log);
+    set_boot_policy(&e.store, &accepted).await;
+    let recorded = |node: &'static str| {
+        let store = e.store.clone();
+        async move {
+            let k = torngat_controller::keys::boot_record(&n(node)).unwrap();
+            let v = store.get(&k).await.unwrap()?;
+            Some(torngat_pki::BootRecord::decode(&v.value).unwrap())
+        }
+    };
+
+    // A node that sends no proof (as one of an earlier release): refused, its token kept.
+    let text = e.token(None, HOUR, None).await;
+    let (token, _) = torngat_pki::JoinToken::parse(&text).unwrap();
+    let mut client: JoinClient<_> = common::join_client(
+        &e.join,
+        e.ca.cert_pem().as_bytes(),
+        std::net::Ipv4Addr::LOCALHOST,
+    )
+    .await;
+    let att = tpm_key.attest().unwrap();
+    let challenge = client
+        .begin_tpm_join(TpmJoinRequest {
+            api_version: torngat_proto::API_VERSION.into(),
+            token_id: token.id().into(),
+            token_secret: token.secret().to_vec(),
+            node_name: "old".into(),
+            csr_der: tpm_key.csr().unwrap(),
+            ek_cert_der: att.ek_cert.clone(),
+            ak_public: att.ak_public.clone(),
+            node_key_public: tpm_key.public_marshalled().unwrap(),
+            root_disk: RootDisk::NoMarker as i32,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let ans = att
+        .answer(
+            &challenge.id_object,
+            &challenge.encrypted_secret,
+            &challenge.nonce,
+        )
+        .unwrap();
+    drop(att);
+    let err = client
+        .finish_tpm_join(TpmJoinAnswer {
+            challenge_id: challenge.challenge_id,
+            activated_secret: ans.activated_secret,
+            certify_attest: ans.certify_attest,
+            certify_signature: ans.certify_signature,
+            boot: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err}");
+    assert!(err.message().contains("requires boot proof"), "{err}");
+    assert!(e.token_exists(&text).await);
+
+    // Its boot is not accepted (its boot loader's signer is not a boot signer): refused, the
+    // token kept.
+    let mut foreign = accepted.clone();
+    foreign.boot.clear();
+    set_boot_policy(&e.store, &foreign).await;
+    let err = join(&e.join, &text, &n("n1"), &key, false)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, JoinError::Refused(m) if m == "boot proof refused: a boot component was accepted by a signer this platform does not accept"),
+        "{err}"
+    );
+    assert!(e.token_exists(&text).await);
+    // Not required: the same node joins, its check recorded as failed with the PCR values the
+    // TPM vouched for, its attestation key recorded.
+    set_boot_policy(
+        &e.store,
+        &torngat_pki::BootPolicy {
+            required: false,
+            ..foreign
+        },
+    )
+    .await;
+    join(&e.join, &text, &n("n1"), &key, false).await.unwrap();
+    let r = recorded("n1").await.unwrap();
+    assert_eq!(
+        (r.result, r.reason),
+        (BootResult::Failed, Some(BootReason::ForeignSigner))
+    );
+    assert!(r.pcr7.is_some() && r.pcr11.is_some());
+    assert!(e.identity("n1").await.ak_sha256.is_some());
+
+    // Required and accepted: joins; the record shows the TPM's PCR values.
+    set_boot_policy(&e.store, &accepted).await;
+    let text = e.token(None, HOUR, None).await;
+    let creds = join(&e.join, &text, &n("n2"), &key, false).await.unwrap();
+    let ident = e.identity("n2").await;
+    assert_eq!(
+        ident.ak_sha256.as_deref(),
+        Some(torngat_attest::boot::ak_sha256(&tpm_key.quote(&[0; 32]).unwrap().ak_public).as_str())
+    );
+    let r = recorded("n2").await.unwrap();
+    assert_eq!((r.result, r.reason), (BootResult::Passed, None));
+    let log_pcr7 = tpm_key.quote(&[1; 32]).unwrap().pcr7;
+    assert_eq!(r.pcr7, Some(torngat_pki::hex(&log_pcr7)));
+
+    // On request: the running node proves its boot again, with the key of its join.
+    tokio::spawn(torngat_agent::run(
+        AgentConfig {
+            controller_url: format!("https://{}", e.control),
+            controller_name: torngat_pki::CONTROLLER_NAME.into(),
+            ca_pem: creds.ca_pem.into_bytes(),
+            cert_pem: creds.cert_chain_pem.into_bytes(),
+            key: key.clone(),
+            cert_path: None,
+            reconnect: torngat_agent::backoff::Policy::AGENT,
+            member: None,
+        },
+        FakeRuntime::default(),
+        torngat_agent::storage::NoDriver,
+        torngat_agent::storage::FakeCrypt::default(),
+    ));
+    e.wait_active("n2").await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let check = loop {
+        // Its `Requests` stream opens just after its registration.
+        let c = torngat_controller::boot::prove_boot(&e.ctl, &n("n2"))
+            .await
+            .unwrap();
+        if c.reason != Some(BootReason::NotConnected) || std::time::Instant::now() > deadline {
+            break c;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    };
+    assert_eq!((check.result, check.reason), (BootResult::Passed, None));
+    assert_eq!(check.pcr7, Some(torngat_pki::hex(&log_pcr7)));
+    // A node joined before boot proof has no attestation key on record: it cannot prove.
+    let mut old = e.identity("n1").await;
+    old.ak_sha256 = None;
+    e.store
+        .put(
+            torngat_controller::keys::node_identity(&n("n1")).unwrap(),
+            serde_json::to_vec(&old).unwrap(),
+            torngat_store::Precondition::None,
+        )
+        .await
+        .unwrap();
+    let c = torngat_controller::boot::prove_boot(&e.ctl, &n("n1"))
+        .await
+        .unwrap();
+    assert_eq!(
+        (c.result, c.reason),
+        (BootResult::CannotProve, Some(BootReason::NoAttestationKey))
+    );
     e.store.shutdown().await.unwrap();
 }

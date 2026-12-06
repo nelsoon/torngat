@@ -2086,6 +2086,7 @@ async fn node_status_shows_the_certificate_from_the_identity() {
         not_after: now + time::Duration::days(25),
         ek_sha256: None,
         renewal_token: None,
+        ak_sha256: None,
     };
     e.store
         .put(
@@ -2167,6 +2168,7 @@ async fn renewal_tokens_are_made_for_enrolled_nodes_only_and_shown_once() {
         not_after: now - time::Duration::days(35),
         ek_sha256: None,
         renewal_token: None,
+        ak_sha256: None,
     };
     e.store
         .put(
@@ -2933,5 +2935,164 @@ async fn a_member_s_address_is_corrected_only_while_adding() {
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{v}");
+    e.store.shutdown().await.unwrap();
+}
+
+/// `/v1/platform/settings/boot` (`docs/SECURITY-NOTES.md`, **boot proof**): administrators only;
+/// without a record, as required as TPMs are and nothing accepted; lists of SHA-256 digests,
+/// bounded, checked, stored as a versioned record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_boot_setting_is_for_administrators_and_follows_the_tpm_setting_by_default() {
+    let e = env().await;
+    const B: &str = "/v1/platform/settings/boot";
+    let h = |c: char| c.to_string().repeat(64);
+    let body = json!({"required": true, "pk": [h('a')], "kek": [h('b')], "db": [h('d'), h('c')], "boot": [h('c')]});
+    let (s, _) = call(&e.app, "GET", B, None, false).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let (s, _) = call(&e.app, "PUT", B, Some(body.clone()), false).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+
+    let empty =
+        |required: bool| json!({"required": required, "pk": [], "kek": [], "db": [], "boot": []});
+    let (s, v) = call(&e.app, "GET", B, None, true).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v, empty(true));
+    let (s, _) = call(
+        &e.app,
+        "PUT",
+        "/v1/platform/settings/tpm",
+        Some(json!({"required": false})),
+        true,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let (_, v) = call(&e.app, "GET", B, None, true).await;
+    assert_eq!(v, empty(false));
+
+    let (s, v) = call(&e.app, "PUT", B, Some(body), true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let stored = json!({"required": true, "pk": [h('a')], "kek": [h('b')], "db": [h('c'), h('d')], "boot": [h('c')]});
+    assert_eq!(v, stored);
+    let (_, v) = call(&e.app, "GET", B, None, true).await;
+    assert_eq!(v, stored);
+    // Stored with its version.
+    let raw = e
+        .store
+        .get(&torngat_store::Key::new("platform", ["settings", "boot"]).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let p = torngat_pki::BootPolicy::decode(&raw.value).unwrap();
+    assert_eq!((p.version, p.db.len()), (1, 2));
+
+    for bad in [
+        json!({"required": true, "pk": ["A".repeat(64)]}),
+        json!({"required": true, "db": [h('1'), h('1')]}),
+        json!({"required": true, "boot": ["1".repeat(63)]}),
+        json!({"required": true, "kek": (0..65).map(|i| format!("{i:064x}")).collect::<Vec<_>>()}),
+        json!({"required": true, "extra": 1}),
+        json!({"pk": []}),
+    ] {
+        let (s, v) = call(&e.app, "PUT", B, Some(bad.clone()), true).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}: {v}");
+    }
+    let (_, v) = call(&e.app, "GET", B, None, true).await;
+    assert_eq!(v, stored, "unchanged");
+    e.store.shutdown().await.unwrap();
+}
+
+/// A node's last boot check is shown in its status from the controller's record, to
+/// administrators only: every node route needs the administrator token, and what a tenant sees of
+/// a node (the name an instance is placed on) carries none of it. A stored status never shows it,
+/// and removing the node removes the record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn boot_checks_are_shown_to_administrators_only() {
+    let e = env().await;
+    add_node(&e.store, "n1").await;
+    const N: &str = "/v1/platform/nodes/n1";
+    let record = json!({"version": 1, "time": "2026-12-01T10:00:00Z", "result": "failed",
+        "reason": "foreign_signer", "pcr7": "77".repeat(32), "pcr11": "bb".repeat(32)});
+    let key = torngat_store::Key::new("platform", ["bootchecks", "n1"]).unwrap();
+    e.store
+        .put(
+            key.clone(),
+            serde_json::to_vec(&record).unwrap(),
+            torngat_store::Precondition::Absent,
+        )
+        .await
+        .unwrap();
+    let shown = json!({"time": "2026-12-01T10:00:00Z", "result": "failed",
+        "reason": "foreign_signer", "pcr7": "77".repeat(32), "pcr11": "bb".repeat(32)});
+    let (s, v) = call(&e.app, "GET", N, None, true).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["status"]["boot"], shown, "{v}");
+    let (_, v) = call(&e.app, "GET", "/v1/platform/nodes", None, true).await;
+    assert_eq!(v["items"][0]["status"]["boot"], shown, "{v}");
+    // Without the administrator token: nothing of it.
+    for uri in [N, "/v1/platform/nodes"] {
+        let (s, v) = call(&e.app, "GET", uri, None, false).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+        assert!(!v.to_string().contains("pcr"), "{v}");
+    }
+    // An instance placed on the node: its node's name, nothing of its boot.
+    let (s, _) = call(
+        &e.app,
+        "POST",
+        &format!("{BASE}?instance_id=vm-1"),
+        Some(json!({"spec": spec()})),
+        true,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    edit(
+        &e.store,
+        &["orgs", "acme", "projects", "web", "instances", "vm-1"],
+        "compute",
+        |v| v["status"]["node"] = json!("n1"),
+    )
+    .await;
+    let (_, vm) = call(&e.app, "GET", &format!("{BASE}/vm-1"), None, true).await;
+    assert_eq!(vm["status"]["node"], "n1", "{vm}");
+    let text = vm.to_string();
+    assert!(
+        !text.contains("pcr") && !text.contains("foreign_signer"),
+        "{vm}"
+    );
+    // A stored status is not what is shown: the record is.
+    edit(&e.store, &["nodes", "n1"], "platform", |v| {
+        v["status"]["boot"] = json!({"time": "2026-12-01T10:00:00Z", "result": "passed"});
+    })
+    .await;
+    let (_, v) = call(&e.app, "GET", N, None, true).await;
+    assert_eq!(v["status"]["boot"], shown, "{v}");
+    e.store
+        .delete(key.clone(), torngat_store::Precondition::None)
+        .await
+        .unwrap();
+    let (_, v) = call(&e.app, "GET", N, None, true).await;
+    assert_eq!(v["status"].get("boot"), None, "{v}");
+    // Removing the node removes its record.
+    e.store
+        .put(
+            key.clone(),
+            serde_json::to_vec(&record).unwrap(),
+            torngat_store::Precondition::Absent,
+        )
+        .await
+        .unwrap();
+    e.store
+        .delete(
+            torngat_store::Key::new(
+                "compute",
+                ["orgs", "acme", "projects", "web", "instances", "vm-1"],
+            )
+            .unwrap(),
+            torngat_store::Precondition::None,
+        )
+        .await
+        .unwrap();
+    let (s, v) = call(&e.app, "DELETE", N, None, true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(e.store.get(&key).await.unwrap().is_none());
     e.store.shutdown().await.unwrap();
 }

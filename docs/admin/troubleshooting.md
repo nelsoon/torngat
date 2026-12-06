@@ -68,6 +68,10 @@
 | `node name is already in use` | the name was used before | another `--name` |
 | `torngatd join`: "this cluster requires TPMs, and the node's root file system is not sealed to its TPM yet" | `torngat-seal-root` has not run on the node | run it, then `torngatd join` again with the same token ([disk encryption](disk-encryption.md#the-nodes-identity-key)) |
 | ... "has its key on the boot partition, as it was made without a TPM" | the node's root was made while its TPM was off or missing | turn the TPM on in the firmware and reinstall the node ([disk encryption](disk-encryption.md#without-a-tpm)) |
+| `torngatd join`: "this cluster requires boot proof, and the node sent none" | the node runs a release without boot proof, or its TPM could not sign | install this release on the node, then `torngatd join` again with the same token; see [boot proof](#boot-proof) |
+| `torngatd join`: "boot proof refused: ..." | the node's boot is not one you accept (the reason follows) | see [boot proof](#boot-proof); the token is kept |
+| `torngatd join`: "this cluster requires boot proof, which needs a TPM-held node key" | the node joins with its key in a file | join with its TPM (`--tpm on`) |
+| `torngatd init`: "--boot-proof required, but this machine's boot does not show which Secure Boot certificates to accept" | the machine has no TPM boot log, or Secure Boot is off | turn Secure Boot on (see [install](install.md)), or leave `--boot-proof` out |
 | `torngatd` does not start: `/var/lib/torngat/store/cluster: not a cluster uid file` | the file that names this cluster is damaged: a bad disk, or someone edited it (it is written whole or not at all, so a crash does not cause this) | check the disk, and put the file back from a file-system copy of `/var/lib/torngat/store` if you have one (backups do not hold it). Without a copy, [restore](backup.md#restore) a backup: this loses every change made since that backup and gives a new cluster identity. Do not remove the damaged file: the store then refuses to open (see the next row) |
 | `torngatd` does not start: `/var/lib/torngat/store/cluster: the store is initialized but has no cluster uid file` | most often the controller's data was made by a release before this one, which did not write this file. Otherwise the file was removed or lost, or the store was copied without it | for data made by an earlier release: with that older release make a [backup](backup.md), stop the controller, then with this release [restore](backup.md#restore) it. Nothing is lost when the backup is made just before the restore (the controller stopped in between); restoring an older backup loses every change made since it. A restored controller is a new cluster identity. Otherwise put the file back from a file-system copy of the store directory. Do not make a new one by hand: the controller never gives an existing store a new identity. With no copy, [restore](backup.md#restore) a backup, which loses every change made since that backup |
 | `torngatd` does not start: `the replica's stored snapshot: snapshot data has no format version` (or `snapshot format N is unknown to this release`) | the store was written by another version of torngat: most often a release before this one (the usual case after an upgrade), or a newer one | for data made by an earlier release: with that older release make a [backup](backup.md), stop the controller, then with this release [restore](backup.md#restore) it. Nothing is lost when the backup is made just before the restore (the controller stopped in between); restoring an older backup loses every change made since it. A restored controller is a new cluster identity. For data from a newer version, start that version again. The data is untouched |
@@ -106,3 +110,21 @@
 
 To look at a node: `journalctl -b`, `systemctl --failed`, `bootctl status`, `systemd-cryptenroll <root
 partition>` (a sealed root has one `recovery` and one `tpm2` slot, nothing else).
+
+## Boot proof
+
+A join refused with "boot proof refused: <reason>", or `status.boot` of a node (`torngat node get <node>`), says why a
+node's boot was not accepted. See [Boot proof](nodes.md#boot-proof).
+
+| Reason (in `status.boot`, then as the join says it) | What it means | What to do |
+|---|---|---|
+| `secure_boot_off`: "Secure Boot was off" | the node booted with Secure Boot off | turn it on in the firmware; on a sealed node this needs the recovery key ([changes](changes.md)) |
+| `foreign_pk`, `foreign_kek`, `foreign_db`: "PK (KEK, db) holds a certificate this platform does not accept" | the firmware's list holds a certificate not in the setting's list, or an entry that is not a certificate | if the certificate is yours (a key rotation), add it: `torngat boot add-signer <list> --cert <file>`; otherwise, the firmware's lists were changed: find out by whom before you accept it |
+| `foreign_signer`: "a boot component was accepted by a signer this platform does not accept" | the boot loader, kernel image or an option ROM was verified by a db certificate not in the `boot` list | a card's option ROM signed by its maker's key: add that certificate to `boot` if you accept it; otherwise find out what booted |
+| `no_log`: "the node sent no boot event log" | the node has no TPM boot log (`/sys/kernel/security/tpm0/binary_bios_measurements`) | check that the TPM is on in the firmware and the kernel sees it |
+| `log_mismatch`, `digest_mismatch`, `log_too_large`, `malformed_log`, `unsupported_log` | the log is not the one the TPM signed, is larger than 1 MiB, does not parse, or records Secure Boot in a way the check does not know | a firmware update may change how it measures; if it persists on sound hardware, suspect tampering |
+| `signature`, `nonce`, `malformed_quote`, `pcr_selection`, `attestation_key` | the TPM's answer is not valid: not signed by the node's key, not over this check's number, or not of the PCRs asked | suspect tampering or a failing TPM |
+| `no_attestation_key` (`cannot_prove`) | the node joined before boot proof | remove it and join it again with this release |
+| `file_key` (`cannot_prove`) | the node's key is in a file | nothing to prove with: join it with its TPM |
+| `not_answered` (`cannot_prove`) | the node runs an older release, or its TPM could not sign | update the node; check its journal |
+| `not_connected`, `timed_out`, `busy` (`no_answer`) | the node was not connected, did not answer within 10 seconds, or too many checks were waiting | check that the node runs and reaches the controller, then ask again |

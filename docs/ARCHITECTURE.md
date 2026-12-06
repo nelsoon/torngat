@@ -164,6 +164,16 @@ of the model from day one.
   federated through token exchange (RFC 8693).
 - Secrets in OpenBao. Volumes encrypted by default with per-project keys.
 - Node identity backed by the TPM, mTLS between all components.
+- Boot proof (`crates/attest/src/boot.rs`, `crates/controller/src/boot.rs`): the attestation key a
+  node's join proves to live in its TPM is kept by the node (beside its node key) and recorded in
+  its identity. With it the node quotes PCR 7 and PCR 11 (SHA-256 bank) over the controller's
+  nonce and sends its boot event log; the controller checks the quote, replays the log to the
+  quoted PCR 7 (`crates/boottrust`), and judges what PCR 7's events show (Secure Boot on; PK, KEK
+  and db holding only accepted certificates; every boot component verified by a certificate
+  accepted for boot) against the cluster's setting (`platform/settings/boot`). It is done at join
+  (a cluster that requires it refuses a node that cannot prove its boot) and when the controller
+  asks (`boot::prove_boot`, over the node's `Requests` stream). The last check of each node is
+  recorded and shown in its status (`status.boot`); nothing else acts on it yet.
 - Every TLS connection offers the hybrid key exchange X25519 + ML-KEM-768 first, then the
   classical ones, so that recorded traffic resists later decryption by a quantum computer;
   signatures and certificates stay classical (ECDSA P-256). One function decides the TLS backend

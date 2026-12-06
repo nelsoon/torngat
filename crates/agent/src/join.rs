@@ -27,7 +27,7 @@ use torngat_proto::v1::{JoinRequest, RenewWithTokenRequest, ResumeJoinRequest};
 use crate::blocking;
 use crate::inventory::DiskProtection;
 #[cfg(feature = "tpm")]
-use torngat_proto::v1::{RootDisk, TpmJoinAnswer, TpmJoinRequest};
+use torngat_proto::v1::{BootQuote, RootDisk, TpmJoinAnswer, TpmJoinRequest};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -423,22 +423,44 @@ async fn tpm_join(
     let ch = match ch {
         Ok(c) => c.into_inner(),
         Err(s) => {
-            blocking(|| drop(att)); // flushing the EK and AK talks to the TPM
+            blocking(|| drop(att)); // flushing the EK talks to the TPM
             return Err(refused(s));
         }
     };
+    let att_blob = att.ak_blob.clone();
     let ans = blocking(|| {
         let ans = att.answer(&ch.id_object, &ch.encrypted_secret, &ch.nonce);
-        drop(att); // flushes the EK and AK from the TPM
+        drop(att); // flushes the EK from the TPM; the AK stays loaded with the node key
         ans
     })
     .map_err(tpm)?;
+    // The boot proof, by the attestation key over the challenge's nonce: the controller records
+    // that key, so it is saved first (a resumed join keeps it). Without a quote, nothing is sent
+    // and the key is not kept: the controller records none.
+    let boot = match ans.boot {
+        Some(q) => {
+            if let Some(path) = key.ak_file() {
+                crate::replace_private(path, &att_blob)
+                    .map_err(|e| JoinError::Key(format!("{}: {e}", path.display())))?;
+            }
+            Some(BootQuote {
+                quote: q.quote,
+                signature: q.signature,
+                pcr7: q.pcr7.to_vec(),
+                pcr11: q.pcr11.to_vec(),
+                event_log: blocking(|| crate::tpm::read_event_log(key.event_log())),
+                ak_public: Vec::new(),
+            })
+        }
+        None => None,
+    };
     Ok(client
         .finish_tpm_join(TpmJoinAnswer {
             challenge_id: ch.challenge_id,
             activated_secret: ans.activated_secret,
             certify_attest: ans.certify_attest,
             certify_signature: ans.certify_signature,
+            boot,
         })
         .await
         .map_err(refused)?

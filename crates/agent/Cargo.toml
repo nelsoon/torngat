@@ -11,6 +11,9 @@ publish = false
 [features]
 # TPM-held node keys and attestation (needs the tpm2-tss libraries).
 tpm = ["dep:tss-esapi", "dep:p256", "dep:torngat-attest"]
+# Tests only: a software TPM's PCR 7 extended with a real boot's events (`tpm::TpmKey::test_boot_log`).
+# Never in a release build.
+tpm-test-util = ["tpm", "dep:torngat-boottrust"]
 
 [dependencies]
 p256 = { version = "0.14", default-features = false, features = ["ecdsa"], optional = true }
@@ -40,6 +43,7 @@ uuid.workspace = true
 zeroize = "1.9"
 torngat-api = { path = "../../api" }
 torngat-attest = { path = "../attest", optional = true }
+torngat-boottrust = { path = "../boottrust", optional = true }
 torngat-hostupdate = { path = "../hostupdate" }
 torngat-pki = { path = "../pki" }
 torngat-proto = { path = "../proto" }
