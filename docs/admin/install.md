@@ -106,7 +106,9 @@ On the network listener, after 10 refused requests (no token or a wrong one) wit
 IPv6 address counts with its whole /64), that address gets `429 RESOURCE_EXHAUSTED` ("too many failed
 authentications from this address") until the minute has passed, even with the right token. Other machines behind
 the same NAT or in the same /64 share that count, so a stray or hostile one there can keep you out of the network
-listener a minute at a time. The way in is then the controller itself: the loopback listener (`torngat` on the
+listener a minute at a time. While the cluster's store cannot answer (the API answers `503`), requests whose token
+cannot be checked count too, yours included; the count clears a minute after its first request, and the loopback
+listener on the controller is not limited. The way in is then the controller itself: the loopback listener (`torngat` on the
 controller, or an SSH tunnel to `127.0.0.1:8080`) has no such limit. Only programs on the controller and SSH users
 who can open a tunnel to it reach that listener, and they still need the token.
 

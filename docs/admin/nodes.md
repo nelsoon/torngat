@@ -2,7 +2,8 @@
 
 `torngatd init` makes the first node, the controller, and writes on it, in `/var/lib/torngat`:
 
-- `admin-token`: full access to the API;
+- `admin-token`: full access to the API. The cluster keeps what checks it, so editing this file changes nothing; a
+  [restore](backup.md#restore) makes a new one. Keep a copy somewhere safe: without it no backup can be taken;
 - `join-token`: for one node, for 24 hours.
 
 `torngatd init` gives this first node the roles `controller` and `compute`, so that a single machine runs
@@ -36,7 +37,8 @@ systemctl start torngatd
 A token works for one node. By default nodes must hold their key in a TPM that the controller can
 trust, in one of two ways:
 
-- the maker's CA certificates, given to `torngatd init --tpm-ca <file>`;
+- the maker's CA certificates, given to `torngatd init --tpm-ca <file>` (they cannot be added later; for a TPM
+  of another maker, use the second way);
 - a token made for that TPM. Read its pin on the new node with `torngatd tpm-pin` and pass it as
   `ek_sha256`.
 

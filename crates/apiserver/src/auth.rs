@@ -215,8 +215,9 @@ struct StoredDigest {
     sha256: String,
 }
 
-/// The SHA-256 of the admin token. Never shown.
-#[derive(Clone, PartialEq, Eq)]
+/// The SHA-256 of the admin token. Never shown, and compared only in constant time
+/// ([`TokenDigest::matches`]): no `PartialEq`.
+#[derive(Clone)]
 pub struct TokenDigest([u8; 32]);
 
 impl std::fmt::Debug for TokenDigest {

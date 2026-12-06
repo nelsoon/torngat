@@ -33,11 +33,20 @@ digest (what checks the token, not the token) in its own state; backups carry th
 `torngatd init` writes it to `/var/lib/torngat/admin-token`, and `torngatd restore` makes a new one there, after
 which the old token no longer works.
 
-- A controller set up by an earlier version is not run by this one: `torngatd run` stops and says to set the
-  controller up again. Set it up again with `torngatd init`, as for any change before the first release.
-- A backup made by an earlier version is not restored: `torngatd restore` refuses it, and says why, before it writes
-  anything. Make a new backup once the controller is set up again.
-- `/var/lib/torngat/pki/tpm-roots` is no longer written or read.
+- **After this update an existing controller does not start**: `torngatd run` stops with a message saying that the
+  controller was set up by an earlier version. Setting it up again (`torngatd init`) makes a **new cluster**, with a
+  new CA and a new platform key: every node must join it again, and the data on the old cluster's encrypted volumes
+  can no longer be read. To keep that data, stay on the earlier version (or restore with it) until the cluster can be
+  made again.
+- A backup made by an earlier version is not restored: `torngatd restore` refuses it, with the same explanation,
+  before it writes anything. Make a new backup once the controller is set up again.
+- The admin token can no longer be changed by editing `/var/lib/torngat/admin-token` and restarting `torngatd`: what
+  counts is what the cluster keeps. The way to a new token is a restore, which makes one. If the token file is lost,
+  no new backup can be taken (backups are made through the API): restore the latest backup you have, which makes a
+  new token.
+- TPM makers' certificates can no longer be added after `torngatd init` (`/var/lib/torngat/pki/tpm-roots` is no longer
+  written or read). For a TPM whose maker's certificate the cluster does not have, make its join token for that TPM
+  (its pin from `torngatd tpm-pin`, as `ek_sha256`).
 
 ## An older platform extension is refused
 

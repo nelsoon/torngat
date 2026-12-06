@@ -582,11 +582,17 @@ fn check_stored_settings(digest: Option<&[u8]>, roots: Option<&[u8]>, what: &str
     };
     Err(format!(
         "{what} does not hold {missing} in a form this version reads: it was made by an earlier \
-         version, which this one does not take. Set the controller up again (torngatd init); see \
-         the operator documentation, \"Updates and changes\""
+         version, which this one does not take. {SET_UP_AGAIN}"
     )
     .into())
 }
+
+/// What a refusal of a controller or a backup of an earlier version says it costs to go on.
+pub(crate) const SET_UP_AGAIN: &str = "Setting the controller up again (torngatd init) makes a \
+    new cluster, with a new CA and a new platform key: every node must join it again, and the \
+    data on the old cluster's encrypted volumes can no longer be read. To keep that data, stay on \
+    the earlier version of torngatd (or restore with it). See the operator documentation, \
+    \"Updates and changes\".";
 
 /// Refuses to put secrets on a root file system that does not protect them. What it found, for
 /// the join to state it.
@@ -1739,7 +1745,8 @@ mod tests {
             let e = e.to_string();
             assert!(
                 e.starts_with(&format!("this controller's store does not hold {what}"))
-                    && e.contains("Set the controller up again (torngatd init)"),
+                    && e.contains("(torngatd init) makes a new cluster")
+                    && e.contains("stay on the earlier version"),
                 "{e}"
             );
         };

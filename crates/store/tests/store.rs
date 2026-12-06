@@ -556,6 +556,32 @@ fn local_get_is_called_only_where_allowed() {
     assert!(!uses("my_local_get(") && !uses("local_get_all()") && !uses("local_getx"));
 }
 
+/// `Store::refuse_confirmations` (test-util) makes a leader refuse its confirmations: only tests
+/// may call it. Every file that names it is its definition, a test file (under a `tests`
+/// directory), or a source file that names it only after its first `#[cfg(test)]` (its test
+/// module).
+#[test]
+fn refuse_confirmations_is_called_only_in_tests() {
+    const IDENT: &str = "refuse_confirmations";
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let found = files_using(IDENT);
+    assert!(
+        found.iter().any(|f| f == "crates/store/src/lib.rs"),
+        "the scan finds the definition: {found:?}"
+    );
+    for f in &found {
+        if f == "crates/store/src/lib.rs" || f.contains("/tests/") {
+            continue;
+        }
+        let text = std::fs::read_to_string(root.join(f)).unwrap();
+        let tests = text.find("#[cfg(test)]").unwrap_or(text.len());
+        assert!(
+            !uses(&text[..tests], IDENT),
+            "{f} names {IDENT} outside its tests"
+        );
+    }
+}
+
 /// `local_view` is not linearizable: it may only serve the per-node index on a member, API reads
 /// a client asked to be local (the design's list), and the peer transport's member list (its
 /// authorization, as `local_get`). The change that adds a caller adds its file here by name. The

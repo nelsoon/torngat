@@ -132,12 +132,25 @@ impl Controller {
     /// writes nothing that lands.
     pub async fn run_scheduler(self, every: Duration) {
         let mut last = Housekeeping::default();
+        // Whether the last confirmation failed for want of an answer: logged once until it
+        // succeeds again, not at every tick.
+        let mut unanswered = false;
         loop {
             match self.store.confirm_leader().await {
-                Ok(()) => self.round(&mut last).await,
+                Ok(()) => {
+                    if std::mem::take(&mut unanswered) {
+                        tracing::info!("confirmed as the leader again: scheduler rounds resume");
+                    }
+                    self.round(&mut last).await;
+                }
                 // Another controller leads, or none does yet; or this one is stopping.
                 Err(StoreError::NotLeader { .. } | StoreError::Closed) => {}
-                Err(e) => tracing::warn!(error = %e, "not confirmed as the leader: no round"),
+                Err(e) => {
+                    if !std::mem::replace(&mut unanswered, true) {
+                        tracing::warn!(error = %e,
+                            "not confirmed as the leader: no scheduler round until it is");
+                    }
+                }
             }
             tokio::time::sleep(every).await;
         }
