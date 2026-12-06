@@ -1122,6 +1122,13 @@ async fn a_restore_ends_controller_members_that_never_voted() {
         [("k2", 2), ("k3", 3), ("k4", 4)].map(|(n, old)| RestoredController { node: name(n), old })
     );
     assert!(r.standbys.is_empty());
+    assert_eq!(
+        r.removing_controllers,
+        [RestoredController {
+            node: name("k5"),
+            old: 5
+        }]
+    );
     let m = read(&s).await.unwrap();
     let state = |id| m.records().find(|(i, _)| *i == id).unwrap().1.state;
     assert_eq!(

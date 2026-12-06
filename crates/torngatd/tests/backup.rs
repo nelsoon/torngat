@@ -625,8 +625,9 @@ fn a_restore_ends_controller_members_and_refuses_a_second_voter() {
     let learner = backup_of("learner");
     let out = ok(restore(&learner, &b));
     assert!(
-        out.contains("k3 (member 2 of the backup): its role controller taken away")
-            && out.contains("torngatd member reset")
+        out.contains(
+            "k3 (member 2 of the backup): membership ended; its role controller taken away"
+        ) && out.contains("torngatd member reset")
             && out.contains("none is kept"),
         "{out}"
     );

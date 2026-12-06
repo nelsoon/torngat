@@ -730,6 +730,9 @@ pub struct Restored {
     /// The backup's controller members that never voted, in id order: each was ended (`removed`).
     /// None is kept: its copy of the store and the keys it may hold are of the old cluster.
     pub controllers: Vec<RestoredController>,
+    /// The backup's controller members that were being removed (`removing`), left as they are
+    /// (the reconciler ends them): their nodes too hold a copy of the old cluster.
+    pub removing_controllers: Vec<RestoredController>,
 }
 
 /// A controller member of the backup that never voted, ended by a restore ([`restore_first`]).
@@ -801,6 +804,7 @@ pub async fn restore_first(
             address,
             standbys: Vec::new(),
             controllers: Vec::new(),
+            removing_controllers: Vec::new(),
         });
     };
     let record = Record {
@@ -830,10 +834,21 @@ pub async fn restore_first(
             old: id,
         });
     }
+    let removing_controllers = members
+        .records()
+        .filter(|(id, r)| {
+            *id != FIRST_ID && r.kind == MemberKind::Controller && r.state == MemberState::Removing
+        })
+        .map(|(id, r)| RestoredController {
+            node: r.node.clone(),
+            old: id,
+        })
+        .collect();
     Ok(Restored {
         address: record.address,
         standbys,
         controllers,
+        removing_controllers,
     })
 }
 

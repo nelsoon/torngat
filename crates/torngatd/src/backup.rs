@@ -277,6 +277,7 @@ async fn restore_with(
                 address,
                 standbys,
                 controllers,
+                removing_controllers,
             },
         roles_taken,
         controller_roles_taken,
@@ -312,40 +313,64 @@ async fn restore_with(
     }
     println!("The other nodes connect again if this machine has the old controller's address.");
     print_standbys(&standbys, &roles_taken);
-    print_controllers(&controllers, &controller_roles_taken);
+    for line in controller_lines(&controllers, &removing_controllers, &controller_roles_taken) {
+        println!("{line}");
+    }
     Ok(())
 }
 
-/// Says what became of the backup's controller members that never voted (each membership ended,
-/// none kept) and of the role `controller` on other nodes than this one.
-fn print_controllers(controllers: &[torngat_members::RestoredController], roles_taken: &[Name]) {
-    if !controllers.is_empty() {
-        println!(
-            "Controller members of the backup (each membership ended; none is kept: its copy of \
-             the store and the keys it may hold are of the old cluster):"
-        );
+/// What became of the backup's controller members (ended, or being removed: none kept) and of the
+/// role `controller` on other nodes than this one, each with what to do on the node. A member's
+/// role is said to be taken away only when it was (its node record is in the backup).
+fn controller_lines(
+    ended: &[torngat_members::RestoredController],
+    removing: &[torngat_members::RestoredController],
+    roles_taken: &[Name],
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    if !ended.is_empty() || !removing.is_empty() {
+        lines.extend([
+            "Controller members of the backup (none is kept: its copy of the store and the keys \
+             it may hold are of the old cluster):"
+                .to_owned(),
+        ]);
     }
-    for c in controllers {
-        println!(
-            "    {} (member {} of the backup): its role controller taken away; on the node, stop \
-             torngatd, run `torngatd member reset` (it removes its old copy and the two keys \
-             it was given), then start it; give it the role controller again to make it a \
-             controller member of this cluster",
+    let all = ended
+        .iter()
+        .map(|c| (c, "membership ended"))
+        .chain(removing.iter().map(|c| {
+            (
+                c,
+                "membership being removed, ended by this controller once it runs",
+            )
+        }));
+    for (c, what) in all {
+        let role = if roles_taken.contains(&c.node) {
+            "; its role controller taken away"
+        } else {
+            ""
+        };
+        lines.extend([format!(
+            "    {} (member {} of the backup): {what}{role}; on the node, stop torngatd, run \
+             `torngatd member reset` (it removes its old copy and the two keys it was given), then \
+             start it; give it the role controller again to make it a controller member of this \
+             cluster",
             c.node, c.old
-        );
+        )]);
     }
     let others: Vec<&str> = roles_taken
         .iter()
-        .filter(|n| !controllers.iter().any(|c| &c.node == *n))
+        .filter(|n| !ended.iter().chain(removing).any(|c| &c.node == *n))
         .map(Name::as_str)
         .collect();
     if !others.is_empty() {
-        println!(
+        lines.extend([format!(
             "The role controller was also taken away from these nodes, which held it without a \
              current membership: {}",
             others.join(", ")
-        );
+        )]);
     }
+    lines
 }
 
 /// Says what became of the backup's standby controllers, kept or not, and of the role on the
@@ -922,6 +947,34 @@ mod tests {
             "{e}"
         );
         assert!(!e.contains("secret-looking"), "{e}");
+    }
+
+    /// What restore says of the backup's controller members: each ended or being removed gets the
+    /// reset hint; the role is said to be taken away only from a node whose record the backup has;
+    /// a node that held the role without a membership is listed apart.
+    #[test]
+    fn restore_says_what_became_of_each_controller_member() {
+        let c = |n: &str, old| torngat_members::RestoredController { node: name(n), old };
+        let lines = controller_lines(
+            &[c("k2", 2), c("gone", 3)],
+            &[c("k5", 5)],
+            &[name("k2"), name("k5"), name("n8")],
+        );
+        assert_eq!(lines.len(), 5, "{lines:?}");
+        assert!(
+            lines[1].starts_with("    k2 (member 2 of the backup): membership ended; its role")
+        );
+        assert!(
+            lines[2].starts_with("    gone (member 3 of the backup): membership ended; on the")
+        );
+        assert!(lines[3].contains("k5 (member 5 of the backup): membership being removed"));
+        assert!(
+            lines[1..4]
+                .iter()
+                .all(|l| l.contains("torngatd member reset"))
+        );
+        assert!(lines[4].ends_with("current membership: n8"), "{}", lines[4]);
+        assert!(controller_lines(&[], &[], &[]).is_empty());
     }
 
     /// The fill takes the role away from every node that holds it and is not kept, whatever its
