@@ -7,9 +7,10 @@
 //! rewritten: it appears whole or not at all (written to a temporary file, then linked into
 //! place), and a file that is there, even a torn or empty one, is never replaced. It is checked
 //! when the store is opened: a file that is not in the format below stops the store from
-//! opening. Nothing compares it with another
-//! replica's yet: the peer transport will refuse a peer of another cluster, and `run` will refuse
-//! a store whose uid is not the one in `node.json`.
+//! opening. The peer transport refuses a message of another
+//! cluster, and `torngatd run` refuses a store whose uid is not the one of `node.json`'s member
+//! section. A non-voting member's store gets the file, with its cluster's uid, when the member is
+//! made, before its first data.
 //!
 //! File format, version 1: one line, `torngat-cluster 1 <uid>\n`, the uid as 32 lowercase hex
 //! digits.

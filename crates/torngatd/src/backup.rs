@@ -192,7 +192,7 @@ pub async fn restore(
     let roots: Vec<_> = b.tpm_roots.into_iter().map(String::into_bytes).collect();
     let identity = set_up_controller(&data, &ca, &b.name, &key_cfg, &roots)?;
 
-    let store = open_store(&data, Cluster::New).await?;
+    let store = open_store(&data, Cluster::New, torngat_members::FIRST_ID).await?;
     let filled = async {
         let me = keys::node_identity(&b.name)?;
         for (k, v) in b.store {
@@ -224,6 +224,7 @@ pub async fn restore(
         name: b.name.clone(),
         controller: None,
         key: key_cfg,
+        member: Some(crate::member::MemberConfig::first(crate::store_uid(&data)?)),
     };
     write_private(&data.join("node.json"), &serde_json::to_vec_pretty(&cfg)?)?;
     println!(

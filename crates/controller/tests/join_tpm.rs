@@ -83,6 +83,7 @@ async fn tpm_join_and_mtls_with_the_tpm_key() {
             key: key.clone(),
             cert_path: None,
             reconnect: torngat_agent::backoff::Policy::AGENT,
+            member: None,
         },
         FakeRuntime::default(),
         torngat_agent::storage::NoDriver,
