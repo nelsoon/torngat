@@ -173,18 +173,6 @@ async fn identity(ctl: &Controller, node: &Name) -> Result<NodeIdentity, NotGive
     serde_json::from_slice(&v.value).map_err(|e| NotGiven::Failed(internal(e)))
 }
 
-/// What a member state is called on the wire.
-fn state_name(s: MemberState) -> &'static str {
-    match s {
-        MemberState::Adding => "adding",
-        MemberState::Learner => "learner",
-        MemberState::Ready => "ready",
-        MemberState::Voter => "voter",
-        MemberState::Removing => "removing",
-        MemberState::Removed => "removed",
-    }
-}
-
 /// The member that checks 3 to 9 cleared: what [`send`] marks and sends to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cleared {
@@ -199,15 +187,14 @@ pub async fn clear(ctl: &Controller, node: &Name) -> Result<Cleared, NotGiven> {
     let members = torngat_members::read(&ctl.store)
         .await
         .map_err(member_failure)?;
-    let (id, record) = match members.current(node).map_err(member_failure)? {
-        Some((id, _, r)) => (id, r.clone()),
-        None => return Err(Refusal::NotMember.into()),
+    let Some((id, _, record)) = members.current(node).map_err(member_failure)? else {
+        return Err(Refusal::NotMember.into());
     };
     if record.kind != MemberKind::Controller {
         return Err(Refusal::NotController.into());
     }
     if record.state != MemberState::Learner {
-        return Err(Refusal::NotLearner(state_name(record.state)).into());
+        return Err(Refusal::NotLearner(record.state.name()).into());
     }
     let group = ctl.store.group();
     if group.leader != Some(ctl.store.id()) {
@@ -348,12 +335,12 @@ pub enum ReadyError {
 /// On the leader: each controller record that is a `learner` and was given the keys, whose node
 /// reports the ids of this controller's own keys (`status.controller_keys`, the node's word: it
 /// can only keep its own record from being `ready`), is marked `ready` (compare-and-swap from
-/// `learner`, after a confirmation of the leadership). The ids marked.
+/// `learner`, after a confirmation of the leadership; its reads are linearizable, refused on a
+/// replica that does not lead). The ids marked.
 pub async fn ready_once(ctl: &Controller, now: OffsetDateTime) -> Result<Vec<NodeId>, ReadyError> {
     let Some(own) = own_ids(ctl) else {
         return Ok(Vec::new());
     };
-    ctl.store.confirm_leader().await?;
     let members = torngat_members::read(&ctl.store).await?;
     let mut marked = Vec::new();
     for (id, r) in members.records() {

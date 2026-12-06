@@ -281,14 +281,6 @@ enum Refused {
 static WAITS: std::sync::Mutex<BTreeSet<(NodeId, Refused)>> =
     std::sync::Mutex::new(BTreeSet::new());
 
-/// The role whose holder a record of `kind` is for.
-fn role_of(kind: MemberKind) -> torngat_api::node::Role {
-    match kind {
-        MemberKind::NonVoting => torngat_api::node::Role::StandbyController,
-        MemberKind::Controller => torngat_api::node::Role::Controller,
-    }
-}
-
 /// Whether `record`'s node may become a member now: its node record exists, is active and holds
 /// the role of the record's kind, its identity holds the key the record holds, and, for a record
 /// that is `adding`, its reported
@@ -298,7 +290,11 @@ async fn may_join(store: &Store, record: &Record) -> Result<Result<(), Refused>,
     let node: Option<torngat_api::node::Node> =
         read(store, &crate::keys::node(&record.node)?).await?;
     let Some(node) = node.filter(|n| {
-        n.status.phase == NodePhase::Active && n.spec.roles.contains(&role_of(record.kind))
+        n.status.phase == NodePhase::Active
+            && n.spec
+                .roles
+                .iter()
+                .any(|r| r.member_kind() == Some(record.kind))
     }) else {
         return Ok(Err(Refused::Node));
     };

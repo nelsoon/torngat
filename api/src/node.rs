@@ -81,6 +81,20 @@ pub enum MemberState {
     Removed,
 }
 
+impl MemberState {
+    /// Its name, as it is stored and shown (`learner`, `ready`, ...).
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Adding => "adding",
+            Self::Learner => "learner",
+            Self::Ready => "ready",
+            Self::Voter => "voter",
+            Self::Removing => "removing",
+            Self::Removed => "removed",
+        }
+    }
+}
+
 /// A node's member record, as node status shows it. Server-set (read from the record): never
 /// taken from the agent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1344,6 +1358,8 @@ mod tests {
         use MemberState::*;
         let states = [Adding, Learner, Ready, Voter, Removing, Removed]
             .map(|s| text(serde_json::to_value(s).unwrap_or_default()));
+        let names = [Adding, Learner, Ready, Voter, Removing, Removed].map(|s| s.name().to_owned());
+        assert_eq!(names, states);
         assert_eq!(
             states,
             ["adding", "learner", "ready", "voter", "removing", "removed"]

@@ -147,14 +147,6 @@ fn health(
     }
 }
 
-/// A member state as the API writes it (`learner`, `ready`, ...).
-fn state_name(s: MemberState) -> String {
-    serde_json::to_value(s)
-        .ok()
-        .and_then(|v| v.as_str().map(str::to_owned))
-        .unwrap_or_default()
-}
-
 /// The custom method on a member: `{node}:renew`.
 const RENEW: &str = ":renew";
 
@@ -293,7 +285,7 @@ pub(crate) async fn check_roles(st: &AppState, old: &Node, new: &NodeSpec) -> Re
                 return Err(ApiError::FailedPrecondition(format!(
                     "node {node} is member {id} of the store, a standby controller that is {}: it \
                      becomes a controller only once it is a learner or ready",
-                    state_name(r.state)
+                    r.state.name()
                 )));
             }
             let candidate = Node {

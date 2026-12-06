@@ -234,14 +234,9 @@ impl Links {
         let request = node_request::Request::ProveBoot(ProveBootRequest {
             nonce: nonce.to_vec(),
         });
-        match self.ask_on(node, request).await? {
-            (
-                NodeAnswer {
-                    answer: Some(node_answer::Answer::BootQuote(q)),
-                    ..
-                },
-                stream,
-            ) => Ok((q, stream)),
+        let (answer, stream) = self.ask_on(node, request).await?;
+        match answer.answer {
+            Some(node_answer::Answer::BootQuote(q)) => Ok((q, stream)),
             _ => Err(LinkError::Failed),
         }
     }
