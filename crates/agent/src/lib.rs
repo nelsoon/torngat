@@ -9,6 +9,7 @@
 
 pub mod backoff;
 pub mod console;
+pub mod controller_keys;
 pub mod dhcp;
 pub mod disks;
 pub mod fetch;

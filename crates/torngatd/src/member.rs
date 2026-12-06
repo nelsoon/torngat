@@ -471,6 +471,10 @@ pub(crate) struct Ctx {
     /// Joins of another cluster, or of a cleared membership (its uid and the id told) refused,
     /// each logged once.
     pub ignored_joins: std::sync::Mutex<Vec<(String, NodeId)>>,
+    /// How this node calls the controller as a controller member that does not vote yet (its
+    /// controller certificate, the keys a leader needs: [`crate::promotion`]); `None`: it does not
+    /// (tests that play the controller themselves).
+    pub promotion: Option<Box<torngat_agent::AgentConfig>>,
     /// Tests only: instructions name loopback addresses, which [`MemberInstruction::validate`]
     /// refuses; they are checked with a reachable address in their place.
     #[cfg(test)]
@@ -495,6 +499,7 @@ impl Ctx {
             cfg: cfg.clone(),
             key: agent.key.clone(),
             ca_der,
+            promotion: Some(Box::new(agent.clone())),
             issuer: Box::new(move |id| {
                 Issuer::Controller(Box::new(agent.clone()), dir.clone(), id)
             }),
@@ -556,6 +561,8 @@ pub(crate) struct Standby {
     stop: tokio::sync::watch::Sender<bool>,
     listener: tokio::task::JoinHandle<()>,
     level: tokio::task::JoinHandle<()>,
+    /// A controller member's: its certificate and the keys ([`crate::promotion`]).
+    promotion: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Standby {
@@ -654,11 +661,20 @@ impl Standby {
             wired.dialer.protocol().clone(),
             LEVEL_EVERY,
         ));
+        let promotion = match (&ctx.promotion, m.kind) {
+            (Some(agent), MemberKind::Controller) => Some(tokio::spawn(crate::promotion::run(
+                data.to_path_buf(),
+                agent.as_ref().clone(),
+                wired.clone(),
+            ))),
+            _ => None,
+        };
         Ok(Self {
             wired,
             stop,
             listener,
             level,
+            promotion,
         })
     }
 
@@ -667,6 +683,10 @@ impl Standby {
         let _ = self.stop.send(true);
         self.level.abort();
         let _ = self.level.await;
+        if let Some(p) = self.promotion {
+            p.abort();
+            let _ = p.await;
+        }
         let _ = self.listener.await;
         Ok(self.wired.store.shutdown().await?)
     }
@@ -823,10 +843,16 @@ pub(crate) fn member_dirs(data: &Path) -> [PathBuf; 2] {
 }
 
 /// Removes this node's store and member certificates (its membership is gone, or was never
-/// complete). Its section must be gone from `node.json` first, and its store stopped. The
-/// directories it removed.
+/// complete), and the keys a leader needs if it was given them as a controller member that did
+/// not vote. Its section must be gone from `node.json` first, and its store stopped. Never on a
+/// controller node (set up by `init` or `restore`): no caller runs it there. The directories and
+/// files it removed.
 pub(crate) fn wipe(data: &Path) -> Res<Vec<PathBuf>> {
-    let mut removed = Vec::new();
+    let mut removed = torngat_agent::controller_keys::remove(data)
+        .map_err(|e| format!("{}: {e}", data.display()))?;
+    for p in &removed {
+        tracing::warn!(path = %p.display(), "removed (no longer a member)");
+    }
     for dir in member_dirs(data) {
         match std::fs::remove_dir_all(&dir) {
             Ok(()) => {
@@ -1128,6 +1154,7 @@ mod tests {
             failed_starts: Arc::default(),
             ignored_addresses: std::sync::Mutex::default(),
             ignored_joins: std::sync::Mutex::default(),
+            promotion: None,
             on_loopback: false,
         }
     }
@@ -1519,6 +1546,44 @@ mod tests {
             crate::node_config(d).unwrap().member.unwrap().kind,
             MemberKind::Controller
         );
+    }
+
+    /// A controller member that does not vote, told its membership ended (its role taken away
+    /// before it voted): its section goes first, then its store, its member certificates and the
+    /// keys a leader needs that it was given; its identity stays.
+    #[tokio::test]
+    async fn a_controller_member_that_leaves_wipes_the_keys_it_was_given() {
+        let data = tempfile::tempdir().unwrap();
+        let d = data.path();
+        let ca = Arc::new(Ca::generate().unwrap());
+        member(d, 2, false);
+        update_section(d, |m| {
+            m.kind = MemberKind::Controller;
+            (true, ())
+        })
+        .unwrap();
+        for f in [
+            "pki/ca.pem",
+            "pki/ca.key",
+            "keys/platform.key",
+            "identity/ca.pem",
+        ] {
+            let p = d.join(f);
+            crate::private_dir(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, "x").unwrap();
+        }
+        let ended = MemberInstruction {
+            kind: MemberKind::Controller,
+            ..instruction(2, 1, MemberAction::Leave)
+        };
+        let json = serde_json::to_vec(&ended).unwrap();
+        assert_eq!(act(&ctx(d, &ca), &json).await.unwrap(), Outcome::Ended);
+        assert!(crate::node_config(d).unwrap().member.is_none());
+        leave(None, d).await.unwrap();
+        for gone in ["pki", "keys/platform.key", "store", "member"] {
+            assert!(!d.join(gone).exists(), "{gone}");
+        }
+        assert!(d.join("identity/ca.pem").exists());
     }
 
     /// A standby back after its peer certificate expired does not present it: the one kept on

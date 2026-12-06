@@ -334,3 +334,215 @@ async fn boot_proof_at_join_and_on_request() {
     );
     e.store.shutdown().await.unwrap();
 }
+
+/// A controller member takes the keys end to end, with a real (software) TPM: a node joined with
+/// its TPM key and a boot proof, given the role `controller` (its record a controller's), is added
+/// to Raft as a learner by the reconciler and catches up; it asks for the keys over its own
+/// control connection; the leader proves its boot again over its `Requests` stream (a fresh quote
+/// of the TPM), checks it, marks the record and sends them; the node's side checks them against
+/// its CA certificate and the store's platform key id, read on its own replica behind the leader's
+/// read index, writes them as the first controller keeps them, and reports their ids; the leader
+/// then makes the record `ready`. Nothing votes: Raft's voters stay member 1 alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_controller_member_proves_its_boot_and_takes_the_keys() {
+    use torngat_api::node::{MemberKind, MemberState, Role};
+    let _one = TPM.lock().await;
+    let Ok(tcti) = std::env::var("TORNGAT_TEST_TCTI") else {
+        eprintln!("TORNGAT_TEST_TCTI not set: skipping TPM test");
+        return;
+    };
+    let (tpm_key, _blob) = TpmKey::create(&tcti).unwrap();
+    let log = tpm_key.test_boot_log().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("log"), &log).unwrap();
+    let tpm_key = tpm_key.with_event_log(dir.path().join("log"));
+    let key = NodeKey::Tpm(tpm_key.clone());
+    // The controller's own passes are run here, one at a time.
+    let e = common::env_with(anchors(), true, false).await;
+    set_boot_policy(&e.store, &torngat_attest::testing::policy_of(&log)).await;
+    let own = torngat_controller::controller_keys::own_ids(&e.ctl).unwrap();
+    // As `torngatd run` records it at its first start.
+    e.store
+        .put(
+            torngat_controller::keys::platform_key().unwrap(),
+            serde_json::to_vec(&torngat_controller::volume_keys::PlatformKeyRecord {
+                id: own.platform_key_id.clone(),
+            })
+            .unwrap(),
+            torngat_store::Precondition::None,
+        )
+        .await
+        .unwrap();
+    torngat_members::init_first(
+        &e.store,
+        torngat_members::NewMember {
+            node: n("c1"),
+            kind: MemberKind::Controller,
+            address: Some("192.0.2.1:7445".parse().unwrap()),
+            spki_sha256: "00".repeat(32),
+        },
+        time::OffsetDateTime::now_utc(),
+    )
+    .await
+    .unwrap();
+
+    // Joined with its TPM key and a passed boot proof; its agent runs (its `Requests` stream).
+    let text = e.token(None, HOUR, None).await;
+    let creds = join(&e.join, &text, &n("c2"), &key, false).await.unwrap();
+    let cfg = AgentConfig {
+        controller_url: format!("https://{}", e.control),
+        controller_name: torngat_pki::CONTROLLER_NAME.into(),
+        ca_pem: creds.ca_pem.clone().into_bytes(),
+        cert_pem: creds.cert_chain_pem.into_bytes(),
+        key: key.clone(),
+        cert_path: None,
+        reconnect: torngat_agent::backoff::Policy::AGENT,
+        member: None,
+    };
+    tokio::spawn(torngat_agent::run(
+        cfg.clone(),
+        FakeRuntime::default(),
+        torngat_agent::storage::NoDriver,
+        torngat_agent::storage::FakeCrypt::default(),
+    ));
+    e.wait_active("c2").await;
+    // The role `controller`, and its record as the API makes it (`adding`, id 2).
+    let nk = torngat_controller::keys::node(&n("c2")).unwrap();
+    let v = e.store.get(&nk).await.unwrap().unwrap();
+    let mut node: torngat_api::node::Node = serde_json::from_slice(&v.value).unwrap();
+    node.spec.roles = std::collections::BTreeSet::from([Role::Controller]);
+    e.store
+        .put(
+            nk.clone(),
+            serde_json::to_vec(&node).unwrap(),
+            torngat_store::Precondition::Revision(v.revision),
+        )
+        .await
+        .unwrap();
+    let id = torngat_members::create(
+        &e.store,
+        &torngat_members::NewMember {
+            node: n("c2"),
+            kind: MemberKind::Controller,
+            address: Some("192.0.2.2:7445".parse().unwrap()),
+            spki_sha256: e.identity("c2").await.spki_sha256,
+        },
+        time::OffsetDateTime::now_utc(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(id, 2);
+    // Its replica, on the store's network; the reconciler adds it as a learner, and it catches up.
+    let learner_dir = tempfile::tempdir().unwrap();
+    let learner = torngat_store::Store::open(
+        learner_dir.path(),
+        2,
+        torngat_store::default_config(),
+        e.net.factory(2),
+    )
+    .await
+    .unwrap();
+    e.net.register(2, learner.raft().clone());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let _ = torngat_controller::membership::reconcile_once(
+            &e.store,
+            time::OffsetDateTime::now_utc(),
+        )
+        .await;
+        let m = torngat_members::read(&e.store).await.unwrap();
+        let r = m.current(&n("c2")).unwrap().unwrap().2.clone();
+        if r.state == MemberState::Learner {
+            let g = e.store.group();
+            if g.followers.get(&2).and_then(|(m, _)| *m)
+                >= Some(
+                    g.last_log
+                        .saturating_sub(torngat_controller::controller_keys::CAUGHT_UP),
+                )
+            {
+                break;
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "never a learner: {r:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+
+    // The node asks (its `Requests` stream open, as it is just after its registration); the leader
+    // proves its boot now.
+    while e.links.stream_of(&n("c2")).is_none() {
+        assert!(std::time::Instant::now() < deadline, "no Requests stream");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let secrets = torngat_agent::controller_keys::fetch(&cfg).await.unwrap();
+    let r = torngat_members::read(&e.store).await.unwrap();
+    let r = r.current(&n("c2")).unwrap().unwrap().2.clone();
+    assert!(r.keys_sent.is_some(), "marked before the send");
+    let check = torngat_pki::BootRecord::decode(
+        &e.store
+            .get(&torngat_controller::keys::boot_record(&n("c2")).unwrap())
+            .await
+            .unwrap()
+            .unwrap()
+            .value,
+    )
+    .unwrap()
+    .check();
+    assert_eq!(check.result, BootResult::Passed);
+    // The node's side: the platform key id from its own replica, behind the leader's read index.
+    let index = e.store.read_index().await.unwrap();
+    let read = learner
+        .linearized(
+            index,
+            tokio::time::Instant::now() + std::time::Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+    let rec: torngat_controller::volume_keys::PlatformKeyRecord = serde_json::from_slice(
+        &read
+            .get(&torngat_controller::keys::platform_key().unwrap())
+            .unwrap()
+            .unwrap()
+            .value,
+    )
+    .unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let ids =
+        torngat_agent::controller_keys::install(data.path(), &creds.ca_pem, &secrets, &rec.id)
+            .unwrap();
+    assert_eq!(ids, own);
+    assert_eq!(
+        torngat_agent::controller_keys::held(data.path(), &creds.ca_pem).unwrap(),
+        Some(own.clone())
+    );
+    // Reported in its status (as the agent sends it), then ready; nothing votes.
+    torngat_agent::inventory::set_controller_keys(Some(ids.clone()));
+    let status = torngat_api::node::NodeStatus {
+        agent_version: Some(env!("CARGO_PKG_VERSION").into()),
+        controller_keys: Some(ids),
+        ..Default::default()
+    };
+    torngat_agent::connect(&cfg)
+        .await
+        .unwrap()
+        .register(torngat_proto::v1::RegisterRequest {
+            api_version: torngat_proto::API_VERSION.into(),
+            node_status_json: serde_json::to_vec(&status).unwrap(),
+        })
+        .await
+        .unwrap();
+    let ready =
+        torngat_controller::controller_keys::ready_once(&e.ctl, time::OffsetDateTime::now_utc())
+            .await
+            .unwrap();
+    assert_eq!(ready, vec![2]);
+    assert_eq!(
+        e.store.group().voters,
+        std::collections::BTreeSet::from([1])
+    );
+    torngat_agent::inventory::set_controller_keys(None);
+    learner.shutdown().await.unwrap();
+    e.store.shutdown().await.unwrap();
+}

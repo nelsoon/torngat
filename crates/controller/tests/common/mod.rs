@@ -28,6 +28,8 @@ pub struct Env {
     pub links: torngat_controller::links::Links,
     /// The controller, for a test that starts its passes itself (`env_with(.., false)`).
     pub ctl: Controller,
+    /// The store's Raft network: another replica registered on it is reached by the store.
+    pub net: TestNet,
     _dir: TempDir,
 }
 
@@ -127,6 +129,7 @@ async fn env_full(
         uploads,
         links,
         ctl,
+        net,
         _dir: dir,
     }
 }

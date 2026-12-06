@@ -49,6 +49,7 @@ mod boot;
 mod certs;
 mod member;
 mod node_key;
+mod promotion;
 mod reset;
 use node_key::{DEFAULT_TCTI, KeyConfig, TpmMode};
 

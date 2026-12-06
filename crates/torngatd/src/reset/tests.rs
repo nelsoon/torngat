@@ -553,6 +553,7 @@ fn ctx(data: &Path, ca: &Arc<Ca>, key: &torngat_agent::NodeKey) -> Ctx {
         failed_starts: Arc::default(),
         ignored_addresses: std::sync::Mutex::default(),
         ignored_joins: std::sync::Mutex::default(),
+        promotion: None,
         on_loopback: true,
     }
 }
