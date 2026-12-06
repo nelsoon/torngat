@@ -557,7 +557,9 @@ async fn new_admin_token_cmd(data: PathBuf) -> Res<()> {
         // the file goes, the old token is unchanged.
         let prepared = (|| -> Res<Vec<u8>> {
             let digest = new_admin_token(&next)?;
-            std::fs::File::open(&data)?.sync_all()?;
+            std::fs::File::open(&data)
+                .and_then(|d| d.sync_all())
+                .map_err(|e| format!("{}: {e}", data.display()))?;
             Ok(digest.encode()?)
         })();
         let value = prepared.map_err(|e| unchanged(&e, &token, &next))?;
@@ -2097,6 +2099,8 @@ mod tests {
             "{said}"
         );
         assert!(next.exists(), "kept");
+        // The instruction also covers a lost token file.
+        assert!(which_token(&token, &next).contains("is missing"));
         let e = E::PreconditionFailed { current: Some(3) };
         let said = digest_not_written(DigestWrite::Refused, &e, &token, &next);
         assert!(
