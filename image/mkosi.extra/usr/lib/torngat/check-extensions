@@ -11,11 +11,33 @@
 #   - its data partition is what that root hash describes, all of it, and systemd takes its root hash
 #     from nowhere else (no side file; the unit ignores them and extended attributes).
 #
-#   check-extensions          every extension systemd-sysext would merge (before each merge)
-#   check-extensions FILE     one extension image (torngat-install-extension, before installing it)
+#   check-extensions                 every extension systemd-sysext would merge (before each merge)
+#   check-extensions FILE            one extension image
+#   check-extensions --version FILE  the same, then its version is printed
+#   check-extensions --update FILE   one extension image to install (torngat-install-extension, before
+#                                    it installs it): the same, then its version is checked and printed
 #
-# Exits non-zero, saying why, when one is refused. Without FILE it also asks the kernel to stop
-# trusting the firmware's db from the next boot on (the EFI variable MokIgnoreDB), and warns while it
+# The version (SYSEXT_VERSION_ID of the image's extension-release.torngat-platform) is read from the
+# image itself once it passed the checks: through dm-verity with the signed root hash just checked,
+# never from the file name or anything outside the image. It must be one line, a release version
+# (year.release.revision, as crates/hostupdate's Version reads it). --update also refuses one older
+# than the floor (the same order as Version: year, then release, then revision); the same version
+# again is accepted. The floor is the merged platform extension's version, read from the merged /usr;
+# with none merged, the installed file's ($installed: an extension that did not merge at boot), read
+# as --version reads it. A check of that file that fails, for any reason, refuses: no check that
+# failed decides anything, and removing the file is the way past it. Only with nothing merged and no
+# installed file is there nothing to compare with. A version that cannot be read, of the new image or
+# the merged extension, is refused. The floor is on the version label the build writes, not on what
+# the image holds.
+#
+# Exits non-zero, saying why: 3 for a version (older than the floor, or one that cannot be read, or
+# an installed file that could not be checked), 4 when the check could not be done (a tool missing, no
+# temporary directory or a write to it failing, a loop device, the dm-verity device or the mount
+# failing, or the file changed since it was checked), 1 for a file refused by the checks above and
+# anything else (usage, no certificate, a command that failed: set -e). Temporary files are in
+# /var/lib/torngat-check (below). Without
+# FILE it also asks the kernel to stop trusting the firmware's db from the next boot on (the EFI
+# variable MokIgnoreDB), and warns while it
 # still does: on the first boot, and on the boot after the variable was removed. Not on an image with
 # kernel modules of its own (ZFS): their signature is checked against db. Root can still merge by
 # hand, and remove the variable: this keeps foreign extensions from being merged by accident or by a
@@ -26,9 +48,33 @@ p=
 [ -z "${JOURNAL_STREAM:-}" ] || p='<4>' # a warning in the journal
 warn() { echo "${p}check-extensions: $*" >&2; }
 refuse() { echo "check-extensions: $*" >&2; exit 1; }
-t=$(mktemp -d)
-loop=
-trap '[ -z "$loop" ] || losetup -d "$loop" || true; rm -rf "$t"' EXIT
+refuse_version() { echo "check-extensions: $*" >&2; exit 3; }
+unreadable() { echo "check-extensions: $*: its version cannot be read, nothing was changed" >&2; exit 4; }
+not_done() { echo "check-extensions: $*: the check could not be done, nothing was changed" >&2; exit 4; }
+installed=/var/lib/extensions/torngat-platform.raw
+rel=usr/lib/extension-release.d/extension-release.torngat-platform
+# Temporary files in a directory only root can write, on the root file system, whose reserved blocks
+# keep it writable for root when users have filled it (not /tmp or /run, which other users or packages
+# can fill: on Debian /run can hold world-writable directories). The boot's check runs after
+# local-fs.target, with the root mounted.
+install -d -m 0700 /var/lib/torngat-check && t=$(mktemp -d -p /var/lib/torngat-check) ||
+  not_done "no temporary directory in /var/lib/torngat-check"
+loop= dm= mnt=
+# A mount left (umount failed) keeps the directory: never remove files through it. What cannot be
+# released is named, so that a leak shows. Right after the umount, udev may still hold the device for
+# a moment: the release is tried again for about 2 s before the warning (not --deferred, which would
+# hide a device that stays held).
+again() { local i; for i in 1 2 3 4 5 6 7 8 9; do "$@" 2>/dev/null && return 0; sleep 0.2; done; "$@"; }
+cleanup() {
+  if [ -n "$mnt" ] && ! umount "$mnt"; then
+    warn "cannot unmount $mnt: $t, the device-mapper device ${dm:-(none)} and the loop device ${loop:-(none)} are left"
+    return
+  fi
+  [ -z "$dm" ] || again veritysetup close "$dm" || warn "cannot release the device-mapper device $dm"
+  [ -z "$loop" ] || again losetup -d "$loop" || warn "cannot release the loop device $loop"
+  rm -rf "$t"
+}
+trap cleanup EXIT
 
 # Partition types (x86-64): root, its verity hash and its verity signature.
 data=4f68bce3-e8cd-4db1-96e7-fbcaf984b709
@@ -98,14 +144,15 @@ check() { # IMAGE
   # As systemd-repart writes it (16 KiB): this JSON, then NULs to the end. Anything else (another key,
   # escapes, a key twice, a newline, a NUL within) is refused.
   ((sn <= 32)) || refuse "$img: unexpected signature partition"
-  at $((ss * 512)) $((sn * 512)) >"$t/part"
+  at $((ss * 512)) $((sn * 512)) >"$t/part" || not_done "$img: cannot write in $t"
   json=$(tr -d '\0' <"$t/part")
   [[ $json =~ ^\{\"rootHash\":\"([0-9a-f]{64})\",\"certificateFingerprint\":\"[0-9a-f]{64}\",\"signature\":\"([A-Za-z0-9+/]+={0,2})\"\}$ ]] &&
     cmp -s "$t/part" <(printf %s "$json"; head -c $((sn * 512 - ${#json})) /dev/zero) ||
     refuse "$img: unexpected signature partition"
   root=${BASH_REMATCH[1]}
-  printf %s "$root" >"$t/root"
-  base64 -d <<<"${BASH_REMATCH[2]}" >"$t/sig" || refuse "$img: unreadable signature"
+  printf %s "$root" >"$t/root" || not_done "$img: cannot write in $t"
+  base64 -d <<<"${BASH_REMATCH[2]}" >/dev/null || refuse "$img: unreadable signature"
+  base64 -d <<<"${BASH_REMATCH[2]}" >"$t/sig" || not_done "$img: cannot write in $t"
   # -nointern: the signer must be the given certificate; -noverify: nothing is trusted beyond it.
   for c in "${certs[@]}"; do
     openssl smime -verify -binary -inform DER -in "$t/sig" -content "$t/root" -certfile "$c" -nointern \
@@ -116,16 +163,91 @@ check() { # IMAGE
   dump=$(veritysetup dump "$img" --hash-offset=$((hs * 512)) 2>/dev/null) &&
     [ "$(awk -F: '/^Data blocks:/ { b = $2 } /^Data block size:/ { s = $2 } END { print b * s }' <<<"$dump")" = $((dn * 512)) ] ||
     refuse "$img: its signed root hash does not cover all its data"
+  # A loop device that cannot be had or released says nothing about the image (exit 4).
   loop=$(losetup --find --show --read-only --offset $((ds * 512)) --sizelimit $((dn * 512)) -- "$img") ||
-    refuse "$img: cannot read its data"
+    not_done "$img: no loop device for its data"
   veritysetup verify "$loop" "$img" "$root" --hash-offset=$((hs * 512)) >/dev/null 2>&1 ||
     refuse "$img: its data does not match its signed root hash"
-  losetup -d "$loop"
+  again losetup -d "$loop" || not_done "$img: cannot release the loop device $loop"
   loop=
+  # For version_of: the root hash checked, and where the data and its hash tree are.
+  checked=("$root" $((ds * 512)) $((dn * 512)) $((hs * 512)))
 }
 
+# Release versions, as Version in crates/hostupdate/src/version.rs reads and orders them. One line
+# each: crates/hostupdate/tests/scripts.rs loads them from here and compares them with Version.
+valid_version() { local LC_ALL=C; [[ $1 =~ ^[0-9]{4}\.[1-9][0-9]{0,2}\.(0|[1-9][0-9]{0,3})$ ]]; }
+version_key() { local y r v; IFS=. read -r y r v <<<"$1"; r=00$r v=000$v; echo "$y${r: -3}${v: -4}"; }
+older() { local LC_ALL=C; [[ $(version_key "$1") < $(version_key "$2") ]]; }
+
+# The value of the one line SYSEXT_VERSION_ID= of ROOT/$rel, a release version; nothing printed (and a
+# failure) otherwise. The file itself, not a link nor under a linked directory (it could point out of
+# ROOT), of at most 16 KiB.
+release_version() { # ROOT
+  local f=${1%/}/$rel r v
+  r=$(realpath -e -- "$1") && [ "$(realpath -e -- "$f" 2>/dev/null)" = "${r%/}/$rel" ] && [ -f "$f" ] &&
+    [ "$(stat -c %s -- "$f")" -le 16384 ] && [ "$(grep -c '^SYSEXT_VERSION_ID=' -- "$f")" = 1 ] || return 1
+  v=$(sed -n 's/^SYSEXT_VERSION_ID=//p' -- "$f")
+  valid_version "$v" && echo "$v"
+}
+
+# The version of the image check() just passed (IMAGE), into $version: its extension-release file
+# read through dm-verity under the root hash check() verified, so that what is read is what that
+# signature covers, even if the file changed since.
+# A failure to set these up is not a decision on the version (exit 4): veritysetup open does not read
+# the data (the check before verified it all), and a mount that fails may also be a file changed since.
+version_of() { # IMAGE
+  local img=$1
+  loop=$(losetup --find --show --read-only --offset "${checked[1]}" --sizelimit "${checked[2]}" -- "$img") ||
+    unreadable "$img: no loop device for its data"
+  dm=torngat-check-$$
+  veritysetup open "$loop" "$dm" "$img" "${checked[0]}" --hash-offset="${checked[3]}" >/dev/null 2>&1 ||
+    { dm=; unreadable "$img: cannot open its data under its signed root hash"; }
+  mkdir "$t/mnt" || unreadable "$img: cannot make a mount point"
+  mount -t erofs -o ro,nodev,nosuid,noexec "/dev/mapper/$dm" "$t/mnt" ||
+    unreadable "$img: cannot mount its data (or the file changed since it was checked)"
+  mnt=$t/mnt
+  version=$(release_version "$mnt") ||
+    refuse_version "$img: its version cannot be read (one line SYSEXT_VERSION_ID=year.release.revision in $rel, the file itself)"
+}
+
+case ${1:-} in
+  --version | --update)
+    [ $# -eq 2 ] && [ -f "$2" ] || refuse "usage: check-extensions [--version | --update] [FILE]"
+    # Every tool the check runs, so that a missing one is said as such.
+    for c in awk base64 blkid cmp dd grep gzip head losetup mkdir mount od openssl partx realpath rm sed \
+      sleep stat systemd-dissect tail tr umount veritysetup wc xargs; do
+      command -v "$c" >/dev/null || not_done "$c is missing"
+    done
+    img=$(realpath -- "$2")
+    check "$img"
+    version_of "$img"
+    [ "$1" = --update ] || { echo "$version"; exit 0; }
+    # The floor: the merged extension's version (the file comes from it: the image's own /usr has
+    # none), else the installed file's, checked and read in a process of its own. That file not being
+    # an extension signed for this image (it can never merge: exit 1) leaves no floor; its version not
+    # a release version (exit 3) refuses, as a merged one would; the check not done (exit 4) refuses
+    # as not decided.
+    floor=
+    if [ -e "/$rel" ] || [ -L "/$rel" ]; then
+      floor=$(release_version /) ||
+        refuse_version "the merged platform extension's version cannot be read (/$rel, the file itself): the new one cannot be compared with it"
+      what="the merged platform extension's"
+    elif [ -e "$installed" ] || [ -L "$installed" ]; then
+      # Its version is the floor when its check passes; a check that fails, for any reason (the
+      # file, a tool, the system), decides nothing and refuses: removing the file is the way past it.
+      floor=$("$0" --version "$installed" 2>"$t/floor.err") && valid_version "$floor" ||
+        refuse_version "the installed platform extension ($installed, not merged) could not be checked, so the new one cannot be compared with it: $(tr '\n' ' ' <"$t/floor.err" 2>/dev/null) To install any signed version, remove it first: rm $installed"
+      what="the installed platform extension's (not merged)"
+    fi
+    [ -z "$floor" ] || ! older "$version" "$floor" ||
+      refuse_version "$img: version $version is older than $what, $floor"
+    echo "$version"
+    exit 0
+    ;;
+esac
 if [ $# -gt 0 ]; then
-  [ $# -eq 1 ] && [ -f "$1" ] || refuse "usage: check-extensions [FILE]"
+  [ $# -eq 1 ] && [ -f "$1" ] || refuse "usage: check-extensions [--version | --update] [FILE]"
   check "$(realpath -- "$1")" # an absolute path: no argument below can look like an option
   exit 0
 fi
