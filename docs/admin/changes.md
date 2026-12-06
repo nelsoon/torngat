@@ -221,8 +221,8 @@ booted. It does not vote in this version (see [More controllers](nodes.md#more-c
   check memberships), and a controller member's `torngatd` does not start on it (its membership section is a
   controller's on a node that is not the first controller). Taking the role away does not help then: the ended
   membership is kept for good, with its mark. Going back after a controller member was given the keys is not
-  possible in this version, not even by restoring a backup with the previous version (it refuses the same
-  membership). Before the keys were given to any controller member (`torngat member list` shows no controller member
+  possible in this version, not even by restoring a backup taken after the first delivery with the previous version
+  (it refuses the same membership); a backup taken before the first delivery restores. Before the keys were given to any controller member (`torngat member list` shows no controller member
   that holds them or waits for its report), take the role `controller` away from every node but the first, and wait
   until `torngat member list` no longer lists them; then go back.
 
