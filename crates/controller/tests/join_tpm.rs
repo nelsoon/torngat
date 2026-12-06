@@ -503,6 +503,7 @@ async fn a_controller_member_proves_its_boot_and_takes_the_keys() {
     )
     .unwrap();
     let data = tempfile::tempdir().unwrap();
+    torngat_agent::controller_keys::prepare(data.path()).unwrap();
     let ids =
         torngat_agent::controller_keys::install(data.path(), &creds.ca_pem, &secrets, &rec.id)
             .unwrap();

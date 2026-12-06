@@ -47,8 +47,9 @@ pub(crate) async fn run(
 ) {
     let mut wait = FIRST_WAIT;
     let mut last: Option<String> = None;
+    let mut known = None;
     loop {
-        let pause = match attempt(&data, &agent, &wired).await {
+        let pause = match attempt(&data, &agent, &wired, &mut known).await {
             Ok(Step::Done) => {
                 wait = FIRST_WAIT;
                 last = None;
@@ -74,27 +75,36 @@ pub(crate) async fn run(
 }
 
 /// One attempt: the certificate if it has none valid for long, then the keys if it holds none.
+/// `known`: the ids of the keys it holds, once read or written (the platform key is read from its
+/// file once per start, not at each attempt). Everything that can fail is done before the keys are
+/// asked for (they are given once): a write cut short brought to an end, the directories ready and
+/// empty, the store's platform key id read.
 async fn attempt(
     data: &Path,
     agent: &torngat_agent::AgentConfig,
     wired: &torngat_peer::Wired,
+    known: &mut Option<torngat_api::node::ControllerKeys>,
 ) -> Res<Step> {
+    use torngat_agent::controller_keys as keys;
     let ca_pem = std::str::from_utf8(&agent.ca_pem)?;
-    let held = torngat_agent::controller_keys::held(data, ca_pem)?;
-    if let Some(ids) = &held {
-        torngat_agent::inventory::set_controller_keys(Some(ids.clone()));
+    if known.is_none() {
+        keys::recover(data)?;
+        *known = keys::held(data, ca_pem)?;
+        torngat_agent::inventory::set_controller_keys(known.clone());
     }
     if !torngat_peer::knows_voters(&wired.store).await? {
         return Ok(Step::NoData);
     }
     certificate(data, agent).await?;
-    if held.is_none() {
-        let secrets = torngat_agent::controller_keys::fetch(agent).await?;
+    if known.is_none() {
+        keys::prepare(data)?;
         let id = platform_key_id(wired).await?;
-        let ids = torngat_agent::controller_keys::install(data, ca_pem, &secrets, &id)?;
+        let secrets = keys::fetch(agent).await?;
+        let ids = keys::install(data, ca_pem, &secrets, &id)?;
         tracing::warn!(ca_sha256 = %ids.ca_sha256, platform_key_id = %ids.platform_key_id,
             "controller member: holds the cluster CA's key and the platform key");
-        torngat_agent::inventory::set_controller_keys(Some(ids));
+        torngat_agent::inventory::set_controller_keys(Some(ids.clone()));
+        *known = Some(ids);
     }
     Ok(Step::Done)
 }
