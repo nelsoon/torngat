@@ -188,7 +188,95 @@ impl std::fmt::Debug for Store {
     }
 }
 
+/// The locks an open store holds on its directory (its log's and its database's), held by
+/// someone else than an open store: [`lock`].
+#[derive(Debug)]
+pub struct DirLock {
+    _held: Vec<std::fs::File>,
+}
+
+/// Takes the locks that [`Store::open`] takes on the store in `dir` (its log's and its database's
+/// lock files), without opening it: refused (`WouldBlock`) while a store, in this process or
+/// another, holds that directory open. Lock files that are not there (a directory never opened as
+/// a store) are not made: nothing holds them. Released when the result is dropped.
+pub fn lock(dir: &Path) -> std::io::Result<DirLock> {
+    // The log's (`chunked_wal`'s `LOCK`) and the database's (`fjall`'s `lock`): both `flock`.
+    let mut held = Vec::new();
+    for file in [dir.join("log").join("LOCK"), dir.join("sm").join("lock")] {
+        let f = match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&file)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        match f.try_lock() {
+            Ok(()) => held.push(f),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    format!("{}: the store is open", dir.display()),
+                ));
+            }
+            Err(std::fs::TryLockError::Error(e)) => return Err(e),
+        }
+    }
+    Ok(DirLock { _held: held })
+}
+
+/// The store's Raft group as this replica sees it now, from its Raft metrics: for operators to
+/// read, never to decide from.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GroupView {
+    /// The leader this replica knows of.
+    pub leader: Option<NodeId>,
+    /// The voters and learners of its effective membership.
+    pub voters: std::collections::BTreeSet<NodeId>,
+    pub learners: std::collections::BTreeSet<NodeId>,
+    /// Its last log index.
+    pub last_log: u64,
+    /// On the leader only: each other member's last matched index (`None`: none yet) and the
+    /// time since it last acknowledged a heartbeat or an append (`None`: never).
+    pub followers: BTreeMap<NodeId, (Option<u64>, Option<Duration>)>,
+}
+
 impl Store {
+    /// The store's Raft group as this replica sees it now ([`GroupView`]).
+    pub fn group(&self) -> GroupView {
+        use openraft::Instant as _;
+        let m = self.raft.metrics();
+        let m = m.borrow_watched();
+        let membership = m.membership_config.membership();
+        let voters: std::collections::BTreeSet<NodeId> = membership.voter_ids().collect();
+        let learners = membership
+            .nodes()
+            .map(|(id, _)| *id)
+            .filter(|id| !voters.contains(id))
+            .collect();
+        let mut followers = BTreeMap::new();
+        if m.current_leader == Some(self.id) {
+            for (id, matched) in m.replication.iter().flatten() {
+                let contact = m
+                    .heartbeat
+                    .as_ref()
+                    .and_then(|h| h.get(id).cloned().flatten())
+                    .map(|t| t.elapsed());
+                if *id != self.id {
+                    followers.insert(*id, (matched.as_ref().map(|l| l.index), contact));
+                }
+            }
+        }
+        GroupView {
+            leader: m.current_leader,
+            voters,
+            learners,
+            last_log: m.last_log_index.unwrap_or(0),
+            followers,
+        }
+    }
+
     /// Opens (or creates) the replica stored in `dir` and starts its Raft node. The node does
     /// nothing until it is [initialized](Store::initialize) or added to an existing cluster.
     pub async fn open<N>(

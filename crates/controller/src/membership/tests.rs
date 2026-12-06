@@ -201,3 +201,30 @@ fn a_learner_raft_no_longer_has_is_added_again() {
         assert_eq!(plan(&m, &unsettled, yes), vec![], "{state:?}");
     }
 }
+
+/// A node that holds the role and cannot become a member is logged when its refusal is new to the
+/// previous pass's set: once while it stays refused for the same reason, again for another reason,
+/// and again after a pass in which it was not refused (it became a member, or its role went).
+#[test]
+fn a_refused_member_is_logged_once_while_it_stays_refused() {
+    let n = Name::new("refused-node").unwrap();
+    let pass = |w: Option<&str>| {
+        w.map(|w| BTreeMap::from([(n.clone(), w.to_owned())]))
+            .unwrap_or_default()
+    };
+    let logged = |before: &BTreeMap<Name, String>, now: &BTreeMap<Name, String>| {
+        new_refusals(before, now).len()
+    };
+    let (p0, p1, p2, p3, p4) = (
+        pass(None),
+        pass(Some("not active")),
+        pass(Some("not active")),
+        pass(Some("not enrolled")),
+        pass(None),
+    );
+    assert_eq!(logged(&p0, &p1), 1, "new");
+    assert_eq!(logged(&p1, &p2), 0, "still refused, same reason");
+    assert_eq!(logged(&p2, &p3), 1, "another reason");
+    assert_eq!(logged(&p3, &p4), 0, "no longer refused");
+    assert_eq!(logged(&p4, &p3), 1, "refused again later");
+}
