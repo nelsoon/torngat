@@ -94,6 +94,61 @@ pub struct MemberStatus {
     pub since: time::OffsetDateTime,
 }
 
+/// The members of the store's Raft group with their health (`GET /v1/platform/members`, operator
+/// API): each record that is not removed, with what the answering controller's Raft says of it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemberList {
+    pub members: Vec<MemberHealth>,
+    /// The leader the answering controller knows of (its Raft id), if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leader: Option<u64>,
+    /// Why the Raft fields are absent, when they are (the answering controller is not the leader:
+    /// only the leader knows how far each member is).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raft_note: Option<String>,
+    /// Ids of member records that cannot be read (left out of `members`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreadable: Vec<u64>,
+}
+
+/// One member of [`MemberList`]: its record, and what the leader's Raft says of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemberHealth {
+    /// Its Raft id.
+    pub id: u64,
+    pub node: crate::Name,
+    pub kind: MemberKind,
+    pub state: MemberState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<std::net::SocketAddr>,
+    /// When its record entered its state.
+    #[serde(with = "time::serde::rfc3339")]
+    pub since: time::OffsetDateTime,
+    /// Its place in Raft's membership, as the leader sees it (absent when not answered by the
+    /// leader).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raft_role: Option<RaftRole>,
+    /// How many log entries it is behind the leader: the leader's last log index minus the last
+    /// index the leader knows it holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub behind: Option<u64>,
+    /// Milliseconds since it last acknowledged the leader (absent: never, or not answered by the
+    /// leader).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_contact_ms: Option<u64>,
+}
+
+/// A member's place in Raft's membership.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RaftRole {
+    Leader,
+    Voter,
+    Learner,
+    /// Recorded, not in Raft's membership (being added, or taken out).
+    NotInRaft,
+}
+
 /// What the controller tells a node of its membership of the store's Raft group, in the node's
 /// `Sync` stream (kind `MEMBER`, one object per node). Control protocol only: never on an API
 /// route. Read from the member records, never from what a node reports.
@@ -1240,6 +1295,40 @@ mod tests {
             states,
             ["adding", "learner", "ready", "voter", "removing", "removed"]
         );
+    }
+
+    /// The member list's wire form: Raft roles by name, and every field that may be unknown left
+    /// out when it is (not answered by the leader, nothing unreadable).
+    #[test]
+    fn the_member_list_on_the_wire() {
+        use RaftRole::*;
+        let roles = [Leader, Voter, Learner, NotInRaft]
+            .map(|r| serde_json::to_value(r).unwrap_or_default());
+        assert_eq!(
+            roles,
+            ["leader", "voter", "learner", "not_in_raft"].map(serde_json::Value::from)
+        );
+        let bare = MemberList {
+            members: vec![MemberHealth {
+                id: 2,
+                node: crate::Name::new("n2").unwrap_or_else(|e| unreachable!("{e}")),
+                kind: MemberKind::NonVoting,
+                state: MemberState::Adding,
+                address: None,
+                since: time::OffsetDateTime::UNIX_EPOCH,
+                raft_role: None,
+                behind: None,
+                last_contact_ms: None,
+            }],
+            ..Default::default()
+        };
+        let text = serde_json::to_string(&bare).unwrap_or_default();
+        assert_eq!(
+            text,
+            r#"{"members":[{"id":2,"node":"n2","kind":"non_voting","state":"adding","since":"1970-01-01T00:00:00Z"}]}"#
+        );
+        let back: MemberList = serde_json::from_str(&text).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(back, bare);
     }
 
     /// A peer address is one other members can reach: unicast, not loopback nor unspecified, a

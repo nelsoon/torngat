@@ -73,12 +73,40 @@ The cluster is then as it was at the backup:
 - Settings are those of then, such as whether nodes need a TPM, and which TPM makers' certificates are trusted.
 - Memberships of the controllers' store ([Standby controllers](nodes.md#standby-controllers)): the restored
   controller stays member 1, now for its new identity. It keeps the peer address it had, unless you give
-  `torngatd restore --peer-address <ip>[:<port>]` (a machine with another address); restore prints which address it
-  has. A backup made by a version without memberships gets member 1 without a peer address unless you give one; set it
-  once later otherwise. The other memberships of then (standby controllers) are on their way out (`removing`): the
-  restored cluster is a new one, and those nodes hold the old one's state. They keep that copy, and their peer
-  listener, until cleared: see [Standby controllers](nodes.md#when-a-member-was-away). Taken-away memberships stay as
-  they were.
+  `torngatd restore --peer-address <ip>[:<port>]` (a machine with another address), which also becomes the node's own
+  `spec.peer_address`; restore prints which address it has. A backup made by a version without memberships gets member
+  1 without a peer address unless you give one; set it once later otherwise.
+- Standby controllers of then: you choose which ones the restored cluster keeps, by name, with
+  `--keep-standby <node>` (once per standby). A standby removed since the backup was made is then not let back in by
+  the restore. Restore prints every standby the backup has, kept or not. Before it writes anything, it refuses a name
+  that is not one of them, a name whose node no longer holds the role `standby-controller` in the backup (give it the
+  role after the restore instead), and a backup holding a node record it cannot read (`a node record of the backup
+  cannot be read`: whether that node holds the role cannot be told; restore an earlier backup, or repair that record
+  in the old cluster and make a new backup). Every old membership ends (`removed`). Every node not named loses its role
+  `standby-controller`, whatever state its membership was in (give the role again later to make it a standby). A kept
+  standby keeps the role, and the restored controller, once it runs, makes it a member again with a new number, with
+  the same checks as when the role is given (the node active, enrolled, its key in its TPM when the cluster requires
+  it, a peer address); `torngat member list` shows it. Its peer address is the one the backup holds for it (the node's
+  `spec.peer_address`, else the address its connection to the controller comes from); if the node has moved, set its
+  address with the role (`torngat node set-roles <node> <its roles> --peer-address <ip>`) before it becomes a member,
+  or while its membership is still `adding`. The restored cluster is a new one, and those nodes hold the old one's copy of the store, which they keep,
+  refusing what the restored cluster tells them, until it is cleared. On each kept standby, clear its copy
+  ([Clear a standby's copy](nodes.md#clear-a-standbys-copy)); clear the others' too, to free their disk:
+
+  ```sh
+  systemctl stop torngatd
+  torngatd member reset
+  systemctl start torngatd
+  ```
+
+  A kept one then joins the restored cluster and receives a whole new copy. A kept standby that does not pass those
+  checks gets no new membership until it does: the controller's log says why (`a node holds the role
+  standby-controller but cannot become a member now`); fix the cause, or take its role away. Memberships that were
+  being taken away stay so, and end by themselves.
+
+  ```sh
+  torngatd restore --backup torngat-backup --keep-standby n2 --keep-standby n3
+  ```
 - A backup made by an earlier version is refused before anything is written.
 - A backup whose memberships are not one controller, member 1, of the controller being restored, a voter, is refused
   before anything is written (a backup of several controllers: their restore comes in a later version).

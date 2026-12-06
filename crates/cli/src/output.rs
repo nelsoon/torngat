@@ -122,6 +122,55 @@ pub const NODES: Columns = Columns {
     },
 };
 
+/// Members of the store, with their health as the leader sees it.
+pub const MEMBERS: Columns = Columns {
+    headers: &[
+        "ID",
+        "NODE",
+        "KIND",
+        "STATE",
+        "PEER ADDRESS",
+        "RAFT",
+        "BEHIND",
+        "LAST CONTACT",
+    ],
+    row: |v| {
+        let contact = v
+            .pointer("/last_contact_ms")
+            .and_then(Value::as_u64)
+            .map_or("-".to_string(), |ms| format!("{:.1}s", ms as f64 / 1000.0));
+        vec![
+            field(v, "/id"),
+            field(v, "/node"),
+            field(v, "/kind"),
+            field(v, "/state"),
+            field(v, "/address"),
+            field(v, "/raft_role").replace('_', " "),
+            field(v, "/behind"),
+            contact,
+        ]
+    },
+};
+
+/// What goes with the member list: why the Raft columns are empty (not the leader), and records
+/// that cannot be read.
+pub fn member_notes(v: &Value) -> Vec<String> {
+    let mut notes = Vec::new();
+    if let Some(n) = v.pointer("/raft_note").and_then(Value::as_str) {
+        notes.extend([sanitize(n.as_bytes())]);
+    }
+    if let Some(ids) = v.pointer("/unreadable").and_then(Value::as_array)
+        && !ids.is_empty()
+    {
+        let ids: Vec<String> = ids.iter().map(Value::to_string).collect();
+        notes.extend([format!(
+            "member records that cannot be read: {}",
+            ids.join(", ")
+        )]);
+    }
+    notes
+}
+
 /// A node's roles, `-` for none.
 fn roles(v: &Value) -> String {
     match list(v, "/spec/roles") {
@@ -351,6 +400,37 @@ mod tests {
         let t = pretty_json(&v);
         assert_eq!(t, "{\n  \"m\": \"a\\u202eb\\udb40\\udc41\"\n}");
         assert_eq!(serde_json::from_str::<Value>(&t).unwrap(), v);
+    }
+
+    /// The member list's table: Raft's columns as given, `-` when not known; the notes that go with
+    /// it, cleaned for the terminal.
+    #[test]
+    fn members_and_their_health() {
+        let leader = json!({"id": 1, "node": "c1", "kind": "controller", "state": "voter",
+            "address": "192.0.2.1:7445", "since": "2026-01-01T00:00:00Z", "raft_role": "leader",
+            "behind": 0});
+        let standby = json!({"id": 2, "node": "s2", "kind": "non_voting", "state": "adding",
+            "since": "2026-01-01T00:00:00Z", "raft_role": "not_in_raft"});
+        let learner = json!({"id": 3, "node": "s3", "kind": "non_voting", "state": "ready",
+            "address": "192.0.2.3:7445", "since": "2026-01-01T00:00:00Z", "raft_role": "learner",
+            "behind": 2, "last_contact_ms": 1500});
+        assert_eq!(
+            render(&MEMBERS, &[leader, standby, learner]),
+            "ID  NODE  KIND        STATE   PEER ADDRESS    RAFT         BEHIND  LAST CONTACT\n\
+             1   c1    controller  voter   192.0.2.1:7445  leader       0       -\n\
+             2   s2    non_voting  adding  -               not in raft  -       -\n\
+             3   s3    non_voting  ready   192.0.2.3:7445  learner      2       1.5s\n"
+        );
+        let v = json!({"members": [], "raft_note": "not the leader\u{1b}[31m",
+            "unreadable": [9, 12]});
+        assert_eq!(
+            member_notes(&v),
+            [
+                "not the leader^[[31m",
+                "member records that cannot be read: 9, 12"
+            ]
+        );
+        assert!(member_notes(&json!({"members": []})).is_empty());
     }
 
     #[test]

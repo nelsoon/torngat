@@ -243,10 +243,34 @@ keeps its address and logs that it was told of another one.
 controller's log says each step (`member record moved`, `changing the store's Raft membership`); the standby's says
 when it became a member, and its peer listener's address.
 
+`torngat member list` shows every member with its health, as the controller that leads the store sees it:
+
+```sh
+torngat member list
+ID  NODE  KIND        STATE  PEER ADDRESS   RAFT     BEHIND  LAST CONTACT
+1   n1    controller  voter  10.0.0.1:7445  leader   0       -
+2   n2    non_voting  ready  10.0.0.2:7445  learner  0       0.1s
+```
+
+| Column | Meaning |
+|---|---|
+| `ID`, `NODE`, `KIND`, `STATE`, `PEER ADDRESS` | its membership, as in `status.member` (removed members are not listed) |
+| `RAFT` | `leader`, `voter`, `learner` (a standby that receives the store), or `not in raft` (being added, or taken out) |
+| `BEHIND` | how many changes of the store it has not confirmed yet: the leader's last change minus the last one the member confirmed |
+| `LAST CONTACT` | how long ago it last answered the leader (`-`: not since the leader took over) |
+
+Only the leader knows the last three columns: when the controller that answers is not the leader, they are empty
+and the command says so. The expiry of member certificates is not shown (the controller does not keep it); a
+standby's log says when it renews its certificate. Only the administrator can see the list (`GET
+/v1/platform/members`, `-o json` for the full answer).
+
 ### When a member was away
 
 A standby that was off or cut off catches up by itself when it is back: the controller sends it what it missed, or a
-whole new copy. Its member certificate is renewed from the controller when it is due. If its role was taken away
+whole new copy. Its member certificate is renewed from the controller when it is due; one that expired while the
+standby was away (30 days) is not used: the standby asks the controller for a new one when it starts. That needs its
+node certificate: if that expired too (a year), give the node a new one first with a renewal token
+(see [A node whose certificate has expired](#a-node-whose-certificate-has-expired)). If its role was taken away
 meanwhile, it is told to leave when it reconnects, and does. A standby drops its copy only when its own cluster tells it
 to: when it leaves there, or when that cluster gives it a new number (its role taken away and given back), and an older
 number of the same cluster is ignored. Anything another cluster tells it (after a restore, for example) is refused and
@@ -254,15 +278,60 @@ logged, and its copy is kept.
 
 A standby whose copy of the store is lost (its disk replaced, `/var/lib/torngat/store` deleted) does not start its
 copy again: it runs on as a plain node (its instances and the rest of its work go on) and says so in its log every 30
-seconds. To repair it, take its role away: the node is told to leave, removes what is left of its copy and its member
-certificate, and restarts `torngatd` once as a plain node. Then give the role back: it becomes a new member, with a new
-number, and gets a whole new copy. The same applies to a standby whose copy cannot start for another reason that its log
-names, as long as the cluster it belongs to is the one the controller runs.
+seconds. To repair it, [renew it](#give-a-standby-a-fresh-copy) from the controller. The same applies to a standby
+whose copy cannot start for another reason that its log names, as long as the cluster it belongs to is the one the
+controller runs.
 
-After a [restore](backup.md#restore), the standbys of the old cluster belong to a cluster that no longer runs: the
-restored one marks their memberships `removed`, but what it tells them is refused, so they keep their copy of the old
-store on disk and their peer listener (which no member of the new cluster calls). This version has no command that
-clears them; the way that works is to reinstall such a node and join it again.
+After a [restore](backup.md#restore), the standbys of the old cluster hold a copy of a cluster that no longer runs,
+and what the restored cluster tells them is refused. The restore keeps the role only on those you name
+(`--keep-standby`), and the restored controller makes each a member again with a new number; it prints them all:
+[clear the copy](#clear-a-standbys-copy) of each kept one, and it joins the restored cluster.
+
+### Give a standby a fresh copy
+
+To give a standby a fresh copy of the store inside the cluster (its copy is lost, damaged, or you want it started
+anew), renew it from the controller; the node keeps running:
+
+```sh
+torngat member renew n2
+torngat member list          # its old number goes, a new one comes, then `ready`
+```
+
+Its membership ends (`removing`, then `removed`), and, as the node still has the role `standby-controller`, the
+controller makes it a member again under a new number, with the same checks as when the role is given (the node active,
+enrolled, a peer address). The node wipes its copy, restarts `torngatd` once (its instances keep running), and receives
+a whole new copy, then every change. Refused for a node without the role, for a controller, while its membership is
+already being removed (wait for it), and for a node that could not be made a member again now (not active, not
+enrolled, a key in a file while the cluster requires TPMs, no peer address): the message says why, and nothing changes.
+Other changes of the node work during a renewal (its target host version, its other roles), except giving the role
+`standby-controller` back after it was taken away: that is refused while the old membership is still being removed. If the node stops passing those
+checks during the renewal, its membership ends and no new one is made until it passes them again: the controller's log
+says why (`a node holds the role standby-controller but cannot become a member now`), and `torngat member list` no
+longer lists it; fix the cause, or take the role away. To end a standby's membership for good, take its role away
+instead.
+
+### Clear a standby's copy
+
+`torngatd member reset` is for a copy that belongs to another cluster (after a restore) or to a cluster that is gone.
+Inside a running cluster, use [`torngat member renew`](#give-a-standby-a-fresh-copy) instead. Run as root on the
+standby with `torngatd` stopped, it deletes the node's copy of the store and its member certificate, and the node's
+membership in `/var/lib/torngat/node.json`:
+
+```sh
+systemctl stop torngatd
+torngatd member reset
+systemctl start torngatd
+```
+
+It prints what it removed (`/var/lib/torngat/store`, `/var/lib/torngat/member`, and the membership). Nothing else is
+touched: the node's identity and key, its instances, volumes and pools stay as they are. It is refused while
+`torngatd` runs, on a controller (its store is the cluster's: a controller is set up again with
+[`torngatd restore`](backup.md#restore)), and when there is nothing to clear. Nothing can run it from another machine.
+
+After the start, the node runs as a plain node, and joins the cluster that makes it a member under a new number (after
+a restore: the restored cluster). It keeps a note of the membership it cleared: if that membership is still current in
+its cluster (the reset was run instead of a renewal), the node does not join it again, and says in its log to run
+`torngat member renew <node>` on the controller; once renewed, it joins under the new number.
 
 Each member has a number of its own, never given to another member, also after it leaves. `node get` shows the
 node's membership in `status.member`:
@@ -290,8 +359,10 @@ torngat node set-roles n2 compute,standby-controller --peer-address 10.0.1.2
 
 Once it has moved on (any other state), its address cannot change: the call is refused and says so. A different
 `--peer-address` is refused on a member being removed, and also in the same call that takes its role away. If a
-correction reaches the membership only after it has moved on, the call is refused, says which address the member keeps,
-and the node's `spec.peer_address` is set back to that address.
+correction reaches the membership only after it has moved on, the call is refused, says which address the member
+keeps, and nothing of that call is saved (its roles and other settings stay as they were): send it again without the
+address. If another change of the node came in between, that change stays, and only the node's `spec.peer_address` is
+set back to the address the member keeps.
 
 Giving the role is refused, and nothing changes, for a node that:
 
