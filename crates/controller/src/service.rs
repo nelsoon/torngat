@@ -107,6 +107,8 @@ struct Report {
     #[serde(default)]
     agent_version: Option<String>,
     #[serde(default)]
+    peer_protocol: Option<u32>,
+    #[serde(default)]
     inventory: torngat_api::node::Inventory,
     #[serde(default)]
     certificate: Option<torngat_api::node::NodeCertificate>,
@@ -125,6 +127,7 @@ impl Report {
         let status = NodeStatus {
             phase: self.phase,
             agent_version: self.agent_version,
+            peer_protocol: self.peer_protocol,
             inventory: self.inventory,
             certificate: self.certificate,
             held_certificate_expire_time: self.held_certificate_expire_time,

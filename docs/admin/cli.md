@@ -91,6 +91,20 @@ renew` on that node, see [A node whose certificate has expired](nodes.md#a-node-
 writes the token to `--out`, a file it makes with mode 0600 (it refuses one that exists), and never prints it. It is
 refused for the controller's own node, whose certificate `torngatd run` renews when it starts.
 
+## Cluster level
+
+```sh
+torngat level show
+torngat level hold
+torngat level unhold
+```
+
+`level show` prints the cluster level, the release `year.release` that every controller and standby controller runs,
+and whether it is held: `{"level": "2026.1", "hold": false}`. `level hold` keeps it from rising, for example to be able
+to go back to the previous release, and `level unhold` lets it rise again once every member runs a higher release. Both
+print the level as stored afterwards. The level itself cannot be set: the controller that leads raises it, and never
+lowers it (see [The cluster level](changes.md#the-cluster-level)). Only an administrator can use these commands.
+
 ## Members of the store
 
 ```sh

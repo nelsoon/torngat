@@ -612,14 +612,20 @@ fn files_using(ident: &str) -> Vec<String> {
     found
 }
 
-/// `local_get` is not linearizable: it may only serve the peer transport's authorization.
-/// Scans the workspace's crates for any other file that uses the identifier (a call, a path, a
-/// method reference, a comment).
+/// `local_get` is not linearizable: it may only serve the peer transport's authorization and the
+/// stored level (`torngat_peer::stored_level`), which is read for the peer protocol number and for
+/// the standby's start-up check of its own numbers against it. Scans the workspace's crates for
+/// any other file that uses the identifier (a call, a path, a method reference, a comment).
 #[test]
 fn local_get_is_called_only_where_allowed() {
-    // The definition, and this test file (which tests it). The peer transport's file must be
-    // added here by name in the change that adds it, and nothing else.
-    const ALLOWED: [&str; 2] = ["crates/store/src/lib.rs", "crates/store/tests/store.rs"];
+    // The definition, this test file (which tests it), and the peer transport's file that reads
+    // the stored level. A caller is added here by name in the change that adds it, and nothing
+    // else.
+    const ALLOWED: [&str; 3] = [
+        "crates/store/src/lib.rs",
+        "crates/store/tests/store.rs",
+        "crates/peer/src/stored.rs",
+    ];
     let found = files_using("local_get");
     assert!(
         found.iter().all(|f| ALLOWED.contains(&f.as_str())),

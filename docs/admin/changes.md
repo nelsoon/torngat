@@ -72,6 +72,51 @@ which the old token no longer works.
   written or read). For a TPM whose maker's certificate the cluster does not have, make its join token for that TPM
   (its pin from `torngatd tpm-pin`, as `ek_sha256`).
 
+## The cluster level
+
+The cluster keeps a **level**: the release, `year.release` (for example `2026.1`), that every controller and standby
+controller of the cluster runs. `torngatd init` sets it to its own release. The controller that leads raises it, within
+a minute, once every current member reports that release or a higher one; a member that has not reported a version
+(its node is not known, has not reported, or reports something that is not a version) keeps the level where it is, and
+so does a member that is down, which counts as the release it last reported. The level is never lowered, and a
+controller never raises it above its own release. Today the level decides one thing: the number of the protocol that
+the controllers and standbys use between themselves.
+
+```sh
+torngat level show      # {"level": "2026.1", "hold": false}
+torngat level hold      # keep the level from rising
+torngat level unhold    # let it rise again
+```
+
+Today no level changes what the members send to each other: every level uses the same protocol. The hold exists so
+that a later release, which may change what the members say to each other at a higher level, can be taken back: hold
+the level before updating the controllers, and take the hold off once the update has proved itself; the level then
+rises as soon as every member runs the new release. A level that has risen is not lowered by going back, and a
+controller refuses to start on, or to restore a backup of, a level above its own release: the message names both
+releases, and you use a release at least that of the level.
+
+The level does not rise while a member's node is on a trial boot of a new host image (see [Two copies of the operating
+system](#two-copies-of-the-operating-system)), or while its last update failed or is unknown: it rises once the new
+image is kept. Update one release at a time, and take the hold off (`torngat level unhold`) before the next update.
+
+**A controller does not start: "holds the cluster level X, above this release"**: the cluster's level rose to a release
+newer than the one this controller now runs, usually because the machine went back to the previous host image after the
+level rose. Start the newer boot entry from the boot menu (the machine keeps both copies of the image), or install the
+newer release; a controller never lowers the level. A message that says the level asks for a peer protocol this release
+does not accept means the same: the controller is more than one release behind, and has to be updated one release at a
+time.
+
+A controller or standby whose node reports an older release, or none, keeps the level where it is for as long as it
+does: if the level seems stuck, `torngat node list` shows each node's agent version; update the node, or take its
+role away. A standby controller is not added to the cluster (its record stays `adding`) while its node reports a
+release below the level or none, or a peer protocol number (`status.peer_protocol` in `torngat node get`; a node that does not report one counts as 1) that does not accept the level's; the controller's log says so once.
+
+- **After this update an existing controller does not start**: its store holds no level, and `torngatd run` stops with
+  the message about a controller set up by an earlier version, as for [the admin token and the TPM vendor
+  roots](#the-admin-token-and-the-tpm-vendor-roots-are-kept-in-the-cluster) (the same cost: setting it up again makes
+  a new cluster). A backup made before this update is refused by `torngatd restore` for the same reason. A restore
+  keeps the level the backup holds.
+
 ## Boot proof at join
 
 A node now proves, at join, what it booted: Secure Boot on, the firmware's Secure Boot lists holding only certificates

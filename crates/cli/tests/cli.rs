@@ -427,6 +427,24 @@ async fn version_of_client_and_server() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_level_is_shown_and_held_through_the_api() {
+    let e = Env::new().await;
+    let o = e.ok(&["level", "show"]).await;
+    assert_eq!(o.json(), json!({"level": "2026.1", "hold": false}));
+    let o = e.ok(&["level", "hold"]).await;
+    assert_eq!(o.json(), json!({"level": "2026.1", "hold": true}));
+    let o = e.ok(&["level", "show"]).await;
+    assert_eq!(o.json(), json!({"level": "2026.1", "hold": true}));
+    let o = e.ok(&["level", "unhold"]).await;
+    assert_eq!(o.json(), json!({"level": "2026.1", "hold": false}));
+    // A wrong token is refused.
+    std::fs::write(e.dir.path().join("bad"), "wrong\n").unwrap();
+    let o = e.exec(&["level", "show"], "bad", &e.api).await;
+    assert_ne!(o.code, 0);
+    e.store.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn images_and_networks_against_the_api() {
     let e = Env::new().await;
     fn in_project<'a>(rest: &[&'a str]) -> Vec<&'a str> {

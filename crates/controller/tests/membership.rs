@@ -742,6 +742,168 @@ async fn read_index(
         .map_err(|s| s.to_string())
 }
 
+/// The node of member `name`'s record reports `version` (none: no version).
+async fn report(store: &Store, node: &Name, version: Option<&str>) {
+    let k = torngat_controller::keys::node(node).unwrap();
+    let v = store.get(&k).await.unwrap().unwrap();
+    let mut n: torngat_api::node::Node = serde_json::from_slice(&v.value).unwrap();
+    n.status.agent_version = version.map(str::to_owned);
+    store
+        .put(
+            k,
+            serde_json::to_vec(&n).unwrap(),
+            Precondition::Revision(v.revision),
+        )
+        .await
+        .unwrap();
+}
+
+/// Whether a node may be added at a level: its release is known and at least the level.
+#[test]
+fn a_node_may_be_added_only_at_or_above_the_level() {
+    use torngat_controller::membership::may_be_added_at;
+    use torngat_members::level::Level;
+    let l = Level::new(2026, 2);
+    assert!(may_be_added_at(l, Some("2026.2.0"), None));
+    assert!(may_be_added_at(l, Some("2026.2.7"), None));
+    assert!(may_be_added_at(l, Some("2026.3.0"), None));
+    assert!(may_be_added_at(l, Some("2027.1.0"), None));
+    assert!(!may_be_added_at(l, Some("2026.1.9"), None));
+    assert!(!may_be_added_at(l, Some("2025.9.0"), None));
+    assert!(!may_be_added_at(l, Some("nonsense"), None));
+    assert!(!may_be_added_at(l, None, None));
+    // A store with no level asks nothing.
+    assert!(may_be_added_at(None, None, None));
+    // The reported peer number must accept the level's (1 today): a node that reports none counts
+    // as 1, 2 accepts 1, 3 does not.
+    let ok = Some("2026.2.0");
+    assert!(may_be_added_at(l, ok, None));
+    assert!(may_be_added_at(l, ok, Some(1)));
+    assert!(may_be_added_at(l, ok, Some(2)));
+    assert!(!may_be_added_at(l, ok, Some(3)));
+    assert!(!may_be_added_at(l, ok, Some(0)));
+    assert!(!may_be_added_at(l, Some("2026.1.9"), Some(2)));
+}
+
+/// With a cluster level, a record stays `adding` while its node reports no release, an unreadable
+/// one or one below the level, and is added once it reports the level or more. A replica that is
+/// not the leader runs no level pass: it is refused and writes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_below_the_cluster_level_is_not_added() {
+    let c = Cluster::new().await;
+    let mut leader = c.first().await;
+    let s = leader.store().clone();
+    torngat_members::level::write_first(&s, torngat_members::level::Level::new(2026, 2).unwrap())
+        .await
+        .unwrap();
+    c.standby_record(&s).await;
+    let node = c.creds[&2].node.clone();
+    let mut standby = c.start(2, Some(c.bootstrap())).await;
+    let before = stored(&s, 2).await;
+    for report_as in [None, Some("garbage"), Some("2026.1.4")] {
+        report(&s, &node, report_as).await;
+        for _ in 0..3 {
+            let steps = membership::reconcile_once(&s, OffsetDateTime::now_utc())
+                .await
+                .unwrap();
+            assert!(steps.is_empty(), "{report_as:?}: {steps:?}");
+        }
+        assert_eq!(stored(&s, 2).await, before, "{report_as:?}: still adding");
+        let (raft, _) = RaftView::of(&s);
+        assert_eq!(raft.learners, BTreeSet::new());
+    }
+    report(&s, &node, Some("2026.2.0")).await;
+    let steps = reconcile_until(&s, 2, MemberState::Ready).await;
+    assert_eq!(steps, vec![Step::Add(2), Step::Learner(2), Step::Ready(2)]);
+
+    // A replica that does not lead: no level pass, nothing written.
+    let own = torngat_members::level::Level::new(2026, 3).unwrap();
+    let r = torngat_controller::level::level_once(standby.store(), own).await;
+    assert!(
+        matches!(
+            r,
+            Err(torngat_controller::level::PassError::Store(
+                StoreError::NotLeader { .. }
+            ))
+        ),
+        "{:?}",
+        r.err()
+    );
+    let after = torngat_members::level::read(&s).await.unwrap().unwrap().0;
+    assert_eq!(
+        after.level,
+        torngat_members::level::Level::new(2026, 2).unwrap()
+    );
+    standby.stop().await;
+    leader.stop().await;
+}
+
+/// A stored cluster level that does not decode holds adds only: a member being taken away still
+/// goes out of Raft and ends `removed`, and a record `adding` (whose node passes every other check
+/// and reports a recent release) is not added; every pass succeeds. The record `adding` is the one
+/// the reconciler makes itself for the node, which still holds the role (`follow_roles`): a member
+/// made that way passes the same level gate as any other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unreadable_level_holds_adds_and_not_removals() {
+    let c = Cluster::new().await;
+    let mut leader = c.first().await;
+    let s = leader.store().clone();
+    c.standby_record(&s).await;
+    let mut standby = c.start(2, Some(c.bootstrap())).await;
+    reconcile_until(&s, 2, MemberState::Learner).await;
+    s.put(
+        torngat_members::level::key().unwrap(),
+        b"{}".to_vec(),
+        Precondition::Absent,
+    )
+    .await
+    .unwrap();
+
+    let at = OffsetDateTime::now_utc();
+    let from = state(&torngat_members::read(&s).await.unwrap(), 2).unwrap();
+    torngat_members::set_state(&s, 2, &[from], MemberState::Removing, at)
+        .await
+        .unwrap();
+    let steps = reconcile_until(&s, 2, MemberState::Removed).await;
+    // The node still holds the role: in the pass that ended member 2, the records follow it and
+    // the same node is made a member again.
+    assert_eq!(
+        steps,
+        vec![Step::Remove(2), Step::Removed(2), Step::Made(3)]
+    );
+
+    // That member: `adding`, id 3, not added while the level is unreadable.
+    let node = c.creds[&2].node.clone();
+    let members = torngat_members::read(&s).await.unwrap();
+    let (id, _, r) = members.current(&node).unwrap().unwrap();
+    assert_eq!(
+        (id, r.state, r.kind, r.address, r.spki_sha256.as_str()),
+        (
+            3,
+            MemberState::Adding,
+            MemberKind::NonVoting,
+            Some(c.addresses[&2]),
+            c.creds[&2].spki.as_str()
+        )
+    );
+    report(&s, &node, Some("2099.1.0")).await;
+    let before = stored(&s, 3).await;
+    for _ in 0..3 {
+        let steps = membership::reconcile_once(&s, OffsetDateTime::now_utc())
+            .await
+            .unwrap();
+        assert!(steps.is_empty(), "{steps:?}");
+    }
+    assert_eq!(stored(&s, 3).await, before, "still adding");
+    let (raft, _) = RaftView::of(&s);
+    assert_eq!(
+        (raft.voters, raft.learners),
+        (BTreeSet::from([1]), BTreeSet::new())
+    );
+    standby.stop().await;
+    leader.stop().await;
+}
+
 /// The records follow the roles (`membership::follow_roles`, in each pass): a node that holds the
 /// role and whose records are all removed (a renewed member) gets a new member, a new id, under
 /// the checks of the role's grant, and only while it passes them (not while it is not active);

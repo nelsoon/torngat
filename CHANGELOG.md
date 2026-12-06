@@ -25,6 +25,9 @@ matters.
   ([a node's host image and last update](docs/admin/changes.md#a-nodes-host-image-and-last-update)).
 - A node merges only a platform extension signed with its own image's key, not one signed by any
   other certificate its firmware trusts, at boot as when installing one.
+- The cluster keeps a level, the release every controller runs, which the leader raises once all
+  of them run it and never lowers; `torngat level show|hold|unhold`
+  ([the cluster level](docs/admin/changes.md#the-cluster-level)).
 - Every part reports the same version and release name (`torngat --version`, `torngatd --version`,
   the API, the image).
 - Downloads: the `torngat` command-line tool for x86_64 Linux and the platform extension, with

@@ -12,12 +12,12 @@ use std::sync::Arc;
 use torngat_pki::PeerCert;
 use torngat_store::{ClusterUid, NodeId, Store, StoreError};
 
-use crate::StoredRoster;
 use crate::auth::{Authority, Bootstrap};
 use crate::dial::Dialer;
 use crate::listen::PeerListener;
 use crate::members::{Member, Roster};
 use crate::network::PeerNetwork;
+use crate::{Protocol, StoredRoster};
 
 /// A member's store, its member list and its dialer.
 #[derive(Debug)]
@@ -36,6 +36,10 @@ impl Wired {
     /// Opens the store in `dir` as member `id` of the cluster `cluster`, its Raft network over
     /// this transport with the peer certificate `cert` (of the cluster CA `ca_der`). The caller
     /// has checked that `dir`'s cluster uid is `cluster`.
+    ///
+    /// It sends in the lowest protocol number it accepts ([`Protocol::start_low`]) from Raft's
+    /// first request, set before the store (and so Raft) starts; the caller raises it from the
+    /// cluster's decision ([`Protocol::set_active`] on the dialer's).
     pub async fn open(
         dir: &Path,
         id: NodeId,
@@ -44,14 +48,24 @@ impl Wired {
         cert: Arc<PeerCert>,
         config: openraft::Config,
     ) -> Result<Self, StoreError> {
+        Self::open_with(dir, id, cluster, ca_der, cert, config, Protocol::current()).await
+    }
+
+    /// [`Wired::open`] with the protocol numbers `protocol` (tests: another own number).
+    pub(crate) async fn open_with(
+        dir: &Path,
+        id: NodeId,
+        cluster: ClusterUid,
+        ca_der: &[u8],
+        cert: Arc<PeerCert>,
+        config: openraft::Config,
+        protocol: Protocol,
+    ) -> Result<Self, StoreError> {
+        protocol.start_low();
         let roster = Arc::new(StoredRoster::default());
-        let dialer = Arc::new(Dialer::new(
-            id,
-            cluster,
-            ca_der,
-            cert.clone(),
-            roster.clone(),
-        ));
+        let dialer = Arc::new(
+            Dialer::new(id, cluster, ca_der, cert.clone(), roster.clone()).with_protocol(protocol),
+        );
         let store = Store::open(dir, id, config, PeerNetwork::new(dialer.clone())).await?;
         roster.follow(store.clone());
         Ok(Self {
@@ -85,7 +99,8 @@ impl Wired {
     /// The authorization of this member's listener ([`Wired::listener`]).
     pub(crate) fn authority(&self, bootstrap: Option<Bootstrap>) -> Authority {
         let mut authority = Authority::new(self.store.clone(), self.cluster, self.roster.clone())
-            .with_latch(self.latch.clone());
+            .with_latch(self.latch.clone())
+            .with_protocol(self.dialer.protocol().clone());
         if let Some(b) = bootstrap {
             authority = authority.with_bootstrap(b);
         }

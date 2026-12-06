@@ -4,7 +4,8 @@ use axum::Json;
 use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
 use torngat_api::Etag;
-use torngat_api::settings::{BootSettings, ImageSettings, TpmSettings};
+use torngat_api::settings::{BootSettings, ImageSettings, LevelHold, LevelSettings, TpmSettings};
+use torngat_members::level::{self, LevelError, Stored};
 use torngat_pki::{BOOT_POLICY_KEY, BOOT_POLICY_VERSION, BootPolicy, TPM_POLICY_KEY, TpmPolicy};
 use torngat_store::{Key, Precondition, StoreError};
 
@@ -155,4 +156,36 @@ pub async fn put_images(
         "image settings changed"
     );
     Ok(Json(req))
+}
+
+impl From<LevelError> for ApiError {
+    fn from(e: LevelError) -> Self {
+        match e {
+            LevelError::Store(e) => e.into(),
+            LevelError::Contended => ApiError::Aborted(e.to_string()),
+            e => ApiError::Internal(e.to_string()),
+        }
+    }
+}
+
+fn level_answer(s: Stored) -> Json<LevelSettings> {
+    Json(LevelSettings {
+        level: s.level.to_string(),
+        hold: s.hold,
+    })
+}
+
+pub async fn get_level(State(st): State<AppState>) -> Result<Json<LevelSettings>, ApiError> {
+    let (stored, _) = level::read(&st.store).await?.ok_or(LevelError::Missing)?;
+    Ok(level_answer(stored))
+}
+
+pub async fn put_level(
+    State(st): State<AppState>,
+    b: Result<Json<LevelHold>, JsonRejection>,
+) -> Result<Json<LevelSettings>, ApiError> {
+    let req = body(b)?;
+    let stored = level::set_hold(&st.store, req.hold).await?;
+    tracing::info!(level = %stored.level, hold = stored.hold, "cluster level hold changed");
+    Ok(level_answer(stored))
 }
