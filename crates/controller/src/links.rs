@@ -106,6 +106,12 @@ impl Links {
         self.lock().get(node).map(|l| l.stream)
     }
 
+    /// Requests waiting for `node`'s answers (for tests).
+    #[cfg(test)]
+    pub(crate) fn pending(&self, node: &Name) -> usize {
+        self.lock().get(node).map_or(0, |l| lock(&l.pending).len())
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<Name, Link>> {
         lock(&self.links)
     }

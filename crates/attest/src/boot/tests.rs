@@ -94,6 +94,8 @@ fn a_proof_of_an_accepted_boot_passes_with_its_pcr_values() {
         let q = check(&ak_of(&k), &NONCE, &p.evidence(), &policy_of(log)).unwrap();
         assert_eq!(q.pcr7, eventlog::parse(log).unwrap().replay(7));
         assert_eq!(q.pcr11, PCR11);
+        // The TPM's counters in the quote are kept as they came.
+        assert_eq!((q.reset_count, q.restart_count, q.safe), (3, 5, true));
     }
     // The fixtures' own PCR 7, as the spike measured it on the next boot.
     let q = check(
@@ -381,6 +383,10 @@ fn signers_of_a_log_are_those_its_boot_used() {
     assert_eq!(s.boot.len(), 1);
     assert!(s.boot.is_subset(&s.db), "a boot signer is a db certificate");
     assert_eq!(signers_of(B1).unwrap().boot.len(), 2);
+    // Every certificate has its subject, for people.
+    for h in s.pk.iter().chain(&s.kek).chain(&s.db).chain(&s.boot) {
+        assert!(s.subjects[h].contains("CN="), "{h}: {}", s.subjects[h]);
+    }
     let sb = |e: &eventlog::Event| {
         e.event_type == EV_EFI_VARIABLE_DRIVER_CONFIG
             && parse_variable_data(&e.data).unwrap().name == "SecureBoot"
@@ -396,6 +402,26 @@ fn signers_of_a_log_are_those_its_boot_used() {
         signers_of(&vec![0; MAX_LOG_BYTES + 1]),
         Err(BootReason::LogTooLarge)
     );
+}
+
+/// A subject is shown bounded, its control and hidden characters escaped.
+#[test]
+fn a_subject_is_shown_bounded_and_escaped() {
+    let mut p = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    p.distinguished_name.push(
+        rcgen::DnType::CommonName,
+        format!("evil\u{1b}[2J\u{202e}{}", "x".repeat(300)),
+    );
+    let key = rcgen::KeyPair::generate().unwrap();
+    let der = p.self_signed(&key).unwrap().der().to_vec();
+    let shown = subject_text(&der);
+    assert!(!shown.chars().any(torngat_api::is_hidden), "{shown}");
+    assert!(
+        shown.contains("\\u{1b}") && shown.ends_with("..."),
+        "{shown}"
+    );
+    assert!(shown.chars().count() <= MAX_SUBJECT_CHARS + 20, "{shown}");
+    assert_eq!(subject_text(b"junk"), "(not a certificate)");
 }
 
 #[test]

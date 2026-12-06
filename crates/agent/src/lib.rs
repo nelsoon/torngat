@@ -1359,9 +1359,6 @@ async fn answer_requests<R: Runtime>(
     let hubs = hub::Hubs::default();
     // Console sessions and a boot proof in progress end with the controller session.
     let mut sessions = tokio::task::JoinSet::new();
-    // Set while the TPM quotes for a boot proof (until the TPM call returns, also past the
-    // answer's timeout): one at a time.
-    let proving = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     while let Some(r) = requests.message().await? {
         while sessions.try_join_next().is_some() {}
         let answer = match r.request {
@@ -1384,12 +1381,8 @@ async fn answer_requests<R: Runtime>(
             }
             // Beside the other requests: a slow TPM does not hold back console requests.
             Some(node_request::Request::ProveBoot(p)) => {
-                if proving.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                    tracing::warn!("a boot proof is already in progress: this one is refused");
-                    node_answer::Answer::Failed(Failed {})
-                } else {
+                if let Some(done) = ProofDone::begin() {
                     let (key, answers, id) = (key.clone(), answers.clone(), r.id);
-                    let done = ProofDone(proving.clone());
                     sessions.spawn(async move {
                         let answer = prove_boot(key, p.nonce, done).await;
                         let a = NodeAnswer {
@@ -1400,6 +1393,8 @@ async fn answer_requests<R: Runtime>(
                     });
                     continue;
                 }
+                tracing::warn!("a boot proof is already in progress: this one is refused");
+                node_answer::Answer::Failed(Failed {})
             }
             // From a newer controller.
             None => node_answer::Answer::Failed(Failed {}),
@@ -1516,12 +1511,27 @@ async fn console_session(
 /// qualifying data.
 const BOOT_NONCE: std::ops::RangeInclusive<usize> = 16..=64;
 
-/// Clears the "boot proof in progress" flag when dropped: once the TPM call is over.
-struct ProofDone(std::sync::Arc<std::sync::atomic::AtomicBool>);
+/// Set while this process's TPM quotes for a boot proof, until the TPM call returns (also past
+/// the answer's timeout): one at a time in the process, whatever the controller connection that
+/// asks (a reconnect during a stuck quote does not start another).
+static BOOT_PROOF_IN_PROGRESS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// A boot proof in progress ([`BOOT_PROOF_IN_PROGRESS`]); clears it when dropped, once the TPM
+/// call is over.
+struct ProofDone(());
+
+impl ProofDone {
+    /// The right to quote now, unless a boot proof is in progress already.
+    fn begin() -> Option<Self> {
+        (!BOOT_PROOF_IN_PROGRESS.swap(true, std::sync::atomic::Ordering::SeqCst))
+            .then_some(Self(()))
+    }
+}
 
 impl Drop for ProofDone {
     fn drop(&mut self) {
-        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+        BOOT_PROOF_IN_PROGRESS.store(false, std::sync::atomic::Ordering::SeqCst);
     }
 }
 

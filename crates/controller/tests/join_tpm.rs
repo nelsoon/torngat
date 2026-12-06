@@ -261,6 +261,8 @@ async fn boot_proof_at_join_and_on_request() {
     );
     let r = recorded("n2").await.unwrap();
     assert_eq!((r.result, r.reason), (BootResult::Passed, None));
+    // The TPM's counters in the quote are kept (not judged).
+    assert!(r.reset_count.is_some() && r.restart_count.is_some() && r.clock_safe.is_some());
     let log_pcr7 = tpm_key.quote(&[1; 32]).unwrap().pcr7;
     assert_eq!(r.pcr7, Some(torngat_pki::hex(&log_pcr7)));
 

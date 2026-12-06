@@ -90,8 +90,10 @@ pub fn for_init(mode: BootProof, tpm_required: bool, log: &Path) -> Res<(BootPol
                 ("db", &s.db),
                 ("boot", &s.boot),
             ] {
-                let shown: Vec<&str> = hashes.iter().map(String::as_str).collect();
-                line += &format!("\n    {list:<5} {}", shown.join(" "));
+                for h in hashes {
+                    let subject = s.subjects.get(h).map_or("", String::as_str);
+                    line += &format!("\n    {list:<5} {h}  {subject}");
+                }
             }
             (s, line)
         }
@@ -162,6 +164,8 @@ mod tests {
         for h in p.pk.iter().chain(&p.kek).chain(&p.db).chain(&p.boot) {
             assert!(line.contains(h.as_str()), "{h}: {line}");
         }
+        // With each certificate's subject beside its hash.
+        assert!(line.lines().skip(1).all(|l| l.contains("CN=")), "{line}");
         assert_eq!(p, for_init(BootProof::Required, false, &log).unwrap().0);
         let (p, line) = for_init(BootProof::Auto, false, &log).unwrap();
         assert!(!p.required && !p.db.is_empty(), "{line}");

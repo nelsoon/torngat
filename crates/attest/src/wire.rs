@@ -213,6 +213,12 @@ pub struct QuoteInfo {
     /// `pcrDigest`: the digest of the selected PCRs' values, in selection order, with the signing
     /// scheme's hash.
     pub pcr_digest: Vec<u8>,
+    /// `clockInfo`: `resetCount` (TPM resets, power cycles included, since the TPM was last
+    /// cleared), `restartCount` (resumes and restarts since the last reset), and `safe` (the
+    /// clock never went back since it was last reported).
+    pub reset_count: u32,
+    pub restart_count: u32,
+    pub safe: bool,
 }
 
 impl QuoteInfo {
@@ -228,9 +234,13 @@ impl QuoteInfo {
         let extra_data = r.tpm2b()?.to_vec();
         // TPMS_CLOCK_INFO, then firmwareVersion
         let _clock = r.u64()?;
-        let _reset = r.u32()?;
-        let _restart = r.u32()?;
-        let _safe = r.u8()?;
+        let reset_count = r.u32()?;
+        let restart_count = r.u32()?;
+        let safe = match r.u8()? {
+            0 => false,
+            1 => true,
+            _ => return Err(AttestError::Malformed),
+        };
         let _firmware = r.u64()?;
         // TPMS_QUOTE_INFO: TPML_PCR_SELECTION, then TPM2B_DIGEST
         let count = r.u32()?;
@@ -252,6 +262,9 @@ impl QuoteInfo {
             extra_data,
             selections,
             pcr_digest,
+            reset_count,
+            restart_count,
+            safe,
         })
     }
 }
@@ -305,6 +318,10 @@ mod tests {
         assert_eq!(info.extra_data, b"nonce");
         assert_eq!(info.selections, [(TPM_ALG_SHA256, vec![0x80, 0x08, 0x00])]);
         assert_eq!(info.pcr_digest, [5; 32]);
+        assert_eq!(
+            (info.reset_count, info.restart_count, info.safe),
+            (3, 5, true)
+        );
         assert!(QuoteInfo::parse(&q[..q.len() - 1]).is_err());
         let mut longer = q.clone();
         longer.extend_from_slice(&[0]);

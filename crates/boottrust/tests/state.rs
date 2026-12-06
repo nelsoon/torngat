@@ -109,6 +109,32 @@ fn what_the_model_does_not_know_is_refused() {
         .clone();
     twice.push(db);
     assert!(matches!(state_of(&twice), Err(Error::Inconsistent(_))));
+    // A Secure Boot variable measured after the separator (after the firmware handed over):
+    // refused. An authority event may come on either side.
+    let mut late = events.clone();
+    let at = late
+        .iter()
+        .position(|e| {
+            e.event_type == EV_EFI_VARIABLE_DRIVER_CONFIG
+                && parse_variable_data(&e.data).unwrap().name == "db"
+        })
+        .unwrap();
+    let db = late.remove(at);
+    late.extend([db]);
+    assert_eq!(
+        state_of(&late),
+        Err(Error::Inconsistent(
+            "PCR 7: a Secure Boot variable logged after the separator"
+        ))
+    );
+    let mut early = events.clone();
+    let at = early
+        .iter()
+        .position(|e| e.event_type == EV_EFI_VARIABLE_AUTHORITY)
+        .unwrap();
+    let authority = early.remove(at);
+    early.insert(0, authority);
+    assert!(state_of(&early).unwrap().enabled);
     // An authority whose digest is not its data's: what is read would not be what was extended.
     let mut forged = events.clone();
     let a = forged

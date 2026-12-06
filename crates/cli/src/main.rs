@@ -184,6 +184,11 @@ enum BootCmd {
     AddSigner(SignerArgs),
     /// Stop accepting a Secure Boot certificate in a list
     RemoveSigner(SignerArgs),
+    /// Whether nodes must prove their boot to join (`true` or `false`)
+    SetRequired {
+        #[arg(action = clap::ArgAction::Set)]
+        required: bool,
+    },
 }
 
 #[derive(Args, Debug)]
@@ -242,27 +247,55 @@ fn signer_sha256(a: &SignerArgs) -> Result<String, String> {
     Ok(torngat_pki::hex_sha256(&der))
 }
 
-/// Adds (`add`) or removes the signer of `a` in the boot setting: read, changed, written whole.
-async fn change_signer(c: &Client, a: &SignerArgs, add: bool) -> Result<(), String> {
-    const PATH: &str = "/v1/platform/settings/boot";
-    let hash = signer_sha256(a)?;
-    let mut setting = parse(&c.request("GET", PATH, None).await?)?;
-    let list = setting
-        .get_mut(a.list.field())
-        .and_then(Value::as_array_mut)
-        .ok_or("the boot setting has no such list")?;
-    let at = list.iter().position(|v| v.as_str() == Some(&hash));
-    match (add, at) {
-        (true, None) => list.extend([json!(hash)]),
-        (false, Some(i)) => {
-            list.remove(i);
-        }
-        (true, Some(_)) => return Err(format!("{hash} is already accepted in {}", a.list.field())),
-        (false, None) => return Err(format!("{hash} is not accepted in {}", a.list.field())),
-    }
+const BOOT_SETTING: &str = "/v1/platform/settings/boot";
+
+/// The boot setting, read; `change` applied; written back whole with the etag read, so that a
+/// change made by someone else meanwhile is refused (`409`) rather than lost. Prints it, and says
+/// when it refuses every join.
+async fn change_boot(
+    c: &Client,
+    change: impl FnOnce(&mut Value) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut setting = parse(&c.request("GET", BOOT_SETTING, None).await?)?;
+    change(&mut setting)?;
     let body = serde_json::to_vec(&setting).map_err(|e| e.to_string())?;
-    print_json(&parse(&c.request("PUT", PATH, Some(body)).await?)?);
+    let written = parse(&c.request("PUT", BOOT_SETTING, Some(body)).await?)?;
+    print_boot(&written);
     Ok(())
+}
+
+/// Prints the boot setting, and on standard error what is wrong with it if it is required and
+/// refuses every join.
+fn print_boot(setting: &Value) {
+    print_json(setting);
+    if let Ok(s) = serde_json::from_value::<torngat_api::settings::BootSettings>(setting.clone())
+        && let Some(problem) = s.problem()
+    {
+        eprintln!("note: {problem}");
+    }
+}
+
+/// Adds (`add`) or removes the signer of `a` in the boot setting.
+async fn change_signer(c: &Client, a: &SignerArgs, add: bool) -> Result<(), String> {
+    let hash = signer_sha256(a)?;
+    let field = a.list.field();
+    change_boot(c, |setting| {
+        let list = setting
+            .get_mut(field)
+            .and_then(Value::as_array_mut)
+            .ok_or("the boot setting has no such list")?;
+        let at = list.iter().position(|v| v.as_str() == Some(&hash));
+        match (add, at) {
+            (true, None) => list.extend([json!(hash)]),
+            (false, Some(i)) => {
+                list.remove(i);
+            }
+            (true, Some(_)) => return Err(format!("{hash} is already accepted in {field}")),
+            (false, None) => return Err(format!("{hash} is not accepted in {field}")),
+        }
+        Ok(())
+    })
+    .await
 }
 
 /// The roles of `node set-roles`, checked against the names the API knows.
@@ -1115,9 +1148,15 @@ async fn run(cli: &Cli) -> Result<(), String> {
             patch_spec(c, &path, |spec| spec["host_version"] = json!(version)).await
         }
         Command::Boot(BootCmd::Show) => {
-            let setting = c.request("GET", "/v1/platform/settings/boot", None).await?;
-            print_json(&parse(&setting)?);
+            print_boot(&parse(&c.request("GET", BOOT_SETTING, None).await?)?);
             Ok(())
+        }
+        Command::Boot(BootCmd::SetRequired { required }) => {
+            change_boot(c, |setting| {
+                setting["required"] = json!(required);
+                Ok(())
+            })
+            .await
         }
         Command::Boot(BootCmd::AddSigner(a)) => change_signer(c, a, true).await,
         Command::Boot(BootCmd::RemoveSigner(a)) => change_signer(c, a, false).await,

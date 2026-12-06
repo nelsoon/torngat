@@ -288,13 +288,15 @@ fn a_real_quote_verifies_with_the_controller_side_code() {
 /// TPM's EK) is refused, with the attributes `begin` checks, in the null and the owner hierarchy,
 /// whatever authorization the caller uses: the empty password, an HMAC session, or a policy
 /// session for the policy the caller chose for that key (`begin` refuses such keys too, but the
-/// proof does not rest on that). With the private part loaded, the same flows give the secret back.
+/// proof does not rest on that), each with its own response code. Nor can its private part be
+/// brought in: a sensitive area for a key fixed to its TPM and parent is refused. With the private
+/// part loaded, the same flows (password, HMAC, policy) give the secret back.
 #[cfg(feature = "tpm-test-util")]
 #[test]
 fn a_key_whose_private_part_is_not_in_this_tpm_cannot_activate_a_credential() {
     use std::str::FromStr;
     use tss_esapi::attributes::{ObjectAttributesBuilder, SessionAttributesBuilder};
-    use tss_esapi::constants::{CommandCode, SessionType};
+    use tss_esapi::constants::{CommandCode, SessionType, Tss2ResponseCodeKind};
     use tss_esapi::handles::{AuthHandle, KeyHandle, SessionHandle};
     use tss_esapi::interface_types::algorithm::{HashingAlgorithm, PublicAlgorithm};
     use tss_esapi::interface_types::ecc::EccCurve;
@@ -302,7 +304,7 @@ fn a_key_whose_private_part_is_not_in_this_tpm_cannot_activate_a_credential() {
     use tss_esapi::interface_types::session_handles::{AuthSession, PolicySession};
     use tss_esapi::structures::{
         Digest, EccParameter, EccPoint, EccScheme, EncryptedSecret, HashScheme, IdObject,
-        KeyDerivationFunctionScheme, Public, PublicBuilder, PublicEccParametersBuilder,
+        KeyDerivationFunctionScheme, Public, PublicBuilder, PublicEccParametersBuilder, Sensitive,
         SymmetricDefinition, SymmetricDefinitionObject,
     };
     use tss_esapi::traits::Marshall;
@@ -395,7 +397,7 @@ fn a_key_whose_private_part_is_not_in_this_tpm_cannot_activate_a_credential() {
                     ekh: KeyHandle,
                     how: &str,
                     c: &torngat_attest::Challenge|
-     -> Result<Vec<u8>, String> {
+     -> Result<Vec<u8>, tss_esapi::Error> {
         let ak_session = match how {
             "password" => AuthSession::Password,
             "hmac" => start(ctx, SessionType::Hmac),
@@ -440,9 +442,14 @@ fn a_key_whose_private_part_is_not_in_this_tpm_cannot_activate_a_credential() {
         {
             let _ = ctx.flush_context(SessionHandle::from(s).into());
         }
-        r.map(|d| d.value().to_vec()).map_err(|e| format!("{e}"))
+        r.map(|d| d.value().to_vec())
     };
 
+    // The TPM's response code of a refusal; `None` for a success or another kind of error.
+    let kind = |r: Result<(), tss_esapi::Error>| match r {
+        Err(tss_esapi::Error::Tss2Error(rc)) => rc.kind(),
+        _ => None,
+    };
     let ekh = tss_esapi::abstraction::ek::create_ek_object(
         &mut ctx,
         tss_esapi::interface_types::algorithm::AsymmetricAlgorithm::Rsa,
@@ -470,17 +477,41 @@ fn a_key_whose_private_part_is_not_in_this_tpm_cannot_activate_a_credential() {
             *name == "our template"
         );
         for hierarchy in [Hierarchy::Null, Hierarchy::Owner] {
-            let ext = match ctx.load_external_public(public.clone(), hierarchy) {
-                Ok(h) => h,
-                Err(e) => {
-                    eprintln!("{name}, {hierarchy:?}: LoadExternal refused: {e}");
-                    continue;
-                }
+            // Its private part cannot be brought in with it (Part 3, TPM2_LoadExternal): in the
+            // null hierarchy, a sensitive area for a key fixed to its TPM and parent is refused
+            // (TPM_RC_ATTRIBUTES); in another, any sensitive area is (TPM_RC_HIERARCHY).
+            let sensitive = Sensitive::Ecc {
+                auth_value: Default::default(),
+                seed_value: Default::default(),
+                sensitive: EccParameter::try_from(vec![7u8; 32]).unwrap(),
             };
+            let with_private = ctx.load_external(sensitive, public.clone(), hierarchy);
+            assert_eq!(
+                kind(with_private.map(|_| ())),
+                Some(if hierarchy == Hierarchy::Null {
+                    Tss2ResponseCodeKind::Attributes
+                } else {
+                    Tss2ResponseCodeKind::Hierarchy
+                }),
+                "{name}, {hierarchy:?}: loaded with a private part"
+            );
+            // The public part alone loads, in the null and the owner hierarchy.
+            let ext = ctx.load_external_public(public.clone(), hierarchy).unwrap();
             for how in ["password", "hmac", "policy"] {
                 let r = activate(&mut ctx, ext, ekh, how, &challenge);
-                eprintln!("{name}, {hierarchy:?}, {how}: {r:?}");
-                assert!(r.is_err(), "{name}, {hierarchy:?}, {how}: activated");
+                // TPM_RC_AUTH_TYPE (0x124) where the key asks for a policy and gets none;
+                // TPM_RC_AUTH_UNAVAILABLE (0x12F) otherwise: a public-only object has no
+                // authorization value, and no policy either.
+                let want = if how != "policy" && *admin {
+                    Tss2ResponseCodeKind::AuthType
+                } else {
+                    Tss2ResponseCodeKind::AuthUnavailable
+                };
+                assert_eq!(
+                    kind(r.map(|_| ())),
+                    Some(want),
+                    "{name}, {hierarchy:?}, {how}"
+                );
             }
             ctx.flush_context(ext.into()).unwrap();
         }
@@ -516,8 +547,11 @@ fn a_key_whose_private_part_is_not_in_this_tpm_cannot_activate_a_credential() {
         })
         .unwrap()
         .key_handle;
-    for ((name, admin, user, policy), how) in [(&variants[0], "password"), (&variants[1], "policy")]
-    {
+    for ((name, admin, user, policy), how) in [
+        (&variants[0], "password"),
+        (&variants[0], "hmac"),
+        (&variants[1], "policy"),
+    ] {
         let created = ctx
             .execute_with_nullauth_session(|c| {
                 c.create(
@@ -541,7 +575,11 @@ fn a_key_whose_private_part_is_not_in_this_tpm_cannot_activate_a_credential() {
             .name;
         let (secret, challenge) = torngat_attest::testing::credential_for(&ek, &ak_name);
         let r = activate(&mut ctx, ak, ekh, how, &challenge);
-        assert_eq!(r.as_deref(), Ok(&secret[..]), "control {name}, {how}");
+        assert_eq!(
+            r.ok().as_deref(),
+            Some(&secret[..]),
+            "control {name}, {how}"
+        );
         ctx.flush_context(ak.into()).unwrap();
     }
     ctx.flush_context(srk.into()).unwrap();

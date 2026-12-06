@@ -316,6 +316,14 @@ pub struct BootCheck {
     pub pcr7: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pcr11: Option<String>,
+    /// The TPM's reset and restart counts and its clock's `safe` flag, as the quote gave them
+    /// (present with the PCR values). Shown, not judged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock_safe: Option<bool>,
 }
 
 /// The result of a check of a node's boot.

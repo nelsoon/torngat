@@ -4,7 +4,9 @@
 //!
 //! The events are those of the model of [`crate::predict`], checked the same way: every PCR 7
 //! event must be one this crate knows (anything else is an error, never carried through
-//! unexamined); SecureBoot, PK, KEK, db, dbx and the separator are each logged exactly once; and
+//! unexamined); SecureBoot, PK, KEK, db, dbx and the separator are each logged exactly once;
+//! every variable event comes before the separator (the firmware measures its Secure Boot
+//! configuration before it hands over; authority events may come on either side); and
 //! every extended event is logged as the SHA-256 of its event data, so that what is read from the
 //! data is what was extended. Whether the log is the TPM's is not checked here: the caller
 //! compares [`crate::eventlog::Log::replay`] of PCR 7 with what the TPM vouches for, before it
@@ -37,6 +39,7 @@ pub struct SecureBootState {
 /// refused).
 pub fn secure_boot_state(log: &Log) -> Result<SecureBootState> {
     let mut enabled = None;
+    let mut separated = false;
     let mut lists: [Option<Vec<SignatureList>>; 3] = Default::default();
     let mut authorities = Vec::new();
     // How often SecureBoot, PK, KEK, db, dbx and the separator are logged: each exactly once.
@@ -62,8 +65,14 @@ pub fn secure_boot_state(log: &Log) -> Result<SecureBootState> {
                 }
                 check_digest_form(e, "separator")?;
                 count("separator");
+                separated = true;
             }
             EV_EFI_VARIABLE_DRIVER_CONFIG => {
+                if separated {
+                    return Err(Error::Inconsistent(
+                        "PCR 7: a Secure Boot variable logged after the separator",
+                    ));
+                }
                 let v = parse_variable_data(&e.data)?;
                 let Some(&(_, name)) = ALLOWED_VARIABLES
                     .iter()

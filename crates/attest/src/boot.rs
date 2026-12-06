@@ -69,6 +69,11 @@ pub struct Evidence<'a> {
 pub struct Quoted {
     pub pcr7: [u8; 32],
     pub pcr11: [u8; 32],
+    /// The TPM's `resetCount`, `restartCount` and clock `safe` flag in the quote: recorded, not
+    /// judged.
+    pub reset_count: u32,
+    pub restart_count: u32,
+    pub safe: bool,
 }
 
 /// Why a proof is refused, and the PCR values when the quote vouches for them.
@@ -171,6 +176,9 @@ pub fn check(
                     quoted: Some(Quoted {
                         pcr7: stated7,
                         pcr11,
+                        reset_count: info.reset_count,
+                        restart_count: info.restart_count,
+                        safe: info.safe,
                     }),
                 }
             } else {
@@ -178,7 +186,13 @@ pub fn check(
             },
         );
     }
-    let quoted = Quoted { pcr7, pcr11 };
+    let quoted = Quoted {
+        pcr7,
+        pcr11,
+        reset_count: info.reset_count,
+        restart_count: info.restart_count,
+        safe: info.safe,
+    };
     let refused = |reason| Refusal {
         reason,
         quoted: Some(quoted),
@@ -248,6 +262,33 @@ pub struct Signers {
     pub kek: BTreeSet<String>,
     pub db: BTreeSet<String>,
     pub boot: BTreeSet<String>,
+    /// The subject of each certificate, by its SHA-256, for people ([`subject_text`]).
+    pub subjects: std::collections::BTreeMap<String, String>,
+}
+
+/// Most characters of a certificate subject shown.
+pub const MAX_SUBJECT_CHARS: usize = 120;
+
+/// A certificate's subject, for people to tell a vendor's certificate from a test key: at most
+/// [`MAX_SUBJECT_CHARS`] characters, control and hidden characters escaped. Public data.
+pub fn subject_text(cert_der: &[u8]) -> String {
+    let subject = match x509_parser::parse_x509_certificate(cert_der) {
+        Ok((_, c)) => c.subject().to_string(),
+        Err(_) => return "(not a certificate)".into(),
+    };
+    let mut out = String::new();
+    for (i, c) in subject.chars().enumerate() {
+        if i == MAX_SUBJECT_CHARS {
+            out += "...";
+            break;
+        }
+        if torngat_api::is_hidden(c) {
+            out.extend(c.escape_unicode());
+        } else {
+            out.extend([c]);
+        }
+    }
+    out
 }
 
 /// The signers of the boot `log` shows, or why it cannot be read for them (Secure Boot off, an
@@ -265,6 +306,14 @@ pub fn signers_of(log: &[u8]) -> Result<Signers, BootReason> {
     if state.authorities.is_empty() {
         return Err(BootReason::UnsupportedLog);
     }
+    let subjects = [&state.pk, &state.kek, &state.db]
+        .into_iter()
+        .flatten()
+        .flat_map(|l| &l.entries)
+        .map(|e| e.data.as_slice())
+        .chain(state.authorities.iter().map(|a| a.data.as_slice()))
+        .map(|der| (torngat_pki::hex_sha256(der), subject_text(der)))
+        .collect();
     Ok(Signers {
         pk: certificates(&state.pk).ok_or(BootReason::ForeignPk)?,
         kek: certificates(&state.kek).ok_or(BootReason::ForeignKek)?,
@@ -274,6 +323,7 @@ pub fn signers_of(log: &[u8]) -> Result<Signers, BootReason> {
             .iter()
             .map(|a| torngat_pki::hex_sha256(&a.data))
             .collect(),
+        subjects,
     })
 }
 

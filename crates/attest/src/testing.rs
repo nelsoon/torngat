@@ -57,7 +57,12 @@ pub fn quote_attest(extra: &[u8], selections: &[(u16, &[u8])], digest: &[u8]) ->
     v.extend_from_slice(&0u16.to_be_bytes());
     v.extend_from_slice(&(extra.len() as u16).to_be_bytes());
     v.extend_from_slice(extra);
-    v.extend_from_slice(&[0u8; 8 + 4 + 4 + 1 + 8]);
+    // TPMS_CLOCK_INFO: clock 0, resetCount 3, restartCount 5, safe; then firmwareVersion 0.
+    v.extend_from_slice(&0u64.to_be_bytes());
+    v.extend_from_slice(&3u32.to_be_bytes());
+    v.extend_from_slice(&5u32.to_be_bytes());
+    v.extend_from_slice(&[1]);
+    v.extend_from_slice(&0u64.to_be_bytes());
     v.extend_from_slice(&(selections.len() as u32).to_be_bytes());
     for (hash, bits) in selections {
         v.extend_from_slice(&hash.to_be_bytes());

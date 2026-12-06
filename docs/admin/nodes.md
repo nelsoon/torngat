@@ -93,8 +93,8 @@ The setting is at `/v1/platform/settings/boot`:
 Each list holds the SHA-256 of a certificate's DER encoding (64 lowercase hex digits), at most 64 per list: `pk`, `kek`
 and `db` are the certificates accepted in the firmware's list of that name (every certificate there must be in its list;
 an entry that is not a certificate, such as an image hash in db, is not accepted); `boot` are the certificates accepted
-to verify boot components (each must also be in db). `torngatd init` records those of its own machine's boot, prints the SHA-256 of
-each, and makes boot proof required when TPMs are; on a machine without Secure Boot or without a boot event log it makes
+to verify boot components (each must also be in db). `torngatd init` records those of its own machine's boot, prints the SHA-256 and
+the subject of each (so that you can tell a vendor's certificate from a test key), and makes boot proof required when TPMs are; on a machine without Secure Boot or without a boot event log it makes
 it optional and says so (`--boot-proof required` refuses instead, `--boot-proof optional` never requires it). A boot
 event log that is there but cannot be read (or is larger than 1 MiB, or does not parse) stops `init` while TPMs are
 required: fix it, or choose `--boot-proof optional`. A cluster made before
@@ -109,14 +109,25 @@ torngat boot show
 torngat boot add-signer db --cert new-db.pem       # or --sha256 <hex>; lists: pk, kek, db, boot
 torngat boot add-signer boot --cert new-db.pem
 torngat boot remove-signer boot --cert old-db.pem
+torngat boot set-required true                     # or false
 ```
 
-To require it, or not: `torngat boot show > boot.json`, change `required` in the file, and put the whole setting
-back with `torngat api PUT /v1/platform/settings/boot --data boot.json`. A node whose key is in a file cannot prove its boot: while
-boot proof is required, such a node cannot join.
+While boot proof is required, a change that would refuse every join (a list that accepts nothing) or that accepts a
+certificate for boot without accepting it in db is refused, and `torngat boot show` says when the setting as it stands
+refuses every join. To fill the setting in from nothing, set it not required first, add the certificates, then require
+it. Each command reads the setting and writes it back only if nobody changed it meanwhile: if someone did, it is
+refused (`409`), and you run it again. A node whose key is in a file cannot prove its boot: while boot proof is required,
+such a node cannot join.
+
+What a certificate in `boot` accepts, in practice: every boot component that certificate ever signed, older versions
+included, since the revocation list (`dbx`) is not judged. A certificate you add for add-in cards (their option ROMs)
+accepts every boot loader it signed too. Machines that boot through an intermediate loader with its own list of keys
+(a loader that verifies the kernel against keys other than db) are refused, with the reason `unsupported_log`.
 
 `torngat node get <node>` shows the last check in `status.boot`: `time`, `result` (`passed`, `failed`, `cannot_prove`
-or `no_answer`), `reason` when it did not pass, and `pcr7`, `pcr11` (hex) when the TPM vouched for them. Only
+or `no_answer`), `reason` when it did not pass, and, when the TPM vouched for them, `pcr7`, `pcr11` (hex) and the TPM's
+`reset_count`, `restart_count` and `clock_safe`. PCR 11 (what the operating system's own boot measured) and the counters
+are shown and judged by nothing: `passed` does not cover them. Only
 administrators can read it. `cannot_prove` means the node has no TPM key, joined before boot proof (join it again to
 give it one), or runs a release that cannot answer. The reasons are listed in
 [troubleshooting](troubleshooting.md#boot-proof).
@@ -125,6 +136,18 @@ What a check proves is the boot as it was when the TPM signed: not what was done
 can still change it while it runs), not which signed version of the operating system booted, and nothing about the
 revocation list (`dbx`). Nodes are not checked again by themselves yet, and a failed check does nothing more than show
 it. The controller's own machine is not checked: you set it up yourself.
+
+The check also trusts that the machine's firmware started the TPM and recorded this boot in it. Where it does not,
+someone with root on the node can write the values the check reads and present a matching log, and the node passes:
+
+- TPM support turned off in the firmware, or a separate TPM module the firmware does not use;
+- firmware that leaves the TPM's values cleared after the machine sleeps and wakes (a known kind of firmware bug: keep
+  the firmware up to date);
+- a machine started in legacy (non-UEFI) mode.
+
+Keep TPM support on in every node's firmware, boot in UEFI mode only, and keep the firmware updated. Accepting only
+certain TPM makers for controllers, and using the TPM's reset and restart counts to notice a TPM cleared without a
+reboot, are not built yet.
 
 ## Roles
 

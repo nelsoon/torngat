@@ -2952,11 +2952,17 @@ async fn the_boot_setting_is_for_administrators_and_follows_the_tpm_setting_by_d
     let (s, _) = call(&e.app, "PUT", B, Some(body.clone()), false).await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
 
+    // The setting without its etag; the etag apart.
+    let split = |mut v: Value| {
+        let etag = v.as_object_mut().unwrap().remove("etag").unwrap();
+        (v, etag)
+    };
     let empty =
         |required: bool| json!({"required": required, "pk": [], "kek": [], "db": [], "boot": []});
     let (s, v) = call(&e.app, "GET", B, None, true).await;
     assert_eq!(s, StatusCode::OK);
-    assert_eq!(v, empty(true));
+    // No record yet: etag "0".
+    assert_eq!(split(v), (empty(true), json!("\"0\"")));
     let (s, _) = call(
         &e.app,
         "PUT",
@@ -2967,14 +2973,15 @@ async fn the_boot_setting_is_for_administrators_and_follows_the_tpm_setting_by_d
     .await;
     assert_eq!(s, StatusCode::OK);
     let (_, v) = call(&e.app, "GET", B, None, true).await;
-    assert_eq!(v, empty(false));
+    assert_eq!(split(v).0, empty(false));
 
     let (s, v) = call(&e.app, "PUT", B, Some(body), true).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     let stored = json!({"required": true, "pk": [h('a')], "kek": [h('b')], "db": [h('c'), h('d')], "boot": [h('c')]});
+    let (v, put_etag) = split(v);
     assert_eq!(v, stored);
-    let (_, v) = call(&e.app, "GET", B, None, true).await;
-    assert_eq!(v, stored);
+    let (v, etag) = split(call(&e.app, "GET", B, None, true).await.1);
+    assert_eq!((v, &etag), (stored.clone(), &put_etag));
     // Stored with its version.
     let raw = e
         .store
@@ -2992,12 +2999,44 @@ async fn the_boot_setting_is_for_administrators_and_follows_the_tpm_setting_by_d
         json!({"required": true, "kek": (0..65).map(|i| format!("{i:064x}")).collect::<Vec<_>>()}),
         json!({"required": true, "extra": 1}),
         json!({"pk": []}),
+        // Required with nothing accepted for boot, or a boot signer not in db: it would refuse
+        // every join, or hold a signer that can never count.
+        json!({"required": true, "pk": [h('a')], "kek": [h('b')], "db": [h('c')], "boot": []}),
+        json!({"required": true, "pk": [h('a')], "kek": [h('b')], "db": [h('c')], "boot": [h('e')]}),
+        json!({"required": true}),
     ] {
         let (s, v) = call(&e.app, "PUT", B, Some(bad.clone()), true).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}: {v}");
     }
     let (_, v) = call(&e.app, "GET", B, None, true).await;
-    assert_eq!(v, stored, "unchanged");
+    assert_eq!(split(v).0, stored, "unchanged");
+
+    // A change made with the etag read: taken once; a second change made from the same reading
+    // (another administrator's, or a lost update) is refused and changes nothing.
+    let mut first = stored.clone();
+    first["db"] = json!([h('c'), h('d'), h('e')]);
+    first["etag"] = etag.clone();
+    let (s, v) = call(&e.app, "PUT", B, Some(first), true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let mut second = stored.clone();
+    second["kek"] = json!([h('b'), h('f')]);
+    second["etag"] = etag;
+    let (s, v) = call(&e.app, "PUT", B, Some(second), true).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    let (v, _) = split(call(&e.app, "GET", B, None, true).await.1);
+    assert_eq!(
+        (&v["db"], &v["kek"]),
+        (&json!([h('c'), h('d'), h('e')]), &json!([h('b')]))
+    );
+    // "0" once a record exists: refused too; a malformed etag is a bad request.
+    let mut zero = stored.clone();
+    zero["etag"] = json!("\"0\"");
+    let (s, _) = call(&e.app, "PUT", B, Some(zero), true).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let mut bad = stored;
+    bad["etag"] = json!("nope");
+    let (s, _) = call(&e.app, "PUT", B, Some(bad), true).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
     e.store.shutdown().await.unwrap();
 }
 

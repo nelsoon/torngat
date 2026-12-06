@@ -35,9 +35,10 @@ node keeps the key its TPM proved at join beside its node key, and the controlle
 What to do:
 
 - A cluster made by an earlier release has no boot proof setting: it then counts as required while TPMs are, with no
-  certificate accepted, so no node can join. Before you join a node, set it: accept the certificates of your boot with
-  `torngat boot add-signer` (the SHA-256 of the certificates you enrolled with `torngat-enroll-secure-boot`, in `pk`,
-  `kek`, `db` and `boot`), or `PUT /v1/platform/settings/boot` with `"required": false` to keep joining as before.
+  certificate accepted, so no node can join. Before you join a node, set it: `torngat boot set-required false`, accept
+  the certificates of your boot with `torngat boot add-signer` (those you enrolled with `torngat-enroll-secure-boot`, in
+  `pk`, `kek`, `db` and `boot`), then `torngat boot set-required true`; or leave it not required to keep joining as
+  before.
 - Nodes that joined before cannot prove their boot (their check says `cannot_prove`, `no_attestation_key`). Nothing
   refuses them today. To give one the key, [remove](nodes.md#remove-a-node) it and join it again with this release.
 - A node of an earlier release cannot prove its boot: while boot proof is required it cannot join. Install this release

@@ -97,14 +97,17 @@ torngat boot show
 torngat boot add-signer <pk|kek|db|boot> --cert <file>      # a PEM or DER certificate
 torngat boot add-signer <pk|kek|db|boot> --sha256 <hex>     # or the SHA-256 of its DER encoding
 torngat boot remove-signer <pk|kek|db|boot> --cert <file>
+torngat boot set-required <true|false>
 ```
 
 `boot show` prints the boot proof setting: whether nodes must prove what they booted when they join, and the Secure
 Boot certificates accepted in each list (see [Boot proof](nodes.md#boot-proof)). `add-signer` and `remove-signer`
-read the setting, change one list and write it back whole; the other lists and `required` are kept. Adding a
-certificate already in the list, or removing one that is not, is refused and changes nothing. A file that is not one
-certificate is refused. To change `required`, `PUT` the whole setting with `torngat api` (below). `node get` shows a
-node's last check in `status.boot`.
+read the setting, change one list and write it back whole; the other lists and `required` are kept. `set-required`
+changes `required` only. Each writes only if the setting has not changed since it was read; otherwise it is refused and
+changes nothing: run it again. Adding a certificate already in the list, or removing one that is not, is refused and
+changes nothing. A file that is not one certificate is refused. While boot proof is required, a change that would refuse
+every join is refused; `boot show` prints a note on standard error when the setting refuses every join. `node get`
+shows a node's last check in `status.boot`.
 
 ## Storage
 

@@ -239,6 +239,13 @@ pub struct BootRecord {
     pub pcr7: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pcr11: Option<String>,
+    /// The quote's `resetCount`, `restartCount` and clock `safe` flag: recorded, not judged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock_safe: Option<bool>,
 }
 
 impl BootRecord {
@@ -250,6 +257,9 @@ impl BootRecord {
             reason: check.reason,
             pcr7: check.pcr7.clone(),
             pcr11: check.pcr11.clone(),
+            reset_count: check.reset_count,
+            restart_count: check.restart_count,
+            clock_safe: check.clock_safe,
         }
     }
 
@@ -270,6 +280,9 @@ impl BootRecord {
             reason: self.reason,
             pcr7: self.pcr7.clone(),
             pcr11: self.pcr11.clone(),
+            reset_count: self.reset_count,
+            restart_count: self.restart_count,
+            clock_safe: self.clock_safe,
         }
     }
 }
@@ -525,6 +538,19 @@ mod tests {
         assert_eq!(serde_json::to_string(&r).unwrap(), cannot);
         let v2 = cannot.replace(r#""version":1"#, r#""version":2"#);
         assert!(BootRecord::decode(v2.as_bytes()).is_err());
+    }
+
+    /// Known-answer vector (only ever added to): a record with the quote's counters.
+    #[test]
+    fn the_boot_record_with_counters_known_answer() {
+        let v1 = r#"{"version":1,"time":"2026-12-06T10:00:00Z","result":"passed","pcr7":"77","pcr11":"bb","reset_count":12,"restart_count":3,"clock_safe":true}"#;
+        let r = BootRecord::decode(v1.as_bytes()).unwrap();
+        assert_eq!(
+            (r.reset_count, r.restart_count, r.clock_safe),
+            (Some(12), Some(3), Some(true))
+        );
+        assert_eq!(serde_json::to_string(&r).unwrap(), v1);
+        assert_eq!(BootRecord::new(&r.check()), r);
     }
 
     #[test]

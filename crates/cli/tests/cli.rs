@@ -998,9 +998,25 @@ async fn boot_signers_are_added_and_removed() {
     let hash = torngat_pki::hex_sha256(ca.cert_der());
     let other = "ab".repeat(32);
 
+    // No setting yet: required (as TPMs are), nothing accepted, said plainly.
     let o = e.run(&["boot", "show"]).await;
     assert_eq!(o.code, 0, "{}", o.stderr);
     assert_eq!(o.json()["boot"], json!([]));
+    assert!(
+        o.stderr.contains("every join would be refused"),
+        "{}",
+        o.stderr
+    );
+    // While required, a change that leaves it refusing every join is refused: filled in while
+    // not required.
+    let o = e
+        .run(&["boot", "add-signer", "db", "--cert", pem.to_str().unwrap()])
+        .await;
+    assert_ne!(o.code, 0);
+    assert!(o.stderr.contains("every join"), "{}", o.stderr);
+    let o = e.run(&["boot", "set-required", "false"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(o.json()["required"], json!(false));
     let o = e
         .run(&["boot", "add-signer", "db", "--cert", pem.to_str().unwrap()])
         .await;
@@ -1051,5 +1067,14 @@ async fn boot_signers_are_added_and_removed() {
         .run(&["boot", "remove-signer", "db", "--sha256", &other])
         .await;
     assert!(o.stderr.contains("is not accepted"), "{}", o.stderr);
+    // Required again once every list accepts what boots.
+    for (list, h) in [("pk", &hash), ("kek", &hash), ("db", &other)] {
+        let o = e.run(&["boot", "add-signer", list, "--sha256", h]).await;
+        assert_eq!(o.code, 0, "{}", o.stderr);
+    }
+    let o = e.run(&["boot", "set-required", "true"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(o.json()["required"], json!(true));
+    assert!(!o.stderr.contains("note:"), "{}", o.stderr);
     e.store.shutdown().await.unwrap();
 }

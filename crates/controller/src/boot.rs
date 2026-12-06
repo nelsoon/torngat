@@ -83,6 +83,9 @@ fn check_of(result: Result<Quoted, Refusal>, time: OffsetDateTime) -> BootCheck 
         reason,
         pcr7: quoted.map(|q| torngat_pki::hex(&q.pcr7)),
         pcr11: quoted.map(|q| torngat_pki::hex(&q.pcr11)),
+        reset_count: quoted.map(|q| q.reset_count),
+        restart_count: quoted.map(|q| q.restart_count),
+        clock_safe: quoted.map(|q| q.safe),
     }
 }
 
@@ -93,6 +96,9 @@ fn not_passed(result: BootResult, reason: BootReason, time: OffsetDateTime) -> B
         reason: Some(reason),
         pcr7: None,
         pcr11: None,
+        reset_count: None,
+        restart_count: None,
+        clock_safe: None,
     }
 }
 
@@ -365,6 +371,10 @@ mod tests {
         let pcr7 = check.pcr7.clone().unwrap();
         assert!(pcr7.starts_with("78b692cb"), "{pcr7}");
         assert_eq!(check.pcr11.as_deref(), Some(&*"bb".repeat(32)));
+        assert_eq!(
+            (check.reset_count, check.restart_count, check.clock_safe),
+            (Some(3), Some(5), Some(true))
+        );
         assert_eq!(recorded(&ctl, &n("n1")).await, Some(check));
         // Each request has its own nonce: a second one passes too.
         let again = prove_boot(&ctl, &n("n1")).await.unwrap();
@@ -485,7 +495,9 @@ mod tests {
                     .await;
             });
         }
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        while ctl.links.pending(&n("n1")) < 16 {
+            tokio::task::yield_now().await;
+        }
         let check = prove_boot(&ctl, &n("n1")).await.unwrap();
         assert_eq!(
             (check.result, check.reason),
