@@ -9,6 +9,7 @@
 //!   join endpoint and agent; other nodes: agent only).
 //! - `restore`: set this machine up from a backup of the controller.
 //! - `new-recovery-code`: make the code that opens later backups.
+//! - `new-admin-token`: replace the admin token (offline, on a controller that is the only voter).
 //! - `tpm-pin`: print this machine's TPM endorsement key pin, to pre-register it on a join token.
 //!
 //! State directory layout. The root is 0711 (others may traverse, not list: the unprivileged QEMU
@@ -166,6 +167,12 @@ enum Cmd {
     },
     /// Make a new recovery code, for backups made from now on (stop torngatd first).
     NewRecoveryCode {
+        #[arg(long, default_value = "/var/lib/torngat")]
+        data: PathBuf,
+    },
+    /// Replace the admin token: a new one in `admin-token`, the old one refused from then on
+    /// (stop torngatd first; a controller that is the only voter of its store).
+    NewAdminToken {
         #[arg(long, default_value = "/var/lib/torngat")]
         data: PathBuf,
     },
@@ -451,6 +458,17 @@ async fn open_store(
     cluster: Cluster,
     id: torngat_store::NodeId,
 ) -> Res<torngat_store::Store> {
+    let store = open_store_unled(data, cluster, id).await?;
+    leading(&store).await?;
+    Ok(store)
+}
+
+/// [`open_store`] without waiting for this voter to lead.
+async fn open_store_unled(
+    data: &Path,
+    cluster: Cluster,
+    id: torngat_store::NodeId,
+) -> Res<torngat_store::Store> {
     use torngat_store::ClusterUid;
     let dir = data.join("store");
     private_dir(&dir)?;
@@ -491,8 +509,104 @@ async fn open_store(
             .initialize(BTreeMap::from([(id, torngat_store::Node::default())]))
             .await?;
     }
-    leading(&store).await?;
     Ok(store)
+}
+
+/// `torngatd new-admin-token`: replaces the admin token of a stopped controller that is the only
+/// voter of its store. The order keeps a token file whose token the store does not check from
+/// going unnoticed:
+/// 1. the new token is written to [`ADMIN_TOKEN_NEXT`] (0600, a new file); a crash here leaves
+///    the old token in force and that file unused;
+/// 2. its digest replaces the stored one (compare-and-swap on the record read); a crash after it
+///    leaves the new token in force, in [`ADMIN_TOKEN_NEXT`] only;
+/// 3. that file is renamed over [`ADMIN_TOKEN`] (atomic), and the directory synced.
+///
+/// So the command refuses to start while [`ADMIN_TOKEN_NEXT`] exists, and says what to do: if the
+/// old token is refused once `torngatd` runs, the new file holds the token, to be moved into
+/// place; otherwise it is to be removed. A store write that failed without committing removes the
+/// file; one whose outcome is unknown keeps it and says so.
+async fn new_admin_token_cmd(data: PathBuf) -> Res<()> {
+    let next = data.join(ADMIN_TOKEN_NEXT);
+    let token = data.join(ADMIN_TOKEN);
+    let interrupted = || -> Res<()> {
+        Err(format!(
+            "{} is there: an earlier new-admin-token was interrupted, and that file may hold the \
+             token the store checks. Start torngatd: if the token in {} is refused, move {} to \
+             {}; otherwise remove {}. Then run this again if you still want a new token",
+            next.display(),
+            token.display(),
+            next.display(),
+            token.display(),
+            next.display(),
+        )
+        .into())
+    };
+    if next.exists() {
+        return interrupted();
+    }
+    let store = open_offline(&data, Alone::OnlyVoter).await?;
+    let replaced = async {
+        let key = torngat_apiserver::auth::admin_token_key()?;
+        let current = store.get(&key).await?;
+        let Some(current) =
+            current.filter(|v| torngat_apiserver::auth::TokenDigest::decode(&v.value).is_some())
+        else {
+            return Err::<(), Box<dyn std::error::Error + Send + Sync>>(
+                format!(
+                    "this controller's store holds no admin token digest this version reads: it \
+                     was set up by an earlier version. {SET_UP_AGAIN}"
+                )
+                .into(),
+            );
+        };
+        let digest = new_admin_token(&next)?;
+        let written = store
+            .put(
+                key,
+                digest.encode()?,
+                torngat_store::Precondition::Revision(current.revision),
+            )
+            .await;
+        match written {
+            Ok(_) => {}
+            // Refused before anything was proposed: the old token stays in force.
+            Err(
+                e @ (torngat_store::StoreError::PreconditionFailed { .. }
+                | torngat_store::StoreError::NotLeader { .. }
+                | torngat_store::StoreError::ValueTooLarge),
+            ) => {
+                std::fs::remove_file(&next)?;
+                return Err(format!(
+                    "the store refused the new digest ({e}): the token in {} is unchanged",
+                    token.display()
+                )
+                .into());
+            }
+            Err(e) => {
+                return Err(format!(
+                    "the store did not confirm the new digest ({e}); it may still have been \
+                     written. Start torngatd: if the token in {} is refused, move {} to {}; \
+                     otherwise remove {}",
+                    token.display(),
+                    next.display(),
+                    token.display(),
+                    next.display(),
+                )
+                .into());
+            }
+        }
+        std::fs::rename(&next, &token)?;
+        std::fs::File::open(&data)?.sync_all()?;
+        Ok(())
+    }
+    .await;
+    store.shutdown().await?;
+    replaced?;
+    println!(
+        "New admin token: {} (the old one is refused from now on). Start torngatd again.",
+        token.display()
+    );
+    Ok(())
 }
 
 /// Waits until `store`, the one voter of its cluster, leads.
@@ -556,14 +670,22 @@ fn set_up_controller(
     Ok(identity)
 }
 
-/// Makes a new admin token in the file `admin-token` of `data` (0600; `init`, and `restore`, which
-/// replaces the backup's): its digest, for the store.
-fn new_admin_token(data: &Path) -> Res<torngat_apiserver::auth::TokenDigest> {
+/// Makes a new admin token in the new file `file` (0600; never over an existing one): its digest,
+/// for the store. `init` and `restore` (which replaces the backup's) write `admin-token`,
+/// `new-admin-token` a file beside it first ([`ADMIN_TOKEN_NEXT`]).
+fn new_admin_token(file: &Path) -> Res<torngat_apiserver::auth::TokenDigest> {
     let admin = zeroize::Zeroizing::new(torngat_pki::random_secret()?);
     let digest = torngat_apiserver::auth::TokenDigest::of(&admin)?;
-    write_private(&data.join("admin-token"), admin.as_bytes())?;
+    write_private(file, admin.as_bytes())?;
     Ok(digest)
 }
+
+/// The admin token's file, where `init` writes it.
+const ADMIN_TOKEN: &str = "admin-token";
+
+/// Where `new-admin-token` writes the new token before the store takes its digest; renamed to
+/// [`ADMIN_TOKEN`] once it has.
+const ADMIN_TOKEN_NEXT: &str = "admin-token.new";
 
 /// Refuses a store (`what`: this controller's, or a backup's) without the settings that a
 /// controller set up by an earlier version does not have there: the admin token's digest
@@ -642,7 +764,7 @@ async fn init(
     data_root(&data)?;
     let ca = Ca::generate()?;
     let my_identity = set_up_controller(&data, &ca, &name, &key_cfg)?;
-    let digest = new_admin_token(&data)?;
+    let digest = new_admin_token(&data.join(ADMIN_TOKEN))?;
 
     let store = open_store(&data, Cluster::New, torngat_members::FIRST_ID).await?;
     let setup = async {
@@ -754,7 +876,7 @@ async fn init(
     }
     println!(
         "  Admin token: {} (bootstrap only; keep it secret)",
-        data.join("admin-token").display()
+        data.join(ADMIN_TOKEN).display()
     );
     println!(
         "  Join token:  {} (single use, expires in 24 h)",
@@ -783,16 +905,67 @@ fn read_line() -> Res<zeroize::Zeroizing<String>> {
     Ok(s)
 }
 
-async fn new_recovery_code(data: PathBuf) -> Res<()> {
+/// What an offline command of a controller must hold to write to its store alone.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Alone {
+    /// Nothing more than today's checks (`new-recovery-code`).
+    Unchecked,
+    /// Its store's membership has one voter, itself: an offline write on one of several voters
+    /// would not be the cluster's.
+    OnlyVoter,
+}
+
+/// Opens a stopped controller's store for an offline command, as its one voter: refused when
+/// this node is not a controller or not a member, its store is of another cluster, cannot be
+/// opened (`torngatd` holds it) or, with [`Alone::OnlyVoter`], has more than one voter.
+async fn open_offline(data: &Path, alone: Alone) -> Res<torngat_store::Store> {
     let cfg: NodeConfig = serde_json::from_slice(&std::fs::read(data.join("node.json"))?)?;
     if cfg.role != Role::Controller {
         return Err("this node is not a controller".into());
     }
     let m = member::of(&cfg)?.ok_or("this node is not a member of the store")?;
-    member::check_cluster(&data, m)?;
-    let store = open_store(&data, Cluster::Existing, m.id)
+    member::check_cluster(data, m)?;
+    let busy =
+        |e: Box<dyn std::error::Error + Send + Sync>| -> Box<dyn std::error::Error + Send + Sync> {
+            format!("cannot open the store, is torngatd running? ({e})").into()
+        };
+    let store = open_store_unled(data, Cluster::Existing, m.id)
         .await
-        .map_err(|e| format!("cannot open the store, is torngatd running? ({e})"))?;
+        .map_err(busy)?;
+    let ready = async {
+        if alone == Alone::OnlyVoter {
+            let voters = store
+                .raft()
+                .with_raft_state(|st| {
+                    st.membership_state
+                        .effective()
+                        .membership()
+                        .voter_ids()
+                        .count()
+                })
+                .await?;
+            if voters > 1 {
+                return Err::<(), Box<dyn std::error::Error + Send + Sync>>(
+                    format!(
+                        "the store has {voters} voters: a change made offline on one of them \
+                         would not be the cluster's (this command runs on a controller that is \
+                         the only voter of its store)"
+                    )
+                    .into(),
+                );
+            }
+        }
+        leading(&store).await.map_err(busy)
+    };
+    if let Err(e) = ready.await {
+        store.shutdown().await?;
+        return Err(e);
+    }
+    Ok(store)
+}
+
+async fn new_recovery_code(data: PathBuf) -> Res<()> {
+    let store = open_offline(&data, Alone::Unchecked).await?;
     let made = async {
         let platform_key = load_platform_key(&store, &data).await?;
         backup::new_code(&store, &platform_key).await
@@ -1552,6 +1725,7 @@ async fn main_async() -> Res<()> {
             init(data, name, tpm, tpm_device, tpm_ca, roles, peer_address).await
         }
         Cmd::NewRecoveryCode { data } => new_recovery_code(data).await,
+        Cmd::NewAdminToken { data } => new_admin_token_cmd(data).await,
         Cmd::Restore {
             data,
             backup,
@@ -1731,6 +1905,87 @@ mod tests {
         let e = api_listeners(&["--api", "[::ffff:127.0.0.1]:8080"]).unwrap_err();
         assert!(e.contains("IPv4-mapped"), "{e}");
         assert!(e.contains("127.0.0.1:8080"), "{e}");
+    }
+
+    /// A controller's data in `data`: its store initialized with the voters `voters` (it is
+    /// member 1), its cluster uid, and `node.json`. No admin token digest.
+    async fn controller_data(data: &Path, voters: &[torngat_store::NodeId]) {
+        let dir = member::store_dir(data);
+        private_dir(&dir).unwrap();
+        let uid = torngat_store::ClusterUid::from_bytes(torngat_pki::random().unwrap());
+        uid.create(&dir).unwrap();
+        let s = torngat_store::Store::open(
+            &dir,
+            1,
+            torngat_store::default_config(),
+            torngat_store::nonet::NoNetwork,
+        )
+        .await
+        .unwrap();
+        s.initialize(
+            voters
+                .iter()
+                .map(|id| (*id, torngat_store::Node::default()))
+                .collect(),
+        )
+        .await
+        .unwrap();
+        s.shutdown().await.unwrap();
+        let cfg = NodeConfig {
+            role: Role::Controller,
+            name: Name::new("c1").unwrap(),
+            controller: None,
+            key: KeyConfig::default(),
+            member: Some(member::MemberConfig::first(uid)),
+        };
+        std::fs::write(data.join("node.json"), serde_json::to_vec(&cfg).unwrap()).unwrap();
+    }
+
+    /// `new-admin-token` refuses, writing no token file: a store without an admin token digest
+    /// (set up by an earlier version), a store with more than one voter (an offline write on one
+    /// of them is not the cluster's), and a node that is not a controller.
+    #[tokio::test]
+    async fn a_new_admin_token_is_refused_without_a_digest_alone_or_on_a_plain_node() {
+        let files = |d: &Path| {
+            (
+                d.join(ADMIN_TOKEN).exists(),
+                d.join(ADMIN_TOKEN_NEXT).exists(),
+            )
+        };
+        let data = tempfile::tempdir().unwrap();
+        controller_data(data.path(), &[1]).await;
+        let e = new_admin_token_cmd(data.path().into())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.starts_with("this controller's store holds no admin token digest")
+                && e.contains("makes a new cluster"),
+            "{e}"
+        );
+        assert_eq!(files(data.path()), (false, false));
+
+        let data = tempfile::tempdir().unwrap();
+        controller_data(data.path(), &[1, 2]).await;
+        let e = new_admin_token_cmd(data.path().into())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.starts_with("the store has 2 voters"), "{e}");
+        assert_eq!(files(data.path()), (false, false));
+
+        let data = tempfile::tempdir().unwrap();
+        std::fs::write(
+            data.path().join("node.json"),
+            br#"{"role":"agent","name":"n2","controller":"192.0.2.1:7443"}"#,
+        )
+        .unwrap();
+        let e = new_admin_token_cmd(data.path().into())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(e, "this node is not a controller");
+        assert_eq!(files(data.path()), (false, false));
     }
 
     /// `run` refuses a store set up before the admin token's digest and the TPM vendor roots were

@@ -248,7 +248,7 @@ async fn restore_with(
     let identity = set_up_controller(&data, &ca, &b.name, &key_cfg)?;
     // A new admin token, as `init` makes one: the backup's digest is replaced, so the old token
     // (on the old controller's disk) no longer opens the API.
-    let digest = new_admin_token(&data)?;
+    let digest = new_admin_token(&data.join(crate::ADMIN_TOKEN))?;
 
     let store = open_store(&data, Cluster::New, torngat_members::FIRST_ID).await?;
     let filled = async {
@@ -295,7 +295,7 @@ async fn restore_with(
     println!(
         "Restored controller {}. New admin token: {}",
         b.name,
-        data.join("admin-token").display()
+        data.join(crate::ADMIN_TOKEN).display()
     );
     match address {
         Some(a) if backup_has_members && peer_address.is_none() => println!(
