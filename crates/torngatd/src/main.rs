@@ -552,22 +552,19 @@ async fn new_admin_token_cmd(data: PathBuf) -> Res<()> {
                 .into(),
             );
         };
-        let digest = new_admin_token(&next)?;
-        // The new file's directory entry too, before the store takes its digest: after a power
-        // loss the token in force is always in a file.
-        if let Err(e) = std::fs::File::open(&data).and_then(|d| d.sync_all()) {
-            let _ = std::fs::remove_file(&next);
-            return Err(format!(
-                "{}: {e}: the token in {} is unchanged",
-                data.display(),
-                token.display()
-            )
-            .into());
-        }
+        // The new file, then its directory entry, before the store takes its digest: after a
+        // power loss the token in force is always in a file. Any failure until the store write:
+        // the file goes, the old token is unchanged.
+        let prepared = (|| -> Res<Vec<u8>> {
+            let digest = new_admin_token(&next)?;
+            std::fs::File::open(&data)?.sync_all()?;
+            Ok(digest.encode()?)
+        })();
+        let value = prepared.map_err(|e| unchanged(&e, &token, &next))?;
         let written = store
             .put(
                 key,
-                digest.encode()?,
+                value,
                 torngat_store::Precondition::Revision(current.revision),
             )
             .await;
@@ -575,11 +572,20 @@ async fn new_admin_token_cmd(data: PathBuf) -> Res<()> {
             return Err(digest_not_written(digest_write(&e), &e, &token, &next).into());
         }
         // From here the new token is in force.
-        std::fs::rename(&next, &token)
-            .and_then(|()| std::fs::File::open(&data)?.sync_all())
+        std::fs::rename(&next, &token).map_err(|e| {
+            format!(
+                "the new token is in force, and is only in {} ({e}). {}",
+                next.display(),
+                which_token(&token, &next)
+            )
+        })?;
+        std::fs::File::open(&data)
+            .and_then(|d| d.sync_all())
             .map_err(|e| {
                 format!(
-                    "the new token is in force, and is only in {} ({e}). {}",
+                    "the new token is in force and is in {}, but its rename may not be durable \
+                     ({e}): after a power loss it may be in {} again. {}",
+                    token.display(),
                     next.display(),
                     which_token(&token, &next)
                 )
@@ -607,12 +613,29 @@ async fn new_admin_token_cmd(data: PathBuf) -> Res<()> {
 /// `next` (`new-admin-token` interrupted, or its store write not confirmed).
 fn which_token(token: &Path, next: &Path) -> String {
     format!(
-        "Start torngatd: if the token in {} is refused, move {} to {}; otherwise remove {}.",
+        "Start torngatd: if the token in {} is refused or {} is missing, move {} to {}; otherwise \
+         remove {}.",
+        token.display(),
         token.display(),
         next.display(),
         token.display(),
         next.display(),
     )
+}
+
+/// Removes `next` (a new token the store did not take) and says, after `why`, that the token in
+/// `token` is unchanged; and that `next` could not be removed, if so (a file never made is no
+/// failure).
+fn unchanged(why: &dyn std::fmt::Display, token: &Path, next: &Path) -> String {
+    let said = format!("{why}: the token in {} is unchanged", token.display());
+    match std::fs::remove_file(next) {
+        Ok(()) => said,
+        Err(r) if r.kind() == std::io::ErrorKind::NotFound => said,
+        Err(r) => format!(
+            "{said}; {} could not be removed ({r}): remove it",
+            next.display()
+        ),
+    }
 }
 
 /// What a store write of the new digest that failed with an error means for the token files.
@@ -649,19 +672,11 @@ fn digest_not_written(
     next: &Path,
 ) -> String {
     match what {
-        DigestWrite::Refused => {
-            let said = format!(
-                "the store refused the new digest ({e}): the token in {} is unchanged",
-                token.display()
-            );
-            match std::fs::remove_file(next) {
-                Ok(()) => said,
-                Err(r) => format!(
-                    "{said}; {} could not be removed ({r}): remove it",
-                    next.display()
-                ),
-            }
-        }
+        DigestWrite::Refused => unchanged(
+            &format!("the store refused the new digest ({e})"),
+            token,
+            next,
+        ),
         DigestWrite::Unknown => format!(
             "the store did not confirm the new digest ({e}); it may still have been written. {}",
             which_token(token, next)
@@ -2090,7 +2105,14 @@ mod tests {
         );
         assert!(!next.exists(), "removed");
         assert_eq!(std::fs::read_to_string(&token).unwrap(), "old");
-        // Its removal fails (it is gone): both said.
+        // Gone already (never made): nothing more to say.
+        let said = digest_not_written(DigestWrite::Refused, &e, &token, &next);
+        assert!(
+            said.contains("is unchanged") && !said.contains("could not"),
+            "{said}"
+        );
+        // Its removal fails (a directory there): both said.
+        std::fs::create_dir(&next).unwrap();
         let said = digest_not_written(DigestWrite::Refused, &e, &token, &next);
         assert!(
             said.contains("is unchanged") && said.contains("could not be removed"),

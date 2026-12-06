@@ -46,7 +46,9 @@ path; the old token is refused from then on. Copy the new one wherever you kept 
   possible on such a cluster yet.
 - It writes the new token to `admin-token.new` first, then makes the cluster take it, then renames the file to
   `admin-token`. If it is cut off in between, the next run stops and says so: start `torngatd`, and if the token in
-  `admin-token` is refused, move `admin-token.new` to `admin-token`; otherwise remove `admin-token.new`.
+  `admin-token` is refused or the file is missing, move `admin-token.new` to `admin-token`; otherwise remove
+  `admin-token.new`. It gives the same instruction when the cluster did not confirm the change, or when a step after
+  it failed.
 
 ## The admin token and the TPM vendor roots are kept in the cluster
 

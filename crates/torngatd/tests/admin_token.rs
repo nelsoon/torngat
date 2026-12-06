@@ -120,7 +120,10 @@ fn a_new_admin_token_replaces_the_old_one() {
         torngatd(&["new-admin-token"], &data),
         "cannot open the store, is torngatd running?",
     );
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), old);
+    assert!(
+        std::fs::read_to_string(&file).unwrap() == old,
+        "the token file changed"
+    );
     assert!(!next.exists());
     assert_eq!(r.status(&old), 200);
     r.stop();
@@ -133,7 +136,10 @@ fn a_new_admin_token_replaces_the_old_one() {
         "an earlier new-admin-token was interrupted",
     );
     assert!(e.contains("move") && e.contains("admin-token.new"), "{e}");
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), old);
+    assert!(
+        std::fs::read_to_string(&file).unwrap() == old,
+        "the token file changed"
+    );
     assert_eq!(std::fs::read_to_string(&next).unwrap(), "left over");
     let r = run(&data);
     assert_eq!(r.status(&old), 200);
@@ -143,7 +149,7 @@ fn a_new_admin_token_replaces_the_old_one() {
     // Stopped: a new token, in the same file, 0600; the old one is refused from then on.
     let said = ok(torngatd(&["new-admin-token"], &data));
     let new = std::fs::read_to_string(&file).unwrap();
-    assert_ne!(new, old);
+    assert!(new != old, "the token was not replaced");
     assert_eq!(new.len(), 64, "32 random bytes, in hex");
     assert!(said.contains(&file.display().to_string()), "{said}");
     assert!(
