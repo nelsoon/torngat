@@ -9,6 +9,7 @@ use torngat_members::{NewMember, Record};
 use torngat_store::Precondition;
 use torngat_store::testnet::TestNet;
 
+use super::sockets::get;
 use super::*;
 use crate::StoredRoster;
 use crate::auth::{Call, Refusal};
@@ -835,4 +836,72 @@ async fn a_refresh_waiting_when_the_task_ends_starts_no_read() {
     assert_eq!(r.reads.load(Ordering::SeqCst), from, "no read");
     assert!(r.roster.members().is_none());
     store.shutdown().await.unwrap();
+}
+
+/// A member opened on the wired transport sends in the lowest protocol number it accepts from
+/// Raft's first request, set before the store starts: member 1 at own number 2 (a later release),
+/// restarted as the one voter with a learner whose own number is 1 (which refuses 2). Raft
+/// replicates to the learner as soon as it leads; the learner takes every request and refuses none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wired_member_sends_in_its_lowest_number_from_its_first_request() {
+    let mut c = Cluster::new();
+    c.add(1, Kind::Controller).await;
+    let learner = c.add(2, Kind::Standby).await;
+    // Member 1's replica: the one voter, with the learner's record and the learner in Raft's
+    // membership; then closed.
+    let dir = TempDir::new().unwrap();
+    let net = TestNet::default();
+    let store = solo_store(&net, &dir, &c.creds[&1]).await;
+    let to_learner = NewMember {
+        node: c.creds[&2].node.clone(),
+        kind: MemberKind::NonVoting,
+        address: Some(learner.address),
+        spki_sha256: c.creds[&2].spki(),
+    };
+    assert_eq!(
+        torngat_members::create(&store, &to_learner, at(1))
+            .await
+            .unwrap(),
+        2
+    );
+    store
+        .raft()
+        .add_learner(2, Node::default(), false)
+        .await
+        .unwrap();
+    store.shutdown().await.unwrap();
+
+    // The learner, of the previous release, takes its first data from member 1.
+    let first = c.record(1);
+    c.start(2, Some(Bootstrap { leader: first })).await;
+    assert_eq!(c.protocol(2).own(), 1);
+    let protocol = Protocol::new(2).unwrap();
+    let wired = crate::Wired::open_with(
+        dir.path(),
+        1,
+        c.uid,
+        c.ca.cert_der(),
+        c.creds[&1].cert(&c.ca),
+        torngat_store::default_config(),
+        protocol.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(protocol.active(), 1);
+    leader_of(&[&wired.store], None).await;
+    let r = wired
+        .store
+        .put(key("after"), vec![], Precondition::None)
+        .await
+        .unwrap();
+    applied(c.store(2), r).await;
+    let stats = c.stats(2);
+    assert!(get(&stats.admitted_calls) > 0);
+    assert_eq!(
+        (get(&stats.refused_calls), get(&stats.refused_in_handlers)),
+        (0, 0),
+        "no request in number 2"
+    );
+    wired.store.shutdown().await.unwrap();
+    c.stop_all().await;
 }

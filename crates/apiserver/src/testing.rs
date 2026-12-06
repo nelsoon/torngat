@@ -33,6 +33,13 @@ pub async fn open_store(dir: &Path) -> Store {
         .await
         .unwrap();
     write_token(&store, TOKEN).await;
+    // As `torngatd init` writes it: the cluster level, at release 2026.1.
+    torngat_members::level::write_first(
+        &store,
+        torngat_members::level::Level::new(2026, 1).unwrap(),
+    )
+    .await
+    .unwrap();
     store
 }
 

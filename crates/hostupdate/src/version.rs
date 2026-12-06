@@ -16,6 +16,16 @@ pub struct Version {
 }
 
 impl Version {
+    /// The year, as in `year.release.revision`.
+    pub fn year(&self) -> u16 {
+        self.year
+    }
+
+    /// The release of the year.
+    pub fn release(&self) -> u16 {
+        self.release
+    }
+
     pub fn parse(s: &str) -> Option<Self> {
         // ASCII digits only, `first` of them at least 1 and at most `max`, no leading zero
         // unless `zero` and the number is 0 itself.

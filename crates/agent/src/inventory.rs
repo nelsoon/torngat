@@ -128,6 +128,15 @@ pub fn disk_protection() -> DiskProtection {
     }
 }
 
+/// The peer protocol number this node reports (0: none), set once by the daemon that runs the
+/// agent, which knows the peer transport; the agent does not depend on it.
+static PEER_PROTOCOL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Sets the peer protocol number reported from now on.
+pub fn set_peer_protocol(number: u32) {
+    PEER_PROTOCOL.store(number, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Collects this host's inventory.
 pub fn collect(agent_version: &str) -> NodeStatus {
     let arch = match std::env::consts::ARCH {
@@ -148,6 +157,8 @@ pub fn collect(agent_version: &str) -> NodeStatus {
     NodeStatus {
         phase: Default::default(),
         agent_version: Some(agent_version.to_owned()),
+        peer_protocol: Some(PEER_PROTOCOL.load(std::sync::atomic::Ordering::Relaxed))
+            .filter(|n| *n != 0),
         inventory: Inventory {
             arch,
             cpu_model: None,

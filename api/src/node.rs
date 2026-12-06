@@ -317,6 +317,11 @@ pub struct NodeStatus {
     pub phase: NodePhase,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_version: Option<String>,
+    /// The peer protocol number of the node's daemon (the one the members of the store's Raft
+    /// group speak between themselves), as the node reports it (untrusted, like the version).
+    /// Absent when not reported (a node of an earlier release), and then taken as 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_protocol: Option<u32>,
     #[serde(default)]
     pub inventory: Inventory,
     /// The node's certificate. Server-set (from the newest certificate issued to the node): never
@@ -332,7 +337,8 @@ pub struct NodeStatus {
     )]
     pub held_certificate_expire_time: Option<time::OffsetDateTime>,
     /// The host image and platform the node runs, and its last host update, as the node reports
-    /// them (untrusted: shown, never used to decide anything). Absent on a machine that is not the
+    /// them (untrusted: shown; only the leader's cluster level pass reads the last update, to hold
+    /// the level, never to act on a node). Absent on a machine that is not the
     /// host image.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<HostStatus>,
@@ -674,6 +680,8 @@ pub const MAX_TRAITS: usize = 1024;
 pub const MAX_STR_LEN: usize = 256;
 /// Longest version text in host status (`9999.999.9999` is 13).
 pub const MAX_VERSION_LEN: usize = 16;
+/// Largest peer protocol number a node may report.
+pub const MAX_PEER_PROTOCOL: u32 = 1024;
 /// Longest reason of a failed host update.
 pub const MAX_REASON_LEN: usize = 32;
 
@@ -695,6 +703,8 @@ pub enum InventoryError {
     BadString,
     #[error("device parent chain of {0:?} contains a cycle")]
     ParentCycle(String),
+    #[error("peer protocol number is not between 1 and {MAX_PEER_PROTOCOL}")]
+    BadPeerProtocol,
     #[error("host version is not year.release.revision text of at most {MAX_VERSION_LEN} bytes")]
     BadHostVersion,
     #[error(
@@ -723,6 +733,12 @@ impl NodeStatus {
             && !good_str(v)
         {
             return Err(InventoryError::BadString);
+        }
+        if self
+            .peer_protocol
+            .is_some_and(|n| !(1..=MAX_PEER_PROTOCOL).contains(&n))
+        {
+            return Err(InventoryError::BadPeerProtocol);
         }
         if let Some(h) = &self.host {
             h.validate()?;
@@ -1567,6 +1583,38 @@ mod tests {
             .map(|i| dev(&format!("d{i}"), DeviceKind::Disk, None, None))
             .collect());
         assert_eq!(big.validate(), Err(InventoryError::TooLarge));
+    }
+
+    /// The peer protocol number a node reports: absent when not reported (and then not written),
+    /// read from a report of the previous version (without it) and by it (which ignores it),
+    /// and bounded when validated.
+    #[test]
+    fn the_reported_peer_protocol_on_the_wire() -> Result<(), Box<dyn std::error::Error>> {
+        let without: NodeStatus = serde_json::from_str(r#"{"agent_version":"2026.1.0"}"#)?;
+        assert_eq!(without.peer_protocol, None);
+        assert!(!serde_json::to_string(&without)?.contains("peer_protocol"));
+        let with: NodeStatus =
+            serde_json::from_str(r#"{"agent_version":"2026.1.0","peer_protocol":2}"#)?;
+        assert_eq!(with.peer_protocol, Some(2));
+        assert!(serde_json::to_string(&with)?.contains(r#""peer_protocol":2"#));
+        assert_eq!(with.validate(), Ok(()));
+        for n in [0, MAX_PEER_PROTOCOL + 1, u32::MAX] {
+            let bad = NodeStatus {
+                peer_protocol: Some(n),
+                ..Default::default()
+            };
+            assert_eq!(bad.validate(), Err(InventoryError::BadPeerProtocol), "{n}");
+        }
+        for n in [1, MAX_PEER_PROTOCOL] {
+            let ok = NodeStatus {
+                peer_protocol: Some(n),
+                ..Default::default()
+            };
+            assert_eq!(ok.validate(), Ok(()));
+        }
+        // Not a number: refused when read.
+        assert!(serde_json::from_str::<NodeStatus>(r#"{"peer_protocol":"2"}"#).is_err());
+        Ok(())
     }
 
     /// A member instruction's wire form (the control protocol's `MEMBER` object): its names are

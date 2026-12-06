@@ -41,6 +41,7 @@
 #![forbid(unsafe_code)]
 
 pub mod admit;
+pub mod level;
 
 use std::collections::BTreeSet;
 use std::net::SocketAddr;

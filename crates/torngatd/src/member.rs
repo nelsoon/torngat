@@ -495,11 +495,55 @@ impl Ctx {
     }
 }
 
+/// How often a member reads the cluster level from its own replica.
+pub(crate) const LEVEL_EVERY: Duration = Duration::from_secs(5);
+
+/// Makes `protocol`'s active number the one the level stored in `store` maps to. A store without
+/// a level (or one this version does not read) leaves the number as it is: the lowest the member
+/// accepts, which `Wired::open` sets before Raft starts ([`torngat_peer::Protocol::start_low`]).
+pub(crate) async fn apply_level(
+    store: &torngat_store::Store,
+    protocol: &torngat_peer::Protocol,
+) -> Res<()> {
+    if let Some(stored) = torngat_peer::stored_level(store).await? {
+        protocol.set_active(torngat_members::level::peer_protocol(stored.level))?;
+    }
+    Ok(())
+}
+
+/// [`apply_level`] every [`LEVEL_EVERY`], until the store has closed. A failure is logged once
+/// until it passes.
+pub(crate) async fn follow_level(
+    store: torngat_store::Store,
+    protocol: torngat_peer::Protocol,
+    every: Duration,
+) {
+    let mut failing = false;
+    loop {
+        match apply_level(&store, &protocol).await {
+            Ok(()) => failing = false,
+            Err(e) => {
+                if matches!(
+                    e.downcast_ref::<torngat_store::StoreError>(),
+                    Some(torngat_store::StoreError::Closed)
+                ) {
+                    return;
+                }
+                if !std::mem::replace(&mut failing, true) {
+                    tracing::warn!(error = %e, "cannot follow the cluster level");
+                }
+            }
+        }
+        tokio::time::sleep(every).await;
+    }
+}
+
 /// A non-voting member's store on the peer transport and its listener.
 pub(crate) struct Standby {
     pub wired: Arc<torngat_peer::Wired>,
     stop: tokio::sync::watch::Sender<bool>,
     listener: tokio::task::JoinHandle<()>,
+    level: tokio::task::JoinHandle<()>,
 }
 
 impl Standby {
@@ -527,6 +571,19 @@ impl Standby {
             )
             .await?,
         );
+        // A level this release's peer numbers cannot match: refused. A replica with no level yet
+        // (its first join) asks nothing.
+        let own = wired.dialer.protocol().own();
+        match torngat_peer::stored_level(&wired.store).await {
+            Ok(Some(stored)) => {
+                if let Err(e) = crate::check_peer_number(own, stored.level) {
+                    let _ = wired.store.shutdown().await;
+                    return Err(e);
+                }
+            }
+            Ok(None) => {}
+            Err(e) => tracing::warn!(error = %e, "cannot read the cluster level"),
+        }
         // From the state Raft loaded from the store, not its first metrics (which show no
         // membership until its core has reported).
         let knows = torngat_peer::knows_voters(&wired.store).await;
@@ -580,16 +637,24 @@ impl Standby {
             stopped,
         ));
         tracing::info!(member = m.id, %address, "non-voting member of the store");
+        let level = tokio::spawn(follow_level(
+            wired.store.clone(),
+            wired.dialer.protocol().clone(),
+            LEVEL_EVERY,
+        ));
         Ok(Self {
             wired,
             stop,
             listener,
+            level,
         })
     }
 
     /// Stops its listener, then its store.
     pub(crate) async fn stop(self) -> Res<()> {
         let _ = self.stop.send(true);
+        self.level.abort();
+        let _ = self.level.await;
         let _ = self.listener.await;
         Ok(self.wired.store.shutdown().await?)
     }
@@ -912,6 +977,81 @@ mod tests {
 
     fn at(k: u8) -> SocketAddr {
         SocketAddr::from(([192, 0, 2, k], 7445))
+    }
+
+    /// The peer protocol's active number follows the stored cluster level, through the one
+    /// mapping: no level, or one that cannot be read, leaves it as it is.
+    #[tokio::test]
+    async fn the_active_peer_protocol_follows_the_cluster_level() {
+        use torngat_members::level::{self, Level};
+        for (year, release) in [(2026, 1), (2026, 9), (2030, 2)] {
+            // Literals: a later release raising the constant does not move these levels.
+            assert_eq!(
+                torngat_members::level::peer_protocol(Level::new(year, release).unwrap()),
+                1
+            );
+        }
+        let data = tempfile::tempdir().unwrap();
+        let store = crate::open_store(data.path(), crate::Cluster::New, 1)
+            .await
+            .unwrap();
+        // A member of a later release (own number 2, which also accepts 1), not yet decided.
+        let protocol = torngat_peer::Protocol::new(2).unwrap();
+        assert_eq!(protocol.active(), 2, "the transport's own start");
+        // How a member starts (`Wired::open`): the lowest number it accepts, until the level says
+        // more.
+        protocol.start_low();
+        assert_eq!(protocol.active(), 1);
+        apply_level(&store, &protocol).await.unwrap();
+        assert_eq!(protocol.active(), 1, "no level read: still the lowest");
+        let first = torngat_peer::Protocol::current();
+        first.start_low();
+        assert_eq!((first.own(), first.active()), (1, 1));
+
+        level::write_first(&store, Level::new(2026, 1).unwrap())
+            .await
+            .unwrap();
+        apply_level(&store, &protocol).await.unwrap();
+        assert_eq!(
+            protocol.active(),
+            torngat_members::level::peer_protocol(Level::new(2026, 1).unwrap())
+        );
+        assert_eq!(protocol.active(), 1, "a level that maps to 1 stays 1");
+
+        // Back to 2, then a value this version does not read: an error, and unchanged.
+        protocol.set_active(2).unwrap();
+        store
+            .put(
+                level::key().unwrap(),
+                b"{}".to_vec(),
+                torngat_store::Precondition::None,
+            )
+            .await
+            .unwrap();
+        assert!(apply_level(&store, &protocol).await.is_err());
+        assert_eq!(protocol.active(), 2);
+        store.shutdown().await.unwrap();
+    }
+
+    /// The loop that follows the level ends once the store has closed.
+    #[tokio::test]
+    async fn the_level_loop_ends_when_the_store_closes() {
+        let data = tempfile::tempdir().unwrap();
+        let store = crate::open_store(data.path(), crate::Cluster::New, 1)
+            .await
+            .unwrap();
+        let task = tokio::spawn(follow_level(
+            store.clone(),
+            torngat_peer::Protocol::current(),
+            Duration::from_millis(20),
+        ));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!task.is_finished());
+        store.shutdown().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("the loop ends")
+            .unwrap();
     }
 
     /// A store of another cluster than the member section's, or one without its uid, never

@@ -83,7 +83,7 @@ use std::time::{Duration, Instant};
 
 pub use auth::{Authority, Bootstrap, Clock, Refusal};
 pub use members::{Kind, Member, Roster, StaticRoster};
-pub use stored::StoredRoster;
+pub use stored::{StoredRoster, stored_level};
 pub use wired::{Wired, knows_voters};
 
 /// The peer protocol number of this release: the encoding of openraft 0.10.1's messages in
@@ -162,6 +162,14 @@ impl Protocol {
     /// The number this member sends in now.
     pub fn active(&self) -> u32 {
         self.active.load(Ordering::SeqCst)
+    }
+
+    /// Sends in the lowest number this member accepts from the next request on: its own minus
+    /// one, or 1 when its own is 1. How a member starts, before it has read the cluster's
+    /// decision, so that a member of the previous release refuses nothing it sends.
+    pub fn start_low(&self) {
+        self.active
+            .store(self.own.saturating_sub(1).max(1), Ordering::SeqCst);
     }
 
     /// Sends in `number` from the next request on: its own number or the previous one, nothing

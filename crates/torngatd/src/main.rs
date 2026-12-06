@@ -818,6 +818,16 @@ fn new_admin_token(file: &Path) -> Res<torngat_apiserver::auth::TokenDigest> {
     Ok(digest)
 }
 
+/// The settings of a store as stored (`None`: not there), for [`check_stored_settings`].
+pub(crate) struct StoredSettings<'a> {
+    /// The admin token's digest.
+    pub digest: Option<&'a [u8]>,
+    /// The TPM vendor roots.
+    pub roots: Option<&'a [u8]>,
+    /// The cluster level.
+    pub level: Option<&'a [u8]>,
+}
+
 /// The admin token's file, where `init` writes it.
 const ADMIN_TOKEN: &str = "admin-token";
 
@@ -826,25 +836,54 @@ const ADMIN_TOKEN: &str = "admin-token";
 const ADMIN_TOKEN_NEXT: &str = "admin-token.new";
 
 /// Refuses a store (`what`: this controller's, or a backup's) without the settings that a
-/// controller set up by an earlier version does not have there: the admin token's digest
-/// (`digest`) and the TPM vendor roots (`roots`), each as stored, or in a form this version does
-/// not read. `init` writes both, and a backup carries both.
-fn check_stored_settings(digest: Option<&[u8]>, roots: Option<&[u8]>, what: &str) -> Res<()> {
-    let missing = if digest
+/// controller set up by an earlier version does not have there, or with one in a form this
+/// version does not read: the admin token's digest, the TPM vendor roots and the cluster level.
+/// `init` writes all three, and a backup carries them (`restore` keeps the backup's level).
+fn check_stored_settings(s: StoredSettings<'_>, what: &str) -> Res<()> {
+    let missing = if s
+        .digest
         .and_then(torngat_apiserver::auth::TokenDigest::decode)
         .is_none()
     {
         "the admin token's digest"
-    } else if roots.is_none_or(|r| torngat_controller::tpm_roots::decode(r).is_err()) {
+    } else if s
+        .roots
+        .is_none_or(|r| torngat_controller::tpm_roots::decode(r).is_err())
+    {
         "the TPM vendor roots"
+    } else if let Some(stored) = s.level.and_then(|l| torngat_members::level::decode(l).ok()) {
+        // A store of a later release than this one: its members have moved on.
+        return match torngat_controller::level::own() {
+            Some(own) if stored.level > own => Err(format!(
+                "{what} holds the cluster level {}, above this release ({own}): use a release of \
+                 at least {}",
+                stored.level, stored.level
+            )
+            .into()),
+            _ => check_peer_number(torngat_peer::PEER_PROTOCOL, stored.level),
+        };
     } else {
-        return Ok(());
+        "the cluster level"
     };
     Err(format!(
         "{what} does not hold {missing} in a form this version reads: it was made by an earlier \
          version, which this one does not take. {SET_UP_AGAIN}"
     )
     .into())
+}
+
+/// Refuses a stored `level` whose peer protocol number this member (peer numbers `own` and
+/// `own - 1`) does not accept: it would not understand the other members, nor they it.
+pub(crate) fn check_peer_number(own: u32, level: torngat_members::level::Level) -> Res<()> {
+    let wanted = torngat_members::level::peer_protocol(level);
+    torngat_peer::accepts(own, wanted).map_err(|_| {
+        format!(
+            "the cluster level {level} asks members to speak peer protocol {wanted}, which this \
+             release (protocol {own}) does not accept: update one release at a time, and release \
+             the hold on the level before the next update"
+        )
+        .into()
+    })
 }
 
 /// What a refusal of a controller or a backup of an earlier version says it costs to go on.
@@ -937,6 +976,9 @@ async fn init(
             )
             .await?;
         torngat_controller::tpm_roots::write(&store, &roots).await?;
+        // The cluster level starts at this release: the only member runs it.
+        let level = torngat_controller::level::own().ok_or("this build has no release version")?;
+        torngat_members::level::write_first(&store, level).await?;
         torngat_controller::identity::enroll(&store, &name, &my_identity).await?;
         // This node is the store's first member (Raft id 1, as the store was opened), a
         // controller voter; the next member takes id 2. Without a peer address it takes no part
@@ -1415,9 +1457,13 @@ async fn stored_settings(store: &torngat_store::Store) -> Res<()> {
         .get(&torngat_apiserver::auth::admin_token_key()?)
         .await?;
     let roots = store.get(&torngat_controller::tpm_roots::key()?).await?;
+    let level = store.get(&torngat_members::level::key()?).await?;
     check_stored_settings(
-        digest.as_ref().map(|v| v.value.as_slice()),
-        roots.as_ref().map(|v| v.value.as_slice()),
+        StoredSettings {
+            digest: digest.as_ref().map(|v| v.value.as_slice()),
+            roots: roots.as_ref().map(|v| v.value.as_slice()),
+            level: level.as_ref().map(|v| v.value.as_slice()),
+        },
         "this controller's store",
     )
 }
@@ -1440,6 +1486,8 @@ async fn run(
     if let Err(e) = torngat_agent::ready::clear(Path::new(torngat_agent::ready::READY_FILE)) {
         tracing::error!(error = %e, "cannot remove the ready marker");
     }
+    // What the node's status says of the peer transport it speaks.
+    torngat_agent::inventory::set_peer_protocol(torngat_peer::PEER_PROTOCOL);
     let cfg = node_config(&data)?;
     let ident = data.join("identity");
     // Re-assert permissions in case an older version or an operator loosened/tightened them.
@@ -1489,6 +1537,13 @@ async fn run(
         store.shutdown().await?;
         return Err(e);
     }
+    // The peer protocol's active number follows the cluster level (from the lowest number this
+    // member accepts, which `Wired::open` set before Raft started).
+    tokio::spawn(member::follow_level(
+        store.clone(),
+        wired.dialer.protocol().clone(),
+        member::LEVEL_EVERY,
+    ));
 
     let platform_key = Arc::new(load_platform_key(&store, &data).await?);
     // Image uploads, until their node has them.
@@ -2291,9 +2346,10 @@ mod tests {
         drop(running);
     }
 
-    /// `run` refuses a store set up before the admin token's digest and the TPM vendor roots were
+    /// `run` refuses a store set up before the admin token's digest, the TPM vendor roots and the
+    /// cluster level were
     /// kept there (alpha: no migration), and one that holds them in a form this version does not
-    /// read, with what to do; it takes a store that holds both as `init` writes them.
+    /// read, with what to do; it takes a store that holds all three as `init` writes them.
     #[tokio::test]
     async fn a_store_without_the_stored_settings_is_refused() {
         use torngat_store::Precondition;
@@ -2329,8 +2385,77 @@ mod tests {
             "the TPM vendor roots",
         );
         torngat_controller::tpm_roots::write(&s, &[]).await.unwrap();
+        refusal(stored_settings(&s).await.unwrap_err(), "the cluster level");
+        let level_key = torngat_members::level::key().unwrap();
+        s.put(level_key, b"{}".to_vec(), Precondition::Absent)
+            .await
+            .unwrap();
+        refusal(stored_settings(&s).await.unwrap_err(), "the cluster level");
+        let own = torngat_controller::level::own().unwrap();
+        s.put(
+            torngat_members::level::key().unwrap(),
+            torngat_members::level::encode(&torngat_members::level::Stored {
+                level: own,
+                hold: false,
+            })
+            .unwrap(),
+            Precondition::None,
+        )
+        .await
+        .unwrap();
         stored_settings(&s).await.unwrap();
         s.shutdown().await.unwrap();
+    }
+
+    /// A level whose peer number this member does not accept is refused: own 3 against a level
+    /// that maps to 1, but not own 2 or own 1.
+    #[test]
+    fn a_level_whose_peer_number_is_not_accepted_is_refused() {
+        let level = torngat_members::level::Level::new(2026, 1).unwrap();
+        let e = check_peer_number(3, level).unwrap_err().to_string();
+        assert!(
+            e.contains("2026.1")
+                && e.contains("protocol 1")
+                && e.contains("protocol 3")
+                && e.contains("one release at a time"),
+            "{e}"
+        );
+        check_peer_number(2, level).unwrap();
+        check_peer_number(1, level).unwrap();
+    }
+
+    /// A level above this release is refused, naming both, by the check that `run` and `restore`
+    /// share; this release's own level and a lower one are taken.
+    #[test]
+    fn a_level_above_this_release_is_refused() {
+        use torngat_members::level::{Level, Stored, encode};
+        let digest = torngat_apiserver::auth::TokenDigest::of(&"t".repeat(40))
+            .unwrap()
+            .encode()
+            .unwrap();
+        let roots = torngat_controller::tpm_roots::encode(&[]).unwrap();
+        let own = torngat_controller::level::own().unwrap();
+        let check = |level: Level| {
+            let level = encode(&Stored { level, hold: false }).unwrap();
+            check_stored_settings(
+                StoredSettings {
+                    digest: Some(&digest),
+                    roots: Some(&roots),
+                    level: Some(&level),
+                },
+                "the backup",
+            )
+        };
+        check(own).unwrap();
+        check(Level::new(2000, 1).unwrap()).unwrap();
+        let above = Level::new(9999, 999).unwrap();
+        let e = check(above).unwrap_err().to_string();
+        assert!(
+            e.starts_with("the backup holds the cluster level 9999.999, above this release (")
+                && e.contains(&own.to_string())
+                && e.ends_with("use a release of at least 9999.999"),
+            "{e}"
+        );
     }
 
     /// The cluster uid is made once with the cluster and kept; an initialized store without one,

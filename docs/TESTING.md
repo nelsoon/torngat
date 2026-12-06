@@ -30,6 +30,13 @@ each in a directory of its own, so that a member can be stopped and started agai
 address. The reconciler's passes are run by the test (`membership::reconcile_once`) until a record
 reaches the state waited for, within a bound.
 
+**The release rule.** A known-answer test vector of a stored or wire form (a stored value's exact
+bytes, a backup's contents, a message in its encoded form) is only ever added to. The vectors of the
+previous release stay in the tests and run on every change: a release reads what the previous one
+wrote, or refuses it explicitly, and a vector is never edited or deleted to make a change pass. A
+release that changes a form adds the new vector beside the old one and keeps the old one running.
+The cluster level (`crates/members/src/tests.rs`, `the_stored_level_known_answers`) is one of them.
+
 The store's write-budget measurement (writes/s of a single fsyncing replica) is an example, not a
 test: `cargo run -p torngat-store --example write_budget --release` (optional `STORM_WRITES=n`).
 
