@@ -129,22 +129,26 @@ fn a_new_admin_token_replaces_the_old_one() {
     r.stop();
 
     // A file left by a run cut off before its store write: refused with what to do, nothing
-    // changed. As it says: the token in admin-token is taken, so the new file goes.
+    // changed. As it says: the new file's token is tried, it is refused, so the file goes.
     std::fs::write(&next, "left over").unwrap();
     let e = refused(
         torngatd(&["new-admin-token"], &data),
         "an earlier new-admin-token was interrupted",
     );
-    assert!(e.contains("move") && e.contains("admin-token.new"), "{e}");
+    assert!(
+        e.contains("try the token in") && e.contains("admin-token.new"),
+        "{e}"
+    );
     assert!(
         std::fs::read_to_string(&file).unwrap() == old,
         "the token file changed"
     );
     assert_eq!(std::fs::read_to_string(&next).unwrap(), "left over");
     let r = run(&data);
+    assert_eq!(r.status(&std::fs::read_to_string(&next).unwrap()), 401);
+    std::fs::remove_file(&next).unwrap();
     assert_eq!(r.status(&old), 200);
     r.stop();
-    std::fs::remove_file(&next).unwrap();
 
     // Stopped: a new token, in the same file, 0600; the old one is refused from then on.
     let said = ok(torngatd(&["new-admin-token"], &data));
@@ -174,10 +178,11 @@ fn a_new_admin_token_replaces_the_old_one() {
         torngatd(&["new-admin-token"], &data),
         "an earlier new-admin-token was interrupted",
     );
-    // As it says: the token in admin-token is refused, so the new file is moved into place.
+    // As it says: the new file's token is tried, it is taken, so it is moved into place.
     let r = run(&data);
-    assert_eq!(r.status(&std::fs::read_to_string(&file).unwrap()), 401);
+    assert_eq!(r.status(&std::fs::read_to_string(&next).unwrap()), 200);
     std::fs::rename(&next, &file).unwrap();
     assert_eq!(r.status(&std::fs::read_to_string(&file).unwrap()), 200);
+    assert_eq!(r.status(&old), 401);
     r.stop();
 }

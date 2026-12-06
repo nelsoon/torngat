@@ -528,16 +528,18 @@ async fn open_store_unled(
 async fn new_admin_token_cmd(data: PathBuf) -> Res<()> {
     let next = data.join(ADMIN_TOKEN_NEXT);
     let token = data.join(ADMIN_TOKEN);
+    let store = open_offline(&data, Alone::OnlyVoter).await?;
+    // Only now, the store's lock held: another run is not in progress.
     if next.exists() {
+        store.shutdown().await?;
         return Err(format!(
             "{} is there: an earlier new-admin-token was interrupted, and that file may hold the \
-             token the store checks. {} Then run this again if you still want a new token",
+             token the store checks. {}",
             next.display(),
             which_token(&token, &next),
         )
         .into());
     }
-    let store = open_offline(&data, Alone::OnlyVoter).await?;
     let replaced = async {
         let key = torngat_apiserver::auth::admin_token_key()?;
         let current = store.get(&key).await?;
@@ -615,13 +617,14 @@ async fn new_admin_token_cmd(data: PathBuf) -> Res<()> {
 /// `next` (`new-admin-token` interrupted, or its store write not confirmed).
 fn which_token(token: &Path, next: &Path) -> String {
     format!(
-        "Start torngatd: if the token in {} is refused or {} is missing, move {} to {}; otherwise \
-         remove {}.",
-        token.display(),
-        token.display(),
+        "Start torngatd and try the token in {}: if it is taken, move {} to {}; if it is \
+         refused, remove {} (and run torngatd new-admin-token again if {} is missing or you \
+         still want a new token).",
+        next.display(),
         next.display(),
         token.display(),
         next.display(),
+        token.display(),
     )
 }
 
@@ -643,7 +646,8 @@ fn unchanged(why: &dyn std::fmt::Display, token: &Path, next: &Path) -> String {
 /// What a store write of the new digest that failed with an error means for the token files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DigestWrite {
-    /// Refused before it was proposed: the old token stays in force.
+    /// Refused, nothing written (`ValueTooLarge` before it is proposed, `PreconditionFailed`
+    /// when the entry is applied): the old token stays in force.
     Refused,
     /// It may still be committed: either token may be in force.
     Unknown,
@@ -1002,37 +1006,45 @@ async fn open_offline(data: &Path, alone: Alone) -> Res<torngat_store::Store> {
     }
     let m = member::of(&cfg)?.ok_or("this node is not a member of the store")?;
     member::check_cluster(data, m)?;
-    let busy =
-        |e: Box<dyn std::error::Error + Send + Sync>| -> Box<dyn std::error::Error + Send + Sync> {
-            format!("cannot open the store, is torngatd running? ({e})").into()
-        };
     let store = open_store_unled(data, Cluster::Existing, m.id)
         .await
-        .map_err(busy)?;
+        .map_err(|e| format!("cannot open the store, is torngatd running? ({e})"))?;
     let ready = async {
         if alone == Alone::OnlyVoter {
-            let voters = store
+            let voters: Vec<torngat_store::NodeId> = store
                 .raft()
                 .with_raft_state(|st| {
                     st.membership_state
                         .effective()
                         .membership()
                         .voter_ids()
-                        .count()
+                        .collect()
                 })
                 .await?;
-            if voters > 1 {
-                return Err::<(), Box<dyn std::error::Error + Send + Sync>>(
-                    format!(
-                        "the store has {voters} voters: a change made offline on one of them \
-                         would not be the cluster's (this command runs on a controller that is \
-                         the only voter of its store)"
-                    )
-                    .into(),
-                );
+            let refused = if !voters.contains(&store.id()) {
+                Some(
+                    "this controller is not a voter of its store: a change made offline here \
+                     would not be the cluster's (this command runs on a controller that is the \
+                     only voter of its store)"
+                        .to_owned(),
+                )
+            } else if voters.len() > 1 {
+                Some(format!(
+                    "the store has {} voters: a change made offline on one of them would not be \
+                     the cluster's (this command runs on a controller that is the only voter of \
+                     its store)",
+                    voters.len()
+                ))
+            } else {
+                None
+            };
+            if let Some(why) = refused {
+                return Err::<(), Box<dyn std::error::Error + Send + Sync>>(why.into());
             }
         }
-        leading(&store).await.map_err(busy)
+        leading(&store)
+            .await
+            .map_err(|e| format!("this controller could not lead its store alone ({e})").into())
     };
     if let Err(e) = ready.await {
         store.shutdown().await?;
@@ -1987,13 +1999,23 @@ mod tests {
     /// A controller's data in `data`: its store initialized with the voters `voters` (it is
     /// member 1), its cluster uid, and `node.json`. No admin token digest.
     async fn controller_data(data: &Path, voters: &[torngat_store::NodeId]) {
+        controller_data_as(data, 1, voters).await;
+    }
+
+    /// [`controller_data`], its store initialized by Raft id `by` (which must be among
+    /// `voters`), while `node.json` names member 1.
+    async fn controller_data_as(
+        data: &Path,
+        by: torngat_store::NodeId,
+        voters: &[torngat_store::NodeId],
+    ) {
         let dir = member::store_dir(data);
         private_dir(&dir).unwrap();
         let uid = torngat_store::ClusterUid::from_bytes(torngat_pki::random().unwrap());
         uid.create(&dir).unwrap();
         let s = torngat_store::Store::open(
             &dir,
-            1,
+            by,
             torngat_store::default_config(),
             torngat_store::nonet::NoNetwork,
         )
@@ -2019,8 +2041,9 @@ mod tests {
     }
 
     /// `new-admin-token` refuses, writing no token file: a store without an admin token digest
-    /// (set up by an earlier version), a store with more than one voter (an offline write on one
-    /// of them is not the cluster's), and a node that is not a controller.
+    /// (set up by an earlier version), a store with more than one voter or whose one voter is
+    /// another member (an offline write there is not the cluster's), and a node that is not a
+    /// controller.
     #[tokio::test]
     async fn a_new_admin_token_is_refused_without_a_digest_alone_or_on_a_plain_node() {
         let files = |d: &Path| {
@@ -2051,6 +2074,19 @@ mod tests {
         assert!(e.starts_with("the store has 2 voters"), "{e}");
         assert_eq!(files(data.path()), (false, false));
 
+        // Member 1 opens a store whose one voter is member 2.
+        let data = tempfile::tempdir().unwrap();
+        controller_data_as(data.path(), 2, &[2]).await;
+        let e = new_admin_token_cmd(data.path().into())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.starts_with("this controller is not a voter of its store"),
+            "{e}"
+        );
+        assert_eq!(files(data.path()), (false, false));
+
         let data = tempfile::tempdir().unwrap();
         std::fs::write(
             data.path().join("node.json"),
@@ -2065,7 +2101,7 @@ mod tests {
         assert_eq!(files(data.path()), (false, false));
     }
 
-    /// Every store error is placed: refused before it was proposed (the new token's file is
+    /// Every store error is placed: refused, nothing written (the new token's file is
     /// removed, the old token is unchanged), or of unknown outcome (the file is kept, with what to
     /// do); `NotLeader` is unknown (openraft can answer it for a proposal in flight).
     #[test]
@@ -2101,6 +2137,7 @@ mod tests {
         assert!(next.exists(), "kept");
         // The instruction also covers a lost token file.
         assert!(which_token(&token, &next).contains("is missing"));
+        assert!(which_token(&token, &next).starts_with("Start torngatd and try the token in"));
         let e = E::PreconditionFailed { current: Some(3) };
         let said = digest_not_written(DigestWrite::Refused, &e, &token, &next);
         assert!(
