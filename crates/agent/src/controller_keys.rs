@@ -164,16 +164,23 @@ pub fn recover(data: &Path) -> Result<(), KeysError> {
 }
 
 /// Everything that can fail before the keys are asked for, which happens once: a write cut short
-/// brought to an end ([`recover`]), the two directories there (0700) and writable, and no file of
-/// the keys in place (they are never written over).
+/// brought to an end ([`recover`]), the two directories there (0700), writable and taking hard
+/// links, and no file of the keys in place (they are never written over).
 pub fn prepare(data: &Path) -> Result<(), KeysError> {
     recover(data)?;
     for dir in dirs(data) {
         private_dir(&dir)?;
+        // A file can be made there, and linked (what `install` does once the keys are given).
         let probe = dir.join(".write-check");
-        let _ = std::fs::remove_file(&probe);
+        let linked = dir.join(".link-check");
+        for p in [&probe, &linked] {
+            let _ = std::fs::remove_file(p);
+        }
         File::create(&probe).map_err(io(&probe))?;
+        let link = std::fs::hard_link(&probe, &linked).map_err(io(&linked));
+        let _ = std::fs::remove_file(&linked);
         std::fs::remove_file(&probe).map_err(io(&probe))?;
+        link?;
     }
     if let Some(f) = files(data).iter().find(|f| f.exists()) {
         return Err(KeysError::Exists(f.display().to_string()));
@@ -390,7 +397,7 @@ mod tests {
             (&another, Secrets::take(answer(&ca, &another)).unwrap()),
         ] {
             let e = install(d, ca.cert_pem(), &s, key.id()).unwrap_err();
-            assert!(matches!(e, KeysError::Io(..) | KeysError::Exists(_)), "{e}");
+            assert!(matches!(e, KeysError::Exists(_)), "{e}");
             recover(d).unwrap();
         }
         let after: Vec<Vec<u8>> = files(d).iter().map(|f| std::fs::read(f).unwrap()).collect();
