@@ -35,12 +35,15 @@ impl Role {
         Role::StandbyController,
     ];
 
-    /// The kind of store member this role makes of a node, if it makes one through the API.
-    /// `controller` does not yet: the first controller is made by `torngatd init`.
+    /// The kind of store member this role makes of a node through the API: `standby-controller`
+    /// a non-voting member, `controller` a controller member (the first controller is made by
+    /// `torngatd init`; one given the role later learns, and gets the keys a leader needs, but
+    /// does not vote in this release).
     pub fn member_kind(self) -> Option<MemberKind> {
         match self {
             Role::StandbyController => Some(MemberKind::NonVoting),
-            Role::Controller | Role::Compute | Role::Storage | Role::Gateway => None,
+            Role::Controller => Some(MemberKind::Controller),
+            Role::Compute | Role::Storage | Role::Gateway => None,
         }
     }
 }
@@ -1295,10 +1298,11 @@ mod tests {
             Role::StandbyController.member_kind(),
             Some(MemberKind::NonVoting)
         );
+        assert_eq!(Role::Controller.member_kind(), Some(MemberKind::Controller));
         assert!(
             Role::ALL
                 .iter()
-                .filter(|r| **r != Role::StandbyController)
+                .filter(|r| !matches!(r, Role::StandbyController | Role::Controller))
                 .all(|r| r.member_kind().is_none())
         );
         let kinds = [MemberKind::Controller, MemberKind::NonVoting]

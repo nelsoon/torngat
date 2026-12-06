@@ -2,8 +2,12 @@
 //!
 //! The role `standby-controller` ([`Role::StandbyController`]) makes the node a non-voting
 //! member: given, it makes a record (state `adding`, a new Raft id); taken away, it marks the
-//! record `removing`. Nothing here changes Raft's own membership: the reconciler does, later, and
-//! only it moves a record on from there.
+//! record `removing`. The role `controller` ([`Role::Controller`]) makes a controller member the
+//! same way, or, given to a standby that is a `learner` or `ready` in place of its role, turns its
+//! record into a controller's (same Raft id, state `learner`: a controller is `ready` only once it
+//! holds the keys); taken away from one that never voted, its record is marked `removing`, and from
+//! a voter it is refused (not possible in this version). Nothing here changes Raft's own
+//! membership: the reconciler does, later, and only it moves a record on from there.
 //!
 //! Before the node's record is written (in the update's check), a role that would make a record
 //! is refused for a node that is not active, not enrolled, enrolled with a key in a file while
@@ -143,6 +147,14 @@ fn health(
     }
 }
 
+/// A member state as the API writes it (`learner`, `ready`, ...).
+fn state_name(s: MemberState) -> String {
+    serde_json::to_value(s)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
 /// The custom method on a member: `{node}:renew`.
 const RENEW: &str = ":renew";
 
@@ -230,27 +242,40 @@ fn stored_without_member(node: &Name, e: ApiError) -> ApiError {
 pub(crate) async fn check_roles(st: &AppState, old: &Node, new: &NodeSpec) -> Result<(), ApiError> {
     let node = &old.metadata.name;
     let wants = torngat_members::admit::wanted(&new.roles);
-    if wants.is_some() && new.roles.contains(&Role::Controller) {
+    if new.roles.contains(&Role::Controller) && new.roles.contains(&Role::StandbyController) {
         return Err(ApiError::InvalidArgument(
             "a node is either a controller or a standby controller, not both".into(),
         ));
     }
+    let drops_controller =
+        old.spec.roles.contains(&Role::Controller) && !new.roles.contains(&Role::Controller);
     // Nothing here concerns a member: no record read.
-    if wants.is_none() && new.peer_address.is_none() {
+    if wants.is_none() && new.peer_address.is_none() && !drops_controller {
         return Ok(());
     }
     let members = read(st).await?;
     let current = members.current(node).map_err(member_err)?;
+    // A voter is not taken out of the store's Raft group in this version.
+    if let Some((id, _, r)) = current
+        && drops_controller
+        && r.kind == MemberKind::Controller
+        && r.state == MemberState::Voter
+    {
+        return Err(ApiError::FailedPrecondition(format!(
+            "node {node} is member {id} of the store, a voter: taking the role controller away \
+             from a voter is not possible in this version"
+        )));
+    }
     // A peer address given for a member is a correction of its record: only while it may take
     // one (`adding`, or once on a controller voter that has none), and not in the update that
-    // takes a non-voting member's role away (its record is marked removing by it).
+    // takes a member's role away (its record is marked removing by it).
     if let (Some((id, _, r)), Some(a)) = (current, new.peer_address)
         && Some(a) != r.address
     {
         if !r.address_may_change() {
             return Err(member_err(MemberError::AddressFixed { id, state: r.state }));
         }
-        if r.kind == MemberKind::NonVoting && wants != Some(r.kind) {
+        if wants != Some(r.kind) && r.state != MemberState::Voter {
             return Err(ApiError::FailedPrecondition(format!(
                 "the peer address of member {id} cannot change in the update that takes its \
                  role away"
@@ -261,6 +286,22 @@ pub(crate) async fn check_roles(st: &AppState, old: &Node, new: &NodeSpec) -> Re
         return Ok(());
     };
     if let Some((id, _, r)) = current {
+        // A standby given the role controller in place of its own: its record becomes a
+        // controller's, once it holds a copy (`learner` or `ready`), under a controller's checks.
+        if r.kind == MemberKind::NonVoting && kind == MemberKind::Controller {
+            if !matches!(r.state, MemberState::Learner | MemberState::Ready) {
+                return Err(ApiError::FailedPrecondition(format!(
+                    "node {node} is member {id} of the store, a standby controller that is {}: it \
+                     becomes a controller only once it is a learner or ready",
+                    state_name(r.state)
+                )));
+            }
+            let candidate = Node {
+                spec: new.clone(),
+                ..old.clone()
+            };
+            return joins(st, &candidate, &members).await.map(|_| ());
+        }
         if r.kind != kind {
             return Err(ApiError::FailedPrecondition(format!(
                 "node {node} is already member {id} of the store as a controller"
@@ -415,6 +456,42 @@ pub(crate) async fn follow_roles(
             )));
         }
         match (wants, current) {
+            // A standby given the role controller: its record becomes a controller's.
+            (Some(MemberKind::Controller), Some((id, _, r)))
+                if r.kind == MemberKind::NonVoting
+                    && matches!(r.state, MemberState::Learner | MemberState::Ready) =>
+            {
+                match torngat_members::make_controller(&st.store, id, now).await {
+                    Ok(_) => tracing::info!(%node, member = id,
+                        "member record made a controller's (learner)"),
+                    // Moved on meanwhile: read again.
+                    Err(MemberError::State { .. } | MemberError::Removed(_)) => {}
+                    Err(e) => return Err(member_err(e)),
+                }
+            }
+            // A controller that never voted, whose role was taken away: ended as a standby is.
+            (None, Some((id, _, r)))
+                if r.kind == MemberKind::Controller
+                    && matches!(
+                        r.state,
+                        MemberState::Adding | MemberState::Learner | MemberState::Ready
+                    ) =>
+            {
+                use MemberState::*;
+                match torngat_members::set_state(
+                    &st.store,
+                    id,
+                    &[Adding, Learner, Ready],
+                    Removing,
+                    now,
+                )
+                .await
+                {
+                    Ok(_) => tracing::info!(%node, member = id, "member record marked removing"),
+                    Err(MemberError::State { .. } | MemberError::Removed(_)) => {}
+                    Err(e) => return Err(member_err(e)),
+                }
+            }
             (Some(_), None) => {
                 let Some(n) = live else {
                     return Ok(members);

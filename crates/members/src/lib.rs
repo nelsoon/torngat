@@ -578,6 +578,45 @@ pub async fn set_state(
     Err(MemberError::Contended)
 }
 
+/// Turns standby `id` into a controller member (the role `standby-controller` replaced by
+/// `controller`): the same record and Raft id, kind [`MemberKind::Controller`], by compare-and-swap
+/// on the record read, only while it is a non-voting `learner` or `ready` (it holds a copy and
+/// never voted). Its state becomes `learner`: a controller member is `ready` only once it holds the
+/// keys a leader needs, which a standby never had. Refused for a record of another kind or state
+/// ([`MemberError::State`]) and for a removed one. The record as written.
+pub async fn make_controller(
+    store: &Store,
+    id: NodeId,
+    now: OffsetDateTime,
+) -> Result<Record, MemberError> {
+    let key = record_key(id)?;
+    for _ in 0..ATTEMPTS {
+        let v = store.get(&key).await?.ok_or(MemberError::NoRecord(id))?;
+        let mut r = decode(&v.value).map_err(format_error(key.as_str()))?;
+        if !r.is_current() {
+            return Err(MemberError::Removed(id));
+        }
+        if r.kind != MemberKind::NonVoting
+            || !matches!(r.state, MemberState::Learner | MemberState::Ready)
+        {
+            return Err(MemberError::State { id, state: r.state });
+        }
+        r.kind = MemberKind::Controller;
+        r.state = MemberState::Learner;
+        r.since = now;
+        let value = encode(&r).map_err(format_error(key.as_str()))?;
+        match store
+            .put(key.clone(), value, Precondition::Revision(v.revision))
+            .await
+        {
+            Ok(_) => return Ok(r),
+            Err(StoreError::PreconditionFailed { .. }) => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(MemberError::Contended)
+}
+
 /// What [`restore_first`] made of the backup's members.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Restored {

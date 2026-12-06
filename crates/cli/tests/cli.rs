@@ -116,11 +116,10 @@ async fn cli_against_the_api() {
     assert!(o.stderr.starts_with("error: NOT_FOUND"), "{}", o.stderr);
 
     // Roles: replaced as given (duplicates once), `none` removes them, unknown names are refused.
+    // (Not `controller`: it makes the node a member of the store, whose checks this node, not
+    // enrolled, would not pass.)
     for (arg, want) in [
-        (
-            "controller,compute,compute",
-            json!(["controller", "compute"]),
-        ),
+        ("gateway,compute,compute", json!(["compute", "gateway"])),
         ("storage", json!(["storage"])),
         ("none", json!([])),
     ] {

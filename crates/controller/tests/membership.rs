@@ -1057,3 +1057,117 @@ async fn a_record_whose_node_is_gone_ends() {
     assert_eq!(RaftView::of(s).0.learners, BTreeSet::new());
     leader.stop().await;
 }
+
+/// `follow_roles` knows the kind: it never ends a controller record (one whose node is gone, or
+/// does not hold the role `controller`), and never makes one (a node that holds the role
+/// `controller` and whose records are all removed gets none: only an administrator's update makes
+/// a controller record). The records stay byte for byte.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_records_follow_the_roles_and_leave_controller_records_alone() {
+    let c = Cluster::new().await;
+    let mut leader = c.first().await;
+    let s = leader.store();
+    let at = OffsetDateTime::now_utc();
+    let controller = |node: &str, k: u8| NewMember {
+        node: name(node),
+        kind: MemberKind::Controller,
+        address: Some(SocketAddr::new(ip(k), 7445)),
+        spki_sha256: "cd".repeat(32),
+    };
+    // A learner whose node record is gone, and an adding one whose node lost the role.
+    let gone = torngat_members::create(s, &controller("k1", 7), at)
+        .await
+        .unwrap();
+    torngat_members::set_state(s, gone, &[MemberState::Adding], MemberState::Learner, at)
+        .await
+        .unwrap();
+    torngat_controller::create_first_node(s, &name("k2"), BTreeSet::new())
+        .await
+        .unwrap();
+    let unwanted = torngat_members::create(s, &controller("k2", 8), at)
+        .await
+        .unwrap();
+    // A node that holds the role and would pass a controller's checks (active, enrolled with a
+    // TPM key, boot lists set), whose records are all removed: an earlier standby's and a
+    // controller's.
+    let role = BTreeSet::from([torngat_api::node::Role::Controller]);
+    torngat_controller::create_first_node(s, &name("k3"), role)
+        .await
+        .unwrap();
+    let k = torngat_controller::keys::node(&name("k3")).unwrap();
+    let v = s.get(&k).await.unwrap().unwrap();
+    let mut n: torngat_api::node::Node = serde_json::from_slice(&v.value).unwrap();
+    n.status.phase = NodePhase::Active;
+    n.spec.peer_address = Some(SocketAddr::new(ip(9), 7445));
+    s.put(
+        k,
+        serde_json::to_vec(&n).unwrap(),
+        Precondition::Revision(v.revision),
+    )
+    .await
+    .unwrap();
+    let identity = NodeIdentity {
+        spki_sha256: "cd".repeat(32),
+        key_storage: KeyStorage::Tpm,
+        issue_time: at,
+        not_after: at + time::Duration::days(365),
+        ek_sha256: None,
+        renewal_token: None,
+        ak_sha256: None,
+    };
+    torngat_controller::identity::enroll(s, &name("k3"), &identity)
+        .await
+        .unwrap();
+    let lists = BTreeSet::from(["ab".repeat(32)]);
+    let boot = torngat_pki::BootPolicy {
+        version: torngat_pki::BOOT_POLICY_VERSION,
+        required: false,
+        pk: lists.clone(),
+        kek: lists.clone(),
+        db: lists.clone(),
+        boot: lists,
+    };
+    s.put(
+        torngat_controller::keys::boot_policy().unwrap(),
+        serde_json::to_vec(&boot).unwrap(),
+        Precondition::None,
+    )
+    .await
+    .unwrap();
+    let standby = NewMember {
+        kind: MemberKind::NonVoting,
+        ..controller("k3", 9)
+    };
+    let mut ended = Vec::new();
+    for new in [standby, controller("k3", 9)] {
+        let id = torngat_members::create(s, &new, at).await.unwrap();
+        for (from, to) in [
+            (MemberState::Adding, MemberState::Removing),
+            (MemberState::Removing, MemberState::Removed),
+        ] {
+            torngat_members::set_state(s, id, &[from], to, at)
+                .await
+                .unwrap();
+        }
+        ended.push(id);
+    }
+    let ended = ended[1];
+    let before = [
+        stored(s, gone).await,
+        stored(s, unwanted).await,
+        stored(s, ended).await,
+    ];
+    for _ in 0..3 {
+        let steps = membership::follow_roles(s, at).await.unwrap();
+        assert_eq!(steps, Vec::new());
+    }
+    let after = [
+        stored(s, gone).await,
+        stored(s, unwanted).await,
+        stored(s, ended).await,
+    ];
+    assert_eq!(before, after);
+    let m = torngat_members::read(s).await.unwrap();
+    assert!(m.current(&name("k3")).unwrap().is_none());
+    leader.stop().await;
+}

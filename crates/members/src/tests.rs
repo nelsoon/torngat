@@ -294,6 +294,86 @@ async fn a_removed_record_is_never_changed_replaced_or_deleted() {
 
 /// A creator that stopped after writing its record and before raising the counter: the next
 /// creator raises the counter past that record and takes the id after it.
+/// A standby becomes a controller member under the same id, only from `learner` or `ready`, and
+/// is then a `learner` (a controller is `ready` only once it holds the keys); never from `adding`,
+/// `removing`, a removed record or a controller's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_standby_becomes_a_controller_only_once_it_holds_a_copy() {
+    let dir = TempDir::new().unwrap();
+    let s = one(dir.path()).await;
+    let id = create(&s, &new("n1"), at(1)).await.unwrap();
+    assert!(matches!(
+        make_controller(&s, id, at(2)).await,
+        Err(MemberError::State { .. })
+    ));
+    set_state(&s, id, &[MemberState::Adding], MemberState::Learner, at(3))
+        .await
+        .unwrap();
+    set_state(&s, id, &[MemberState::Learner], MemberState::Ready, at(4))
+        .await
+        .unwrap();
+    let r = make_controller(&s, id, at(5)).await.unwrap();
+    assert_eq!(
+        r,
+        Record {
+            kind: MemberKind::Controller,
+            state: MemberState::Learner,
+            since: at(5),
+            ..Record {
+                node: name("n1"),
+                kind: MemberKind::NonVoting,
+                state: MemberState::Ready,
+                address: new("n1").address,
+                spki_sha256: "ab".repeat(32),
+                since: at(4),
+            }
+        }
+    );
+    let m = read(&s).await.unwrap();
+    assert_eq!(
+        m.current(&name("n1"))
+            .unwrap()
+            .map(|(i, _, r)| (i, r.clone())),
+        Some((id, r))
+    );
+    // A controller already, the first member (a voter), one being removed, a removed one.
+    assert!(matches!(
+        make_controller(&s, id, at(6)).await,
+        Err(MemberError::State { .. })
+    ));
+    assert!(matches!(
+        make_controller(&s, FIRST_ID, at(6)).await,
+        Err(MemberError::State { .. })
+    ));
+    set_state(
+        &s,
+        id,
+        &[MemberState::Learner],
+        MemberState::Removing,
+        at(7),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        make_controller(&s, id, at(8)).await,
+        Err(MemberError::State { .. })
+    ));
+    set_state(
+        &s,
+        id,
+        &[MemberState::Removing],
+        MemberState::Removed,
+        at(9),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        make_controller(&s, id, at(10)).await,
+        Err(MemberError::Removed(_))
+    ));
+    s.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_record_left_at_the_counter_is_stepped_over() {
     let dir = TempDir::new().unwrap();
