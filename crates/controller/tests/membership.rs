@@ -1250,3 +1250,33 @@ async fn a_controller_record_is_added_as_a_learner_and_never_votes() {
     learner.stop().await;
     leader.stop().await;
 }
+/// The reconciler's `ready` step is a standby's: planned from a standby's `learner` record, then
+/// the record made a controller's (the role `controller` given in place of `standby-controller`)
+/// before the step is written: the step leaves it a controller's `learner` (a controller is
+/// `ready` only once it holds the keys).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_standby_made_a_controller_meanwhile_is_not_made_ready() {
+    let c = Cluster::new().await;
+    let mut leader = c.first().await;
+    c.standby_record(leader.store()).await;
+    let s = leader.store();
+    let now = OffsetDateTime::now_utc();
+    torngat_members::set_state(s, 2, &[MemberState::Adding], MemberState::Learner, now)
+        .await
+        .unwrap();
+    // Planned from the standby's record.
+    let (_, membership) = RaftView::of(s);
+    let planned = Step::Ready(2);
+    // Then the role update's write.
+    torngat_members::make_controller(s, 2, now).await.unwrap();
+    membership::apply(s, planned, membership, now)
+        .await
+        .unwrap();
+    let m = torngat_members::read(s).await.unwrap();
+    let (_, r) = m.records().find(|(id, _)| *id == 2).unwrap();
+    assert_eq!(
+        (r.kind, r.state),
+        (MemberKind::Controller, MemberState::Learner)
+    );
+    leader.stop().await;
+}

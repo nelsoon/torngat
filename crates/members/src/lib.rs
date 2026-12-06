@@ -382,7 +382,21 @@ impl Members {
             .filter_map(|(id, rev, r)| r.as_ref().ok().map(|r| (*id, *rev, r)))
             .filter(|(_, _, r)| r.is_current() && r.kind == MemberKind::Controller)
             .collect();
-        let [(FIRST_ID, rev, first)] = controllers[..] else {
+        // Controller members that never voted (`adding`, `learner`, `ready`, or being removed)
+        // are ended by the restore, as standbys are; a second voter is not restored here.
+        let voters: Vec<NodeId> = controllers
+            .iter()
+            .filter(|(_, _, r)| r.state == MemberState::Voter)
+            .map(|(id, _, _)| *id)
+            .collect();
+        if voters.iter().any(|id| *id != FIRST_ID) {
+            return Err(MemberError::Restore(format!(
+                "its voting controllers that are not removed are members {voters:?}: a restore of \
+                 several voting controllers comes in a later version"
+            )));
+        }
+        let Some(&(FIRST_ID, rev, first)) = controllers.iter().find(|(id, _, _)| *id == FIRST_ID)
+        else {
             let ids: Vec<_> = controllers.iter().map(|(id, _, _)| *id).collect();
             return Err(MemberError::Restore(format!(
                 "its controllers that are not removed are members {ids:?}, not member {FIRST_ID} \
@@ -419,7 +433,7 @@ impl Members {
         match keep.iter().find(|n| !standbys.contains(n)) {
             Some(n) => Err(MemberError::Restore(format!(
                 "node {n}, named to be kept, is not a standby controller of the backup (one \
-                 `adding`, `learner` or `ready`)"
+                 `adding`, `learner` or `ready`; a controller member is never kept)"
             ))),
             None => Ok(()),
         }
@@ -428,9 +442,23 @@ impl Members {
     /// The non-voting records whose node holds the role (`adding`, `learner`, `ready`: not
     /// removed, not being removed), with their id: the standbys of a backup.
     pub fn standbys(&self) -> Vec<(NodeId, Record)> {
+        self.never_voted(MemberKind::NonVoting)
+    }
+
+    /// The controller records other than member 1 that never voted (`adding`, `learner`,
+    /// `ready`), with their id: the controller members of a backup, which a restore ends.
+    pub fn controller_members(&self) -> Vec<(NodeId, Record)> {
+        self.never_voted(MemberKind::Controller)
+            .into_iter()
+            .filter(|(id, _)| *id != FIRST_ID)
+            .collect()
+    }
+
+    /// The records of `kind` that are `adding`, `learner` or `ready`, with their id.
+    fn never_voted(&self, kind: MemberKind) -> Vec<(NodeId, Record)> {
         self.records()
             .filter(|(_, r)| {
-                r.kind == MemberKind::NonVoting
+                r.kind == kind
                     && matches!(
                         r.state,
                         MemberState::Adding | MemberState::Learner | MemberState::Ready
@@ -572,6 +600,31 @@ pub async fn set_state(
     to: MemberState,
     now: OffsetDateTime,
 ) -> Result<Record, MemberError> {
+    change_state(store, id, None, from, to, now).await
+}
+
+/// [`set_state`] for a record of `kind` only: one whose kind changed since it was read (a standby
+/// made a controller, [`make_controller`]) is left as it is ([`MemberError::State`]), in the same
+/// compare-and-swap.
+pub async fn set_state_of(
+    store: &Store,
+    id: NodeId,
+    kind: MemberKind,
+    from: &[MemberState],
+    to: MemberState,
+    now: OffsetDateTime,
+) -> Result<Record, MemberError> {
+    change_state(store, id, Some(kind), from, to, now).await
+}
+
+async fn change_state(
+    store: &Store,
+    id: NodeId,
+    kind: Option<MemberKind>,
+    from: &[MemberState],
+    to: MemberState,
+    now: OffsetDateTime,
+) -> Result<Record, MemberError> {
     let key = record_key(id)?;
     for _ in 0..ATTEMPTS {
         let v = store.get(&key).await?.ok_or(MemberError::NoRecord(id))?;
@@ -579,7 +632,7 @@ pub async fn set_state(
         if !r.is_current() {
             return Err(MemberError::Removed(id));
         }
-        if !from.contains(&r.state) {
+        if !from.contains(&r.state) || kind.is_some_and(|k| k != r.kind) {
             return Err(MemberError::State { id, state: r.state });
         }
         r.state = to;
@@ -674,6 +727,17 @@ pub struct Restored {
     pub address: Option<SocketAddr>,
     /// The backup's standbys, in id order: each was ended (`removed`).
     pub standbys: Vec<RestoredStandby>,
+    /// The backup's controller members that never voted, in id order: each was ended (`removed`).
+    /// None is kept: its copy of the store and the keys it may hold are of the old cluster.
+    pub controllers: Vec<RestoredController>,
+}
+
+/// A controller member of the backup that never voted, ended by a restore ([`restore_first`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoredController {
+    pub node: Name,
+    /// Its id in the backup (its record now `removed`).
+    pub old: NodeId,
 }
 
 /// A standby of the backup, ended by a restore ([`restore_first`]).
@@ -698,7 +762,10 @@ pub struct RestoredStandby {
 ///   (the restored machine's), else it keeps the backup's. Each standby of the backup (a
 ///   non-voting record `adding`, `learner` or `ready`) is ended (`removed`, by compare-and-swap):
 ///   the restored cluster has a new cluster uid and a Raft group of member 1 alone, and those
-///   nodes hold Raft state of the old one. Restore makes no member: the caller keeps the role
+///   nodes hold Raft state of the old one. So is each controller member that never voted (a
+///   controller record other than member 1, `adding`, `learner` or `ready`), never kept: its copy
+///   and the keys it may hold are of the old cluster, and the caller takes the role `controller`
+///   away from its node. Restore makes no member: the caller keeps the role
 ///   `standby-controller` only on the nodes named in `keep` and takes it away from every other
 ///   node, and the running leader's reconciler makes a kept one a member again (a new id) under
 ///   the role's checks, once it passes them; the node joins it once it has cleared its old copy
@@ -707,7 +774,8 @@ pub struct RestoredStandby {
 ///   is (the reconciler ends it). Removed records and the counter stay as the backup has them: no
 ///   id is taken again, no record deleted.
 /// - Anything else (records without a counter, a record that cannot be read, member 1 not a voter
-///   or of another node, other controllers, two current records of one node) is refused, and
+///   or of another node, another voting controller, two current records of one node) is refused,
+///   and
 ///   nothing is written: making the restored controller a new member and the old ones removed
 ///   comes with the restore of several controllers.
 pub async fn restore_first(
@@ -732,6 +800,7 @@ pub async fn restore_first(
         return Ok(Restored {
             address,
             standbys: Vec::new(),
+            controllers: Vec::new(),
         });
     };
     let record = Record {
@@ -753,9 +822,18 @@ pub async fn restore_first(
             kept,
         });
     }
+    let mut controllers = Vec::new();
+    for (id, r) in members.controller_members() {
+        set_state(store, id, &[r.state], MemberState::Removed, now).await?;
+        controllers.push(RestoredController {
+            node: r.node,
+            old: id,
+        });
+    }
     Ok(Restored {
         address: record.address,
         standbys,
+        controllers,
     })
 }
 
@@ -781,7 +859,15 @@ pub async fn renew(
     if r.state == MemberState::Removing {
         return Err(MemberError::State { id, state: r.state });
     }
-    let r = set_state(store, id, &[r.state], MemberState::Removing, now).await?;
+    let r = set_state_of(
+        store,
+        id,
+        MemberKind::NonVoting,
+        &[r.state],
+        MemberState::Removing,
+        now,
+    )
+    .await?;
     Ok((id, r))
 }
 

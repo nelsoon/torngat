@@ -360,9 +360,10 @@ pub async fn ready_once(ctl: &Controller, now: OffsetDateTime) -> Result<Vec<Nod
             continue;
         }
         ctl.store.confirm_leader().await?;
-        match torngat_members::set_state(
+        match torngat_members::set_state_of(
             &ctl.store,
             id,
+            MemberKind::Controller,
             &[MemberState::Learner],
             MemberState::Ready,
             now,

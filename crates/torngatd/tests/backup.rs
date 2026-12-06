@@ -506,3 +506,153 @@ fn a_restore_refuses_a_backup_with_a_node_record_it_cannot_read() {
     );
     assert!(!b.exists(), "nothing written");
 }
+/// Writes `rows` into the stopped controller's store in `data`, then reads it with `read`.
+fn in_store<T>(
+    data: &Path,
+    rows: Vec<(torngat_store::Key, Vec<u8>)>,
+    read: impl AsyncFnOnce(&torngat_store::Store) -> T,
+) -> T {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let s = torngat_store::Store::open(
+            data.join("store"),
+            1,
+            torngat_store::default_config(),
+            torngat_store::nonet::NoNetwork,
+        )
+        .await
+        .unwrap();
+        s.raft()
+            .wait(Some(Duration::from_secs(30)))
+            .current_leader(1, "leader")
+            .await
+            .unwrap();
+        for (k, v) in rows {
+            s.put(k, v, torngat_store::Precondition::None)
+                .await
+                .unwrap();
+        }
+        let out = read(&s).await;
+        s.shutdown().await.unwrap();
+        out
+    })
+}
+
+/// A backup taken while a controller member that never voted exists is restored: its membership
+/// ends (`removed`), the role `controller` is taken away from its node and from a node that held
+/// it without a membership, and restore says so, with what to do on those nodes; the restored
+/// node keeps its role. A backup with a second voting controller is refused before the prompt,
+/// with nothing written.
+#[test]
+fn a_restore_ends_controller_members_and_refuses_a_second_voter() {
+    use torngat_api::node::{MemberKind, MemberState};
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a");
+    let init = [
+        "init",
+        "--name",
+        "n1",
+        "--tpm",
+        "optional",
+        "--tpm-device",
+        "none",
+        "--allow-unsealed-root",
+    ];
+    let first = code(&ok(torngatd(&init, &a, "")));
+    let node = |n: &str, roles: &[&str]| {
+        let v = serde_json::json!({
+            "metadata": {"name": n, "scope": {"kind": "platform"}},
+            "spec": {"roles": roles},
+            "status": {"phase": "active"},
+        });
+        (
+            torngat_store::Key::new("platform", ["nodes", n]).unwrap(),
+            serde_json::to_vec(&v).unwrap(),
+        )
+    };
+    let rows = |state: MemberState| {
+        let r = torngat_members::Record {
+            node: torngat_api::Name::new("k3").unwrap(),
+            kind: MemberKind::Controller,
+            state,
+            address: Some("192.0.2.3:7445".parse().unwrap()),
+            spki_sha256: "ab".repeat(32),
+            since: time::OffsetDateTime::UNIX_EPOCH,
+            keys_sent: Some(time::OffsetDateTime::UNIX_EPOCH),
+        };
+        vec![
+            node("k3", &["controller"]),
+            node("n8", &["controller", "compute"]),
+            (
+                torngat_members::record_key(2).unwrap(),
+                torngat_members::encode(&r).unwrap(),
+            ),
+            (
+                torngat_members::next_id_key().unwrap(),
+                torngat_members::encode_next_id(3).unwrap(),
+            ),
+        ]
+    };
+    let backup_of = |name: &str| {
+        let r = run(&a);
+        let path = dir.path().join(name);
+        std::fs::write(&path, r.backup()).unwrap();
+        drop(r);
+        path
+    };
+    let restore = |file: &Path, to: &Path| {
+        let args = [
+            "restore",
+            "--backup",
+            file.to_str().unwrap(),
+            "--tpm-device",
+            "none",
+            "--allow-unsealed-root",
+        ];
+        torngatd(&args, to, &format!("{first}\nyes\n"))
+    };
+    // A second voter: refused before the prompt, nothing written.
+    in_store(&a, rows(MemberState::Voter), async |_| ());
+    let voter = backup_of("voter");
+    let b = dir.path().join("b");
+    refused(
+        restore(&voter, &b),
+        "a restore of several voting controllers comes in a later version",
+    );
+    assert!(!b.exists(), "nothing written");
+    // A learner that was given the keys: ended, the roles taken away.
+    in_store(&a, rows(MemberState::Learner), async |_| ());
+    let learner = backup_of("learner");
+    let out = ok(restore(&learner, &b));
+    assert!(
+        out.contains("k3 (member 2 of the backup): its role controller taken away")
+            && out.contains("torngatd member reset")
+            && out.contains("none is kept"),
+        "{out}"
+    );
+    assert!(
+        out.contains("which held it without a current membership: n8"),
+        "{out}"
+    );
+    let (state, roles) = in_store(&b, Vec::new(), async |s| {
+        let m = torngat_members::read(s).await.unwrap();
+        let state = m.records().find(|(id, _)| *id == 2).unwrap().1.state;
+        let mut roles = Vec::new();
+        for n in ["n1", "k3", "n8"] {
+            let k = torngat_store::Key::new("platform", ["nodes", n]).unwrap();
+            let v: serde_json::Value =
+                serde_json::from_slice(&s.get(&k).await.unwrap().unwrap().value).unwrap();
+            roles.extend([v["spec"]["roles"].clone()]);
+        }
+        (state, roles)
+    });
+    assert_eq!(state, MemberState::Removed);
+    assert_eq!(
+        roles,
+        [
+            json(["controller", "compute"]),
+            json(Vec::<String>::new()),
+            json(["compute"])
+        ]
+    );
+}

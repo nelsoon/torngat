@@ -3,12 +3,14 @@
 //! Inside a running cluster, a standby gets a fresh copy with `torngat member renew` instead.
 //!
 //! It removes the member section of `node.json` and wipes the store directory and the member
-//! directory (`store/`, `member/`), as a node does when it is told to leave
-//! ([`member::write_section`], then [`member::wipe`]). Nothing else is touched: not the node's
-//! identity or key files, not its volumes, pools or instances. Nothing remote triggers it: it is
+//! directory (`store/`, `member/`), and, on a controller member that does not vote, the keys a
+//! leader needs that it was given (`pki/`, `keys/platform.key`), as a node does when it is told to
+//! leave ([`member::write_section`], then [`member::wipe`]). Nothing else is touched: not the
+//! node's identity or key files, not its volumes, pools or instances. Nothing remote triggers it: it is
 //! a command an operator runs as root on the node.
 //!
-//! Refused on a controller (its store is the cluster's: `init` and `restore` set it up), while
+//! Refused on the first controller (its store is the cluster's: `init` and `restore` set it up;
+//! `role` in `node.json`), while
 //! `torngatd` runs on the state directory ([`crate::hold_state`]) or a store holds the store
 //! directory open (`torngat_store::lock`), and when there is nothing to reset.
 //!
@@ -36,31 +38,15 @@ pub(crate) struct Reset {
 pub(crate) fn reset(data: &Path) -> Res<Reset> {
     let _running = crate::hold_state(data)?;
     let cfg = crate::node_config(data)?;
-    if cfg.role == Role::Controller
-        || cfg
-            .member
-            .as_ref()
-            .is_some_and(|m| m.kind == MemberKind::Controller)
-    {
+    // The first controller (set up by `init` or `restore`): its store is the cluster's. A node that
+    // is (or was) a controller member that does not vote is not one: its copy and the keys it was
+    // given go with the reset ([`member::wipe`]), as when it is told to leave.
+    if cfg.role == Role::Controller {
         return Err(
             "this node is a controller: its store is the cluster's, and is never reset \
                     (a controller is set up again with `torngatd restore`)"
                 .into(),
         );
-    }
-    // The keys a leader needs, given to this node as a controller member: never reset away (its
-    // membership ends, and they with it, when the role controller is taken away).
-    if let Some(f) = torngat_agent::controller_keys::key_files(data)
-        .iter()
-        .find(|f| f.exists())
-    {
-        return Err(format!(
-            "this node holds {}, a key a controller holds (it is, or was, a controller member): \
-             it is never reset; take the role controller away from it (its membership ends and \
-             the keys are removed)",
-            f.display()
-        )
-        .into());
     }
     let store = member::store_dir(data);
     let _store = torngat_store::lock(&store)

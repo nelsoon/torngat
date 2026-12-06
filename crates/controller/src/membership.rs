@@ -518,8 +518,16 @@ pub async fn follow_roles(store: &Store, now: OffsetDateTime) -> Result<Vec<Step
                     continue;
                 };
                 confirm(store).await?;
-                match torngat_members::set_state(store, id, &[r.state], MemberState::Removing, now)
-                    .await
+                // A standby's record only: one made a controller's meanwhile is left as it is.
+                match torngat_members::set_state_of(
+                    store,
+                    id,
+                    MemberKind::NonVoting,
+                    &[r.state],
+                    MemberState::Removing,
+                    now,
+                )
+                .await
                 {
                     Ok(_) => {
                         tracing::info!(%node, member = id,
@@ -552,8 +560,14 @@ pub async fn apply(
     membership: Option<openraft::alias::LogIdOf<TypeConfig>>,
     now: OffsetDateTime,
 ) -> Result<(), ReconcileError> {
-    let set = |id, from, to| async move {
-        match torngat_members::set_state(store, id, &[from], to, now).await {
+    // `ready` is a standby's step only: a record made a controller's meanwhile is left as it is
+    // (the kind is part of the compare-and-swap).
+    let set = |id, kind: Option<MemberKind>, from, to| async move {
+        let moved = match kind {
+            Some(k) => torngat_members::set_state_of(store, id, k, &[from], to, now).await,
+            None => torngat_members::set_state(store, id, &[from], to, now).await,
+        };
+        match moved {
             Ok(_) => {
                 tracing::info!(member = id, state = ?to, "member record moved");
                 Ok(())
@@ -565,9 +579,16 @@ pub async fn apply(
         }
     };
     let edit = match step {
-        Step::Learner(id) => return set(id, MemberState::Adding, MemberState::Learner).await,
-        Step::Ready(id) => return set(id, MemberState::Learner, MemberState::Ready).await,
-        Step::Removed(id) => return set(id, MemberState::Removing, MemberState::Removed).await,
+        Step::Learner(id) => {
+            return set(id, None, MemberState::Adding, MemberState::Learner).await;
+        }
+        Step::Ready(id) => {
+            let standby = Some(MemberKind::NonVoting);
+            return set(id, standby, MemberState::Learner, MemberState::Ready).await;
+        }
+        Step::Removed(id) => {
+            return set(id, None, MemberState::Removing, MemberState::Removed).await;
+        }
         // Made by `follow_roles`, never planned.
         Step::Made(_) | Step::Unwanted(_) => return Ok(()),
         Step::Add(id) => {

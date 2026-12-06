@@ -142,43 +142,71 @@ fn a_reset_clears_leftovers_and_refuses_when_there_is_nothing() {
     assert_eq!(std::fs::read(d.join("node.json")).unwrap(), json);
 }
 
-/// A controller is never reset: a controller node (its store is the cluster's), and a member
-/// section of a controller on any node. Nothing is changed.
+/// The first controller (a node set up by `init` or `restore`: its store is the cluster's) is
+/// never reset, also when it holds the keys. Nothing is changed.
 #[test]
 fn a_reset_is_refused_on_a_controller() {
-    for cfg in [
-        node(Some(section(1, MemberKind::Controller)), Role::Controller),
-        node(Some(section(1, MemberKind::Controller)), Role::Agent),
-    ] {
-        let data = tempfile::tempdir().unwrap();
-        let d = data.path();
-        standby_state(d, &cfg);
-        let (json, before) = (std::fs::read(d.join("node.json")).unwrap(), files(d));
-        let e = reset(d).unwrap_err().to_string();
-        assert!(e.contains("is a controller"), "{e}");
-        assert_eq!(std::fs::read(d.join("node.json")).unwrap(), json);
-        assert!(files(d) == before, "nothing changed");
-    }
+    let cfg = node(Some(section(1, MemberKind::Controller)), Role::Controller);
+    let data = tempfile::tempdir().unwrap();
+    let d = data.path();
+    standby_state(d, &cfg);
+    let (json, before) = (std::fs::read(d.join("node.json")).unwrap(), files(d));
+    let e = reset(d).unwrap_err().to_string();
+    assert!(e.contains("is a controller"), "{e}");
+    assert_eq!(std::fs::read(d.join("node.json")).unwrap(), json);
+    assert!(files(d) == before, "nothing changed");
 }
 
-/// A node that holds a key a controller holds (the CA's key or the platform key, given to it as a
-/// controller member) is never reset, whatever its section says: refused, nothing changed.
+/// A controller member that does not vote (a node that is not the first controller, its section
+/// a controller's) is reset as a standby is, and the keys it was given go with its copy: the
+/// member section, the store, the member directory, `pki/` and `keys/platform.key`; its identity
+/// and everything else stay byte for byte. The first controller holding the same files is refused.
 #[test]
-fn a_reset_is_refused_on_a_node_that_holds_a_controller_key() {
-    for key in ["pki/ca.key", "keys/platform.key"] {
-        let data = tempfile::tempdir().unwrap();
-        let d = data.path();
-        let cfg = node(Some(section(2, MemberKind::NonVoting)), Role::Agent);
-        standby_state(d, &cfg);
-        let p = d.join(key);
-        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-        std::fs::write(&p, "key").unwrap();
-        let (json, before) = (std::fs::read(d.join("node.json")).unwrap(), files(d));
-        let e = reset(d).unwrap_err().to_string();
-        assert!(e.contains("never reset") && e.contains(key), "{e}");
-        assert_eq!(std::fs::read(d.join("node.json")).unwrap(), json);
-        assert!(files(d) == before, "nothing changed");
+fn a_reset_clears_a_controller_member_and_the_keys_it_was_given() {
+    let keys = ["pki/ca.pem", "pki/ca.key", "keys/platform.key"];
+    let with_keys = |d: &Path, cfg: &NodeConfig| {
+        standby_state(d, cfg);
+        for k in keys {
+            let p = d.join(k);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, "key").unwrap();
+        }
+    };
+    let data = tempfile::tempdir().unwrap();
+    let d = data.path();
+    with_keys(
+        d,
+        &node(Some(section(1, MemberKind::Controller)), Role::Controller),
+    );
+    let (json, before) = (std::fs::read(d.join("node.json")).unwrap(), files(d));
+    let e = reset(d).unwrap_err().to_string();
+    assert!(e.contains("is a controller"), "{e}");
+    assert_eq!(std::fs::read(d.join("node.json")).unwrap(), json);
+    assert!(files(d) == before, "nothing changed");
+
+    let data = tempfile::tempdir().unwrap();
+    let d = data.path();
+    let cfg = node(Some(section(2, MemberKind::Controller)), Role::Agent);
+    with_keys(d, &cfg);
+    let before = files(d);
+    let r = reset(d).unwrap();
+    assert_eq!(
+        r.section,
+        Some((2, uid(1).to_string(), MemberKind::Controller))
+    );
+    assert!(crate::node_config(d).unwrap().member.is_none());
+    for gone in ["store", "member", "pki", "keys/platform.key"] {
+        assert!(!d.join(gone).exists(), "{gone}");
     }
+    let kept: BTreeMap<_, _> = before
+        .into_iter()
+        .filter(|(p, _)| {
+            !["store", "member", "pki", "keys"]
+                .iter()
+                .any(|g| p.starts_with(d.join(g)))
+        })
+        .collect();
+    assert!(files(d) == kept, "every other file kept byte for byte");
 }
 
 /// While `torngatd` runs on the state directory (it holds it), or while a store holds the store
@@ -683,6 +711,7 @@ async fn after_a_restore_a_reset_standby_joins_under_its_new_id_and_follows() {
         Some(new_at),
         &keep,
         checked.holders,
+        checked.controllers,
     )
     .await
     .unwrap();

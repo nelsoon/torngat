@@ -470,9 +470,10 @@ pub(crate) async fn follow_roles(
                     ) =>
             {
                 use MemberState::*;
-                match torngat_members::set_state(
+                match torngat_members::set_state_of(
                     &st.store,
                     id,
+                    MemberKind::Controller,
                     &[Adding, Learner, Ready],
                     Removing,
                     now,
@@ -504,9 +505,10 @@ pub(crate) async fn follow_roles(
                 if r.kind == MemberKind::NonVoting && r.state != MemberState::Removing =>
             {
                 use MemberState::*;
-                match torngat_members::set_state(
+                match torngat_members::set_state_of(
                     &st.store,
                     id,
+                    MemberKind::NonVoting,
                     &[Adding, Learner, Ready, Voter],
                     Removing,
                     now,

@@ -1061,9 +1061,124 @@ async fn a_restore_of_a_backup_without_records_makes_member_1() {
     s.shutdown().await.unwrap();
 }
 
+/// A restore ends the backup's controller members that never voted (`adding`, `learner`,
+/// `ready`: `removed`, as standbys are) and never keeps one (a name to keep that is a controller
+/// member is refused before anything is written); one being removed is left as it is (the
+/// reconciler ends it); member 1 stays the voter.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restore_ends_controller_members_that_never_voted() {
+    let dir = TempDir::new().unwrap();
+    let s = empty(dir.path()).await;
+    let record = |node: &str, kind, state| {
+        encode(&Record {
+            node: name(node),
+            kind,
+            state,
+            address: None,
+            spki_sha256: "ab".repeat(32),
+            since: at(0),
+            keys_sent: (kind == MemberKind::Controller).then(|| at(1)),
+        })
+        .unwrap()
+    };
+    use MemberKind::*;
+    use MemberState::*;
+    let mut backup: BTreeMap<String, Vec<u8>> = [
+        (1, record("c1", Controller, Voter)),
+        (2, record("k2", Controller, Learner)),
+        (3, record("k3", Controller, Adding)),
+        (4, record("k4", Controller, Ready)),
+        (5, record("k5", Controller, Removing)),
+    ]
+    .into_iter()
+    .map(|(id, v)| (record_key(id).unwrap().as_str().to_owned(), v))
+    .collect();
+    backup.insert(
+        next_id_key().unwrap().as_str().to_owned(),
+        encode_next_id(6).unwrap(),
+    );
+    write_backup(&s, &backup).await;
+    let keep = BTreeSet::from([name("k2")]);
+    let e = restore_first(&s, &name("c1"), &"ef".repeat(32), None, &keep, at(9))
+        .await
+        .unwrap_err();
+    assert!(
+        e.to_string().contains("a controller member is never kept"),
+        "{e}"
+    );
+    assert_eq!(raft_values(&s).await, backup, "nothing written");
+    let r = restore_first(
+        &s,
+        &name("c1"),
+        &"ef".repeat(32),
+        None,
+        &BTreeSet::new(),
+        at(9),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        r.controllers,
+        [("k2", 2), ("k3", 3), ("k4", 4)].map(|(n, old)| RestoredController { node: name(n), old })
+    );
+    assert!(r.standbys.is_empty());
+    let m = read(&s).await.unwrap();
+    let state = |id| m.records().find(|(i, _)| *i == id).unwrap().1.state;
+    assert_eq!(
+        [1, 2, 3, 4, 5].map(state),
+        [Voter, Removed, Removed, Removed, Removing]
+    );
+    s.shutdown().await.unwrap();
+}
+
+/// A state change for a record of one kind: a standby made a controller meanwhile (between the
+/// read that planned the change and the change) is left as it is, in the same compare-and-swap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_state_change_of_a_kind_leaves_a_record_of_another_kind() {
+    let dir = TempDir::new().unwrap();
+    let s = one(dir.path()).await;
+    let id = create(&s, &new("n1"), at(1)).await.unwrap();
+    set_state(&s, id, &[MemberState::Adding], MemberState::Learner, at(2))
+        .await
+        .unwrap();
+    make_controller(&s, id, at(3)).await.unwrap();
+    let before = s.get(&record_key(id).unwrap()).await.unwrap();
+    for to in [MemberState::Ready, MemberState::Removing] {
+        assert!(matches!(
+            set_state_of(
+                &s,
+                id,
+                MemberKind::NonVoting,
+                &[MemberState::Learner],
+                to,
+                at(4)
+            )
+            .await,
+            Err(MemberError::State { .. })
+        ));
+    }
+    assert_eq!(s.get(&record_key(id).unwrap()).await.unwrap(), before);
+    let r = set_state_of(
+        &s,
+        id,
+        MemberKind::Controller,
+        &[MemberState::Learner],
+        MemberState::Ready,
+        at(5),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        (r.kind, r.state),
+        (MemberKind::Controller, MemberState::Ready)
+    );
+    s.shutdown().await.unwrap();
+}
+
 /// Members a restore of one controller cannot take are refused, with nothing written: member 1
-/// of another node, member 1 removed, removing or adding (only a voter), another controller, two
-/// current records of one node, records without a counter, a record that cannot be read.
+/// of another node, member 1 removed, removing or adding (only a voter), another voting
+/// controller, two current records of one node, records without a counter, a record that cannot
+/// be read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restore_refuses_members_it_cannot_take() {
     // Each case with the error it must get, from the restore and from the check made before
