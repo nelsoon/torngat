@@ -176,8 +176,8 @@ pub struct MemberInstruction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MemberAction {
-    /// Become the member `id` (a non-voting one): an empty store, the peer listener, and its first
-    /// data from the leader named.
+    /// Become the member `id` (a non-voting one, or a controller that does not vote yet): an empty
+    /// store, the peer listener, and its first data from the leader named.
     Join,
     /// The member `id` is removed for good: stop its store and wipe it and its member keys.
     Leave,
@@ -201,16 +201,15 @@ fn lower_hex(s: &str, n: usize) -> bool {
 
 impl MemberInstruction {
     /// Checks what a node acts on: ids not 0 and never the first member's (1, made by `init`), a
-    /// uid and a key hash of their form, a join of a non-voting member with its own address and a
-    /// leader other than itself, both addresses ones other members can reach ([`peer_address`]),
-    /// a leave without either.
+    /// uid and a key hash of their form, a join (of a non-voting member, or of a controller that
+    /// does not vote yet) with its own address and a leader other than itself, both addresses ones
+    /// other members can reach ([`peer_address`]), a leave without either.
     pub fn validate(&self) -> Result<(), InventoryError> {
         let ok = self.id > 1
             && lower_hex(&self.cluster_uid, 32)
             && match (self.action, &self.leader, self.address) {
                 (MemberAction::Join, Some(l), Some(a)) => {
-                    self.kind == MemberKind::NonVoting
-                        && peer_address(a)
+                    peer_address(a)
                         && peer_address(l.address)
                         && l.id > 0
                         && l.id != self.id
@@ -1632,6 +1631,13 @@ mod tests {
         assert_eq!(i.validate(), Err(InventoryError::BadMemberInstruction));
         i.leader.as_mut().ok_or("a leader")?.spki_sha256 = "ab".repeat(32);
         assert_eq!(i.validate(), Ok(()));
+        // A controller that does not vote yet joins as a non-voting member does.
+        let controller = MemberInstruction {
+            kind: MemberKind::Controller,
+            ..i.clone()
+        };
+        assert_eq!(controller.validate(), Ok(()));
+        assert!(serde_json::to_string(&controller)?.contains(r#""kind":"controller""#));
         let leave = r#"{"id":2,"cluster_uid":"00112233445566778899aabbccddeeff","kind":"non_voting","action":"leave"}"#;
         let l: MemberInstruction = serde_json::from_str(leave)?;
         assert_eq!(l.validate(), Ok(()));
@@ -1647,11 +1653,7 @@ mod tests {
                 cluster_uid: "00112233445566778899AABBCCDDEEFF".into(),
                 ..i.clone()
             },
-            // A join of a controller, without a leader or an address, a leader that is itself.
-            MemberInstruction {
-                kind: MemberKind::Controller,
-                ..i.clone()
-            },
+            // A join without a leader or an address, a leader that is itself.
             MemberInstruction {
                 leader: None,
                 ..i.clone()

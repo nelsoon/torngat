@@ -4,7 +4,8 @@
 //!
 //! - The first controller (`init`, `restore`) is member 1, a controller; its section is written
 //!   with its store. It signs its own peer certificate with the cluster CA it holds.
-//! - A node told to join as a non-voting member gets its peer certificate from the controller
+//! - A node told to join as a non-voting member (or as a controller that does not vote yet, which
+//!   takes part in Raft as a learner exactly as a standby does) gets its peer certificate from the controller
 //!   (`IssueMemberCertificates`), makes an empty store directory with the cluster uid, and writes
 //!   its section last (with the leader to take its first data from), then `torngatd` restarts
 //!   (instances run in units of their own and are not touched). From then on `run` opens its store
@@ -129,8 +130,9 @@ fn parse_uid(s: &str) -> Option<ClusterUid> {
 }
 
 /// The member section of `cfg`, checked: of this version, a uid, a controller's on a controller
-/// node and a non-voting member's on any other. A controller node must have one. A mark of a
-/// cleared membership (`cleared_member`) of another version is refused.
+/// node, and a non-voting member's or a controller's (one that does not vote yet, a learner made
+/// by the role `controller`) on any other. A controller node must have one. A mark of a cleared
+/// membership (`cleared_member`) of another version is refused.
 pub(crate) fn of(cfg: &NodeConfig) -> Res<Option<&MemberConfig>> {
     // A mark of a cleared membership that this release does not read is refused, as a member
     // section of another version is: a join it should have kept out would be taken.
@@ -162,11 +164,7 @@ pub(crate) fn of(cfg: &NodeConfig) -> Res<Option<&MemberConfig>> {
         .into());
     }
     m.uid()?;
-    let kind = match cfg.role {
-        Role::Controller => MemberKind::Controller,
-        Role::Agent => MemberKind::NonVoting,
-    };
-    if m.kind != kind {
+    if cfg.role == Role::Controller && m.kind != MemberKind::Controller {
         return Err("node.json: the member section's kind is not this node's role".into());
     }
     Ok(Some(m))
@@ -443,6 +441,20 @@ fn correct_address(data: &Path, id: NodeId, address: Option<SocketAddr>) -> Res<
     Ok(answer.unwrap_or(Address::Same))
 }
 
+/// Member `id`'s section made a controller's (it was a standby's and is told it is a controller,
+/// same id); whether it changed. Never the other way: a controller becomes a standby again only
+/// under a new id.
+fn promote(data: &Path, id: NodeId) -> Res<bool> {
+    let changed = update_section(data, |m| {
+        let promote = m.id == id && m.kind == MemberKind::NonVoting;
+        if promote {
+            m.kind = MemberKind::Controller;
+        }
+        (promote, promote)
+    })?;
+    Ok(changed == Some(true))
+}
+
 /// What a node acts on its membership with: its state directory, `node.json` as `run` read it,
 /// its key, the cluster CA's certificate, and where member `id`'s peer certificates come from.
 pub(crate) struct Ctx {
@@ -636,7 +648,7 @@ impl Standby {
             move || Some(address),
             stopped,
         ));
-        tracing::info!(member = m.id, %address, "non-voting member of the store");
+        tracing::info!(member = m.id, %address, kind = ?m.kind, "member of the store that does not vote");
         let level = tokio::spawn(follow_level(
             wired.store.clone(),
             wired.dialer.protocol().clone(),
@@ -774,6 +786,10 @@ pub(crate) async fn run(
                 leave_running(standby.take()).await?;
                 return Ok(Some("this member's peer address was corrected"));
             }
+            Ok(Outcome::Promoted) => {
+                leave_running(standby.take()).await?;
+                return Ok(Some("this standby became a controller member"));
+            }
             Ok(Outcome::Ended) => {
                 leave(standby.take(), &ctx.data).await?;
                 return Ok(Some("this node's membership of the store ended"));
@@ -833,6 +849,9 @@ pub(crate) enum Outcome {
     Joined,
     /// Its peer address was corrected (its section written): `torngatd` restarts to listen there.
     Moved,
+    /// The standby it is became a controller member under the same id (its section written):
+    /// `torngatd` restarts to run as one.
+    Promoted,
     /// This node's membership ended (its section written away): its standby is stopped, its store
     /// and member certificates wiped, and `torngatd` restarts as a plain node.
     Ended,
@@ -853,6 +872,10 @@ pub(crate) async fn act(ctx: &Ctx, json: &[u8]) -> Res<Outcome> {
         // member has no data yet (its section still names its first leader, which goes once its
         // store knows a voter); later, a lagging controller could make it flap.
         (MemberAction::Join, Some(id)) if id == i.id && same_cluster => {
+            // A standby given the role `controller`: its record became a controller's.
+            if i.kind == MemberKind::Controller && promote(&ctx.data, id)? {
+                return Ok(Outcome::Promoted);
+            }
             match correct_address(&ctx.data, id, i.address)? {
                 Address::Same => Ok(Outcome::Stay),
                 Address::Moved => Ok(Outcome::Moved),
@@ -959,10 +982,8 @@ pub(crate) async fn join(ctx: &Ctx, i: &MemberInstruction) -> Res<()> {
         ..ctx.cfg.clone()
     };
     write_section(data, &cfg, Some(member))?;
-    tracing::info!(
-        member = i.id,
-        "this node is now a non-voting member of the store: restarting"
-    );
+    tracing::info!(member = i.id, kind = ?i.kind,
+        "this node is now a member of the store that does not vote: restarting");
     Ok(())
 }
 
@@ -1454,6 +1475,50 @@ mod tests {
         assert_eq!(act(&c, &json).await.unwrap(), Outcome::Stay);
         let m = crate::node_config(d).unwrap().member.unwrap();
         assert_eq!((m.address, m.bootstrap), (Some(at(2)), None));
+    }
+
+    /// A standby told that its membership (same id, same cluster) is now a controller's: its
+    /// section becomes a controller's, and `torngatd` restarts to run as one; told again, nothing.
+    /// A controller's section is never made a standby's again (that takes a new id), and a node
+    /// with a controller's section that does not vote yet is not refused at start.
+    #[tokio::test]
+    async fn a_standby_told_it_is_a_controller_becomes_one_under_its_id() {
+        let data = tempfile::tempdir().unwrap();
+        let d = data.path();
+        let ca = Arc::new(Ca::generate().unwrap());
+        member(d, 2, true);
+        let promoted = MemberInstruction {
+            kind: MemberKind::Controller,
+            ..instruction(2, 1, MemberAction::Join)
+        };
+        let json = serde_json::to_vec(&promoted).unwrap();
+        // Another id, or another cluster: not this membership.
+        let other = MemberInstruction {
+            cluster_uid: uid(2).to_string(),
+            ..promoted.clone()
+        };
+        assert_eq!(
+            act(&ctx(d, &ca), &serde_json::to_vec(&other).unwrap())
+                .await
+                .unwrap(),
+            Outcome::Stay
+        );
+        assert_eq!(
+            crate::node_config(d).unwrap().member.unwrap().kind,
+            MemberKind::NonVoting
+        );
+        assert_eq!(act(&ctx(d, &ca), &json).await.unwrap(), Outcome::Promoted);
+        let cfg = crate::node_config(d).unwrap();
+        let m = of(&cfg).unwrap().unwrap();
+        assert_eq!((m.id, m.kind), (2, MemberKind::Controller));
+        assert_eq!(act(&ctx(d, &ca), &json).await.unwrap(), Outcome::Stay);
+        // Told it is a standby again under the same id: kept a controller.
+        let json = told(2, MemberAction::Join);
+        assert_eq!(act(&ctx(d, &ca), &json).await.unwrap(), Outcome::Stay);
+        assert_eq!(
+            crate::node_config(d).unwrap().member.unwrap().kind,
+            MemberKind::Controller
+        );
     }
 
     /// A standby back after its peer certificate expired does not present it: the one kept on

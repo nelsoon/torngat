@@ -12,12 +12,14 @@
 //! already is planned no more (or refused by its precondition). At most one change of Raft's
 //! membership per pass, removals first.
 //!
-//! The sequences of this release, both for non-voting members (promotion to voter and the
-//! controllers' own changes come later):
-//! - **Add**: a record `adding` whose node exists, is active and is enrolled with the key the
-//!   record holds is added to Raft as a learner; once Raft's committed membership has it, its
-//!   record is `learner`; once it has replicated to within [`READY_LAG`] entries of the leader's
-//!   last log, `ready`.
+//! The sequences of this release (promotion to voter and the removal of a voter come later):
+//! - **Add**: a record `adding` whose node exists, is active, holds the role of the record's kind
+//!   (`standby-controller` for a non-voting member, `controller` for a controller) and is enrolled
+//!   with the key the record holds is added to Raft as a learner; once Raft's committed membership
+//!   has it, its record is `learner`. A non-voting member's is `ready` once it has replicated to
+//!   within [`READY_LAG`] entries of the leader's last log. A controller's stays `learner` here: it
+//!   is `ready` once it holds the keys a leader needs (`crate::controller_keys`), and it is never
+//!   made a voter in this release.
 //! - **Remove**: a record `removing` is taken out of Raft's membership (a learner needs no answer
 //!   from the member it removes, so an unreachable one is removed too); once the committed
 //!   membership no longer has it, its record is `removed`, for good. A record that a restore
@@ -29,7 +31,8 @@
 //! that no longer passes the checks is logged at each pass until its role is taken away). A
 //! learner in Raft's membership with no current record is taken out of it. Voters are never
 //! changed here. A record this version cannot read stops every step (it could be anyone's).
-//! A record `adding` is added only if its node reports a release at least the cluster level; a
+//! A record `adding` is added only if its node reports a release at least the cluster level (a
+//! controller's as a standby's); a
 //! stored level that does not decode holds every add (logged once per member) and nothing else:
 //! removals go on.
 //!
@@ -43,7 +46,9 @@
 //! checks the API applies when the role is given (`torngat_members::admit::admissible`, one
 //! function for both); a non-voting record whose node no longer holds the role, or is being
 //! removed, is marked `removing` (a record made while the role was being taken away). So the role
-//! and the record agree, and taking the role away ends the membership for good.
+//! and the record agree, and taking the role away ends the membership for good. A controller
+//! record is left alone by this rule: only an administrator's update of the node makes one, turns
+//! a standby's into one, or marks one `removing`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -170,7 +175,7 @@ pub fn plan(
             // Only once no change is in progress: an add still in flight could commit after.
             MemberState::Removing if raft.settled => records.push(Step::Removed(id)),
             MemberState::Removing => {}
-            MemberState::Adding if r.kind == MemberKind::NonVoting => {
+            MemberState::Adding => {
                 if raft.has(id) {
                     records.push(Step::Learner(id));
                 } else if r.address.is_some() && may_join(id, r) {
@@ -180,14 +185,13 @@ pub fn plan(
             // A learner that Raft no longer has (nothing here removes one whose record is current):
             // added again, under the same checks as a new one; its record stays as it is, and its
             // node takes the data it misses from the leader.
-            MemberState::Learner | MemberState::Ready
-                if r.kind == MemberKind::NonVoting && !raft.has(id) =>
-            {
+            MemberState::Learner | MemberState::Ready if !raft.has(id) => {
                 if r.address.is_some() && may_join(id, r) {
                     additions.push(Step::Add(id));
                 }
             }
-            MemberState::Learner if learner => {
+            // A controller's is `ready` only once it holds the keys (`crate::controller_keys`).
+            MemberState::Learner if learner && r.kind == MemberKind::NonVoting => {
                 let matched = raft.matched.get(&id).copied().unwrap_or(0);
                 if matched.saturating_add(READY_LAG) >= raft.last_log {
                     records.push(Step::Ready(id));
@@ -261,7 +265,7 @@ pub fn may_be_added_at(
 /// Why a member's node may not join now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Refused {
-    /// Its node is not active, does not hold the role `standby-controller`, or is enrolled with
+    /// Its node is not active, does not hold the role of the record's kind, or is enrolled with
     /// another key than the record's.
     Node,
     /// A record `adding` whose node reports no release, one below the cluster level, or a peer
@@ -277,8 +281,16 @@ enum Refused {
 static WAITS: std::sync::Mutex<BTreeSet<(NodeId, Refused)>> =
     std::sync::Mutex::new(BTreeSet::new());
 
+/// The role whose holder a record of `kind` is for.
+fn role_of(kind: MemberKind) -> torngat_api::node::Role {
+    match kind {
+        MemberKind::NonVoting => torngat_api::node::Role::StandbyController,
+        MemberKind::Controller => torngat_api::node::Role::Controller,
+    }
+}
+
 /// Whether `record`'s node may become a member now: its node record exists, is active and holds
-/// the role `standby-controller`, its identity holds the key the record holds, and, for a record
+/// the role of the record's kind, its identity holds the key the record holds, and, for a record
 /// that is `adding`, its reported
 /// release is at least the cluster level ([`may_be_added_at`]; the record stays `adding` until
 /// it is). The level is read only for a record `adding`; one that does not decode holds the add.
@@ -286,10 +298,7 @@ async fn may_join(store: &Store, record: &Record) -> Result<Result<(), Refused>,
     let node: Option<torngat_api::node::Node> =
         read(store, &crate::keys::node(&record.node)?).await?;
     let Some(node) = node.filter(|n| {
-        n.status.phase == NodePhase::Active
-            && n.spec
-                .roles
-                .contains(&torngat_api::node::Role::StandbyController)
+        n.status.phase == NodePhase::Active && n.spec.roles.contains(&role_of(record.kind))
     }) else {
         return Ok(Err(Refused::Node));
     };
@@ -315,8 +324,7 @@ async fn may_join(store: &Store, record: &Record) -> Result<Result<(), Refused>,
 }
 
 /// Whether member `id` is one to add now, as its record and its node are read now: a current
-/// non-voting record `adding`, `learner` or `ready`, with an address, whose node may join
-/// ([`may_join`]).
+/// record `adding`, `learner` or `ready`, with an address, whose node may join ([`may_join`]).
 async fn addable(store: &Store, id: NodeId) -> Result<bool, ReconcileError> {
     let Some(v) = store.get(&torngat_members::record_key(id)?).await? else {
         return Ok(false);
@@ -324,12 +332,10 @@ async fn addable(store: &Store, id: NodeId) -> Result<bool, ReconcileError> {
     let Ok(r) = torngat_members::decode(&v.value) else {
         return Ok(false);
     };
-    let wanted = r.kind == MemberKind::NonVoting
-        && matches!(
-            r.state,
-            MemberState::Adding | MemberState::Learner | MemberState::Ready
-        )
-        && r.address.is_some();
+    let wanted = matches!(
+        r.state,
+        MemberState::Adding | MemberState::Learner | MemberState::Ready
+    ) && r.address.is_some();
     Ok(wanted && may_join(store, &r).await?.is_ok())
 }
 
@@ -362,7 +368,7 @@ pub async fn reconcile_once(
         let wanted = matches!(
             r.state,
             MemberState::Adding | MemberState::Learner | MemberState::Ready
-        ) && r.kind == MemberKind::NonVoting;
+        );
         if !wanted || raft.has(id) {
             continue;
         }

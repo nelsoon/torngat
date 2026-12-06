@@ -111,14 +111,15 @@ fn a_member_marked_removing_is_never_added() {
 }
 
 /// What Raft has and the records do not: a learner of a removed record or of none is taken out;
-/// a voter is never changed here, nor a controller added.
+/// a voter is never changed here. A controller record is added as a learner as a standby's is,
+/// and stays `learner` however far it caught up (it is `ready` once it holds the keys).
 #[test]
 fn raft_follows_the_records_and_voters_are_left_alone() {
     let m = members(&[(2, standby("s2", MemberState::Removed))]);
     assert_eq!(plan(&m, &raft(&[2, 7]), yes), vec![Step::Remove(2)]);
     let m = members(&[]);
     assert_eq!(plan(&m, &raft(&[7]), yes), vec![Step::Remove(7)]);
-    // A voter being removed, or a controller being added: not this release's steps.
+    // A voter being removed: not this release's step.
     let mut voters = raft(&[]);
     voters.voters.insert(3);
     let m = members(&[(
@@ -126,8 +127,15 @@ fn raft_follows_the_records_and_voters_are_left_alone() {
         record("c3", MemberKind::Controller, MemberState::Removing),
     )]);
     assert_eq!(plan(&m, &voters, yes), vec![]);
+    // A controller that does not vote yet: added as a learner, then `learner`, and no further.
     let m = members(&[(3, record("c3", MemberKind::Controller, MemberState::Adding))]);
-    assert_eq!(plan(&m, &raft(&[]), yes), vec![]);
+    assert_eq!(plan(&m, &raft(&[]), yes), vec![Step::Add(3)]);
+    assert_eq!(plan(&m, &raft(&[3]), yes), vec![Step::Learner(3)]);
+    let m = members(&[(
+        3,
+        record("c3", MemberKind::Controller, MemberState::Learner),
+    )]);
+    assert_eq!(plan(&m, &raft(&[3]), yes), vec![]);
 }
 
 /// At most one change of Raft's membership per pass, removals first, and none while a change is

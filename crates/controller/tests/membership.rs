@@ -1171,3 +1171,82 @@ async fn the_records_follow_the_roles_and_leave_controller_records_alone() {
     assert!(m.current(&name("k3")).unwrap().is_none());
     leader.stop().await;
 }
+
+/// A controller record (made by the role `controller`) is added as a standby is: `adding` → Raft
+/// learner → `learner`, one step per pass, for a node that holds the role `controller` (not
+/// `standby-controller`). It stays `learner` however far it has caught up (a controller is `ready`
+/// once it holds the keys, not by its lag), and nothing votes: Raft's voters stay member 1 alone.
+/// Its role taken away (the API marks it `removing`), it is taken out of Raft and ends `removed`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_controller_record_is_added_as_a_learner_and_never_votes() {
+    let c = Cluster::new().await;
+    let mut leader = c.first().await;
+    c.standby_record(leader.store()).await;
+    let s = leader.store().clone();
+    let node = c.creds[&2].node.clone();
+    // As the API leaves it for the role `controller`: the record a controller's, the node holding
+    // `controller` only.
+    let k = torngat_members::record_key(2).unwrap();
+    let v = s.get(&k).await.unwrap().unwrap();
+    let mut r = torngat_members::decode(&v.value).unwrap();
+    r.kind = MemberKind::Controller;
+    s.put(
+        k,
+        torngat_members::encode(&r).unwrap(),
+        Precondition::Revision(v.revision),
+    )
+    .await
+    .unwrap();
+    // With the role `standby-controller` only, a controller record is not added.
+    let steps = membership::reconcile_once(&s, OffsetDateTime::now_utc())
+        .await
+        .unwrap();
+    assert!(!steps.contains(&Step::Add(2)), "{steps:?}");
+    let nk = torngat_controller::keys::node(&node).unwrap();
+    let v = s.get(&nk).await.unwrap().unwrap();
+    let mut n: torngat_api::node::Node = serde_json::from_slice(&v.value).unwrap();
+    n.spec.roles = BTreeSet::from([torngat_api::node::Role::Controller]);
+    s.put(
+        nk,
+        serde_json::to_vec(&n).unwrap(),
+        Precondition::Revision(v.revision),
+    )
+    .await
+    .unwrap();
+    let mut learner = c.start(2, Some(c.bootstrap())).await;
+    let steps = reconcile_until(&s, 2, MemberState::Learner).await;
+    assert_eq!(steps, vec![Step::Add(2), Step::Learner(2)]);
+    let last = put(&s, "caught-up").await;
+    applied(learner.store(), last).await;
+    for _ in 0..5 {
+        let steps = membership::reconcile_once(&s, OffsetDateTime::now_utc())
+            .await
+            .unwrap();
+        assert_eq!(steps, Vec::new());
+    }
+    let m = torngat_members::read(&s).await.unwrap();
+    assert_eq!(state(&m, 2), Some(MemberState::Learner));
+    let (raft, _) = RaftView::of(&s);
+    assert_eq!(
+        (raft.voters, raft.learners),
+        (BTreeSet::from([1]), BTreeSet::from([2]))
+    );
+    // Its role taken away: out of Raft, removed.
+    torngat_members::set_state(
+        &s,
+        2,
+        &[MemberState::Learner],
+        MemberState::Removing,
+        OffsetDateTime::now_utc(),
+    )
+    .await
+    .unwrap();
+    reconcile_until(&s, 2, MemberState::Removed).await;
+    let (raft, _) = RaftView::of(&s);
+    assert_eq!(
+        (raft.voters, raft.learners),
+        (BTreeSet::from([1]), BTreeSet::new())
+    );
+    learner.stop().await;
+    leader.stop().await;
+}

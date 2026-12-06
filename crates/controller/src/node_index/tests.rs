@@ -2187,6 +2187,23 @@ fn a_node_is_told_of_its_membership_from_its_records() {
         // Another controller id than this one's: no leader to name, nothing.
         assert_eq!(w.member_of(&n("s2"), 9, uid), Ok(None));
     }
+    // A controller that does not vote yet joins as a standby does, told its kind; once removing,
+    // nothing.
+    for state in [
+        MemberState::Adding,
+        MemberState::Learner,
+        MemberState::Ready,
+    ] {
+        let c = record("c2", MemberKind::Controller, state, 3);
+        let (rev, i) = told(&world(&[(1, &ctl), (6, &c)]), "c2").unwrap().unwrap();
+        assert_eq!(
+            (rev, i.id, i.kind, i.action, i.address),
+            (60, 6, MemberKind::Controller, MemberAction::Join, at(3))
+        );
+        assert_eq!(i.leader.unwrap().id, 1);
+    }
+    let c = record("c2", MemberKind::Controller, MemberState::Removing, 3);
+    assert_eq!(told(&world(&[(1, &ctl), (6, &c)]), "c2"), Ok(None));
     let removing = standby(MemberState::Removing);
     assert_eq!(told(&world(&[(1, &ctl), (2, &removing)]), "s2"), Ok(None));
     let removed = standby(MemberState::Removed);
