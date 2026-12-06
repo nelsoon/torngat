@@ -382,6 +382,9 @@ async fn reissue_if(
     if !torngat_pki::digest_eq(&ident.spki_sha256, &spki) {
         return Err(ResignError::OtherKey);
     }
+    // The CA signs only for the confirmed leader (leader-only work); the certificate is given only
+    // once the compare-and-swap below is committed.
+    store.confirm_leader().await?;
     let issued = ca.sign_node_csr_with(
         csr_der,
         name,

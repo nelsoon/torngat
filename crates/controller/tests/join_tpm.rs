@@ -250,9 +250,27 @@ async fn boot_proof_at_join_and_on_request() {
     assert!(r.pcr7.is_some() && r.pcr11.is_some());
     assert!(e.identity("n1").await.ak_sha256.is_some());
 
-    // Required and accepted: joins; the record shows the TPM's PCR values.
+    // Required and accepted, but on a leader just deposed (its store reads and writes, and refuses
+    // the confirmation): the boot proof passes, then the confirmation before the signature
+    // refuses the join ("retry"); the token is kept, and neither the identity nor a boot check is
+    // recorded.
     set_boot_policy(&e.store, &accepted).await;
     let text = e.token(None, HOUR, None).await;
+    e.store.refuse_confirmations(true);
+    let err = join(&e.join, &text, &n("n2"), &key, false)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, JoinError::Refused(m) if m == "retry"),
+        "{err}"
+    );
+    assert!(e.token_exists(&text).await);
+    let ikey = torngat_controller::keys::node_identity(&n("n2")).unwrap();
+    assert!(e.store.get(&ikey).await.unwrap().is_none());
+    assert!(recorded("n2").await.is_none());
+    e.store.refuse_confirmations(false);
+
+    // Required and accepted: joins; the record shows the TPM's PCR values.
     let creds = join(&e.join, &text, &n("n2"), &key, false).await.unwrap();
     let ident = e.identity("n2").await;
     assert_eq!(

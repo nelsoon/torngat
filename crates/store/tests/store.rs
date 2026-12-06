@@ -633,6 +633,32 @@ fn local_get_is_called_only_where_allowed() {
     assert!(!uses("my_local_get(") && !uses("local_get_all()") && !uses("local_getx"));
 }
 
+/// `Store::refuse_confirmations` (test-util) makes a leader refuse its confirmations: only tests
+/// may call it. Every file that names it is its definition, a test file (under a `tests`
+/// directory), or a source file that names it only after its first `#[cfg(test)]` (its test
+/// module).
+#[test]
+fn refuse_confirmations_is_called_only_in_tests() {
+    const IDENT: &str = "refuse_confirmations";
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let found = files_using(IDENT);
+    assert!(
+        found.iter().any(|f| f == "crates/store/src/lib.rs"),
+        "the scan finds the definition: {found:?}"
+    );
+    for f in &found {
+        if f == "crates/store/src/lib.rs" || f.contains("/tests/") {
+            continue;
+        }
+        let text = std::fs::read_to_string(root.join(f)).unwrap();
+        let tests = text.find("#[cfg(test)]").unwrap_or(text.len());
+        assert!(
+            !uses(&text[..tests], IDENT),
+            "{f} names {IDENT} outside its tests"
+        );
+    }
+}
+
 /// `local_view` is not linearizable: it may only serve the per-node index on a member, API reads
 /// a client asked to be local (the design's list), and the peer transport's member list (its
 /// authorization, as `local_get`). The change that adds a caller adds its file here by name. The
@@ -1585,4 +1611,240 @@ async fn a_removed_member_is_refused_and_does_not_disturb_the_others() {
     for s in &stores {
         s.shutdown().await.unwrap();
     }
+}
+
+/// Opens `n` replicas on `net`, with `config`, each registered.
+async fn replicas(net: &TestNet, dirs: &[TempDir], config: &openraft::Config) -> Vec<Store> {
+    let mut stores = Vec::new();
+    for (i, d) in dirs.iter().enumerate() {
+        let id = i as NodeId + 1;
+        let s = open_unregistered(net, d.path(), id, config.clone()).await;
+        net.register(id, s.raft().clone());
+        stores.extend([s]);
+    }
+    stores
+}
+
+/// One voter, then two learners: `change_voters_if` makes the three voters only from the
+/// membership it was read from, refuses on a learner, and refuses again once the membership has
+/// moved on; a voter taken out stays a learner.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn voters_change_only_from_the_membership_read() {
+    use std::collections::BTreeSet;
+    let net = TestNet::default();
+    let dirs: Vec<TempDir> = (0..3).map(|_| TempDir::new().unwrap()).collect();
+    let stores = replicas(&net, &dirs, &default_config()).await;
+    let s1 = &stores[0];
+    s1.initialize(members(&[1])).await.unwrap();
+    wait_leader(&[s1], None).await;
+    for id in [2, 3] {
+        s1.raft()
+            .add_learner(id, Node::default(), true)
+            .await
+            .unwrap();
+    }
+    let before = s1.membership();
+    assert_eq!(
+        (before.voters.clone(), before.learners.clone()),
+        (BTreeSet::from([1]), BTreeSet::from([2, 3]))
+    );
+    let e = stores[1]
+        .change_voters_if(BTreeSet::from([1, 2, 3]), stores[1].membership().id)
+        .await;
+    assert!(matches!(e, Err(StoreError::NotLeader { .. })), "{e:?}");
+    s1.change_voters_if(BTreeSet::from([1, 2, 3]), before.id)
+        .await
+        .unwrap();
+    let three = s1.membership();
+    assert_eq!(
+        (three.voters.clone(), three.learners.clone()),
+        (BTreeSet::from([1, 2, 3]), BTreeSet::new())
+    );
+    // From the membership before: refused, nothing changes.
+    let e = s1.change_voters_if(BTreeSet::from([1, 2]), before.id).await;
+    assert!(
+        matches!(e, Err(StoreError::PreconditionFailed { .. })),
+        "{e:?}"
+    );
+    assert_eq!(s1.membership(), three);
+    // A follower taken out of the voters stays a learner.
+    let (leader, others) = leader_and_others(&stores, None).await;
+    let out = others[0].id();
+    let keep: BTreeSet<NodeId> = (1..=3).filter(|i| *i != out).collect();
+    leader
+        .change_voters_if(keep.clone(), leader.membership().id)
+        .await
+        .unwrap();
+    let after = leader.membership();
+    assert_eq!(
+        (after.voters, after.learners),
+        (keep, BTreeSet::from([out]))
+    );
+    for s in &stores {
+        s.shutdown().await.unwrap();
+    }
+}
+
+/// `transfer_leader` hands leadership to the voter named and returns once the old leader knows it
+/// (each voter in turn, twice); it refuses a learner and a replica that does not lead, and
+/// changes nothing when the leader names itself. The new leader takes writes. The election
+/// timeouts are long, as in `leadership_moves_to_the_node_it_is_transferred_to`, so that the old
+/// leader's own fallback cannot overtake a transfer slowed by a loaded machine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn leadership_is_handed_to_the_voter_named() {
+    let net = TestNet::default();
+    let dirs: Vec<TempDir> = (0..4).map(|_| TempDir::new().unwrap()).collect();
+    let config = openraft::Config {
+        heartbeat_interval: 300,
+        election_timeout_min: 3000,
+        election_timeout_max: 6000,
+        ..default_config()
+    };
+    let stores = replicas(&net, &dirs, &config).await;
+    stores[0].initialize(members(&[1, 2, 3])).await.unwrap();
+    let voters = &stores[..3];
+    let (leader, _) = leader_and_others(voters, None).await;
+    leader
+        .raft()
+        .add_learner(4, Node::default(), true)
+        .await
+        .unwrap();
+    for target in [1, 2, 3, 1, 2, 3] {
+        let (leader, others) = leader_and_others(voters, None).await;
+        let e = others[0]
+            .transfer_leader(target, Duration::from_secs(10))
+            .await;
+        assert!(matches!(e, Err(StoreError::NotLeader { .. })), "{e:?}");
+        let e = leader.transfer_leader(4, Duration::from_secs(10)).await;
+        assert!(matches!(e, Err(StoreError::Raft(_))), "{e:?}");
+        assert!(
+            leader.believes_leader(),
+            "a refused transfer changes nothing"
+        );
+        leader
+            .transfer_leader(target, Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert_eq!(leader.believes_leader(), target == leader.id());
+        put_on_leader(voters, None, key("handed"), &[target as u8]).await;
+        let (now, _) = leader_and_others(voters, None).await;
+        assert_eq!(now.id(), target);
+    }
+    for s in &stores {
+        s.shutdown().await.unwrap();
+    }
+}
+
+/// A cached value is read once and served until its maximum age, then read again (a change is
+/// seen then, a missing key too); concurrent callers share one read; a read that fails is an
+/// error and keeps nothing, and the next call reads again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cached_value_is_read_again_after_its_age_and_never_kept_on_failure() {
+    use std::sync::Arc;
+    use torngat_store::Cached;
+    let net = TestNet::default();
+    let dir = TempDir::new().unwrap();
+    let s = open(&net, dir.path(), 1).await;
+    s.initialize(members(&[1])).await.unwrap();
+    wait_leader(&[&s], None).await;
+    assert_eq!(torngat_store::cached::MAX_AGE, Duration::from_secs(5));
+    s.put(key("setting"), b"one".to_vec(), Precondition::None)
+        .await
+        .unwrap();
+    let age = Duration::from_millis(300);
+    let cached = Arc::new(Cached::with_max_age(key("setting"), age));
+    let decode = |v: Option<&[u8]>| v.map(<[u8]>::to_vec);
+    let reads = || s.op_counts().0;
+    let before = reads();
+    let calls: Vec<_> = (0..8)
+        .map(|_| {
+            let (c, s) = (cached.clone(), s.clone());
+            tokio::spawn(async move { c.get(&s, decode).await.unwrap() })
+        })
+        .collect();
+    for c in calls {
+        assert_eq!(*c.await.unwrap(), Some(b"one".to_vec()));
+    }
+    assert_eq!(reads() - before, 1, "one read for callers at once");
+    s.put(key("setting"), b"two".to_vec(), Precondition::None)
+        .await
+        .unwrap();
+    assert_eq!(
+        *cached.get(&s, decode).await.unwrap(),
+        Some(b"one".to_vec())
+    );
+    assert_eq!(reads() - before, 1, "served within its age");
+    tokio::time::sleep(age).await;
+    assert_eq!(
+        *cached.get(&s, decode).await.unwrap(),
+        Some(b"two".to_vec())
+    );
+    assert_eq!(reads() - before, 2);
+    s.delete(key("setting"), Precondition::None).await.unwrap();
+    tokio::time::sleep(age).await;
+    assert_eq!(*cached.get(&s, decode).await.unwrap(), None);
+    // Past its age on a store that no longer answers: an error, nothing older.
+    tokio::time::sleep(age).await;
+    s.shutdown().await.unwrap();
+    assert!(matches!(
+        cached.get(&s, decode).await,
+        Err(StoreError::Closed)
+    ));
+    assert!(matches!(
+        cached.get(&s, decode).await,
+        Err(StoreError::Closed)
+    ));
+    assert!(!format!("{cached:?}").contains("two"));
+}
+
+/// While the store does not answer, callers of a cached value do not queue one failing read
+/// after another: those waiting when a read fails get its error, and 50 callers at once end
+/// within about one read's bound, not 50 of them. No older value is served meanwhile; once the
+/// store answers again, the value is read again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn callers_of_a_cached_value_share_a_failed_read() {
+    use std::sync::Arc;
+    use torngat_store::Cached;
+    let net = TestNet::default();
+    let dir = TempDir::new().unwrap();
+    let bound = Duration::from_millis(500);
+    let s = open(&net, dir.path(), 1).await.with_timeouts(bound, bound);
+    s.initialize(members(&[1])).await.unwrap();
+    wait_leader(&[&s], None).await;
+    s.put(key("setting"), b"one".to_vec(), Precondition::None)
+        .await
+        .unwrap();
+    let cached = Arc::new(Cached::with_max_age(key("setting"), Duration::ZERO));
+    let decode = |v: Option<&[u8]>| v.map(<[u8]>::to_vec);
+    assert_eq!(
+        *cached.get(&s, decode).await.unwrap(),
+        Some(b"one".to_vec())
+    );
+    // A write committed but not applied: every read waits for it, up to its bound.
+    let stall = Duration::from_secs(4);
+    s.stall_apply_until(tokio::time::Instant::now() + stall)
+        .unwrap();
+    let r = s
+        .put(key("setting"), b"two".to_vec(), Precondition::None)
+        .await;
+    assert!(matches!(r, Err(StoreError::Unavailable)), "{r:?}");
+    let started = Instant::now();
+    let calls: Vec<_> = (0..50)
+        .map(|_| {
+            let (c, s) = (cached.clone(), s.clone());
+            tokio::spawn(async move { c.get(&s, decode).await })
+        })
+        .collect();
+    for c in calls {
+        let r = c.await.unwrap();
+        assert!(matches!(r, Err(StoreError::Unavailable)), "{r:?}");
+    }
+    let took = started.elapsed();
+    assert!(took < 3 * bound + Duration::from_millis(500), "{took:?}");
+    tokio::time::sleep(stall).await;
+    assert_eq!(
+        *cached.get(&s, decode).await.unwrap(),
+        Some(b"two".to_vec())
+    );
+    s.shutdown().await.unwrap();
 }

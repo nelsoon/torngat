@@ -37,6 +37,7 @@ torngat-uploads = { path = "../uploads" }
 zeroize = { version = "1.9", features = ["serde"] }
 
 [dev-dependencies]
+torngat-store = { path = "../store", features = ["test-util"] }
 # A software TPM keeps a killed helper's objects: `tests/tpm_helper.rs` flushes them.
 torngat-agent = { path = "../agent", features = ["tpm-test-util"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }

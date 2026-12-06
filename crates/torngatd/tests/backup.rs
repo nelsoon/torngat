@@ -194,10 +194,10 @@ fn backup_and_restore() {
     for secret in [&platform[..], b"acme", b"PRIVATE KEY"] {
         assert!(!backup.windows(secret.len()).any(|w| w == secret));
     }
-    // Not while it runs.
+    // Not while it runs: the daemon holds the state directory.
     refused(
         torngatd(&["new-recovery-code"], &a, ""),
-        "is torngatd running?",
+        "torngatd is running on this state directory (stop it first)",
     );
     let old_token = r.token.clone();
     drop(r);
@@ -295,6 +295,7 @@ fn backup_and_restore() {
     assert_eq!(strip(&r.get(VOLUMES)), strip(&volumes));
     assert!(!r.get(TOKENS).contains("created by init"));
     assert_eq!(r.send(&old_token, "GET", TOKENS, "").0, 401);
+    assert_eq!(r.send("wrong", "GET", TOKENS, "").0, 401);
     // Backups of the restored cluster open with the same code.
     let again = dir.path().join("again");
     std::fs::write(&again, r.backup()).unwrap();

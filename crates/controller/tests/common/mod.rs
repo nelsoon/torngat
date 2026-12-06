@@ -74,6 +74,12 @@ async fn env_full(
     torngat_controller::sync_history::ensure_history(&store)
         .await
         .unwrap();
+    // As `torngatd init` writes them: the admin token's digest (for the API's tests), and the TPM
+    // vendor roots.
+    torngat_apiserver::testing::write_token(&store, torngat_apiserver::testing::TOKEN).await;
+    torngat_controller::tpm_roots::write(&store, &tpm_anchors)
+        .await
+        .unwrap();
     let ca = Arc::new(Ca::generate().unwrap());
     let c = ca.issue_controller().unwrap();
     let cert = Arc::new(
@@ -104,7 +110,7 @@ async fn env_full(
         torngat_controller::Stop::never(),
     ));
     tokio::spawn(torngat_controller::serve_join(
-        JoinService::new(store.clone(), ca.clone(), tpm_anchors),
+        JoinService::new(store.clone(), ca.clone()).unwrap(),
         jl,
         tls.cert,
         torngat_controller::Stop::never(),

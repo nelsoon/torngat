@@ -49,6 +49,8 @@ pub async fn issue(
             "the key of this connection is not the one recorded for this member",
         ));
     }
+    // The CA signs only for the confirmed leader (leader-only work).
+    store.confirm_leader().await.map_err(store_err)?;
     let issued = ca.sign_peer(node, &spki_der, now).map_err(|e| match e {
         torngat_pki::PkiError::UnsupportedKey => {
             Status::failed_precondition("a member's key must be a P-256 key")
