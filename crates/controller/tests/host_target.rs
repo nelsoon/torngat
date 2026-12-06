@@ -157,6 +157,7 @@ async fn the_target_is_refused_to_a_caller_that_is_not_a_node_in_service() {
         key: torngat_agent::NodeKey::File(issued.key_pem.unwrap().into_bytes()),
         cert_path: None,
         reconnect: torngat_agent::backoff::Policy::AGENT,
+        member: None,
     };
     let mut c = torngat_agent::connect(&ghost).await.unwrap();
     let denied = c.get_host_target(HostTargetRequest {}).await.unwrap_err();

@@ -58,7 +58,8 @@
 //! - So a listener with `m` members holds at most about `m` × 419 MiB, plus 1.7 MiB for each of
 //!   its connections (at most 105 MiB), plus 258 MiB, plus what the store builds from a snapshot.
 //!
-//! Not wired into `torngatd` yet: nothing listens on the peer port in the product.
+//! - [`wired::Wired`]: a member's store with this transport as its Raft network and its own
+//!   records as its member list, as `torngatd` runs it.
 
 #![forbid(unsafe_code)]
 
@@ -73,6 +74,7 @@ pub mod read;
 mod service;
 pub mod stored;
 pub mod wire;
+pub mod wired;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -82,6 +84,7 @@ use std::time::{Duration, Instant};
 pub use auth::{Authority, Bootstrap, Clock, Refusal};
 pub use members::{Kind, Member, Roster, StaticRoster};
 pub use stored::StoredRoster;
+pub use wired::{Wired, knows_voters};
 
 /// The peer protocol number of this release: the encoding of openraft 0.10.1's messages in
 /// MessagePack (named fields) inside `peer.proto`'s envelopes. A change of either, an openraft

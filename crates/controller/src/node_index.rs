@@ -144,6 +144,7 @@ enum Kind {
     Node,
     Identity,
     History,
+    Member,
 }
 
 /// Where each kind is stored.
@@ -174,6 +175,7 @@ impl Layout {
                 (Kind::Node, keys::nodes()?),
                 (Kind::Identity, keys::node_identities()?),
                 (Kind::History, keys::sync_history_prefix()?),
+                (Kind::Member, torngat_members::records_prefix()?),
             ],
             settings,
             history: keys::sync_history()?,
@@ -318,6 +320,15 @@ struct Img {
     rev: u64,
 }
 
+/// A member record of the store's Raft group, as the index keeps it: what a node is told of its
+/// membership comes from it.
+pub(crate) struct MemberRow {
+    id: torngat_store::NodeId,
+    record: torngat_members::Record,
+    /// The store revision of its key.
+    rev: u64,
+}
+
 /// Every object that reaches nodes, decoded once, and the node identities' key hashes.
 #[derive(Default)]
 pub(crate) struct World {
@@ -352,6 +363,9 @@ pub(crate) struct World {
     nodes_by_uid: Groups<Uuid>,
     /// An identity's recorded key hash.
     identities: Table<String>,
+    /// The member records (`torngat_members`), by key, and by their node.
+    members: Table<MemberRow>,
+    members_of: Groups<Name>,
     /// The keys whose value does not decode, logged at that revision (see [`World::noted`]).
     logged: HashMap<Key, u64>,
     /// The highest store revision applied: the read's, then each change's.
@@ -656,6 +670,29 @@ impl World {
                 let name = key.as_str().rsplit('/').next().unwrap_or_default();
                 t.node(Name::new(name).ok().as_ref());
             }
+            Kind::Member => {
+                let row = value.map(|v| {
+                    torngat_members::id_of(key)
+                        .and_then(|id| {
+                            let record = torngat_members::decode(v).ok()?;
+                            Some(MemberRow {
+                                id,
+                                record,
+                                rev: revision,
+                            })
+                        })
+                        .ok_or(((), Category::Data))
+                });
+                let row = self.noted(key, revision, row);
+                self.swap(
+                    key,
+                    row,
+                    &mut t,
+                    |w| &mut w.members,
+                    Self::link_member,
+                    |_, _| false,
+                );
+            }
             Kind::History => {
                 let row = value.map(|v| crate::sync_history::decode_history(v).ok_or(()));
                 if row != self.history {
@@ -796,6 +833,108 @@ impl World {
             }
             Err(()) => t.all = true,
         }
+    }
+
+    fn link_member(&mut self, key: &Key, row: &Result<MemberRow, ()>, add: bool, t: &mut Touched) {
+        match row {
+            Ok(m) => {
+                self.members_of.set(m.record.node.clone(), key, add);
+                // A controller's record can be the leader every member is told of.
+                if m.record.kind == torngat_api::node::MemberKind::Controller {
+                    t.all = true;
+                } else {
+                    t.node(Some(&m.record.node));
+                }
+            }
+            // It could be anyone's.
+            Err(()) => t.all = true,
+        }
+    }
+
+    /// What `node` is told of its membership of the store's Raft group (JSON of
+    /// [`torngat_api::node::MemberInstruction`]) and at which revision, by the controller whose
+    /// Raft id is `own` (the leader: it serves streams only then) in the cluster `uid`:
+    /// - a non-voting member `adding`, `learner` or `ready`: join, with its own address and this
+    ///   controller as its leader (at the larger of the two records' revisions, which both only
+    ///   rise);
+    /// - a node whose records are all removed: leave, for its latest one (a removed record never
+    ///   changes again);
+    /// - anything else (no record, a controller, a member being removed, a leader without a peer
+    ///   address): nothing.
+    ///
+    /// `Err` while some record does not decode or a node has two current ones: what the node is
+    /// to do cannot be told, and it keeps what it has.
+    pub(crate) fn member_of(
+        &self,
+        node: &Name,
+        own: torngat_store::NodeId,
+        uid: torngat_store::ClusterUid,
+    ) -> Result<Option<(u64, Vec<u8>)>, ()> {
+        use torngat_api::node::MemberState as S;
+        use torngat_api::node::{MemberAction, MemberInstruction, MemberKind, MemberLeader};
+        if self.members.bad > 0 {
+            return Err(());
+        }
+        let rows: Vec<&MemberRow> = self
+            .members_of
+            .get(node)
+            .filter_map(|k| self.members.ok(k))
+            .collect();
+        let mut current = rows.iter().filter(|m| m.record.is_current());
+        let instruction = match (current.next(), current.next()) {
+            (Some(_), Some(_)) => return Err(()),
+            (Some(m), None) => {
+                let r = &m.record;
+                let joining = matches!(r.state, S::Adding | S::Learner | S::Ready);
+                let leader = self
+                    .members
+                    .rows
+                    .values()
+                    .filter_map(|r| r.as_ref().ok())
+                    .find(|l| l.id == own && l.record.is_current());
+                match (r.kind, joining, leader, r.address) {
+                    (MemberKind::NonVoting, true, Some(l), Some(address))
+                        if l.record.kind == MemberKind::Controller =>
+                    {
+                        let Some(leader_address) = l.record.address else {
+                            return Ok(None);
+                        };
+                        let i = MemberInstruction {
+                            id: m.id,
+                            cluster_uid: uid.to_string(),
+                            kind: r.kind,
+                            action: MemberAction::Join,
+                            address: Some(address),
+                            leader: Some(MemberLeader {
+                                id: l.id,
+                                node: l.record.node.clone(),
+                                address: leader_address,
+                                spki_sha256: l.record.spki_sha256.clone(),
+                            }),
+                        };
+                        (m.rev.max(l.rev), i)
+                    }
+                    _ => return Ok(None),
+                }
+            }
+            (None, _) => {
+                let Some(m) = rows.iter().max_by_key(|m| m.id) else {
+                    return Ok(None);
+                };
+                let i = MemberInstruction {
+                    id: m.id,
+                    cluster_uid: uid.to_string(),
+                    kind: m.record.kind,
+                    action: MemberAction::Leave,
+                    address: None,
+                    leader: None,
+                };
+                (m.rev, i)
+            }
+        };
+        Ok(serde_json::to_vec(&instruction.1)
+            .ok()
+            .map(|json| (instruction.0, json)))
     }
 
     /// What `node` is wanted to hold now, as whole lists (the oracle's form).
@@ -1253,6 +1392,14 @@ impl NodeIndex {
     /// Starts the index of `store`'s state on the current runtime.
     pub(crate) fn start(store: Store) -> Self {
         Self::start_with(store, Hooks::default())
+    }
+
+    /// Tells nodes of their membership of the store's Raft group, in the cluster `uid` (the
+    /// store's own: this controller's Raft id is the store's).
+    pub(crate) fn tell_members(&self, uid: torngat_store::ClusterUid) {
+        let id = self.shared.store.id();
+        self.shared.write().sync.member = Some((uid, id));
+        self.shared.wake_all();
     }
 
     fn start_with(store: Store, hooks: Hooks) -> Self {

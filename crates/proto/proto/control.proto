@@ -121,6 +121,9 @@ enum Kind {
   IMAGE_SETTINGS = 6;
   // One object per node, id "".
   NETWORKS = 7;
+  // One object per node, id "": what the node is told of its membership of the store's Raft group
+  // (a node that is or was a non-voting member), JSON of torngat_api::node::MemberInstruction.
+  MEMBER = 8;
 }
 
 // Node to controller, at the start of a stream only: the inventory, in pages.

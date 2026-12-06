@@ -1,0 +1,203 @@
+//! The reconciler's plan, without a store: what each member's next step is, from records and
+//! Raft's membership as given.
+
+#![allow(clippy::unwrap_used)]
+
+use std::net::SocketAddr;
+
+use torngat_api::Name;
+use torngat_store::{Key, Versioned};
+
+use super::*;
+
+fn record(node: &str, kind: MemberKind, state: MemberState) -> Record {
+    Record {
+        node: Name::new(node).unwrap(),
+        kind,
+        state,
+        address: Some(SocketAddr::from(([192, 0, 2, 9], 7445))),
+        spki_sha256: "ab".repeat(32),
+        since: OffsetDateTime::UNIX_EPOCH,
+    }
+}
+
+fn standby(node: &str, state: MemberState) -> Record {
+    record(node, MemberKind::NonVoting, state)
+}
+
+/// The counter, member 1 (a controller voter) and `others`.
+fn members(others: &[(NodeId, Record)]) -> Members {
+    let mut rows: Vec<(Key, Versioned)> = vec![(
+        torngat_members::next_id_key().unwrap(),
+        Versioned {
+            revision: 1,
+            value: torngat_members::encode_next_id(20).unwrap(),
+        },
+    )];
+    let first = record("ctl", MemberKind::Controller, MemberState::Voter);
+    for (id, r) in std::iter::once((1, first)).chain(others.iter().cloned()) {
+        rows.push((
+            torngat_members::record_key(id).unwrap(),
+            Versioned {
+                revision: id + 1,
+                value: torngat_members::encode(&r).unwrap(),
+            },
+        ));
+    }
+    Members::from_rows(rows)
+}
+
+/// Voter 1, `learners`, settled, everyone matched up to the last log 100.
+fn raft(learners: &[NodeId]) -> RaftView {
+    RaftView {
+        voters: BTreeSet::from([1]),
+        learners: learners.iter().copied().collect(),
+        settled: true,
+        matched: learners
+            .iter()
+            .map(|l| (*l, 100))
+            .chain([(1, 100)])
+            .collect(),
+        last_log: 100,
+    }
+}
+
+fn yes(_: NodeId, _: &Record) -> bool {
+    true
+}
+
+fn no(_: NodeId, _: &Record) -> bool {
+    false
+}
+
+/// Each sequence step by step: a member moves one step from what its record and Raft say, and a
+/// step done is planned no more.
+#[test]
+fn each_member_moves_one_step_from_what_the_records_and_raft_say() {
+    use MemberState::*;
+    // Adding: added once its node may join (and it has an address); then `learner` once Raft has
+    // it; then `ready` once caught up.
+    let m = members(&[(2, standby("s2", Adding))]);
+    assert_eq!(plan(&m, &raft(&[]), yes), vec![Step::Add(2)]);
+    assert_eq!(plan(&m, &raft(&[]), no), vec![]);
+    let mut no_address = standby("s2", Adding);
+    no_address.address = None;
+    assert_eq!(plan(&members(&[(2, no_address)]), &raft(&[]), yes), vec![]);
+    assert_eq!(plan(&m, &raft(&[2]), yes), vec![Step::Learner(2)]);
+    let m = members(&[(2, standby("s2", Learner))]);
+    assert_eq!(plan(&m, &raft(&[2]), yes), vec![Step::Ready(2)]);
+    let mut behind = raft(&[2]);
+    behind.matched.insert(2, 100 - READY_LAG - 1);
+    assert_eq!(plan(&m, &behind, yes), vec![]);
+    behind.matched.insert(2, 100 - READY_LAG);
+    assert_eq!(plan(&m, &behind, yes), vec![Step::Ready(2)]);
+    let m = members(&[(2, standby("s2", Ready))]);
+    assert_eq!(plan(&m, &raft(&[2]), yes), vec![]);
+
+    // Removing: out of Raft first, then `removed`; a removed record stays as it is.
+    let m = members(&[(2, standby("s2", Removing))]);
+    assert_eq!(plan(&m, &raft(&[2]), yes), vec![Step::Remove(2)]);
+    assert_eq!(plan(&m, &raft(&[]), yes), vec![Step::Removed(2)]);
+    let m = members(&[(2, standby("s2", Removed))]);
+    assert_eq!(plan(&m, &raft(&[]), yes), vec![]);
+}
+
+/// A member a restore marked `removing` (it never was in this cluster's Raft group) goes to
+/// `removed` and is never added, whatever its node.
+#[test]
+fn a_member_marked_removing_is_never_added() {
+    let m = members(&[(2, standby("s2", MemberState::Removing))]);
+    assert_eq!(plan(&m, &raft(&[]), yes), vec![Step::Removed(2)]);
+}
+
+/// What Raft has and the records do not: a learner of a removed record or of none is taken out;
+/// a voter is never changed here, nor a controller added.
+#[test]
+fn raft_follows_the_records_and_voters_are_left_alone() {
+    let m = members(&[(2, standby("s2", MemberState::Removed))]);
+    assert_eq!(plan(&m, &raft(&[2, 7]), yes), vec![Step::Remove(2)]);
+    let m = members(&[]);
+    assert_eq!(plan(&m, &raft(&[7]), yes), vec![Step::Remove(7)]);
+    // A voter being removed, or a controller being added: not this release's steps.
+    let mut voters = raft(&[]);
+    voters.voters.insert(3);
+    let m = members(&[(
+        3,
+        record("c3", MemberKind::Controller, MemberState::Removing),
+    )]);
+    assert_eq!(plan(&m, &voters, yes), vec![]);
+    let m = members(&[(3, record("c3", MemberKind::Controller, MemberState::Adding))]);
+    assert_eq!(plan(&m, &raft(&[]), yes), vec![]);
+}
+
+/// At most one change of Raft's membership per pass, removals first, and none while a change is
+/// in progress; the record steps go on meanwhile.
+#[test]
+fn one_membership_change_at_a_time() {
+    use MemberState::*;
+    let m = members(&[
+        (2, standby("s2", Adding)),
+        (3, standby("s3", Removing)),
+        (4, standby("s4", Adding)),
+        (5, standby("s5", Learner)),
+    ]);
+    let r = raft(&[3, 5]);
+    assert_eq!(plan(&m, &r, yes), vec![Step::Ready(5), Step::Remove(3)]);
+    let r = RaftView {
+        settled: false,
+        ..r
+    };
+    assert_eq!(plan(&m, &r, yes), vec![Step::Ready(5)]);
+    let m = members(&[(2, standby("s2", Adding)), (4, standby("s4", Adding))]);
+    assert_eq!(plan(&m, &raft(&[]), yes), vec![Step::Add(2)]);
+}
+
+/// A record this version cannot read stops every step: it could be any member's.
+#[test]
+fn an_unreadable_record_stops_every_step() {
+    let mut rows = vec![(
+        torngat_members::record_key(9).unwrap(),
+        Versioned {
+            revision: 3,
+            value: b"{}".to_vec(),
+        },
+    )];
+    rows.push((
+        torngat_members::record_key(2).unwrap(),
+        Versioned {
+            revision: 2,
+            value: torngat_members::encode(&standby("s2", MemberState::Removing)).unwrap(),
+        },
+    ));
+    let m = Members::from_rows(rows);
+    assert_eq!(plan(&m, &raft(&[2]), yes), vec![]);
+}
+
+/// A record goes to `removed` only while no change of Raft's membership is in progress: an add of
+/// that member still in flight could commit after it.
+#[test]
+fn a_member_is_marked_removed_only_once_no_change_is_in_progress() {
+    let m = members(&[(2, standby("s2", MemberState::Removing))]);
+    let unsettled = RaftView {
+        settled: false,
+        ..raft(&[])
+    };
+    assert_eq!(plan(&m, &unsettled, yes), vec![]);
+    assert_eq!(plan(&m, &raft(&[]), yes), vec![Step::Removed(2)]);
+}
+
+/// A `learner` or `ready` record whose member Raft no longer has is added again, under the same
+/// checks as a new member; its record is not moved.
+#[test]
+fn a_learner_raft_no_longer_has_is_added_again() {
+    for state in [MemberState::Learner, MemberState::Ready] {
+        let m = members(&[(2, standby("s2", state))]);
+        assert_eq!(plan(&m, &raft(&[]), yes), vec![Step::Add(2)], "{state:?}");
+        assert_eq!(plan(&m, &raft(&[]), no), vec![], "{state:?}");
+        let unsettled = RaftView {
+            settled: false,
+            ..raft(&[])
+        };
+        assert_eq!(plan(&m, &unsettled, yes), vec![], "{state:?}");
+    }
+}

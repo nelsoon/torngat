@@ -1,0 +1,704 @@
+//! The membership reconciler with real stores on the real peer transport, as `torngatd` wires
+//! them (`torngat_peer::Wired`: the store's Raft network is the transport's dialer, its member
+//! list the store's own records), one store and one listener per member, over loopback sockets.
+//! Each member listens on an address of its own (`127.0.0.k`), so that the listener's check of
+//! source addresses is real. Waits are bounded and on conditions.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use rcgen::PublicKeyData;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use tempfile::TempDir;
+use time::OffsetDateTime;
+use torngat_api::Name;
+use torngat_api::node::{MemberKind, MemberState, NodePhase};
+use torngat_controller::membership::{self, RaftView, Step};
+use torngat_members::{Members, NewMember};
+use torngat_peer::listen::Stats;
+use torngat_peer::{Bootstrap, Kind, Member, Roster, Wired};
+use torngat_pki::{Ca, KeyStorage, NodeIdentity, PeerCert};
+use torngat_store::{ClusterUid, Key, Node, NodeId, Precondition, Store, StoreError};
+
+fn name(s: &str) -> Name {
+    Name::new(s).unwrap()
+}
+
+fn ip(k: u8) -> IpAddr {
+    IpAddr::V4(Ipv4Addr::new(127, 0, 0, k))
+}
+
+fn key(k: &str) -> Key {
+    Key::new("compute", ["members", k]).unwrap()
+}
+
+/// A member's key and peer certificate.
+struct Cred {
+    node: Name,
+    key: rcgen::KeyPair,
+    chain: Vec<CertificateDer<'static>>,
+    spki: String,
+}
+
+impl Cred {
+    fn new(ca: &Ca, node: &str) -> Self {
+        let key = torngat_pki::ca::node_key().unwrap();
+        let issued = ca
+            .sign_peer(
+                &name(node),
+                &key.subject_public_key_info(),
+                OffsetDateTime::now_utc(),
+            )
+            .unwrap();
+        Self {
+            node: name(node),
+            spki: torngat_pki::spki_sha256(&issued.cert_der).unwrap(),
+            chain: vec![
+                CertificateDer::from(issued.cert_der),
+                CertificateDer::from(ca.cert_der().to_vec()),
+            ],
+            key,
+        }
+    }
+
+    fn peer(&self) -> Arc<PeerCert> {
+        let key = torngat_pki::tls::provider()
+            .key_provider
+            .load_private_key(PrivateKeyDer::Pkcs8(self.key.serialize_der().into()))
+            .unwrap();
+        Arc::new(PeerCert::new(self.chain.clone(), key).unwrap())
+    }
+}
+
+/// One member: its store on the peer transport, in its own directory, and its listener.
+struct Running {
+    wired: Arc<Wired>,
+    stats: Arc<Stats>,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Running {
+    fn store(&self) -> &Store {
+        &self.wired.store
+    }
+
+    /// Stops its listener, then its store.
+    async fn stop(&mut self) {
+        if let Some(s) = self.stop.take() {
+            let _ = s.send(());
+        }
+        if let Some(t) = self.task.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(5), t).await;
+        }
+        let _ = self.store().shutdown().await;
+    }
+
+    /// Calls refused by its listener, by its gate or by a handler.
+    fn refused(&self) -> u64 {
+        self.stats.refused_calls.load(Ordering::Relaxed)
+            + self.stats.refused_in_handlers.load(Ordering::Relaxed)
+    }
+}
+
+/// A cluster: one CA, one uid; member 1 (`m1`, a controller) and a standby (`m2`), each with
+/// its directory and its listening address.
+struct Cluster {
+    ca: Ca,
+    uid: ClusterUid,
+    config: openraft::Config,
+    creds: BTreeMap<NodeId, Cred>,
+    dirs: BTreeMap<NodeId, TempDir>,
+    addresses: BTreeMap<NodeId, SocketAddr>,
+}
+
+impl Cluster {
+    async fn new() -> Self {
+        let ca = Ca::generate().unwrap();
+        let mut c = Self {
+            uid: ClusterUid::from_bytes(torngat_pki::random::<16>().unwrap()),
+            config: torngat_store::default_config(),
+            creds: BTreeMap::new(),
+            dirs: BTreeMap::new(),
+            addresses: BTreeMap::new(),
+            ca,
+        };
+        for id in 1..=2 {
+            c.creds.insert(id, Cred::new(&c.ca, &format!("m{id}")));
+            let dir = TempDir::new().unwrap();
+            c.uid.create(dir.path()).unwrap();
+            c.dirs.insert(id, dir);
+            // A port of its own, picked once: a member restarted listens there again.
+            let tcp = tokio::net::TcpListener::bind(SocketAddr::new(ip(id as u8), 0))
+                .await
+                .unwrap();
+            c.addresses.insert(id, tcp.local_addr().unwrap());
+        }
+        c
+    }
+
+    /// Starts member `id` from its directory: its store and its listener.
+    async fn start(&self, id: NodeId, bootstrap: Option<Bootstrap>) -> Running {
+        let wired = Arc::new(
+            Wired::open(
+                self.dirs[&id].path(),
+                id,
+                self.uid,
+                self.ca.cert_der(),
+                self.creds[&id].peer(),
+                self.config.clone(),
+            )
+            .await
+            .unwrap(),
+        );
+        // A member started again binds its address again: the listener it had stopped releases its
+        // socket from a task of its own, a moment after it stops.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let tcp = loop {
+            match tokio::net::TcpListener::bind(self.addresses[&id]).await {
+                Ok(tcp) => break tcp,
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                    assert!(tokio::time::Instant::now() < deadline, "{e}");
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(e) => panic!("{e}"),
+            }
+        };
+        let listener = wired.listener(bootstrap);
+        let stats = listener.stats();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            listener
+                .serve(tcp, async {
+                    let _ = stopped.await;
+                })
+                .await
+                .unwrap();
+        });
+        Running {
+            wired,
+            stats,
+            stop: Some(stop),
+            task: Some(task),
+        }
+    }
+
+    /// Member 1 as `torngatd init` makes it: the only voter, leading, with its record (a
+    /// controller at its address) and the id counter.
+    async fn first(&self) -> Running {
+        let r = self.start(1, None).await;
+        let s = r.store();
+        s.initialize(BTreeMap::from([(1, Node::default())]))
+            .await
+            .unwrap();
+        leading(s).await;
+        let cred = &self.creds[&1];
+        let first = NewMember {
+            node: cred.node.clone(),
+            kind: MemberKind::Controller,
+            address: Some(self.addresses[&1]),
+            spki_sha256: cred.spki.clone(),
+        };
+        torngat_members::init_first(s, first, OffsetDateTime::now_utc())
+            .await
+            .unwrap();
+        r
+    }
+
+    /// The standby `m2` as the API makes it: its node active and enrolled with its key, and its
+    /// record (`adding`, id 2) at its address.
+    async fn standby_record(&self, leader: &Store) {
+        let cred = &self.creds[&2];
+        torngat_controller::create_first_node(leader, &cred.node, BTreeSet::new())
+            .await
+            .unwrap();
+        let k = torngat_controller::keys::node(&cred.node).unwrap();
+        let v = leader.get(&k).await.unwrap().unwrap();
+        let mut n: torngat_api::node::Node = serde_json::from_slice(&v.value).unwrap();
+        n.status.phase = NodePhase::Active;
+        leader
+            .put(
+                k,
+                serde_json::to_vec(&n).unwrap(),
+                Precondition::Revision(v.revision),
+            )
+            .await
+            .unwrap();
+        let now = OffsetDateTime::now_utc();
+        let identity = NodeIdentity {
+            spki_sha256: cred.spki.clone(),
+            key_storage: KeyStorage::File,
+            issue_time: now,
+            not_after: now + time::Duration::days(365),
+            ek_sha256: None,
+            renewal_token: None,
+        };
+        torngat_controller::identity::enroll(leader, &cred.node, &identity)
+            .await
+            .unwrap();
+        let new = NewMember {
+            node: cred.node.clone(),
+            kind: MemberKind::NonVoting,
+            address: Some(self.addresses[&2]),
+            spki_sha256: cred.spki.clone(),
+        };
+        let id = torngat_members::create(leader, &new, now).await.unwrap();
+        assert_eq!(id, 2);
+    }
+
+    /// What the standby's instruction names as its leader: member 1.
+    fn bootstrap(&self) -> Bootstrap {
+        Bootstrap {
+            leader: Member {
+                id: 1,
+                node: self.creds[&1].node.clone(),
+                address: self.addresses[&1],
+                spki_sha256: self.creds[&1].spki.clone(),
+                kind: Kind::Controller,
+                removed: false,
+            },
+        }
+    }
+}
+
+/// Waits (up to 20 s) until `store` leads and has committed an entry of its own term.
+async fn leading(store: &Store) {
+    store
+        .raft()
+        .wait(Some(Duration::from_secs(20)))
+        .current_leader(store.id(), "leader")
+        .await
+        .unwrap();
+    put(store, "first").await;
+}
+
+/// Writes `k` on the leader `store`, again while it answers "unavailable" (a loaded machine).
+async fn put(store: &Store, k: &str) -> u64 {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        match store
+            .put(key(k), k.as_bytes().to_vec(), Precondition::None)
+            .await
+        {
+            Ok(r) => return r,
+            Err(e @ (StoreError::Unavailable | StoreError::NotLeader { .. })) => {
+                assert!(tokio::time::Instant::now() < deadline, "{e}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+}
+
+/// Waits (up to 20 s) until `store` has applied `index`.
+async fn applied(store: &Store, index: u64) {
+    store
+        .raft()
+        .wait(Some(Duration::from_secs(20)))
+        .applied_index_at_least(Some(index), "applied")
+        .await
+        .unwrap();
+}
+
+fn state(m: &Members, id: NodeId) -> Option<MemberState> {
+    m.records().find(|(i, _)| *i == id).map(|(_, r)| r.state)
+}
+
+/// Runs the reconciler's passes on `leader` until member `id`'s record is `want` (within 30 s);
+/// the steps made, in order.
+async fn reconcile_until(leader: &Store, id: NodeId, want: MemberState) -> Vec<Step> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut steps = Vec::new();
+    loop {
+        match membership::reconcile_once(leader, OffsetDateTime::now_utc()).await {
+            Ok(s) => steps.extend(s),
+            Err(e) => eprintln!("pass: {e}"),
+        }
+        let m = torngat_members::read(leader).await.unwrap();
+        if state(&m, id) == Some(want) {
+            return steps;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "member {id} never reached {want:?}: {:?}, steps {steps:?}",
+            state(&m, id)
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The record of member `id` as stored (its bytes and revision).
+async fn stored(store: &Store, id: NodeId) -> torngat_store::Versioned {
+    store
+        .get(&torngat_members::record_key(id).unwrap())
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+/// Member 1 leads alone with a compacted log; then the standby is made, started empty with its
+/// instruction's leader, and the reconciler adds it: `adding` → in Raft → `learner` → caught up →
+/// `ready`. The standby received a snapshot (the log it would need was purged), then follows: a
+/// write made after reaches it, and it reads it behind the leader's read index. No call was
+/// refused on either listener.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_standby_is_added_to_a_one_controller_cluster_gets_a_snapshot_and_follows() {
+    let mut c = Cluster::new().await;
+    c.config = openraft::Config {
+        max_in_snapshot_log_to_keep: 0,
+        ..torngat_store::default_config()
+    };
+    let mut leader = c.first().await;
+    let mut last = 0;
+    for i in 0..40 {
+        last = put(leader.store(), &format!("k{i}")).await;
+    }
+    c.standby_record(leader.store()).await;
+    let s = leader.store().clone();
+    let (log, _, _) = s.progress();
+    s.raft().trigger().snapshot().await.unwrap();
+    s.raft()
+        .wait(Some(Duration::from_secs(20)))
+        .metrics(|m| m.snapshot.map(|l| l.index) >= Some(log), "snapshot")
+        .await
+        .unwrap();
+    s.raft().trigger().purge_log(log).await.unwrap();
+
+    let mut standby = c.start(2, Some(c.bootstrap())).await;
+    assert!(!torngat_peer::knows_voters(standby.store()).await.unwrap());
+    let steps = reconcile_until(leader.store(), 2, MemberState::Ready).await;
+    assert_eq!(
+        steps,
+        vec![Step::Add(2), Step::Learner(2), Step::Ready(2)],
+        "one step at a time, in order"
+    );
+    applied(standby.store(), last).await;
+    let (_, _, snapshot) = standby.store().progress();
+    assert!(
+        snapshot >= log,
+        "caught up by a snapshot: {snapshot} < {log}"
+    );
+    assert!(torngat_peer::knows_voters(standby.store()).await.unwrap());
+    let (raft, _) = RaftView::of(leader.store());
+    assert_eq!(
+        (raft.voters, raft.learners),
+        (BTreeSet::from([1]), BTreeSet::from([2]))
+    );
+
+    // It follows: a write made now reaches it, and it reads it behind the leader's read index.
+    let r = put(leader.store(), "after").await;
+    applied(standby.store(), r).await;
+    let read = torngat_peer::read::ReadIndexClient::new(
+        standby.wired.dialer.clone(),
+        standby.store().clone(),
+    )
+    .read(tokio::time::Instant::now() + Duration::from_secs(5))
+    .await
+    .unwrap();
+    assert_eq!(read.get(&key("after")).unwrap().unwrap().revision, r);
+    assert_eq!((leader.refused(), standby.refused()), (0, 0));
+    standby.stop().await;
+    leader.stop().await;
+}
+
+/// A learner is added only for a node that exists, is active and is enrolled with the key its
+/// record holds: before that, a pass makes no step and Raft's membership stays as it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_learner_is_added_only_for_an_active_node_enrolled_with_its_records_key() {
+    let c = Cluster::new().await;
+    let mut leader = c.first().await;
+    let s = leader.store();
+    let cred = &c.creds[&2];
+    let at = OffsetDateTime::now_utc();
+    let new = NewMember {
+        node: cred.node.clone(),
+        kind: MemberKind::NonVoting,
+        address: Some(c.addresses[&2]),
+        spki_sha256: cred.spki.clone(),
+    };
+    assert_eq!(torngat_members::create(s, &new, at).await.unwrap(), 2);
+    let none = Vec::<Step>::new();
+    // No node record.
+    assert_eq!(membership::reconcile_once(s, at).await.unwrap(), none);
+    // A node, not active.
+    torngat_controller::create_first_node(s, &cred.node, BTreeSet::new())
+        .await
+        .unwrap();
+    assert_eq!(membership::reconcile_once(s, at).await.unwrap(), none);
+    // Active, enrolled with another key.
+    let k = torngat_controller::keys::node(&cred.node).unwrap();
+    let v = s.get(&k).await.unwrap().unwrap();
+    let mut n: torngat_api::node::Node = serde_json::from_slice(&v.value).unwrap();
+    n.status.phase = NodePhase::Active;
+    s.put(
+        k,
+        serde_json::to_vec(&n).unwrap(),
+        Precondition::Revision(v.revision),
+    )
+    .await
+    .unwrap();
+    let identity = |spki: String| NodeIdentity {
+        spki_sha256: spki,
+        key_storage: KeyStorage::File,
+        issue_time: at,
+        not_after: at + time::Duration::days(365),
+        ek_sha256: None,
+        renewal_token: None,
+    };
+    torngat_controller::identity::enroll(s, &cred.node, &identity("cd".repeat(32)))
+        .await
+        .unwrap();
+    assert_eq!(membership::reconcile_once(s, at).await.unwrap(), none);
+    assert_eq!(RaftView::of(s).0.learners, BTreeSet::new());
+    // Enrolled with the record's key (the identity replaced): added.
+    let k = torngat_controller::keys::node_identity(&cred.node).unwrap();
+    let v = s.get(&k).await.unwrap().unwrap();
+    s.put(
+        k,
+        serde_json::to_vec(&identity(cred.spki.clone())).unwrap(),
+        Precondition::Revision(v.revision),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        membership::reconcile_once(s, at).await.unwrap(),
+        vec![Step::Add(2)]
+    );
+    leader.stop().await;
+}
+
+/// An add planned before the member's role was taken away is not made: the record is read again
+/// just before the change, and Raft's membership stays as it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_add_planned_before_a_removal_is_not_made() {
+    let c = Cluster::new().await;
+    let mut leader = c.first().await;
+    c.standby_record(leader.store()).await;
+    let s = leader.store();
+    let (_, membership) = RaftView::of(s);
+    let at = OffsetDateTime::now_utc();
+    torngat_members::set_state(s, 2, &[MemberState::Adding], MemberState::Removing, at)
+        .await
+        .unwrap();
+    membership::apply(s, Step::Add(2), membership, at)
+        .await
+        .unwrap();
+    let (raft, _) = RaftView::of(s);
+    assert_eq!(raft.learners, BTreeSet::new());
+    leader.stop().await;
+}
+
+/// Member 1 restarts (its store and listener, from its directory) right after the reconciler
+/// added the standby to Raft, before its record says so: the next passes start from what the
+/// store and Raft say, and the add completes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_leader_restarts_in_the_middle_of_an_add_and_the_add_completes() {
+    let c = Cluster::new().await;
+    let mut leader = c.first().await;
+    c.standby_record(leader.store()).await;
+    let mut standby = c.start(2, Some(c.bootstrap())).await;
+    let steps = membership::reconcile_once(leader.store(), OffsetDateTime::now_utc())
+        .await
+        .unwrap();
+    assert_eq!(steps, vec![Step::Add(2)]);
+    let m = torngat_members::read(leader.store()).await.unwrap();
+    assert_eq!(state(&m, 2), Some(MemberState::Adding));
+
+    leader.stop().await;
+    let mut leader = c.start(1, None).await;
+    leading(leader.store()).await;
+    let steps = reconcile_until(leader.store(), 2, MemberState::Ready).await;
+    assert!(!steps.contains(&Step::Add(2)), "added once: {steps:?}");
+    let r = put(leader.store(), "after").await;
+    applied(standby.store(), r).await;
+    assert_eq!((leader.refused(), standby.refused()), (0, 0));
+    standby.stop().await;
+    leader.stop().await;
+}
+
+/// Each step run again changes nothing: a record step finds its record moved already (or removed
+/// for good), a change of Raft's membership planned from an earlier membership is refused by its
+/// precondition, and a pass over a settled cluster makes no step.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_reconciler_step_run_again_is_a_no_op() {
+    let c = Cluster::new().await;
+    let mut leader = c.first().await;
+    c.standby_record(leader.store()).await;
+    let (_, before) = RaftView::of(leader.store());
+    let mut standby = c.start(2, Some(c.bootstrap())).await;
+    reconcile_until(leader.store(), 2, MemberState::Ready).await;
+    let s = leader.store();
+    let record = stored(s, 2).await;
+    let (raft, now_at) = RaftView::of(s);
+    let at = OffsetDateTime::now_utc();
+    for step in [Step::Learner(2), Step::Ready(2), Step::Removed(2)] {
+        membership::apply(s, step, now_at, at).await.unwrap();
+    }
+    // Planned from the membership before the add: refused, nothing changes.
+    let e = membership::apply(s, Step::Add(2), before, at).await;
+    assert!(e.is_err(), "{e:?}");
+    assert_eq!(stored(s, 2).await, record);
+    assert_eq!(RaftView::of(s).0.learners, raft.learners);
+    assert_eq!(
+        membership::reconcile_once(s, at).await.unwrap(),
+        Vec::<Step>::new()
+    );
+
+    // Removed, then the removal's steps again.
+    torngat_members::set_state(s, 2, &[MemberState::Ready], MemberState::Removing, at)
+        .await
+        .unwrap();
+    let (_, ready_at) = RaftView::of(s);
+    reconcile_until(s, 2, MemberState::Removed).await;
+    let removed = stored(s, 2).await;
+    let (_, removed_at) = RaftView::of(s);
+    let e = membership::apply(s, Step::Remove(2), ready_at, at).await;
+    assert!(e.is_err(), "{e:?}");
+    membership::apply(s, Step::Removed(2), removed_at, at)
+        .await
+        .unwrap();
+    assert_eq!(
+        stored(s, 2).await,
+        removed,
+        "a removed record never changes"
+    );
+    assert_eq!(
+        membership::reconcile_once(s, at).await.unwrap(),
+        Vec::<Step>::new()
+    );
+    standby.stop().await;
+    leader.stop().await;
+}
+
+/// A standby taken away: out of Raft, then `removed`, its record kept; from then on its
+/// connections are refused before TLS (its address is no member's any more) and its calls never
+/// reach Raft.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removed_standby_ends_removed_and_is_refused() {
+    let c = Cluster::new().await;
+    let mut leader = c.first().await;
+    c.standby_record(leader.store()).await;
+    let mut standby = c.start(2, Some(c.bootstrap())).await;
+    reconcile_until(leader.store(), 2, MemberState::Ready).await;
+    let at = OffsetDateTime::now_utc();
+    torngat_members::set_state(
+        leader.store(),
+        2,
+        &[MemberState::Ready],
+        MemberState::Removing,
+        at,
+    )
+    .await
+    .unwrap();
+    let steps = reconcile_until(leader.store(), 2, MemberState::Removed).await;
+    assert_eq!(steps, vec![Step::Remove(2), Step::Removed(2)]);
+    let (raft, _) = RaftView::of(leader.store());
+    assert_eq!(
+        (raft.voters, raft.learners),
+        (BTreeSet::from([1]), BTreeSet::new())
+    );
+
+    // Once member 1's own replica shows the record removed, the standby asks it for a read
+    // index, with its own certificate, from its address.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !leader
+        .wired
+        .roster
+        .members()
+        .is_some_and(|m| m.iter().any(|m| m.id == 2 && m.removed))
+    {
+        assert!(tokio::time::Instant::now() < deadline, "roster");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let refused_before = leader.stats.refused_source.load(Ordering::Relaxed);
+    let config = torngat_pki::member::peer_client_config(
+        c.ca.cert_der(),
+        c.creds[&2].peer(),
+        &c.creds[&1].node,
+        &c.creds[&1].spki,
+    )
+    .unwrap();
+    let r = read_index(config, &c.creds[&1].node, c.addresses[&1], ip(2), &c.uid).await;
+    assert!(r.is_err(), "{r:?}");
+    assert!(leader.stats.refused_source.load(Ordering::Relaxed) > refused_before);
+    assert_eq!(leader.stats.admitted_calls.load(Ordering::Relaxed), 0);
+    standby.stop().await;
+    leader.stop().await;
+}
+
+/// A standby that is gone (its store and listener stopped: unreachable) and is taken away still
+/// ends `removed`: taking a learner out of Raft needs no answer from it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unreachable_member_being_removed_still_ends_removed() {
+    let c = Cluster::new().await;
+    let mut leader = c.first().await;
+    c.standby_record(leader.store()).await;
+    let mut standby = c.start(2, Some(c.bootstrap())).await;
+    reconcile_until(leader.store(), 2, MemberState::Learner).await;
+    standby.stop().await;
+    let at = OffsetDateTime::now_utc();
+    let m = torngat_members::read(leader.store()).await.unwrap();
+    let from = state(&m, 2).unwrap();
+    torngat_members::set_state(leader.store(), 2, &[from], MemberState::Removing, at)
+        .await
+        .unwrap();
+    let started = tokio::time::Instant::now();
+    reconcile_until(leader.store(), 2, MemberState::Removed).await;
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
+    let (raft, _) = RaftView::of(leader.store());
+    assert!(raft.learners.is_empty());
+    leader.stop().await;
+}
+
+/// A read index asked of the member at `address` (verified as `server`) with the client TLS
+/// `config`, from `source`, as member 2.
+async fn read_index(
+    mut config: rustls::ClientConfig,
+    server: &Name,
+    address: SocketAddr,
+    source: IpAddr,
+    uid: &ClusterUid,
+) -> Result<torngat_proto::peer::v1::ReadIndexReply, String> {
+    use torngat_proto::peer::v1::cluster_client::ClusterClient;
+    use torngat_proto::peer::v1::{Envelope, ReadIndexRequest};
+    config.alpn_protocols = vec![b"h2".to_vec()];
+    let tls = tokio_rustls::TlsConnector::from(Arc::new(config));
+    let sni = rustls::pki_types::ServerName::try_from(torngat_pki::member::peer_dns_name(server))
+        .unwrap();
+    let connector = tower::service_fn(move |_: tonic::codegen::http::Uri| {
+        let (tls, sni) = (tls.clone(), sni.clone());
+        async move {
+            let socket = tokio::net::TcpSocket::new_v4()?;
+            socket.bind(SocketAddr::new(source, 0))?;
+            let tcp = socket.connect(address).await?;
+            let s = tls.connect(sni, tcp).await?;
+            Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(s))
+        }
+    });
+    let channel = tonic::transport::Endpoint::from_static("http://peer.invalid")
+        .connect_timeout(Duration::from_secs(2))
+        .timeout(Duration::from_secs(5))
+        .connect_with_connector_lazy(connector);
+    ClusterClient::new(channel)
+        .read_index(ReadIndexRequest {
+            envelope: Some(Envelope {
+                protocol: torngat_peer::PEER_PROTOCOL,
+                cluster_uid: uid.as_bytes().to_vec(),
+                from_id: 2,
+                to_id: 1,
+            }),
+            nonce: vec![7; 16],
+        })
+        .await
+        .map(tonic::Response::into_inner)
+        .map_err(|s| s.to_string())
+}

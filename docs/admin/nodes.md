@@ -122,8 +122,67 @@ torngat node get n2                                                         # st
 torngat node set-roles n2 compute                                           # takes it away
 ```
 
-In this version the role records the membership and nothing more: the node does not hold a copy of the store yet,
-and nothing listens on its peer port.
+What happens then, by itself, within seconds once the node is connected:
+
+1. The controller tells the node that it is a member, with the controller's identity and peer address.
+2. The node gets a member certificate from the controller (valid 30 days, renewed after 20), makes an empty copy of
+   the store, and restarts `torngatd` once (its instances keep running: they are units of their own). From then on
+   it listens on its peer address.
+3. The controller adds it to the store's group as a member without a vote: the node receives a copy of the whole
+   store, then every change. Its membership is `learner`, then `ready` once it has caught up.
+
+The standby keeps its copy up to date and serves nothing else yet: the API and the nodes still use the controller.
+
+Taking the role away removes it: the controller takes the member out of the store's group (also when the node is
+off or unreachable), its membership becomes `removed` and stays so, and the node, when it hears of it, stops its copy,
+deletes it and its member certificate, and restarts `torngatd` once, as a plain node. Its connections to the other members are
+refused from then on. Giving it the role again makes it a new member, with a new number.
+
+### Network
+
+Members reach each other on their peer address, TCP port 7445 by default, in both directions: the controller connects
+to the standby to send it the store, and the standby to the controller. Allow that port between the members' peer
+addresses, and only there: a member takes a connection only from another member's address. The connection is TLS
+1.3 between member certificates; nothing else may use it.
+
+A member listens on its recorded peer address only, and connects from it, so that address must be one of the node's
+own addresses. Behind address translation or a proxy, the address the controller sees is not the node's: give the
+node's own address with `--peer-address` (see below).
+
+If the recorded address is not one of the node's own, the node cannot listen there: its log says `cannot listen on
+the peer address (it must be one of this node's own addresses): tried again in 10 s`, every 10 seconds, and the
+controller cannot send it the store (its membership stays `learner`). To correct it, take the role away, then give it
+back with the right address (`torngat node set-roles <node> <roles> --peer-address <ip>`): the node becomes a new
+member at that address. While the membership is still `adding` and the node has no copy of the data yet, the address
+can also be corrected in place; the node then restarts `torngatd` once to listen there. A node that already holds data
+keeps its address and logs that it was told of another one.
+
+### See the members
+
+`torngat node get <node>` shows a node's membership in `status.member`, and `torngat node list` every node's. The
+controller's log says each step (`member record moved`, `changing the store's Raft membership`); the standby's says
+when it became a member, and its peer listener's address.
+
+### When a member was away
+
+A standby that was off or cut off catches up by itself when it is back: the controller sends it what it missed, or a
+whole new copy. Its member certificate is renewed from the controller when it is due. If its role was taken away
+meanwhile, it is told to leave when it reconnects, and does. A standby drops its copy only when its own cluster tells it
+to: when it leaves there, or when that cluster gives it a new number (its role taken away and given back), and an older
+number of the same cluster is ignored. Anything another cluster tells it (after a restore, for example) is refused and
+logged, and its copy is kept.
+
+A standby whose copy of the store is lost (its disk replaced, `/var/lib/torngat/store` deleted) does not start its
+copy again: it runs on as a plain node (its instances and the rest of its work go on) and says so in its log every 30
+seconds. To repair it, take its role away: the node is told to leave, removes what is left of its copy and its member
+certificate, and restarts `torngatd` once as a plain node. Then give the role back: it becomes a new member, with a new
+number, and gets a whole new copy. The same applies to a standby whose copy cannot start for another reason that its log
+names, as long as the cluster it belongs to is the one the controller runs.
+
+After a [restore](backup.md#restore), the standbys of the old cluster belong to a cluster that no longer runs: the
+restored one marks their memberships `removed`, but what it tells them is refused, so they keep their copy of the old
+store on disk and their peer listener (which no member of the new cluster calls). This version has no command that
+clears them; the way that works is to reinstall such a node and join it again.
 
 Each member has a number of its own, never given to another member, also after it leaves. `node get` shows the
 node's membership in `status.member`:
@@ -132,7 +191,7 @@ node's membership in `status.member`:
 |---|---|
 | `id` | its number |
 | `kind` | `controller`, or `non_voting` for a standby controller |
-| `state` | `adding` when the role was given; `removing` once it is taken away. Later versions move it on (`learner`, `ready`, `voter`, `removed`) |
+| `state` | `adding` when the role was given, `learner` once it is in the store's group, `ready` once it has caught up; `removing` once the role is taken away, then `removed` for good. (`voter` is a controller's.) |
 | `address` | where the other members reach it (`ip:port`) |
 | `since` | when it entered its state |
 

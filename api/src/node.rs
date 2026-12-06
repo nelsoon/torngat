@@ -94,6 +94,81 @@ pub struct MemberStatus {
     pub since: time::OffsetDateTime,
 }
 
+/// What the controller tells a node of its membership of the store's Raft group, in the node's
+/// `Sync` stream (kind `MEMBER`, one object per node). Control protocol only: never on an API
+/// route. Read from the member records, never from what a node reports.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemberInstruction {
+    /// The node's Raft id (its member record's).
+    pub id: u64,
+    /// The cluster uid of the store (32 lowercase hex digits).
+    pub cluster_uid: String,
+    pub kind: MemberKind,
+    pub action: MemberAction,
+    /// Its own peer listener, as its member record holds it (`join` only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<std::net::SocketAddr>,
+    /// The leader it takes its first data from, once (`join` only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leader: Option<MemberLeader>,
+}
+
+/// What a node does with its membership.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemberAction {
+    /// Become the member `id` (a non-voting one): an empty store, the peer listener, and its first
+    /// data from the leader named.
+    Join,
+    /// The member `id` is removed for good: stop its store and wipe it and its member keys.
+    Leave,
+}
+
+/// A member as another member first knows it: its Raft id, its node, its peer listener and the
+/// SHA-256 of its recorded key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemberLeader {
+    pub id: u64,
+    pub node: crate::Name,
+    pub address: std::net::SocketAddr,
+    pub spki_sha256: String,
+}
+
+/// `s` is `n` lowercase hex digits.
+fn lower_hex(s: &str, n: usize) -> bool {
+    s.len() == n && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+impl MemberInstruction {
+    /// Checks what a node acts on: ids not 0 and never the first member's (1, made by `init`), a
+    /// uid and a key hash of their form, a join of a non-voting member with its own address and a
+    /// leader other than itself, both addresses ones other members can reach ([`peer_address`]),
+    /// a leave without either.
+    pub fn validate(&self) -> Result<(), InventoryError> {
+        let ok = self.id > 1
+            && lower_hex(&self.cluster_uid, 32)
+            && match (self.action, &self.leader, self.address) {
+                (MemberAction::Join, Some(l), Some(a)) => {
+                    self.kind == MemberKind::NonVoting
+                        && peer_address(a)
+                        && peer_address(l.address)
+                        && l.id > 0
+                        && l.id != self.id
+                        && lower_hex(&l.spki_sha256, 64)
+                }
+                (MemberAction::Leave, None, None) => true,
+                _ => false,
+            };
+        if ok {
+            Ok(())
+        } else {
+            Err(InventoryError::BadMemberInstruction)
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct NodeSpec {
     pub roles: BTreeSet<Role>,
@@ -443,6 +518,8 @@ pub enum InventoryError {
         "peer address must be an ip:port that other members can reach (not loopback, unspecified or multicast, port not 0)"
     )]
     BadPeerAddress,
+    #[error("a member instruction that is not of its form")]
+    BadMemberInstruction,
 }
 
 /// True if `s` is short and free of control characters (safe to store, index and log).
@@ -1267,5 +1344,77 @@ mod tests {
             .map(|i| dev(&format!("d{i}"), DeviceKind::Disk, None, None))
             .collect());
         assert_eq!(big.validate(), Err(InventoryError::TooLarge));
+    }
+
+    /// A member instruction's wire form (the control protocol's `MEMBER` object): its names are
+    /// pinned, unknown fields refused, and a node acts only on one of its form.
+    #[test]
+    fn member_instructions_on_the_wire() -> Result<(), Box<dyn std::error::Error>> {
+        let join = r#"{"id":2,"cluster_uid":"00112233445566778899aabbccddeeff","kind":"non_voting","action":"join","address":"192.0.2.2:7445","leader":{"id":1,"node":"ctl-1","address":"192.0.2.1:7445","spki_sha256":"ab"}}"#;
+        let mut i: MemberInstruction = serde_json::from_str(join)?;
+        assert_eq!(i.action, MemberAction::Join);
+        assert_eq!(serde_json::to_string(&i)?, join);
+        assert_eq!(i.validate(), Err(InventoryError::BadMemberInstruction));
+        i.leader.as_mut().ok_or("a leader")?.spki_sha256 = "ab".repeat(32);
+        assert_eq!(i.validate(), Ok(()));
+        let leave = r#"{"id":2,"cluster_uid":"00112233445566778899aabbccddeeff","kind":"non_voting","action":"leave"}"#;
+        let l: MemberInstruction = serde_json::from_str(leave)?;
+        assert_eq!(l.validate(), Ok(()));
+        assert_eq!(serde_json::to_string(&l)?, leave);
+        assert!(
+            serde_json::from_str::<MemberInstruction>(&leave.replace("}", ",\"x\":1}")).is_err()
+        );
+        let bad = [
+            // The first member's id, an id 0, a uid of another form.
+            MemberInstruction { id: 1, ..i.clone() },
+            MemberInstruction { id: 0, ..i.clone() },
+            MemberInstruction {
+                cluster_uid: "00112233445566778899AABBCCDDEEFF".into(),
+                ..i.clone()
+            },
+            // A join of a controller, without a leader or an address, a leader that is itself.
+            MemberInstruction {
+                kind: MemberKind::Controller,
+                ..i.clone()
+            },
+            MemberInstruction {
+                leader: None,
+                ..i.clone()
+            },
+            MemberInstruction {
+                address: None,
+                ..i.clone()
+            },
+            MemberInstruction {
+                leader: i.leader.clone().map(|l| MemberLeader { id: 2, ..l }),
+                ..i.clone()
+            },
+            // Addresses other members cannot reach: its own, its leader's.
+            MemberInstruction {
+                address: Some(std::net::SocketAddr::from(([127, 0, 0, 2], 7445))),
+                ..i.clone()
+            },
+            MemberInstruction {
+                leader: i.leader.clone().map(|l| MemberLeader {
+                    address: std::net::SocketAddr::from(([0, 0, 0, 0], 7445)),
+                    ..l
+                }),
+                ..i.clone()
+            },
+            // A leave with a leader.
+            MemberInstruction {
+                action: MemberAction::Leave,
+                address: None,
+                ..i.clone()
+            },
+        ];
+        for b in bad {
+            assert_eq!(
+                b.validate(),
+                Err(InventoryError::BadMemberInstruction),
+                "{b:?}"
+            );
+        }
+        Ok(())
     }
 }
