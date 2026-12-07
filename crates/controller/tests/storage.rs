@@ -879,6 +879,7 @@ async fn interrupted_placement_growth_and_deletion() {
         formatted: false,
         open: false,
         filled: false,
+        format_started: false,
     };
     let code = |r: Result<tonic::Response<_>, tonic::Status>| r.map(|_| ()).map_err(|s| s.code());
     assert_eq!(
@@ -893,6 +894,17 @@ async fn interrupted_placement_growth_and_deletion() {
         code(n1.report_volume(vr(false, 0, true)).await),
         Err(Code::FailedPrecondition)
     );
+    // The record of a first format is kept, and never cleared by a report without it.
+    assert!(!now.status.format_started);
+    n1.report_volume(VolumeReport {
+        format_started: true,
+        ..vr(true, 3 * GIB, false)
+    })
+    .await
+    .unwrap();
+    n1.report_volume(vr(true, 3 * GIB, false)).await.unwrap();
+    let now = volume_now(&e, "a").await.unwrap();
+    assert!(now.status.format_started && !now.status.formatted);
 
     // Deletion: once the node deleted the blocks, the space, the key and the object go.
     let mut a = now;
@@ -1140,6 +1152,214 @@ async fn the_agent_looks_after_its_storage() {
     assert!(!dir.join(".torngat-pool").exists());
 }
 
+/// An agent with fake encryption on node `n1`, its pool `data` and the ready volume `v1` there, not
+/// used yet: the encryption, the volume's file (its device) and the volume's uid.
+async fn agent_with_a_volume(
+    e: &Env,
+    root: &std::path::Path,
+) -> (torngat_agent::storage::FakeCrypt, std::path::PathBuf, Uuid) {
+    use torngat_agent::storage::{FakeCrypt, FileDriver};
+    std::fs::create_dir(root.join("data")).unwrap();
+    let crypt = FakeCrypt::default();
+    tokio::spawn(torngat_agent::run(
+        node_cfg(e, "n1", "active").await,
+        torngat_agent::FakeRuntime::default(),
+        FileDriver::new(root, 8 * GIB, false),
+        crypt.clone(),
+    ));
+    pool(e, "data", "n1").await;
+    until("pool ready", || async {
+        pool_now(e, "data").await.unwrap().status.ready
+    })
+    .await;
+    volume_type(e, "fast", &["data"]).await;
+    let v = pending(e, "v1", 1).await;
+    place(e, &v, Some("n1")).await.unwrap();
+    until("volume ready", || async {
+        volume_now(e, "v1").await.unwrap().status.phase == VolumePhase::Ready
+    })
+    .await;
+    let uid = v.metadata.uid;
+    (crypt, root.join("data").join(format!("{uid}.img")), uid)
+}
+
+/// Writes something that is neither zeros nor a header the fake knows where the header goes: what a
+/// cut format leaves.
+fn scribble(file: &std::path::Path) {
+    use std::io::{Seek, Write};
+    let mut f = std::fs::OpenOptions::new().write(true).open(file).unwrap();
+    for at in [0, 1 << 20, HEADER - 4096] {
+        f.seek(std::io::SeekFrom::Start(at)).unwrap();
+        f.write_all(&[0xa5; 4096]).unwrap();
+    }
+    f.sync_all().unwrap();
+}
+
+/// Whether the first 16 MiB of `file` are zeros.
+fn blank_head(file: &std::path::Path) -> bool {
+    use std::io::Read;
+    let mut head = vec![0u8; HEADER as usize];
+    std::fs::File::open(file)
+        .unwrap()
+        .read_exact(&mut head)
+        .unwrap();
+    head.iter().all(|&b| b == 0)
+}
+
+/// Sets the bool `field` of volume `name`'s status, as JSON (also a field this build does not know).
+async fn set_status(e: &Env, name: &str, field: &str, value: bool) {
+    change(
+        e,
+        keys::volume(&scope(), &n(name)).unwrap(),
+        |v: &mut serde_json::Value| v["status"][field] = json!(value),
+    )
+    .await;
+}
+
+/// The bool `field` of volume `name`'s status, as stored.
+async fn status_flag(e: &Env, name: &str, field: &str) -> bool {
+    let v: serde_json::Value = read(e, keys::volume(&scope(), &n(name)).unwrap())
+        .await
+        .unwrap();
+    v["status"][field].as_bool().unwrap_or(false)
+}
+
+/// Devices wiped and formats started.
+fn wipes_and_formats(crypt: &torngat_agent::storage::FakeCrypt) -> (usize, usize) {
+    let s = crypt.state();
+    (s.wipes, s.formats)
+}
+
+async fn message(e: &Env, name: &str) -> String {
+    volume_now(e, name)
+        .await
+        .unwrap()
+        .status
+        .message
+        .unwrap_or_default()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_first_format_starts_only_once_its_record_is_stored() {
+    use torngat_agent::storage::mapping;
+    let e = env(Vec::new(), false).await;
+    let root = tempfile::TempDir::new().unwrap();
+    let (crypt, file, uid) = agent_with_a_volume(&e, root.path()).await;
+    let hold = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    crypt.state().hold_formats = Some(hold.clone());
+    instance(&e, "i1", "n1", &["v1"]).await;
+    until("format started", || async { crypt.state().formats == 1 }).await;
+    // While it runs: the record is stored, the volume is not formatted yet.
+    assert!(status_flag(&e, "v1", "format_started").await);
+    assert!(!status_flag(&e, "v1", "formatted").await);
+    assert!(!crypt.state().formatted.contains_key(&file));
+    // It counts as running in this process: a daemon stop waits for it
+    // (`formats::tests::a_stop_waits_for_running_formats_and_starts_no_new_one`).
+    assert_eq!(
+        torngat_agent::storage::Formats::process()
+            .start(uid)
+            .unwrap_err(),
+        torngat_agent::storage::formats::NotStarted::Running
+    );
+    hold.add_permits(1);
+    until("opened", || async {
+        crypt.state().open.contains_key(&mapping(uid))
+    })
+    .await;
+    until("formatted reported", || async {
+        status_flag(&e, "v1", "formatted").await
+    })
+    .await;
+    assert_eq!(crypt.state().formats, 1);
+    e.store.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn formatted_is_reported_only_after_the_volume_opened() {
+    use torngat_agent::storage::mapping;
+    let e = env(Vec::new(), false).await;
+    let root = tempfile::TempDir::new().unwrap();
+    let (crypt, file, uid) = agent_with_a_volume(&e, root.path()).await;
+    crypt.state().fail_open = true;
+    instance(&e, "i1", "n1", &["v1"]).await;
+    until("open failed", || async {
+        crypt.state().formatted.contains_key(&file)
+            && message(&e, "v1").await.contains("simulated failure")
+    })
+    .await;
+    assert!(!status_flag(&e, "v1", "formatted").await);
+    // Never opened: formatted again at the next try, then opened.
+    crypt.state().fail_open = false;
+    until("opened", || async {
+        crypt.state().open.contains_key(&mapping(uid))
+    })
+    .await;
+    until("formatted reported", || async {
+        status_flag(&e, "v1", "formatted").await
+    })
+    .await;
+    e.store.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cut_first_format_is_wiped_and_formatted_again() {
+    use torngat_agent::storage::mapping;
+    let e = env(Vec::new(), false).await;
+    let root = tempfile::TempDir::new().unwrap();
+    let (crypt, file, uid) = agent_with_a_volume(&e, root.path()).await;
+    // What a format that was cut leaves: its record, and neither zeros nor a header.
+    scribble(&file);
+    set_status(&e, "v1", "format_started", true).await;
+    instance(&e, "i1", "n1", &["v1"]).await;
+    until("opened", || async {
+        crypt.state().open.contains_key(&mapping(uid))
+    })
+    .await;
+    assert_eq!(wipes_and_formats(&crypt), (1, 1));
+    assert!(blank_head(&file));
+    until("formatted reported", || async {
+        status_flag(&e, "v1", "formatted").await
+    })
+    .await;
+    e.store.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_volume_opened_once_is_never_formatted_again() {
+    let e = env(Vec::new(), false).await;
+    let root = tempfile::TempDir::new().unwrap();
+    let (crypt, file, _) = agent_with_a_volume(&e, root.path()).await;
+    // Opened once, then its header was damaged: the record of its first format changes nothing.
+    scribble(&file);
+    set_status(&e, "v1", "format_started", true).await;
+    set_status(&e, "v1", "formatted", true).await;
+    instance(&e, "i1", "n1", &["v1"]).await;
+    until("refused", || async {
+        message(&e, "v1").await.contains("is not formatted")
+    })
+    .await;
+    assert_eq!(wipes_and_formats(&crypt), (0, 0));
+    assert!(crypt.state().open.is_empty());
+    assert!(!blank_head(&file));
+    e.store.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unknown_data_without_a_record_is_never_formatted() {
+    let e = env(Vec::new(), false).await;
+    let root = tempfile::TempDir::new().unwrap();
+    let (crypt, file, _) = agent_with_a_volume(&e, root.path()).await;
+    scribble(&file);
+    instance(&e, "i1", "n1", &["v1"]).await;
+    until("refused", || async {
+        message(&e, "v1").await.contains("unknown data")
+    })
+    .await;
+    assert_eq!(wipes_and_formats(&crypt), (0, 0));
+    assert!(!status_flag(&e, "v1", "format_started").await);
+    assert!(!blank_head(&file));
+    e.store.shutdown().await.unwrap();
+}
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn instances_get_their_disks() {
     use torngat_agent::storage::{FakeCrypt, FileDriver, mapping};

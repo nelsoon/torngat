@@ -41,8 +41,14 @@ pub enum Header {
     Other,
 }
 
-pub trait Crypt: Send + Sync + 'static {
+/// Cloned into the task that formats a volume, which a dropped caller does not cancel.
+pub trait Crypt: Clone + Send + Sync + 'static {
+    /// Reads the device; [`Header::Luks`] comes from `cryptsetup isLuks`, which may rewrite a
+    /// damaged header from its other copy: only for a device that is not being formatted again.
     fn header(&self, dev: &Path) -> impl Future<Output = Result<Header, String>> + Send;
+    /// Writes zeros over the first [`LUKS_HEADER_BYTES`] of a device that nothing holds open: what
+    /// a format that was cut left there.
+    fn wipe(&self, dev: &Path) -> impl Future<Output = Result<(), String>> + Send;
     /// Formats a blank device. The caller checked that it is blank.
     fn format(&self, dev: &Path, key: &[u8]) -> impl Future<Output = Result<(), String>> + Send;
     fn open(
@@ -156,6 +162,21 @@ impl Crypt for Cryptsetup {
         Ok(if luks { Header::Luks } else { Header::Other })
     }
 
+    async fn wipe(&self, dev: &Path) -> Result<(), String> {
+        block_device(dev).await?;
+        let err = |e: std::io::Error| format!("{}: {e}", dev.display());
+        // Exclusive: refused while something holds the device, such as its decrypted mapping.
+        let mut f = tokio::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(rustix::fs::OFlags::EXCL.bits() as i32)
+            .open(dev)
+            .await
+            .map_err(err)?;
+        super::driver::write_zeros(&mut f, 0, LUKS_HEADER_BYTES)
+            .await
+            .map_err(err)
+    }
+
     async fn format(&self, dev: &Path, key: &[u8]) -> Result<(), String> {
         block_device(dev).await?;
         let offset = (LUKS_HEADER_BYTES / 512).to_string();
@@ -254,6 +275,13 @@ pub struct FakeState {
     pub open: BTreeMap<String, PathBuf>,
     /// Calls that fail.
     pub fail: bool,
+    /// Opens that fail.
+    pub fail_open: bool,
+    /// Formats started, and devices wiped.
+    pub formats: usize,
+    pub wipes: usize,
+    /// While set, a format waits for a permit before it ends.
+    pub hold_formats: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 impl FakeCrypt {
@@ -289,9 +317,34 @@ impl Crypt for FakeCrypt {
         })
     }
 
+    async fn wipe(&self, dev: &Path) -> Result<(), String> {
+        self.check()?;
+        let err = |e: std::io::Error| format!("{}: {e}", dev.display());
+        let mut f = tokio::fs::OpenOptions::new()
+            .write(true)
+            .open(dev)
+            .await
+            .map_err(err)?;
+        super::driver::write_zeros(&mut f, 0, LUKS_HEADER_BYTES)
+            .await
+            .map_err(err)?;
+        let mut s = self.state();
+        s.formatted.remove(dev);
+        s.wipes += 1;
+        Ok(())
+    }
+
     async fn format(&self, dev: &Path, key: &[u8]) -> Result<(), String> {
         self.check()?;
         file_len(dev).await?;
+        let hold = {
+            let mut s = self.state();
+            s.formats += 1;
+            s.hold_formats.clone()
+        };
+        if let Some(hold) = hold {
+            hold.acquire().await.map_err(|e| e.to_string())?.forget();
+        }
         self.state().formatted.insert(dev.to_owned(), key.to_vec());
         Ok(())
     }
@@ -299,6 +352,9 @@ impl Crypt for FakeCrypt {
     async fn open(&self, dev: &Path, name: &str, key: &[u8]) -> Result<(), String> {
         self.check()?;
         let mut s = self.state();
+        if s.fail_open {
+            return Err("simulated failure".into());
+        }
         if s.formatted.get(dev).map(Vec::as_slice) != Some(key) {
             return Err("no key slot matches".into());
         }

@@ -242,7 +242,10 @@ PUT /v1/platform/settings/images
   from the volumes already there.
 - A volume is made on the node once it has space, and grown when its size grows. It is encrypted (LUKS2) when an
   instance first uses it, and only if the start of the device is blank: something else there is never
-  formatted over, and a volume formatted once is never formatted again (its `message` says so).
+  formatted over, and a volume opened once (`formatted`) is never formatted again (its `message` says so).
+- The node records that it starts a volume's first format (`format_started`) before it begins. A first format that
+  was cut (a power loss, the daemon killed) is wiped and done again when the node next uses the volume: it never
+  held data. Stopping or restarting `torngatd` waits for a running format to end (seconds) instead of cutting it.
 - What an instance sees is open, as `/dev/mapper/torngat-vol-<uid>`, only while an instance on that node uses it. The host
   does not look inside it: no file system type, label or uuid in `udev`, nothing in `/dev/disk/by-*`, nothing
   activated or assembled from it. Do not open, mount or scan it by hand: the content is the tenant's.

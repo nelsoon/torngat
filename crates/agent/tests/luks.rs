@@ -1,5 +1,6 @@
-//! Volumes on loop devices with the real `cryptsetup`, and the udev rule that keeps the host from
-//! probing what is in them. Needs root, cryptsetup, e2fsprogs and udev; changes nothing that stays:
+//! Volumes on loop devices with the real `cryptsetup`, the udev rule that keeps the host from
+//! probing what is in them, and a format that was cut. Needs root, cryptsetup, e2fsprogs and udev;
+//! changes nothing that stays:
 //!
 //!   cargo test -p torngat-agent --test luks --no-run    # then run the binary with sudo, --ignored
 
@@ -208,5 +209,94 @@ async fn volumes_on_loop_devices() {
             .lines()
             .all(|l| !l.contains(&*root.path().to_string_lossy()))
     );
+    d.release_pool(ReleasePoolRequest { pool }).await.unwrap();
+}
+
+/// Whether the first 16 MiB of `dev` are zeros, read here: `cryptsetup isLuks` (what
+/// [`Crypt::header`] runs on a device that is not blank) may write to it.
+fn blank_head(dev: &Path) -> bool {
+    use std::io::Read;
+    let mut head = vec![0u8; 16 * MIB as usize];
+    std::fs::File::open(dev)
+        .unwrap()
+        .read_exact(&mut head)
+        .unwrap();
+    head.iter().all(|&b| b == 0)
+}
+
+/// A format cut by SIGKILL (the format's future is dropped: `kill_on_drop`) leaves something that
+/// is neither blank nor usable; the device is wiped and formatted again, and then opens.
+#[tokio::test]
+#[ignore = "needs root and cryptsetup"]
+async fn a_cut_format_is_wiped_and_formatted_again() {
+    let root = tempfile::TempDir::new_in("/var/tmp").unwrap();
+    std::fs::create_dir(root.path().join("data")).unwrap();
+    let d = FileDriver::new(root.path(), 1 << 30, true);
+    let c = Cryptsetup;
+    let pool = pool();
+    d.claim_pool(ClaimPoolRequest { pool: pool.clone() })
+        .await
+        .unwrap();
+    let uid = Uuid::now_v7();
+    let name = mapping(uid);
+    d.create_volume(CreateVolumeRequest {
+        pool: pool.clone(),
+        uid: uid.to_string(),
+        size_bytes: 64 * MIB,
+    })
+    .await
+    .unwrap();
+    let dev = attach(&d, &pool, uid).await;
+    let key = [7u8; 32];
+
+    // A format takes about 0.1 s, most of it filling the key slot area with random bytes.
+    // Cut formats, and those of them that left something that is not blank.
+    let (mut cut, mut left) = (0, 0);
+    for ms in (5..=150).step_by(5) {
+        c.wipe(&dev).await.unwrap();
+        assert!(blank_head(&dev));
+        let r =
+            tokio::time::timeout(std::time::Duration::from_millis(ms), c.format(&dev, &key)).await;
+        if r.is_ok() {
+            continue;
+        }
+        // Killed; the device is ours again once it has gone (the wipe opens it exclusively).
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        if !blank_head(&dev) {
+            left += 1;
+        }
+        let mut wiped = c.wipe(&dev).await;
+        for _ in 0..50 {
+            if wiped.is_ok() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            wiped = c.wipe(&dev).await;
+        }
+        // What was left is gone: blank, and formatted again.
+        wiped.unwrap();
+        cut += 1;
+        assert_eq!(c.header(&dev).await.unwrap(), Header::Blank);
+        c.format(&dev, &key).await.unwrap();
+        c.open(&dev, &name, &key).await.unwrap();
+        c.close(&name).await.unwrap();
+    }
+    assert!(
+        left > 0,
+        "no cut format ({cut} cut) left anything: the test proves nothing"
+    );
+
+    d.detach_volume(DetachVolumeRequest {
+        pool: pool.clone(),
+        uid: uid.to_string(),
+    })
+    .await
+    .unwrap();
+    d.delete_volume(DeleteVolumeRequest {
+        pool: pool.clone(),
+        uid: uid.to_string(),
+    })
+    .await
+    .unwrap();
     d.release_pool(ReleasePoolRequest { pool }).await.unwrap();
 }

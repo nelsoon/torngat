@@ -39,7 +39,7 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 use torngat_agent::inventory::{DiskProtection, disk_protection};
-use torngat_agent::storage::Cryptsetup;
+use torngat_agent::storage::{Cryptsetup, Formats};
 use torngat_api::Name;
 use torngat_apiserver::{Listener, serve_tls};
 use torngat_pki::{Ca, JoinToken, ServerRole, TpmPolicy};
@@ -1687,7 +1687,8 @@ async fn run(
     // The listeners first: the API's closed as their servers were dropped above; the control and
     // join endpoints close theirs now and give the calls in progress `STOP_GRACE`. Nodes that try
     // again meanwhile are refused by the kernel at once, instead of being served by a controller
-    // whose store is stopping. The store last. The agent's task goes on meanwhile, untouched.
+    // whose store is stopping. The store last. The agent's task goes on meanwhile, untouched, and
+    // its running formats end first.
     let stopping = async {
         let _ = stop_servers.send(true);
         let _ = stop_peer.send(true);
@@ -1698,7 +1699,8 @@ async fn run(
                 let _ = server.await;
             }
         }
-        store.shutdown().await
+        let (stopped, ()) = tokio::join!(store.shutdown(), Formats::process().stop());
+        stopped
     };
     let stopped = race_stop(stopping, stop_signal(), STOP_LIMIT).await;
     exit_now(stop_result(result, stopped))
@@ -1751,17 +1753,23 @@ async fn run_node(
     if let Err(e) = &result {
         tracing::error!(error = %e, "torngatd stopping");
     }
-    // The standby's store, if one runs, stops before the process ends.
+    // The standby's store, if one runs, stops before the process ends, and the agent's running
+    // formats end.
     let _ = stop.send(true);
-    if membership.is_finished() {
-        exit_now(result);
-    }
+    // One that ended may have been awaited above.
+    let finished = membership.is_finished();
     let stopped = race_stop(
         async {
-            match membership.await {
-                Ok(r) => r.map(|_| ()).map_err(|e| e.to_string()),
-                Err(e) => Err(e.to_string()),
-            }
+            let membership = async {
+                if finished {
+                    return Ok(());
+                }
+                match membership.await {
+                    Ok(r) => r.map(|_| ()).map_err(|e| e.to_string()),
+                    Err(e) => Err(e.to_string()),
+                }
+            };
+            tokio::join!(membership, Formats::process().stop()).0
         },
         stop_signal(),
         STOP_LIMIT,
@@ -1793,8 +1801,8 @@ fn stop_result<E: Into<Box<dyn std::error::Error + Send + Sync>>>(
 
 /// How long the controller's stop may take before `torngatd run` ends anyway: the servers' grace
 /// (`STOP_GRACE`, 1 s), Raft's stop and the store's wait for its files to be released (30 s at
-/// most), with room. Within the unit's `TimeoutStopSec`. The store survives an abrupt end by
-/// design (as after a power loss).
+/// most), and running volume formats (seconds) alongside, with room. Within the unit's
+/// `TimeoutStopSec`. The store survives an abrupt end by design (as after a power loss).
 const STOP_LIMIT: Duration = Duration::from_secs(60);
 
 /// How a stop sequence ended ([`race_stop`]).
@@ -1823,9 +1831,10 @@ async fn race_stop<T>(
 /// Ends `torngatd run` with `result` at once, without dropping the runtime: the agent's tasks
 /// are not dropped, so the tools they run (cryptsetup, the storage and network tools, the
 /// `systemd-run` client of an image import) are not killed by this process (`kill_on_drop`), and
-/// blocking tasks are not waited for. Those tools get what they got before this process caught
-/// stop signals: systemd's SIGTERM to the whole unit, then SIGKILL at its `TimeoutStopSec`.
-/// Instances run in units of their own and are not touched.
+/// blocking tasks are not waited for. The stop sequence waited for running formats
+/// ([`Formats::stop`]); the unit's `KillMode=mixed` sent its SIGTERM to this process only, so
+/// systemd ends the tools still running with SIGKILL once it has ended. Instances run in units of
+/// their own and are not touched.
 fn exit_now(result: Res<()>) -> ! {
     let code = match result {
         Ok(()) => 0,
@@ -2077,6 +2086,19 @@ mod tests {
         assert!(stop_result(Ok(()), signalled()).is_ok());
         let err = stop_result(Err("agent stopped".into()), signalled()).unwrap_err();
         assert_eq!(err.to_string(), "agent stopped");
+    }
+
+    /// A stop signals the daemon only, which lets a running format end (a cut one leaves a header
+    /// that is neither blank nor usable), and does not let systemd signal the tools itself.
+    #[test]
+    fn a_stop_signals_the_daemon_only() {
+        let unit =
+            include_str!("../../../image/sysext/tree/usr/lib/systemd/system/torngatd.service");
+        let modes: Vec<_> = unit
+            .lines()
+            .filter_map(|l| l.strip_prefix("KillMode="))
+            .collect();
+        assert_eq!(modes, ["mixed"]);
     }
 
     #[test]

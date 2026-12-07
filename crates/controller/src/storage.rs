@@ -605,8 +605,10 @@ pub(crate) struct VolumeState {
     pub size_bytes: u64,
     /// Its blocks are gone (only for a volume being deleted).
     pub deleted: bool,
-    /// Formatted on the node: never cleared.
+    /// Opened on the node after its format: never cleared.
     pub formatted: bool,
+    /// The node is about to format it for the first time: never cleared.
+    pub format_started: bool,
     /// Open on the node for an instance.
     pub open: bool,
     /// Filled from its image: never cleared.
@@ -679,6 +681,7 @@ pub(crate) async fn report_volume(
             new.phase = VolumePhase::Ready;
         }
         new.formatted |= r.formatted;
+        new.format_started |= r.format_started;
         new.filled |= r.filled && new.fill.is_some();
         new.open = r.open;
         // Never more than was granted.

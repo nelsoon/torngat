@@ -92,8 +92,8 @@ without the owner's explicit approval in the PR.
   version. Known-answer test vectors are only ever added, never edited or deleted: an old
   backup must still decrypt or be refused explicitly.
 - **Never:** delete a volume because it is unknown (only when told to); remove a tombstone;
-  make a key again for a formatted volume or a destroyed uid; format a device whose first
-  16 MiB are not zero.
+  make a key again for a formatted volume or a destroyed uid; format a device other than one
+  whose first 16 MiB are zero or one this node began formatting and never opened.
 - **Trust boundaries:** agent-reported data is untrusted and passes `validate()`; every control
   RPC goes through `identity::authenticate` (`Heartbeat` makes the same checks against the node
   index, see docs/SECURITY-NOTES.md); the API strips server-set metadata and runs every
