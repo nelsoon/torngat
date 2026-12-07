@@ -242,8 +242,6 @@ async fn volumes_on_loop_devices() {
     d.release_pool(ReleasePoolRequest { pool }).await.unwrap();
 }
 
-/// Whether the first 16 MiB of `dev` are zeros, read here: `cryptsetup isLuks` (what
-/// [`Crypt::header`] runs on a device that is not blank) may write to it.
 /// The first 16 MiB of `dev`: the header area.
 fn head(dev: &Path) -> Vec<u8> {
     use std::io::Read;
@@ -255,6 +253,8 @@ fn head(dev: &Path) -> Vec<u8> {
     head
 }
 
+/// Whether the first 16 MiB of `dev` are zeros, read here: `cryptsetup isLuks` (what
+/// [`Crypt::header`] runs on a device that is not blank) may write to it.
 fn blank_head(dev: &Path) -> bool {
     head(dev).iter().all(|&b| b == 0)
 }
@@ -330,7 +330,7 @@ async fn a_cut_format_is_wiped_and_formatted_again() {
 
     // A format takes about 0.1 s, most of it filling the key slot area with random bytes.
     // Cut formats, and those of them that left something that is not blank.
-    let (mut cut, mut left) = (0, 0);
+    let (mut cut, mut left, mut unjudged) = (0, 0, 0);
     for ms in (5..=150).step_by(5) {
         c.wipe(&dev).await.unwrap();
         assert!(blank_head(&dev));
@@ -370,6 +370,8 @@ async fn a_cut_format_is_wiped_and_formatted_again() {
             assert_eq!(slots, Slots::KeySlot, "cut at {ms} ms");
         } else if judged {
             assert_ne!(slots, Slots::KeySlot, "cut at {ms} ms");
+        } else {
+            unjudged += 1;
         }
         let mut wiped = c.wipe(&dev).await;
         for _ in 0..50 {
@@ -390,6 +392,12 @@ async fn a_cut_format_is_wiped_and_formatted_again() {
     assert!(
         left > 0,
         "no cut format ({cut} cut) left anything: the test proves nothing"
+    );
+    // Every real cut so far left headers the reader judges: one it could not would be a volume
+    // that stays in error after a cut format.
+    assert_eq!(
+        unjudged, 0,
+        "cut formats whose header the reader could not judge"
     );
 
     d.detach_volume(DetachVolumeRequest {

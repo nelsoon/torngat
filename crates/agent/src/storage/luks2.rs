@@ -12,9 +12,20 @@
 //! cryptsetup's default metadata size (16 KiB): the primary header in the first 16 KiB, the
 //! secondary in the next 16 KiB, the key slot area (random bytes) after them. So the first 16 KiB
 //! are zeros or begin with the primary's magic, the next 16 KiB zeros or the secondary's magic, and
-//! every 4 KiB block after them is zeros or looks random (see [`random_looking`]). Other content
-//! (a file system, a partition table, data: a device that is not the one this node formatted)
-//! counts as a key slot. This goes by shape, not by a list of known formats.
+//! every 4 KiB block after them is zeros or looks random (see [`random_looking`]). Content with
+//! structure there (a file system's metadata, a partition table, text) counts as a key slot. This
+//! goes by shape, not by a list of known formats.
+//!
+//! It is no proof that the device holds nothing: the first 32 KiB are checked only by how they
+//! start, and random-looking content is not told apart from key slot material, so zeros then random
+//! data, or a LUKS2 volume whose two headers were erased, read as a cut format. The protection is
+//! the precondition (the record of a first format is set only after the node read the first 16 MiB
+//! as zero, and nothing writes to the volume before it is `formatted`); this check only narrows what
+//! a wrong device path could cost.
+//!
+//! A known limit, which fails closed: a power loss can tear a 4 KiB block of the key slot area
+//! (some sectors random, the rest still the zeros of the wipe). Such a block is not random-looking,
+//! so the volume gets an error and is never wiped; the operator checks it by hand.
 
 use sha2::{Digest, Sha256};
 
@@ -108,7 +119,7 @@ fn copy(head: &[u8], offset: usize, magic: &[u8; 6]) -> Found {
 
 /// Where the node's format puts each copy of the header, with its magic: what a cut format of a
 /// blank device leaves there is zeros or a (maybe torn) copy that begins with that magic.
-const LAYOUT: [(std::ops::Range<usize>, &[u8; 6]); 2] =
+pub(super) const LAYOUT: [(std::ops::Range<usize>, &[u8; 6]); 2] =
     [(0..0x4000, PRIMARY), (0x4000..0x8000, SECONDARY)];
 
 /// The blocks of the key slot area, each all zeros or random-looking in a cut format.
@@ -121,7 +132,8 @@ const MOST_OF_ONE_BYTE: u16 = 55;
 
 /// Whether `block` (4 KiB) looks random: no byte value more than [`MOST_OF_ONE_BYTE`] times, and no
 /// 8-byte sequence twice. A random block has a repeated 8-byte sequence with a chance below 5e-13
-/// (4089 windows: about 4089² / 2 pairs, each equal with chance 2^-64). So a random block is taken
+/// (4089 windows: about 4089² / 2 pairs, each equal with chance 2^-64; also two windows that
+/// overlap, whose equality is still 8 independent byte equalities). So a random block is taken
 /// for something else with a chance below 2e-12, below 1e-8 for the 4088 blocks of a device: a
 /// refusal is an error on the volume, never a wipe. Mostly-zero blocks (a file system's metadata),
 /// text and anything that repeats are not random-looking.

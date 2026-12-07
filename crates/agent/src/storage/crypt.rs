@@ -110,6 +110,43 @@ async fn blank(dev: &Path) -> Result<bool, String> {
     Ok(true)
 }
 
+/// The arguments of the node's `luksFormat`, `offset` the data offset in 512-byte sectors. No
+/// `--luks2-metadata-size`: cryptsetup's default (16 KiB) puts the two headers where [`luks2`] looks
+/// for what a cut format leaves (`format_keeps_the_header_layout_the_reader_expects`).
+fn format_args(offset: &str) -> [&str; 20] {
+    // The key is 32 random bytes: no slow key derivation is needed.
+    [
+        "luksFormat",
+        "--batch-mode",
+        "--type",
+        "luks2",
+        "--cipher",
+        "aes-xts-plain64",
+        "--key-size",
+        "512",
+        "--hash",
+        "sha256",
+        "--pbkdf",
+        "pbkdf2",
+        "--pbkdf-force-iterations",
+        "1000",
+        "--sector-size",
+        "512",
+        "--offset",
+        offset,
+        "--key-file",
+        "-",
+    ]
+}
+
+/// [`luks2::slots`] of the header area of `dev`, off the runtime's workers (it reads 16 MiB).
+async fn slots(dev: &Path) -> Result<Slots, String> {
+    let head = head(dev).await?;
+    tokio::task::spawn_blocking(move || luks2::slots(&head))
+        .await
+        .map_err(|e| format!("{}: reading the header: {e}", dev.display()))
+}
+
 /// The first [`LUKS_HEADER_BYTES`] of `dev`, read only.
 async fn head(dev: &Path) -> Result<Vec<u8>, String> {
     let err = |e: std::io::Error| format!("{}: {e}", dev.display());
@@ -177,7 +214,7 @@ impl Crypt for Cryptsetup {
 
     async fn key_slots(&self, dev: &Path) -> Result<Slots, String> {
         block_device(dev).await?;
-        Ok(luks2::slots(&head(dev).await?))
+        slots(dev).await
     }
 
     async fn wipe(&self, dev: &Path) -> Result<(), String> {
@@ -198,30 +235,7 @@ impl Crypt for Cryptsetup {
     async fn format(&self, dev: &Path, key: &[u8]) -> Result<(), String> {
         block_device(dev).await?;
         let offset = (LUKS_HEADER_BYTES / 512).to_string();
-        // The key is 32 random bytes: no slow key derivation is needed.
-        let args = [
-            "luksFormat",
-            "--batch-mode",
-            "--type",
-            "luks2",
-            "--cipher",
-            "aes-xts-plain64",
-            "--key-size",
-            "512",
-            "--hash",
-            "sha256",
-            "--pbkdf",
-            "pbkdf2",
-            "--pbkdf-force-iterations",
-            "1000",
-            "--sector-size",
-            "512",
-            "--offset",
-            &offset,
-            "--key-file",
-            "-",
-        ];
-        let mut a: Vec<&std::ffi::OsStr> = args.iter().map(|s| os(s)).collect();
+        let mut a: Vec<&std::ffi::OsStr> = format_args(&offset).iter().map(|s| os(s)).collect();
         a.push(dev.as_os_str());
         cryptsetup(&a, Some(key)).await
     }
@@ -342,7 +356,7 @@ impl Crypt for FakeCrypt {
         if self.state().formatted.contains_key(dev) {
             return Ok(Slots::KeySlot);
         }
-        Ok(luks2::slots(&head(dev).await?))
+        slots(dev).await
     }
 
     async fn wipe(&self, dev: &Path) -> Result<(), String> {
@@ -422,5 +436,36 @@ impl Crypt for FakeCrypt {
             out.insert(name, len.saturating_sub(LUKS_HEADER_BYTES));
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    /// The reader's idea of what a cut format leaves ([`luks2::LAYOUT`]) holds only for the
+    /// layout the node's format makes.
+    #[test]
+    fn format_keeps_the_header_layout_the_reader_expects() {
+        let offset = (LUKS_HEADER_BYTES / 512).to_string();
+        let a = format_args(&offset);
+        // Nothing that moves the headers, the key slot area or the data.
+        for o in [
+            "--luks2-metadata-size",
+            "--luks2-keyslots-size",
+            "--header",
+            "--align-payload",
+        ] {
+            assert!(!a.contains(&o), "{o}");
+        }
+        // The data starts at 16 MiB (in 512-byte sectors): the area the reader reads.
+        let at = a.iter().position(|&x| x == "--offset").unwrap();
+        assert_eq!(a[at + 1], "32768");
+        assert_eq!(LUKS_HEADER_BYTES, 16 << 20);
+        // Two headers of cryptsetup's default metadata size (16 KiB), one after the other.
+        assert_eq!(luks2::LAYOUT[0].0, 0..0x4000);
+        assert_eq!(luks2::LAYOUT[1].0, 0x4000..0x8000);
     }
 }
