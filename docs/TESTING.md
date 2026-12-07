@@ -43,14 +43,26 @@ test: `cargo run -p torngat-store --example write_budget --release` (optional `S
 ## Tests cited by docs/SECURITY-NOTES.md
 
 Each sub-point (the leaf bullet) of `docs/SECURITY-NOTES.md` names the test that enforces it after
-`Test:`, `Tests:` or `tested by`, each name in backquotes up to the end of the sentence: a Rust
-test by its `fn` name (`module::name` and `name_*` are accepted), a script or test file by its
-path (`scripts/test-image-keys.sh`, `tests/vectors.rs`); a path in parentheses after a name is
-checked too, other words in parentheses are not. A sub-point with no test says `Not yet enforced
-(#N)`. `scripts/test-notes-map.sh` fails when a cited name or path exists nowhere in the tree and,
-without `--lenient`, when a sub-point has neither; CI runs it with `--lenient` until every
-sub-point carries one of the two. `scripts/test-notes-map-test.sh` tests the script. The
-labels of the release workflow entry are checked by `scripts/test-release-workflow.sh`.
+`Test:`, `Tests:` or `tested by`, each name in backquotes up to the end of the sentence. A sub-point
+with no test says `Not yet enforced (#N)`. `scripts/test-notes-map.sh` checks each name:
+
+- A path (it has a `/` or ends in `.rs` or `.sh`: `scripts/test-image-keys.sh`, `tests/vectors.rs`)
+  must exist anywhere in the tree, as given or as the end of a longer path.
+- Any other name must be a test function under `crates/` or `api/`: a `fn` with `#[test]`,
+  `#[tokio::test]` (or another `#[…::test]`) or `#[ignore …]` among the attributes above it. A
+  helper `fn`, a `mod`, a file name or a `fn` in a comment does not count. `a::b` needs `b` to be
+  a test whose file, directories or inline modules include `a`; `a::tests` needs a test in a
+  module `tests` under `a`; `a::*` any test under `a`; `name_*` a test whose name starts so.
+- A word with no `_` and no `::` is checked only if it names a test; otherwise it is prose
+  (`openssl`, `Debug`), so a typo in a test name without `_` is not caught.
+- In parentheses only the first name is checked (usually the path of the test's file), unless it
+  is a `Type::item`, the code under test; the other words there are prose.
+
+The script fails when a name is missing and, without `--lenient`, when a sub-point has neither a
+citation nor the marker; CI runs it with `--lenient` until every sub-point carries one of the two.
+It finds tests by reading the sources line by line (rustfmt layout), not by compiling them.
+`scripts/test-notes-map-test.sh` tests the script. The labels of the release workflow entry are
+checked by `scripts/test-release-workflow.sh`.
 
 ## Load tool (fake nodes)
 

@@ -1,13 +1,34 @@
 #!/usr/bin/env bash
-# Test for scripts/test-notes-map.sh: a fixture tree with a good name, a missing name, a missing
-# path and an unmarked sub-point. Usage: scripts/test-notes-map-test.sh
+# Test for scripts/test-notes-map.sh: a fixture tree with tests, a helper fn, a commented-out
+# test and a module, cited well and badly. Usage: scripts/test-notes-map-test.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
 script=$PWD/scripts/test-notes-map.sh
 t=$(mktemp -d)
 trap 'rm -rf "$t"' EXIT
 mkdir -p "$t/crates/x/src" "$t/scripts"
-printf '#[test]\nfn a_good_test() {}\n' >"$t/crates/x/src/lib.rs"
+cat >"$t/crates/x/src/lib.rs" <<'EOF'
+fn a_helper() {}
+mod a_bare_mod {
+    fn inside() {}
+}
+// #[test]
+// fn a_commented_test() {}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_good_test() {}
+
+    /// A doc line and another attribute between.
+    #[tokio::test(flavor = "multi_thread")]
+    #[allow(clippy::unwrap_used)]
+    async fn an_async_test() {}
+
+    #[ignore = "needs a lab"]
+    #[test]
+    fn lab() {}
+}
+EOF
 : >"$t/scripts/test-good.sh"
 
 pass=0 fail=0
@@ -54,6 +75,27 @@ check 1 'a citation that continues on the next line is read' 'MISSING +line 2: `
   '- **e**
   - Rule. Tests: `a_good_test`,
     `a_gone_test`.'
+check 0 'a test behind a doc line and other attributes, its module and its file pass' \
+  '5 names checked, 0 missing' \
+  '- **e**
+  - Rule. Tests: `an_async_test`, `tests::a_good_test`, `lib::tests::an_async_test`,
+    `lib::tests`, `x::*`.'
+check 1 'a fn that is not a test fails' 'MISSING +line 2: `a_helper`' \
+  '- **e**
+  - Rule. Test: `a_helper`.'
+check 1 'a commented-out test fails' 'MISSING +line 2: `a_commented_test`' \
+  '- **e**
+  - Rule. Test: `a_commented_test`.'
+check 1 'a module is not a test' '2 names checked, 2 missing' \
+  '- **e**
+  - Rule. Tests: `a_bare_mod`, `a_bare_mod::tests`.'
+check 1 'a test under the wrong module fails' 'MISSING +line 2: `wrong::a_good_test`' \
+  '- **e**
+  - Rule. Tests: `wrong::a_good_test`.'
+check 1 'a word without "_" is checked when it names a test, prose otherwise' \
+  '2 names checked, 1 missing' \
+  '- **e**
+  - Rule. Tests: `lab`, `openssl`, `a_gone_test` (`Store::helper`, a type'"'"'s method).'
 
 echo "notes-map-test: $pass passed, $fail failed"
 ((fail == 0))
