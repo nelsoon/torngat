@@ -222,12 +222,14 @@ fn lower_hex(s: &str, n: usize) -> bool {
 }
 
 impl MemberInstruction {
-    /// Checks what a node acts on: ids not 0 and never the first member's (1, made by `init`), a
-    /// uid and a key hash of their form, a join (of a non-voting member, or of a controller that
-    /// does not vote yet) with its own address and a leader other than itself, both addresses ones
-    /// other members can reach ([`peer_address`]), a leave without either.
+    /// Checks what a node acts on: ids not 0, a join never of the first member's id (1, made by
+    /// `init` as a voter: a leave may name it, once a restore ended that record), a uid and a key
+    /// hash of their form, a join (of a non-voting member, or of a controller that does not vote
+    /// yet) with its own address and a leader other than itself, both addresses ones other members
+    /// can reach ([`peer_address`]), a leave without either.
     pub fn validate(&self) -> Result<(), InventoryError> {
-        let ok = self.id > 1
+        let ok = self.id > 0
+            && (self.id > 1 || self.action == MemberAction::Leave)
             && lower_hex(&self.cluster_uid, 32)
             && match (self.action, &self.leader, self.address) {
                 (MemberAction::Join, Some(l), Some(a)) => {
@@ -1798,5 +1800,26 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    /// After a restore, the old first controller's record (id 1) is `removed`, and the node, reset
+    /// and back as a plain node of the restored cluster, is told to leave it: a leave of id 1 is
+    /// one a node acts on (it holds no such membership: nothing to do). A join never names id 1
+    /// (only `init`, or the restore of a backup without members, makes it, as a voter), nor id 0.
+    #[test]
+    fn a_leave_may_name_the_first_member() {
+        let leave = |id| MemberInstruction {
+            id,
+            cluster_uid: "00112233445566778899aabbccddeeff".into(),
+            kind: MemberKind::Controller,
+            action: MemberAction::Leave,
+            address: None,
+            leader: None,
+        };
+        assert_eq!(leave(1).validate(), Ok(()));
+        assert_eq!(
+            leave(0).validate(),
+            Err(InventoryError::BadMemberInstruction)
+        );
     }
 }
