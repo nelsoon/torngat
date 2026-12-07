@@ -433,6 +433,15 @@ fn write_private(path: &Path, data: &[u8]) -> Res<()> {
     Ok(())
 }
 
+/// Removes the file `path` if there is one. Whether there was.
+pub(crate) fn remove_if_any(path: &Path) -> Res<bool> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("{}: {e}", path.display()).into()),
+    }
+}
+
 fn node_name(raw: &str) -> Res<Name> {
     Name::new(raw).map_err(|e| format!("invalid node name {raw:?}: {e}").into())
 }

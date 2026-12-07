@@ -57,11 +57,16 @@ A backup opens only whole and unchanged. Test restoring from time to time, on a 
 5. Make a new backup.
 
 On an empty `/var/lib/torngat`, the restored node takes the name of the controller that made the backup, or the one
-given with `--name <node>`. In place, it keeps its own (`--name` is refused).
+given with `--name <node>`, which must not be the name of another node of the backup (that node's records would
+become the new machine's): to make such a node the controller, restore in place on it. In place, the node keeps its
+own name (`--name` is refused).
 
-A restore in place is refused, before anything is written, when the node's cluster CA (`identity/ca.pem`) is not the
-backup's (a node of another cluster), when the node's key is in a file while the backup's cluster requires TPMs, and
-while a new admin token is half made (`admin-token.new`: run `torngatd new-admin-token` again first). It moves the
+A restore in place checks everything it reads on the node before it asks you to confirm, and is refused, with nothing
+moved or written, when the node's cluster CA (`identity/ca.pem`) is not the backup's (a node of another cluster), when
+the node's key is in a file while the backup's cluster requires TPMs, when the node holds a cluster CA (`pki/`) or a
+platform key (`keys/platform.key`) that is not the backup's, when its node certificate (`identity/node.pem`) is missing
+or cannot be read, when the admin token file of a controller cannot be read or holds no token, and while a new admin
+token is half made (`admin-token.new`: run `torngatd new-admin-token` again first). It moves the
 node's copy of the store, if it has one, to `/var/lib/torngat/replaced/<old cluster uid>-<UTC time>/` with its old
 membership (`section.json`), and never deletes it: that copy holds the old cluster's keys, wrapped. Each restore in
 place makes another such directory. Delete them when you no longer need them, with `torngatd` stopped:
@@ -70,13 +75,20 @@ place makes another such directory. Delete them when you no longer need them, wi
 torngatd member reset --replaced
 ```
 
-If it fails halfway, remove what it made in `/var/lib/torngat` before trying again: a restore that stopped part-way
-(also one that was refused after it started writing) leaves a data directory that it will not run over. In place,
-move the copy from `replaced/` back if you want the old store again.
+If a restore on an empty `/var/lib/torngat` fails halfway, remove what it made there before trying again: it will not
+run over a partial setup. If a restore in place stops part-way (a crash, a power cut, an error after you confirmed),
+run the same restore again: it sets aside what the interrupted one left (one more directory in `replaced/`) and
+finishes. The node's copy of the old store is in the first of those directories; move it back from `replaced/` if you
+want the old store again. A copy may then be split across two directories (`store/` in one, `member/` in the other),
+or have no `section.json`.
 
-On a new machine the controller gets a new identity and a new admin token. In place it keeps its identity, and its
-admin token (`admin-token`) if it has one: that token then opens the restored cluster's API, and the backup's no
-longer does. Either way the controller gets new certificates for its endpoints and its API (the backup holds the
+On a new machine the controller gets a new identity and a new admin token. In place it keeps its identity. On a node
+whose role is the controller's (the old first controller, or a voter), it also keeps its admin token (`admin-token`)
+if it has one: that token then opens the restored cluster's API, and the backup's no longer does. On any other node,
+and on a controller without one, it makes a new admin token, replacing an `admin-token` file found there (a copy of
+another node's token is never taken). In place on a node whose key the backup does not know (it joined after the
+backup), restore says that the node cannot prove its boot (it has no attestation key on record) until it joins again
+with its TPM. Either way the controller gets new certificates for its endpoints and its API (the backup holds the
 cluster's CA, not those keys). Clients keep the same CA file. Other nodes connect again by themselves, because the
 cluster's certificate authority is the backup's. A restored controller is a new cluster: its store gets a new cluster
 identity, which the controller keeps for good. Backups record their cluster's identity, and restore shows it.
@@ -107,7 +119,7 @@ The cluster is then as it was at the backup:
 - Standby controllers of then: you choose which ones the restored cluster keeps, by name, with
   `--keep-standby <node>` (once per standby). A standby removed since the backup was made is then not let back in by
   the restore. Restore prints every standby the backup has, kept or not. Before it writes anything, it refuses a name
-  that is not one of them, a name whose node no longer holds the role `standby-controller` in the backup (give it the
+  that is not one of them, the restored node's own name (it becomes the controller), a name whose node no longer holds the role `standby-controller` in the backup (give it the
   role after the restore instead), and a backup holding a node record it cannot read (`a node record of the backup
   cannot be read`: whether that node holds the role cannot be told; restore an earlier backup, or repair that record
   in the old cluster and make a new backup). Every old membership ends (`removed`). Every node not named loses its role

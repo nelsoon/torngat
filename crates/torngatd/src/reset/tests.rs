@@ -264,6 +264,51 @@ fn a_reset_of_a_controller_makes_it_a_plain_node() {
     }
 }
 
+/// The admin token files are removed whenever they exist, whatever the node's role, and their
+/// presence alone is something to reset: a reset of a former controller cut after it wrote
+/// `node.json` (an agent's role now), before or after its wipe, then run again, leaves no token
+/// behind; so does a reset of a plain node holding a stray token and nothing else. Every other
+/// file is kept byte for byte.
+#[test]
+fn a_reset_removes_the_admin_token_files_whatever_the_role() {
+    let tokens = ["admin-token", "admin-token.new"];
+    // (cut before the wipe, a section left): the state of a reset cut there; then a plain node.
+    for (wiped, cleared) in [(false, true), (true, true), (true, false)] {
+        let data = tempfile::tempdir().unwrap();
+        let d = data.path();
+        let cfg = NodeConfig {
+            cleared_member: cleared
+                .then(|| member::Cleared::of(&section(4, MemberKind::Controller))),
+            ..node(None, Role::Agent)
+        };
+        standby_state(d, &cfg);
+        if wiped {
+            member::wipe(d).unwrap();
+        }
+        for f in tokens {
+            std::fs::write(d.join(f), "t".repeat(40)).unwrap();
+        }
+        let (json, before) = (std::fs::read(d.join("node.json")).unwrap(), files(d));
+        let r = reset(d, None, unasked).unwrap();
+        for f in tokens {
+            assert!(!d.join(f).exists(), "{wiped} {cleared}: {f}");
+            assert!(r.wiped.contains(&d.join(f)), "{f}: {:?}", r.wiped);
+        }
+        assert_eq!(r.dials, None);
+        assert_eq!(std::fs::read(d.join("node.json")).unwrap(), json);
+        let kept: BTreeMap<_, _> = before
+            .into_iter()
+            .filter(|(p, _)| {
+                !tokens.iter().any(|t| p == &d.join(t))
+                    && !member::member_dirs(d).iter().any(|m| p.starts_with(m))
+            })
+            .collect();
+        assert!(files(d) == kept, "every other file kept byte for byte");
+        let e = reset(d, None, unasked).unwrap_err().to_string();
+        assert!(e.contains("nothing to reset"), "{e}");
+    }
+}
+
 /// `member reset --replaced` deletes the copies a restore set aside, after its confirmation, and
 /// nothing else; without the confirmation, or while `torngatd` runs, nothing is deleted; with
 /// none, it says there is nothing to delete.

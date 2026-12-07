@@ -8,6 +8,15 @@
 //! Nothing deletes them but `torngatd member reset --replaced`, after its confirmation: a restore
 //! never does, and a second restore makes a second directory. They hold an old store (wrapped
 //! keys, an old admin token's digest), so `member reset` lists the ones it finds.
+//!
+//! A restore in place that was cut part-way is run again, and sets aside what it finds then, so a
+//! reader of these copies must take them as they come: a copy split across two directories (a cut
+//! between the moves: `store/` in one, `member/` in the next, named `unknown-…` as its store is
+//! gone), a directory without `section.json` (a cut before it was written) or with nothing else
+//! (a cut after the moves: the rerun sets aside the section alone), and a copy whose `section.json`
+//! is not its store's (a cut after the restored store was made: that store is set aside with the
+//! section `node.json` still held, of the store before it). The cluster uid in a copy's name is
+//! its store's, when it has one; the section names the membership `node.json` held.
 
 use std::path::{Path, PathBuf};
 

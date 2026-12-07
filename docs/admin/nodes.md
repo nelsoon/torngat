@@ -326,13 +326,15 @@ systemctl start torngatd
 ```
 
 It prints what it removed (`/var/lib/torngat/store`, `/var/lib/torngat/member`, and the membership). Nothing else is
-touched: the node's identity and key, its instances, volumes and pools stay as they are. It is refused while
-`torngatd` runs, and when there is nothing to clear. Nothing can run it from another machine.
+touched: the node's identity and key, its instances, volumes and pools stay as they are. On any node, it also deletes
+the admin token files if there are any (`admin-token`, `admin-token.new`): on a node that is not the controller they
+would be a live credential of the cluster. It is refused while `torngatd` runs, and when there is nothing to clear.
+Nothing can run it from another machine.
 
 On a controller of a cluster that a restore replaced (a former voter, or the old first controller), it shows the
 cluster and member number it clears and asks you to type `yes`: on a controller that still serves its cluster, the
-cluster loses it, and the store is gone if it was the only one. It then also deletes the cluster CA's key, the platform
-key and the admin token files, and makes the node a plain node (`node.json` gets the role `agent`). The node dials the
+cluster loses it, and the store is gone if it was the only one. It then also deletes the cluster CA's key and the
+platform key, and makes the node a plain node (`node.json` gets the role `agent`). The node dials the
 controller address its `node.json` has; on the first controller, which has none, give the control endpoint it is to
 dial, and the reset is refused without it:
 

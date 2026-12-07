@@ -229,66 +229,68 @@ fn identity_of(key: &Key, value: &[u8]) -> Res<NodeIdentity> {
     })
 }
 
-/// Where a restore writes.
-enum Target {
-    /// An empty state directory: a new node key and identity, as `init` makes them.
-    Empty,
-    /// A stopped node of the cluster, whose `node.json` this is: it keeps its name, key, node
-    /// certificate, volumes and pools, and becomes the controller. The state directory is held
-    /// (as `run` holds it) until the restore ends.
-    InPlace {
-        cfg: Box<NodeConfig>,
-        _held: std::fs::File,
-    },
-}
-
-impl Target {
-    /// What `data` holds: no `node.json` is a restore on an empty directory (refused over what an
-    /// interrupted setup left), one is a restore in place (refused while `torngatd` runs there,
-    /// while a store holds its store directory open, and while a new admin token is half made).
-    fn of(data: &Path) -> Res<Self> {
-        if !data.join("node.json").exists() {
-            fresh_controller(data)?;
-            return Ok(Target::Empty);
-        }
-        let held = crate::hold_state(data)?;
-        let cfg = crate::node_config(data)?;
-        let store = crate::member::store_dir(data);
-        if store.exists() {
-            drop(torngat_store::lock(&store).map_err(|e| {
-                format!("{e}: is torngatd running? Stop it before `torngatd restore`")
-            })?);
-        }
-        if data.join(ADMIN_TOKEN_NEXT).exists() {
-            return Err(format!(
-                "{} exists: a new admin token was being made (`torngatd new-admin-token`); move it \
-                 over {ADMIN_TOKEN} if the store took it, else remove it, then restore",
-                data.join(ADMIN_TOKEN_NEXT).display()
-            )
-            .into());
-        }
-        Ok(Target::InPlace {
-            cfg: Box::new(cfg),
-            _held: held,
-        })
+/// The node a restore in place writes to, from what `data` holds: no `node.json` is a restore on
+/// an empty directory (`None`; refused over what an interrupted setup left); one is a restore in
+/// place on that stopped node of the cluster, which keeps its name, key, node certificate, volumes
+/// and pools and becomes the controller: its `node.json`, and the state directory held (as `run`
+/// holds it) until the restore ends. Refused while `torngatd` runs there, while a store holds its
+/// store directory open, and while a new admin token is half made.
+fn in_place_node(data: &Path) -> Res<Option<(Box<NodeConfig>, std::fs::File)>> {
+    if !data.join("node.json").exists() {
+        fresh_controller(data)?;
+        return Ok(None);
     }
+    let held = crate::hold_state(data)?;
+    let cfg = crate::node_config(data)?;
+    let store = crate::member::store_dir(data);
+    if store.exists() {
+        drop(
+            torngat_store::lock(&store).map_err(|e| {
+                format!("{e}: is torngatd running? Stop it before `torngatd restore`")
+            })?,
+        );
+    }
+    if data.join(ADMIN_TOKEN_NEXT).exists() {
+        return Err(format!(
+            "{} exists: a new admin token was being made (`torngatd new-admin-token`); move it \
+             over {ADMIN_TOKEN} if the store took it, else remove it, then restore",
+            data.join(ADMIN_TOKEN_NEXT).display()
+        )
+        .into());
+    }
+    Ok(Some((Box::new(cfg), held)))
 }
 
-/// The checks of a restore in place on the node `cfg`, against the backup's CA (`ca_pem`) and TPM
-/// setting, made before the prompt: the node's CA file must be the backup's (the node is of that
-/// cluster), and its key must not be in a file when the backup requires TPMs (in place the key is
-/// kept, never made again).
-fn check_in_place(data: &Path, cfg: &NodeConfig, ca_pem: &str, policy: &TpmPolicy) -> Res<()> {
+/// What the checks of a restore in place read on the node, before the prompt.
+struct InPlace {
+    /// The node's `node.json`.
+    cfg: Box<NodeConfig>,
+    /// The state directory, held until the restore ends.
+    _held: std::fs::File,
+    /// Its identity, from its node certificate ([`identity_in_place`]).
+    identity: NodeIdentity,
+    /// The digest of the admin token file kept: on a node whose role is the controller's that has
+    /// one. `None`: a new token is made.
+    token: Option<torngat_apiserver::auth::TokenDigest>,
+}
+
+/// The checks of a restore in place on the node `cfg`, against the backup's CA, platform key and
+/// TPM setting, all made before the prompt and before anything is moved or written, so that a
+/// refusal leaves the node as it was: the node's CA file must be the backup's (the node is of that
+/// cluster); its key must not be in a file when the backup requires TPMs (in place the key is
+/// kept, never made again); a CA (`pki/`) or a platform key already on the node must be the
+/// backup's (never replaced); its node certificate must be there; and, on a node whose role is the
+/// controller's, its admin token file, if any, must be readable and a token.
+fn check_in_place(
+    data: &Path,
+    (cfg, _held): (Box<NodeConfig>, std::fs::File),
+    ca: &Ca,
+    platform_key: &PlatformKey,
+    policy: &TpmPolicy,
+) -> Res<InPlace> {
     let file = data.join("identity").join("ca.pem");
     let own = std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
-    let same = match (
-        torngat_pki::pem_certs(&own)?.first(),
-        torngat_pki::pem_certs(ca_pem.as_bytes())?.first(),
-    ) {
-        (Some(a), Some(b)) => a == b,
-        _ => false,
-    };
-    if !same {
+    if torngat_pki::pem_certs(&own)?.first().map(Vec::as_slice) != Some(ca.cert_der()) {
         return Err(format!(
             "{} is not the backup's CA: this node is not of the cluster the backup was made of \
              (restore on an empty directory instead)",
@@ -305,7 +307,30 @@ fn check_in_place(data: &Path, cfg: &NodeConfig, ca_pem: &str, policy: &TpmPolic
         )
         .into());
     }
-    Ok(())
+    let pki = data.join("pki");
+    if (pki.join("ca.key").exists() || pki.join("ca.pem").exists())
+        && Ca::load(&pki)
+            .map_err(|e| format!("{}: {e}", pki.display()))?
+            .hash()
+            != ca.hash()
+    {
+        return Err(format!("{} holds another CA than the backup's", pki.display()).into());
+    }
+    let path = platform_key_path(data);
+    if PlatformKey::load(&path)?.is_some_and(|k| k.id() != platform_key.id()) {
+        return Err(format!("{} is not the backup's platform key", path.display()).into());
+    }
+    let identity = identity_in_place(data, &cfg)?;
+    let token = match cfg.role {
+        Role::Controller => admin_token_kept(data)?,
+        Role::Agent => None,
+    };
+    Ok(InPlace {
+        cfg,
+        _held,
+        identity,
+        token,
+    })
 }
 
 /// The identity of the node restored in place: its node certificate as it is (`identity/node.pem`,
@@ -314,7 +339,8 @@ fn check_in_place(data: &Path, cfg: &NodeConfig, ca_pem: &str, policy: &TpmPolic
 fn identity_in_place(data: &Path, cfg: &NodeConfig) -> Res<NodeIdentity> {
     let file = data.join("identity").join("node.pem");
     let pem = std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
-    let leaf = torngat_pki::pem_certs(&pem)?
+    let leaf = torngat_pki::pem_certs(&pem)
+        .map_err(|e| format!("{}: {e}", file.display()))?
         .into_iter()
         .next()
         .ok_or_else(|| format!("{}: no certificate", file.display()))?;
@@ -332,58 +358,60 @@ fn identity_in_place(data: &Path, cfg: &NodeConfig) -> Res<NodeIdentity> {
     })
 }
 
-/// Writes the cluster CA and the platform key on the node restored in place, and its controller's
-/// and API's certificates anew: a CA or a platform key file already there must be the backup's
-/// (never replaced); the server certificates there are replaced.
+/// The backup's identity record of node `name` (in `rows`), when it is for the key of `identity`:
+/// the one [`fill`] keeps, with the attestation keys it names.
+fn record_of_key(
+    rows: &[(Key, Vec<u8>)],
+    name: &Name,
+    identity: &NodeIdentity,
+) -> Res<Option<NodeIdentity>> {
+    let me = keys::node_identity(name)?;
+    Ok(match rows.iter().find(|(k, _)| *k == me) {
+        Some((k, v)) => Some(identity_of(k, v)?),
+        None => None,
+    }
+    .filter(|i| torngat_pki::digest_eq(&i.spki_sha256, &identity.spki_sha256)))
+}
+
+/// Writes the cluster CA and the platform key on the node restored in place where they are not,
+/// and its controller's and API's certificates anew (those there are replaced). A CA or a platform
+/// key already there is the backup's ([`check_in_place`]) and is never replaced.
 fn keys_in_place(data: &Path, ca: &Ca, platform_key: &PlatformKey) -> Res<()> {
     let pki = data.join("pki");
     private_dir(&pki)?;
-    if pki.join("ca.key").exists() || pki.join("ca.pem").exists() {
-        if Ca::load(&pki)?.hash() != ca.hash() {
-            return Err(format!("{} holds another CA than the backup's", pki.display()).into());
-        }
-    } else {
+    if !pki.join("ca.key").exists() && !pki.join("ca.pem").exists() {
         ca.save(&pki)?;
     }
     for role in [ServerRole::Controller, ServerRole::Api] {
         let (chain, key) = crate::certs::files(role);
         for f in [chain, key] {
-            match std::fs::remove_file(pki.join(f)) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                    return Err(format!("{}: {e}", pki.join(f).display()).into());
-                }
-                _ => {}
-            }
+            crate::remove_if_any(&pki.join(f))?;
         }
         crate::certs::issue(&pki, ca, role)?;
     }
     private_dir(&data.join("keys"))?;
     let path = platform_key_path(data);
-    match PlatformKey::load(&path)? {
-        Some(k) if k.id() == platform_key.id() => {}
-        Some(_) => {
-            return Err(format!("{} is not the backup's platform key", path.display()).into());
-        }
-        None => {
-            platform_key.save(&path)?;
-            PlatformKey::sync(&path)?;
-        }
+    if !path.exists() {
+        platform_key.save(&path)?;
+        PlatformKey::sync(&path)?;
     }
     Ok(())
 }
 
-/// The admin token after a restore in place: the token file the machine has, if any (only the
-/// first controller's has one), its digest replacing the backup's; else a new token, as on an empty
-/// directory.
-fn admin_token_in_place(data: &Path) -> Res<torngat_apiserver::auth::TokenDigest> {
+/// The digest of the admin token file of a node whose role is the controller's, kept by a restore
+/// in place (`None`: no file, a new token is made). A file that cannot be read or is not a token
+/// refuses the restore; the error never shows its content.
+fn admin_token_kept(data: &Path) -> Res<Option<torngat_apiserver::auth::TokenDigest>> {
     let file = data.join(ADMIN_TOKEN);
     match std::fs::read_to_string(&file) {
         Ok(text) => {
             let text = Zeroizing::new(text);
-            Ok(torngat_apiserver::auth::TokenDigest::of(text.trim())
-                .map_err(|e| format!("{}: {e}", file.display()))?)
+            Ok(Some(
+                torngat_apiserver::auth::TokenDigest::of(text.trim())
+                    .map_err(|e| format!("{}: {e}", file.display()))?,
+            ))
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => new_admin_token(&file),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("{}: {e}", file.display()).into()),
     }
 }
@@ -424,8 +452,8 @@ async fn restore_with(
     (peer_address, keep, name): Asked,
     mut answer: impl FnMut() -> Res<Zeroizing<String>>,
 ) -> Res<()> {
-    let target = Target::of(&data)?;
-    if let (Target::InPlace { .. }, Some(_)) = (&target, &name) {
+    let node = in_place_node(&data)?;
+    if node.is_some() && name.is_some() {
         return Err(
             "--name is for a restore on an empty directory: in place, the node keeps its name"
                 .into(),
@@ -456,19 +484,35 @@ async fn restore_with(
         Some(v) => serde_json::from_slice(v)?,
         None => TpmPolicy::default(),
     };
-    let name = match (&target, name) {
-        (Target::InPlace { cfg, .. }, _) => {
-            check_in_place(&data, cfg, &b.ca_pem, &policy)?;
-            cfg.name.clone()
+    let mut in_place = node
+        .map(|node| check_in_place(&data, node, &ca, &platform_key, &policy))
+        .transpose()?;
+    let name = match (&in_place, name) {
+        (Some(p), _) => p.cfg.name.clone(),
+        (None, Some(n)) => {
+            let n = crate::node_name(&n)?;
+            // Another node's name would give the new node that node's records (its identity
+            // replaced, its instances and volumes taken as this one's).
+            if n != b.name
+                && (find(keys::node(&n)?).is_some() || find(keys::node_identity(&n)?).is_some())
+            {
+                return Err(format!(
+                    "node {n} is another node of the backup's cluster: a restore on an empty \
+                     directory takes the name of the backup's controller ({}) or one the backup \
+                     does not hold; to make {n} the controller, restore in place on it",
+                    b.name
+                )
+                .into());
+            }
+            n
         }
-        (Target::Empty, Some(n)) => crate::node_name(&n)?,
-        (Target::Empty, None) => b.name.clone(),
+        (None, None) => b.name.clone(),
     };
     let checked = check(&b.store, &name, &keep)?;
     let backup_has_members = checked.restorable.has_members;
-    let key_cfg = match &target {
-        Target::InPlace { cfg, .. } => cfg.key.clone(),
-        Target::Empty => node_key::for_controller(policy.required, &tpm_device)?,
+    let key_cfg = match &in_place {
+        Some(p) => p.cfg.key.clone(),
+        None => node_key::for_controller(policy.required, &tpm_device)?,
     };
     let when = b
         .create_time
@@ -493,13 +537,26 @@ async fn restore_with(
             ending.join(", ")
         );
     }
-    let here = match &target {
-        Target::InPlace { .. } => {
+    let off = match &in_place {
+        Some(p) if p.cfg.role == Role::Controller || checked.holds_controller => {
+            "This node is one of the old controllers: the others must be off for good."
+        }
+        _ => "The old controllers must be off for good.",
+    };
+    let here = match &in_place {
+        Some(p) => {
             if !checked.known {
                 eprintln!(
                     "Node {name} joined after the backup: the restored controller does not know \
                      its instances, which its agent stops at its first comparison, nor the \
                      volumes made since, which stay on it unreadable."
+                );
+            }
+            if record_of_key(&b.store, &name, &p.identity)?.is_none() {
+                eprintln!(
+                    "The backup has no identity record of node {name}'s key: the node is \
+                     enrolled from its certificate alone, without an attestation key, so it \
+                     cannot prove its boot until it joins again with its TPM."
                 );
             }
             format!(
@@ -508,28 +565,34 @@ async fn restore_with(
                 crate::replaced::DIR
             )
         }
-        Target::Empty => format!("this machine, as node {name}"),
+        None => format!("this machine, as node {name}"),
     };
     eprint!(
         "Restore it on {here}, which becomes the cluster's one controller? Changes made since \
-         then are lost. The old controllers must be off for good. Type yes: "
+         then are lost. {off} Type yes: "
     );
     if answer()?.trim() != "yes" {
         return Err("not restored".into());
     }
 
     data_root(&data)?;
-    let (identity, digest, set_aside) = match &target {
-        Target::InPlace { cfg, .. } => {
-            let set_aside = crate::replaced::set_aside(&data, cfg, OffsetDateTime::now_utc())?;
+    let (identity, digest, set_aside) = match &mut in_place {
+        Some(p) => {
+            let set_aside = crate::replaced::set_aside(&data, &p.cfg, OffsetDateTime::now_utc())?;
             keys_in_place(&data, &ca, &platform_key)?;
-            (
-                identity_in_place(&data, cfg)?,
-                admin_token_in_place(&data)?,
-                set_aside,
-            )
+            let digest = match p.token.take() {
+                Some(d) => d,
+                None => {
+                    // Not kept on a node whose role is not the controller's: a file there is not
+                    // this cluster's token to keep (a stray copy), and is replaced.
+                    let file = data.join(ADMIN_TOKEN);
+                    crate::remove_if_any(&file)?;
+                    new_admin_token(&file)?
+                }
+            };
+            (p.identity.clone(), digest, set_aside)
         }
-        Target::Empty => {
+        None => {
             private_dir(&data.join("keys"))?;
             let path = platform_key_path(&data);
             platform_key.save(&path)?;
@@ -589,19 +652,19 @@ async fn restore_with(
         id,
         crate::store_uid(&data)?,
     ));
-    match target {
-        Target::InPlace { cfg, .. } => {
+    match in_place {
+        Some(p) => {
             // Its agent dials its own control endpoint: no controller address.
             let cfg = NodeConfig {
                 role: Role::Controller,
                 controller: None,
                 member,
                 cleared_member: None,
-                ..*cfg
+                ..*p.cfg
             };
             crate::replace_private(&data.join("node.json"), &serde_json::to_vec_pretty(&cfg)?)?;
         }
-        Target::Empty => {
+        None => {
             let cfg = NodeConfig {
                 role: Role::Controller,
                 name: name.clone(),
@@ -747,6 +810,8 @@ pub(crate) struct Checked {
     pub holders: Vec<Name>,
     /// The nodes other than the restored one that hold the role `controller`.
     pub controllers: Vec<Name>,
+    /// Whether the restored node holds the role `controller` in the backup.
+    pub holds_controller: bool,
 }
 
 /// The checks of a backup's `rows` for a restore of node `name`, made before the prompt so that a
@@ -774,10 +839,9 @@ pub(crate) fn check(
         identity_of(k, v)?;
     }
     let holders = role_holders(rows, NodeRole::StandbyController)?;
-    let controllers = role_holders(rows, NodeRole::Controller)?
+    let (here, controllers): (Vec<Name>, _) = role_holders(rows, NodeRole::Controller)?
         .into_iter()
-        .filter(|n| n != name)
-        .collect();
+        .partition(|n| n == name);
     if let Some(n) = keep.iter().find(|n| !holders.contains(n)) {
         return Err(format!(
             "node {n}, named to be kept, does not hold the role standby-controller in the backup: \
@@ -796,6 +860,7 @@ pub(crate) fn check(
         known: rows.iter().any(|(k, _)| *k == node),
         holders,
         controllers,
+        holds_controller: !here.is_empty(),
     })
 }
 
@@ -811,7 +876,8 @@ pub(crate) struct Filled {
 /// Writes a backup's keys (`rows`) into the restored store and makes the node `name` its
 /// controller, enrolled with `identity`: a new history; renewal tokens left out of every node
 /// identity; this node's identity the backup's record if it is for the same key (the attestation
-/// keys it names kept), else `identity`; every membership of the backup ended and this node a new
+/// keys it names kept, its `not_after` that of `identity`, the certificate the node holds), else
+/// `identity`; every membership of the backup ended and this node a new
 /// member, a voter, at `peer_address` if given (also as its node's `spec.peer_address`); the role
 /// `standby-controller` kept only on the nodes named in `keep`, taken away from every other node
 /// of `checked.holders` (those that hold it in the backup, [`check`]), whatever its records; the
@@ -833,14 +899,10 @@ pub(crate) async fn fill(
     }: Checked,
 ) -> Res<Filled> {
     let me = keys::node_identity(name)?;
-    // The backup's record of this node, when it is for the key the node holds.
-    let kept = match rows.iter().find(|(k, _)| *k == me) {
-        Some((k, v)) => Some(identity_of(k, v)?),
-        None => None,
-    }
-    .filter(|i| torngat_pki::digest_eq(&i.spki_sha256, &identity.spki_sha256))
-    .map(|i| NodeIdentity {
+    let kept = record_of_key(&rows, name, identity)?.map(|i| NodeIdentity {
         renewal_token: None,
+        // The certificate the node holds now: it may have been renewed since the backup.
+        not_after: identity.not_after,
         ..i
     });
     for (k, v) in rows {
@@ -975,7 +1037,7 @@ mod tests {
             assert_eq!(restored(&key, &me).unwrap(), kept, "{}", key.as_str());
         }
         // The TPM vendor roots are restored with the store, and so is the admin token's digest
-        // (which the restore then replaces with a new token's).
+        // (which the restore then replaces with a new token's, or a kept token file's).
         for key in [
             torngat_apiserver::auth::admin_token_key().unwrap(),
             torngat_controller::tpm_roots::key().unwrap(),
@@ -1499,5 +1561,66 @@ mod tests {
         let n6: torngat_pki::NodeIdentity = serde_json::from_slice(&got("n6").await).unwrap();
         assert_eq!(n6, ident(false), "the token dropped, the rest kept");
         store.shutdown().await.unwrap();
+    }
+
+    /// The backup's identity record of the restored node, for the key it holds, is kept with the
+    /// attestation keys it names, but with the expiry of the certificate the node holds now (it may
+    /// have been renewed since the backup); one for another key is not kept.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_kept_identity_takes_the_expiry_of_the_certificate_held() {
+        let now = OffsetDateTime::now_utc();
+        let then = torngat_pki::NodeIdentity {
+            spki_sha256: "cd".repeat(32),
+            key_storage: torngat_pki::KeyStorage::Tpm,
+            issue_time: now - time::Duration::days(300),
+            not_after: now + time::Duration::days(1),
+            ek_sha256: Some("ee".repeat(32)),
+            ak_sha256: Some("aa".repeat(32)),
+            renewal_token: None,
+        };
+        let held = torngat_pki::NodeIdentity {
+            issue_time: now,
+            not_after: now + time::Duration::days(365),
+            ek_sha256: None,
+            ak_sha256: None,
+            ..then.clone()
+        };
+        let key = keys::node_identity(&name("c1")).unwrap();
+        for (spki, want) in [
+            (
+                "cd",
+                torngat_pki::NodeIdentity {
+                    not_after: held.not_after,
+                    ..then.clone()
+                },
+            ),
+            (
+                "ef",
+                torngat_pki::NodeIdentity {
+                    spki_sha256: "ef".repeat(32),
+                    ..held.clone()
+                },
+            ),
+        ] {
+            let mut rows = backup(vec![node_row("c1", &["controller"])]);
+            rows.extend([(key.clone(), serde_json::to_vec(&then).unwrap())]);
+            let keep = Default::default();
+            let checked = check(&rows, &name("c1"), &keep).unwrap();
+            let data = tempfile::tempdir().unwrap();
+            let store = crate::open_store(data.path(), Cluster::New, checked.restorable.id)
+                .await
+                .unwrap();
+            let mine = torngat_pki::NodeIdentity {
+                spki_sha256: spki.repeat(32),
+                ..held.clone()
+            };
+            fill(&store, rows, &name("c1"), &mine, None, &keep, checked)
+                .await
+                .unwrap();
+            let got: torngat_pki::NodeIdentity =
+                serde_json::from_slice(&store.get(&key).await.unwrap().unwrap().value).unwrap();
+            assert_eq!(got, want, "{spki}");
+            store.shutdown().await.unwrap();
+        }
     }
 }

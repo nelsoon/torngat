@@ -13,9 +13,12 @@
 //! a controller of a cluster replaced by a restore), it asks first for a typed confirmation that
 //! shows the cluster uid and member id it clears; it then writes `node.json` with the role of an
 //! agent, which dials the controller address `node.json` has (a former voter's) or the one given
-//! with `--controller` (required on a node that has none: the first controller), and removes the
-//! admin token files too (`admin-token`, `admin-token.new`: on a plain node they would be a live
-//! credential of the cluster if it still uses that token).
+//! with `--controller` (required on a node that has none: the first controller).
+//!
+//! On every node, whatever its role, it removes the admin token files if there are any
+//! (`admin-token`, `admin-token.new`: on a plain node they would be a live credential of the
+//! cluster if it still uses that token), and their presence alone is something to reset: a reset
+//! of a controller cut after it wrote the role of an agent leaves none behind once run again.
 //!
 //! Refused while `torngatd` runs on the state directory ([`crate::hold_state`]) or a store holds
 //! the store directory open (`torngat_store::lock`), and when there is nothing to reset.
@@ -100,10 +103,11 @@ pub(crate) fn reset(
             }
         },
     };
-    if cfg.member.is_none() && dials.is_none() && !dirs.iter().any(|d| d.exists()) {
+    let tokens = [ADMIN_TOKEN, ADMIN_TOKEN_NEXT].map(|f| data.join(f));
+    if cfg.member.is_none() && dials.is_none() && !dirs.iter().chain(&tokens).any(|p| p.exists()) {
         return Err(
             "nothing to reset: node.json has no member section, and there is no store \
-                    or member directory"
+             directory, member directory or admin token file"
                 .into(),
         );
     }
@@ -142,17 +146,14 @@ pub(crate) fn reset(
     };
     member::write_section(data, &marked, None)?;
     let mut wiped = member::wipe(data)?;
-    if dials.is_some() {
-        for f in [ADMIN_TOKEN, ADMIN_TOKEN_NEXT] {
-            let p = data.join(f);
-            match std::fs::remove_file(&p) {
-                Ok(()) => wiped.push(p),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(format!("{}: {e}", p.display()).into()),
-            }
+    // Whatever the role: a reset cut before this point leaves an agent's role in `node.json`, and
+    // its rerun must still remove them.
+    for p in tokens {
+        if crate::remove_if_any(&p)? {
+            wiped.extend([p]);
         }
-        std::fs::File::open(data)?.sync_all()?;
     }
+    std::fs::File::open(data)?.sync_all()?;
     Ok(Reset {
         section,
         wiped,
