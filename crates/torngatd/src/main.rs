@@ -1210,8 +1210,26 @@ async fn join(
             ident.display()
         );
     }
-    let enrolled =
-        torngat_agent::join::join(&join_addr, token.trim(), &name, &key, resume, root).await?;
+    let enrolled = match torngat_agent::join::join(
+        &join_addr,
+        token.trim(),
+        &name,
+        &key,
+        resume,
+        root,
+    )
+    .await
+    {
+        Ok(e) => e,
+        // Refused for the root disk's state: the key this run made lies on a disk that is not
+        // sealed, and nothing is enrolled with it. The join after sealing makes a new one.
+        Err(e @ torngat_agent::join::JoinError::RootDiskRefused(_)) if !resume => {
+            drop(key);
+            node_key::discard_new(&ident, &key_cfg)?;
+            return Err(e.into());
+        }
+        Err(e) => return Err(e.into()),
+    };
     replace_private(&ident.join("ca.pem"), enrolled.ca_pem.as_bytes())?;
     replace_private(&ident.join("node.pem"), enrolled.cert_chain_pem.as_bytes())?;
     let cfg = NodeConfig {
@@ -2037,6 +2055,112 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
 
+    /// A join the controller refuses for the root disk's state leaves no key behind that a later
+    /// join would enroll: after sealing, the same token enrolls a new key. Needs a software TPM
+    /// (`eval "$(scripts/swtpm.sh start)"`); skipped without one.
+    #[cfg(feature = "tpm")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_join_refused_for_the_root_disk_leaves_no_key_to_enroll() {
+        use std::sync::Arc;
+        use torngat_controller::{CertSlot, JoinService, Stop, keys};
+        use torngat_store::testnet::TestNet;
+        use torngat_store::{Node, Precondition, Store, default_config};
+        let (Ok(tcti), Ok(ek_ca)) = (
+            std::env::var("TORNGAT_TEST_TCTI"),
+            std::env::var("TORNGAT_TEST_EK_CA"),
+        ) else {
+            eprintln!("TORNGAT_TEST_TCTI not set: skipping TPM test");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let net = TestNet::default();
+        let store = Store::open(
+            &dir.path().join("store"),
+            1,
+            default_config(),
+            net.factory(1),
+        )
+        .await
+        .unwrap();
+        net.register(1, store.raft().clone());
+        store
+            .initialize(std::collections::BTreeMap::from([(1, Node::default())]))
+            .await
+            .unwrap();
+        store
+            .raft()
+            .wait(Some(Duration::from_secs(10)))
+            .current_leader(1, "leader")
+            .await
+            .unwrap();
+        let put = |k, v: Vec<u8>| store.put(k, v, Precondition::None);
+        // TPMs are required, the boot proof is not, and the software TPM's vendor is trusted.
+        let policy = torngat_pki::TpmPolicy { required: true };
+        put(
+            keys::tpm_policy().unwrap(),
+            serde_json::to_vec(&policy).unwrap(),
+        )
+        .await
+        .unwrap();
+        let boot = torngat_pki::BootPolicy::missing(&torngat_pki::TpmPolicy { required: false });
+        put(
+            keys::boot_policy().unwrap(),
+            serde_json::to_vec(&boot).unwrap(),
+        )
+        .await
+        .unwrap();
+        let anchors = torngat_pki::pem_certs(&std::fs::read(ek_ca).unwrap()).unwrap();
+        torngat_controller::tpm_roots::write(&store, &anchors)
+            .await
+            .unwrap();
+        let ca = Arc::new(torngat_pki::Ca::generate().unwrap());
+        let c = ca.issue_controller().unwrap();
+        let cert = Arc::new(
+            CertSlot::from_pem(c.chain_pem.as_bytes(), c.key_pem.unwrap().as_bytes()).unwrap(),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let join_port = listener.local_addr().unwrap().port();
+        tokio::spawn(torngat_controller::serve_join(
+            JoinService::new(store.clone(), ca.clone()).unwrap(),
+            listener,
+            cert,
+            Stop::never(),
+        ));
+        let token = torngat_pki::JoinToken::generate().unwrap();
+        let rec = token.record(None, time::Duration::hours(1), String::new());
+        put(
+            keys::join_token(token.id()).unwrap(),
+            serde_json::to_vec(&rec).unwrap(),
+        )
+        .await
+        .unwrap();
+        let token_file = dir.path().join("token");
+        std::fs::write(&token_file, token.encode(&ca.hash())).unwrap();
+
+        let data = dir.path().join("node");
+        let key_file = data.join("identity/node.tpmkey");
+        let join_as = |root| {
+            join(
+                data.clone(),
+                "127.0.0.1".into(),
+                token_file.clone(),
+                "n1".into(),
+                (join_port, 1),
+                (TpmMode::On, tcti.clone()),
+                root,
+            )
+        };
+        // Refused: the root file system is not sealed yet. The token is kept, and the key is not.
+        let err = join_as(DiskProtection::Provisional).await.unwrap_err();
+        assert!(err.to_string().contains("requires TPMs"), "{err}");
+        let first = std::fs::read(&key_file).ok();
+        // Sealed, the same token enrolls, with another key.
+        join_as(DiskProtection::NoMarker).await.unwrap();
+        let enrolled = std::fs::read(&key_file).unwrap();
+        assert_ne!(first.as_deref(), Some(enrolled.as_slice()));
+        assert!(first.is_none(), "the refused join's key file was kept");
+        store.shutdown().await.unwrap();
+    }
     #[test]
     fn the_join_endpoint_is_on_the_controller_host_of_node_json() {
         assert_eq!(with_port("10.0.0.1:7443", 7444).unwrap(), "10.0.0.1:7444");

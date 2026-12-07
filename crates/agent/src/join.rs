@@ -41,6 +41,12 @@ pub enum JoinError {
     CaMismatch,
     #[error("join refused: {0}")]
     Refused(String),
+    /// The controller refused to begin the join, with a failed precondition, of a node whose root
+    /// file system is not sealed ([`DiskProtection`]): the join does not go on, and nothing
+    /// was enrolled. The controller's refusal carries no marker besides that code (and its message,
+    /// which is text for the operator), so this is the code together with the node's own state.
+    #[error("join refused: {0}")]
+    RootDiskRefused(String),
     #[error("controller returned an unusable certificate")]
     BadCertificate,
     #[error("the controller's certificate cannot be used: {0}")]
@@ -424,7 +430,13 @@ async fn tpm_join(
         Ok(c) => c.into_inner(),
         Err(s) => {
             blocking(|| drop(att)); // flushing the EK talks to the TPM
-            return Err(refused(s));
+            return Err(
+                if s.code() == tonic::Code::FailedPrecondition && root != DiskProtection::NoMarker {
+                    JoinError::RootDiskRefused(s.message().to_owned())
+                } else {
+                    refused(s)
+                },
+            );
         }
     };
     let att_blob = att.ak_blob.clone();

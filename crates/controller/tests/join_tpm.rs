@@ -76,7 +76,7 @@ async fn tpm_join_and_mtls_with_the_tpm_key() {
             .await
             .unwrap_err();
         assert!(
-            matches!(&err, JoinError::Refused(m) if m.starts_with("this cluster requires TPMs, and the node's root file system ")),
+            matches!(&err, JoinError::RootDiskRefused(m) if m.starts_with("this cluster requires TPMs, and the node's root file system ")),
             "{err}"
         );
     }

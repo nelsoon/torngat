@@ -135,6 +135,27 @@ pub fn create_or_resume(ident: &Path, cfg: &KeyConfig) -> Res<(NodeKey, bool)> {
     }
 }
 
+/// Removes the key [`create_or_resume`] has just made (it returned `resume == false`), and the
+/// attestation key beside it, because the join it was made for did not enroll it. A key that was
+/// resumed is never given to this.
+pub fn discard_new(ident: &Path, cfg: &KeyConfig) -> Res<()> {
+    let files: &[&str] = match cfg {
+        KeyConfig::File => &["node.key"],
+        #[cfg(feature = "tpm")]
+        KeyConfig::Tpm { .. } => &["node.tpmkey", AK_FILE],
+        #[cfg(not(feature = "tpm"))]
+        KeyConfig::Tpm { .. } => &[],
+    };
+    for f in files {
+        match std::fs::remove_file(ident.join(f)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{}: {e}", ident.join(f).display()).into()),
+        }
+    }
+    Ok(())
+}
+
 /// Loads the key for `run`.
 pub fn load(ident: &Path, cfg: &KeyConfig) -> Res<NodeKey> {
     let read = |p: &Path| std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()));
