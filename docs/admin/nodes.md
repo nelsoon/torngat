@@ -811,6 +811,6 @@ expired. The API refuses to make a renewal token for it, and `torngatd renew` re
 ## Not there yet
 
 - Removing a lost node: one whose pools, volumes and instances cannot be emptied.
-- More than one controller that votes: a controller added with the role `controller` holds a copy of the store and
-  the keys, but does not vote yet, and the cluster stops when the first controller is lost.
-  [Back it up](backup.md), or expect to lose the cluster with it.
+- Nodes and the API served by any controller: a controller added with the role `controller` holds a copy of the store
+  and the keys and votes, but nodes and the API use the first controller's address only, so they are not served while
+  it is lost or does not lead. [Back it up](backup.md), or expect to lose the cluster with it.

@@ -2,8 +2,10 @@
 //! time>/` in the state directory (0700), holding `store/` and `member/` as they were, and
 //! `section.json`, the member section and the mark of a cleared membership that `node.json` held
 //! ([`Section`]). A store without a cluster uid file is set aside as `unknown-<UTC time>`. A
+//! second copy set aside within the same second takes a suffix, `-2`, then `-3`, and so on. A
 //! layout fixed now, because what comes later reads it (a member's stand-down, the salvage of
-//! what a backup lacks): known answer `the_set_aside_layout_known_answer`.
+//! what a backup lacks): known answers `the_set_aside_layout_known_answer`,
+//! `a_second_copy_within_the_same_second_gets_its_own_directory`.
 //!
 //! Nothing deletes them but `torngatd member reset --replaced`, after its confirmation: a restore
 //! never does, and a second restore makes a second directory. They hold an old store (wrapped
@@ -60,7 +62,9 @@ pub(crate) fn name(uid: Option<torngat_store::ClusterUid>, now: OffsetDateTime) 
 }
 
 /// Sets aside this node's membership as `cfg` (its `node.json`) and the state directory `data`
-/// hold it: a new directory under [`DIR`], with `section.json` written first, then `store/` and
+/// hold it: a new directory under [`DIR`] ([`name`], with a suffix `-2`, `-3`, ... when a copy of
+/// that name is there already, at most [`SAME_NAME`]), with `section.json` written first, then
+/// `store/` and
 /// `member/` moved into it (those that exist). Nothing is deleted. `None` when there is nothing
 /// to set aside (no store, no member directory, no section and no mark). The directory made.
 pub(crate) fn set_aside(
@@ -82,8 +86,7 @@ pub(crate) fn set_aside(
     })?;
     let root = data.join(DIR);
     crate::private_dir(&root)?;
-    let to = root.join(name(uid, now)?);
-    std::fs::create_dir(&to).map_err(|e| format!("{}: {e}", to.display()))?;
+    let to = made_dir(&root, &name(uid, now)?)?;
     crate::private_dir(&to)?;
     let section = Section {
         version: VERSION,
@@ -102,6 +105,29 @@ pub(crate) fn set_aside(
         std::fs::File::open(d)?.sync_all()?;
     }
     Ok(Some(to))
+}
+
+/// How many copies of one name [`set_aside`] makes in one second, at most.
+const SAME_NAME: u32 = 100;
+
+/// Makes the directory `base`, or `base-2`, `base-3`, ... the first that is not there, in `root`.
+fn made_dir(root: &Path, base: &str) -> Res<PathBuf> {
+    for n in 1..=SAME_NAME {
+        let to = match n {
+            1 => root.join(base),
+            n => root.join(format!("{base}-{n}")),
+        };
+        match std::fs::create_dir(&to) {
+            Ok(()) => return Ok(to),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(format!("{}: {e}", to.display()).into()),
+        }
+    }
+    Err(format!(
+        "{}: {SAME_NAME} copies of that name are there already",
+        root.join(base).display()
+    )
+    .into())
 }
 
 /// The copies set aside in `data`, by name.
@@ -177,5 +203,37 @@ mod tests {
             cleared_member: None,
         };
         assert_eq!(serde_json::to_string(&empty).unwrap(), none);
+    }
+
+    /// Two copies set aside within one second (a restore in place cut, then run again at once)
+    /// get two directories: the second name takes a suffix, `-2`, then `-3`, and so on.
+    #[test]
+    fn a_second_copy_within_the_same_second_gets_its_own_directory() {
+        let data = tempfile::tempdir().unwrap();
+        let d = data.path();
+        let cfg: NodeConfig =
+            serde_json::from_str(r#"{"role":"agent","name":"n1","controller":null}"#).unwrap();
+        let at = OffsetDateTime::from_unix_timestamp(1_798_761_605).unwrap();
+        let mut made = Vec::new();
+        for _ in 0..3 {
+            std::fs::create_dir(d.join("member")).unwrap();
+            made.push(set_aside(d, &cfg, at).unwrap().unwrap());
+        }
+        let names: Vec<_> = made
+            .iter()
+            .map(|p| p.file_name().unwrap().to_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "unknown-20270101T000005Z",
+                "unknown-20270101T000005Z-2",
+                "unknown-20270101T000005Z-3"
+            ]
+        );
+        for p in &made {
+            assert!(p.join("member").is_dir(), "{}", p.display());
+        }
+        assert_eq!(list(d).unwrap(), made);
     }
 }

@@ -561,9 +561,14 @@ async fn restore_with(
     }
     let off = match &in_place {
         Some(p) if p.cfg.role == Role::Controller || checked.holds_controller => {
-            "This node is one of the old controllers: the others must be off for good."
+            "This node is one of the old controllers: the others must be off for good. A \
+             restore does not reach them: each keeps the old cluster's keys until it is reset \
+             (`torngatd member reset`)."
         }
-        _ => "The old controllers must be off for good.",
+        _ => {
+            "The old controllers must be off for good. A restore does not reach them: each keeps \
+             the old cluster's keys until it is reset (`torngatd member reset`)."
+        }
     };
     let here = match &in_place {
         Some(p) => {

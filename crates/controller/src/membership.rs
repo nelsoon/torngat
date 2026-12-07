@@ -38,8 +38,9 @@
 //! `learner` or `ready` record whose member Raft no longer has is added again under the same
 //! checks (nothing here removes a member whose record is current, so this is a repair; a node
 //! that no longer passes the checks is logged at each pass until its role is taken away). A
-//! learner in Raft's membership with no current record is taken out of it. A voter is never taken
-//! out of the voters here. A record this version cannot read stops every step (it could be
+//! learner in Raft's membership with no current record is taken out of it. A voter is taken out
+//! of the voters only for its record `removing`, under [`demotion`]'s checks, and made one only
+//! under [`promotion`]'s. A record this version cannot read stops every step (it could be
 //! anyone's).
 //! A record `adding` is added only if its node reports a release at least the cluster level (a
 //! controller's as a standby's); a
@@ -303,7 +304,8 @@ pub fn plan(
 /// [`READY_WAIT`] has passed since it, by the record's own time); `may_promote` says whether its
 /// node may vote now (the node's checks, its report that it runs the controller's services, the
 /// level gate). One voter at a time: the next is planned only from the membership this one made.
-/// Nothing while a record cannot be read.
+/// Nothing while a record cannot be read, nor while the store does not record the first
+/// controller's id (a store written before it was: fail closed, [`no_first_recorded`]).
 pub fn promotion(
     members: &Members,
     raft: &RaftView,
@@ -311,7 +313,7 @@ pub fn promotion(
     now: OffsetDateTime,
     may_promote: impl Fn(NodeId, &Record) -> bool,
 ) -> Option<Step> {
-    if !raft.settled || members.unreadable().next().is_some() {
+    if !raft.settled || members.unreadable().next().is_some() || no_first_recorded(members) {
         return None;
     }
     members
@@ -540,6 +542,33 @@ async fn addable(store: &Store, id: NodeId) -> Result<bool, ReconcileError> {
     Ok(wanted && may_join(store, &r).await?.is_ok())
 }
 
+/// Whether `members` lack a readable first controller's id: no voter is added then
+/// ([`promotion`]), as no voter is removed ([`torngat_members::voter_removal`]).
+fn no_first_recorded(members: &Members) -> bool {
+    !matches!(members.first(), Ok(Some(_)))
+}
+
+/// Whether the last pass logged that a `ready` controller is not made a voter for want of the
+/// first controller's id, so that it is logged once, and again only after it was recorded.
+static NO_FIRST_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Logs once that no `ready` controller of `members` is made a voter while the store does not
+/// record the first controller's id; forgets it once a pass finds the id, or no such controller.
+fn log_no_first(members: &Members) {
+    let waits = no_first_recorded(members)
+        && members
+            .records()
+            .any(|(_, r)| r.kind == MemberKind::Controller && r.state == MemberState::Ready);
+    if waits && !NO_FIRST_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::warn!(
+            "a ready controller is not made a voter: the store does not record the first \
+             controller's id (a store written before it was)"
+        );
+    } else if !waits {
+        NO_FIRST_LOGGED.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// The removals of voters refused at the last pass (none of them could be made), so that each is
 /// logged once, and again only after it changed.
 static REFUSED_REMOVAL: std::sync::Mutex<Vec<(NodeId, torngat_members::VoterRemoval)>> =
@@ -667,6 +696,7 @@ pub async fn reconcile_once(
         _ => Vec::new(),
     };
     log_refused_removal(refused);
+    log_no_first(&members);
     if !steps.iter().any(|s| s.changes_raft())
         && let Some(p) = promotion(&members, &raft, store.id(), now, |id, _| {
             promotable.contains(&id)

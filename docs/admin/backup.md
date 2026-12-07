@@ -68,7 +68,7 @@ platform key (`keys/platform.key`) that is not the backup's, when its node certi
 or cannot be read, when the admin token file of a controller cannot be read or holds no token, when the
 `admin-token` of a node that is not a controller is not a regular file (a directory or a link: it is replaced, so
 remove it first), and while a new admin token is half made (`admin-token.new`: run `torngatd new-admin-token` again first). It moves the
-node's copy of the store, if it has one, to `/var/lib/torngat/replaced/<old cluster uid>-<UTC time>/` with its old
+node's copy of the store, if it has one, to `/var/lib/torngat/replaced/<old cluster uid>-<UTC time>/` (`-2`, `-3`, ... added when run again within the same second) with its old
 membership (`section.json`), and never deletes it: that copy holds the old cluster's keys, wrapped. Each restore in
 place makes another such directory. Delete them when you no longer need them, with `torngatd` stopped:
 

@@ -26,9 +26,9 @@ fn standby(node: &str, state: MemberState) -> Record {
     record(node, MemberKind::NonVoting, state)
 }
 
-/// The counter, member 1 (a controller voter) and `others`; no first controller stored.
+/// The counter, member 1 (a controller voter, the first controller as stored) and `others`.
 fn members(others: &[(NodeId, Record)]) -> Members {
-    with_first(others, None)
+    with_first(others, Some(Some(1)))
 }
 
 /// Voter 1, `learners`, settled, everyone matched up to the last log 100, the learners heard from
@@ -289,6 +289,21 @@ fn a_ready_controller_is_made_a_voter_then_its_record_follows() {
     assert_eq!(promotion(&m, &voted, 1, soon, yes), None);
 }
 
+/// A store that does not record the first controller's id (one written before it was), or whose
+/// record of it cannot be read, makes no voter: fail closed, as for a removal.
+#[test]
+fn no_voter_is_added_while_the_first_controller_is_not_recorded() {
+    let soon = OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1);
+    let ready = [(3, controller("c3", MemberState::Ready))];
+    let r = raft(&[3]);
+    for first in [None, Some(None)] {
+        let m = with_first(&ready, first);
+        assert_eq!(promotion(&m, &r, 1, soon, yes), None, "{first:?}");
+    }
+    let m = with_first(&ready, Some(Some(1)));
+    assert_eq!(promotion(&m, &r, 1, soon, yes), Some(Step::Promote(3)));
+}
+
 /// "Does not lead too early": a member is made a voter only once every voter has its record's
 /// `ready` write (its revision); after [`READY_WAIT`] from the record's time, a majority of the
 /// voters will do (the leader counts).
@@ -546,7 +561,9 @@ fn leadership_is_handed_to_a_voter_that_caught_up() {
 /// A leader being removed that passes the rule always has a voter to hand leadership to (the rule
 /// needs a majority of the other voters heard from, and a heard voter is a target), so its removal
 /// never ends the pass without a step while another voter being removed could go: checked over
-/// every leader, removing set and silent set of five voters.
+/// every leader, removing set and silent set of five voters. This checks that assumption of
+/// [`demotion`] (that no such leader lacks a target), not the `continue` past one that would: that
+/// branch is not reached by any input here.
 #[test]
 fn a_leader_that_may_be_removed_always_has_someone_to_hand_over_to() {
     use MemberState::*;

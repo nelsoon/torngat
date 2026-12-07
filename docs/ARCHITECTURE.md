@@ -227,7 +227,7 @@ of the model from day one.
   its node had). It runs on an empty state directory or in place on a stopped node of the backup's
   cluster (same CA; not a file key where TPMs are required), which keeps its name, key, volumes
   and admin token file; the node's old `store/` and `member/` move to
-  `replaced/<old cluster uid>-<UTC time>/` with its old member section (`section.json`,
+  `replaced/<old cluster uid>-<UTC time>/` (`-2`, `-3`, ... within the same second) with its old member section (`section.json`,
   versioned, `crates/torngatd/src/replaced.rs`), never deleted but by `torngatd member reset
   --replaced`. Backups record their cluster uid (contents version 2; version 1 still opens), and
   nodes' renewal tokens are dropped at restore. It makes no standby member: the role stays only

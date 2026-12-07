@@ -1976,15 +1976,16 @@ fn membership_ended(
     if members.unreadable().any(|u| u == id) {
         return Err("this controller's member record cannot be read");
     }
+    let own = members.records().find(|(i, _)| *i == id).map(|(_, r)| r);
+    // A record removed decides alone, whatever the first controller's id.
+    if own.is_some_and(|r| r.state == MemberState::Removed) {
+        return Ok(Some("its member record is removed"));
+    }
     let first = members
         .first()
         .map_err(|_| "the first controller's id cannot be read")?;
-    Ok(match members.records().find(|(i, _)| *i == id) {
-        Some((_, r)) if r.state == MemberState::Removed => Some("its member record is removed"),
-        Some(_) => None,
-        None if first.is_some_and(|f| f != id) => Some("the store has no member record of it"),
-        None => None,
-    })
+    Ok((own.is_none() && first.is_some_and(|f| f != id))
+        .then_some("the store has no member record of it"))
 }
 
 /// Waits (at most 30 s) until `store` knows a leader, itself or another voter. (`leading`, for the
@@ -3365,6 +3366,7 @@ mod tests {
         for ended in [
             rows(Some(Ok(Removed)), Some(Ok(1))),
             rows(Some(Ok(Removed)), None),
+            rows(Some(Ok(Removed)), Some(Err(()))),
             rows(None, Some(Ok(1))),
         ] {
             assert_eq!(at_start(ended), Some(AfterStart::Ended));
@@ -3416,7 +3418,8 @@ mod tests {
             assert_eq!(at_start(Err(not_now)), Some(AfterStart::Retry));
         }
         assert_eq!(at_start(refused(Refusal::Removed)), Some(AfterStart::Ended));
-        // Refused, then read: started.
+        // A refusal at one attempt is tried again; the next attempt's read made, its record
+        // current: the services start (no conclusion, `None`).
         assert_eq!(
             at_start(refused(Refusal::NotMember)),
             Some(AfterStart::Retry)

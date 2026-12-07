@@ -37,8 +37,9 @@ impl Role {
 
     /// The kind of store member this role makes of a node through the API: `standby-controller`
     /// a non-voting member, `controller` a controller member (the first controller is made by
-    /// `torngatd init`; one given the role later learns, and gets the keys a leader needs, but
-    /// does not vote in this release).
+    /// `torngatd init`; one given the role later learns, gets the keys a leader needs, runs the
+    /// controller's services and is then made a voter; taking the role away removes it from the
+    /// voters, never the first controller's).
     pub fn member_kind(self) -> Option<MemberKind> {
         match self {
             Role::StandbyController => Some(MemberKind::NonVoting),

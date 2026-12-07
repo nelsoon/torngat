@@ -1028,8 +1028,9 @@ fn switch(data: &Path, id: NodeId, cluster: &str) -> Res<bool> {
 /// role of an agent and no section, before anything is wiped (at the next start, as a plain node:
 /// [`wipe`]). Anything else changes nothing. A join never ends the first controller's membership:
 /// one whose section holds [`torngat_members::FIRST_ID`], or the id `first` that its store records
-/// as the first controller (read at the start of its services, `None` until then), stays and logs
-/// it.
+/// as the first controller, stays and logs it. While `first` is not known (`None`: its services
+/// have not read it yet, or the store records none), such a join is refused with an error, and
+/// tried again by [`follow_as_controller`] (fail closed: it could be the first controller).
 pub(crate) fn act_as_controller(
     data: &Path,
     i: &MemberInstruction,
@@ -1059,6 +1060,14 @@ pub(crate) fn act_as_controller(
              not taken (its membership is kept)"
         );
         return Ok(Outcome::Stay);
+    }
+    if i.action == MemberAction::Join && first.is_none() {
+        return Err(format!(
+            "told of a later membership of its cluster (member {}) while the first controller is \
+             not known yet: tried again once this controller has read it",
+            i.id
+        )
+        .into());
     }
     cfg.role = Role::Agent;
     cfg.member = None;
@@ -2061,7 +2070,8 @@ mod tests {
     /// A node whose role is the controller's, told of a later membership of its own cluster (a
     /// join for a higher id: the one it holds is over), writes its role and section away first and
     /// restarts, as it does on a leave; an earlier membership, or one of another cluster, changes
-    /// nothing. Through `act` (what `member::run` calls) as through `act_as_controller`.
+    /// nothing. Only once the first controller is known to be another member: through `act`
+    /// (what `member::run` calls, which does not know it) it is refused, nothing written.
     #[tokio::test]
     async fn a_voter_told_of_a_later_membership_of_its_cluster_writes_its_role_away() {
         let data = tempfile::tempdir().unwrap();
@@ -2092,7 +2102,15 @@ mod tests {
             );
         }
         let json = serde_json::to_vec(&instruction(9, 1, MemberAction::Join)).unwrap();
-        assert_eq!(act(&ctx(d, &ca), &json).await.unwrap(), Outcome::Ended);
+        assert!(act(&ctx(d, &ca), &json).await.is_err());
+        assert_eq!(
+            std::fs::read(d.join("node.json")).unwrap(),
+            serde_json::to_vec_pretty(&cfg).unwrap()
+        );
+        assert_eq!(
+            act_as_controller(d, &instruction(9, 1, MemberAction::Join), Some(1)).unwrap(),
+            Outcome::Ended
+        );
         let left = crate::node_config(d).unwrap();
         assert_eq!((left.role, left.member), (Role::Agent, None));
         for kept in ["pki/ca.key", "keys/platform.key", "store"] {
@@ -2124,6 +2142,11 @@ mod tests {
         let before = std::fs::read(d.join("node.json")).unwrap();
         let join = instruction(7, 1, MemberAction::Join);
         assert_eq!(act_as_controller(d, &join, Some(5)).unwrap(), Outcome::Stay);
+        assert_eq!(std::fs::read(d.join("node.json")).unwrap(), before);
+        // The first controller not known yet (its services not started, or the store records
+        // none): refused, to be tried again, nothing written.
+        let e = act_as_controller(d, &join, None).unwrap_err().to_string();
+        assert!(e.contains("first controller is not known yet"), "{e}");
         assert_eq!(std::fs::read(d.join("node.json")).unwrap(), before);
         // Not the first controller: its membership ends.
         assert_eq!(
