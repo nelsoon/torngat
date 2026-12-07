@@ -542,3 +542,55 @@ fn leadership_is_handed_to_a_voter_that_caught_up() {
     r.matched.insert(4, 0);
     assert_eq!(demotion(&m, &r, 2), Some(Ok(Step::HandOver(1))));
 }
+
+/// A leader being removed that passes the rule always has a voter to hand leadership to (the rule
+/// needs a majority of the other voters heard from, and a heard voter is a target), so its removal
+/// never ends the pass without a step while another voter being removed could go: checked over
+/// every leader, removing set and silent set of five voters.
+#[test]
+fn a_leader_that_may_be_removed_always_has_someone_to_hand_over_to() {
+    use MemberState::*;
+    let ids: Vec<NodeId> = (1..=5).collect();
+    for removing in 1u32..(1 << 5) {
+        let others: Vec<(NodeId, Record)> = ids[1..]
+            .iter()
+            .map(|id| {
+                let state = if removing & (1 << (id - 1)) != 0 {
+                    Removing
+                } else {
+                    Voter
+                };
+                (*id, controller("c", state))
+            })
+            .collect();
+        let m = with_first(&others, Some(Some(1)));
+        for silent in 0u32..(1 << 5) {
+            let silent: Vec<NodeId> = ids
+                .iter()
+                .copied()
+                .filter(|id| silent & (1 << (id - 1)) != 0)
+                .collect();
+            for leader in &ids {
+                let mut r = voters(&ids, &silent);
+                r.contact.insert(*leader, Duration::ZERO);
+                // Some voters heard from but behind: the hand-over falls back to them.
+                r.matched.insert(3, 0);
+                let refused_all = matches!(demotion(&m, &r, *leader), Some(Err(_)) | None);
+                let any_passes = others.iter().any(|(id, rec)| {
+                    rec.state == Removing
+                        && torngat_members::voter_removal(
+                            &r.voters,
+                            |v| v == *leader || r.heard(v),
+                            *id,
+                            Some(1),
+                        )
+                        .is_ok()
+                });
+                assert!(
+                    !(any_passes && refused_all),
+                    "leader {leader}, removing {removing:b}, silent {silent:?}"
+                );
+            }
+        }
+    }
+}

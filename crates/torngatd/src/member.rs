@@ -915,7 +915,7 @@ pub(crate) enum Outcome {
 /// its membership count ([`act_as_controller`]).
 pub(crate) async fn act(ctx: &Ctx, json: &[u8]) -> Res<Outcome> {
     if ctx.cfg.role == Role::Controller {
-        return act_as_controller(&ctx.data, &instruction(ctx, json)?);
+        return act_as_controller(&ctx.data, &instruction(ctx, json)?, None);
     }
     let i = instruction(ctx, json)?;
     let held = ctx.cfg.member.as_ref();
@@ -1026,21 +1026,38 @@ fn switch(data: &Path, id: NodeId, cluster: &str) -> Res<bool> {
 /// controller), and a join for a later id (ids only grow in a cluster: the one held is over, as
 /// for a member that does not vote, [`act`]). Its `node.json` is written back from disk with the
 /// role of an agent and no section, before anything is wiped (at the next start, as a plain node:
-/// [`wipe`]). Anything else changes nothing.
-pub(crate) fn act_as_controller(data: &Path, i: &MemberInstruction) -> Res<Outcome> {
+/// [`wipe`]). Anything else changes nothing. A join never ends the first controller's membership:
+/// one whose section holds [`torngat_members::FIRST_ID`], or the id `first` that its store records
+/// as the first controller (read at the start of its services, `None` until then), stays and logs
+/// it.
+pub(crate) fn act_as_controller(
+    data: &Path,
+    i: &MemberInstruction,
+    first: Option<NodeId>,
+) -> Res<Outcome> {
     let _held = SECTION
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut cfg = crate::node_config(data)?;
-    let ended = cfg
-        .member
-        .as_ref()
-        .filter(|m| m.cluster == i.cluster_uid)
-        .is_some_and(|m| match i.action {
-            MemberAction::Leave => i.id == m.id,
-            MemberAction::Join => i.id > m.id,
-        });
+    let Some(held) = cfg.member.as_ref().filter(|m| m.cluster == i.cluster_uid) else {
+        return Ok(Outcome::Stay);
+    };
+    let ended = match i.action {
+        MemberAction::Leave => i.id == held.id,
+        MemberAction::Join => i.id > held.id,
+    };
     if cfg.role != Role::Controller || !ended {
+        return Ok(Outcome::Stay);
+    }
+    if i.action == MemberAction::Join
+        && (held.id == torngat_members::FIRST_ID || first == Some(held.id))
+    {
+        tracing::error!(
+            member = held.id,
+            told = i.id,
+            "told of a later membership of its cluster while this node is the first controller: \
+             not taken (its membership is kept)"
+        );
         return Ok(Outcome::Stay);
     }
     cfg.role = Role::Agent;
@@ -1054,11 +1071,13 @@ pub(crate) fn act_as_controller(data: &Path, i: &MemberInstruction) -> Res<Outco
 }
 
 /// What the controller tells a node whose role is the controller's, acted on as it changes
-/// ([`act_as_controller`]): ends once its membership ended (its `node.json` written back as an
-/// agent's), with why `torngatd` restarts. A failure is logged and tried again.
+/// ([`act_as_controller`], with the first controller's id its store records once read: `first`, 0
+/// until then): ends once its membership ended (its `node.json` written back as an agent's), with
+/// why `torngatd` restarts. A failure is logged and tried again.
 pub(crate) async fn follow_as_controller(
     data: PathBuf,
     mut told: tokio::sync::watch::Receiver<Option<Vec<u8>>>,
+    first: Arc<std::sync::atomic::AtomicU64>,
 ) -> Res<&'static str> {
     loop {
         if told.changed().await.is_err() {
@@ -1072,7 +1091,8 @@ pub(crate) async fn follow_as_controller(
             .map_err(Into::into)
             .and_then(|i| {
                 i.validate()?;
-                act_as_controller(&data, &i)
+                let first = first.load(std::sync::atomic::Ordering::SeqCst);
+                act_as_controller(&data, &i, (first != 0).then_some(first))
             });
         match acted {
             Ok(Outcome::Ended) => {
@@ -2012,7 +2032,7 @@ mod tests {
         };
         for other in [join, leave_of(3, 1), leave_of(2, 2)] {
             assert_eq!(
-                act_as_controller(d, &other).unwrap(),
+                act_as_controller(d, &other, None).unwrap(),
                 Outcome::Stay,
                 "{other:?}"
             );
@@ -2022,7 +2042,7 @@ mod tests {
             );
         }
         assert_eq!(
-            act_as_controller(d, &leave_of(2, 1)).unwrap(),
+            act_as_controller(d, &leave_of(2, 1), None).unwrap(),
             Outcome::Ended
         );
         let left = crate::node_config(d).unwrap();
@@ -2062,7 +2082,7 @@ mod tests {
             instruction(9, 2, MemberAction::Join),
         ] {
             assert_eq!(
-                act_as_controller(d, &other).unwrap(),
+                act_as_controller(d, &other, None).unwrap(),
                 Outcome::Stay,
                 "{other:?}"
             );
@@ -2078,5 +2098,37 @@ mod tests {
         for kept in ["pki/ca.key", "keys/platform.key", "store"] {
             assert!(d.join(kept).exists(), "{kept}");
         }
+    }
+
+    /// The first controller never ends its membership on a join for a later id (it is the one
+    /// every node dials, and `wipe` would take its store and keys at the next start): a node whose
+    /// section holds the first member's id, or the id the store records as its first controller,
+    /// stays, its `node.json` unchanged, and logs it. Another voter told the same ends.
+    #[tokio::test]
+    async fn a_later_join_never_ends_the_first_controller() {
+        let data = tempfile::tempdir().unwrap();
+        let d = data.path();
+        let ca = Arc::new(Ca::generate().unwrap());
+        let first = node(
+            Some(MemberConfig::controller(torngat_members::FIRST_ID, uid(1))),
+            Role::Controller,
+        );
+        write_section(d, &first, first.member.clone()).unwrap();
+        let later = serde_json::to_vec(&instruction(7, 1, MemberAction::Join)).unwrap();
+        let before = std::fs::read(d.join("node.json")).unwrap();
+        assert_eq!(act(&ctx(d, &ca), &later).await.unwrap(), Outcome::Stay);
+        assert_eq!(std::fs::read(d.join("node.json")).unwrap(), before);
+        // A restored first controller: another id, the one the store records as the first.
+        let restored = node(Some(MemberConfig::controller(5, uid(1))), Role::Controller);
+        write_section(d, &restored, restored.member.clone()).unwrap();
+        let before = std::fs::read(d.join("node.json")).unwrap();
+        let join = instruction(7, 1, MemberAction::Join);
+        assert_eq!(act_as_controller(d, &join, Some(5)).unwrap(), Outcome::Stay);
+        assert_eq!(std::fs::read(d.join("node.json")).unwrap(), before);
+        // Not the first controller: its membership ends.
+        assert_eq!(
+            act_as_controller(d, &join, Some(1)).unwrap(),
+            Outcome::Ended
+        );
     }
 }

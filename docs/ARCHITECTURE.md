@@ -291,8 +291,10 @@ of the model from day one.
   (`run_controller`); the node writes the controller's role in `node.json` (only for its own membership and once
   it holds both keys) and restarts as a controller whose store is a learner. A controller's `run`
   (`crates/torngatd/src/main.rs`, `run_controller`) starts its agent, then its store and peer listener, kept up for
-  the whole run, then its services once a leader is known (tried again every 30 s, the store voting meanwhile; never
-  again once its own record, read behind the leader's read index, says that its membership is over), reads its settings and the platform key's record behind
+  the whole run, then its services once a leader is known (tried again every 30 s, the store voting meanwhile; each
+  start reads its own record behind the leader's read index, and only definitive evidence that its membership
+  is over stops the attempts; a controller already serving when it is removed serves until told to leave or
+  restarted), reads its settings and the platform key's record behind
   the leader's read index, signs its own certificates with the CA it holds (removing the controller certificate a leader issued it), and
   reports `status.runs_controller`.
   The leader's reconciler (`membership::promotion`) then makes it a voter, one voter per change, once its node
@@ -302,7 +304,8 @@ of the model from day one.
   address until PR 7 and PR 8: if leadership moves to another voter, nodes are not served until the first
   controller leads again. Any number of voters is allowed; the quorum is a majority (two voters tolerate no
   loss, three or four tolerate one). A node whose role is the controller's acts only on the instructions that
-  end its membership (a leave of its own, a join for a later id of its cluster): it writes the role of an agent first, and its store and keys are wiped at its next
+  end its membership (a leave of its own, a join for a later id of its cluster, never on the first
+  controller): it writes the role of an agent first, and its store and keys are wiped at its next
   start as a plain node.
 - Removal of a voter: one rule (`torngat_members::voter_removal`), checked by the API when the role is taken
   away (on the leader) and again by the reconciler (`membership::demotion`) at each pass: never the first

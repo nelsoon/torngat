@@ -36,16 +36,17 @@ pub enum ReadError {
 }
 
 impl ReadError {
-    /// Whether the leader refused this member as a caller (`PERMISSION_DENIED` from its gate: not
-    /// a member there, removed, another key, not in its membership, another cluster), as opposed
-    /// to a read that could not be made now.
-    pub fn refused(&self) -> bool {
+    /// Whether the leader refused this member because its record is removed there (its gate's
+    /// [`Refusal::Removed`](crate::auth::Refusal::Removed)): the one refusal that says for good
+    /// that this member's membership is over. Any other refusal (not a member there yet, not in its
+    /// membership, another cluster, another key, ...) and a read not made now are not. The kind
+    /// crosses the wire only as the refusal's code and fixed text, both compared here.
+    pub fn removed(&self) -> bool {
+        let removed = crate::auth::Refusal::Removed.status();
         matches!(
             self,
-            ReadError::Call(CallError::Status {
-                code: tonic::Code::PermissionDenied,
-                ..
-            })
+            ReadError::Call(CallError::Status { code, message, .. })
+                if *code == removed.code() && message == removed.message()
         )
     }
 }

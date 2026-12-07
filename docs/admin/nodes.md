@@ -510,9 +510,13 @@ told to leave.
 
 A node that held the keys keeps them on its disk until it hears that its membership ended; nothing takes back a key
 once it was copied. A controller removed while it was down, whose node is then deleted, never hears it: it keeps the
-cluster's CA key and platform key. On such a node, stop `torngatd` and run `torngatd member reset` (see
-[Clear a standby's copy](#clear-a-standbys-copy)), or wipe the node. Changing the keys themselves is not possible in
-this version.
+cluster's CA key and platform key. On such a node, stop `torngatd` and run `torngatd member reset`: it shows what it
+clears and asks you to type `yes`; the node's `node.json` still has the first controller's address, so
+`--controller` is not needed (see [Clear a standby's copy](#clear-a-standbys-copy)). Or wipe the node. Changing the
+keys themselves is not possible in this version.
+
+A controller checks that its membership is current each time it starts its services. One that is already running
+when it is removed keeps serving until it is told to leave or restarts.
 
 `torngat member renew` is refused for a controller. Inside a running cluster, take the role away instead of
 clearing the node by hand. `torngatd member reset` (run on the node, with `torngatd` stopped) clears a controller

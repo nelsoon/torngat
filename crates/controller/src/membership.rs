@@ -365,7 +365,11 @@ pub fn demotion(
         if id != leader {
             return Some(Ok(Step::Demote(id)));
         }
-        return hand_over_to(raft, id, first).map(|to| Ok(Step::HandOver(to)));
+        // With no voter to hand leadership to (not expected: the rule needs other voters heard
+        // from), the next voter being removed may still go.
+        if let Some(to) = hand_over_to(raft, id, first) {
+            return Some(Ok(Step::HandOver(to)));
+        }
     }
     (!refused.is_empty()).then_some(Err(refused))
 }

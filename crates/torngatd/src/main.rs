@@ -1657,6 +1657,11 @@ impl Stops {
         Self(counted)
     }
 
+    /// The stop signals counted so far.
+    fn count(&self) -> u32 {
+        *self.0.borrow()
+    }
+
     /// Once `n` stop signals have come since the run started.
     async fn reached(&self, n: u32) {
         if self.0.clone().wait_for(|c| *c >= n).await.is_err() {
@@ -1668,8 +1673,19 @@ impl Stops {
 /// How the run of a controller came to its stop sequence.
 struct Stop {
     result: Res<()>,
-    /// A stop signal: the stop sequence is then cut short by a second one, otherwise by the first.
+    /// A stop signal had come when it was built (whatever ended the run first): the stop sequence
+    /// is then cut short by a second one, otherwise by the first.
     by_signal: bool,
+}
+
+impl Stop {
+    /// The stop with `result`, a signal's if `stops` counted one by now.
+    fn new(result: Res<()>, stops: &Stops) -> Self {
+        Self {
+            result,
+            by_signal: stops.count() >= 1,
+        }
+    }
 }
 
 /// What ends a controller's run at any stage: a stop signal, the end of its membership, the agent,
@@ -1689,7 +1705,7 @@ impl Ending<'_> {
         let result = tokio::select! {
             () = self.stops.reached(1) => {
                 tracing::info!("shutting down");
-                return Stop { result: Ok(()), by_signal: true };
+                Ok(())
             }
             r = &mut *self.leave => left(r),
             r = &mut *self.agent => Err(format!("agent stopped: {r:?}").into()),
@@ -1700,10 +1716,7 @@ impl Ending<'_> {
             // component, with a failure status, and systemd starts it again.
             e = self.store.fatal() => Err(format!("store stopped by a fault: {e}").into()),
         };
-        Stop {
-            result,
-            by_signal: false,
-        }
+        Stop::new(result, self.stops)
     }
 }
 
@@ -1737,7 +1750,14 @@ async fn run_controller(
     // A task of its own: on a stop signal it is not dropped (which would kill its tools), the
     // process ends around it (`exit_now`).
     let mut agent_task = tokio::spawn(agent(agent_cfg.clone(), runtime, driver));
-    let mut leave = tokio::spawn(member::follow_as_controller(data.clone(), instructions));
+    // The first controller's id as its store records it, once a start read it: a join never ends
+    // that controller's membership ([`member::act_as_controller`]).
+    let first = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let mut leave = tokio::spawn(member::follow_as_controller(
+        data.clone(),
+        instructions,
+        first.clone(),
+    ));
     let (opened, issuer, peer_cert, peer_until) = match open_member(&data, &cfg, &agent_cfg).await {
         Ok(o) => o,
         Err(e) => exit_now(Err(e)),
@@ -1771,7 +1791,7 @@ async fn run_controller(
     };
     let (stop, services) = loop {
         let started = tokio::select! {
-            r = start_services(&data, &cfg, &agent_cfg, at, &opened) => r,
+            r = start_services(&data, &cfg, &agent_cfg, at, &opened, &first) => r,
             s = ending.any() => break (s, None),
         };
         let e = match started {
@@ -1782,13 +1802,7 @@ async fn run_controller(
             Err(e) => e,
         };
         match after_start(&*e) {
-            AfterStart::Fatal => {
-                let stop = Stop {
-                    result: Err(e),
-                    by_signal: false,
-                };
-                break (stop, None);
-            }
+            AfterStart::Fatal => break (Stop::new(Err(e), &stops), None),
             AfterStart::Retry => {
                 tracing::error!(error = %e,
                     "the controller's services cannot start: this node runs as a plain node, and \
@@ -1903,46 +1917,74 @@ async fn read_now(
     Ok(linearized(wired).await?.get(key)?)
 }
 
-/// Whether the cluster says that member `id`'s membership is over: an [`Ended`] error when the
-/// leader refuses this member as a caller, or when the member records, read on this replica behind
-/// the leader's read index, say so ([`membership_ended`]); [`NotYet`] when that read cannot be made
-/// now.
-async fn own_membership(wired: &torngat_peer::Wired, id: torngat_store::NodeId) -> Res<()> {
+/// Whether the cluster says that member `id`'s membership is over ([`membership_at_start`]),
+/// from the member records read on this replica behind the leader's read index; the first
+/// controller's id they record is kept in `first`.
+async fn own_membership(
+    wired: &torngat_peer::Wired,
+    id: torngat_store::NodeId,
+    first: &std::sync::atomic::AtomicU64,
+) -> Res<()> {
     let read = match linearized(wired).await {
-        Ok(r) => r,
-        Err(e) if e.refused() => {
+        Ok(r) => Ok(torngat_members::Members::from_rows(
+            r.read_prefixes(&[torngat_members::raft_prefix()?])?.0,
+        )),
+        Err(e) => Err(e),
+    };
+    if let Ok(Ok(Some(f))) = read.as_ref().map(torngat_members::Members::first) {
+        first.store(f, std::sync::atomic::Ordering::SeqCst);
+    }
+    membership_at_start(read, id)
+}
+
+/// What the members `read` (or why they could not be read) make of member `id`'s start: only
+/// definitive evidence ends the run ([`Ended`]): the leader refusing this member as removed there,
+/// or the records saying so ([`membership_ended`]). Anything else that keeps it from telling,
+/// another refusal, a read not made now, a record that cannot be read, is tried again
+/// ([`NotYet`]), never started on.
+fn membership_at_start(
+    read: Result<torngat_members::Members, torngat_peer::read::ReadError>,
+    id: torngat_store::NodeId,
+) -> Res<()> {
+    let members = match read {
+        Ok(m) => m,
+        Err(e) if e.removed() => {
             return Err(Box::new(Ended(format!(
-                "the leader refuses it as a member: {e}"
+                "the leader refuses it as a removed member: {e}"
             ))));
         }
         Err(e) => return Err(not_yet(e.into())),
     };
-    let (rows, _) = read.read_prefixes(&[torngat_members::raft_prefix()?])?;
-    match membership_ended(&torngat_members::Members::from_rows(rows), id) {
-        Some(why) => Err(Box::new(Ended(why.into()))),
-        None => Ok(()),
+    match membership_ended(&members, id) {
+        Ok(Some(why)) => Err(Box::new(Ended(why.into()))),
+        Ok(None) => Ok(()),
+        Err(why) => Err(not_yet(why.into())),
     }
 }
 
-/// Why `members` say that member `id`'s membership is over, if they do: its record is `removed`
-/// (a removed record never comes back), or it has none while they record a first controller that is
-/// another member. A record that cannot be read, or none in a store that records no first
-/// controller or records `id` as the first (a store made before the records were kept has none for
-/// its first controller), decides nothing.
+/// Whether `members` say that member `id`'s membership is over: `Some` when its record is
+/// `removed` (a removed record never comes back), or when it has none while they record a first
+/// controller that is another member; `None` when its record is current, or when it has none in a
+/// store that records no first controller or `id` as the first (a store made before the records
+/// were kept has none for its first controller). An error, why it cannot be told, when its record
+/// or the first controller's id cannot be read.
 fn membership_ended(
     members: &torngat_members::Members,
     id: torngat_store::NodeId,
-) -> Option<&'static str> {
+) -> Result<Option<&'static str>, &'static str> {
     use torngat_api::node::MemberState;
-    match members.records().find(|(i, _)| *i == id) {
+    if members.unreadable().any(|u| u == id) {
+        return Err("this controller's member record cannot be read");
+    }
+    let first = members
+        .first()
+        .map_err(|_| "the first controller's id cannot be read")?;
+    Ok(match members.records().find(|(i, _)| *i == id) {
         Some((_, r)) if r.state == MemberState::Removed => Some("its member record is removed"),
         Some(_) => None,
-        None if members.unreadable().any(|u| u == id) => None,
-        None => match members.first() {
-            Ok(Some(first)) if first != id => Some("the store has no member record of it"),
-            _ => None,
-        },
-    }
+        None if first.is_some_and(|f| f != id) => Some("the store has no member record of it"),
+        None => None,
+    })
 }
 
 /// Waits (at most 30 s) until `store` knows a leader, itself or another voter. (`leading`, for the
@@ -2016,10 +2058,7 @@ impl Services {
                 Err(format!("membership reconciler stopped: {r:?}").into()),
             s = ending.any() => return s,
         };
-        Stop {
-            result,
-            by_signal: false,
-        }
+        Stop::new(result, ending.stops)
     }
 
     /// Closes the API's listeners, then the control and join endpoints (with `STOP_GRACE` for the
@@ -2046,6 +2085,7 @@ async fn start_services(
     agent_cfg: &torngat_agent::AgentConfig,
     at: Addresses,
     o: &Opened,
+    first: &std::sync::atomic::AtomicU64,
 ) -> Res<Services> {
     let Opened { ca, m, uid, wired } = o;
     let pki = data.join("pki");
@@ -2057,7 +2097,7 @@ async fn start_services(
         );
     }
     leader_known(&store).await.map_err(not_yet)?;
-    own_membership(wired, m.id).await?;
+    own_membership(wired, m.id, first).await?;
     // The admin token's digest, the TPM vendor roots and the cluster level are read from the store
     // from here on: on this replica, behind the leader's read index (this controller may not lead).
     stored_settings(|k| {
@@ -2218,6 +2258,7 @@ async fn start_services(
         stop_servers,
     })
 }
+
 /// `run` on a node that is not a controller: the agent, and its membership of the store
 /// ([`member::run`]: a non-voting member's store and peer listener, and what the controller tells
 /// it). The agent runs whatever the membership does: a standby that cannot start leaves the node a
@@ -3249,7 +3290,7 @@ mod tests {
             join: unused,
         };
         let attempt = || async {
-            match start_services(d, &cfg, &agent_cfg, at, &opened).await {
+            match start_services(d, &cfg, &agent_cfg, at, &opened, &Default::default()).await {
                 // Started without a leader: neither a retry nor a failure.
                 Ok(_) => (None, "started".to_string()),
                 Err(e) => (Some(after_start(&*e)), e.to_string()),
@@ -3265,51 +3306,123 @@ mod tests {
         assert_eq!(after, Some(AfterStart::Fatal), "{e}");
     }
 
-    /// The member records end a controller's membership when its record is `removed`, or when it
-    /// has none while another member is the first controller; not while its record is current,
-    /// cannot be read, or the store records no first controller or this one as the first (a store
-    /// made before the records were kept has no record of its first controller).
+    /// Member 2's records: its own record in `own` (`Err`: one that cannot be read), and the
+    /// first controller's id in `first` (`Err`: a value that cannot be read).
+    fn member_rows(
+        own: Option<Result<torngat_api::node::MemberState, ()>>,
+        first: Option<Result<u64, ()>>,
+    ) -> torngat_members::Members {
+        use torngat_api::node::MemberKind;
+        let row = |key: torngat_store::Key, value: Vec<u8>| {
+            (key, torngat_store::Versioned { revision: 3, value })
+        };
+        let own = own.map(|s| {
+            let value = match s {
+                Ok(state) => torngat_members::encode(&torngat_members::Record {
+                    node: Name::new("c2").unwrap(),
+                    kind: MemberKind::Controller,
+                    state,
+                    address: None,
+                    spki_sha256: "ab".repeat(32),
+                    since: time::OffsetDateTime::UNIX_EPOCH,
+                    keys_sent: None,
+                })
+                .unwrap(),
+                Err(()) => b"not a record".to_vec(),
+            };
+            row(torngat_members::record_key(2).unwrap(), value)
+        });
+        let first = first.map(|f| {
+            let value = match f {
+                Ok(id) => torngat_members::encode_first(id).unwrap(),
+                Err(()) => b"not an id".to_vec(),
+            };
+            row(torngat_members::first_key().unwrap(), value)
+        });
+        torngat_members::Members::from_rows(own.into_iter().chain(first))
+    }
+
+    /// What a start makes of `read` for member 2: `None` when the services start.
+    fn at_start(
+        read: Result<torngat_members::Members, torngat_peer::read::ReadError>,
+    ) -> Option<AfterStart> {
+        membership_at_start(read, 2).err().map(|e| after_start(&*e))
+    }
+
+    /// The member records end a controller's run only on definitive evidence: its record is
+    /// `removed`, or it has none while another member is the first controller. Its record current,
+    /// or none in a store that records no first controller or this one as the first (a store made
+    /// before the records were kept has no record of its first controller): the services start.
+    /// Its record, or the first controller's id, that cannot be read: tried again, never started
+    /// on (fail closed).
     #[test]
     fn a_controller_s_membership_ends_only_as_its_records_say() {
-        use torngat_api::node::{MemberKind, MemberState};
-        let record = |state| torngat_members::Record {
-            node: Name::new("c2").unwrap(),
-            kind: MemberKind::Controller,
-            state,
-            address: None,
-            spki_sha256: "ab".repeat(32),
-            since: time::OffsetDateTime::UNIX_EPOCH,
-            keys_sent: None,
-        };
-        let rows = |own: Option<Result<MemberState, ()>>, first: Option<u64>| {
-            let row = |key: torngat_store::Key, value: Vec<u8>| {
-                (key, torngat_store::Versioned { revision: 3, value })
-            };
-            let own = own.map(|s| {
-                let value = match s {
-                    Ok(s) => torngat_members::encode(&record(s)).unwrap(),
-                    Err(()) => b"not a record".to_vec(),
-                };
-                row(torngat_members::record_key(2).unwrap(), value)
-            });
-            let first = first.map(|f| {
-                row(
-                    torngat_members::first_key().unwrap(),
-                    torngat_members::encode_first(f).unwrap(),
-                )
-            });
-            torngat_members::Members::from_rows(own.into_iter().chain(first))
-        };
-        use MemberState::*;
+        use torngat_api::node::MemberState::*;
+        let rows = |own, first| Ok(member_rows(own, first));
         for state in [Adding, Learner, Ready, Voter, Removing] {
-            assert_eq!(membership_ended(&rows(Some(Ok(state)), Some(1)), 2), None);
+            assert_eq!(at_start(rows(Some(Ok(state)), Some(Ok(1)))), None);
         }
-        assert!(membership_ended(&rows(Some(Ok(Removed)), Some(1)), 2).is_some());
-        assert!(membership_ended(&rows(Some(Ok(Removed)), None), 2).is_some());
-        assert!(membership_ended(&rows(None, Some(1)), 2).is_some());
-        assert_eq!(membership_ended(&rows(Some(Err(())), Some(1)), 2), None);
-        assert_eq!(membership_ended(&rows(None, None), 2), None);
-        assert_eq!(membership_ended(&rows(None, Some(2)), 2), None);
+        for ended in [
+            rows(Some(Ok(Removed)), Some(Ok(1))),
+            rows(Some(Ok(Removed)), None),
+            rows(None, Some(Ok(1))),
+        ] {
+            assert_eq!(at_start(ended), Some(AfterStart::Ended));
+        }
+        assert_eq!(at_start(rows(None, None)), None);
+        assert_eq!(at_start(rows(None, Some(Ok(2)))), None);
+        for unclear in [
+            rows(Some(Err(())), Some(Ok(1))),
+            rows(None, Some(Err(()))),
+            rows(Some(Ok(Voter)), Some(Err(()))),
+        ] {
+            assert_eq!(at_start(unclear), Some(AfterStart::Retry));
+        }
+    }
+
+    /// A leader's refusal ends a controller's run only when it says this member is removed there;
+    /// any other refusal (not a member, not in its membership, another cluster, another key, ...)
+    /// or a read not made now is tried again, and a refusal followed by a read that shows its
+    /// record current lets the services start.
+    #[test]
+    fn only_a_leader_s_refusal_as_removed_ends_a_controller_s_run() {
+        use torngat_peer::auth::Refusal;
+        use torngat_peer::dial::CallError;
+        use torngat_peer::read::ReadError;
+        let refused = |r: Refusal| {
+            let s = r.status();
+            Err(ReadError::Call(CallError::Status {
+                id: 1,
+                code: s.code(),
+                message: s.message().to_string(),
+            }))
+        };
+        for r in [
+            Refusal::NotMember,
+            Refusal::NotInMembership,
+            Refusal::OtherCluster,
+            Refusal::KeyChanged,
+            Refusal::NotAllowed,
+            Refusal::Unavailable,
+            Refusal::Busy,
+        ] {
+            assert_eq!(
+                at_start(refused(r.clone())),
+                Some(AfterStart::Retry),
+                "{r:?}"
+            );
+        }
+        for not_now in [ReadError::NoLeader, ReadError::Call(CallError::Timeout(1))] {
+            assert_eq!(at_start(Err(not_now)), Some(AfterStart::Retry));
+        }
+        assert_eq!(at_start(refused(Refusal::Removed)), Some(AfterStart::Ended));
+        // Refused, then read: started.
+        assert_eq!(
+            at_start(refused(Refusal::NotMember)),
+            Some(AfterStart::Retry)
+        );
+        let current = member_rows(Some(Ok(torngat_api::node::MemberState::Voter)), Some(Ok(1)));
+        assert_eq!(at_start(Ok(current)), None);
     }
 
     /// A stop signal counted while one stage of a controller's run hands over to the next is seen
@@ -3326,6 +3439,50 @@ mod tests {
         count.send_modify(|n| *n += 1);
         within(stops.reached(2)).await.unwrap();
     }
+
+    /// A stop signal counted before the run's stop is built makes it a signal's stop, whichever
+    /// ending the select took (here the agent's, ended at the same time): its stop sequence is cut
+    /// short only by a second signal. Without a signal, another ending's stop is cut short by the
+    /// first.
+    #[tokio::test]
+    async fn a_signal_counted_makes_the_stop_a_signal_s_whichever_ending_won() {
+        let data = tempfile::tempdir().unwrap();
+        controller_data(data.path(), &[1]).await;
+        let store = torngat_store::Store::open(
+            &member::store_dir(data.path()),
+            1,
+            torngat_store::default_config(),
+            torngat_store::nonet::NoNetwork,
+        )
+        .await
+        .unwrap();
+        let pending = || tokio::spawn(std::future::pending::<()>());
+        let never_leaves = || tokio::spawn(std::future::pending::<Res<&'static str>>());
+        for (signals, by_signal) in [(1u32, true), (0, false)] {
+            let (_count, counted) = tokio::sync::watch::channel(signals);
+            let stops = Stops(counted);
+            // The select picks among the ready endings at random: tried often enough to take the
+            // agent's while a signal is counted.
+            for _ in 0..32 {
+                let mut agent = tokio::spawn(async {});
+                while !agent.is_finished() {
+                    tokio::task::yield_now().await;
+                }
+                let (mut leave, mut peer_renewer) = (never_leaves(), pending());
+                let mut ending = Ending {
+                    stops: &stops,
+                    agent: &mut agent,
+                    leave: &mut leave,
+                    peer_renewer: &mut peer_renewer,
+                    store: &store,
+                };
+                let stop = ending.any().await;
+                assert_eq!(stop.by_signal, by_signal, "{:?}", stop.result.err());
+            }
+        }
+        store.shutdown().await.unwrap();
+    }
+
     #[test]
     fn replaced_files_have_temp_files_of_their_own() {
         let dir = tempfile::tempdir().unwrap();
