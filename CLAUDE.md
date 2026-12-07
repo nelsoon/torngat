@@ -63,18 +63,21 @@ to the owner. The work itself goes to a subagent on a lower model, defined in `.
   by `senior`.
 - The orchestrator does a task itself only when it judges it must: security-critical design, a
   task a lower model got wrong, or one so small that a brief costs more than the work. It says
-  so when it does.
+  so when it does. On a session below fable, security-sensitive design goes to `architect`
+  (options and a recommendation for the owner) and the code for it to `senior`; the owner decides.
 - A subagent's report is a claim, not proof: the orchestrator reads the diff and the test output
   before it tells the owner something is done.
 - The simplify pass is done by the agent that wrote the change (`implementer` or `senior`), and
   its report says so in a `Simplify:` section; the orchestrator sends back a report without it.
   `.claude/hooks/simplify-gate.sh` enforces that the section exists (not that the pass was good).
 - `architect` runs on fable, the highest model, for design only: it reads the code and writes no
-  code. Use it when the orchestrator runs on a lower model and a design question needs more than
-  it can give; its report is a claim like any other.
+  code. It is for a session on a lower model than fable and a design question that needs more than
+  that model can give; a session on fable does the design itself and does not call `architect`.
+  Its report is a claim like any other.
 - `.claude/hooks/agent-model.sh` refuses a subagent on the session's own model (a fork, an agent
   type without a model, `model: fable` passed on the call). Do not work around it. Agents
-  defined in `.claude/agents/` keep the model their file names.
+  defined in `.claude/agents/` keep the model their file names; call `architect` with no `model`
+  parameter (the hook refuses `model: fable` on a call, also for `architect`).
 - `.claude/hooks/push-guard.sh` refuses force, delete, tag and main pushes; do not work around it.
 
 ## Project invariants (torngat-specific)
