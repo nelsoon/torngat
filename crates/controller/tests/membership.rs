@@ -1444,3 +1444,136 @@ async fn the_leader_restarts_between_the_voter_change_and_the_record_and_it_comp
     member.stop().await;
     leader.stop().await;
 }
+
+/// `m2` made a voter, as `a_ready_controller_is_made_a_voter_under_the_checks_and_can_lead` makes
+/// it: its store is returned.
+async fn second_voter(c: &Cluster, leader: &Store) -> Running {
+    let member = ready_controller(c, leader).await;
+    edit_node(leader, &c.creds[&2].node, |n| {
+        n.status.runs_controller = Some(true);
+    })
+    .await;
+    reconcile_until(leader, 2, MemberState::Voter).await;
+    member
+}
+
+/// Marks member `id`'s controller record `removing` from `voter`, as the API does when the role is
+/// taken away.
+async fn removing_voter(store: &Store, id: NodeId) {
+    torngat_members::set_state_of(
+        store,
+        id,
+        MemberKind::Controller,
+        &[MemberState::Voter],
+        MemberState::Removing,
+        OffsetDateTime::now_utc(),
+    )
+    .await
+    .unwrap();
+}
+
+/// A voter whose role is taken away leaves the voters, then Raft, and its record ends `removed`:
+/// three steps, one change of Raft's membership each. The first controller's record marked
+/// `removing` (which the API refuses) is never taken out: no step, its voters as they were.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_voter_taken_away_leaves_the_voters_then_raft_and_ends_removed() {
+    let c = Cluster::new().await;
+    let mut leader = c.first().await;
+    let mut member = second_voter(&c, leader.store()).await;
+    let s = leader.store();
+    removing_voter(s, 1).await;
+    let steps = passes(s).await;
+    assert!(
+        steps.iter().all(|s| !s.changes_raft()),
+        "the first controller: {steps:?}"
+    );
+    assert_eq!(RaftView::of(s).0.voters, BTreeSet::from([1, 2]));
+    // Put back as it was, then member 2's record.
+    torngat_members::set_state_of(
+        s,
+        1,
+        MemberKind::Controller,
+        &[MemberState::Removing],
+        MemberState::Voter,
+        OffsetDateTime::now_utc(),
+    )
+    .await
+    .unwrap();
+    removing_voter(s, 2).await;
+    let steps = reconcile_until(s, 2, MemberState::Removed).await;
+    assert_eq!(
+        steps,
+        vec![Step::Demote(2), Step::Remove(2), Step::Removed(2)]
+    );
+    let (raft, _) = RaftView::of(s);
+    assert_eq!(
+        (raft.voters, raft.learners),
+        (BTreeSet::from([1]), BTreeSet::new())
+    );
+    // Member 1 writes alone again.
+    put(s, "alone").await;
+    member.stop().await;
+    leader.stop().await;
+}
+
+/// The leader's own record is `removing`: it hands leadership to the first controller, which
+/// takes it out of the voters, then out of Raft, and marks it `removed`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_leader_being_removed_hands_leadership_over_first() {
+    let c = Cluster::new().await;
+    let mut leader = c.first().await;
+    let mut member = second_voter(&c, leader.store()).await;
+    let s = leader.store().clone();
+    s.transfer_leader(2, Duration::from_secs(20)).await.unwrap();
+    let m2 = member.store().clone();
+    leading(&m2).await;
+    removing_voter(&m2, 2).await;
+    let steps = membership::reconcile_once(&m2, OffsetDateTime::now_utc())
+        .await
+        .unwrap();
+    assert_eq!(steps, vec![Step::HandOver(1)]);
+    leading(&s).await;
+    let steps = reconcile_until(&s, 2, MemberState::Removed).await;
+    assert_eq!(
+        steps,
+        vec![Step::Demote(2), Step::Remove(2), Step::Removed(2)]
+    );
+    assert_eq!(RaftView::of(&s).0.voters, BTreeSet::from([1]));
+    member.stop().await;
+    leader.stop().await;
+}
+
+/// The leader stops right after Raft took member 2 out of the voters, before anything else: the
+/// next leader's passes start from what the store and Raft say (a learner whose record is
+/// `removing`), take it out of Raft and mark it `removed`; the voters are changed once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_leader_restarts_after_a_voter_is_taken_out_and_the_removal_completes() {
+    let c = Cluster::new().await;
+    let mut leader = c.first().await;
+    let mut member = second_voter(&c, leader.store()).await;
+    removing_voter(leader.store(), 2).await;
+    let (_, membership) = RaftView::of(leader.store());
+    membership::apply(
+        leader.store(),
+        Step::Demote(2),
+        membership,
+        OffsetDateTime::now_utc(),
+    )
+    .await
+    .unwrap();
+    let (raft, _) = RaftView::of(leader.store());
+    assert_eq!(
+        (raft.voters, raft.learners),
+        (BTreeSet::from([1]), BTreeSet::from([2]))
+    );
+    leader.stop().await;
+
+    let mut leader = c.start(1, None).await;
+    let s = leader.store().clone();
+    leading(&s).await;
+    let steps = reconcile_until(&s, 2, MemberState::Removed).await;
+    assert_eq!(steps, vec![Step::Remove(2), Step::Removed(2)]);
+    assert_eq!(RaftView::of(&s).0.voters, BTreeSet::from([1]));
+    member.stop().await;
+    leader.stop().await;
+}

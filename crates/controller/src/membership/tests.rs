@@ -26,26 +26,9 @@ fn standby(node: &str, state: MemberState) -> Record {
     record(node, MemberKind::NonVoting, state)
 }
 
-/// The counter, member 1 (a controller voter) and `others`.
+/// The counter, member 1 (a controller voter) and `others`; no first controller stored.
 fn members(others: &[(NodeId, Record)]) -> Members {
-    let mut rows: Vec<(Key, Versioned)> = vec![(
-        torngat_members::next_id_key().unwrap(),
-        Versioned {
-            revision: 1,
-            value: torngat_members::encode_next_id(20).unwrap(),
-        },
-    )];
-    let first = record("ctl", MemberKind::Controller, MemberState::Voter);
-    for (id, r) in std::iter::once((1, first)).chain(others.iter().cloned()) {
-        rows.push((
-            torngat_members::record_key(id).unwrap(),
-            Versioned {
-                revision: id + 1,
-                value: torngat_members::encode(&r).unwrap(),
-            },
-        ));
-    }
-    Members::from_rows(rows)
+    with_first(others, None)
 }
 
 /// Voter 1, `learners`, settled, everyone matched up to the last log 100, the learners heard from
@@ -122,7 +105,7 @@ fn raft_follows_the_records_and_voters_are_left_alone() {
     assert_eq!(plan(&m, &raft(&[2, 7]), yes), vec![Step::Remove(2)]);
     let m = members(&[]);
     assert_eq!(plan(&m, &raft(&[7]), yes), vec![Step::Remove(7)]);
-    // A voter being removed: not this release's step.
+    // A voter being removed: not `plan`'s step (`demotion` plans it, under its own checks).
     let mut voters = raft(&[]);
     voters.voters.insert(3);
     let m = members(&[(
@@ -357,4 +340,139 @@ fn nothing_is_promoted_or_recorded_as_a_voter_while_a_change_is_in_progress() {
     let soon = OffsetDateTime::UNIX_EPOCH;
     assert_eq!(plan(&m, &r, yes), vec![]);
     assert_eq!(promotion(&m, &r, 1, soon, yes), None);
+}
+
+/// The counter, member 1 (a controller voter) and `others`, with the first controller's id stored
+/// as `first` (`None`: not stored), or a value that cannot be read (`Some(None)`).
+fn with_first(others: &[(NodeId, Record)], first: Option<Option<NodeId>>) -> Members {
+    let row = |key: Key, revision: u64, value: Vec<u8>| (key, Versioned { revision, value });
+    let first_row = first.map(|first| {
+        let value = match first {
+            Some(id) => torngat_members::encode_first(id).unwrap(),
+            None => b"{".to_vec(),
+        };
+        row(torngat_members::first_key().unwrap(), 50, value)
+    });
+    let ctl = record("ctl", MemberKind::Controller, MemberState::Voter);
+    let records = std::iter::once((1, ctl))
+        .chain(others.iter().cloned())
+        .map(|(id, r)| {
+            let value = torngat_members::encode(&r).unwrap();
+            row(torngat_members::record_key(id).unwrap(), id + 1, value)
+        });
+    let counter = torngat_members::encode_next_id(20).unwrap();
+    Members::from_rows(
+        std::iter::once(row(torngat_members::next_id_key().unwrap(), 1, counter))
+            .chain(records)
+            .chain(first_row),
+    )
+}
+
+/// Voters `voters` (all heard from just now but those in `silent`), no learner, settled.
+fn voters(voters: &[NodeId], silent: &[NodeId]) -> RaftView {
+    RaftView {
+        voters: voters.iter().copied().collect(),
+        learners: BTreeSet::new(),
+        settled: true,
+        matched: voters.iter().map(|v| (*v, 100)).collect(),
+        last_log: 100,
+        contact: voters
+            .iter()
+            .filter(|v| !silent.contains(v))
+            .map(|v| (*v, Duration::ZERO))
+            .collect(),
+    }
+}
+
+/// A voter whose controller record is `removing` is taken out of the voters (it stays a learner,
+/// which `plan` then removes, then `removed`); the leader being removed hands leadership over
+/// first, to the first controller when it is in reach. Never the first controller, nor while the
+/// first is not known or cannot be read, nor the last voter, nor without a majority of the voters
+/// that remain in reach; nothing while a change is in progress or a record cannot be read.
+#[test]
+fn a_voter_being_removed_is_taken_out_only_under_its_checks() {
+    use MemberState::*;
+    use torngat_members::VoterRemoval;
+    let m = with_first(
+        &[
+            (2, controller("c2", Removing)),
+            (3, controller("c3", Voter)),
+        ],
+        Some(Some(1)),
+    );
+    let r = voters(&[1, 2, 3], &[]);
+    assert_eq!(demotion(&m, &r, 1), Some(Ok(Step::Demote(2))));
+    assert!(Step::Demote(2).changes_raft() && Step::HandOver(1).changes_raft());
+    // It answers nothing: the two others are a majority.
+    assert_eq!(
+        demotion(&m, &voters(&[1, 2, 3], &[2]), 1),
+        Some(Ok(Step::Demote(2)))
+    );
+    // Another voter does not answer: refused.
+    assert_eq!(
+        demotion(&m, &voters(&[1, 2, 3], &[3]), 1),
+        Some(Err((
+            2,
+            VoterRemoval::NoMajority {
+                remaining: 2,
+                reachable: 1
+            }
+        )))
+    );
+    // On member 2 leading: leadership to the first controller, or else (of four voters, the first
+    // down) to another voter in reach.
+    assert_eq!(demotion(&m, &r, 2), Some(Ok(Step::HandOver(1))));
+    assert_eq!(
+        demotion(&m, &voters(&[1, 2, 3, 4], &[1]), 2),
+        Some(Ok(Step::HandOver(3)))
+    );
+    // Taken out: a learner, which `plan` removes, then `removed`.
+    let mut out = voters(&[1, 3], &[]);
+    out.learners.insert(2);
+    assert_eq!(demotion(&m, &out, 1), None);
+    assert_eq!(plan(&m, &out, yes), vec![Step::Remove(2)]);
+    assert_eq!(plan(&m, &voters(&[1, 3], &[]), yes), vec![Step::Removed(2)]);
+    // Nothing while a change is in progress, or a record cannot be read.
+    let mut busy = r.clone();
+    busy.settled = false;
+    assert_eq!(demotion(&m, &busy, 1), None);
+    let unreadable = Members::from_rows(vec![
+        (
+            torngat_members::record_key(2).unwrap(),
+            Versioned {
+                revision: 3,
+                value: torngat_members::encode(&controller("c2", Removing)).unwrap(),
+            },
+        ),
+        (
+            torngat_members::record_key(9).unwrap(),
+            Versioned {
+                revision: 60,
+                value: b"{".to_vec(),
+            },
+        ),
+    ]);
+    assert_eq!(demotion(&unreadable, &r, 1), None);
+
+    // The first controller not known or not readable, the first controller itself, the last voter.
+    let removing = [(2, controller("c2", Removing))];
+    let two = voters(&[1, 2], &[]);
+    for first in [None, Some(None)] {
+        assert_eq!(
+            demotion(&with_first(&removing, first), &two, 1),
+            Some(Err((2, VoterRemoval::NoFirst))),
+            "{first:?}"
+        );
+    }
+    assert_eq!(
+        demotion(&with_first(&removing, Some(Some(2))), &two, 1),
+        Some(Err((2, VoterRemoval::First(2))))
+    );
+    let named = with_first(&removing, Some(Some(1)));
+    assert_eq!(
+        demotion(&named, &voters(&[2], &[]), 2),
+        Some(Err((2, VoterRemoval::Last(2))))
+    );
+    // A controller record `removing` that is not a voter is `plan`'s, as before.
+    assert_eq!(demotion(&named, &voters(&[1], &[]), 1), None);
 }

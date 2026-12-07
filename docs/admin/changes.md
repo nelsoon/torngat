@@ -237,7 +237,8 @@ booted. It then restarts `torngatd` to run the controller's services, and the le
   controller is for testing in this version.
 - A standby controller given `controller` in place of its role keeps its membership and number.
 - Taking `controller` away from the first controller is refused (not possible in this version). Taking it away from
-  another controller member removes its membership; the node deletes its copy and the keys.
+  another controller member removes its membership, a voter's too (refused for the last voter, and while the other
+  voters would not have a majority that answers); the node deletes its copy and the keys.
 - `torngat node set-roles <node> controller` on a node that does not pass these checks was accepted by the previous
   version and did nothing; it is refused now.
 - `torngat member list` says under the table what each controller member waits for.

@@ -473,8 +473,26 @@ give `standby-controller` (a new membership, a new number).
 
 Taking the role `controller` away from a controller member that never voted ends its membership as for a standby: it
 is taken out of the store's group, its membership becomes `removed`, and the node deletes its copy of the store, its
-member certificates and the two keys, then restarts `torngatd` as a plain node. Taking the role away from the first
-controller, or from any controller that votes, is refused: it is not possible in this version. A node that held the
+member certificates and the two keys, then restarts `torngatd` as a plain node.
+
+Taking the role away from a controller that votes (`voter`) ends its membership the same way, in more steps: if it
+leads the store, it hands leadership to the first controller (or another voter) first; it then stops voting, is taken
+out of the store's group, and its membership becomes `removed`; the node then writes its role back to a plain
+node's in `/var/lib/torngat/node.json` and restarts `torngatd`, which deletes its copy and the keys. It works while
+that controller is down, as long as the other voters can work without it. The command is refused, and nothing
+changes, when:
+
+- the node is the first controller (the one where you ran `torngatd init`, or the one a restore made): not possible
+  in this version, as every node reaches the cluster through it;
+- it is the store's last voter;
+- the other voters would not have a majority that answers now (for example, of three voters, one is already down:
+  bring it back first);
+- the controller you sent the command to does not lead the store (`503`: try again);
+- the store does not say which controller is the first (it always does in a cluster set up by this version).
+
+If a voter's membership is `removing` and stays so (`torngat member list` shows it as `removing` with `RAFT`
+`voter`), the leading controller's log says why (`a voter being removed is not taken out of the voters now`); it goes
+on by itself once the reason is gone. A node that held the
 keys keeps them on its disk until it hears that its membership ended; nothing takes back a key once it was copied.
 
 `torngat member renew` is refused for a controller. Inside a running cluster, take the role away instead of

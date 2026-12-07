@@ -244,7 +244,8 @@ of the model from day one.
   role is taken away. The role `controller` on another node than the first makes a controller record the same way
   (or turns a standby's record, `learner` or `ready`, into one under the same id), under a controller's checks: its
   key held in its TPM, the boot setting's `boot` and `db` lists set (`torngat_members::admit`); taking it away
-  from a controller that never voted marks its record `removing`, from a voter is refused in this version. Node
+  from a controller marks its record `removing`, from a voter too under the removal of a voter's checks
+  (below), and from the first controller is refused in this version. Node
   status shows the record (`status.member`). On the leader, the membership
   reconciler (`crates/controller/src/membership.rs`) moves Raft's membership after the records, one
   step per member per pass, each step starting from what the store and Raft say (a record moves by
@@ -253,7 +254,8 @@ of the model from day one.
   Raft's membership at a time, so a crash or a leader change anywhere is resumed by the next leader:
   a record `adding` whose node is active, holds the role of the record's kind and is enrolled with the record's key is
   added as a learner, then marked `learner`; a non-voting record then `ready` once caught up, a controller's once
-  it holds the keys (below); a controller record `ready` is made a voter (below), then marked `voter`; a record
+  it holds the keys (below); a controller record `ready` is made a voter (below), then marked `voter`; a voter
+  whose record is `removing` is taken out of the voters (below) and stays a learner; a record
   `removing` is taken out of Raft (no answer of the member needed), then marked `removed`. Learners that no current record names
   are taken out. The records follow the roles: a node that holds the role and whose records are all
   removed gets a new member under the checks of the role's grant (one function with the API's),
@@ -300,6 +302,15 @@ of the model from day one.
   loss, three or four tolerate one). A node whose role is the controller's acts on one instruction only, a leave
   of its own membership: it writes the role of an agent first, and its store and keys are wiped at its next
   start as a plain node.
+- Removal of a voter: one rule (`torngat_members::voter_removal`), checked by the API when the role is taken
+  away (on the leader) and again by the reconciler (`membership::demotion`) at each pass: never the first
+  controller, nor while the store does not record one (fail closed), nor the last voter, nor when the voters that
+  would remain do not have a majority heard from within 5 s. The leader being removed hands leadership over first
+  (to the first controller if it is in reach, bounded by 10 s); then the voter is taken out of the voters, kept a
+  learner, in one entry; then it is removed as any learner and its record marked `removed`; its node then gets the
+  leave of its membership. Each step starts from what the store and Raft say, so a crash between two is resumed
+  by the next leader. Only a controller's start error that depends on the cluster (no leader known, a read behind
+  the leader's read index) is tried again; any other ends the daemon, as before.
 - Members speak to each other on their peer port (`crates/peer`, `proto/peer.proto` in
   `crates/proto`): Raft travels in three services, each with its own bound on a message's size
   (`Replication`: appends; `Snapshot`: snapshots in chunks, with their length and SHA-256;

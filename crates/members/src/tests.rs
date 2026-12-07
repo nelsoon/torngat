@@ -1453,6 +1453,56 @@ async fn init_names_member_1_the_first_controller() {
     s.shutdown().await.unwrap();
 }
 
+/// A voter is taken out of the voters only when the stored first controller is known and is not
+/// it, another voter remains, and the voters that remain have a majority in reach; a voter that
+/// does not answer is taken out when the others can.
+#[test]
+fn a_voter_is_removed_only_when_the_others_keep_a_majority() {
+    let voters = |ids: &[NodeId]| ids.iter().copied().collect::<BTreeSet<_>>();
+    let all = |_: NodeId| true;
+    assert_eq!(
+        voter_removal(&voters(&[1, 2]), all, 2, None),
+        Err(VoterRemoval::NoFirst)
+    );
+    assert_eq!(
+        voter_removal(&voters(&[1, 2]), all, 1, Some(1)),
+        Err(VoterRemoval::First(1))
+    );
+    // A store whose only voter is not the first controller.
+    assert_eq!(
+        voter_removal(&voters(&[2]), all, 2, Some(1)),
+        Err(VoterRemoval::Last(2))
+    );
+    assert_eq!(voter_removal(&voters(&[1, 2]), all, 2, Some(1)), Ok(()));
+    let up = |ids: &'static [NodeId]| move |v: NodeId| ids.contains(&v);
+    // Three voters, the one removed down: the two others are a majority of two.
+    assert_eq!(
+        voter_removal(&voters(&[1, 2, 3]), up(&[1, 3]), 2, Some(1)),
+        Ok(())
+    );
+    // Four voters, one of the three that remain down: two of three.
+    assert_eq!(
+        voter_removal(&voters(&[1, 2, 3, 4]), up(&[1, 3]), 2, Some(1)),
+        Ok(())
+    );
+    // Three voters, another one down: one of the two that remain is not a majority.
+    assert_eq!(
+        voter_removal(&voters(&[1, 2, 3]), up(&[1, 2]), 2, Some(1)),
+        Err(VoterRemoval::NoMajority {
+            remaining: 2,
+            reachable: 1
+        })
+    );
+    // Four voters, two of the three that remain down.
+    assert_eq!(
+        voter_removal(&voters(&[1, 2, 3, 4]), up(&[1, 2]), 2, Some(1)),
+        Err(VoterRemoval::NoMajority {
+            remaining: 3,
+            reachable: 1
+        })
+    );
+}
+
 mod level_tests {
     use super::*;
     use crate::level::{self, Level, LevelError, Stored};

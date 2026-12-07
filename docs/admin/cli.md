@@ -79,7 +79,8 @@ has none and gets no instance until it has `compute` (see [Roles](nodes.md#roles
 reach it (see [Standby controllers](nodes.md#standby-controllers)); without it, `set-roles` prints the address it took.
 `controller` makes another node a controller that takes the keys and then votes, with stricter checks (its key in its TPM,
 the boot setting's `boot` and `db` lists set; see [More controllers](nodes.md#more-controllers)). Taking `controller`
-away from a controller that votes (the first one) is refused: not possible in this version.
+away from the first controller is refused (not possible in this version); from another voter it ends its membership,
+refused for the last voter and while the other voters would not keep a majority that answers.
 `node get` shows the membership in `status.member`.
 `node set-host-version` records the host image version a node is meant to run, beside the version it reports (`TARGET`, `-`
 for none; see [Target host version](nodes.md#target-host-version)). It is what `torngatd host-update stage` on the node

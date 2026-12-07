@@ -67,6 +67,67 @@ pub const FIRST_ID: NodeId = 1;
 /// Attempts of a write that other writers keep from happening (compare-and-swap conflicts).
 const ATTEMPTS: usize = 16;
 
+/// A member is in reach when it acknowledged the leader within this long (the leader's own Raft
+/// metrics): what a voter change counts on.
+pub const CONTACT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Why a voter is not taken out of the voters now ([`voter_removal`]).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum VoterRemoval {
+    /// The store records no first controller, or one that cannot be read: nothing tells which
+    /// voter every node dials, so none is removed (fail closed).
+    #[error(
+        "the store does not record its first controller (or it cannot be read): no voter is \
+         removed"
+    )]
+    NoFirst,
+    /// The cluster's first controller ([`first_key`]): every node dials it until nodes follow
+    /// the leader.
+    #[error(
+        "member {0} is the cluster's first controller, which every node dials until nodes follow \
+         the leader: it is not removed in this version"
+    )]
+    First(NodeId),
+    /// The only voter: a store without a voter has no leader.
+    #[error("member {0} is the store's only voter: the last voter is never removed")]
+    Last(NodeId),
+    /// The voters that would remain could not form their majority with those in reach now.
+    #[error(
+        "of the {remaining} voters that would remain, only {reachable} are in reach now: they \
+         could not form a majority (bring the others back first)"
+    )]
+    NoMajority { remaining: usize, reachable: usize },
+}
+
+/// Whether voter `id` may be taken out of `voters` now: refused when `first` (the stored first
+/// controller's id) is unknown or is `id`, when no voter would remain, and when the voters that
+/// would remain and are in reach (`in_reach`, the leader's view) are not a majority of them. A
+/// voter that does not answer is removed when the others can.
+pub fn voter_removal(
+    voters: &BTreeSet<NodeId>,
+    in_reach: impl Fn(NodeId) -> bool,
+    id: NodeId,
+    first: Option<NodeId>,
+) -> Result<(), VoterRemoval> {
+    let first = first.ok_or(VoterRemoval::NoFirst)?;
+    if first == id {
+        return Err(VoterRemoval::First(id));
+    }
+    let remaining: Vec<NodeId> = voters.iter().copied().filter(|v| *v != id).collect();
+    if remaining.is_empty() {
+        return Err(VoterRemoval::Last(id));
+    }
+    let reachable = remaining.iter().filter(|v| in_reach(**v)).count();
+    if reachable * 2 > remaining.len() {
+        Ok(())
+    } else {
+        Err(VoterRemoval::NoMajority {
+            remaining: remaining.len(),
+            reachable,
+        })
+    }
+}
+
 /// The counter: `platform/raft/nextid`.
 pub fn next_id_key() -> Result<Key, KeyError> {
     Key::new("platform", ["raft", "nextid"])
