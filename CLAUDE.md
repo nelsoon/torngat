@@ -93,7 +93,8 @@ without the owner's explicit approval in the PR.
   backup must still decrypt or be refused explicitly.
 - **Never:** delete a volume because it is unknown (only when told to); remove a tombstone;
   make a key again for a formatted volume or a destroyed uid; format a device other than one
-  whose first 16 MiB are zero or one this node began formatting and never opened.
+  whose first 16 MiB are zero, or one whose record says this node began formatting it and that
+  the node has not reported opened (and then only if its header has no key slot).
 - **Trust boundaries:** agent-reported data is untrusted and passes `validate()`; every control
   RPC goes through `identity::authenticate` (`Heartbeat` makes the same checks against the node
   index, see docs/SECURITY-NOTES.md); the API strips server-set metadata and runs every

@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use torngat_agent::storage::crypt::Header;
+use torngat_agent::storage::luks2::Slots;
 use torngat_agent::storage::{Crypt, Cryptsetup, Driver, FileDriver, mapping};
 use torngat_proto::storage::v1::attach_volume_response::Device;
 use torngat_proto::storage::v1::*;
@@ -225,7 +226,10 @@ fn blank_head(dev: &Path) -> bool {
 }
 
 /// A format cut by SIGKILL (the format's future is dropped: `kill_on_drop`) leaves something that
-/// is neither blank nor usable; the device is wiped and formatted again, and then opens.
+/// is neither blank nor usable, whose header the reader finds without a key slot; the device is
+/// wiped and formatted again, and then opens. This covers the primitives (cut, read, wipe, format,
+/// open) on the real tool, not the agent's decision, which `crates/controller/tests/storage.rs`
+/// covers with the fake.
 #[tokio::test]
 #[ignore = "needs root and cryptsetup"]
 async fn a_cut_format_is_wiped_and_formatted_again() {
@@ -264,6 +268,15 @@ async fn a_cut_format_is_wiped_and_formatted_again() {
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         if !blank_head(&dev) {
             left += 1;
+        }
+        // Read without writing: a cut format has no key slot, or (cut after its last header write)
+        // is complete and opens.
+        match c.key_slots(&dev).await.unwrap() {
+            Slots::NoKeySlot | Slots::Blank => {}
+            Slots::KeySlot => {
+                c.open(&dev, &name, &key).await.unwrap();
+                c.close(&name).await.unwrap();
+            }
         }
         let mut wiped = c.wipe(&dev).await;
         for _ in 0..50 {

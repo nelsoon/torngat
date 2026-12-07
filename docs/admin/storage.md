@@ -246,8 +246,11 @@ PUT /v1/platform/settings/images
 - The node records that it starts a volume's first format (`format_started`) before it begins: the first start of a
   volume takes one more round with the controller (its `message` says it waits for the format record until then).
   When the node next uses a volume with the record that was never reported opened, it opens it first: a complete
-  format is kept. One that does not open (a format cut by a power loss or a killed daemon) is wiped and done again:
-  it never held data. A volume being formatted is deleted only once its format ended.
+  format is kept. One that does not open is wiped and done again only if its encryption header has no key slot (a
+  format cut by a power loss or a killed daemon: it never held data); otherwise the volume's `message` gives the
+  error and nothing is wiped. A volume with the record whose key is gone (a restore from a backup that lacks it) is
+  left alone with the error "the volume's key is gone". A volume being formatted is deleted only once its format
+  ended.
 - Stopping or restarting `torngatd` waits for a running format to end (seconds) instead of cutting it. The unit
   signals only the daemon (`KillMode=mixed`): the other tools still running when the daemon exits (`lvm`, `zfs`,
   `ovs-vsctl`, `cryptsetup`, ...) are killed, as in a crash of the daemon.

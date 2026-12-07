@@ -12,6 +12,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use torngat_api::storage::LUKS_HEADER_BYTES;
 use uuid::Uuid;
 
+use super::luks2::{self, Slots};
+
 /// Names of the decrypted mappings: `torngat-vol-<uid>`. The udev rule
 /// `59-torngat-volumes.rules` keeps them from being probed: their content is the tenant's.
 pub const MAPPING_PREFIX: &str = "torngat-vol-";
@@ -46,6 +48,8 @@ pub trait Crypt: Clone + Send + Sync + 'static {
     /// Reads the device; [`Header::Luks`] comes from `cryptsetup isLuks`, which may rewrite a
     /// damaged header from its other copy: only for a device that is not being formatted again.
     fn header(&self, dev: &Path) -> impl Future<Output = Result<Header, String>> + Send;
+    /// What the header area of the device holds, read without writing ([`luks2::slots`]).
+    fn key_slots(&self, dev: &Path) -> impl Future<Output = Result<Slots, String>> + Send;
     /// Writes zeros over the first [`LUKS_HEADER_BYTES`] of a device that nothing holds open: what
     /// a format that was cut left there.
     fn wipe(&self, dev: &Path) -> impl Future<Output = Result<(), String>> + Send;
@@ -106,6 +110,15 @@ async fn blank(dev: &Path) -> Result<bool, String> {
     Ok(true)
 }
 
+/// The first [`LUKS_HEADER_BYTES`] of `dev`, read only.
+async fn head(dev: &Path) -> Result<Vec<u8>, String> {
+    let err = |e: std::io::Error| format!("{}: {e}", dev.display());
+    let mut f = tokio::fs::File::open(dev).await.map_err(err)?;
+    let mut buf = vec![0u8; LUKS_HEADER_BYTES as usize];
+    f.read_exact(&mut buf).await.map_err(err)?;
+    Ok(buf)
+}
+
 /// Runs cryptsetup with `key` (if any) on its standard input.
 async fn cryptsetup(args: &[&std::ffi::OsStr], key: Option<&[u8]>) -> Result<(), String> {
     use std::process::Stdio;
@@ -160,6 +173,11 @@ impl Crypt for Cryptsetup {
         .await
         .is_ok();
         Ok(if luks { Header::Luks } else { Header::Other })
+    }
+
+    async fn key_slots(&self, dev: &Path) -> Result<Slots, String> {
+        block_device(dev).await?;
+        Ok(luks2::slots(&head(dev).await?))
     }
 
     async fn wipe(&self, dev: &Path) -> Result<(), String> {
@@ -316,6 +334,15 @@ impl Crypt for FakeCrypt {
         } else {
             Header::Other
         })
+    }
+
+    /// A device the fake formatted has a key slot; any other is read.
+    async fn key_slots(&self, dev: &Path) -> Result<Slots, String> {
+        self.check()?;
+        if self.state().formatted.contains_key(dev) {
+            return Ok(Slots::KeySlot);
+        }
+        Ok(luks2::slots(&head(dev).await?))
     }
 
     async fn wipe(&self, dev: &Path) -> Result<(), String> {

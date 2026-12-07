@@ -225,6 +225,13 @@ async fn states() {
     v.status.attached_to = Some(user);
     save(&e, &scope(), &v).await;
     assert_eq!(key(&mut n1, &v).await, Err(Code::Internal));
+    // Nor once its first format began: its key was made before the record.
+    v.status.formatted = false;
+    v.status.format_started = true;
+    save(&e, &scope(), &v).await;
+    assert_eq!(key(&mut n1, &v).await, Err(Code::Internal));
+    v.status.format_started = false;
+    v.status.formatted = true;
 
     // Only while an instance uses it, also the first time; the node reports when it formatted it.
     v.status.formatted = false;
@@ -894,17 +901,6 @@ async fn interrupted_placement_growth_and_deletion() {
         code(n1.report_volume(vr(false, 0, true)).await),
         Err(Code::FailedPrecondition)
     );
-    // The record of a first format is kept, and never cleared by a report without it.
-    assert!(!now.status.format_started);
-    n1.report_volume(VolumeReport {
-        format_started: true,
-        ..vr(true, 3 * GIB, false)
-    })
-    .await
-    .unwrap();
-    n1.report_volume(vr(true, 3 * GIB, false)).await.unwrap();
-    let now = volume_now(&e, "a").await.unwrap();
-    assert!(now.status.format_started && !now.status.formatted);
 
     // Deletion: once the node deleted the blocks, the space, the key and the object go.
     let mut a = now;
@@ -912,6 +908,18 @@ async fn interrupted_placement_growth_and_deletion() {
     save(&e, &scope(), &a).await;
     key(&mut n1, &a).await.unwrap();
     a = volume_now(&e, "a").await.unwrap();
+    // The record of a first format (reported once the node has the key) is kept, and never
+    // cleared by a report without it.
+    assert!(!a.status.format_started);
+    n1.report_volume(VolumeReport {
+        format_started: true,
+        ..vr(true, 3 * GIB, false)
+    })
+    .await
+    .unwrap();
+    n1.report_volume(vr(true, 3 * GIB, false)).await.unwrap();
+    a = volume_now(&e, "a").await.unwrap();
+    assert!(a.status.format_started && !a.status.formatted);
     a.metadata.delete_time = Some(time::OffsetDateTime::now_utc());
     a.status.phase = VolumePhase::Deleting;
     save(&e, &scope(), &a).await;
@@ -1295,8 +1303,13 @@ async fn a_first_format_starts_only_once_its_record_is_stored() {
     crypt.state().hold_formats = Some(hold.clone());
     instance(&e, "i1", "n1", &["v1"]).await;
     until("format started", || async { crypt.state().formats == 1 }).await;
-    // While it runs: the record is stored, the volume is not formatted yet.
+    // While it runs: the record is stored, with the message of the pass that waited for it, and
+    // the volume is not formatted yet.
     assert!(status_flag(&e, "v1", "format_started").await);
+    assert_eq!(
+        message(&e, "v1").await,
+        "waiting for the controller to store the format record"
+    );
     assert!(!status_flag(&e, "v1", "formatted").await);
     assert!(!crypt.state().formatted.contains_key(&file));
     // It counts as running in this process: a daemon stop waits for it
@@ -1337,7 +1350,7 @@ async fn formatted_is_reported_only_after_the_volume_opened() {
     // Tried again at the next pass: opened first, and not formatted again by the process that
     // formatted it.
     until("open tried again", || async { crypt.state().opens >= 3 }).await;
-    assert_eq!(wipes_and_formats(&crypt), (1, 1));
+    assert_eq!(wipes_and_formats(&crypt), (0, 1));
     crypt.state().fail_open = false;
     until("opened", || async {
         crypt.state().open.contains_key(&mapping(uid))
@@ -1355,16 +1368,29 @@ async fn a_cut_first_format_is_wiped_and_formatted_again() {
     use torngat_agent::storage::mapping;
     let e = env(Vec::new(), false).await;
     let root = tempfile::TempDir::new().unwrap();
-    let (crypt, file, uid, _agent) = agent_with_a_volume(&e, root.path()).await;
-    // What a format that was cut leaves: its record, and neither zeros nor a header.
-    scribble(&file);
-    set_status(&e, "v1", "format_started", true).await;
+    let (crypt, file, uid, agent) = agent_with_a_volume(&e, root.path()).await;
+    // A first format (its key fetched, its record stored) is cut: the node stops, and the format
+    // ends without a header, leaving neither zeros nor a header the fake knows.
+    let hold = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    crypt.state().hold_formats = Some(hold.clone());
     instance(&e, "i1", "n1", &["v1"]).await;
+    until("format started", || async { crypt.state().formats == 1 }).await;
+    let agent = agent.stop().await;
+    hold.close();
+    until("format ended", || async {
+        !torngat_agent::storage::Formats::process().running(uid)
+    })
+    .await;
+    assert!(!crypt.state().formatted.contains_key(&file));
+    scribble(&file);
+    crypt.state().hold_formats = None;
+    // Started again: it does not open, its header has no key slot: wiped and formatted again.
+    let _agent = agent.restart();
     until("opened", || async {
         crypt.state().open.contains_key(&mapping(uid))
     })
     .await;
-    assert_eq!(wipes_and_formats(&crypt), (1, 1));
+    assert_eq!(wipes_and_formats(&crypt), (1, 2));
     assert!(blank_head(&file));
     until("formatted reported", || async {
         status_flag(&e, "v1", "formatted").await
@@ -1420,7 +1446,7 @@ async fn a_recorded_volume_that_opens_is_reported_formatted_and_never_wiped() {
         status_flag(&e, "v1", "formatted").await
     })
     .await;
-    assert_eq!(wipes_and_formats(&crypt), (1, 1));
+    assert_eq!(wipes_and_formats(&crypt), (0, 1));
     // The node restarts (its mapping gone) with a store that has the record but not `formatted`:
     // one restored from a backup made in between, or a stop before the report.
     let agent = agent.stop().await;
@@ -1435,7 +1461,7 @@ async fn a_recorded_volume_that_opens_is_reported_formatted_and_never_wiped() {
         status_flag(&e, "v1", "formatted").await
     })
     .await;
-    assert_eq!(wipes_and_formats(&crypt), (1, 1));
+    assert_eq!(wipes_and_formats(&crypt), (0, 1));
     assert!(crypt.state().formatted.contains_key(&file));
     e.store.shutdown().await.unwrap();
 }
@@ -1462,7 +1488,7 @@ async fn a_dropped_pass_does_not_cut_a_running_format() {
         crypt.state().open.contains_key(&mapping(uid))
     })
     .await;
-    assert_eq!(wipes_and_formats(&crypt), (1, 1));
+    assert_eq!(wipes_and_formats(&crypt), (0, 1));
     e.store.shutdown().await.unwrap();
 }
 
@@ -1493,6 +1519,54 @@ async fn a_deletion_waits_for_a_running_format() {
     })
     .await;
     assert!(!file.exists());
+    e.store.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_volume_with_its_record_and_without_its_key_is_left_alone() {
+    let e = env(Vec::new(), false).await;
+    let root = tempfile::TempDir::new().unwrap();
+    let (crypt, _, uid, _agent) = agent_with_a_volume(&e, root.path()).await;
+    // A store restored with the record but without the key record (made before it).
+    set_status(&e, "v1", "format_started", true).await;
+    instance(&e, "i1", "n1", &["v1"]).await;
+    until("key refused", || async {
+        message(&e, "v1").await.contains("key is gone")
+    })
+    .await;
+    assert!(
+        read::<serde_json::Value>(&e, keys::volume_key(uid).unwrap())
+            .await
+            .is_none()
+    );
+    assert_eq!(wipes_and_formats(&crypt), (0, 0));
+    assert_eq!(crypt.state().opens, 0);
+    e.store.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_complete_format_that_does_not_open_is_never_wiped() {
+    let e = env(Vec::new(), false).await;
+    let root = tempfile::TempDir::new().unwrap();
+    let (crypt, file, _, agent) = agent_with_a_volume(&e, root.path()).await;
+    instance(&e, "i1", "n1", &["v1"]).await;
+    until("formatted reported", || async {
+        status_flag(&e, "v1", "formatted").await
+    })
+    .await;
+    // The node restarts with the record and without `formatted`, and the open fails for another
+    // reason than a cut format (a device mapper error, another key): the header has a key slot.
+    let agent = agent.stop().await;
+    crypt.state().open.clear();
+    crypt.state().fail_open = true;
+    set_status(&e, "v1", "formatted", false).await;
+    let _agent = agent.restart();
+    until("refused", || async {
+        message(&e, "v1").await.contains("has a key slot")
+    })
+    .await;
+    assert_eq!(wipes_and_formats(&crypt), (0, 1));
+    assert!(crypt.state().formatted.contains_key(&file));
     e.store.shutdown().await.unwrap();
 }
 

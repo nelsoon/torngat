@@ -5,7 +5,8 @@
 //!   opened it) and either its header area is blank or this node began formatting it
 //!   (`format_started`, which the node reports for a blank one and reads back before it formats);
 //!   never over anything else. A volume with the record is opened first: only one that does not
-//!   open (a format that was cut) is wiped and formatted again. A format runs to its end, also when
+//!   open and whose header has no key slot ([`luks2`]: a format that was cut) is wiped and
+//!   formatted again. A format runs to its end, also when
 //!   its pass is dropped or the daemon stops ([`formats`]), and a deletion waits for it.
 //! - Nothing writes to a volume (an instance's disk, a fill) before the controller has `formatted`:
 //!   one that may hold data is never formatted again.
@@ -18,6 +19,7 @@ pub mod crypt;
 pub mod driver;
 pub mod files;
 pub mod formats;
+pub mod luks2;
 pub mod lvm;
 mod md;
 pub mod zfs;
@@ -210,8 +212,8 @@ pub struct Storage<D, C> {
     open: BTreeMap<Uuid, u64>,
     /// Scrubs of each pool, as this agent saw them.
     scrubs: HashMap<Uuid, Scrubs>,
-    /// Volumes this process formatted and has not opened yet: one that does not open is not
-    /// formatted again, each pass, until the process restarts.
+    /// Volumes this process formatted, or began to, and has not opened yet: one that does not open
+    /// (or whose format failed) is not formatted again at each pass, until the process restarts.
     formatted_here: BTreeSet<Uuid>,
 }
 
@@ -485,6 +487,10 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
             }
             // Still open: the controller does not give it to another instance yet.
             r.open |= busy.contains(&name);
+            // Sent again until stored: a format waits for its record.
+            if r.format_started && !v.status.format_started {
+                self.volumes_reported.remove(&v.metadata.uid);
+            }
             report(&mut self.volumes_reported, v.metadata.uid, r, |r| {
                 client.report_volume(r)
             })
@@ -753,11 +759,12 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
             _ => return Err("the driver answered with an unknown kind of device".into()),
         };
         if v.status.format_started && !v.status.formatted {
-            // This node began formatting it and never reported it opened. Opened first, with its
-            // key (never probed with `isLuks`, which writes): a format that completed opens, and is
-            // never wiped (a stop before the report, a store restored from before `formatted`).
-            // One that does not open never held data: wiped and formatted again. Not while a
-            // format of it runs (left by a pass that was dropped).
+            // Its record says this node began formatting it, and it was not reported opened.
+            // Opened first, with its key: a format that completed opens, and is never wiped (a
+            // stop before the report, a store restored from before `formatted`). One that does not
+            // open is wiped and formatted again only if its header, read without writing, has no
+            // key slot (a format that was cut: it never held data); anything else is an error on
+            // the volume. Not while a format of it runs (left by a pass that was dropped).
             let running = Formats::process()
                 .start(uid)
                 .map_err(|w| w.message().to_owned())?;
@@ -767,13 +774,27 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
                 if self.formatted_here.contains(&uid) {
                     return Err(e);
                 }
-                self.format(running, dev.clone(), key.clone()).await?;
+                let wipe = match self.crypt.key_slots(&dev).await? {
+                    luks2::Slots::Blank => false,
+                    luks2::Slots::NoKeySlot => true,
+                    luks2::Slots::KeySlot => {
+                        return Err(format!(
+                            "{e}: its encryption header has a key slot, so its format completed: \
+                             it is not formatted again"
+                        ));
+                    }
+                };
+                // Before the format: one that keeps failing is not done again at each pass.
                 self.formatted_here.insert(uid);
+                self.format(running, dev.clone(), key.clone(), wipe).await?;
                 tracing::info!(volume = %uid, "volume formatted");
                 self.crypt.open(&dev, &name, &key).await?;
             }
             self.formatted_here.remove(&uid);
         } else {
+            if Formats::process().running(uid) {
+                return Err(formats::NotStarted::Running.message().into());
+            }
             match self.crypt.header(&dev).await? {
                 crypt::Header::Blank if v.status.formatted => {
                     return Err(
@@ -781,7 +802,10 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
                     );
                 }
                 crypt::Header::Blank => {
-                    // Formatted once the controller has stored this (read back at a later pass).
+                    // The key first (the controller makes its record): a store that has the
+                    // format record has the key too. Formatted once the controller has stored the
+                    // record (read back at a later pass).
+                    self.key(client, v).await?;
                     report.format_started = true;
                     report.message = "waiting for the controller to store the format record".into();
                     return Ok(());
@@ -805,19 +829,22 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
         Ok(())
     }
 
-    /// Wipes and formats `dev`, the device of the volume that `running` holds, in a task of its
-    /// own: a pass that is dropped (a session that ends) does not cut it, and a daemon stop waits
-    /// for it.
+    /// Formats `dev`, the device of the volume that `running` holds, after wiping its header area
+    /// if `wipe` (it is not blank), in a task of its own: a pass that is dropped (a session that
+    /// ends) does not cut it, and a daemon stop waits for it.
     async fn format(
         &self,
         running: formats::FormatRunning<'static>,
         dev: PathBuf,
         key: Zeroizing<Vec<u8>>,
+        wipe: bool,
     ) -> Result<(), String> {
         let crypt = self.crypt.clone();
         tokio::spawn(async move {
             let _running = running;
-            crypt.wipe(&dev).await?;
+            if wipe {
+                crypt.wipe(&dev).await?;
+            }
             crypt.format(&dev, &key).await
         })
         .await
@@ -1073,6 +1100,91 @@ mod tests {
                 .last_scrub_end,
             50
         );
+    }
+
+    fn object<T: serde::de::DeserializeOwned>(
+        name: &str,
+        spec: serde_json::Value,
+        status: serde_json::Value,
+    ) -> T {
+        serde_json::from_value(serde_json::json!({
+            "metadata": {"name": name, "scope": Scope::Platform, "uid": Uuid::now_v7(), "generation": 1},
+            "spec": spec,
+            "status": status,
+        }))
+        .unwrap()
+    }
+
+    /// Storage on no driver, with `open` open as of its last pass.
+    fn storage(open: &[&Volume]) -> Storage<NoDriver, FakeCrypt> {
+        let mut s = Storage::new(NoDriver, FakeCrypt::default(), Uuid::now_v7());
+        s.open = open.iter().map(|v| (v.metadata.uid, GIB)).collect();
+        s
+    }
+
+    const GIB: u64 = 1 << 30;
+
+    /// Nothing writes to a volume before the controller has `formatted`: one that opened but whose
+    /// report is not stored yet may still be formatted again (its record says this node began
+    /// formatting it and did not report it opened).
+    #[test]
+    fn an_instance_gets_a_disk_only_once_the_controller_has_formatted() {
+        let inst: Instance = object(
+            "i1",
+            serde_json::json!({"vcpus": 1, "memory_mib": 256, "disks": [{"volume": "v1"}]}),
+            serde_json::json!({}),
+        );
+        let mut v: Volume = object(
+            "v1",
+            serde_json::json!({"volume_type": "fast", "size_gib": 1}),
+            serde_json::json!({"phase": "ready", "attached_to": inst.metadata.uid,
+                "format_started": true}),
+        );
+        let fast: VolumeType = object(
+            "fast",
+            serde_json::json!({"pools": ["p1"]}),
+            serde_json::json!(null),
+        );
+        let assigned = |v: &Volume| Assigned {
+            volumes: vec![v.clone()],
+            volume_types: vec![fast.clone()],
+            ..Default::default()
+        };
+        let s = storage(&[&v]);
+        let disks = s.disks(Some(&assigned(&v)), &inst);
+        assert!(disks.ready.is_empty());
+        assert_eq!(disks.waiting.as_deref(), Some("waiting for volume v1"));
+        v.status.formatted = true;
+        let disks = s.disks(Some(&assigned(&v)), &inst);
+        assert_eq!(disks.ready.len(), 1);
+        assert_eq!(disks.waiting, None);
+    }
+
+    #[test]
+    fn a_fill_writes_only_once_the_controller_has_formatted() {
+        let image = Uuid::now_v7();
+        let mut src: Volume = object(
+            "image-vol",
+            serde_json::json!({"volume_type": "fast", "size_gib": 1}),
+            serde_json::json!({"phase": "ready", "formatted": true, "owner": {"image": image}}),
+        );
+        src.status.owner = Some(VolumeOwner::Image { image });
+        let mut v: Volume = object(
+            "v1",
+            serde_json::json!({"volume_type": "fast", "size_gib": 1}),
+            serde_json::json!({"phase": "ready", "format_started": true,
+                "fill": {"image": image, "volume": src.metadata.uid, "size_bytes": 1024}}),
+        );
+        let assigned = |v: &Volume| Assigned {
+            volumes: vec![src.clone(), v.clone()],
+            ..Default::default()
+        };
+        let s = storage(&[&src, &v]);
+        assert!(s.fills(&assigned(&v)).is_empty());
+        v.status.formatted = true;
+        let fills = s.fills(&assigned(&v));
+        assert_eq!(fills.len(), 1);
+        assert_eq!(fills[0].0, v.metadata.uid);
     }
 
     #[test]
