@@ -1237,8 +1237,8 @@ async fn agent_with_a_volume(
     )
 }
 
-/// Writes something that is neither zeros nor a header the fake knows where the header goes: what a
-/// cut format leaves.
+/// Writes something that is neither zeros, nor a header the fake knows, nor what a cut format
+/// leaves, where the header goes.
 fn scribble(file: &std::path::Path) {
     use std::io::{Seek, Write};
     let mut f = std::fs::OpenOptions::new().write(true).open(file).unwrap();
@@ -1363,17 +1363,21 @@ async fn formatted_is_reported_only_after_the_volume_opened() {
     e.store.shutdown().await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_cut_first_format_is_wiped_and_formatted_again() {
-    use torngat_agent::storage::mapping;
-    let e = env(Vec::new(), false).await;
-    let root = tempfile::TempDir::new().unwrap();
-    let (crypt, file, uid, agent) = agent_with_a_volume(&e, root.path()).await;
-    // A first format (its key fetched, its record stored) is cut: the node stops, and the format
-    // ends without a header, leaving neither zeros nor a header the fake knows.
+/// A first format (its key fetched, its record stored) cut: the node stops, and the format ends
+/// without a header. Returns the stopped agent.
+async fn cut_first_format(
+    e: &Env,
+    root: &std::path::Path,
+) -> (
+    torngat_agent::storage::FakeCrypt,
+    std::path::PathBuf,
+    Uuid,
+    Agent,
+) {
+    let (crypt, file, uid, agent) = agent_with_a_volume(e, root).await;
     let hold = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
     crypt.state().hold_formats = Some(hold.clone());
-    instance(&e, "i1", "n1", &["v1"]).await;
+    instance(e, "i1", "n1", &["v1"]).await;
     until("format started", || async { crypt.state().formats == 1 }).await;
     let agent = agent.stop().await;
     hold.close();
@@ -1382,8 +1386,28 @@ async fn a_cut_first_format_is_wiped_and_formatted_again() {
     })
     .await;
     assert!(!crypt.state().formatted.contains_key(&file));
-    scribble(&file);
     crypt.state().hold_formats = None;
+    (crypt, file, uid, agent)
+}
+
+/// What a real cut format leaves (see the lab test in `crates/agent/tests/luks.rs`): the headers
+/// not written yet, random bytes in the key slot area after them.
+fn cut_leftovers(file: &std::path::Path) {
+    use std::io::{Seek, Write};
+    let mut f = std::fs::OpenOptions::new().write(true).open(file).unwrap();
+    f.seek(std::io::SeekFrom::Start(0x8000)).unwrap();
+    let random: Vec<u8> = (0..1u32 << 20).map(|i| (i * 151 + 7) as u8).collect();
+    f.write_all(&random).unwrap();
+    f.sync_all().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cut_first_format_is_wiped_and_formatted_again() {
+    use torngat_agent::storage::mapping;
+    let e = env(Vec::new(), false).await;
+    let root = tempfile::TempDir::new().unwrap();
+    let (crypt, file, uid, agent) = cut_first_format(&e, root.path()).await;
+    cut_leftovers(&file);
     // Started again: it does not open, its header has no key slot: wiped and formatted again.
     let _agent = agent.restart();
     until("opened", || async {
@@ -1396,6 +1420,23 @@ async fn a_cut_first_format_is_wiped_and_formatted_again() {
         status_flag(&e, "v1", "formatted").await
     })
     .await;
+    e.store.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recorded_volume_with_what_a_cut_format_cannot_leave_is_never_wiped() {
+    let e = env(Vec::new(), false).await;
+    let root = tempfile::TempDir::new().unwrap();
+    let (crypt, file, _, agent) = cut_first_format(&e, root.path()).await;
+    // Something else at the start of the device (a driver that gave another device's path).
+    scribble(&file);
+    let _agent = agent.restart();
+    until("refused", || async {
+        message(&e, "v1").await.contains("cannot be judged")
+    })
+    .await;
+    assert_eq!(wipes_and_formats(&crypt), (0, 1));
+    assert!(!blank_head(&file));
     e.store.shutdown().await.unwrap();
 }
 

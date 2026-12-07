@@ -781,8 +781,8 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
                     luks2::Slots::NoKeySlot => true,
                     luks2::Slots::KeySlot => {
                         return Err(format!(
-                            "{e}: its encryption header has a key slot, so its format completed: \
-                             it is not formatted again"
+                            "{e}: its encryption header has a key slot, or cannot be judged: it \
+                             is not formatted again"
                         ));
                     }
                 };

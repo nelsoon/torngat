@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use torngat_agent::storage::crypt::Header;
-use torngat_agent::storage::luks2::Slots;
+use torngat_agent::storage::luks2::{self, Slots};
 use torngat_agent::storage::{Crypt, Cryptsetup, Driver, FileDriver, mapping};
 use torngat_proto::storage::v1::attach_volume_response::Device;
 use torngat_proto::storage::v1::*;
@@ -244,14 +244,59 @@ async fn volumes_on_loop_devices() {
 
 /// Whether the first 16 MiB of `dev` are zeros, read here: `cryptsetup isLuks` (what
 /// [`Crypt::header`] runs on a device that is not blank) may write to it.
-fn blank_head(dev: &Path) -> bool {
+/// The first 16 MiB of `dev`: the header area.
+fn head(dev: &Path) -> Vec<u8> {
     use std::io::Read;
     let mut head = vec![0u8; 16 * MIB as usize];
     std::fs::File::open(dev)
         .unwrap()
         .read_exact(&mut head)
         .unwrap();
-    head.iter().all(|&b| b == 0)
+    head
+}
+
+fn blank_head(dev: &Path) -> bool {
+    head(dev).iter().all(|&b| b == 0)
+}
+
+/// What a cut format of a blank device leaves in the first 32 KiB: zeros or the primary header's
+/// magic, then zeros or the secondary's (checked here apart from the reader's own rule).
+fn cut_shape(head: &[u8]) -> bool {
+    let zero = |b: &[u8]| b.iter().all(|&x| x == 0);
+    (zero(&head[..0x4000]) || head.starts_with(b"LUKS\xba\xbe"))
+        && (zero(&head[0x4000..0x8000]) || head[0x4000..].starts_with(b"SKUL\xba\xbe"))
+}
+
+/// Detaches a loop device the test attached if the test ends before it does (a failed assertion):
+/// the mapping closed, then the loop device. Disarmed once the test detached it itself, so that a
+/// loop device number given to someone else meanwhile is never touched.
+struct Attached {
+    dev: Option<PathBuf>,
+    name: String,
+}
+
+impl Attached {
+    fn new(dev: &Path, name: &str) -> Self {
+        Self {
+            dev: Some(dev.to_owned()),
+            name: name.to_owned(),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.dev = None;
+    }
+}
+
+impl Drop for Attached {
+    fn drop(&mut self) {
+        if let Some(dev) = &self.dev {
+            let _ = Command::new("cryptsetup")
+                .args(["close", &self.name])
+                .output();
+            let _ = Command::new("losetup").arg("-d").arg(dev).output();
+        }
+    }
 }
 
 /// A format cut by SIGKILL (the format's future is dropped: `kill_on_drop`) leaves something that
@@ -280,6 +325,7 @@ async fn a_cut_format_is_wiped_and_formatted_again() {
     .await
     .unwrap();
     let dev = attach(&d, &pool, uid).await;
+    let mut attached = Attached::new(&dev, &name);
     let key = [7u8; 32];
 
     // A format takes about 0.1 s, most of it filling the key slot area with random bytes.
@@ -295,21 +341,36 @@ async fn a_cut_format_is_wiped_and_formatted_again() {
         }
         // Killed; the device is ours again once it has gone (the wipe opens it exclusively).
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        if !blank_head(&dev) {
+        // Read without writing, before the open (which may rewrite a header from its other copy).
+        let h = head(&dev);
+        let blank = h.iter().all(|&b| b == 0);
+        if !blank {
             left += 1;
         }
-        // Read without writing, before the open (which may rewrite a header from its other copy):
-        // the reader finds a key slot exactly when the format completed, which the key tells.
         let slots = c.key_slots(&dev).await.unwrap();
+        let judged = luks2::judged(&h);
         let completed = c.open(&dev, &name, &key).await.is_ok();
         if completed {
             c.close(&name).await.unwrap();
         }
-        assert_eq!(
-            slots == Slots::KeySlot,
-            completed,
-            "cut at {ms} ms: {slots:?}, the key opens it: {completed}"
+        eprintln!(
+            "cut at {ms} ms: blank {blank}, primary {}, secondary {}, {slots:?}, judged {judged}, \
+             the key opens it: {completed}",
+            h.starts_with(b"LUKS\xba\xbe"),
+            h[0x4000..].starts_with(b"SKUL\xba\xbe"),
         );
+        // What the reader expects of a cut format is what a real one leaves.
+        assert!(
+            cut_shape(&h),
+            "cut at {ms} ms: not the shape of a cut format"
+        );
+        // A complete format has a key slot; one that is not complete has none, where the reader
+        // can judge every copy of its header (what it cannot judge counts as a key slot).
+        if completed {
+            assert_eq!(slots, Slots::KeySlot, "cut at {ms} ms");
+        } else if judged {
+            assert_ne!(slots, Slots::KeySlot, "cut at {ms} ms");
+        }
         let mut wiped = c.wipe(&dev).await;
         for _ in 0..50 {
             if wiped.is_ok() {
@@ -337,6 +398,7 @@ async fn a_cut_format_is_wiped_and_formatted_again() {
     })
     .await
     .unwrap();
+    attached.disarm();
     d.delete_volume(DeleteVolumeRequest {
         pool: pool.clone(),
         uid: uid.to_string(),
@@ -346,8 +408,9 @@ async fn a_cut_format_is_wiped_and_formatted_again() {
     d.release_pool(ReleasePoolRequest { pool }).await.unwrap();
 }
 
-/// The header reader on what cryptsetup itself writes, with its default options (not the agent's):
-/// a blank device, a complete format, and the same once its only key slot is removed.
+/// The header reader on what cryptsetup itself writes, with its default layout (not the agent's
+/// options; a fast key derivation, which changes no layout): a blank device, a complete format,
+/// and the same once its only key slot is removed.
 #[tokio::test]
 #[ignore = "needs root and cryptsetup"]
 async fn real_headers_are_read_as_cryptsetup_wrote_them() {
@@ -368,6 +431,7 @@ async fn real_headers_are_read_as_cryptsetup_wrote_them() {
     .await
     .unwrap();
     let dev = attach(&d, &pool, uid).await;
+    let mut attached = Attached::new(&dev, &mapping(uid));
     let path = dev.to_string_lossy().into_owned();
 
     assert_eq!(c.key_slots(&dev).await.unwrap(), Slots::Blank);
@@ -377,6 +441,10 @@ async fn real_headers_are_read_as_cryptsetup_wrote_them() {
             "--batch-mode",
             "--type",
             "luks2",
+            "--pbkdf",
+            "pbkdf2",
+            "--pbkdf-force-iterations",
+            "1000",
             "--key-file",
             "-",
             &path,
@@ -394,6 +462,7 @@ async fn real_headers_are_read_as_cryptsetup_wrote_them() {
     })
     .await
     .unwrap();
+    attached.disarm();
     d.delete_volume(DeleteVolumeRequest {
         pool: pool.clone(),
         uid: uid.to_string(),

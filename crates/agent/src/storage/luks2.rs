@@ -7,6 +7,13 @@
 //! of the whole header with the checksum field zeroed. A copy that fails these is ignored, as
 //! cryptsetup ignores it. Anything this reader cannot judge (another checksum algorithm, another
 //! version, JSON that does not parse) counts as a key slot: never a reason to wipe.
+//!
+//! Nor is anything that a cut format of a blank device cannot leave. The node formats with
+//! cryptsetup's default metadata size (16 KiB): the primary header in the first 16 KiB, the
+//! secondary in the next 16 KiB, the key slot area (random bytes) after them. So the first 16 KiB
+//! are zeros or begin with the primary's magic, the next 16 KiB zeros or the secondary's magic;
+//! other content there (a file system, a partition table, data: a device that is not the one this
+//! node formatted) counts as a key slot.
 
 use sha2::{Digest, Sha256};
 
@@ -98,23 +105,41 @@ fn copy(head: &[u8], offset: usize, magic: &[u8; 6]) -> Found {
     }
 }
 
+/// Where the node's format puts each copy of the header, with its magic: what a cut format of a
+/// blank device leaves there is zeros or a (maybe torn) copy that begins with that magic.
+const LAYOUT: [(std::ops::Range<usize>, &[u8; 6]); 2] =
+    [(0..0x4000, PRIMARY), (0x4000..0x8000, SECONDARY)];
+
 /// What `head`, the first bytes of a device (at least the largest header and its secondary copy),
 /// holds.
 pub fn slots(head: &[u8]) -> Slots {
     if head.iter().all(|&b| b == 0) {
         return Slots::Blank;
     }
-    let copies = std::iter::once(copy(head, 0, PRIMARY))
-        .chain(SIZES.iter().map(|&at| copy(head, at, SECONDARY)));
-    let mut any_slot = false;
-    for c in copies {
-        any_slot |= matches!(c, Found::Unknown | Found::Valid { key_slot: true });
+    let shaped = LAYOUT.iter().all(|(at, magic)| {
+        head.get(at.clone())
+            .is_some_and(|h| h.starts_with(*magic) || h.iter().all(|&b| b == 0))
+    });
+    if !shaped {
+        return Slots::KeySlot;
     }
-    if any_slot {
+    if copies(head).any(|c| matches!(c, Found::Unknown | Found::Valid { key_slot: true })) {
         Slots::KeySlot
     } else {
         Slots::NoKeySlot
     }
+}
+
+/// Every place cryptsetup looks for a copy of the header, and what it holds.
+fn copies(head: &[u8]) -> impl Iterator<Item = Found> + '_ {
+    std::iter::once(copy(head, 0, PRIMARY))
+        .chain(SIZES.iter().map(move |&at| copy(head, at, SECONDARY)))
+}
+
+/// Whether this reader can judge every copy of the header in `head`: if not, [`slots`] says
+/// [`Slots::KeySlot`] without knowing. For the lab test, which tells the two apart.
+pub fn judged(head: &[u8]) -> bool {
+    copies(head).all(|c| c != Found::Unknown)
 }
 
 #[cfg(test)]
@@ -224,6 +249,39 @@ mod tests {
         let mut a = area();
         a[..6].copy_from_slice(PRIMARY);
         a[6..8].copy_from_slice(&[0, 1]);
+        assert_eq!(slots(&a), Slots::KeySlot);
+        assert!(!judged(&a));
+        // What it judges: a key slot it found.
+        let mut a = area();
+        put(&mut a, 0, PRIMARY, b"sha256", ONE);
+        assert!(judged(&a));
+    }
+
+    #[test]
+    fn what_a_cut_format_cannot_leave_counts_as_a_key_slot() {
+        // An ext4 file system: its superblock magic at 1024 + 56.
+        let mut a = area();
+        a[1024 + 56..1024 + 58].copy_from_slice(&0xef53u16.to_le_bytes());
+        assert_eq!(slots(&a), Slots::KeySlot);
+        // An MBR (boot signature at 510) and a GPT header (at 512).
+        let mut a = area();
+        a[510..512].copy_from_slice(&[0x55, 0xaa]);
+        a[512..520].copy_from_slice(b"EFI PART");
+        assert_eq!(slots(&a), Slots::KeySlot);
+        // Plain data from the first byte.
+        let mut a = area();
+        for (i, b) in a[..0x8000].iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(13).wrapping_add(1);
+        }
+        assert_eq!(slots(&a), Slots::KeySlot);
+        // Data where the secondary goes, the primary valid without a key slot.
+        let mut a = area();
+        put(&mut a, 0, PRIMARY, b"sha256", EMPTY);
+        a[0x4000 + 100] = 1;
+        assert_eq!(slots(&a), Slots::KeySlot);
+        // Something else where the secondary goes: its magic at the primary's place.
+        let mut a = area();
+        a[0x4000..0x4006].copy_from_slice(PRIMARY);
         assert_eq!(slots(&a), Slots::KeySlot);
     }
 
