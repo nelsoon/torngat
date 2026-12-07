@@ -33,8 +33,8 @@ node; without them no update can be made.
   other node loses its role `controller`.
 - It also runs in place on a stopped node of the cluster (a controller, a standby or a plain node): the node keeps its
   name, key, volumes and its admin token file; its old store is moved to `/var/lib/torngat/replaced/`. Refused when
-  the node's CA is not the backup's, or when its key is in a file while the cluster requires TPMs. `--name` names the
-  node on an empty directory. See [Restore](backup.md#restore).
+  the node's CA is not the backup's, when its key is in a file while the cluster requires TPMs, or, on a node that is
+  not a controller, when its `admin-token` is not a regular file. `--name` names the node on an empty directory. See [Restore](backup.md#restore).
 - Backups now record their cluster's identity (backup format 2). Backups of the previous version still restore; the
   previous version refuses a backup made by this one.
 - Renewal tokens of nodes are not restored: a node whose certificate expired joins again.

@@ -1041,8 +1041,9 @@ fn controller_with_backup(dir: &Path, file: &str) -> String {
 /// Every check of a restore in place is made before anything is moved or written: a CA in `pki/`
 /// that is not the backup's, a platform key that is not the backup's, no node certificate or one
 /// that cannot be read, an admin token file (on a node whose role is the controller's) that cannot
-/// be read or is not a token, a half-made admin token, and a key in a file while the backup's
-/// cluster requires TPMs: each refused, the node's files (its store, member directory and
+/// be read or is not a token (on a node whose role is not the controller's, one that is not a
+/// regular file), a half-made admin token, and a key in a file while the backup's cluster requires
+/// TPMs: each refused, the node's files (its store, member directory and
 /// `node.json` included) byte for byte as they were, and nothing set aside. With every file back,
 /// the restore is taken.
 #[test]
@@ -1080,7 +1081,15 @@ fn a_restore_in_place_refused_leaves_the_node_as_it_was() {
     let half_made = |a: &Path| write_private(&a.join("admin-token.new"), &[b'x'; 40]);
     // The backup, the files the change touches (put back after), the change, the refusal.
     type Case<'a> = (&'a str, &'a [&'a str], &'a dyn Fn(&Path), &'a str);
-    let cases: [Case; 8] = [
+    // A node whose role is not the controller's, with an admin token file that is not a file.
+    let as_agent = |a: &Path| {
+        let mut cfg = node_json(a);
+        cfg["role"] = json("agent");
+        write_private(&a.join("node.json"), &serde_json::to_vec(&cfg).unwrap());
+        std::fs::remove_file(a.join("admin-token")).unwrap();
+        std::fs::create_dir(a.join("admin-token")).unwrap();
+    };
+    let cases: [Case; 9] = [
         (
             "backup",
             &["pki/ca.pem", "pki/ca.key"],
@@ -1119,6 +1128,12 @@ fn a_restore_in_place_refused_leaves_the_node_as_it_was() {
             &["admin-token"],
             &token("short"),
             "admin-token: admin token must be at least",
+        ),
+        (
+            "backup",
+            &["node.json", "admin-token"],
+            &as_agent,
+            "admin-token: not a regular file, so it cannot be replaced",
         ),
         (
             "backup",

@@ -65,8 +65,9 @@ A restore in place checks everything it reads on the node before it asks you to 
 moved or written, when the node's cluster CA (`identity/ca.pem`) is not the backup's (a node of another cluster), when
 the node's key is in a file while the backup's cluster requires TPMs, when the node holds a cluster CA (`pki/`) or a
 platform key (`keys/platform.key`) that is not the backup's, when its node certificate (`identity/node.pem`) is missing
-or cannot be read, when the admin token file of a controller cannot be read or holds no token, and while a new admin
-token is half made (`admin-token.new`: run `torngatd new-admin-token` again first). It moves the
+or cannot be read, when the admin token file of a controller cannot be read or holds no token, when the
+`admin-token` of a node that is not a controller is not a regular file (a directory or a link: it is replaced, so
+remove it first), and while a new admin token is half made (`admin-token.new`: run `torngatd new-admin-token` again first). It moves the
 node's copy of the store, if it has one, to `/var/lib/torngat/replaced/<old cluster uid>-<UTC time>/` with its old
 membership (`section.json`), and never deletes it: that copy holds the old cluster's keys, wrapped. Each restore in
 place makes another such directory. Delete them when you no longer need them, with `torngatd` stopped:

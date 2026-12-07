@@ -279,8 +279,9 @@ struct InPlace {
 /// refusal leaves the node as it was: the node's CA file must be the backup's (the node is of that
 /// cluster); its key must not be in a file when the backup requires TPMs (in place the key is
 /// kept, never made again); a CA (`pki/`) or a platform key already on the node must be the
-/// backup's (never replaced); its node certificate must be there; and, on a node whose role is the
-/// controller's, its admin token file, if any, must be readable and a token.
+/// backup's (never replaced); its node certificate must be there; and its admin token file, if any,
+/// must be readable and a token on a node whose role is the controller's, a regular file on another
+/// ([`replaceable_token`]).
 fn check_in_place(
     data: &Path,
     (cfg, _held): (Box<NodeConfig>, std::fs::File),
@@ -323,7 +324,10 @@ fn check_in_place(
     let identity = identity_in_place(data, &cfg)?;
     let token = match cfg.role {
         Role::Controller => admin_token_kept(data)?,
-        Role::Agent => None,
+        Role::Agent => {
+            replaceable_token(data)?;
+            None
+        }
     };
     Ok(InPlace {
         cfg,
@@ -331,6 +335,24 @@ fn check_in_place(
         identity,
         token,
     })
+}
+
+/// On a node whose role is not the controller's, the admin token file is not kept: it is removed
+/// and made again after the prompt, once files were moved. Refused before, unless there is none or
+/// it is a regular file (a directory, a link or another kind of file could not be replaced then).
+/// (`admin-token.new` is refused whatever it is: [`in_place_node`].)
+fn replaceable_token(data: &Path) -> Res<()> {
+    let file = data.join(ADMIN_TOKEN);
+    match std::fs::symlink_metadata(&file) {
+        Ok(m) if !m.is_file() => Err(format!(
+            "{}: not a regular file, so it cannot be replaced: remove it, then restore",
+            file.display()
+        )
+        .into()),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("{}: {e}", file.display()).into()),
+    }
 }
 
 /// The identity of the node restored in place: its node certificate as it is (`identity/node.pem`,
