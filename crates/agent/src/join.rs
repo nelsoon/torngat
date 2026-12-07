@@ -41,12 +41,6 @@ pub enum JoinError {
     CaMismatch,
     #[error("join refused: {0}")]
     Refused(String),
-    /// The controller refused to begin the join, with a failed precondition, of a node whose root
-    /// file system is not sealed ([`DiskProtection`]): the join does not go on, and nothing
-    /// was enrolled. The controller's refusal carries no marker besides that code (and its message,
-    /// which is text for the operator), so this is the code together with the node's own state.
-    #[error("join refused: {0}")]
-    RootDiskRefused(String),
     #[error("controller returned an unusable certificate")]
     BadCertificate,
     #[error("the controller's certificate cannot be used: {0}")]
@@ -260,9 +254,11 @@ fn check_chain(chain_pem: &str, csr: &[u8]) -> Result<(), JoinError> {
 
 /// Joins the cluster whose join endpoint is `addr` (`host:port`), as `node`, with `key`.
 ///
-/// Persist the key before calling. If an earlier call may have gone through but its answer was
-/// lost, pass `resume: true`: the node first asks for a fresh certificate for its enrolled key
-/// (no token needed shortly after enrolling), and only enrolls if there is none.
+/// Persist the key before calling, or, for a new TPM key, give it its file
+/// ([`crate::tpm::TpmKey::with_unsaved_blob`]): the join saves it once the controller has
+/// accepted to begin it, before the call that enrolls it. If an earlier call may have gone through
+/// but its answer was lost, pass `resume: true`: the node first asks for a fresh certificate for
+/// its enrolled key (no token needed shortly after enrolling), and only enrolls if there is none.
 ///
 /// File keys enroll with `Join`; TPM keys prove themselves with `BeginTpmJoin`/`FinishTpmJoin`,
 /// and say how the host's root file system is protected (`root`, from
@@ -430,13 +426,7 @@ async fn tpm_join(
         Ok(c) => c.into_inner(),
         Err(s) => {
             blocking(|| drop(att)); // flushing the EK talks to the TPM
-            return Err(
-                if s.code() == tonic::Code::FailedPrecondition && root != DiskProtection::NoMarker {
-                    JoinError::RootDiskRefused(s.message().to_owned())
-                } else {
-                    refused(s)
-                },
-            );
+            return Err(refused(s));
         }
     };
     let att_blob = att.ak_blob.clone();
@@ -446,6 +436,13 @@ async fn tpm_join(
         ans
     })
     .map_err(tpm)?;
+    // A new key is saved only now: the controller has accepted to begin this join (its root disk
+    // among others), and only `FinishTpmJoin`, sent below, enrolls it. A join refused or stopped
+    // before leaves no key file; one stopped after resumes with this one.
+    if let Some((path, blob)) = key.unsaved_blob() {
+        crate::replace_private(path, blob)
+            .map_err(|e| JoinError::Key(format!("{}: {e}", path.display())))?;
+    }
     // The boot proof, by the attestation key over the challenge's nonce: the controller records
     // that key, so it is saved first (a resumed join keeps it). Without a quote, nothing is sent
     // and the key is not kept: the controller records none.

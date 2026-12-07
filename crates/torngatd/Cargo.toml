@@ -42,7 +42,7 @@ torngat-store = { path = "../store", features = ["test-util"] }
 torngat-agent = { path = "../agent", features = ["tpm-test-util"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 tempfile = "3.4"
-tokio = { version = "1.35", features = ["test-util"] }
+tokio = { version = "1.35", features = ["test-util", "sync"] }
 
 [lints]
 workspace = true
