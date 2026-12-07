@@ -8,6 +8,13 @@ use std::sync::Arc;
 /// verifying the server as the CLI does: as `api.torngat`, against the one CA certificate in
 /// `ca_pem`. The answer, read until the server closes the connection.
 pub fn exchange(addr: &str, ca_pem: &[u8], request: &[u8]) -> Vec<u8> {
+    let tcp = TcpStream::connect(addr).unwrap_or_else(|e| panic!("{addr}: {e}"));
+    over(tcp, ca_pem, request).unwrap_or_else(|e| panic!("{addr}: {e}"))
+}
+
+/// [`exchange`] on a connection already made: an error instead of a panic when the connection or
+/// the TLS handshake fails (a server that is not ours, or not up yet).
+pub fn over(tcp: TcpStream, ca_pem: &[u8], request: &[u8]) -> std::io::Result<Vec<u8>> {
     let mut roots = rustls::RootCertStore::empty();
     for der in torngat_pki::pem_certs(ca_pem).unwrap() {
         roots.add(der.into()).unwrap();
@@ -19,8 +26,9 @@ pub fn exchange(addr: &str, ca_pem: &[u8], request: &[u8]) -> Vec<u8> {
         .with_no_client_auth();
     let name = torngat_pki::API_NAME.try_into().unwrap();
     let conn = rustls::ClientConnection::new(Arc::new(config), name).unwrap();
-    let mut tls = rustls::StreamOwned::new(conn, TcpStream::connect(addr).unwrap());
-    tls.write_all(request).unwrap();
+    let addr = tcp.peer_addr()?;
+    let mut tls = rustls::StreamOwned::new(conn, tcp);
+    tls.write_all(request)?;
     let mut got = Vec::new();
     match tls.read_to_end(&mut got) {
         Ok(_) => {}
@@ -33,9 +41,9 @@ pub fn exchange(addr: &str, ca_pem: &[u8], request: &[u8]) -> Vec<u8> {
                 String::from_utf8_lossy(&got)
             );
         }
-        Err(e) => panic!("{addr}: {e}"),
+        Err(e) => return Err(e),
     }
-    got
+    Ok(got)
 }
 
 /// Whether `got` is a whole HTTP/1.1 answer: a status line and headers, and a body of the length
