@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# Test for scripts/test-notes-map.sh: a fixture tree with a good name, a missing name, a missing
+# path and an unmarked sub-point. Usage: scripts/test-notes-map-test.sh
+set -euo pipefail
+cd "$(dirname "$0")/.."
+script=$PWD/scripts/test-notes-map.sh
+t=$(mktemp -d)
+trap 'rm -rf "$t"' EXIT
+mkdir -p "$t/crates/x/src" "$t/scripts"
+printf '#[test]\nfn a_good_test() {}\n' >"$t/crates/x/src/lib.rs"
+: >"$t/scripts/test-good.sh"
+
+pass=0 fail=0
+# check EXPECT_RC LABEL OUTPUT_PATTERN NOTES_TEXT [FLAG]
+check() {
+  local want=$1 label=$2 pat=$3 out rc=0
+  printf '%s\n' "$4" >"$t/notes.md"
+  out=$("$script" ${5:+"$5"} "$t/notes.md" "$t" 2>&1) || rc=$?
+  if [ "$rc" = "$want" ] && grep -qE -- "$pat" <<<"$out"; then
+    pass=$((pass + 1)); printf 'ok    %s\n' "$label"
+  else
+    fail=$((fail + 1)); printf 'FAIL  %s (rc %s)\n%s\n' "$label" "$rc" "$out"
+  fi
+}
+
+check 0 'a cited test that exists passes' '3 names checked, 0 missing, 0 sub-points unmarked' \
+  '- **e**
+  - Rule one. Tests: `a_good_test` (`crates/x`), `scripts/test-good.sh`.'
+check 1 'a cited test that does not exist fails and is named' 'MISSING +line 2: `a_gone_test`' \
+  '- **e**
+  - Rule one. Tests: `a_good_test`, `a_gone_test`.'
+check 1 'a cited path that does not exist fails' 'MISSING +line 2: `scripts/gone.sh`' \
+  '- **e**
+  - Rule. Tested by `scripts/gone.sh`.'
+check 1 'an unmarked sub-point fails' 'UNMARKED +line 3: +- Rule two' \
+  '- **e**
+  - Rule one. Test: `a_good_test`.
+  - Rule two has nothing.'
+check 0 'an unmarked sub-point is only listed with --lenient' 'UNMARKED +line 2' \
+  '- **e**
+  - Rule two has nothing.' --lenient
+check 0 'a "Not yet enforced" marker is accepted, with an issue or to be filed' '0 missing, 0 sub-points unmarked' \
+  '- **e**
+  - Rule one. Not yet enforced (#103).
+  - Rule two. Not yet enforced (issue to file).'
+check 0 'a parent is not a sub-point; its children are' '1 names checked, 0 missing, 0 sub-points unmarked' \
+  '- **e**
+  - Parent without a citation:
+    - Child. Tests: `a_good_test`.'
+check 0 'prose after the sentence, and words in parentheses, are not names' '2 names checked, 0 missing' \
+  '- **e**
+  - Rule. Tests: `a_good_test` (`crates/x`, the `not_a_test_name` case). Then `another_prose_name` is said.'
+check 1 'a citation that continues on the next line is read' 'MISSING +line 2: `a_gone_test`' \
+  '- **e**
+  - Rule. Tests: `a_good_test`,
+    `a_gone_test`.'
+
+echo "notes-map-test: $pass passed, $fail failed"
+((fail == 0))

@@ -40,6 +40,18 @@ The cluster level (`crates/members/src/tests.rs`, `the_stored_level_known_answer
 The store's write-budget measurement (writes/s of a single fsyncing replica) is an example, not a
 test: `cargo run -p torngat-store --example write_budget --release` (optional `STORM_WRITES=n`).
 
+## Tests cited by docs/SECURITY-NOTES.md
+
+Each sub-point (the leaf bullet) of `docs/SECURITY-NOTES.md` names the test that enforces it after
+`Test:`, `Tests:` or `tested by`, each name in backquotes up to the end of the sentence: a Rust
+test by its `fn` name (`module::name` and `name_*` are accepted), a script or test file by its
+path (`scripts/test-image-keys.sh`, `tests/vectors.rs`); a path in parentheses after a name is
+checked too, other words in parentheses are not. A sub-point with no test says `Not yet enforced
+(#N)`. `scripts/test-notes-map.sh` fails when a cited name or path exists nowhere in the tree and,
+without `--lenient`, when a sub-point has neither; CI runs it with `--lenient` until every
+sub-point carries one of the two. `scripts/test-notes-map-test.sh` tests the script. The
+labels of the release workflow entry are checked by `scripts/test-release-workflow.sh`.
+
 ## Load tool (fake nodes)
 
 `crates/loadtest` (`torngat-loadtest`, test tooling: in no image and no release) plays many nodes
