@@ -50,6 +50,7 @@ mod certs;
 mod member;
 mod node_key;
 mod promotion;
+mod replaced;
 mod reset;
 use node_key::{DEFAULT_TCTI, KeyConfig, TpmMode};
 
@@ -187,7 +188,10 @@ enum Cmd {
         #[arg(long, default_value = "/var/lib/torngat")]
         data: PathBuf,
     },
-    /// Set this machine up as the controller that a backup was made on. Asks for the recovery code.
+    /// Set this machine up as the one controller of the cluster a backup was made of: on an empty
+    /// state directory, or in place on a stopped node of that cluster (its name, key, volumes and
+    /// instances kept; its copy of the store set aside). Every membership of the backup ends. Asks
+    /// for the recovery code.
     Restore {
         #[arg(long, default_value = "/var/lib/torngat")]
         data: PathBuf,
@@ -209,6 +213,10 @@ enum Cmd {
         /// prints the standbys the backup has.
         #[arg(long = "keep-standby", value_name = "NODE")]
         keep_standby: Vec<String>,
+        /// The restored node's name, on an empty state directory (default: the name of the
+        /// controller that made the backup). In place, the node keeps its own.
+        #[arg(long)]
+        name: Option<String>,
     },
     /// This node's membership of the store (a standby controller).
     Member {
@@ -292,11 +300,21 @@ enum Cmd {
 #[derive(Subcommand)]
 enum MemberCmd {
     /// Clear this node's copy of the store, with torngatd stopped (root only): removes the member
-    /// section of node.json and the store and member directories; nothing else. Refused on a
-    /// controller. After a restore, run it on each standby controller the restore names.
+    /// section of node.json, the store and member directories, and the keys a controller holds;
+    /// nothing else. On a controller (one of a cluster replaced by a restore) it asks for a
+    /// confirmation first, makes it a plain node and removes its admin token files too. After a
+    /// restore, run it on each controller and standby controller the restore names.
     Reset {
         #[arg(long, default_value = "/var/lib/torngat")]
         data: PathBuf,
+        /// On a controller: the control endpoint (`host:port`) it dials once it is a plain node.
+        /// Required on the cluster's first controller, which has none in its node.json.
+        #[arg(long, value_name = "HOST:PORT")]
+        controller: Option<String>,
+        /// Delete the copies of old stores that a restore in place set aside (in `replaced/`),
+        /// after a confirmation, and nothing else.
+        #[arg(long, conflicts_with = "controller")]
+        replaced: bool,
     },
 }
 
@@ -1029,7 +1047,10 @@ async fn init(
         name: name.clone(),
         controller: None,
         key: key_cfg.clone(),
-        member: Some(member::MemberConfig::first(store_uid(&data)?)),
+        member: Some(member::MemberConfig::controller(
+            torngat_members::FIRST_ID,
+            store_uid(&data)?,
+        )),
         cleared_member: None,
     };
     write_private(&data.join("node.json"), &serde_json::to_vec_pretty(&cfg)?)?;
@@ -1560,6 +1581,7 @@ async fn run(
         platform_key,
         data: data.clone(),
         name: cfg.name.clone(),
+        cluster: uid,
     });
     // Renewed first if due (or expired): the CA is here. A missing API pair is made; half a pair
     // or a bad file stops `run`: the API has no plain HTTP to fall back to.
@@ -1969,18 +1991,24 @@ async fn main_async() -> Res<()> {
             allow_unsealed_root,
             peer_address,
             keep_standby,
+            name,
         } => {
             check_root_sealed(allow_unsealed_root)?;
             let keep = keep_standby
                 .iter()
                 .map(|n| node_name(n))
                 .collect::<Res<_>>()?;
-            backup::restore(data, backup, tpm_device, peer_address, keep).await
+            backup::restore(data, backup, tpm_device, peer_address, keep, name).await
         }
         Cmd::HostImage { cmd } => host_update(cmd).await,
         Cmd::Member {
-            cmd: MemberCmd::Reset { data },
-        } => reset::run(&data),
+            cmd:
+                MemberCmd::Reset {
+                    data,
+                    controller,
+                    replaced,
+                },
+        } => reset::run(&data, controller.as_deref(), replaced),
         Cmd::DhcpServer { tap, leases } => Ok(torngat_agent::dhcp::serve(&tap, &leases).await?),
         Cmd::MetadataServer { listen, table } => {
             Ok(torngat_agent::metadata::serve(listen, &table).await?)
@@ -2190,7 +2218,10 @@ mod tests {
             name: Name::new("c1").unwrap(),
             controller: None,
             key: KeyConfig::default(),
-            member: Some(member::MemberConfig::first(uid)),
+            member: Some(member::MemberConfig::controller(
+                torngat_members::FIRST_ID,
+                uid,
+            )),
             cleared_member: None,
         };
         std::fs::write(data.join("node.json"), serde_json::to_vec(&cfg).unwrap()).unwrap();

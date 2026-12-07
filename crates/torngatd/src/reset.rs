@@ -3,56 +3,104 @@
 //! Inside a running cluster, a standby gets a fresh copy with `torngat member renew` instead.
 //!
 //! It removes the member section of `node.json` and wipes the store directory and the member
-//! directory (`store/`, `member/`), and, on a controller member that does not vote, the keys a
-//! leader needs that it was given (`pki/`, `keys/platform.key`), as a node does when it is told to
-//! leave ([`member::write_section`], then [`member::wipe`]). Nothing else is touched: not the
-//! node's identity or key files, not its volumes, pools or instances. Nothing remote triggers it: it is
-//! a command an operator runs as root on the node.
+//! directory (`store/`, `member/`), and the keys a leader needs if the node holds them (`pki/`,
+//! `keys/platform.key`), as a node does when it is told to leave ([`member::write_section`], then
+//! [`member::wipe`]). Nothing else is touched: not the node's identity or key files, not its
+//! volumes, pools or instances. Nothing remote triggers it: it is a command an operator runs as
+//! root on the node.
 //!
-//! Refused on the first controller (its store is the cluster's: `init` and `restore` set it up;
-//! `role` in `node.json`), while
-//! `torngatd` runs on the state directory ([`crate::hold_state`]) or a store holds the store
-//! directory open (`torngat_store::lock`), and when there is nothing to reset.
+//! On a node whose role is the controller's (one set up by `init` or `restore`, or a former voter:
+//! a controller of a cluster replaced by a restore), it asks first for a typed confirmation that
+//! shows the cluster uid and member id it clears; it then writes `node.json` with the role of an
+//! agent, which dials the controller address `node.json` has (a former voter's) or the one given
+//! with `--controller` (required on a node that has none: the first controller), and removes the
+//! admin token files too (`admin-token`, `admin-token.new`: on a plain node they would be a live
+//! credential of the cluster if it still uses that token).
+//!
+//! Refused while `torngatd` runs on the state directory ([`crate::hold_state`]) or a store holds
+//! the store directory open (`torngat_store::lock`), and when there is nothing to reset.
 //!
 //! It leaves a mark in `node.json` ([`member::Cleared`]: the cluster uid and the id cleared):
 //! after the next start the node is a plain node, and a join of that cluster at that id or a lower
 //! one is not taken (a reset made while that cluster still holds the record does nothing harmful:
 //! the operator renews the member); a join of another cluster or of a higher id is taken.
+//!
+//! Copies of an old store set aside by a restore in place ([`crate::replaced`]) are left as they
+//! are and listed; `torngatd member reset --replaced` deletes them, after its own confirmation,
+//! and nothing else.
 
 use std::path::{Path, PathBuf};
 
 use torngat_api::node::MemberKind;
+use zeroize::Zeroizing;
 
-use crate::{Res, Role, member};
+use crate::{ADMIN_TOKEN, ADMIN_TOKEN_NEXT, Res, Role, member};
 
 /// What a reset removed.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Reset {
     /// The member section removed from `node.json`: Raft id, cluster uid and kind.
     pub section: Option<(torngat_store::NodeId, String, MemberKind)>,
-    /// The directories wiped.
+    /// The directories and files removed.
     pub wiped: Vec<PathBuf>,
+    /// The controller address a former controller dials from now on (`None`: not a controller).
+    pub dials: Option<String>,
+    /// The copies set aside by a restore, left as they are.
+    pub replaced: Vec<PathBuf>,
 }
 
-/// Resets the node whose state is in `data` (see the module's documentation).
-pub(crate) fn reset(data: &Path) -> Res<Reset> {
+/// `host:port`, as `node.json` keeps the controller address: a host that is not empty and a port.
+fn controller_address(s: &str) -> Res<String> {
+    let ok = s
+        .rsplit_once(':')
+        .is_some_and(|(h, p)| !h.is_empty() && !h.contains('/') && p.parse::<u16>().is_ok());
+    if !ok {
+        return Err(format!(
+            "--controller takes the control endpoint as host:port (got {s:?}), e.g. \
+             192.0.2.1:7443"
+        )
+        .into());
+    }
+    Ok(s.to_owned())
+}
+
+/// Resets the node whose state is in `data` (see the module's documentation). `controller` is
+/// `--controller`; `answer` reads the confirmation (asked on a node whose role is the
+/// controller's only).
+pub(crate) fn reset(
+    data: &Path,
+    controller: Option<&str>,
+    mut answer: impl FnMut() -> Res<Zeroizing<String>>,
+) -> Res<Reset> {
     let _running = crate::hold_state(data)?;
     let cfg = crate::node_config(data)?;
-    // The first controller (set up by `init` or `restore`): its store is the cluster's. A node that
-    // is (or was) a controller member that does not vote is not one: its copy and the keys it was
-    // given go with the reset ([`member::wipe`]), as when it is told to leave.
-    if cfg.role == Role::Controller {
-        return Err(
-            "this node is a controller: its store is the cluster's, and is never reset \
-                    (a controller is set up again with `torngatd restore`)"
-                .into(),
-        );
-    }
     let store = member::store_dir(data);
     let _store = torngat_store::lock(&store)
         .map_err(|e| format!("{e}: is torngatd running? Stop it before `torngatd member reset`"))?;
     let dirs = member::member_dirs(data);
-    if cfg.member.is_none() && !dirs.iter().any(|d| d.exists()) {
+    let dials = match (cfg.role, controller) {
+        (Role::Agent, Some(_)) => {
+            return Err(
+                "--controller is for a node whose role is the controller's: this node dials \
+                 the controller address its node.json has"
+                    .into(),
+            );
+        }
+        (Role::Agent, None) => None,
+        (Role::Controller, Some(c)) => Some(controller_address(c)?),
+        (Role::Controller, None) => match &cfg.controller {
+            Some(c) => Some(c.clone()),
+            None => {
+                return Err(
+                    "this node is a controller with no controller address to dial once it is a \
+                     plain node (the cluster's first controller): give the control endpoint of \
+                     the controller it is to follow with --controller <host:port>"
+                        .into(),
+                );
+            }
+        },
+    };
+    if cfg.member.is_none() && dials.is_none() && !dirs.iter().any(|d| d.exists()) {
         return Err(
             "nothing to reset: node.json has no member section, and there is no store \
                     or member directory"
@@ -63,21 +111,92 @@ pub(crate) fn reset(data: &Path) -> Res<Reset> {
         .member
         .as_ref()
         .map(|m| (m.id, m.cluster.clone(), m.kind));
-    // As a leave: the section first (with the mark of what it held), then the directories.
-    if let Some(m) = &cfg.member {
-        let marked = crate::NodeConfig {
-            cleared_member: Some(member::Cleared::of(m)),
-            ..cfg.clone()
+    if let Some(dials) = &dials {
+        let what = match &section {
+            Some((id, cluster, _)) => format!("member {id} of the store of cluster {cluster}"),
+            None => "a controller without a member section".to_owned(),
         };
-        member::write_section(data, &marked, None)?;
+        eprint!(
+            "This node is a controller: {what}. The reset deletes here its copy of the store, its \
+             member certificates, the cluster CA's key, the platform key and the admin token \
+             files, and makes it a plain node that dials {dials}. If this controller still is \
+             one of its cluster's, the cluster loses it, and if it is the cluster's only one, \
+             the cluster is gone. Type yes: "
+        );
+        if answer()?.trim() != "yes" {
+            return Err("this node is a controller, and was not reset (not confirmed)".into());
+        }
     }
-    let wiped = member::wipe(data)?;
-    Ok(Reset { section, wiped })
+    // As a leave: `node.json` first (with the mark of what it held, and an agent's role on a
+    // controller, so that nothing reads its role as the controller's once its keys are gone),
+    // then the directories.
+    let marked = crate::NodeConfig {
+        role: Role::Agent,
+        controller: dials.clone().or(cfg.controller.clone()),
+        cleared_member: cfg
+            .member
+            .as_ref()
+            .map(member::Cleared::of)
+            .or(cfg.cleared_member.clone()),
+        ..cfg.clone()
+    };
+    member::write_section(data, &marked, None)?;
+    let mut wiped = member::wipe(data)?;
+    if dials.is_some() {
+        for f in [ADMIN_TOKEN, ADMIN_TOKEN_NEXT] {
+            let p = data.join(f);
+            match std::fs::remove_file(&p) {
+                Ok(()) => wiped.push(p),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("{}: {e}", p.display()).into()),
+            }
+        }
+        std::fs::File::open(data)?.sync_all()?;
+    }
+    Ok(Reset {
+        section,
+        wiped,
+        dials,
+        replaced: crate::replaced::list(data)?,
+    })
 }
 
-/// `torngatd member reset`: [`reset`], and what it removed.
-pub(crate) fn run(data: &Path) -> Res<()> {
-    let r = reset(data)?;
+/// `torngatd member reset --replaced`: deletes the copies a restore set aside in `data`, after
+/// the confirmation `answer` reads, and nothing else. Refused while `torngatd` runs on the state
+/// directory. The copies deleted.
+pub(crate) fn reset_replaced(
+    data: &Path,
+    mut answer: impl FnMut() -> Res<Zeroizing<String>>,
+) -> Res<Vec<PathBuf>> {
+    let _running = crate::hold_state(data)?;
+    let found = crate::replaced::list(data)?;
+    if found.is_empty() {
+        return Err(format!(
+            "nothing to delete: there is no copy set aside in {}",
+            data.join(crate::replaced::DIR).display()
+        )
+        .into());
+    }
+    eprintln!("Copies of old stores set aside by a restore (they hold wrapped keys):");
+    for p in &found {
+        eprintln!("    {}", p.display());
+    }
+    eprint!("Delete them for good? Type yes: ");
+    if answer()?.trim() != "yes" {
+        return Err("nothing deleted (not confirmed)".into());
+    }
+    crate::replaced::remove_all(data)
+}
+
+/// `torngatd member reset`: [`reset`] (or [`reset_replaced`]), and what it removed.
+pub(crate) fn run(data: &Path, controller: Option<&str>, replaced: bool) -> Res<()> {
+    if replaced {
+        for p in reset_replaced(data, crate::read_line)? {
+            println!("Deleted {}.", p.display());
+        }
+        return Ok(());
+    }
+    let r = reset(data, controller, crate::read_line)?;
     if let Some((id, cluster, _)) = &r.section {
         println!(
             "Removed from node.json: membership of the store as member {id} of cluster {cluster}."
@@ -85,6 +204,16 @@ pub(crate) fn run(data: &Path) -> Res<()> {
     }
     for d in &r.wiped {
         println!("Removed {}.", d.display());
+    }
+    if let Some(c) = &r.dials {
+        println!("This node is a plain node now; its agent dials the controller at {c}.");
+    }
+    for p in &r.replaced {
+        println!(
+            "Left as it is: {}, a copy of an old store set aside by a restore (`torngatd member \
+             reset --replaced` deletes it).",
+            p.display()
+        );
     }
     println!(
         "Start torngatd again: the node runs as a plain node. It joins a cluster that makes it a \

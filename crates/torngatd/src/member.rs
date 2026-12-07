@@ -2,8 +2,9 @@
 //! store's cluster uid, its peer certificate, its peer listener, and what it does with what the
 //! controller tells it (`torngat_api::node::MemberInstruction`, in its `Sync` stream).
 //!
-//! - The first controller (`init`, `restore`) is member 1, a controller; its section is written
-//!   with its store. It signs its own peer certificate with the cluster CA it holds.
+//! - The controller `init` makes is member 1, the one `restore` makes a member under a new id; its
+//!   section is written with its store. It signs its own peer certificate with the cluster CA it
+//!   holds.
 //! - A node told to join as a non-voting member (or as a controller that does not vote yet, which
 //!   takes part in Raft as a learner exactly as a standby does) gets its peer certificate from the controller
 //!   (`IssueMemberCertificates`), makes an empty store directory with the cluster uid, and writes
@@ -67,11 +68,11 @@ pub(crate) struct MemberConfig {
 }
 
 impl MemberConfig {
-    /// The first controller's: member 1 of the cluster `uid`.
-    pub(crate) fn first(uid: ClusterUid) -> Self {
+    /// A controller's that `init` or `restore` made: member `id` of the cluster `uid`, a voter.
+    pub(crate) fn controller(id: NodeId, uid: ClusterUid) -> Self {
         Self {
             version: VERSION,
-            id: torngat_members::FIRST_ID,
+            id,
             cluster: uid.to_string(),
             kind: MemberKind::Controller,
             address: None,
@@ -118,7 +119,7 @@ impl Cleared {
 }
 
 /// A cluster uid written as 32 lowercase hex digits.
-fn parse_uid(s: &str) -> Option<ClusterUid> {
+pub(crate) fn parse_uid(s: &str) -> Option<ClusterUid> {
     if s.len() != 32 || !s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         return None;
     }
@@ -845,8 +846,9 @@ pub(crate) fn member_dirs(data: &Path) -> [PathBuf; 2] {
 /// Removes this node's store and member certificates (its membership is gone, or was never
 /// complete), and the keys a leader needs if it was given them as a controller member that did
 /// not vote. Its section must be gone from `node.json` first, and its store stopped. Never on a
-/// controller node (set up by `init` or `restore`): no caller runs it there. The directories and
-/// files it removed.
+/// controller node (set up by `init` or `restore`): no caller runs it there (the reset of a former
+/// controller writes the role of an agent first, [`crate::reset`]). The directories and files it
+/// removed.
 pub(crate) fn wipe(data: &Path) -> Res<Vec<PathBuf>> {
     let mut removed = torngat_agent::controller_keys::remove(data)
         .map_err(|e| format!("{}: {e}", data.display()))?;
@@ -1106,7 +1108,7 @@ mod tests {
     #[test]
     fn a_store_of_another_cluster_never_starts_raft() {
         let data = tempfile::tempdir().unwrap();
-        let m = MemberConfig::first(uid(1));
+        let m = MemberConfig::controller(torngat_members::FIRST_ID, uid(1));
         let e = check_cluster(data.path(), &m).unwrap_err().to_string();
         assert!(
             e.contains("no cluster uid") && e.contains("not started"),
@@ -1286,7 +1288,10 @@ mod tests {
         // An instruction not of its form: refused, nothing done.
         assert!(act(&c, b"{}").await.is_err());
         // A controller node: nothing, whatever it is told.
-        let ctl = node(Some(MemberConfig::first(uid(1))), Role::Controller);
+        let ctl = node(
+            Some(MemberConfig::controller(torngat_members::FIRST_ID, uid(1))),
+            Role::Controller,
+        );
         write_section(d, &ctl, ctl.member.clone()).unwrap();
         let c = ctx(d, &ca);
         for json in [told(2, MemberAction::Leave), told(2, MemberAction::Join)] {
@@ -1741,7 +1746,10 @@ mod tests {
         let c = Cleared::of(&MemberConfig {
             id: 4,
             kind: MemberKind::NonVoting,
-            ..MemberConfig::first(ClusterUid::from_bytes([0x22; 16]))
+            ..MemberConfig::controller(
+                torngat_members::FIRST_ID,
+                ClusterUid::from_bytes([0x22; 16]),
+            )
         });
         let json = serde_json::to_string(&c).unwrap();
         assert_eq!(
@@ -1766,7 +1774,10 @@ mod tests {
     /// The member section's stored form, version 1. Known answer: only ever added to.
     #[test]
     fn the_member_section_known_answer() {
-        let m = MemberConfig::first(ClusterUid::from_bytes([0x11; 16]));
+        let m = MemberConfig::controller(
+            torngat_members::FIRST_ID,
+            ClusterUid::from_bytes([0x11; 16]),
+        );
         let json = serde_json::to_string(&m).unwrap();
         assert_eq!(
             json,

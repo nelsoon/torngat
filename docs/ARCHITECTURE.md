@@ -217,12 +217,24 @@ of the model from day one.
   compare-and-swap writes only, and the crate's documentation says how these hold under concurrent
   writers. `torngatd init` records its node as member 1, a controller voter, at the peer address
   given with `--peer-address` (without one, no other member can be added until it is set, once,
-  through the API); `torngatd restore` keeps the backup's records, makes member 1 the restored
-  node, for its new key (at `--peer-address` if given, also as the node's `spec.peer_address`),
-  and ends each standby of the backup (`removed`); it makes no standby member: the role stays only
+  through the API), and records it as the first controller (`platform/raft/first`, versioned: the
+  first controller is read there, never inferred from id 1). `torngatd restore`
+  (`crates/torngatd/src/backup.rs`) keeps the backup's records, ends every current one, of any node
+  and any kind, voters included (`removed`, or left `removing`), and makes the restored node a new
+  member under an id above every id of the backup: the only voter, the first controller, for its
+  key (at `--peer-address` if given, also as the node's `spec.peer_address`, else at the address
+  its node had). It runs on an empty state directory or in place on a stopped node of the backup's
+  cluster (same CA; not a file key where TPMs are required), which keeps its name, key, volumes
+  and admin token file; the node's old `store/` and `member/` move to
+  `replaced/<old cluster uid>-<UTC time>/` with its old member section (`section.json`,
+  versioned, `crates/torngatd/src/replaced.rs`), never deleted but by `torngatd member reset
+  --replaced`. Backups record their cluster uid (contents version 2; version 1 still opens), and
+  nodes' renewal tokens are dropped at restore. It makes no standby member: the role stays only
   on the nodes the operator names (`--keep-standby`), every other node loses it, and the running
   leader's reconciler makes a kept one a member again under a new id with the grant's checks; it
-  joins once it cleared its old copy (`torngatd member reset`). A member's address can be corrected while its record is
+  joins once it cleared its old copy (`torngatd member reset`, which on a node whose role is the
+  controller's asks a typed confirmation, writes the role `agent` with the controller address it
+  has or is given with `--controller`, and removes the keys and admin token files). A member's address can be corrected while its record is
   `adding`; a correction that reaches the record too late refuses, and undoes, the whole update. An administrator makes
   a node a non-voting member with the role `standby-controller` (`PATCH
   /v1/platform/nodes/{node}`, `crates/apiserver/src/members.rs`): the API makes its record (`adding`,
@@ -291,8 +303,8 @@ of the model from day one.
   change of them, so a change of kind or a removal counts there only once this replica has applied
   it. In `torngatd` (`crates/torngatd/src/member.rs`, `torngat_peer::Wired`) a member opens its
   store with this transport as its Raft network and its own records as the dialer's and the
-  listener's member list, and listens on its recorded peer address (member 1 once it has one). Its
-  peer certificate is its node key's: member 1 signs its own with the CA it holds, a non-voting
+  listener's member list, and listens on its recorded peer address (the controller's once it has one). Its
+  peer certificate is its node key's: the controller signs its own with the CA it holds, a non-voting
   member asks the controller (`IssueMemberCertificates`); both renew it after two thirds of its life.
   `node.json` holds a member section (version, Raft id, cluster uid, kind, a non-voting member's
   address and, until its store knows a voter, the leader named in its instruction); `run` refuses a

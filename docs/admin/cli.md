@@ -131,8 +131,9 @@ runs: its membership ends and it becomes a member again under a new number (see
 `standby-controller`, for a controller, and while the membership is already being removed.
 
 On a standby controller itself, with `torngatd` stopped, `torngatd member reset` clears a copy of another cluster
-(after a restore) or of a cluster that is gone (see
-[Clear a standby's copy](nodes.md#clear-a-standbys-copy)).
+(after a restore) or of a cluster that is gone; on a former controller it asks for `yes` and makes it a plain node
+(`--controller <host:port>` on the first controller), and `--replaced` deletes the copies a restore in place set
+aside (see [Clear a standby's copy](nodes.md#clear-a-standbys-copy)).
 
 ## Boot proof
 

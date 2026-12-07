@@ -708,12 +708,14 @@ async fn write_backup(s: &Store, values: &BTreeMap<String, Vec<u8>>) {
     }
 }
 
-/// A restore of a backup of this release: member 1 is the restored node with its new key, state
-/// voter, its address kept; a standby is ended (`removed`), kept or not, and no member is made
-/// (the running leader's reconciler makes a kept one again); a removed record, one being removed
-/// and the counter are as the backup has them, so no id is given again.
+/// A restore of a backup of this release: the restored node is a new member, a voter under a new
+/// id past every id the backup gave, with its new key, its address kept, and named the first
+/// controller; its old record (member 1) is ended, and so is a standby, kept or not, and no other
+/// member is made (the running leader's reconciler makes a kept one again); a removed record and
+/// one being removed are as the backup has them, and the counter is past the new id, so no id is
+/// given again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_restore_gives_member_1_the_new_key_and_ends_the_other_members() {
+async fn a_restore_makes_the_restored_node_a_new_member_and_ends_the_others() {
     let dir = TempDir::new().unwrap();
     let old = one(dir.path()).await;
     let gone = create(&old, &new("n2"), at(1)).await.unwrap();
@@ -742,25 +744,30 @@ async fn a_restore_gives_member_1_the_new_key_and_ends_the_other_members() {
     write_backup(&s, &backup).await;
     let key = "ef".repeat(32);
     let keep = BTreeSet::from([name("n3")]);
-    let restored = restore_first(&s, &name("c1"), &key, None, &keep, at(10))
+    let restored = restore(&s, &name("c1"), &key, None, &keep, at(10))
         .await
         .unwrap();
     let after = raft_values(&s).await;
     let m = read(&s).await.unwrap();
     let (id, _, first) = m.current(&name("c1")).unwrap().unwrap();
-    assert_eq!(id, FIRST_ID);
+    assert_eq!(id, leaving + 1, "a new id, past every id the backup gave");
+    assert_eq!(restored.id, id);
     assert_eq!(
         (first.kind, first.state, &first.spki_sha256, first.since),
         (MemberKind::Controller, MemberState::Voter, &key, at(10))
     );
     assert_eq!(first.address, new("c1").address, "its address is kept");
     assert_eq!(restored.address, first.address);
-    // The tombstone, a member already removing and the counter are as in the backup.
-    for k in [
-        record_key(gone).unwrap(),
-        record_key(leaving).unwrap(),
-        next_id_key().unwrap(),
-    ] {
+    assert_eq!(m.first().unwrap(), Some(id), "named the first controller");
+    assert_eq!(m.counter().unwrap().0, id + 1);
+    // Its old record, member 1, is ended.
+    let old_first = decode(&after[record_key(FIRST_ID).unwrap().as_str()]).unwrap();
+    assert_eq!(
+        (old_first.state, old_first.since),
+        (MemberState::Removed, at(10))
+    );
+    // The tombstone and a member already removing are as in the backup.
+    for k in [record_key(gone).unwrap(), record_key(leaving).unwrap()] {
         assert_eq!(after[k.as_str()], backup[k.as_str()], "{k}");
     }
     // The old cluster's non-voting member is ended, kept or not: restore makes no member.
@@ -775,9 +782,10 @@ async fn a_restore_gives_member_1_the_new_key_and_ends_the_other_members() {
             kept: true,
         }]
     );
-    assert_eq!(after.len(), backup.len());
-    // The next member takes the id after the backup's, never one given before.
-    assert_eq!(create(&s, &new("n4"), at(11)).await.unwrap(), leaving + 1);
+    // One record more: the restored controller's.
+    assert_eq!(after.len(), backup.len() + 1);
+    // The next member takes the id after the restored one, never one given before.
+    assert_eq!(create(&s, &new("n4"), at(11)).await.unwrap(), id + 1);
     s.shutdown().await.unwrap();
 }
 
@@ -800,7 +808,7 @@ async fn a_tombstone_made_by_a_restore_stays_as_it_is_when_restored_again() {
     let dir = TempDir::new().unwrap();
     let s = empty(dir.path()).await;
     write_backup(&s, &backup).await;
-    restore_first(
+    restore(
         &s,
         &name("c1"),
         &"ef".repeat(32),
@@ -812,7 +820,9 @@ async fn a_tombstone_made_by_a_restore_stays_as_it_is_when_restored_again() {
     .unwrap();
     let m = read(&s).await.unwrap();
     assert!(m.current(&name("n2")).unwrap().is_none());
-    assert_eq!(m.counter().unwrap().0, lost + 1, "no id taken");
+    // Only the restored controller's id is taken: no standby is made.
+    assert_eq!(m.current(&name("c1")).unwrap().unwrap().0, lost + 1);
+    assert_eq!(m.counter().unwrap().0, lost + 2, "no other id taken");
     let ended = raft_values(&s).await;
     let k = record_key(lost).unwrap();
     assert_eq!(
@@ -824,7 +834,7 @@ async fn a_tombstone_made_by_a_restore_stays_as_it_is_when_restored_again() {
     let dir = TempDir::new().unwrap();
     let s = empty(dir.path()).await;
     write_backup(&s, &ended).await;
-    restore_first(
+    restore(
         &s,
         &name("c1"),
         &"ab".repeat(32),
@@ -864,7 +874,7 @@ async fn a_restore_keeps_only_the_standbys_named() {
         let s = empty(dir.path()).await;
         write_backup(&s, &backup).await;
         let keep = BTreeSet::from([name("n2"), name(bad)]);
-        let r = restore_first(&s, &name("c1"), &"ef".repeat(32), None, &keep, at(5)).await;
+        let r = restore(&s, &name("c1"), &"ef".repeat(32), None, &keep, at(5)).await;
         assert!(
             matches!(&r, Err(MemberError::Restore(m)) if m.contains(bad) && m.contains("not a standby")),
             "{bad}: {r:?}"
@@ -878,7 +888,7 @@ async fn a_restore_keeps_only_the_standbys_named() {
                 },
             )
         }))
-        .keepable(&keep);
+        .keepable(&keep, &name("c1"));
         assert!(
             checked.is_err(),
             "{bad}: refused before anything is written too"
@@ -890,7 +900,7 @@ async fn a_restore_keeps_only_the_standbys_named() {
     let s = empty(dir.path()).await;
     write_backup(&s, &backup).await;
     let keep = BTreeSet::from([name("n2")]);
-    let r = restore_first(&s, &name("c1"), &"ef".repeat(32), None, &keep, at(5))
+    let r = restore(&s, &name("c1"), &"ef".repeat(32), None, &keep, at(5))
         .await
         .unwrap();
     assert_eq!(
@@ -939,7 +949,7 @@ async fn a_restore_takes_the_peer_address_given() {
     let dir = TempDir::new().unwrap();
     let s = empty(dir.path()).await;
     write_backup(&s, &backup).await;
-    let got = restore_first(
+    let got = restore(
         &s,
         &name("c1"),
         &"ef".repeat(32),
@@ -959,7 +969,7 @@ async fn a_restore_takes_the_peer_address_given() {
 
     let dir = TempDir::new().unwrap();
     let s = empty(dir.path()).await;
-    restore_first(
+    restore(
         &s,
         &name("c1"),
         &"ef".repeat(32),
@@ -1043,7 +1053,7 @@ async fn an_address_changes_only_while_adding_or_once_on_a_controller_without_on
 async fn a_restore_of_a_backup_without_records_makes_member_1() {
     let dir = TempDir::new().unwrap();
     let s = empty(dir.path()).await;
-    restore_first(
+    restore(
         &s,
         &name("c1"),
         &"ef".repeat(32),
@@ -1064,7 +1074,8 @@ async fn a_restore_of_a_backup_without_records_makes_member_1() {
 /// A restore ends the backup's controller members that never voted (`adding`, `learner`,
 /// `ready`: `removed`, as standbys are) and never keeps one (a name to keep that is a controller
 /// member is refused before anything is written); one being removed is left as it is (the
-/// reconciler ends it); member 1 stays the voter.
+/// reconciler ends it); the restored node's own record, member 1, is ended too, and it votes under
+/// a new id.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restore_ends_controller_members_that_never_voted() {
     let dir = TempDir::new().unwrap();
@@ -1099,7 +1110,7 @@ async fn a_restore_ends_controller_members_that_never_voted() {
     );
     write_backup(&s, &backup).await;
     let keep = BTreeSet::from([name("k2")]);
-    let e = restore_first(&s, &name("c1"), &"ef".repeat(32), None, &keep, at(9))
+    let e = restore(&s, &name("c1"), &"ef".repeat(32), None, &keep, at(9))
         .await
         .unwrap_err();
     assert!(
@@ -1107,7 +1118,7 @@ async fn a_restore_ends_controller_members_that_never_voted() {
         "{e}"
     );
     assert_eq!(raft_values(&s).await, backup, "nothing written");
-    let r = restore_first(
+    let r = restore(
         &s,
         &name("c1"),
         &"ef".repeat(32),
@@ -1132,8 +1143,8 @@ async fn a_restore_ends_controller_members_that_never_voted() {
     let m = read(&s).await.unwrap();
     let state = |id| m.records().find(|(i, _)| *i == id).unwrap().1.state;
     assert_eq!(
-        [1, 2, 3, 4, 5].map(state),
-        [Voter, Removed, Removed, Removed, Removing]
+        [1, 2, 3, 4, 5, 6].map(state),
+        [Removed, Removed, Removed, Removed, Removing, Voter]
     );
     s.shutdown().await.unwrap();
 }
@@ -1182,10 +1193,9 @@ async fn a_state_change_of_a_kind_leaves_a_record_of_another_kind() {
     s.shutdown().await.unwrap();
 }
 
-/// Members a restore of one controller cannot take are refused, with nothing written: member 1
-/// of another node, member 1 removed, removing or adding (only a voter), another voting
-/// controller, two current records of one node, records without a counter, a record that cannot
-/// be read.
+/// Members a restore cannot take are refused, with nothing written: two current records of one
+/// node, records without a counter, a record that cannot be read, a first controller's id that
+/// cannot be read. (A restore takes any voters, of any node: `a_restore_takes_any_voters_of_any_node`.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restore_refuses_members_it_cannot_take() {
     // Each case with the error it must get, from the restore and from the check made before
@@ -1195,7 +1205,7 @@ async fn a_restore_refuses_members_it_cannot_take() {
             let dir = TempDir::new().unwrap();
             let s = empty(dir.path()).await;
             write_backup(&s, &backup).await;
-            let r = restore_first(
+            let r = restore(
                 &s,
                 &name("c1"),
                 &"ef".repeat(32),
@@ -1251,31 +1261,6 @@ async fn a_restore_refuses_members_it_cannot_take() {
     use MemberKind::*;
     use MemberState::*;
     refused(
-        backup(&[(1, record("other", Controller, Voter))], Some(2)),
-        "member 1 of another node",
-        |e| matches!(e, MemberError::Restore(m) if m.contains("not the restored node")),
-    )
-    .await;
-    // Member 1 removed: no controller is left that is not removed.
-    refused(
-        backup(&[(1, record("c1", Controller, Removed))], Some(2)),
-        "member 1 removed",
-        |e| matches!(e, MemberError::Restore(m) if m.contains("members [], not member 1 alone")),
-    )
-    .await;
-    refused(
-        backup(
-            &[
-                (1, record("c1", Controller, Voter)),
-                (2, record("c2", Controller, Voter)),
-            ],
-            Some(3),
-        ),
-        "two controllers",
-        |e| matches!(e, MemberError::Restore(m) if m.contains("members [1, 2]")),
-    )
-    .await;
-    refused(
         backup(&[(1, record("c1", Controller, Voter))], None),
         "records without a counter",
         |e| matches!(e, MemberError::Restore(m) if m.contains("no Raft id counter")),
@@ -1289,14 +1274,17 @@ async fn a_restore_refuses_members_it_cannot_take() {
         |e| matches!(e, MemberError::Format { key, .. } if key == "platform/raft/members/2"),
     )
     .await;
-    for state in [Removing, Adding] {
-        refused(
-            backup(&[(1, record("c1", Controller, state))], Some(2)),
-            "member 1 not a voter",
-            |e| matches!(e, MemberError::Restore(m) if m.contains("not a voter")),
-        )
-        .await;
-    }
+    let mut first = backup(&[(1, record("c1", Controller, Voter))], Some(2));
+    first.insert(
+        first_key().unwrap().as_str().to_owned(),
+        br#"{"version":2,"id":1}"#.to_vec(),
+    );
+    refused(
+        first,
+        "a first controller's id that cannot be read",
+        |e| matches!(e, MemberError::Format { key, .. } if key == "platform/raft/first"),
+    )
+    .await;
     refused(
         backup(
             &[
@@ -1310,6 +1298,159 @@ async fn a_restore_refuses_members_it_cannot_take() {
         |e| matches!(e, MemberError::Duplicate(n) if n.as_str() == "n2"),
     )
     .await;
+}
+
+/// A restore takes any voters, of any node, and ends every membership: backups that the restore of
+/// one controller refused (member 1 of another node, removed, removing or adding, several voting
+/// controllers, a backup made on a leader other than member 1) are restored; every current record
+/// that is not being removed is `removed`, voters included, the restored node's own whatever its
+/// state; a voter of another node being removed is left as it is (the reconciler ends it); the
+/// restored node votes alone under a new id, named the first controller, and the counter is past
+/// it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restore_takes_any_voters_of_any_node() {
+    use MemberKind::*;
+    use MemberState::*;
+    let record = |node: &str, kind, state| {
+        encode(&Record {
+            node: name(node),
+            kind,
+            state,
+            address: None,
+            spki_sha256: "ab".repeat(32),
+            since: at(0),
+            keys_sent: None,
+        })
+        .unwrap()
+    };
+    // Each backup: its records, its counter, and the states every record must be in after.
+    type Case<'a> = (
+        &'a str,
+        Vec<(NodeId, &'a str, MemberState)>,
+        NodeId,
+        Vec<MemberState>,
+    );
+    let cases: [Case; 6] = [
+        (
+            "member 1 of another node",
+            vec![(1, "other", Voter)],
+            2,
+            vec![Removed],
+        ),
+        (
+            "member 1 removed",
+            vec![(1, "c1", Removed)],
+            2,
+            vec![Removed],
+        ),
+        (
+            "member 1 removing",
+            vec![(1, "c1", Removing)],
+            2,
+            vec![Removed],
+        ),
+        ("member 1 adding", vec![(1, "c1", Adding)], 2, vec![Removed]),
+        (
+            "three voters, restored on the second",
+            vec![(1, "c1", Voter), (2, "c2", Voter), (3, "c3", Voter)],
+            4,
+            vec![Removed, Removed, Removed],
+        ),
+        (
+            "a voter being removed is left to the reconciler",
+            vec![(1, "c1", Voter), (2, "c3", Removing), (5, "c2", Learner)],
+            4,
+            vec![Removed, Removing, Removed],
+        ),
+    ];
+    for (why, records, counter, after) in cases {
+        let dir = TempDir::new().unwrap();
+        let s = empty(dir.path()).await;
+        let mut backup: BTreeMap<String, Vec<u8>> = records
+            .iter()
+            .map(|(id, n, st)| {
+                let key = record_key(*id).unwrap().as_str().to_owned();
+                (key, record(n, Controller, *st))
+            })
+            .collect();
+        backup.insert(
+            next_id_key().unwrap().as_str().to_owned(),
+            encode_next_id(counter).unwrap(),
+        );
+        write_backup(&s, &backup).await;
+        let restored = name(if why.contains("second") { "c2" } else { "c1" });
+        let rows = Members::from_rows(backup.iter().map(|(k, v)| {
+            let v = Versioned {
+                revision: 0,
+                value: v.clone(),
+            };
+            (Key::try_from(k.clone()).unwrap(), v)
+        }));
+        let checked = rows.restorable(&restored).unwrap();
+        let highest = records.iter().map(|(id, _, _)| *id).max().unwrap();
+        assert_eq!(checked.id, counter.max(highest + 1), "{why}");
+        let r = restore(
+            &s,
+            &restored,
+            &"ef".repeat(32),
+            None,
+            &BTreeSet::new(),
+            at(9),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.id, checked.id, "{why}: the id the check gave");
+        let m = read(&s).await.unwrap();
+        for ((id, _, _), want) in records.iter().zip(&after) {
+            let got = m.records().find(|(i, _)| i == id).unwrap().1;
+            assert_eq!(got.state, *want, "{why}: member {id}");
+        }
+        let (id, _, me) = m.current(&restored).unwrap().unwrap();
+        assert_eq!(
+            (id, me.kind, me.state, me.spki_sha256.as_str()),
+            (r.id, Controller, Voter, "ef".repeat(32).as_str()),
+            "{why}"
+        );
+        assert_eq!(m.first().unwrap(), Some(r.id), "{why}");
+        assert_eq!(m.counter().unwrap().0, r.id + 1, "{why}");
+        // Every other controller that was current is listed as ended, none as kept.
+        let ended: Vec<NodeId> = r.controllers.iter().map(|c| c.old).collect();
+        let expected: Vec<NodeId> = records
+            .iter()
+            .filter(|(_, n, st)| name(n) != restored && matches!(st, Voter | Learner | Adding))
+            .map(|(id, _, _)| *id)
+            .collect();
+        assert_eq!(ended, expected, "{why}");
+        s.shutdown().await.unwrap();
+    }
+}
+
+/// Known answers: only ever added to. The first controller's id, as `init` and a restore write it.
+#[test]
+fn the_first_controller_known_answer() {
+    assert_eq!(first_key().unwrap().as_str(), "platform/raft/first");
+    assert_eq!(
+        String::from_utf8(encode_first(7).unwrap()).unwrap(),
+        r#"{"version":1,"id":7}"#
+    );
+    assert_eq!(decode_first(br#"{"version":1,"id":1}"#), Ok(1));
+    for bad in [
+        &br#"{"version":2,"id":1}"#[..],
+        br#"{"version":1,"id":0}"#,
+        br#"{"version":1,"id":1,"more":1}"#,
+        br#"{"version":1}"#,
+    ] {
+        assert_eq!(decode_first(bad), Err(FormatError), "{bad:?}");
+    }
+}
+
+/// `init` names member 1 the first controller, in the same view as the records.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn init_names_member_1_the_first_controller() {
+    let dir = TempDir::new().unwrap();
+    let s = one(dir.path()).await;
+    assert_eq!(read(&s).await.unwrap().first().unwrap(), Some(FIRST_ID));
+    s.shutdown().await.unwrap();
 }
 
 mod level_tests {

@@ -26,6 +26,26 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## Restore on any machine, in place, and with several controllers
+
+- `torngatd restore` takes a backup of a cluster with several controllers, voting or not: every membership of the
+  backup ends, and the restored node becomes the only voter under a new member number (no longer member 1). Every
+  other node loses its role `controller`.
+- It also runs in place on a stopped node of the cluster (a controller, a standby or a plain node): the node keeps its
+  name, key, volumes and its admin token file; its old store is moved to `/var/lib/torngat/replaced/`. Refused when
+  the node's CA is not the backup's, or when its key is in a file while the cluster requires TPMs. `--name` names the
+  node on an empty directory. See [Restore](backup.md#restore).
+- Backups now record their cluster's identity (backup format 2). Backups of the previous version still restore; the
+  previous version refuses a backup made by this one.
+- Renewal tokens of nodes are not restored: a node whose certificate expired joins again.
+- `torngatd member reset` works on a former controller, after a typed `yes`: it makes it a plain node and deletes its
+  keys and admin token files (`--controller <host:port>` on the first controller). `--replaced` deletes the copies a
+  restore in place set aside. See [Clear a standby's copy](nodes.md#clear-a-standbys-copy).
+- The store records which member is the first controller, in place of taking member 1 for it. A cluster set up by the
+  previous version has none until it is restored from a backup or set up again.
+- A node of the previous version that held member 1 (the old first controller, reset and following a restored
+  cluster) refuses the controller's leave of that record and logs an error at each try, harmlessly: update it.
+
 ## New admin token
 
 `torngatd new-admin-token` replaces the admin token, also when the file holding it was lost. It works only while
@@ -209,10 +229,10 @@ booted. It does not vote in this version (see [More controllers](nodes.md#more-c
 - `torngat node set-roles <node> controller` on a node that does not pass these checks was accepted by the previous
   version and did nothing; it is refused now.
 - `torngat member list` says under the table what each controller member waits for.
-- `torngatd member reset` clears a controller member and deletes the two keys it was given; it is refused on the
-  first controller.
+- `torngatd member reset` clears a controller member and deletes the two keys it was given; it was refused on the
+  first controller (see [Restore on any machine](#restore-on-any-machine-in-place-and-with-several-controllers)).
 - `torngatd restore` ends the memberships of the controller members of the backup and takes their role
-  `controller` away; a backup with a second voting controller is refused.
+  `controller` away; a backup with a second voting controller was refused (restored since: see above).
 - A node of the previous version cannot become a controller member: update it first. A controller of the previous
   version does not give the keys (it answers that it does not know the call).
 - Going back to the previous version: once the keys were given to one controller member, the previous version cannot

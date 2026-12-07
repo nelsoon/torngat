@@ -24,6 +24,11 @@ fn name(s: &str) -> Name {
     Name::new(s).unwrap()
 }
 
+/// The confirmation a reset of a node that is not a controller never asks.
+fn unasked() -> Res<zeroize::Zeroizing<String>> {
+    panic!("a reset that is not a controller's asks for no confirmation")
+}
+
 fn uid(b: u8) -> ClusterUid {
     ClusterUid::from_bytes([b; 16])
 }
@@ -98,7 +103,7 @@ fn a_reset_removes_the_section_and_the_member_directories_only() {
     let cfg = node(Some(section(2, MemberKind::NonVoting)), Role::Agent);
     standby_state(d, &cfg);
     let before = files(d);
-    let r = reset(d).unwrap();
+    let r = reset(d, None, unasked).unwrap();
     assert_eq!(
         r.section,
         Some((2, uid(1).to_string(), MemberKind::NonVoting))
@@ -121,7 +126,7 @@ fn a_reset_removes_the_section_and_the_member_directories_only() {
     assert!(files(d) == kept, "every other file kept byte for byte");
     assert!(!d.join("store").exists() && !d.join("member").exists());
     // Done: nothing is left to reset.
-    let e = reset(d).unwrap_err().to_string();
+    let e = reset(d, None, unasked).unwrap_err().to_string();
     assert!(e.contains("nothing to reset"), "{e}");
 }
 
@@ -134,33 +139,173 @@ fn a_reset_clears_leftovers_and_refuses_when_there_is_nothing() {
     let cfg = node(None, Role::Agent);
     member::write_section(d, &cfg, None).unwrap();
     std::fs::create_dir_all(d.join("store")).unwrap();
-    let r = reset(d).unwrap();
+    let r = reset(d, None, unasked).unwrap();
     assert_eq!((r.section, r.wiped), (None, vec![d.join("store")]));
     let json = std::fs::read(d.join("node.json")).unwrap();
-    let e = reset(d).unwrap_err().to_string();
+    let e = reset(d, None, unasked).unwrap_err().to_string();
     assert!(e.contains("nothing to reset"), "{e}");
     assert_eq!(std::fs::read(d.join("node.json")).unwrap(), json);
 }
 
-/// The first controller (a node set up by `init` or `restore`: its store is the cluster's) is
-/// never reset, also when it holds the keys. Nothing is changed.
+/// A node whose role is the controller's (its store is the cluster's) is reset only once the
+/// operator confirmed, and the first controller (no controller address in its `node.json`) only
+/// with `--controller`: without it, or without the confirmation, nothing is changed.
 #[test]
 fn a_reset_is_refused_on_a_controller() {
-    let cfg = node(Some(section(1, MemberKind::Controller)), Role::Controller);
+    let cfg = NodeConfig {
+        controller: None,
+        ..node(Some(section(1, MemberKind::Controller)), Role::Controller)
+    };
     let data = tempfile::tempdir().unwrap();
     let d = data.path();
     standby_state(d, &cfg);
     let (json, before) = (std::fs::read(d.join("node.json")).unwrap(), files(d));
-    let e = reset(d).unwrap_err().to_string();
+    let e = reset(d, None, unasked).unwrap_err().to_string();
     assert!(e.contains("is a controller"), "{e}");
+    assert!(e.contains("--controller"), "{e}");
     assert_eq!(std::fs::read(d.join("node.json")).unwrap(), json);
     assert!(files(d) == before, "nothing changed");
+    for answer in ["", "no", "YES please"] {
+        let e = reset(d, Some("192.0.2.1:7443"), || {
+            Ok(zeroize::Zeroizing::new(answer.to_owned()))
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(
+            e.contains("is a controller") && e.contains("not confirmed"),
+            "{e}"
+        );
+        assert_eq!(std::fs::read(d.join("node.json")).unwrap(), json);
+        assert!(files(d) == before, "{answer:?}: nothing changed");
+    }
+    // A controller address that is not host:port is refused before anything is asked.
+    let e = reset(d, Some("192.0.2.1"), unasked)
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("host:port"), "{e}");
+}
+
+/// A former controller, confirmed, is made a plain node: `node.json` gets the role of an agent,
+/// the controller address given (the first controller) or the one it had (a former voter), no
+/// member section and the mark of the membership cleared; its store, member directory, `pki/`,
+/// platform key and both admin token files are gone; everything else stays byte for byte, the
+/// copies a restore set aside included, which it lists.
+#[test]
+fn a_reset_of_a_controller_makes_it_a_plain_node() {
+    let extra = [
+        "pki/ca.pem",
+        "pki/ca.key",
+        "pki/api.key",
+        "keys/platform.key",
+        "keys/projects/p1",
+        "admin-token",
+        "admin-token.new",
+        "replaced/11111111111111111111111111111111-20270101T000005Z/store/sm/data",
+    ];
+    for (had, given, dials) in [
+        (None, Some("192.0.2.7:7443"), "192.0.2.7:7443"),
+        (Some("192.0.2.1:7443"), None, "192.0.2.1:7443"),
+    ] {
+        let cfg = NodeConfig {
+            controller: had.map(Into::into),
+            ..node(Some(section(4, MemberKind::Controller)), Role::Controller)
+        };
+        let data = tempfile::tempdir().unwrap();
+        let d = data.path();
+        standby_state(d, &cfg);
+        for f in extra {
+            let p = d.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, "secret").unwrap();
+        }
+        let before = files(d);
+        let r = reset(d, given, || Ok(zeroize::Zeroizing::new("yes\n".to_owned()))).unwrap();
+        assert_eq!(
+            r.section,
+            Some((4, uid(1).to_string(), MemberKind::Controller))
+        );
+        assert_eq!(r.dials.as_deref(), Some(dials));
+        assert_eq!(
+            r.replaced,
+            vec![d.join("replaced/11111111111111111111111111111111-20270101T000005Z")]
+        );
+        let after = crate::node_config(d).unwrap();
+        assert_eq!(
+            (
+                after.role,
+                after.controller.as_deref(),
+                after.member.is_none()
+            ),
+            (Role::Agent, Some(dials), true)
+        );
+        assert_eq!(
+            after.cleared_member,
+            Some(member::Cleared::of(&section(4, MemberKind::Controller)))
+        );
+        // `run` reads it as a plain node's.
+        assert!(member::of(&after).unwrap().is_none());
+        let gone = [
+            "store",
+            "member",
+            "pki",
+            "keys/platform.key",
+            "admin-token",
+            "admin-token.new",
+        ];
+        for g in gone {
+            assert!(!d.join(g).exists(), "{g}");
+        }
+        let kept: BTreeMap<_, _> = before
+            .into_iter()
+            .filter(|(p, _)| !gone.iter().any(|g| p.starts_with(d.join(g))))
+            .collect();
+        assert!(files(d) == kept, "every other file kept byte for byte");
+        assert!(d.join("keys/projects/p1").exists() && d.join("replaced").exists());
+    }
+}
+
+/// `member reset --replaced` deletes the copies a restore set aside, after its confirmation, and
+/// nothing else; without the confirmation, or while `torngatd` runs, nothing is deleted; with
+/// none, it says there is nothing to delete.
+#[test]
+fn a_reset_of_the_replaced_copies_deletes_them_only() {
+    let data = tempfile::tempdir().unwrap();
+    let d = data.path();
+    let cfg = node(Some(section(2, MemberKind::NonVoting)), Role::Agent);
+    standby_state(d, &cfg);
+    for f in ["replaced/a-1/store/sm/data", "replaced/b-2/section.json"] {
+        let p = d.join(f);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, "old").unwrap();
+    }
+    let (json, before) = (std::fs::read(d.join("node.json")).unwrap(), files(d));
+    let e = reset_replaced(d, || Ok(zeroize::Zeroizing::new("no".into())))
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("not confirmed"), "{e}");
+    assert!(files(d) == before, "nothing deleted");
+    let running = crate::hold_state(d).unwrap();
+    let e = reset_replaced(d, unasked).unwrap_err().to_string();
+    assert!(e.contains("torngatd is running"), "{e}");
+    drop(running);
+    let gone = reset_replaced(d, || Ok(zeroize::Zeroizing::new("yes".into()))).unwrap();
+    assert_eq!(gone, vec![d.join("replaced/a-1"), d.join("replaced/b-2")]);
+    assert!(!d.join("replaced").exists());
+    let kept: BTreeMap<_, _> = before
+        .into_iter()
+        .filter(|(p, _)| !p.starts_with(d.join("replaced")))
+        .collect();
+    assert!(files(d) == kept, "everything else kept byte for byte");
+    assert_eq!(std::fs::read(d.join("node.json")).unwrap(), json);
+    let e = reset_replaced(d, unasked).unwrap_err().to_string();
+    assert!(e.contains("nothing to delete"), "{e}");
 }
 
 /// A controller member that does not vote (a node that is not the first controller, its section
 /// a controller's) is reset as a standby is, and the keys it was given go with its copy: the
 /// member section, the store, the member directory, `pki/` and `keys/platform.key`; its identity
-/// and everything else stay byte for byte. The first controller holding the same files is refused.
+/// and everything else stay byte for byte. The first controller holding the same files is refused
+/// without `--controller` (`a_reset_is_refused_on_a_controller`).
 #[test]
 fn a_reset_clears_a_controller_member_and_the_keys_it_was_given() {
     let keys = ["pki/ca.pem", "pki/ca.key", "keys/platform.key"];
@@ -176,10 +321,13 @@ fn a_reset_clears_a_controller_member_and_the_keys_it_was_given() {
     let d = data.path();
     with_keys(
         d,
-        &node(Some(section(1, MemberKind::Controller)), Role::Controller),
+        &NodeConfig {
+            controller: None,
+            ..node(Some(section(1, MemberKind::Controller)), Role::Controller)
+        },
     );
     let (json, before) = (std::fs::read(d.join("node.json")).unwrap(), files(d));
-    let e = reset(d).unwrap_err().to_string();
+    let e = reset(d, None, unasked).unwrap_err().to_string();
     assert!(e.contains("is a controller"), "{e}");
     assert_eq!(std::fs::read(d.join("node.json")).unwrap(), json);
     assert!(files(d) == before, "nothing changed");
@@ -189,7 +337,7 @@ fn a_reset_clears_a_controller_member_and_the_keys_it_was_given() {
     let cfg = node(Some(section(2, MemberKind::Controller)), Role::Agent);
     with_keys(d, &cfg);
     let before = files(d);
-    let r = reset(d).unwrap();
+    let r = reset(d, None, unasked).unwrap();
     assert_eq!(
         r.section,
         Some((2, uid(1).to_string(), MemberKind::Controller))
@@ -227,7 +375,7 @@ async fn a_reset_is_refused_while_torngatd_runs_or_the_store_is_open() {
     .await
     .unwrap();
     let json = std::fs::read(d.join("node.json")).unwrap();
-    let e = reset(d).unwrap_err().to_string();
+    let e = reset(d, None, unasked).unwrap_err().to_string();
     assert!(e.contains("is torngatd running"), "{e}");
     // The open store writes its own files: the section and both directories are still there.
     assert_eq!(std::fs::read(d.join("node.json")).unwrap(), json);
@@ -235,12 +383,12 @@ async fn a_reset_is_refused_while_torngatd_runs_or_the_store_is_open() {
     store.shutdown().await.unwrap();
     let before = files(d);
     let running = crate::hold_state(d).unwrap();
-    let e = reset(d).unwrap_err().to_string();
+    let e = reset(d, None, unasked).unwrap_err().to_string();
     assert!(e.contains("torngatd is running"), "{e}");
     assert_eq!(std::fs::read(d.join("node.json")).unwrap(), json);
     assert!(files(d) == before, "nothing changed");
     drop(running);
-    reset(d).unwrap();
+    reset(d, None, unasked).unwrap();
 }
 
 // ---------- on sockets: a leader and a standby on the real peer transport ----------
@@ -267,9 +415,11 @@ fn node_key(ca: &Ca, node: &Name) -> (torngat_agent::NodeKey, String) {
     (key, torngat_pki::spki_sha256(&issued.cert_der).unwrap())
 }
 
-/// A controller, member 1 of cluster `uid`, on its store in its own directory with its listener
-/// at `addr`, and the reconciler's loop running on it as `torngatd run` runs it.
+/// A controller, member `id` of cluster `uid` (1, or a restored controller's new id), on its store
+/// in its own directory with its listener at `addr`, and the reconciler's loop running on it as
+/// `torngatd run` runs it.
 struct Leader {
+    id: NodeId,
     node: Name,
     spki: String,
     addr: SocketAddr,
@@ -292,18 +442,30 @@ impl Leader {
         ca: &Arc<Ca>,
         uid: ClusterUid,
         addr: SocketAddr,
+        key: &(torngat_agent::NodeKey, String),
+    ) -> Self {
+        Self::open_as(1, ca, uid, addr, key).await
+    }
+
+    /// [`Leader::open`] as member `id`.
+    async fn open_as(
+        id: NodeId,
+        ca: &Arc<Ca>,
+        uid: ClusterUid,
+        addr: SocketAddr,
         (key, spki): &(torngat_agent::NodeKey, String),
     ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let store_dir = dir.path().join("store");
         std::fs::create_dir_all(&store_dir).unwrap();
         uid.create(&store_dir).unwrap();
-        Self::start(ca, uid, addr, key.clone(), spki, dir).await
+        Self::start(id, ca, uid, addr, key.clone(), spki, dir).await
     }
 
-    /// Starts member 1's store from `dir` and its listener at `addr` (bound again while the one
+    /// Starts member `id`'s store from `dir` and its listener at `addr` (bound again while the one
     /// it had stopped is releasing it).
     async fn start(
+        id: NodeId,
         ca: &Arc<Ca>,
         uid: ClusterUid,
         addr: SocketAddr,
@@ -319,7 +481,7 @@ impl Leader {
         let wired = Arc::new(
             Wired::open(
                 &dir.path().join("store"),
-                1,
+                id,
                 uid,
                 ca.cert_der(),
                 cert,
@@ -349,6 +511,7 @@ impl Leader {
                 .await;
         });
         Self {
+            id,
             node,
             spki: spki.into(),
             addr,
@@ -368,11 +531,11 @@ impl Leader {
         self.stop().await;
         let dir = std::mem::replace(&mut self.dir, tempfile::tempdir().unwrap());
         let (ca, key, spki) = (self.ca.clone(), self.key.clone(), self.spki.clone());
-        *self = Self::start(&ca, self.uid, self.addr, key, &spki, dir).await;
+        *self = Self::start(self.id, &ca, self.uid, self.addr, key, &spki, dir).await;
         self.store()
             .raft()
             .wait(Some(Duration::from_secs(20)))
-            .current_leader(1, "leader again")
+            .current_leader(self.id, "leader again")
             .await
             .unwrap();
         self.reconcile();
@@ -439,7 +602,7 @@ impl Leader {
             action: MemberAction::Join,
             address: Some(addr),
             leader: Some(MemberLeader {
-                id: 1,
+                id: self.id,
                 node: self.node.clone(),
                 address: self.addr,
                 spki_sha256: self.spki.clone(),
@@ -449,7 +612,7 @@ impl Leader {
 
     /// Whether it still leads and writes (its Raft did not stop on a fault).
     async fn running(&self) -> bool {
-        put(self.store(), "still").await > 0 && self.store().group().leader == Some(1)
+        put(self.store(), "still").await > 0 && self.store().group().leader == Some(self.id)
     }
 
     async fn stop(&mut self) {
@@ -686,23 +849,25 @@ async fn after_a_restore_a_reset_standby_joins_under_its_new_id_and_follows() {
     // The old controller is off for good.
     old.stop().await;
 
-    // Restored on another machine (a new key, a new address), as `torngatd restore` fills it.
+    // Restored on another machine (a new key, a new address), as `torngatd restore` fills it:
+    // its store opened as the new member id the checks give.
+    let keep = BTreeSet::from([name("s2")]);
+    // The checks `restore` makes before its prompt, then its fill.
+    let checked = crate::backup::check(&backup, &name("c1"), &keep).unwrap();
+    let restored_id = checked.restorable.id;
     let new_at = address(ip(3)).await;
     let new_key = node_key(&ca, &name("c1"));
-    let mut restored = Leader::open(&ca, new_uid, new_at, &new_key).await;
+    let mut restored = Leader::open_as(restored_id, &ca, new_uid, new_at, &new_key).await;
     let s = restored.store().clone();
-    s.initialize(BTreeMap::from([(1, Node::default())]))
+    s.initialize(BTreeMap::from([(restored_id, Node::default())]))
         .await
         .unwrap();
     // As `restore` opens it: leading, nothing written yet.
     s.raft()
         .wait(Some(Duration::from_secs(20)))
-        .current_leader(1, "leader")
+        .current_leader(restored_id, "leader")
         .await
         .unwrap();
-    let keep = BTreeSet::from([name("s2")]);
-    // The checks `restore` makes before its prompt, then its fill.
-    let checked = crate::backup::check(&backup, &name("c1"), &keep).unwrap();
     let filled = crate::backup::fill(
         &s,
         backup,
@@ -714,6 +879,7 @@ async fn after_a_restore_a_reset_standby_joins_under_its_new_id_and_follows() {
     )
     .await
     .unwrap();
+    assert_eq!(filled.members.id, restored_id);
     assert_eq!(
         filled.members.standbys,
         vec![
@@ -772,7 +938,7 @@ async fn after_a_restore_a_reset_standby_joins_under_its_new_id_and_follows() {
     // The standby still holds the old cluster's copy: reset, then told to join the restored
     // cluster under its new id.
     standby.stop().await.unwrap();
-    reset(d).unwrap();
+    reset(d, None, unasked).unwrap();
     let standby = join_and_start(d, &ca, &key, &restored.join(new_id, new_uid, standby_at)).await;
     record_state(&s, new_id, MemberState::Ready).await;
     applied(&standby.wired.store, last).await;
@@ -1172,7 +1338,7 @@ async fn renewing_twice_ends_with_one_current_record() {
 async fn a_reset_in_its_own_cluster_waits_for_a_renewal() {
     let mut r = Renewal::new().await;
     r.node.take().unwrap().stop().await;
-    reset(r.data.path()).unwrap();
+    reset(r.data.path(), None, unasked).unwrap();
     let mark = crate::node_config(r.data.path()).unwrap().cleared_member;
     assert_eq!(
         mark.map(|c| (c.cluster, c.id)),

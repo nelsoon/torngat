@@ -327,8 +327,21 @@ systemctl start torngatd
 
 It prints what it removed (`/var/lib/torngat/store`, `/var/lib/torngat/member`, and the membership). Nothing else is
 touched: the node's identity and key, its instances, volumes and pools stay as they are. It is refused while
-`torngatd` runs, on a controller (its store is the cluster's: a controller is set up again with
-[`torngatd restore`](backup.md#restore)), and when there is nothing to clear. Nothing can run it from another machine.
+`torngatd` runs, and when there is nothing to clear. Nothing can run it from another machine.
+
+On a controller of a cluster that a restore replaced (a former voter, or the old first controller), it shows the
+cluster and member number it clears and asks you to type `yes`: on a controller that still serves its cluster, the
+cluster loses it, and the store is gone if it was the only one. It then also deletes the cluster CA's key, the platform
+key and the admin token files, and makes the node a plain node (`node.json` gets the role `agent`). The node dials the
+controller address its `node.json` has; on the first controller, which has none, give the control endpoint it is to
+dial, and the reset is refused without it:
+
+```sh
+torngatd member reset --controller 192.0.2.10:7443
+```
+
+Copies of an old store that a [restore in place](backup.md#restore) set aside in `/var/lib/torngat/replaced/` are
+left as they are and listed. `torngatd member reset --replaced` deletes them, after you type `yes`, and nothing else.
 
 After the start, the node runs as a plain node, and joins the cluster that makes it a member under a new number (after
 a restore: the restored cluster). It keeps a note of the membership it cleared: if that membership is still current in
@@ -372,7 +385,7 @@ Giving the role is refused, and nothing changes, for a node that:
 - holds its key in a file while the cluster requires TPMs ([TPM policy](#add-a-node));
 - has no address to use: none given, and its connection's address is unknown or one that other machines cannot reach
   (loopback, link-local, broadcast, the unspecified address);
-- also has the role `controller`, or is member 1;
+- also has the role `controller`, or is a voter (the first controller: member 1, or a restored controller's new number);
 - is still being removed (`state` `removing`): give the role again once it is removed;
 - is in a cluster made by a version without memberships (no member can be added there);
 - is in a cluster whose first member has no peer address (`torngatd init` without `--peer-address`): set it first
