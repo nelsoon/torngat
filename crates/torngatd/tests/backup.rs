@@ -2,7 +2,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
@@ -62,47 +62,92 @@ impl Drop for Running {
     }
 }
 
+/// The controller on `data`, once its API answered an authenticated request.
 fn run(data: &Path) -> Running {
     let free = || {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         l.local_addr().unwrap().to_string()
     };
-    // A port found free can be taken by a parallel test before the daemon binds it, and the
-    // daemon then exits: start it again on fresh ports. Any other early exit repeats on every
-    // attempt, so it still fails the test.
+    let ca_pem = std::fs::read(data.join("identity/ca.pem")).unwrap();
+    let token = std::fs::read_to_string(data.join("admin-token")).unwrap();
+    // Up = `GET /v1/version` answered 200 with our token, over TLS verified against our CA: not
+    // a server of a parallel test that took our port (its handshake fails). The daemon serves
+    // HTTP only once all four of its listeners are bound, and a port it cannot bind ends it: a
+    // port found free can be taken by a parallel test before the daemon binds it, and the
+    // daemon is then started again on fresh ports. Any other early exit repeats on every
+    // attempt, so it still fails the test, with what each attempt wrote. 30 s for all attempts.
+    let end = Instant::now() + Duration::from_secs(30);
+    let mut exits = String::new();
     for _ in 0..5 {
         // The API's network listener cannot be turned off: on a free port, not 8443.
         let (api, control, join, api_tls) = (free(), free(), free(), free());
-        let child = Command::new(env!("CARGO_BIN_EXE_torngatd"))
+        let mut child = Command::new(env!("CARGO_BIN_EXE_torngatd"))
             .args(["run", "--api", &api, "--control", &control, "--join", &join])
             .args(["--api-tls", &api_tls])
             .arg("--data")
             .arg(data)
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .unwrap();
+        // Read all along, so that the daemon never blocks on a full pipe.
+        let mut stderr = child.stderr.take().unwrap();
+        let log = std::thread::spawn(move || {
+            let mut b = Vec::new();
+            let _ = stderr.read_to_end(&mut b);
+            b
+        });
         let mut r = Running {
             child,
             api,
-            ca_pem: std::fs::read(data.join("identity/ca.pem")).unwrap(),
-            token: std::fs::read_to_string(data.join("admin-token")).unwrap(),
+            ca_pem: ca_pem.clone(),
+            token: token.clone(),
         };
-        let end = Instant::now() + Duration::from_secs(30);
-        while TcpStream::connect(&r.api).is_err() {
-            if r.child.try_wait().unwrap().is_some() {
-                break;
+        let status = loop {
+            if let Some(status) = r.child.try_wait().unwrap() {
+                break status;
             }
-            assert!(Instant::now() < end, "the API never came up");
+            assert!(Instant::now() < end, "the API never came up{exits}");
+            if r.version_ok() {
+                // Ours answered: still running after it, or started again.
+                match r.child.try_wait().unwrap() {
+                    None => return r,
+                    Some(status) => break status,
+                }
+            }
             std::thread::sleep(Duration::from_millis(50));
+        };
+        // The pipe closes when the daemon has gone; a second at most for the reader to see it.
+        let wait = Instant::now() + Duration::from_secs(1);
+        while !log.is_finished() && Instant::now() < wait {
+            std::thread::sleep(Duration::from_millis(10));
         }
-        if r.child.try_wait().unwrap().is_none() {
-            return r;
-        }
+        let said = if log.is_finished() {
+            String::from_utf8_lossy(&log.join().unwrap()).into_owned()
+        } else {
+            "(its standard error not closed yet)".to_owned()
+        };
+        exits += &format!("\n--- {status}, on API {}:\n{said}", r.api);
     }
-    panic!("the daemon exited before its API came up, 5 times");
+    panic!("the daemon exited before its API came up, 5 times{exits}");
 }
 
 impl Running {
+    /// Whether `GET /v1/version` with our token is answered 200 by a server our CA vouches for.
+    fn version_ok(&self) -> bool {
+        let Ok(tcp) = TcpStream::connect(&self.api) else {
+            return false;
+        };
+        // A server that accepts and never answers (not ours) holds no attempt for long.
+        let _ = tcp.set_read_timeout(Some(Duration::from_secs(1)));
+        let request = format!(
+            "GET /v1/version HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\
+             Authorization: Bearer {}\r\n\r\n",
+            self.token
+        );
+        common::over(tcp, &self.ca_pem, request.as_bytes())
+            .is_ok_and(|b| b.starts_with(b"HTTP/1.1 200 "))
+    }
+
     fn send(&self, token: &str, method: &str, path: &str, body: &str) -> (u16, Vec<u8>) {
         let request = format!(
             "{method} {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\nAuthorization: Bearer {token}\r\n\
