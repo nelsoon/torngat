@@ -46,7 +46,13 @@ While the cluster requires TPMs, the controller refuses to let such a node join:
 - `join refused: this cluster requires TPMs, and the node's root file system has its key on the boot partition,
   as it was made without a TPM: reinstall the node with its TPM turned on`
 
-The join token is not used up. `--allow-unsealed-root` does not change this. Only these two cases are refused.
+The join token is not used up, and the refused attempt leaves no key on the node: `torngatd join` saves the node
+key's file only once the controller has accepted to begin the join, before the key is enrolled, so while the cluster
+requires TPMs no key is written to a disk that is not sealed. The attestation key's file is written at the same
+point, and only when the node gives a boot proof. After you seal the root, join again with the same token; nothing
+else to do. If `identity/node.tpmkey` is already there, whatever wrote it, `torngatd join` uses that key again and
+does not make a new one; a refusal never deletes it.
+`--allow-unsealed-root` does not change this. Only these two cases are refused.
 The check relies on what the node says about itself: a machine that does not run the platform image, a node of the
 previous release, or a node someone modified reports no unsealed root, and is not refused. It catches a mistake, not a
 machine prepared to lie. Nodes that joined before keep working.
