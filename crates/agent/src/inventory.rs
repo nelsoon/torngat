@@ -158,6 +158,22 @@ pub fn controller_keys() -> Option<torngat_api::node::ControllerKeys> {
         .clone()
 }
 
+/// Whether this node runs the controller's services, as it reports it (`status.runs_controller`):
+/// set by the daemon once they run.
+static RUNS_CONTROLLER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Sets whether this node runs the controller's services (sent within [`crate::HOST_EVERY`]).
+pub fn set_runs_controller(runs: bool) {
+    RUNS_CONTROLLER.store(runs, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether this node runs the controller's services, as reported now (`None`: no).
+pub fn runs_controller() -> Option<bool> {
+    RUNS_CONTROLLER
+        .load(std::sync::atomic::Ordering::Relaxed)
+        .then_some(true)
+}
+
 /// Collects this host's inventory.
 pub fn collect(agent_version: &str) -> NodeStatus {
     let arch = match std::env::consts::ARCH {
@@ -199,6 +215,7 @@ pub fn collect(agent_version: &str) -> NodeStatus {
         member_error: None,
         boot: None,
         controller_keys: controller_keys(),
+        runs_controller: runs_controller(),
     }
 }
 

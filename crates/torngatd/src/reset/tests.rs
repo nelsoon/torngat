@@ -607,6 +607,7 @@ impl Leader {
                 address: self.addr,
                 spki_sha256: self.spki.clone(),
             }),
+            run_controller: false,
         }
     }
 
@@ -1011,6 +1012,7 @@ async fn told(leader: &Store, node: &Name, uid: ClusterUid) -> Option<Vec<u8>> {
                     address: first.address?,
                     spki_sha256: first.spki_sha256.clone(),
                 }),
+                run_controller: false,
             }
         }
         Some(_) => return None,
@@ -1023,6 +1025,7 @@ async fn told(leader: &Store, node: &Name, uid: ClusterUid) -> Option<Vec<u8>> {
                 action: MemberAction::Leave,
                 address: None,
                 leader: None,
+                run_controller: false,
             }
         }
     };

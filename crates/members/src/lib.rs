@@ -362,6 +362,14 @@ impl Members {
             .filter_map(|(id, _, r)| r.as_ref().ok().map(|r| (*id, r)))
     }
 
+    /// The revision of member `id`'s record (the log index of its last write), if it has one.
+    pub fn revision(&self, id: NodeId) -> Option<u64> {
+        self.records
+            .iter()
+            .find(|(i, _, _)| *i == id)
+            .map(|(_, rev, _)| *rev)
+    }
+
     /// The ids of the records that do not decode.
     pub fn unreadable(&self) -> impl Iterator<Item = NodeId> + '_ {
         self.records

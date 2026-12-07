@@ -160,7 +160,7 @@ A node does what its roles say; its roles are set by an administrator alone, nev
 |---|---|
 | `compute` | instances are placed on the node |
 | `standby-controller` | the node becomes a member of the controllers' store that never votes nor leads ([Standby controllers](#standby-controllers)) |
-| `controller` | on the first controller, set by `torngatd init`: it changes nothing there. On another node, the node becomes a controller member: it receives a copy of the store and the keys a leader needs, but it does not vote yet ([More controllers](#more-controllers)) |
+| `controller` | on the first controller, set by `torngatd init`: it changes nothing there. On another node, the node becomes a controller: it receives a copy of the store and the keys a leader needs, then votes ([More controllers](#more-controllers)) |
 | `storage`, `gateway` | names with no effect today |
 
 **A node that joins has no role.** It shows in `torngat node list` once it has connected, and no instance is placed on it
@@ -408,9 +408,18 @@ damaged): no node's membership can be told, and no member can be added until it 
 ## More controllers
 
 The first controller is the node where you ran `torngatd init`. The role `controller` on another node makes that node a
-controller member of the store. In this version it does not vote and does not serve the API or the other nodes: it
-keeps a copy of the store, and it receives the two keys that a controller needs to lead (the key of the cluster's
-certificate authority and the platform key). It waits there. Voting comes in a later version.
+controller of the cluster: it receives a copy of the store and the two keys that a controller needs to lead (the key of
+the cluster's certificate authority and the platform key), then runs the controller's services and becomes a voter of
+the store. Once it votes, it can lead the store.
+
+In this version the nodes and the API still use the first controller's address. If leadership moves to another
+controller, the nodes are not served (they do not get their instances, and their reports wait) and the API on the first
+controller answers `503` until the first controller leads again. More than one controller is for testing in this
+version.
+
+How many controllers to have: the store needs a majority of its voters to work. One voter needs itself; two voters
+need both, so two controllers tolerate the loss of none (one down stops every change); three need two, and so do
+four (each tolerates one down); five need three. Add controllers one at a time: each becomes a voter on its own.
 
 Before you give the role, check that the node passes these checks; the command refuses it otherwise and says why:
 
@@ -436,10 +445,21 @@ What happens then, by itself, once the node is connected:
    `/var/lib/torngat/keys/platform.key`, readable by root only). The node's log says `holds the cluster CA's key and the
    platform key`.
 4. The node reports that it holds them; the controller compares that with its own keys and marks the membership
-   `ready`. A `ready` controller does not vote in this version.
+   `ready`.
+5. The node is told to run the controller's services: it writes the role `controller` in its
+   `/var/lib/torngat/node.json` (its log says `this node runs the controller's services from its next start`) and
+   restarts `torngatd`. Its instances keep running through the restart. It then starts its own services, signs its own
+   certificates with the CA key it holds, and reports that it runs them.
+6. The leading controller makes it a voter, once the node runs a release at least the cluster's level, has caught up,
+   answered within the last 5 seconds, and every voter has its `ready` membership (it waits up to 10 seconds for all
+   of them, then goes on when a majority has it). Its membership becomes `voter`; `torngat member list` shows it as
+   `voter`, with `RAFT` `voter`.
 
-A node made a controller holds the cluster's CA key and platform key as files readable by root only; more than one
-controller is for testing in this version.
+A node made a controller holds the cluster's CA key and platform key as files readable by root only.
+
+`torngatd new-admin-token` and `torngatd new-recovery-code` work only on a controller that is the only voter of its
+store: with two or more voters there is no way to replace the admin token or the recovery code short of a
+[restore](backup.md#restore).
 
 The keys are given once per membership. A node asks at most once a minute, and after a refusal it waits a minute,
 then longer, before it asks again. `torngat member list` says, under the table, what each controller member waits

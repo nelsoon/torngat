@@ -600,7 +600,7 @@ async fn open_store_unled(
 async fn new_admin_token_cmd(data: PathBuf) -> Res<()> {
     let next = data.join(ADMIN_TOKEN_NEXT);
     let token = data.join(ADMIN_TOKEN);
-    let (_running, store) = open_offline(&data, Alone::OnlyVoter).await?;
+    let (_running, store) = open_offline(&data).await?;
     // Only now, the store's lock held: another run is not in progress.
     if next.exists() {
         let said = format!(
@@ -1121,22 +1121,13 @@ fn read_line() -> Res<zeroize::Zeroizing<String>> {
     Ok(s)
 }
 
-/// What an offline command of a controller must hold to write to its store alone.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Alone {
-    /// Nothing more than today's checks (`new-recovery-code`).
-    Unchecked,
-    /// Its store's membership has one voter, itself: an offline write on one of several voters
-    /// would not be the cluster's.
-    OnlyVoter,
-}
-
 /// Opens a stopped controller's store for an offline command, as its one voter, with the state
 /// directory held as `run` and `member reset` hold it ([`hold_state`], released when the file
 /// returned is dropped): refused when a daemon holds that directory, this node is not a
 /// controller or not a member, its store is of another cluster, cannot be opened (`torngatd`
-/// holds it) or, with [`Alone::OnlyVoter`], has more than one voter.
-async fn open_offline(data: &Path, alone: Alone) -> Res<(std::fs::File, torngat_store::Store)> {
+/// holds it), or whose store's membership is not this one voter alone (an offline write on one of
+/// several voters would not be the cluster's).
+async fn open_offline(data: &Path) -> Res<(std::fs::File, torngat_store::Store)> {
     let running = hold_state(data)?;
     let cfg: NodeConfig = serde_json::from_slice(&std::fs::read(data.join("node.json"))?)?;
     if cfg.role != Role::Controller {
@@ -1148,7 +1139,7 @@ async fn open_offline(data: &Path, alone: Alone) -> Res<(std::fs::File, torngat_
         .await
         .map_err(|e| format!("cannot open the store, is torngatd running? ({e})"))?;
     let ready = async {
-        if alone == Alone::OnlyVoter {
+        {
             let voters: Vec<torngat_store::NodeId> = store
                 .raft()
                 .with_raft_state(|st| {
@@ -1195,7 +1186,7 @@ async fn open_offline(data: &Path, alone: Alone) -> Res<(std::fs::File, torngat_
 }
 
 async fn new_recovery_code(data: PathBuf) -> Res<()> {
-    let (_running, store) = open_offline(&data, Alone::Unchecked).await?;
+    let (_running, store) = open_offline(&data).await?;
     let made = async {
         let platform_key = load_platform_key(&store, &data).await?;
         backup::new_code(&store, &platform_key).await
@@ -1265,12 +1256,15 @@ fn with_port(addr: &str, port: u16) -> Res<String> {
     Ok(format!("{host}:{port}"))
 }
 
-/// Where this node's agent dials the control endpoint: a controller node's own, on loopback if it
-/// listens on all addresses, otherwise its controller's.
+/// Where this node's agent dials the control endpoint: the controller address its `node.json`
+/// names (an agent node, and a voter that was one: every agent dials the first controller until
+/// agents follow the leader), else, on the first controller, its own, on loopback if it listens on
+/// all addresses.
 fn controller_url(cfg: &NodeConfig, control: SocketAddr) -> Res<String> {
     Ok(match (&cfg.role, &cfg.controller) {
+        (_, Some(c)) => format!("https://{c}"),
         // The local agent dials the control endpoint where it listens (loopback if on all).
-        (Role::Controller, _) if control.ip().is_unspecified() => {
+        (Role::Controller, None) if control.ip().is_unspecified() => {
             let lo = if control.is_ipv6() {
                 "[::1]"
             } else {
@@ -1278,8 +1272,7 @@ fn controller_url(cfg: &NodeConfig, control: SocketAddr) -> Res<String> {
             };
             format!("https://{lo}:{}", control.port())
         }
-        (Role::Controller, _) => format!("https://{control}"),
-        (Role::Agent, Some(c)) => format!("https://{c}"),
+        (Role::Controller, None) => format!("https://{control}"),
         (Role::Agent, None) => return Err("node.json: missing controller address".into()),
     })
 }
@@ -1473,13 +1466,16 @@ fn consoles(links: torngat_controller::links::Links) -> torngat_apiserver::Conso
     )
 }
 
-/// [`check_stored_settings`] on this controller's store.
-async fn stored_settings(store: &torngat_store::Store) -> Res<()> {
-    let digest = store
-        .get(&torngat_apiserver::auth::admin_token_key()?)
-        .await?;
-    let roots = store.get(&torngat_controller::tpm_roots::key()?).await?;
-    let level = store.get(&torngat_members::level::key()?).await?;
+/// [`check_stored_settings`] on this controller's store, each value read with `read` (behind the
+/// leader's read index in `run`: this controller may not lead).
+async fn stored_settings<F, Fut>(read: F) -> Res<()>
+where
+    F: Fn(torngat_store::Key) -> Fut,
+    Fut: std::future::Future<Output = Res<Option<torngat_store::Versioned>>>,
+{
+    let digest = read(torngat_apiserver::auth::admin_token_key()?).await?;
+    let roots = read(torngat_controller::tpm_roots::key()?).await?;
+    let level = read(torngat_members::level::key()?).await?;
     check_stored_settings(
         StoredSettings {
             digest: digest.as_ref().map(|v| v.value.as_slice()),
@@ -1523,51 +1519,336 @@ async fn run(
     if cfg.role == Role::Agent {
         return run_node(data, cfg, agent_cfg, runtime, driver).await;
     }
+    run_controller(
+        data,
+        cfg,
+        agent_cfg,
+        runtime,
+        driver,
+        Addresses {
+            api,
+            api_tls,
+            control,
+            join: join_addr,
+        },
+    )
+    .await
+}
 
-    let pki = data.join("pki");
-    private_dir(&pki)?;
-    let ca = Arc::new(Ca::load(&pki)?);
-    // Member 1 of the store: its store on the peer transport, which it takes part in once its
-    // record has a peer address. A store of another cluster never starts Raft.
-    let m = member::of(&cfg)?
-        .ok_or("this controller has no member section")?
-        .clone();
-    let uid = member::check_cluster(&data, &m)?;
-    let issuer = member::Issuer::Ca(ca.clone(), cfg.name.clone());
-    let (peer_cert, peer_until) = member::peer_cert(&issuer, &agent_cfg.key).await?;
-    let wired = Arc::new(
-        torngat_peer::Wired::open(
-            &member::store_dir(&data),
-            m.id,
-            uid,
-            ca.cert_der(),
-            peer_cert.clone(),
-            torngat_store::default_config(),
+/// Where a controller's services listen.
+#[derive(Clone, Copy)]
+struct Addresses {
+    api: SocketAddr,
+    api_tls: SocketAddr,
+    control: SocketAddr,
+    join: SocketAddr,
+}
+
+/// How long a controller whose services cannot start waits before it tries again.
+const START_RETRY: Duration = Duration::from_secs(30);
+
+/// Why the controller's services cannot start yet that depends on the rest of the cluster (no
+/// leader known, a read behind the leader's read index): tried again. Any other start error is
+/// this node's own (a key or certificate file, a setting) and ends the daemon, as before.
+#[derive(Debug)]
+struct NotYet(Box<dyn std::error::Error + Send + Sync>);
+
+impl std::fmt::Display for NotYet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for NotYet {}
+
+/// `e` as a start error to try again ([`NotYet`]).
+fn not_yet(
+    e: Box<dyn std::error::Error + Send + Sync>,
+) -> Box<dyn std::error::Error + Send + Sync> {
+    Box::new(NotYet(e))
+}
+
+type Task<T> = tokio::task::JoinHandle<T>;
+
+/// `run` on a controller (the first one, or a voter: `node.json`'s role is the controller's). The
+/// node's own agent first, and what the controller tells this node of its membership (a voter
+/// leaves only on a leave of its own membership: [`member::follow_as_controller`]); then the
+/// controller's services, tried again every [`START_RETRY`] while they cannot start for a reason of
+/// the cluster's ([`NotYet`]: no leader known, a read behind the leader's read index cannot be
+/// made): meanwhile the node runs as a plain node and still takes its leave. Any other start error
+/// ends the daemon. Once they run, a component that stops ends the daemon, as before (systemd
+/// starts it again).
+async fn run_controller(
+    data: PathBuf,
+    cfg: NodeConfig,
+    mut agent_cfg: torngat_agent::AgentConfig,
+    runtime: torngat_agent::qemu::QemuRuntime,
+    driver: torngat_agent::storage::Builtin,
+    at: Addresses,
+) -> Res<()> {
+    let (told, instructions) = tokio::sync::watch::channel(None::<Vec<u8>>);
+    agent_cfg.member = Some(Arc::new(move |json| {
+        told.send_if_modified(|v| {
+            let changed = *v != json;
+            *v = json;
+            changed
+        });
+    }));
+    // A task of its own: on a stop signal it is not dropped (which would kill its tools), the
+    // process ends around it (`exit_now`).
+    let mut agent_task = tokio::spawn(agent(agent_cfg.clone(), runtime, driver));
+    let mut leave = tokio::spawn(member::follow_as_controller(data.clone(), instructions));
+    // Set once the services serve: from then on they take a stop signal themselves, with their
+    // stop sequence (the store shut down last), and the wait below no longer does.
+    let serving = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_while_starting = || async {
+        stop_signal().await;
+        if serving.load(std::sync::atomic::Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+    };
+    loop {
+        let e = tokio::select! {
+            e = controller_services(&data, &cfg, &agent_cfg, at, serving.clone(),
+                &mut agent_task, &mut leave) => e,
+            () = stop_while_starting() => exit_now(Ok(())),
+        };
+        if !e.is::<NotYet>() {
+            exit_now(Err(e));
+        }
+        tracing::error!(error = %e,
+            "the controller's services cannot start: this node runs as a plain node, and takes \
+             its leave, until they can (tried again)");
+        tokio::select! {
+            () = tokio::time::sleep(START_RETRY) => {}
+            r = &mut leave => exit_now(left(r)),
+            r = &mut agent_task => exit_now(Err(format!("agent stopped: {r:?}").into())),
+            () = stop_signal() => exit_now(Ok(())),
+        }
+    }
+}
+
+/// What the end of a controller node's membership gives to `exit_now`: a restart as a plain node
+/// (its role and section were written away first), or the follower's own failure.
+fn left(r: Result<Res<&'static str>, tokio::task::JoinError>) -> Res<()> {
+    match r {
+        Ok(Ok(why)) => Err(why.into()),
+        Ok(Err(e)) => Err(e),
+        Err(e) => Err(format!("membership stopped: {e}").into()),
+    }
+}
+
+/// Reads `key` on this replica behind the leader's read index: a linearizable read on any
+/// member, the leader or not.
+async fn read_now(
+    wired: &torngat_peer::Wired,
+    key: &torngat_store::Key,
+) -> Res<Option<torngat_store::Versioned>> {
+    let deadline = tokio::time::Instant::now() + torngat_store::READ_TIMEOUT;
+    let read = torngat_peer::read::ReadIndexClient::new(wired.dialer.clone(), wired.store.clone())
+        .read(deadline)
+        .await?;
+    Ok(read.get(key)?)
+}
+
+/// Waits (at most 30 s) until `store` knows a leader, itself or another voter. (`leading`, for the
+/// commands that need this store to lead alone, stays as it is.)
+async fn leader_known(store: &torngat_store::Store) -> Res<()> {
+    store
+        .raft()
+        .wait(Some(Duration::from_secs(30)))
+        .metrics(|m| m.current_leader.is_some(), "a leader known")
+        .await?;
+    Ok(())
+}
+
+/// The platform key a controller loads at start, from the store's record (`record`, read behind
+/// the leader's read index) and its file at `path`. With a record, the file must hold that key.
+/// Without one, only a controller that is the single voter of its store (`only_voter`: a cluster
+/// set up before it kept the record) makes it (`None`: make it, as `init` does); a controller of a
+/// store with several voters refuses: a voter that was given the keys never makes one, and a
+/// cluster with several voters always records it (a controller member is given the key the store
+/// records, or none).
+fn platform_key_at_start(
+    record: Option<&torngat_controller::volume_keys::PlatformKeyRecord>,
+    path: &Path,
+    only_voter: bool,
+) -> Res<Option<torngat_keys::PlatformKey>> {
+    let file =
+        torngat_keys::PlatformKey::load(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    match (record, file) {
+        (Some(r), Some(k)) if k.id() == r.id => Ok(Some(k)),
+        (Some(_), Some(_)) => {
+            Err(format!("{}: not the platform key the store records", path.display()).into())
+        }
+        (Some(_), None) => Err(format!(
+            "{} is missing: without it no volume can be opened",
+            path.display()
         )
-        .await?,
-    );
+        .into()),
+        (None, _) if only_voter => Ok(None),
+        (None, _) => Err(
+            "the store records no platform key: only the single voter of a store makes one".into(),
+        ),
+    }
+}
+
+/// Starts this controller's services and serves until one of them stops, the agent stops, its
+/// membership ends or a stop signal: then the stop sequence and `exit_now`. Returns only why they
+/// could not start (everything it started stopped again, its store shut down). Its peer listener
+/// starts as soon as its store is open, before anything waits for a leader: a voter that waited
+/// for a leader before it listened could keep the others from electing one.
+async fn controller_services(
+    data: &Path,
+    cfg: &NodeConfig,
+    agent_cfg: &torngat_agent::AgentConfig,
+    at: Addresses,
+    serving: Arc<std::sync::atomic::AtomicBool>,
+    agent_task: &mut Task<()>,
+    leave: &mut Task<Res<&'static str>>,
+) -> Box<dyn std::error::Error + Send + Sync> {
+    let pki = data.join("pki");
+    let opened = async {
+        private_dir(&pki)?;
+        let ca = Arc::new(Ca::load(&pki)?);
+        // Its store on the peer transport, which it takes part in once its record has a peer
+        // address. A store of another cluster never starts Raft.
+        let m = member::of(cfg)?
+            .ok_or("this controller has no member section")?
+            .clone();
+        let uid = member::check_cluster(data, &m)?;
+        let issuer = member::Issuer::Ca(ca.clone(), cfg.name.clone());
+        let (peer_cert, peer_until) = member::peer_cert(&issuer, &agent_cfg.key).await?;
+        let wired = Arc::new(
+            torngat_peer::Wired::open(
+                &member::store_dir(data),
+                m.id,
+                uid,
+                ca.cert_der(),
+                peer_cert.clone(),
+                torngat_store::default_config(),
+            )
+            .await?,
+        );
+        Res::Ok((ca, m, uid, issuer, peer_cert, peer_until, wired))
+    }
+    .await;
+    let (ca, m, uid, issuer, peer_cert, peer_until, wired) = match opened {
+        Ok(o) => o,
+        Err(e) => return e,
+    };
+    let store = wired.store.clone();
+    let (stop_peer, peer_stopped) = tokio::sync::watch::channel(false);
+    let peer = {
+        let (w, own) = (wired.clone(), wired.clone());
+        tokio::spawn(member::listen(
+            move || w.listener(None),
+            move || own.own().map(|m| m.address),
+            peer_stopped,
+        ))
+    };
+    let started = serve_opened(
+        data,
+        cfg,
+        agent_cfg,
+        at,
+        Opened {
+            ca,
+            m,
+            uid,
+            issuer,
+            peer_cert,
+            peer_until,
+            wired,
+            stop_peer: stop_peer.clone(),
+            peer,
+            serving,
+        },
+        agent_task,
+        leave,
+    )
+    .await;
+    let e = match started {
+        Err(e) => e,
+        Ok(never) => match never {},
+    };
+    // Its peer listener first (it ends on its own once told), then its store.
+    let _ = stop_peer.send(true);
+    match store.shutdown().await {
+        Ok(()) => e,
+        Err(s) => format!("{e} (stopping the store failed too: {s})").into(),
+    }
+}
+
+/// What [`controller_services`] opened before it serves.
+struct Opened {
+    ca: Arc<Ca>,
+    m: member::MemberConfig,
+    uid: torngat_store::ClusterUid,
+    issuer: member::Issuer,
+    peer_cert: Arc<torngat_pki::PeerCert>,
+    peer_until: time::OffsetDateTime,
+    wired: Arc<torngat_peer::Wired>,
+    /// Its peer listener, already serving, and what stops it.
+    stop_peer: tokio::sync::watch::Sender<bool>,
+    peer: Task<()>,
+    /// Set once the services serve ([`run_controller`]).
+    serving: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// The rest of [`controller_services`], on its open store: an error is why it could not start.
+async fn serve_opened(
+    data: &Path,
+    cfg: &NodeConfig,
+    agent_cfg: &torngat_agent::AgentConfig,
+    at: Addresses,
+    o: Opened,
+    agent_task: &mut Task<()>,
+    leave: &mut Task<Res<&'static str>>,
+) -> Res<std::convert::Infallible> {
+    let Opened {
+        ca,
+        m,
+        uid,
+        issuer,
+        peer_cert,
+        peer_until,
+        wired,
+        stop_peer,
+        peer,
+        serving,
+    } = o;
+    let pki = data.join("pki");
+    let ident = data.join("identity");
     let store = wired.store.clone();
     if !store.raft().is_initialized().await? {
-        store.shutdown().await?;
         return Err(
             "the store is not initialized: this is not a controller that was set up".into(),
         );
     }
-    leading(&store).await?;
-    // The admin token's digest and the TPM vendor roots are read from the store from here on.
-    if let Err(e) = stored_settings(&store).await {
-        store.shutdown().await?;
-        return Err(e);
-    }
-    // The peer protocol's active number follows the cluster level (from the lowest number this
-    // member accepts, which `Wired::open` set before Raft started).
-    tokio::spawn(member::follow_level(
-        store.clone(),
-        wired.dialer.protocol().clone(),
-        member::LEVEL_EVERY,
-    ));
-
-    let platform_key = Arc::new(load_platform_key(&store, &data).await?);
+    leader_known(&store).await.map_err(not_yet)?;
+    // The admin token's digest, the TPM vendor roots and the cluster level are read from the store
+    // from here on: on this replica, behind the leader's read index (this controller may not lead).
+    stored_settings(|k| {
+        let wired = wired.clone();
+        async move { read_now(&wired, &k).await.map_err(not_yet) }
+    })
+    .await?;
+    let record = read_now(&wired, &torngat_controller::keys::platform_key()?)
+        .await
+        .map_err(not_yet)?
+        .map(|v| {
+            serde_json::from_slice::<torngat_controller::volume_keys::PlatformKeyRecord>(&v.value)
+        })
+        .transpose()?;
+    private_dir(&data.join("keys"))?;
+    let only_voter = store.membership().voters == std::collections::BTreeSet::from([m.id]);
+    let platform_key =
+        match platform_key_at_start(record.as_ref(), &platform_key_path(data), only_voter)? {
+            Some(k) => Arc::new(k),
+            // The single voter of a cluster that never had one: made, as `init` does.
+            None => Arc::new(load_platform_key(&store, data).await?),
+        };
     // Image uploads, until their node has them.
     let uploads_dir = data.join("uploads");
     private_dir(&uploads_dir)?;
@@ -1579,14 +1860,15 @@ async fn run(
     let backups = Arc::new(backup::Backups {
         store: store.clone(),
         platform_key,
-        data: data.clone(),
+        data: data.to_path_buf(),
         name: cfg.name.clone(),
         cluster: uid,
     });
-    // Renewed first if due (or expired): the CA is here. A missing API pair is made; half a pair
-    // or a bad file stops `run`: the API has no plain HTTP to fall back to.
+    // Renewed first if due (or expired): the CA is here. A missing pair is made with the CA (a
+    // voter's first start); half a pair or a bad file stops the start: the API has no plain HTTP
+    // to fall back to.
     let now = time::OffsetDateTime::now_utc();
-    let cert = certs::ServerCert::load(&pki, ServerRole::Controller, &ca, now)?;
+    let cert = certs::ServerCert::load_or_issue(&pki, ServerRole::Controller, &ca, now)?;
     let slot = cert.slot()?;
     let api_cert = certs::ServerCert::load_or_issue(&pki, ServerRole::Api, &ca, now)?;
     let api_slot = api_cert.slot()?;
@@ -1600,8 +1882,8 @@ async fn run(
             Res::Ok(torngat_controller::tls::api_incoming(l, api_slot)?)
         }
     };
-    let local_conns = api_listener(api).await?;
-    let network_conns = api_listener(api_tls).await?;
+    let local_conns = api_listener(at.api).await?;
+    let network_conns = api_listener(at.api_tls).await?;
     let renewer = certs::Renewer {
         cert,
         slot: slot.clone(),
@@ -1622,9 +1904,12 @@ async fn run(
         cert: slot.clone(),
         client_ca_pem: ca.cert_pem().as_bytes().to_vec(),
     };
-    let control_l = torngat_controller::tls::listen(control, torngat_controller::CONTROL_BACKLOG)?;
-    let join_l =
-        torngat_controller::tls::listen(join_addr, torngat_controller::join::JOIN_BACKLOG)?;
+    let control_l =
+        torngat_controller::tls::listen(at.control, torngat_controller::CONTROL_BACKLOG)?;
+    let join_l = torngat_controller::tls::listen(at.join, torngat_controller::join::JOIN_BACKLOG)?;
+    // What can still fail, before anything is spawned: a start that fails leaves nothing behind.
+    let joins = torngat_controller::JoinService::new(store.clone(), ca.clone())?;
+    let token = torngat_apiserver::AdminToken::stored()?;
     let (stop_servers, stop) = torngat_controller::Stop::new();
     let mut controller = tokio::spawn(torngat_controller::serve(
         ctl.clone(),
@@ -1633,21 +1918,19 @@ async fn run(
         stop.clone(),
     ));
     let mut joiner = tokio::spawn(torngat_controller::serve_join(
-        torngat_controller::JoinService::new(store.clone(), ca.clone())?,
+        joins,
         join_l,
         slot.clone(),
         stop,
     ));
     let renewer = tokio::spawn(renewer.run());
-    let (stop_peer, peer_stopped) = tokio::sync::watch::channel(false);
-    let peer = {
-        let (w, own) = (wired.clone(), wired.clone());
-        tokio::spawn(member::listen(
-            move || w.listener(None),
-            move || own.own().map(|m| m.address),
-            peer_stopped,
-        ))
-    };
+    // The peer protocol's active number follows the cluster level (from the lowest number this
+    // member accepts, which `Wired::open` set before Raft started).
+    tokio::spawn(member::follow_level(
+        store.clone(),
+        wired.dialer.protocol().clone(),
+        member::LEVEL_EVERY,
+    ));
     let peer_renewer = tokio::spawn(member::renew(
         issuer,
         agent_cfg.key.clone(),
@@ -1660,13 +1943,12 @@ async fn run(
     ));
     let links = ctl.links.clone();
     let scheduler = tokio::spawn(ctl.run_scheduler(Duration::from_millis(500)));
-    let agent = tokio::spawn(agent(agent_cfg, runtime, driver));
     let state = torngat_apiserver::AppState {
         consoles: consoles(links),
         controller_node: Some(cfg.name.clone()),
         uploads: Some(uploads),
         store: store.clone(),
-        token: torngat_apiserver::AdminToken::stored()?,
+        token,
         ca_hash: ca.hash(),
         backup: torngat_apiserver::Backup::new(move || {
             let backups = backups.clone();
@@ -1680,8 +1962,13 @@ async fn run(
             }
         }),
     };
-    tracing::info!(node = %cfg.name, %api, %api_tls, %control, join = %join_addr,
-        "torngatd running (controller)");
+    // Its node's report says it runs the controller's services, from this process: what lets the
+    // leader make it a voter (a node that does not run them never votes).
+    torngat_agent::inventory::set_runs_controller(true);
+    serving.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (api, api_tls) = (at.api, at.api_tls);
+    tracing::info!(node = %cfg.name, member = m.id, %api, %api_tls, control = %at.control,
+        join = %at.join, "torngatd running (controller)");
     // Any component stopping is fatal: never keep running half-alive.
     let result: Res<()> = tokio::select! {
         r = serve_tls(local_conns, state.clone(), Listener::Loopback) =>
@@ -1694,7 +1981,8 @@ async fn run(
         r = renewer => Err(format!("certificate renewal stopped: {r:?}").into()),
         r = peer_renewer => Err(format!("peer certificate renewal stopped: {r:?}").into()),
         r = members => Err(format!("membership reconciler stopped: {r:?}").into()),
-        r = agent => Err(format!("agent stopped: {r:?}").into()),
+        r = &mut *agent_task => Err(format!("agent stopped: {r:?}").into()),
+        r = &mut *leave => left(r),
         // Raft stopped on this replica by a fault (a storage error, a snapshot it refused): the
         // store answers nothing any more, so the daemon stops as it does for any other component,
         // with a failure status, and systemd starts it again.
@@ -2179,6 +2467,79 @@ mod tests {
         assert!(e.contains("127.0.0.1:8080"), "{e}");
     }
 
+    /// The platform key at a controller's start: the file must hold the key the store records;
+    /// without a record only the single voter of its store makes one (`None`: make it), and a
+    /// voter of several refuses (it never makes the cluster's key).
+    #[test]
+    fn only_the_single_voter_makes_the_platform_key() {
+        use torngat_controller::volume_keys::PlatformKeyRecord;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("platform.key");
+        let record = |k: &torngat_keys::PlatformKey| PlatformKeyRecord {
+            id: k.id().to_owned(),
+        };
+        // No file, no record.
+        assert!(platform_key_at_start(None, &path, true).unwrap().is_none());
+        let e = platform_key_at_start(None, &path, false)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("only the single voter"), "{e}");
+        let key = torngat_keys::PlatformKey::generate().unwrap();
+        // A record, no file.
+        let e = platform_key_at_start(Some(&record(&key)), &path, true)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("is missing"), "{e}");
+        key.save(&path).unwrap();
+        for only in [true, false] {
+            let got = platform_key_at_start(Some(&record(&key)), &path, only)
+                .unwrap()
+                .unwrap();
+            assert_eq!(got.id(), key.id());
+        }
+        // Another key's record.
+        let other = torngat_keys::PlatformKey::generate().unwrap();
+        let e = platform_key_at_start(Some(&record(&other)), &path, true)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("not the platform key the store records"), "{e}");
+        // A file and no record: still only the single voter (a crash between file and record).
+        assert!(platform_key_at_start(None, &path, true).unwrap().is_none());
+        assert!(platform_key_at_start(None, &path, false).is_err());
+    }
+
+    /// Where a node's own agent dials the control endpoint: the `controller` address of its
+    /// `node.json` whatever its role (a voter that was a plain node keeps dialing the first
+    /// controller); without one, a controller's own endpoint (loopback when it listens on all).
+    #[test]
+    fn a_nodes_agent_dials_its_controller_address_then_its_own() {
+        let cfg = |role, controller: Option<&str>| NodeConfig {
+            role,
+            name: Name::new("n1").unwrap(),
+            controller: controller.map(str::to_owned),
+            key: KeyConfig::default(),
+            member: None,
+            cleared_member: None,
+        };
+        let all: SocketAddr = "0.0.0.0:7443".parse().unwrap();
+        let one: SocketAddr = "192.0.2.9:7443".parse().unwrap();
+        for role in [Role::Agent, Role::Controller] {
+            assert_eq!(
+                controller_url(&cfg(role, Some("192.0.2.1:7443")), all).unwrap(),
+                "https://192.0.2.1:7443"
+            );
+        }
+        assert_eq!(
+            controller_url(&cfg(Role::Controller, None), all).unwrap(),
+            "https://127.0.0.1:7443"
+        );
+        assert_eq!(
+            controller_url(&cfg(Role::Controller, None), one).unwrap(),
+            "https://192.0.2.9:7443"
+        );
+        assert!(controller_url(&cfg(Role::Agent, None), all).is_err());
+    }
+
     /// A controller's data in `data`: its store initialized with the voters `voters` (it is
     /// member 1), its cluster uid, and `node.json`. No admin token digest.
     async fn controller_data(data: &Path, voters: &[torngat_store::NodeId]) {
@@ -2288,6 +2649,29 @@ mod tests {
         assert_eq!(files(data.path()), (false, false));
     }
 
+    /// `new-recovery-code` opens its store as `new-admin-token` does: refused on a store with two
+    /// voters, and on one whose one voter is another member, with no backup code made.
+    #[tokio::test]
+    async fn a_new_recovery_code_is_refused_unless_this_controller_is_the_only_voter() {
+        let data = tempfile::tempdir().unwrap();
+        controller_data(data.path(), &[1, 2]).await;
+        let e = new_recovery_code(data.path().into())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.starts_with("the store has 2 voters"), "{e}");
+        let data = tempfile::tempdir().unwrap();
+        controller_data_as(data.path(), 2, &[2]).await;
+        let e = new_recovery_code(data.path().into())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.starts_with("this controller is not a voter of its store"),
+            "{e}"
+        );
+    }
+
     /// Every store error is placed: refused, nothing written (the new token's file is
     /// removed, the old token is unchanged), or of unknown outcome (the file is kept, with what to
     /// do); `NotLeader` is unknown (openraft can answer it for a proposal in flight).
@@ -2378,6 +2762,11 @@ mod tests {
         drop(running);
     }
 
+    /// [`stored_settings`] read straight from `s`, the leader.
+    async fn settings_of(s: &torngat_store::Store) -> Res<()> {
+        stored_settings(|k| async move { Ok(s.get(&k).await?) }).await
+    }
+
     /// `run` refuses a store set up before the admin token's digest, the TPM vendor roots and the
     /// cluster level were
     /// kept there (alpha: no migration), and one that holds them in a form this version does not
@@ -2397,7 +2786,7 @@ mod tests {
             );
         };
         refusal(
-            stored_settings(&s).await.unwrap_err(),
+            settings_of(&s).await.unwrap_err(),
             "the admin token's digest",
         );
         let digest_key = torngat_apiserver::auth::admin_token_key().unwrap();
@@ -2405,24 +2794,21 @@ mod tests {
             .await
             .unwrap();
         refusal(
-            stored_settings(&s).await.unwrap_err(),
+            settings_of(&s).await.unwrap_err(),
             "the admin token's digest",
         );
         let digest = torngat_apiserver::auth::TokenDigest::of(&"t".repeat(40)).unwrap();
         s.put(digest_key, digest.encode().unwrap(), Precondition::None)
             .await
             .unwrap();
-        refusal(
-            stored_settings(&s).await.unwrap_err(),
-            "the TPM vendor roots",
-        );
+        refusal(settings_of(&s).await.unwrap_err(), "the TPM vendor roots");
         torngat_controller::tpm_roots::write(&s, &[]).await.unwrap();
-        refusal(stored_settings(&s).await.unwrap_err(), "the cluster level");
+        refusal(settings_of(&s).await.unwrap_err(), "the cluster level");
         let level_key = torngat_members::level::key().unwrap();
         s.put(level_key, b"{}".to_vec(), Precondition::Absent)
             .await
             .unwrap();
-        refusal(stored_settings(&s).await.unwrap_err(), "the cluster level");
+        refusal(settings_of(&s).await.unwrap_err(), "the cluster level");
         let own = torngat_controller::level::own().unwrap();
         s.put(
             torngat_members::level::key().unwrap(),
@@ -2435,7 +2821,7 @@ mod tests {
         )
         .await
         .unwrap();
-        stored_settings(&s).await.unwrap();
+        settings_of(&s).await.unwrap();
         s.shutdown().await.unwrap();
     }
 

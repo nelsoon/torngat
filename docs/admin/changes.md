@@ -213,11 +213,23 @@ that holds it, and then:
 
 Other nodes keep their connections, heartbeats, volume keys and placements.
 
-## More controllers: they learn and take the keys, they do not vote yet
+## More controllers: they learn, take the keys and vote
 
 The role `controller` now has an effect on a node other than the first controller: the node becomes a controller
 member of the store, receives a copy of it, and then, once, the two keys a leader needs, after it proved what it
-booted. It does not vote in this version (see [More controllers](nodes.md#more-controllers)).
+booted. It then restarts `torngatd` to run the controller's services, and the leading controller makes it a voter (see
+[More controllers](nodes.md#more-controllers)).
+
+- The nodes and the API still use the first controller's address. If leadership moves to another controller, the
+  nodes are not served and the API answers `503` until the first controller leads again; more than one controller is
+  for testing in this version.
+- Two voters tolerate the loss of none: with two controllers, either one down stops every change. Three or four
+  tolerate one. Add controllers one at a time; `torngat member list` says how many voters may be down.
+- With more than one voter, `torngatd new-admin-token` and `torngatd new-recovery-code` are refused (they work on a
+  controller that is the only voter of its store). `new-recovery-code` was not refused before.
+- A controller's `torngatd` now keeps its node's agent running while the controller's services cannot start because
+  no leading controller is known or answers, and tries them again every 30 seconds, instead of stopping. A fault of
+  the node's own (a key or certificate file, a stored setting) still stops it, as before.
 
 - The node must hold its key in its TPM, and the cluster's boot setting must name certificates in its `boot` and `db`
   lists. Otherwise `torngat node set-roles` refuses the role and says why.

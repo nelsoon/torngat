@@ -122,7 +122,8 @@ Improvement Proposals ([AIP](https://google.aip.dev)). Mutations that take time 
   linearizable and its writes compare-and-swap through Raft, which refuses them on a replica
   that no longer leads. Every controller renews its own certificates. The store can change its
   voters (`Store::change_voters_if`, from the membership read) and hand leadership to a named
-  voter (`Store::transfer_leader`); nothing calls them outside tests yet.
+  voter (`Store::transfer_leader`); the membership reconciler makes its voter changes with the
+  same openraft call and precondition (below).
 - Settings that every request looks at are kept in the store and read through a cache of a
   bounded age (`torngat_store::Cached`, 5 s): the admin token's digest
   (`platform/settings/admintoken`, checked by the API; the token itself is only in the file
@@ -252,8 +253,8 @@ of the model from day one.
   Raft's membership at a time, so a crash or a leader change anywhere is resumed by the next leader:
   a record `adding` whose node is active, holds the role of the record's kind and is enrolled with the record's key is
   added as a learner, then marked `learner`; a non-voting record then `ready` once caught up, a controller's once
-  it holds the keys (below), and no record becomes a voter in this release; a record `removing` is taken out of
-  Raft (no answer of the member needed), then marked `removed`. Learners that no current record names
+  it holds the keys (below); a controller record `ready` is made a voter (below), then marked `voter`; a record
+  `removing` is taken out of Raft (no answer of the member needed), then marked `removed`. Learners that no current record names
   are taken out. The records follow the roles: a node that holds the role and whose records are all
   removed gets a new member under the checks of the role's grant (one function with the API's),
   and a record whose node lost the role is marked `removing`; so `torngat member renew` (the
@@ -283,8 +284,22 @@ of the model from day one.
   leadership confirmed again; the record is marked (`keys_sent`, compare-and-swap) before they are sent. The node
   checks them against its CA certificate and the store's platform key id (read on its replica behind the leader's
   read index), writes them as the first controller does, and reports their ids (`status.controller_keys`); the
-  leader's housekeeping then marks the record `ready`. It does not vote in this release. Leaving its membership,
-  the node removes them.
+  leader's housekeeping then marks the record `ready`. Leaving its membership, the node removes them.
+- Promotion to voter: a controller record `ready` is told, in its instruction, to run the controller's services
+  (`run_controller`); the node writes the controller's role in `node.json` (only for its own membership and once
+  it holds both keys) and restarts as a controller whose store is a learner. A controller's `run`
+  (`crates/torngatd/src/main.rs`, `run_controller`) starts its agent and its peer listener first, then its
+  services once a leader is known (tried again every 30 s), reads its settings and the platform key's record behind
+  the leader's read index, signs its own certificates with the CA it holds, and reports `status.runs_controller`.
+  The leader's reconciler (`membership::promotion`) then makes it a voter, one voter per change, once its node
+  passes the add's checks and the level gate, reports that it runs the services, is caught up and heard from
+  within 5 s, and every voter has its record's `ready` write (or, 10 s after it, a majority of them); the record
+  becomes `voter` once the committed membership has it. Agents and the API still use the first controller's
+  address until PR 7 and PR 8: if leadership moves to another voter, nodes are not served until the first
+  controller leads again. Any number of voters is allowed; the quorum is a majority (two voters tolerate no
+  loss, three or four tolerate one). A node whose role is the controller's acts on one instruction only, a leave
+  of its own membership: it writes the role of an agent first, and its store and keys are wiped at its next
+  start as a plain node.
 - Members speak to each other on their peer port (`crates/peer`, `proto/peer.proto` in
   `crates/proto`): Raft travels in three services, each with its own bound on a message's size
   (`Replication`: appends; `Snapshot`: snapshots in chunks, with their length and SHA-256;
@@ -304,8 +319,9 @@ of the model from day one.
   it. In `torngatd` (`crates/torngatd/src/member.rs`, `torngat_peer::Wired`) a member opens its
   store with this transport as its Raft network and its own records as the dialer's and the
   listener's member list, and listens on its recorded peer address (the controller's once it has one). Its
-  peer certificate is its node key's: the controller signs its own with the CA it holds, a non-voting
-  member asks the controller (`IssueMemberCertificates`); both renew it after two thirds of its life.
+  peer certificate is its node key's: a controller (the first, or a voter) signs its own with the CA it holds, a
+  member that does not vote asks the controller (`IssueMemberCertificates`); both renew it after two thirds of its
+  life.
   `node.json` holds a member section (version, Raft id, cluster uid, kind, a non-voting member's
   address and, until its store knows a voter, the leader named in its instruction); `run` refuses a
   store whose cluster uid is not the section's, and a non-voting member whose store knows no voter

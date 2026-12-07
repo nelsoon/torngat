@@ -118,6 +118,8 @@ struct Report {
     held_certificate_expire_time: Option<time::OffsetDateTime>,
     #[serde(default)]
     controller_keys: Option<torngat_api::node::ControllerKeys>,
+    #[serde(default)]
+    runs_controller: Option<bool>,
     // decides-nothing: begin
     #[serde(default)]
     host: Option<Box<serde_json::value::RawValue>>,
@@ -143,6 +145,8 @@ impl Report {
             boot: None,
             // Untrusted, validated with the rest: compared by the leader with its own keys' ids.
             controller_keys: self.controller_keys,
+            // Untrusted too: only lets the leader try to make this node's member a voter.
+            runs_controller: self.runs_controller,
             // decides-nothing: begin
             host: None,
         };

@@ -77,7 +77,7 @@ has none and gets no instance until it has `compute` (see [Roles](nodes.md#roles
 `node set-roles` keeps a node's target host version; `node set-host-version <node> none` clears it.
 `standby-controller` makes the node a member of the controllers' store; `--peer-address` is where the other members
 reach it (see [Standby controllers](nodes.md#standby-controllers)); without it, `set-roles` prints the address it took.
-`controller` makes another node a controller member that does not vote yet, with stricter checks (its key in its TPM,
+`controller` makes another node a controller that takes the keys and then votes, with stricter checks (its key in its TPM,
 the boot setting's `boot` and `db` lists set; see [More controllers](nodes.md#more-controllers)). Taking `controller`
 away from a controller that votes (the first one) is refused: not possible in this version.
 `node get` shows the membership in `status.member`.
@@ -120,9 +120,10 @@ torngat member renew n2
 `member list` shows every member of the controllers' store that is not removed: its number, node, kind, state and
 peer address, and, from the controller that leads the store, its place there (`RAFT`), how many changes it is behind
 (`BEHIND`) and when it last answered (`LAST CONTACT`). On a controller that does not lead, those three columns are
-empty and the command says why. Member certificates' expiry is not shown. Under the table, a line for each
-controller member that does not vote says what it waits for: to be added, the keys a leader needs, or (once it holds
-them) nothing more in this version, as it does not vote. See [See the members](nodes.md#see-the-members) and
+empty and the command says why. Member certificates' expiry is not shown. Under the table, a line says how many
+voters there are and how many of them may be down (two voters tolerate none, three or four tolerate one), and a line
+for each controller member that does not vote yet says what it waits for: to be added, the keys a leader needs, or
+(once it holds them) to be made a voter. See [See the members](nodes.md#see-the-members) and
 [More controllers](nodes.md#more-controllers).
 
 `member renew <node>` gives a standby controller a fresh copy of the store, from the controller, while everything

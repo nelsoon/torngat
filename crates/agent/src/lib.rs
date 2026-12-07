@@ -1108,10 +1108,12 @@ async fn refresh_inventory(
         // ids too: they change once, when the daemon has taken the keys.
         let host = kept.host().await;
         let keys = inventory::controller_keys();
-        if host != last.host || keys != last.controller_keys {
+        let runs = inventory::runs_controller();
+        if host != last.host || keys != last.controller_keys || runs != last.runs_controller {
             let now = torngat_api::node::NodeStatus {
                 host: host.clone(),
                 controller_keys: keys,
+                runs_controller: runs,
                 ..last.clone()
             };
             report(&mut client, &mut last, now, &kept).await;

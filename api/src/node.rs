@@ -192,6 +192,11 @@ pub struct MemberInstruction {
     /// The leader it takes its first data from, once (`join` only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub leader: Option<MemberLeader>,
+    /// A controller member that holds the keys (its record `ready`): it is to run the controller's
+    /// services (`node.json`'s role becomes the controller's), before the leader makes it a voter.
+    /// Absent: false. A node of an earlier release refuses an instruction that holds it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub run_controller: bool,
 }
 
 /// What a node does with its membership.
@@ -226,11 +231,14 @@ impl MemberInstruction {
     /// `init` as a voter: a leave may name it, once a restore ended that record), a uid and a key
     /// hash of their form, a join (of a non-voting member, or of a controller that does not vote
     /// yet) with its own address and a leader other than itself, both addresses ones other members
-    /// can reach ([`peer_address`]), a leave without either.
+    /// can reach ([`peer_address`]), a leave without either; `run_controller` only on a join of a
+    /// controller.
     pub fn validate(&self) -> Result<(), InventoryError> {
         let ok = self.id > 0
             && (self.id > 1 || self.action == MemberAction::Leave)
             && lower_hex(&self.cluster_uid, 32)
+            && (!self.run_controller
+                || (self.kind == MemberKind::Controller && self.action == MemberAction::Join))
             && match (self.action, &self.leader, self.address) {
                 (MemberAction::Join, Some(l), Some(a)) => {
                     peer_address(a)
@@ -392,6 +400,11 @@ pub struct NodeStatus {
     /// an earlier release.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub controller_keys: Option<ControllerKeys>,
+    /// The node runs the controller's services (its `node.json` role is the controller's), as the
+    /// node reports it from that process (untrusted: it only lets the leader try to make its
+    /// member a voter, which the leader's own Raft view gates). Absent: no.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runs_controller: Option<bool>,
 }
 
 /// The ids of the keys a controller member holds (`status.controller_keys`): never the keys.
@@ -1815,11 +1828,52 @@ mod tests {
             action: MemberAction::Leave,
             address: None,
             leader: None,
+            run_controller: false,
         };
         assert_eq!(leave(1).validate(), Ok(()));
         assert_eq!(
             leave(0).validate(),
             Err(InventoryError::BadMemberInstruction)
         );
+    }
+    /// A controller member told to run the controller's services (`run_controller`): pinned on
+    /// the wire, left out when false (an instruction without it reads as before), and only on a
+    /// join of a controller. What a node reports of it (`runs_controller`): absent by default.
+    #[test]
+    fn run_controller_on_the_wire() -> Result<(), Box<dyn std::error::Error>> {
+        let join = r#"{"id":2,"cluster_uid":"00112233445566778899aabbccddeeff","kind":"controller","action":"join","address":"192.0.2.2:7445","leader":{"id":1,"node":"ctl-1","address":"192.0.2.1:7445","spki_sha256":"abababababababababababababababababababababababababababababababab"}}"#;
+        let i: MemberInstruction = serde_json::from_str(join)?;
+        assert!(!i.run_controller);
+        assert_eq!(serde_json::to_string(&i)?, join);
+        let run = MemberInstruction {
+            run_controller: true,
+            ..i.clone()
+        };
+        assert_eq!(run.validate(), Ok(()));
+        assert_eq!(
+            serde_json::to_string(&run)?,
+            join.replace("}}", r#"},"run_controller":true}"#)
+        );
+        let standby = MemberInstruction {
+            kind: MemberKind::NonVoting,
+            ..run.clone()
+        };
+        let leave = MemberInstruction {
+            action: MemberAction::Leave,
+            address: None,
+            leader: None,
+            ..run
+        };
+        for bad in [standby, leave] {
+            assert_eq!(
+                bad.validate(),
+                Err(InventoryError::BadMemberInstruction),
+                "{bad:?}"
+            );
+        }
+        let status: NodeStatus = serde_json::from_str(r#"{"runs_controller":true}"#)?;
+        assert_eq!(status.runs_controller, Some(true));
+        assert!(!serde_json::to_string(&NodeStatus::default())?.contains("runs_controller"));
+        Ok(())
     }
 }

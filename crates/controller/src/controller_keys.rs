@@ -435,7 +435,7 @@ pub async fn ready_once(ctl: &Controller, now: OffsetDateTime) -> Result<Vec<Nod
         {
             Ok(_) => {
                 tracing::info!(node = %r.node, member = id,
-                    "controller member holds the keys: ready (it does not vote in this version)");
+                    "controller member holds the keys: ready (it is made a voter once its node runs the controller's services)");
                 marked.push(id);
             }
             Err(MemberError::State { .. } | MemberError::Removed(_)) => {}

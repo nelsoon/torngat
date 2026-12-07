@@ -48,7 +48,8 @@ fn members(others: &[(NodeId, Record)]) -> Members {
     Members::from_rows(rows)
 }
 
-/// Voter 1, `learners`, settled, everyone matched up to the last log 100.
+/// Voter 1, `learners`, settled, everyone matched up to the last log 100, the learners heard from
+/// just now.
 fn raft(learners: &[NodeId]) -> RaftView {
     RaftView {
         voters: BTreeSet::from([1]),
@@ -60,6 +61,7 @@ fn raft(learners: &[NodeId]) -> RaftView {
             .chain([(1, 100)])
             .collect(),
         last_log: 100,
+        contact: learners.iter().map(|l| (*l, Duration::ZERO)).collect(),
     }
 }
 
@@ -236,4 +238,123 @@ fn a_refused_member_is_logged_once_while_it_stays_refused() {
     assert_eq!(logged(&p2, &p3), 1, "another reason");
     assert_eq!(logged(&p3, &p4), 0, "no longer refused");
     assert_eq!(logged(&p4, &p3), 1, "refused again later");
+}
+
+fn controller(node: &str, state: MemberState) -> Record {
+    record(node, MemberKind::Controller, state)
+}
+
+/// A `ready` controller that is a learner is made a voter (one voter at a time, only while no
+/// change is in progress, only in reach, only when its node may vote); once Raft has it as a voter,
+/// its record follows (`voter`), and nothing more is planned for it.
+#[test]
+fn a_ready_controller_is_made_a_voter_then_its_record_follows() {
+    use MemberState::*;
+    let soon = OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1);
+    let m = members(&[(3, controller("c3", Ready))]);
+    let r = raft(&[3]);
+    // The leader alone votes: it has the `ready` write, no wait.
+    assert_eq!(promotion(&m, &r, 1, soon, yes), Some(Step::Promote(3)));
+    assert!(Step::Promote(3).changes_raft());
+    assert_eq!(plan(&m, &r, yes), vec![]);
+    assert_eq!(promotion(&m, &r, 1, soon, no), None);
+    let unsettled = RaftView {
+        settled: false,
+        ..r.clone()
+    };
+    assert_eq!(promotion(&m, &unsettled, 1, soon, yes), None);
+    // Out of reach: never heard from, heard from too long ago, or behind.
+    for change in [
+        |r: &mut RaftView| {
+            r.contact.remove(&3);
+        },
+        |r: &mut RaftView| {
+            r.contact.insert(3, CONTACT + Duration::from_secs(1));
+        },
+        |r: &mut RaftView| {
+            r.matched.insert(3, 100 - READY_LAG - 1);
+        },
+    ] {
+        let mut far = r.clone();
+        change(&mut far);
+        assert_eq!(promotion(&m, &far, 1, soon, yes), None, "{far:?}");
+    }
+    let mut near = r.clone();
+    near.matched.insert(3, 100 - READY_LAG);
+    near.contact.insert(3, CONTACT);
+    assert_eq!(promotion(&m, &near, 1, soon, yes), Some(Step::Promote(3)));
+    // Only a controller's record, and only `ready` (it holds the keys).
+    for other in [controller("c3", Learner), standby("c3", Ready)] {
+        let m = members(&[(3, other)]);
+        assert_eq!(promotion(&m, &r, 1, soon, yes), None);
+    }
+    // Raft has it as a voter: its record follows once no change is in progress.
+    let voted = RaftView {
+        voters: BTreeSet::from([1, 3]),
+        learners: BTreeSet::new(),
+        ..r.clone()
+    };
+    assert_eq!(plan(&m, &voted, yes), vec![Step::Voter(3)]);
+    assert_eq!(promotion(&m, &voted, 1, soon, yes), None);
+    let unsettled = RaftView {
+        settled: false,
+        ..voted.clone()
+    };
+    assert_eq!(plan(&m, &unsettled, yes), vec![]);
+    let m = members(&[(3, controller("c3", Voter))]);
+    assert_eq!(plan(&m, &voted, yes), vec![]);
+    assert_eq!(promotion(&m, &voted, 1, soon, yes), None);
+}
+
+/// "Does not lead too early": a member is made a voter only once every voter has its record's
+/// `ready` write (its revision); after [`READY_WAIT`] from the record's time, a majority of the
+/// voters will do (the leader counts).
+#[test]
+fn every_voter_has_the_ready_write_or_a_majority_after_the_wait() {
+    // Member 3's record is at revision 4 (`members`: id + 1).
+    let m = members(&[(3, controller("c3", MemberState::Ready))]);
+    let early = OffsetDateTime::UNIX_EPOCH + READY_WAIT - time::Duration::seconds(1);
+    let late = OffsetDateTime::UNIX_EPOCH + READY_WAIT;
+    let with = |voters: &[(NodeId, u64)]| {
+        let mut r = raft(&[3]);
+        for (v, matched) in voters {
+            r.voters.insert(*v);
+            r.matched.insert(*v, *matched);
+        }
+        r
+    };
+    // Two voters: the other one lacks it; a majority of two is both.
+    let r = with(&[(2, 3)]);
+    assert_eq!(promotion(&m, &r, 1, early, yes), None);
+    assert_eq!(promotion(&m, &r, 1, late, yes), None);
+    let r = with(&[(2, 4)]);
+    assert_eq!(promotion(&m, &r, 1, early, yes), Some(Step::Promote(3)));
+    // Three voters, one lacks it: only after the wait.
+    let r = with(&[(2, 4), (5, 3)]);
+    assert_eq!(promotion(&m, &r, 1, early, yes), None);
+    assert_eq!(promotion(&m, &r, 1, late, yes), Some(Step::Promote(3)));
+    // Three voters, two lack it: never a majority.
+    let r = with(&[(2, 3), (5, 0)]);
+    assert_eq!(promotion(&m, &r, 1, late, yes), None);
+    // The leader counts as having it whatever its own replication entry says.
+    assert!(with(&[]).voters_have(1, 1_000, false));
+}
+
+/// A joint membership is never left by this reconciler, but one found counts as a change in
+/// progress: nothing that waits for a settled membership is planned. (`settled` is read from
+/// Raft's metrics; here only its effect on the plan.)
+#[test]
+fn nothing_is_promoted_or_recorded_as_a_voter_while_a_change_is_in_progress() {
+    let m = members(&[
+        (3, controller("c3", MemberState::Ready)),
+        (4, controller("c4", MemberState::Ready)),
+    ]);
+    let r = RaftView {
+        voters: BTreeSet::from([1, 4]),
+        settled: false,
+        ..raft(&[3])
+    };
+    let soon = OffsetDateTime::UNIX_EPOCH;
+    assert_eq!(plan(&m, &r, yes), vec![]);
+    assert_eq!(promotion(&m, &r, 1, soon, yes), None);
 }
