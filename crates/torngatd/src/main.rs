@@ -795,7 +795,7 @@ fn set_up_controller(
     for role in [ServerRole::Controller, ServerRole::Api] {
         certs::issue(&pki, ca, role)?;
     }
-    let (key, _) = node_key::create_or_resume(&ident, key_cfg)?;
+    let (key, _) = node_key::create_or_resume(&ident, key_cfg, node_key::SaveTpmKey::Now)?;
     let me = ca.sign_node_csr(&key.csr()?, name)?;
     let mut identity = me.identity(key.storage())?;
     // Close our TPM session first: some TPM transports take one client at a time.
@@ -1203,7 +1203,7 @@ async fn join(
     data_root(&data)?;
     let ident = data.join("identity");
     private_dir(&ident)?;
-    let (key, resume) = node_key::create_or_resume(&ident, &key_cfg)?;
+    let (key, resume) = node_key::create_or_resume(&ident, &key_cfg, node_key::SaveTpmKey::AtJoin)?;
     if resume {
         println!(
             "Resuming with the existing {key_cfg} key in {}.",
@@ -2034,8 +2034,267 @@ async fn main_async() -> Res<()> {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
+
+    /// The TPM tests below share one software TPM, which serves one client at a time and has few
+    /// object slots. This holds them one at a time within `cargo test`; under nextest, where each
+    /// test is a process of its own, the `swtpm` group of `.config/nextest.toml` does, by name.
+    #[cfg(feature = "tpm")]
+    static TPM: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// A controller whose cluster requires TPMs, with one join token, for `torngatd join` with a
+    /// software TPM (`eval "$(scripts/swtpm.sh start)"`).
+    #[cfg(feature = "tpm")]
+    struct TpmCluster {
+        dir: tempfile::TempDir,
+        store: torngat_store::Store,
+        ca: std::sync::Arc<torngat_pki::Ca>,
+        join_port: u16,
+        token_file: PathBuf,
+        tcti: String,
+    }
+
+    #[cfg(feature = "tpm")]
+    impl TpmCluster {
+        /// `None` without a software TPM: the test is skipped.
+        async fn start() -> Option<Self> {
+            use std::sync::Arc;
+            use torngat_controller::{CertSlot, JoinService, Stop, keys};
+            use torngat_store::testnet::TestNet;
+            use torngat_store::{Node, Precondition, Store, default_config};
+            let (Ok(tcti), Ok(ek_ca)) = (
+                std::env::var("TORNGAT_TEST_TCTI"),
+                std::env::var("TORNGAT_TEST_EK_CA"),
+            ) else {
+                eprintln!("TORNGAT_TEST_TCTI not set: skipping TPM test");
+                return None;
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let net = TestNet::default();
+            let store = Store::open(
+                &dir.path().join("store"),
+                1,
+                default_config(),
+                net.factory(1),
+            )
+            .await
+            .unwrap();
+            net.register(1, store.raft().clone());
+            store
+                .initialize(std::collections::BTreeMap::from([(1, Node::default())]))
+                .await
+                .unwrap();
+            store
+                .raft()
+                .wait(Some(Duration::from_secs(10)))
+                .current_leader(1, "leader")
+                .await
+                .unwrap();
+            let put = |k, v: Vec<u8>| store.put(k, v, Precondition::None);
+            // TPMs are required, the boot proof is not, and the software TPM's vendor is trusted.
+            let policy = torngat_pki::TpmPolicy { required: true };
+            put(
+                keys::tpm_policy().unwrap(),
+                serde_json::to_vec(&policy).unwrap(),
+            )
+            .await
+            .unwrap();
+            let boot =
+                torngat_pki::BootPolicy::missing(&torngat_pki::TpmPolicy { required: false });
+            put(
+                keys::boot_policy().unwrap(),
+                serde_json::to_vec(&boot).unwrap(),
+            )
+            .await
+            .unwrap();
+            let anchors = torngat_pki::pem_certs(&std::fs::read(ek_ca).unwrap()).unwrap();
+            torngat_controller::tpm_roots::write(&store, &anchors)
+                .await
+                .unwrap();
+            let ca = Arc::new(torngat_pki::Ca::generate().unwrap());
+            let c = ca.issue_controller().unwrap();
+            let cert = Arc::new(
+                CertSlot::from_pem(c.chain_pem.as_bytes(), c.key_pem.unwrap().as_bytes()).unwrap(),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let join_port = listener.local_addr().unwrap().port();
+            tokio::spawn(torngat_controller::serve_join(
+                JoinService::new(store.clone(), ca.clone()).unwrap(),
+                listener,
+                cert,
+                Stop::never(),
+            ));
+            let token = torngat_pki::JoinToken::generate().unwrap();
+            let rec = token.record(None, time::Duration::hours(1), String::new());
+            put(
+                keys::join_token(token.id()).unwrap(),
+                serde_json::to_vec(&rec).unwrap(),
+            )
+            .await
+            .unwrap();
+            let token_file = dir.path().join("token");
+            std::fs::write(&token_file, token.encode(&ca.hash())).unwrap();
+            Some(Self {
+                dir,
+                store,
+                ca,
+                join_port,
+                token_file,
+                tcti,
+            })
+        }
+
+        /// The node's data directory.
+        fn data(&self) -> PathBuf {
+            self.dir.path().join("node")
+        }
+
+        /// `torngatd join` of node `n1` with a TPM key, its root as `root` says.
+        async fn join(&self, root: DiskProtection) -> Res<()> {
+            self.join_with(self.join_port, self.token_file.clone(), root)
+                .await
+        }
+
+        async fn join_with(&self, port: u16, token_file: PathBuf, root: DiskProtection) -> Res<()> {
+            join(
+                self.data(),
+                "127.0.0.1".into(),
+                token_file,
+                "n1".into(),
+                (port, 1),
+                (TpmMode::On, self.tcti.clone()),
+                root,
+            )
+            .await
+        }
+
+        /// A file with a token of this cluster that the controller does not know.
+        fn unknown_token(&self) -> PathBuf {
+            let file = self.dir.path().join("unknown-token");
+            let token = torngat_pki::JoinToken::generate().unwrap();
+            std::fs::write(&file, token.encode(&self.ca.hash())).unwrap();
+            file
+        }
+
+        /// The node key's file and the attestation key's, as they are (never printed).
+        fn key_files(&self) -> [Option<Vec<u8>>; 2] {
+            let ident = self.data().join("identity");
+            ["node.tpmkey", node_key::AK_FILE].map(|f| std::fs::read(ident.join(f)).ok())
+        }
+
+        /// Whether the node key's file and the attestation key's are there.
+        fn has_key_files(&self) -> [bool; 2] {
+            self.key_files().map(|f| f.is_some())
+        }
+
+        /// Whether the node certificate the join wrote is for the key in the key file.
+        fn enrolled_key_is_saved(&self) -> bool {
+            let ident = self.data().join("identity");
+            let blob = std::fs::read(ident.join("node.tpmkey")).unwrap();
+            let key = torngat_agent::tpm::TpmKey::load(&self.tcti, &blob)
+                .expect("the TPM loads the saved node key");
+            let csr = key.csr().expect("the saved node key signs a CSR");
+            let saved = torngat_pki::ca::csr_spki_sha256(&csr).unwrap();
+            let chain = std::fs::read(ident.join("node.pem")).unwrap();
+            let leaf = torngat_pki::pem_certs(&chain).unwrap().remove(0);
+            torngat_pki::spki_sha256(&leaf).unwrap() == saved
+        }
+    }
+
+    /// A join the controller refuses for the root disk's state leaves no key file: none is
+    /// written before the controller accepts to begin the join. After sealing, the same token
+    /// enrolls the key that join makes.
+    #[cfg(feature = "tpm")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_join_refused_for_the_root_disk_leaves_no_key_file() {
+        let _tpm = TPM.lock().await;
+        let Some(c) = TpmCluster::start().await else {
+            return;
+        };
+        // Refused: the root file system is not sealed yet. The token is kept, and no key file.
+        for root in [DiskProtection::Provisional, DiskProtection::Unprotected] {
+            let err = c.join(root).await.unwrap_err();
+            assert!(err.to_string().contains("requires TPMs"), "{err}");
+            assert_eq!(c.has_key_files(), [false, false], "{root:?}");
+        }
+        // Sealed, the same token enrolls the key this join made, which it saved.
+        c.join(DiskProtection::NoMarker)
+            .await
+            .expect("the join of a sealed node enrolls");
+        assert!(c.enrolled_key_is_saved());
+        c.store.shutdown().await.unwrap();
+    }
+
+    /// A join that stops before the controller accepted to begin it (the controller cannot be
+    /// reached, or refuses the token) leaves no key file either, and the next join makes its own.
+    #[cfg(feature = "tpm")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_join_that_stops_before_the_controller_accepts_it_leaves_no_key_file() {
+        let _tpm = TPM.lock().await;
+        let Some(c) = TpmCluster::start().await else {
+            return;
+        };
+        // Nothing listens on that port any more.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let err = c
+            .join_with(closed, c.token_file.clone(), DiskProtection::NoMarker)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("cannot reach"), "{err}");
+        assert_eq!(c.has_key_files(), [false, false]);
+        // A token the controller does not know.
+        let err = c
+            .join_with(c.join_port, c.unknown_token(), DiskProtection::NoMarker)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("invalid join token"), "{err}");
+        assert_eq!(c.has_key_files(), [false, false]);
+        c.join(DiskProtection::NoMarker)
+            .await
+            .expect("the join of a sealed node enrolls");
+        assert!(c.enrolled_key_is_saved());
+        c.store.shutdown().await.unwrap();
+    }
+
+    /// A key file from an earlier run is resumed: a refusal, for the root disk or another reason,
+    /// neither deletes nor replaces it, nor the attestation key beside it.
+    #[cfg(feature = "tpm")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_refused_join_keeps_the_key_file_of_an_earlier_run() {
+        let _tpm = TPM.lock().await;
+        let Some(c) = TpmCluster::start().await else {
+            return;
+        };
+        let ident = c.data().join("identity");
+        std::fs::create_dir_all(&ident).unwrap();
+        let (key, blob) = torngat_agent::tpm::TpmKey::create(&c.tcti)
+            .expect("the TPM makes the earlier run's key");
+        drop(key); // flushed from the TPM: one TPM client, and few object slots
+        std::fs::write(ident.join("node.tpmkey"), &blob).unwrap();
+        std::fs::write(ident.join(node_key::AK_FILE), b"an earlier attestation key").unwrap();
+        let before = c.key_files();
+        let err = c.join(DiskProtection::Provisional).await.unwrap_err();
+        assert!(err.to_string().contains("requires TPMs"), "{err}");
+        assert!(
+            c.key_files() == before,
+            "the earlier run's key files changed"
+        );
+        let err = c
+            .join_with(c.join_port, c.unknown_token(), DiskProtection::NoMarker)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("invalid join token"), "{err}");
+        assert!(
+            c.key_files() == before,
+            "the earlier run's key files changed"
+        );
+        c.store.shutdown().await.unwrap();
+    }
 
     #[test]
     fn the_join_endpoint_is_on_the_controller_host_of_node_json() {
