@@ -67,28 +67,39 @@ fn run(data: &Path) -> Running {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         l.local_addr().unwrap().to_string()
     };
-    // The API's network listener cannot be turned off: on a free port, not 8443.
-    let (api, control, join, api_tls) = (free(), free(), free(), free());
-    let child = Command::new(env!("CARGO_BIN_EXE_torngatd"))
-        .args(["run", "--api", &api, "--control", &control, "--join", &join])
-        .args(["--api-tls", &api_tls])
-        .arg("--data")
-        .arg(data)
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let r = Running {
-        child,
-        api,
-        ca_pem: std::fs::read(data.join("identity/ca.pem")).unwrap(),
-        token: std::fs::read_to_string(data.join("admin-token")).unwrap(),
-    };
-    let end = Instant::now() + Duration::from_secs(30);
-    while TcpStream::connect(&r.api).is_err() {
-        assert!(Instant::now() < end, "the API never came up");
-        std::thread::sleep(Duration::from_millis(50));
+    // A port found free can be taken by a parallel test before the daemon binds it, and the
+    // daemon then exits: start it again on fresh ports. Any other early exit repeats on every
+    // attempt, so it still fails the test.
+    for _ in 0..5 {
+        // The API's network listener cannot be turned off: on a free port, not 8443.
+        let (api, control, join, api_tls) = (free(), free(), free(), free());
+        let child = Command::new(env!("CARGO_BIN_EXE_torngatd"))
+            .args(["run", "--api", &api, "--control", &control, "--join", &join])
+            .args(["--api-tls", &api_tls])
+            .arg("--data")
+            .arg(data)
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut r = Running {
+            child,
+            api,
+            ca_pem: std::fs::read(data.join("identity/ca.pem")).unwrap(),
+            token: std::fs::read_to_string(data.join("admin-token")).unwrap(),
+        };
+        let end = Instant::now() + Duration::from_secs(30);
+        while TcpStream::connect(&r.api).is_err() {
+            if r.child.try_wait().unwrap().is_some() {
+                break;
+            }
+            assert!(Instant::now() < end, "the API never came up");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if r.child.try_wait().unwrap().is_none() {
+            return r;
+        }
     }
-    r
+    panic!("the daemon exited before its API came up, 5 times");
 }
 
 impl Running {
