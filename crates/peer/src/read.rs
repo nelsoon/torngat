@@ -35,6 +35,21 @@ pub enum ReadError {
     Store(#[from] StoreError),
 }
 
+impl ReadError {
+    /// Whether the leader refused this member as a caller (`PERMISSION_DENIED` from its gate: not
+    /// a member there, removed, another key, not in its membership, another cluster), as opposed
+    /// to a read that could not be made now.
+    pub fn refused(&self) -> bool {
+        matches!(
+            self,
+            ReadError::Call(CallError::Status {
+                code: tonic::Code::PermissionDenied,
+                ..
+            })
+        )
+    }
+}
+
 /// Reads on this replica behind the leader's read index.
 #[derive(Debug, Clone)]
 pub struct ReadIndexClient {

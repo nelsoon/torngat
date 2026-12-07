@@ -154,6 +154,47 @@ async fn certificate(data: &Path, agent: &torngat_agent::AgentConfig) -> Res<()>
     Ok(())
 }
 
+/// On a node that runs the controller's services and signs its own certificates: removes the
+/// controller certificate a leader issued it while it did not vote, and its key (in the member
+/// directory), only once its own pair is in `pki/` (both files there, the directory synced so that
+/// they outlast a crash); the member directory is synced after. Each file is removed if it is
+/// there, so a removal cut short ends at the next call. The files removed.
+pub(crate) fn remove_leader_issued(data: &Path) -> Res<Vec<PathBuf>> {
+    let dir = data.join("member");
+    let leader_issued = [dir.join(CERT_CHAIN), dir.join(CERT_KEY)];
+    if !leader_issued.iter().any(|p| p.exists()) {
+        return Ok(Vec::new());
+    }
+    let pki = data.join("pki");
+    let (chain, key) = crate::certs::files(torngat_pki::ServerRole::Controller);
+    for own in [chain, key] {
+        if !pki.join(own).is_file() {
+            return Err(format!(
+                "pki/{own} is not there: the controller certificate a leader issued is kept"
+            )
+            .into());
+        }
+    }
+    let sync = |d: &Path| {
+        std::fs::File::open(d)
+            .and_then(|f| f.sync_all())
+            .map_err(|e| format!("{}: {e}", d.display()))
+    };
+    sync(&pki)?;
+    let mut removed = Vec::new();
+    for p in leader_issued {
+        if crate::remove_if_any(&p)? {
+            tracing::warn!(path = %p.display(),
+                "removed the controller certificate a leader issued (this node signs its own)");
+            removed.push(p);
+        }
+    }
+    if !removed.is_empty() {
+        sync(&dir)?;
+    }
+    Ok(removed)
+}
+
 /// The controller certificate's key at `path` (PEM): read, or made and written (0600, new) once.
 fn key(path: &Path) -> Res<Zeroizing<String>> {
     match std::fs::read_to_string(path) {
@@ -203,5 +244,53 @@ mod tests {
         assert_eq!(a, b);
         let spki = |pem: &str| torngat_pki::ca::csr_spki_sha256(&csr(pem).unwrap()).unwrap();
         assert_eq!(spki(&a), spki(&b));
+    }
+
+    /// Once it signs its own certificates, a controller removes the controller certificate and key
+    /// a leader issued it, only while its own pair is in `pki/`: with half its own pair, nothing is
+    /// removed. Removed again after a removal cut short (one file left), and a call with nothing to
+    /// remove changes nothing (the first controller, which never had them).
+    #[test]
+    fn the_leader_issued_controller_certificate_goes_once_the_node_signs_its_own() {
+        let data = tempfile::tempdir().unwrap();
+        let d = data.path();
+        let ca = torngat_pki::Ca::generate().unwrap();
+        crate::private_dir(&d.join("member")).unwrap();
+        crate::private_dir(&d.join("pki")).unwrap();
+        let issued = [
+            d.join("member").join(CERT_CHAIN),
+            d.join("member").join(CERT_KEY),
+        ];
+        for p in &issued {
+            std::fs::write(p, "leader-issued").unwrap();
+        }
+        // None of its own yet, then half of it: kept.
+        crate::certs::issue(&d.join("pki"), &ca, torngat_pki::ServerRole::Controller).unwrap();
+        std::fs::remove_file(d.join("pki/controller.key")).unwrap();
+        let e = remove_leader_issued(d).unwrap_err().to_string();
+        assert!(e.contains("pki/controller.key"), "{e}");
+        assert!(issued.iter().all(|p| p.exists()));
+        std::fs::remove_file(d.join("pki/controller.pem")).unwrap();
+        assert!(remove_leader_issued(d).is_err());
+        assert!(issued.iter().all(|p| p.exists()));
+        // Its own pair in place: both go, its own and the member directory's other files stay.
+        crate::certs::issue(&d.join("pki"), &ca, torngat_pki::ServerRole::Controller).unwrap();
+        std::fs::write(d.join("member/peer.pem"), "kept").unwrap();
+        assert_eq!(remove_leader_issued(d).unwrap(), issued.to_vec());
+        assert!(issued.iter().all(|p| !p.exists()));
+        for kept in [
+            "pki/controller.pem",
+            "pki/controller.key",
+            "member/peer.pem",
+        ] {
+            assert!(d.join(kept).exists(), "{kept}");
+        }
+        // Nothing left: nothing to do. A removal cut short: the rest goes.
+        assert!(remove_leader_issued(d).unwrap().is_empty());
+        std::fs::write(&issued[1], "leader-issued").unwrap();
+        assert_eq!(remove_leader_issued(d).unwrap(), vec![issued[1].clone()]);
+        // A node with no member directory at all.
+        let first = tempfile::tempdir().unwrap();
+        assert!(remove_leader_issued(first.path()).unwrap().is_empty());
     }
 }

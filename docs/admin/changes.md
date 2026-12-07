@@ -224,12 +224,20 @@ booted. It then restarts `torngatd` to run the controller's services, and the le
   nodes are not served and the API answers `503` until the first controller leads again; more than one controller is
   for testing in this version.
 - Two voters tolerate the loss of none: with two controllers, either one down stops every change. Three or four
-  tolerate one. Add controllers one at a time; `torngat member list` says how many voters may be down.
+  tolerate one. Add controllers one at a time; `torngat member list` says how many voters may be down, and warns
+  while there are exactly two that losing one for good means a restore.
 - With more than one voter, `torngatd new-admin-token` and `torngatd new-recovery-code` are refused (they work on a
   controller that is the only voter of its store). `new-recovery-code` was not refused before.
 - A controller's `torngatd` now keeps its node's agent running while the controller's services cannot start because
-  no leading controller is known or answers, and tries them again every 30 seconds, instead of stopping. A fault of
-  the node's own (a key or certificate file, a stored setting) still stops it, as before.
+  no leading controller is known or answers, and tries them again every 30 seconds, instead of stopping. Its copy of
+  the store and its peer port stay up meanwhile, so a voter keeps voting while it waits. A fault of the node's own (a
+  key or certificate file, a stored setting) still stops it, as before. Once the cluster says that its membership is
+  over, it stops trying and waits to be told to leave.
+- A controller that starts to vote deletes the controller certificate the leading controller issued it while it did
+  not vote (it signs its own); a copy taken before stays valid until it expires.
+- A voter whose removal cannot be made yet (the other voters have no majority that answers) stays `removing` with
+  no time limit and is removed once they do. A node told of a later membership of its cluster while it runs as a
+  controller now ends the one it holds, as other nodes do.
 
 - The node must hold its key in its TPM, and the cluster's boot setting must name certificates in its `boot` and `db`
   lists. Otherwise `torngat node set-roles` refuses the role and says why.

@@ -122,7 +122,8 @@ torngat member renew n2
 peer address, and, from the controller that leads the store, its place there (`RAFT`), how many changes it is behind
 (`BEHIND`) and when it last answered (`LAST CONTACT`). On a controller that does not lead, those three columns are
 empty and the command says why. Member certificates' expiry is not shown. Under the table, a line says how many
-voters there are and how many of them may be down (two voters tolerate none, three or four tolerate one), and a line
+voters there are and how many of them may be down (two voters tolerate none, three or four tolerate one; with
+exactly two, a warning that losing one for good means a [restore](backup.md#restore)), and a line
 for each controller member that does not vote yet says what it waits for: to be added, the keys a leader needs, or
 (once it holds them) to be made a voter. See [See the members](nodes.md#see-the-members) and
 [More controllers](nodes.md#more-controllers).

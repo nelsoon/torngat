@@ -411,13 +411,13 @@ fn a_voter_being_removed_is_taken_out_only_under_its_checks() {
     // Another voter does not answer: refused.
     assert_eq!(
         demotion(&m, &voters(&[1, 2, 3], &[3]), 1),
-        Some(Err((
+        Some(Err(vec![(
             2,
             VoterRemoval::NoMajority {
                 remaining: 2,
                 reachable: 1
             }
-        )))
+        )]))
     );
     // On member 2 leading: leadership to the first controller, or else (of four voters, the first
     // down) to another voter in reach.
@@ -460,19 +460,85 @@ fn a_voter_being_removed_is_taken_out_only_under_its_checks() {
     for first in [None, Some(None)] {
         assert_eq!(
             demotion(&with_first(&removing, first), &two, 1),
-            Some(Err((2, VoterRemoval::NoFirst))),
+            Some(Err(vec![(2, VoterRemoval::NoFirst)])),
             "{first:?}"
         );
     }
     assert_eq!(
         demotion(&with_first(&removing, Some(Some(2))), &two, 1),
-        Some(Err((2, VoterRemoval::First(2))))
+        Some(Err(vec![(2, VoterRemoval::First(2))]))
     );
     let named = with_first(&removing, Some(Some(1)));
     assert_eq!(
         demotion(&named, &voters(&[2], &[]), 2),
-        Some(Err((2, VoterRemoval::Last(2))))
+        Some(Err(vec![(2, VoterRemoval::Last(2))]))
     );
     // A controller record `removing` that is not a voter is `plan`'s, as before.
     assert_eq!(demotion(&named, &voters(&[1], &[]), 1), None);
+}
+
+/// Of several voters being removed, each is judged in id order and the first that passes is taken
+/// out: one refused does not hold back another that passes. Refusals come back only when none
+/// passes, every one of them.
+#[test]
+fn a_refused_removal_does_not_hold_back_another_voter_that_passes() {
+    use MemberState::*;
+    use torngat_members::VoterRemoval;
+    let m = with_first(
+        &[
+            (2, controller("c2", Removing)),
+            (3, controller("c3", Removing)),
+        ],
+        Some(Some(1)),
+    );
+    // Member 3 does not answer: without 2, only 1 of the 2 that remain is in reach (refused);
+    // without 3, both that remain are (it passes).
+    assert_eq!(
+        demotion(&m, &voters(&[1, 2, 3], &[3]), 1),
+        Some(Ok(Step::Demote(3)))
+    );
+    // Members 2 and 3 do not answer: each is refused, and both refusals come back.
+    assert_eq!(
+        demotion(&m, &voters(&[1, 2, 3], &[2, 3]), 1),
+        Some(Err(vec![
+            (
+                2,
+                VoterRemoval::NoMajority {
+                    remaining: 2,
+                    reachable: 1
+                }
+            ),
+            (
+                3,
+                VoterRemoval::NoMajority {
+                    remaining: 2,
+                    reachable: 1
+                }
+            ),
+        ]))
+    );
+}
+
+/// The leader being removed hands leadership to a voter that can lead at once: in reach, caught up
+/// as well as heard from (the first controller when it is, else the voter of the lowest id that
+/// is); only when none is caught up, to one heard from, in the same order.
+#[test]
+fn leadership_is_handed_to_a_voter_that_caught_up() {
+    use MemberState::*;
+    let m = with_first(
+        &[
+            (2, controller("c2", Removing)),
+            (3, controller("c3", Voter)),
+            (4, controller("c4", Voter)),
+        ],
+        Some(Some(1)),
+    );
+    let mut r = voters(&[1, 2, 3, 4], &[]);
+    // The first controller and member 3 are heard from but far behind.
+    r.matched.insert(1, 0);
+    r.matched.insert(3, 0);
+    assert_eq!(demotion(&m, &r, 2), Some(Ok(Step::HandOver(4))));
+    // None caught up: the first controller, heard from.
+    r.matched.insert(4, 0);
+    assert_eq!(demotion(&m, &r, 2), Some(Ok(Step::HandOver(1))));
 }

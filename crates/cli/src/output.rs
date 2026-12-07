@@ -152,7 +152,8 @@ pub const MEMBERS: Columns = Columns {
     },
 };
 
-/// What goes with the member list: how many voters there are and how many may be down, what each
+/// What goes with the member list: how many voters there are and how many may be down (with a
+/// warning at exactly 2, which tolerate none), what each
 /// controller member that does not vote waits for, why the Raft columns are empty (not the
 /// leader), and records that cannot be read.
 pub fn member_notes(v: &Value) -> Vec<String> {
@@ -172,6 +173,14 @@ pub fn member_notes(v: &Value) -> Vec<String> {
              tolerates {} down",
             voters - majority
         )]);
+    }
+    if voters == 2 {
+        notes.push(
+            "warning: with 2 voters the store needs both; if one is lost for good, the cluster can \
+             only be rescued by a restore from a backup: give a third controller the role, or take \
+             one away while both answer"
+                .to_string(),
+        );
     }
     for m in v
         .pointer("/members")
@@ -501,7 +510,19 @@ mod tests {
             ),
         ] {
             let v = json!({"members": (1..=n).map(voter).collect::<Vec<_>>()});
-            assert_eq!(member_notes(&v), [said]);
+            let notes = member_notes(&v);
+            assert_eq!(notes[0], said);
+            // Exactly 2 voters: a warning that losing one needs a restore; never otherwise.
+            if n == 2 {
+                assert_eq!(notes.len(), 2, "{notes:?}");
+                assert!(
+                    notes[1].starts_with("warning: with 2 voters the store needs both")
+                        && notes[1].contains("restore"),
+                    "{notes:?}"
+                );
+            } else {
+                assert_eq!(notes.len(), 1, "{notes:?}");
+            }
         }
         // What each controller member that does not vote waits for; a voter and a standby: nothing.
         let at = |state: &str| {

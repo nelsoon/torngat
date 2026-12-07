@@ -911,8 +911,8 @@ pub(crate) enum Outcome {
 
 /// Acts on `json`, what the controller tells this node of its membership. A leave, or a join of
 /// the membership this node holds, counts only in this node's cluster; a join of another id ends
-/// the membership held. On a node whose role is the controller's, one instruction only counts
-/// ([`act_as_controller`]).
+/// the membership held. On a node whose role is the controller's, only the instructions that end
+/// its membership count ([`act_as_controller`]).
 pub(crate) async fn act(ctx: &Ctx, json: &[u8]) -> Res<Outcome> {
     if ctx.cfg.role == Role::Controller {
         return act_as_controller(&ctx.data, &instruction(ctx, json)?);
@@ -1020,21 +1020,27 @@ fn switch(data: &Path, id: NodeId, cluster: &str) -> Res<bool> {
     Ok(true)
 }
 
-/// On a node whose role is the controller's, the one instruction that counts: a leave of its own
-/// membership (its id, its cluster), which the controller sends only once every record of the node
-/// is removed (a voter removed: the API refuses that for the stored first controller). Its
-/// `node.json` is written back from disk with the role of an agent and no section, before anything
-/// is wiped (at the next start, as a plain node: [`wipe`]). Anything else changes nothing.
+/// On a node whose role is the controller's, the instructions that count are those that end its
+/// membership, in its own cluster: a leave of its own id, which the controller sends only once
+/// every record of the node is removed (a voter removed: the API refuses that for the stored first
+/// controller), and a join for a later id (ids only grow in a cluster: the one held is over, as
+/// for a member that does not vote, [`act`]). Its `node.json` is written back from disk with the
+/// role of an agent and no section, before anything is wiped (at the next start, as a plain node:
+/// [`wipe`]). Anything else changes nothing.
 pub(crate) fn act_as_controller(data: &Path, i: &MemberInstruction) -> Res<Outcome> {
     let _held = SECTION
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut cfg = crate::node_config(data)?;
-    let own = cfg
+    let ended = cfg
         .member
         .as_ref()
-        .is_some_and(|m| m.id == i.id && m.cluster == i.cluster_uid);
-    if cfg.role != Role::Controller || i.action != MemberAction::Leave || !own {
+        .filter(|m| m.cluster == i.cluster_uid)
+        .is_some_and(|m| match i.action {
+            MemberAction::Leave => i.id == m.id,
+            MemberAction::Join => i.id > m.id,
+        });
+    if cfg.role != Role::Controller || !ended {
         return Ok(Outcome::Stay);
     }
     cfg.role = Role::Agent;
@@ -1414,14 +1420,16 @@ mod tests {
         );
         // An instruction not of its form: refused, nothing done.
         assert!(act(&c, b"{}").await.is_err());
-        // A controller node: nothing, whatever it is told.
+        // A controller node: nothing, unless its membership ends (a later id of its cluster:
+        // `a_voter_told_of_a_later_membership_of_its_cluster_writes_its_role_away`).
         let ctl = node(
             Some(MemberConfig::controller(torngat_members::FIRST_ID, uid(1))),
             Role::Controller,
         );
         write_section(d, &ctl, ctl.member.clone()).unwrap();
         let c = ctx(d, &ca);
-        for json in [told(2, MemberAction::Leave), told(2, MemberAction::Join)] {
+        let other_cluster = serde_json::to_vec(&instruction(2, 9, MemberAction::Join)).unwrap();
+        for json in [told(2, MemberAction::Leave), other_cluster] {
             assert_eq!(act(&c, &json).await.unwrap(), Outcome::Stay);
         }
     }
@@ -2027,6 +2035,48 @@ mod tests {
         wipe(d).unwrap();
         for gone in ["pki", "keys/platform.key", "store", "member"] {
             assert!(!d.join(gone).exists(), "{gone}");
+        }
+    }
+
+    /// A node whose role is the controller's, told of a later membership of its own cluster (a
+    /// join for a higher id: the one it holds is over), writes its role and section away first and
+    /// restarts, as it does on a leave; an earlier membership, or one of another cluster, changes
+    /// nothing. Through `act` (what `member::run` calls) as through `act_as_controller`.
+    #[tokio::test]
+    async fn a_voter_told_of_a_later_membership_of_its_cluster_writes_its_role_away() {
+        let data = tempfile::tempdir().unwrap();
+        let d = data.path();
+        let ca = Arc::new(Ca::generate().unwrap());
+        member(d, 5, false);
+        update_section(d, |m| {
+            m.kind = MemberKind::Controller;
+            (true, ())
+        })
+        .unwrap();
+        hold_keys(d, &ca);
+        let mut cfg = crate::node_config(d).unwrap();
+        cfg.role = Role::Controller;
+        write_section(d, &cfg, cfg.member.clone()).unwrap();
+        for other in [
+            instruction(4, 1, MemberAction::Join),
+            instruction(9, 2, MemberAction::Join),
+        ] {
+            assert_eq!(
+                act_as_controller(d, &other).unwrap(),
+                Outcome::Stay,
+                "{other:?}"
+            );
+            assert_eq!(
+                std::fs::read(d.join("node.json")).unwrap(),
+                serde_json::to_vec_pretty(&cfg).unwrap()
+            );
+        }
+        let json = serde_json::to_vec(&instruction(9, 1, MemberAction::Join)).unwrap();
+        assert_eq!(act(&ctx(d, &ca), &json).await.unwrap(), Outcome::Ended);
+        let left = crate::node_config(d).unwrap();
+        assert_eq!((left.role, left.member), (Role::Agent, None));
+        for kept in ["pki/ca.key", "keys/platform.key", "store"] {
+            assert!(d.join(kept).exists(), "{kept}");
         }
     }
 }

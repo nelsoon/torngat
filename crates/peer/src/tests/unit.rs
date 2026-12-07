@@ -673,3 +673,33 @@ fn the_log_limiter_keeps_a_bounded_number_of_keys() {
     assert_eq!(log.due("busy", Who::Member(5000)), None);
     assert_eq!(log.keys(), 1025);
 }
+
+/// A read the leader refused this member for (its gate's refusals of a caller that is not one of
+/// its members) is told apart from a read that could not be made now: the first is what a
+/// controller takes as the end of its membership, the others it tries again.
+#[test]
+fn a_read_refused_by_the_leader_is_told_apart_from_one_not_made_now() {
+    use crate::read::ReadError;
+    let status = |s: tonic::Status| ReadError::Call(crate::dial::CallError::status(2, &s));
+    for refusal in [
+        Refusal::NotMember,
+        Refusal::Removed,
+        Refusal::KeyChanged,
+        Refusal::NotInMembership,
+        Refusal::OtherCluster,
+    ] {
+        assert!(status(refusal.status()).refused(), "{refusal:?}");
+    }
+    for not_now in [
+        status(Refusal::Unavailable.status()),
+        status(Refusal::Busy.status()),
+        status(tonic::Status::unavailable("raft cannot answer")),
+        status(tonic::Status::failed_precondition("not the leader")),
+        ReadError::NoLeader,
+        ReadError::NotVoter(2),
+        ReadError::Call(crate::dial::CallError::Timeout(2)),
+        ReadError::Call(crate::dial::CallError::Unavailable),
+    ] {
+        assert!(!not_now.refused(), "{not_now:?}");
+    }
+}

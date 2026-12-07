@@ -1557,8 +1557,8 @@ struct Addresses {
 const START_RETRY: Duration = Duration::from_secs(30);
 
 /// Why the controller's services cannot start yet that depends on the rest of the cluster (no
-/// leader known, a read behind the leader's read index): tried again. Any other start error is
-/// this node's own (a key or certificate file, a setting) and ends the daemon, as before.
+/// leader known, a read behind the leader's read index): tried again, its store and peer listener
+/// kept up meanwhile.
 #[derive(Debug)]
 struct NotYet(Box<dyn std::error::Error + Send + Sync>);
 
@@ -1577,16 +1577,145 @@ fn not_yet(
     Box::new(NotYet(e))
 }
 
+/// The cluster says that this controller's membership of the store is over ([`own_membership`]):
+/// its services are not started again. Its node runs as a plain node until the controller tells it
+/// to leave ([`member::act_as_controller`]).
+#[derive(Debug)]
+struct Ended(String);
+
+impl std::fmt::Display for Ended {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "this controller's membership of the store is over: {}",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for Ended {}
+
+/// What follows a start of the controller's services that failed with an error.
+#[derive(Debug, PartialEq, Eq)]
+enum AfterStart {
+    /// [`NotYet`]: tried again after [`START_RETRY`].
+    Retry,
+    /// [`Ended`]: never tried again in this run.
+    Ended,
+    /// Anything else (a key or certificate file, a setting): this node's own, it ends the daemon.
+    Fatal,
+}
+
+fn after_start(e: &(dyn std::error::Error + Send + Sync + 'static)) -> AfterStart {
+    if e.is::<NotYet>() {
+        AfterStart::Retry
+    } else if e.is::<Ended>() {
+        AfterStart::Ended
+    } else {
+        AfterStart::Fatal
+    }
+}
+
 type Task<T> = tokio::task::JoinHandle<T>;
+
+/// The stop signals (SIGTERM, SIGINT) of a controller's `run`, counted by one listener made at the
+/// start of the run: a signal that comes while the run passes from one stage to the next
+/// (starting, waiting to start again, serving, stopping) is counted, never lost as it could be by
+/// a listener made for each stage.
+struct Stops(tokio::sync::watch::Receiver<u32>);
+
+impl Stops {
+    fn listen() -> Self {
+        use tokio::signal::unix::{Signal, SignalKind, signal};
+        let caught = |kind: SignalKind| {
+            signal(kind)
+                .map_err(|e| tracing::warn!(error = %e, "cannot catch a stop signal"))
+                .ok()
+        };
+        let (mut term, mut int) = (
+            caught(SignalKind::terminate()),
+            caught(SignalKind::interrupt()),
+        );
+        async fn recv(s: &mut Option<Signal>) {
+            if let Some(s) = s
+                && s.recv().await.is_some()
+            {
+                return;
+            }
+            std::future::pending::<()>().await;
+        }
+        let (count, counted) = tokio::sync::watch::channel(0u32);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    () = recv(&mut term) => {}
+                    () = recv(&mut int) => {}
+                }
+                count.send_modify(|n| *n = n.saturating_add(1));
+            }
+        });
+        Self(counted)
+    }
+
+    /// Once `n` stop signals have come since the run started.
+    async fn reached(&self, n: u32) {
+        if self.0.clone().wait_for(|c| *c >= n).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// How the run of a controller came to its stop sequence.
+struct Stop {
+    result: Res<()>,
+    /// A stop signal: the stop sequence is then cut short by a second one, otherwise by the first.
+    by_signal: bool,
+}
+
+/// What ends a controller's run at any stage: a stop signal, the end of its membership, the agent,
+/// the renewal of its peer certificate or its store stopping.
+struct Ending<'a> {
+    stops: &'a Stops,
+    agent: &'a mut Task<()>,
+    leave: &'a mut Task<Res<&'static str>>,
+    peer_renewer: &'a mut Task<()>,
+    store: &'a torngat_store::Store,
+}
+
+impl Ending<'_> {
+    /// Waits until one of them ends the run. Called again only by a stage that took over from one
+    /// whose wait it cut short (a task is never polled again once it ended).
+    async fn any(&mut self) -> Stop {
+        let result = tokio::select! {
+            () = self.stops.reached(1) => {
+                tracing::info!("shutting down");
+                return Stop { result: Ok(()), by_signal: true };
+            }
+            r = &mut *self.leave => left(r),
+            r = &mut *self.agent => Err(format!("agent stopped: {r:?}").into()),
+            r = &mut *self.peer_renewer =>
+                Err(format!("peer certificate renewal stopped: {r:?}").into()),
+            // Raft stopped on this replica by a fault (a storage error, a snapshot it refused): the
+            // store answers nothing any more, so the daemon stops as it does for any other
+            // component, with a failure status, and systemd starts it again.
+            e = self.store.fatal() => Err(format!("store stopped by a fault: {e}").into()),
+        };
+        Stop {
+            result,
+            by_signal: false,
+        }
+    }
+}
 
 /// `run` on a controller (the first one, or a voter: `node.json`'s role is the controller's). The
 /// node's own agent first, and what the controller tells this node of its membership (a voter
-/// leaves only on a leave of its own membership: [`member::follow_as_controller`]); then the
-/// controller's services, tried again every [`START_RETRY`] while they cannot start for a reason of
-/// the cluster's ([`NotYet`]: no leader known, a read behind the leader's read index cannot be
-/// made): meanwhile the node runs as a plain node and still takes its leave. Any other start error
-/// ends the daemon. Once they run, a component that stops ends the daemon, as before (systemd
-/// starts it again).
+/// leaves only when its membership ends: [`member::follow_as_controller`]); then its store and peer
+/// listener, kept up for the whole run; then the controller's services, tried again every
+/// [`START_RETRY`] while they cannot start for a reason of the cluster's ([`NotYet`]: no leader
+/// known, a read behind the leader's read index cannot be made): meanwhile the node runs as a plain
+/// node, takes its leave, and its store keeps taking part in Raft. When the cluster says that its
+/// membership is over ([`Ended`]) they are not tried again. Any other start error ends the daemon.
+/// Once they run, a component that stops ends the daemon, as before (systemd starts it again).
 async fn run_controller(
     data: PathBuf,
     cfg: NodeConfig,
@@ -1595,6 +1724,8 @@ async fn run_controller(
     driver: torngat_agent::storage::Builtin,
     at: Addresses,
 ) -> Res<()> {
+    // First: every stop signal from here on is counted.
+    let stops = Stops::listen();
     let (told, instructions) = tokio::sync::watch::channel(None::<Vec<u8>>);
     agent_cfg.member = Some(Arc::new(move |json| {
         told.send_if_modified(|v| {
@@ -1607,34 +1738,140 @@ async fn run_controller(
     // process ends around it (`exit_now`).
     let mut agent_task = tokio::spawn(agent(agent_cfg.clone(), runtime, driver));
     let mut leave = tokio::spawn(member::follow_as_controller(data.clone(), instructions));
-    // Set once the services serve: from then on they take a stop signal themselves, with their
-    // stop sequence (the store shut down last), and the wait below no longer does.
-    let serving = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let stop_while_starting = || async {
-        stop_signal().await;
-        if serving.load(std::sync::atomic::Ordering::SeqCst) {
-            std::future::pending::<()>().await;
+    let (opened, issuer, peer_cert, peer_until) = match open_member(&data, &cfg, &agent_cfg).await {
+        Ok(o) => o,
+        Err(e) => exit_now(Err(e)),
+    };
+    let store = opened.wired.store.clone();
+    // Its peer listener as soon as its store is open, before anything waits for a leader (a voter
+    // that waited before it listened could keep the others from electing one), and the renewal of
+    // its peer certificate: both for the whole run, so that a voter whose services wait to start
+    // never drops out of Raft.
+    let (stop_peer, peer_stopped) = tokio::sync::watch::channel(false);
+    let peer = {
+        let (w, own) = (opened.wired.clone(), opened.wired.clone());
+        tokio::spawn(member::listen(
+            move || w.listener(None),
+            move || own.own().map(|m| m.address),
+            peer_stopped,
+        ))
+    };
+    let mut peer_renewer = tokio::spawn(member::renew(
+        issuer,
+        agent_cfg.key.clone(),
+        peer_cert,
+        peer_until,
+    ));
+    let mut ending = Ending {
+        stops: &stops,
+        agent: &mut agent_task,
+        leave: &mut leave,
+        peer_renewer: &mut peer_renewer,
+        store: &store,
+    };
+    let (stop, services) = loop {
+        let started = tokio::select! {
+            r = start_services(&data, &cfg, &agent_cfg, at, &opened) => r,
+            s = ending.any() => break (s, None),
+        };
+        let e = match started {
+            Ok(mut services) => {
+                let stop = services.serve(&mut ending).await;
+                break (stop, Some(services));
+            }
+            Err(e) => e,
+        };
+        match after_start(&*e) {
+            AfterStart::Fatal => {
+                let stop = Stop {
+                    result: Err(e),
+                    by_signal: false,
+                };
+                break (stop, None);
+            }
+            AfterStart::Retry => {
+                tracing::error!(error = %e,
+                    "the controller's services cannot start: this node runs as a plain node, and \
+                     takes its leave, until they can (tried again; its store keeps taking part in \
+                     Raft)");
+                tokio::select! {
+                    () = tokio::time::sleep(START_RETRY) => {}
+                    s = ending.any() => break (s, None),
+                }
+            }
+            AfterStart::Ended => {
+                tracing::error!(error = %e,
+                    "the controller's services are not started again: this node runs as a plain \
+                     node until the controller tells it to leave, then restarts as one and removes \
+                     its store and the keys it holds. If it is never told (its node record was \
+                     deleted), it keeps the cluster CA's key and the platform key: stop torngatd and \
+                     run `torngatd member reset` on it, or wipe the node");
+                break (ending.any().await, None);
+            }
         }
     };
-    loop {
-        let e = tokio::select! {
-            e = controller_services(&data, &cfg, &agent_cfg, at, serving.clone(),
-                &mut agent_task, &mut leave) => e,
-            () = stop_while_starting() => exit_now(Ok(())),
-        };
-        if !e.is::<NotYet>() {
-            exit_now(Err(e));
-        }
-        tracing::error!(error = %e,
-            "the controller's services cannot start: this node runs as a plain node, and takes \
-             its leave, until they can (tried again)");
-        tokio::select! {
-            () = tokio::time::sleep(START_RETRY) => {}
-            r = &mut leave => exit_now(left(r)),
-            r = &mut agent_task => exit_now(Err(format!("agent stopped: {r:?}").into())),
-            () = stop_signal() => exit_now(Ok(())),
-        }
+    if let Err(e) = &stop.result {
+        tracing::error!(error = %e, "torngatd stopping");
     }
+    // The listeners first: the API's, the control and join endpoints (the calls in progress get
+    // `STOP_GRACE`), then the peer listener. Nodes that try again meanwhile are refused by the
+    // kernel at once, instead of being served by a controller whose store is stopping. The store
+    // last. The agent's task goes on meanwhile, untouched.
+    let stopping = async {
+        if let Some(services) = services {
+            services.stop().await;
+        }
+        let _ = stop_peer.send(true);
+        let _ = peer.await;
+        store.shutdown().await
+    };
+    let second = stops.reached(if stop.by_signal { 2 } else { 1 });
+    let stopped = race_stop(stopping, second, STOP_LIMIT).await;
+    exit_now(stop_result(stop.result, stopped))
+}
+
+/// What a controller opens once for its whole run: its store on the peer transport.
+struct Opened {
+    ca: Arc<Ca>,
+    m: member::MemberConfig,
+    uid: torngat_store::ClusterUid,
+    wired: Arc<torngat_peer::Wired>,
+}
+
+/// Opens this controller's store on the peer transport, which it takes part in once its record has
+/// a peer address (a store of another cluster never starts Raft), with its peer certificate, and
+/// what renews that certificate.
+async fn open_member(
+    data: &Path,
+    cfg: &NodeConfig,
+    agent_cfg: &torngat_agent::AgentConfig,
+) -> Res<(
+    Opened,
+    member::Issuer,
+    Arc<torngat_pki::PeerCert>,
+    time::OffsetDateTime,
+)> {
+    let pki = data.join("pki");
+    private_dir(&pki)?;
+    let ca = Arc::new(Ca::load(&pki)?);
+    let m = member::of(cfg)?
+        .ok_or("this controller has no member section")?
+        .clone();
+    let uid = member::check_cluster(data, &m)?;
+    let issuer = member::Issuer::Ca(ca.clone(), cfg.name.clone());
+    let (peer_cert, peer_until) = member::peer_cert(&issuer, &agent_cfg.key).await?;
+    let wired = Arc::new(
+        torngat_peer::Wired::open(
+            &member::store_dir(data),
+            m.id,
+            uid,
+            ca.cert_der(),
+            peer_cert.clone(),
+            torngat_store::default_config(),
+        )
+        .await?,
+    );
+    Ok((Opened { ca, m, uid, wired }, issuer, peer_cert, peer_until))
 }
 
 /// What the end of a controller node's membership gives to `exit_now`: a restart as a plain node
@@ -1647,17 +1884,65 @@ fn left(r: Result<Res<&'static str>, tokio::task::JoinError>) -> Res<()> {
     }
 }
 
-/// Reads `key` on this replica behind the leader's read index: a linearizable read on any
-/// member, the leader or not.
+/// One read of this replica behind the leader's read index: a linearizable read on any member,
+/// the leader or not.
+async fn linearized(
+    wired: &torngat_peer::Wired,
+) -> Result<torngat_store::Linearized, torngat_peer::read::ReadError> {
+    let deadline = tokio::time::Instant::now() + torngat_store::READ_TIMEOUT;
+    torngat_peer::read::ReadIndexClient::new(wired.dialer.clone(), wired.store.clone())
+        .read(deadline)
+        .await
+}
+
+/// Reads `key` on this replica behind the leader's read index ([`linearized`]).
 async fn read_now(
     wired: &torngat_peer::Wired,
     key: &torngat_store::Key,
 ) -> Res<Option<torngat_store::Versioned>> {
-    let deadline = tokio::time::Instant::now() + torngat_store::READ_TIMEOUT;
-    let read = torngat_peer::read::ReadIndexClient::new(wired.dialer.clone(), wired.store.clone())
-        .read(deadline)
-        .await?;
-    Ok(read.get(key)?)
+    Ok(linearized(wired).await?.get(key)?)
+}
+
+/// Whether the cluster says that member `id`'s membership is over: an [`Ended`] error when the
+/// leader refuses this member as a caller, or when the member records, read on this replica behind
+/// the leader's read index, say so ([`membership_ended`]); [`NotYet`] when that read cannot be made
+/// now.
+async fn own_membership(wired: &torngat_peer::Wired, id: torngat_store::NodeId) -> Res<()> {
+    let read = match linearized(wired).await {
+        Ok(r) => r,
+        Err(e) if e.refused() => {
+            return Err(Box::new(Ended(format!(
+                "the leader refuses it as a member: {e}"
+            ))));
+        }
+        Err(e) => return Err(not_yet(e.into())),
+    };
+    let (rows, _) = read.read_prefixes(&[torngat_members::raft_prefix()?])?;
+    match membership_ended(&torngat_members::Members::from_rows(rows), id) {
+        Some(why) => Err(Box::new(Ended(why.into()))),
+        None => Ok(()),
+    }
+}
+
+/// Why `members` say that member `id`'s membership is over, if they do: its record is `removed`
+/// (a removed record never comes back), or it has none while they record a first controller that is
+/// another member. A record that cannot be read, or none in a store that records no first
+/// controller or records `id` as the first (a store made before the records were kept has none for
+/// its first controller), decides nothing.
+fn membership_ended(
+    members: &torngat_members::Members,
+    id: torngat_store::NodeId,
+) -> Option<&'static str> {
+    use torngat_api::node::MemberState;
+    match members.records().find(|(i, _)| *i == id) {
+        Some((_, r)) if r.state == MemberState::Removed => Some("its member record is removed"),
+        Some(_) => None,
+        None if members.unreadable().any(|u| u == id) => None,
+        None => match members.first() {
+            Ok(Some(first)) if first != id => Some("the store has no member record of it"),
+            _ => None,
+        },
+    }
 }
 
 /// Waits (at most 30 s) until `store` knows a leader, itself or another voter. (`leading`, for the
@@ -1702,131 +1987,67 @@ fn platform_key_at_start(
     }
 }
 
-/// Starts this controller's services and serves until one of them stops, the agent stops, its
-/// membership ends or a stop signal: then the stop sequence and `exit_now`. Returns only why they
-/// could not start (everything it started stopped again, its store shut down). Its peer listener
-/// starts as soon as its store is open, before anything waits for a leader: a voter that waited
-/// for a leader before it listened could keep the others from electing one.
-async fn controller_services(
+/// The controller's services once started: each a task, stopped by [`Services::stop`].
+struct Services {
+    /// Both of the API's listeners (loopback and network): ends with the first that ends.
+    api: Task<Result<(), String>>,
+    controller: Task<Result<(), torngat_controller::ServeError>>,
+    joiner: Task<Result<(), torngat_controller::ServeError>>,
+    renewer: Task<()>,
+    scheduler: Task<()>,
+    members: Task<()>,
+    /// Stops the control and join endpoints.
+    stop_servers: tokio::sync::watch::Sender<bool>,
+}
+
+impl Services {
+    /// Serves until one of them stops (never keep running half-alive) or `ending` ends the run.
+    async fn serve(&mut self, ending: &mut Ending<'_>) -> Stop {
+        let result = tokio::select! {
+            r = &mut self.api => match r {
+                Ok(r) => r.map_err(Into::into),
+                Err(e) => Err(format!("API stopped: {e}").into()),
+            },
+            r = &mut self.controller => Err(format!("controller stopped: {r:?}").into()),
+            r = &mut self.joiner => Err(format!("join endpoint stopped: {r:?}").into()),
+            r = &mut self.scheduler => Err(format!("scheduler stopped: {r:?}").into()),
+            r = &mut self.renewer => Err(format!("certificate renewal stopped: {r:?}").into()),
+            r = &mut self.members =>
+                Err(format!("membership reconciler stopped: {r:?}").into()),
+            s = ending.any() => return s,
+        };
+        Stop {
+            result,
+            by_signal: false,
+        }
+    }
+
+    /// Closes the API's listeners, then the control and join endpoints (with `STOP_GRACE` for the
+    /// calls in progress). A task that ended has been awaited in [`Services::serve`].
+    async fn stop(self) {
+        if !self.api.is_finished() {
+            self.api.abort();
+            let _ = self.api.await;
+        }
+        let _ = self.stop_servers.send(true);
+        for server in [self.controller, self.joiner] {
+            if !server.is_finished() {
+                let _ = server.await;
+            }
+        }
+    }
+}
+
+/// Starts the controller's services on the store `o` opened: an error is why they could not
+/// start, and nothing they started is left running.
+async fn start_services(
     data: &Path,
     cfg: &NodeConfig,
     agent_cfg: &torngat_agent::AgentConfig,
     at: Addresses,
-    serving: Arc<std::sync::atomic::AtomicBool>,
-    agent_task: &mut Task<()>,
-    leave: &mut Task<Res<&'static str>>,
-) -> Box<dyn std::error::Error + Send + Sync> {
-    let pki = data.join("pki");
-    let opened = async {
-        private_dir(&pki)?;
-        let ca = Arc::new(Ca::load(&pki)?);
-        // Its store on the peer transport, which it takes part in once its record has a peer
-        // address. A store of another cluster never starts Raft.
-        let m = member::of(cfg)?
-            .ok_or("this controller has no member section")?
-            .clone();
-        let uid = member::check_cluster(data, &m)?;
-        let issuer = member::Issuer::Ca(ca.clone(), cfg.name.clone());
-        let (peer_cert, peer_until) = member::peer_cert(&issuer, &agent_cfg.key).await?;
-        let wired = Arc::new(
-            torngat_peer::Wired::open(
-                &member::store_dir(data),
-                m.id,
-                uid,
-                ca.cert_der(),
-                peer_cert.clone(),
-                torngat_store::default_config(),
-            )
-            .await?,
-        );
-        Res::Ok((ca, m, uid, issuer, peer_cert, peer_until, wired))
-    }
-    .await;
-    let (ca, m, uid, issuer, peer_cert, peer_until, wired) = match opened {
-        Ok(o) => o,
-        Err(e) => return e,
-    };
-    let store = wired.store.clone();
-    let (stop_peer, peer_stopped) = tokio::sync::watch::channel(false);
-    let peer = {
-        let (w, own) = (wired.clone(), wired.clone());
-        tokio::spawn(member::listen(
-            move || w.listener(None),
-            move || own.own().map(|m| m.address),
-            peer_stopped,
-        ))
-    };
-    let started = serve_opened(
-        data,
-        cfg,
-        agent_cfg,
-        at,
-        Opened {
-            ca,
-            m,
-            uid,
-            issuer,
-            peer_cert,
-            peer_until,
-            wired,
-            stop_peer: stop_peer.clone(),
-            peer,
-            serving,
-        },
-        agent_task,
-        leave,
-    )
-    .await;
-    let e = match started {
-        Err(e) => e,
-        Ok(never) => match never {},
-    };
-    // Its peer listener first (it ends on its own once told), then its store.
-    let _ = stop_peer.send(true);
-    match store.shutdown().await {
-        Ok(()) => e,
-        Err(s) => format!("{e} (stopping the store failed too: {s})").into(),
-    }
-}
-
-/// What [`controller_services`] opened before it serves.
-struct Opened {
-    ca: Arc<Ca>,
-    m: member::MemberConfig,
-    uid: torngat_store::ClusterUid,
-    issuer: member::Issuer,
-    peer_cert: Arc<torngat_pki::PeerCert>,
-    peer_until: time::OffsetDateTime,
-    wired: Arc<torngat_peer::Wired>,
-    /// Its peer listener, already serving, and what stops it.
-    stop_peer: tokio::sync::watch::Sender<bool>,
-    peer: Task<()>,
-    /// Set once the services serve ([`run_controller`]).
-    serving: Arc<std::sync::atomic::AtomicBool>,
-}
-
-/// The rest of [`controller_services`], on its open store: an error is why it could not start.
-async fn serve_opened(
-    data: &Path,
-    cfg: &NodeConfig,
-    agent_cfg: &torngat_agent::AgentConfig,
-    at: Addresses,
-    o: Opened,
-    agent_task: &mut Task<()>,
-    leave: &mut Task<Res<&'static str>>,
-) -> Res<std::convert::Infallible> {
-    let Opened {
-        ca,
-        m,
-        uid,
-        issuer,
-        peer_cert,
-        peer_until,
-        wired,
-        stop_peer,
-        peer,
-        serving,
-    } = o;
+    o: &Opened,
+) -> Res<Services> {
+    let Opened { ca, m, uid, wired } = o;
     let pki = data.join("pki");
     let ident = data.join("identity");
     let store = wired.store.clone();
@@ -1836,6 +2057,7 @@ async fn serve_opened(
         );
     }
     leader_known(&store).await.map_err(not_yet)?;
+    own_membership(wired, m.id).await?;
     // The admin token's digest, the TPM vendor roots and the cluster level are read from the store
     // from here on: on this replica, behind the leader's read index (this controller may not lead).
     stored_settings(|k| {
@@ -1843,7 +2065,7 @@ async fn serve_opened(
         async move { read_now(&wired, &k).await.map_err(not_yet) }
     })
     .await?;
-    let record = read_now(&wired, &torngat_controller::keys::platform_key()?)
+    let record = read_now(wired, &torngat_controller::keys::platform_key()?)
         .await
         .map_err(not_yet)?
         .map(|v| {
@@ -1865,22 +2087,29 @@ async fn serve_opened(
     let ctl = torngat_controller::Controller::new(store.clone(), platform_key.clone())
         .with_uploads(uploads.clone())
         .with_ca(ca.clone())
-        .with_cluster(uid);
+        .with_cluster(*uid);
     let backups = Arc::new(backup::Backups {
         store: store.clone(),
         platform_key,
         data: data.to_path_buf(),
         name: cfg.name.clone(),
-        cluster: uid,
+        cluster: *uid,
     });
     // Renewed first if due (or expired): the CA is here. A missing pair is made with the CA (a
-    // voter's first start); half a pair or a bad file stops the start: the API has no plain HTTP
-    // to fall back to.
+    // voter's first start, or a pair an operator removed); half a pair or a bad file stops the
+    // start: the API has no plain HTTP to fall back to.
     let now = time::OffsetDateTime::now_utc();
-    let cert = certs::ServerCert::load_or_issue(&pki, ServerRole::Controller, &ca, now)?;
+    let cert = certs::ServerCert::load_or_issue(&pki, ServerRole::Controller, ca, now)?;
     let slot = cert.slot()?;
-    let api_cert = certs::ServerCert::load_or_issue(&pki, ServerRole::Api, &ca, now)?;
+    let api_cert = certs::ServerCert::load_or_issue(&pki, ServerRole::Api, ca, now)?;
     let api_slot = api_cert.slot()?;
+    // It signs its own certificates now: the controller certificate a leader issued it while it
+    // did not vote goes (only once its own pair is in place; again at each start until it is gone).
+    if let Err(e) = promotion::remove_leader_issued(data) {
+        tracing::error!(error = %e,
+            "cannot remove the controller certificate a leader issued this node: tried again at \
+             the next start");
+    }
     // Each listener with handshakes and connections of its own: a flood on the network one does
     // not hold back the loopback one.
     let api_listener = |addr: SocketAddr| {
@@ -1920,13 +2149,13 @@ async fn serve_opened(
     let joins = torngat_controller::JoinService::new(store.clone(), ca.clone())?;
     let token = torngat_apiserver::AdminToken::stored()?;
     let (stop_servers, stop) = torngat_controller::Stop::new();
-    let mut controller = tokio::spawn(torngat_controller::serve(
+    let controller = tokio::spawn(torngat_controller::serve(
         ctl.clone(),
         control_l,
         tls.clone(),
         stop.clone(),
     ));
-    let mut joiner = tokio::spawn(torngat_controller::serve_join(
+    let joiner = tokio::spawn(torngat_controller::serve_join(
         joins,
         join_l,
         slot.clone(),
@@ -1939,12 +2168,6 @@ async fn serve_opened(
         store.clone(),
         wired.dialer.protocol().clone(),
         member::LEVEL_EVERY,
-    ));
-    let peer_renewer = tokio::spawn(member::renew(
-        issuer,
-        agent_cfg.key.clone(),
-        peer_cert,
-        peer_until,
     ));
     let members = tokio::spawn(torngat_controller::membership::run(
         store.clone(),
@@ -1971,59 +2194,30 @@ async fn serve_opened(
             }
         }),
     };
+    let (api, api_tls) = (at.api, at.api_tls);
+    let api_task = tokio::spawn(async move {
+        tokio::select! {
+            r = serve_tls(local_conns, state.clone(), Listener::Loopback) =>
+                r.map_err(|e| format!("API on {api}: {e}")),
+            r = serve_tls(network_conns, state, Listener::Network) =>
+                r.map_err(|e| format!("API on {api_tls}: {e}")),
+        }
+    });
     // Its node's report says it runs the controller's services, from this process: what lets the
     // leader make it a voter (a node that does not run them never votes).
     torngat_agent::inventory::set_runs_controller(true);
-    serving.store(true, std::sync::atomic::Ordering::SeqCst);
-    let (api, api_tls) = (at.api, at.api_tls);
     tracing::info!(node = %cfg.name, member = m.id, %api, %api_tls, control = %at.control,
         join = %at.join, "torngatd running (controller)");
-    // Any component stopping is fatal: never keep running half-alive.
-    let result: Res<()> = tokio::select! {
-        r = serve_tls(local_conns, state.clone(), Listener::Loopback) =>
-            r.map_err(|e| format!("API on {api}: {e}").into()),
-        r = serve_tls(network_conns, state, Listener::Network) =>
-            r.map_err(|e| format!("API on {api_tls}: {e}").into()),
-        r = &mut controller => Err(format!("controller stopped: {r:?}").into()),
-        r = &mut joiner => Err(format!("join endpoint stopped: {r:?}").into()),
-        r = scheduler => Err(format!("scheduler stopped: {r:?}").into()),
-        r = renewer => Err(format!("certificate renewal stopped: {r:?}").into()),
-        r = peer_renewer => Err(format!("peer certificate renewal stopped: {r:?}").into()),
-        r = members => Err(format!("membership reconciler stopped: {r:?}").into()),
-        r = &mut *agent_task => Err(format!("agent stopped: {r:?}").into()),
-        r = &mut *leave => left(r),
-        // Raft stopped on this replica by a fault (a storage error, a snapshot it refused): the
-        // store answers nothing any more, so the daemon stops as it does for any other component,
-        // with a failure status, and systemd starts it again.
-        e = store.fatal() => Err(format!("store stopped by a fault: {e}").into()),
-        () = stop_signal() => {
-            tracing::info!("shutting down");
-            Ok(())
-        }
-    };
-    if let Err(e) = &result {
-        tracing::error!(error = %e, "torngatd stopping");
-    }
-    // The listeners first: the API's closed as their servers were dropped above; the control and
-    // join endpoints close theirs now and give the calls in progress `STOP_GRACE`. Nodes that try
-    // again meanwhile are refused by the kernel at once, instead of being served by a controller
-    // whose store is stopping. The store last. The agent's task goes on meanwhile, untouched.
-    let stopping = async {
-        let _ = stop_servers.send(true);
-        let _ = stop_peer.send(true);
-        let _ = peer.await;
-        for server in [controller, joiner] {
-            // One that ended has been awaited above.
-            if !server.is_finished() {
-                let _ = server.await;
-            }
-        }
-        store.shutdown().await
-    };
-    let stopped = race_stop(stopping, stop_signal(), STOP_LIMIT).await;
-    exit_now(stop_result(result, stopped))
+    Ok(Services {
+        api: api_task,
+        controller,
+        joiner,
+        renewer,
+        scheduler,
+        members,
+        stop_servers,
+    })
 }
-
 /// `run` on a node that is not a controller: the agent, and its membership of the store
 /// ([`member::run`]: a non-voting member's store and peer listener, and what the controller tells
 /// it). The agent runs whatever the membership does: a standby that cannot start leaves the node a
@@ -2996,6 +3190,142 @@ mod tests {
         s.shutdown().await.unwrap();
     }
 
+    /// A start of the controller's services that waits on the cluster ([`NotYet`]) is tried again;
+    /// the end of its membership ([`Ended`]) is not; anything else ends the daemon. A wait error
+    /// that only survives as text (as a failed stop of the store once made of it) is no longer one.
+    #[test]
+    fn a_start_error_is_tried_again_only_when_it_waits_on_the_cluster() {
+        let boxed = |s: &str| -> Box<dyn std::error::Error + Send + Sync> { s.into() };
+        assert_eq!(
+            after_start(&*not_yet(boxed("no leader known"))),
+            AfterStart::Retry
+        );
+        assert_eq!(
+            after_start(&Ended("its member record is removed".into())),
+            AfterStart::Ended
+        );
+        assert_eq!(
+            after_start(&*boxed("pki/controller.pem: No such file")),
+            AfterStart::Fatal
+        );
+        let as_text = format!(
+            "{} (stopping the store failed too: busy)",
+            not_yet(boxed("no leader known"))
+        );
+        assert_eq!(after_start(&*boxed(&as_text)), AfterStart::Fatal);
+    }
+
+    /// A controller whose services cannot start for want of a leader (one voter of two, the other
+    /// never there) is told to try again, and its store is still open and taking part in Raft for
+    /// the next attempt, which waits on the cluster again: nothing of the attempt stopped it. (A
+    /// store stopped between two attempts, as before, makes the next one fail for good: the check
+    /// tells them apart.) The peer listener runs beside the attempts, started once per run.
+    #[tokio::test(start_paused = true)]
+    async fn a_start_that_waits_on_the_cluster_keeps_the_store_for_the_next_attempt() {
+        let data = tempfile::tempdir().unwrap();
+        let d = data.path();
+        controller_data(d, &[1, 2]).await;
+        let ca = Ca::generate().unwrap();
+        private_dir(&d.join("pki")).unwrap();
+        ca.save(&d.join("pki")).unwrap();
+        let cfg = node_config(d).unwrap();
+        let key = torngat_pki::ca::node_key().unwrap();
+        let agent_cfg = torngat_agent::AgentConfig {
+            controller_url: "https://127.0.0.1:1".into(),
+            controller_name: torngat_pki::CONTROLLER_NAME.into(),
+            ca_pem: ca.cert_pem().as_bytes().to_vec(),
+            cert_pem: Vec::new(),
+            key: torngat_agent::NodeKey::File(key.serialize_pem().into_bytes()),
+            cert_path: None,
+            reconnect: torngat_agent::backoff::Policy::AGENT,
+            member: None,
+        };
+        let (opened, ..) = open_member(d, &cfg, &agent_cfg).await.unwrap();
+        let unused = SocketAddr::from(([127, 0, 0, 1], 0));
+        let at = Addresses {
+            api: unused,
+            api_tls: unused,
+            control: unused,
+            join: unused,
+        };
+        let attempt = || async {
+            match start_services(d, &cfg, &agent_cfg, at, &opened).await {
+                // Started without a leader: neither a retry nor a failure.
+                Ok(_) => (None, "started".to_string()),
+                Err(e) => (Some(after_start(&*e)), e.to_string()),
+            }
+        };
+        for _ in 0..2 {
+            let (after, e) = attempt().await;
+            assert_eq!(after, Some(AfterStart::Retry), "{e}");
+        }
+        assert!(opened.wired.store.raft().is_initialized().await.is_ok());
+        opened.wired.store.shutdown().await.unwrap();
+        let (after, e) = attempt().await;
+        assert_eq!(after, Some(AfterStart::Fatal), "{e}");
+    }
+
+    /// The member records end a controller's membership when its record is `removed`, or when it
+    /// has none while another member is the first controller; not while its record is current,
+    /// cannot be read, or the store records no first controller or this one as the first (a store
+    /// made before the records were kept has no record of its first controller).
+    #[test]
+    fn a_controller_s_membership_ends_only_as_its_records_say() {
+        use torngat_api::node::{MemberKind, MemberState};
+        let record = |state| torngat_members::Record {
+            node: Name::new("c2").unwrap(),
+            kind: MemberKind::Controller,
+            state,
+            address: None,
+            spki_sha256: "ab".repeat(32),
+            since: time::OffsetDateTime::UNIX_EPOCH,
+            keys_sent: None,
+        };
+        let rows = |own: Option<Result<MemberState, ()>>, first: Option<u64>| {
+            let row = |key: torngat_store::Key, value: Vec<u8>| {
+                (key, torngat_store::Versioned { revision: 3, value })
+            };
+            let own = own.map(|s| {
+                let value = match s {
+                    Ok(s) => torngat_members::encode(&record(s)).unwrap(),
+                    Err(()) => b"not a record".to_vec(),
+                };
+                row(torngat_members::record_key(2).unwrap(), value)
+            });
+            let first = first.map(|f| {
+                row(
+                    torngat_members::first_key().unwrap(),
+                    torngat_members::encode_first(f).unwrap(),
+                )
+            });
+            torngat_members::Members::from_rows(own.into_iter().chain(first))
+        };
+        use MemberState::*;
+        for state in [Adding, Learner, Ready, Voter, Removing] {
+            assert_eq!(membership_ended(&rows(Some(Ok(state)), Some(1)), 2), None);
+        }
+        assert!(membership_ended(&rows(Some(Ok(Removed)), Some(1)), 2).is_some());
+        assert!(membership_ended(&rows(Some(Ok(Removed)), None), 2).is_some());
+        assert!(membership_ended(&rows(None, Some(1)), 2).is_some());
+        assert_eq!(membership_ended(&rows(Some(Err(())), Some(1)), 2), None);
+        assert_eq!(membership_ended(&rows(None, None), 2), None);
+        assert_eq!(membership_ended(&rows(None, Some(2)), 2), None);
+    }
+
+    /// A stop signal counted while one stage of a controller's run hands over to the next is seen
+    /// by the next, made after it came (a listener made for each stage would miss it); the stop
+    /// sequence after a signal waits for a second one.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_signal_between_two_stages_is_not_lost() {
+        let (count, counted) = tokio::sync::watch::channel(0u32);
+        let stops = Stops(counted);
+        let within = |f| tokio::time::timeout(Duration::from_secs(1), f);
+        count.send_modify(|n| *n += 1);
+        within(stops.reached(1)).await.unwrap();
+        assert!(within(stops.reached(2)).await.is_err());
+        count.send_modify(|n| *n += 1);
+        within(stops.reached(2)).await.unwrap();
+    }
     #[test]
     fn replaced_files_have_temp_files_of_their_own() {
         let dir = tempfile::tempdir().unwrap();

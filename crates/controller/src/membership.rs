@@ -243,8 +243,8 @@ pub fn plan(
         let learner = raft.learners.contains(&id);
         match r.state {
             MemberState::Removing if learner => removals.push(Step::Remove(id)),
-            // A voter being removed is not this release's (a controller takes part in its own
-            // removal, which comes with controllers' changes).
+            // A voter being removed: [`demotion`] takes it out of the voters, under its own
+            // checks; it is then a learner, removed by the arm above.
             MemberState::Removing if raft.voters.contains(&id) => {}
             // Only once no change is in progress: an add still in flight could commit after.
             MemberState::Removing if raft.settled => records.push(Step::Removed(id)),
@@ -333,38 +333,56 @@ pub fn promotion(
 }
 
 /// The removal of a voter to plan from `members` and `raft`, read on the leader `leader`, if any:
-/// for the first controller record `removing` that is a voter of the committed membership, while
-/// no change is in progress, either the step ([`Step::Demote`]; [`Step::HandOver`] first when it
-/// is the leader itself, to the first controller if it is in reach, else to the voter of the
-/// lowest id in reach) or why it is not taken out ([`torngat_members::voter_removal`]: never the
-/// first controller, nor while the store does not record one, nor the last voter, nor when the
-/// voters that remain could not form their majority with those in reach). Nothing while a record
-/// cannot be read.
+/// each controller record `removing` that is a voter of the committed membership is judged in id
+/// order, while no change is in progress, and the first that may be taken out
+/// ([`torngat_members::voter_removal`]: never the first controller, nor while the store does not
+/// record one, nor the last voter, nor when the voters that remain could not form their majority
+/// with those in reach) gives the step ([`Step::Demote`]; [`Step::HandOver`] first when it is the
+/// leader itself: [`hand_over_to`]). Why each is not taken out only when none may be. Nothing while
+/// a record cannot be read.
 pub fn demotion(
     members: &Members,
     raft: &RaftView,
     leader: NodeId,
-) -> Option<Result<Step, (NodeId, torngat_members::VoterRemoval)>> {
+) -> Option<Result<Step, Vec<(NodeId, torngat_members::VoterRemoval)>>> {
     if !raft.settled || members.unreadable().next().is_some() {
         return None;
     }
-    let (id, _) = members.records().find(|(id, r)| {
-        r.kind == MemberKind::Controller
-            && r.state == MemberState::Removing
-            && raft.voters.contains(id)
-    })?;
     let first = members.first().ok().flatten();
     let reach = |v: NodeId| v == leader || raft.heard(v);
-    if let Err(why) = torngat_members::voter_removal(&raft.voters, reach, id, first) {
-        return Some(Err((id, why)));
+    let mut refused = Vec::new();
+    for (id, r) in members.records() {
+        if r.kind != MemberKind::Controller
+            || r.state != MemberState::Removing
+            || !raft.voters.contains(&id)
+        {
+            continue;
+        }
+        if let Err(why) = torngat_members::voter_removal(&raft.voters, reach, id, first) {
+            refused.push((id, why));
+            continue;
+        }
+        if id != leader {
+            return Some(Ok(Step::Demote(id)));
+        }
+        return hand_over_to(raft, id, first).map(|to| Ok(Step::HandOver(to)));
     }
-    if id != leader {
-        return Some(Ok(Step::Demote(id)));
-    }
-    let to = first
-        .filter(|f| raft.voters.contains(f) && reach(*f))
-        .or_else(|| raft.voters.iter().copied().find(|v| *v != id && reach(*v)))?;
-    Some(Ok(Step::HandOver(to)))
+    (!refused.is_empty()).then_some(Err(refused))
+}
+
+/// Who the leader `leader`, being removed, hands leadership to: a voter that can lead at once, in
+/// reach ([`RaftView::in_reach`]: caught up, and heard from); the first controller when it is, else
+/// the voter of the lowest id that is. When none is caught up, one heard from, in the same order.
+fn hand_over_to(raft: &RaftView, leader: NodeId, first: Option<NodeId>) -> Option<NodeId> {
+    let order = first
+        .filter(|f| raft.voters.contains(f))
+        .into_iter()
+        .chain(raft.voters.iter().copied())
+        .filter(|v| *v != leader);
+    order
+        .clone()
+        .find(|v| raft.in_reach(*v))
+        .or_else(|| order.clone().find(|v| raft.heard(*v)))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -518,19 +536,18 @@ async fn addable(store: &Store, id: NodeId) -> Result<bool, ReconcileError> {
     Ok(wanted && may_join(store, &r).await?.is_ok())
 }
 
-/// The removal of a voter refused at the last pass, so that it is logged once, and again only after
-/// it changed.
-static REFUSED_REMOVAL: std::sync::Mutex<Option<(NodeId, torngat_members::VoterRemoval)>> =
-    std::sync::Mutex::new(None);
+/// The removals of voters refused at the last pass (none of them could be made), so that each is
+/// logged once, and again only after it changed.
+static REFUSED_REMOVAL: std::sync::Mutex<Vec<(NodeId, torngat_members::VoterRemoval)>> =
+    std::sync::Mutex::new(Vec::new());
 
-/// Logs `now`, this pass's refused removal of a voter, if it is not the last pass's.
-fn log_refused_removal(now: Option<(NodeId, torngat_members::VoterRemoval)>) {
+/// Logs each of `now`, this pass's refused removals of voters, that the last pass did not refuse
+/// for the same reason.
+fn log_refused_removal(now: Vec<(NodeId, torngat_members::VoterRemoval)>) {
     let mut last = REFUSED_REMOVAL
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some((id, why)) = &now
-        && *last != now
-    {
+    for (id, why) in now.iter().filter(|r| !last.contains(r)) {
         tracing::warn!(member = id, error = %why,
             "a voter being removed is not taken out of the voters now (it stays removing)");
     }
@@ -640,10 +657,10 @@ pub async fn reconcile_once(
     let refused = match demotion(&members, &raft, store.id()) {
         Some(Ok(step)) if !steps.iter().any(|s| s.changes_raft()) => {
             steps.push(step);
-            None
+            Vec::new()
         }
-        Some(Err(why)) => Some(why),
-        _ => None,
+        Some(Err(why)) => why,
+        _ => Vec::new(),
     };
     log_refused_removal(refused);
     if !steps.iter().any(|s| s.changes_raft())

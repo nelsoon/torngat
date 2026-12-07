@@ -290,23 +290,26 @@ of the model from day one.
 - Promotion to voter: a controller record `ready` is told, in its instruction, to run the controller's services
   (`run_controller`); the node writes the controller's role in `node.json` (only for its own membership and once
   it holds both keys) and restarts as a controller whose store is a learner. A controller's `run`
-  (`crates/torngatd/src/main.rs`, `run_controller`) starts its agent and its peer listener first, then its
-  services once a leader is known (tried again every 30 s), reads its settings and the platform key's record behind
-  the leader's read index, signs its own certificates with the CA it holds, and reports `status.runs_controller`.
+  (`crates/torngatd/src/main.rs`, `run_controller`) starts its agent, then its store and peer listener, kept up for
+  the whole run, then its services once a leader is known (tried again every 30 s, the store voting meanwhile; never
+  again once its own record, read behind the leader's read index, says that its membership is over), reads its settings and the platform key's record behind
+  the leader's read index, signs its own certificates with the CA it holds (removing the controller certificate a leader issued it), and
+  reports `status.runs_controller`.
   The leader's reconciler (`membership::promotion`) then makes it a voter, one voter per change, once its node
   passes the add's checks and the level gate, reports that it runs the services, is caught up and heard from
   within 5 s, and every voter has its record's `ready` write (or, 10 s after it, a majority of them); the record
   becomes `voter` once the committed membership has it. Agents and the API still use the first controller's
   address until PR 7 and PR 8: if leadership moves to another voter, nodes are not served until the first
   controller leads again. Any number of voters is allowed; the quorum is a majority (two voters tolerate no
-  loss, three or four tolerate one). A node whose role is the controller's acts on one instruction only, a leave
-  of its own membership: it writes the role of an agent first, and its store and keys are wiped at its next
+  loss, three or four tolerate one). A node whose role is the controller's acts only on the instructions that
+  end its membership (a leave of its own, a join for a later id of its cluster): it writes the role of an agent first, and its store and keys are wiped at its next
   start as a plain node.
 - Removal of a voter: one rule (`torngat_members::voter_removal`), checked by the API when the role is taken
   away (on the leader) and again by the reconciler (`membership::demotion`) at each pass: never the first
   controller, nor while the store does not record one (fail closed), nor the last voter, nor when the voters that
   would remain do not have a majority heard from within 5 s. The leader being removed hands leadership over first
-  (to the first controller if it is in reach, bounded by 10 s); then the voter is taken out of the voters, kept a
+  (to a voter in reach and caught up, the first controller when it is, bounded by 10 s); of several voters
+  `removing`, the first in id order that passes is taken out; one refused stays `removing` with no time limit; then the voter is taken out of the voters, kept a
   learner, in one entry; then it is removed as any learner and its record marked `removed`; its node then gets the
   leave of its membership. Each step starts from what the store and Raft say, so a crash between two is resumed
   by the next leader. Only a controller's start error that depends on the cluster (no leader known, a read behind
