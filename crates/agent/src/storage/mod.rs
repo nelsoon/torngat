@@ -204,8 +204,8 @@ pub struct Storage<D, C> {
     drivers: D,
     crypt: C,
     cluster: Uuid,
-    /// Volumes whose key was refused: when to ask again, and the next wait.
-    refused: HashMap<Uuid, (Instant, Duration)>,
+    /// Volumes whose key was refused: when to ask again, the next wait, and why it was refused.
+    refused: HashMap<Uuid, (Instant, Duration, String)>,
     pools_reported: HashMap<Uuid, PoolReport>,
     volumes_reported: HashMap<Uuid, VolumeReport>,
     /// Volumes open for an instance on this node, with their size, as of the last pass.
@@ -775,6 +775,8 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
                     return Err(e);
                 }
                 let wipe = match self.crypt.key_slots(&dev).await? {
+                    // The same blank rule as a first format: its first 16 MiB are zero, nothing to
+                    // wipe (also the first format itself, which comes this way).
                     luks2::Slots::Blank => false,
                     luks2::Slots::NoKeySlot => true,
                     luks2::Slots::KeySlot => {
@@ -858,10 +860,11 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
         v: &Volume,
     ) -> Result<Zeroizing<Vec<u8>>, String> {
         let uid = v.metadata.uid;
-        if let Some((until, _)) = self.refused.get(&uid)
+        // The reason stays in the message while the node waits: it is what the operator needs.
+        if let Some((until, _, why)) = self.refused.get(&uid)
             && Instant::now() < *until
         {
-            return Err("the key was refused: waiting before asking again".into());
+            return Err(format!("{why} (waiting before asking again)"));
         }
         let Some((org, project)) = org_project(&v.metadata.scope) else {
             return Err("neither a project's nor the platform's volume".into());
@@ -887,9 +890,11 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
                 let wait = self
                     .refused
                     .get(&uid)
-                    .map_or(KEY_WAIT, |(_, w)| (*w * 2).min(MAX_KEY_WAIT));
-                self.refused.insert(uid, (Instant::now() + wait, wait));
-                Err(format!("key refused: {}", s.message()))
+                    .map_or(KEY_WAIT, |(_, w, _)| (*w * 2).min(MAX_KEY_WAIT));
+                let why = format!("key refused: {}", s.message());
+                self.refused
+                    .insert(uid, (Instant::now() + wait, wait, why.clone()));
+                Err(why)
             }
         }
     }

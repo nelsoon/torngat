@@ -1534,6 +1534,9 @@ async fn a_volume_with_its_record_and_without_its_key_is_left_alone() {
         message(&e, "v1").await.contains("key is gone")
     })
     .await;
+    // The reason stays while the node waits to ask again (passes run every 100 ms).
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert!(message(&e, "v1").await.contains("key is gone"));
     assert!(
         read::<serde_json::Value>(&e, keys::volume_key(uid).unwrap())
             .await

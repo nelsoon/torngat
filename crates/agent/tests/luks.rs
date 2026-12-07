@@ -1,6 +1,7 @@
 //! Volumes on loop devices with the real `cryptsetup`, the udev rule that keeps the host from
-//! probing what is in them, and a format that was cut. Needs root, cryptsetup, e2fsprogs and udev;
-//! changes nothing that stays:
+//! probing what is in them, a format that was cut, and the header reader on what cryptsetup writes.
+//! Needs root, cryptsetup, e2fsprogs and udev; changes nothing that stays (the files behind the loop
+//! devices go in `TORNGAT_LAB_DIR`, `/var/tmp` by default):
 //!
 //!   cargo test -p torngat-agent --test luks --no-run    # then run the binary with sudo, --ignored
 
@@ -68,6 +69,34 @@ fn labelled(name: &str, label: &str) -> bool {
     Path::new("/dev/disk/by-label").join(label).exists()
 }
 
+/// Where the files behind the loop devices go: `TORNGAT_LAB_DIR` if set, `/var/tmp` otherwise.
+fn scratch() -> tempfile::TempDir {
+    let dir = std::env::var_os("TORNGAT_LAB_DIR")
+        .map_or_else(|| PathBuf::from("/var/tmp"), PathBuf::from);
+    tempfile::TempDir::new_in(dir).unwrap()
+}
+
+/// Runs cryptsetup with `key` on its standard input.
+fn cryptsetup_with_key(args: &[&str], key: &[u8]) {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = Command::new("cryptsetup")
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(key).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "cryptsetup {}: {}",
+        args[0],
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 fn pool() -> Option<Pool> {
     Some(Pool {
         uid: Uuid::now_v7().to_string(),
@@ -94,7 +123,7 @@ async fn attach(d: &FileDriver, pool: &Option<Pool>, uid: Uuid) -> PathBuf {
 #[ignore = "needs root, cryptsetup, e2fsprogs and udev"]
 async fn volumes_on_loop_devices() {
     let _rule = UdevRule::install();
-    let root = tempfile::TempDir::new_in("/var/tmp").unwrap();
+    let root = scratch();
     std::fs::create_dir(root.path().join("data")).unwrap();
     let d = FileDriver::new(root.path(), 1 << 30, true);
     let c = Cryptsetup;
@@ -233,7 +262,7 @@ fn blank_head(dev: &Path) -> bool {
 #[tokio::test]
 #[ignore = "needs root and cryptsetup"]
 async fn a_cut_format_is_wiped_and_formatted_again() {
-    let root = tempfile::TempDir::new_in("/var/tmp").unwrap();
+    let root = scratch();
     std::fs::create_dir(root.path().join("data")).unwrap();
     let d = FileDriver::new(root.path(), 1 << 30, true);
     let c = Cryptsetup;
@@ -269,15 +298,18 @@ async fn a_cut_format_is_wiped_and_formatted_again() {
         if !blank_head(&dev) {
             left += 1;
         }
-        // Read without writing: a cut format has no key slot, or (cut after its last header write)
-        // is complete and opens.
-        match c.key_slots(&dev).await.unwrap() {
-            Slots::NoKeySlot | Slots::Blank => {}
-            Slots::KeySlot => {
-                c.open(&dev, &name, &key).await.unwrap();
-                c.close(&name).await.unwrap();
-            }
+        // Read without writing, before the open (which may rewrite a header from its other copy):
+        // the reader finds a key slot exactly when the format completed, which the key tells.
+        let slots = c.key_slots(&dev).await.unwrap();
+        let completed = c.open(&dev, &name, &key).await.is_ok();
+        if completed {
+            c.close(&name).await.unwrap();
         }
+        assert_eq!(
+            slots == Slots::KeySlot,
+            completed,
+            "cut at {ms} ms: {slots:?}, the key opens it: {completed}"
+        );
         let mut wiped = c.wipe(&dev).await;
         for _ in 0..50 {
             if wiped.is_ok() {
@@ -298,6 +330,63 @@ async fn a_cut_format_is_wiped_and_formatted_again() {
         left > 0,
         "no cut format ({cut} cut) left anything: the test proves nothing"
     );
+
+    d.detach_volume(DetachVolumeRequest {
+        pool: pool.clone(),
+        uid: uid.to_string(),
+    })
+    .await
+    .unwrap();
+    d.delete_volume(DeleteVolumeRequest {
+        pool: pool.clone(),
+        uid: uid.to_string(),
+    })
+    .await
+    .unwrap();
+    d.release_pool(ReleasePoolRequest { pool }).await.unwrap();
+}
+
+/// The header reader on what cryptsetup itself writes, with its default options (not the agent's):
+/// a blank device, a complete format, and the same once its only key slot is removed.
+#[tokio::test]
+#[ignore = "needs root and cryptsetup"]
+async fn real_headers_are_read_as_cryptsetup_wrote_them() {
+    let root = scratch();
+    std::fs::create_dir(root.path().join("data")).unwrap();
+    let d = FileDriver::new(root.path(), 1 << 30, true);
+    let c = Cryptsetup;
+    let pool = pool();
+    d.claim_pool(ClaimPoolRequest { pool: pool.clone() })
+        .await
+        .unwrap();
+    let uid = Uuid::now_v7();
+    d.create_volume(CreateVolumeRequest {
+        pool: pool.clone(),
+        uid: uid.to_string(),
+        size_bytes: 64 * MIB,
+    })
+    .await
+    .unwrap();
+    let dev = attach(&d, &pool, uid).await;
+    let path = dev.to_string_lossy().into_owned();
+
+    assert_eq!(c.key_slots(&dev).await.unwrap(), Slots::Blank);
+    cryptsetup_with_key(
+        &[
+            "luksFormat",
+            "--batch-mode",
+            "--type",
+            "luks2",
+            "--key-file",
+            "-",
+            &path,
+        ],
+        &[9u8; 32],
+    );
+    assert_eq!(c.key_slots(&dev).await.unwrap(), Slots::KeySlot);
+    // Its only key slot removed: nothing can open it any more.
+    run("cryptsetup", &["luksKillSlot", "--batch-mode", &path, "0"]);
+    assert_eq!(c.key_slots(&dev).await.unwrap(), Slots::NoKeySlot);
 
     d.detach_volume(DetachVolumeRequest {
         pool: pool.clone(),

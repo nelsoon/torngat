@@ -78,8 +78,12 @@ fn copy(head: &[u8], offset: usize, magic: &[u8; 6]) -> Found {
     h.update(&whole[CSUM.end..]);
     let digest = h.finalize();
     let stored = &whole[CSUM];
-    if stored[..32] != digest[..] || stored[32..].iter().any(|&b| b != 0) {
+    if stored[..32] != digest[..] {
         return Found::Ignored;
+    }
+    // The digest matches, but the rest of the field is not zero: cryptsetup may still use it.
+    if stored[32..].iter().any(|&b| b != 0) {
+        return Found::Unknown;
     }
     let json = &whole[BINARY..];
     let json = &json[..json.iter().position(|&b| b == 0).unwrap_or(json.len())];
@@ -210,6 +214,11 @@ mod tests {
         // JSON that does not parse, under a valid checksum.
         let mut a = area();
         put(&mut a, 0, PRIMARY, b"sha256", "{not json");
+        assert_eq!(slots(&a), Slots::KeySlot);
+        // A matching digest with something after it in the checksum field.
+        let mut a = area();
+        put(&mut a, 0, PRIMARY, b"sha256", EMPTY);
+        a[CSUM.start + 40] = 1;
         assert_eq!(slots(&a), Slots::KeySlot);
         // Another version (LUKS1).
         let mut a = area();
