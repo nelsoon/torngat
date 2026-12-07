@@ -1393,10 +1393,14 @@ async fn cut_first_format(
 /// What a real cut format leaves (see the lab test in `crates/agent/tests/luks.rs`): the headers
 /// not written yet, random bytes in the key slot area after them.
 fn cut_leftovers(file: &std::path::Path) {
-    use std::io::{Seek, Write};
+    use std::io::{Read, Seek, Write};
+    let mut random = vec![0u8; 1 << 20];
+    std::fs::File::open("/dev/urandom")
+        .unwrap()
+        .read_exact(&mut random)
+        .unwrap();
     let mut f = std::fs::OpenOptions::new().write(true).open(file).unwrap();
     f.seek(std::io::SeekFrom::Start(0x8000)).unwrap();
-    let random: Vec<u8> = (0..1u32 << 20).map(|i| (i * 151 + 7) as u8).collect();
     f.write_all(&random).unwrap();
     f.sync_all().unwrap();
 }

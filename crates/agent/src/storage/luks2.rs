@@ -11,9 +11,10 @@
 //! Nor is anything that a cut format of a blank device cannot leave. The node formats with
 //! cryptsetup's default metadata size (16 KiB): the primary header in the first 16 KiB, the
 //! secondary in the next 16 KiB, the key slot area (random bytes) after them. So the first 16 KiB
-//! are zeros or begin with the primary's magic, the next 16 KiB zeros or the secondary's magic;
-//! other content there (a file system, a partition table, data: a device that is not the one this
-//! node formatted) counts as a key slot.
+//! are zeros or begin with the primary's magic, the next 16 KiB zeros or the secondary's magic, and
+//! every 4 KiB block after them is zeros or looks random (see [`random_looking`]). Other content
+//! (a file system, a partition table, data: a device that is not the one this node formatted)
+//! counts as a key slot. This goes by shape, not by a list of known formats.
 
 use sha2::{Digest, Sha256};
 
@@ -110,17 +111,60 @@ fn copy(head: &[u8], offset: usize, magic: &[u8; 6]) -> Found {
 const LAYOUT: [(std::ops::Range<usize>, &[u8; 6]); 2] =
     [(0..0x4000, PRIMARY), (0x4000..0x8000, SECONDARY)];
 
+/// The blocks of the key slot area, each all zeros or random-looking in a cut format.
+const BLOCK: usize = 4096;
+
+/// The most times one byte value may appear in a random-looking block. In a uniformly random
+/// 4 KiB block each value's count is Binomial(4096, 1/256), mean 16: the chance that any of the
+/// 256 values appears more than 55 times is below 1.3e-12 (exact binomial tail, union bound).
+const MOST_OF_ONE_BYTE: u16 = 55;
+
+/// Whether `block` (4 KiB) looks random: no byte value more than [`MOST_OF_ONE_BYTE`] times, and no
+/// 8-byte sequence twice. A random block has a repeated 8-byte sequence with a chance below 5e-13
+/// (4089 windows: about 4089² / 2 pairs, each equal with chance 2^-64). So a random block is taken
+/// for something else with a chance below 2e-12, below 1e-8 for the 4088 blocks of a device: a
+/// refusal is an error on the volume, never a wipe. Mostly-zero blocks (a file system's metadata),
+/// text and anything that repeats are not random-looking.
+fn random_looking(block: &[u8]) -> bool {
+    let mut counts = [0u16; 256];
+    for &b in block {
+        counts[usize::from(b)] += 1;
+    }
+    if counts.iter().any(|&c| c > MOST_OF_ONE_BYTE) {
+        return false;
+    }
+    let mut windows: Vec<u64> = block
+        .windows(8)
+        .map(|w| {
+            let mut a = [0u8; 8];
+            a.copy_from_slice(w);
+            u64::from_le_bytes(a)
+        })
+        .collect();
+    windows.sort_unstable();
+    windows.windows(2).all(|p| p[0] != p[1])
+}
+
+fn zero(b: &[u8]) -> bool {
+    b.iter().all(|&x| x == 0)
+}
+
 /// What `head`, the first bytes of a device (at least the largest header and its secondary copy),
 /// holds.
 pub fn slots(head: &[u8]) -> Slots {
-    if head.iter().all(|&b| b == 0) {
+    if zero(head) {
         return Slots::Blank;
     }
-    let shaped = LAYOUT.iter().all(|(at, magic)| {
+    let headers = LAYOUT.iter().all(|(at, magic)| {
         head.get(at.clone())
-            .is_some_and(|h| h.starts_with(*magic) || h.iter().all(|&b| b == 0))
+            .is_some_and(|h| h.starts_with(*magic) || zero(h))
     });
-    if !shaped {
+    let key_slot_area = head
+        .get(LAYOUT[1].0.end..)
+        .unwrap_or_default()
+        .chunks(BLOCK)
+        .all(|b| zero(b) || random_looking(b));
+    if !(headers && key_slot_area) {
         return Slots::KeySlot;
     }
     if copies(head).any(|c| matches!(c, Found::Unknown | Found::Valid { key_slot: true })) {
@@ -144,6 +188,8 @@ pub fn judged(head: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+
     use super::*;
 
     const AREA: usize = 1 << 23;
@@ -182,9 +228,7 @@ mod tests {
     fn area() -> Vec<u8> {
         let mut a = vec![0u8; AREA];
         // The key slot area of a cut format: random bytes from 32 KiB on.
-        for (i, b) in a[0x8000..0x10_0000].iter_mut().enumerate() {
-            *b = (i as u8).wrapping_mul(151).wrapping_add(7);
-        }
+        getrandom::fill(&mut a[0x8000..0x10_0000]).unwrap();
         a
     }
 
@@ -283,6 +327,53 @@ mod tests {
         let mut a = area();
         a[0x4000..0x4006].copy_from_slice(PRIMARY);
         assert_eq!(slots(&a), Slots::KeySlot);
+    }
+
+    #[test]
+    fn the_key_slot_area_holds_only_zeros_or_random_blocks() {
+        // A file system's superblock after the headers (btrfs, at 64 KiB): mostly zeros.
+        let mut a = area();
+        a[0x10000..0x11000].fill(0);
+        a[0x10040..0x10048].copy_from_slice(b"_BHRfS_M");
+        a[0x10020..0x10030].copy_from_slice(&[0x5a; 16]);
+        assert_eq!(slots(&a), Slots::KeySlot);
+        // The same block in an area that is otherwise zeros.
+        let mut a = vec![0u8; AREA];
+        a[0x10040..0x10048].copy_from_slice(b"_BHRfS_M");
+        assert_eq!(slots(&a), Slots::KeySlot);
+        // A block of text.
+        let mut a = area();
+        let text = b"The quick brown fox jumps over the lazy dog, again and again; ";
+        for (i, b) in a[0x20000..0x21000].iter_mut().enumerate() {
+            *b = text[(i * 7 + i / 61) % text.len()];
+        }
+        assert_eq!(slots(&a), Slots::KeySlot);
+        // A repeating pattern in which every byte value is as frequent as in random data.
+        let mut a = area();
+        for (i, b) in a[0x30000..0x31000].iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(151).wrapping_add(7);
+        }
+        assert_eq!(slots(&a), Slots::KeySlot);
+        // 512 random bytes, eight times.
+        let mut a = area();
+        let mut r = [0u8; 512];
+        getrandom::fill(&mut r).unwrap();
+        for c in a[0x40000..0x41000].chunks_mut(512) {
+            c.copy_from_slice(&r);
+        }
+        assert_eq!(slots(&a), Slots::KeySlot);
+        // Zeros and random blocks, in any order, are what a cut format leaves.
+        let mut a = area();
+        a[0x50000..0x60000].fill(0);
+        getrandom::fill(&mut a[0x200000..0x280000]).unwrap();
+        assert_eq!(slots(&a), Slots::NoKeySlot);
+    }
+
+    #[test]
+    fn random_blocks_look_random() {
+        let mut b = vec![0u8; BLOCK * 1024];
+        getrandom::fill(&mut b).unwrap();
+        assert!(b.chunks(BLOCK).all(random_looking));
     }
 
     #[test]

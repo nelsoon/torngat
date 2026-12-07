@@ -247,12 +247,13 @@ PUT /v1/platform/settings/images
   volume takes one more round with the controller (its `message` says it waits for the format record until then).
   When the node next uses a volume with the record that was never reported opened, it opens it first: a complete
   format is kept. One that does not open is wiped and done again only if its encryption header has no key slot and
-  nothing else is there (a format cut by a power loss or a killed daemon: it never held data); otherwise the
-  volume's `message` gives the error ("has a key slot, or cannot be judged") and nothing is wiped. Such a volume is
-  never wiped automatically: look at the device by hand on the node, on a copy of its first 16 MiB (cryptsetup may
-  rewrite a damaged header even when asked only to read it) and, if it held nothing, delete the volume. A volume
-  with the record whose key is gone (a restore from a backup that lacks it) is left alone with the error "the
-  volume's key is gone". A volume being formatted is deleted only once its format ended.
+  its first 16 MiB hold nothing else than zeros, header copies and random-looking blocks (a format cut by a power
+  loss or a killed daemon: it never held data); otherwise the volume's `message` gives the error ("has a key slot,
+  or cannot be judged") and nothing is wiped. Such a volume is never wiped automatically: look at the device by hand
+  on the node, on a copy of its first 16 MiB (cryptsetup may rewrite a damaged header even when asked only to read
+  it) and, if it held nothing, delete the volume. A volume with the record whose key is gone (a restore from a
+  backup that lacks it) is left alone with the error "the volume's key is gone". A volume being formatted is deleted
+  only once its format ended.
 - Stopping or restarting `torngatd` waits for a running format to end (seconds) instead of cutting it. The unit
   signals only the daemon (`KillMode=mixed`): the other tools still running when the daemon exits (`lvm`, `zfs`,
   `ovs-vsctl`, `cryptsetup`, ...) are killed, as in a crash of the daemon.
