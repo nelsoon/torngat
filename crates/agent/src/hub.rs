@@ -123,26 +123,31 @@ impl Hubs {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<Box<dyn ConsoleIo>, AttachError>>,
     {
-        let hub = match self.live(uid) {
-            Some(h) => h,
+        // The session that connects takes the receiver made with the console, before its reader
+        // runs: what the guest says from then on is not lost (a later subscribe would miss it).
+        let (hub, first) = match self.live(uid) {
+            Some(h) => (h, None),
             None => {
-                let hub = Hub::start(connect().await?);
+                let (hub, first) = Hub::start(connect().await?);
                 // Another session connected meanwhile: QEMU takes one connection, keep the first.
                 match self.live(uid) {
-                    Some(h) => h,
+                    Some(h) => (h, None),
                     None => {
                         let mut m = lock(&self.0);
                         m.retain(|_, w| w.strong_count() > 0);
                         m.insert(uid, Arc::downgrade(&hub));
-                        hub
+                        (hub, Some(first))
                     }
                 }
             }
         };
-        let output = lock(&hub.out)
-            .as_ref()
-            .map(broadcast::Sender::subscribe)
-            .ok_or_else(|| AttachError::Failed("the console closed".into()))?;
+        let output = match first {
+            Some(o) => o,
+            None => lock(&hub.out)
+                .as_ref()
+                .map(broadcast::Sender::subscribe)
+                .ok_or_else(|| AttachError::Failed("the console closed".into()))?,
+        };
         {
             let mut c = lock(&hub.counts);
             if c.sessions >= MAX_SESSIONS {
@@ -159,8 +164,9 @@ impl Hubs {
 }
 
 impl Hub {
-    fn start(io: Box<dyn ConsoleIo>) -> Arc<Self> {
-        let (out, _) = broadcast::channel(BEHIND);
+    /// Connects the console's reader and writer; with the first receiver of its output.
+    fn start(io: Box<dyn ConsoleIo>) -> (Arc<Self>, broadcast::Receiver<Bytes>) {
+        let (out, first) = broadcast::channel(BEHIND);
         let (input, mut input_rx) = mpsc::channel::<Vec<u8>>(16);
         let (mut r, mut w) = tokio::io::split(io);
         let tx = out.clone();
@@ -182,12 +188,13 @@ impl Hub {
                 }
             }
         });
-        Arc::new(Hub {
+        let hub = Hub {
             out,
             input,
             counts: Mutex::default(),
             tasks: [reader, writer],
-        })
+        };
+        (Arc::new(hub), first)
     }
 }
 
@@ -265,6 +272,24 @@ mod tests {
         let n = AtomicUsize::new(0);
         let _again = hubs.attach(uid, false, || echo(&n)).await.unwrap();
         assert_eq!(n.load(Ordering::SeqCst), 1);
+    }
+
+    /// What the guest says once the console is connected (a greeting, a prompt) reaches the
+    /// session that connected it, even when the console's reader runs at once on another thread
+    /// (#139). The window was short: many consoles, from outside the runtime's workers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_first_session_sees_output_from_the_connection_on() {
+        let hubs = Hubs::default();
+        for _ in 0..1000 {
+            let (ours, mut guest) = tokio::io::duplex(64);
+            guest.write_all(b"login: ").await.unwrap();
+            // Then the console closes: a lost greeting ends the session at once, not after a wait.
+            drop(guest);
+            let io = Box::new(ours) as Box<dyn ConsoleIo>;
+            let connect = || std::future::ready(Ok(io));
+            let mut a = hubs.attach(Uuid::now_v7(), false, connect).await.unwrap();
+            assert_eq!(&a.output.recv().await.unwrap()[..], b"login: ");
+        }
     }
 
     #[tokio::test]

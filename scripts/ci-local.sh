@@ -16,6 +16,8 @@ scripts/test-image-keys.sh | grep -v '^ok'
 scripts/test-release-name.sh | grep -v '^ok'
 scripts/test-boot-check.sh | grep -v "^ok"
 scripts/test-release-workflow.sh | grep -v '^ok'
+scripts/test-notes-map-test.sh | grep -v '^ok'
+scripts/test-notes-map.sh --lenient | grep -v '^ok'
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo clippy -p torngatd --no-default-features --locked -- -D warnings
