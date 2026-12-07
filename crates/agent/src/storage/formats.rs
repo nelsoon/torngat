@@ -45,12 +45,12 @@ impl NotStarted {
 
 /// A running format: it ends when this is dropped.
 #[derive(Debug)]
-pub struct Running<'a> {
+pub struct FormatRunning<'a> {
     formats: &'a Formats,
     uid: Uuid,
 }
 
-impl Drop for Running<'_> {
+impl Drop for FormatRunning<'_> {
     fn drop(&mut self) {
         self.formats.0.send_modify(|s| {
             s.running.remove(&self.uid);
@@ -65,7 +65,7 @@ impl Formats {
     }
 
     /// A format of volume `uid` starts, unless one runs or the process is stopping.
-    pub fn start(&self, uid: Uuid) -> Result<Running<'_>, NotStarted> {
+    pub fn start(&self, uid: Uuid) -> Result<FormatRunning<'_>, NotStarted> {
         let mut why = None;
         self.0.send_if_modified(|s| {
             if s.stopping {
@@ -77,8 +77,13 @@ impl Formats {
         });
         match why {
             Some(w) => Err(w),
-            None => Ok(Running { formats: self, uid }),
+            None => Ok(FormatRunning { formats: self, uid }),
         }
+    }
+
+    /// Whether a format of volume `uid` runs.
+    pub fn running(&self, uid: Uuid) -> bool {
+        self.0.borrow().running.contains(&uid)
     }
 
     /// Starts no new format, and waits for the running ones to end.
@@ -100,6 +105,7 @@ mod tests {
         let f = Formats::default();
         let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
         let running = f.start(a).unwrap();
+        assert!(f.running(a) && !f.running(b));
         // One at a time per volume.
         assert_eq!(f.start(a).unwrap_err(), NotStarted::Running);
         let other = f.start(b).unwrap();

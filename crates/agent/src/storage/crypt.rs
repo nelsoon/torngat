@@ -277,9 +277,10 @@ pub struct FakeState {
     pub fail: bool,
     /// Opens that fail.
     pub fail_open: bool,
-    /// Formats started, and devices wiped.
+    /// Formats started, devices wiped, and opens tried.
     pub formats: usize,
     pub wipes: usize,
+    pub opens: usize,
     /// While set, a format waits for a permit before it ends.
     pub hold_formats: Option<Arc<tokio::sync::Semaphore>>,
 }
@@ -352,6 +353,7 @@ impl Crypt for FakeCrypt {
     async fn open(&self, dev: &Path, name: &str, key: &[u8]) -> Result<(), String> {
         self.check()?;
         let mut s = self.state();
+        s.opens += 1;
         if s.fail_open {
             return Err("simulated failure".into());
         }

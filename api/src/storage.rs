@@ -586,9 +586,10 @@ pub struct VolumeStatus {
     /// is never formatted again, whatever is found on it.
     #[serde(default)]
     pub formatted: bool,
-    /// The node is about to format the device for the first time: it saw its first 16 MiB zero
-    /// (it reports it). The node formats only once this is stored; one that was not `formatted`
-    /// yet is wiped and formatted again (a format that was cut). Never cleared.
+    /// Operator's view; not for tenants. The node is about to format the device for the first
+    /// time: it saw its first 16 MiB zero (it reports it). The node formats only once this is
+    /// stored; one that was not `formatted` yet and does not open with its key is wiped and
+    /// formatted again (a format that was cut). Never cleared.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub format_started: bool,
     /// uid of the one instance that uses it, set with compare-and-swap.

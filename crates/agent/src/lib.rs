@@ -1938,16 +1938,16 @@ mod tests {
     #[test]
     fn no_drop_in_the_agent_runs_a_tool() {
         const REVIEWED: [&str; 10] = [
-            "Aborting",    // aborts a task of this process
-            "Attached",    // counts a console session
-            "Attestation", // flushes TPM handles
-            "Conn",        // ends this process's own tpm-helper child
-            "Counted",     // counts metadata requests
-            "FileDisk",    // tests only: unlocks its lock file
-            "Hub",         // aborts its console tasks
-            "ProofDone",   // clears the "boot proof in progress" flag; runs no tool
-            "Running",     // ends a volume format's count in `storage::Formats`; runs no tool
-            "SystemDisk",  // unlocks its lock file; runs no tool
+            "Aborting",      // aborts a task of this process
+            "Attached",      // counts a console session
+            "Attestation",   // flushes TPM handles
+            "Conn",          // ends this process's own tpm-helper child
+            "Counted",       // counts metadata requests
+            "FileDisk",      // tests only: unlocks its lock file
+            "FormatRunning", // ends a volume format's count in `storage::Formats`; runs no tool
+            "Hub",           // aborts its console tasks
+            "ProofDone",     // clears the "boot proof in progress" flag; runs no tool
+            "SystemDisk",    // unlocks its lock file; runs no tool
         ];
         const TOOLS: [&str; 9] = [
             "Command::new",

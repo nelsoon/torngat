@@ -4,8 +4,9 @@
 //! - A volume is formatted only if it was never opened (`formatted`, which the node reports once it
 //!   opened it) and either its header area is blank or this node began formatting it
 //!   (`format_started`, which the node reports for a blank one and reads back before it formats);
-//!   never over anything else. A format runs to its end, also when its pass is dropped or the
-//!   daemon stops ([`formats`]).
+//!   never over anything else. A volume with the record is opened first: only one that does not
+//!   open (a format that was cut) is wiped and formatted again. A format runs to its end, also when
+//!   its pass is dropped or the daemon stops ([`formats`]), and a deletion waits for it.
 //! - Nothing writes to a volume (an instance's disk, a fill) before the controller has `formatted`:
 //!   one that may hold data is never formatted again.
 //! - Its decrypted mapping is open only while an instance on this node uses it. Keys are asked for
@@ -209,6 +210,9 @@ pub struct Storage<D, C> {
     open: BTreeMap<Uuid, u64>,
     /// Scrubs of each pool, as this agent saw them.
     scrubs: HashMap<Uuid, Scrubs>,
+    /// Volumes this process formatted and has not opened yet: one that does not open is not
+    /// formatted again, each pass, until the process restarts.
+    formatted_here: BTreeSet<Uuid>,
 }
 
 /// What an agent knows of a pool's scrubs, until it restarts (the controller keeps the last end).
@@ -257,6 +261,7 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
             volumes_reported: HashMap::new(),
             open: BTreeMap::new(),
             scrubs: HashMap::new(),
+            formatted_here: BTreeSet::new(),
         }
     }
 
@@ -642,6 +647,11 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
         kind: StorageDriver,
         report: &mut VolumeReport,
     ) -> Result<(), String> {
+        // A format left running by a pass that was dropped ends first: its device is not taken
+        // away from under it.
+        if Formats::process().running(v.metadata.uid) {
+            return Err("waits for the format of the volume to end".into());
+        }
         let (pool, uid) = (Some(pool.clone()), v.metadata.uid.to_string());
         self.drivers
             .get(kind)
@@ -743,12 +753,26 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
             _ => return Err("the driver answered with an unknown kind of device".into()),
         };
         if v.status.format_started && !v.status.formatted {
-            // This node began formatting it and never opened it: whatever a cut format left is
-            // wiped, without reading it (`isLuks` may write).
+            // This node began formatting it and never reported it opened. Opened first, with its
+            // key (never probed with `isLuks`, which writes): a format that completed opens, and is
+            // never wiped (a stop before the report, a store restored from before `formatted`).
+            // One that does not open never held data: wiped and formatted again. Not while a
+            // format of it runs (left by a pass that was dropped).
+            let running = Formats::process()
+                .start(uid)
+                .map_err(|w| w.message().to_owned())?;
             let key = self.key(client, v).await?;
-            self.format(uid, dev.clone(), key.clone()).await?;
-            tracing::info!(volume = %uid, "volume formatted");
-            self.crypt.open(&dev, &name, &key).await?;
+            if let Err(e) = self.crypt.open(&dev, &name, &key).await {
+                // Formatted here already: another format would not make it open.
+                if self.formatted_here.contains(&uid) {
+                    return Err(e);
+                }
+                self.format(running, dev.clone(), key.clone()).await?;
+                self.formatted_here.insert(uid);
+                tracing::info!(volume = %uid, "volume formatted");
+                self.crypt.open(&dev, &name, &key).await?;
+            }
+            self.formatted_here.remove(&uid);
         } else {
             match self.crypt.header(&dev).await? {
                 crypt::Header::Blank if v.status.formatted => {
@@ -759,6 +783,7 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
                 crypt::Header::Blank => {
                     // Formatted once the controller has stored this (read back at a later pass).
                     report.format_started = true;
+                    report.message = "waiting for the controller to store the format record".into();
                     return Ok(());
                 }
                 crypt::Header::Luks => {
@@ -780,12 +805,15 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
         Ok(())
     }
 
-    /// Wipes and formats `dev`, the device of volume `uid`, in a task of its own: a pass that is
-    /// dropped (a session that ends) does not cut it, and a daemon stop waits for it.
-    async fn format(&self, uid: Uuid, dev: PathBuf, key: Zeroizing<Vec<u8>>) -> Result<(), String> {
-        let running = Formats::process()
-            .start(uid)
-            .map_err(|w| w.message().to_owned())?;
+    /// Wipes and formats `dev`, the device of the volume that `running` holds, in a task of its
+    /// own: a pass that is dropped (a session that ends) does not cut it, and a daemon stop waits
+    /// for it.
+    async fn format(
+        &self,
+        running: formats::FormatRunning<'static>,
+        dev: PathBuf,
+        key: Zeroizing<Vec<u8>>,
+    ) -> Result<(), String> {
         let crypt = self.crypt.clone();
         tokio::spawn(async move {
             let _running = running;
