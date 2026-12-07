@@ -41,7 +41,8 @@ recovery. The harness itself is described in [docs/adlc-harness.md](docs/adlc-ha
 
 ## Model routing
 The session's model orchestrates: it plans, writes the briefs, checks what comes back and talks
-to the owner. The work itself goes to a subagent on a lower model, defined in `.claude/agents/`:
+to the owner. The work itself goes to a subagent on a lower model, defined in `.claude/agents/`
+(one exception, for design only: `architect`, below):
 
 | Agent | Model | For |
 |-------|-------|-----|
@@ -51,6 +52,7 @@ to the owner. The work itself goes to a subagent on a lower model, defined in `.
 | `reviewer` | sonnet | code review of a diff |
 | `security-reviewer` | sonnet | security review against `docs/SECURITY-NOTES.md` |
 | `senior` | opus | a subtle bug, a change across crates, a second opinion |
+| `architect` | fable | specs and architecture design; options for the owner's decisions; writes no code |
 
 - `senior` instead of `implementer` when the code is hard to get right, not merely long:
   security-sensitive areas (`crates/keys`, `crates/pki`, `crates/attest`, recovery, the QEMU
@@ -67,8 +69,12 @@ to the owner. The work itself goes to a subagent on a lower model, defined in `.
 - The simplify pass is done by the agent that wrote the change (`implementer` or `senior`), and
   its report says so in a `Simplify:` section; the orchestrator sends back a report without it.
   `.claude/hooks/simplify-gate.sh` enforces that the section exists (not that the pass was good).
+- `architect` runs on fable, the highest model, for design only: it reads the code and writes no
+  code. Use it when the orchestrator runs on a lower model and a design question needs more than
+  it can give; its report is a claim like any other.
 - `.claude/hooks/agent-model.sh` refuses a subagent on the session's own model (a fork, an agent
-  type without a model, `model: fable`). Do not work around it.
+  type without a model, `model: fable` passed on the call). Do not work around it. Agents
+  defined in `.claude/agents/` keep the model their file names.
 - `.claude/hooks/push-guard.sh` refuses force, delete, tag and main pushes; do not work around it.
 
 ## Project invariants (torngat-specific)
