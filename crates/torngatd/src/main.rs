@@ -2034,10 +2034,12 @@ async fn main_async() -> Res<()> {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
 
-    /// The TPM tests below share one software TPM, which serves one client at a time.
+    /// The TPM tests below share one software TPM, which serves one client at a time and has few
+    /// object slots. This holds them one at a time within `cargo test`; under nextest, where each
+    /// test is a process of its own, the `swtpm` group of `.config/nextest.toml` does, by name.
     #[cfg(feature = "tpm")]
     static TPM: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -2190,8 +2192,10 @@ mod tests {
         fn enrolled_key_is_saved(&self) -> bool {
             let ident = self.data().join("identity");
             let blob = std::fs::read(ident.join("node.tpmkey")).unwrap();
-            let key = torngat_agent::tpm::TpmKey::load(&self.tcti, &blob).unwrap();
-            let saved = torngat_pki::ca::csr_spki_sha256(&key.csr().unwrap()).unwrap();
+            let key = torngat_agent::tpm::TpmKey::load(&self.tcti, &blob)
+                .expect("the TPM loads the saved node key");
+            let csr = key.csr().expect("the saved node key signs a CSR");
+            let saved = torngat_pki::ca::csr_spki_sha256(&csr).unwrap();
             let chain = std::fs::read(ident.join("node.pem")).unwrap();
             let leaf = torngat_pki::pem_certs(&chain).unwrap().remove(0);
             torngat_pki::spki_sha256(&leaf).unwrap() == saved
@@ -2215,7 +2219,9 @@ mod tests {
             assert_eq!(c.has_key_files(), [false, false], "{root:?}");
         }
         // Sealed, the same token enrolls the key this join made, which it saved.
-        c.join(DiskProtection::NoMarker).await.unwrap();
+        c.join(DiskProtection::NoMarker)
+            .await
+            .expect("the join of a sealed node enrolls");
         assert!(c.enrolled_key_is_saved());
         c.store.shutdown().await.unwrap();
     }
@@ -2248,7 +2254,9 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("invalid join token"), "{err}");
         assert_eq!(c.has_key_files(), [false, false]);
-        c.join(DiskProtection::NoMarker).await.unwrap();
+        c.join(DiskProtection::NoMarker)
+            .await
+            .expect("the join of a sealed node enrolls");
         assert!(c.enrolled_key_is_saved());
         c.store.shutdown().await.unwrap();
     }
@@ -2264,8 +2272,9 @@ mod tests {
         };
         let ident = c.data().join("identity");
         std::fs::create_dir_all(&ident).unwrap();
-        let (key, blob) = torngat_agent::tpm::TpmKey::create(&c.tcti).unwrap();
-        drop(key); // one TPM client at a time
+        let (key, blob) = torngat_agent::tpm::TpmKey::create(&c.tcti)
+            .expect("the TPM makes the earlier run's key");
+        drop(key); // flushed from the TPM: one TPM client, and few object slots
         std::fs::write(ident.join("node.tpmkey"), &blob).unwrap();
         std::fs::write(ident.join(node_key::AK_FILE), b"an earlier attestation key").unwrap();
         let before = c.key_files();
