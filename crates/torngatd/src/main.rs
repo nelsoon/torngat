@@ -1761,17 +1761,7 @@ async fn run_controller(
     let (opened, issuer, peer_cert, peer_until) = match open_member(&data, &cfg, &agent_cfg).await {
         Ok(o) => o,
         Err(e) => {
-            // The agent runs already: its running formats end first, as in the stop below.
-            let stop = Stop::new(Err(e), &stops);
-            let formats = async {
-                Formats::process().stop().await;
-                Ok::<(), String>(())
-            };
-            let second = stops.reached(if stop.by_signal { 2 } else { 1 });
-            exit_now(stop_result(
-                stop.result,
-                race_stop(formats, second, STOP_LIMIT).await,
-            ))
+            exit_now(stop_after_open_failure(e, &stops, Formats::process(), STOP_LIMIT).await)
         }
     };
     let store = opened.wired.store.clone();
@@ -1855,6 +1845,25 @@ async fn run_controller(
     let second = stops.reached(if stop.by_signal { 2 } else { 1 });
     let stopped = race_stop(stopping, second, STOP_LIMIT).await;
     exit_now(stop_result(stop.result, stopped))
+}
+
+/// The stop of a controller's run whose store cannot be opened (`e`, why): the agent runs already,
+/// so its running `formats` end first, as in the run's usual stop, and none starts any more. The
+/// wait is cut short as that stop's is: by a second stop signal after one, else by the first, or
+/// after `limit`.
+async fn stop_after_open_failure(
+    e: Box<dyn std::error::Error + Send + Sync>,
+    stops: &Stops,
+    formats: &Formats,
+    limit: Duration,
+) -> Res<()> {
+    let stop = Stop::new(Err(e), stops);
+    let formats = async {
+        formats.stop().await;
+        Ok::<(), String>(())
+    };
+    let second = stops.reached(if stop.by_signal { 2 } else { 1 });
+    stop_result(stop.result, race_stop(formats, second, limit).await)
 }
 
 /// What a controller opens once for its whole run: its store on the peer transport.
@@ -3812,6 +3821,63 @@ mod tests {
         assert!(within(stops.reached(2)).await.is_err());
         count.send_modify(|n| *n += 1);
         within(stops.reached(2)).await.unwrap();
+    }
+
+    /// A controller's run whose store cannot be opened (`open_member` fails, the agent already
+    /// running) waits for the agent's running formats before it ends, with the open's error, and
+    /// no format starts any more; a stop signal, or the limit, cuts that wait short, as in the
+    /// run's usual stop.
+    #[tokio::test]
+    async fn a_run_whose_store_cannot_open_waits_for_running_formats() {
+        use torngat_agent::storage::{Formats, formats::NotStarted};
+        let volume = |n: u8| {
+            serde_json::from_str(&format!("\"0190a0b0-c0d0-7e00-8f00-0000000000{n:02x}\"")).unwrap()
+        };
+        let failed =
+            || -> Box<dyn std::error::Error + Send + Sync> { "the store cannot be opened".into() };
+        let pending = |r: Result<Res<()>, tokio::time::error::Elapsed>| r.is_err();
+        let (count, counted) = tokio::sync::watch::channel(0u32);
+        let stops = Stops(counted);
+        // It waits for the running format, then ends with the open's error; none starts after.
+        let f = Formats::default();
+        let running = f.start(volume(1)).unwrap();
+        {
+            let stop = stop_after_open_failure(failed(), &stops, &f, STOP_LIMIT);
+            tokio::pin!(stop);
+            assert!(pending(
+                tokio::time::timeout(Duration::from_millis(100), &mut stop).await
+            ));
+            drop(running);
+            let ended = tokio::time::timeout(Duration::from_secs(5), &mut stop)
+                .await
+                .unwrap();
+            assert_eq!(ended.unwrap_err().to_string(), "the store cannot be opened");
+        }
+        assert_eq!(f.start(volume(2)).unwrap_err(), NotStarted::Stopping);
+        // A format that never ends: the limit ends the wait.
+        let g = Formats::default();
+        let _running = g.start(volume(3)).unwrap();
+        let ended = tokio::time::timeout(
+            Duration::from_secs(5),
+            stop_after_open_failure(failed(), &stops, &g, Duration::from_millis(50)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ended.unwrap_err().to_string(), "the stop took too long");
+        // After a first stop signal, a second one ends the wait with the open's error.
+        count.send_modify(|n| *n += 1);
+        let h = Formats::default();
+        let _running = h.start(volume(4)).unwrap();
+        let stop = stop_after_open_failure(failed(), &stops, &h, STOP_LIMIT);
+        tokio::pin!(stop);
+        assert!(pending(
+            tokio::time::timeout(Duration::from_millis(100), &mut stop).await
+        ));
+        count.send_modify(|n| *n += 1);
+        let ended = tokio::time::timeout(Duration::from_secs(5), &mut stop)
+            .await
+            .unwrap();
+        assert_eq!(ended.unwrap_err().to_string(), "the store cannot be opened");
     }
 
     /// A stop signal counted before the run's stop is built makes it a signal's stop, whichever
