@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use torngat_api::Name;
 use torngat_store::{NodeId, Store, Unconfirmed};
 
-use crate::{API_PORT, CONTROL_PORT, api_address, control_address};
+use crate::{API_PORT, CONTROL_PORT, JOIN_PORT, api_address, control_address, join_address};
 
 /// Who leads, as this replica sees it now.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,6 +45,9 @@ pub struct Known {
     pub control: Option<SocketAddr>,
     /// Its API on the network; `None` as `node`.
     pub api: Option<SocketAddr>,
+    /// Its join endpoint, where a controller that does not lead passes join connections on;
+    /// `None` as `node`.
+    pub join: Option<SocketAddr>,
 }
 
 /// The node and peer address of member `id`, from the records this replica applied: `None` for
@@ -58,6 +61,7 @@ pub struct Leader {
     records: Records,
     control_port: u16,
     api_port: u16,
+    join_port: u16,
 }
 
 impl std::fmt::Debug for Leader {
@@ -65,19 +69,21 @@ impl std::fmt::Debug for Leader {
         f.debug_struct("Leader")
             .field("control_port", &self.control_port)
             .field("api_port", &self.api_port)
+            .field("join_port", &self.join_port)
             .finish_non_exhaustive()
     }
 }
 
 impl Leader {
     /// Who leads `store`'s group, the members named from `records`, their addresses at
-    /// [`CONTROL_PORT`] and [`API_PORT`].
+    /// [`CONTROL_PORT`], [`API_PORT`] and [`JOIN_PORT`].
     pub fn new(store: Store, records: Records) -> Self {
         Self {
             store,
             records,
             control_port: CONTROL_PORT,
             api_port: API_PORT,
+            join_port: JOIN_PORT,
         }
     }
 
@@ -92,6 +98,12 @@ impl Leader {
     pub fn with_ports(mut self, control: u16, api: u16) -> Self {
         self.control_port = control;
         self.api_port = api;
+        self
+    }
+
+    /// The same, with the controllers' join endpoints at `join` (tests).
+    pub fn with_join_port(mut self, join: u16) -> Self {
+        self.join_port = join;
         self
     }
 
@@ -113,6 +125,9 @@ impl Leader {
                         .as_ref()
                         .map(|(_, a)| control_address(*a, self.control_port)),
                     api: found.as_ref().map(|(_, a)| api_address(*a, self.api_port)),
+                    join: found
+                        .as_ref()
+                        .map(|(_, a)| join_address(*a, self.join_port)),
                     node: found.map(|(n, _)| n),
                 })
             }
@@ -188,6 +203,15 @@ impl Current {
         self.lead_of(&self.held())
     }
 
+    /// Whether this controller has lost the lead it held: [`Lead::Lost`] after a confirmation was
+    /// recorded, or a definite answer that it does not lead. One never confirmed (nothing records
+    /// its confirmations yet, as at its start or in tests) has not: whoever asks also looks at
+    /// [`Leader::leading`].
+    pub fn lost(&self) -> bool {
+        let held = self.held();
+        (held.at.is_some() || held.lost) && self.lead_of(&held) == Lead::Lost
+    }
+
     /// Records the outcome of a confirmation started at `at`: what it was a moment before (the
     /// last confirmation grown old included) and what it is now. A confirmation keeps the latest
     /// start recorded: today one task records them, one after the other, but a second recorder (a
@@ -250,8 +274,8 @@ mod tests {
         store
     }
 
-    /// The addresses of a controller are the IP address of its peer listener at the control
-    /// and API ports.
+    /// The addresses of a controller are the IP address of its peer listener at the control,
+    /// API and join ports.
     #[test]
     fn a_controller_is_reached_at_its_peer_address_on_the_ports() {
         let peer: SocketAddr = "192.0.2.7:7444".parse().unwrap();
@@ -268,7 +292,15 @@ mod tests {
             control_address(v6, CONTROL_PORT),
             "[2001:db8::7]:7443".parse().unwrap()
         );
-        assert_eq!((CONTROL_PORT, API_PORT), (7443, 8443));
+        assert_eq!(
+            join_address(v6, JOIN_PORT),
+            "[2001:db8::7]:7444".parse().unwrap()
+        );
+        assert_eq!(
+            join_address("192.0.2.7:7445".parse().unwrap(), JOIN_PORT),
+            "192.0.2.7:7444".parse().unwrap()
+        );
+        assert_eq!((CONTROL_PORT, API_PORT, JOIN_PORT), (7443, 8443, 7444));
     }
 
     /// The single voter leads itself.
@@ -311,6 +343,36 @@ mod tests {
             current.record(Instant::now(), &definite),
             (Lead::Serving, Lead::Lost)
         );
+        assert!(current.lost());
+        store.shutdown().await.unwrap();
+    }
+
+    /// Lost only after the lead was held: never confirmed is not lost (nothing records yet);
+    /// confirmed, then unconfirmed past the grace, or told definitely, is.
+    #[tokio::test]
+    async fn only_a_lead_once_held_is_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = single(dir.path()).await;
+        let current = Current::with_bounds(
+            store.clone(),
+            Duration::from_millis(100),
+            Duration::from_millis(300),
+        );
+        assert_eq!(current.lead(), Lead::Lost);
+        assert!(!current.lost(), "never confirmed");
+        current.record(Instant::now(), &Ok(()));
+        assert!(!current.lost());
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(current.lead(), Lead::Waiting);
+        assert!(!current.lost(), "within the grace");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(current.lost(), "past the grace");
+        let told = Current::new(store.clone());
+        told.record(
+            Instant::now(),
+            &Err(Unconfirmed::NotLeader { leader: Some(2) }),
+        );
+        assert!(told.lost(), "a definite answer");
         store.shutdown().await.unwrap();
     }
 

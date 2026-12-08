@@ -56,7 +56,7 @@ use node_key::{DEFAULT_TCTI, KeyConfig, TpmMode};
 /// Default ports: control (mTLS, agents), join (server-only TLS, enrollment) and the API on the
 /// network (TLS).
 const CONTROL_PORT: u16 = 7443;
-const JOIN_PORT: u16 = 7444;
+const JOIN_PORT: u16 = torngat_members::JOIN_PORT;
 const API_TLS_PORT: u16 = 8443;
 
 /// `run --api`: the API's loopback listener, which has no refusal limit; any other address is
@@ -97,15 +97,35 @@ fn api_tls_addr(flag: Option<SocketAddr>, control: SocketAddr) -> SocketAddr {
 /// here).
 fn api_tls_warning(api_tls: SocketAddr, peer: Option<SocketAddr>) -> Option<String> {
     let want = torngat_members::api_address(peer?, torngat_members::API_PORT);
-    let ip = api_tls.ip();
-    let covered = api_tls.port() == want.port()
-        && (ip == want.ip() || (ip.is_unspecified() && (ip.is_ipv6() || want.is_ipv4())));
-    (!covered).then(|| {
+    (!covers(api_tls, want)).then(|| {
         format!(
             "the API's network listener (--api-tls {api_tls}) is not on {want}, where the other \
              controllers send the administrator when this one leads: with several controllers, \
              listen on this controller's peer address at port 8443 (--api-tls {want}), or \
              requests sent on to it fail"
+        )
+    })
+}
+
+/// Whether a listener at `listen` takes connections to `want`: the same port, and the same
+/// address, every address of its family, or every IPv6 address (which takes IPv4 too).
+fn covers(listen: SocketAddr, want: SocketAddr) -> bool {
+    let ip = listen.ip();
+    listen.port() == want.port()
+        && (ip == want.ip() || (ip.is_unspecified() && (ip.is_ipv6() || want.is_ipv4())))
+}
+
+/// What `run` logs when the join endpoint, at `join`, is not where the other controllers pass
+/// join connections on to: the IP address of this controller's member record (`peer`) at port
+/// 7444 ([`torngat_members::join_address`]). `None` as [`api_tls_warning`].
+fn join_warning(join: SocketAddr, peer: Option<SocketAddr>) -> Option<String> {
+    let want = torngat_members::join_address(peer?, torngat_members::JOIN_PORT);
+    (!covers(join, want)).then(|| {
+        format!(
+            "the join endpoint (--join {join}) is not on {want}, where the other controllers \
+             pass joins on when this one leads: with several controllers, listen on this \
+             controller's peer address at port 7444 (--join {want}), or joins through another \
+             controller fail"
         )
     })
 }
@@ -200,7 +220,13 @@ enum Cmd {
         /// File holding the renewal token (keeps it out of the process list and shell history).
         #[arg(long)]
         token_file: PathBuf,
-        /// Port of the controller's join endpoint, on the controller host this node uses.
+        /// Controller host (name or IP address) whose join endpoint to ask; default: the
+        /// controller host this node uses. Any controller passes the renewal on to the leader,
+        /// but the leader then counts it under that controller's address, one attempt a minute
+        /// shared by all renewals through it: name the leader when renewing many nodes at once.
+        #[arg(long)]
+        controller: Option<String>,
+        /// Port of the controller's join endpoint.
         #[arg(long, default_value_t = JOIN_PORT)]
         join_port: u16,
     },
@@ -1342,7 +1368,21 @@ fn warn_if_shared(file: &Path) {
     }
 }
 
-async fn renew(data: PathBuf, token_file: PathBuf, join_port: u16) -> Res<()> {
+/// The join endpoint `torngatd renew` asks: `--controller` at `port` when given, else the host of
+/// the controller address the node uses (`configured`) at `port`.
+fn renew_address(flag: Option<&str>, configured: &str, port: u16) -> Res<String> {
+    match flag {
+        Some(host) => host_port(host, port),
+        None => with_port(configured, port),
+    }
+}
+
+async fn renew(
+    data: PathBuf,
+    token_file: PathBuf,
+    flag: Option<String>,
+    join_port: u16,
+) -> Res<()> {
     let cfg = node_config(&data)?;
     let controller = match (&cfg.role, &cfg.controller) {
         (Role::Controller, _) => {
@@ -1371,7 +1411,7 @@ async fn renew(data: PathBuf, token_file: PathBuf, join_port: u16) -> Res<()> {
         )
         .into());
     }
-    let join_addr = with_port(controller, join_port)?;
+    let join_addr = renew_address(flag.as_deref(), controller, join_port)?;
     let ident = data.join("identity");
     let agent_cfg = agent_config(&ident, &cfg, format!("https://{controller}"))?;
     let renewed = torngat_agent::join::renew_with_token(&join_addr, &agent_cfg, &token)
@@ -2142,6 +2182,20 @@ async fn start_services(
     if let Some(warning) = api_tls_warning(at.api_tls, own) {
         tracing::warn!(api_tls = %at.api_tls, "{warning}");
     }
+    if let Some(warning) = join_warning(at.join, own) {
+        tracing::warn!(join = %at.join, "{warning}");
+    }
+    // A join connection from a member's address is served here, never passed on again.
+    let is_member = {
+        let roster = roster.clone();
+        move |ip: IpAddr| {
+            use torngat_peer::Roster as _;
+            roster.members().is_some_and(|ms| {
+                ms.iter()
+                    .any(|m| !m.removed && m.address.ip().to_canonical() == ip)
+            })
+        }
+    };
     let leader = torngat_controller::leader::Leader::new(
         store.clone(),
         Arc::new(move |id| {
@@ -2222,10 +2276,15 @@ async fn start_services(
         tls.clone(),
         stop.clone(),
     ));
+    // While this controller does not lead, join connections are passed on to the leader's
+    // join endpoint, from this controller's peer address.
+    let pass = torngat_controller::join_pass::JoinPass::new(leader.clone(), Arc::new(is_member))
+        .from(own.map(|a| a.ip()));
     let joiner = tokio::spawn(torngat_controller::serve_join(
         joins,
         join_l,
         slot.clone(),
+        Some(pass),
         stop,
     ));
     let renewer = tokio::spawn(renewer.run());
@@ -2634,8 +2693,9 @@ async fn main_async() -> Res<()> {
         Cmd::Renew {
             data,
             token_file,
+            controller,
             join_port,
-        } => renew(data, token_file, join_port).await,
+        } => renew(data, token_file, controller, join_port).await,
         Cmd::Run {
             data,
             api,
@@ -2743,6 +2803,7 @@ mod tests {
                 JoinService::new(store.clone(), ca.clone()).unwrap(),
                 listener,
                 cert,
+                None,
                 Stop::never(),
             ));
             let token = torngat_pki::JoinToken::generate().unwrap();
@@ -3052,6 +3113,80 @@ mod tests {
         assert!(api_tls_warning(addr("0.0.0.0:8443"), v6).is_some());
         // No record with an address: nobody is sent here.
         assert_eq!(api_tls_warning(addr("127.0.0.1:9443"), None), None);
+    }
+
+    /// Case 19 (PR 8b): `run` warns when the join endpoint does not take the address the other
+    /// controllers pass joins on to (this controller's peer address, port 7444); not when it
+    /// does (the default, every address, included), nor without a record.
+    #[test]
+    fn a_join_endpoint_off_the_peer_address_is_warned_about() {
+        let addr = |s: &str| s.parse::<SocketAddr>().unwrap();
+        let peer = Some(addr("192.0.2.10:7445"));
+        for ok in ["192.0.2.10:7444", "0.0.0.0:7444", "[::]:7444"] {
+            assert_eq!(join_warning(addr(ok), peer), None, "{ok}");
+        }
+        for bad in [
+            "192.0.2.11:7444",
+            "192.0.2.10:9444",
+            "0.0.0.0:9444",
+            "127.0.0.1:7444",
+            "[fd00::1]:7444",
+        ] {
+            let w = join_warning(addr(bad), peer);
+            assert!(
+                w.as_deref()
+                    .is_some_and(|w| w.contains(bad) && w.contains("192.0.2.10:7444")),
+                "{bad}: {w:?}"
+            );
+        }
+        let v6 = Some(addr("[fd00::10]:7445"));
+        assert_eq!(join_warning(addr("[fd00::10]:7444"), v6), None);
+        assert!(join_warning(addr("0.0.0.0:7444"), v6).is_some());
+        assert_eq!(join_warning(addr("127.0.0.1:9444"), None), None);
+        // The default of `run --join`.
+        let cli = Cli::try_parse_from(["torngatd", "run"]).unwrap();
+        let Cmd::Run { join, .. } = cli.cmd else {
+            unreachable!()
+        };
+        assert_eq!(join_warning(join, peer), None);
+    }
+
+    /// `torngatd renew --controller HOST` asks HOST's join endpoint (the leader, so that a
+    /// renewal is counted under the node's own address); without it, the host of the controller
+    /// address the node uses, at the join port.
+    #[test]
+    fn renew_asks_the_controller_it_is_given() {
+        assert_eq!(
+            renew_address(None, "10.0.0.1:7443", 7444).unwrap(),
+            "10.0.0.1:7444"
+        );
+        assert_eq!(
+            renew_address(Some("10.0.0.2"), "10.0.0.1:7443", 7444).unwrap(),
+            "10.0.0.2:7444"
+        );
+        assert_eq!(
+            renew_address(Some("fd00::2"), "10.0.0.1:7443", 9444).unwrap(),
+            "[fd00::2]:9444"
+        );
+        assert_eq!(
+            renew_address(Some("ctl-2.example"), "10.0.0.1:7443", 7444).unwrap(),
+            "ctl-2.example:7444"
+        );
+        // A port belongs in --join-port.
+        assert!(renew_address(Some("10.0.0.2:7444"), "10.0.0.1:7443", 7444).is_err());
+        let cli = Cli::try_parse_from([
+            "torngatd",
+            "renew",
+            "--token-file",
+            "t",
+            "--controller",
+            "10.0.0.2",
+        ])
+        .unwrap();
+        let Cmd::Renew { controller, .. } = cli.cmd else {
+            unreachable!()
+        };
+        assert_eq!(controller.as_deref(), Some("10.0.0.2"));
     }
 
     /// The loopback listener, which has no refusal limit, is refused on any other address (the

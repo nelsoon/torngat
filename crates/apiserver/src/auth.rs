@@ -365,6 +365,7 @@ mod tests {
             node: None,
             control: None,
             api: Some(api),
+            join: None,
         });
         let route = |group| Route {
             verb: Verb::Get,

@@ -72,6 +72,11 @@ pub const CONTROL_PORT: u16 = torngat_api::node::ControllerList::CONTROL_PORT;
 /// The port of a controller's API on the network, at the same IP address (decision 3 a).
 pub const API_PORT: u16 = 8443;
 
+/// The port of a controller's join endpoint, which joining nodes and renewals dial, at the same IP
+/// address (decision 3 a, PR 8b): a controller that does not lead passes a join connection on to
+/// the leader's ([`leader::Known::join`]).
+pub const JOIN_PORT: u16 = 7444;
+
 /// The control endpoint of the controller whose peer listener is `peer`: the same IP address at
 /// `port` ([`CONTROL_PORT`] outside tests).
 pub fn control_address(peer: SocketAddr, port: u16) -> SocketAddr {
@@ -81,6 +86,12 @@ pub fn control_address(peer: SocketAddr, port: u16) -> SocketAddr {
 /// The API of the controller whose peer listener is `peer`: the same IP address at `port`
 /// ([`API_PORT`] outside tests).
 pub fn api_address(peer: SocketAddr, port: u16) -> SocketAddr {
+    SocketAddr::new(peer.ip(), port)
+}
+
+/// The join endpoint of the controller whose peer listener is `peer`: the same IP address at
+/// `port` ([`JOIN_PORT`] outside tests).
+pub fn join_address(peer: SocketAddr, port: u16) -> SocketAddr {
     SocketAddr::new(peer.ip(), port)
 }
 

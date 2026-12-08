@@ -9,6 +9,9 @@
 //!   [`Handshakes::timeout`], so that slow or silent clients cannot hold back the others. tonic
 //!   gets the TLS streams; their peer certificates reach `Request::peer_certs` as with tonic's own
 //!   TLS.
+//! - [`incoming_diverted`]: the same, each connection first offered, before any TLS, to a
+//!   [`Divert`] that may take it (the join endpoint passes connections on to the leader,
+//!   [`crate::join_pass`]).
 //! - [`listen`]: binds a listener with a pending-connection queue of a given length.
 //!
 //! Every accepted connection has `TCP_NODELAY`: the endpoints answer small requests, which Nagle's
@@ -201,6 +204,19 @@ pub fn api_incoming(
     Ok(incoming(listener, config, API_HANDSHAKES))
 }
 
+/// A connection handed back to be served here after all ([`Divert::divert`]), or `None` once
+/// it was dealt with elsewhere.
+pub type Diverted = std::pin::Pin<Box<dyn Future<Output = Option<TcpStream>> + Send>>;
+
+/// What an endpoint does with each accepted connection before any TLS: serve it here, or take it
+/// (to pass it on, as the join endpoint of a controller that does not lead does).
+pub trait Divert: Send + Sync + 'static {
+    /// `Err(tcp)` to serve `tcp` here at once; `Ok(taken)` once taken: `taken` runs in a task of
+    /// its own, outside the handshakes' bound, and gives the connection back (`Some`) when it is
+    /// to be served here after all.
+    fn divert(&self, tcp: TcpStream, peer: std::net::SocketAddr) -> Result<Diverted, TcpStream>;
+}
+
 /// The TLS connections made on `listener`, for `Server::serve_with_incoming`.
 pub fn incoming(
     listener: TcpListener,
@@ -208,16 +224,32 @@ pub fn incoming(
     limits: Handshakes,
 ) -> impl tokio_stream::Stream<Item = Result<TlsStream<TcpStream>, std::io::Error>> + Send + 'static
 {
+    incoming_diverted(listener, config, limits, None)
+}
+
+/// [`incoming`], each connection first offered to `divert` (when given), before any TLS and
+/// before it counts as a handshake.
+pub fn incoming_diverted(
+    listener: TcpListener,
+    config: rustls::ServerConfig,
+    limits: Handshakes,
+    divert: Option<Arc<dyn Divert>>,
+) -> impl tokio_stream::Stream<Item = Result<TlsStream<TcpStream>, std::io::Error>> + Send + 'static
+{
     use tokio_stream::StreamExt;
-    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
-    let permits = Arc::new(tokio::sync::Semaphore::new(limits.max));
     let (tx, rx) = tokio::sync::mpsc::channel(limits.max.max(1));
+    let here = Here {
+        acceptor: tokio_rustls::TlsAcceptor::from(Arc::new(config)),
+        permits: Arc::new(tokio::sync::Semaphore::new(limits.max)),
+        timeout: limits.timeout,
+        tx,
+    };
     tokio::spawn(async move {
         loop {
             let accepted = tokio::select! {
                 a = listener.accept() => a,
                 // tonic has gone: stop accepting.
-                () = tx.closed() => return,
+                () = here.tx.closed() => return,
             };
             let (tcp, peer) = match accepted {
                 Ok(c) => c,
@@ -228,28 +260,27 @@ pub fn incoming(
                     continue;
                 }
             };
-            // Too many handshakes at once: shed this one.
-            let Ok(permit) = permits.clone().try_acquire_owned() else {
-                tracing::debug!(%peer, "too many TLS handshakes in progress: connection dropped");
-                continue;
-            };
             // Small requests and answers: not held back by Nagle's algorithm.
             if let Err(e) = tcp.set_nodelay(true) {
                 tracing::debug!(%peer, error = %e, "cannot set TCP_NODELAY");
             }
-            let acceptor = acceptor.clone();
-            let tx = tx.clone();
-            tokio::spawn(async move {
-                let tls = tokio::time::timeout(limits.timeout, acceptor.accept(tcp)).await;
-                match tls {
-                    // The permit goes with the connection, until tonic takes it.
-                    Ok(Ok(s)) => {
-                        let _ = tx.send((s, permit)).await;
-                    }
-                    Ok(Err(e)) => tracing::debug!(%peer, error = %e, "TLS handshake failed"),
-                    Err(_) => tracing::debug!(%peer, "TLS handshake timed out"),
+            let offered = match &divert {
+                Some(d) => d.divert(tcp, peer),
+                None => Err(tcp),
+            };
+            let tcp = match offered {
+                Err(tcp) => tcp,
+                Ok(taken) => {
+                    let here = here.clone();
+                    tokio::spawn(async move {
+                        if let Some(tcp) = taken.await {
+                            here.handshake(tcp, peer);
+                        }
+                    });
+                    continue;
                 }
-            });
+            };
+            here.handshake(tcp, peer);
         }
     });
     tokio_stream::wrappers::ReceiverStream::new(rx).map(|(s, permit)| {
@@ -257,6 +288,37 @@ pub fn incoming(
         drop(permit);
         Ok(s)
     })
+}
+
+/// What serves a connection here: its TLS handshake, bounded, then the stream to tonic.
+#[derive(Clone)]
+struct Here {
+    acceptor: tokio_rustls::TlsAcceptor,
+    permits: Arc<tokio::sync::Semaphore>,
+    timeout: Duration,
+    tx: tokio::sync::mpsc::Sender<(TlsStream<TcpStream>, tokio::sync::OwnedSemaphorePermit)>,
+}
+
+impl Here {
+    /// Runs `tcp`'s handshake in a task of its own, or sheds it when too many are in progress.
+    fn handshake(&self, tcp: TcpStream, peer: std::net::SocketAddr) {
+        let Ok(permit) = self.permits.clone().try_acquire_owned() else {
+            tracing::debug!(%peer, "too many TLS handshakes in progress: connection dropped");
+            return;
+        };
+        let (acceptor, tx, timeout) = (self.acceptor.clone(), self.tx.clone(), self.timeout);
+        tokio::spawn(async move {
+            let tls = tokio::time::timeout(timeout, acceptor.accept(tcp)).await;
+            match tls {
+                // The permit goes with the connection, until tonic takes it.
+                Ok(Ok(s)) => {
+                    let _ = tx.send((s, permit)).await;
+                }
+                Ok(Err(e)) => tracing::debug!(%peer, error = %e, "TLS handshake failed"),
+                Err(_) => tracing::debug!(%peer, "TLS handshake timed out"),
+            }
+        });
+    }
 }
 
 #[cfg(test)]

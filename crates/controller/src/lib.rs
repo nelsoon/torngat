@@ -19,6 +19,7 @@ pub mod identity;
 mod images;
 mod interfaces;
 pub mod join;
+pub mod join_pass;
 pub mod keys;
 pub mod leader;
 pub mod level;

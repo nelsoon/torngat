@@ -191,13 +191,36 @@ pub async fn console_session(
         .max_frame_size(MAX_MESSAGE)
         .on_upgrade(move |socket| async move {
             let started = tokio::time::Instant::now();
-            let (end, typed, shown) = relay(socket, session, q.mode).await;
+            let leads = no_longer_leads(st, LEADS_EVERY);
+            let (end, typed, shown) = relay(socket, session, q.mode, leads).await;
             // What was typed is never logged: only how much.
             tracing::info!(
                 instance = %what, mode = ?q.mode, seconds = started.elapsed().as_secs(),
                 bytes_in = typed, bytes_out = shown, end, "console session closed"
             );
         }))
+}
+
+/// How often a session looks whether its controller still leads.
+pub const LEADS_EVERY: Duration = Duration::from_millis(500);
+
+/// Why a session ends when its controller no longer leads, sent with close code 1012 (service
+/// restart).
+pub const NO_LONGER_LEADS: &str = "this controller no longer leads: open the session again";
+
+/// Returns once this controller no longer leads, looked at `every`: another member or nobody is
+/// the leader as its replica sees it, or, a leader cut off, it has gone unconfirmed past its
+/// grace ([`torngat_members::leader::Current::lost`]). From what the API already holds: no store
+/// read.
+async fn no_longer_leads(st: AppState, every: Duration) {
+    use torngat_members::leader::Leading;
+    let mut tick = tokio::time::interval(every);
+    loop {
+        tick.tick().await;
+        if st.leader.leading() != Leading::Me || st.current.lost() {
+            return;
+        }
+    }
 }
 
 /// Input allowed per second.
@@ -227,9 +250,16 @@ impl Budget {
     }
 }
 
-/// Passes messages each way on its own until either end closes or the client is idle, then
-/// closes the socket with why; returns why and the bytes typed and shown.
-async fn relay(socket: WebSocket, session: Session, mode: Mode) -> (&'static str, usize, usize) {
+/// Passes messages each way on its own until either end closes, the client is idle or `leads`
+/// returns (this controller no longer leads), then closes the socket with why (code 1012 for the
+/// last, so that the client opens the session again, at the new leader) and drops the session
+/// (the node's side closes); returns why and the bytes typed and shown.
+async fn relay(
+    socket: WebSocket,
+    session: Session,
+    mode: Mode,
+    leads: impl Future<Output = ()>,
+) -> (&'static str, usize, usize) {
     let (mut sink, mut stream) = socket.split();
     let Session { input, mut output } = session;
     let (mut typed, mut shown) = (0, 0);
@@ -269,10 +299,16 @@ async fn relay(socket: WebSocket, session: Session, mode: Mode) -> (&'static str
     let end = tokio::select! {
         e = from_client => e,
         e = to_client => e,
+        () = leads => NO_LONGER_LEADS,
+    };
+    let code = if end == NO_LONGER_LEADS {
+        close_code::RESTART
+    } else {
+        close_code::NORMAL
     };
     let _ = sink
         .send(Message::Close(Some(CloseFrame {
-            code: close_code::NORMAL,
+            code,
             reason: end.into(),
         })))
         .await;
