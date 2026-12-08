@@ -944,6 +944,52 @@ impl World {
             .map(|json| (instruction.0, json)))
     }
 
+    /// The controllers every node may dial (JSON of [`torngat_api::node::ControllerList`]) and its
+    /// revision: the records of kind controller in state `voter` or `removing` that have a peer
+    /// address, each at its control endpoint (the address's IP at `port`), in Raft id order. Its
+    /// revision is the highest of every controller record's, removed ones included: records are
+    /// never deleted and a record never leaves the kind controller, so it only rises. `Ok(None)`
+    /// when none can be listed; `Err` while some record does not decode (nodes keep their list).
+    pub(crate) fn controller_list(&self, port: u16) -> Result<Option<(u64, Vec<u8>)>, ()> {
+        use torngat_api::node::{
+            ControllerList, ListedController, ListedKind, MemberKind, MemberState as S,
+        };
+        if self.members.bad > 0 {
+            return Err(());
+        }
+        let mut rows: Vec<&MemberRow> = self
+            .members
+            .rows
+            .values()
+            .filter_map(|r| r.as_ref().ok())
+            .filter(|m| m.record.kind == MemberKind::Controller)
+            .collect();
+        rows.sort_by_key(|m| m.id);
+        let Some(rev) = rows.iter().map(|m| m.rev).max() else {
+            return Ok(None);
+        };
+        let controllers: Vec<ListedController> = rows
+            .iter()
+            .filter(|m| matches!(m.record.state, S::Voter | S::Removing))
+            .filter_map(|m| {
+                Some(ListedController {
+                    node: m.record.node.clone(),
+                    id: m.id,
+                    kind: ListedKind::Controller,
+                    address: torngat_members::control_address(m.record.address?, port),
+                })
+            })
+            .collect();
+        if controllers.is_empty() {
+            return Ok(None);
+        }
+        let list = ControllerList {
+            version: ControllerList::VERSION,
+            controllers,
+        };
+        Ok(serde_json::to_vec(&list).ok().map(|json| (rev, json)))
+    }
+
     /// What `node` is wanted to hold now, as whole lists (the oracle's form).
     #[cfg(test)]
     pub(crate) fn set_for(&self, node: &Name) -> NodeSet {
@@ -1383,6 +1429,13 @@ impl NodeIndex {
     pub(crate) fn tell_members(&self, uid: torngat_store::ClusterUid) {
         let id = self.shared.store.id();
         self.shared.write().sync.member = Some((uid, id));
+        self.shared.wake_all();
+    }
+
+    /// Sends every node the list of controllers ([`World::controller_list`]), their control
+    /// endpoints at `port`.
+    pub(crate) fn list_controllers(&self, port: u16) {
+        self.shared.write().sync.controllers = Some(port);
         self.shared.wake_all();
     }
 

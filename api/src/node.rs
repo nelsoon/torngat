@@ -259,6 +259,95 @@ impl MemberInstruction {
     }
 }
 
+/// The controllers a node may dial, which the controller that leads sends every node in its
+/// `Sync` stream (kind `CONTROLLERS`, one object per node, the same for all). Control protocol
+/// only: operator information, never on an API route. Read from the member records, never from
+/// what a node reports.
+///
+/// A small JSON value with a format version. Unlike [`MemberInstruction`], fields this release
+/// does not know are ignored (a later release may add some), and an entry of a kind it does not
+/// know is skipped.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControllerList {
+    /// [`ControllerList::VERSION`].
+    pub version: u32,
+    pub controllers: Vec<ListedController>,
+}
+
+/// One controller of a [`ControllerList`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListedController {
+    pub node: crate::Name,
+    /// Its Raft id (its member record's).
+    pub id: u64,
+    pub kind: ListedKind,
+    /// Its control endpoint: the IP address of its member record's peer address, at the control
+    /// port.
+    pub address: std::net::SocketAddr,
+}
+
+/// What a listed member is. A kind added later reads as [`ListedKind::Unknown`] on this release,
+/// which skips the entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ListedKind {
+    /// A voting controller, or one being removed.
+    Controller,
+    #[serde(other)]
+    Unknown,
+}
+
+impl ControllerList {
+    /// The only format version.
+    pub const VERSION: u32 = 1;
+
+    /// Most controllers listed.
+    pub const MAX: usize = 16;
+
+    /// The control endpoints a node may dial, in the list's order: only from a list of this
+    /// version, of 1 to [`ControllerList::MAX`] entries, ids not 0, nodes, ids and addresses each
+    /// listed once, every address one other machines reach ([`peer_address`]; loopback too when
+    /// `loopback`, for tests that run every controller on one machine), and at least one entry of a
+    /// kind this release knows. Any fault refuses the whole list.
+    pub fn addresses(&self, loopback: bool) -> Result<Vec<std::net::SocketAddr>, InventoryError> {
+        let n = self.controllers.len();
+        let distinct = |set: BTreeSet<String>| set.len() == n;
+        let reachable = |a: std::net::SocketAddr| {
+            peer_address(a) || (loopback && a.ip().is_loopback() && a.port() != 0)
+        };
+        let ok = self.version == Self::VERSION
+            && (1..=Self::MAX).contains(&n)
+            && self
+                .controllers
+                .iter()
+                .all(|c| c.id > 0 && reachable(c.address))
+            && distinct(
+                self.controllers
+                    .iter()
+                    .map(|c| c.node.to_string())
+                    .collect(),
+            )
+            && distinct(self.controllers.iter().map(|c| c.id.to_string()).collect())
+            && distinct(
+                self.controllers
+                    .iter()
+                    .map(|c| c.address.to_string())
+                    .collect(),
+            );
+        let known: Vec<std::net::SocketAddr> = self
+            .controllers
+            .iter()
+            .filter(|c| c.kind == ListedKind::Controller)
+            .map(|c| c.address)
+            .collect();
+        if ok && !known.is_empty() {
+            Ok(known)
+        } else {
+            Err(InventoryError::BadControllerList)
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct NodeSpec {
     pub roles: BTreeSet<Role>,
@@ -788,6 +877,8 @@ pub enum InventoryError {
     BadPeerAddress,
     #[error("a member instruction that is not of its form")]
     BadMemberInstruction,
+    #[error("a controller list that is not of its form")]
+    BadControllerList,
     #[error("controller key ids are not a SHA-256 and a platform key id in lowercase hex")]
     BadControllerKeys,
 }
@@ -1875,6 +1966,76 @@ mod tests {
         let status: NodeStatus = serde_json::from_str(r#"{"runs_controller":true}"#)?;
         assert_eq!(status.runs_controller, Some(true));
         assert!(!serde_json::to_string(&NodeStatus::default())?.contains("runs_controller"));
+        Ok(())
+    }
+
+    /// The controller list's wire form (the control protocol's `CONTROLLERS` object): its names
+    /// are pinned (known answer, only ever added to); fields this release does not know are
+    /// ignored and entries of a kind it does not know are skipped; a list that fails any check is
+    /// refused whole.
+    #[test]
+    fn controller_lists_on_the_wire() -> Result<(), Box<dyn std::error::Error>> {
+        let wire = r#"{"version":1,"controllers":[{"node":"ctl-1","id":1,"kind":"controller","address":"192.0.2.1:7443"},{"node":"ctl-2","id":4,"kind":"controller","address":"[2001:db8::2]:7443"}]}"#;
+        let list: ControllerList = serde_json::from_str(wire)?;
+        assert_eq!(serde_json::to_string(&list)?, wire);
+        let both: Vec<std::net::SocketAddr> =
+            vec!["192.0.2.1:7443".parse()?, "[2001:db8::2]:7443".parse()?];
+        assert_eq!(list.addresses(false), Ok(both.clone()));
+        // A later release's fields, and an entry of a kind this one does not know.
+        let later = r#"{"version":1,"streams":"voters","controllers":[{"node":"ctl-1","id":1,"kind":"controller","address":"192.0.2.1:7443","zone":"a"},{"node":"ctl-3","id":5,"kind":"observer","address":"192.0.2.3:7443"}]}"#;
+        let later: ControllerList = serde_json::from_str(later)?;
+        assert_eq!(later.controllers[1].kind, ListedKind::Unknown);
+        assert_eq!(later.addresses(false), Ok(vec![both[0]]));
+
+        let refused =
+            |l: &ControllerList| l.addresses(false) == Err(InventoryError::BadControllerList);
+        let one = |f: &dyn Fn(&mut ListedController)| {
+            let mut l = list.clone();
+            f(&mut l.controllers[0]);
+            l
+        };
+        let addr = |s: &str| s.parse::<std::net::SocketAddr>().ok();
+        let loopback = one(&|c| c.address = addr("127.0.0.1:7443").unwrap_or(c.address));
+        assert!(refused(&loopback));
+        assert_eq!(
+            loopback.addresses(true).map(|a| a.len()),
+            Ok(2),
+            "tests only"
+        );
+        let other_node = crate::Name::new("ctl-2")?;
+        for bad in [
+            ControllerList {
+                version: 2,
+                ..list.clone()
+            },
+            ControllerList {
+                controllers: Vec::new(),
+                ..list.clone()
+            },
+            ControllerList {
+                controllers: vec![list.controllers[0].clone(); ControllerList::MAX + 1],
+                ..list.clone()
+            },
+            one(&|c| c.id = 0),
+            one(&|c| c.id = 4),
+            one(&|c| c.node = other_node.clone()),
+            one(&|c| c.address = addr("[2001:db8::2]:7443").unwrap_or(c.address)),
+            one(&|c| c.address = addr("0.0.0.0:7443").unwrap_or(c.address)),
+            one(&|c| c.address = addr("224.0.0.1:7443").unwrap_or(c.address)),
+            one(&|c| c.address = addr("192.0.2.1:0").unwrap_or(c.address)),
+            one(&|c| c.address = addr("169.254.1.1:7443").unwrap_or(c.address)),
+            ControllerList {
+                controllers: vec![ListedController {
+                    kind: ListedKind::Unknown,
+                    ..list.controllers[0].clone()
+                }],
+                ..list.clone()
+            },
+        ] {
+            assert!(refused(&bad), "{bad:?}");
+        }
+        // A name that is not a name refuses the value.
+        assert!(serde_json::from_str::<ControllerList>(&wire.replace("ctl-1", "Ctl 1")).is_err());
         Ok(())
     }
 }

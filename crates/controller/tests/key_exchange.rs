@@ -133,6 +133,7 @@ fn node(ca: &Ca, addr: &str) -> torngat_agent::AgentConfig {
         cert_path: None,
         reconnect: torngat_agent::backoff::Policy::AGENT,
         member: None,
+        follow: None,
     }
 }
 

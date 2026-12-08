@@ -29,6 +29,12 @@
 //!   and a `Remove` are taken whatever their revision. After it the normal rules apply again. A
 //!   node with no such stream yet that holds something (its first comparison was cut) is in a
 //!   rebase too: what it holds may be of a history the store no longer has.
+//! - **The fence.** The node keeps the store history it last acted on and the highest revision
+//!   it acted on in it ([`SyncState::fence`], kept on disk by the agent:
+//!   [`crate::controllers::Fence`]). A `Compared` of that history at a lower revision (a leader
+//!   deposed but not told yet, met after a restart) is refused ([`SyncError::BelowFence`]): the
+//!   handlers get nothing from that stream. A comparison of another history starts the fence
+//!   again.
 //! - **A `Remove` drops the object** at once: it is no longer held, listed or in the digest, and
 //!   its handler, which works from what is held, does what it does with an object it is not sent.
 //!   A `Remove` of an object not held does nothing.
@@ -122,6 +128,10 @@ pub enum SyncError {
     /// A `Put` of more than [`MAX_OBJECT_BYTES`].
     #[error("the object is too large")]
     TooLarge,
+    /// A comparison of the history the node last acted on, made at a lower revision than one it
+    /// acted on: a controller behind the leader (a deposed one).
+    #[error("a comparison at revision {got}, below the revision {fence} this node acted on")]
+    BelowFence { fence: u64, got: u64 },
 }
 
 /// What the node should do about an applied message, for the handler of the object's kind.
@@ -162,6 +172,8 @@ pub struct SyncState {
     total_bytes: usize,
     digest: [u8; 16],
     skipped: u64,
+    /// The history last acted on and the highest revision acted on in it.
+    fence: Option<crate::controllers::Fence>,
 }
 
 impl Default for SyncState {
@@ -184,6 +196,29 @@ impl SyncState {
             total_bytes: 0,
             digest: [0; 16],
             skipped: 0,
+            fence: None,
+        }
+    }
+
+    /// The fence the node kept (on disk) from an earlier run.
+    pub fn set_fence(&mut self, fence: Option<crate::controllers::Fence>) {
+        self.fence = fence;
+    }
+
+    /// The history last acted on and the highest revision acted on in it, to keep.
+    pub fn fence(&self) -> Option<&crate::controllers::Fence> {
+        self.fence.as_ref()
+    }
+
+    /// Raises the fence to `revision` of the current stream's history, once its comparison is
+    /// complete (what the handlers act on).
+    fn acted_on(&mut self, revision: u64) {
+        if let Some(h) = &self.stream_history {
+            self.fence = Some(crate::controllers::Fence::after(
+                self.fence.as_ref(),
+                h,
+                revision,
+            ));
         }
     }
 
@@ -253,21 +288,44 @@ impl SyncState {
                 self.stream = st.stream;
                 Vec::new()
             }
-            Some(Msg::Put(p)) => match known(p.kind) {
-                Some(kind) => self.put(kind, p.id, p.revision, p.json)?,
-                None => self.skip(),
-            },
-            Some(Msg::Remove(r)) => match known(r.kind) {
-                Some(kind) => self.remove(kind, r.id, r.revision)?,
-                None => self.skip(),
-            },
-            Some(Msg::Compared(_)) => {
+            Some(Msg::Put(p)) => {
+                let revision = p.revision;
+                let actions = match known(p.kind) {
+                    Some(kind) => self.put(kind, p.id, revision, p.json)?,
+                    None => self.skip(),
+                };
+                if !self.comparing {
+                    self.acted_on(revision);
+                }
+                actions
+            }
+            Some(Msg::Remove(r)) => {
+                let revision = r.revision;
+                let actions = match known(r.kind) {
+                    Some(kind) => self.remove(kind, r.id, revision)?,
+                    None => self.skip(),
+                };
+                if !self.comparing {
+                    self.acted_on(revision);
+                }
+                actions
+            }
+            Some(Msg::Compared(c)) => {
                 if !self.comparing {
                     return Err(SyncError::Protocol("a second Compared"));
+                }
+                if let (Some(f), Some(h)) = (&self.fence, &self.stream_history)
+                    && f.refuses(h, c.revision)
+                {
+                    return Err(SyncError::BelowFence {
+                        fence: f.revision,
+                        got: c.revision,
+                    });
                 }
                 self.comparing = false;
                 self.rebase = false;
                 self.history = self.stream_history.clone();
+                self.acted_on(c.revision);
                 Vec::new()
             }
             // A message of a type the node does not know how to read.

@@ -1,0 +1,438 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::net::SocketAddr;
+use std::time::{Duration, Instant};
+
+use torngat_proto::v1::sync_down::Msg;
+use torngat_proto::v1::{Compared, Kind, Put, Start, SyncDown};
+
+use super::*;
+use crate::sync::{SyncError, SyncState};
+
+fn a(s: &str) -> SocketAddr {
+    s.parse().unwrap()
+}
+
+/// A list's JSON of the controllers at `addrs` (ids 1, 2, ...).
+fn list_json(addrs: &[&str]) -> Vec<u8> {
+    let controllers: Vec<String> = addrs
+        .iter()
+        .enumerate()
+        .map(|(i, addr)| {
+            format!(
+                r#"{{"node":"ctl-{n}","id":{n},"kind":"controller","address":"{addr}"}}"#,
+                n = i + 1
+            )
+        })
+        .collect();
+    format!(
+        r#"{{"version":1,"controllers":[{}]}}"#,
+        controllers.join(",")
+    )
+    .into_bytes()
+}
+
+fn follow(dir: &Path) -> Follow {
+    Follow {
+        node: "n1".into(),
+        dir: dir.to_path_buf(),
+        own: None,
+        loopback: false,
+    }
+}
+
+fn all(mut r: Round) -> Vec<String> {
+    std::iter::from_fn(|| r.next()).collect()
+}
+
+/// Case 1 of the spec's 4.6: a node that stops while it writes its list keeps the old file or the
+/// new one, never part of one. The write goes to a temporary file renamed into place; a temporary
+/// file a stop left half-written is never read, and the next write replaces it.
+#[test]
+fn the_list_file_is_replaced_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = list_json(&["192.0.2.1:7443"]);
+    write_list(dir.path(), &old).unwrap();
+    // A stop in the middle of the next write: half a list in the temporary file.
+    let new = list_json(&["192.0.2.1:7443", "192.0.2.2:7443"]);
+    let tmp = dir.path().join(format!("{LIST_FILE}.tmp"));
+    std::fs::write(&tmp, &new[..new.len() / 2]).unwrap();
+    assert_eq!(read_list(dir.path(), false), vec![a("192.0.2.1:7443")]);
+    // The next write, over the leftover.
+    write_list(dir.path(), &new).unwrap();
+    assert_eq!(
+        read_list(dir.path(), false),
+        vec![a("192.0.2.1:7443"), a("192.0.2.2:7443")]
+    );
+    assert!(!tmp.exists());
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(dir.path().join(LIST_FILE))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+    // A file that is not a list (cut by something else than this writer) is not used.
+    std::fs::write(dir.path().join(LIST_FILE), &new[..new.len() / 2]).unwrap();
+    assert!(read_list(dir.path(), false).is_empty());
+}
+
+/// Case 2: a restarted node starts from the list it kept: its candidates are the list's, from the
+/// place its name gives, then its `node.json` address when the list lacks it; its own endpoint
+/// first while it runs the controller's services; the controller of its last comparison after it.
+#[test]
+fn a_restarted_node_starts_from_its_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let addrs = ["192.0.2.1:7443", "192.0.2.2:7443", "192.0.2.3:7443"];
+    write_list(dir.path(), &list_json(&addrs)).unwrap();
+    // The restart: the list read again.
+    let list = read_list(dir.path(), false);
+    assert_eq!(list.len(), 3);
+    let start = start_of("n1", 3);
+    let from_list: Vec<String> = (0..3).map(|i| addrs[(start + i) % 3].to_owned()).collect();
+    let mut want = from_list.clone();
+    want.push("ctl.example:7443".into());
+    assert_eq!(
+        all(Round::new(
+            "n1",
+            None,
+            None,
+            &list,
+            Some("ctl.example:7443")
+        )),
+        want
+    );
+    // The configured address once only when the list has it.
+    assert_eq!(
+        all(Round::new("n1", None, None, &list, Some(addrs[1]))),
+        from_list
+    );
+    // Its own endpoint first, then the last controller, then the rest.
+    let last = addrs[2];
+    let round = all(Round::new(
+        "n1",
+        Some("127.0.0.1:7443"),
+        Some(last),
+        &list,
+        None,
+    ));
+    assert_eq!(round[0], "127.0.0.1:7443");
+    assert_eq!(round[1], last);
+    assert_eq!(round.len(), 4, "each address once: {round:?}");
+    // Nothing kept: the configured address alone, as before lists.
+    let empty = tempfile::tempdir().unwrap();
+    assert_eq!(
+        all(Round::new(
+            "n1",
+            None,
+            None,
+            &read_list(empty.path(), false),
+            Some("ctl.example:7443")
+        )),
+        vec!["ctl.example:7443".to_owned()]
+    );
+}
+
+/// Where a node starts in its list: stable (pinned, as nodes spread by it across releases), and
+/// spread over the controllers for many names.
+#[test]
+fn nodes_start_their_rounds_spread_over_the_list() {
+    assert_eq!(start_of("n1", 0), 0);
+    assert_eq!(start_of("n1", 1), 0);
+    assert_eq!(
+        (0..6)
+            .map(|n| start_of(&format!("n{n}"), 3))
+            .collect::<Vec<_>>(),
+        vec![1, 0, 0, 2, 2, 1],
+    );
+    let mut counts = [0usize; 3];
+    for n in 0..300 {
+        counts[start_of(&format!("node-{n}"), 3)] += 1;
+    }
+    assert!(counts.iter().all(|c| *c > 50), "{counts:?}");
+}
+
+fn refused(leader: Option<&str>, address: Option<&str>) -> tonic::Status {
+    let mut s = tonic::Status::unavailable("this controller does not lead: retry at the leader");
+    let md = s.metadata_mut();
+    md.insert(NOT_LEADER, "1".parse().unwrap());
+    if let Some(l) = leader {
+        md.insert(LEADER, l.parse().unwrap());
+    }
+    if let Some(x) = address {
+        md.insert(LEADER_ADDRESS, x.parse().unwrap());
+    }
+    s
+}
+
+/// Case 16: an earlier release's controller (or one of this release that knows no leader) refuses
+/// without a marker or without an address: nothing to follow, the round goes on to its next
+/// candidate at once.
+#[test]
+fn a_refusal_without_a_marker_moves_on_within_the_round() {
+    let list = [a("192.0.2.1:7443"), a("192.0.2.2:7443")];
+    let mut round = Round::new("n1", None, None, &list, None);
+    let first = round.next().unwrap();
+    // An earlier release's follower: UNAVAILABLE "retry", no marker.
+    let old = tonic::Status::unavailable("retry");
+    assert_eq!(refusal(&old, false), None);
+    // This release, no leader known: marked, nothing to follow.
+    let unknown = refusal(&refused(None, None), false).unwrap();
+    assert_eq!(unknown.address, None);
+    // Another code with the marker is not a refusal of this kind.
+    let mut other = tonic::Status::permission_denied("no");
+    other
+        .metadata_mut()
+        .insert(NOT_LEADER, "1".parse().unwrap());
+    assert_eq!(refusal(&other, false), None);
+    let second = round.next().unwrap();
+    assert_ne!(first, second);
+    assert_eq!(round.next(), None, "then the round is over: it waits");
+}
+
+/// Case 18, the hint: a wrong or hostile hint is dialed once, at once, never kept (not in the
+/// list file, not in the next round); a round follows at most as many hints as it has
+/// candidates; a hint that no controller can have (loopback, multicast, unspecified, port 0, not
+/// an address) is not followed at all.
+#[test]
+fn a_hint_is_followed_once_and_never_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let addrs = ["192.0.2.1:7443", "192.0.2.2:7443"];
+    let json = list_json(&addrs);
+    write_list(dir.path(), &json).unwrap();
+    let list = read_list(dir.path(), false);
+    let mut round = Round::new("n1", None, None, &list, None);
+    let first = round.next().unwrap();
+    let r = refusal(&refused(Some("ctl-9"), Some("198.51.100.9:7443")), false).unwrap();
+    assert_eq!(r.leader.as_ref().map(|n| n.as_str()), Some("ctl-9"));
+    let hint = r.address.unwrap();
+    assert!(round.follow(hint));
+    assert_eq!(
+        round.next().as_deref(),
+        Some("198.51.100.9:7443"),
+        "at once"
+    );
+    // The rest of the round as it was.
+    let rest = all(round.clone());
+    assert_eq!(rest.len(), 1);
+    assert!(!rest.contains(&first));
+    // At most as many hints as candidates (two), whatever they say.
+    assert!(round.follow(hint));
+    assert!(!round.follow(hint), "a third hint is not followed");
+    // Never kept: the file and the next round are the list's.
+    assert_eq!(std::fs::read(dir.path().join(LIST_FILE)).unwrap(), json);
+    assert!(
+        !all(Round::new(
+            "n1",
+            None,
+            None,
+            &read_list(dir.path(), false),
+            None
+        ))
+        .contains(&"198.51.100.9:7443".to_owned())
+    );
+    for bad in [
+        "127.0.0.1:7443",
+        "[::1]:7443",
+        "224.0.0.1:7443",
+        "0.0.0.0:7443",
+        "192.0.2.1:0",
+        "ctl.example:7443",
+        "192.0.2.1",
+    ] {
+        let r = refusal(&refused(Some("ctl-9"), Some(bad)), false).unwrap();
+        assert_eq!(r.address, None, "{bad}");
+    }
+    // A leader that is not a name is left out, the address kept.
+    let r = refusal(
+        &refused(Some("Not A Name"), Some("198.51.100.9:7443")),
+        false,
+    )
+    .unwrap();
+    assert_eq!((r.leader, r.address), (None, Some(hint)));
+    // Loopback in tests only.
+    let r = refusal(&refused(None, Some("127.0.0.2:7443")), true).unwrap();
+    assert_eq!(r.address, Some(a("127.0.0.2:7443")));
+}
+
+/// Case 18, the list: a list that fails its check is ignored whole: the node's file and the list
+/// it uses stay as they were. One that passes replaces both.
+#[test]
+fn a_list_that_fails_its_check_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = follow(dir.path());
+    let kept = crate::Kept::with_host_root(dir.path().join("host"));
+    let good = list_json(&["192.0.2.1:7443"]);
+    kept.take_list(&f, Some(&good));
+    assert_eq!(kept.list(), vec![a("192.0.2.1:7443")]);
+    let on_disk = std::fs::read(dir.path().join(LIST_FILE)).unwrap();
+    assert_eq!(on_disk, good);
+    for bad in [
+        // Not a list, another version, no entry, loopback, a duplicate, multicast.
+        b"{".to_vec(),
+        String::from_utf8(list_json(&["192.0.2.9:7443"]))
+            .unwrap()
+            .replace(r#""version":1"#, r#""version":2"#)
+            .into_bytes(),
+        br#"{"version":1,"controllers":[]}"#.to_vec(),
+        list_json(&["127.0.0.1:7443"]),
+        list_json(&["192.0.2.9:7443", "192.0.2.9:7443"]),
+        list_json(&["224.0.0.9:7443"]),
+    ] {
+        kept.take_list(&f, Some(&bad));
+        assert_eq!(kept.list(), vec![a("192.0.2.1:7443")]);
+        assert_eq!(std::fs::read(dir.path().join(LIST_FILE)).unwrap(), good);
+    }
+    // None sent: the list stays.
+    kept.take_list(&f, None);
+    assert_eq!(kept.list(), vec![a("192.0.2.1:7443")]);
+    let next = list_json(&["192.0.2.1:7443", "192.0.2.2:7443"]);
+    kept.take_list(&f, Some(&next));
+    assert_eq!(kept.list().len(), 2);
+    assert_eq!(std::fs::read(dir.path().join(LIST_FILE)).unwrap(), next);
+}
+
+/// Case 21: a node that reaches only followers is not served, and says which leader it cannot
+/// reach at most once a minute.
+#[test]
+fn a_leader_out_of_reach_is_said_once_a_minute() {
+    let mut said = OutOfReach::default();
+    let t0 = Instant::now();
+    assert!(said.due(t0));
+    assert!(!said.due(t0 + Duration::from_secs(1)));
+    assert!(!said.due(t0 + SAY_EVERY - Duration::from_millis(1)));
+    assert!(said.due(t0 + SAY_EVERY));
+    assert!(!said.due(t0 + SAY_EVERY + Duration::from_secs(30)));
+    assert!(said.due(t0 + 2 * SAY_EVERY));
+    assert_eq!(SAY_EVERY, Duration::from_secs(60));
+}
+
+fn down(seq: u64, msg: Msg) -> SyncDown {
+    SyncDown {
+        seq,
+        msg: Some(msg),
+    }
+}
+
+fn start(history: &[u8]) -> Msg {
+    Msg::Start(Start {
+        history: history.to_vec(),
+        stream: 7,
+    })
+}
+
+/// One stream of `history`, compared at `revision`, with an instance at `revision`.
+fn compare(s: &mut SyncState, history: &[u8], revision: u64) -> Result<(), SyncError> {
+    s.begin_stream();
+    s.apply(down(1, start(history)))?;
+    s.apply(down(
+        2,
+        Msg::Put(Put {
+            kind: Kind::Instance as i32,
+            id: "i1".into(),
+            revision,
+            json: b"{}".to_vec(),
+        }),
+    ))?;
+    s.apply(down(3, Msg::Compared(Compared { revision })))?;
+    Ok(())
+}
+
+/// Case 22 (the node's side): after a restart the node refuses a comparison of the history it
+/// acted on made below what it acted on: its handlers get nothing from it (the comparison is not
+/// complete), and its fence stays.
+#[test]
+fn a_comparison_below_the_fence_is_refused() {
+    let mut s = SyncState::new();
+    s.set_fence(Some(Fence {
+        history: b"h1".to_vec(),
+        revision: 100,
+    }));
+    assert_eq!(
+        compare(&mut s, b"h1", 90),
+        Err(SyncError::BelowFence {
+            fence: 100,
+            got: 90
+        })
+    );
+    assert!(!s.compared(), "the handlers get nothing");
+    assert_eq!(s.fence().map(|f| f.revision), Some(100));
+    // At the fence or above: taken, and the fence follows what it acts on.
+    compare(&mut s, b"h1", 100).unwrap();
+    assert!(s.compared());
+    s.apply(down(
+        4,
+        Msg::Put(Put {
+            kind: Kind::Instance as i32,
+            id: "i1".into(),
+            revision: 130,
+            json: b"{}".to_vec(),
+        }),
+    ))
+    .unwrap();
+    assert_eq!(s.fence().map(|f| f.revision), Some(130));
+}
+
+/// Case 13 (the node's side): a restore starts another history; its comparison is taken whatever
+/// its revision (a rebase), and the fence starts again from it.
+#[test]
+fn a_new_history_starts_the_fence_again() {
+    let mut s = SyncState::new();
+    s.set_fence(Some(Fence {
+        history: b"h1".to_vec(),
+        revision: 100,
+    }));
+    compare(&mut s, b"h2", 5).unwrap();
+    assert!(s.compared());
+    assert_eq!(
+        s.fence(),
+        Some(&Fence {
+            history: b"h2".to_vec(),
+            revision: 5
+        })
+    );
+    // The old history is now the other one: a comparison of it at any revision starts the fence
+    // again too (it is what the controller serves).
+    assert_eq!(
+        Fence::after(s.fence(), b"h1", 3),
+        Fence {
+            history: b"h1".to_vec(),
+            revision: 3
+        }
+    );
+    assert!(!s.fence().unwrap().refuses(b"h1", 3));
+}
+
+/// The fence file: a small versioned value, known answer (only ever added to); any other version
+/// or shape is not read, and a write replaces it whole.
+#[test]
+fn the_fence_file_known_answer() {
+    let f = Fence {
+        history: vec![0x00, 0x1f, 0xa0, 0xff],
+        revision: 42,
+    };
+    let known = br#"{"version":1,"history":"001fa0ff","revision":42}"#;
+    assert_eq!(f.encode(), known.to_vec());
+    assert_eq!(Fence::decode(known), Some(f.clone()));
+    for bad in [
+        r#"{"version":2,"history":"001fa0ff","revision":42}"#,
+        r#"{"version":1,"history":"001FA0FF","revision":42}"#,
+        r#"{"version":1,"history":"001fa0f","revision":42}"#,
+        r#"{"version":1,"history":"","revision":42}"#,
+        r#"{"version":1,"history":"001fa0ff","revision":42,"x":1}"#,
+        r#"{"version":1,"history":"001fa0ff"}"#,
+        r#"{"version":1,"history":"0g","revision":42}"#,
+    ] {
+        assert_eq!(Fence::decode(bad.as_bytes()), None, "{bad}");
+    }
+    let long = format!(
+        r#"{{"version":1,"history":"{}","revision":1}}"#,
+        "ab".repeat(33)
+    );
+    assert_eq!(Fence::decode(long.as_bytes()), None);
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(read_fence(dir.path()), None);
+    write_fence(dir.path(), &f).unwrap();
+    assert_eq!(read_fence(dir.path()), Some(f));
+    std::fs::write(dir.path().join(FENCE_FILE), b"{").unwrap();
+    assert_eq!(read_fence(dir.path()), None);
+}

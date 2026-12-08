@@ -687,6 +687,7 @@ async fn the_ready_marker_is_written_after_the_first_comparison_only() {
         cert_path: None,
         reconnect: torngat_agent::backoff::Policy::AGENT,
         member: None,
+        follow: None,
     };
     tokio::time::timeout(std::time::Duration::from_secs(30), session(&ghost, &kept))
         .await

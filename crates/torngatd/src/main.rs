@@ -183,6 +183,16 @@ enum Cmd {
         #[arg(long, default_value_t = JOIN_PORT)]
         join_port: u16,
     },
+    /// Make HOST:PORT (a controller's control endpoint, port 7443) the controller this node dials,
+    /// and forget its list of controllers (stop torngatd first; root only): for a node that no
+    /// controller of its list can serve any more, such as after a restore on another machine.
+    SetController {
+        #[arg(long, default_value = "/var/lib/torngat")]
+        data: PathBuf,
+        /// The control endpoint, `host:port`.
+        #[arg(value_name = "HOST:PORT")]
+        controller: String,
+    },
     /// Make a new recovery code, for backups made from now on (stop torngatd first).
     NewRecoveryCode {
         #[arg(long, default_value = "/var/lib/torngat")]
@@ -1170,25 +1180,50 @@ fn with_port(addr: &str, port: u16) -> Res<String> {
     Ok(format!("{host}:{port}"))
 }
 
-/// Where this node's agent dials the control endpoint: the controller address its `node.json`
-/// names (an agent node, and a voter that was one: every agent dials the first controller until
-/// agents follow the leader), else, on the first controller, its own, on loopback if it listens on
-/// all addresses.
+/// The address this node's agent is configured with: the controller address its `node.json`
+/// names (an agent node, and a voter that was one), else, on the first controller, its own
+/// ([`own_endpoint`]). Tried after its own endpoint and its list ([`torngat_agent::controllers`]),
+/// unless the list has it.
 fn controller_url(cfg: &NodeConfig, control: SocketAddr) -> Res<String> {
     Ok(match (&cfg.role, &cfg.controller) {
         (_, Some(c)) => format!("https://{c}"),
-        // The local agent dials the control endpoint where it listens (loopback if on all).
-        (Role::Controller, None) if control.ip().is_unspecified() => {
-            let lo = if control.is_ipv6() {
-                "[::1]"
-            } else {
-                "127.0.0.1"
-            };
-            format!("https://{lo}:{}", control.port())
-        }
-        (Role::Controller, None) => format!("https://{control}"),
+        (Role::Controller, None) => format!("https://{}", own_endpoint(control)),
         (Role::Agent, None) => return Err("node.json: missing controller address".into()),
     })
+}
+
+/// The control endpoint where this node's own controller listens, as its agent dials it:
+/// loopback if it listens on all addresses.
+fn own_endpoint(control: SocketAddr) -> String {
+    if !control.ip().is_unspecified() {
+        return control.to_string();
+    }
+    let lo = if control.is_ipv6() {
+        "[::1]"
+    } else {
+        "127.0.0.1"
+    };
+    format!("{lo}:{}", control.port())
+}
+
+/// `torngatd set-controller`: makes `controller` (`host:port`, a control endpoint) the address
+/// in this node's `node.json`, and removes its list of controllers, so that its agent dials that
+/// address (after its own endpoint, on a controller) when it starts. For a node whose list names
+/// no controller it can reach any more (a cluster restored elsewhere). Offline: refused while
+/// `torngatd` runs on `data`. The fence is kept: a controller of another history is not below it.
+fn set_controller(data: &Path, controller: &str) -> Res<()> {
+    let _running = hold_state(data)?;
+    let address = reset::controller_address(controller)?;
+    let mut cfg = node_config(data)?;
+    cfg.controller = Some(address);
+    replace_private(&data.join("node.json"), &serde_json::to_vec_pretty(&cfg)?)?;
+    let list = data.join(torngat_agent::controllers::LIST_FILE);
+    match std::fs::remove_file(&list) {
+        Ok(()) => std::fs::File::open(data)?.sync_all()?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("{}: {e}", list.display()).into()),
+    }
+    Ok(())
 }
 
 /// `torngatd host-update`: root only, whatever the subcommand.
@@ -1254,6 +1289,13 @@ fn agent_config(
         cert_path: Some(ident.join("node.pem")),
         reconnect: torngat_agent::backoff::Policy::AGENT,
         member: None,
+        // Its list and fence next to `node.json`; its own endpoint is set by `run`.
+        follow: Some(torngat_agent::controllers::Follow {
+            node: cfg.name.to_string(),
+            dir: ident.parent().unwrap_or(ident).to_path_buf(),
+            own: None,
+            loopback: false,
+        }),
     })
 }
 
@@ -1428,7 +1470,12 @@ async fn run(
 
     let runtime = torngat_agent::qemu::QemuRuntime::new(Default::default());
     tokio::spawn(torngat_agent::qemu::trim_console_logs());
-    let agent_cfg = agent_config(&ident, &cfg, controller_url(&cfg, control)?)?;
+    let mut agent_cfg = agent_config(&ident, &cfg, controller_url(&cfg, control)?)?;
+    if cfg.role == Role::Controller
+        && let Some(f) = agent_cfg.follow.as_mut()
+    {
+        f.own = Some(own_endpoint(control));
+    }
 
     if cfg.role == Role::Agent {
         return run_node(data, cfg, agent_cfg, runtime, driver).await;
@@ -2464,6 +2511,15 @@ async fn main_async() -> Res<()> {
             )
             .await
         }
+        Cmd::SetController { data, controller } => {
+            torngat_agent::stage::require_root()?;
+            set_controller(&data, &controller)?;
+            println!(
+                "This node dials {controller} when torngatd starts, and has forgotten its list \
+                 of controllers: it learns the list again from the controller that leads."
+            );
+            Ok(())
+        }
         Cmd::NewRecoveryCode { data } => new_recovery_code(data).await,
         Cmd::SetAdminKey {
             data,
@@ -3016,6 +3072,62 @@ mod tests {
             "https://192.0.2.9:7443"
         );
         assert!(controller_url(&cfg(Role::Agent, None), all).is_err());
+    }
+
+    /// `set-controller` rewrites the controller address of `node.json` (and nothing else of it),
+    /// removes the list of controllers and keeps the fence; refused while torngatd runs on the
+    /// directory, and for an address that is not `host:port`, changing nothing.
+    #[test]
+    fn set_controller_rewrites_the_address_and_forgets_the_list() {
+        let data = tempfile::tempdir().unwrap();
+        let cfg = NodeConfig {
+            role: Role::Agent,
+            name: Name::new("n1").unwrap(),
+            controller: Some("192.0.2.1:7443".into()),
+            key: KeyConfig::default(),
+            member: None,
+            cleared_member: None,
+        };
+        let node_json = data.path().join("node.json");
+        std::fs::write(&node_json, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+        let list = data.path().join(torngat_agent::controllers::LIST_FILE);
+        let fence = data.path().join(torngat_agent::controllers::FENCE_FILE);
+        std::fs::write(&list, b"{}").unwrap();
+        std::fs::write(&fence, b"{}").unwrap();
+        let before = std::fs::read(&node_json).unwrap();
+        {
+            let _running = hold_state(data.path()).unwrap();
+            assert!(set_controller(data.path(), "192.0.2.9:7443").is_err());
+        }
+        for bad in [
+            "192.0.2.9",
+            ":7443",
+            "https://192.0.2.9:7443",
+            "192.0.2.9:http",
+        ] {
+            assert!(set_controller(data.path(), bad).is_err(), "{bad}");
+        }
+        assert_eq!(std::fs::read(&node_json).unwrap(), before);
+        assert!(list.exists());
+        set_controller(data.path(), "ctl.example:7443").unwrap();
+        let after = node_config(data.path()).unwrap();
+        assert_eq!(after.controller.as_deref(), Some("ctl.example:7443"));
+        assert_eq!(
+            serde_json::to_value(NodeConfig {
+                controller: cfg.controller.clone(),
+                ..after
+            })
+            .unwrap(),
+            serde_json::to_value(&cfg).unwrap()
+        );
+        assert!(!list.exists());
+        assert!(fence.exists());
+        // Again, with no list: done the same.
+        set_controller(data.path(), "192.0.2.9:7443").unwrap();
+        assert_eq!(
+            node_config(data.path()).unwrap().controller.as_deref(),
+            Some("192.0.2.9:7443")
+        );
     }
 
     /// A controller's data in `data`: its store initialized with the voters `voters` (it is
@@ -3712,6 +3824,7 @@ mod tests {
             cert_path: None,
             reconnect: torngat_agent::backoff::Policy::AGENT,
             member: None,
+            follow: None,
         };
         let (opened, ..) = open_member(d, &cfg, &agent_cfg).await.unwrap();
         let unused = SocketAddr::from(([127, 0, 0, 1], 0));

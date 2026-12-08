@@ -188,6 +188,9 @@ pub(crate) struct SyncSide {
     /// The cluster uid and this controller's Raft id, for what nodes are told of their membership
     /// of the store ([`World::member_of`]); `None`: nothing is (a controller started without them).
     pub(crate) member: Option<(torngat_store::ClusterUid, torngat_store::NodeId)>,
+    /// The port of every controller's control endpoint, for the list of controllers every node
+    /// is sent ([`World::controller_list`]); `None`: no list is sent.
+    pub(crate) controllers: Option<u16>,
     pub(crate) slots: HashMap<Name, Slot>,
     spacing: HashMap<Name, CompareSpacing>,
     next_stream: u64,
@@ -202,6 +205,7 @@ impl Default for SyncSide {
             placed: HashMap::new(),
             networks: HashMap::new(),
             member: None,
+            controllers: None,
             slots: HashMap::new(),
             spacing: HashMap::new(),
             next_stream: start.max(1),
@@ -404,6 +408,20 @@ impl State {
                 Ok(None) => {}
                 Err(()) => {
                     wanted.unavailable.insert(PKind::Member);
+                }
+            }
+        }
+        // The controllers it may dial: the same for every node.
+        if let Some(port) = self.sync.controllers {
+            match self.world.controller_list(port) {
+                Ok(Some((rev, json))) => {
+                    wanted
+                        .objects
+                        .insert((PKind::Controllers, String::new()), (rev, json.into()));
+                }
+                Ok(None) => {}
+                Err(()) => {
+                    wanted.unavailable.insert(PKind::Controllers);
                 }
             }
         }
@@ -903,7 +921,8 @@ impl NodeIndex {
             .into_iter()
             .flatten()
             .filter(|(k, _)| {
-                ![PKind::Networks, PKind::Member].contains(&k.0) && !w.unavailable.contains(&k.0)
+                ![PKind::Networks, PKind::Member, PKind::Controllers].contains(&k.0)
+                    && !w.unavailable.contains(&k.0)
             })
             .map(|(k, p)| (k.clone(), p.row))
             .collect();

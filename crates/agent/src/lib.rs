@@ -3,13 +3,16 @@
 //! Connects out to a controller over mTLS (its client certificate is its identity), registers
 //! the node's inventory, sends heartbeats, and reconciles the instances assigned to it against
 //! the local runtime. Reconnects with a randomized backoff ([`backoff`]); running workloads are
-//! untouched by disconnects.
+//! untouched by disconnects. It follows the leader among the controllers ([`controllers`]): a
+//! controller that does not lead refuses it with a hint, which it dials next; one that stays
+//! silent is left within [`KEEPALIVE`] twice.
 
 #![forbid(unsafe_code)]
 
 pub mod backoff;
 pub mod console;
 pub mod controller_keys;
+pub mod controllers;
 pub mod dhcp;
 pub mod disks;
 pub mod fetch;
@@ -238,6 +241,9 @@ pub struct AgentConfig {
     /// (JSON of `torngat_api::node::MemberInstruction`, `None` for nothing), after each complete
     /// comparison and each change. The agent does nothing else with it: the daemon acts on it.
     pub member: Option<MemberHook>,
+    /// How the node follows the leader: where it keeps its list of controllers and its fence,
+    /// and its own control endpoint. `None`: it dials `controller_url` alone and keeps nothing.
+    pub follow: Option<controllers::Follow>,
 }
 
 /// What the agent hands the daemon of the node's membership ([`AgentConfig::member`]).
@@ -289,6 +295,20 @@ impl std::fmt::Debug for Connector {
 }
 
 impl Connector {
+    /// The same connector for the control endpoint at `addr` (`host:port`): the same checks of
+    /// the controller (the cluster CA, `controller.torngat`), whatever the address.
+    pub fn at(&self, addr: &str) -> Self {
+        Self {
+            addr: addr.to_owned(),
+            ..self.clone()
+        }
+    }
+
+    /// The address it dials.
+    pub fn addr(&self) -> &str {
+        &self.addr
+    }
+
     /// Trusts only the cluster CA and authenticates with the node key.
     pub fn new(cfg: &AgentConfig) -> Result<Self, AgentError> {
         use rustls::pki_types::CertificateDer;
@@ -354,11 +374,20 @@ impl Connector {
         });
         let channel = tonic::transport::Endpoint::from_static("http://controller.invalid")
             .connect_timeout(Duration::from_secs(5))
+            // A controller that stops answering (power lost, a cut) is left within twice this,
+            // not when TCP gives up minutes later.
+            .http2_keep_alive_interval(KEEPALIVE)
+            .keep_alive_timeout(KEEPALIVE)
+            .keep_alive_while_idle(true)
             .connect_with_connector(connector)
             .await?;
         Ok(ControlClient::new(channel).max_decoding_message_size(MAX_DOWN_MESSAGE))
     }
 }
+
+/// How often the connection to the controller is pinged (HTTP/2), also while idle, and how long
+/// the answer may take: a silent controller is left within twice this.
+pub const KEEPALIVE: Duration = Duration::from_secs(5);
 
 /// Largest message the agent takes from the controller: above the largest `Put` (an object of
 /// `sync::MAX_OBJECT_BYTES` with its id and framing), so that no object the controller may send
@@ -382,9 +411,73 @@ pub(crate) async fn dial(addr: &str) -> std::io::Result<tokio::net::TcpStream> {
     Ok(tcp)
 }
 
-/// Opens the mTLS control channel to the controller (one-off; [`run`] keeps a [`Connector`]).
+/// Opens the mTLS control channel to the controller of `controller_url` (tests and tools; a call
+/// of the node goes to the leader: [`to_leader`]).
 pub async fn connect(cfg: &AgentConfig) -> Result<ControlClient<Channel>, AgentError> {
     Connector::new(cfg)?.connect().await
+}
+
+/// The address of `controller_url` (`host:port`).
+fn configured(cfg: &AgentConfig) -> Option<&str> {
+    cfg.controller_url
+        .strip_prefix("https://")
+        .map(|a| a.trim_end_matches('/'))
+}
+
+/// The candidates of a round of `cfg`'s node ([`controllers::Round`]): its own endpoint while it
+/// runs the controller's services, `last`, its list, its configured address.
+fn round(
+    cfg: &AgentConfig,
+    last: Option<&str>,
+    list: &[std::net::SocketAddr],
+) -> controllers::Round {
+    let follow = cfg.follow.as_ref();
+    let own = follow
+        .and_then(|f| f.own.as_deref())
+        .filter(|_| inventory::runs_controller() == Some(true));
+    let name = follow.map_or("", |f| f.node.as_str());
+    controllers::Round::new(name, own, last, list, configured(cfg))
+}
+
+/// Makes one call of the node (`call`, on a connection of its own) at the leader: the same
+/// function for every call made once (member certificates, the controller keys, the host
+/// target). It tries the candidates of a round in order ([`controllers::Round`], with the list
+/// kept on disk) and follows a hint of a controller that does not lead; it moves on after a
+/// connection that fails or an `UNAVAILABLE` (an earlier release's controller that does not
+/// lead), and returns any other answer as it is. The last error once every candidate was tried.
+pub async fn to_leader<T, F, Fut>(cfg: &AgentConfig, mut call: F) -> Result<T, AgentError>
+where
+    F: FnMut(ControlClient<Channel>) -> Fut,
+    Fut: std::future::Future<Output = Result<T, AgentError>>,
+{
+    let base = Connector::new(cfg)?;
+    let loopback = cfg.follow.as_ref().is_some_and(|f| f.loopback);
+    let list = cfg
+        .follow
+        .as_ref()
+        .map(|f| controllers::read_list(&f.dir, loopback))
+        .unwrap_or_default();
+    let mut round = round(cfg, None, &list);
+    let mut last = None;
+    while let Some(addr) = round.next() {
+        let tried = match base.at(&addr).connect().await {
+            Ok(client) => call(client).await,
+            Err(e) => Err(e),
+        };
+        match tried {
+            Ok(v) => return Ok(v),
+            Err(AgentError::Rpc(s)) => {
+                if let Some(a) = controllers::refusal(&s, loopback).and_then(|r| r.address) {
+                    round.follow(a);
+                } else if s.code() != tonic::Code::Unavailable {
+                    return Err(AgentError::Rpc(s));
+                }
+                last = Some(AgentError::Rpc(s));
+            }
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| AgentError::Tls("no controller address to dial".into())))
 }
 
 /// This node's member certificates (`IssueMemberCertificates`): its peer certificate chain (PEM,
@@ -403,15 +496,20 @@ pub async fn member_certificates_with(
     cfg: &AgentConfig,
     controller_csr_der: Vec<u8>,
 ) -> Result<torngat_proto::v1::MemberCertificates, AgentError> {
-    Ok(connect(cfg)
-        .await?
-        .issue_member_certificates(torngat_proto::v1::MemberCertificatesRequest {
-            api_version: torngat_proto::API_VERSION.into(),
-            node: String::new(),
-            controller_csr_der,
-        })
-        .await?
-        .into_inner())
+    to_leader(cfg, |mut client| {
+        let controller_csr_der = controller_csr_der.clone();
+        async move {
+            Ok(client
+                .issue_member_certificates(torngat_proto::v1::MemberCertificatesRequest {
+                    api_version: torngat_proto::API_VERSION.into(),
+                    node: String::new(),
+                    controller_csr_der,
+                })
+                .await?
+                .into_inner())
+        }
+    })
+    .await
 }
 
 /// Runs the agent forever, reconnecting on errors after a wait of [`AgentConfig::reconnect`]; the
@@ -461,6 +559,16 @@ pub async fn run_with<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N:
     let mut storage = Storage::new(drivers, crypt, cluster);
     let mut importer = import::Importer::new(tool);
     let mut waits = backoff::Backoff::new(cfg.reconnect);
+    // What the node kept of its controllers in an earlier run.
+    if let Some(f) = &cfg.follow {
+        kept.set_list(controllers::read_list(&f.dir, f.loopback));
+        kept.0
+            .synced
+            .lock()
+            .await
+            .set_fence(controllers::read_fence(&f.dir));
+    }
+    let mut out_of_reach = controllers::OutOfReach::default();
     // How long the last session lasted after its first comparison.
     let mut held = None;
     // When the controller last asked for a new comparison that was opened at once.
@@ -495,22 +603,71 @@ pub async fn run_with<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N:
             }
         }
         before = cert_stamp(&cfg);
-        let ended = session(
-            &connector,
-            &cfg,
-            &runtime,
-            &mut storage,
-            &mut importer,
-            &mut network,
-            &kept,
-        )
-        .await;
-        held = ended.first_set.map(|t| t.elapsed());
-        compare_again = ended.compare_again;
-        // What a step found can no longer be reported: the next session starts it again.
-        importer.stop_all().await;
-        if let Err(e) = ended.result {
-            tracing::warn!(error = %e, "controller session ended");
+        // One round: each candidate in turn, at once, until a session reaches its comparison.
+        let loopback = cfg.follow.as_ref().is_some_and(|f| f.loopback);
+        let mut round = round(&cfg, kept.last().as_deref(), &kept.list());
+        let mut served = false;
+        // A leader a refusal named, and whether its address could not be reached.
+        let mut named: Option<(Option<torngat_api::Name>, std::net::SocketAddr, bool)> = None;
+        while let Some(addr) = round.next() {
+            let ended = session(
+                &connector.at(&addr),
+                &cfg,
+                &runtime,
+                &mut storage,
+                &mut importer,
+                &mut network,
+                &kept,
+            )
+            .await;
+            // What a step found can no longer be reported: the next session starts it again.
+            importer.stop_all().await;
+            if ended.first_set.is_some() {
+                served = true;
+                held = ended.first_set.map(|t| t.elapsed());
+                compare_again = ended.compare_again;
+                if let Err(e) = ended.result {
+                    tracing::warn!(error = %e, controller = %addr, "controller session ended");
+                }
+                break;
+            }
+            let refused = match &ended.result {
+                Err(AgentError::Rpc(s)) => controllers::refusal(s, loopback),
+                _ => None,
+            };
+            if let Some(n) = named.as_mut()
+                && n.1.to_string() == addr
+            {
+                n.2 = refused.is_none();
+            }
+            match refused {
+                Some(r) => {
+                    tracing::debug!(controller = %addr, leader = ?r.leader, address = ?r.address,
+                        "this controller does not lead");
+                    if let Some(a) = r.address
+                        && round.follow(a)
+                    {
+                        named = Some((r.leader, a, false));
+                    }
+                }
+                None => {
+                    if let Err(e) = ended.result {
+                        tracing::info!(error = %e, controller = %addr,
+                            "no session with this controller: the next one is tried");
+                    }
+                }
+            }
+        }
+        if !served {
+            held = None;
+            compare_again = false;
+            if let Some((node, address, true)) = &named
+                && out_of_reach.due(std::time::Instant::now())
+            {
+                tracing::warn!(leader = ?node, %address,
+                    "the leader the other controllers name cannot be reached from this node: \
+                     it is not served until it can (its port 7443)");
+            }
         }
     }
 }
@@ -939,6 +1096,10 @@ impl Drop for Aborting {
     }
 }
 
+/// The least time between two writes of the fence for changes (a comparison writes it at once),
+/// and the most a change waits to be written: a node that stops may lose the fence's last second.
+const FENCE_EVERY: Duration = Duration::from_secs(1);
+
 /// How long the very first session of the agent waits for the host status before it registers
 /// without it (the image's programs answer in milliseconds; each may take up to 10 seconds when
 /// something is wrong). Later sessions register with the host status last reported, at once.
@@ -969,6 +1130,21 @@ struct KeptState {
     ready_written: std::sync::atomic::AtomicBool,
     /// What the node holds from the controller. Held by the one session that runs.
     synced: tokio::sync::Mutex<Synced>,
+    /// What the node keeps of its controllers ([`controllers`]).
+    controllers: std::sync::Mutex<Followed>,
+}
+
+/// What the node keeps of its controllers across sessions.
+#[derive(Debug, Default)]
+struct Followed {
+    /// Its list, checked.
+    list: Vec<std::net::SocketAddr>,
+    /// The list's JSON last looked at (taken or not), so that each one is looked at once.
+    seen: Option<Vec<u8>>,
+    /// The controller of its last complete comparison.
+    last: Option<String>,
+    /// The fence last written, and when.
+    fence: Option<(controllers::Fence, std::time::Instant)>,
 }
 
 impl Default for Kept {
@@ -998,7 +1174,85 @@ impl Kept {
             ready,
             ready_written: Default::default(),
             synced: Default::default(),
+            controllers: Default::default(),
         }))
+    }
+
+    fn followed(&self) -> std::sync::MutexGuard<'_, Followed> {
+        self.0
+            .controllers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The list of controllers it keeps.
+    fn list(&self) -> Vec<std::net::SocketAddr> {
+        self.followed().list.clone()
+    }
+
+    fn set_list(&self, list: Vec<std::net::SocketAddr>) {
+        self.followed().list = list;
+    }
+
+    /// The controller of its last complete comparison.
+    fn last(&self) -> Option<String> {
+        self.followed().last.clone()
+    }
+
+    fn set_last(&self, addr: &str) {
+        self.followed().last = Some(addr.to_owned());
+    }
+
+    /// Takes the list `json` the controller sent (once per list sent), if it passes its checks:
+    /// written to the node's data directory, then used. One that fails, or cannot be written, is
+    /// logged and changes nothing. `None` (none sent) keeps the list it has.
+    fn take_list(&self, follow: &controllers::Follow, json: Option<&[u8]>) {
+        let Some(json) = json else { return };
+        {
+            let mut followed = self.followed();
+            if followed.seen.as_deref() == Some(json) {
+                return;
+            }
+            followed.seen = Some(json.to_vec());
+        }
+        let taken = controllers::take_list(json, follow.loopback).and_then(|list| {
+            controllers::write_list(&follow.dir, json)
+                .map(|()| list)
+                .map_err(|e| format!("cannot be kept: {e}"))
+        });
+        match taken {
+            Ok(list) => {
+                tracing::info!(controllers = ?list, "the list of controllers is taken");
+                self.set_list(list);
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "the list of controllers sent is not taken")
+            }
+        }
+    }
+
+    /// Writes `fence` (what the node acted on) when it changed since the last write, at once
+    /// when `now`, otherwise at most once a second. A write that fails is logged and tried again
+    /// at the next change.
+    fn keep_fence(
+        &self,
+        follow: &controllers::Follow,
+        fence: Option<&controllers::Fence>,
+        now: bool,
+    ) {
+        let Some(fence) = fence else { return };
+        let due = match &self.followed().fence {
+            Some((written, _)) if written == fence => false,
+            Some((_, at)) => now || at.elapsed() >= FENCE_EVERY,
+            None => true,
+        };
+        if !due {
+            return;
+        }
+        match controllers::write_fence(&follow.dir, fence) {
+            Ok(()) => self.followed().fence = Some((fence.clone(), std::time::Instant::now())),
+            Err(e) => tracing::error!(error = %e, "the sync fence cannot be kept"),
+        }
     }
 
     /// Removes the ready marker: the daemon has not completed a comparison yet. A failure is logged;
@@ -1244,6 +1498,9 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
         let mut retry =
             tokio::time::interval_at(tokio::time::Instant::now() + STORAGE_RETRY, STORAGE_RETRY);
         retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // The fence of changes written at most once a second, the last one within a second.
+        let mut fence_tick = tokio::time::interval(FENCE_EVERY);
+        fence_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // What the controller wants here: instances, and storage (`None` while left alone).
         let mut instances: Vec<Instance> = vec![];
         let mut assigned: Option<storage::Assigned> = None;
@@ -1284,9 +1541,19 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                         // complete, and after each change.
                         let Some(lists) = synced.lists() else { continue };
                         // Its comparison done: the session counts as healthy from here.
-                        if first_set.is_none() {
+                        let first = first_set.is_none();
+                        if first {
                             first_set = Some(std::time::Instant::now());
                             kept.mark_ready();
+                        }
+                        // What it keeps of its controllers: the one that served it, the list,
+                        // and what it acted on (at once for a comparison, else once a second).
+                        if let Some(f) = &cfg.follow {
+                            if first {
+                                kept.set_last(connector.addr());
+                            }
+                            kept.take_list(f, lists.controllers.as_deref());
+                            kept.keep_fence(f, synced.state().fence(), first);
                         }
                         // An undecodable entry (e.g. a newer controller) must not look "unassigned",
                         // or its workload would be stopped: give up on this session instead.
@@ -1312,6 +1579,12 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                     }
                     _ = retry.tick(), if assigned.is_some() || waiting => {}
                     () = step_done.notified() => {}
+                    _ = fence_tick.tick(), if cfg.follow.is_some() => {
+                        if let Some(f) = &cfg.follow {
+                            kept.keep_fence(f, synced.state().fence(), false);
+                        }
+                        continue;
+                    }
                 }
                 // Storage first: it opens the disks that instances start with.
                 // A volume opened or grown since: running instances get it.
@@ -1355,6 +1628,9 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
         }
     }
     .await;
+    if let Some(f) = &cfg.follow {
+        kept.keep_fence(f, synced.state().fence(), true);
+    }
     Ended {
         first_set,
         result,
@@ -1829,6 +2105,7 @@ mod tests {
             cert_path: None,
             reconnect: backoff::Policy::AGENT,
             member: None,
+            follow: None,
         };
         let root = tempfile::tempdir().unwrap();
         run_with(
@@ -1875,6 +2152,7 @@ mod tests {
             cert_path: None,
             reconnect: backoff::Policy::AGENT,
             member: None,
+            follow: None,
         };
         assert!(renewed_cert(&cfg).is_none(), "no file to look at");
         cfg.cert_path = Some(path.clone());
@@ -2070,6 +2348,7 @@ mod tests {
                     cert_path: Some(path.clone()),
                     reconnect: backoff::Policy::AGENT,
                     member: None,
+                    follow: None,
                 },
                 path,
                 ca,

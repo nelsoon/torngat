@@ -26,6 +26,17 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## Nodes follow the controller that leads
+
+- Each node keeps a list of the controllers (`/var/lib/torngat/controllers.json`) and goes to the one that leads the
+  store: leadership can move between controllers without leaving the nodes unserved. Every node must reach port 7443
+  of every controller. See [More controllers](nodes.md#more-controllers).
+- A controller that does not lead refuses the nodes' calls and names the one that leads. Update the controllers first,
+  then the nodes: a node of the previous version keeps dialing the one address of its `node.json`, and is served only
+  while that controller leads.
+- New: `torngatd set-controller <host>:7443`, for a node that can reach no controller of its list.
+- The API, joins and consoles still work only on the controller that leads.
+
 ## Restore on any machine, in place, and with several controllers
 
 - `torngatd restore` takes a backup of a cluster with several controllers, voting or not: every membership of the

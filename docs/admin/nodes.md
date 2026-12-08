@@ -411,10 +411,27 @@ controller of the cluster: it receives a copy of the store and the two keys that
 the cluster's certificate authority and the platform key), then runs the controller's services and becomes a voter of
 the store. Once it votes, it can lead the store.
 
-In this version the nodes and the API still use the first controller's address. If leadership moves to another
-controller, the nodes are not served (they do not get their instances, and their reports wait) and the API on the first
-controller answers `503` until the first controller leads again. More than one controller is for testing in this
-version.
+The nodes follow the controller that leads the store. Each node keeps the list of controllers the leader sends it
+(`/var/lib/torngat/controllers.json`) and tries, in order: its own controller services if it is a controller, the
+controller that served it last, the others of its list, then the controller address of its `node.json`. A controller
+that does not lead refuses the node and names the one that leads, which the node tries next. Every node must therefore
+reach port 7443 of every controller. When leadership moves, the nodes go to the new leader within seconds; their
+instances keep running and are not started again. A controller that stops answering is left within 10 seconds.
+
+In this version the API, joins and consoles still work only on the controller that leads: on another controller the API
+answers `503`. Point the command-line client at the controller that leads.
+
+If a node can reach no controller of its list any more (after a [restore](backup.md#restore) on a machine with another
+address), give it the new address. On the node, as root, with `torngatd` stopped (instances keep running):
+
+```sh
+systemctl stop torngatd
+torngatd set-controller 10.0.0.9:7443
+systemctl start torngatd
+```
+
+It writes that address in `/var/lib/torngat/node.json` and forgets the node's list; the node learns the list again from
+the controller that leads. A restore on the address of one of the old controllers needs none of this.
 
 How many controllers to have: the store needs a majority of its voters to work. One voter needs itself; two voters
 need both, so two controllers tolerate the loss of none (one down stops every change); three need two, and so do
@@ -509,8 +526,8 @@ told to leave.
 A node that held the keys keeps them on its disk until it hears that its membership ended; nothing takes back a key
 once it was copied. A controller removed while it was down, whose node is then deleted, never hears it: it keeps the
 cluster's CA key and platform key. On such a node, stop `torngatd` and run `torngatd member reset`: it shows what it
-clears and asks you to type `yes`; the node's `node.json` still has the first controller's address, so
-`--controller` is not needed (see [Clear a standby's copy](#clear-a-standbys-copy)). Or wipe the node. Changing the
+clears and asks you to type `yes`; the node keeps its list of controllers, so `--controller` is not
+needed (see [Clear a standby's copy](#clear-a-standbys-copy)). Or wipe the node. Changing the
 keys themselves is not possible in this version.
 
 A controller checks that its membership is current each time it starts its services. One that is already running
@@ -809,6 +826,5 @@ expired. The API refuses to make a renewal token for it, and `torngatd renew` re
 ## Not there yet
 
 - Removing a lost node: one whose pools, volumes and instances cannot be emptied.
-- Nodes and the API served by any controller: a controller added with the role `controller` holds a copy of the store
-  and the keys and votes, but nodes and the API use the first controller's address only, so they are not served while
-  it is lost or does not lead. [Back it up](backup.md), or expect to lose the cluster with it.
+- The API served by any controller: nodes follow the controller that leads ([More controllers](#more-controllers)),
+  but the API, joins and consoles work only on the controller that leads.

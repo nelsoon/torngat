@@ -13,6 +13,17 @@ pub const API_VERSION: &str = "v1alpha1";
 pub mod codec;
 pub mod sync;
 
+/// The response metadata of a controller that does not lead: it refuses every control call with
+/// `UNAVAILABLE` and these, so that a node goes to the leader at once.
+pub mod leader {
+    /// Present (`1`) on every refusal of a controller that does not lead.
+    pub const NOT_LEADER: &str = "torngat-not-leader";
+    /// The node of the leader it knows, when it knows one.
+    pub const LEADER: &str = "torngat-leader";
+    /// That leader's control endpoint (`ip:port`), when it knows it.
+    pub const LEADER_ADDRESS: &str = "torngat-leader-address";
+}
+
 pub mod v1 {
     tonic::include_proto!("torngat.control.v1");
 

@@ -60,7 +60,7 @@ pub(crate) struct Reset {
 }
 
 /// `host:port`, as `node.json` keeps the controller address: a host that is not empty and a port.
-fn controller_address(s: &str) -> Res<String> {
+pub(crate) fn controller_address(s: &str) -> Res<String> {
     let ok = s
         .rsplit_once(':')
         .is_some_and(|(h, p)| !h.is_empty() && !h.contains('/') && p.parse::<u16>().is_ok());

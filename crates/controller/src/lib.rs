@@ -366,8 +366,9 @@ impl Stop {
 }
 
 /// Serves the control protocol on a bound listener, with mandatory client certificates signed
-/// by `tls.client_ca_pem`, until `stop` ([`Stop`]). Callers must also be enrolled (see
-/// [`identity::authenticate`]).
+/// by `tls.client_ca_pem`, until `stop` ([`Stop`]). Every call is refused first unless this
+/// replica takes itself for the leader ([`leader::refuse_unless_leading`]); callers must also be
+/// enrolled (see [`identity::authenticate`]).
 pub async fn serve(
     ctl: Controller,
     listener: tokio::net::TcpListener,
@@ -376,13 +377,16 @@ pub async fn serve(
 ) -> Result<(), ServeError> {
     let config = tls::server_config(tls.cert, Some(&tls.client_ca_pem))?;
     let incoming = tls::incoming(listener, config, CONTROL_HANDSHAKES);
+    let leader = ctl.leader.clone();
+    let service = torngat_proto::v1::control_server::ControlServer::new(ControlService::new(ctl))
+        .max_decoding_message_size(sync_service::MAX_UP_MESSAGE);
     let server = tonic::transport::Server::builder()
         // Per connection; a node has one sync stream at a time.
         .max_concurrent_streams(32)
-        .add_service(
-            torngat_proto::v1::control_server::ControlServer::new(ControlService::new(ctl))
-                .max_decoding_message_size(sync_service::MAX_UP_MESSAGE),
-        )
+        .add_service(tonic::service::interceptor::InterceptedService::new(
+            service,
+            move |req: tonic::Request<()>| leader::refuse_unless_leading(&leader).map(|()| req),
+        ))
         .serve_with_incoming_shutdown(incoming, stop.clone().requested());
     stop.bound(server).await
 }
