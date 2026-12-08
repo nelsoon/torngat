@@ -258,13 +258,16 @@ message VolumeReport {
   // Its blocks are gone: only for a volume being deleted.
   bool deleted = 7;
   string message = 8;
-  // The node formatted it, or found it formatted: from then on it is never formatted again. Never
-  // cleared.
+  // The node opened it after formatting it, or found it formatted: from then on it is never
+  // formatted again. Never cleared.
   bool formatted = 9;
   // Open on the node for an instance. Released from its instance only once closed.
   bool open = 10;
   // Filled from its image (status.fill). Never cleared.
   bool filled = 11;
+  // The node saw its first 16 MiB zero and is about to format it for the first time: it formats
+  // only once it reads this back from status.format_started. Never cleared.
+  bool format_started = 12;
 }
 
 // Empty org and project: the platform's.
