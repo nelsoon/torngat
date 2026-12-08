@@ -157,15 +157,20 @@ Improvement Proposals ([AIP](https://google.aip.dev)). Mutations that take time 
   and members, security settings and tokens, backup, version), and the group says where it is
   served. In this version every route but `GET /v1/version` is served by the leader. On a
   controller that does not lead, `require_admin` checks the caller's key against its own copy of
-  the keys (`admin_keys::held_here`, `Store::local_get`), refuses any other caller `401`, then
-  answers the administrator `307` to the same path and query at the leader's API (the IP address
-  of its member record at port 8443, `torngat_members::leader::Leader`), before the request's body
-  is read, or `503` with `Retry-After: 1` when it knows no leader. The client proves its key to
-  the leader again; no controller acts or writes for another. The CLI takes several API
-  addresses, tries the next one when one cannot be reached or answers `503`, and follows at most
-  3 redirects, each to `https://`, the same path and query, and a server verified as
-  `api.torngat` by the cluster CA. Reads served by a controller from its own copy come later,
-  group by group, from the same table.
+  the keys (`KeyCache::held_here`, `Store::local_get`, refusals from a copy read at most 1 s ago)
+  only for a request it sends on or the version (`auth::key_check`; anything else served off the
+  leader needs the current check), refuses any other caller `401`, then answers the administrator
+  `307` to the same path and query at the leader's API (the IP address of its member record at
+  port 8443, `torngat_members::leader::Leader`), before the request's body is read, or `503` with
+  `Retry-After: 1` when it knows no leader (or has not applied the keys yet); then it reads and
+  drops the body within bounds, so that a client still sending it gets the answer. The client
+  proves its key to the leader again; no controller acts or writes for another. The CLI takes
+  several API addresses and goes on to the next one only when nothing was done at one (nothing
+  sent, a `503` with `Retry-After`, a `503` to a read), with one more round after `Retry-After`
+  (at most 2 s) when no address had a leader; it follows at most 3 redirects, each to `https://`,
+  the same path and query, and a server verified as `api.torngat` by the cluster CA. `torngatd
+  run` warns when `--api-tls` does not take the peer address at port 8443. Reads served by a
+  controller from its own copy come later, group by group, from the same table.
 - Settings that every join looks at are kept in the store and read through a cache of a bounded
   age (`torngat_store::Cached`, 5 s): the TPM vendor roots (`platform/settings/tpmroots`, checked
   by TPM joins), a versioned value carried by backups; a value that cannot be read refuses the

@@ -2,17 +2,22 @@
 //! `api.torngat` whatever the address, in which the client proves the administrator's key (its
 //! certificate in the handshake). The API has no plain HTTP, and takes no token.
 //!
-//! It takes the API addresses of several controllers and tries them in order: the next one when
-//! nothing could be sent to one (no connection, no verified handshake) or when one answers `503`.
-//! A controller that does not lead sends the administrator to the leader with a `307`: followed at
-//! most [`MAX_REDIRECTS`] times, only to `https://` and the same path and query, under the same
-//! checks as any address (the cluster CA, `api.torngat`, the same key proved again).
+//! It takes the API addresses of several controllers and tries them in order: the next one only
+//! when nothing was done at one: nothing could be sent (no connection, no verified handshake, also
+//! at the leader it was sent to), or it answered `503` with `Retry-After` (no leader known, said
+//! before any handler), or `503` to a `GET` or `HEAD` (a read changes nothing). Any other answer,
+//! a `503` to a write included (its outcome may be unknown), is the answer. After a round of every
+//! address in which nothing was done and one said `Retry-After`, it waits that long (at most
+//! [`MAX_RETRY_WAIT`]) and makes one more round. A controller that does not lead sends the
+//! administrator to the leader with a `307`: followed at most [`MAX_REDIRECTS`] times, only to
+//! `https://` and the same path and query, under the same checks as any address (the cluster CA,
+//! `api.torngat`, the same key proved again).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use http::header::{CONTENT_TYPE, HOST, LOCATION};
+use http::header::{CONTENT_TYPE, HOST, LOCATION, RETRY_AFTER};
 use http::{Method, Request, Uri};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Bytes;
@@ -31,6 +36,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Redirects followed for one request, at most: a leader is reached in one; more means that the
 /// controllers do not agree on one (an election).
 pub const MAX_REDIRECTS: usize = 3;
+/// The longest wait before the second round of the addresses, whatever `Retry-After` says.
+const MAX_RETRY_WAIT: Duration = Duration::from_secs(2);
 
 /// A failed call: the API's error, or a failure before there was an answer (`status` 0).
 #[derive(Debug)]
@@ -113,8 +120,11 @@ impl Api {
 enum Failed {
     /// Nothing was sent: no connection, or no verified handshake.
     NotSent(ApiError),
-    /// The request was sent and refused, or its outcome is not known: never sent again, but to
-    /// the next address after a `503`.
+    /// `503` with `Retry-After`: no leader known (or a controller that has not caught up), said
+    /// before any handler, so nothing was done. Its wait, in seconds as the server said it.
+    NoLeader(ApiError, Duration),
+    /// The request was sent and refused, or its outcome is not known: never sent again, but a
+    /// read answered `503` to the next address.
     Sent(ApiError),
 }
 
@@ -122,6 +132,8 @@ enum Failed {
 struct Answer {
     status: u16,
     location: Option<String>,
+    /// `Retry-After`, in seconds; a value that is not a number of seconds is taken as 1.
+    retry_after: Option<Duration>,
     body: Bytes,
 }
 
@@ -290,7 +302,9 @@ impl Client {
     }
 
     /// Sends a request; the body of a 2xx answer, or the error. To each address in turn while
-    /// one cannot be reached or answers `503`, following its redirects to the leader.
+    /// nothing was done at one, following its redirects to the leader; one more round, after
+    /// `Retry-After` (at most [`MAX_RETRY_WAIT`]), when nothing was done anywhere and a controller
+    /// said there was no leader (see the module's documentation).
     pub async fn request(
         &self,
         method: &str,
@@ -300,14 +314,35 @@ impl Client {
         let method = Method::from_bytes(method.to_ascii_uppercase().as_bytes())
             .map_err(|_| local(format!("not an HTTP method: {method}")))?;
         let body = body.map(Bytes::from);
+        // A read changes nothing: any `503` of one is passed over.
+        let read = is_read(&method);
         let mut failed = Vec::new();
-        for api in &self.apis {
-            match self.follow(api, &method, path, body.as_ref()).await {
-                Ok(answer) => return Ok(answer),
-                // The next address may answer: nothing was done here.
-                Err(Failed::NotSent(e)) => failed.push(e),
-                Err(Failed::Sent(e)) if e.status == 503 => failed.push(e),
-                Err(Failed::Sent(e)) => return Err(e),
+        for round in 0..2 {
+            failed.clear();
+            // The longest `Retry-After` heard in this round, and whether every failure was one
+            // where nothing was done: one more round only with both.
+            let mut wait: Option<Duration> = None;
+            let mut nothing_done = true;
+            for api in &self.apis {
+                match self.follow(api, &method, path, body.as_ref()).await {
+                    Ok(answer) => return Ok(answer),
+                    Err(Failed::NotSent(e)) => failed.push(e),
+                    Err(Failed::NoLeader(e, after)) => {
+                        failed.push(e);
+                        wait = wait.max(Some(after));
+                    }
+                    Err(Failed::Sent(e)) if read && e.status == 503 => {
+                        failed.push(e);
+                        nothing_done = false;
+                    }
+                    Err(Failed::Sent(e)) => return Err(e),
+                }
+            }
+            match wait {
+                Some(w) if nothing_done && round == 0 => {
+                    tokio::time::sleep(w.min(MAX_RETRY_WAIT)).await;
+                }
+                _ => break,
             }
         }
         // Each address's failure, with the last one's status.
@@ -332,10 +367,10 @@ impl Client {
         for redirects in 0..=MAX_REDIRECTS {
             let answer = match self.send(&at, method, path, body).await {
                 Ok(a) => a,
-                // Sent there by a controller: the leader, which every other address would name
-                // too.
+                // Sent there by a controller: the leader. Nothing was sent to it: the next
+                // address may reach a leader (another one, after an election).
                 Err(Failed::NotSent(e)) if redirects > 0 => {
-                    return Err(Failed::Sent(local(format!(
+                    return Err(Failed::NotSent(local(format!(
                         "the controller that leads, at {} (where {} sent the request), cannot be \
                          reached: {e}. This machine must reach the API (port 8443) of every \
                          controller",
@@ -348,10 +383,15 @@ impl Client {
                 return Ok(answer.body.to_vec());
             }
             if answer.status != 307 {
-                return Err(Failed::Sent(ApiError {
-                    status: answer.status,
-                    text: error_text(answer.status, &answer.body),
-                }));
+                let (status, text) = (answer.status, error_text(answer.status, &answer.body));
+                return Err(match (status, answer.retry_after) {
+                    (503, Some(after)) => Failed::NoLeader(ApiError { status, text }, after),
+                    (503, None) if !is_read(method) => Failed::Sent(ApiError {
+                        status,
+                        text: text + UNKNOWN_OUTCOME,
+                    }),
+                    _ => Failed::Sent(ApiError { status, text }),
+                });
             }
             at = answer
                 .location
@@ -431,6 +471,10 @@ impl Client {
                 .get(LOCATION)
                 .and_then(|l| l.to_str().ok())
                 .map(str::to_owned);
+            let retry_after = resp.headers().get(RETRY_AFTER).map(|v| {
+                let secs = v.to_str().ok().and_then(|v| v.trim().parse().ok());
+                Duration::from_secs(secs.unwrap_or(1))
+            });
             let body = Limited::new(resp.into_body(), MAX_BODY)
                 .collect()
                 .await
@@ -439,6 +483,7 @@ impl Client {
             Ok(Answer {
                 status,
                 location,
+                retry_after,
                 body,
             })
         };
@@ -447,6 +492,15 @@ impl Client {
             .map_err(|_| sent("the request timed out".into()))?
     }
 }
+
+/// Whether `method` only reads: any `503` to it is passed over to the next address.
+fn is_read(method: &Method) -> bool {
+    *method == Method::GET || *method == Method::HEAD
+}
+
+/// Added to the error of a `503` to a write without `Retry-After`: the server may have made the
+/// change before it could not answer (a write whose commit timed out).
+const UNKNOWN_OUTCOME: &str = " (the change may have been made: read before you send it again)";
 
 /// A TCP connection to `host:port` without Nagle's algorithm: a request's head and body, written
 /// one after the other, are not held back waiting for an acknowledgement. If the option cannot be

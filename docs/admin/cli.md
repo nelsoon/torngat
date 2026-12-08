@@ -41,7 +41,10 @@ openssl x509 -in ~/.config/torngat/ca.pem -outform DER | sha256sum
 ```
 
 An SSH tunnel to the controller's loopback listener (`ssh -N -L 8080:127.0.0.1:8080 root@<controller>`) works too,
-with the default `--api` and the same CA file.
+with the default `--api` and the same CA file. With several controllers, a tunnel (or the loopback listener, on the
+controller itself) works on the controller that leads only: any other one sends the client on to the leader's
+network address, port 8443, which the tunnel does not carry. `torngat member list` shows which one leads (`leader`
+in the `RAFT` column); after a change of leader, open the tunnel again to the new one.
 
 The SHA-256 that the command prints must equal the `CA: sha256:...` line that `torngatd init` printed, which you
 kept when you set the cluster up. If it differs, stop: do not use the file, and find out why. Take the reference
@@ -55,12 +58,16 @@ no option to skip the check.
   `api.torngat`, whatever address you use); the certificate of a node or of the controller's other endpoints is
   refused. `http://` is refused: the API has no plain HTTP. With several controllers, give each one's address,
   comma-separated or with `--api` again (`TORNGAT_API=https://10.0.0.1:8443,https://10.0.0.2:8443`): the client
-  tries them in order, and the next one when one cannot be reached (within 10 seconds) or answers `503` (no controller
-  leads at that moment). Any controller sends the request on to the one that leads; the client follows at most 3 such
-  redirects, only to `https://` addresses where the API's certificate checks as above, proves your key there again,
-  and sends the request there (its body too). Your machine must reach port 8443 of every controller: if the one that
-  leads cannot be reached, the error names its address. After 3 redirects the error says that the cluster has no
-  leader: try again a moment later. `torngat trust` uses the first address that presents the CA.
+  tries them in order, and goes on to the next one only when nothing was done at one: it cannot be reached (within 10
+  seconds) or its certificate does not check, the leader it sent the client to cannot be reached, it answers `503`
+  with `Retry-After` (no controller leads at that moment), or it answers `503` to a read. When every address failed in
+  one of these ways and one said `Retry-After`, the client waits that long (at most 2 seconds) and tries the list once
+  more. Any other answer is the answer, a `503` to a change included: that change may have been made (see below).
+  Any controller sends the request on to the one that leads; the client follows at most 3 such redirects, only to
+  `https://` addresses where the API's certificate checks as above, proves your key there again, and sends the
+  request there (its body too). Your machine must reach port 8443 of every controller: if the one that leads cannot
+  be reached, the error names its address. After 3 redirects the error says that the cluster has no leader: try
+  again a moment later. `torngat trust` uses the first address that presents the CA.
 - `--ca-file PATH` (`TORNGAT_CA_FILE`): the cluster's CA certificate. Default: `~/.config/torngat/ca.pem` if that
   file exists (`torngat trust` writes it there), else `/var/lib/torngat/identity/ca.pem` (on a node of the cluster,
   readable by root only). If it cannot be read, or the server cannot be verified against it,
@@ -72,7 +79,10 @@ no option to skip the check.
 - `-o table|json`: lists are tables by default. `get` (also `show`) always prints JSON. With `-o json`, a list is a JSON array.
 
 Errors go to standard error as `error: <status>: <message>`, with exit code 1. Failures with no HTTP status (the API is
-not reachable, the answer is not JSON, a timeout) also print `error: ...` and exit with 1. A wrong command line
+not reachable, the answer is not JSON, a timeout) also print `error: ...` and exit with 1. A change (create,
+update, delete) answered `503` without `Retry-After`, or with no answer at all, may have been made: the error says
+so. Read before you send it again; a `409` (`ALREADY_EXISTS`, or a changed object) or a `404` right after you run a
+create or a delete again may mean that the first one was done. A wrong command line
 exits with 2. Hidden characters in what the server says (control, bidi and zero-width characters) are shown as
 `^X` or `\u{XXXX}` in tables, errors and console output, and as JSON escapes in JSON.
 

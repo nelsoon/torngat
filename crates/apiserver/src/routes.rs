@@ -458,16 +458,29 @@ pub fn table() -> Table {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
+    use std::collections::BTreeMap;
+
     use super::*;
 
     /// Every route is added with its group, and so has a credential and a place where it is
     /// served: the router is built only by [`Routes::add`] (no other `.route(` in the crate's
-    /// code), no method on a path is there twice, and only the version is served by a controller
-    /// that does not lead.
+    /// code, and nothing that adds routes or services another way: `.nest(`, `.merge(`,
+    /// `.route_service(`, `.nest_service(`, `.fallback_service(`; one `.fallback(`, the unknown
+    /// paths' in `lib.rs`, which go through authentication and the leader's place), no method on
+    /// a path is there twice, and only the version is served by a controller that does not lead.
     #[test]
     fn every_route_has_a_group() {
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let mut found = Vec::new();
+        let mut found: BTreeMap<&str, Vec<std::path::PathBuf>> = BTreeMap::new();
+        const BUILDERS: [&str; 7] = [
+            ".route(",
+            ".nest(",
+            ".merge(",
+            ".route_service(",
+            ".nest_service(",
+            ".fallback_service(",
+            ".fallback(",
+        ];
         let mut dirs = vec![src.clone()];
         while let Some(dir) = dirs.pop() {
             for entry in std::fs::read_dir(&dir).unwrap() {
@@ -478,15 +491,24 @@ mod tests {
                     let text = std::fs::read_to_string(&path).unwrap();
                     // A file's own tests may build routers of their own.
                     let code = &text[..text.find("#[cfg(test)]").unwrap_or(text.len())];
-                    for _ in code.matches(".route(") {
-                        found.push(path.strip_prefix(&src).unwrap_or(&path).to_owned());
+                    for b in BUILDERS {
+                        for _ in code.matches(b) {
+                            found
+                                .entry(b)
+                                .or_default()
+                                .push(path.strip_prefix(&src).unwrap_or(&path).to_owned());
+                        }
                     }
                 }
             }
         }
+        let p = std::path::PathBuf::from;
         assert_eq!(
             found,
-            [std::path::PathBuf::from("routes.rs")],
+            BTreeMap::from([
+                (".route(", vec![p("routes.rs")]),
+                (".fallback(", vec![p("lib.rs")]),
+            ]),
             "a route is added elsewhere than Routes::add, without a group"
         );
 
@@ -507,6 +529,10 @@ mod tests {
                 assert_eq!(r.credential(), Credential::Administrator, "{r:?}");
             }
         }
+        // Only the version is served off the leader. `crate::auth::key_check` relies on it as
+        // well as on its own rule: a controller that does not lead checks a key against its own
+        // copy only for a request it sends on, or for the version. A group served here later
+        // (8d) is checked against the store now; change both together.
         let here: Vec<_> = routes
             .iter()
             .filter(|r| r.group.served() == Served::Here)

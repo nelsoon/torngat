@@ -36,9 +36,11 @@ const PAGE_SIZE: u32 = 100;
 )]
 struct Cli {
     /// API address: https://HOST:PORT. Several, comma-separated or the option given again: the
-    /// API of each controller, tried in order while one cannot be reached or answers 503 (a
-    /// controller that does not lead sends the request to the one that leads). The default is the
-    /// controller's loopback listener, on the controller itself.
+    /// API of each controller, tried in order while nothing was done at one: it cannot be reached,
+    /// or answers 503 with Retry-After (no leader now), or 503 to a read (a controller that does
+    /// not lead sends the request to the one that leads). A 503 to a change is the answer: it may
+    /// have been made. The default is the controller's loopback listener, on the controller
+    /// itself, which works on the leader only when there are several controllers.
     #[arg(
         long,
         global = true,
@@ -1381,11 +1383,16 @@ async fn replace_admin_key(
         let old_name = &k.name;
         c.request("DELETE", &remove_key_path(old_name.as_str(), &old), None)
             .await
-            .map_err(|e| {
-                format!(
+            .map_err(|e| match e.status {
+                // No answer, or the server could not tell: the removal may have been made.
+                0 | 500.. => format!(
+                    "the old key ({old_name}) may or may not have been removed ({e}): run this \
+                     again (it reads the key list and goes on from what it finds)"
+                ),
+                _ => format!(
                     "the old key ({old_name}) was not removed ({e}): both keys are kept; run this \
                      again"
-                )
+                ),
             })?;
         eprintln!("Removed the old key {old_name}.");
     }

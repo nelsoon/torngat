@@ -162,3 +162,208 @@ where
 {
     crate::serve_app(incoming, app, listener).await
 }
+
+/// The loopback address of controller `id` in [`Three`]: `127.0.0.<id>`.
+pub fn ip(id: torngat_store::NodeId) -> std::net::IpAddr {
+    std::net::IpAddr::V4(std::net::Ipv4Addr::new(
+        127,
+        0,
+        0,
+        u8::try_from(id).unwrap(),
+    ))
+}
+
+/// Tries of [`fronts`] at finding one port free on the three addresses.
+const FRONT_TRIES: usize = 32;
+
+/// Binds `127.0.0.1..3` at one port, free on all three: a port free on the first and taken on
+/// another is tried again with a new one, [`FRONT_TRIES`] times at most.
+#[allow(clippy::panic)]
+async fn fronts() -> (
+    u16,
+    BTreeMap<torngat_store::NodeId, tokio::net::TcpListener>,
+) {
+    use std::net::SocketAddr;
+    let mut last = None;
+    for _ in 0..FRONT_TRIES {
+        let first = tokio::net::TcpListener::bind(SocketAddr::new(ip(1), 0))
+            .await
+            .unwrap();
+        let port = first.local_addr().unwrap().port();
+        let mut all = BTreeMap::from([(1, first)]);
+        for id in [2, 3] {
+            match tokio::net::TcpListener::bind(SocketAddr::new(ip(id), port)).await {
+                Ok(l) => {
+                    all.insert(id, l);
+                }
+                Err(e) => {
+                    last = Some(format!("{}:{port}: {e}", ip(id)));
+                    break;
+                }
+            }
+        }
+        if all.len() == 3 {
+            return (port, all);
+        }
+    }
+    panic!(
+        "no port free on 127.0.0.1, 127.0.0.2 and 127.0.0.3 after {FRONT_TRIES} tries (last: {})",
+        last.unwrap_or_default()
+    );
+}
+
+/// Three controllers `m1..m3` (Raft ids 1..3), all voters of one store on the in-process Raft
+/// network, each serving the API over TLS on its own loopback address at the same port
+/// (`127.0.0.<id>:port`), as `torngatd run` serves it: its member record's address is
+/// `127.0.0.<id>:7444`, so a controller that does not lead sends the administrator to
+/// `127.0.0.<leader>:port`. The administrator key is [`admin_key`]; each member's state is under
+/// its own directory of `base` (`m<id>`, uploads included).
+pub struct Three {
+    pub net: TestNet,
+    /// The cluster CA, whose API certificate every controller presents.
+    pub ca: torngat_pki::Ca,
+    pub port: u16,
+    stores: BTreeMap<torngat_store::NodeId, Store>,
+}
+
+impl std::fmt::Debug for Three {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Three")
+            .field("port", &self.port)
+            .finish_non_exhaustive()
+    }
+}
+
+#[allow(clippy::panic)]
+impl Three {
+    /// The cluster, each controller's API on `listener`, the administrator's key written and
+    /// applied by every member.
+    pub async fn form(base: &Path, listener: crate::Listener) -> Self {
+        use torngat_members::leader::Leader;
+        let net = TestNet::default();
+        let ca = torngat_pki::Ca::generate().unwrap();
+        let api = ca.issue_server(torngat_pki::ServerRole::Api).unwrap();
+        let config = server_config(&api.chain_pem, &api.key_pem.unwrap());
+        let (port, fronts) = fronts().await;
+        // Where member `id` is found: its name and peer address, as the peer roster gives them.
+        let records: torngat_members::leader::Records = Arc::new(|id| {
+            Some((
+                torngat_api::Name::new(format!("m{id}")).unwrap(),
+                std::net::SocketAddr::new(ip(id), 7444),
+            ))
+        });
+        let mut stores = BTreeMap::new();
+        for id in 1..=3 {
+            let dir = base.join(format!("m{id}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let store = Store::open(&dir, id, default_config(), net.factory(id))
+                .await
+                .unwrap();
+            net.register(id, store.raft().clone());
+            stores.insert(id, store);
+        }
+        stores[&1]
+            .initialize((1..=3).map(|id| (id, Node::default())).collect())
+            .await
+            .unwrap();
+        for ((id, store), front) in stores.iter().zip(fronts.into_values()) {
+            let mut state = state(store, &base.join(format!("m{id}")));
+            state.leader = Leader::new(store.clone(), records.clone()).with_ports(7443, port);
+            let acceptor = tokio_rustls::TlsAcceptor::from(config.clone());
+            let incoming = futures_util::stream::unfold((front, acceptor), |(l, a)| async move {
+                let (tcp, _) = l.accept().await.ok()?;
+                let tls = a.accept(tcp).await;
+                Some((tls, (l, a)))
+            });
+            tokio::spawn(crate::serve_tls(incoming, state, listener));
+        }
+        let three = Self {
+            net,
+            ca,
+            port,
+            stores,
+        };
+        // At the leader, again while leadership moves.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let leader = three.leader().await;
+            let written = leader
+                .put(
+                    admin_keys_key().unwrap(),
+                    AdminKeys::one(torngat_api::Name::new("test").unwrap(), admin_key().1)
+                        .encode()
+                        .unwrap(),
+                    torngat_store::Precondition::None,
+                )
+                .await;
+            match written {
+                Ok(revision) => {
+                    three.applied_everywhere(revision).await;
+                    return three;
+                }
+                Err(e) => {
+                    assert!(tokio::time::Instant::now() < deadline, "{e}");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+        }
+    }
+
+    /// Waits until every member has applied `revision`.
+    pub async fn applied_everywhere(&self, revision: u64) {
+        for s in self.stores.values() {
+            s.raft()
+                .wait(Some(Duration::from_secs(20)))
+                .applied_index_at_least(Some(revision), "applied")
+                .await
+                .unwrap();
+        }
+    }
+
+    /// The members' ids.
+    pub fn ids(&self) -> Vec<torngat_store::NodeId> {
+        self.stores.keys().copied().collect()
+    }
+
+    pub fn store(&self, id: torngat_store::NodeId) -> &Store {
+        &self.stores[&id]
+    }
+
+    /// The API of member `id`.
+    pub fn api(&self, id: torngat_store::NodeId) -> std::net::SocketAddr {
+        std::net::SocketAddr::new(ip(id), self.port)
+    }
+
+    /// The id of the member that takes itself for the leader, once there is one (within 20 s),
+    /// and that every other member names as such.
+    pub async fn leader_id(&self) -> torngat_store::NodeId {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some((id, _)) = self.stores.iter().find(|(_, s)| s.believes_leader())
+                && self.stores.values().all(|s| s.known_leader() == Some(*id))
+            {
+                return *id;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "no leader");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    pub async fn leader(&self) -> Store {
+        let id = self.leader_id().await;
+        self.store(id).clone()
+    }
+
+    /// The other members than `id`.
+    pub fn others(&self, id: torngat_store::NodeId) -> Vec<torngat_store::NodeId> {
+        self.stores.keys().copied().filter(|m| *m != id).collect()
+    }
+
+    /// Heals the network and stops every member.
+    pub async fn shutdown(self) {
+        self.net.heal();
+        for s in self.stores.values() {
+            s.shutdown().await.unwrap();
+        }
+    }
+}

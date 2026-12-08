@@ -426,9 +426,12 @@ its list, and a name you point at the controllers that remain, or at a restored 
 whatever happens to their addresses.
 
 The API answers on every controller. One that does not lead checks your key, then sends the client to the controller
-that leads, which does the work (the client follows, see [the command-line client](cli.md#connect)). Give the client
-the address of every controller, and let the machine you administer from reach port 8443 of each. During an
-election no controller leads for a moment: the API answers `503`, and the client tries its next address. In this
+that leads, at its peer address, port 8443, which does the work (the client follows, see
+[the command-line client](cli.md#connect)). So keep each controller's network API listener on its peer address at
+port 8443, or on every address (the default): `torngatd run` warns at start when `--api-tls` does not take it. Give
+the client the address of every controller, and let the machine you administer from reach port 8443 of each. During
+an election no controller leads for a moment: the API answers `503` with `Retry-After`, and the client tries its
+next address, then the list once more. An SSH tunnel to a controller's loopback listener works on the leader only. In this
 version joins (port 7444) still work only on the controller that leads: join a node at that one.
 
 If a node can reach no controller of its list any more (after a [restore](backup.md#restore) on a machine with another

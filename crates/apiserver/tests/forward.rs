@@ -7,9 +7,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::collections::BTreeMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::{Arc, LazyLock};
+use std::net::SocketAddr;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use rustls::pki_types::ServerName;
@@ -19,43 +18,24 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::Instant;
 use torngat_apiserver::routes::{Group, Verb};
-use torngat_apiserver::{Listener, serve_tls, testing};
-use torngat_members::leader::{Leader, Records};
-use torngat_pki::{Ca, ServerRole};
-use torngat_store::testnet::TestNet;
-use torngat_store::{Node, NodeId, Store};
+use torngat_apiserver::{Listener, admin_keys, testing};
+use torngat_pki::admin::AdminFingerprint;
 
 const TOKENS: &str = "/v1/platform/joinTokens";
-
-fn ip(id: NodeId) -> IpAddr {
-    IpAddr::V4(Ipv4Addr::new(127, 0, 0, id as u8))
-}
-
-/// The peer address member `id`'s record holds.
-fn peer(id: NodeId) -> SocketAddr {
-    SocketAddr::new(ip(id), 7444)
-}
-
-/// Where member `id` is found: its name and peer address, as the peer roster gives them.
-fn records() -> Records {
-    Arc::new(|id| Some((torngat_api::Name::new(format!("m{id}")).unwrap(), peer(id))))
-}
 
 /// The administrator's key file.
 fn admin() -> Option<&'static str> {
     Some(&testing::admin_key().0)
 }
 
-/// A key file of a key the store does not hold.
-static OTHER: LazyLock<String> = LazyLock::new(|| {
-    torngat_pki::admin::new_admin_key("other")
-        .unwrap()
-        .0
-        .to_string()
+/// A key file of a key the store does not hold, and its fingerprint.
+static OTHER: LazyLock<(String, AdminFingerprint)> = LazyLock::new(|| {
+    let (file, fp) = torngat_pki::admin::new_admin_key("other").unwrap();
+    (file.to_string(), fp)
 });
 
 fn other() -> Option<&'static str> {
-    Some(&OTHER)
+    Some(&OTHER.0)
 }
 
 /// An answer, as read off the connection.
@@ -95,159 +75,29 @@ impl Answer {
     }
 }
 
-struct Member {
-    store: Store,
-    dir: TempDir,
-}
-
-/// Three controllers `m1..m3` (Raft ids 1..3), all voters, their API at `127.0.0.<id>:port`.
+/// Three controllers ([`testing::Three`]) and the directory of their state, with calls to their
+/// APIs made on the socket.
 struct Three {
-    net: TestNet,
-    ca: Ca,
-    port: u16,
-    members: BTreeMap<NodeId, Member>,
+    cluster: testing::Three,
+    _dir: TempDir,
 }
 
-/// Binds `127.0.0.1..3` at one port, free on all three.
-async fn fronts() -> (u16, BTreeMap<NodeId, tokio::net::TcpListener>) {
-    'again: loop {
-        let first = tokio::net::TcpListener::bind(SocketAddr::new(ip(1), 0))
-            .await
-            .unwrap();
-        let port = first.local_addr().unwrap().port();
-        let mut all = BTreeMap::from([(1, first)]);
-        for id in [2, 3] {
-            match tokio::net::TcpListener::bind(SocketAddr::new(ip(id), port)).await {
-                Ok(l) => {
-                    all.insert(id, l);
-                }
-                Err(_) => continue 'again,
-            }
-        }
-        return (port, all);
+impl std::ops::Deref for Three {
+    type Target = testing::Three;
+
+    fn deref(&self) -> &testing::Three {
+        &self.cluster
     }
 }
 
 impl Three {
     /// The cluster, each controller's API on `listener`, the administrator's key written.
     async fn form(listener: Listener) -> Self {
-        let net = TestNet::default();
-        let ca = Ca::generate().unwrap();
-        let api = ca.issue_server(ServerRole::Api).unwrap();
-        let config = testing::server_config(&api.chain_pem, &api.key_pem.unwrap());
-        let (port, fronts) = fronts().await;
-        let mut members = BTreeMap::new();
-        for id in 1..=3 {
-            let dir = TempDir::new().unwrap();
-            let store = Store::open(
-                dir.path(),
-                id,
-                torngat_store::default_config(),
-                net.factory(id),
-            )
-            .await
-            .unwrap();
-            net.register(id, store.raft().clone());
-            members.insert(id, Member { store, dir });
+        let dir = TempDir::new().unwrap();
+        Self {
+            cluster: testing::Three::form(dir.path(), listener).await,
+            _dir: dir,
         }
-        members[&1]
-            .store
-            .initialize((1..=3).map(|id| (id, Node::default())).collect())
-            .await
-            .unwrap();
-        for (m, front) in members.values().zip(fronts.into_values()) {
-            let mut state = testing::state(&m.store, m.dir.path());
-            state.leader = Leader::new(m.store.clone(), records()).with_ports(7443, port);
-            let acceptor = tokio_rustls::TlsAcceptor::from(config.clone());
-            let incoming = futures_util::stream::unfold((front, acceptor), |(l, a)| async move {
-                let (tcp, _) = l.accept().await.ok()?;
-                let tls = a.accept(tcp).await;
-                Some((tls, (l, a)))
-            });
-            tokio::spawn(serve_tls(incoming, state, listener));
-        }
-        let three = Self {
-            net,
-            ca,
-            port,
-            members,
-        };
-        // At the leader, again while leadership moves.
-        let deadline = Instant::now() + Duration::from_secs(20);
-        loop {
-            let leader = three.leader().await;
-            let written = leader
-                .put(
-                    torngat_apiserver::admin_keys::admin_keys_key().unwrap(),
-                    torngat_apiserver::admin_keys::AdminKeys::one(
-                        torngat_api::Name::new("test").unwrap(),
-                        testing::admin_key().1,
-                    )
-                    .encode()
-                    .unwrap(),
-                    torngat_store::Precondition::None,
-                )
-                .await;
-            match written {
-                Ok(revision) => {
-                    three.applied_everywhere(revision).await;
-                    return three;
-                }
-                Err(e) => {
-                    assert!(Instant::now() < deadline, "{e}");
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-            }
-        }
-    }
-
-    /// Waits until every member has applied `revision`.
-    async fn applied_everywhere(&self, revision: u64) {
-        for m in self.members.values() {
-            m.store
-                .raft()
-                .wait(Some(Duration::from_secs(20)))
-                .applied_index_at_least(Some(revision), "applied")
-                .await
-                .unwrap();
-        }
-    }
-
-    fn store(&self, id: NodeId) -> &Store {
-        &self.members[&id].store
-    }
-
-    /// The API of member `id`.
-    fn api(&self, id: NodeId) -> SocketAddr {
-        SocketAddr::new(ip(id), self.port)
-    }
-
-    /// The id of the member that takes itself for the leader, once there is one (within 20 s),
-    /// and that every other member names as such.
-    async fn leader_id(&self) -> NodeId {
-        let deadline = Instant::now() + Duration::from_secs(20);
-        loop {
-            if let Some((id, _)) = self.members.iter().find(|(_, m)| m.store.believes_leader())
-                && self
-                    .members
-                    .values()
-                    .all(|m| m.store.known_leader() == Some(*id))
-            {
-                return *id;
-            }
-            assert!(Instant::now() < deadline, "no leader");
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    }
-
-    async fn leader(&self) -> Store {
-        let id = self.leader_id().await;
-        self.store(id).clone()
-    }
-
-    /// The other members than `id`.
-    fn others(&self, id: NodeId) -> Vec<NodeId> {
-        self.members.keys().copied().filter(|m| *m != id).collect()
     }
 
     /// Sends `method path` with `body` to the API at `to`, on a new connection made with the key
@@ -316,18 +166,15 @@ impl Three {
     /// What tells a controller apart: its address, its API port, its node name.
     fn names(&self) -> Vec<String> {
         let mut names = vec![format!(":{}", self.port)];
-        for id in self.members.keys() {
-            names.push(ip(*id).to_string());
+        for id in self.ids() {
+            names.push(testing::ip(id).to_string());
             names.push(format!("m{id}"));
         }
         names
     }
 
     async fn shutdown(self) {
-        self.net.heal();
-        for m in self.members.values() {
-            m.store.shutdown().await.unwrap();
-        }
+        self.cluster.shutdown().await;
     }
 }
 
@@ -449,11 +296,23 @@ async fn a_read_on_a_follower_sees_the_write_just_made() {
     assert_eq!(read.status, 200, "{}", read.text());
     assert_eq!(read.json()["name"], name.as_str());
     assert_eq!(three.store(b).op_counts(), before, "read by the leader");
+    // The query goes with the path.
+    let page = "/v1/platform/nodes?page_size=2";
+    let sent = three.call(three.api(b), admin(), "GET", page, None).await;
+    assert_eq!(sent.status, 307, "{}", sent.text());
+    assert_eq!(
+        sent.header("location"),
+        Some(format!("https://{}{page}", three.api(leader)).as_str())
+    );
+    let (read, _) = three.follow(three.api(b), "GET", page, None).await;
+    assert_eq!(read.status, 200, "{}", read.text());
     three.shutdown().await;
 }
 
-/// Case 3: the leader changes between the redirect and the request: the former leader sends the
-/// administrator on to the new one, or answers `503`; the request is made at most once.
+/// Case 3: the leader changes between the redirect and the request. Until the former leader
+/// knows the new one, it answers `503` with `Retry-After: 1` (nothing done; or already the
+/// redirect, if it learned it meanwhile); once it knows it, it sends the administrator on to the
+/// new leader, which makes the request: once, the client having sent it once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_redirect_to_a_former_leader_goes_on_or_stops() {
     let three = Three::form(Listener::Network).await;
@@ -481,16 +340,37 @@ async fn a_redirect_to_a_former_leader_goes_on_or_stops() {
         assert!(Instant::now() < deadline, "leadership did not move");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    // Before the former leader knows the new one: no leader known there, nothing done.
+    while three.store(old).known_leader() != Some(next) {
+        assert!(
+            Instant::now() < deadline,
+            "the former leader never names the new one"
+        );
+        let a = three
+            .call(
+                three.api(old),
+                admin(),
+                "POST",
+                TOKENS,
+                Some(&token_request()),
+            )
+            .await;
+        match a.status {
+            503 => assert_eq!(a.header("retry-after"), Some("1"), "{}", a.text()),
+            // It learned the new leader between the check and the call.
+            307 => assert_eq!(location(&a, TOKENS), three.api(next)),
+            s => panic!("{s}: {}", a.text()),
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(three.leader_id().await, next);
+    // It knows it: sent on there, and made there.
     let (a, hops) = three
         .follow(three.api(old), "POST", TOKENS, Some(&token_request()))
         .await;
-    match a.status {
-        200 => assert_eq!(hops.last(), Some(&three.api(three.leader_id().await))),
-        503 => assert!(hops.is_empty(), "{hops:?}"),
-        s => panic!("{s}: {}", a.text()),
-    }
-    let made = usize::from(a.status == 200);
-    assert_eq!(three.tokens().await, made, "made at most once");
+    assert_eq!(hops, [three.api(next)]);
+    assert_eq!(a.status, 200, "{}", a.text());
+    assert_eq!(three.tokens().await, 1, "made once");
     three.shutdown().await;
 }
 
@@ -596,6 +476,49 @@ async fn a_caller_that_is_not_the_administrator_learns_no_address() {
     three.shutdown().await;
 }
 
+/// A key removed that a controller which does not lead has not applied yet still passes its own
+/// check there: it sends the administrator on, `307`; the leader, which checks against the store
+/// now, refuses it, `401`. Once the removal is applied there, it is refused there too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_key_removed_and_not_yet_applied_here_is_refused_by_the_leader() {
+    let three = Three::form(Listener::Network).await;
+    let leader = three.leader_id().await;
+    let behind = three.others(leader)[0];
+    // Cut off, it keeps the leader it knows (it starts no election) and applies nothing more.
+    three.store(behind).raft().runtime_config().elect(false);
+    three.net.isolate(behind);
+    let revision = three
+        .store(leader)
+        .put(
+            admin_keys::admin_keys_key().unwrap(),
+            admin_keys::AdminKeys::one(torngat_api::Name::new("other").unwrap(), OTHER.1)
+                .encode()
+                .unwrap(),
+            torngat_store::Precondition::None,
+        )
+        .await
+        .unwrap();
+    // Not applied there: its copy still holds the key, so it sends the administrator on.
+    let a = three
+        .call(three.api(behind), admin(), "GET", TOKENS, None)
+        .await;
+    assert_eq!(a.status, 307, "{}", a.text());
+    assert_eq!(location(&a, TOKENS), three.api(leader));
+    let a = three
+        .call(three.api(leader), admin(), "GET", TOKENS, None)
+        .await;
+    assert_eq!(a.status, 401, "{}", a.text());
+    // Applied there: refused there.
+    three.net.heal();
+    three.applied_everywhere(revision).await;
+    let a = three
+        .call(three.api(behind), admin(), "GET", TOKENS, None)
+        .await;
+    assert_eq!(a.status, 401, "{}", a.text());
+    assert!(a.header("location").is_none(), "{}", a.text());
+    three.shutdown().await;
+}
+
 /// Case 9: a large body sent to a controller that does not lead (an upload's part) is answered
 /// `307` before it is read: the head alone gets the answer, and nothing was asked of the store
 /// there. The client sends the body again, to the leader only (case 1 for a request with a body).
@@ -679,11 +602,16 @@ async fn no_answer_to_another_caller_names_a_controller() {
         .collect();
     requests.push(("GET".into(), "/v1/nope".into()));
     requests.push(("PUT".into(), "/v1/version".into()));
-    for id in three.members.keys() {
+    for id in three.ids() {
         for (method, path) in &requests {
             for key in [None, other()] {
-                let a = three.call(three.api(*id), key, method, path, None).await;
+                let a = three.call(three.api(id), key, method, path, None).await;
                 assert_eq!(a.status, 401, "m{id} {method} {path}: {}", a.text());
+                assert!(
+                    a.header("location").is_none(),
+                    "m{id} {method} {path}: {}",
+                    a.text()
+                );
                 for name in &names {
                     assert!(
                         !a.text().contains(name.as_str()),

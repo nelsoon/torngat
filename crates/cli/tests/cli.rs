@@ -89,31 +89,37 @@ impl Env {
 
     /// [`Env::exec`] with the CA file `ca` in the environment, or none (the default).
     async fn exec_ca(&self, args: &[&str], key_file: &str, api: &str, ca: Option<&Path>) -> Out {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_torngat"));
-        // HOME is the test's: no file of the user's (`~/.config/torngat/ca.pem`) is a default.
-        cmd.args(args)
-            .env("TORNGAT_API", api)
-            .env("TORNGAT_KEY_FILE", self.dir.path().join(key_file))
-            .env("HOME", self.dir.path().join("home"))
-            .env_remove("TORNGAT_PROJECT");
-        match ca {
-            Some(ca) => cmd.env("TORNGAT_CA_FILE", ca),
-            None => cmd.env_remove("TORNGAT_CA_FILE"),
-        };
-        let o = tokio::task::spawn_blocking(move || cmd.output().unwrap())
-            .await
-            .unwrap();
-        Out {
-            code: o.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
-        }
+        exec_in(self.dir.path(), args, key_file, api, ca).await
     }
 
     async fn ok(&self, args: &[&str]) -> Out {
         let o = self.run(args).await;
         assert_eq!(o.code, 0, "{args:?}: {}", o.stderr);
         o
+    }
+}
+
+/// Runs the binary in the directory `dir` (its key file `key_file`, HOME under it), set up
+/// through the environment, against `api`, with the CA file `ca` or none (the default).
+async fn exec_in(dir: &Path, args: &[&str], key_file: &str, api: &str, ca: Option<&Path>) -> Out {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_torngat"));
+    // HOME is the test's: no file of the user's (`~/.config/torngat/ca.pem`) is a default.
+    cmd.args(args)
+        .env("TORNGAT_API", api)
+        .env("TORNGAT_KEY_FILE", dir.join(key_file))
+        .env("HOME", dir.join("home"))
+        .env_remove("TORNGAT_PROJECT");
+    match ca {
+        Some(ca) => cmd.env("TORNGAT_CA_FILE", ca),
+        None => cmd.env_remove("TORNGAT_CA_FILE"),
+    };
+    let o = tokio::task::spawn_blocking(move || cmd.output().unwrap())
+        .await
+        .unwrap();
+    Out {
+        code: o.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
     }
 }
 
@@ -810,6 +816,12 @@ impl Env {
     /// with that status and the API's error body, as if the store did not answer (`503`) or the
     /// key were refused (`401`). Its URL.
     async fn api_failing(&self, fails: Fails) -> String {
+        self.api_failing_after(fails, None).await
+    }
+
+    /// [`Env::api_failing`], each `503` with `Retry-After: <retry_after>` when given: as a
+    /// controller that knows no leader answers, before any handler.
+    async fn api_failing_after(&self, fails: Fails, retry_after: Option<&'static str>) -> String {
         use axum::extract::Request;
         use axum::middleware::Next;
         use axum::response::IntoResponse;
@@ -826,11 +838,18 @@ impl Env {
                         Some(code) => {
                             let status = if code == 401 { "UNAUTHENTICATED" } else { "UNAVAILABLE" };
                             let body = json!({"error": {"code": code, "message": "made to fail by the test", "status": status}});
-                            (
+                            let mut resp = (
                                 axum::http::StatusCode::from_u16(code).unwrap(),
                                 axum::Json(body),
                             )
-                                .into_response()
+                                .into_response();
+                            if let Some(after) = retry_after.filter(|_| code == 503) {
+                                resp.headers_mut().insert(
+                                    axum::http::header::RETRY_AFTER,
+                                    axum::http::HeaderValue::from_static(after),
+                                );
+                            }
+                            resp
                         }
                         None => next.run(req).await,
                     }
@@ -1403,8 +1422,14 @@ async fn a_cut_replacement_never_leaves_no_key() {
     );
     assert_eq!(keys_held(&e, "c").await, [pair("next", &c), pair("d", &d)]);
 
-    // Step 3 fails: both keys kept, and a run again finishes.
-    let api = e.api_failing(fails_for(d.clone(), "DELETE")).await;
+    // Step 3 refused (here `409`, a change meanwhile): both keys kept, and a run again finishes.
+    let refuses_delete = |key: String| -> Fails {
+        Arc::new(move |m: &str, p: &str, k: Option<String>| {
+            (m == "DELETE" && p.starts_with("/v1/platform/adminKeys") && k.as_ref() == Some(&key))
+                .then_some(409)
+        })
+    };
+    let api = e.api_failing(refuses_delete(d.clone())).await;
     let o = replace_at("c", "d", "d", &api).await;
     assert_ne!(o.code, 0);
     assert!(
@@ -1413,6 +1438,20 @@ async fn a_cut_replacement_never_leaves_no_key() {
         "{}",
         o.stderr
     );
+    assert_eq!(keys_held(&e, "c").await, [pair("next", &c), pair("d", &d)]);
+    // Step 3 without a known outcome (`503`, sent to no other address): it may have been
+    // removed, and the message says so rather than that both are kept.
+    let api = e.api_failing(fails_for(d.clone(), "DELETE")).await;
+    let o = replace_at("c", "d", "d", &api).await;
+    assert_ne!(o.code, 0);
+    assert!(
+        o.stderr
+            .contains("the old key (next) may or may not have been removed")
+            && o.stderr.contains("run this again"),
+        "{}",
+        o.stderr
+    );
+    assert!(!o.stderr.contains("both keys are kept"), "{}", o.stderr);
     assert_eq!(keys_held(&e, "c").await, [pair("next", &c), pair("d", &d)]);
     let o = replace_at("c", "d", "d", &e.api).await;
     assert_eq!(o.code, 0, "{}", o.stderr);
@@ -1746,8 +1785,10 @@ async fn a_redirect_is_followed_only_to_the_api() {
     e.store.shutdown().await.unwrap();
 }
 
-/// Case 10: the leader a controller sends the request to cannot be reached from here: the error
-/// names its address and says that this machine must reach every controller's API.
+/// Case 10: the leader a controller sends the request to cannot be reached from here: nothing was
+/// sent to it, so the next address is tried (another controller may lead by then); when none
+/// answers, the error names the leader's address and says that this machine must reach every
+/// controller's API.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unreachable_leader_is_named() {
     let e = Env::new().await;
@@ -1768,10 +1809,38 @@ async fn an_unreachable_leader_is_named() {
         "{}",
         o.stderr
     );
-    // Not tried again at the next address: every controller sends it to the same leader.
+    // Nothing was sent: the next address is tried, and answers.
     let api = e.api.clone();
     let o = e
         .exec(&["node", "list"], "key", &format!("{a},{api}"))
+        .await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(o.stdout.contains("n1"), "{}", o.stdout);
+    // A write too, made once.
+    let body = e.dir.path().join("token.json");
+    std::fs::write(&body, json!({"ttl_seconds": 3600}).to_string()).unwrap();
+    let o = e
+        .exec(
+            &[
+                "api",
+                "POST",
+                "/v1/platform/joinTokens",
+                "--data",
+                body.to_str().unwrap(),
+            ],
+            "key",
+            &format!("{a},{api}"),
+        )
+        .await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(join_tokens(&e).await, 1);
+    // No address answers: the leader is still named.
+    let o = e
+        .exec(
+            &["node", "list"],
+            "key",
+            &format!("{a},{}", nowhere().await),
+        )
         .await;
     assert_eq!(o.code, 1, "{}", o.stdout);
     assert!(o.stderr.contains(&host), "{}", o.stderr);
@@ -1819,11 +1888,118 @@ async fn the_cli_moves_on_at_a_503_or_an_unreachable_address() {
     let gone_host = gone.trim_start_matches("https://");
     assert!(o.stderr.contains(gone_host), "{}", o.stderr);
     assert!(o.stderr.contains("UNAVAILABLE"), "{}", o.stderr);
+    // A write: a `503` with `Retry-After` (no leader, nothing done) is passed over; a `503`
+    // without it may be an unknown outcome: the answer, never sent elsewhere.
+    let no_leader = e
+        .api_failing_after(std::sync::Arc::new(|_, _, _| Some(503)), Some("1"))
+        .await;
+    let body = e.dir.path().join("token.json");
+    std::fs::write(&body, json!({"ttl_seconds": 3600}).to_string()).unwrap();
+    let post = |apis: String| {
+        let body = body.to_str().unwrap().to_owned();
+        let e = &e;
+        async move {
+            e.exec(
+                &["api", "POST", "/v1/platform/joinTokens", "--data", &body],
+                "key",
+                &apis,
+            )
+            .await
+        }
+    };
+    let o = post(format!("{busy},{api}")).await;
+    assert_eq!(o.code, 1, "{}", o.stdout);
+    assert!(
+        o.stderr.contains("UNAVAILABLE") && o.stderr.contains("may have been made"),
+        "{}",
+        o.stderr
+    );
+    assert_eq!(join_tokens(&e).await, 0, "not sent to the next address");
+    let o = post(format!("{gone},{no_leader},{api}")).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(join_tokens(&e).await, 1, "made once");
     e.store.shutdown().await.unwrap();
 }
 
-/// Case 14: a controller of the earlier version that does not lead answers `503`, as it did, and
-/// redirects nothing: the CLI passes it over to the next address.
+/// G3: after a round of every address in which nothing was done and a controller said
+/// `Retry-After` (no leader, an election), the CLI waits that long, at most 2 s, and makes one
+/// more round, one only; a `503` without it to a read is passed over, with no second round.
+#[tokio::test(flavor = "multi_thread")]
+async fn after_a_round_without_a_leader_the_cli_waits_and_tries_once_more() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+    let e = Env::new().await;
+    let gone = nowhere().await;
+    // No leader at the first request, then served.
+    let got = counter();
+    let once = {
+        let got = got.clone();
+        e.api_failing_after(
+            Arc::new(move |_, _, _| (got.fetch_add(1, Ordering::SeqCst) == 0).then_some(503)),
+            Some("1"),
+        )
+        .await
+    };
+    let t = Instant::now();
+    let o = e
+        .exec(&["node", "list"], "key", &format!("{gone},{once}"))
+        .await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(o.stdout.contains("n1"), "{}", o.stdout);
+    assert_eq!(count(&got), 2);
+    assert!(t.elapsed() >= Duration::from_secs(1), "{:?}", t.elapsed());
+    // Never a leader: two rounds, no more; a long Retry-After is waited 2 s at most.
+    let got: Arc<AtomicUsize> = counter();
+    let never = {
+        let got = got.clone();
+        e.api_failing_after(
+            Arc::new(move |_, _, _| {
+                got.fetch_add(1, Ordering::SeqCst);
+                Some(503)
+            }),
+            Some("30"),
+        )
+        .await
+    };
+    let t = Instant::now();
+    let o = e.exec(&["node", "list"], "key", &never).await;
+    assert_eq!(o.code, 1, "{}", o.stdout);
+    assert!(o.stderr.contains("UNAVAILABLE"), "{}", o.stderr);
+    assert_eq!(count(&got), 2);
+    let took = t.elapsed();
+    assert!(
+        took >= Duration::from_secs(2) && took < Duration::from_secs(20),
+        "{took:?}"
+    );
+    // A `503` without Retry-After to a read: passed over, but no second round.
+    let got: Arc<AtomicUsize> = counter();
+    let busy = {
+        let got = got.clone();
+        e.api_failing(Arc::new(move |_, _, _| {
+            got.fetch_add(1, Ordering::SeqCst);
+            Some(503)
+        }))
+        .await
+    };
+    let o = e
+        .exec(&["node", "list"], "key", &format!("{busy},{never}"))
+        .await;
+    assert_eq!(o.code, 1, "{}", o.stdout);
+    assert_eq!(count(&got), 1);
+    // Nothing sent anywhere (no Retry-After heard): no second round either.
+    let t = Instant::now();
+    let o = e.exec(&["node", "list"], "key", &gone).await;
+    assert_eq!(o.code, 1, "{}", o.stdout);
+    assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+    e.store.shutdown().await.unwrap();
+}
+
+/// Case 14: a controller of the earlier version that does not lead answers `503` without
+/// `Retry-After`, as it did, and redirects nothing: the CLI passes it over to the next address for
+/// a read (`GET`). A write answered so is the answer (its outcome cannot be told from a leader's
+/// write that timed out): with that controller first in the list, writes stop until it is updated
+/// (stated in the changes).
 #[tokio::test(flavor = "multi_thread")]
 async fn an_older_follower_is_passed_over() {
     let e = Env::new().await;
@@ -1838,6 +2014,25 @@ async fn an_older_follower_is_passed_over() {
         .await;
     assert_eq!(o.code, 0, "{}", o.stderr);
     assert_eq!(o.json()["metadata"]["name"], "n1");
+    // A write: stopped there, not sent to the next address.
+    let body = e.dir.path().join("token.json");
+    std::fs::write(&body, json!({"ttl_seconds": 3600}).to_string()).unwrap();
+    let o = e
+        .exec(
+            &[
+                "api",
+                "POST",
+                "/v1/platform/joinTokens",
+                "--data",
+                body.to_str().unwrap(),
+            ],
+            "key",
+            &format!("{older},{api}"),
+        )
+        .await;
+    assert_eq!(o.code, 1, "{}", o.stdout);
+    assert!(o.stderr.contains("may have been made"), "{}", o.stderr);
+    assert_eq!(join_tokens(&e).await, 0);
     e.store.shutdown().await.unwrap();
 }
 
@@ -1878,4 +2073,116 @@ async fn a_body_is_sent_again_to_the_leader_only() {
     assert_eq!(count(&got), 1);
     assert_eq!(join_tokens(&e).await, 1);
     e.store.shutdown().await.unwrap();
+}
+/// The real CLI against three controllers ([`testing::Three`]), given only a controller that does
+/// not lead: a list and a write are sent to the leader (the write made once), and so is an upload
+/// part of 4 MiB, which that controller answers before reading it: the leader keeps it, once; the
+/// controller that sent it on keeps nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_cli_works_through_a_controller_that_does_not_lead() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let three = testing::Three::form(dir.path(), Listener::Network).await;
+    let ca = dir.path().join(CA);
+    std::fs::write(&ca, three.ca.cert_pem()).unwrap();
+    write_private(&dir.path().join("key"), testing::admin_key().0.as_bytes());
+    let leader = three.leader_id().await;
+    let follower = three.others(leader)[0];
+    let api = format!("https://{}", three.api(follower));
+    let run = |args: Vec<String>| {
+        let (api, ca) = (api.clone(), ca.clone());
+        let dir = dir.path().to_owned();
+        async move {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            exec_in(&dir, &args, "key", &api, Some(&ca)).await
+        }
+    };
+    let file = |name: &str, bytes: &[u8]| {
+        let p = dir.path().join(name);
+        std::fs::write(&p, bytes).unwrap();
+        p.to_str().unwrap().to_owned()
+    };
+    let call = |method: &str, path: &str, data: Option<String>| {
+        let mut args = vec!["api".to_owned(), method.to_owned(), path.to_owned()];
+        if let Some(d) = data {
+            args.extend(["--data".to_owned(), d]);
+        }
+        run(args)
+    };
+    // A node, as the controller records it.
+    let node = json!({"metadata": {"name": "n1", "scope": {"kind": "platform"}},
+        "spec": {"roles": ["compute"]}, "status": {}});
+    three
+        .store(leader)
+        .put(
+            Key::new("platform", ["nodes", "n1"]).unwrap(),
+            serde_json::to_vec(&node).unwrap(),
+            Precondition::Absent,
+        )
+        .await
+        .unwrap();
+    let o = run(vec!["node".into(), "list".into()]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(o.stdout.contains("n1"), "{}", o.stdout);
+    let o = run(vec!["version".into()]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let token = file(
+        "token.json",
+        json!({"ttl_seconds": 3600}).to_string().as_bytes(),
+    );
+    let o = call("POST", "/v1/platform/joinTokens", Some(token)).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let o = call("GET", "/v1/platform/joinTokens", None).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(o.json()["items"].as_array().unwrap().len(), 1, "made once");
+
+    // A platform image to upload, of 4 MiB.
+    let disk: Vec<u8> = (0..4u32 << 20).map(|i| (i % 251) as u8).collect();
+    for (path, body) in [
+        (
+            "/v1/platform/storagePools?storage_pool_id=n1-data",
+            json!({"spec": {"node": "n1", "driver": "lvm", "source": "data"}}),
+        ),
+        (
+            "/v1/platform/volumeTypes?volume_type_id=fast",
+            json!({"spec": {"pools": ["n1-data"]}}),
+        ),
+        (
+            "/v1/platform/images?image_id=big",
+            json!({"spec": {"source": {"checksum": {"sha256": torngat_pki::hex_sha256(&disk)}},
+                "volume_type": "fast"}}),
+        ),
+    ] {
+        let data = file("body.json", body.to_string().as_bytes());
+        let o = call("POST", path, Some(data)).await;
+        assert_eq!(o.code, 0, "{path}: {}", o.stderr);
+    }
+    let part = file("part", &disk);
+    let o = call("PUT", "/v1/platform/images/big/upload/parts/1", Some(part)).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(o.json()["bytes"], json!(disk.len()));
+    let o = call("GET", "/v1/platform/images/big/upload", None).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(o.json()["parts"], json!([{"part": 1, "bytes": disk.len()}]));
+    // Kept by the leader alone.
+    let files = |id: u64| -> Vec<std::path::PathBuf> {
+        let mut found = Vec::new();
+        let mut dirs = vec![dir.path().join(format!("m{id}")).join("uploads")];
+        while let Some(d) = dirs.pop() {
+            for entry in std::fs::read_dir(&d).into_iter().flatten() {
+                let p = entry.unwrap().path();
+                if p.is_dir() {
+                    dirs.push(p);
+                } else {
+                    found.push(p);
+                }
+            }
+        }
+        found
+    };
+    assert!(files(follower).is_empty(), "{:?}", files(follower));
+    assert!(!files(leader).is_empty());
+    let o = call("POST", "/v1/platform/images/big/upload:finish", None).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(o.json()["status"]["download_bytes"], json!(disk.len()));
+    three.shutdown().await;
 }

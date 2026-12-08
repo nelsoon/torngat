@@ -73,11 +73,18 @@ On the controller, `torngatd` serves the API with TLS only, on two listeners. Th
 
 With several controllers, each one answers the API. A controller that does not lead the store checks your key, then
 sends the client to the network address (port 8443) of the controller that leads, which checks it again and does the
-work. So the machine you administer from must reach port 8443 of every controller, not only of the one you give it.
-Give the client the address of every controller ([several addresses](cli.md#connect)).
+work. That address is the IP address the controllers know the leader by (its peer address, which `torngat member
+list` shows) at port 8443, whatever `--api-tls` says: so with several controllers, keep each one's network listener
+on its peer address, port 8443 (or on every address, the default). `torngatd run` logs a warning at start when
+`--api-tls` does not take that address. The machine you administer from must reach port 8443 of every controller, not
+only of the one you give it. Give the client the address of every controller ([several addresses](cli.md#connect)).
+The loopback listener, and an SSH tunnel to it, work on the controller that leads only (a controller that does not
+lead sends the client to the leader's network address, which a tunnel does not carry): `torngat member list` shows
+which one leads; after a change of leader, tunnel to the new one.
 
 To move the network listener to one address, such as the controller's address on the management network, change the
-daemon's command line with a drop-in, on the controller:
+daemon's command line with a drop-in, on the controller. With several controllers, that address must be the
+controller's peer address, at port 8443 (above):
 
 ```sh
 mkdir -p /etc/systemd/system/torngatd.service.d
