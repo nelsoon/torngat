@@ -353,6 +353,39 @@ async fn a_removal_by_name_can_name_the_key_it_removes() {
     e.store.shutdown().await.unwrap();
 }
 
+/// With the administrator keys missing from the store, or unreadable, every caller with a key is
+/// answered `500` (not a refusal of its key, which cannot be checked); a caller without a key is
+/// still refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn missing_keys_are_an_error_not_a_refusal() {
+    let e = env().await;
+    let key = torngat_apiserver::admin_keys::admin_keys_key().unwrap();
+    for bad in [None, Some(b"{}".to_vec())] {
+        match bad.clone() {
+            Some(v) => e
+                .store
+                .put(key.clone(), v, torngat_store::Precondition::None)
+                .await
+                .unwrap(),
+            None => e
+                .store
+                .delete(key.clone(), torngat_store::Precondition::None)
+                .await
+                .unwrap(),
+        };
+        // A fresh server: nothing kept from a read before.
+        let dir = TempDir::new().unwrap();
+        let app = router(testing::state(&e.store, dir.path()));
+        for k in [testing::admin(), other_key()] {
+            let (s, v) = call_as(&app, "GET", BASE, None, k).await;
+            assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR, "{bad:?} {v}");
+        }
+        let (s, _) = call_as(&app, "GET", BASE, None, ClientKey(None)).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+    }
+    e.store.shutdown().await.unwrap();
+}
+
 /// A flood of requests with a key the store does not hold costs the store at most one read per
 /// second (the list they are refused from is at most a second old), and none of them is let in.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

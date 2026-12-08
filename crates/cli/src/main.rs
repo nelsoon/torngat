@@ -154,6 +154,7 @@ enum AdminKeyCmd {
         #[arg(value_parser = parse_name)]
         name: Name,
         /// `torngatk1-sha256:<64 hex>`, as `torngat admin-key new` printed it
+        #[arg(allow_hyphen_values = true)]
         fingerprint: String,
     },
     /// Remove a key: refused for the last one and for the key of --key-file (remove it with
@@ -163,7 +164,7 @@ enum AdminKeyCmd {
         name: Name,
         /// Remove it only if it is this key (`torngatk1-sha256:<64 hex>`): another key put under
         /// that name meanwhile stays
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         fingerprint: Option<String>,
     },
     /// Replace the key of --key-file by the key of --new-key-file: adds the new key, makes one
@@ -1323,8 +1324,14 @@ async fn replace_admin_key(
                     let body = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
                     c.request("POST", ADMIN_KEYS, Some(body))
                     .await
-                    .map_err(|e| {
-                        format!("the new key was not added ({e}): nothing changed, the old key is kept")
+                    .map_err(|e| match e.status {
+                        // No answer, or the server could not tell: the write may have been made.
+                        0 | 500.. => format!(
+                            "the new key may or may not have been added ({e}): run this again"
+                        ),
+                        _ => format!(
+                            "the new key was not added ({e}): nothing changed, the old key is kept"
+                        ),
                     })?;
                     eprintln!("Added the new key as {name}.");
                     Some(name.clone())
@@ -2032,6 +2039,27 @@ mod tests {
                 "power_state": "stopped", "future": [1]}})
         );
         assert!(update_body(&json!({"spec": {}}), |_| {}).is_err());
+    }
+
+    /// A key file given where a fingerprint goes (a mistake) is taken as the value, not echoed by
+    /// the parser, and the fingerprint check names no part of it.
+    #[test]
+    fn a_key_given_as_a_fingerprint_is_never_echoed() {
+        let (file, _) = torngat_pki::admin::new_admin_key("t").unwrap();
+        for text in [file.as_str(), "-----BEGIN PRIVATE KEY-----"] {
+            let given = match parsed(&["admin-key", "add", "laptop", text]) {
+                Command::AdminKey(AdminKeyCmd::Add { fingerprint, .. }) => fingerprint,
+                c => panic!("{c:?}"),
+            };
+            let removed = match parsed(&["admin-key", "remove", "laptop", "--fingerprint", text]) {
+                Command::AdminKey(AdminKeyCmd::Remove { fingerprint, .. }) => fingerprint.unwrap(),
+                c => panic!("{c:?}"),
+            };
+            for f in [given, removed] {
+                let e = torngat_pki::admin::AdminFingerprint::parse(&f).unwrap_err();
+                assert!(!e.contains("PRIVATE") && !e.contains("BEGIN"), "{e}");
+            }
+        }
     }
 
     fn parsed(argv: &[&str]) -> Command {

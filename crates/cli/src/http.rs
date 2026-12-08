@@ -122,6 +122,16 @@ impl KeyFile {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| bad.to_string())?;
         let [cert] = <[CertificateDer<'static>; 1]>::try_from(certs).map_err(|_| bad)?;
+        // One key block: counted on the text, so that no other key is decoded or copied.
+        let keys = text
+            .split(|b| *b == b'\n')
+            .filter(|l| {
+                l.starts_with(b"-----BEGIN ") && l.trim_ascii_end().ends_with(b"PRIVATE KEY-----")
+            })
+            .count();
+        if keys != 1 {
+            return Err(bad.into());
+        }
         // The certificate's key: P-256, or refused.
         torngat_pki::admin::AdminFingerprint::of_cert(&cert)
             .map_err(|e| format!("the key file's certificate: {e}"))?;
@@ -509,10 +519,14 @@ mod tests {
         assert_eq!(format!("{k:?}"), "KeyFile(<redacted>)");
         let key_only = &file[file.find("-----BEGIN PRIVATE KEY").unwrap()..];
         let cert_only = &file[..file.find("-----BEGIN PRIVATE KEY").unwrap()];
+        let (other, _) = torngat_pki::admin::new_admin_key("other").unwrap();
+        let other_key = &other[other.find("-----BEGIN PRIVATE KEY").unwrap()..];
         for bad in [
             key_only.to_owned(),
             cert_only.to_owned(),
             format!("{cert_only}{}", file.as_str()),
+            format!("{}{other_key}", file.as_str()),
+            format!("{cert_only}{other_key}{key_only}"),
             String::new(),
             "not pem".into(),
         ] {

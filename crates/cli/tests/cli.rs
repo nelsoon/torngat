@@ -1353,8 +1353,18 @@ async fn a_cut_replacement_never_leaves_no_key() {
     assert_eq!(keys_held(&e, "c").await, [("next".into(), c.clone())]);
     assert_ne!(old, b);
 
-    // Step 1 refused: the new key is not added; the old one is kept.
+    // Step 1 refused (a name already taken): the new key is not added; the old one is kept.
     let d = make("d").await;
+    let o = replace_at("c", "d", "next", &e.api).await;
+    assert_ne!(o.code, 0);
+    assert!(
+        o.stderr.contains("the new key was not added") && o.stderr.contains("nothing changed"),
+        "{}",
+        o.stderr
+    );
+    assert_eq!(keys_held(&e, "c").await, [pair("next", &c)]);
+
+    // Step 1 without a known outcome (the store does not answer): it may have been added.
     let api = e
         .api_failing(Arc::new(|m: &str, p: &str, _: Option<String>| {
             (m == "POST" && p == "/v1/platform/adminKeys").then_some(503)
@@ -1363,7 +1373,9 @@ async fn a_cut_replacement_never_leaves_no_key() {
     let o = replace_at("c", "d", "d", &api).await;
     assert_ne!(o.code, 0);
     assert!(
-        o.stderr.contains("the new key was not added") && o.stderr.contains("nothing changed"),
+        o.stderr
+            .contains("the new key may or may not have been added")
+            && o.stderr.contains("run this again"),
         "{}",
         o.stderr
     );

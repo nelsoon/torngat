@@ -62,11 +62,15 @@ administrator any more: the key is made and kept on the administrator's own mach
 - `torngatd restore` takes `--admin-key` every time, on an empty directory and in place: the restored cluster takes
   that key alone, never the backup's keys ([Restore](backup.md#restore)).
 - `admin-token` and `admin-token.new` files are no longer read or written; `torngatd member reset` still deletes them.
-- `torngatd set-admin-key` and `torngatd restore` delete the admin token's digest from the store: a `torngatd` of an
-  earlier version then refuses to start on that store, instead of taking the old token again.
+- `torngatd set-admin-key` deletes the admin token's digest from the store, and `torngatd restore` leaves it out of
+  the restored store: a `torngatd` of an earlier version then refuses to start on that store, instead of taking the
+  old token again.
 - **After this update an existing controller does not start**: `torngatd run` stops, saying that its store holds no
   administrator keys. On a controller that is the only voter, stop `torngatd`, run `torngatd set-admin-key` with your
-  new key's fingerprint, and start it. A backup made before this update restores only with `--admin-key`.
+  new key's fingerprint, and start it. A cluster with several voting controllers cannot be given a key this way
+  (`set-admin-key` refuses there): stop every controller for good, [restore](backup.md#restore) a backup with
+  `--admin-key` on one machine (in place or on a new one), then make the others standby controllers again; or set the
+  cluster up again. A backup made before this update restores with `--admin-key`, as every restore.
 
 ## Set the administrator's key on the node
 

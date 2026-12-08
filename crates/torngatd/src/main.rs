@@ -108,7 +108,9 @@ enum Cmd {
         /// The fingerprint of the administrator's key (`torngatk1-sha256:<64 hex>`), which
         /// `torngat admin-key new` made and printed on the administrator's own machine: the key
         /// the API takes, kept as `admin`. No secret is made or written here.
-        #[arg(long)]
+        // A value that starts with `-` (a key file pasted by mistake) is taken as the value, which
+        // the fingerprint check refuses without echoing it: clap would echo it whole.
+        #[arg(long, allow_hyphen_values = true)]
         admin_key: String,
         /// Whether nodes must hold their key in an attested TPM.
         #[arg(long, value_enum, default_value_t = TpmRequirement::Required)]
@@ -193,6 +195,7 @@ enum Cmd {
         #[arg(long, default_value = "/var/lib/torngat")]
         data: PathBuf,
         /// The key's fingerprint, `torngatk1-sha256:<64 hex>` (`torngat admin-key new`).
+        #[arg(allow_hyphen_values = true)]
         fingerprint: String,
         /// Its name in the cluster.
         #[arg(long, default_value = "admin")]
@@ -231,7 +234,7 @@ enum Cmd {
         /// every restore, on an empty state directory and in place: it is the restored cluster's
         /// one administrator key, kept as `admin`; the backup's keys are not restored (a key
         /// removed since the backup does not come back).
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         admin_key: String,
     },
     /// This node's membership of the store (a standby controller).
@@ -3125,6 +3128,44 @@ mod tests {
         let to_node = run.find("return run_node(").unwrap();
         let to_controller = run.find("run_controller(").unwrap();
         assert!(agent < to_node && to_node < to_controller);
+    }
+
+    /// A key file given where a fingerprint goes (a mistake) is refused without being echoed:
+    /// clap takes it as the value, and the fingerprint check names no part of it. For `init`,
+    /// `restore` and `set-admin-key`.
+    #[test]
+    fn a_key_given_as_a_fingerprint_is_never_echoed() {
+        use clap::Parser;
+        let (file, _) = torngat_pki::admin::new_admin_key("t").unwrap();
+        for text in [file.as_str(), "-----BEGIN PRIVATE KEY-----"] {
+            for argv in [
+                vec!["torngatd", "init", "--name", "n1", "--admin-key", text],
+                vec!["torngatd", "restore", "--backup", "b", "--admin-key", text],
+                vec!["torngatd", "set-admin-key", text],
+            ] {
+                let said = match Cli::try_parse_from(&argv) {
+                    Err(e) => e.to_string(),
+                    Ok(cli) => match cli.cmd {
+                        Cmd::Init { admin_key, .. } | Cmd::Restore { admin_key, .. } => {
+                            admin_keys_from(&admin_key, ADMIN_KEY_NAME)
+                                .unwrap_err()
+                                .to_string()
+                        }
+                        Cmd::SetAdminKey { fingerprint, .. } => {
+                            admin_keys_from(&fingerprint, ADMIN_KEY_NAME)
+                                .unwrap_err()
+                                .to_string()
+                        }
+                        _ => unreachable!(),
+                    },
+                };
+                assert!(
+                    !said.contains("PRIVATE") && !said.contains("BEGIN"),
+                    "{:?}: {said}",
+                    argv[1]
+                );
+            }
+        }
     }
 
     /// A fingerprint for the tests.

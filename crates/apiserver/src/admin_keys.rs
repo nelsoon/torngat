@@ -177,11 +177,22 @@ pub(crate) async fn read(store: &Store) -> Result<(AdminKeys, u64), ApiError> {
     let found: Option<Versioned> = store.get(&key).await?;
     found
         .and_then(|v| Some((AdminKeys::decode(&v.value)?, v.revision)))
-        .ok_or_else(|| {
-            ApiError::Internal(
-                "the administrator keys are missing from the store, or unreadable".into(),
-            )
-        })
+        .ok_or_else(missing)
+}
+
+/// The answer when the store holds no administrator keys this version reads: `500`, for every
+/// caller (never a refusal of the caller's key, which cannot be checked).
+fn missing() -> ApiError {
+    ApiError::Internal("the administrator keys are missing from the store, or unreadable".into())
+}
+
+/// Refuses a change of the keys unless `keys` (the list read for its compare-and-swap) still holds
+/// the key the request was made with: one removed after the request was let in changes nothing.
+fn still_held(keys: &AdminKeys, by: &ClientKey) -> Result<(), ApiError> {
+    match by.0 {
+        Some(fp) if keys.holds(&fp) => Ok(()),
+        _ => Err(ApiError::Unauthenticated),
+    }
 }
 
 /// How old, at most, the list is that a key is refused from without a read of its own. The CLI's
@@ -212,11 +223,10 @@ impl KeyCache {
         fingerprint: &AdminFingerprint,
     ) -> Result<bool, ApiError> {
         let cached = self.0.get(store, |v| v.and_then(AdminKeys::decode)).await?;
-        if !cached
-            .as_ref()
-            .as_ref()
-            .is_some_and(|k| k.holds(fingerprint))
-        {
+        let Some(keys) = cached.as_ref() else {
+            return Err(missing());
+        };
+        if !keys.holds(fingerprint) {
             return Ok(false);
         }
         Ok(read(store).await?.0.holds(fingerprint))
@@ -280,6 +290,7 @@ pub async fn add_key(
     let fingerprint =
         AdminFingerprint::parse(&req.fingerprint).map_err(ApiError::InvalidArgument)?;
     let (keys, revision) = read(&st.store).await?;
+    still_held(&keys, &by)?;
     if keys.keys().iter().any(|k| k.name == req.name) {
         return Err(ApiError::AlreadyExists(format!(
             "platform/adminKeys/{}",
@@ -321,6 +332,7 @@ pub async fn remove_key(
         .map(|f| AdminFingerprint::parse(&f).map_err(ApiError::InvalidArgument))
         .transpose()?;
     let (keys, revision) = read(&st.store).await?;
+    still_held(&keys, &by)?;
     let removed = keys
         .keys()
         .iter()
@@ -466,6 +478,50 @@ mod tests {
             .unwrap_or_else(|| unreachable!());
         assert!(!fewer.holds(&AdminFingerprint([1; 32])));
         assert!(fewer.holds(&AdminFingerprint([2; 32])));
+    }
+
+    /// A change by a key that the list read for its compare-and-swap no longer holds (removed after
+    /// its request was let in, so the handler is called straight here) is refused `401` and
+    /// changes nothing: neither an add nor a removal.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_key_removed_in_flight_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let store = crate::testing::open_store(dir.path()).await;
+        let st = crate::testing::state(&store, dir.path());
+        let (keys, _) = read(&store).await.unwrap_or_else(|e| unreachable!("{e:?}"));
+        let gone = ClientKey(Some(AdminFingerprint([9; 32])));
+        let entry = AdminKeyEntry {
+            name: name("k2"),
+            fingerprint: AdminFingerprint([2; 32]).to_string(),
+        };
+        let r = add_key(State(st.clone()), Extension(gone), Ok(Json(entry))).await;
+        assert!(matches!(r, Err(ApiError::Unauthenticated)), "{r:?}");
+        let r = remove_key(
+            State(st.clone()),
+            Extension(gone),
+            Path("test".into()),
+            Ok(Query(RemoveAdminKey::default())),
+        )
+        .await;
+        assert!(matches!(r, Err(ApiError::Unauthenticated)), "{r:?}");
+        let (now, _) = read(&store).await.unwrap_or_else(|e| unreachable!("{e:?}"));
+        assert_eq!(now, keys, "nothing changed");
+        // The administrator's own key, held: let through.
+        let entry = AdminKeyEntry {
+            name: name("k2"),
+            fingerprint: AdminFingerprint([2; 32]).to_string(),
+        };
+        let r = add_key(
+            State(st),
+            Extension(crate::testing::admin()),
+            Ok(Json(entry)),
+        )
+        .await;
+        assert!(r.is_ok(), "{r:?}");
+        store
+            .shutdown()
+            .await
+            .unwrap_or_else(|e| unreachable!("{e}"));
     }
 
     /// A change made on a list read before another change committed is refused (`409`), and the
