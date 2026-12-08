@@ -54,12 +54,35 @@ service Control {
   // minute per node (RESOURCE_EXHAUSTED).
   rpc RenewCertificate(RenewCertificateRequest) returns (JoinResponse);
   // The member certificates of the caller, which must have a member record of the store's Raft
-  // group that is not removed, recorded for the key it calls with. Today its peer certificate
-  // (`<node>.peer.torngat`): for the public key of the client certificate of this connection (no
-  // key is taken from the request), the name from the caller's identity, valid for 30 days from
-  // the controller's clock. Renewal is the same call. At most one a minute per node
-  // (RESOURCE_EXHAUSTED).
+  // group that is not removed, recorded for the key it calls with: its peer certificate
+  // (`<node>.peer.torngat`), for the public key of the client certificate of this connection (no
+  // key is taken from the request), and, when it asks, its controller certificate; the name from
+  // the caller's identity, valid for 30 days from the controller's clock. Renewal is the same
+  // call. At most one a minute per node (RESOURCE_EXHAUSTED).
   rpc IssueMemberCertificates(MemberCertificatesRequest) returns (MemberCertificates);
+  // Added with controller members: the keys a leader needs (the cluster CA's key and the platform
+  // key), for the caller, once, while its member record is a controller's that does not vote yet.
+  // The controller answers only as the confirmed leader, to a caller whose record is a
+  // controller's, `learner`, caught up, never given them before, whose node key is held in its
+  // TPM, while the cluster's boot setting names boot and db certificates, and whose boot it has
+  // just proved (a fresh quote over its `Requests` stream); the caller's identity and that stream
+  // unchanged after the proof. Each refusal has its own message (FAILED_PRECONDITION,
+  // PERMISSION_DENIED, UNAVAILABLE while not the leader). At most one attempt a minute per node
+  // (RESOURCE_EXHAUSTED). A node of an earlier release never calls it; a controller of an earlier
+  // release answers UNIMPLEMENTED.
+  rpc GetControllerSecrets(ControllerSecretsRequest) returns (ControllerSecrets);
+}
+
+message ControllerSecretsRequest {
+  string api_version = 1;
+}
+
+// Never logged: its Debug shows neither key, and both are zeroed when it is dropped.
+message ControllerSecrets {
+  // The cluster CA's private key, PEM, as `pki/ca.key` holds it on the first controller.
+  bytes ca_key_pem = 1;
+  // The platform key, as `keys/platform.key` holds it (64 lowercase hex digits).
+  bytes platform_key = 2;
 }
 
 message MemberCertificatesRequest {
@@ -67,6 +90,12 @@ message MemberCertificatesRequest {
   // The node the certificates are for: empty, or the caller's own name. Never used as the name:
   // another node's name is refused (PERMISSION_DENIED).
   string node = 2;
+  // Added with controller members: a PKCS#10 CSR (DER) for a key the node made for its own
+  // controller name (`<node>.controller.torngat`), signed by that key; only its public key is used.
+  // Only for a caller whose member record is a controller's, `learner` or `ready`
+  // (PERMISSION_DENIED otherwise). Empty: not asked. A controller of an earlier release ignores it
+  // and answers without the controller certificate.
+  bytes controller_csr_der = 3;
 }
 
 message MemberCertificates {
@@ -74,6 +103,9 @@ message MemberCertificates {
   string peer_chain_pem = 1;
   // The caller's Raft id, from its member record.
   uint64 member_id = 2;
+  // The controller certificate for the key of `controller_csr_der`, then the cluster CA's
+  // certificate (PEM); empty when it was not asked for.
+  string controller_chain_pem = 3;
 }
 
 message RenewCertificateRequest {

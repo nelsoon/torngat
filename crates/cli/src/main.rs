@@ -180,7 +180,8 @@ enum NodeCmd {
     /// replacing its roles: a node that joined has none and gets no instance until it has
     /// `compute`. `none` removes all roles. Removing `compute` is refused while an instance is
     /// assigned to the node. `standby-controller` makes the node a non-voting member of the
-    /// store (shown as `status.member`)
+    /// store (shown as `status.member`); `controller` on another node than the first makes it a
+    /// controller that takes the keys a leader needs, then votes
     SetRoles {
         #[arg(value_parser = parse_name)]
         name: Name,

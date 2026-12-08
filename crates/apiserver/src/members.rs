@@ -2,8 +2,15 @@
 //!
 //! The role `standby-controller` ([`Role::StandbyController`]) makes the node a non-voting
 //! member: given, it makes a record (state `adding`, a new Raft id); taken away, it marks the
-//! record `removing`. Nothing here changes Raft's own membership: the reconciler does, later, and
-//! only it moves a record on from there.
+//! record `removing`. The role `controller` ([`Role::Controller`]) makes a controller member the
+//! same way, or, given to a standby that is a `learner` or `ready` in place of its role, turns its
+//! record into a controller's (same Raft id, state `learner`: a controller is `ready` only once it
+//! holds the keys); taken away, its record is marked `removing`, from a voter too, unless that
+//! voter is the cluster's first controller, the store records none, it is the last voter, or the
+//! voters that would remain could not form their majority with those in reach
+//! ([`torngat_members::voter_removal`], which the reconciler checks again before it changes the
+//! voters). Nothing here changes Raft's own membership: the reconciler does, later, and only it
+//! moves a record on from there.
 //!
 //! Before the node's record is written (in the update's check), a role that would make a record
 //! is refused for a node that is not active, not enrolled, enrolled with a key in a file while
@@ -53,9 +60,17 @@ pub(crate) async fn read(st: &AppState) -> Result<Members, ApiError> {
     Ok(members)
 }
 
-/// Whether `node` has a member record that is not removed (an error when that cannot be told).
-pub(crate) async fn is_member(st: &AppState, node: &Name) -> Result<bool, ApiError> {
-    Ok(read(st).await?.current(node).map_err(member_err)?.is_some())
+/// The kind of `node`'s member record that is not removed, if it has one (an error when that
+/// cannot be told).
+pub(crate) async fn member_kind(
+    st: &AppState,
+    node: &Name,
+) -> Result<Option<MemberKind>, ApiError> {
+    Ok(read(st)
+        .await?
+        .current(node)
+        .map_err(member_err)?
+        .map(|(_, _, r)| r.kind))
 }
 
 /// What node status shows of `node`'s membership: its record that is not removed, or why that
@@ -113,6 +128,7 @@ fn health(
                 raft_role: None,
                 behind: None,
                 last_contact_ms: None,
+                keys_sent: r.keys_sent,
             };
             if leads {
                 m.raft_role = Some(if id == me {
@@ -230,27 +246,37 @@ fn stored_without_member(node: &Name, e: ApiError) -> ApiError {
 pub(crate) async fn check_roles(st: &AppState, old: &Node, new: &NodeSpec) -> Result<(), ApiError> {
     let node = &old.metadata.name;
     let wants = torngat_members::admit::wanted(&new.roles);
-    if wants.is_some() && new.roles.contains(&Role::Controller) {
+    if new.roles.contains(&Role::Controller) && new.roles.contains(&Role::StandbyController) {
         return Err(ApiError::InvalidArgument(
             "a node is either a controller or a standby controller, not both".into(),
         ));
     }
+    let drops_controller =
+        old.spec.roles.contains(&Role::Controller) && !new.roles.contains(&Role::Controller);
     // Nothing here concerns a member: no record read.
-    if wants.is_none() && new.peer_address.is_none() {
+    if wants.is_none() && new.peer_address.is_none() && !drops_controller {
         return Ok(());
     }
     let members = read(st).await?;
     let current = members.current(node).map_err(member_err)?;
+    // A voter is taken out of the store's Raft group only under `voter_removal`'s rules.
+    if let Some((id, _, r)) = current
+        && drops_controller
+        && r.kind == MemberKind::Controller
+        && r.state == MemberState::Voter
+    {
+        removable_voter(st, &members, node, id)?;
+    }
     // A peer address given for a member is a correction of its record: only while it may take
     // one (`adding`, or once on a controller voter that has none), and not in the update that
-    // takes a non-voting member's role away (its record is marked removing by it).
+    // takes a member's role away (its record is marked removing by it).
     if let (Some((id, _, r)), Some(a)) = (current, new.peer_address)
         && Some(a) != r.address
     {
         if !r.address_may_change() {
             return Err(member_err(MemberError::AddressFixed { id, state: r.state }));
         }
-        if r.kind == MemberKind::NonVoting && wants != Some(r.kind) {
+        if wants != Some(r.kind) && r.state != MemberState::Voter {
             return Err(ApiError::FailedPrecondition(format!(
                 "the peer address of member {id} cannot change in the update that takes its \
                  role away"
@@ -261,9 +287,27 @@ pub(crate) async fn check_roles(st: &AppState, old: &Node, new: &NodeSpec) -> Re
         return Ok(());
     };
     if let Some((id, _, r)) = current {
+        // A standby given the role controller in place of its own: its record becomes a
+        // controller's, once it holds a copy (`learner` or `ready`), under a controller's checks.
+        if r.kind == MemberKind::NonVoting && kind == MemberKind::Controller {
+            if !matches!(r.state, MemberState::Learner | MemberState::Ready) {
+                return Err(ApiError::FailedPrecondition(format!(
+                    "node {node} is member {id} of the store, a standby controller that is {}: it \
+                     becomes a controller only once it is a learner or ready",
+                    r.state.name()
+                )));
+            }
+            let candidate = Node {
+                spec: new.clone(),
+                ..old.clone()
+            };
+            return joins(st, &candidate, &members).await.map(|_| ());
+        }
         if r.kind != kind {
             return Err(ApiError::FailedPrecondition(format!(
-                "node {node} is already member {id} of the store as a controller"
+                "node {node} is already member {id} of the store as a controller: take the role \
+                 controller away first (a controller becomes a standby again only under a new \
+                 number)"
             )));
         }
         let adds = torngat_members::admit::wanted(&old.spec.roles).is_none();
@@ -280,6 +324,46 @@ pub(crate) async fn check_roles(st: &AppState, old: &Node, new: &NodeSpec) -> Re
         ..old.clone()
     };
     joins(st, &candidate, &members).await.map(|_| ())
+}
+
+/// Whether voter `id` of `node` may be taken out of the voters now
+/// ([`torngat_members::voter_removal`]), as this controller sees Raft (it must lead: only the
+/// leader knows who is in reach, and only it can write the record). The first controller's refusal
+/// says it is not possible in this version.
+fn removable_voter(
+    st: &AppState,
+    members: &Members,
+    node: &Name,
+    id: torngat_store::NodeId,
+) -> Result<(), ApiError> {
+    use torngat_members::VoterRemoval;
+    let me = st.store.id();
+    let group = st.store.group();
+    if group.leader != Some(me) {
+        return Err(torngat_store::StoreError::NotLeader {
+            leader: group.leader,
+        }
+        .into());
+    }
+    let first = members.first().ok().flatten();
+    let in_reach = |v| {
+        v == me
+            || group
+                .followers
+                .get(&v)
+                .is_some_and(|(_, c)| c.is_some_and(|c| c <= torngat_members::CONTACT))
+    };
+    torngat_members::voter_removal(&group.voters, in_reach, id, first).map_err(|e| match e {
+        VoterRemoval::First(_) => ApiError::FailedPrecondition(format!(
+            "node {node} is member {id} of the store, the cluster's first controller: taking the \
+             role controller away from it is not possible in this version (every node dials it \
+             until nodes follow the leader)"
+        )),
+        e => ApiError::FailedPrecondition(format!(
+            "node {node} is member {id} of the store, a voter: the role controller is not taken \
+             away now: {e}"
+        )),
+    })
 }
 
 /// What `node` (with the spec it would have) becomes a new member with: the checks of
@@ -415,6 +499,68 @@ pub(crate) async fn follow_roles(
             )));
         }
         match (wants, current) {
+            // A standby given the role controller: its record becomes a controller's.
+            (Some(MemberKind::Controller), Some((id, _, r)))
+                if r.kind == MemberKind::NonVoting
+                    && matches!(r.state, MemberState::Learner | MemberState::Ready) =>
+            {
+                match torngat_members::make_controller(&st.store, id, now).await {
+                    Ok(_) => tracing::info!(%node, member = id,
+                        "member record made a controller's (learner)"),
+                    // Moved on meanwhile: read again.
+                    Err(MemberError::State { .. } | MemberError::Removed(_)) => {}
+                    Err(e) => return Err(member_err(e)),
+                }
+            }
+            // The role `controller` held while the node's record is still a standby's that is not
+            // a learner or ready: `adding`, or being removed (the reconciler marked it `removing`
+            // just before this update could make it a controller's). It is not made a controller's,
+            // and no other record can be made while it is current: the update says so, and the
+            // same update sent again once the standby record is removed makes the controller's
+            // (the arm for a node without a record, below).
+            (Some(MemberKind::Controller), Some((id, _, r))) if r.kind == MemberKind::NonVoting => {
+                return Err(ApiError::FailedPrecondition(format!(
+                    "node {node} holds the role controller, but its member record {id} is a \
+                     standby controller's that is {}: it becomes a controller's only from learner \
+                     or ready; send the same update again once it is, or, if it is being removed, \
+                     once `torngat member list` no longer lists it (a new controller member is \
+                     made then)",
+                    r.state.name()
+                )));
+            }
+            // A controller whose node no longer holds the role `controller` (taken away, or
+            // `standby-controller` given in its place by updates that crossed): ended as a standby
+            // is; a voter too (the update's check allowed it), never the first controller, nor
+            // while the store records none: such a record stays as it is.
+            (w, Some((id, _, r)))
+                if w != Some(MemberKind::Controller)
+                    && r.kind == MemberKind::Controller
+                    && matches!(
+                        r.state,
+                        MemberState::Adding
+                            | MemberState::Learner
+                            | MemberState::Ready
+                            | MemberState::Voter
+                    )
+                    && (r.state != MemberState::Voter
+                        || members.first().ok().flatten().is_some_and(|f| f != id)) =>
+            {
+                use MemberState::*;
+                match torngat_members::set_state_of(
+                    &st.store,
+                    id,
+                    MemberKind::Controller,
+                    &[Adding, Learner, Ready, Voter],
+                    Removing,
+                    now,
+                )
+                .await
+                {
+                    Ok(_) => tracing::info!(%node, member = id, "member record marked removing"),
+                    Err(MemberError::State { .. } | MemberError::Removed(_)) => {}
+                    Err(e) => return Err(member_err(e)),
+                }
+            }
             (Some(_), None) => {
                 let Some(n) = live else {
                     return Ok(members);
@@ -435,9 +581,10 @@ pub(crate) async fn follow_roles(
                 if r.kind == MemberKind::NonVoting && r.state != MemberState::Removing =>
             {
                 use MemberState::*;
-                match torngat_members::set_state(
+                match torngat_members::set_state_of(
                     &st.store,
                     id,
+                    MemberKind::NonVoting,
                     &[Adding, Learner, Ready, Voter],
                     Removing,
                     now,
@@ -539,6 +686,151 @@ mod tests {
         store.shutdown().await.unwrap();
     }
 
+    /// Updates that crossed (one made a standby a controller, the other gave `standby-controller`
+    /// back) leave a controller record whose node holds `standby-controller`: the next update's
+    /// rule marks it `removing`, never a standby's record made of it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_controller_record_whose_node_holds_the_standby_role_is_ended() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = crate::testing::open_store(dir.path()).await;
+        let st = crate::testing::state(&store, dir.path());
+        let now = OffsetDateTime::now_utc();
+        let member = |node: &str, kind| NewMember {
+            node: Name::new(node).unwrap(),
+            kind,
+            address: Some("10.0.0.5:7445".parse().unwrap()),
+            spki_sha256: "cd".repeat(32),
+        };
+        torngat_members::init_first(&store, member("c0", MemberKind::Controller), now)
+            .await
+            .unwrap();
+        let n2 = Name::new("n2").unwrap();
+        let node = serde_json::json!({
+            "metadata": {"name": "n2", "scope": {"kind": "platform"}},
+            "spec": {"roles": ["standby-controller"]},
+            "status": {"phase": "active"},
+        });
+        store
+            .put(
+                node_key(&n2).unwrap(),
+                serde_json::to_vec(&node).unwrap(),
+                torngat_store::Precondition::Absent,
+            )
+            .await
+            .unwrap();
+        let id = torngat_members::create(&store, &member("n2", MemberKind::Controller), now)
+            .await
+            .unwrap();
+        torngat_members::set_state(
+            &store,
+            id,
+            &[MemberState::Adding],
+            MemberState::Learner,
+            now,
+        )
+        .await
+        .unwrap();
+        let members = follow_roles(&st, &n2, None).await.unwrap();
+        let (same, _, r) = members.current(&n2).unwrap().unwrap();
+        assert_eq!(
+            (same, r.kind, r.state),
+            (id, MemberKind::Controller, MemberState::Removing)
+        );
+        store.shutdown().await.unwrap();
+    }
+
+    /// The role `controller` given while the node's standby record was being removed (the
+    /// reconciler marked it `removing` just before the update could make it a controller's): the
+    /// update says to send it again, and the same update once that record is removed makes the
+    /// controller record, so the administrator's call never ends with the role and no member.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_role_controller_held_over_a_standby_being_removed_is_made_by_the_same_update() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = crate::testing::open_store(dir.path()).await;
+        let st = crate::testing::state(&store, dir.path());
+        let now = OffsetDateTime::now_utc();
+        let member = |node: &str, kind| NewMember {
+            node: Name::new(node).unwrap(),
+            kind,
+            address: Some("10.0.0.5:7445".parse().unwrap()),
+            spki_sha256: "cd".repeat(32),
+        };
+        torngat_members::init_first(&store, member("c0", MemberKind::Controller), now)
+            .await
+            .unwrap();
+        let n2 = Name::new("n2").unwrap();
+        let put = |key: torngat_store::Key, v: serde_json::Value| {
+            let store = store.clone();
+            async move {
+                store
+                    .put(
+                        key,
+                        serde_json::to_vec(&v).unwrap(),
+                        torngat_store::Precondition::None,
+                    )
+                    .await
+                    .unwrap();
+            }
+        };
+        put(
+            node_key(&n2).unwrap(),
+            serde_json::json!({
+                "metadata": {"name": "n2", "scope": {"kind": "platform"}},
+                "spec": {"roles": ["controller"], "peer_address": "10.0.0.5:7445"},
+                "status": {"phase": "active"},
+            }),
+        )
+        .await;
+        put(
+            torngat_store::Key::new("platform", ["nodeidentities", "n2"]).unwrap(),
+            serde_json::json!({"spki_sha256": "cd".repeat(32), "key_storage": "tpm",
+                "issue_time": "2027-01-01T00:00:00Z", "not_after": "2028-01-01T00:00:00Z"}),
+        )
+        .await;
+        let list = vec!["ab".repeat(32)];
+        put(
+            torngat_store::Key::new("platform", ["settings", "boot"]).unwrap(),
+            serde_json::json!({"version": 1, "required": false, "pk": list, "kek": list,
+                "db": list, "boot": list}),
+        )
+        .await;
+        let old = torngat_members::create(&store, &member("n2", MemberKind::NonVoting), now)
+            .await
+            .unwrap();
+        torngat_members::set_state(
+            &store,
+            old,
+            &[MemberState::Adding],
+            MemberState::Removing,
+            now,
+        )
+        .await
+        .unwrap();
+        let e = follow_roles(&st, &n2, None).await.unwrap_err();
+        assert!(
+            matches!(&e, ApiError::FailedPrecondition(m) if m.contains("send the same update again")),
+            "{e:?}"
+        );
+        // The reconciler ends it; the same update again makes the controller's record.
+        torngat_members::set_state(
+            &store,
+            old,
+            &[MemberState::Removing],
+            MemberState::Removed,
+            now,
+        )
+        .await
+        .unwrap();
+        let members = follow_roles(&st, &n2, None).await.unwrap();
+        let (id, _, r) = members.current(&n2).unwrap().unwrap();
+        assert!(id > old);
+        assert_eq!(
+            (r.kind, r.state),
+            (MemberKind::Controller, MemberState::Adding)
+        );
+        store.shutdown().await.unwrap();
+    }
+
     /// The list on the leader: each member's role in Raft, its lag behind the leader's last log
     /// and the time since it last answered. On another controller: no Raft field, and a note
     /// naming the leader.
@@ -554,6 +846,7 @@ mod tests {
                 address: Some("192.0.2.9:7445".parse().unwrap()),
                 spki_sha256: "ab".repeat(32),
                 since: OffsetDateTime::UNIX_EPOCH,
+                keys_sent: None,
             };
             (
                 torngat_members::record_key(id).unwrap(),

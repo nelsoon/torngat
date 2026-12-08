@@ -39,7 +39,7 @@ fn validity(chain_pem: &[u8]) -> Res<Validity> {
 }
 
 /// The files of a server certificate in `pki/`: the chain, then the key.
-fn files(role: ServerRole) -> (&'static str, &'static str) {
+pub(crate) fn files(role: ServerRole) -> (&'static str, &'static str) {
     match role {
         ServerRole::Controller => ("controller.pem", "controller.key"),
         ServerRole::Api => ("api.pem", "api.key"),

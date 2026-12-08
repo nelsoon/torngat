@@ -854,12 +854,14 @@ impl World {
     /// What `node` is told of its membership of the store's Raft group (JSON of
     /// [`torngat_api::node::MemberInstruction`]) and at which revision, by the controller whose
     /// Raft id is `own` (the leader: it serves streams only then) in the cluster `uid`:
-    /// - a non-voting member `adding`, `learner` or `ready`: join, with its own address and this
-    ///   controller as its leader (at the larger of the two records' revisions, which both only
-    ///   rise);
+    /// - a member `adding`, `learner` or `ready` (a non-voting member, or a controller that does
+    ///   not vote yet): join, of its record's kind, with its own address and this controller as
+    ///   its leader (at the larger of the two records' revisions, which both only rise); a
+    ///   controller `ready` (it holds the keys) is told to run the controller's services
+    ///   (`run_controller`), which the leader waits for before it makes it a voter;
     /// - a node whose records are all removed: leave, for its latest one (a removed record never
     ///   changes again);
-    /// - anything else (no record, a controller, a member being removed, a leader without a peer
+    /// - anything else (no record, a voter, a member being removed, a leader without a peer
     ///   address): nothing.
     ///
     /// `Err` while some record does not decode or a node has two current ones: what the node is
@@ -892,10 +894,8 @@ impl World {
                     .values()
                     .filter_map(|r| r.as_ref().ok())
                     .find(|l| l.id == own && l.record.is_current());
-                match (r.kind, joining, leader, r.address) {
-                    (MemberKind::NonVoting, true, Some(l), Some(address))
-                        if l.record.kind == MemberKind::Controller =>
-                    {
+                match (joining, leader, r.address) {
+                    (true, Some(l), Some(address)) if l.record.kind == MemberKind::Controller => {
                         let Some(leader_address) = l.record.address else {
                             return Ok(None);
                         };
@@ -911,6 +911,9 @@ impl World {
                                 address: leader_address,
                                 spki_sha256: l.record.spki_sha256.clone(),
                             }),
+                            // A controller that holds the keys runs the controller's services
+                            // before it votes.
+                            run_controller: r.kind == MemberKind::Controller && r.state == S::Ready,
                         };
                         (m.rev.max(l.rev), i)
                     }
@@ -928,6 +931,7 @@ impl World {
                     action: MemberAction::Leave,
                     address: None,
                     leader: None,
+                    run_controller: false,
                 };
                 (m.rev, i)
             }

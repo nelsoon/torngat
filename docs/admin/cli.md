@@ -67,6 +67,7 @@ torngat node delete n2
 torngat node renewal-token n2 --out n2.renewal-token [--ttl-seconds 3600]
 torngat node set-roles n2 compute        # or controller,compute; none removes all roles
 torngat node set-roles n2 compute,standby-controller [--peer-address 10.0.0.2[:7445]]
+torngat node set-roles n3 compute,controller [--peer-address 10.0.0.3[:7445]]
 torngat node set-host-version n2 2026.2.0   # none clears it
 ```
 
@@ -76,6 +77,10 @@ has none and gets no instance until it has `compute` (see [Roles](nodes.md#roles
 `node set-roles` keeps a node's target host version; `node set-host-version <node> none` clears it.
 `standby-controller` makes the node a member of the controllers' store; `--peer-address` is where the other members
 reach it (see [Standby controllers](nodes.md#standby-controllers)); without it, `set-roles` prints the address it took.
+`controller` makes another node a controller that takes the keys and then votes, with stricter checks (its key in its TPM,
+the boot setting's `boot` and `db` lists set; see [More controllers](nodes.md#more-controllers)). Taking `controller`
+away from the first controller is refused (not possible in this version); from another voter it ends its membership,
+refused for the last voter and while the other voters would not keep a majority that answers.
 `node get` shows the membership in `status.member`.
 `node set-host-version` records the host image version a node is meant to run, beside the version it reports (`TARGET`, `-`
 for none; see [Target host version](nodes.md#target-host-version)). It is what `torngatd host-update stage` on the node
@@ -116,8 +121,12 @@ torngat member renew n2
 `member list` shows every member of the controllers' store that is not removed: its number, node, kind, state and
 peer address, and, from the controller that leads the store, its place there (`RAFT`), how many changes it is behind
 (`BEHIND`) and when it last answered (`LAST CONTACT`). On a controller that does not lead, those three columns are
-empty and the command says why. Member certificates' expiry is not shown. See
-[See the members](nodes.md#see-the-members).
+empty and the command says why. Member certificates' expiry is not shown. Under the table, a line says how many
+voters there are and how many of them may be down (two voters tolerate none, three or four tolerate one; with
+exactly two, a warning that losing one for good means a [restore](backup.md#restore)), and a line
+for each controller member that does not vote yet says what it waits for: to be added, the keys a leader needs, or
+(once it holds them) to be made a voter. See [See the members](nodes.md#see-the-members) and
+[More controllers](nodes.md#more-controllers).
 
 `member renew <node>` gives a standby controller a fresh copy of the store, from the controller, while everything
 runs: its membership ends and it becomes a member again under a new number (see
@@ -125,8 +134,9 @@ runs: its membership ends and it becomes a member again under a new number (see
 `standby-controller`, for a controller, and while the membership is already being removed.
 
 On a standby controller itself, with `torngatd` stopped, `torngatd member reset` clears a copy of another cluster
-(after a restore) or of a cluster that is gone (see
-[Clear a standby's copy](nodes.md#clear-a-standbys-copy)).
+(after a restore) or of a cluster that is gone; on a former controller it asks for `yes` and makes it a plain node
+(`--controller <host:port>` on the first controller), and `--replaced` deletes the copies a restore in place set
+aside (see [Clear a standby's copy](nodes.md#clear-a-standbys-copy)).
 
 ## Boot proof
 

@@ -2121,7 +2121,8 @@ async fn a_node_is_wanted_only_what_is_its_own_kind_by_kind() {
 /// What a node is told of its membership of the store's Raft group, from its records alone: a
 /// non-voting member `adding`, `learner` or `ready` joins, with its address and this controller
 /// (the leader) as its leader, at the larger of the two records' revisions; a member being removed
-/// is told nothing; a node whose records are all removed leaves, for its latest; a controller, a
+/// is told nothing; a node whose records are all removed leaves, for its latest; a controller
+/// member that holds the keys (`ready`) is told to run the controller's services; a voter, a
 /// node without a record and a leader without an address get nothing; a record that does not
 /// decode, or two current records of one node, leave what the node is told unknown.
 #[test]
@@ -2138,6 +2139,7 @@ fn a_node_is_told_of_its_membership_from_its_records() {
         address: at(k),
         spki_sha256: format!("{k:02x}").repeat(32),
         since: time::OffsetDateTime::UNIX_EPOCH,
+        keys_sent: None,
     };
     let ctl = record("ctl", MemberKind::Controller, MemberState::Voter, 1);
     let standby = |state| record("s2", MemberKind::NonVoting, state, 2);
@@ -2187,6 +2189,32 @@ fn a_node_is_told_of_its_membership_from_its_records() {
         // Another controller id than this one's: no leader to name, nothing.
         assert_eq!(w.member_of(&n("s2"), 9, uid), Ok(None));
     }
+    // A controller that does not vote yet joins as a standby does, told its kind; once removing,
+    // nothing.
+    for state in [
+        MemberState::Adding,
+        MemberState::Learner,
+        MemberState::Ready,
+    ] {
+        let c = record("c2", MemberKind::Controller, state, 3);
+        let (rev, i) = told(&world(&[(1, &ctl), (6, &c)]), "c2").unwrap().unwrap();
+        assert_eq!(
+            (rev, i.id, i.kind, i.action, i.address),
+            (60, 6, MemberKind::Controller, MemberAction::Join, at(3))
+        );
+        assert_eq!(i.leader.unwrap().id, 1);
+        // Told to run the controller's services once it holds the keys (`ready`) only; a
+        // standby never.
+        assert_eq!(i.run_controller, state == MemberState::Ready, "{state:?}");
+        let s = standby(state);
+        let (_, i) = told(&world(&[(1, &ctl), (2, &s)]), "s2").unwrap().unwrap();
+        assert!(!i.run_controller, "{state:?}");
+    }
+    // A voter (made one from `ready`): nothing more.
+    let c = record("c2", MemberKind::Controller, MemberState::Voter, 3);
+    assert_eq!(told(&world(&[(1, &ctl), (6, &c)]), "c2"), Ok(None));
+    let c = record("c2", MemberKind::Controller, MemberState::Removing, 3);
+    assert_eq!(told(&world(&[(1, &ctl), (6, &c)]), "c2"), Ok(None));
     let removing = standby(MemberState::Removing);
     assert_eq!(told(&world(&[(1, &ctl), (2, &removing)]), "s2"), Ok(None));
     let removed = standby(MemberState::Removed);

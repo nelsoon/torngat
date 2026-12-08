@@ -12,12 +12,23 @@
 //! already is planned no more (or refused by its precondition). At most one change of Raft's
 //! membership per pass, removals first.
 //!
-//! The sequences of this release, both for non-voting members (promotion to voter and the
-//! controllers' own changes come later):
-//! - **Add**: a record `adding` whose node exists, is active and is enrolled with the key the
-//!   record holds is added to Raft as a learner; once Raft's committed membership has it, its
-//!   record is `learner`; once it has replicated to within [`READY_LAG`] entries of the leader's
-//!   last log, `ready`.
+//! The sequences:
+//! - **Add**: a record `adding` whose node exists, is active, holds the role of the record's kind
+//!   (`standby-controller` for a non-voting member, `controller` for a controller) and is enrolled
+//!   with the key the record holds is added to Raft as a learner; once Raft's committed membership
+//!   has it, its record is `learner`. A non-voting member's is `ready` once it has replicated to
+//!   within [`READY_LAG`] entries of the leader's last log. A controller's stays `learner` here: it
+//!   is `ready` once it holds the keys a leader needs (`crate::controller_keys`).
+//! - **Promotion** ([`promotion`]): a controller record `ready` that is a learner of the committed
+//!   membership, while no change is in progress, is made a voter (one voter at a time, by
+//!   `change_membership_if` conditioned on the membership planned from, as every change here)
+//!   once all of this holds: its node passes the add's checks, the level gate included (#217),
+//!   and reports that it runs the controller's services (`status.runs_controller`, which the
+//!   node's `run` sets once they serve; its node is told to by its instruction); it is in reach
+//!   (within [`READY_LAG`] entries, heard from within [`CONTACT`]); and every voter has its record's
+//!   `ready` write, or, [`READY_WAIT`] after it, a majority of them ("does not lead too early").
+//!   The node's checks are read again just before the change. Once Raft's committed membership
+//!   has it as a voter, its record is `voter`.
 //! - **Remove**: a record `removing` is taken out of Raft's membership (a learner needs no answer
 //!   from the member it removes, so an unreachable one is removed too); once the committed
 //!   membership no longer has it, its record is `removed`, for good. A record that a restore
@@ -27,9 +38,12 @@
 //! `learner` or `ready` record whose member Raft no longer has is added again under the same
 //! checks (nothing here removes a member whose record is current, so this is a repair; a node
 //! that no longer passes the checks is logged at each pass until its role is taken away). A
-//! learner in Raft's membership with no current record is taken out of it. Voters are never
-//! changed here. A record this version cannot read stops every step (it could be anyone's).
-//! A record `adding` is added only if its node reports a release at least the cluster level; a
+//! learner in Raft's membership with no current record is taken out of it. A voter is taken out
+//! of the voters only for its record `removing`, under [`demotion`]'s checks, and made one only
+//! under [`promotion`]'s. A record this version cannot read stops every step (it could be
+//! anyone's).
+//! A record `adding` is added only if its node reports a release at least the cluster level (a
+//! controller's as a standby's); a
 //! stored level that does not decode holds every add (logged once per member) and nothing else:
 //! removals go on.
 //!
@@ -43,7 +57,9 @@
 //! checks the API applies when the role is given (`torngat_members::admit::admissible`, one
 //! function for both); a non-voting record whose node no longer holds the role, or is being
 //! removed, is marked `removing` (a record made while the role was being taken away). So the role
-//! and the record agree, and taking the role away ends the membership for good.
+//! and the record agree, and taking the role away ends the membership for good. A controller
+//! record is left alone by this rule: only an administrator's update of the node makes one, turns
+//! a standby's into one, or marks one `removing`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -78,12 +94,16 @@ pub struct RaftView {
     pub matched: BTreeMap<NodeId, u64>,
     /// The leader's last log index.
     pub last_log: u64,
+    /// On the leader: how long ago each other member last acknowledged a heartbeat or an append
+    /// (absent: never).
+    pub contact: BTreeMap<NodeId, Duration>,
 }
 
 impl RaftView {
     /// What `store`'s Raft says now, with the log id of its effective membership (the
     /// precondition of a change).
     pub fn of(store: &Store) -> (Self, Option<openraft::alias::LogIdOf<TypeConfig>>) {
+        use openraft::Instant as _;
         let m = store.raft().metrics();
         let m = m.borrow_watched();
         let committed = m.committed_membership_config.membership();
@@ -95,7 +115,11 @@ impl RaftView {
                 .filter(|id| !voters.contains(id))
                 .collect(),
             voters,
-            settled: m.committed_membership_config.log_id() == m.membership_config.log_id(),
+            // A joint membership is a change in progress too. This reconciler changes one voter
+            // at a time, which openraft makes in one entry, so it never leaves one; a joint
+            // membership found holds every change and record step that waits for a settled one.
+            settled: m.committed_membership_config.log_id() == m.membership_config.log_id()
+                && committed.get_joint_config().len() == 1,
             matched: m
                 .replication
                 .iter()
@@ -103,6 +127,12 @@ impl RaftView {
                 .map(|(id, l)| (*id, l.as_ref().map_or(0, |l| l.index)))
                 .collect(),
             last_log: m.last_log_index.unwrap_or(0),
+            contact: m
+                .heartbeat
+                .iter()
+                .flatten()
+                .filter_map(|(id, t)| Some((*id, t.as_ref()?.elapsed())))
+                .collect(),
         };
         (view, *m.membership_config.log_id())
     }
@@ -110,7 +140,44 @@ impl RaftView {
     fn has(&self, id: NodeId) -> bool {
         self.voters.contains(&id) || self.learners.contains(&id)
     }
+
+    /// Whether member `id` replicated to within [`READY_LAG`] entries of the leader's last log
+    /// and acknowledged the leader within [`CONTACT`]: one that can vote at once.
+    pub fn in_reach(&self, id: NodeId) -> bool {
+        let matched = self.matched.get(&id).copied().unwrap_or(0);
+        matched.saturating_add(READY_LAG) >= self.last_log && self.heard(id)
+    }
+
+    /// Whether member `id` acknowledged the leader within [`CONTACT`].
+    pub fn heard(&self, id: NodeId) -> bool {
+        self.contact.get(&id).is_some_and(|c| *c <= CONTACT)
+    }
+
+    /// Whether the voters have the entry at `index` (a controller record's `ready` write), as the
+    /// leader `leader` sees their replication: every voter, or, once `waited`, a majority of them
+    /// (the leader counts: it wrote it).
+    pub fn voters_have(&self, leader: NodeId, index: u64, waited: bool) -> bool {
+        let have = self
+            .voters
+            .iter()
+            .filter(|v| **v == leader || self.matched.get(v).is_some_and(|m| *m >= index))
+            .count();
+        have == self.voters.len() || (waited && have * 2 > self.voters.len())
+    }
 }
+
+/// How long the leader waits, from a controller record's `ready` write, for every voter to have
+/// it before it makes that member a voter with a majority of them having it ("does not lead too
+/// early": a member that knows the new voter has its record, which is in the log before the
+/// change of voters).
+pub const READY_WAIT: Duration = Duration::from_secs(10);
+
+/// A member is in reach when it acknowledged the leader within this long.
+pub const CONTACT: Duration = torngat_members::CONTACT;
+
+/// How long the leader waits for the voter it hands leadership to before a pass gives up on it
+/// (the next pass, on whichever replica leads then, goes on).
+pub const HAND_OVER_WAIT: Duration = Duration::from_secs(10);
 
 /// One step of one member.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,12 +199,25 @@ pub enum Step {
     /// The record of a node that no longer holds the role (or is being removed) was marked
     /// `removing` ([`follow_roles`]).
     Unwanted(NodeId),
+    /// Make this `ready` controller, a learner, a voter of Raft's membership ([`promotion`]).
+    Promote(NodeId),
+    /// A `ready` controller that Raft's committed membership has as a voter: `voter`.
+    Voter(NodeId),
+    /// Take this voter, whose controller record is `removing`, out of the voters (it stays a
+    /// learner, which the removal of a learner then takes out: [`demotion`]).
+    Demote(NodeId),
+    /// This leader's own record is `removing`: hand leadership to this voter first
+    /// ([`demotion`]).
+    HandOver(NodeId),
 }
 
 impl Step {
     /// Whether it changes Raft's membership (at most one such step per pass).
     pub fn changes_raft(self) -> bool {
-        matches!(self, Step::Add(_) | Step::Remove(_))
+        matches!(
+            self,
+            Step::Add(_) | Step::Remove(_) | Step::Promote(_) | Step::Demote(_) | Step::HandOver(_)
+        )
     }
 }
 
@@ -164,13 +244,13 @@ pub fn plan(
         let learner = raft.learners.contains(&id);
         match r.state {
             MemberState::Removing if learner => removals.push(Step::Remove(id)),
-            // A voter being removed is not this release's (a controller takes part in its own
-            // removal, which comes with controllers' changes).
+            // A voter being removed: [`demotion`] takes it out of the voters, under its own
+            // checks; it is then a learner, removed by the arm above.
             MemberState::Removing if raft.voters.contains(&id) => {}
             // Only once no change is in progress: an add still in flight could commit after.
             MemberState::Removing if raft.settled => records.push(Step::Removed(id)),
             MemberState::Removing => {}
-            MemberState::Adding if r.kind == MemberKind::NonVoting => {
+            MemberState::Adding => {
                 if raft.has(id) {
                     records.push(Step::Learner(id));
                 } else if r.address.is_some() && may_join(id, r) {
@@ -180,14 +260,21 @@ pub fn plan(
             // A learner that Raft no longer has (nothing here removes one whose record is current):
             // added again, under the same checks as a new one; its record stays as it is, and its
             // node takes the data it misses from the leader.
-            MemberState::Learner | MemberState::Ready
-                if r.kind == MemberKind::NonVoting && !raft.has(id) =>
-            {
+            MemberState::Learner | MemberState::Ready if !raft.has(id) => {
                 if r.address.is_some() && may_join(id, r) {
                     additions.push(Step::Add(id));
                 }
             }
-            MemberState::Learner if learner => {
+            // Made a voter ([`promotion`]): its record follows, once no change is in progress.
+            MemberState::Ready
+                if r.kind == MemberKind::Controller
+                    && raft.voters.contains(&id)
+                    && raft.settled =>
+            {
+                records.push(Step::Voter(id));
+            }
+            // A controller's is `ready` only once it holds the keys (`crate::controller_keys`).
+            MemberState::Learner if learner && r.kind == MemberKind::NonVoting => {
                 let matched = raft.matched.get(&id).copied().unwrap_or(0);
                 if matched.saturating_add(READY_LAG) >= raft.last_log {
                     records.push(Step::Ready(id));
@@ -208,6 +295,100 @@ pub fn plan(
         records.push(change);
     }
     records
+}
+
+/// The promotion to plan from `members` and `raft`, read on the leader `leader` at `now`, if
+/// any: the first `ready` controller record that is a learner of Raft's committed membership,
+/// while no change is in progress, whose member is in reach ([`RaftView::in_reach`]) and whose
+/// `ready` write the voters have ([`RaftView::voters_have`]: all of them, or a majority once
+/// [`READY_WAIT`] has passed since it, by the record's own time); `may_promote` says whether its
+/// node may vote now (the node's checks, its report that it runs the controller's services, the
+/// level gate). One voter at a time: the next is planned only from the membership this one made.
+/// Nothing while a record cannot be read, nor while the store does not record the first
+/// controller's id (a store written before it was: fail closed, [`no_first_recorded`]).
+pub fn promotion(
+    members: &Members,
+    raft: &RaftView,
+    leader: NodeId,
+    now: OffsetDateTime,
+    may_promote: impl Fn(NodeId, &Record) -> bool,
+) -> Option<Step> {
+    if !raft.settled || members.unreadable().next().is_some() || no_first_recorded(members) {
+        return None;
+    }
+    members
+        .records()
+        .filter(|(id, r)| {
+            r.kind == MemberKind::Controller
+                && r.state == MemberState::Ready
+                && raft.learners.contains(id)
+                && raft.in_reach(*id)
+        })
+        .find(|(id, r)| {
+            let waited = now - r.since >= READY_WAIT;
+            members
+                .revision(*id)
+                .is_some_and(|written| raft.voters_have(leader, written, waited))
+                && may_promote(*id, r)
+        })
+        .map(|(id, _)| Step::Promote(id))
+}
+
+/// The removal of a voter to plan from `members` and `raft`, read on the leader `leader`, if any:
+/// each controller record `removing` that is a voter of the committed membership is judged in id
+/// order, while no change is in progress, and the first that may be taken out
+/// ([`torngat_members::voter_removal`]: never the first controller, nor while the store does not
+/// record one, nor the last voter, nor when the voters that remain could not form their majority
+/// with those in reach) gives the step ([`Step::Demote`]; [`Step::HandOver`] first when it is the
+/// leader itself: [`hand_over_to`]). Why each is not taken out only when none may be. Nothing while
+/// a record cannot be read.
+pub fn demotion(
+    members: &Members,
+    raft: &RaftView,
+    leader: NodeId,
+) -> Option<Result<Step, Vec<(NodeId, torngat_members::VoterRemoval)>>> {
+    if !raft.settled || members.unreadable().next().is_some() {
+        return None;
+    }
+    let first = members.first().ok().flatten();
+    let reach = |v: NodeId| v == leader || raft.heard(v);
+    let mut refused = Vec::new();
+    for (id, r) in members.records() {
+        if r.kind != MemberKind::Controller
+            || r.state != MemberState::Removing
+            || !raft.voters.contains(&id)
+        {
+            continue;
+        }
+        if let Err(why) = torngat_members::voter_removal(&raft.voters, reach, id, first) {
+            refused.push((id, why));
+            continue;
+        }
+        if id != leader {
+            return Some(Ok(Step::Demote(id)));
+        }
+        // With no voter to hand leadership to (not expected: the rule needs other voters heard
+        // from), the next voter being removed may still go.
+        if let Some(to) = hand_over_to(raft, id, first) {
+            return Some(Ok(Step::HandOver(to)));
+        }
+    }
+    (!refused.is_empty()).then_some(Err(refused))
+}
+
+/// Who the leader `leader`, being removed, hands leadership to: a voter that can lead at once, in
+/// reach ([`RaftView::in_reach`]: caught up, and heard from); the first controller when it is, else
+/// the voter of the lowest id that is. When none is caught up, one heard from, in the same order.
+fn hand_over_to(raft: &RaftView, leader: NodeId, first: Option<NodeId>) -> Option<NodeId> {
+    let order = first
+        .filter(|f| raft.voters.contains(f))
+        .into_iter()
+        .chain(raft.voters.iter().copied())
+        .filter(|v| *v != leader);
+    order
+        .clone()
+        .find(|v| raft.in_reach(*v))
+        .or_else(|| order.clone().find(|v| raft.heard(*v)))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -261,7 +442,7 @@ pub fn may_be_added_at(
 /// Why a member's node may not join now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Refused {
-    /// Its node is not active, does not hold the role `standby-controller`, or is enrolled with
+    /// Its node is not active, does not hold the role of the record's kind, or is enrolled with
     /// another key than the record's.
     Node,
     /// A record `adding` whose node reports no release, one below the cluster level, or a peer
@@ -269,6 +450,9 @@ enum Refused {
     Release,
     /// A record `adding` while the stored cluster level does not decode: no member is added.
     Level,
+    /// A `ready` controller whose node does not report that it runs the controller's services
+    /// (`status.runs_controller`): it is not made a voter.
+    NotRunning,
 }
 
 /// The adds that waited ([`Refused::Release`], [`Refused::Level`]) at the last pass, so that each
@@ -278,22 +462,50 @@ static WAITS: std::sync::Mutex<BTreeSet<(NodeId, Refused)>> =
     std::sync::Mutex::new(BTreeSet::new());
 
 /// Whether `record`'s node may become a member now: its node record exists, is active and holds
-/// the role `standby-controller`, its identity holds the key the record holds, and, for a record
+/// the role of the record's kind, its identity holds the key the record holds, and, for a record
 /// that is `adding`, its reported
 /// release is at least the cluster level ([`may_be_added_at`]; the record stays `adding` until
 /// it is). The level is read only for a record `adding`; one that does not decode holds the add.
 async fn may_join(store: &Store, record: &Record) -> Result<Result<(), Refused>, ReconcileError> {
+    let level = record.state == MemberState::Adding;
+    Ok(node_admits(store, record, level).await?.map(|_| ()))
+}
+
+/// Whether the member of `record`, a `ready` controller, may be made a voter now: the checks of
+/// [`may_join`] with the level gate always (#217: the same check as an add), and its node reports
+/// that it runs the controller's services (`status.runs_controller`, the node's word: it can only
+/// keep itself from voting, or vote as the controller an administrator made it).
+async fn may_promote(
+    store: &Store,
+    record: &Record,
+) -> Result<Result<(), Refused>, ReconcileError> {
+    Ok(node_admits(store, record, true).await?.and_then(|n| {
+        if n.status.runs_controller == Some(true) {
+            Ok(())
+        } else {
+            Err(Refused::NotRunning)
+        }
+    }))
+}
+
+/// [`may_join`]'s checks, with the level gate when `level`; the node record when they pass.
+async fn node_admits(
+    store: &Store,
+    record: &Record,
+    level: bool,
+) -> Result<Result<torngat_api::node::Node, Refused>, ReconcileError> {
     let node: Option<torngat_api::node::Node> =
         read(store, &crate::keys::node(&record.node)?).await?;
     let Some(node) = node.filter(|n| {
         n.status.phase == NodePhase::Active
             && n.spec
                 .roles
-                .contains(&torngat_api::node::Role::StandbyController)
+                .iter()
+                .any(|r| r.member_kind() == Some(record.kind))
     }) else {
         return Ok(Err(Refused::Node));
     };
-    if record.state == MemberState::Adding {
+    if level {
         let level = match torngat_members::level::read(store).await {
             Ok(l) => l.map(|(s, _)| s.level),
             Err(LevelError::Format(_)) => return Ok(Err(Refused::Level)),
@@ -311,12 +523,11 @@ async fn may_join(store: &Store, record: &Record) -> Result<Result<(), Refused>,
         read(store, &crate::keys::node_identity(&record.node)?).await?;
     let same =
         identity.is_some_and(|i| torngat_pki::digest_eq(&i.spki_sha256, &record.spki_sha256));
-    Ok(if same { Ok(()) } else { Err(Refused::Node) })
+    Ok(if same { Ok(node) } else { Err(Refused::Node) })
 }
 
 /// Whether member `id` is one to add now, as its record and its node are read now: a current
-/// non-voting record `adding`, `learner` or `ready`, with an address, whose node may join
-/// ([`may_join`]).
+/// record `adding`, `learner` or `ready`, with an address, whose node may join ([`may_join`]).
 async fn addable(store: &Store, id: NodeId) -> Result<bool, ReconcileError> {
     let Some(v) = store.get(&torngat_members::record_key(id)?).await? else {
         return Ok(false);
@@ -324,13 +535,69 @@ async fn addable(store: &Store, id: NodeId) -> Result<bool, ReconcileError> {
     let Ok(r) = torngat_members::decode(&v.value) else {
         return Ok(false);
     };
-    let wanted = r.kind == MemberKind::NonVoting
-        && matches!(
-            r.state,
-            MemberState::Adding | MemberState::Learner | MemberState::Ready
-        )
-        && r.address.is_some();
+    let wanted = matches!(
+        r.state,
+        MemberState::Adding | MemberState::Learner | MemberState::Ready
+    ) && r.address.is_some();
     Ok(wanted && may_join(store, &r).await?.is_ok())
+}
+
+/// Whether `members` lack a readable first controller's id: no voter is added then
+/// ([`promotion`]), as no voter is removed ([`torngat_members::voter_removal`]).
+fn no_first_recorded(members: &Members) -> bool {
+    !matches!(members.first(), Ok(Some(_)))
+}
+
+/// Whether the last pass logged that a `ready` controller is not made a voter for want of the
+/// first controller's id, so that it is logged once, and again only after it was recorded.
+static NO_FIRST_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Logs once that no `ready` controller of `members` is made a voter while the store does not
+/// record the first controller's id; forgets it once a pass finds the id, or no such controller.
+fn log_no_first(members: &Members) {
+    let waits = no_first_recorded(members)
+        && members
+            .records()
+            .any(|(_, r)| r.kind == MemberKind::Controller && r.state == MemberState::Ready);
+    if waits && !NO_FIRST_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::warn!(
+            "a ready controller is not made a voter: the store does not record the first \
+             controller's id (a store written before it was)"
+        );
+    } else if !waits {
+        NO_FIRST_LOGGED.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The removals of voters refused at the last pass (none of them could be made), so that each is
+/// logged once, and again only after it changed.
+static REFUSED_REMOVAL: std::sync::Mutex<Vec<(NodeId, torngat_members::VoterRemoval)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Logs each of `now`, this pass's refused removals of voters, that the last pass did not refuse
+/// for the same reason.
+fn log_refused_removal(now: Vec<(NodeId, torngat_members::VoterRemoval)>) {
+    let mut last = REFUSED_REMOVAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (id, why) in now.iter().filter(|r| !last.contains(r)) {
+        tracing::warn!(member = id, error = %why,
+            "a voter being removed is not taken out of the voters now (it stays removing)");
+    }
+    *last = now;
+}
+
+/// Whether member `id` is one to make a voter now, as its record and its node are read now: a
+/// current controller record `ready` whose node may vote ([`may_promote`]).
+async fn promotable_now(store: &Store, id: NodeId) -> Result<bool, ReconcileError> {
+    let Some(v) = store.get(&torngat_members::record_key(id)?).await? else {
+        return Ok(false);
+    };
+    let Ok(r) = torngat_members::decode(&v.value) else {
+        return Ok(false);
+    };
+    let wanted = r.kind == MemberKind::Controller && r.state == MemberState::Ready;
+    Ok(wanted && may_promote(store, &r).await?.is_ok())
 }
 
 /// Confirms that this replica leads ([`ReconcileError::NotLeader`] when it does not).
@@ -362,7 +629,7 @@ pub async fn reconcile_once(
         let wanted = matches!(
             r.state,
             MemberState::Adding | MemberState::Learner | MemberState::Ready
-        ) && r.kind == MemberKind::NonVoting;
+        );
         if !wanted || raft.has(id) {
             continue;
         }
@@ -391,13 +658,59 @@ pub async fn reconcile_once(
             }
         }
     }
+    // The `ready` controllers that are learners: whether each may vote now, read only for those.
+    let mut promotable = BTreeSet::new();
+    for (id, r) in members.records() {
+        if r.kind != MemberKind::Controller
+            || r.state != MemberState::Ready
+            || !raft.learners.contains(&id)
+        {
+            continue;
+        }
+        match may_promote(store, r).await? {
+            Ok(()) => {
+                promotable.insert(id);
+            }
+            Err(why) => {
+                if !logged.contains(&(id, why)) {
+                    tracing::info!(member = id, node = %r.node, reason = ?why,
+                        "a controller member that holds the keys is not made a voter yet: its \
+                         node must be active with the role, enrolled with its record's key, \
+                         report a release at least the cluster level, and run the controller's \
+                         services");
+                }
+                waits.insert((id, why));
+            }
+        }
+    }
     *WAITS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = waits;
     let mut steps = plan(&members, &raft, |id, _| joinable.contains(&id));
+    let refused = match demotion(&members, &raft, store.id()) {
+        Some(Ok(step)) if !steps.iter().any(|s| s.changes_raft()) => {
+            steps.push(step);
+            Vec::new()
+        }
+        Some(Err(why)) => why,
+        _ => Vec::new(),
+    };
+    log_refused_removal(refused);
+    log_no_first(&members);
+    if !steps.iter().any(|s| s.changes_raft())
+        && let Some(p) = promotion(&members, &raft, store.id(), now, |id, _| {
+            promotable.contains(&id)
+        })
+    {
+        steps.push(p);
+    }
     for step in &steps {
         confirm(store).await?;
         apply(store, *step, membership, now).await?;
+    }
+    // Leadership handed over: the rest is the next leader's.
+    if steps.iter().any(|s| matches!(s, Step::HandOver(_))) {
+        return Ok(steps);
     }
     steps.extend(follow_roles(store, now).await?);
     Ok(steps)
@@ -516,8 +829,16 @@ pub async fn follow_roles(store: &Store, now: OffsetDateTime) -> Result<Vec<Step
                     continue;
                 };
                 confirm(store).await?;
-                match torngat_members::set_state(store, id, &[r.state], MemberState::Removing, now)
-                    .await
+                // A standby's record only: one made a controller's meanwhile is left as it is.
+                match torngat_members::set_state_of(
+                    store,
+                    id,
+                    MemberKind::NonVoting,
+                    &[r.state],
+                    MemberState::Removing,
+                    now,
+                )
+                .await
                 {
                     Ok(_) => {
                         tracing::info!(%node, member = id,
@@ -550,8 +871,14 @@ pub async fn apply(
     membership: Option<openraft::alias::LogIdOf<TypeConfig>>,
     now: OffsetDateTime,
 ) -> Result<(), ReconcileError> {
-    let set = |id, from, to| async move {
-        match torngat_members::set_state(store, id, &[from], to, now).await {
+    // `ready` is a standby's step only: a record made a controller's meanwhile is left as it is
+    // (the kind is part of the compare-and-swap).
+    let set = |id, kind: Option<MemberKind>, from, to| async move {
+        let moved = match kind {
+            Some(k) => torngat_members::set_state_of(store, id, k, &[from], to, now).await,
+            None => torngat_members::set_state(store, id, &[from], to, now).await,
+        };
+        match moved {
             Ok(_) => {
                 tracing::info!(member = id, state = ?to, "member record moved");
                 Ok(())
@@ -563,9 +890,41 @@ pub async fn apply(
         }
     };
     let edit = match step {
-        Step::Learner(id) => return set(id, MemberState::Adding, MemberState::Learner).await,
-        Step::Ready(id) => return set(id, MemberState::Learner, MemberState::Ready).await,
-        Step::Removed(id) => return set(id, MemberState::Removing, MemberState::Removed).await,
+        Step::Learner(id) => {
+            return set(id, None, MemberState::Adding, MemberState::Learner).await;
+        }
+        Step::Ready(id) => {
+            let standby = Some(MemberKind::NonVoting);
+            return set(id, standby, MemberState::Learner, MemberState::Ready).await;
+        }
+        Step::Removed(id) => {
+            return set(id, None, MemberState::Removing, MemberState::Removed).await;
+        }
+        Step::Voter(id) => {
+            let controller = Some(MemberKind::Controller);
+            return set(id, controller, MemberState::Ready, MemberState::Voter).await;
+        }
+        Step::Promote(id) => {
+            // Read again just before the change: a record moved on since the pass read it (its
+            // role taken away: `removing`) or a node that no longer passes is not made a voter.
+            if !promotable_now(store, id).await? {
+                tracing::info!(member = id, "no longer to be made a voter: skipped");
+                return Ok(());
+            }
+            ChangeMembers::AddVoterIds(BTreeSet::from([id]))
+        }
+        // Planned from a record `removing` (a removed record never comes back, and a voter's is
+        // `removing` only once the API checked it): the voter stays a learner, then is removed.
+        Step::Demote(id) => ChangeMembers::RemoveVoters(BTreeSet::from([id])),
+        Step::HandOver(to) => {
+            tracing::info!(to, "this leader is being removed: handing leadership over");
+            return match store.transfer_leader(to, HAND_OVER_WAIT).await {
+                // Not seen in time: the next pass, on whichever replica leads, goes on.
+                Ok(()) | Err(StoreError::Unavailable) => Ok(()),
+                Err(StoreError::NotLeader { .. }) => Err(ReconcileError::NotLeader),
+                Err(e) => Err(e.into()),
+            };
+        }
         // Made by `follow_roles`, never planned.
         Step::Made(_) | Step::Unwanted(_) => return Ok(()),
         Step::Add(id) => {
@@ -583,11 +942,13 @@ pub async fn apply(
         last_membership_log_id: membership,
     };
     tracing::info!(?step, "changing the store's Raft membership");
+    // A voter taken out stays a learner (`retain`): the removal of a learner ends it.
+    let retain = matches!(step, Step::Demote(_));
     tokio::time::timeout(
         CHANGE_TIMEOUT,
         store
             .raft()
-            .change_membership_if(edit, false, [precondition]),
+            .change_membership_if(edit, retain, [precondition]),
     )
     .await
     .map_err(|_| ReconcileError::Timeout)?

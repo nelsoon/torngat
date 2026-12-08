@@ -9,6 +9,7 @@
 
 pub mod backoff;
 pub mod console;
+pub mod controller_keys;
 pub mod dhcp;
 pub mod disks;
 pub mod fetch;
@@ -390,15 +391,27 @@ pub async fn connect(cfg: &AgentConfig) -> Result<ControlClient<Channel>, AgentE
 /// the cluster CA's certificate last), for the key of its node certificate, and its Raft id as its
 /// member record holds it. Refused unless the node has a member record that is not removed.
 pub async fn member_certificates(cfg: &AgentConfig) -> Result<(String, u64), AgentError> {
-    let answer = connect(cfg)
+    let answer = member_certificates_with(cfg, Vec::new()).await?;
+    Ok((answer.peer_chain_pem, answer.member_id))
+}
+
+/// [`member_certificates`], also asking for this node's controller certificate
+/// (`<node>.controller.torngat`) for the key of `controller_csr_der` (a PKCS#10 CSR, DER, signed by
+/// that key; empty: not asked). Refused unless the node's member record is a controller's that is
+/// a `learner` or `ready`. The whole answer.
+pub async fn member_certificates_with(
+    cfg: &AgentConfig,
+    controller_csr_der: Vec<u8>,
+) -> Result<torngat_proto::v1::MemberCertificates, AgentError> {
+    Ok(connect(cfg)
         .await?
         .issue_member_certificates(torngat_proto::v1::MemberCertificatesRequest {
             api_version: torngat_proto::API_VERSION.into(),
             node: String::new(),
+            controller_csr_der,
         })
         .await?
-        .into_inner();
-    Ok((answer.peer_chain_pem, answer.member_id))
+        .into_inner())
 }
 
 /// Runs the agent forever, reconnecting on errors after a wait of [`AgentConfig::reconnect`]; the
@@ -1091,11 +1104,16 @@ async fn refresh_inventory(
     let mut full_look = tokio::time::Instant::now();
     let mut next_look = backoff::phase(INVENTORY_EVERY, backoff::spread_seed());
     loop {
-        // First, and alone: it is quick, and a full look waits for the disks.
+        // First, and alone: it is quick, and a full look waits for the disks. The controller key
+        // ids too: they change once, when the daemon has taken the keys.
         let host = kept.host().await;
-        if host != last.host {
+        let keys = inventory::controller_keys();
+        let runs = inventory::runs_controller();
+        if host != last.host || keys != last.controller_keys || runs != last.runs_controller {
             let now = torngat_api::node::NodeStatus {
                 host: host.clone(),
+                controller_keys: keys,
+                runs_controller: runs,
                 ..last.clone()
             };
             report(&mut client, &mut last, now, &kept).await;

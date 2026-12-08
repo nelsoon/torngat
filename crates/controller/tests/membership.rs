@@ -235,6 +235,16 @@ impl Cluster {
     /// The standby `m2` as the API makes it: its node active and enrolled with its key, and its
     /// record (`adding`, id 2) at its address.
     async fn standby_record(&self, leader: &Store) {
+        self.member_record(leader, MemberKind::NonVoting).await;
+    }
+
+    /// `m2` as the API makes a member of `kind`: its node active with the role of that kind and
+    /// enrolled with its key, and its record (`adding`, id 2) at its address.
+    async fn member_record(&self, leader: &Store, kind: MemberKind) {
+        let role = match kind {
+            MemberKind::NonVoting => standby_role(),
+            MemberKind::Controller => BTreeSet::from([torngat_api::node::Role::Controller]),
+        };
         let cred = &self.creds[&2];
         // File keys accepted, as the API requires of a standby enrolled with one.
         let (space, path) = torngat_pki::TPM_POLICY_KEY;
@@ -246,7 +256,7 @@ impl Cluster {
             )
             .await
             .unwrap();
-        torngat_controller::create_first_node(leader, &cred.node, standby_role())
+        torngat_controller::create_first_node(leader, &cred.node, role)
             .await
             .unwrap();
         let k = torngat_controller::keys::node(&cred.node).unwrap();
@@ -278,7 +288,7 @@ impl Cluster {
             .unwrap();
         let new = NewMember {
             node: cred.node.clone(),
-            kind: MemberKind::NonVoting,
+            kind,
             address: Some(self.addresses[&2]),
             spki_sha256: cred.spki.clone(),
         };
@@ -1055,5 +1065,515 @@ async fn a_record_whose_node_is_gone_ends() {
         reconcile_until(s, id, MemberState::Removed).await;
     }
     assert_eq!(RaftView::of(s).0.learners, BTreeSet::new());
+    leader.stop().await;
+}
+
+/// `follow_roles` knows the kind: it never ends a controller record (one whose node is gone, or
+/// does not hold the role `controller`), and never makes one (a node that holds the role
+/// `controller` and whose records are all removed gets none: only an administrator's update makes
+/// a controller record). The records stay byte for byte.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_records_follow_the_roles_and_leave_controller_records_alone() {
+    let c = Cluster::new().await;
+    let mut leader = c.first().await;
+    let s = leader.store();
+    let at = OffsetDateTime::now_utc();
+    let controller = |node: &str, k: u8| NewMember {
+        node: name(node),
+        kind: MemberKind::Controller,
+        address: Some(SocketAddr::new(ip(k), 7445)),
+        spki_sha256: "cd".repeat(32),
+    };
+    // A learner whose node record is gone, and an adding one whose node lost the role.
+    let gone = torngat_members::create(s, &controller("k1", 7), at)
+        .await
+        .unwrap();
+    torngat_members::set_state(s, gone, &[MemberState::Adding], MemberState::Learner, at)
+        .await
+        .unwrap();
+    torngat_controller::create_first_node(s, &name("k2"), BTreeSet::new())
+        .await
+        .unwrap();
+    let unwanted = torngat_members::create(s, &controller("k2", 8), at)
+        .await
+        .unwrap();
+    // A node that holds the role and would pass a controller's checks (active, enrolled with a
+    // TPM key, boot lists set), whose records are all removed: an earlier standby's and a
+    // controller's.
+    let role = BTreeSet::from([torngat_api::node::Role::Controller]);
+    torngat_controller::create_first_node(s, &name("k3"), role)
+        .await
+        .unwrap();
+    let k = torngat_controller::keys::node(&name("k3")).unwrap();
+    let v = s.get(&k).await.unwrap().unwrap();
+    let mut n: torngat_api::node::Node = serde_json::from_slice(&v.value).unwrap();
+    n.status.phase = NodePhase::Active;
+    n.spec.peer_address = Some(SocketAddr::new(ip(9), 7445));
+    s.put(
+        k,
+        serde_json::to_vec(&n).unwrap(),
+        Precondition::Revision(v.revision),
+    )
+    .await
+    .unwrap();
+    let identity = NodeIdentity {
+        spki_sha256: "cd".repeat(32),
+        key_storage: KeyStorage::Tpm,
+        issue_time: at,
+        not_after: at + time::Duration::days(365),
+        ek_sha256: None,
+        renewal_token: None,
+        ak_sha256: None,
+    };
+    torngat_controller::identity::enroll(s, &name("k3"), &identity)
+        .await
+        .unwrap();
+    let lists = BTreeSet::from(["ab".repeat(32)]);
+    let boot = torngat_pki::BootPolicy {
+        version: torngat_pki::BOOT_POLICY_VERSION,
+        required: false,
+        pk: lists.clone(),
+        kek: lists.clone(),
+        db: lists.clone(),
+        boot: lists,
+    };
+    s.put(
+        torngat_controller::keys::boot_policy().unwrap(),
+        serde_json::to_vec(&boot).unwrap(),
+        Precondition::None,
+    )
+    .await
+    .unwrap();
+    let standby = NewMember {
+        kind: MemberKind::NonVoting,
+        ..controller("k3", 9)
+    };
+    let mut ended = Vec::new();
+    for new in [standby, controller("k3", 9)] {
+        let id = torngat_members::create(s, &new, at).await.unwrap();
+        for (from, to) in [
+            (MemberState::Adding, MemberState::Removing),
+            (MemberState::Removing, MemberState::Removed),
+        ] {
+            torngat_members::set_state(s, id, &[from], to, at)
+                .await
+                .unwrap();
+        }
+        ended.push(id);
+    }
+    let ended = ended[1];
+    let before = [
+        stored(s, gone).await,
+        stored(s, unwanted).await,
+        stored(s, ended).await,
+    ];
+    for _ in 0..3 {
+        let steps = membership::follow_roles(s, at).await.unwrap();
+        assert_eq!(steps, Vec::new());
+    }
+    let after = [
+        stored(s, gone).await,
+        stored(s, unwanted).await,
+        stored(s, ended).await,
+    ];
+    assert_eq!(before, after);
+    let m = torngat_members::read(s).await.unwrap();
+    assert!(m.current(&name("k3")).unwrap().is_none());
+    leader.stop().await;
+}
+
+/// A controller record (made by the role `controller`) is added as a standby is: `adding` → Raft
+/// learner → `learner`, one step per pass, for a node that holds the role `controller` (not
+/// `standby-controller`). It stays `learner` however far it has caught up (a controller is `ready`
+/// once it holds the keys, not by its lag), and it does not vote while it is a `learner`: Raft's
+/// voters stay member 1 alone (a `ready` one is made a voter:
+/// `a_ready_controller_is_made_a_voter_under_the_checks_and_can_lead`). Its role taken away (the API marks it `removing`), it is taken out of Raft and ends `removed`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_controller_record_is_added_as_a_learner_and_never_votes() {
+    let c = Cluster::new().await;
+    let mut leader = c.first().await;
+    c.standby_record(leader.store()).await;
+    let s = leader.store().clone();
+    let node = c.creds[&2].node.clone();
+    // As the API leaves it for the role `controller`: the record a controller's, the node holding
+    // `controller` only.
+    let k = torngat_members::record_key(2).unwrap();
+    let v = s.get(&k).await.unwrap().unwrap();
+    let mut r = torngat_members::decode(&v.value).unwrap();
+    r.kind = MemberKind::Controller;
+    s.put(
+        k,
+        torngat_members::encode(&r).unwrap(),
+        Precondition::Revision(v.revision),
+    )
+    .await
+    .unwrap();
+    // With the role `standby-controller` only, a controller record is not added.
+    let steps = membership::reconcile_once(&s, OffsetDateTime::now_utc())
+        .await
+        .unwrap();
+    assert!(!steps.contains(&Step::Add(2)), "{steps:?}");
+    let nk = torngat_controller::keys::node(&node).unwrap();
+    let v = s.get(&nk).await.unwrap().unwrap();
+    let mut n: torngat_api::node::Node = serde_json::from_slice(&v.value).unwrap();
+    n.spec.roles = BTreeSet::from([torngat_api::node::Role::Controller]);
+    s.put(
+        nk,
+        serde_json::to_vec(&n).unwrap(),
+        Precondition::Revision(v.revision),
+    )
+    .await
+    .unwrap();
+    let mut learner = c.start(2, Some(c.bootstrap())).await;
+    let steps = reconcile_until(&s, 2, MemberState::Learner).await;
+    assert_eq!(steps, vec![Step::Add(2), Step::Learner(2)]);
+    let last = put(&s, "caught-up").await;
+    applied(learner.store(), last).await;
+    for _ in 0..5 {
+        let steps = membership::reconcile_once(&s, OffsetDateTime::now_utc())
+            .await
+            .unwrap();
+        assert_eq!(steps, Vec::new());
+    }
+    let m = torngat_members::read(&s).await.unwrap();
+    assert_eq!(state(&m, 2), Some(MemberState::Learner));
+    let (raft, _) = RaftView::of(&s);
+    assert_eq!(
+        (raft.voters, raft.learners),
+        (BTreeSet::from([1]), BTreeSet::from([2]))
+    );
+    // Its role taken away: out of Raft, removed.
+    torngat_members::set_state(
+        &s,
+        2,
+        &[MemberState::Learner],
+        MemberState::Removing,
+        OffsetDateTime::now_utc(),
+    )
+    .await
+    .unwrap();
+    reconcile_until(&s, 2, MemberState::Removed).await;
+    let (raft, _) = RaftView::of(&s);
+    assert_eq!(
+        (raft.voters, raft.learners),
+        (BTreeSet::from([1]), BTreeSet::new())
+    );
+    learner.stop().await;
+    leader.stop().await;
+}
+/// The reconciler's `ready` step is a standby's: planned from a standby's `learner` record, then
+/// the record made a controller's (the role `controller` given in place of `standby-controller`)
+/// before the step is written: the step leaves it a controller's `learner` (a controller is
+/// `ready` only once it holds the keys).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_standby_made_a_controller_meanwhile_is_not_made_ready() {
+    let c = Cluster::new().await;
+    let mut leader = c.first().await;
+    c.standby_record(leader.store()).await;
+    let s = leader.store();
+    let now = OffsetDateTime::now_utc();
+    torngat_members::set_state(s, 2, &[MemberState::Adding], MemberState::Learner, now)
+        .await
+        .unwrap();
+    // Planned from the standby's record.
+    let (_, membership) = RaftView::of(s);
+    let planned = Step::Ready(2);
+    // Then the role update's write.
+    torngat_members::make_controller(s, 2, now).await.unwrap();
+    membership::apply(s, planned, membership, now)
+        .await
+        .unwrap();
+    let m = torngat_members::read(s).await.unwrap();
+    let (_, r) = m.records().find(|(id, _)| *id == 2).unwrap();
+    assert_eq!(
+        (r.kind, r.state),
+        (MemberKind::Controller, MemberState::Learner)
+    );
+    leader.stop().await;
+}
+
+/// Changes `node`'s record on `store` with `change` (compare-and-swap on the revision read).
+async fn edit_node(store: &Store, node: &Name, change: impl FnOnce(&mut torngat_api::node::Node)) {
+    let k = torngat_controller::keys::node(node).unwrap();
+    let v = store.get(&k).await.unwrap().unwrap();
+    let mut n: torngat_api::node::Node = serde_json::from_slice(&v.value).unwrap();
+    change(&mut n);
+    store
+        .put(
+            k,
+            serde_json::to_vec(&n).unwrap(),
+            Precondition::Revision(v.revision),
+        )
+        .await
+        .unwrap();
+}
+
+/// `m2` as a controller member that holds the keys: its record made, added as a learner, then
+/// `ready` (as the ready step marks it once its node reports the leader's key ids: the keys
+/// themselves are `controller_keys`' tests). Its store started; it is returned.
+async fn ready_controller(c: &Cluster, leader: &Store) -> Running {
+    c.member_record(leader, MemberKind::Controller).await;
+    let member = c.start(2, Some(c.bootstrap())).await;
+    reconcile_until(leader, 2, MemberState::Learner).await;
+    torngat_members::set_state_of(
+        leader,
+        2,
+        MemberKind::Controller,
+        &[MemberState::Learner],
+        MemberState::Ready,
+        OffsetDateTime::now_utc(),
+    )
+    .await
+    .unwrap();
+    member
+}
+
+/// Runs passes on `leader` for about a second: the steps made (none may change Raft's voters
+/// while a promotion waits).
+async fn passes(leader: &Store) -> Vec<Step> {
+    let mut steps = Vec::new();
+    for _ in 0..10 {
+        steps.extend(
+            membership::reconcile_once(leader, OffsetDateTime::now_utc())
+                .await
+                .unwrap(),
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    steps
+}
+
+/// A `ready` controller member is made a voter only once its node reports that it runs the
+/// controller's services and a release at least the cluster level (#217: the add's check); then
+/// Raft's voters are {1, 2}, its record is `voter`, and leadership can move to it: a write made
+/// by member 2 as the leader reaches member 1.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_ready_controller_is_made_a_voter_under_the_checks_and_can_lead() {
+    let c = Cluster::new().await;
+    let mut leader = c.first().await;
+    let mut member = ready_controller(&c, leader.store()).await;
+    let s = leader.store();
+    let node = c.creds[&2].node.clone();
+    let level = torngat_controller::level::own().unwrap();
+    torngat_members::level::write_first(s, level).await.unwrap();
+
+    // Its node does not report that it runs the controller's services.
+    let steps = passes(s).await;
+    assert!(!steps.contains(&Step::Promote(2)), "{steps:?}");
+    // It does, with no release, then with one below the level.
+    for version in [None, Some("2025.1.0")] {
+        edit_node(s, &node, |n| {
+            n.status.runs_controller = Some(true);
+            n.status.agent_version = version.map(str::to_owned);
+        })
+        .await;
+        let steps = passes(s).await;
+        assert!(!steps.contains(&Step::Promote(2)), "{version:?}: {steps:?}");
+        assert_eq!(RaftView::of(s).0.voters, BTreeSet::from([1]));
+    }
+    // At the level: a voter, then its record follows.
+    edit_node(s, &node, |n| {
+        n.status.agent_version = Some(env!("CARGO_PKG_VERSION").to_owned());
+    })
+    .await;
+    let steps = reconcile_until(s, 2, MemberState::Voter).await;
+    assert_eq!(steps, vec![Step::Promote(2), Step::Voter(2)]);
+    let (raft, _) = RaftView::of(s);
+    assert_eq!(
+        (raft.voters, raft.learners),
+        (BTreeSet::from([1, 2]), BTreeSet::new())
+    );
+    assert_eq!(passes(s).await, Vec::<Step>::new(), "settled");
+
+    // Leadership moves to the new voter; what it writes reaches member 1.
+    s.transfer_leader(2, Duration::from_secs(20)).await.unwrap();
+    let r = put(member.store(), "from-2").await;
+    applied(s, r).await;
+    assert_eq!((leader.refused(), member.refused()), (0, 0));
+    member.stop().await;
+    leader.stop().await;
+}
+
+/// The leader stops right after Raft made member 2 a voter, before its record says so: the next
+/// leader's passes start from what the store and Raft say, the record becomes `voter`, and Raft's
+/// voters are changed once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_leader_restarts_between_the_voter_change_and_the_record_and_it_completes() {
+    let c = Cluster::new().await;
+    let mut leader = c.first().await;
+    let mut member = ready_controller(&c, leader.store()).await;
+    let node = c.creds[&2].node.clone();
+    edit_node(leader.store(), &node, |n| {
+        n.status.runs_controller = Some(true);
+    })
+    .await;
+    // The step alone, as a pass makes it, then the stop.
+    let (_, membership) = RaftView::of(leader.store());
+    membership::apply(
+        leader.store(),
+        Step::Promote(2),
+        membership,
+        OffsetDateTime::now_utc(),
+    )
+    .await
+    .unwrap();
+    let m = torngat_members::read(leader.store()).await.unwrap();
+    assert_eq!(state(&m, 2), Some(MemberState::Ready));
+    leader.stop().await;
+
+    // Two voters now: member 1 leads again once member 2 votes for it (or member 2 leads).
+    let mut leader = c.start(1, None).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let lead = loop {
+        let known = leader.store().group().leader;
+        if let Some(l) = known {
+            break l;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "no leader");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let s = if lead == 1 {
+        leader.store().clone()
+    } else {
+        member.store().clone()
+    };
+    leading(&s).await;
+    let steps = reconcile_until(&s, 2, MemberState::Voter).await;
+    assert_eq!(steps, vec![Step::Voter(2)], "the voters changed once");
+    assert_eq!(RaftView::of(&s).0.voters, BTreeSet::from([1, 2]));
+    member.stop().await;
+    leader.stop().await;
+}
+
+/// `m2` made a voter, as `a_ready_controller_is_made_a_voter_under_the_checks_and_can_lead` makes
+/// it: its store is returned.
+async fn second_voter(c: &Cluster, leader: &Store) -> Running {
+    let member = ready_controller(c, leader).await;
+    edit_node(leader, &c.creds[&2].node, |n| {
+        n.status.runs_controller = Some(true);
+    })
+    .await;
+    reconcile_until(leader, 2, MemberState::Voter).await;
+    member
+}
+
+/// Marks member `id`'s controller record `removing` from `voter`, as the API does when the role is
+/// taken away.
+async fn removing_voter(store: &Store, id: NodeId) {
+    torngat_members::set_state_of(
+        store,
+        id,
+        MemberKind::Controller,
+        &[MemberState::Voter],
+        MemberState::Removing,
+        OffsetDateTime::now_utc(),
+    )
+    .await
+    .unwrap();
+}
+
+/// A voter whose role is taken away leaves the voters, then Raft, and its record ends `removed`:
+/// three steps, one change of Raft's membership each. The first controller's record marked
+/// `removing` (which the API refuses) is never taken out: no step, its voters as they were.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_voter_taken_away_leaves_the_voters_then_raft_and_ends_removed() {
+    let c = Cluster::new().await;
+    let mut leader = c.first().await;
+    let mut member = second_voter(&c, leader.store()).await;
+    let s = leader.store();
+    removing_voter(s, 1).await;
+    let steps = passes(s).await;
+    assert!(
+        steps.iter().all(|s| !s.changes_raft()),
+        "the first controller: {steps:?}"
+    );
+    assert_eq!(RaftView::of(s).0.voters, BTreeSet::from([1, 2]));
+    // Put back as it was, then member 2's record.
+    torngat_members::set_state_of(
+        s,
+        1,
+        MemberKind::Controller,
+        &[MemberState::Removing],
+        MemberState::Voter,
+        OffsetDateTime::now_utc(),
+    )
+    .await
+    .unwrap();
+    removing_voter(s, 2).await;
+    let steps = reconcile_until(s, 2, MemberState::Removed).await;
+    assert_eq!(
+        steps,
+        vec![Step::Demote(2), Step::Remove(2), Step::Removed(2)]
+    );
+    let (raft, _) = RaftView::of(s);
+    assert_eq!(
+        (raft.voters, raft.learners),
+        (BTreeSet::from([1]), BTreeSet::new())
+    );
+    // Member 1 writes alone again.
+    put(s, "alone").await;
+    member.stop().await;
+    leader.stop().await;
+}
+
+/// The leader's own record is `removing`: it hands leadership to the first controller, which
+/// takes it out of the voters, then out of Raft, and marks it `removed`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_leader_being_removed_hands_leadership_over_first() {
+    let c = Cluster::new().await;
+    let mut leader = c.first().await;
+    let mut member = second_voter(&c, leader.store()).await;
+    let s = leader.store().clone();
+    s.transfer_leader(2, Duration::from_secs(20)).await.unwrap();
+    let m2 = member.store().clone();
+    leading(&m2).await;
+    removing_voter(&m2, 2).await;
+    let steps = membership::reconcile_once(&m2, OffsetDateTime::now_utc())
+        .await
+        .unwrap();
+    assert_eq!(steps, vec![Step::HandOver(1)]);
+    leading(&s).await;
+    let steps = reconcile_until(&s, 2, MemberState::Removed).await;
+    assert_eq!(
+        steps,
+        vec![Step::Demote(2), Step::Remove(2), Step::Removed(2)]
+    );
+    assert_eq!(RaftView::of(&s).0.voters, BTreeSet::from([1]));
+    member.stop().await;
+    leader.stop().await;
+}
+
+/// The leader stops right after Raft took member 2 out of the voters, before anything else: the
+/// next leader's passes start from what the store and Raft say (a learner whose record is
+/// `removing`), take it out of Raft and mark it `removed`; the voters are changed once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_leader_restarts_after_a_voter_is_taken_out_and_the_removal_completes() {
+    let c = Cluster::new().await;
+    let mut leader = c.first().await;
+    let mut member = second_voter(&c, leader.store()).await;
+    removing_voter(leader.store(), 2).await;
+    let (_, membership) = RaftView::of(leader.store());
+    membership::apply(
+        leader.store(),
+        Step::Demote(2),
+        membership,
+        OffsetDateTime::now_utc(),
+    )
+    .await
+    .unwrap();
+    let (raft, _) = RaftView::of(leader.store());
+    assert_eq!(
+        (raft.voters, raft.learners),
+        (BTreeSet::from([1]), BTreeSet::from([2]))
+    );
+    leader.stop().await;
+
+    let mut leader = c.start(1, None).await;
+    let s = leader.store().clone();
+    leading(&s).await;
+    let steps = reconcile_until(&s, 2, MemberState::Removed).await;
+    assert_eq!(steps, vec![Step::Remove(2), Step::Removed(2)]);
+    assert_eq!(RaftView::of(&s).0.voters, BTreeSet::from([1]));
+    member.stop().await;
     leader.stop().await;
 }

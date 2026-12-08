@@ -23,6 +23,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "torngat.control.v1.TpmJoinAnswer",
             // Up to a megabyte of boot log.
             "torngat.control.v1.BootQuote",
+            // The cluster CA's key and the platform key.
+            "torngat.control.v1.ControllerSecrets",
         ])
         .compile_protos(&["proto/control.proto"], &["proto"])?;
     // Between members (`crates/peer`): bounds are the peer server's own, set per service there.

@@ -12,6 +12,7 @@
 #![forbid(unsafe_code)]
 
 pub mod boot;
+pub mod controller_keys;
 mod deletes;
 mod disks;
 pub mod identity;
@@ -234,6 +235,11 @@ impl Controller {
         if let Err(e) = destroy_volume_keys_once(&self.store).await {
             tracing::warn!(error = %e, "volume key pass failed");
         }
+        match controller_keys::ready_once(self, time::OffsetDateTime::now_utc()).await {
+            Ok(ids) if !ids.is_empty() => tracing::info!(?ids, "controller members ready"),
+            Ok(_) => {}
+            Err(e) => tracing::warn!(error = %e, "controller members' ready pass failed"),
+        }
         if let Some(own) = level::own() {
             match level::level_once(&self.store, own).await {
                 Ok(Some(to)) => tracing::info!(level = %to, "the cluster level was raised"),
@@ -255,7 +261,8 @@ impl Controller {
     }
 }
 
-/// How often the scheduler's housekeeping passes run (token expiry, destroyed volume keys, the cluster level).
+/// How often the scheduler's housekeeping passes run (token expiry, destroyed volume keys,
+/// controller members that hold the keys, the cluster level).
 const HOUSEKEEPING_EVERY: Duration = Duration::from_secs(60);
 /// How often the scheduler warns of nodes whose certificate renewal has not succeeded.
 const CERTIFICATES_EVERY: Duration = Duration::from_secs(24 * 3600);

@@ -121,8 +121,18 @@ impl Links {
         node: &Name,
         request: node_request::Request,
     ) -> Result<NodeAnswer, LinkError> {
+        Ok(self.ask_on(node, request).await?.0)
+    }
+
+    /// [`Links::ask`], with the stream the request went down and its answer came up (the id
+    /// [`Links::stream_of`] gives while that stream is open).
+    async fn ask_on(
+        &self,
+        node: &Name,
+        request: node_request::Request,
+    ) -> Result<(NodeAnswer, u64), LinkError> {
         let id = self.ids.fetch_add(1, Ordering::Relaxed);
-        let (tx, pending, rx) = {
+        let (tx, pending, rx, stream) = {
             let links = self.lock();
             let link = links.get(node).ok_or(LinkError::NotConnected)?;
             let mut p = lock(&link.pending);
@@ -131,7 +141,7 @@ impl Links {
             }
             let (atx, arx) = oneshot::channel();
             p.insert(id, atx);
-            (link.tx.clone(), link.pending.clone(), arx)
+            (link.tx.clone(), link.pending.clone(), arx, link.stream)
         };
         let forget = Forget {
             pending: &pending,
@@ -154,7 +164,7 @@ impl Links {
             Err(_) => Err(LinkError::NoAnswer),
         };
         drop(forget);
-        answer
+        answer.map(|a| (a, stream))
     }
 
     /// The last `max_bytes` (at most) of the console log of instance `uid`, on `node`.
@@ -213,18 +223,20 @@ impl Links {
         }
     }
 
-    /// Asks `node` for a proof of its boot over `nonce` ([`crate::boot::prove_boot`] checks it).
-    /// `Failed` when the node could not answer or does not know the request (an older release).
+    /// Asks `node` for a proof of its boot over `nonce` ([`crate::boot::prove_boot`] checks it),
+    /// and the stream that carried it. `Failed` when the node could not answer or does not know
+    /// the request (an older release).
     pub(crate) async fn prove_boot(
         &self,
         node: &Name,
         nonce: &[u8],
-    ) -> Result<BootQuote, LinkError> {
+    ) -> Result<(BootQuote, u64), LinkError> {
         let request = node_request::Request::ProveBoot(ProveBootRequest {
             nonce: nonce.to_vec(),
         });
-        match self.ask(node, request).await?.answer {
-            Some(node_answer::Answer::BootQuote(q)) => Ok(q),
+        let (answer, stream) = self.ask_on(node, request).await?;
+        match answer.answer {
+            Some(node_answer::Answer::BootQuote(q)) => Ok((q, stream)),
             _ => Err(LinkError::Failed),
         }
     }

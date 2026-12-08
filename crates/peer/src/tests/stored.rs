@@ -211,6 +211,7 @@ async fn the_gate_takes_its_members_from_the_stored_records() {
         address: Some(address(9)),
         spki_sha256: marker.spki(),
         since: at(6),
+        keys_sent: None,
     };
     store
         .put(

@@ -51,6 +51,9 @@ struct Running {
     child: Child,
     /// The API's loopback listener, and the CA it is verified against (the node's copy).
     api: String,
+    /// The control and join endpoints.
+    control: String,
+    join: String,
     ca_pem: Vec<u8>,
     token: String,
 }
@@ -99,6 +102,8 @@ fn run(data: &Path) -> Running {
         let mut r = Running {
             child,
             api,
+            control,
+            join,
             ca_pem: ca_pem.clone(),
             token: token.clone(),
         };
@@ -201,6 +206,7 @@ impl Running {
 }
 
 const TOKENS: &str = "/v1/platform/joinTokens";
+const REPLACED: &str = "replaced";
 const VOLUMES: &str = "/v1/orgs/acme/projects/web/volumes";
 
 #[test]
@@ -282,10 +288,18 @@ fn backup_and_restore() {
         "not restored",
     );
     refused(torngatd(&args, &b, &format!("{first}\n")), "not restored");
+    // In place on a node of another cluster (its CA is not the backup's): refused, nothing
+    // written there.
+    let other = dir.path().join("other");
+    let other_init = [&init[..1], &["--name", "x1"], &init[3..]].concat();
+    ok(torngatd(&other_init, &other, ""));
+    let node_json = std::fs::read(other.join("node.json")).unwrap();
     refused(
-        torngatd(&args, &a, &format!("{first}\nyes\n")),
-        "already holds",
+        torngatd(&args, &other, &format!("{first}\nyes\n")),
+        "is not the backup's CA",
     );
+    assert_eq!(std::fs::read(other.join("node.json")).unwrap(), node_json);
+    assert!(!other.join(REPLACED).exists());
     assert!(!b.exists());
 
     let said = ok(torngatd(
@@ -297,9 +311,14 @@ fn backup_and_restore() {
         said.contains("has the peer address 192.0.2.20:7445, given with --peer-address"),
         "{said}"
     );
+    // In place, the node keeps its name: --name is for an empty directory.
     refused(
-        torngatd(&args, &b, &format!("{first}\nyes\n")),
-        "already holds",
+        torngatd(
+            &[&args[..], &["--name", "n7"]].concat(),
+            &b,
+            &format!("{first}\nyes\n"),
+        ),
+        "--name is for a restore on an empty directory",
     );
     assert_eq!(
         std::fs::read(b.join("keys/platform.key")).unwrap(),
@@ -339,11 +358,11 @@ fn backup_and_restore() {
         v
     };
     assert!(r.registered().is_string());
-    // Still member 1, its record rewritten by the restore (for the new key: `crates/members`).
+    // A new member, past the backup's ids, for the new key (`crates/members`): member 1 ended.
     let restored = r.member();
     assert_eq!(
         (&restored["id"], &restored["kind"]),
-        (&json(1), &json("controller"))
+        (&json(2), &json("controller"))
     );
     assert_eq!(restored["state"], "voter");
     assert_eq!(restored["address"], "192.0.2.20:7445", "the address given");
@@ -561,4 +580,863 @@ fn a_restore_refuses_a_backup_with_a_node_record_it_cannot_read() {
         "platform/nodes/n9: a node record of the backup cannot be read",
     );
     assert!(!b.exists(), "nothing written");
+}
+/// Writes `rows` into the stopped controller's store in `data` (member `id`, its `node.json`
+/// says), then reads it with `read`.
+fn in_store<T>(
+    data: &Path,
+    rows: Vec<(torngat_store::Key, Vec<u8>)>,
+    read: impl AsyncFnOnce(&torngat_store::Store) -> T,
+) -> T {
+    let cfg: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(data.join("node.json")).unwrap()).unwrap();
+    let id = cfg["member"]["id"].as_u64().unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let s = torngat_store::Store::open(
+            data.join("store"),
+            id,
+            torngat_store::default_config(),
+            torngat_store::nonet::NoNetwork,
+        )
+        .await
+        .unwrap();
+        s.raft()
+            .wait(Some(Duration::from_secs(30)))
+            .current_leader(id, "leader")
+            .await
+            .unwrap();
+        for (k, v) in rows {
+            s.put(k, v, torngat_store::Precondition::None)
+                .await
+                .unwrap();
+        }
+        let out = read(&s).await;
+        s.shutdown().await.unwrap();
+        out
+    })
+}
+
+/// A backup taken while a controller member exists, a second voter or one that never voted, is
+/// restored: its membership ends (`removed`), the role `controller` is taken away from its node and
+/// from a node that held it without a membership, and restore says so, with what to do on those
+/// nodes; the restored node keeps its role and votes alone under a new id.
+#[test]
+fn a_restore_ends_every_controller_member_a_second_voter_too() {
+    use torngat_api::node::{MemberKind, MemberState};
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a");
+    let init = [
+        "init",
+        "--name",
+        "n1",
+        "--tpm",
+        "optional",
+        "--tpm-device",
+        "none",
+        "--allow-unsealed-root",
+    ];
+    let first = code(&ok(torngatd(&init, &a, "")));
+    let node = |n: &str, roles: &[&str]| {
+        let v = serde_json::json!({
+            "metadata": {"name": n, "scope": {"kind": "platform"}},
+            "spec": {"roles": roles},
+            "status": {"phase": "active"},
+        });
+        (
+            torngat_store::Key::new("platform", ["nodes", n]).unwrap(),
+            serde_json::to_vec(&v).unwrap(),
+        )
+    };
+    let rows = |state: MemberState| {
+        let r = torngat_members::Record {
+            node: torngat_api::Name::new("k3").unwrap(),
+            kind: MemberKind::Controller,
+            state,
+            address: Some("192.0.2.3:7445".parse().unwrap()),
+            spki_sha256: "ab".repeat(32),
+            since: time::OffsetDateTime::UNIX_EPOCH,
+            keys_sent: Some(time::OffsetDateTime::UNIX_EPOCH),
+        };
+        vec![
+            node("k3", &["controller"]),
+            node("n8", &["controller", "compute"]),
+            (
+                torngat_members::record_key(2).unwrap(),
+                torngat_members::encode(&r).unwrap(),
+            ),
+            (
+                torngat_members::next_id_key().unwrap(),
+                torngat_members::encode_next_id(3).unwrap(),
+            ),
+        ]
+    };
+    let backup_of = |name: &str| {
+        let r = run(&a);
+        let path = dir.path().join(name);
+        std::fs::write(&path, r.backup()).unwrap();
+        drop(r);
+        path
+    };
+    let restore = |file: &Path, to: &Path| {
+        let args = [
+            "restore",
+            "--backup",
+            file.to_str().unwrap(),
+            "--tpm-device",
+            "none",
+            "--allow-unsealed-root",
+        ];
+        torngatd(&args, to, &format!("{first}\nyes\n"))
+    };
+    // Each restored, on a directory of its own: the second voter, then a learner that was given
+    // the keys.
+    for (state, to) in [(MemberState::Voter, "b"), (MemberState::Learner, "b2")] {
+        in_store(&a, rows(state), async |_| ());
+        let file = backup_of(&format!("{to}.backup"));
+        let b = dir.path().join(to);
+        let out = ok(restore(&file, &b));
+        assert!(
+            out.contains(
+                "k3 (member 2 of the backup): membership ended; its role controller taken away"
+            ) && out.contains("torngatd member reset")
+                && out.contains("none is kept"),
+            "{out}"
+        );
+        assert!(
+            out.contains("which held it without a current membership: n8"),
+            "{out}"
+        );
+        assert!(
+            out.contains("Restored controller n1, member 3 of the store"),
+            "{out}"
+        );
+        let (states, roles) = in_store(&b, Vec::new(), async |s| {
+            let m = torngat_members::read(s).await.unwrap();
+            let state = |id| m.records().find(|(i, _)| *i == id).unwrap().1.state;
+            let mut roles = Vec::new();
+            for n in ["n1", "k3", "n8"] {
+                let k = torngat_store::Key::new("platform", ["nodes", n]).unwrap();
+                let v: serde_json::Value =
+                    serde_json::from_slice(&s.get(&k).await.unwrap().unwrap().value).unwrap();
+                roles.extend([v["spec"]["roles"].clone()]);
+            }
+            ([1, 2, 3].map(state), roles)
+        });
+        assert_eq!(
+            states,
+            [
+                MemberState::Removed,
+                MemberState::Removed,
+                MemberState::Voter
+            ],
+            "{state:?}"
+        );
+        assert_eq!(
+            roles,
+            [
+                json(["controller", "compute"]),
+                json(Vec::<String>::new()),
+                json(["compute"])
+            ]
+        );
+    }
+}
+
+/// The port of `addr` (`ip:port`).
+fn port(addr: &str) -> &str {
+    addr.rsplit_once(':').unwrap().1
+}
+
+/// `node.json` of `data`.
+fn node_json(data: &Path) -> serde_json::Value {
+    serde_json::from_slice(&std::fs::read(data.join("node.json")).unwrap()).unwrap()
+}
+
+/// The copies set aside in `data`, by name.
+fn set_aside(data: &Path) -> Vec<String> {
+    let mut names: Vec<String> = match std::fs::read_dir(data.join(REPLACED)) {
+        Ok(d) => d
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    names.sort();
+    names
+}
+
+/// A restore in place on the cluster's own stopped controller (a single node whose store is lost
+/// or wrong): it keeps its node key, its identity and its admin token file (the token still opens
+/// the API: its digest replaces the backup's), sets its copy of the store aside (`replaced/<old
+/// cluster uid>-<time>/`, with `store/` and `section.json`) and never deletes it, makes the node a
+/// new member, and it starts and serves its own agent. A second restore makes a second copy;
+/// `member reset --replaced` deletes them, after its confirmation.
+#[test]
+fn a_restore_in_place_keeps_the_node_its_key_and_its_admin_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a");
+    let init = [
+        "init",
+        "--name",
+        "n1",
+        "--tpm",
+        "optional",
+        "--tpm-device",
+        "none",
+        "--allow-unsealed-root",
+    ];
+    let first = code(&ok(torngatd(&init, &a, "")));
+    let r = run(&a);
+    r.wait_node();
+    let file = dir.path().join("backup");
+    std::fs::write(&file, r.backup()).unwrap();
+    drop(r);
+    let old_uid = std::fs::read_to_string(a.join("store/cluster")).unwrap();
+    let kept = |f: &str| std::fs::read(a.join(f)).unwrap();
+    let (key, cert, token) = (
+        kept("identity/node.key"),
+        kept("identity/node.pem"),
+        kept("admin-token"),
+    );
+    let args = [
+        "restore",
+        "--backup",
+        file.to_str().unwrap(),
+        "--tpm-device",
+        "none",
+        "--allow-unsealed-root",
+    ];
+    refused(
+        torngatd(&args, &a, &format!("{first}\nno\n")),
+        "not restored",
+    );
+    assert!(set_aside(&a).is_empty(), "nothing set aside");
+    let said = ok(torngatd(&args, &a, &format!("{first}\nyes\n")));
+    assert!(
+        said.contains("Restored controller n1, member 2 of the store")
+            && said.contains("set aside"),
+        "{said}"
+    );
+    let copies = set_aside(&a);
+    assert_eq!(copies.len(), 1, "{copies:?}");
+    let uid = old_uid.split_whitespace().nth(2).unwrap_or_default();
+    assert!(
+        copies[0].starts_with(&format!("{uid}-")),
+        "{copies:?} {old_uid}"
+    );
+    let copy = a.join(REPLACED).join(&copies[0]);
+    assert!(copy.join("store").is_dir() && copy.join("section.json").is_file());
+    let section: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(copy.join("section.json")).unwrap()).unwrap();
+    assert_eq!(section["member"]["id"], json(1));
+    assert_ne!(
+        std::fs::read_to_string(a.join("store/cluster")).unwrap(),
+        old_uid,
+        "a new cluster uid"
+    );
+    assert_eq!(
+        (
+            kept("identity/node.key"),
+            kept("identity/node.pem"),
+            kept("admin-token")
+        ),
+        (key, cert, token.clone()),
+        "the node's key, certificate and admin token kept"
+    );
+    let cfg = node_json(&a);
+    assert_eq!(
+        (&cfg["role"], &cfg["controller"], &cfg["member"]["id"]),
+        (&json("controller"), &serde_json::Value::Null, &json(2))
+    );
+    let r = run(&a);
+    assert_eq!(
+        r.token.as_bytes(),
+        &token[..],
+        "the old token opens the API"
+    );
+    r.wait_node();
+    let member = r.member();
+    assert_eq!(
+        (&member["id"], &member["state"]),
+        (&json(2), &json("voter"))
+    );
+    drop(r);
+    ok(torngatd(&args, &a, &format!("{first}\nyes\n")));
+    assert_eq!(set_aside(&a).len(), 2, "a second copy, the first kept");
+    refused(
+        torngatd(&["member", "reset", "--replaced"], &a, "no\n"),
+        "not confirmed",
+    );
+    assert_eq!(set_aside(&a).len(), 2);
+    let out = ok(torngatd(&["member", "reset", "--replaced"], &a, "yes\n"));
+    assert!(out.contains("Deleted"), "{out}");
+    assert!(set_aside(&a).is_empty());
+    assert!(a.join("store").is_dir(), "its own store untouched");
+}
+
+/// A restore in place on a plain node of the cluster: the node keeps its name and key, becomes
+/// the controller (`node.json` with the controller's role and no controller address, its node
+/// record with the role `controller`), and serves its own agent; the backup's old controller
+/// keeps its node and identity records, as an ordinary node of the restored cluster.
+#[test]
+fn a_restore_in_place_on_a_joined_node_makes_it_the_controller() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a");
+    let init = [
+        "init",
+        "--name",
+        "n1",
+        "--tpm",
+        "optional",
+        "--tpm-device",
+        "none",
+        "--allow-unsealed-root",
+    ];
+    let first = code(&ok(torngatd(&init, &a, "")));
+    let r = run(&a);
+    r.wait_node();
+    let b = dir.path().join("b");
+    let token_file = a.join("join-token");
+    let join = [
+        "join",
+        "--controller",
+        "127.0.0.1",
+        "--join-port",
+        port(&r.join),
+        "--control-port",
+        port(&r.control),
+        "--token-file",
+        token_file.to_str().unwrap(),
+        "--name",
+        "n2",
+        "--tpm",
+        "off",
+        "--allow-unsealed-root",
+    ];
+    ok(torngatd(&join, &b, ""));
+    let file = dir.path().join("backup");
+    std::fs::write(&file, r.backup()).unwrap();
+    drop(r);
+    let key = std::fs::read(b.join("identity/node.key")).unwrap();
+    let args = [
+        "restore",
+        "--backup",
+        file.to_str().unwrap(),
+        "--tpm-device",
+        "none",
+        "--allow-unsealed-root",
+    ];
+    let said = ok(torngatd(&args, &b, &format!("{first}\nyes\n")));
+    assert!(
+        said.contains("Restored controller n2, member 2 of the store"),
+        "{said}"
+    );
+    assert_eq!(std::fs::read(b.join("identity/node.key")).unwrap(), key);
+    let cfg = node_json(&b);
+    assert_eq!(
+        (&cfg["role"], &cfg["controller"], &cfg["name"]),
+        (&json("controller"), &serde_json::Value::Null, &json("n2"))
+    );
+    let r = run(&b);
+    let end = Instant::now() + Duration::from_secs(30);
+    let n2 = loop {
+        let n2: serde_json::Value = serde_json::from_str(&r.get("/v1/platform/nodes/n2")).unwrap();
+        if n2["status"]["phase"] == "active" {
+            break n2;
+        }
+        assert!(Instant::now() < end, "n2 never registered: {n2}");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert!(
+        n2["spec"]["roles"]
+            .as_array()
+            .unwrap()
+            .contains(&json("controller")),
+        "{n2}"
+    );
+    assert_eq!(n2["status"]["member"]["state"], "voter");
+    // The old controller is an ordinary node of the restored cluster: its records kept.
+    let n1: serde_json::Value = serde_json::from_str(&r.get("/v1/platform/nodes/n1")).unwrap();
+    assert_eq!(n1["metadata"]["name"], "n1", "{n1}");
+    drop(r);
+}
+
+/// `member reset` on the first controller: refused without `--controller` and without the
+/// confirmation; with both it writes the role of an agent with that address, removes the store,
+/// the keys and the admin token, and the node starts as a plain node (the real program).
+#[test]
+fn a_reset_makes_the_first_controller_a_plain_node() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a");
+    let init = [
+        "init",
+        "--name",
+        "n1",
+        "--tpm",
+        "optional",
+        "--tpm-device",
+        "none",
+        "--allow-unsealed-root",
+    ];
+    ok(torngatd(&init, &a, ""));
+    let before = std::fs::read(a.join("node.json")).unwrap();
+    refused(
+        torngatd(&["member", "reset"], &a, "yes\n"),
+        "--controller <host:port>",
+    );
+    refused(
+        torngatd(
+            &["member", "reset", "--controller", "127.0.0.1:9"],
+            &a,
+            "no\n",
+        ),
+        "not confirmed",
+    );
+    assert_eq!(std::fs::read(a.join("node.json")).unwrap(), before);
+    let out = ok(torngatd(
+        &["member", "reset", "--controller", "127.0.0.1:9"],
+        &a,
+        "yes\n",
+    ));
+    assert!(out.contains("dials the controller at 127.0.0.1:9"), "{out}");
+    let cfg = node_json(&a);
+    assert_eq!(
+        (&cfg["role"], &cfg["controller"], &cfg["member"]),
+        (
+            &json("agent"),
+            &json("127.0.0.1:9"),
+            &serde_json::Value::Null
+        )
+    );
+    for gone in ["store", "pki", "keys/platform.key", "admin-token"] {
+        assert!(!a.join(gone).exists(), "{gone}");
+    }
+    assert!(a.join("identity/node.key").exists());
+    // It runs as a plain node: it does not stop (its agent tries its controller again).
+    let mut child = Command::new(env!("CARGO_BIN_EXE_torngatd"))
+        .args(["run", "--data"])
+        .arg(&a)
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_secs(3));
+    let status = child.try_wait().unwrap();
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(status.is_none(), "it stopped: {status:?}");
+}
+
+/// `init` of a first controller named n1, without a TPM.
+const INIT_N1: [&str; 8] = [
+    "init",
+    "--name",
+    "n1",
+    "--tpm",
+    "optional",
+    "--tpm-device",
+    "none",
+    "--allow-unsealed-root",
+];
+
+/// `restore` of the backup `file`, without a TPM.
+fn restore_args(file: &Path) -> Vec<String> {
+    let file = file.to_str().unwrap();
+    [
+        "restore",
+        "--backup",
+        file,
+        "--tpm-device",
+        "none",
+        "--allow-unsealed-root",
+    ]
+    .map(String::from)
+    .to_vec()
+}
+
+/// [`torngatd`] with owned arguments.
+fn torngatd_with(args: &[String], data: &Path, input: &str) -> Output {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    torngatd(&args, data, input)
+}
+
+/// Every file under `dir`, with its content.
+fn tree(dir: &Path) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+    let mut out = std::collections::BTreeMap::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                todo.extend([p]);
+            } else {
+                out.insert(p.clone(), std::fs::read(&p).unwrap());
+            }
+        }
+    }
+    out
+}
+
+/// Writes `bytes` to `path` as a private file (0600), over what is there.
+fn write_private(path: &Path, bytes: &[u8]) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, bytes).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+/// A first controller n1 in `dir/a`, stopped, with a backup of it in `dir/<file>`, made by
+/// `torngatd run`; the recovery code.
+fn controller_with_backup(dir: &Path, file: &str) -> String {
+    let a = dir.join("a");
+    let first = code(&ok(torngatd(&INIT_N1, &a, "")));
+    let r = run(&a);
+    r.wait_node();
+    std::fs::write(dir.join(file), r.backup()).unwrap();
+    first
+}
+
+/// Every check of a restore in place is made before anything is moved or written: a CA in `pki/`
+/// that is not the backup's, a platform key that is not the backup's, no node certificate or one
+/// that cannot be read, an admin token file (on a node whose role is the controller's) that cannot
+/// be read or is not a token (on a node whose role is not the controller's, one that is not a
+/// regular file), a half-made admin token, and a key in a file while the backup's cluster requires
+/// TPMs: each refused, the node's files (its store, member directory and
+/// `node.json` included) byte for byte as they were, and nothing set aside. Answered `no` at the
+/// prompt, the same, and its old store (which names another controller) is not read: nothing
+/// said of it. With every file back, the restore is taken, and once confirmed it names that
+/// controller.
+#[test]
+fn a_restore_in_place_refused_leaves_the_node_as_it_was() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = controller_with_backup(dir.path(), "backup");
+    let a = dir.path().join("a");
+    // A backup of the same cluster that requires TPMs: the setting written into its stopped store.
+    in_store(
+        &a,
+        vec![(
+            torngat_controller::keys::tpm_policy().unwrap(),
+            serde_json::to_vec(&torngat_pki::TpmPolicy { required: true }).unwrap(),
+        )],
+        async |_| (),
+    );
+    let r = run(&a);
+    std::fs::write(dir.path().join("tpm-backup"), r.backup()).unwrap();
+    drop(r);
+    // Another cluster's CA and platform key.
+    let other = dir.path().join("other");
+    let other_init = [&INIT_N1[..1], &["--name", "x1"], &INIT_N1[3..]].concat();
+    ok(torngatd(&other_init, &other, ""));
+    let from_other = |f: &'static str| {
+        let other = other.clone();
+        move |a: &Path| write_private(&a.join(f), &std::fs::read(other.join(f)).unwrap())
+    };
+    let other_ca = |a: &Path| {
+        from_other("pki/ca.pem")(a);
+        from_other("pki/ca.key")(a);
+    };
+    let other_platform = from_other("keys/platform.key");
+    let token =
+        |text: &'static str| move |a: &Path| write_private(&a.join("admin-token"), text.as_bytes());
+    let half_made = |a: &Path| write_private(&a.join("admin-token.new"), &[b'x'; 40]);
+    // The backup, the files the change touches (put back after), the change, the refusal.
+    type Case<'a> = (&'a str, &'a [&'a str], &'a dyn Fn(&Path), &'a str);
+    // A node whose role is not the controller's, with an admin token file that is not a file.
+    let as_agent = |a: &Path| {
+        let mut cfg = node_json(a);
+        cfg["role"] = json("agent");
+        write_private(&a.join("node.json"), &serde_json::to_vec(&cfg).unwrap());
+        std::fs::remove_file(a.join("admin-token")).unwrap();
+        std::fs::create_dir(a.join("admin-token")).unwrap();
+    };
+    let cases: [Case; 9] = [
+        (
+            "backup",
+            &["pki/ca.pem", "pki/ca.key"],
+            &other_ca,
+            "pki holds another CA than the backup's",
+        ),
+        (
+            "backup",
+            &["keys/platform.key"],
+            &other_platform,
+            "keys/platform.key is not the backup's platform key",
+        ),
+        (
+            "backup",
+            &["identity/node.pem"],
+            &|a| std::fs::remove_file(a.join("identity/node.pem")).unwrap(),
+            "identity/node.pem: No such file",
+        ),
+        (
+            "backup",
+            &["identity/node.pem"],
+            &|a| write_private(&a.join("identity/node.pem"), b"not a certificate"),
+            "identity/node.pem: ",
+        ),
+        (
+            "backup",
+            &["admin-token"],
+            &|a| {
+                std::fs::remove_file(a.join("admin-token")).unwrap();
+                std::fs::create_dir(a.join("admin-token")).unwrap();
+            },
+            "admin-token: Is a directory",
+        ),
+        (
+            "backup",
+            &["admin-token"],
+            &token("short"),
+            "admin-token: admin token must be at least",
+        ),
+        (
+            "backup",
+            &["node.json", "admin-token"],
+            &as_agent,
+            "admin-token: not a regular file, so it cannot be replaced",
+        ),
+        (
+            "backup",
+            &["admin-token.new"],
+            &half_made,
+            "admin-token.new exists",
+        ),
+        (
+            "tpm-backup",
+            &[],
+            &|_| (),
+            "holds its key in a file while the backup's cluster requires TPMs",
+        ),
+    ];
+    for (file, touched, change, why) in cases {
+        let saved: Vec<_> = touched
+            .iter()
+            .map(|f| (a.join(f), std::fs::read(a.join(f)).ok()))
+            .collect();
+        change(&a);
+        let before = tree(&a);
+        assert!(a.join("store").is_dir() && a.join("node.json").is_file());
+        refused(
+            torngatd_with(
+                &restore_args(&dir.path().join(file)),
+                &a,
+                &format!("{first}\nyes\n"),
+            ),
+            why,
+        );
+        assert!(tree(&a) == before, "{why}: nothing moved or written");
+        assert!(!a.join(REPLACED).exists(), "{why}: nothing set aside");
+        for (p, bytes) in saved {
+            if p.is_dir() {
+                std::fs::remove_dir(&p).unwrap();
+            } else if p.exists() {
+                std::fs::remove_file(&p).unwrap();
+            }
+            if let Some(b) = bytes {
+                write_private(&p, &b);
+            }
+        }
+    }
+    // Its store names another controller (a voter the backup does not know).
+    let other = torngat_members::Record {
+        node: torngat_api::Name::new("k7").unwrap(),
+        kind: torngat_api::node::MemberKind::Controller,
+        state: torngat_api::node::MemberState::Voter,
+        address: Some("192.0.2.7:7445".parse().unwrap()),
+        spki_sha256: "ab".repeat(32),
+        since: time::OffsetDateTime::UNIX_EPOCH,
+        keys_sent: Some(time::OffsetDateTime::UNIX_EPOCH),
+    };
+    in_store(
+        &a,
+        vec![(
+            torngat_members::record_key(7).unwrap(),
+            torngat_members::encode(&other).unwrap(),
+        )],
+        async |_| (),
+    );
+    let before = tree(&a);
+    let o = torngatd_with(
+        &restore_args(&dir.path().join("backup")),
+        &a,
+        &format!("{first}\nno\n"),
+    );
+    let said = String::from_utf8(o.stderr).unwrap();
+    assert!(
+        !o.status.success() && said.contains("not restored"),
+        "{said}"
+    );
+    assert!(!said.contains("The old store"), "answered no: {said}");
+    assert!(tree(&a) == before, "answered no: nothing moved or written");
+    assert!(!a.join(REPLACED).exists(), "answered no: nothing set aside");
+    let said = String::from_utf8(
+        torngatd_with(
+            &restore_args(&dir.path().join("backup")),
+            &a,
+            &format!("{first}\nyes\n"),
+        )
+        .stderr,
+    )
+    .unwrap();
+    assert!(
+        said.contains("This node is one of the old controllers: the others must be off"),
+        "{said}"
+    );
+    assert!(
+        said.contains("The old store names other controllers: k7 (member 7)."),
+        "{said}"
+    );
+    assert_eq!(node_json(&a)["member"]["id"], json(2), "{said}");
+}
+
+/// A restore in place cut part-way converges when it is run again: cut after the node's copy was
+/// set aside (its store and `section.json` moved, `node.json` as it was), after the restored
+/// store was filled and before `node.json` was written, or between the CA's two files (only
+/// `pki/ca.pem` there). The rerun finishes: `node.json` the
+/// controller's, the node the restored store's voter with its admin token kept; the copies already
+/// set aside stay, and the rerun sets aside what it finds as another one.
+#[test]
+fn a_restore_in_place_cut_part_way_converges_when_run_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = controller_with_backup(dir.path(), "backup");
+    let a = dir.path().join("a");
+    let args = restore_args(&dir.path().join("backup"));
+    let a2 = dir.path().join("a2");
+    let a3 = dir.path().join("a3");
+    for copy in [&a2, &a3] {
+        let copied = Command::new("cp")
+            .arg("-a")
+            .arg(&a)
+            .arg(copy)
+            .status()
+            .unwrap();
+        assert!(copied.success());
+    }
+    let token = std::fs::read(a.join("admin-token")).unwrap();
+    let converged = |d: &Path, copies: usize| {
+        let cfg = node_json(d);
+        assert_eq!(
+            (&cfg["role"], &cfg["controller"], &cfg["member"]["id"]),
+            (&json("controller"), &serde_json::Value::Null, &json(2))
+        );
+        assert_eq!(set_aside(d).len(), copies, "{:?}", set_aside(d));
+        let r = run(d);
+        assert!(r.token.as_bytes() == &token[..], "the admin token kept");
+        r.wait_node();
+        let member = r.member();
+        assert_eq!(
+            (&member["id"], &member["state"]),
+            (&json(2), &json("voter"))
+        );
+    };
+
+    // Cut after the set-aside.
+    let uid = std::fs::read_to_string(a.join("store/cluster")).unwrap();
+    let uid = uid.split_whitespace().nth(2).unwrap().to_owned();
+    let cut = a.join(REPLACED).join(format!("{uid}-20000101T000000Z"));
+    std::fs::create_dir_all(&cut).unwrap();
+    let section = serde_json::json!({
+        "version": 1,
+        "member": node_json(&a)["member"],
+        "cleared_member": null,
+    });
+    write_private(
+        &cut.join("section.json"),
+        &serde_json::to_vec(&section).unwrap(),
+    );
+    for d in ["store", "member"] {
+        if a.join(d).exists() {
+            std::fs::rename(a.join(d), cut.join(d)).unwrap();
+        }
+    }
+    ok(torngatd_with(&args, &a, &format!("{first}\nyes\n")));
+    assert!(
+        cut.join("store").is_dir(),
+        "the copy set aside before stays"
+    );
+    converged(&a, 2);
+
+    // Cut before `node.json`: the whole restore made, `node.json` put back as it was.
+    let json_before = std::fs::read(a2.join("node.json")).unwrap();
+    ok(torngatd_with(&args, &a2, &format!("{first}\nyes\n")));
+    write_private(&a2.join("node.json"), &json_before);
+    ok(torngatd_with(&args, &a2, &format!("{first}\nyes\n")));
+    converged(&a2, 2);
+
+    // Cut between the CA's two files: `pki/ca.pem` written (the backup's), `pki/ca.key` not. The
+    // rerun takes the half pair as the backup's and writes the other file.
+    let key = std::fs::read(a3.join("pki/ca.key")).unwrap();
+    std::fs::remove_file(a3.join("pki/ca.key")).unwrap();
+    ok(torngatd_with(&args, &a3, &format!("{first}\nyes\n")));
+    assert!(
+        std::fs::read(a3.join("pki/ca.key")).unwrap() == key,
+        "the backup's CA key"
+    );
+    converged(&a3, 1);
+}
+
+/// A restore on an empty directory refuses `--name` of another node the backup holds, before
+/// anything is written, and takes the backup's controller's own name. A restore in place on a
+/// plain node (here one that joined after the backup, whose key the backup does not know: restore
+/// says it cannot prove its boot) does not keep an admin token file found there: a stray copy of
+/// the old controller's token gets a new token in its place and does not open the restored API.
+#[test]
+fn a_restore_takes_no_other_node_s_name_and_no_stray_admin_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = controller_with_backup(dir.path(), "before-join");
+    let a = dir.path().join("a");
+    let r = run(&a);
+    r.wait_node();
+    let b = dir.path().join("b");
+    let token_file = a.join("join-token");
+    let join = [
+        "join",
+        "--controller",
+        "127.0.0.1",
+        "--join-port",
+        port(&r.join),
+        "--control-port",
+        port(&r.control),
+        "--token-file",
+        token_file.to_str().unwrap(),
+        "--name",
+        "n2",
+        "--tpm",
+        "off",
+        "--allow-unsealed-root",
+    ];
+    ok(torngatd(&join, &b, ""));
+    let after_join = dir.path().join("after-join");
+    std::fs::write(&after_join, r.backup()).unwrap();
+    drop(r);
+
+    let named = |n: &str| [restore_args(&after_join), vec!["--name".into(), n.into()]].concat();
+    let c = dir.path().join("c");
+    refused(
+        torngatd_with(&named("n2"), &c, &format!("{first}\nyes\n")),
+        "node n2 is another node of the backup's cluster",
+    );
+    assert!(!c.exists(), "nothing written");
+    let said = ok(torngatd_with(&named("n1"), &c, &format!("{first}\nyes\n")));
+    assert!(said.contains("Restored controller n1"), "{said}");
+
+    let stray = std::fs::read_to_string(a.join("admin-token")).unwrap();
+    write_private(&b.join("admin-token"), stray.as_bytes());
+    let o = torngatd_with(
+        &restore_args(&dir.path().join("before-join")),
+        &b,
+        &format!("{first}\nyes\n"),
+    );
+    let said = String::from_utf8(o.stderr).unwrap();
+    assert!(o.status.success(), "{said}");
+    assert!(
+        said.contains("Node n2 joined after the backup")
+            && said.contains("cannot prove its boot until it joins again")
+            && said.contains("The old controllers must be off for good."),
+        "{said}"
+    );
+    let token = std::fs::read_to_string(b.join("admin-token")).unwrap();
+    assert!(token != stray, "a new token, the stray one not kept");
+    let r = run(&b);
+    assert!(r.token == token, "the new token in use");
+    r.wait_node();
+    assert_eq!(r.send(&stray, "GET", "/v1/platform/nodes", "").0, 401);
 }

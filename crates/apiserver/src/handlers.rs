@@ -808,9 +808,17 @@ async fn on_node(st: &AppState, n: &Name) -> Result<Vec<&'static str>, ApiError>
         found.push("images being imported");
     }
     // A member of the store's Raft group leaves it first (its record removed, kept for good).
-    if crate::members::is_member(st, n).await? {
-        found.push("a member record of the store (take its standby-controller role away)");
-    }
+    let hint = match crate::members::member_kind(st, n).await? {
+        Some(torngat_api::node::MemberKind::NonVoting) => {
+            Some("a member record of the store (take its standby-controller role away)")
+        }
+        Some(torngat_api::node::MemberKind::Controller) => Some(
+            "a member record of the store (take its controller role away; the first controller \
+             is not removed)",
+        ),
+        None => None,
+    };
+    found.extend(hint);
     Ok(found)
 }
 

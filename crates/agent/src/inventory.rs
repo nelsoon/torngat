@@ -137,6 +137,43 @@ pub fn set_peer_protocol(number: u32) {
     PEER_PROTOCOL.store(number, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// The ids of the keys a leader needs that this node holds, as it reports them
+/// (`status.controller_keys`): set by the daemon once it holds and checked them (a controller
+/// member that does not vote yet), `None` otherwise.
+static CONTROLLER_KEYS: std::sync::Mutex<Option<torngat_api::node::ControllerKeys>> =
+    std::sync::Mutex::new(None);
+
+/// Sets the controller key ids reported from now on (sent within [`crate::HOST_EVERY`]).
+pub fn set_controller_keys(ids: Option<torngat_api::node::ControllerKeys>) {
+    *CONTROLLER_KEYS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = ids;
+}
+
+/// The controller key ids reported now.
+pub fn controller_keys() -> Option<torngat_api::node::ControllerKeys> {
+    CONTROLLER_KEYS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+/// Whether this node runs the controller's services, as it reports it (`status.runs_controller`):
+/// set by the daemon once they run.
+static RUNS_CONTROLLER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Sets whether this node runs the controller's services (sent within [`crate::HOST_EVERY`]).
+pub fn set_runs_controller(runs: bool) {
+    RUNS_CONTROLLER.store(runs, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether this node runs the controller's services, as reported now (`None`: no).
+pub fn runs_controller() -> Option<bool> {
+    RUNS_CONTROLLER
+        .load(std::sync::atomic::Ordering::Relaxed)
+        .then_some(true)
+}
+
 /// Collects this host's inventory.
 pub fn collect(agent_version: &str) -> NodeStatus {
     let arch = match std::env::consts::ARCH {
@@ -177,6 +214,8 @@ pub fn collect(agent_version: &str) -> NodeStatus {
         member: None,
         member_error: None,
         boot: None,
+        controller_keys: controller_keys(),
+        runs_controller: runs_controller(),
     }
 }
 

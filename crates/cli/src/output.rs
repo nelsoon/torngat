@@ -152,10 +152,67 @@ pub const MEMBERS: Columns = Columns {
     },
 };
 
-/// What goes with the member list: why the Raft columns are empty (not the leader), and records
-/// that cannot be read.
+/// What goes with the member list: how many voters there are and how many may be down (with a
+/// warning at exactly 2, which tolerate none), what each
+/// controller member that does not vote waits for, why the Raft columns are empty (not the
+/// leader), and records that cannot be read.
 pub fn member_notes(v: &Value) -> Vec<String> {
     let mut notes = Vec::new();
+    let voters = v
+        .pointer("/members")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|m| m.pointer("/state").and_then(Value::as_str) == Some("voter"))
+        .count();
+    if voters > 0 {
+        let majority = voters / 2 + 1;
+        let (s, verb) = if voters == 1 { ("", "s") } else { ("s", "") };
+        notes.extend([format!(
+            "{voters} voter{s}: the store works while {majority} of them answer{verb}, so it \
+             tolerates {} down",
+            voters - majority
+        )]);
+    }
+    if voters == 2 {
+        notes.push(
+            "warning: with 2 voters the store needs both; if one is lost for good, the cluster can \
+             only be rescued by a restore from a backup: give a third controller the role, or take \
+             one away while both answer"
+                .to_string(),
+        );
+    }
+    for m in v
+        .pointer("/members")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|m| m.pointer("/kind").and_then(Value::as_str) == Some("controller"))
+    {
+        let waits = match m.pointer("/state").and_then(Value::as_str) {
+            Some("adding") => "waits to be added to the store's Raft group as a learner",
+            Some("learner") if m.pointer("/keys_sent").is_some() => {
+                "was given the keys a leader needs and its node has not reported that it holds \
+                 them: look at the node's log; if they never arrived there, take the role \
+                 controller away and give it again (a new membership, which takes them once)"
+            }
+            Some("learner") => {
+                "waits for the keys a leader needs (given once it caught up and its boot is \
+                 proved), then for its node to report that it holds them"
+            }
+            Some("ready") => {
+                "holds the keys a leader needs and waits to be made a voter: its node must run the \
+                 controller's services (it restarts to do so), a release at least the cluster \
+                 level, and be caught up"
+            }
+            _ => continue,
+        };
+        notes.extend([format!(
+            "member {} ({}), a controller: {waits}",
+            field(m, "/id"),
+            field(m, "/node")
+        )]);
+    }
     if let Some(n) = v.pointer("/raft_note").and_then(Value::as_str) {
         notes.extend([sanitize(n.as_bytes())]);
     }
@@ -415,7 +472,7 @@ mod tests {
             "address": "192.0.2.3:7445", "since": "2026-01-01T00:00:00Z", "raft_role": "learner",
             "behind": 2, "last_contact_ms": 1500});
         assert_eq!(
-            render(&MEMBERS, &[leader, standby, learner]),
+            render(&MEMBERS, &[leader, standby, learner.clone()]),
             "ID  NODE  KIND        STATE   PEER ADDRESS    RAFT         BEHIND  LAST CONTACT\n\
              1   c1    controller  voter   192.0.2.1:7445  leader       0       -\n\
              2   s2    non_voting  adding  -               not in raft  -       -\n\
@@ -431,6 +488,58 @@ mod tests {
             ]
         );
         assert!(member_notes(&json!({"members": []})).is_empty());
+        // How many voters may be down: the store works while a majority answers.
+        let voter =
+            |id: u64| json!({"id": id, "node": "c", "kind": "controller", "state": "voter"});
+        for (n, said) in [
+            (
+                1,
+                "1 voter: the store works while 1 of them answers, so it tolerates 0 down",
+            ),
+            (
+                2,
+                "2 voters: the store works while 2 of them answer, so it tolerates 0 down",
+            ),
+            (
+                3,
+                "3 voters: the store works while 2 of them answer, so it tolerates 1 down",
+            ),
+            (
+                4,
+                "4 voters: the store works while 3 of them answer, so it tolerates 1 down",
+            ),
+        ] {
+            let v = json!({"members": (1..=n).map(voter).collect::<Vec<_>>()});
+            let notes = member_notes(&v);
+            assert_eq!(notes[0], said);
+            // Exactly 2 voters: a warning that losing one needs a restore; never otherwise.
+            if n == 2 {
+                assert_eq!(notes.len(), 2, "{notes:?}");
+                assert!(
+                    notes[1].starts_with("warning: with 2 voters the store needs both")
+                        && notes[1].contains("restore"),
+                    "{notes:?}"
+                );
+            } else {
+                assert_eq!(notes.len(), 1, "{notes:?}");
+            }
+        }
+        // What each controller member that does not vote waits for; a voter and a standby: nothing.
+        let at = |state: &str| {
+            json!({"id": 4, "node": "c4", "kind": "controller", "state": state,
+                "since": "2026-01-01T00:00:00Z"})
+        };
+        let mut given = at("learner");
+        given["keys_sent"] = json!("2026-01-02T00:00:00Z");
+        let v = json!({"members": [at("voter"), at("removing"), learner.clone(), at("adding"),
+            at("learner"), given, at("ready")]});
+        let notes = member_notes(&v);
+        assert_eq!(notes.len(), 5, "{notes:?}");
+        assert!(notes[0].starts_with("1 voter:"));
+        assert!(notes[1].starts_with("member 4 (c4), a controller: waits to be added"));
+        assert!(notes[2].contains("waits for the keys a leader needs"));
+        assert!(notes[3].contains("has not reported that it holds them"));
+        assert!(notes[4].contains("waits to be made a voter: its node must run the controller's"));
     }
 
     #[test]

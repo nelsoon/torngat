@@ -160,7 +160,8 @@ A node does what its roles say; its roles are set by an administrator alone, nev
 |---|---|
 | `compute` | instances are placed on the node |
 | `standby-controller` | the node becomes a member of the controllers' store that never votes nor leads ([Standby controllers](#standby-controllers)) |
-| `controller`, `storage`, `gateway` | names with no effect today: which machine runs the controller is decided at `torngatd init` and in its local configuration, not by this role |
+| `controller` | on the first controller, set by `torngatd init`: it changes nothing there. On another node, the node becomes a controller: it receives a copy of the store and the keys a leader needs, then votes ([More controllers](#more-controllers)) |
+| `storage`, `gateway` | names with no effect today |
 
 **A node that joins has no role.** It shows in `torngat node list` once it has connected, and no instance is placed on it
 until you give it `compute`. A node without `compute` still receives image imports, and volumes and their keys on a
@@ -325,9 +326,24 @@ systemctl start torngatd
 ```
 
 It prints what it removed (`/var/lib/torngat/store`, `/var/lib/torngat/member`, and the membership). Nothing else is
-touched: the node's identity and key, its instances, volumes and pools stay as they are. It is refused while
-`torngatd` runs, on a controller (its store is the cluster's: a controller is set up again with
-[`torngatd restore`](backup.md#restore)), and when there is nothing to clear. Nothing can run it from another machine.
+touched: the node's identity and key, its instances, volumes and pools stay as they are. On any node, it also deletes
+the admin token files if there are any (`admin-token`, `admin-token.new`): on a node that is not the controller they
+would be a live credential of the cluster. It is refused while `torngatd` runs, and when there is nothing to clear.
+Nothing can run it from another machine.
+
+On a controller of a cluster that a restore replaced (a former voter, or the old first controller), it shows the
+cluster and member number it clears and asks you to type `yes`: on a controller that still serves its cluster, the
+cluster loses it, and the store is gone if it was the only one. It then also deletes the cluster CA's key and the
+platform key, and makes the node a plain node (`node.json` gets the role `agent`). The node dials the
+controller address its `node.json` has; on the first controller, which has none, give the control endpoint it is to
+dial, and the reset is refused without it:
+
+```sh
+torngatd member reset --controller 192.0.2.10:7443
+```
+
+Copies of an old store that a [restore in place](backup.md#restore) set aside in `/var/lib/torngat/replaced/` are
+left as they are and listed. `torngatd member reset --replaced` deletes them, after you type `yes`, and nothing else.
 
 After the start, the node runs as a plain node, and joins the cluster that makes it a member under a new number (after
 a restore: the restored cluster). It keeps a note of the membership it cleared: if that membership is still current in
@@ -371,7 +387,7 @@ Giving the role is refused, and nothing changes, for a node that:
 - holds its key in a file while the cluster requires TPMs ([TPM policy](#add-a-node));
 - has no address to use: none given, and its connection's address is unknown or one that other machines cannot reach
   (loopback, link-local, broadcast, the unspecified address);
-- also has the role `controller`, or is member 1;
+- also has the role `controller`, or is a voter (the first controller: member 1, or a restored controller's new number);
 - is still being removed (`state` `removing`): give the role again once it is removed;
 - is in a cluster made by a version without memberships (no member can be added there);
 - is in a cluster whose first member has no peer address (`torngatd init` without `--peer-address`): set it first
@@ -390,6 +406,126 @@ roles can be stored without the membership they ask for. The call is then refuse
 
 If `status.member_error` shows on the nodes, a membership record cannot be read (written by another version, or
 damaged): no node's membership can be told, and no member can be added until it is repaired.
+
+## More controllers
+
+The first controller is the node where you ran `torngatd init`. The role `controller` on another node makes that node a
+controller of the cluster: it receives a copy of the store and the two keys that a controller needs to lead (the key of
+the cluster's certificate authority and the platform key), then runs the controller's services and becomes a voter of
+the store. Once it votes, it can lead the store.
+
+In this version the nodes and the API still use the first controller's address. If leadership moves to another
+controller, the nodes are not served (they do not get their instances, and their reports wait) and the API on the first
+controller answers `503` until the first controller leads again. More than one controller is for testing in this
+version.
+
+How many controllers to have: the store needs a majority of its voters to work. One voter needs itself; two voters
+need both, so two controllers tolerate the loss of none (one down stops every change); three need two, and so do
+four (each tolerates one down); five need three. Add controllers one at a time: each becomes a voter on its own.
+While there are exactly two voters, `torngat member list` warns that the store needs both: if one is lost for good,
+the cluster can only be rescued by a [restore](backup.md#restore). Give a third controller the role, or take one
+away while both answer.
+
+Before you give the role, check that the node passes these checks; the command refuses it otherwise and says why:
+
+- the node is `active` and joined with its key held in its TPM (a node that joined with a key in a file cannot become
+  a controller, whatever the cluster's TPM setting);
+- the cluster's boot setting names certificates in its `boot` and `db` lists (`torngat boot show`): the node gets the
+  keys only after it proves what it booted, and without these lists no proof can pass;
+- the node has a peer address, as for a [standby controller](#standby-controllers).
+
+```sh
+torngat node set-roles n3 compute,controller --peer-address 10.0.0.3
+torngat member list
+```
+
+What happens then, by itself, once the node is connected:
+
+1. The node becomes a member that does not vote, exactly as a standby controller does: it receives a copy of the
+   store, then every change. Its membership is `adding`, then `learner`.
+2. The node asks the controller for a certificate for its own name, for a key it makes and keeps.
+3. Once it has caught up, the node asks for the keys. The controller first asks the node, again, to prove what it
+   booted (its TPM signs it), and checks the answer. If everything holds, the controller marks the membership and sends
+   the keys. The node checks them and writes them as the first controller keeps them (`/var/lib/torngat/pki/ca.key`,
+   `/var/lib/torngat/keys/platform.key`, readable by root only). The node's log says `holds the cluster CA's key and the
+   platform key`.
+4. The node reports that it holds them; the controller compares that with its own keys and marks the membership
+   `ready`.
+5. The node is told to run the controller's services: it writes the role `controller` in its
+   `/var/lib/torngat/node.json` (its log says `this node runs the controller's services from its next start`) and
+   restarts `torngatd`. Its instances keep running through the restart. It then starts its own services, signs its own
+   certificates with the CA key it holds, and reports that it runs them. It also deletes the controller certificate
+   the leading controller issued it in step 2 (`/var/lib/torngat/member/controller.pem` and `controller.key`; its log
+   says `removed the controller certificate a leader issued`): nothing revokes a certificate, so a copy of it taken
+   before stays valid until it expires (30 days). If the deletion fails, the log says so and it is tried again at the
+   next start.
+6. The leading controller makes it a voter, once the node runs a release at least the cluster's level, has caught up,
+   answered within the last 5 seconds, and every voter has its `ready` membership (it waits up to 10 seconds for all
+   of them, then goes on when a majority has it). Its membership becomes `voter`; `torngat member list` shows it as
+   `voter`, with `RAFT` `voter`.
+
+A node made a controller holds the cluster's CA key and platform key as files readable by root only.
+
+`torngatd new-admin-token` and `torngatd new-recovery-code` work only on a controller that is the only voter of its
+store: with two or more voters there is no way to replace the admin token or the recovery code short of a
+[restore](backup.md#restore).
+
+The keys are given once per membership. A node asks at most once a minute, and after a refusal it waits a minute,
+then longer, before it asks again. `torngat member list` says, under the table, what each controller member waits
+for. Each refusal is in the controller's log (`controller keys refused`) and in the node's log, with its reason: see
+[Controller members](troubleshooting.md#controller-members).
+
+A standby controller can become a controller: replace its role (`torngat node set-roles n2 compute,controller`). It
+keeps its membership and its number, once it is a `learner` or `ready`; its membership becomes a controller's
+`learner`, and it then gets the keys as above. A controller does not become a standby again: take the role away, then
+give `standby-controller` (a new membership, a new number).
+
+Taking the role `controller` away from a controller member that never voted ends its membership as for a standby: it
+is taken out of the store's group, its membership becomes `removed`, and the node deletes its copy of the store, its
+member certificates and the two keys, then restarts `torngatd` as a plain node.
+
+Taking the role away from a controller that votes (`voter`) ends its membership the same way, in more steps: if it
+leads the store, it first hands leadership to a voter that is caught up and answers (the first controller when it
+is); it then stops voting, is taken
+out of the store's group, and its membership becomes `removed`; the node then writes its role back to a plain
+node's in `/var/lib/torngat/node.json` and restarts `torngatd`, which deletes its copy and the keys. It works while
+that controller is down, as long as the other voters can work without it. The command is refused, and nothing
+changes, when:
+
+- the node is the first controller (the one where you ran `torngatd init`, or the one a restore made): not possible
+  in this version, as every node reaches the cluster through it;
+- it is the store's last voter;
+- the other voters would not have a majority that answers now (for example, of three voters, one is already down:
+  bring it back first);
+- the controller you sent the command to does not lead the store (`503`: try again);
+- the store does not say which controller is the first (it always does in a cluster set up by this version).
+
+If a voter's membership is `removing` and stays so (`torngat member list` shows it as `removing` with `RAFT`
+`voter`), the leading controller's log says why (`a voter being removed is not taken out of the voters now`). There
+is no time limit: it stays `removing`, and a voter, until the other voters have a majority that answers again; then
+the removal completes by itself. If that controller was down meanwhile, it is told to drop the role when it reaches
+the controller again: it writes its role back to a plain node's, restarts, and deletes its copy and the keys. Until
+then its own log says that the controller's services cannot start, or that its membership is over and it waits to be
+told to leave.
+
+A node that held the keys keeps them on its disk until it hears that its membership ended; nothing takes back a key
+once it was copied. A controller removed while it was down, whose node is then deleted, never hears it: it keeps the
+cluster's CA key and platform key. On such a node, stop `torngatd` and run `torngatd member reset`: it shows what it
+clears and asks you to type `yes`; the node's `node.json` still has the first controller's address, so
+`--controller` is not needed (see [Clear a standby's copy](#clear-a-standbys-copy)). Or wipe the node. Changing the
+keys themselves is not possible in this version.
+
+A controller checks that its membership is current each time it starts its services. One that is already running
+when it is removed keeps serving until it is told to leave or restarts.
+
+`torngat member renew` is refused for a controller. Inside a running cluster, take the role away instead of
+clearing the node by hand. `torngatd member reset` (run on the node, with `torngatd` stopped) clears a controller
+member as it clears a standby, and also deletes the two keys it was given; it is the way to clear such a node after a
+[restore](backup.md#restore) of its cluster, which no longer reaches it (the restored cluster is a new one). It is
+refused on the first controller.
+
+After a restore of the cluster, every controller member's membership has ended and its role `controller` was taken
+away: clear each such node with `torngatd member reset`, then give it the role again if it should be a controller.
 
 ## Target host version
 
@@ -602,6 +738,10 @@ one year.
   also logs `node certificate expires soon` once a day for each such node. `torngat node list` shows the expiry and
   `WARNING`.
 - A node asks for a certificate at most once a minute; an attempt that is refused also counts.
+- If both `pki/controller.pem` and `pki/controller.key` are missing on a controller (removed by hand, or a controller
+  that just started to vote), `torngatd run` makes a new pair with the cluster's CA at start (log: `no controller
+  certificate: made one with the cluster CA`), as for the API's pair. One file without the other, or a damaged one,
+  stops it and the log names the file: remove the one that is there for a new pair to be made.
 - If the controller's own renewal fails, the log says why (`cannot renew ...`) and it is tried again an hour later;
   the current certificate stays in use. At start, a controller certificate that cannot be renewed stops `torngatd
   run` only once it has expired.
@@ -671,4 +811,6 @@ expired. The API refuses to make a renewal token for it, and `torngatd renew` re
 ## Not there yet
 
 - Removing a lost node: one whose pools, volumes and instances cannot be emptied.
-- More than one controller. [Back it up](backup.md), or expect to lose the cluster with it.
+- Nodes and the API served by any controller: a controller added with the role `controller` holds a copy of the store
+  and the keys and votes, but nodes and the API use the first controller's address only, so they are not served while
+  it is lost or does not lead. [Back it up](backup.md), or expect to lose the cluster with it.

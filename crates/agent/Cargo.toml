@@ -45,6 +45,7 @@ torngat-api = { path = "../../api" }
 torngat-attest = { path = "../attest", optional = true }
 torngat-boottrust = { path = "../boottrust", optional = true }
 torngat-hostupdate = { path = "../hostupdate" }
+torngat-keys = { path = "../keys" }
 torngat-pki = { path = "../pki" }
 torngat-proto = { path = "../proto" }
 dhcproto = "0.15.0"
