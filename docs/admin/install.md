@@ -53,7 +53,7 @@
 | Port | Where | Use |
 |---|---|---|
 | 7443/tcp | controller | control connections from nodes (mutual TLS): every node must reach it on every controller |
-| 7444/tcp | controller | joining |
+| 7444/tcp | controller | joining and renewal tokens, on every voting controller: a node may join at any of them, and each controller must reach port 7444 of the others (one that does not lead passes joins on to the leader) |
 | 8080/tcp | controller, loopback only | API, with TLS, for the controller itself ([below](#the-api)) |
 | 8443/tcp | controller | API, with TLS, for other machines ([below](#the-api)): the machine you administer from must reach it on every controller |
 | 22/tcp | every node | SSH |

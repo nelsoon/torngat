@@ -171,7 +171,23 @@ Improvement Proposals ([AIP](https://google.aip.dev)). Mutations that take time 
   (at most 2 s) when no address had a leader; it follows at most 3 redirects, each to `https://`,
   the same path and query, and a server verified as `api.torngat` by the cluster CA. `torngatd
   run` warns when `--api-tls` does not take the peer address at port 8443. Reads served by a
-  controller from its own copy come later, group by group, from the same table.
+  controller from its own copy come later, group by group, from the same table. A console session
+  is sent to the leader in the same way, before the upgrade; a session ends, with close code 1012,
+  once its controller no longer leads (`AppState.leader` not `Me`, or `AppState.current` lost after
+  it held the lead; looked at every 500 ms; a close by the node after that is reported the same).
+- Joins through any controller (`crates/controller/src/join_pass.rs`): the join endpoint of a
+  controller that does not lead offers each accepted connection, before any TLS
+  (`tls::incoming_diverted`, a `Divert`), to the pass, which looks at who leads (`Leader::leading`,
+  no store read) and copies the TCP connection's bytes both ways, unread, to the leader's join
+  endpoint (the IP address of its member record at port 7444, `Known.join`), from this
+  controller's own peer address. The joining node's TLS session, and the token inside it, run to the
+  leader; the controller in between does no TLS and reads no message (a source test pins that the
+  module names neither). It serves the connection itself (as before: `UNAVAILABLE` off the leader)
+  when it leads, knows no leader or no address for it, cannot connect within 3 s, or the connection
+  comes from a current member's address (a connection is passed on once). Bounds: 64 passed at once
+  (more closed), 60 s idle, 180 s in all, 2 MiB toward the leader and 1 MiB back. The leader counts
+  a renewal attempt under the passing controller's address. `torngatd run` warns when `--join` does
+  not take the peer address at port 7444.
 - Settings that every join looks at are kept in the store and read through a cache of a bounded
   age (`torngat_store::Cached`, 5 s): the TPM vendor roots (`platform/settings/tpmroots`, checked
   by TPM joins), a versioned value carried by backups; a value that cannot be read refuses the
@@ -350,7 +366,7 @@ of the model from day one.
   passes the add's checks and the level gate, reports that it runs the services, is caught up and heard from
   within 5 s, and every voter has its record's `ready` write (or, 10 s after it, a majority of them); the record
   becomes `voter` once the committed membership has it. Agents follow the leader; the API answers on every
-  voter and sends the administrator to the leader (above); joins are taken by the leader only until PR 8b. Any number of voters is allowed; the quorum is a majority (two voters tolerate no
+  voter and sends the administrator to the leader (above); joins are passed on to the leader (below). Any number of voters is allowed; the quorum is a majority (two voters tolerate no
   loss, three or four tolerate one). A node whose role is the controller's acts only on the instructions that
   end its membership (a leave of its own, a join for a later id of its cluster, never on the first
   controller): it writes the role of an agent first, and its store and keys are wiped at its next

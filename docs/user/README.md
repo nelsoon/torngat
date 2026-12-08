@@ -94,6 +94,13 @@ WebSocket client must do what curl does above: connect with `wss://` (TLS) to th
 certificate and key of `key.pem`, accept only a server certificate for `api.torngat` issued by the CA in `ca.pem`,
 and send binary messages. Run it in a raw terminal (`stty raw -echo` before, `stty sane` after).
 
+The address you connect to may answer the opening request with `307 Temporary Redirect` and a `Location` header,
+before any session starts: connect again to the address in `Location`, with the same certificate and key and the
+same checks (`api.torngat`, the CA in `ca.pem`), and the same path and query. Follow at most 3 redirects, and only to
+`https://`. Many WebSocket clients do not follow redirects by themselves: yours must, or be given the address it is
+sent to. `503 UNAVAILABLE` there means no session was opened: try again a few seconds later, or another address of
+the API.
+
 A session already open runs on until it closes, even if the key it was opened with is removed meanwhile.
 
 - It is a real terminal: text programs (`vim`, `htop`), text installers, GRUB's menu and the firmware's setup
@@ -107,7 +114,10 @@ A session already open runs on until it closes, even if the key it was opened wi
   Press Enter to get a new prompt.
 - A session closes after 30 minutes without a message from the client (pings count), when the client cannot keep
   up with the output, when the guest does not take typed input for 5 seconds, or when the instance stops. The close
-  frame says why. Messages are at most 4 KiB; input is limited to 16 KiB/s: a long paste goes slowly.
+  frame says why.
+- A session also closes, with code 1012 and "open the session again", when the service that holds it moves
+  elsewhere in the platform. Open it again: the request may be redirected (above), and for a few seconds just after
+  it may answer `503`: try again. What the guest wrote in between is in the console output. Messages are at most 4 KiB; input is limited to 16 KiB/s: a long paste goes slowly.
 - `409 ABORTED`: another session types, or 8 sessions are open. `400 FAILED_PRECONDITION`: the instance is not on a
   node yet, or has no interactive console.
 - Instances started before this version have no interactive console until they are stopped and started again

@@ -35,7 +35,7 @@ node; without them no update can be made.
   then the nodes: a node of the previous version keeps dialing the one address of its `node.json`, and is served only
   while that controller leads.
 - New: `torngatd set-controller <host>:7443`, for a node that can reach no controller of its list.
-- Joins still work only on the controller that leads.
+- Joins work at any controller: see [Joins and consoles through any controller](#joins-and-consoles-through-any-controller).
 
 ## The API on every controller
 
@@ -57,6 +57,25 @@ node; without them no update can be made.
   every address, the default): the others send the client there. `torngatd run` warns at start otherwise.
 - An SSH tunnel to a controller's loopback listener works to the controller that leads only; `torngat` run on
   another controller follows the redirect to the leader's port 8443 if that machine reaches it.
+
+## Joins and consoles through any controller
+
+- `torngatd join` works at any voting controller: one that does not lead passes the connection on, unread, to the
+  one that leads (port 7444), where the node checks the certificate and sends its token, inside TLS. Each
+  controller must reach port 7444 of the others, and its join endpoint (`--join`) must stay on its peer address at
+  port 7444 or every address (the default); `torngatd run` warns at start otherwise. See
+  [More controllers](nodes.md#more-controllers).
+- While controllers of both versions run, join at a controller of this version (or at the leader): one of the
+  previous version that does not lead answers `UNAVAILABLE` "retry", as before, and passes nothing on. A leader of
+  the previous version serves a passed connection as any other.
+- `torngatd renew` takes `--controller HOST`. A renewal sent to a controller that does not lead is counted by the
+  leader under that controller's address, one attempt a minute shared by every renewal through it: name the leader
+  when renewing many nodes at once ([renewal tokens](nodes.md#a-node-whose-certificate-has-expired)).
+- A console session ends when the controller that holds it stops leading: a close frame with code 1012, "this
+  controller no longer leads: open the session again". Open it again: the controller you ask sends you to the new
+  leader (`307`), and just after the change it answers `503` for a few seconds, until the node is connected there.
+  What the guest wrote meanwhile is in the console output. A WebSocket client must follow the `307` itself: see
+  [the user guide](../user/README.md).
 
 ## Restore on any machine, in place, and with several controllers
 
