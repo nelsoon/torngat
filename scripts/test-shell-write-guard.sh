@@ -158,6 +158,22 @@ for who in - implementer senior; do
   run allow $who "git diff --output=/tmp/d.txt"
   run allow $who "git format-patch -o /tmp/p HEAD~1"
   run allow $who "git archive -o dist/a.tar HEAD"
+  # A work tree on, or holding, harness files lets git overwrite them whatever it names.
+  run refuse $who "git --git-dir=/tmp/gr/.git --work-tree=\$CLAUDE_PROJECT_DIR/.claude checkout -f HEAD -- ."
+  run refuse $who "git --git-dir=/tmp/gr/.git --work-tree $R checkout -f HEAD -- ."
+  run refuse $who "git --work-tree=.github --git-dir=/tmp/gr/.git reset --hard"
+  run refuse $who "GIT_WORK_TREE=$R/.github git --git-dir=/tmp/gr/.git checkout -f HEAD -- ."
+  run refuse $who "export GIT_WORK_TREE=$R; git --git-dir=/tmp/gr/.git checkout -f HEAD -- ."
+  run refuse $who "git --git-dir=/tmp/gr/.git --work-tree=$R/scripts checkout -f HEAD -- ."
+  run refuse $who "git --git-dir=/tmp/gr/.git --work-tree=$W checkout -f HEAD -- ."
+  run refuse $who "git --git-dir=/tmp/gr/.git --work-tree=/r checkout -f HEAD -- ."
+  run refuse $who "git --git-dir=/tmp/gr/.git --work-tree=/ checkout -f HEAD -- ."
+  run refuse $who "git -C $R/.claude --work-tree=hooks --git-dir=/tmp/gr/.git checkout -f HEAD -- ."
+  run allow $who "git --git-dir=/tmp/gr/.git --work-tree=/tmp/gr2 checkout -f HEAD -- ."
+  run allow $who "git --git-dir=/tmp/gr/.git --work-tree=$R/crates/keys status"
+  run refuse $who "git checkout-index -a --prefix=.claude/"
+  run refuse $who "git checkout-index -a -f --prefix=$W/.github/"
+  run allow $who "git checkout-index -a --prefix=/tmp/x/"
 done
 run refuse - "git -C .claude/worktrees/h1 restore CLAUDE.md"
 run refuse senior "git -C $W restore scripts/test-integrity.sh"
@@ -261,6 +277,12 @@ for who in - implementer senior; do
     run allow $who "gh api repos/o/r/issues/1/events --jq '.[] | select(.label.name == \"$l\")'"
     run allow $who "gh api -X DELETE repos/o/r/issues/1/labels/$l"
   done
+  # GitHub label names ignore case.
+  run refuse $who "gh pr edit 1 --add-label Risk-High-Approved"
+  run refuse $who "gh pr edit 1 --add-label=TESTS-CHANGE-APPROVED"
+  run refuse $who "gh issue edit 1 --add-label 'risk:high, Tests-Change-Approved'"
+  run refuse $who "gh api -X POST repos/o/r/issues/1/labels -f labels[]=Risk-High-Approved"
+  run allow $who "gh api -X DELETE repos/o/r/issues/1/labels/Risk-High-Approved"
   run allow $who "gh pr edit 1 --add-label risk:high"
   run allow $who "gh pr edit 1 --add-label risk:low --remove-label risk:high"
   run allow $who "gh pr edit 1 --add-label risk-high-approved-later"
@@ -284,6 +306,26 @@ run allow - "$(rep 'A=1; ' 150)true"
 run allow - "S=$(rep a 4000); echo x > /tmp/\$S"
 run refuse - "S=$(rep a 4000); echo x > /tmp/\$S\$S"
 run refuse - "echo x > /tmp/$(rep '$a' 2100)"
+# Each part of the line is scanned once: a long run of "(" must not take the hook near its timeout.
+for n in 1600 5000; do
+  st=$(date +%s%N)
+  run refuse - "$(rep '(' $n);x; echo y > \$CLAUDE_PROJECT_DIR/.claude/settings.json"
+  ms=$((($(date +%s%N) - st) / 1000000))
+  ((ms < 3000)) || { echo "FAIL  $n '(' took $ms ms" >&2; fails=$((fails + 1)); }
+done
+run allow - "$(rep '(' 1600);x; echo y"
+run allow - "(( 3 > 2 )) && ((cd a; ls)) && (( 1 < 2 ))"
+run allow scout "((cd a; ls)); (( 3 > 2 )) && echo y"
+# The whole check runs under its own limit (the test may only lower it): a check that never ends
+# is refused within the limit, well under the hook's 10 s timeout.
+json=$(jq -n '{tool_name:"Bash",cwd:"/r/repo",tool_input:{command:"echo hi"}}')
+st=$(date +%s%N); rc=0
+err=$(SWG_TEST_LIMIT=1 SWG_TEST_STALL=1 "$hook" <<<"$json" 2>&1 >/dev/null) || rc=$?
+ms=$((($(date +%s%N) - st) / 1000000))
+[[ $rc == 2 && $err == *"took over 1 s"* ]] && ((ms < 4000)) ||
+  { echo "FAIL  limit 1 s with a stalled check: exit $rc after $ms ms ($err)" >&2; fails=$((fails + 1)); }
+rc=0; SWG_TEST_LIMIT=60 "$hook" <<<"$json" >/dev/null 2>&1 || rc=$?
+[[ $rc == 0 ]] || { echo "FAIL  SWG_TEST_LIMIT=60 changed the result: exit $rc" >&2; fails=$((fails + 1)); }
 # The hook's own deadline (the test may only lower it): past it, the line is refused.
 json=$(jq -n '{tool_name:"Bash",cwd:"/r/repo",tool_input:{command:"echo hi"}}')
 rc=0; err=$(SWG_TEST_DEADLINE=0 "$hook" <<<"$json" 2>&1 >/dev/null) || rc=$?
@@ -497,6 +539,15 @@ for a in scout reviewer security-reviewer runner; do
   run refuse "$a" "for i in ../home/x; do echo hi > /tmp/d/\$i; done"
   run refuse "$a" "echo hi > d/\$i"
   run allow "$a" "echo hi > d/run\$i.log"
+  # The refusal says how to write it.
+  json=$(jq -n --arg a "$a" '{tool_name:"Bash",agent_type:$a,cwd:"/tmp",tool_input:{command:"S=/tmp/x; for f in a b; do echo > $S/$f.log; done"}}')
+  rc=0; err=$("$hook" <<<"$json" 2>&1 >/dev/null) || rc=$?
+  [[ $rc == 2 && $err == *'$S/log-$f.log, not $S/$f.log'* ]] ||
+    { echo "FAIL  [$a] the refusal of \$S/\$f.log gives no hint: exit $rc ($err)" >&2; fails=$((fails + 1)); }
+  run allow "$a" "S=/tmp/x; for f in a b; do echo > \$S/log-\$f.log; done"
+  run allow "$a" "git -C /tmp/r checkout-index -a --prefix=/tmp/x/"
+  run refuse "$a" "git -C /tmp/r checkout-index -a --prefix=$R/x/"
+  run refuse "$a" "git checkout-index -a --prefix=/tmp/x/" # the project's repository: not in the list
   CWD=$R
   run allow "$a" "gh attestation verify --help"
   run allow "$a" "gh version"

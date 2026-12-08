@@ -83,8 +83,11 @@ findings as advisory and back them with deterministic checks.
     `docs/SECURITY-NOTES.md`, `scripts/test-*`) are refused: a redirection (`>`, `>>`, `>|`, `&>`, `>&`), `tee`,
     `sed -i`, `perl -i`, `cp`, `mv`, `install`, `ln`, `rsync`, `scp` (not to another machine),
     `rm`, `rmdir`, `touch`, `truncate`, `dd of=`, `chmod`, `chown`, a file git writes itself
-    (`--output`, `git archive -o`, `git format-patch -o`), and `git checkout|restore|rm|mv|apply|…`
-    naming such a path after the subcommand, also after the wrappers `sudo`, `env`, `timeout`,
+    (`--output`, `git archive -o`, `git format-patch -o`, `git checkout-index --prefix=`), a git
+    work tree (`--work-tree`, `GIT_WORK_TREE` on the line) that is a harness path or holds one
+    (the root of the repository or of a worktree, `scripts`, `docs`, or above the root), and
+    `git checkout|restore|rm|mv|apply|…` naming such a path after the subcommand, also after the
+    wrappers `sudo`, `env`, `timeout`,
     `stdbuf`, `setsid`, `flock`, `nice`, `nohup`, `xargs`, `command`, `exec`. A worktree under
     `.claude/worktrees/<name>/` is judged like the repository; its root is not a harness path
     (`rm -rf` of a worktree and `git -C <worktree> rebase|reset|stash|…` are allowed). Paths
@@ -92,7 +95,8 @@ findings as advisory and back them with deterministic checks.
     tools ask about the same paths (`permissions.ask` in `.claude/settings.json`).
   - Everyone, approvals and merges: adding `risk-high-approved` or `tests-change-approved` by a
     form seen on the line (`gh pr|issue edit --add-label`, `gh pr|issue create --label`,
-    `gh api` writing with those names) is refused: only the owner adds them. A merge
+    `gh api` writing with those names, in any case: GitHub label names ignore case) is refused:
+    only the owner adds them. A merge
     (`gh pr merge`, `gh api` writing `pulls/<n>/merge` or calling `mergePullRequest`) is
     refused: only the owner merges. gh's `-R`/`--repo`/`--hostname` before the subcommand are
     read past (`gh -R o/r pr merge 5`).
@@ -109,13 +113,15 @@ findings as advisory and back them with deterministic checks.
     repository of `git -C` or of the cwd, with no `--git-dir`, `--work-tree`, `GIT_DIR` or
     `GIT_WORK_TREE` on the line) git and `patch` are free, except what reaches beyond the
     copy: `push`, `remote` and `config` other than reads, `worktree` other than `list`, `-c`
-    as above, and files git writes outside `/tmp`. To work on a copy, make it with
+    as above, and the files git writes through the options listed above (`--output`,
+    `archive -o`, `format-patch -o`, `checkout-index --prefix=`) outside `/tmp`; no other git
+    write is checked there. To work on a copy, make it with
     `cp -r <worktree> /tmp/…` or `git archive HEAD | tar -x -C /tmp/…`, not
     `git worktree add` (that writes the project's `.git`). A target may hold a variable given a
     literal value earlier on the line, `$(mktemp …)` (taken as under `/tmp`, unless the line
     sets `TMPDIR`), or a variable in its file name only, after literal text and a known
-    directory under `/tmp` (`$S/run$i.log`; not `/tmp/d/$i`, which may be `../home/x`).
-    Inline shell code
+    directory under `/tmp` (`$S/run$i.log`; not `/tmp/d/$i`, which may be `../home/x`). So in a
+    loop write `$S/log-$f.log`, not `$S/$f.log`; the refusal says so. Inline shell code
     (`bash -c '…'`, `nohup bash -c '…'` wait loops) is allowed and not looked into. The hook
     knows the agent from `agent_type` in its input, which Claude Code sets for a tool call made
     inside a subagent; without it the call is the main session's.
@@ -135,16 +141,23 @@ findings as advisory and back them with deterministic checks.
     rule), globs and symlinks; `awk`, `tar`, `curl`, `sort -o`, `split` and other options that
     write a file; git aliases; `rm -r` or `git checkout -- .` of a parent directory; labels or
     merges sent through a file or stdin (`gh api --input`, a here-string or heredoc fed to it)
-    or through a `gh alias`; a `TMPDIR` set outside the line (`$(mktemp)` is then taken as
-    under `/tmp` wherever it points); a variable after literal text in a file name may still
-    hold `/../` (`$S/run$i.log` with `i=/../../x`). A guard that signals, not a wall: the
-    repository's rules (below) are the wall.
-  - Bounds, so the check never reaches the hook's timeout (a timeout lets the call through): a
-    command over 10 KB (bytes of the whole line, heredoc bodies included), with more than 500
-    commands or more than 200 assignments, or with a word over 4 KB once its variables are
-    expanded (`S=$S/$S` doubling) is refused, and so is any line whose check takes over 5 s
-    (the hook's own deadline; its timeout is 10 s). Longer text goes to a file with the Write
-    tool. Any other exit of the hook than 0 or 2 (a bug) is turned into a refusal.
+    or through a `gh alias`; a `TMPDIR` set outside the line, or on it other than by an
+    assignment or `export` (`printf -v`, `read`, `for TMPDIR in …`): `$(mktemp)` is then taken
+    as under `/tmp` wherever it points; a variable after literal text in a file name may still
+    hold `/../` (`$S/run$i.log` with `i=/../../x`); from a copy under `/tmp`, git commands that
+    write elsewhere by their operands (`git bundle create <path>`, `git clone . <path>`,
+    `git init <path>`) for the read-only agents; a work tree set outside the line
+    (`GIT_WORK_TREE` in the environment). A guard that signals, not a wall: the repository's
+    rules (below) are the wall.
+  - Bounds: a command over 10 KB (bytes of the whole line, heredoc bodies included), with more
+    than 500 commands or more than 200 assignments, or with a word over 4 KB once its variables
+    are expanded (`S=$S/$S` doubling) is refused. Each part of the line is scanned once (an
+    unbalanced `((` is not scanned again). The check refuses the line itself when it has run
+    5 s, and it runs in a child under `timeout`: at 7 s the child is stopped (killed 1 s later
+    if it does not end) and the line is refused. So the hook ends within about 8 s on any path,
+    under its 10 s timeout (a timeout lets the call through). Longer text goes to a file with
+    the Write tool. Any other exit of the check than 0 or 2 (a bug, or no `timeout` on the
+    machine) is turned into a refusal.
 - Hooks: `PostToolUse` → `cargo fmt`; `Stop` → `cargo clippy -D warnings`
   and `cargo test` on touched crates (agent can't finish while red).
 

@@ -9,11 +9,12 @@
 #    path). Forms: a redirection (`>`, `>>`, `>|`, `&>`, `>&`), `tee`, `sed -i`, `perl -i`, `cp`,
 #    `mv`, `install`, `ln`, `rsync`, `scp` (not to host:path), `rm`, `rmdir`, `touch`,
 #    `truncate`, `dd of=`, `chmod`, `chown`, a file git writes (`--output`, `archive -o`,
-#    `format-patch -o`), and `git checkout|restore|rm|mv|apply|…` naming such a path after the
+#    `format-patch -o`, `checkout-index --prefix=`), a git work tree on or holding harness paths
+#    (`--work-tree`, `GIT_WORK_TREE`: the root, a worktree's root, `scripts`, `docs`, above), and `git checkout|restore|rm|mv|apply|…` naming such a path after the
 #    subcommand. A relative path is resolved from the call's cwd, or from the last `cd` on the line
 #    (only from it), and `git -C`.
 #    Also refused for everyone: adding the labels `risk-high-approved` or `tests-change-approved`
-#    by a form seen on the line (`gh pr|issue edit --add-label`, `gh pr|issue create --label`,
+#    in any case, by a form seen on the line (`gh pr|issue edit --add-label`, `gh pr|issue create --label`,
 #    `gh api` with those names and a method other than GET or DELETE), and a merge (`gh pr merge`, and
 #    `gh api` writing `pulls/<n>/merge` or calling mergePullRequest): only the owner merges. gh's
 #    `-R`/`--repo`/`--hostname` before the subcommand are read past.
@@ -39,8 +40,10 @@
 # the line (`S=/tmp/x; … > $S/log`) are expanded; another variable leaves the path unknown (judged
 # by its words for the harness rule; not under /tmp for rule 2). Refused: exit 2, reason on
 # stderr. A command over 10 KB, with more than 500 commands or 200 assignments, or with a word
-# over 4 KB once expanded is refused, and so is a check that takes over 5 s (the hook's timeout,
-# 10 s, would let the call through); any exit but 0 or 2 (a bug) is a refusal.
+# over 4 KB once expanded is refused; the check refuses at 5 s, and runs in a child under
+# `timeout` that is stopped at 7 s (killed at 8 s), the line then refused: the hook ends within
+# about 8 s on any path (its 10 s timeout would let the call through). Any exit but 0 or 2 (a
+# bug, no `timeout`) is a refusal.
 # Not covered: code the line runs but does not show: inline code (`bash -c '…'`, `python -c`,
 # `eval`, `flock -c`, `find -exec`, `xargs sh -c`), scripts and programs (build scripts, tests,
 # `bash x.sh`), interpreters fed by a pipe or heredoc, `$(…)` and backtick contents, paths built
@@ -55,9 +58,25 @@ refuse() {
   exit 2
 }
 trap 'rc=$?; if ((rc != 0 && rc != 2)); then echo "shell-write-guard: refused the command: the hook failed (exit $rc)" >&2; exit 2; fi' EXIT
-MAX_BYTES=10240 MAX_CMDS=500 MAX_WORD=4096 MAX_ASSIGNS=200 DEADLINE=5
-# The test may only lower the deadline (0-4 s), never raise it.
+MAX_BYTES=10240 MAX_CMDS=500 MAX_WORD=4096 MAX_ASSIGNS=200 DEADLINE=5 LIMIT=7
+# The test may only lower the deadline (0-4 s) and the limit (1-6 s), never raise them.
 [[ ${SWG_TEST_DEADLINE:-} =~ ^[0-4]$ ]] && DEADLINE=$SWG_TEST_DEADLINE
+[[ ${SWG_TEST_LIMIT:-} =~ ^[1-6]$ ]] && LIMIT=$SWG_TEST_LIMIT
+
+# The whole check runs in a child under `timeout`: whatever path it takes, the hook ends within
+# LIMIT + 1 s (8 s), under its 10 s timeout, which would let the call through. `timeout`
+# signals its whole process group, so the child's own children (jq) end too.
+if [[ -z ${SWG_INNER:-} ]]; then
+  in=$(cat) || refuse "the hook input: it could not be read"
+  rc=0
+  SWG_INNER=1 timeout -k 1 "$LIMIT" bash "${BASH_SOURCE[0]}" <<<"$in" || rc=$?
+  case $rc in
+    0 | 2) exit "$rc" ;;
+    124 | 137) refuse "the command: the check took over $LIMIT s (the hook's own limit, under its 10 s timeout). Split it." ;;
+    *) refuse "the command: the check failed (exit $rc)." ;;
+  esac
+fi
+[[ ${SWG_TEST_STALL:-} == 1 ]] && sleep 60 # the test of the limit: a check that never ends
 SECONDS=0
 
 in=$(cat) || refuse "the hook input: it could not be read"
@@ -78,7 +97,7 @@ root=${root%/}
 ro=0
 case $agent in scout | reviewer | security-reviewer | runner) ro=1 ;; esac
 RO_WHY="the $agent agent changes no files"
-APPROVALS='risk-high-approved|tests-change-approved'
+APPROVALS='risk-high-approved|tests-change-approved' # matched on lower-cased text: GitHub label names ignore case
 
 # Markers among the words: an output redirection (its target follows), an input redirection or
 # here-string (its source follows), a heredoc.
@@ -161,7 +180,10 @@ target() { # a path ($1) the line writes to, by $2
   elif [[ -n $x && $x != */ && $x != *..* && ${EXP#"$x"} != */* ]]; then # literal text before it
     if [[ $x == */* ]]; then under_tmp "${x%/*}/" && return 0; else under_tmp ./ && return 0; fi
   fi
-  refuse "$2 onto '$1': $RO_WHY (only paths under /tmp, and /dev/null, may be written)."
+  x=
+  [[ $1 == *[\$\`]* ]] &&
+    x=" A variable is followed only after literal text in a file name under a known /tmp directory: \$S/log-\$f.log, not \$S/\$f.log."
+  refuse "$2 onto '$1': $RO_WHY (only paths under /tmp, and /dev/null, may be written).$x"
 }
 
 # --- Reader -------------------------------------------------------------------------------------
@@ -169,6 +191,7 @@ target() { # a path ($1) the line writes to, by $2
 parse() {
   local cur= have=0 c n seg=()
   while ((I < N)); do
+    in_time
     c=${S:I:1}
     case $c in
       \\)
@@ -210,7 +233,6 @@ flush() {
   if ((${#seg[@]})); then
     CMDS=$((CMDS + 1))
     ((CMDS <= MAX_CMDS)) || refuse "the command: more than $MAX_CMDS commands on one line. Split it."
-    in_time
     judge "${seg[@]}"
   fi
   seg=()
@@ -249,15 +271,18 @@ dollar() { # $(…) and $((…)) as text, $'…', ${…}, or a plain $
   esac
 }
 arith() { # at "((" starting a word: an arithmetic command, skipped whole; not one ("((a; b))" is
-  # read by bash as two subshells) when its text holds a command separator
+  # read by bash as two subshells) when its text holds a command separator or never closes. After
+  # a failed scan, no "((" before its end is tried again (each part of the line is scanned once;
+  # such text is then read as plain commands, the careful reading).
   local s=$I
-  [[ -z $cur && ${S:I+1:1} == '(' ]] || return 1
+  [[ -z $cur && ${S:I+1:1} == '(' ]] && ((I >= NO_ARITH)) || return 1
   raw_paren
-  [[ $RAW == *[\;\|\&]* ]] || return 0
-  I=$s
+  ((OPEN == 0)) && [[ $RAW != *[\;\|\&]* ]] && return 0
+  NO_ARITH=$I I=$s
   return 1
 }
-raw_paren() { # at a "(": the text up to its matching ")", quotes skipped, in RAW
+raw_paren() { # at a "(": the text up to its matching ")", quotes skipped, in RAW; OPEN: the
+  # parentheses still open at its end (0: it closed)
   local d=0 ch s=$I r p
   while ((I < N)); do
     ch=${S:I:1}
@@ -269,7 +294,7 @@ raw_paren() { # at a "(": the text up to its matching ")", quotes skipped, in RA
       *) I=$((I + 1)) ;;
     esac
   done
-  RAW=${S:s:I-s}
+  RAW=${S:s:I-s} OPEN=$d
 }
 raw_tick() { # `…` as text
   local r=${S:I+1}
@@ -475,8 +500,9 @@ cargo_ro() {
   return 0
 }
 git_cmd() {
-  local j x sub= si=-1 gb=$base sw=() sops=() cfg= away=0
-  [[ -v VARS[GIT_DIR] || -v VARS[GIT_WORK_TREE] ]] && away=1
+  local j x sub= si=-1 gb=$base sw=() sops=() cfg= away=0 wt=()
+  [[ -v VARS[GIT_DIR] ]] && away=1
+  [[ -v VARS[GIT_WORK_TREE] ]] && wt+=("${VARS[GIT_WORK_TREE]}")
   for ((j = 0; j < ${#rest[@]}; j++)); do
     x=${rest[j]}
     case $x in
@@ -488,8 +514,10 @@ git_cmd() {
         j=$((j + 1))
         [[ ${rest[j]:-} =~ ^(color\.|core\.quotepath=|user\.(name|email)=) ]] || cfg="git -c ${rest[j]:-}: $RO_WHY (a config value can run a command)." ;;
       --config-env | --config-env=* | --exec-path=*) cfg="git $x: $RO_WHY (it can run a command)." ;;
-      --git-dir | --work-tree) away=1; j=$((j + 1)) ;;
-      --git-dir=* | --work-tree=*) away=1 ;;
+      --git-dir) away=1; j=$((j + 1)) ;;
+      --git-dir=*) away=1 ;;
+      --work-tree) j=$((j + 1)); wt+=("${rest[j]:-}") ;;
+      --work-tree=*) wt+=("${x#*=}") ;;
       --namespace | --super-prefix) j=$((j + 1)) ;;
       -*) ;;
       *) sub=$x; si=$j; break ;;
@@ -498,6 +526,7 @@ git_cmd() {
   ((si >= 0)) && sw=("${rest[@]:si+1}")
   for x in "${sw[@]}"; do [[ $x == -?* ]] || sops+=("$x"); done
   local base=$gb # git runs in the directory of -C: its relative paths start there
+  for x in "${wt[@]}"; do away=1; work_tree "$x"; done
   git_outputs
   if ((!ro)); then
     case $sub in
@@ -537,6 +566,24 @@ git_cmd() {
   esac
   return 0
 }
+work_tree() { # a work tree ($1) given to git, for every session: not a harness path, nor a
+  # directory that holds them (the root of the repository or of a worktree, `scripts`, `docs`,
+  # or above the root), from which git could overwrite them
+  # (`--work-tree=$CLAUDE_PROJECT_DIR/.claude checkout -f HEAD -- .`)
+  local rel
+  harness_path "$1" "$base" && refuse "git with the work tree '$1', a harness path: these files change through the owner's review."
+  expand "$1"
+  known "$EXP" && [[ -n $base || $EXP == /* ]] || return 0
+  abspath "$EXP" "$base"
+  case $ABS/ in
+    "$root"/*) rel=${ABS#"$root"} rel=${rel#/} ;;
+    *) [[ $root/ == "$ABS"/* || $ABS == / ]] && rel= || return 0 ;; # above the root, or elsewhere
+  esac
+  [[ $rel =~ ^\.claude/worktrees/[^/]+(/(.*))?$ ]] && rel=${BASH_REMATCH[2]}
+  [[ $rel =~ ^(|scripts|docs)$ ]] &&
+    refuse "git with the work tree '$1', which holds harness files: these change through the owner's review."
+  return 0
+}
 git_outputs() { # options with which git writes a file: judged as targets, for every session
   local j x
   for ((j = 0; j < ${#sw[@]}; j++)); do
@@ -545,7 +592,7 @@ git_outputs() { # options with which git writes a file: judged as targets, for e
       archive:-o | format-patch:-o | *:--output | format-patch:--output-directory)
         j=$((j + 1)); target "${sw[j]:-}" "git $sub $x" ;;
       archive:-o?* | format-patch:-o?*) target "${x#-o}" "git $sub -o" ;;
-      *:--output=* | format-patch:--output-directory=*) target "${x#*=}" "git $sub ${x%%=*}" ;;
+      *:--output=* | format-patch:--output-directory=* | checkout-index:--prefix=*) target "${x#*=}" "git $sub ${x%%=*}" ;;
       grep:-O* | grep:--open-files-in-pager*) ((ro)) && refuse "git $sub $x: $RO_WHY (it runs a command)." ;;
     esac
   done
@@ -601,7 +648,7 @@ gh_cmd() {
         x=${x#*=} ;;
       *) continue ;;
     esac
-    [[ ,$x, =~ ,[[:space:]]*($APPROVALS)[[:space:]]*, ]] && refuse "adding the label '${BASH_REMATCH[1]}': only the owner adds it."
+    [[ ,${x,,}, =~ ,[[:space:]]*($APPROVALS)[[:space:]]*, ]] && refuse "adding the label '${BASH_REMATCH[1]}': only the owner adds it."
   done
   for ((j = 0; j < ${#rest[@]}; j++)); do
     x=${rest[j]}
@@ -617,7 +664,7 @@ gh_cmd() {
   if [[ -n $m && $m != GET ]] || [[ -z $m && $f == 1 ]]; then write=1; fi
   if [[ ${ops[0]:-} == api ]] && ((write)); then
     # Removing an approval (DELETE) is allowed: it only takes an approval away.
-    [[ $m != DELETE && " ${rest[*]} " =~ $APPROVALS ]] &&
+    [[ $m != DELETE && " ${rest[*],,} " =~ $APPROVALS ]] &&
       refuse "gh api writing the label '${BASH_REMATCH[0]}': only the owner adds it."
     [[ " ${rest[*]} " =~ [[:space:]/]pulls/[^/[:space:]]+/merge[[:space:]/?]|mergePullRequest|enablePullRequestAutoMerge ]] &&
       refuse "a merge through gh api: the owner merges."
@@ -634,7 +681,7 @@ gh_cmd() {
   return 0
 }
 
-base=$cwd CMDS=0 ASSIGNS=0
+base=$cwd CMDS=0 ASSIGNS=0 NO_ARITH=0
 S=$cmd N=${#S} I=0 HEREDOCS=()
 parse
 exit 0
