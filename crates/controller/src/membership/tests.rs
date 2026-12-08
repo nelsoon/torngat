@@ -289,21 +289,6 @@ fn a_ready_controller_is_made_a_voter_then_its_record_follows() {
     assert_eq!(promotion(&m, &voted, 1, soon, yes), None);
 }
 
-/// A store that does not record the first controller's id (one written before it was), or whose
-/// record of it cannot be read, makes no voter: fail closed, as for a removal.
-#[test]
-fn no_voter_is_added_while_the_first_controller_is_not_recorded() {
-    let soon = OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1);
-    let ready = [(3, controller("c3", MemberState::Ready))];
-    let r = raft(&[3]);
-    for first in [None, Some(None)] {
-        let m = with_first(&ready, first);
-        assert_eq!(promotion(&m, &r, 1, soon, yes), None, "{first:?}");
-    }
-    let m = with_first(&ready, Some(Some(1)));
-    assert_eq!(promotion(&m, &r, 1, soon, yes), Some(Step::Promote(3)));
-}
-
 /// "Does not lead too early": a member is made a voter only once every voter has its record's
 /// `ready` write (its revision); after [`READY_WAIT`] from the record's time, a majority of the
 /// voters will do (the leader counts).

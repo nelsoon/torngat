@@ -99,8 +99,11 @@ node; without them no update can be made.
 - A controller member removed while its `torngatd` was stopped now finishes its leave once it is started again, as
   any controller: once its list of controllers names another one (#241, the known gap of
   [More controllers](#more-controllers-they-learn-take-the-keys-and-vote)).
-- The error `the store does not record its first controller` on a removal is gone; a store that does not record it
-  (set up by a much earlier version) still makes no new voter.
+- The error `the store does not record its first controller` on a removal is gone, and so is the wait of a ready
+  controller to be made a voter in such a store.
+- **Not supported**: a store set up by a version from before member records (it has no member id counter). A
+  controller of such a store does not start its services: it logs `the member id counter is missing or cannot be
+  read` and tries again. Nothing converts such a store.
 
 ## Restore on any machine, in place, and with several controllers
 

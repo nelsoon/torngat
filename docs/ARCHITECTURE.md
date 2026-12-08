@@ -285,8 +285,8 @@ of the model from day one.
   writers. `torngatd init` records its node as member 1, a controller voter, at the peer address
   given with `--peer-address` (without one, no other member can be added until it is set, once,
   through the API), and records it as the first controller (`platform/raft/first`, versioned: the
-  first controller is read there, never inferred from id 1; since nodes follow the leader only the
-  promotion of a voter waits on it, for a store written before it was). `torngatd restore`
+  first controller is read there, never inferred from id 1; since nodes follow the leader nothing
+  decides from it). `torngatd restore`
   (`crates/torngatd/src/backup.rs`) keeps the backup's records, ends every current one, of any node
   and any kind, voters included (`removed`, or left `removing`), and makes the restored node a new
   member under an id above every id of the backup: the only voter, the first controller, for its

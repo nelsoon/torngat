@@ -11,8 +11,8 @@
 //!   needs were given to it ([`mark_keys_sent`]: once per record).
 //! - `platform/raft/first`: the Raft id of the cluster's first controller ([`first_key`]): the one
 //!   `torngatd init` made, or the one a restore made. Kept and written as before; since nodes
-//!   follow the leader, no removal, hand-over, leave or start decides from it (only the promotion
-//!   of a voter waits while a store does not record it: a store written before it was).
+//!   follow the leader, nothing decides from it (a store that does not record it, written before
+//!   it was, is not supported).
 //!
 //! The rules every write here keeps, with single-key compare-and-swap writes only (the store has
 //! no transaction):

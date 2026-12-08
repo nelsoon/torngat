@@ -2009,12 +2009,12 @@ fn membership_at_start(
 }
 
 /// Whether `members` say that member `id`'s membership is over: `Some` when its record is
-/// `removed` (a removed record never comes back), or when it has none in a store that keeps
-/// records (it has the id counter: every member made since has its record, written before the
-/// counter passed its id, and no record is ever deleted); `None` when its record is current, or
-/// when it has none in a store made before the records were kept (no counter: its first
-/// controller has no record there). The first controller's id decides nothing. An error, why it
-/// cannot be told, when its record or the counter cannot be read.
+/// `removed` (a removed record never comes back), or when it has none (every member has its
+/// record, written before the id counter passed its id, and no record is ever deleted); `None`
+/// when its record is current. The first controller's id decides nothing. An error, why it
+/// cannot be told, when its record or the counter cannot be read, or the counter is missing: a
+/// store without it was made before the records were kept, which this version does not support
+/// (fail closed: tried again, the services never started on it).
 fn membership_ended(
     members: &torngat_members::Members,
     id: torngat_store::NodeId,
@@ -2028,12 +2028,12 @@ fn membership_ended(
     if own.is_some_and(|r| r.state == MemberState::Removed) {
         return Ok(Some("its member record is removed"));
     }
-    let keeps_records = match members.counter() {
-        Ok(_) => true,
-        Err(torngat_members::MemberError::NoCounter) => false,
-        Err(_) => return Err("the member id counter cannot be read"),
-    };
-    Ok((own.is_none() && keeps_records).then_some("the store has no member record of it"))
+    if members.counter().is_err() {
+        return Err("the member id counter is missing or cannot be read");
+    }
+    Ok(own
+        .is_none()
+        .then_some("the store has no member record of it"))
 }
 
 /// Waits (at most 30 s) until `store` knows a leader, itself or another voter. (`leading`, for the
@@ -4086,8 +4086,8 @@ mod tests {
     }
 
     /// Member 2's records: its own record in `own` (`Err`: one that cannot be read), and the id
-    /// counter in `counter` (`Err`: a value that cannot be read; `None`: a store made before the
-    /// records were kept).
+    /// counter in `counter` (`Err`: a value that cannot be read; `None`: missing, as in a store made
+    /// before the records were kept).
     fn member_rows(
         own: Option<Result<torngat_api::node::MemberState, ()>>,
         counter: Option<Result<u64, ()>>,
@@ -4130,11 +4130,11 @@ mod tests {
     }
 
     /// The member records end a controller's run only on definitive evidence: its record is
-    /// `removed`, or it has none in a store that keeps records (it has the id counter). Its record
-    /// current, or none in a store made before the records were kept (no counter: its first
-    /// controller has no record there): the services start. Its record, or the counter, that
-    /// cannot be read: tried again, never started on (fail closed). The first controller's id is
-    /// not read: this controller being the one the store records as its first changes nothing.
+    /// `removed`, or it has none. Its record current: the services start. Its record that cannot
+    /// be read, or the counter missing (a store made before the records were kept, not supported)
+    /// or that cannot be read: tried again, never started on (fail closed). The first
+    /// controller's id is not read: this controller being the one the store records as its first
+    /// changes nothing.
     #[test]
     fn a_controller_s_membership_ends_only_as_its_records_say() {
         use torngat_api::node::MemberState::*;
@@ -4150,7 +4150,6 @@ mod tests {
         ] {
             assert_eq!(at_start(ended), Some(AfterStart::Ended));
         }
-        assert_eq!(at_start(rows(None, None)), None);
         // No record of its own in a store that keeps records, though the store names it the first
         // controller: ended (the first controller's id decides nothing).
         let row = |key, value| (key, torngat_store::Versioned { revision: 3, value });
@@ -4170,6 +4169,8 @@ mod tests {
             rows(Some(Err(())), Some(Ok(3))),
             rows(None, Some(Err(()))),
             rows(Some(Ok(Voter)), Some(Err(()))),
+            rows(Some(Ok(Voter)), None),
+            rows(None, None),
         ] {
             assert_eq!(at_start(unclear), Some(AfterStart::Retry));
         }
