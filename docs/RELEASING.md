@@ -146,7 +146,7 @@ GitHub environment `release` already set up.
 ## The image job's trust boundary
 
 Accepted for now, until a signing service that never hands out the keys replaces the secrets (planned
-before 1.0, R6):
+before 1.0, R9):
 
 - On a GitHub-hosted runner, the runner process holds the secrets a job uses from the start of the
   job, not only while the step that names them runs.

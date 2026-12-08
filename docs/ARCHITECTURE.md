@@ -403,12 +403,15 @@ and onboarded with TPM attestation.
 | M0 | Raft controller, apiserver, CLI, node join with mTLS, immutable image, one node |
 | M1 | VMs on one node, local storage, cloud-init metadata, console |
 | R1 | M1 made releasable on one node: in-place image update, certificate renewal, release signing keys, release process |
-| R2 | Three nodes, node roles, organizations/folders/projects, IAM, Terraform |
-| R3 | Tenant networking: VPCs, security groups, NAT, floating IPs, IPv6, L4 load balancer, DNS, VPN; first web UI |
-| R4 | Shared storage, snapshots, live migration, HA, automatic balancing |
-| R5 | Rolling upgrades, observability, status page, platform restore, local snapshots and backups, backup nodes, site recovery, metering |
-| R6 | Tenant backup policies, quotas, audit, hardening, Windows guests, VM import: production 1.0 |
-| After 1.0 | Light VMs, containers, functions, Kubernetes, L7 load balancer, object storage, edge, arm64 and riscv64 |
+| R2 Cluster | Three controllers, API on the network, node roles, witness, cordon, lost-node removal, beginning of the binary split, TPM policy review |
+| R3 Tenancy | Organizations, folders and projects, users from an external OIDC provider, access control, organization policies, audit log, API description, Terraform |
+| R4 Storage | Disk uses and storage profiles, image uploads kept on storage every controller can reach |
+| R5 Network | VPCs, security groups, NAT, floating IPs, IPv6, L4 load balancer, DNS, VPN; first web UI |
+| R6 Resilience | Ceph RBD, snapshots, live migration, HA, automatic balancing, maintenance mode |
+| R7 Operate | Rolling upgrades, observability, local snapshots and backups, backup role with lockdown, site recovery, metering and billing interface, status page, platform restore |
+| R8 Compute | Guest install media and Windows guests, further guest and VM features (order may change) |
+| R9 Production 1.0 | Tenant backup policies, quotas, audit, hardening, recovery-key procedure, Windows guests supported, VM import |
+| After 1.0 | Light VMs, containers, functions, WASM, Kubernetes, L7 load balancer, object storage, power management, organization firewall policy, flow logs, private endpoints, edge, multi-region, managed databases, arm64 and riscv64 |
 
 M0 and M1 are done. The sections above describe the target design; this table says when each
 part is delivered. The scope of each release is detailed in its tracking issue before work on it
