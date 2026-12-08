@@ -32,4 +32,5 @@ jobs:
           # cannot forbid further flags after that (the token and the job's permissions limit the rest).
           claude_args: >-
             --max-turns 30
+            --append-system-prompt "Run each gh command on its own, never joined to another command with && ; | & or a newline, and give a comment text as one quoted --body argument."
             --allowedTools "Read,Grep,Glob,Bash(git diff:*),Bash(git log:*),Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh issue view:*),Bash(gh pr comment ${{ github.event.issue.number || github.event.pull_request.number }} --body:*)"

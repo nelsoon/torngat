@@ -86,9 +86,12 @@ findings as advisory and back them with deterministic checks.
     tool call made inside a subagent; without it the call is the main session's.
   - Why a hook and not a smaller tool list: these four agents need Bash (`git diff`,
     `gh`, and `cargo` for the runner), and a tool list cannot limit Bash to read-only
-    commands. They have no Edit or Write tool. `implementer` and `senior` have an explicit
-    list (Read, Grep, Glob, Edit, Write, Bash), not "all tools". `architect` has Write by
-    design and is not covered by the hook's second rule.
+    commands. They have no Edit or Write tool. `implementer` and `senior` have no
+    `tools` list on purpose: a list is an allowlist, background subagents lose most built-in
+    tools anyway, and the hand-back tool is not documented as kept under a list, so a list
+    could break the report. Tightening them by a list is not safe today (open item; no
+    `disallowedTools` is set either). `architect` has Write by design and is not covered by
+    the hook's second rule.
   - Not covered (known limits): a write hidden in a script or program that is run (build
     scripts, tests, `bash script.sh`, `eval`, `xargs sh`); an interpreter with inline code
     in the main session; options of `awk`, `tar`, `curl` and others that write a file; paths

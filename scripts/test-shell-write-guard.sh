@@ -157,6 +157,9 @@ run refuse runner "cargo test > /tmp/../repo/log.txt"
 run refuse runner "cargo test > /tmp/\$x"
 run refuse runner "cargo test > log.txt"
 run refuse runner "tee .github/x"
+# A subagent without agent_type (agent_id only) is "unknown": the harness rule only.
+json=$(jq -n '{tool_name:"Bash",agent_id:"a1",tool_input:{command:"echo x > notes.md"}}')
+"$hook" <<<"$json" >/dev/null 2>&1 || { echo "FAIL  agent_id-only input was refused" >&2; fails=$((fails + 1)); }
 # An unknown agent type is the main session: only the harness rule applies.
 run allow other "echo x > notes.md"
 run refuse other "echo x > .github/x"
