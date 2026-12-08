@@ -22,7 +22,7 @@ use torngat_api::network::{
 use torngat_api::{Name, NameError};
 
 use http::{ApiError, Client};
-use output::Columns;
+use output::{Columns, FileArg};
 
 /// Tries of a read-modify-write: the first, and retries after `409`.
 const RMW_TRIES: u32 = 4;
@@ -53,12 +53,12 @@ struct Cli {
     /// The cluster CA certificate (PEM, that one alone) that the API is verified against, as
     /// api.torngat whatever its address. Default: ~/.config/torngat/ca.pem if it exists (`torngat
     /// trust` writes it), else the node's own copy, /var/lib/torngat/identity/ca.pem
-    #[arg(long, global = true, env = "TORNGAT_CA_FILE")]
+    #[arg(long, global = true, env = "TORNGAT_CA_FILE", value_parser = path_arg())]
     ca_file: Option<PathBuf>,
     /// The administrator's key file (certificate and private key, PEM), made with `torngat
     /// admin-key new`: the client proves this key to the API. Default:
     /// ~/.config/torngat/admin.pem
-    #[arg(long, global = true, env = "TORNGAT_KEY_FILE")]
+    #[arg(long, global = true, env = "TORNGAT_KEY_FILE", value_parser = path_arg())]
     key_file: Option<PathBuf>,
     /// Project for volumes, instances, images and networks of a project, as ORG/PROJECT.
     #[arg(long, global = true, env = "TORNGAT_PROJECT")]
@@ -117,10 +117,12 @@ enum Command {
     /// used
     Trust {
         /// The CA certificate's fingerprint, `sha256:<64 hex>`
-        #[arg(long)]
+        // A value that starts with `-` (a key file pasted by mistake) is taken as the value, which
+        // the fingerprint check refuses without echoing it.
+        #[arg(long, allow_hyphen_values = true)]
         ca_fingerprint: String,
         /// Where to write it (default ~/.config/torngat/ca.pem)
-        #[arg(long)]
+        #[arg(long, value_parser = path_arg())]
         out: Option<PathBuf>,
         /// Replace a file that holds another CA certificate (refused otherwise: a cluster made
         /// again has another CA)
@@ -136,8 +138,8 @@ enum Command {
         /// Path and query, e.g. /v1/platform/nodes
         path: String,
         /// File with the JSON body, or - for standard input
-        #[arg(long)]
-        data: Option<String>,
+        #[arg(long, value_parser = path_arg())]
+        data: Option<PathBuf>,
     },
 }
 
@@ -148,8 +150,9 @@ enum AdminKeyCmd {
     /// and print its fingerprint, for `torngatd init --admin-key` or `torngat admin-key add`.
     /// Nothing is sent anywhere
     New {
-        /// A label written in the certificate, for you
-        #[arg(long, default_value = "torngat administrator")]
+        /// A label written in the certificate, for you (at most 64 characters). The certificate is
+        /// presented to the API in every connection
+        #[arg(long, default_value = "torngat administrator", value_parser = label_arg)]
         label: String,
     },
     /// Print the fingerprint of the key in --key-file
@@ -179,7 +182,7 @@ enum AdminKeyCmd {
     /// again after a cut: it goes on from what the cluster holds
     Replace {
         /// The new key's file (`torngat admin-key new --key-file <file>`)
-        #[arg(long)]
+        #[arg(long, value_parser = path_arg())]
         new_key_file: PathBuf,
         /// The new key's name in the cluster
         #[arg(long, value_parser = parse_name)]
@@ -235,7 +238,7 @@ enum NodeCmd {
         #[arg(value_parser = parse_name)]
         name: Name,
         /// The file to write it to: made with mode 0600, refused if it exists
-        #[arg(long)]
+        #[arg(long, value_parser = path_arg())]
         out: PathBuf,
         /// Lifetime in seconds (default 24 hours, at most 7 days)
         #[arg(long)]
@@ -293,7 +296,12 @@ struct SignerArgs {
     #[arg(value_enum)]
     list: SignerList,
     /// The certificate, a PEM or DER file
-    #[arg(long, required_unless_present = "sha256", conflicts_with = "sha256")]
+    #[arg(
+        long,
+        required_unless_present = "sha256",
+        conflicts_with = "sha256",
+        value_parser = path_arg()
+    )]
     cert: Option<PathBuf>,
     /// Or the SHA-256 of its DER encoding, 64 lowercase hex digits
     #[arg(long)]
@@ -330,15 +338,16 @@ fn signer_sha256(a: &SignerArgs) -> Result<String, String> {
     let Some(path) = &a.cert else {
         return Err("give --cert or --sha256".into());
     };
-    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let file = FileArg::given(path.clone(), "--cert");
+    let bytes = std::fs::read(path).map_err(|e| format!("cannot read {file}: {e}"))?;
     let der = match torngat_pki::pem_certs(&bytes) {
         Ok(certs) => match <[Vec<u8>; 1]>::try_from(certs) {
             Ok([der]) => der,
-            Err(_) => return Err(format!("{}: one certificate, please", path.display())),
+            Err(_) => return Err(format!("{file}: one certificate, please")),
         },
         Err(_) => bytes,
     };
-    torngat_pki::spki_der(&der).map_err(|_| format!("{}: not a certificate", path.display()))?;
+    torngat_pki::spki_der(&der).map_err(|_| format!("{file}: not a certificate"))?;
     Ok(torngat_pki::hex_sha256(&der))
 }
 
@@ -409,7 +418,8 @@ fn parse_roles(s: &str) -> Result<Roles, String> {
                     .filter_map(|r| serde_json::to_value(r).ok())
                     .filter_map(|v| v.as_str().map(str::to_owned))
                     .collect();
-                format!("unknown role {r:?}: {}, or none", known.join(", "))
+                // The value is not repeated: it could be key text pasted by mistake.
+                format!("an unknown role: {}, or none", known.join(", "))
             })
         })
         .collect::<Result<_, _>>()
@@ -544,7 +554,7 @@ struct InstanceCreate {
     #[arg(long = "disk", value_parser = parse_name)]
     disks: Vec<Name>,
     /// File of SSH public keys for the guest (repeatable)
-    #[arg(long = "ssh-key-file")]
+    #[arg(long = "ssh-key-file", value_parser = path_arg())]
     ssh_key_files: Vec<PathBuf>,
     /// Create it stopped
     #[arg(long)]
@@ -1219,33 +1229,38 @@ fn config_file(file: &str) -> Result<PathBuf, String> {
 }
 
 /// --ca-file, or its default: `~/.config/torngat/ca.pem` if it exists, else the node's copy.
-fn ca_file(cli: &Cli) -> PathBuf {
-    cli.ca_file.clone().unwrap_or_else(|| {
-        config_file("ca.pem")
-            .ok()
-            .filter(|p| p.exists())
-            .unwrap_or_else(|| PathBuf::from(http::DEFAULT_CA_FILE))
-    })
+fn ca_file(cli: &Cli) -> FileArg {
+    match &cli.ca_file {
+        Some(p) => FileArg::given(p.clone(), "--ca-file or TORNGAT_CA_FILE"),
+        None => FileArg::default(
+            config_file("ca.pem")
+                .ok()
+                .filter(|p| p.exists())
+                .unwrap_or_else(|| PathBuf::from(http::DEFAULT_CA_FILE)),
+        ),
+    }
 }
 
 /// --key-file, or its default.
-fn key_file(cli: &Cli) -> Result<PathBuf, String> {
-    cli.key_file
-        .clone()
-        .map_or_else(|| config_file("admin.pem"), Ok)
+fn key_file(cli: &Cli) -> Result<FileArg, String> {
+    match &cli.key_file {
+        Some(p) => Ok(FileArg::given(p.clone(), "--key-file or TORNGAT_KEY_FILE")),
+        None => config_file("admin.pem").map(FileArg::default),
+    }
 }
 
 /// Writes `data` to the new file `path` (refused if it exists), only its owner may read it, its
 /// directory made first (0700) if missing.
-fn write_new_private(path: &std::path::Path, data: &[u8]) -> Result<(), String> {
+fn write_new_private(file: &FileArg, data: &[u8]) -> Result<(), String> {
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-    let fail = |e: std::io::Error| format!("{}: {e}", path.display());
+    let path = file.path();
+    let fail = |e: std::io::Error| format!("cannot write {file}: {e}");
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(dir)
-            .map_err(|e| format!("{}: {e}", dir.display()))?;
+            .map_err(|e| format!("cannot make the folder of {file}: {e}"))?;
     }
     let mut f = std::fs::OpenOptions::new()
         .write(true)
@@ -1266,10 +1281,9 @@ fn new_admin_key(cli: &Cli, label: &str) -> Result<(), String> {
     write_new_private(&path, file.as_bytes())?;
     println!("{fp}");
     eprintln!(
-        "Administrator key written to {} (only you can read it; keep a copy safe). Its \
+        "Administrator key written to {path} (only you can read it; keep a copy safe). Its \
          fingerprint above is what the cluster keeps: torngatd init --admin-key <it>, or torngat \
-         admin-key add <name> <it>.",
-        path.display()
+         admin-key add <name> <it>."
     );
     Ok(())
 }
@@ -1302,11 +1316,7 @@ fn remove_key_path(name: &str, fingerprint: &str) -> String {
 /// of leader) is finished by running it again; the old key is removed only once the new one has
 /// made a call, and only if it is still that key. The cluster never holds no key: the API refuses
 /// to remove the last one, and the key a request is made with.
-async fn replace_admin_key(
-    cli: &Cli,
-    new_key_file: &std::path::Path,
-    name: &Name,
-) -> Result<(), String> {
+async fn replace_admin_key(cli: &Cli, new_key_file: &FileArg, name: &Name) -> Result<(), String> {
     use http::KeyFile;
     let old_key = KeyFile::read(&key_file(cli)?)?;
     let new_key = KeyFile::read(new_key_file)?;
@@ -1397,10 +1407,7 @@ async fn replace_admin_key(
             })?;
         eprintln!("Removed the old key {old_name}.");
     }
-    println!(
-        "The cluster now takes the key in {} ({new}); the old one is refused.",
-        new_key_file.display()
-    );
+    println!("The cluster now takes the key in {new_key_file} ({new}); the old one is refused.");
     Ok(())
 }
 
@@ -1417,14 +1424,18 @@ async fn run(cli: &Cli) -> Result<(), String> {
             return Ok(());
         }
         Command::AdminKey(AdminKeyCmd::Replace { new_key_file, name }) => {
-            return replace_admin_key(cli, new_key_file, name).await;
+            let new_key_file = FileArg::given(new_key_file.clone(), "--new-key-file");
+            return replace_admin_key(cli, &new_key_file, name).await;
         }
         Command::Trust {
             ca_fingerprint,
             out,
             force,
         } => {
-            let out = out.clone().map_or_else(|| config_file("ca.pem"), Ok)?;
+            let out = match out {
+                Some(p) => FileArg::given(p.clone(), "--out"),
+                None => FileArg::default(config_file("ca.pem")?),
+            };
             return trust(&cli.api, ca_fingerprint, &out, *force).await;
         }
         _ => {}
@@ -1552,7 +1563,7 @@ async fn run(cli: &Cli) -> Result<(), String> {
             let mut keys = Vec::new();
             for f in &a.ssh_key_files {
                 let text = std::fs::read_to_string(f)
-                    .map_err(|e| format!("cannot read {}: {e}", f.display()))?;
+                    .map_err(|e| format!("cannot read the file given to --ssh-key-file: {e}"))?;
                 keys.extend(parse_ssh_keys(&text));
             }
             create(c, &INSTANCE, cli, &a.name, instance_body(a, keys)?).await
@@ -1627,14 +1638,17 @@ async fn run(cli: &Cli) -> Result<(), String> {
             }
             let body = match data.as_deref() {
                 None => None,
-                Some("-") => {
+                Some(f) if f.as_os_str() == "-" => {
                     let mut b = Vec::new();
                     std::io::stdin()
                         .read_to_end(&mut b)
                         .map_err(|e| format!("cannot read standard input: {e}"))?;
                     Some(b)
                 }
-                Some(f) => Some(std::fs::read(f).map_err(|e| format!("cannot read {f}: {e}"))?),
+                Some(f) => Some(
+                    std::fs::read(f)
+                        .map_err(|e| format!("cannot read the file given to --data: {e}"))?,
+                ),
             };
             let out = c.request(method, path, body).await?;
             // JSON stays JSON (hidden characters escaped); anything else is shown safely.
@@ -1662,12 +1676,14 @@ async fn renewal_token(
     ttl_seconds: Option<u64>,
 ) -> Result<(), String> {
     use std::os::unix::fs::OpenOptionsExt;
+    // A path the user gave is never printed: named by its option.
+    let fail = |e: std::io::Error| format!("cannot write the file given to --out: {e}");
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(out)
-        .map_err(|e| format!("{}: {e}", out.display()))?;
+        .map_err(fail)?;
     let body = match ttl_seconds {
         Some(t) => json!({ "ttl_seconds": t }),
         None => json!({}),
@@ -1683,7 +1699,7 @@ async fn renewal_token(
             .ok_or("the answer holds no token")?;
         file.write_all(format!("{token}\n").as_bytes())
             .and_then(|()| file.sync_all())
-            .map_err(|e| format!("{}: {e}", out.display()))?;
+            .map_err(fail)?;
         Ok::<_, String>(answer["expire_time"].as_str().unwrap_or("?").to_owned())
     }
     .await;
@@ -1691,8 +1707,8 @@ async fn renewal_token(
         let _ = std::fs::remove_file(out);
     })?;
     println!(
-        "Renewal token for {name} written to {} (single use, expires {expire_time}).",
-        out.display()
+        "Renewal token for {name} written to the file given to --out (single use, expires \
+         {expire_time})."
     );
     println!("Copy it to {name} for root only, then run there: torngatd renew --token-file <file>");
     Ok(())
@@ -1717,11 +1733,11 @@ fn admin_keys_rows(keys: &[AdminKeyEntry]) -> Vec<Vec<String>> {
 async fn trust(
     apis: &[String],
     fingerprint: &str,
-    out: &std::path::Path,
+    out: &FileArg,
     force: bool,
 ) -> Result<(), String> {
     // Where the client looks first without --ca-file ([`ca_file`]).
-    let default_out = config_file("ca.pem").is_ok_and(|d| d == out);
+    let default_out = config_file("ca.pem").is_ok_and(|d| d == out.path());
     let want = fingerprint
         .strip_prefix("sha256:")
         .and_then(torngat_pki::unhex::<32>)
@@ -1730,7 +1746,7 @@ async fn trust(
             "--ca-fingerprint: expected sha256:<64 lowercase hex>, the CA line of torngatd init",
         )?;
     let check = || -> Result<(), String> {
-        let Ok(held) = std::fs::read(out) else {
+        let Ok(held) = std::fs::read(out.path()) else {
             return Ok(());
         };
         let certs = torngat_pki::pem_certs(&held).unwrap_or_default();
@@ -1738,15 +1754,13 @@ async fn trust(
             [one] if want.matches(one) => Ok(()),
             _ if force => Ok(()),
             [one] => Err(format!(
-                "{} holds another CA certificate ({}): give --force to replace it (a cluster \
+                "{out} holds another CA certificate ({}): give --force to replace it (a cluster \
                  made again has another CA), or --out for another file",
-                out.display(),
                 torngat_pki::CaHash::of(one)
             )),
             _ => Err(format!(
-                "{} exists and is not one CA certificate: give --force to replace it, or --out \
-                 for another file",
-                out.display()
+                "{out} exists and is not one CA certificate: give --force to replace it, or --out \
+                 for another file"
             )),
         }
     };
@@ -1765,23 +1779,19 @@ async fn trust(
     let ca = found.ok_or_else(|| failed.join("; "))?;
     check()?;
     let pem = torngat_pki::cert_pem(&ca);
-    let tmp = out.with_extension("pem.new");
-    let _ = std::fs::remove_file(&tmp);
+    let tmp = out.with_path(out.path().with_extension("pem.new"));
+    let _ = std::fs::remove_file(tmp.path());
     write_new_private(&tmp, pem.as_bytes())?;
-    std::fs::rename(&tmp, out).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("{}: {e}", out.display())
+    std::fs::rename(tmp.path(), out.path()).map_err(|e| {
+        let _ = std::fs::remove_file(tmp.path());
+        format!("cannot write {out}: {e}")
     })?;
     if default_out {
         println!(
-            "The cluster CA ({want}) is in {}: the client uses it by default, no option needed.",
-            out.display()
+            "The cluster CA ({want}) is in {out}: the client uses it by default, no option needed."
         );
     } else {
-        println!(
-            "The cluster CA ({want}) is in {}: give it with --ca-file or TORNGAT_CA_FILE.",
-            out.display()
-        );
+        println!("The cluster CA ({want}) is in {out}: give it with --ca-file or TORNGAT_CA_FILE.");
     }
     Ok(())
 }
@@ -1791,9 +1801,90 @@ async fn power(c: &Client, cli: &Cli, name: &Name, state: &'static str) -> Resul
     patch_spec(c, &path, |spec| spec["power_state"] = json!(state)).await
 }
 
+/// Whether `s` is clearly key text pasted by mistake, not a path or a label: a control or hidden
+/// character (the line ends of a PEM block), `-----` (its armour), whitespace at either end, or
+/// more than 1024 bytes. Anything else may be a real path and is taken: a path the user gave is
+/// never printed anyway ([`FileArg`]), so a single line of a key given as one is not shown either.
+fn is_key_text(s: &str) -> bool {
+    const MAX_LEN: usize = 1024;
+    s.len() > MAX_LEN
+        || s.contains("-----")
+        || s.trim() != s
+        || s.chars().any(torngat_api::is_hidden)
+}
+
+/// The parser of every path argument (and of its environment variable): clear key text
+/// ([`is_key_text`]) is refused with a fixed message, never shown.
+fn path_arg() -> impl clap::builder::TypedValueParser<Value = PathBuf> {
+    use clap::builder::TypedValueParser as _;
+    clap::builder::OsStringValueParser::new().try_map(|s| {
+        if is_key_text(&s.to_string_lossy()) {
+            Err("this looks like key text, not a file path")
+        } else {
+            Ok(PathBuf::from(s))
+        }
+    })
+}
+
+/// Longest label: the upper bound of an X.520 common name (`ub-common-name`, RFC 5280 appendix A),
+/// which is where it is written.
+const MAX_LABEL_LEN: usize = 64;
+
+/// `admin-key new --label`: written in the certificate, which is presented to the API in every
+/// connection; clear key text ([`is_key_text`]) and a longer label are refused unseen.
+fn label_arg(s: &str) -> Result<String, &'static str> {
+    if is_key_text(s) || s.chars().count() > MAX_LABEL_LEN {
+        Err("a label of at most 64 characters, not key text")
+    } else {
+        Ok(s.to_owned())
+    }
+}
+
+/// Whether `s` has the shape of a flag or word of the command line (`--key-file`, `list`):
+/// short and lowercase, which key text does not have.
+fn is_plain_word(s: &str) -> bool {
+    let w = s
+        .strip_prefix("--")
+        .or_else(|| s.strip_prefix('-'))
+        .unwrap_or(s);
+    w.len() <= 32
+        && w.starts_with(|c: char| c.is_ascii_lowercase())
+        && w.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+/// The parser's error without what the user typed: clap echoes a value it refuses
+/// (`invalid value '…'`), an argument it does not know (`unexpected argument '…'`) and a tip with
+/// it, and that could be a key file pasted by mistake. Flag-like words stay, to say what was wrong.
+fn without_input(mut e: clap::Error) -> clap::Error {
+    use clap::error::{ContextKind, ContextValue, ErrorKind};
+    if matches!(
+        e.kind(),
+        ErrorKind::DisplayHelp
+            | ErrorKind::DisplayVersion
+            | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+    ) {
+        return e;
+    }
+    let hidden = || ContextValue::String("<hidden>".to_owned());
+    e.remove(ContextKind::Suggested);
+    if e.get(ContextKind::InvalidValue).is_some() {
+        e.insert(ContextKind::InvalidValue, hidden());
+    }
+    let typed = match e.kind() {
+        ErrorKind::UnknownArgument => ContextKind::InvalidArg,
+        ErrorKind::InvalidSubcommand => ContextKind::InvalidSubcommand,
+        _ => return e,
+    };
+    if !matches!(e.get(typed), Some(ContextValue::String(s)) if is_plain_word(s)) {
+        e.insert(typed, hidden());
+    }
+    e
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = Cli::try_parse().unwrap_or_else(|e| without_input(e).exit());
     match run(&cli).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -2082,6 +2173,289 @@ mod tests {
                 let e = torngat_pki::admin::AdminFingerprint::parse(&f).unwrap_err();
                 assert!(!e.contains("PRIVATE") && !e.contains("BEGIN"), "{e}");
             }
+        }
+        // Every other argument that could receive key text. Clear key text (a block, its armour,
+        // a padded line) is refused by the parser everywhere but a fingerprint, which takes it and
+        // refuses it without naming it (above). A bare line (or a hex or base64url value) may be
+        // a path, and is taken there: a path the user gave is never printed (`FileArg`, and
+        // `pasted_key_text_is_never_printed` in tests/cli.rs). Wherever the parser refuses, its
+        // error as `main` prints it holds none of the text (the value, the argument, the tip).
+        let cert_line = file.lines().nth(1).unwrap().to_owned();
+        let body = file
+            .lines()
+            .skip_while(|l| !l.contains("PRIVATE KEY"))
+            .nth(1)
+            .unwrap()
+            .to_owned();
+        let padded = format!(" {body} ");
+        let clear = [
+            file.as_str(),
+            "-----BEGIN PRIVATE KEY-----",
+            "-----BEGINSECRETKEY",
+            padded.as_str(),
+        ];
+        let lines = [
+            cert_line.as_str(),
+            body.as_str(),
+            RSA_LAST_LINE,
+            OPENSSH_LAST_LINE,
+            HEX_64,
+            BASE64URL,
+        ];
+        // What the parser does there: `Taken` as the value, `Refused`, or `Refused` by the
+        // value's own check (`ValueValidation`); for clear key text, then for a bare line.
+        #[derive(Debug, Clone, Copy)]
+        enum Want {
+            Taken,
+            Refused,
+            Invalid,
+        }
+        use Want::{Invalid, Refused, Taken};
+        use clap::error::ErrorKind::{InvalidValue, ValueValidation};
+        let positions: [(&[&str], Want, Want); 22] = [
+            (&["trust", "--ca-fingerprint", "@"], Taken, Taken),
+            (&["trust", "--ca-fingerprint=@"], Taken, Taken),
+            (&["admin-key", "add", "x", "@"], Taken, Taken),
+            (
+                &["admin-key", "remove", "x", "--fingerprint", "@"],
+                Taken,
+                Taken,
+            ),
+            (
+                &["trust", "--ca-fingerprint", "x", "--out", "@"],
+                Refused,
+                Taken,
+            ),
+            (
+                &["trust", "--ca-fingerprint", "x", "--out=@"],
+                Invalid,
+                Taken,
+            ),
+            (&["admin-key", "add", "@", "x"], Refused, Refused),
+            (&["admin-key", "remove", "@"], Refused, Refused),
+            (
+                &["admin-key", "replace", "--name", "@", "--new-key-file", "x"],
+                Refused,
+                Refused,
+            ),
+            (
+                &["admin-key", "replace", "--name", "x", "--new-key-file", "@"],
+                Refused,
+                Taken,
+            ),
+            (
+                &["admin-key", "replace", "--name", "x", "--new-key-file=@"],
+                Invalid,
+                Taken,
+            ),
+            (&["--key-file", "@", "node", "list"], Refused, Taken),
+            (&["--key-file=@", "node", "list"], Invalid, Taken),
+            (&["--ca-file=@", "node", "list"], Invalid, Taken),
+            (&["admin-key", "add", "x", "y", "@"], Refused, Refused),
+            (&["node", "set-roles", "n", "@"], Refused, Refused),
+            (
+                &["node", "set-roles", "n", "compute", "--peer-address", "@"],
+                Refused,
+                Refused,
+            ),
+            (
+                &["node", "set-roles", "n", "compute", "--peer-address=@"],
+                Invalid,
+                Invalid,
+            ),
+            (&["network", "create", "n", "--cidr=@"], Invalid, Invalid),
+            (&["boot", "add-signer", "db", "--cert=@"], Invalid, Taken),
+            (&["api", "GET", "/v1/x", "--data=@"], Invalid, Taken),
+            (&["admin-key", "new", "--label=@"], Invalid, Taken),
+        ];
+        let never_shown: Vec<&str> = clear
+            .iter()
+            .chain(&lines)
+            .map(|t| t.trim())
+            .chain(["BEGIN", "PRIVATE", "SECRET"])
+            .collect();
+        for (texts, is_clear) in [(&clear[..], true), (&lines[..], false)] {
+            for &text in texts {
+                for (pos, want_clear, want_line) in positions {
+                    let want = if is_clear { want_clear } else { want_line };
+                    let argv: Vec<String> = ["torngat"]
+                        .into_iter()
+                        .chain(pos.iter().copied())
+                        .map(|a| a.replace('@', text))
+                        .collect();
+                    let e = match (Cli::try_parse_from(&argv), want) {
+                        (Ok(_), Taken) => continue,
+                        (Err(e), Refused) => e,
+                        (Err(e), Invalid) if e.kind() == ValueValidation => e,
+                        (r, _) => panic!(
+                            "{pos:?} with {text:?}: {want:?} expected, got {:?}",
+                            r.err()
+                        ),
+                    };
+                    let shown = without_input(e).render().to_string();
+                    for part in &never_shown {
+                        assert!(!shown.contains(part), "{pos:?} printed {part}: {shown}");
+                    }
+                }
+            }
+        }
+        // Every option of the CLI, given a padded line (clear key text), then a bare line: refused
+        // by the parser, which prints none of it, or taken by exactly the options listed.
+        let mut all = Vec::new();
+        options_of(&<Cli as clap::CommandFactory>::command(), &[], &mut all);
+        assert!(all.len() > 30, "{all:?}");
+        for (text, takers) in [
+            (padded.as_str(), FREE_TEXT.to_vec()),
+            (body.as_str(), [FREE_TEXT, PATHS, &["label"]].concat()),
+        ] {
+            let mut taken = std::collections::BTreeSet::new();
+            for (subcommands, long) in &all {
+                let argv: Vec<String> = ["torngat".to_owned()]
+                    .into_iter()
+                    .chain(subcommands.iter().cloned())
+                    .chain([format!("--{long}={text}")])
+                    .collect();
+                // Refused by the value's check, or taken (an error then is about something else,
+                // such as a missing argument).
+                match Cli::try_parse_from(&argv) {
+                    Err(e) if matches!(e.kind(), ValueValidation | InvalidValue) => {
+                        let shown = without_input(e).render().to_string();
+                        assert!(!shown.contains(&body), "{argv:?}: {shown}");
+                    }
+                    _ => {
+                        taken.insert(long.as_str());
+                    }
+                }
+            }
+            // Exactly those: a new option that takes key text is noticed here.
+            let want: std::collections::BTreeSet<&str> = takers.into_iter().collect();
+            assert_eq!(taken, want, "{text:?}");
+        }
+        // What was wrong is still said for an ordinary mistake.
+        let e = Cli::try_parse_from(["torngat", "--nope"]).unwrap_err();
+        assert!(without_input(e).render().to_string().contains("--nope"));
+    }
+
+    /// The last line of the PEM block of an RSA key, and of an OpenSSH key; a 64-hex value (a
+    /// raw P-256 scalar); a base64url one (a JWK `d`). Shapes, not real keys.
+    const RSA_LAST_LINE: &str = "o8hBaJm3nWq7fXr2Kd9LpE5ZsYtU1vGcHx4iMbN6eQ==";
+    const OPENSSH_LAST_LINE: &str = "c2hBXWuHk9QzLm2vN4pR7tY1sF8gJ3dE6aZ0oKqIwAAAAEHJvb3QBAgMEBQ==";
+    const HEX_64: &str = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+    const BASE64URL: &str = "nO3fL9q-Xk2_Wb7mVd4ZtR8sYpQ1aE6hJcU0iGvKlMx";
+
+    /// Clear key text is refused where a path or a label goes; anything else that may be a path
+    /// is taken (and never printed).
+    #[test]
+    fn clear_key_text_is_refused_and_paths_are_taken() {
+        let (file, _) = torngat_pki::admin::new_admin_key("t").unwrap();
+        let key_line = file
+            .lines()
+            .skip_while(|l| !l.contains("PRIVATE KEY"))
+            .nth(1)
+            .unwrap();
+        let long = "/".repeat(1025);
+        for text in [
+            file.as_str(),
+            &file.replace('\n', ""),
+            &file.replace('\n', " "),
+            "-----BEGIN",
+            "KEY-----",
+            &format!(" {key_line}"),
+            &format!("{key_line} "),
+            &format!("{key_line}\n"),
+            &format!("\t{HEX_64}"),
+            "a\nb",
+            "a\u{202e}b",
+            &long,
+        ] {
+            assert!(is_key_text(text), "{text:?}");
+            assert!(label_arg(text).is_err(), "{text:?}");
+        }
+        let long = format!("/srv/{}/admin.pem", "Data".repeat(240));
+        for path in [
+            "-",
+            "admin.pem",
+            "./ca.pem",
+            "/home/nelson/.config/torngat/admin.pem",
+            "/srv/Backups/TorngatAdminKeys/CurrentProductionClusterKeyFile",
+            "/home/Nelson/Documents/KeysForTorngatAdmin2026",
+            "/mnt/USB-KEY/Torngat Admin Key (Backup).pem",
+            "/var/lib/torngat/identity/ca.pem",
+            key_line,
+            RSA_LAST_LINE,
+            OPENSSH_LAST_LINE,
+            HEX_64,
+            BASE64URL,
+            &long,
+        ] {
+            assert!(!is_key_text(path), "{path:?}");
+        }
+        let e = Cli::try_parse_from([
+            "torngat",
+            "--key-file",
+            &format!(" {key_line}"),
+            "node",
+            "list",
+        ])
+        .unwrap_err();
+        let shown = without_input(e).render().to_string();
+        assert!(
+            shown.contains("this looks like key text, not a file path"),
+            "{shown}"
+        );
+        assert!(!shown.contains(key_line), "{shown}");
+        // A label: at most 64 characters (an X.520 common name).
+        assert!(label_arg(&"a".repeat(64)).is_ok());
+        assert!(label_arg(&"a".repeat(65)).is_err());
+        assert!(label_arg("torngat administrator").is_ok());
+    }
+
+    /// The options whose value is free text the parser takes as it is (#257): each is checked
+    /// later with a message that names no part of it (`--api`, whose address a message shows only
+    /// when it has the shape of one: `Api::is_shown`; `--project`, the fingerprints,
+    /// `--sha256`, `--sha512`, `--url`), or sent to the API, whose checks name none either
+    /// (`--description`, `--source`, `--uplink`).
+    const FREE_TEXT: &[&str] = &[
+        "api",
+        "project",
+        "ca-fingerprint",
+        "fingerprint",
+        "sha256",
+        "sha512",
+        "url",
+        "description",
+        "source",
+        "uplink",
+    ];
+
+    /// The path options: they refuse clear key text and take anything else, which no message
+    /// prints (`FileArg`: a path the user gave is named by its option).
+    const PATHS: &[&str] = &[
+        "ca-file",
+        "key-file",
+        "out",
+        "data",
+        "new-key-file",
+        "cert",
+        "ssh-key-file",
+    ];
+
+    /// Every option that takes a value: the subcommands that lead to it, and its long name.
+    fn options_of(
+        cmd: &clap::Command,
+        subcommands: &[String],
+        out: &mut Vec<(Vec<String>, String)>,
+    ) {
+        for a in cmd.get_arguments() {
+            if let Some(long) = a.get_long()
+                && a.get_action().takes_values()
+            {
+                out.extend([(subcommands.to_vec(), long.to_owned())]);
+            }
+        }
+        for sub in cmd.get_subcommands() {
+            let path = [subcommands, &[sub.get_name().to_owned()]].concat();
+            options_of(sub, &path, out);
         }
     }
 

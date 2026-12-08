@@ -15,7 +15,7 @@
 //! `https://` and the same path and query, under the same checks as any address (the cluster CA,
 //! `api.torngat`, the same key proved again).
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -28,6 +28,8 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use serde_json::Value;
 use tokio::net::TcpStream;
+
+use crate::output::FileArg;
 
 /// Largest response that is read.
 const MAX_BODY: usize = 64 << 20;
@@ -71,7 +73,7 @@ pub struct Client {
     apis: Vec<Api>,
     /// TLS that trusts only the cluster CA and presents the administrator's key, and the CA's file.
     tls: Arc<rustls::ClientConfig>,
-    ca_file: PathBuf,
+    ca_file: FileArg,
 }
 
 /// Where an API is: its host and port, and both as the `Host` header writes them.
@@ -101,6 +103,18 @@ impl Api {
         Ok(Self::new(host, port))
     }
 
+    /// Whether messages may show this address: its host is an IP address or a DNS name in
+    /// lowercase (letters, digits and `-`, labels of 1 to 63). Anything else could be key text
+    /// pasted after `https://` by mistake, which is never printed.
+    fn is_shown(&self) -> bool {
+        self.host.parse::<std::net::IpAddr>().is_ok()
+            || self.host.split('.').all(|l| {
+                (1..=63).contains(&l.len())
+                    && l.bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            })
+    }
+
     /// Where a `307` of the API sends a request for `path`: `https://` to a host and port, with
     /// `path` again (its query included), nothing else. `None` for anything else, which is not
     /// followed.
@@ -115,6 +129,17 @@ impl Api {
         }
         let host = uri.host()?.trim_start_matches('[').trim_end_matches(']');
         Some(Self::new(host.to_string(), uri.port_u16().unwrap_or(443)))
+    }
+}
+
+/// An address as messages name it: as it is ([`Api::is_shown`]), or as one of those given.
+impl std::fmt::Display for Api {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.is_shown() {
+            f.write_str(&self.authority)
+        } else {
+            f.write_str("an address given to --api (not shown: it does not look like one)")
+        }
     }
 }
 
@@ -163,18 +188,15 @@ pub fn parse_api_url(url: &str) -> Result<(String, u16), String> {
 pub const DEFAULT_CA_FILE: &str = "/var/lib/torngat/identity/ca.pem";
 
 /// The message for a CA file that cannot be read.
-fn read_error(ca_file: &Path, e: &std::io::Error) -> String {
+fn read_error(ca_file: &FileArg, e: &std::io::Error) -> String {
     let hint = if e.kind() == std::io::ErrorKind::PermissionDenied
-        && ca_file == Path::new(DEFAULT_CA_FILE)
+        && ca_file.path() == Path::new(DEFAULT_CA_FILE)
     {
         "this file is readable by root only on a node: run as root there, or give a copy with --ca-file"
     } else {
         "the cluster CA: give it with --ca-file or TORNGAT_CA_FILE"
     };
-    format!(
-        "cannot read the CA file {}: {e} ({hint})",
-        ca_file.display()
-    )
+    format!("cannot read the CA file ({ca_file}): {e} ({hint})")
 }
 
 /// The administrator's key file: exactly one certificate and one private key (PEM), as `torngat
@@ -190,15 +212,14 @@ impl std::fmt::Debug for KeyFile {
 }
 
 impl KeyFile {
-    pub fn read(path: &Path) -> Result<Self, String> {
-        let text = zeroize::Zeroizing::new(std::fs::read(path).map_err(|e| {
+    pub fn read(file: &FileArg) -> Result<Self, String> {
+        let text = zeroize::Zeroizing::new(std::fs::read(file.path()).map_err(|e| {
             format!(
-                "cannot read the key file {}: {e} (make one with `torngat admin-key new`; give it \
-                 with --key-file or TORNGAT_KEY_FILE)",
-                path.display()
+                "cannot read the key file ({file}): {e} (make one with `torngat admin-key new`; \
+                 give it with --key-file or TORNGAT_KEY_FILE)"
             )
         })?);
-        Self::parse(&text).map_err(|e| format!("{}: {e}", path.display()))
+        Self::parse(&text).map_err(|e| format!("{file}: {e}"))
     }
 
     fn parse(text: &[u8]) -> Result<Self, String> {
@@ -248,19 +269,13 @@ impl KeyFile {
 /// the file would be trusted unchecked) and takes only a server certificate for the API's name
 /// ([`torngat_pki::API_NAME`]) with server authentication: never a node's or the controller's.
 /// With `key`, it presents the administrator's certificate and proves its key.
-pub fn tls_config(ca_file: &Path, key: Option<KeyFile>) -> Result<rustls::ClientConfig, String> {
-    let pem = std::fs::read(ca_file).map_err(|e| read_error(ca_file, &e))?;
-    let bad = || {
-        format!(
-            "{}: expected the cluster CA certificate (PEM)",
-            ca_file.display()
-        )
-    };
+pub fn tls_config(ca_file: &FileArg, key: Option<KeyFile>) -> Result<rustls::ClientConfig, String> {
+    let pem = std::fs::read(ca_file.path()).map_err(|e| read_error(ca_file, &e))?;
+    let bad = || format!("{ca_file}: expected the cluster CA certificate (PEM)");
     let certs = torngat_pki::pem_certs(&pem).map_err(|_| bad())?;
     let [ca] = <[Vec<u8>; 1]>::try_from(certs).map_err(|certs| {
         format!(
-            "{}: holds {} certificates; it must hold only the cluster CA's",
-            ca_file.display(),
+            "{ca_file}: holds {} certificates; it must hold only the cluster CA's",
             certs.len()
         )
     })?;
@@ -283,12 +298,12 @@ pub fn tls_config(ca_file: &Path, key: Option<KeyFile>) -> Result<rustls::Client
 impl Client {
     /// For the API at `apis` (tried in that order), verified against the CA in `ca_file`, as the
     /// administrator whose key is in `key_file`.
-    pub fn new(apis: &[String], key_file: &Path, ca_file: &Path) -> Result<Self, String> {
+    pub fn new(apis: &[String], key_file: &FileArg, ca_file: &FileArg) -> Result<Self, String> {
         Self::with_key(apis, KeyFile::read(key_file)?, ca_file)
     }
 
     /// [`Client::new`] with a key file already read.
-    pub fn with_key(apis: &[String], key: KeyFile, ca_file: &Path) -> Result<Self, String> {
+    pub fn with_key(apis: &[String], key: KeyFile, ca_file: &FileArg) -> Result<Self, String> {
         let apis = apis
             .iter()
             .map(|a| Api::parse(a))
@@ -300,7 +315,7 @@ impl Client {
         Ok(Self {
             apis,
             tls,
-            ca_file: ca_file.to_path_buf(),
+            ca_file: ca_file.clone(),
         })
     }
 
@@ -315,7 +330,8 @@ impl Client {
         body: Option<Vec<u8>>,
     ) -> Result<Vec<u8>, ApiError> {
         let method = Method::from_bytes(method.to_ascii_uppercase().as_bytes())
-            .map_err(|_| local(format!("not an HTTP method: {method}")))?;
+            // The method given is not repeated: it could be key text pasted by mistake.
+            .map_err(|_| local("not an HTTP method: GET, POST, PATCH, PUT or DELETE".into()))?;
         let body = body.map(Bytes::from);
         // A read changes nothing: any `503` of one is passed over.
         let read = is_read(&method);
@@ -377,7 +393,7 @@ impl Client {
                         "the controller that leads, at {} (where {} sent the request), cannot be \
                          reached: {e}. This machine must reach the API (port 8443) of every \
                          controller",
-                        at.authority, api.authority
+                        at, api
                     ))));
                 }
                 Err(e) => return Err(e),
@@ -404,16 +420,14 @@ impl Client {
                 .and_then(|l| Api::redirect(l, path))
                 .ok_or_else(|| {
                     Failed::Sent(local(format!(
-                        "{} sent the request elsewhere than to the same path at an https:// \
-                         address: not followed",
-                        at.authority
+                        "{at} sent the request elsewhere than to the same path at an https:// \
+                         address: not followed"
                     )))
                 })?;
         }
         Err(Failed::Sent(local(format!(
             "the cluster has no leader now: the request was sent on {MAX_REDIRECTS} times from \
-             {} without reaching it; try again",
-            api.authority
+             {api} without reaching it; try again"
         ))))
     }
 
@@ -449,7 +463,7 @@ impl Client {
         let connect = async {
             let tcp = dial(&api.host, api.port)
                 .await
-                .map_err(|e| not_sent(format!("cannot connect to {}: {e}", api.authority)))?;
+                .map_err(|e| not_sent(format!("cannot connect to {api}: {e}")))?;
             let name = ServerName::try_from(torngat_pki::API_NAME)
                 .map_err(|e| not_sent(format!("TLS: {e}")))?;
             tokio_rustls::TlsConnector::from(self.tls.clone())
@@ -459,18 +473,18 @@ impl Client {
                     not_sent(format!(
                         "TLS with {} failed, verified as {} against the CA in {} (no request was \
                          sent): {e}",
-                        api.authority,
+                        api,
                         torngat_pki::API_NAME,
-                        self.ca_file.display()
+                        self.ca_file
                     ))
                 })
         };
         let tls = tokio::time::timeout(CONNECT_TIMEOUT, connect)
             .await
-            .map_err(|_| not_sent(format!("cannot connect to {}: timed out", api.authority)))??;
+            .map_err(|_| not_sent(format!("cannot connect to {api}: timed out")))??;
         let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
             .await
-            .map_err(|e| not_sent(format!("cannot talk to {}: {e}", api.authority)))?;
+            .map_err(|e| not_sent(format!("cannot talk to {api}: {e}")))?;
         tokio::spawn(conn);
         let exchange = async {
             let resp = sender
@@ -577,7 +591,7 @@ impl rustls::client::danger::ServerCertVerifier for Presented {
 /// those the server presents in its handshake, which is stopped once they are read. Nothing else
 /// from that connection is used, and nothing is sent on it.
 pub async fn fetch_ca(api: &str, want: &torngat_pki::CaHash) -> Result<Vec<u8>, String> {
-    let (host, port) = parse_api_url(api)?;
+    let api = Api::parse(api)?;
     let provider = torngat_pki::tls::provider();
     let presented = Arc::new(Presented {
         chain: std::sync::Mutex::default(),
@@ -589,7 +603,7 @@ pub async fn fetch_ca(api: &str, want: &torngat_pki::CaHash) -> Result<Vec<u8>, 
         .dangerous()
         .with_custom_certificate_verifier(presented.clone())
         .with_no_client_auth();
-    let tcp = dial(&host, port)
+    let tcp = dial(&api.host, api.port)
         .await
         .map_err(|e| format!("cannot connect to {api}: {e}"))?;
     let name = ServerName::try_from(torngat_pki::API_NAME).map_err(|e| format!("TLS: {e}"))?;
@@ -646,18 +660,19 @@ mod tests {
     #[test]
     fn a_denied_default_ca_file_says_it_is_for_root() {
         let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
-        let e = read_error(Path::new(DEFAULT_CA_FILE), &denied);
+        let default = FileArg::default(DEFAULT_CA_FILE.into());
+        let e = read_error(&default, &denied);
         assert!(e.contains(DEFAULT_CA_FILE), "{e}");
         assert!(e.contains("readable by root only"), "{e}");
         assert!(e.contains("--ca-file"), "{e}");
         // Any other file, or any other failure, gets the general advice.
-        let e = read_error(Path::new("/elsewhere/ca.pem"), &denied);
+        let e = read_error(&FileArg::default("/elsewhere/ca.pem".into()), &denied);
         assert!(
             !e.contains("root only") && e.contains("TORNGAT_CA_FILE"),
             "{e}"
         );
         let e = read_error(
-            Path::new(DEFAULT_CA_FILE),
+            &default,
             &std::io::Error::from(std::io::ErrorKind::NotFound),
         );
         assert!(
@@ -666,7 +681,8 @@ mod tests {
         );
     }
 
-    /// A real file that cannot be read gives the error through `tls_config`.
+    /// A real file that cannot be read gives the error through `tls_config`, naming the file by its
+    /// path if it is a default, by its option if the user gave it (never by the path given).
     #[test]
     fn an_unreadable_ca_file_is_an_error_naming_it() {
         use std::os::unix::fs::PermissionsExt;
@@ -678,8 +694,14 @@ mod tests {
         if std::fs::read(&f).is_ok() {
             return;
         }
-        let e = tls_config(&f, None).unwrap_err();
+        let e = tls_config(&FileArg::default(f.clone()), None).unwrap_err();
         assert!(e.contains("ca.pem") && e.contains("TORNGAT_CA_FILE"), "{e}");
+        let e = tls_config(&FileArg::given(f, "--ca-file"), None).unwrap_err();
+        assert!(e.contains("the file given to --ca-file"), "{e}");
+        assert!(
+            !e.contains("ca.pem") && !e.contains(&*dir.path().to_string_lossy()),
+            "{e}"
+        );
     }
 
     /// There is no plain HTTP, also to a loopback address (which it once had): only `https://`.
@@ -780,6 +802,29 @@ mod tests {
         assert!(e.contains("P-256"), "{e}");
         for e in [e, KeyFile::parse(swapped.as_bytes()).unwrap_err()] {
             assert!(!e.contains("PRIVATE") && !e.contains("MI"), "{e}");
+        }
+    }
+
+    /// An address a message names is shown only if it has the shape of one: what was given after
+    /// `https://` could be a line of a key pasted by mistake.
+    #[test]
+    fn an_address_is_shown_only_if_it_looks_like_one() {
+        for (url, shown) in [
+            ("https://192.0.2.7:8443", "192.0.2.7:8443"),
+            ("https://[2001:db8::7]:8443", "[2001:db8::7]:8443"),
+            ("https://ctl-1.example.net", "ctl-1.example.net:443"),
+        ] {
+            assert_eq!(Api::parse(url).unwrap().to_string(), shown);
+        }
+        for host in [
+            "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg",
+            "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+            "nO3fL9q-Xk2_Wb7mVd4ZtR8sYpQ1aE6hJcU0iGvKlMx",
+        ] {
+            let shown = Api::parse(&format!("https://{host}:8443"))
+                .unwrap()
+                .to_string();
+            assert!(shown.contains("--api") && !shown.contains(host), "{shown}");
         }
     }
 

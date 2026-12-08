@@ -104,9 +104,12 @@ impl Env {
 async fn exec_in(dir: &Path, args: &[&str], key_file: &str, api: &str, ca: Option<&Path>) -> Out {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_torngat"));
     // HOME is the test's: no file of the user's (`~/.config/torngat/ca.pem`) is a default.
+    // In the test's directory: a path given as a relative one lands there, never in the tree.
     cmd.args(args)
+        .current_dir(dir)
         .env("TORNGAT_API", api)
-        .env("TORNGAT_KEY_FILE", dir.join(key_file))
+        // Relative to the test's directory, or any text (a key pasted there by mistake).
+        .env("TORNGAT_KEY_FILE", key_file)
         .env("HOME", dir.join("home"))
         .env_remove("TORNGAT_PROJECT");
     match ca {
@@ -415,28 +418,32 @@ async fn the_defaults_are_the_controllers_own_listener_and_ca() {
     let o = e.exec_ca(&["node", "list"], "key", &e.api, None).await;
     assert_eq!(o.code, 0, "{}", o.stderr);
     // The behaviour does not depend on the default file, which a controller has: the CA that
-    // TORNGAT_CA_FILE names is the one used, and --ca-file beats it. Both are absent files here,
-    // so each error names the one that was used (that no request is sent when the CA cannot be
-    // used is asserted by `over_tls_the_server_is_verified_against_the_cluster_ca`).
+    // TORNGAT_CA_FILE names is the one used, and --ca-file beats it. The one in the environment
+    // is absent here: its error names the option, never the path given (that no request is sent
+    // when the CA cannot be used is asserted by
+    // `over_tls_the_server_is_verified_against_the_cluster_ca`); the flag's, the cluster's, is used.
     let from_env = e.dir.path().join("from-env.pem");
-    let from_flag = e.dir.path().join("from-flag.pem");
     let o = e
         .exec_ca(&["node", "list"], "key", &e.api, Some(&from_env))
         .await;
     assert_eq!(o.code, 1);
-    assert!(o.stderr.contains("from-env.pem"), "{}", o.stderr);
-    let flag = from_flag.to_str().unwrap();
+    assert!(
+        o.stderr
+            .contains("the file given to --ca-file or TORNGAT_CA_FILE"),
+        "{}",
+        o.stderr
+    );
+    assert!(!o.stderr.contains("from-env.pem"), "{}", o.stderr);
+    let flag = e.dir.path().join(CA);
     let o = e
         .exec_ca(
-            &["--ca-file", flag, "node", "list"],
+            &["--ca-file", flag.to_str().unwrap(), "node", "list"],
             "key",
             &e.api,
             Some(&from_env),
         )
         .await;
-    assert_eq!(o.code, 1);
-    assert!(o.stderr.contains("from-flag.pem"), "{}", o.stderr);
-    assert!(!o.stderr.contains("from-env.pem"), "{}", o.stderr);
+    assert_eq!(o.code, 0, "{}", o.stderr);
     e.store.shutdown().await.unwrap();
 }
 
@@ -767,11 +774,13 @@ async fn renewal_tokens_go_to_a_new_private_file_never_to_the_screen() {
     assert_eq!(mode, 0o600);
     let secret = torngat_pki::hex(token.secret());
     assert!(!o.stdout.contains(&secret) && !o.stderr.contains(&secret));
+    // Named by its option: a path the user gave is never printed.
     assert!(
-        o.stdout.contains(out_s) && o.stdout.contains("torngatd renew"),
+        o.stdout.contains("the file given to --out") && o.stdout.contains("torngatd renew"),
         "{}",
         o.stdout
     );
+    assert!(!o.stdout.contains(out_s) && !o.stderr.contains(out_s));
     let rec = identity().await.unwrap().renewal_token.unwrap();
     assert!(rec.admits(token.secret(), rec.create_time));
     assert_eq!(rec.expire_time - rec.create_time, time::Duration::hours(1));
@@ -917,14 +926,25 @@ async fn over_tls_the_server_is_verified_against_the_cluster_ca() {
         "{}",
         o.stderr
     );
-    // A CA file that is missing, or holds something else.
+    // A CA file that is missing, or holds something else: named by its option, not its path.
     let o = e.list_over_tls(&api, "nope.pem").await;
     assert_eq!(o.code, 1);
-    assert!(o.stderr.contains("nope.pem"), "{}", o.stderr);
+    assert!(
+        o.stderr.contains("the file given to --ca-file"),
+        "{}",
+        o.stderr
+    );
+    assert!(!o.stderr.contains("nope.pem"), "{}", o.stderr);
     std::fs::write(e.dir.path().join("junk.pem"), "junk").unwrap();
     let o = e.list_over_tls(&api, "junk.pem").await;
     assert_eq!(o.code, 1);
-    assert!(o.stderr.contains("junk.pem"), "{}", o.stderr);
+    assert!(
+        o.stderr.contains("the file given to --ca-file")
+            && o.stderr.contains("expected the cluster CA certificate"),
+        "{}",
+        o.stderr
+    );
+    assert!(!o.stderr.contains("junk.pem"), "{}", o.stderr);
 
     // Another cluster's CA: refused in TLS.
     let other = Ca::generate().unwrap();
@@ -1032,10 +1052,12 @@ async fn over_tls_a_ca_file_with_two_certificates_is_refused() {
             let o = e.list_over_tls(api, name).await;
             assert_eq!(o.code, 1, "{name}: {}", o.stdout);
             assert!(
-                o.stderr.contains(name) && o.stderr.contains("holds 2 certificates"),
+                o.stderr.contains("the file given to --ca-file")
+                    && o.stderr.contains("holds 2 certificates"),
                 "{}",
                 o.stderr
             );
+            assert!(!o.stderr.contains(name), "{}", o.stderr);
         }
     }
     assert!(got.await.unwrap().is_empty(), "nothing was sent");
@@ -2262,4 +2284,147 @@ async fn the_cli_works_through_a_controller_that_does_not_lead() {
     assert_eq!(o.code, 0, "{}", o.stderr);
     assert_eq!(o.json()["status"]["download_bytes"], json!(disk.len()));
     three.shutdown().await;
+}
+
+/// Key text pasted by mistake into an argument, at every place where the parser takes it or the
+/// command runs with it: no part of it is printed, by the parser or by any message after. Clear
+/// key text (a block, a padded line) is refused as key text where a path goes, and nothing is made
+/// from it; a bare line (or a hex or base64url value) may be a path: taken, and every message
+/// names the option it was given to, never the path.
+#[tokio::test(flavor = "multi_thread")]
+async fn pasted_key_text_is_never_printed() {
+    let e = Env::new().await;
+    let (file, _) = torngat_pki::admin::new_admin_key("pasted").unwrap();
+    let line = file
+        .lines()
+        .skip_while(|l| !l.contains("PRIVATE KEY"))
+        .nth(1)
+        .unwrap()
+        .to_owned();
+    let padded = format!(" {line} ");
+    // Shapes of the last line of an RSA and of an OpenSSH key, a 64-hex value (a raw scalar) and
+    // a base64url one (a JWK `d`); not real keys.
+    let lines = [
+        line.as_str(),
+        "o8hBaJm3nWq7fXr2Kd9LpE5ZsYtU1vGcHx4iMbN6eQ==",
+        "c2hBXWuHk9QzLm2vN4pR7tY1sF8gJ3dE6aZ0oKqIwAAAAEHJvb3QBAgMEBQ==",
+        "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+        "nO3fL9q-Xk2_Wb7mVd4ZtR8sYpQ1aE6hJcU0iGvKlMx",
+    ];
+    let ca = std::fs::read_to_string(e.dir.path().join("ca-fingerprint")).unwrap();
+    // Where a path goes, by the option a message names it by: those that read first, those that
+    // write last (a file named after a line is made there: the stated gap). `@` is the text; an
+    // empty argument list stands for `node list` with the text in TORNGAT_KEY_FILE.
+    let reads: [(&[&str], &str); 8] = [
+        (&["--key-file=@", "node", "list"], "--key-file"),
+        (&[], "--key-file"),
+        (&["admin-key", "fingerprint", "--key-file=@"], "--key-file"),
+        (
+            &["admin-key", "replace", "--name", "x", "--new-key-file=@"],
+            "--new-key-file",
+        ),
+        (&["boot", "add-signer", "db", "--cert=@"], "--cert"),
+        (
+            &[
+                "--project=o/p",
+                "instance",
+                "create",
+                "v",
+                "--vcpus",
+                "1",
+                "--memory-mib",
+                "64",
+                "--ssh-key-file=@",
+            ],
+            "--ssh-key-file",
+        ),
+        (&["api", "GET", "/v1/platform/nodes", "--data=@"], "--data"),
+        (&["--ca-file=@", "node", "list"], "--ca-file"),
+    ];
+    let writes: [(&[&str], &str); 3] = [
+        (&["trust", "--ca-fingerprint", &ca, "--out=@"], "--out"),
+        (&["node", "renewal-token", "n1", "--out=@"], "--out"),
+        (&["admin-key", "new", "--key-file=@"], "--key-file"),
+    ];
+    // Elsewhere: refused, whatever the message (`--label` may take a bare line: it goes in the
+    // certificate, never printed).
+    let others: [&[&str]; 9] = [
+        &["trust", "--ca-fingerprint=@"],
+        &["admin-key", "add", "x", "@"],
+        &["admin-key", "remove", "x", "--fingerprint=@"],
+        &["api", "@", "/v1/platform/nodes"],
+        &["node", "set-roles", "n1", "@"],
+        &["node", "set-roles", "n1", "compute", "--peer-address=@"],
+        &["network", "create", "n", "--kind", "provider", "--cidr=@"],
+        &["admin-key", "replace", "--name=@", "--new-key-file", "x"],
+        &["admin-key", "new", "--label=@"],
+    ];
+    let run = async |pos: &[&str], text: &str| {
+        if pos.is_empty() {
+            return e.exec(&["node", "list"], text, &e.api).await;
+        }
+        let args: Vec<String> = pos.iter().map(|a| a.replace('@', text)).collect();
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        e.run(&args).await
+    };
+    let never_printed = |o: &Out, pos: &[&str], text: &str| {
+        let parts = text
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.len() >= 8)
+            .chain(["BEGIN", "PRIVATE"]);
+        for part in parts {
+            assert!(
+                !o.stderr.contains(part) && !o.stdout.contains(part),
+                "{pos:?} printed {part:?}: {}{}",
+                o.stdout,
+                o.stderr
+            );
+        }
+    };
+    let listing = || {
+        let mut names: Vec<_> = std::fs::read_dir(e.dir.path())
+            .unwrap()
+            .map(|d| d.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    let before = listing();
+    for text in [file.as_str(), padded.as_str()] {
+        for (pos, _) in reads.iter().chain(&writes) {
+            let o = run(pos, text).await;
+            assert_ne!(o.code, 0, "{pos:?}: refused");
+            assert!(o.stderr.contains("key text"), "{pos:?}: {}", o.stderr);
+            never_printed(&o, pos, text);
+        }
+        for pos in others {
+            let o = run(pos, text).await;
+            assert_ne!(o.code, 0, "{pos:?}: refused");
+            never_printed(&o, pos, text);
+        }
+    }
+    assert_eq!(listing(), before, "nothing made from clear key text");
+    for text in lines {
+        for (pos, option) in reads.iter().chain(&writes) {
+            let o = run(pos, text).await;
+            if !writes.iter().any(|(w, _)| w == pos) {
+                assert_ne!(o.code, 0, "{pos:?}: {}", o.stderr);
+            }
+            let said = format!("{}{}", o.stdout, o.stderr);
+            assert!(
+                said.contains(&format!("the file given to {option}")),
+                "{pos:?}: {said}"
+            );
+            never_printed(&o, pos, text);
+        }
+        for pos in others {
+            let o = run(pos, text).await;
+            if pos != others[8] {
+                assert_ne!(o.code, 0, "{pos:?}: refused");
+            }
+            never_printed(&o, pos, text);
+        }
+    }
+    e.store.shutdown().await.unwrap();
 }
