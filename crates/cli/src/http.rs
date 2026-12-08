@@ -5,8 +5,10 @@
 //! It takes the API addresses of several controllers and tries them in order: the next one only
 //! when nothing was done at one: nothing could be sent (no connection, no verified handshake, also
 //! at the leader it was sent to), or it answered `503` with `Retry-After` (no leader known, said
-//! before any handler), or `503` to a `GET` or `HEAD` (a read changes nothing). Any other answer,
-//! a `503` to a write included (its outcome may be unknown), is the answer. After a round of every
+//! before any handler) or `429` (its address held back, before any handler), or `503` to a `GET`
+//! or `HEAD` (a read changes nothing). Any other answer, a `503` to a write included (its outcome
+//! may be unknown), is the answer; so is a write sent whose answer is lost, with a note that it
+//! may have been made. After a round of every
 //! address in which nothing was done and one said `Retry-After`, it waits that long (at most
 //! [`MAX_RETRY_WAIT`]) and makes one more round. A controller that does not lead sends the
 //! administrator to the leader with a `307`: followed at most [`MAX_REDIRECTS`] times, only to
@@ -118,8 +120,9 @@ impl Api {
 
 /// How one try of a request ended, when it gave no answer to keep.
 enum Failed {
-    /// Nothing was sent: no connection, or no verified handshake.
-    NotSent(ApiError),
+    /// Nothing was done: nothing was sent (no connection, or no verified handshake), or the
+    /// caller's address is held back (`429`, answered before any handler).
+    NothingDone(ApiError),
     /// `503` with `Retry-After`: no leader known (or a controller that has not caught up), said
     /// before any handler, so nothing was done. Its wait, in seconds as the server said it.
     NoLeader(ApiError, Duration),
@@ -326,7 +329,7 @@ impl Client {
             for api in &self.apis {
                 match self.follow(api, &method, path, body.as_ref()).await {
                     Ok(answer) => return Ok(answer),
-                    Err(Failed::NotSent(e)) => failed.push(e),
+                    Err(Failed::NothingDone(e)) => failed.push(e),
                     Err(Failed::NoLeader(e, after)) => {
                         failed.push(e);
                         wait = wait.max(Some(after));
@@ -369,8 +372,8 @@ impl Client {
                 Ok(a) => a,
                 // Sent there by a controller: the leader. Nothing was sent to it: the next
                 // address may reach a leader (another one, after an election).
-                Err(Failed::NotSent(e)) if redirects > 0 => {
-                    return Err(Failed::NotSent(local(format!(
+                Err(Failed::NothingDone(e)) if redirects > 0 => {
+                    return Err(Failed::NothingDone(local(format!(
                         "the controller that leads, at {} (where {} sent the request), cannot be \
                          reached: {e}. This machine must reach the API (port 8443) of every \
                          controller",
@@ -390,6 +393,8 @@ impl Client {
                         status,
                         text: text + UNKNOWN_OUTCOME,
                     }),
+                    // The refusal limit, before the key is looked at: nothing was done.
+                    (429, _) => Failed::NothingDone(ApiError { status, text }),
                     _ => Failed::Sent(ApiError { status, text }),
                 });
             }
@@ -421,8 +426,15 @@ impl Client {
         path: &str,
         body: Option<&Bytes>,
     ) -> Result<Answer, Failed> {
-        let not_sent = |text: String| Failed::NotSent(local(text));
-        let sent = |text: String| Failed::Sent(local(text));
+        let not_sent = |text: String| Failed::NothingDone(local(text));
+        // Sent, and no answer: a change may have been made.
+        let sent = |text: String| {
+            Failed::Sent(local(if is_read(method) {
+                text
+            } else {
+                text + UNKNOWN_OUTCOME
+            }))
+        };
         let mut req = Request::builder()
             .method(method.clone())
             .uri(path)
@@ -498,8 +510,9 @@ fn is_read(method: &Method) -> bool {
     *method == Method::GET || *method == Method::HEAD
 }
 
-/// Added to the error of a `503` to a write without `Retry-After`: the server may have made the
-/// change before it could not answer (a write whose commit timed out).
+/// Added to the error of a write answered `503` without `Retry-After`, or sent and not answered
+/// (it timed out, the connection failed, the answer could not be read): the server may have made
+/// the change.
 const UNKNOWN_OUTCOME: &str = " (the change may have been made: read before you send it again)";
 
 /// A TCP connection to `host:port` without Nagle's algorithm: a request's head and body, written

@@ -78,9 +78,10 @@ list` shows) at port 8443, whatever `--api-tls` says: so with several controller
 on its peer address, port 8443 (or on every address, the default). `torngatd run` logs a warning at start when
 `--api-tls` does not take that address. The machine you administer from must reach port 8443 of every controller, not
 only of the one you give it. Give the client the address of every controller ([several addresses](cli.md#connect)).
-The loopback listener, and an SSH tunnel to it, work on the controller that leads only (a controller that does not
-lead sends the client to the leader's network address, which a tunnel does not carry): `torngat member list` shows
-which one leads; after a change of leader, tunnel to the new one.
+An SSH tunnel to the loopback listener works to the controller that leads only (a controller that does not lead
+sends the client to the leader's network address, which the tunnel does not carry): `torngat member list` shows
+which one leads; after a change of leader, tunnel to the new one. `torngat` run on a controller that does not lead
+follows that redirect itself, and works when that machine reaches the leader's port 8443.
 
 To move the network listener to one address, such as the controller's address on the management network, change the
 daemon's command line with a drop-in, on the controller. With several controllers, that address must be the

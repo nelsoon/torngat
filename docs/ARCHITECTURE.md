@@ -152,7 +152,8 @@ Improvement Proposals ([AIP](https://google.aip.dev)). Mutations that take time 
   removed key is refused from its next request; an added one is taken at once on the controller
   that wrote it, within 1 s elsewhere. `Authorization` is not read. A store without readable keys
   is refused by `torngatd run`.
-- The API answers on every voting controller. Every route is registered with its group
+- The API answers on every voting controller, and on a controller that is a learner while it is promoted (it runs
+  the controller's services before it votes; it does not lead, so it answers as any controller that does not lead). Every route is registered with its group
   (`crates/apiserver/src/routes.rs`: resource writes and reads, operations, console, upload, nodes
   and members, security settings and tokens, backup, version), and the group says where it is
   served. In this version every route but `GET /v1/version` is served by the leader. On a
@@ -166,7 +167,7 @@ Improvement Proposals ([AIP](https://google.aip.dev)). Mutations that take time 
   drops the body within bounds, so that a client still sending it gets the answer. The client
   proves its key to the leader again; no controller acts or writes for another. The CLI takes
   several API addresses and goes on to the next one only when nothing was done at one (nothing
-  sent, a `503` with `Retry-After`, a `503` to a read), with one more round after `Retry-After`
+  sent, a `503` with `Retry-After`, a `429`, a `503` to a read), with one more round after `Retry-After`
   (at most 2 s) when no address had a leader; it follows at most 3 redirects, each to `https://`,
   the same path and query, and a server verified as `api.torngat` by the cluster CA. `torngatd
   run` warns when `--api-tls` does not take the peer address at port 8443. Reads served by a

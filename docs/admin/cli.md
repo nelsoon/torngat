@@ -41,10 +41,11 @@ openssl x509 -in ~/.config/torngat/ca.pem -outform DER | sha256sum
 ```
 
 An SSH tunnel to the controller's loopback listener (`ssh -N -L 8080:127.0.0.1:8080 root@<controller>`) works too,
-with the default `--api` and the same CA file. With several controllers, a tunnel (or the loopback listener, on the
-controller itself) works on the controller that leads only: any other one sends the client on to the leader's
-network address, port 8443, which the tunnel does not carry. `torngat member list` shows which one leads (`leader`
-in the `RAFT` column); after a change of leader, open the tunnel again to the new one.
+with the default `--api` and the same CA file. With several controllers, a tunnel works to the controller that leads
+only: any other one sends the client on to the leader's network address, port 8443, which the tunnel does not carry.
+`torngat member list` shows which one leads (`leader` in the `RAFT` column); after a change of leader, open the
+tunnel again to the new one. `torngat` run on a controller that does not lead, with the default `--api`, follows
+that redirect itself, so it works when that machine reaches the leader's port 8443.
 
 The SHA-256 that the command prints must equal the `CA: sha256:...` line that `torngatd init` printed, which you
 kept when you set the cluster up. If it differs, stop: do not use the file, and find out why. Take the reference
@@ -60,7 +61,8 @@ no option to skip the check.
   comma-separated or with `--api` again (`TORNGAT_API=https://10.0.0.1:8443,https://10.0.0.2:8443`): the client
   tries them in order, and goes on to the next one only when nothing was done at one: it cannot be reached (within 10
   seconds) or its certificate does not check, the leader it sent the client to cannot be reached, it answers `503`
-  with `Retry-After` (no controller leads at that moment), or it answers `503` to a read. When every address failed in
+  with `Retry-After` (no controller leads at that moment), `429` (your address is held back after too many refused
+  requests: try another controller), or `503` to a read. When every address failed in
   one of these ways and one said `Retry-After`, the client waits that long (at most 2 seconds) and tries the list once
   more. Any other answer is the answer, a `503` to a change included: that change may have been made (see below).
   Any controller sends the request on to the one that leads; the client follows at most 3 such redirects, only to
@@ -184,8 +186,8 @@ torngat member renew n2
 
 `member list` shows every member of the controllers' store that is not removed: its number, node, kind, state and
 peer address, and, from the controller that leads the store, its place there (`RAFT`), how many changes it is behind
-(`BEHIND`) and when it last answered (`LAST CONTACT`). On a controller that does not lead, those three columns are
-empty and the command says why. Member certificates' expiry is not shown. Under the table, a line says how many
+(`BEHIND`) and when it last answered (`LAST CONTACT`): whichever controller you give the client, the command is
+answered by the one that leads. Member certificates' expiry is not shown. Under the table, a line says how many
 voters there are and how many of them may be down (two voters tolerate none, three or four tolerate one; with
 exactly two, a warning that losing one for good means a [restore](backup.md#restore)), and a line
 for each controller member that does not vote yet says what it waits for: to be added, the keys a leader needs, or
@@ -341,7 +343,9 @@ torngat -o json version    # {"client": {...}, "server": {...} or null}
 ```
 
 `torngat version` works without a key file and when the server cannot be reached: it then prints the client's version
-only, with a note on standard error (and `"server": null` with `-o json`). The server's version comes from
+only, with a note on standard error (and `"server": null` with `-o json`). With several addresses, the server's
+version is that of the first controller that answers (every controller answers it itself, without sending the client
+to the leader): give one address to see the version of a given controller. The server's version comes from
 `GET /v1/version` (`{"version": "...", "name": "..."}`), which needs an administrator's key like every other route: to
 see the server's version, `torngat version` needs a key file (`--key-file`, or the default one) that the cluster
 takes.

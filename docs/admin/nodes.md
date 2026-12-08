@@ -429,7 +429,10 @@ The API answers on every controller. One that does not lead checks your key, the
 that leads, at its peer address, port 8443, which does the work (the client follows, see
 [the command-line client](cli.md#connect)). So keep each controller's network API listener on its peer address at
 port 8443, or on every address (the default): `torngatd run` warns at start when `--api-tls` does not take it. Give
-the client the address of every controller, and let the machine you administer from reach port 8443 of each. During
+the client the address of every controller, and let the machine you administer from reach port 8443 of each. A
+controller that is being made a voter (`learner` in `torngat member list`) answers the API too, as one that does not
+lead. A controller that has just joined and not yet caught up with the administrator keys answers `503` with
+`Retry-After`, to any client that presents a certificate; the client tries its next address. During
 an election no controller leads for a moment: the API answers `503` with `Retry-After`, and the client tries its
 next address, then the list once more. An SSH tunnel to a controller's loopback listener works on the leader only. In this
 version joins (port 7444) still work only on the controller that leads: join a node at that one.
@@ -527,7 +530,8 @@ changes, when:
 - it is the store's last voter;
 - the other voters would not have a majority that answers now (for example, of three voters, one is already down:
   bring it back first);
-- the controller you sent the command to does not lead the store (`503`: try again);
+- no controller leads the store at that moment (`503` with `Retry-After`: try again; a controller that does not lead
+  sends the command on to the one that leads);
 - the store does not say which controller is the first (it always does in a cluster set up by this version).
 
 If a voter's membership is `removing` and stays so (`torngat member list` shows it as `removing` with `RAFT`
@@ -841,5 +845,8 @@ expired. The API refuses to make a renewal token for it, and `torngatd renew` re
 ## Not there yet
 
 - Removing a lost node: one whose pools, volumes and instances cannot be emptied.
-- The API served by any controller: nodes follow the controller that leads ([More controllers](#more-controllers)),
-  but the API, joins and consoles work only on the controller that leads.
+- Joins and consoles through any controller: the API answers on every controller and sends the client to the one
+  that leads ([More controllers](#more-controllers)), but joins (port 7444) work only on the controller that leads,
+  and a console through another controller is not yet tested to end with its leader.
+- Reads answered by a controller from its own copy: every request but the version is served by the controller
+  that leads.

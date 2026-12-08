@@ -1638,6 +1638,38 @@ async fn nowhere() -> String {
     format!("https://{}", l.local_addr().unwrap())
 }
 
+/// A server of the API's certificate that reads each request's head and closes the connection
+/// without an answer, counting the requests. Its URL.
+async fn unanswering(e: &Env, got: std::sync::Arc<std::sync::atomic::AtomicUsize>) -> String {
+    use tokio::io::AsyncReadExt;
+    let config = testing::server_config(&e.api_tls.0, &e.api_tls.1);
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("https://{}", l.local_addr().unwrap());
+    tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = l.accept().await else {
+                return;
+            };
+            let (config, got) = (config.clone(), got.clone());
+            tokio::spawn(async move {
+                let Ok(mut tls) = tokio_rustls::TlsAcceptor::from(config).accept(tcp).await else {
+                    return;
+                };
+                let mut head = Vec::new();
+                let mut b = [0u8; 1024];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match tls.read(&mut b).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => head.extend_from_slice(&b[..n]),
+                    }
+                }
+                got.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            });
+        }
+    });
+    url
+}
+
 /// The join tokens the store holds.
 async fn join_tokens(e: &Env) -> usize {
     e.store
@@ -1848,7 +1880,8 @@ async fn an_unreachable_leader_is_named() {
 }
 
 /// Case 6, the CLI's side: with several addresses, it tries the next one when one cannot be
-/// reached or answers `503` (no leader), and stops at any other answer; when none answers, the
+/// reached, answers `503` with `Retry-After` (no leader) or to a read, or `429` (held back before
+/// any handler), and stops at any other answer; when none answers, the
 /// error gives each address's failure. Given in the environment or with --api again.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_cli_moves_on_at_a_503_or_an_unreachable_address() {
@@ -1918,6 +1951,50 @@ async fn the_cli_moves_on_at_a_503_or_an_unreachable_address() {
     let o = post(format!("{gone},{no_leader},{api}")).await;
     assert_eq!(o.code, 0, "{}", o.stderr);
     assert_eq!(join_tokens(&e).await, 1, "made once");
+    // `429`: this address is held back before any handler, nothing was done there.
+    let held_back = e
+        .api_failing(std::sync::Arc::new(|_, _, _| Some(429)))
+        .await;
+    let o = post(format!("{held_back},{api}")).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(join_tokens(&e).await, 2, "made once more");
+    let o = e
+        .exec(&["node", "list"], "key", &format!("{held_back},{api}"))
+        .await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    e.store.shutdown().await.unwrap();
+}
+
+/// A change sent and not answered (the connection closed under it) may have been made: the
+/// error says so, and it is sent to no other address. A read so failed says nothing of the kind.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_sent_and_not_answered_may_have_been_made() {
+    let e = Env::new().await;
+    let got = counter();
+    let mute = unanswering(&e, got.clone()).await;
+    let api = e.api.clone();
+    let body = e.dir.path().join("token.json");
+    std::fs::write(&body, json!({"ttl_seconds": 3600}).to_string()).unwrap();
+    let o = e
+        .exec(
+            &[
+                "api",
+                "POST",
+                "/v1/platform/joinTokens",
+                "--data",
+                body.to_str().unwrap(),
+            ],
+            "key",
+            &format!("{mute},{api}"),
+        )
+        .await;
+    assert_eq!(o.code, 1, "{}", o.stdout);
+    assert!(o.stderr.contains("may have been made"), "{}", o.stderr);
+    assert_eq!(count(&got), 1);
+    assert_eq!(join_tokens(&e).await, 0, "not sent to the next address");
+    let o = e.exec(&["node", "list"], "key", &mute).await;
+    assert_eq!(o.code, 1, "{}", o.stdout);
+    assert!(!o.stderr.contains("may have been made"), "{}", o.stderr);
     e.store.shutdown().await.unwrap();
 }
 

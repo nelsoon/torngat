@@ -37,10 +37,11 @@ const PAGE_SIZE: u32 = 100;
 struct Cli {
     /// API address: https://HOST:PORT. Several, comma-separated or the option given again: the
     /// API of each controller, tried in order while nothing was done at one: it cannot be reached,
-    /// or answers 503 with Retry-After (no leader now), or 503 to a read (a controller that does
-    /// not lead sends the request to the one that leads). A 503 to a change is the answer: it may
-    /// have been made. The default is the controller's loopback listener, on the controller
-    /// itself, which works on the leader only when there are several controllers.
+    /// or answers 503 with Retry-After (no leader now), 429 (this address held back) or 503 to a
+    /// read (a controller that does not lead sends the request to the one that leads). A 503 to a
+    /// change, or a change not answered, is the answer: it may have been made. The default is the
+    /// controller's loopback listener, on the controller itself (on a controller that does not
+    /// lead, the client follows it to the leader's port 8443).
     #[arg(
         long,
         global = true,

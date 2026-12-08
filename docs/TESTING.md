@@ -75,6 +75,10 @@ admin-key add`; read from the file, never printed). The controller must allow fi
 (`torngatd init --tpm optional`). Run it on machines other than the controller's, and raise the
 open-file limit (`ulimit -n 65536`) on both sides: each fake node holds one connection.
 
+`--api` is always the API of the controller that leads (`torngat member list` shows it): the
+load tool does not follow a redirect, so that its timings are the leader's own, and a controller
+that does not lead answers it with an error.
+
 1. `torngat-loadtest provision --api HOST:8443 --ca-file ca.pem --key-file admin.pem
    --join HOST:7444 --prefix ld --count 2500 --dir nodes` joins the nodes `ld-00000` to
    `ld-02499` for real: a join token for each through the API, a new P-256 file key, the join
