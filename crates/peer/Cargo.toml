@@ -14,7 +14,7 @@ futures = "0.3"
 http = "1"
 http-body = "1"
 hyper-util = { version = "0.1", features = ["tokio"] }
-openraft = { version = "=0.10.1", features = ["serde", "type-alias"] }
+openraft = { version = "=0.10.2", features = ["serde", "type-alias"] }
 prost = "0.14"
 rmp-serde = "1.3"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
@@ -35,7 +35,7 @@ torngat-proto = { path = "../proto" }
 torngat-store = { path = "../store" }
 
 [dev-dependencies]
-openraft = { version = "=0.10.1", features = ["serde", "type-alias"] }
+openraft = { version = "=0.10.2", features = ["serde", "type-alias"] }
 rcgen = "0.14"
 tempfile = "3.4"
 tonic-prost = "0.14"
