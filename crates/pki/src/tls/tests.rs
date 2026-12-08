@@ -13,6 +13,9 @@ use crate::{CONTROLLER_NAME, Ca};
 /// workspace no longer builds. What that backend offered and accepted is pinned here, as rustls
 /// 0.23.46's ring provider had it (`default_provider`, with `tls12`), for the tests below.
 ///
+/// Provenance: compared line by line with rustls 0.23.46's `src/crypto/ring/mod.rs`
+/// (`ALL_KX_GROUPS`, `ALL_CIPHER_SUITES` with `tls12`, `SUPPORTED_SIG_ALGS`).
+///
 /// Its key exchanges, in its order: the classical ones only.
 const PREVIOUS_KX_GROUPS: &[NamedGroup] = &[
     NamedGroup::X25519,
@@ -89,9 +92,11 @@ static PREVIOUS_SIGNATURE_ALGORITHMS: WebPkiSupportedAlgorithms = WebPkiSupporte
     ],
 };
 
-/// A peer of the previous release: [`provider`] with the classical key exchanges alone. Its cipher
-/// suites and signature algorithms are [`provider`]'s, which the tests below check against the
-/// pinned lists above.
+/// A peer of the previous release in what it offers only: [`provider`] with the classical key
+/// exchanges alone. Its cipher suites and signature algorithms are [`provider`]'s, which the tests
+/// below check against the pinned lists above. Its crypto (key exchanges, cipher suites, signature
+/// checks, random generator) is our aws-lc-rs, not ring's: the tests that use it show that the
+/// lists the previous release offered still meet ours, not interoperability with ring's own code.
 fn previous_release() -> Arc<CryptoProvider> {
     let mut p = (*provider()).clone();
     p.kx_groups

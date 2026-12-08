@@ -445,6 +445,7 @@ fn a_member_refuses_a_peer_without_the_hybrid() {
     let now = at(T);
     let (m1, m2) = (Member::new(&ca, "m1", now), Member::new(&ca, "m2", now));
     let (dialer, listener) = configs(&ca, &m2, &m1, &m1.node, &m1.spki(), now);
+    // The previous release's offer only (no hybrid); its crypto is our aws-lc-rs, not ring's.
     let mut classical = (*provider()).clone();
     classical
         .kx_groups

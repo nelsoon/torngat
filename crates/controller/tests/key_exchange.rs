@@ -27,8 +27,11 @@ const LIMITS: Handshakes = Handshakes {
     timeout: Duration::from_secs(5),
 };
 
-/// The provider of the previous release: [`torngat_pki::tls::provider`] without the hybrid, so
-/// the classical exchanges its ring backend offered (X25519, P-256, P-384), in its order.
+/// The provider of the previous release in what it offers only: [`torngat_pki::tls::provider`]
+/// without the hybrid, so the classical exchanges its ring backend offered (X25519, P-256, P-384),
+/// in its order. Its crypto (key exchanges, cipher suites, signature checks, random generator) is
+/// our aws-lc-rs, not ring's: these tests show that those offers still connect, not
+/// interoperability with ring's own code.
 fn previous_release() -> Arc<CryptoProvider> {
     let mut p = (*torngat_pki::tls::provider()).clone();
     p.kx_groups
