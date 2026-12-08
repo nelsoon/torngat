@@ -10,10 +10,12 @@
 # resource manager has room for very few loaded objects: one TPM test at a time.
 swtpm = { max-threads = 1 }
 
-# agent/tests/tpm.rs guards the TPM with a process-wide mutex, which does not hold between
-# processes; torngatd's tpm_helper and the controller's join_tpm use the same TPM.
+# agent/tests/tpm.rs and the `torngatd join` tests of torngatd's main.rs guard the TPM with a
+# process-wide mutex, which does not hold between processes; torngatd's tpm_helper and the
+# controller's join_tpm use the same TPM. torngatd's other unit tests do not use it: only those
+# three tests, by name, join the group (a new TPM test there is added to this list).
 [[profile.default.overrides]]
-filter = '(package(torngat-agent) & binary(=tpm)) | (package(torngatd) & binary(=tpm_helper)) | (package(torngat-controller) & binary(=join_tpm))'
+filter = '(package(torngat-agent) & binary(=tpm)) | (package(torngatd) & binary(=tpm_helper)) | (package(torngat-controller) & binary(=join_tpm)) | (package(torngatd) & binary(=torngatd) & test(/^tests::(a_join_refused_for_the_root_disk_leaves_no_key_file|a_join_that_stops_before_the_controller_accepts_it_leaves_no_key_file|a_refused_join_keeps_the_key_file_of_an_earlier_run)$/))'
 test-group = 'swtpm'
 
 # The store simulation runs one seed per CPU in its own threads and paces a simulated clock with

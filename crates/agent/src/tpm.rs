@@ -357,6 +357,9 @@ pub struct TpmKey {
     point: Vec<u8>,
     /// Where the attestation key made at join is saved, if it is ([`TpmKey::with_ak_file`]).
     ak_file: Option<PathBuf>,
+    /// A new key's blob, and where a join saves it ([`TpmKey::with_unsaved_blob`]). Boxed: rarely
+    /// there, and the key stays small in [`crate::NodeKey`].
+    unsaved: Option<Box<(PathBuf, Vec<u8>)>>,
     /// Where the boot event log is read from ([`crate::BOOT_EVENT_LOG`] unless set).
     event_log: PathBuf,
 }
@@ -451,6 +454,7 @@ impl TpmKey {
             tcti: tcti.to_owned(),
             public,
             ak_file: None,
+            unsaved: None,
             event_log: PathBuf::from(crate::BOOT_EVENT_LOG),
         })
     }
@@ -465,6 +469,21 @@ impl TpmKey {
 
     pub(crate) fn ak_file(&self) -> Option<&Path> {
         self.ak_file.as_deref()
+    }
+
+    /// A key [`TpmKey::create`] has just made, whose `blob` is not saved yet: a join saves it to
+    /// `path` (as [`TpmKey::with_ak_file`]) only once the controller has accepted to begin it
+    /// (`BeginTpmJoin`, which checks the root disk), and before it asks to enroll it
+    /// (`FinishTpmJoin`). A join that stops before leaves no file.
+    pub fn with_unsaved_blob(mut self, path: PathBuf, blob: Vec<u8>) -> Self {
+        self.unsaved = Some(Box::new((path, blob)));
+        self
+    }
+
+    pub(crate) fn unsaved_blob(&self) -> Option<(&Path, &[u8])> {
+        self.unsaved
+            .as_deref()
+            .map(|(p, b)| (p.as_path(), b.as_slice()))
     }
 
     /// Reads the boot event log from `path` rather than [`crate::BOOT_EVENT_LOG`].
