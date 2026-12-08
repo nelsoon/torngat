@@ -142,6 +142,8 @@ pub fn state(store: &Store, dir: &Path) -> AppState {
             |_, _, _| async { Err(ConsoleError::Unreachable) },
         ),
         controller_node: None,
+        leader: torngat_members::leader::Leader::unnamed(store.clone()),
+        current: torngat_members::leader::Current::new(store.clone()),
     }
 }
 

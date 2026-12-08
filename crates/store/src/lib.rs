@@ -460,7 +460,14 @@ impl Store {
     /// (a partitioned leader keeps believing it until it hears otherwise). For a cheap check
     /// between [`Store::confirm_leader`] calls.
     pub fn believes_leader(&self) -> bool {
-        self.raft.metrics().borrow_watched().current_leader == Some(self.id)
+        self.known_leader() == Some(self.id)
+    }
+
+    /// The leader this replica knows now, from its Raft metrics, without asking anyone (itself
+    /// included): for routing only, never proof that it still leads (see
+    /// [`Store::believes_leader`]).
+    pub fn known_leader(&self) -> Option<NodeId> {
+        self.raft.metrics().borrow_watched().current_leader
     }
 
     /// This replica's last log index, last applied index and last snapshot's index (0 for

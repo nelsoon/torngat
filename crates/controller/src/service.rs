@@ -185,7 +185,7 @@ impl RenewalLimit {
 impl ControlService {
     /// The service of `ctl`. Starts its node index on the current runtime.
     pub fn new(ctl: Controller) -> Self {
-        let index = NodeIndex::start(ctl.store.clone());
+        let index = NodeIndex::start_for(ctl.store.clone(), ctl.current.clone());
         if let Some(uid) = ctl.cluster {
             index.tell_members(uid);
         }

@@ -61,6 +61,9 @@ use torngat_api::node::Node;
 use torngat_api::settings::ImageSettings;
 use torngat_api::storage::{StoragePool, Volume, VolumePhase, VolumeType};
 use torngat_api::{Name, Object, Scope};
+// What the index may do for this replica, as leader: it serves while `Lead::Serving`; while
+// `Lead::Waiting` it sends nothing, and heartbeats read the store; once `Lead::Lost` streams end.
+use torngat_members::leader::{Current, Lead};
 use torngat_store::{Event, Key, KeyError, Prefix, Store, StoreError, Unconfirmed, Versioned};
 use uuid::Uuid;
 
@@ -1137,15 +1140,14 @@ const CONFIRM_QUORUM: Duration = Duration::from_secs(1);
 /// disk or a large batch): also late, not negative.
 const CONFIRM_APPLY: Duration = Duration::from_secs(2);
 
-/// A confirmation younger than this lets the index serve.
-const CONFIRMED_FOR: Duration = Duration::from_secs(3);
+/// A confirmation younger than this lets the index serve ([`Current`]).
+const CONFIRMED_FOR: Duration = torngat_members::leader::CONFIRMED_FOR;
 
 /// Without a confirmation for this long, but no definite answer either, streams end. Until then
 /// they are sent nothing: a store stall of a few seconds does not make every agent reconnect at
 /// once, and a controller that will never be confirmed again (cut off from its quorum, which
-/// elects another leader within about a second) loses its streams after this. Eight times the
-/// longest election timeout.
-const CONFIRM_GRACE: Duration = Duration::from_secs(10);
+/// elects another leader within about a second) loses its streams after this ([`Current`]).
+const CONFIRM_GRACE: Duration = torngat_members::leader::CONFIRM_GRACE;
 
 /// Most changes the index holds between its watch and itself (its own queue, filled while it
 /// reads, builds or confirms; the store's own buffer is 4,096 per watcher). Past it, or past
@@ -1190,29 +1192,11 @@ enum Status {
     Unavailable,
 }
 
-/// What the index may do for this replica, as leader.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Lead {
-    /// Confirmed less than [`CONFIRMED_FOR`] ago: it serves.
-    Serving,
-    /// Not confirmed lately, but not known to have lost: it sends nothing, and heartbeats read
-    /// the store.
-    Waiting,
-    /// Known not to lead (another leader, Raft stopped), or unconfirmed past [`CONFIRM_GRACE`]:
-    /// streams end.
-    Lost,
-}
-
 struct State {
     status: Status,
     world: World,
     /// The `Sync` streams and what is placed on each node (`sync`).
     sync: sync::SyncSide,
-    /// When this replica was last confirmed as the leader (a quorum acknowledged it and what was
-    /// committed before was applied); taken before the try started.
-    confirmed: Option<Instant>,
-    /// The last confirmation said definitely that it does not lead.
-    lost: bool,
     /// What the index may do, as streams were last woken to see.
     announced: Lead,
 }
@@ -1226,6 +1210,8 @@ struct Shared {
     nodes: Mutex<HashMap<Name, watch::Sender<u64>>>,
     sync: mpsc::Sender<oneshot::Sender<()>>,
     store: Store,
+    /// When this replica was last confirmed as the leader, shared with the controller.
+    current: Current,
     hooks: Hooks,
     timing: Timing,
     /// Wakes the task that makes the store's history when it has none.
@@ -1255,15 +1241,10 @@ impl Shared {
         self.wake_all();
     }
 
-    fn lead(&self, st: &State) -> Lead {
-        if st.lost || !self.store.believes_leader() {
-            return Lead::Lost;
-        }
-        match st.confirmed.map(|t| t.elapsed()) {
-            Some(age) if age < self.timing.confirmed_for => Lead::Serving,
-            Some(age) if age < self.timing.grace => Lead::Waiting,
-            _ => Lead::Lost,
-        }
+    /// What the index may do now. Read with the state's lock held, as the confirmations are
+    /// recorded under it.
+    fn lead(&self, _st: &State) -> Lead {
+        self.current.lead()
     }
 
     /// Records the outcome of a confirmation started at `at`, and wakes every stream when what
@@ -1273,17 +1254,7 @@ impl Shared {
         let mut st = self.write();
         // What it was a moment ago, grown old since the last announcement included (a slow
         // confirmation can span the end of [`CONFIRMED_FOR`] without any announcement).
-        let live = self.lead(&st);
-        match &outcome {
-            Ok(()) => {
-                st.confirmed = Some(at);
-                st.lost = false;
-            }
-            Err(e) if e.is_definite() => st.lost = true,
-            // Late: the last confirmation ages.
-            Err(_) => {}
-        }
-        let after = self.lead(&st);
+        let (live, after) = self.current.record(at, &outcome);
         let announced = std::mem::replace(&mut st.announced, after);
         // Serving again with no history (its making was lost, or a store made before histories):
         // made now, or no node could ever be compared.
@@ -1393,9 +1364,18 @@ impl NodeWatch {
 }
 
 impl NodeIndex {
-    /// Starts the index of `store`'s state on the current runtime.
+    /// Starts the index of `store`'s state on the current runtime, with a confirmation of its
+    /// own.
+    #[cfg(test)]
     pub(crate) fn start(store: Store) -> Self {
-        Self::start_with(store, Hooks::default())
+        let current = Current::new(store.clone());
+        Self::start_with(store, current, Hooks::default())
+    }
+
+    /// Starts the index of `store`'s state on the current runtime; its confirmations are recorded
+    /// in `current`, which others read.
+    pub(crate) fn start_for(store: Store, current: Current) -> Self {
+        Self::start_with(store, current, Hooks::default())
     }
 
     /// Tells nodes of their membership of the store's Raft group, in the cluster `uid` (the
@@ -1406,22 +1386,27 @@ impl NodeIndex {
         self.shared.wake_all();
     }
 
-    fn start_with(store: Store, hooks: Hooks) -> Self {
+    fn start_with(store: Store, current: Current, hooks: Hooks) -> Self {
         let (sync, sync_rx) = mpsc::channel(SYNC_QUEUE);
+        let timing = hooks.timing().unwrap_or_default();
+        // A test's timing, also for how long a confirmation holds.
+        let current = match hooks.timing() {
+            Some(t) => Current::with_bounds(store.clone(), t.confirmed_for, t.grace),
+            None => current,
+        };
         let shared = Arc::new(Shared {
             state: RwLock::new(State {
                 status: Status::Building,
                 world: World::default(),
                 sync: sync::SyncSide::default(),
-                confirmed: None,
-                lost: false,
                 announced: Lead::Lost,
             }),
             all: watch::Sender::new(0),
             nodes: Mutex::default(),
             sync,
             store,
-            timing: hooks.timing().unwrap_or_default(),
+            current,
+            timing,
             hooks,
             builds: Default::default(),
             make_history: tokio::sync::Notify::new(),
@@ -2060,7 +2045,8 @@ impl Hooks {
 #[cfg(test)]
 impl NodeIndex {
     pub(crate) fn start_faulty(store: Store, faults: Arc<Faults>) -> Self {
-        Self::start_with(store, Hooks(Some(faults)))
+        let current = Current::new(store.clone());
+        Self::start_with(store, current, Hooks(Some(faults)))
     }
 }
 

@@ -87,6 +87,11 @@ pub struct AppState {
     /// The node this controller runs on: it cannot be removed through the API. Nodes have no
     /// `controller` role yet (#74): once they do, refuse removing a node that holds it instead.
     pub controller_node: Option<torngat_api::Name>,
+    /// Who leads the store's group, as this replica sees it: where a request that needs the
+    /// leader is sent (not used by a route yet).
+    pub leader: torngat_members::leader::Leader,
+    /// Whether this controller is current as the leader (not used by a route yet).
+    pub current: torngat_members::leader::Current,
 }
 
 async fn not_found() -> ApiError {

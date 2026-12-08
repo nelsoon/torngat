@@ -20,6 +20,7 @@ mod images;
 mod interfaces;
 pub mod join;
 pub mod keys;
+pub mod leader;
 pub mod level;
 pub mod links;
 pub mod member_certs;
@@ -94,12 +95,16 @@ pub struct Controller {
     cluster: Option<torngat_store::ClusterUid>,
     /// Nonces sent for boot proofs ([`boot::prove_boot`]), each used once and briefly.
     boot_nonces: Arc<torngat_attest::boot::Nonces>,
+    /// Who leads the store's group, as this replica sees it ([`leader::Leader`]).
+    pub leader: leader::Leader,
+    /// Whether this controller is current as the leader ([`leader::Current`]): recorded by its
+    /// node index's confirmations.
+    pub current: leader::Current,
 }
 
 impl Controller {
     pub fn new(store: Store, platform_key: Arc<PlatformKey>) -> Self {
         Self {
-            store,
             live: Liveness::default(),
             links: links::Links::default(),
             platform_key,
@@ -107,7 +112,16 @@ impl Controller {
             ca: None,
             cluster: None,
             boot_nonces: Arc::default(),
+            leader: leader::Leader::unnamed(store.clone()),
+            current: leader::Current::new(store.clone()),
+            store,
         }
+    }
+
+    /// Names the leader with `leader` (its node and addresses, from the member records).
+    pub fn with_leader(mut self, leader: leader::Leader) -> Self {
+        self.leader = leader;
+        self
     }
 
     /// Tells nodes of their membership of the store's Raft group, in the cluster `uid`.

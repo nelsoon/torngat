@@ -2052,10 +2052,22 @@ async fn start_services(
     let uploads_dir = data.join("uploads");
     private_dir(&uploads_dir)?;
     let uploads = torngat_uploads::Uploads::new(uploads_dir);
+    // Who leads, named from the member records this replica applied (the peer transport's).
+    let roster = wired.roster.clone();
+    let leader = torngat_controller::leader::Leader::new(
+        store.clone(),
+        Arc::new(move |id| {
+            use torngat_peer::Roster as _;
+            let members = roster.members()?;
+            let m = members.iter().find(|m| m.id == id && !m.removed)?;
+            Some((m.node.clone(), m.address))
+        }),
+    );
     let ctl = torngat_controller::Controller::new(store.clone(), platform_key.clone())
         .with_uploads(uploads.clone())
         .with_ca(ca.clone())
-        .with_cluster(*uid);
+        .with_cluster(*uid)
+        .with_leader(leader.clone());
     let backups = Arc::new(backup::Backups {
         store: store.clone(),
         platform_key,
@@ -2141,10 +2153,13 @@ async fn start_services(
         Duration::from_secs(1),
     ));
     let links = ctl.links.clone();
+    let ctl_current = ctl.current.clone();
     let scheduler = tokio::spawn(ctl.run_scheduler(Duration::from_millis(500)));
     let state = torngat_apiserver::AppState {
         consoles: consoles(links),
         controller_node: Some(cfg.name.clone()),
+        leader,
+        current: ctl_current,
         uploads: Some(uploads),
         store: store.clone(),
         admin_keys: torngat_apiserver::admin_keys::KeyCache::new()?,
