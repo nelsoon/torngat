@@ -2671,6 +2671,244 @@ async fn the_standby_controller_role_makes_and_ends_a_member_record() {
     e.store.shutdown().await.unwrap();
 }
 
+/// Writes the cluster's boot setting with `boot` and `db` holding `names` certificates each.
+async fn boot_lists(store: &Store, names: usize) {
+    let list: Vec<String> = (0..names).map(|i| format!("{i:02x}").repeat(32)).collect();
+    let policy = json!({"version": 1, "required": false, "pk": list, "kek": list, "db": list,
+        "boot": list});
+    store
+        .put(
+            torngat_store::Key::new("platform", ["settings", "boot"]).unwrap(),
+            serde_json::to_vec(&policy).unwrap(),
+            torngat_store::Precondition::None,
+        )
+        .await
+        .unwrap();
+}
+
+/// The role `controller` makes a controller record (`adding`, a new id) under a controller's
+/// checks: a key held in the node's TPM whatever the cluster's TPM setting, and a boot setting whose
+/// boot and db lists name certificates; each refusal leaves the node and the records as they were.
+/// A standby given `controller` in place of its role keeps its record and id, made a controller's
+/// (`learner`), only once it is a learner or ready. Taken away from a controller that never voted:
+/// `removing`; from the first controller (a voter): refused, not possible in this version (another
+/// voter: `the_controller_role_taken_from_a_voter_marks_it_removing_under_its_checks`). Both roles
+/// at once: refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_controller_role_makes_a_controller_record_under_its_checks() {
+    use torngat_api::node::{MemberKind, MemberState};
+    let e = env().await;
+    let controller = json!({"roles": ["compute", "controller"]});
+    first_member(&e.store).await;
+    // TPMs not required by the cluster: a controller still needs one.
+    tpm_required(&e.store, false).await;
+    member_candidate(&e.store, "f1", "file", "active", Some("10.0.0.5")).await;
+    boot_lists(&e.store, 1).await;
+    refused(
+        set_spec(&e, "f1", controller.clone()).await,
+        "FAILED_PRECONDITION",
+        "a controller must hold its node key in its TPM",
+    );
+    // No boot setting (nothing accepted), then one with empty lists.
+    member_candidate(&e.store, "t1", "tpm", "active", Some("10.0.0.6")).await;
+    e.store
+        .delete(
+            torngat_store::Key::new("platform", ["settings", "boot"]).unwrap(),
+            torngat_store::Precondition::None,
+        )
+        .await
+        .unwrap();
+    refused(
+        set_spec(&e, "t1", controller.clone()).await,
+        "FAILED_PRECONDITION",
+        "boot setting accepts no certificate",
+    );
+    boot_lists(&e.store, 0).await;
+    refused(
+        set_spec(&e, "t1", controller.clone()).await,
+        "FAILED_PRECONDITION",
+        "boot setting accepts no certificate",
+    );
+    // Both controller roles.
+    refused(
+        set_spec(
+            &e,
+            "t1",
+            json!({"roles": ["controller", "standby-controller"]}),
+        )
+        .await,
+        "INVALID_ARGUMENT",
+        "not both",
+    );
+    for n in ["f1", "t1"] {
+        assert_eq!(record_of(&e.store, n).await, None, "{n}");
+        let (_, v) = call(
+            &e.app,
+            "GET",
+            &format!("/v1/platform/nodes/{n}"),
+            None,
+            true,
+        )
+        .await;
+        assert_eq!(v["spec"]["roles"], json!(["compute"]), "{n}");
+    }
+    // Given: a controller record, adding, a new id, the node's key and address.
+    boot_lists(&e.store, 1).await;
+    let (s, v) = set_spec(&e, "t1", controller.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (id, r) = record_of(&e.store, "t1").await.unwrap();
+    assert_eq!(id, 2);
+    assert_eq!(
+        (r.kind, r.state, r.address),
+        (
+            MemberKind::Controller,
+            MemberState::Adding,
+            Some("10.0.0.6:7445".parse().unwrap())
+        )
+    );
+    assert_eq!(v["status"]["member"]["kind"], "controller", "{v}");
+    // Taken away before it ever voted: removing, as a standby's.
+    let (s, v) = set_spec(&e, "t1", json!({"roles": ["compute"]})).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        record_of(&e.store, "t1").await.unwrap().1.state,
+        MemberState::Removing
+    );
+
+    // A standby made a controller: only once it is a learner or ready, then the same id.
+    member_candidate(&e.store, "s1", "tpm", "active", Some("10.0.0.7")).await;
+    let (s, v) = set_spec(&e, "s1", json!({"roles": ["standby-controller"]})).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (sid, standby) = record_of(&e.store, "s1").await.unwrap();
+    refused(
+        set_spec(&e, "s1", json!({"roles": ["controller"]})).await,
+        "FAILED_PRECONDITION",
+        "only once it is a learner or ready",
+    );
+    for from in [MemberState::Adding, MemberState::Learner] {
+        let to = if from == MemberState::Adding {
+            MemberState::Learner
+        } else {
+            MemberState::Ready
+        };
+        torngat_members::set_state(&e.store, sid, &[from], to, time::OffsetDateTime::now_utc())
+            .await
+            .unwrap();
+    }
+    let (s, v) = set_spec(&e, "s1", json!({"roles": ["controller"]})).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (same, made) = record_of(&e.store, "s1").await.unwrap();
+    assert_eq!(same, sid);
+    assert_eq!(
+        made,
+        torngat_members::Record {
+            kind: MemberKind::Controller,
+            state: MemberState::Learner,
+            since: made.since,
+            ..standby
+        }
+    );
+    // A controller is not made a standby again by a role, nor renewed.
+    refused(
+        set_spec(&e, "s1", json!({"roles": ["standby-controller"]})).await,
+        "FAILED_PRECONDITION",
+        "as a controller",
+    );
+    let (s, v) = call(&e.app, "POST", "/v1/platform/members/s1:renew", None, true).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["error"]["status"], "FAILED_PRECONDITION", "{v}");
+    assert_eq!(record_of(&e.store, "s1").await, Some((sid, made.clone())));
+
+    // The first member, a voter holding the role: taking it away is refused, nothing changes.
+    member_candidate(&e.store, "c0", "tpm", "active", Some("10.0.0.10")).await;
+    let (s, v) = set_spec(&e, "c0", json!({"roles": ["controller", "compute"]})).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(record_of(&e.store, "c0").await.unwrap().0, 1);
+    refused(
+        set_spec(&e, "c0", json!({"roles": ["compute"]})).await,
+        "FAILED_PRECONDITION",
+        "not possible in this version",
+    );
+    let (_, v) = call(&e.app, "GET", "/v1/platform/nodes/c0", None, true).await;
+    assert_eq!(v["spec"]["roles"], json!(["controller", "compute"]), "{v}");
+    assert_eq!(
+        record_of(&e.store, "c0").await.unwrap().1.state,
+        MemberState::Voter
+    );
+    // Not removed while a member: the hint names the role of its record's kind.
+    let (s, v) = call(&e.app, "DELETE", "/v1/platform/nodes/c0", None, true).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert!(
+        v.to_string().contains("take its controller role away"),
+        "{v}"
+    );
+    e.store.shutdown().await.unwrap();
+}
+
+/// The role `controller` taken away from a voter that is not the first controller: its record is
+/// marked `removing` (the reconciler then takes it out of the voters). Refused, nothing changed,
+/// while the store does not record its first controller (fail closed) or records one that cannot
+/// be read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_controller_role_taken_from_a_voter_marks_it_removing_under_its_checks() {
+    use torngat_api::node::MemberState;
+    let e = env().await;
+    first_member(&e.store).await;
+    member_candidate(&e.store, "t1", "tpm", "active", Some("10.0.0.6")).await;
+    boot_lists(&e.store, 1).await;
+    let (s, v) = set_spec(&e, "t1", json!({"roles": ["compute", "controller"]})).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (id, _) = record_of(&e.store, "t1").await.unwrap();
+    torngat_members::set_state(
+        &e.store,
+        id,
+        &[MemberState::Adding],
+        MemberState::Voter,
+        time::OffsetDateTime::now_utc(),
+    )
+    .await
+    .unwrap();
+    let voter = record_of(&e.store, "t1").await.unwrap();
+    // The first controller's id not recorded, then not readable: refused, nothing changed.
+    let first = torngat_members::first_key().unwrap();
+    let kept = e.store.get(&first).await.unwrap().unwrap();
+    for value in [None, Some(b"{".to_vec())] {
+        match value {
+            None => e
+                .store
+                .delete(first.clone(), torngat_store::Precondition::None)
+                .await
+                .map(|_| ())
+                .unwrap(),
+            Some(v) => e
+                .store
+                .put(first.clone(), v, torngat_store::Precondition::None)
+                .await
+                .map(|_| ())
+                .unwrap(),
+        }
+        refused(
+            set_spec(&e, "t1", json!({"roles": ["compute"]})).await,
+            "FAILED_PRECONDITION",
+            "does not record its first controller",
+        );
+        assert_eq!(record_of(&e.store, "t1").await, Some(voter.clone()));
+        let (_, v) = call(&e.app, "GET", "/v1/platform/nodes/t1", None, true).await;
+        assert_eq!(v["spec"]["roles"], json!(["controller", "compute"]), "{v}");
+    }
+    e.store
+        .put(first, kept.value, torngat_store::Precondition::None)
+        .await
+        .unwrap();
+    let (s, v) = set_spec(&e, "t1", json!({"roles": ["compute"]})).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        record_of(&e.store, "t1").await.unwrap().1.state,
+        MemberState::Removing
+    );
+    e.store.shutdown().await.unwrap();
+}
+
 /// Updates of one node's roles at once, giving and taking the role: never two records of the
 /// node that are not removed; the next update brings the record in line with the roles.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

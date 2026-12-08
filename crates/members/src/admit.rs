@@ -1,12 +1,19 @@
-//! Whether a node may become a non-voting member now: the checks made when an administrator gives
-//! it the role `standby-controller` (the API's node update), and again when the leader's reconciler
-//! makes a new member for a node that holds the role and has no record that is not removed (after
-//! `torngat member renew`). One function for both, so that they cannot drift apart.
+//! Whether a node may become a member now: the checks made when an administrator gives it the role
+//! `standby-controller` or `controller` (the API's node update, which also turns a standby's record
+//! into a controller's), and again when the leader's reconciler makes a new non-voting member for a
+//! node that holds the role and has no record that is not removed (after `torngat member renew`).
+//! One function for both, so that they cannot drift apart.
+//!
+//! A controller member will hold the cluster CA's key and the platform key, so it is held to more:
+//! its node key is held in its TPM whatever the cluster's TPM setting, and the cluster's boot
+//! setting names certificates in its `boot` and `db` lists (without them no boot proof can pass, and
+//! the keys are only given after one). The cluster level is checked where every member is added to
+//! Raft (the reconciler's add step), for a controller as for a standby.
 
 use std::net::SocketAddr;
 
 use torngat_api::node::{MemberKind, Node, NodePhase, PEER_PORT, Role};
-use torngat_pki::{KeyStorage, NodeIdentity, TpmPolicy};
+use torngat_pki::{BootPolicy, KeyStorage, NodeIdentity, TpmPolicy};
 use torngat_store::{Key, Store};
 
 use crate::{MemberError, Members, NewMember};
@@ -69,7 +76,9 @@ async fn get<T: serde::de::DeserializeOwned>(
 /// What `node` (with the spec it has, or would have) becomes a new member with: its peer address
 /// and its recorded key (its identity's). Refused for a store without the id counter, while a
 /// controller member has no peer address, and for a node not active, not enrolled, enrolled with
-/// a file key while TPMs are required, without a peer address, or whose roles make no member.
+/// a file key while TPMs are required, without a peer address, or whose roles make no member. For
+/// a controller, also when its key is not held in a TPM (whatever the cluster's TPM setting), and
+/// while the cluster's boot setting accepts nothing in its `boot` or `db` list.
 pub async fn admissible(
     store: &Store,
     node: &Node,
@@ -99,10 +108,18 @@ pub async fn admissible(
             "node {name} is not enrolled"
         )));
     };
+    let Some(kind) = wanted(&node.spec.roles) else {
+        return Err(Refusal::Precondition(format!(
+            "node {name} has no role that makes it a member of the store"
+        )));
+    };
     let (space, path) = torngat_pki::TPM_POLICY_KEY;
     let policy = get::<TpmPolicy>(store, &Key::new(space, path)?)
         .await?
         .unwrap_or_default();
+    if kind == MemberKind::Controller {
+        controller_checks(store, name, &ident, &policy).await?;
+    }
     if ident.key_storage == KeyStorage::File && policy.required {
         return Err(Refusal::Precondition(format!(
             "node {name} holds its key in a file while the cluster requires TPMs: it cannot \
@@ -115,15 +132,42 @@ pub async fn admissible(
              connection comes from is unknown or not one other members can reach"
         )));
     };
-    let Some(kind) = wanted(&node.spec.roles) else {
-        return Err(Refusal::Precondition(format!(
-            "node {name} has no role that makes it a member of the store"
-        )));
-    };
     Ok(NewMember {
         node: name.clone(),
         kind,
         address: Some(address),
         spki_sha256: ident.spki_sha256,
     })
+}
+
+/// The checks of a controller member beyond a standby's: its node key held in its TPM, whatever
+/// the cluster's TPM setting (`tpm`), and a boot setting whose `boot` and `db` lists name
+/// certificates (a missing setting accepts nothing, as the boot proof reads it).
+async fn controller_checks(
+    store: &Store,
+    name: &torngat_api::Name,
+    ident: &NodeIdentity,
+    tpm: &TpmPolicy,
+) -> Result<(), Refusal> {
+    if ident.key_storage != KeyStorage::Tpm {
+        return Err(Refusal::Precondition(format!(
+            "node {name} holds its key in a file: a controller must hold its node key in its TPM \
+             (join it again with a TPM), whatever the cluster's TPM setting"
+        )));
+    }
+    let (space, path) = torngat_pki::BOOT_POLICY_KEY;
+    let boot = match store.get(&Key::new(space, path)?).await? {
+        Some(v) => BootPolicy::decode(&v.value).map_err(|e| {
+            Refusal::Precondition(format!("the cluster's boot setting cannot be read: {e}"))
+        })?,
+        None => BootPolicy::missing(tpm),
+    };
+    if boot.boot.is_empty() || boot.db.is_empty() {
+        return Err(Refusal::Precondition(format!(
+            "node {name} cannot become a controller: the cluster's boot setting accepts no \
+             certificate in its boot or db list, so no boot proof can pass, and a controller gets \
+             its keys only after one (add the signers: `torngat boot add-signer`)"
+        )));
+    }
+    Ok(())
 }

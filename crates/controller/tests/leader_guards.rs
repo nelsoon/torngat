@@ -87,12 +87,14 @@ async fn a_member_certificate_is_signed_only_by_the_confirmed_leader() {
     .await
     .unwrap();
     e.store.refuse_confirmations(true);
-    let r = torngat_controller::member_certs::issue(&e.store, &e.ca, &n("c1"), &cert, now).await;
+    let r =
+        torngat_controller::member_certs::issue(&e.store, &e.ca, &n("c1"), &cert, &[], now).await;
     assert_eq!(r.err().map(|s| s.code()), Some(tonic::Code::Unavailable));
     e.store.refuse_confirmations(false);
-    let (id, _) = torngat_controller::member_certs::issue(&e.store, &e.ca, &n("c1"), &cert, now)
-        .await
-        .unwrap();
-    assert_eq!(id, 1);
+    let issued =
+        torngat_controller::member_certs::issue(&e.store, &e.ca, &n("c1"), &cert, &[], now)
+            .await
+            .unwrap();
+    assert_eq!(issued.id, 1);
     e.store.shutdown().await.unwrap();
 }

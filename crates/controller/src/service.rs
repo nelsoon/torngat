@@ -43,6 +43,8 @@ pub struct ControlService {
     renewals: Arc<RenewalLimit>,
     /// When each node last asked for its member certificates.
     member_certs: Arc<RenewalLimit>,
+    /// When each node last asked for the keys a leader needs (`GetControllerSecrets`).
+    key_pulls: Arc<RenewalLimit>,
     /// Why each node's host status was last not accepted, to warn once per cause.
     host_faults: Arc<HostFaults>,
     /// What reaches each node, from which its streams' sets are built.
@@ -114,6 +116,10 @@ struct Report {
     certificate: Option<torngat_api::node::NodeCertificate>,
     #[serde(default, with = "time::serde::rfc3339::option")]
     held_certificate_expire_time: Option<time::OffsetDateTime>,
+    #[serde(default)]
+    controller_keys: Option<torngat_api::node::ControllerKeys>,
+    #[serde(default)]
+    runs_controller: Option<bool>,
     // decides-nothing: begin
     #[serde(default)]
     host: Option<Box<serde_json::value::RawValue>>,
@@ -137,6 +143,10 @@ impl Report {
             member_error: None,
             // Server-set: shown from the controller's record of the node's last boot check.
             boot: None,
+            // Untrusted, validated with the rest: compared by the leader with its own keys' ids.
+            controller_keys: self.controller_keys,
+            // Untrusted too: only lets the leader try to make this node's member a voter.
+            runs_controller: self.runs_controller,
             // decides-nothing: begin
             host: None,
         };
@@ -184,6 +194,7 @@ impl ControlService {
             ctl,
             renewals: Arc::default(),
             member_certs: Arc::default(),
+            key_pulls: Arc::default(),
             host_faults: Arc::default(),
             index,
         }
@@ -988,7 +999,9 @@ impl Control for ControlService {
             ));
         }
         let now = OffsetDateTime::now_utc();
-        let issued = crate::member_certs::issue(&self.ctl.store, ca, &me, &der, now).await;
+        let issued =
+            crate::member_certs::issue(&self.ctl.store, ca, &me, &der, &r.controller_csr_der, now)
+                .await;
         if let Err(e) = &issued {
             // No answer from the store is neither a certificate nor a refusal.
             if e.code() == tonic::Code::Unavailable {
@@ -996,13 +1009,24 @@ impl Control for ControlService {
             }
             tracing::warn!(node = %me, error = %e.message(), "member certificates refused");
         }
-        let (id, issued) = issued?;
-        tracing::info!(node = %me, member = id, not_after = %issued.not_after,
-            "member certificates issued");
+        let issued = issued?;
+        tracing::info!(node = %me, member = issued.id, not_after = %issued.peer.not_after,
+            controller = issued.controller.is_some(), "member certificates issued");
         Ok(Response::new(MemberCertificates {
-            peer_chain_pem: issued.chain_pem,
-            member_id: id,
+            peer_chain_pem: issued.peer.chain_pem,
+            member_id: issued.id,
+            controller_chain_pem: issued.controller.map(|c| c.chain_pem).unwrap_or_default(),
         }))
+    }
+
+    async fn get_controller_secrets(
+        &self,
+        req: Request<ControllerSecretsRequest>,
+    ) -> Result<Response<ControllerSecrets>, Status> {
+        let me = identity::authenticate(&self.ctl.store, &req).await?;
+        check_version(&req.get_ref().api_version)?;
+        let given = crate::controller_keys::give(&self.ctl, &self.key_pulls, &me).await?;
+        Ok(Response::new(given))
     }
 
     async fn get_volume_key(
@@ -1456,7 +1480,7 @@ mod tests {
             .skip(1)
             .map(|r| snake(r.split('(').next().unwrap_or_default().trim()))
             .collect();
-        assert_eq!(rpcs.len(), 15, "the Control service's RPCs: {rpcs:?}");
+        assert_eq!(rpcs.len(), 16, "the Control service's RPCs: {rpcs:?}");
 
         let src = without_comments(include_str!("service.rs"));
         let start = src

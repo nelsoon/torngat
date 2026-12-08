@@ -1,0 +1,296 @@
+//! This node as a controller member that does not vote yet (an administrator gave it the role
+//! `controller`; its record is a learner): once its copy of the store has data, its controller
+//! certificate (`<node>.controller.torngat`, for a key made here, `member/controller.key`, which
+//! never leaves the node), then the keys a leader needs, once (`GetControllerSecrets`, checked and
+//! written by `torngat_agent::controller_keys`), and their ids reported in its status, which the
+//! leader compares with its own before it marks the record `ready`.
+//!
+//! An attempt that fails waits before the next: [`FIRST_WAIT`] (one minute), doubling up to
+//! [`LONGEST_WAIT`]. Each attempt the leader takes makes it prove this node's boot, and the
+//! leader's store of nonces is shared by every proof: no tight loop.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use time::OffsetDateTime;
+use zeroize::Zeroizing;
+
+use crate::Res;
+
+/// The wait after an attempt that failed: then doubled, up to [`LONGEST_WAIT`].
+pub(crate) const FIRST_WAIT: Duration = Duration::from_secs(60);
+/// The longest wait between two attempts.
+pub(crate) const LONGEST_WAIT: Duration = Duration::from_secs(16 * 60);
+/// Once it holds the keys and a certificate: how often the certificate is looked at for renewal.
+const LOOK_EVERY: Duration = Duration::from_secs(3600);
+
+/// The controller certificate's key (PEM, 0600) and chain (PEM), in the member directory: wiped
+/// with the membership.
+const CERT_KEY: &str = "controller.key";
+const CERT_CHAIN: &str = "controller.pem";
+
+/// Where an attempt got.
+#[derive(Debug, PartialEq, Eq)]
+enum Step {
+    /// The store has no data yet: not a learner the leader can check.
+    NoData,
+    /// It holds the keys and a valid certificate.
+    Done,
+}
+
+/// The loop of the module's documentation, for ever (the standby that runs it stops it).
+pub(crate) async fn run(
+    data: PathBuf,
+    agent: torngat_agent::AgentConfig,
+    wired: Arc<torngat_peer::Wired>,
+) {
+    let mut wait = FIRST_WAIT;
+    let mut last: Option<String> = None;
+    let mut known = None;
+    loop {
+        let pause = match attempt(&data, &agent, &wired, &mut known).await {
+            Ok(Step::Done) => {
+                wait = FIRST_WAIT;
+                last = None;
+                LOOK_EVERY
+            }
+            Ok(Step::NoData) => FIRST_WAIT,
+            Err(e) => {
+                // Each new reason once: a refusal that stays is not logged at every attempt.
+                let why = e.to_string();
+                if last.as_deref() != Some(why.as_str()) {
+                    tracing::warn!(error = %why,
+                        "controller member: the controller certificate or the keys a leader \
+                         needs are not held yet (tried again)");
+                    last = Some(why);
+                }
+                let w = wait;
+                wait = (wait * 2).min(LONGEST_WAIT);
+                w
+            }
+        };
+        tokio::time::sleep(pause).await;
+    }
+}
+
+/// One attempt: the certificate if it has none valid for long, then the keys if it holds none.
+/// `known`: the ids of the keys it holds, once read or written (the platform key is read from its
+/// file once per start, not at each attempt). Everything that can fail is done before the keys are
+/// asked for (they are given once): a write cut short brought to an end, the directories ready and
+/// empty, the store's platform key id read.
+async fn attempt(
+    data: &Path,
+    agent: &torngat_agent::AgentConfig,
+    wired: &torngat_peer::Wired,
+    known: &mut Option<torngat_api::node::ControllerKeys>,
+) -> Res<Step> {
+    use torngat_agent::controller_keys as keys;
+    let ca_pem = std::str::from_utf8(&agent.ca_pem)?;
+    if known.is_none() {
+        keys::recover(data)?;
+        *known = keys::held(data, ca_pem)?;
+        torngat_agent::inventory::set_controller_keys(known.clone());
+    }
+    if !torngat_peer::knows_voters(&wired.store).await? {
+        return Ok(Step::NoData);
+    }
+    certificate(data, agent).await?;
+    if known.is_none() {
+        keys::prepare(data)?;
+        let id = platform_key_id(wired).await?;
+        let secrets = keys::fetch(agent).await?;
+        let ids = keys::install(data, ca_pem, &secrets, &id)?;
+        tracing::warn!(ca_sha256 = %ids.ca_sha256, platform_key_id = %ids.platform_key_id,
+            "controller member: holds the cluster CA's key and the platform key");
+        torngat_agent::inventory::set_controller_keys(Some(ids.clone()));
+        *known = Some(ids);
+    }
+    Ok(Step::Done)
+}
+
+/// The id of the platform key as the store records it, read on this replica behind the leader's
+/// read index (a linearizable read).
+async fn platform_key_id(wired: &torngat_peer::Wired) -> Res<String> {
+    let deadline = tokio::time::Instant::now() + torngat_store::READ_TIMEOUT;
+    let read = torngat_peer::read::ReadIndexClient::new(wired.dialer.clone(), wired.store.clone())
+        .read(deadline)
+        .await?;
+    let v = read
+        .get(&torngat_controller::keys::platform_key()?)?
+        .ok_or("the store records no platform key")?;
+    let rec: torngat_controller::volume_keys::PlatformKeyRecord = serde_json::from_slice(&v.value)?;
+    Ok(rec.id)
+}
+
+/// Its controller certificate, kept in the member directory: asked for (with a CSR for its key,
+/// made once and kept) when there is none, or once two thirds of its life have passed.
+async fn certificate(data: &Path, agent: &torngat_agent::AgentConfig) -> Res<()> {
+    let dir = data.join("member");
+    let chain = dir.join(CERT_CHAIN);
+    if let Ok(pem) = std::fs::read(&chain)
+        && let Some(leaf) = torngat_pki::pem_certs(&pem)?.first()
+        && !torngat_pki::renew_due(&torngat_pki::Validity::of(leaf)?, OffsetDateTime::now_utc())
+    {
+        return Ok(());
+    }
+    crate::private_dir(&dir)?;
+    let csr = csr(&key(&dir.join(CERT_KEY))?)?;
+    let ours = torngat_pki::ca::csr_spki_sha256(&csr)?;
+    let answer = torngat_agent::member_certificates_with(agent, csr).await?;
+    if answer.controller_chain_pem.is_empty() {
+        return Err("the controller gave no controller certificate (an earlier release)".into());
+    }
+    // Ours: for this key.
+    let leaf = torngat_pki::pem_certs(answer.controller_chain_pem.as_bytes())?
+        .into_iter()
+        .next()
+        .ok_or("an empty controller certificate chain")?;
+    if !torngat_pki::digest_eq(&torngat_pki::spki_sha256(&leaf)?, &ours) {
+        return Err("the controller certificate is not for this node's controller key".into());
+    }
+    crate::replace_private(&chain, answer.controller_chain_pem.as_bytes())?;
+    tracing::info!("controller member: controller certificate written");
+    Ok(())
+}
+
+/// On a node that runs the controller's services and signs its own certificates: removes the
+/// controller certificate a leader issued it while it did not vote, and its key (in the member
+/// directory), only once its own pair is in `pki/` (both files there, the directory synced so that
+/// they outlast a crash); the member directory is synced after. Each file is removed if it is
+/// there, so a removal cut short ends at the next call. The files removed.
+pub(crate) fn remove_leader_issued(data: &Path) -> Res<Vec<PathBuf>> {
+    let dir = data.join("member");
+    let leader_issued = [dir.join(CERT_CHAIN), dir.join(CERT_KEY)];
+    if !leader_issued.iter().any(|p| p.exists()) {
+        return Ok(Vec::new());
+    }
+    let pki = data.join("pki");
+    let (chain, key) = crate::certs::files(torngat_pki::ServerRole::Controller);
+    for own in [chain, key] {
+        if !pki.join(own).is_file() {
+            return Err(format!(
+                "pki/{own} is not there: the controller certificate a leader issued is kept"
+            )
+            .into());
+        }
+    }
+    let sync = |d: &Path| {
+        std::fs::File::open(d)
+            .and_then(|f| f.sync_all())
+            .map_err(|e| format!("{}: {e}", d.display()))
+    };
+    sync(&pki)?;
+    let mut removed = Vec::new();
+    for p in leader_issued {
+        if crate::remove_if_any(&p)? {
+            tracing::warn!(path = %p.display(),
+                "removed the controller certificate a leader issued (this node signs its own)");
+            removed.push(p);
+        }
+    }
+    if !removed.is_empty() {
+        sync(&dir)?;
+    }
+    Ok(removed)
+}
+
+/// The controller certificate's key at `path` (PEM): read, or made and written (0600, new) once.
+fn key(path: &Path) -> Res<Zeroizing<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(pem) => {
+            let pem = Zeroizing::new(pem);
+            torngat_pki::ca::parse_node_key(&pem)?;
+            Ok(pem)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let pem = Zeroizing::new(torngat_pki::ca::node_key()?.serialize_pem());
+            crate::write_private(path, pem.as_bytes())?;
+            Ok(pem)
+        }
+        Err(e) => Err(format!("{}: {e}", path.display()).into()),
+    }
+}
+
+/// A CSR (DER) for the key in `pem`.
+fn csr(pem: &str) -> Res<Vec<u8>> {
+    Ok(torngat_pki::ca::node_csr(
+        &torngat_pki::ca::parse_node_key(pem)?,
+    )?)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    use super::*;
+
+    /// The waits between attempts start at one minute, never shorter.
+    #[test]
+    fn attempts_wait_at_least_a_minute() {
+        assert!(FIRST_WAIT >= Duration::from_secs(60));
+        assert!(LONGEST_WAIT >= FIRST_WAIT);
+    }
+
+    /// The controller certificate's key is made once, 0600, and read back the same.
+    #[test]
+    fn the_controller_key_is_made_once_and_kept() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CERT_KEY);
+        let a = key(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let b = key(&path).unwrap();
+        assert_eq!(a, b);
+        let spki = |pem: &str| torngat_pki::ca::csr_spki_sha256(&csr(pem).unwrap()).unwrap();
+        assert_eq!(spki(&a), spki(&b));
+    }
+
+    /// Once it signs its own certificates, a controller removes the controller certificate and key
+    /// a leader issued it, only while its own pair is in `pki/`: with half its own pair, nothing is
+    /// removed. Removed again after a removal cut short (one file left), and a call with nothing to
+    /// remove changes nothing (the first controller, which never had them).
+    #[test]
+    fn the_leader_issued_controller_certificate_goes_once_the_node_signs_its_own() {
+        let data = tempfile::tempdir().unwrap();
+        let d = data.path();
+        let ca = torngat_pki::Ca::generate().unwrap();
+        crate::private_dir(&d.join("member")).unwrap();
+        crate::private_dir(&d.join("pki")).unwrap();
+        let issued = [
+            d.join("member").join(CERT_CHAIN),
+            d.join("member").join(CERT_KEY),
+        ];
+        for p in &issued {
+            std::fs::write(p, "leader-issued").unwrap();
+        }
+        // None of its own yet, then half of it: kept.
+        crate::certs::issue(&d.join("pki"), &ca, torngat_pki::ServerRole::Controller).unwrap();
+        std::fs::remove_file(d.join("pki/controller.key")).unwrap();
+        let e = remove_leader_issued(d).unwrap_err().to_string();
+        assert!(e.contains("pki/controller.key"), "{e}");
+        assert!(issued.iter().all(|p| p.exists()));
+        std::fs::remove_file(d.join("pki/controller.pem")).unwrap();
+        assert!(remove_leader_issued(d).is_err());
+        assert!(issued.iter().all(|p| p.exists()));
+        // Its own pair in place: both go, its own and the member directory's other files stay.
+        crate::certs::issue(&d.join("pki"), &ca, torngat_pki::ServerRole::Controller).unwrap();
+        std::fs::write(d.join("member/peer.pem"), "kept").unwrap();
+        assert_eq!(remove_leader_issued(d).unwrap(), issued.to_vec());
+        assert!(issued.iter().all(|p| !p.exists()));
+        for kept in [
+            "pki/controller.pem",
+            "pki/controller.key",
+            "member/peer.pem",
+        ] {
+            assert!(d.join(kept).exists(), "{kept}");
+        }
+        // Nothing left: nothing to do. A removal cut short: the rest goes.
+        assert!(remove_leader_issued(d).unwrap().is_empty());
+        std::fs::write(&issued[1], "leader-issued").unwrap();
+        assert_eq!(remove_leader_issued(d).unwrap(), vec![issued[1].clone()]);
+        // A node with no member directory at all.
+        let first = tempfile::tempdir().unwrap();
+        assert!(remove_leader_issued(first.path()).unwrap().is_empty());
+    }
+}

@@ -35,12 +35,16 @@ impl Role {
         Role::StandbyController,
     ];
 
-    /// The kind of store member this role makes of a node, if it makes one through the API.
-    /// `controller` does not yet: the first controller is made by `torngatd init`.
+    /// The kind of store member this role makes of a node through the API: `standby-controller`
+    /// a non-voting member, `controller` a controller member (the first controller is made by
+    /// `torngatd init`; one given the role later learns, gets the keys a leader needs, runs the
+    /// controller's services and is then made a voter; taking the role away removes it from the
+    /// voters, never the first controller's).
     pub fn member_kind(self) -> Option<MemberKind> {
         match self {
             Role::StandbyController => Some(MemberKind::NonVoting),
-            Role::Controller | Role::Compute | Role::Storage | Role::Gateway => None,
+            Role::Controller => Some(MemberKind::Controller),
+            Role::Compute | Role::Storage | Role::Gateway => None,
         }
     }
 }
@@ -76,6 +80,20 @@ pub enum MemberState {
     Removing,
     /// Out of the Raft group for good.
     Removed,
+}
+
+impl MemberState {
+    /// Its name, as it is stored and shown (`learner`, `ready`, ...).
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Adding => "adding",
+            Self::Learner => "learner",
+            Self::Ready => "ready",
+            Self::Voter => "voter",
+            Self::Removing => "removing",
+            Self::Removed => "removed",
+        }
+    }
 }
 
 /// A node's member record, as node status shows it. Server-set (read from the record): never
@@ -136,6 +154,14 @@ pub struct MemberHealth {
     /// leader).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_contact_ms: Option<u64>,
+    /// When the keys a leader needs were given to it (a controller member that does not vote;
+    /// absent: never).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    pub keys_sent: Option<time::OffsetDateTime>,
 }
 
 /// A member's place in Raft's membership.
@@ -167,14 +193,19 @@ pub struct MemberInstruction {
     /// The leader it takes its first data from, once (`join` only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub leader: Option<MemberLeader>,
+    /// A controller member that holds the keys (its record `ready`): it is to run the controller's
+    /// services (`node.json`'s role becomes the controller's), before the leader makes it a voter.
+    /// Absent: false. A node of an earlier release refuses an instruction that holds it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub run_controller: bool,
 }
 
 /// What a node does with its membership.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MemberAction {
-    /// Become the member `id` (a non-voting one): an empty store, the peer listener, and its first
-    /// data from the leader named.
+    /// Become the member `id` (a non-voting one, or a controller that does not vote yet): an empty
+    /// store, the peer listener, and its first data from the leader named.
     Join,
     /// The member `id` is removed for good: stop its store and wipe it and its member keys.
     Leave,
@@ -197,17 +228,21 @@ fn lower_hex(s: &str, n: usize) -> bool {
 }
 
 impl MemberInstruction {
-    /// Checks what a node acts on: ids not 0 and never the first member's (1, made by `init`), a
-    /// uid and a key hash of their form, a join of a non-voting member with its own address and a
-    /// leader other than itself, both addresses ones other members can reach ([`peer_address`]),
-    /// a leave without either.
+    /// Checks what a node acts on: ids not 0, a join never of the first member's id (1, made by
+    /// `init` as a voter: a leave may name it, once a restore ended that record), a uid and a key
+    /// hash of their form, a join (of a non-voting member, or of a controller that does not vote
+    /// yet) with its own address and a leader other than itself, both addresses ones other members
+    /// can reach ([`peer_address`]), a leave without either; `run_controller` only on a join of a
+    /// controller.
     pub fn validate(&self) -> Result<(), InventoryError> {
-        let ok = self.id > 1
+        let ok = self.id > 0
+            && (self.id > 1 || self.action == MemberAction::Leave)
             && lower_hex(&self.cluster_uid, 32)
+            && (!self.run_controller
+                || (self.kind == MemberKind::Controller && self.action == MemberAction::Join))
             && match (self.action, &self.leader, self.address) {
                 (MemberAction::Join, Some(l), Some(a)) => {
-                    self.kind == MemberKind::NonVoting
-                        && peer_address(a)
+                    peer_address(a)
                         && peer_address(l.address)
                         && l.id > 0
                         && l.id != self.id
@@ -360,6 +395,40 @@ pub struct NodeStatus {
     /// record of the check, never taken from the agent nor stored with the node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boot: Option<BootCheck>,
+    /// What a controller member that does not vote yet holds of the keys a leader needs, as the
+    /// node reports it (untrusted: the leader compares it with its own keys' ids, so it can only
+    /// keep the node's own record from being `ready`). Absent when it holds none, or on a node of
+    /// an earlier release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controller_keys: Option<ControllerKeys>,
+    /// The node runs the controller's services (its `node.json` role is the controller's), as the
+    /// node reports it from that process (untrusted: it only lets the leader try to make its
+    /// member a voter, which the leader's own Raft view gates). Absent: no.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runs_controller: Option<bool>,
+}
+
+/// The ids of the keys a controller member holds (`status.controller_keys`): never the keys.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ControllerKeys {
+    /// SHA-256 (64 lowercase hex digits) of the DER of the cluster CA certificate whose key the
+    /// node holds (its key checked against that certificate on the node).
+    pub ca_sha256: String,
+    /// The id of the platform key it holds (32 lowercase hex digits), as the store records the
+    /// platform key's.
+    pub platform_key_id: String,
+}
+
+impl ControllerKeys {
+    /// Both ids of their form.
+    pub fn validate(&self) -> Result<(), InventoryError> {
+        if lower_hex(&self.ca_sha256, 64) && lower_hex(&self.platform_key_id, 32) {
+            Ok(())
+        } else {
+            Err(InventoryError::BadControllerKeys)
+        }
+    }
 }
 
 /// The last check of a node's boot (`status.boot`).
@@ -719,6 +788,8 @@ pub enum InventoryError {
     BadPeerAddress,
     #[error("a member instruction that is not of its form")]
     BadMemberInstruction,
+    #[error("controller key ids are not a SHA-256 and a platform key id in lowercase hex")]
+    BadControllerKeys,
 }
 
 /// True if `s` is short and free of control characters (safe to store, index and log).
@@ -742,6 +813,9 @@ impl NodeStatus {
         }
         if let Some(h) = &self.host {
             h.validate()?;
+        }
+        if let Some(k) = &self.controller_keys {
+            k.validate()?;
         }
         self.inventory.validate()
     }
@@ -1295,10 +1369,11 @@ mod tests {
             Role::StandbyController.member_kind(),
             Some(MemberKind::NonVoting)
         );
+        assert_eq!(Role::Controller.member_kind(), Some(MemberKind::Controller));
         assert!(
             Role::ALL
                 .iter()
-                .filter(|r| **r != Role::StandbyController)
+                .filter(|r| !matches!(r, Role::StandbyController | Role::Controller))
                 .all(|r| r.member_kind().is_none())
         );
         let kinds = [MemberKind::Controller, MemberKind::NonVoting]
@@ -1307,6 +1382,8 @@ mod tests {
         use MemberState::*;
         let states = [Adding, Learner, Ready, Voter, Removing, Removed]
             .map(|s| text(serde_json::to_value(s).unwrap_or_default()));
+        let names = [Adding, Learner, Ready, Voter, Removing, Removed].map(|s| s.name().to_owned());
+        assert_eq!(names, states);
         assert_eq!(
             states,
             ["adding", "learner", "ready", "voter", "removing", "removed"]
@@ -1335,6 +1412,7 @@ mod tests {
                 raft_role: None,
                 behind: None,
                 last_contact_ms: None,
+                keys_sent: None,
             }],
             ..Default::default()
         };
@@ -1345,6 +1423,16 @@ mod tests {
         );
         let back: MemberList = serde_json::from_str(&text).unwrap_or_else(|e| unreachable!("{e}"));
         assert_eq!(back, bare);
+        // A controller member given the keys: when, shown.
+        let mut given = bare.clone();
+        given.members[0].keys_sent = Some(time::OffsetDateTime::UNIX_EPOCH);
+        let text = serde_json::to_string(&given).unwrap_or_default();
+        assert!(
+            text.contains(r#""keys_sent":"1970-01-01T00:00:00Z""#),
+            "{text}"
+        );
+        let back: MemberList = serde_json::from_str(&text).unwrap_or_else(|e| unreachable!("{e}"));
+        assert_eq!(back, given);
     }
 
     /// A peer address is one other members can reach: unicast, not loopback nor unspecified, a
@@ -1617,6 +1705,42 @@ mod tests {
         Ok(())
     }
 
+    /// What a controller member reports it holds: two ids of their form, never anything else;
+    /// absent by default and left out of the wire form then.
+    #[test]
+    fn controller_key_ids_on_the_wire() -> Result<(), Box<dyn std::error::Error>> {
+        let without: NodeStatus = serde_json::from_str(r#"{"agent_version":"2026.1.0"}"#)?;
+        assert_eq!(without.controller_keys, None);
+        assert!(!serde_json::to_string(&without)?.contains("controller_keys"));
+        let text = format!(
+            r#"{{"controller_keys":{{"ca_sha256":"{}","platform_key_id":"{}"}}}}"#,
+            "ab".repeat(32),
+            "cd".repeat(16)
+        );
+        let with: NodeStatus = serde_json::from_str(&text)?;
+        assert_eq!(with.validate(), Ok(()));
+        assert!(serde_json::to_string(&with)?.ends_with(&text[1..]));
+        for (ca, id) in [
+            ("AB".repeat(32), "cd".repeat(16)),
+            ("ab".repeat(31), "cd".repeat(16)),
+            ("ab".repeat(32), "cd".repeat(17)),
+            ("ab".repeat(32), "xy".repeat(16)),
+        ] {
+            let bad = NodeStatus {
+                controller_keys: Some(ControllerKeys {
+                    ca_sha256: ca,
+                    platform_key_id: id,
+                }),
+                ..Default::default()
+            };
+            assert_eq!(bad.validate(), Err(InventoryError::BadControllerKeys));
+        }
+        assert!(
+            serde_json::from_str::<NodeStatus>(&text.replace("}}", r#","key":"x"}}"#)).is_err()
+        );
+        Ok(())
+    }
+
     /// A member instruction's wire form (the control protocol's `MEMBER` object): its names are
     /// pinned, unknown fields refused, and a node acts only on one of its form.
     #[test]
@@ -1628,6 +1752,13 @@ mod tests {
         assert_eq!(i.validate(), Err(InventoryError::BadMemberInstruction));
         i.leader.as_mut().ok_or("a leader")?.spki_sha256 = "ab".repeat(32);
         assert_eq!(i.validate(), Ok(()));
+        // A controller that does not vote yet joins as a non-voting member does.
+        let controller = MemberInstruction {
+            kind: MemberKind::Controller,
+            ..i.clone()
+        };
+        assert_eq!(controller.validate(), Ok(()));
+        assert!(serde_json::to_string(&controller)?.contains(r#""kind":"controller""#));
         let leave = r#"{"id":2,"cluster_uid":"00112233445566778899aabbccddeeff","kind":"non_voting","action":"leave"}"#;
         let l: MemberInstruction = serde_json::from_str(leave)?;
         assert_eq!(l.validate(), Ok(()));
@@ -1643,11 +1774,7 @@ mod tests {
                 cluster_uid: "00112233445566778899AABBCCDDEEFF".into(),
                 ..i.clone()
             },
-            // A join of a controller, without a leader or an address, a leader that is itself.
-            MemberInstruction {
-                kind: MemberKind::Controller,
-                ..i.clone()
-            },
+            // A join without a leader or an address, a leader that is itself.
             MemberInstruction {
                 leader: None,
                 ..i.clone()
@@ -1686,6 +1813,68 @@ mod tests {
                 "{b:?}"
             );
         }
+        Ok(())
+    }
+
+    /// After a restore, the old first controller's record (id 1) is `removed`, and the node, reset
+    /// and back as a plain node of the restored cluster, is told to leave it: a leave of id 1 is
+    /// one a node acts on (it holds no such membership: nothing to do). A join never names id 1
+    /// (only `init`, or the restore of a backup without members, makes it, as a voter), nor id 0.
+    #[test]
+    fn a_leave_may_name_the_first_member() {
+        let leave = |id| MemberInstruction {
+            id,
+            cluster_uid: "00112233445566778899aabbccddeeff".into(),
+            kind: MemberKind::Controller,
+            action: MemberAction::Leave,
+            address: None,
+            leader: None,
+            run_controller: false,
+        };
+        assert_eq!(leave(1).validate(), Ok(()));
+        assert_eq!(
+            leave(0).validate(),
+            Err(InventoryError::BadMemberInstruction)
+        );
+    }
+    /// A controller member told to run the controller's services (`run_controller`): pinned on
+    /// the wire, left out when false (an instruction without it reads as before), and only on a
+    /// join of a controller. What a node reports of it (`runs_controller`): absent by default.
+    #[test]
+    fn run_controller_on_the_wire() -> Result<(), Box<dyn std::error::Error>> {
+        let join = r#"{"id":2,"cluster_uid":"00112233445566778899aabbccddeeff","kind":"controller","action":"join","address":"192.0.2.2:7445","leader":{"id":1,"node":"ctl-1","address":"192.0.2.1:7445","spki_sha256":"abababababababababababababababababababababababababababababababab"}}"#;
+        let i: MemberInstruction = serde_json::from_str(join)?;
+        assert!(!i.run_controller);
+        assert_eq!(serde_json::to_string(&i)?, join);
+        let run = MemberInstruction {
+            run_controller: true,
+            ..i.clone()
+        };
+        assert_eq!(run.validate(), Ok(()));
+        assert_eq!(
+            serde_json::to_string(&run)?,
+            join.replace("}}", r#"},"run_controller":true}"#)
+        );
+        let standby = MemberInstruction {
+            kind: MemberKind::NonVoting,
+            ..run.clone()
+        };
+        let leave = MemberInstruction {
+            action: MemberAction::Leave,
+            address: None,
+            leader: None,
+            ..run
+        };
+        for bad in [standby, leave] {
+            assert_eq!(
+                bad.validate(),
+                Err(InventoryError::BadMemberInstruction),
+                "{bad:?}"
+            );
+        }
+        let status: NodeStatus = serde_json::from_str(r#"{"runs_controller":true}"#)?;
+        assert_eq!(status.runs_controller, Some(true));
+        assert!(!serde_json::to_string(&NodeStatus::default())?.contains("runs_controller"));
         Ok(())
     }
 }

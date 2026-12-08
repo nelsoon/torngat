@@ -5,12 +5,14 @@
 //! - At join ([`at_join`]): the proof comes with the TPM join's answer, by the attestation key the
 //!   join just proved, over the challenge's nonce. A cluster that requires it refuses a join
 //!   without it or whose proof fails; otherwise the join goes on and the result is recorded.
-//! - On request ([`prove_boot`]): "prove the boot of node N now", for later work (giving keys to
-//!   a controller). The node quotes over a fresh nonce with the attestation key its identity
-//!   records; the answer is checked and recorded.
+//! - On request ([`prove_boot`], [`prove_boot_on`]): "prove the boot of node N now", before the
+//!   keys a leader needs are given to a controller member (`crate::controller_keys`). The node
+//!   quotes over a fresh nonce with the attestation key its identity records; the answer is
+//!   checked and recorded.
 //!
 //! The last check of each node is kept in its [`BootRecord`] (`platform/bootchecks/<node>`), which
-//! node status shows (`status.boot`). A failure does nothing else here.
+//! node status shows (`status.boot`); nothing decides from that record. A failure does nothing
+//! else here.
 
 use std::time::Instant;
 
@@ -180,13 +182,23 @@ pub enum ProveError {
 /// answer or does not know the request), or no answer. An error is a controller-side problem
 /// (the store, a node not enrolled); nothing is recorded then.
 pub async fn prove_boot(ctl: &Controller, node: &Name) -> Result<BootCheck, ProveError> {
-    let check = check_now(ctl, node).await?;
-    record(&ctl.store, node, Some(&check)).await;
-    tracing::info!(%node, result = ?check.result, reason = ?check.reason, "boot check");
-    Ok(check)
+    Ok(prove_boot_on(ctl, node).await?.0)
 }
 
-async fn check_now(ctl: &Controller, node: &Name) -> Result<BootCheck, ProveError> {
+/// [`prove_boot`], with the node's `Requests` stream that carried the answer (the id
+/// [`crate::links::Links::stream_of`] gives while it is open), when one came: a caller that acts
+/// on a passed proof checks afterwards that the node's stream is still that one.
+pub async fn prove_boot_on(
+    ctl: &Controller,
+    node: &Name,
+) -> Result<(BootCheck, Option<u64>), ProveError> {
+    let (check, stream) = check_now(ctl, node).await?;
+    record(&ctl.store, node, Some(&check)).await;
+    tracing::info!(%node, result = ?check.result, reason = ?check.reason, "boot check");
+    Ok((check, stream))
+}
+
+async fn check_now(ctl: &Controller, node: &Name) -> Result<(BootCheck, Option<u64>), ProveError> {
     let now = OffsetDateTime::now_utc;
     let ident = ctl
         .store
@@ -196,17 +208,15 @@ async fn check_now(ctl: &Controller, node: &Name) -> Result<BootCheck, ProveErro
     let ident: NodeIdentity =
         serde_json::from_slice(&ident.value).map_err(|_| ProveError::Identity)?;
     if ident.key_storage == KeyStorage::File {
-        return Ok(not_passed(
-            BootResult::CannotProve,
-            BootReason::FileKey,
-            now(),
+        return Ok((
+            not_passed(BootResult::CannotProve, BootReason::FileKey, now()),
+            None,
         ));
     }
     let Some(ak_sha256) = ident.ak_sha256 else {
-        return Ok(not_passed(
-            BootResult::CannotProve,
-            BootReason::NoAttestationKey,
-            now(),
+        return Ok((
+            not_passed(BootResult::CannotProve, BootReason::NoAttestationKey, now()),
+            None,
         ));
     };
     let policy = policy(&ctl.store).await?;
@@ -215,13 +225,16 @@ async fn check_now(ctl: &Controller, node: &Name) -> Result<BootCheck, ProveErro
         .issue(Instant::now())
         .map_err(|_| ProveError::Random)?
     else {
-        return Ok(not_passed(BootResult::NoAnswer, BootReason::Busy, now()));
+        return Ok((
+            not_passed(BootResult::NoAnswer, BootReason::Busy, now()),
+            None,
+        ));
     };
     let answer = ctl.links.prove_boot(node, &nonce).await;
     // Taken whatever came back: a nonce is used once.
     let fresh = ctl.boot_nonces.redeem(&nonce, Instant::now());
-    let q = match answer {
-        Ok(q) => q,
+    let (q, stream) = match answer {
+        Ok(a) => a,
         Err(e) => {
             let (result, reason) = match e {
                 LinkError::NotConnected => (BootResult::NoAnswer, BootReason::NotConnected),
@@ -229,23 +242,21 @@ async fn check_now(ctl: &Controller, node: &Name) -> Result<BootCheck, ProveErro
                 LinkError::Busy => (BootResult::NoAnswer, BootReason::Busy),
                 _ => (BootResult::CannotProve, BootReason::NotAnswered),
             };
-            return Ok(not_passed(result, reason, now()));
+            return Ok((not_passed(result, reason, now()), None));
         }
     };
     if q.ak_public.len() > MAX_AK_PUBLIC_BYTES
         || !torngat_pki::digest_eq(&torngat_attest::boot::ak_sha256(&q.ak_public), &ak_sha256)
     {
-        return Ok(not_passed(
-            BootResult::Failed,
-            BootReason::AttestationKey,
-            now(),
+        return Ok((
+            not_passed(BootResult::Failed, BootReason::AttestationKey, now()),
+            Some(stream),
         ));
     }
     let Ok(ak) = torngat_attest::wire::EccPublic::parse(&q.ak_public) else {
-        return Ok(not_passed(
-            BootResult::Failed,
-            BootReason::AttestationKey,
-            now(),
+        return Ok((
+            not_passed(BootResult::Failed, BootReason::AttestationKey, now()),
+            Some(stream),
         ));
     };
     let checked = torngat_attest::boot::check(&ak, &nonce, &evidence(&q), &policy);
@@ -257,7 +268,7 @@ async fn check_now(ctl: &Controller, node: &Name) -> Result<BootCheck, ProveErro
         }),
         c => c,
     };
-    Ok(check_of(checked, now()))
+    Ok((check_of(checked, now()), Some(stream)))
 }
 
 #[cfg(test)]
