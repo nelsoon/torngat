@@ -164,14 +164,18 @@ torngat --key-file ~/.config/torngat/admin.pem admin-key replace \
   `--ssh-key-file`, `--data`, or `TORNGAT_KEY_FILE` and `TORNGAT_CA_FILE`): its messages say "the file given to
   `--key-file`", and so on. A default path, such as `~/.config/torngat/admin.pem`, is shown. An API address is shown
   when its host is an IP address or a DNS name in lowercase; any other is called "an address given to --api".
-- If a key file, or a line of one, is pasted by mistake into an option, `torngat` never prints any part of it. Where a
+- If a key file, or a line of one, is pasted by mistake into an option, no error or other message of `torngat` repeats
+  any part of it. Where a
   path or `--label` goes, text that is clearly a key is refused with `this looks like key text, not a file path`: a
   line break or other control character, `-----`, a space at either end, or more than 1024 bytes. A single line of a
   key without these is taken as a file name: reading it fails, but an option that writes (`--out`, `--new-key-file`,
   `admin-key new --key-file`) makes a file named after that line in the current folder, readable only by you. Delete
   it. Where a fingerprint, a name, roles, an address or a network goes, the value is refused and the error names the
   option, never what was typed. An unknown option that is a short lowercase word, such as `--nope`, is still shown, to
-  say what was wrong. Free text such as `--description` is not checked for key text: it is sent to the cluster.
+  say what was wrong. A SHA-256 that may be a key in hex (`boot add-signer|remove-signer --sha256`, `trust
+  --ca-fingerprint`) is not repeated when it is refused. Free text such as `--description` is not checked for key
+  text: it is sent to the cluster. A value the cluster takes and keeps (a boot signer's `--sha256`, an image's
+  checksum, URL or description, a pool's source) is shown in its answer, like any value it stores.
 - A lost key while another is kept: add a new key with the other one, and remove the lost one. Every key lost: on a
   controller that is the only voter, stop `torngatd` and set one ([Set the administrator's key on the
   node](changes.md#set-the-administrators-key-on-the-node)); with several voters, only a [restore](backup.md#restore) with `--admin-key` brings one back.

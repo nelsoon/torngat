@@ -622,8 +622,8 @@ pub async fn fetch_ca(api: &str, want: &torngat_pki::CaHash) -> Result<Vec<u8>, 
         .map(|c| c.to_vec())
         .ok_or_else(|| {
             format!(
-                "{api} presented no certificate whose fingerprint is {want}: nothing was written \
-                 (check the address, and the CA line that torngatd init printed)"
+                "{api} presented no certificate whose fingerprint is the one given: nothing was \
+                 written (check the address, and the CA line that torngatd init printed)"
             )
         })
 }

@@ -394,8 +394,11 @@ async fn change_signer(c: &Client, a: &SignerArgs, add: bool) -> Result<(), Stri
             (false, Some(i)) => {
                 list.remove(i);
             }
-            (true, Some(_)) => return Err(format!("{hash} is already accepted in {field}")),
-            (false, None) => return Err(format!("{hash} is not accepted in {field}")),
+            // The hash given is not repeated: it could be a key in hex pasted by mistake.
+            (true, Some(_)) => {
+                return Err(format!("that certificate is already accepted in {field}"));
+            }
+            (false, None) => return Err(format!("that certificate is not accepted in {field}")),
         }
         Ok(())
     })
@@ -2414,7 +2417,8 @@ mod tests {
     /// later with a message that names no part of it (`--api`, whose address a message shows only
     /// when it has the shape of one: `Api::is_shown`; `--project`, the fingerprints,
     /// `--sha256`, `--sha512`, `--url`), or sent to the API, whose checks name none either
-    /// (`--description`, `--source`, `--uplink`).
+    /// (`--description`, `--source`, `--uplink`). A value the API takes and keeps is printed in its
+    /// answer, like any stored value.
     const FREE_TEXT: &[&str] = &[
         "api",
         "project",

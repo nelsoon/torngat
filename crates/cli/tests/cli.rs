@@ -2348,7 +2348,7 @@ async fn pasted_key_text_is_never_printed() {
     ];
     // Elsewhere: refused, whatever the message (`--label` may take a bare line: it goes in the
     // certificate, never printed).
-    let others: [&[&str]; 9] = [
+    let others: [&[&str]; 12] = [
         &["trust", "--ca-fingerprint=@"],
         &["admin-key", "add", "x", "@"],
         &["admin-key", "remove", "x", "--fingerprint=@"],
@@ -2358,6 +2358,12 @@ async fn pasted_key_text_is_never_printed() {
         &["network", "create", "n", "--kind", "provider", "--cidr=@"],
         &["admin-key", "replace", "--name=@", "--new-key-file", "x"],
         &["admin-key", "new", "--label=@"],
+        // A key in hex passes for a SHA-256: never repeated (a boot signer that is not accepted,
+        // or refused by the API while boot proof is required with no signer; a CA fingerprint
+        // that the API's chain does not have).
+        &["boot", "remove-signer", "db", "--sha256=@"],
+        &["boot", "add-signer", "db", "--sha256=@"],
+        &["trust", "--ca-fingerprint=sha256:@"],
     ];
     let run = async |pos: &[&str], text: &str| {
         if pos.is_empty() {
