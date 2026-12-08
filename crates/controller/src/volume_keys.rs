@@ -198,8 +198,14 @@ async fn check_and_get(
 
     let at = keys::volume_key(uid).map_err(internal)?;
     let old: Option<VolumeKeyRecord> = get(store, &at).await?;
-    if old.is_none() && volume.status.formatted {
-        return Err(internal(format!("the key of volume {uid} is gone")));
+    // Formatted, or its first format began (the node gets the key before it records that): a key
+    // was made, and is gone. Never made again: a new key could not open what the old one made, and
+    // would lead the node to format the volume again.
+    if old.is_none() && (volume.status.formatted || volume.status.format_started) {
+        tracing::error!(volume = %uid, "the volume's key is gone: it is not made again");
+        return Err(Status::internal(
+            "the volume's key is gone: it is not made again",
+        ));
     }
     let destroyed = || Status::failed_precondition("the volume's key is destroyed");
     if old.as_ref().is_some_and(|r| r.wrapped.is_none()) {
