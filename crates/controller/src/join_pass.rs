@@ -191,7 +191,7 @@ impl Divert for JoinPass {
             drop(permit);
             let leader = node.as_ref().map(torngat_api::Name::as_str);
             tracing::info!(%peer, ?leader, %to, seconds = started.elapsed().as_secs(),
-                bytes_up = sent, bytes_down = got, end = end.as_str(),
+                to_leader = sent, back = got, end = end.as_str(),
                 "join connection passed on to the leader");
             None
         }))
