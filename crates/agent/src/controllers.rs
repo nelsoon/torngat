@@ -259,14 +259,48 @@ pub struct OutOfReach {
 impl OutOfReach {
     /// Whether to say it now.
     pub fn due(&mut self, now: Instant) -> bool {
-        if self
-            .last
-            .is_some_and(|t| now.saturating_duration_since(t) < SAY_EVERY)
-        {
-            return false;
-        }
-        self.last = Some(now);
-        true
+        spaced(&mut self.last, now, SAY_EVERY)
+    }
+}
+
+/// Whether something done at most once per `every` may be done at `now`: not within `every` of
+/// `last`, the last time it was, which then becomes `now`.
+pub fn spaced(last: &mut Option<Instant>, now: Instant, every: Duration) -> bool {
+    if last.is_some_and(|t| now.saturating_duration_since(t) < every) {
+        return false;
+    }
+    *last = Some(now);
+    true
+}
+
+/// The leader the last refused heartbeat of a session named, shared with its heartbeat task: a
+/// heartbeat that succeeds clears it (that controller serves: the hint is stale), one that fails
+/// without a hint leaves it.
+#[derive(Debug, Clone, Default)]
+pub struct BeatHint(std::sync::Arc<std::sync::Mutex<Option<SocketAddr>>>);
+
+impl BeatHint {
+    /// Notes the outcome of a heartbeat.
+    pub fn note<T>(&self, beat: &Result<T, tonic::Status>, loopback: bool) {
+        let hint = match beat {
+            Ok(_) => None,
+            Err(e) => match refusal(e, loopback).and_then(|r| r.address) {
+                Some(a) => Some(a),
+                None => return,
+            },
+        };
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = hint;
+    }
+
+    /// The leader the last refused heartbeat named, unless one succeeded since.
+    pub fn get(&self) -> Option<SocketAddr> {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 

@@ -569,8 +569,11 @@ pub async fn run_with<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N:
             .set_fence(controllers::read_fence(&f.dir));
     }
     let mut out_of_reach = controllers::OutOfReach::default();
-    // The leader that refused the last served session: dialed first in the next round, at once.
+    // The leader that refused the last served session: dialed first in the next round, at once,
+    // at most once per [`COMPARE_AGAIN_SPACING`] (a flapping leader does not make every node
+    // dial again at once, again and again); otherwise after the usual wait.
     let mut moved: Option<std::net::SocketAddr> = None;
+    let mut quick_move: Option<std::time::Instant> = None;
     // How long the last session lasted after its first comparison.
     let mut held = None;
     // When the controller last asked for a new comparison that was opened at once.
@@ -581,10 +584,11 @@ pub async fn run_with<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N:
     loop {
         // The controller asked for a new comparison: at once, at most once per
         // [`COMPARE_AGAIN_SPACING`]; otherwise after the usual wait.
-        let wait = if moved.is_some() {
-            Duration::ZERO
-        } else if compare_again && quick.is_none_or(|t| t.elapsed() >= COMPARE_AGAIN_SPACING) {
-            quick = Some(std::time::Instant::now());
+        let now = std::time::Instant::now();
+        let wait = if moved.is_some()
+            && controllers::spaced(&mut quick_move, now, COMPARE_AGAIN_SPACING)
+            || compare_again && controllers::spaced(&mut quick, now, COMPARE_AGAIN_SPACING)
+        {
             Duration::ZERO
         } else {
             waits.next(held, backoff::spread_seed())
@@ -1445,8 +1449,7 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
     let mut compare_again = false;
     let loopback = cfg.follow.as_ref().is_some_and(|f| f.loopback);
     // The leader the last refused heartbeat named.
-    let refused_beat: std::sync::Arc<std::sync::Mutex<Option<std::net::SocketAddr>>> =
-        Default::default();
+    let refused_beat = controllers::BeatHint::default();
     // What the node holds from the controller, kept across sessions.
     let mut synced = kept.0.synced.lock().await;
     let synced = &mut *synced;
@@ -1498,11 +1501,9 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
         let _heartbeat = Aborting(tokio::spawn(async move {
             tokio::time::sleep(phase).await;
             loop {
-                if let Err(e) = hb.heartbeat(beat()).await {
-                    if let Some(a) = controllers::refusal(&e, loopback).and_then(|r| r.address) {
-                        *refused.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
-                            Some(a);
-                    }
+                let sent = hb.heartbeat(beat()).await;
+                refused.note(&sent, loopback);
+                if let Err(e) = sent {
                     tracing::warn!(error = %e, "heartbeat failed");
                 }
                 tokio::time::sleep(HEARTBEAT_EVERY).await;
@@ -1671,11 +1672,7 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
         Err(AgentError::Rpc(s)) => controllers::refusal(s, loopback).and_then(|r| r.address),
         _ => None,
     }
-    .or_else(|| {
-        *refused_beat
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    });
+    .or_else(|| refused_beat.get());
     Ended {
         first_set,
         result,

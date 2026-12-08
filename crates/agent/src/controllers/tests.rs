@@ -189,12 +189,12 @@ fn a_refusal_without_a_marker_moves_on_within_the_round() {
     assert_eq!(round.next(), None, "then the round is over: it waits");
 }
 
-/// Case 18, the hint: a wrong or hostile hint is dialed once, at once, never kept (not in the
-/// list file, not in the next round); a round follows at most as many hints as it has
+/// Case 18, the hint: a wrong or hostile hint is dialed once, at once, never written (not to the
+/// list file, so not in a round made from it); a round follows at most as many hints as it has
 /// candidates; a hint that no controller can have (loopback, multicast, unspecified, port 0, not
 /// an address) is not followed at all.
 #[test]
-fn a_hint_is_followed_once_and_never_kept() {
+fn a_hint_is_followed_once_and_never_written() {
     let dir = tempfile::tempdir().unwrap();
     let addrs = ["192.0.2.1:7443", "192.0.2.2:7443"];
     let json = list_json(&addrs);
@@ -218,7 +218,7 @@ fn a_hint_is_followed_once_and_never_kept() {
     // At most as many hints as candidates (two), whatever they say.
     assert!(round.follow(hint));
     assert!(!round.follow(hint), "a third hint is not followed");
-    // Never kept: the file and the next round are the list's.
+    // Never written: the file, and a round made from it, are the list's.
     assert_eq!(std::fs::read(dir.path().join(LIST_FILE)).unwrap(), json);
     assert!(
         !all(Round::new(
@@ -517,4 +517,44 @@ fn a_put_in_an_open_comparison_does_not_raise_the_fence() {
     ))
     .unwrap();
     assert_eq!(s.fence(), Some(&fence));
+}
+
+/// A served node follows a moved leader's hint at once only once per 15 s
+/// ([`crate::COMPARE_AGAIN_SPACING`]): a second move within that waits as usual, so a flapping
+/// leader cannot make every node dial again at once, again and again (round 3, item 1).
+#[test]
+fn a_move_is_followed_at_once_at_most_once_per_spacing() {
+    let every = crate::COMPARE_AGAIN_SPACING;
+    let t0 = Instant::now();
+    let mut last = None;
+    assert!(spaced(&mut last, t0, every), "the first move: at once");
+    assert!(!spaced(&mut last, t0 + Duration::from_secs(1), every));
+    assert!(!spaced(
+        &mut last,
+        t0 + every - Duration::from_millis(1),
+        every
+    ));
+    assert_eq!(
+        last,
+        Some(t0),
+        "a move that waited does not move the spacing"
+    );
+    assert!(spaced(&mut last, t0 + every, every));
+    assert_eq!(last, Some(t0 + every));
+}
+
+/// The hint of a refused heartbeat is cleared by one that succeeds (the controller serves: the
+/// hint is stale), and kept by one that fails without a hint (round 3, item 2).
+#[test]
+fn a_heartbeat_that_succeeds_clears_the_hint() {
+    let hint = BeatHint::default();
+    let refused_by = |addr: &str| Err::<(), _>(refused(Some("ctl-9"), Some(addr)));
+    hint.note(&refused_by("198.51.100.9:7443"), false);
+    assert_eq!(hint.get(), Some(a("198.51.100.9:7443")));
+    hint.note(&Err::<(), _>(tonic::Status::unavailable("timeout")), false);
+    assert_eq!(hint.get(), Some(a("198.51.100.9:7443")), "no hint: kept");
+    hint.note(&refused_by("198.51.100.8:7443"), false);
+    assert_eq!(hint.get(), Some(a("198.51.100.8:7443")), "the latest");
+    hint.note(&Ok::<(), tonic::Status>(()), false);
+    assert_eq!(hint.get(), None, "served: cleared");
 }
