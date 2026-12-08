@@ -3,8 +3,8 @@
 # crates/agent/tests (also as cfg_attr(…, ignore), on one line or several), new
 # #[should_panic]/todo!/unimplemented!, new cfg(any())/cfg(not(all()))/cfg(false) (code and tests
 # that never compile), deleted test files, changed or deleted known-answer vectors (fixtures,
-# testdata, vectors*/ directories, vectors.rs, long hex strings), or fewer default
-# store-simulation seeds.
+# testdata, vectors*/ directories, vectors.rs, long hex strings; a fixture may only grow by text
+# lines added at its end), or fewer default store-simulation seeds.
 # Usage: scripts/test-integrity.sh [base-ref]  (default origin/main)
 # CI runs the base branch's copy of this script (.github/workflows/test-integrity.yml), so a PR
 # cannot weaken the checker that checks it; a change here takes effect for the PRs after it.
@@ -36,8 +36,24 @@ off=$(grep -E '^\+[^+]' <<<"$diff" | grep -cE 'cfg\([[:space:]]*(any\([[:space:]
 # Known-answer vectors are only ever added to: no changed or deleted fixture file, and no removed
 # line that holds a long hex string, a known-answer or vector test name, or any line of a
 # vectors.rs, unless the same line is added back (a move).
-fx=$(git diff --name-only --diff-filter=MDR "$base" HEAD -- '*/fixtures/*' '*/vectors*/*' '*/testdata/*' || true)
-[[ -n "$fx" ]] && fail+=("changes or deletes known-answer fixtures: $(tr '\n' ' ' <<<"$fx")")
+# A fixture file may only grow at its end: a text file whose every change is lines added after its
+# old last line. Anything else (binary, a removed or changed line, a line inserted earlier, a
+# rename or a deletion) needs the label.
+appended() { # file $1 changed only by lines added at its end
+  local stat old hunks
+  stat=$(git diff --numstat "$base" HEAD -- "$1")
+  [[ $stat =~ ^[0-9]+$'\t'0$'\t' ]] || return 1
+  old=$(git show "$base:$1" | wc -l)
+  hunks=$(git diff -U0 "$base" HEAD -- "$1" | grep '^@@' || true)
+  [[ -n $hunks ]] && ! grep -qvE "^@@ -$old,0 \+" <<<"$hunks"
+}
+fx=()
+while IFS= read -r -d '' st && IFS= read -r -d '' f; do
+  [[ $st == M ]] && appended "$f" && continue
+  fx+=("$f")
+done < <(git diff -z --no-renames --name-status --diff-filter=MD "$base" HEAD -- \
+  '*/fixtures/*' '*/vectors*/*' '*/testdata/*' || true)
+((${#fx[@]})) && fail+=("changes or deletes known-answer fixtures: ${fx[*]}")
 kat='"[0-9a-fA-F]{32,}"|fn [a-z0-9_]*(known_answer|vector)'
 gone=$({ grep -E '^-[^-]' <<<"$diff" | grep -E "$kat" || true
   git diff -U0 "$base" HEAD -- '*/vectors.rs' '*known_answer*.rs' | grep -E '^-[^-]' || true; } | sort -u)

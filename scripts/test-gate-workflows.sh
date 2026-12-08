@@ -68,6 +68,10 @@ echo 'pub fn k() {}' >"$repo/crates/keys/src/lib.rs"
 echo '#[test] fn lab() {}' >"$repo/crates/agent/tests/lab.rs"
 echo a >"$repo/crates/h/tests/vectors-add-only/a.crt"
 echo a >"$repo/crates/b/tests/fixtures/f.bin"
+printf 'a\nb\nc\n' >"$repo/crates/h/tests/vectors-add-only/a.crt"
+printf 'k\0\1' >"$repo/crates/b/tests/fixtures/k.bin"
+printf 'n' >"$repo/crates/b/tests/fixtures/n.txt"
+echo a >"$repo/crates/b/tests/fixtures/é.txt"
 echo '#[test] fn t() {}' >"$repo/crates/x/tests.rs"
 echo a >"$repo/CLAUDE.md"
 echo a >"$repo/docs/SECURITY-NOTES.md"
@@ -107,10 +111,17 @@ t "cfg(not(all()))" fail 'printf "#[cfg(not(all()))]\n" >>crates/x/src/lib.rs'
 t "cfg(false)" fail 'printf "#[cfg(false)]\n" >>crates/x/src/lib.rs'
 t "a removed test" fail 'printf "pub fn one() {}\n" >crates/x/src/lib.rs'
 t "a changed hex vector" fail 'sed -i s/00112233445566778899/99112233445566778899/ crates/x/src/lib.rs'
-t "a changed file in vectors-add-only/" fail 'echo b >>crates/h/tests/vectors-add-only/a.crt'
+t "a changed line in vectors-add-only/" fail 'sed -i 2s/b/x/ crates/h/tests/vectors-add-only/a.crt'
 t "a deleted file in vectors-add-only/" fail 'rm crates/h/tests/vectors-add-only/a.crt'
 t "a new file in vectors-add-only/" pass 'echo b >crates/h/tests/vectors-add-only/b.crt'
-t "a changed fixture" fail 'echo b >>crates/b/tests/fixtures/f.bin'
+t "a renamed file in vectors-add-only/" fail 'git mv crates/h/tests/vectors-add-only/a.crt crates/h/tests/vectors-add-only/z.crt'
+t "lines appended to a text vector file" pass 'printf "d\ne\n" >>crates/h/tests/vectors-add-only/a.crt'
+t "a line inserted before the end" fail 'sed -i 1ix crates/h/tests/vectors-add-only/a.crt'
+t "lines appended and a line changed" fail 'sed -i 1s/a/x/ crates/h/tests/vectors-add-only/a.crt; echo d >>crates/h/tests/vectors-add-only/a.crt'
+t "bytes appended to a binary fixture" fail 'printf "\0\1" >>crates/b/tests/fixtures/k.bin'
+t "text appended to a file with no final newline" fail 'printf "d" >>crates/b/tests/fixtures/n.txt'
+t "a changed fixture" fail 'sed -i 1s/a/x/ crates/b/tests/fixtures/f.bin'
+t "a changed fixture with a non-ASCII name" fail 'echo x >crates/b/tests/fixtures/é.txt'
 t "a deleted test file" fail 'rm crates/x/tests.rs'
 t "lab ignore with a reason" pass 'printf "#[ignore = \"needs a lab\"]\n#[test] fn l2() {}\n" >>crates/agent/tests/lab.rs'
 t "lab ignore with a reason, rustfmt lines" pass 'printf "#[cfg_attr(\n    x,\n    ignore = \"needs a lab\"\n)]\n#[test] fn l2() {}\n" >>crates/agent/tests/lab.rs'
@@ -137,8 +148,9 @@ check "risk-gate: approval label set by the bot" fail "$(gate risk-gate risk:hig
 check "risk-gate: no risk label, approval by the bot" fail "$(gate risk-gate risk-high-approved "risk-high-approved claude[bot]")"
 check "risk-gate: approval re-added by the bot after the owner" fail \
   "$(gate risk-gate risk:high,risk-high-approved "risk-high-approved owner,risk-high-approved claude[bot]")"
-for p in crates/keys/src/lib.rs CLAUDE.md docs/SECURITY-NOTES.md .github/w.yml .claude/x api/a.rs crates/proto/a.rs; do
-  pr "path $p" "mkdir -p \$(dirname $p) && echo b >>$p"
+for p in crates/keys/src/lib.rs CLAUDE.md docs/SECURITY-NOTES.md .github/w.yml .claude/x api/a.rs crates/proto/a.rs \
+  .claude/hooks/é.sh crates/pki/é.rs "crates/pki/a b.rs"; do
+  pr "path $p" "mkdir -p \"\$(dirname '$p')\" && echo b >>'$p'"
   check "risk-gate: $p, risk:low" fail "$(gate risk-gate risk:low "")"
   check "risk-gate: $p, risk:low, the owner approved" pass "$(gate risk-gate risk:low,risk-high-approved "risk-high-approved owner")"
 done

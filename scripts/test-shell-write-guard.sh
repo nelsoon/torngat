@@ -170,6 +170,33 @@ run allow - "$msg"
 run allow - $'cat > /tmp/b.md <<\'EOF\'\n> [!TIP]\n> CLAUDE.md is unchanged\nrm -rf .claude\nEOF'
 run allow - "gh pr create --title x --body '> .github/workflows changed'"
 run allow - "gh pr view 12"
+# Bounds: the size of the line, the number of commands, the nesting.
+rep() { local s= i; for ((i = 0; i < $2; i++)); do s+=$1; done; printf '%s' "$s"; }
+run refuse - "$(rep 'a;' 25000)echo x > .github/a"
+run refuse - "$(rep 'true;' 600)echo x > .github/a"
+run refuse - "$(rep 'true;' 600)echo x"
+run allow - "$(rep 'true;' 400)echo x"
+run allow - "git commit -m '$(rep 'a long line of the message -> .github/x | ; > CLAUDE.md ' 140)'"
+run allow - "gh pr create --title x --body \"\$(cat <<'EOF'"$'\n'"$(rep $'> [!CAUTION]\n> | a | b | .github/x;\n' 250)EOF"$'\n'")\""
+run refuse - "git commit -m '$(rep 'a long line of the message ' 400)'"
+run refuse - "echo $(rep '$(' 20)x$(rep ')' 20)"
+run refuse - "eval eval eval eval eval ls"
+run allow - "eval eval ls"
+# flock runs -c code wherever the option stands.
+for f in "-c 'echo x > CLAUDE.md' /tmp/l" "--command='echo x > CLAUDE.md' /tmp/l" "--command 'echo x > CLAUDE.md' /tmp/l" \
+  "-x -c 'echo x > CLAUDE.md' /tmp/l" "-w 5 -c 'echo x > CLAUDE.md' /tmp/l" "-nc 'echo x > CLAUDE.md' /tmp/l" \
+  "/tmp/l -c'echo x > CLAUDE.md'" "/tmp/l -c 'echo x > CLAUDE.md'"; do
+  run refuse - "flock $f"
+done
+run allow - "flock -c 'echo hi' /tmp/l"
+run allow - "flock -w 5 /tmp/l cargo test"
+run refuse runner "flock -c 'echo hi' /tmp/l"
+run refuse runner "flock /tmp/l -c'echo hi'"
+run allow runner "flock /tmp/l grep -c x /tmp/f"
+run allow runner "flock -w 5 /tmp/l env A=1 cargo test > /tmp/log 2>&1"
+# A refusal message must not trip on an unset value (an exit 1 would let the call through).
+run refuse scout "git -c"
+run refuse scout "git -c alias.x"
 # Not a Bash call, or not a string command.
 run allow - ""
 if jq -n '{tool_name:"Read",tool_input:{file_path:"x"}}' | "$hook" 2>/dev/null; then :; else

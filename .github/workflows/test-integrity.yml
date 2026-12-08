@@ -118,8 +118,10 @@ jobs:
             exit 1
           fi
           base=$(git merge-base "origin/$BASE" HEAD)
-          paths=$(git diff --no-renames --name-only "$base" HEAD |
-            grep -E '^(crates/(keys|pki|attest|proto)/|api/|proto/|\.github/|\.claude/|CLAUDE\.md$|docs/SECURITY-NOTES\.md$)' || true)
+          # -z and quotepath off: a name with non-ASCII bytes is listed as it is, not quoted.
+          paths=$(git -c core.quotepath=off diff -z --no-renames --name-only "$base" HEAD |
+            grep -zE '^(crates/(keys|pki|attest|proto)/|api/|proto/|\.github/|\.claude/|CLAUDE\.md$|docs/SECURITY-NOTES\.md$)' |
+            tr '\0' '\n' || true)
           high=0
           if grep -Fxq risk:high <<<"$labels"; then high=1; fi
           if [ -n "$paths" ]; then

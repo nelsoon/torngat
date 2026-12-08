@@ -28,7 +28,12 @@
 #
 # How: the line is read like the shell reads it: quotes, backslashes, line continuations,
 # comments, heredocs (their bodies are skipped), command substitutions; each simple command is
-# judged word by word. Refused: exit 2, reason on stderr.
+# judged word by word. Refused: exit 2, reason on stderr. Also refused, so the check stays well
+# under a second and never reaches the hook's timeout (which would let the call through): a command
+# over 10 KB (bytes of the whole line, heredoc bodies included), more than 500 commands on a line,
+# substitutions nested more than 16 deep, shell code (eval, bash -c, flock -c) nested more than 4
+# deep. Any other exit but 0 or 2 (a bug, an unbound variable) is turned into a refusal.
+# `flock -c CODE` is found wherever the option stands (`-c`, `--command[=]`, `-nc`, `-cCODE`).
 # A signal, not a wall. Not covered (known limits): a write hidden in a script or program that is
 # run (build scripts, tests, `bash script.sh`, `python x.py`, `xargs sh` with a script), inline code
 # of interpreters other than a shell in the main session, a heredoc fed to a shell in the main
@@ -43,6 +48,12 @@ refuse() {
   echo "shell-write-guard: refused $1" >&2
   exit 2
 }
+# Fail closed: any other way out but exit 0 or 2 (an unbound variable, a bug) is a refusal.
+trap 'rc=$?; if ((rc != 0 && rc != 2)); then echo "shell-write-guard: refused the command: the hook failed (exit $rc)" >&2; exit 2; fi' EXIT
+# The reader costs about a millisecond per command and grows with the line's length: these bounds
+# keep the worst case well under a second, far from the hook's timeout (a timeout would let the
+# call through).
+MAX_BYTES=10240 MAX_CMDS=500 MAX_NEST=16
 
 in=$(cat) || refuse "the hook input: it could not be read"
 [ -n "$in" ] || refuse "the hook input: it is empty"
@@ -51,6 +62,8 @@ tool=$(jq -r '.tool_name // ""' <<<"$in" 2>/dev/null) || refuse "the hook input:
 [ "$(jq -r '.tool_input.command | type' <<<"$in")" = string ] ||
   refuse "the hook input: tool_input.command is missing or not a string"
 cmd=$(jq -r '.tool_input.command' <<<"$in") || refuse "the hook input: the command could not be read"
+((${#cmd} <= MAX_BYTES)) ||
+  refuse "the command: ${#cmd} bytes, over the $MAX_BYTES this hook checks. Split it, or write long text to a file with the Write tool and pass the file."
 IFS=$'\x1f' read -r agent cwd < <(jq -r '(.agent_type // "") + "\u001f" + (.cwd // "")' <<<"$in") ||
   refuse "the hook input: agent_type and cwd could not be read"
 [[ $cwd == /* ]] || cwd=$PWD
@@ -125,7 +138,8 @@ target() { # a path ($1) the line writes to, by $2
 # Reads shell code from S at I up to $1 (")" for $(…), "`" for a backtick, "" for the end) and
 # judges each simple command as it ends. Uses S, N, I and HEREDOCS of the caller.
 parse() {
-  local end=$1 cur= have=0 depth=0 c n seg=()
+  local end=$1 cur= have=0 depth=0 c n seg=() NEST=$((NEST + 1))
+  ((NEST <= MAX_NEST)) || refuse "the command: substitutions nested more than $MAX_NEST deep."
   while ((I < N)); do
     c=${S:I:1}
     case $c in
@@ -175,7 +189,11 @@ parse() {
 word() { if ((have)); then seg+=("$cur"); fi; cur= have=0; }
 flush() {
   word
-  if ((${#seg[@]})); then judge "${seg[@]}"; fi
+  if ((${#seg[@]})); then
+    CMDS=$((CMDS + 1))
+    ((CMDS <= MAX_CMDS)) || refuse "the command: more than $MAX_CMDS commands on one line. Split it."
+    judge "${seg[@]}"
+  fi
   seg=()
 }
 sq() { # '…'
@@ -276,7 +294,7 @@ bodies() { # skip the bodies of the heredocs opened on the line that just ended
   HEREDOCS=()
 }
 scan_code() { # $1: a string a shell runs as code
-  ((DEPTH < 4)) || return 0
+  ((DEPTH < 4)) || refuse "the command: shell code nested more than 4 deep (eval, bash -c, flock -c)."
   local S=$1 N=${#1} I=0 HEREDOCS=() DEPTH=$((DEPTH + 1)) base=$base
   parse ""
 }
@@ -308,9 +326,7 @@ judge() {
       stdbuf) skipw "-i -o -e" 0 ;;
       xargs) skipw "-a -d -E -I -L -n -P -s" 0 ;;
       timeout) skipw "-s -k" 1 ;;
-      flock)
-        skipw "-w -E" 1
-        if [[ ${a[k]:-} == -c || ${a[k]:-} == --command ]]; then c=flock; shell_code "${a[k + 1]:-}"; return 0; fi ;;
+      flock) flock_args || { c=flock; shell_code "$FLOCK_CODE"; return 0; } ;;
       command) [[ ${a[k + 1]:-} == -[vV]* ]] && return 0; skipw "" 0 ;;
       time | nohup | builtin | setsid | '{' | '}' | '!' | if | then | else | elif | do | while | until) skipw "" 0 ;;
       *) break ;;
@@ -357,6 +373,27 @@ skipw() { # a wrapper at k: skip it, its options ($1: those that take a value) a
     esac
   done
   k=$((k + $2))
+}
+flock_args() { # flock at k: skip its options and lock file; 1 with $FLOCK_CODE if it runs -c code
+  local x lock=0
+  k=$((k + 1))
+  while ((k < n)); do
+    x=${a[k]}
+    case $x in
+      -c | --command) FLOCK_CODE=${a[k + 1]:-}; return 1 ;;
+      --command=*) FLOCK_CODE=${x#*=}; return 1 ;;
+      -w | -E | --wait | --timeout | --conflict-exit-code) k=$((k + 1)) ;;
+      --*) ;;
+      -*c*) # a short cluster with c: its code is the rest of the word, or the next word
+        FLOCK_CODE=${x#*c}
+        [[ -n $FLOCK_CODE ]] || FLOCK_CODE=${a[k + 1]:-}
+        return 1 ;;
+      -*) ;;
+      *) ((lock)) && return 0; lock=1 ;;
+    esac
+    k=$((k + 1))
+  done
+  return 0
 }
 has_opt() { local o; for o in "${opts[@]}"; do [[ $o =~ $1 ]] && return 0; done; return 1; }
 all_targets() { local p; for p in "${ops[@]}"; do target "$p" "$1"; done; }
@@ -455,7 +492,7 @@ git_cmd() {
       -c)
         j=$((j + 1))
         if ((ro)) && ! [[ ${rest[j]:-} =~ ^(color\.|core\.quotepath=) ]]; then
-          refuse "git -c ${rest[j]%%=*}: $RO_WHY (a config value can run a command)."
+          refuse "git -c ${rest[j]:-}: $RO_WHY (a config value can run a command)."
         fi ;;
       --config-env | --config-env=* | --exec-path=*) ((ro)) && refuse "git $x: $RO_WHY (it can run a command)." ;;
       --git-dir | --work-tree | --namespace | --super-prefix) j=$((j + 1)) ;;
@@ -554,7 +591,7 @@ gh_cmd() {
   fi
 }
 
-base=$cwd DEPTH=0
+base=$cwd DEPTH=0 NEST=0 CMDS=0
 S=$cmd N=${#S} I=0 HEREDOCS=()
 parse ""
 exit 0
