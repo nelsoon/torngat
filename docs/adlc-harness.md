@@ -188,3 +188,40 @@ mutation-testing and review workflows have no cache. `release.yml` never uses on
 - "Fails before the fix" for bug PRs: most tests are inline (`#[cfg(test)]` in `src/`), so the
   new test can't be run against the old code mechanically. The rule stays a PR checklist item.
 - Spec gate (issue template + `spec:approved`) and the weekly escaped-defect agent (rollout step 4).
+
+## 6. Spec first and review rounds
+
+Decided by the owner on 2026-12-07.
+
+### Spec first for risky changes
+A change needs a spec before any code when it touches one of these:
+- a "Never" invariant in `CLAUDE.md`;
+- keys or PKI;
+- wiping or destroying data;
+- crash recovery or a state machine;
+- a `proto/` or `api/` contract;
+- several crates.
+
+The `architect` writes the spec. It holds:
+1. The rule, in one sentence.
+2. The edge cases, worked through this checklist: a crash at each step, power loss, restart,
+   restore from an old backup, a previous-version peer (n and n-1), a wrong or hostile
+   device, peer or controller.
+3. One test per case.
+4. The owner's decisions, each with its options.
+
+The owner approves the decisions. The code starts after that, and the reviewers check the code
+against the spec.
+
+Not needed for test fixes, docs, or small bugs with a known cause outside those areas.
+
+### Review rounds
+- `reviewer` and `security-reviewer` run on every fix round.
+- The `senior` second security review (required for a High PR) runs twice: on round 1, in
+  parallel with the other reviewers, and on the version expected to be ready for the PR. It does
+  not run after every round.
+- Stop rule: a round that finds a design gap, not a code bug, stops the patching. The work goes
+  back to the spec and the owner, with options.
+- Nits and doc polish found late go to a follow-up issue, unless they concern data loss or
+  secrets.
+- A third fix round needs the owner's go first.
