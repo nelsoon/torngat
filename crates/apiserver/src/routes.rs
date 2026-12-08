@@ -1,0 +1,577 @@
+//! The API's routes, each registered with its group (spec "follow the leader", 5.2): what the
+//! group needs and where it is served. A route is added only through [`Routes::add`], which takes
+//! its group, so that no route exists without one (`every_route_has_a_group`).
+//!
+//! Where a request is served is decided per group ([`Group::served`]), after its caller is
+//! authenticated ([`crate::auth::require_admin`]). In this version every group but the server's
+//! version is served by the controller that leads: a controller that does not lead sends the
+//! administrator there ([`Place::Redirect`], [`place`]); reads served from a controller's own copy come later,
+//! group by group, from this table.
+//!
+//! The credential a route takes follows from its scope ([`Route::credential`]): a project's routes
+//! will take a tenant's token too (R3); every route takes the administrator's key, and until
+//! tenant tokens exist nothing else.
+
+use std::net::SocketAddr;
+
+use axum::Router;
+use axum::handler::Handler;
+use axum::http::Method;
+use axum::routing::{MethodFilter, on};
+use torngat_members::leader::{Known, Leading};
+
+use crate::AppState;
+
+/// What a route does, and so where it may be served.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Group {
+    /// Writes to resources (a project's, or the platform's: networks, pools, volume types,
+    /// images): the leader's checks and conditional writes. Only ever the leader.
+    Writes,
+    /// Gets and lists of resources: current by default, later `local` or `min_revision` on
+    /// request (8d); then any controller.
+    Reads,
+    /// `GET /v1/operations/{id}`: as reads, current or behind the write's revision.
+    Operations,
+    /// An instance's console and console output: the node's request stream, held by the
+    /// controller the node is connected to (the leader).
+    Console,
+    /// An image's upload: its parts are files on the controller that received them, the leader
+    /// until the storage release.
+    Upload,
+    /// Node and member status, node changes, roles: reads could later be served from any
+    /// controller's copy.
+    Nodes,
+    /// Security settings, administrator keys, join and renewal tokens: current, and written under
+    /// the leader's checks. Only ever the leader.
+    Security,
+    /// A backup: the platform key, one at a time. Only ever the leader.
+    Backup,
+    /// `GET /v1/version`: this server's own version, answered by the controller asked.
+    Version,
+}
+
+/// Where a group is served now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Served {
+    /// By the controller that leads; any other sends the caller there.
+    Leader,
+    /// By the controller asked.
+    Here,
+}
+
+impl Group {
+    /// Where this group is served in this version: everything by the leader, but the version.
+    pub fn served(self) -> Served {
+        match self {
+            Group::Version => Served::Here,
+            Group::Writes
+            | Group::Reads
+            | Group::Operations
+            | Group::Console
+            | Group::Upload
+            | Group::Nodes
+            | Group::Security
+            | Group::Backup => Served::Leader,
+        }
+    }
+}
+
+/// Who may call a route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Credential {
+    /// The administrator's key only.
+    Administrator,
+    /// The administrator's key, and from R3 a token of a tenant of the route's project.
+    TenantOrAdministrator,
+}
+
+/// The HTTP methods routes use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verb {
+    Get,
+    Post,
+    Put,
+    Patch,
+    Delete,
+}
+
+impl Verb {
+    fn filter(self) -> MethodFilter {
+        match self {
+            Verb::Get => MethodFilter::GET,
+            Verb::Post => MethodFilter::POST,
+            Verb::Put => MethodFilter::PUT,
+            Verb::Patch => MethodFilter::PATCH,
+            Verb::Delete => MethodFilter::DELETE,
+        }
+    }
+
+    pub fn method(self) -> Method {
+        match self {
+            Verb::Get => Method::GET,
+            Verb::Post => Method::POST,
+            Verb::Put => Method::PUT,
+            Verb::Patch => Method::PATCH,
+            Verb::Delete => Method::DELETE,
+        }
+    }
+}
+
+/// One route: a method on a path (axum's form, `{name}` for a segment), and its group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Route {
+    pub verb: Verb,
+    pub path: &'static str,
+    pub group: Group,
+}
+
+impl Route {
+    /// Who may call it: a project's routes take a tenant's token too (from R3), the platform's
+    /// and the version the administrator's key only.
+    pub fn credential(&self) -> Credential {
+        if self.path.starts_with("/v1/orgs/") {
+            Credential::TenantOrAdministrator
+        } else {
+            Credential::Administrator
+        }
+    }
+}
+
+/// Every route of the API, with its group.
+#[derive(Debug, Clone, Default)]
+pub struct Table(Vec<Route>);
+
+impl Table {
+    pub fn routes(&self) -> &[Route] {
+        &self.0
+    }
+
+    /// The route of `method` on the matched `path` (axum's form); `HEAD` is answered as `GET`,
+    /// as axum does.
+    pub fn find(&self, method: &Method, path: &str) -> Option<&Route> {
+        let method = if method == Method::HEAD {
+            &Method::GET
+        } else {
+            method
+        };
+        self.0
+            .iter()
+            .find(|r| r.path == path && r.verb.method() == method)
+    }
+}
+
+/// Where a request for `route` is served, as this replica sees who leads (`leading`). A
+/// request that matched no route (`None`: an unknown path or method) goes where any route but
+/// the version does: only a group's row lets a controller that does not lead answer.
+pub fn place(route: Option<&Route>, leading: &Leading) -> Place {
+    let served = route.map_or(Served::Leader, |r| r.group.served());
+    match (served, leading) {
+        (Served::Here, _) | (Served::Leader, Leading::Me) => Place::Here,
+        (Served::Leader, Leading::Other(Known { api: Some(api), .. })) => Place::Redirect(*api),
+        // Another leader whose address this replica's records do not hold, or none known.
+        (Served::Leader, Leading::Other(_) | Leading::Nobody) => Place::NoLeader,
+    }
+}
+
+/// Where an authenticated request is served.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    /// Here.
+    Here,
+    /// By the leader, whose API is at this address: the caller is sent there.
+    Redirect(SocketAddr),
+    /// By a leader that is not known now: the caller tries again.
+    NoLeader,
+}
+
+/// The API's routes as they are added: the router, and the table of their groups.
+struct Routes {
+    router: Router<AppState>,
+    table: Vec<Route>,
+}
+
+impl Routes {
+    /// Adds `handler` for `verb` on `path`, in `group`.
+    fn add<H, T>(mut self, verb: Verb, path: &'static str, group: Group, handler: H) -> Self
+    where
+        H: Handler<T, AppState>,
+        T: 'static,
+    {
+        self.router = self.router.route(path, on(verb.filter(), handler));
+        self.table.push(Route { verb, path, group });
+        self
+    }
+}
+
+/// Every route of the API, without the layers ([`crate::router`] adds them), and its table.
+pub(crate) fn all() -> (Router<AppState>, Table) {
+    use crate::handlers::*;
+    use crate::{
+        admin_keys, backup, console, images, join_tokens, members, networks, renewal_tokens,
+        settings, storage,
+    };
+    use Group::*;
+    use Verb::*;
+    const INSTANCES: &str = "/v1/orgs/{org}/projects/{project}/instances";
+    const INSTANCE: &str = "/v1/orgs/{org}/projects/{project}/instances/{instance}";
+    const NODE: &str = "/v1/platform/nodes/{node}";
+    const JOIN_TOKEN: &str = "/v1/platform/joinTokens/{id}";
+    const POOLS: &str = "/v1/platform/storagePools";
+    const POOL: &str = "/v1/platform/storagePools/{pool}";
+    const TYPES: &str = "/v1/platform/volumeTypes";
+    const TYPE: &str = "/v1/platform/volumeTypes/{type}";
+    const VOLUMES: &str = "/v1/orgs/{org}/projects/{project}/volumes";
+    const VOLUME: &str = "/v1/orgs/{org}/projects/{project}/volumes/{volume}";
+    const PLATFORM_IMAGES: &str = "/v1/platform/images";
+    const PLATFORM_IMAGE: &str = "/v1/platform/images/{image}";
+    const IMAGES: &str = "/v1/orgs/{org}/projects/{project}/images";
+    const IMAGE: &str = "/v1/orgs/{org}/projects/{project}/images/{image}";
+    const HOST_NETWORKS: &str = "/v1/platform/hostNetworks";
+    const HOST_NETWORK: &str = "/v1/platform/hostNetworks/{network}";
+    const PROVIDER_NETWORKS: &str = "/v1/platform/providerNetworks";
+    const PROVIDER_NETWORK: &str = "/v1/platform/providerNetworks/{network}";
+    const NETWORKS: &str = "/v1/orgs/{org}/projects/{project}/networks";
+    const NETWORK: &str = "/v1/orgs/{org}/projects/{project}/networks/{network}";
+    let r = Routes {
+        router: Router::new(),
+        table: Vec::new(),
+    }
+    .add(Get, INSTANCES, Reads, list_instances)
+    .add(Post, INSTANCES, Writes, create_instance)
+    .add(Get, INSTANCE, Reads, get_instance)
+    .add(Patch, INSTANCE, Writes, update_instance)
+    .add(Delete, INSTANCE, Writes, delete_instance)
+    .add(
+        Get,
+        "/v1/orgs/{org}/projects/{project}/instances/{instance}/console",
+        Console,
+        console::console_session,
+    )
+    .add(
+        Get,
+        "/v1/orgs/{org}/projects/{project}/instances/{instance}/consoleOutput",
+        Console,
+        console::get_console_output,
+    )
+    .add(Get, "/v1/version", Version, get_version)
+    .add(Get, "/v1/operations/{id}", Operations, get_operation)
+    .add(Get, "/v1/platform/nodes", Nodes, list_nodes)
+    .add(Get, NODE, Nodes, get_node)
+    .add(Patch, NODE, Nodes, update_node)
+    .add(Delete, NODE, Nodes, delete_node)
+    // `{node}:renewalToken`
+    .add(Post, NODE, Security, renewal_tokens::post_node)
+    .add(Get, "/v1/platform/members", Nodes, members::list)
+    // `{node}:renew`
+    .add(Post, "/v1/platform/members/{node}", Nodes, members::renew)
+    .add(
+        Get,
+        "/v1/platform/joinTokens",
+        Security,
+        join_tokens::list_join_tokens,
+    )
+    .add(
+        Post,
+        "/v1/platform/joinTokens",
+        Security,
+        join_tokens::create_join_token,
+    )
+    .add(Get, JOIN_TOKEN, Security, join_tokens::get_join_token)
+    .add(Delete, JOIN_TOKEN, Security, join_tokens::delete_join_token)
+    .add(
+        Get,
+        "/v1/platform/settings/tpm",
+        Security,
+        settings::get_tpm,
+    )
+    .add(
+        Put,
+        "/v1/platform/settings/tpm",
+        Security,
+        settings::put_tpm,
+    )
+    .add(
+        Get,
+        "/v1/platform/settings/level",
+        Security,
+        settings::get_level,
+    )
+    .add(
+        Put,
+        "/v1/platform/settings/level",
+        Security,
+        settings::put_level,
+    )
+    .add(
+        Get,
+        "/v1/platform/settings/boot",
+        Security,
+        settings::get_boot,
+    )
+    .add(
+        Put,
+        "/v1/platform/settings/boot",
+        Security,
+        settings::put_boot,
+    )
+    .add(
+        Get,
+        "/v1/platform/settings/images",
+        Security,
+        settings::get_images,
+    )
+    .add(
+        Put,
+        "/v1/platform/settings/images",
+        Security,
+        settings::put_images,
+    )
+    .add(Get, "/v1/platform/backup", Backup, backup::get_backup)
+    .add(
+        Get,
+        "/v1/platform/adminKeys",
+        Security,
+        admin_keys::get_keys,
+    )
+    .add(
+        Post,
+        "/v1/platform/adminKeys",
+        Security,
+        admin_keys::add_key,
+    )
+    .add(
+        Delete,
+        "/v1/platform/adminKeys/{name}",
+        Security,
+        admin_keys::remove_key,
+    )
+    .add(Get, POOLS, Reads, storage::list_pools)
+    .add(Post, POOLS, Writes, storage::create_pool)
+    .add(Get, POOL, Reads, storage::get_pool)
+    .add(Patch, POOL, Writes, storage::update_pool)
+    .add(Delete, POOL, Writes, storage::delete_pool)
+    .add(Get, TYPES, Reads, storage::list_types)
+    .add(Post, TYPES, Writes, storage::create_type)
+    .add(Get, TYPE, Reads, storage::get_type)
+    .add(Patch, TYPE, Writes, storage::update_type)
+    .add(Delete, TYPE, Writes, storage::delete_type)
+    .add(Get, VOLUMES, Reads, storage::list_volumes)
+    .add(Post, VOLUMES, Writes, storage::create_volume)
+    .add(Get, VOLUME, Reads, storage::get_volume)
+    .add(Patch, VOLUME, Writes, storage::update_volume)
+    .add(Delete, VOLUME, Writes, storage::delete_volume)
+    .add(Get, PLATFORM_IMAGES, Reads, images::list_platform_images)
+    .add(Post, PLATFORM_IMAGES, Writes, images::create_platform_image)
+    .add(Get, PLATFORM_IMAGE, Reads, images::get_platform_image)
+    .add(Patch, PLATFORM_IMAGE, Writes, images::update_platform_image)
+    .add(
+        Delete,
+        PLATFORM_IMAGE,
+        Writes,
+        images::delete_platform_image,
+    )
+    .add(
+        Put,
+        "/v1/platform/images/{image}/upload/parts/{part}",
+        Upload,
+        images::put_platform_part,
+    )
+    .add(
+        Get,
+        "/v1/platform/images/{image}/upload",
+        Upload,
+        images::get_platform_upload,
+    )
+    .add(
+        Post,
+        "/v1/platform/images/{image}/upload:finish",
+        Upload,
+        images::finish_platform_upload,
+    )
+    .add(
+        Put,
+        "/v1/orgs/{org}/projects/{project}/images/{image}/upload/parts/{part}",
+        Upload,
+        images::put_part,
+    )
+    .add(
+        Get,
+        "/v1/orgs/{org}/projects/{project}/images/{image}/upload",
+        Upload,
+        images::get_upload,
+    )
+    .add(
+        Post,
+        "/v1/orgs/{org}/projects/{project}/images/{image}/upload:finish",
+        Upload,
+        images::finish_upload,
+    )
+    .add(Get, IMAGES, Reads, images::list_images)
+    .add(Post, IMAGES, Writes, images::create_image)
+    .add(Get, IMAGE, Reads, images::get_image)
+    .add(Patch, IMAGE, Writes, images::update_image)
+    .add(Delete, IMAGE, Writes, images::delete_image)
+    .add(Get, HOST_NETWORKS, Reads, networks::list_host_networks)
+    .add(Post, HOST_NETWORKS, Writes, networks::create_host_network)
+    .add(Get, HOST_NETWORK, Reads, networks::get_host_network)
+    .add(Patch, HOST_NETWORK, Writes, networks::update_host_network)
+    .add(Delete, HOST_NETWORK, Writes, networks::delete_host_network)
+    .add(
+        Get,
+        PROVIDER_NETWORKS,
+        Reads,
+        networks::list_provider_networks,
+    )
+    .add(
+        Post,
+        PROVIDER_NETWORKS,
+        Writes,
+        networks::create_provider_network,
+    )
+    .add(Get, PROVIDER_NETWORK, Reads, networks::get_provider_network)
+    .add(
+        Patch,
+        PROVIDER_NETWORK,
+        Writes,
+        networks::update_provider_network,
+    )
+    .add(
+        Delete,
+        PROVIDER_NETWORK,
+        Writes,
+        networks::delete_provider_network,
+    )
+    .add(Get, NETWORKS, Reads, networks::list_networks)
+    .add(Post, NETWORKS, Writes, networks::create_network)
+    .add(Get, NETWORK, Reads, networks::get_network)
+    .add(Patch, NETWORK, Writes, networks::update_network)
+    .add(Delete, NETWORK, Writes, networks::delete_network);
+    (r.router, Table(r.table))
+}
+
+/// Every route of the API with its group: for tests that go through each one.
+pub fn table() -> Table {
+    all().1
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::panic)]
+    use std::collections::BTreeMap;
+
+    use super::*;
+
+    /// Every route is added with its group, and so has a credential and a place where it is
+    /// served: the router is built only by [`Routes::add`] (no other `.route(` in the crate's
+    /// code, and nothing that adds routes or services another way: `.nest(`, `.merge(`,
+    /// `.route_service(`, `.nest_service(`, `.fallback_service(`; one `.fallback(`, the unknown
+    /// paths' in `lib.rs`, which go through authentication and the leader's place), no method on
+    /// a path is there twice, and only the version is served by a controller that does not lead.
+    #[test]
+    fn every_route_has_a_group() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut found: BTreeMap<&str, Vec<std::path::PathBuf>> = BTreeMap::new();
+        const BUILDERS: [&str; 7] = [
+            ".route(",
+            ".nest(",
+            ".merge(",
+            ".route_service(",
+            ".nest_service(",
+            ".fallback_service(",
+            ".fallback(",
+        ];
+        let mut dirs = vec![src.clone()];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    // A file's own tests may build routers of their own.
+                    let code = &text[..text.find("#[cfg(test)]").unwrap_or(text.len())];
+                    for b in BUILDERS {
+                        for _ in code.matches(b) {
+                            found
+                                .entry(b)
+                                .or_default()
+                                .push(path.strip_prefix(&src).unwrap_or(&path).to_owned());
+                        }
+                    }
+                }
+            }
+        }
+        let p = std::path::PathBuf::from;
+        assert_eq!(
+            found,
+            BTreeMap::from([
+                (".route(", vec![p("routes.rs")]),
+                (".fallback(", vec![p("lib.rs")]),
+            ]),
+            "a route is added elsewhere than Routes::add, without a group"
+        );
+
+        let table = table();
+        let routes = table.routes();
+        assert!(routes.len() > 60, "{}", routes.len());
+        for (i, r) in routes.iter().enumerate() {
+            assert!(
+                !routes[..i]
+                    .iter()
+                    .any(|o| o.path == r.path && o.verb == r.verb),
+                "{r:?} twice"
+            );
+            assert_eq!(table.find(&r.verb.method(), r.path), Some(r));
+            assert!(r.path.starts_with("/v1/"), "{r:?}");
+            // The platform's routes take the administrator's key alone.
+            if r.path.starts_with("/v1/platform/") {
+                assert_eq!(r.credential(), Credential::Administrator, "{r:?}");
+            }
+        }
+        // Only the version is served off the leader. `crate::auth::key_check` relies on it as
+        // well as on its own rule: a controller that does not lead checks a key against its own
+        // copy only for a request it sends on, or for the version. A group served here later
+        // (8d) is checked against the store now; change both together.
+        let here: Vec<_> = routes
+            .iter()
+            .filter(|r| r.group.served() == Served::Here)
+            .map(|r| (r.verb, r.path))
+            .collect();
+        assert_eq!(here, [(Verb::Get, "/v1/version")]);
+        assert_eq!(
+            table.find(&Method::HEAD, "/v1/version").map(|r| r.group),
+            Some(Group::Version)
+        );
+        assert_eq!(table.find(&Method::PUT, "/v1/version"), None);
+    }
+
+    /// Where a request is served: here when this controller leads or the route is the version;
+    /// else sent to the leader's API when its address is known, or "no leader" (also for a
+    /// request that matched no route).
+    #[test]
+    fn a_request_is_served_here_sent_to_the_leader_or_told_there_is_none() {
+        let table = table();
+        let version = table.find(&Method::GET, "/v1/version");
+        let nodes = table.find(&Method::GET, "/v1/platform/nodes");
+        assert!(nodes.is_some());
+        let api: SocketAddr = "192.0.2.7:8443".parse().unwrap();
+        let other = |api| {
+            Leading::Other(Known {
+                id: 2,
+                node: None,
+                control: None,
+                api,
+            })
+        };
+        for leading in [Leading::Me, Leading::Nobody, other(None), other(Some(api))] {
+            assert_eq!(place(version, &leading), Place::Here, "{leading:?}");
+        }
+        for route in [nodes, None] {
+            assert_eq!(place(route, &Leading::Me), Place::Here);
+            assert_eq!(place(route, &Leading::Nobody), Place::NoLeader);
+            assert_eq!(place(route, &other(None)), Place::NoLeader);
+            assert_eq!(place(route, &other(Some(api))), Place::Redirect(api));
+        }
+    }
+}

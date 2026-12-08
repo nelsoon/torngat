@@ -55,7 +55,7 @@
 | 7443/tcp | controller | control connections from nodes (mutual TLS): every node must reach it on every controller |
 | 7444/tcp | controller | joining |
 | 8080/tcp | controller, loopback only | API, with TLS, for the controller itself ([below](#the-api)) |
-| 8443/tcp | controller | API, with TLS, for other machines ([below](#the-api)) |
+| 8443/tcp | controller | API, with TLS, for other machines ([below](#the-api)): the machine you administer from must reach it on every controller |
 | 22/tcp | every node | SSH |
 
 Put them on a management network.
@@ -71,8 +71,21 @@ On the controller, `torngatd` serves the API with TLS only, on two listeners. Th
 - On the loopback interface, `127.0.0.1:8080`, for the controller itself and SSH tunnels to it. `torngat` on the
   controller uses it with no option. It takes a loopback address only (`--api`).
 
+With several controllers, each one answers the API. A controller that does not lead the store checks your key, then
+sends the client to the network address (port 8443) of the controller that leads, which checks it again and does the
+work. That address is the IP address the controllers know the leader by (its peer address, which `torngat member
+list` shows) at port 8443, whatever `--api-tls` says: so with several controllers, keep each one's network listener
+on its peer address, port 8443 (or on every address, the default). `torngatd run` logs a warning at start when
+`--api-tls` does not take that address. The machine you administer from must reach port 8443 of every controller, not
+only of the one you give it. Give the client the address of every controller ([several addresses](cli.md#connect)).
+An SSH tunnel to the loopback listener works to the controller that leads only (a controller that does not lead
+sends the client to the leader's network address, which the tunnel does not carry): `torngat member list` shows
+which one leads; after a change of leader, tunnel to the new one. `torngat` run on a controller that does not lead
+follows that redirect itself, and works when that machine reaches the leader's port 8443.
+
 To move the network listener to one address, such as the controller's address on the management network, change the
-daemon's command line with a drop-in, on the controller:
+daemon's command line with a drop-in, on the controller. With several controllers, that address must be the
+controller's peer address, at port 8443 (above):
 
 ```sh
 mkdir -p /etc/systemd/system/torngatd.service.d

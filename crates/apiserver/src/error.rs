@@ -6,6 +6,9 @@ use axum::response::{IntoResponse, Response};
 use serde_json::json;
 use torngat_store::StoreError;
 
+/// What `Retry-After` says when no leader is known, in seconds: about an election's length.
+const RETRY_AFTER: &str = "1";
+
 #[derive(Debug, thiserror::Error)]
 pub enum ApiError {
     #[error("{0}")]
@@ -25,6 +28,15 @@ pub enum ApiError {
     FailedPrecondition(String),
     #[error("service unavailable, retry")]
     Unavailable,
+    /// No controller is known to lead now (an election, or a controller cut off from the others):
+    /// `503` with `Retry-After`. Names no controller.
+    #[error("no controller leads the cluster now: retry")]
+    NoLeader,
+    /// This controller has not applied the administrator keys yet (a member catching up), so it
+    /// cannot tell where to send the caller: nothing was done, `503` with `Retry-After` as
+    /// [`ApiError::NoLeader`]. Names no controller.
+    #[error("this controller has not caught up with the cluster yet: retry")]
+    NotCaughtUp,
     /// Details are logged, never returned to the client.
     #[error("internal error")]
     Internal(String),
@@ -40,7 +52,9 @@ impl ApiError {
             ApiError::AlreadyExists(_) => (StatusCode::CONFLICT, "ALREADY_EXISTS"),
             ApiError::Aborted(_) => (StatusCode::CONFLICT, "ABORTED"),
             ApiError::FailedPrecondition(_) => (StatusCode::BAD_REQUEST, "FAILED_PRECONDITION"),
-            ApiError::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "UNAVAILABLE"),
+            ApiError::Unavailable | ApiError::NoLeader | ApiError::NotCaughtUp => {
+                (StatusCode::SERVICE_UNAVAILABLE, "UNAVAILABLE")
+            }
             ApiError::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL"),
         }
     }
@@ -96,6 +110,13 @@ impl IntoResponse for ApiError {
                 axum::http::HeaderValue::from_static("close"),
             );
         }
+        // Nothing was done: the client may send the request elsewhere, or again after a second.
+        if matches!(self, ApiError::NoLeader | ApiError::NotCaughtUp) {
+            resp.headers_mut().insert(
+                axum::http::header::RETRY_AFTER,
+                axum::http::HeaderValue::from_static(RETRY_AFTER),
+            );
+        }
         resp
     }
 }
@@ -119,5 +140,31 @@ mod tests {
         }
         let a = ApiError::from(StoreError::Raft("raft stopped".into()));
         assert_eq!(a.parts().0, StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    /// No leader known: `503` with `Retry-After: 1`, and a message that names no controller. The
+    /// same for a controller that has not caught up (nothing was done either); any other `503`
+    /// has no `Retry-After` (its outcome may be unknown).
+    #[test]
+    fn no_leader_is_a_503_to_retry_after_a_second() {
+        for e in [ApiError::NoLeader, ApiError::NotCaughtUp] {
+            let resp = e.into_response();
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                resp.headers().get(axum::http::header::RETRY_AFTER),
+                Some(&axum::http::HeaderValue::from_static("1"))
+            );
+        }
+        let resp = ApiError::Unavailable.into_response();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            resp.headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .is_none()
+        );
+        assert_eq!(
+            ApiError::NoLeader.to_string(),
+            "no controller leads the cluster now: retry"
+        );
     }
 }

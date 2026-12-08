@@ -2,23 +2,28 @@
 //! ([`ClientKey`]) must be one of the administrator keys the store keeps ([`crate::admin_keys`]):
 //! refused from a list at most a second old, taken only after a read of the store.
 //!
-//! Every request is authenticated before routing. On a listener that limits refusals (the network
+//! Every request is authenticated before it is served; then it is served here or, on a controller
+//! that does not lead, the administrator is sent to the leader ([`require_admin`],
+//! [`crate::routes`]). On a listener that limits refusals (the network
 //! one: [`crate::Listener::Network`]), a caller whose address had [`MAX_REFUSALS`] requests refused
 //! within [`REFUSAL_WINDOW`] is answered `429` without its credentials being looked at, until the
 //! window has passed ([`RefusalLimit`]). The loopback listener ([`crate::Listener::Loopback`]) has
 //! no such limit: it is the operator's way in when their network address is held back.
 
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use axum::extract::{Request, State};
+use axum::extract::{MatchedPath, Request, State};
+use axum::http::{HeaderValue, StatusCode, Uri, header};
 use axum::middleware::Next;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
+use torngat_members::leader::Leading;
 use torngat_pki::admin::AdminFingerprint;
 
-use crate::{ApiError, AppState};
+use crate::routes::{self, Place};
+use crate::{ApiError, Gate};
 
 /// Refused requests a source may have in one [`REFUSAL_WINDOW`]; past it, it gets `429`.
 pub const MAX_REFUSALS: u32 = 10;
@@ -201,11 +206,28 @@ pub(crate) struct Limited {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClientKey(pub Option<AdminFingerprint>);
 
+/// Authenticates every request, then serves it here or sends it to the leader.
+///
+/// 1. On a listener that limits refusals, a place in the caller's count is taken first.
+/// 2. Where its route is served ([`routes::place`]) decides how the caller's key is checked
+///    ([`key_check`]): on the controller that leads, and for anything served off the leader but
+///    the version, against [`crate::admin_keys::KeyCache::holds`] (a key removed is refused from
+///    the commit of its removal); on any other controller, when the request is only sent on, told
+///    that no leader is known, or answered its version, against this replica's own copy
+///    ([`crate::admin_keys::KeyCache::held_here`]). A caller refused here gets `401` and learns
+///    nothing more: no address, no controller named.
+/// 3. Then it is served here or, for the administrator on a controller that does not lead, sent
+///    `307` to the same path and query on the leader's API, before the body is read (the client
+///    proves its key there again; nothing is done here, nothing is written for the leader), or
+///    answered `503` with `Retry-After` when no leader is known; in both cases the body is read
+///    and dropped after the answer, within bounds ([`drain`]), so that a client still sending a
+///    large one gets the answer.
 pub async fn require_admin(
-    State(state): State<AppState>,
+    State(gate): State<Gate>,
     req: Request,
     next: Next,
 ) -> Result<Response, ApiError> {
+    let state = &gate.state;
     // Only on a listener that limits refusals; reserved before the caller's key is looked at.
     let limited = req.extensions().get::<Limited>();
     let reserved = limited
@@ -215,16 +237,24 @@ pub async fn require_admin(
                 .ok_or(ApiError::TooManyRefusals)
         })
         .transpose()?;
+    let leading = state.leader.leading();
+    let route = req
+        .extensions()
+        .get::<MatchedPath>()
+        .and_then(|p| gate.table.find(req.method(), p.as_str()));
+    let place = routes::place(route, &leading);
     // No header is read: a bearer token is not a credential.
     let presented = req.extensions().get::<ClientKey>().and_then(|k| k.0);
     let ok = match presented {
         None => false,
         // A key not in the list read at most a second ago is refused from it; one in it is
-        // confirmed by a read of the store now, so a key removed is refused from the commit of
-        // its removal ([`crate::admin_keys::KeyCache`]). A key that cannot be checked now (the store
-        // does not answer) keeps its place in the caller's count, as a refusal does: a store
-        // outage gives no free tries.
-        Some(fp) => state.admin_keys.holds(&state.store, &fp).await?,
+        // confirmed by a read now (of the store, or of this replica's copy). A key that cannot
+        // be checked now (the store does not answer) keeps its place in the caller's count, as a
+        // refusal does: a store outage gives no free tries.
+        Some(fp) => match key_check(route, place, &leading) {
+            KeyCheck::Current => state.admin_keys.holds(&state.store, &fp).await?,
+            KeyCheck::ThisCopy => state.admin_keys.held_here(&state.store, &fp).await?,
+        },
     };
     if !ok {
         // The reservation is kept: it counts the refusal.
@@ -233,12 +263,152 @@ pub async fn require_admin(
     if let (Some(l), Some(r)) = (limited, reserved) {
         l.limit.release(r);
     }
-    Ok(next.run(req).await)
+    match place {
+        Place::Here => Ok(next.run(req).await),
+        Place::Redirect(leader) => {
+            let answer = redirect(leader, req.uri());
+            drain(req.into_body());
+            answer
+        }
+        Place::NoLeader => {
+            drain(req.into_body());
+            Err(ApiError::NoLeader)
+        }
+    }
+}
+
+/// Most of a body [`drain`] reads: the largest an upload part may be.
+pub const DRAIN_MAX: u64 = torngat_uploads::MAX_PART_BYTES;
+/// How long [`drain`] waits for the next bytes of a body before it gives up.
+pub const DRAIN_IDLE: Duration = Duration::from_secs(2);
+/// How long [`drain`] reads a body, at most.
+pub const DRAIN_TIME: Duration = Duration::from_secs(30);
+
+/// Reads and drops the body of a request answered without it (sent to the leader, or told that
+/// there is none), after the answer: the answer was given before the body was read, and a client
+/// that is still sending it would otherwise have its connection reset under it (the unread bytes
+/// make the close a reset), and lose the answer with it. Bounded: [`DRAIN_MAX`] bytes, a pause of
+/// [`DRAIN_IDLE`], [`DRAIN_TIME`] in all; past any bound the connection is closed as before.
+/// Only for the administrator: a caller refused gets its connection closed at once.
+fn drain(body: axum::body::Body) {
+    use futures_util::StreamExt;
+    tokio::spawn(async move {
+        let mut data = body.into_data_stream();
+        let mut left = DRAIN_MAX;
+        let _ = tokio::time::timeout(DRAIN_TIME, async {
+            while let Ok(Some(Ok(chunk))) = tokio::time::timeout(DRAIN_IDLE, data.next()).await {
+                left = left.saturating_sub(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
+                if left == 0 {
+                    return;
+                }
+            }
+        })
+        .await;
+    });
+}
+
+/// How a caller's key is checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyCheck {
+    /// Against the store now ([`crate::admin_keys::KeyCache::holds`]).
+    Current,
+    /// Against this replica's applied copy ([`crate::admin_keys::KeyCache::held_here`]).
+    ThisCopy,
+}
+
+/// How the key of a request for `route`, placed at `place`, is checked on a controller that sees
+/// `leading`: from this replica's copy only off the leader, and only when the request is sent on
+/// ([`Place::Redirect`]), told that no leader is known ([`Place::NoLeader`]), or is the version
+/// (this server's own, which the keys guard nothing of). Anything else served off the leader
+/// (reads from a controller's own copy, 8d) needs the current check.
+fn key_check(route: Option<&routes::Route>, place: Place, leading: &Leading) -> KeyCheck {
+    if *leading == Leading::Me {
+        return KeyCheck::Current;
+    }
+    match place {
+        Place::Redirect(_) | Place::NoLeader => KeyCheck::ThisCopy,
+        Place::Here if route.is_some_and(|r| r.group == routes::Group::Version) => {
+            KeyCheck::ThisCopy
+        }
+        Place::Here => KeyCheck::Current,
+    }
+}
+
+/// `307` to `uri`'s path and query on the API at `leader`: the method and body are sent again
+/// there, by the client. The body was not read here.
+fn redirect(leader: SocketAddr, uri: &Uri) -> Result<Response, ApiError> {
+    let path = uri.path_and_query().map_or("/", |p| p.as_str());
+    let location = HeaderValue::try_from(format!("https://{leader}{path}"))
+        .map_err(|e| ApiError::Internal(format!("redirect: {e}")))?;
+    tracing::debug!(%leader, "the administrator sent to the leader's API");
+    Ok((
+        StatusCode::TEMPORARY_REDIRECT,
+        [(header::LOCATION, location)],
+    )
+        .into_response())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use routes::{Group, Route, Verb};
+    use torngat_members::leader::Known;
+
+    /// G4: this replica's copy is used only off the leader, for a request sent on, told that no
+    /// leader is known, or the version; a route of any other group served off the leader (not in
+    /// this version: reads from a controller's own copy, 8d) is checked against the store now.
+    #[test]
+    fn this_copy_checks_a_key_only_to_send_on_or_answer_the_version() {
+        let api: SocketAddr = "192.0.2.7:8443".parse().unwrap_or_else(|_| unreachable!());
+        let other = Leading::Other(Known {
+            id: 2,
+            node: None,
+            control: None,
+            api: Some(api),
+        });
+        let route = |group| Route {
+            verb: Verb::Get,
+            path: "/v1/x",
+            group,
+        };
+        let groups = [
+            Group::Writes,
+            Group::Reads,
+            Group::Operations,
+            Group::Console,
+            Group::Upload,
+            Group::Nodes,
+            Group::Security,
+            Group::Backup,
+            Group::Version,
+        ];
+        for g in groups {
+            let r = route(g);
+            for leading in [&other, &Leading::Nobody] {
+                assert_eq!(
+                    key_check(Some(&r), Place::Redirect(api), leading),
+                    KeyCheck::ThisCopy
+                );
+                assert_eq!(
+                    key_check(Some(&r), Place::NoLeader, leading),
+                    KeyCheck::ThisCopy
+                );
+                let here = if g == Group::Version {
+                    KeyCheck::ThisCopy
+                } else {
+                    KeyCheck::Current
+                };
+                assert_eq!(key_check(Some(&r), Place::Here, leading), here, "{g:?}");
+            }
+            // The leader always checks against the store now.
+            assert_eq!(
+                key_check(Some(&r), Place::Here, &Leading::Me),
+                KeyCheck::Current
+            );
+        }
+        assert_eq!(key_check(None, Place::Here, &other), KeyCheck::Current);
+        assert_eq!(key_check(None, Place::NoLeader, &other), KeyCheck::ThisCopy);
+    }
 
     fn ip(s: &str) -> Source {
         Source::of(s.parse().unwrap_or_else(|_| unreachable!()))

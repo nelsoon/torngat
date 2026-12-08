@@ -35,7 +35,28 @@ node; without them no update can be made.
   then the nodes: a node of the previous version keeps dialing the one address of its `node.json`, and is served only
   while that controller leads.
 - New: `torngatd set-controller <host>:7443`, for a node that can reach no controller of its list.
-- The API, joins and consoles still work only on the controller that leads.
+- Joins still work only on the controller that leads.
+
+## The API on every controller
+
+- Every controller answers the API: one that does not lead checks your key and sends the client to the one that
+  leads (`307`). The machine you administer from must reach port 8443 of every controller.
+- `torngat --api` takes several addresses (comma-separated, or `--api` again; `TORNGAT_API` too) and tries the next
+  one when nothing was done at one (it cannot be reached, or answers `503` with `Retry-After`, `429`, or `503` to a
+  read);
+  after a round where every one said there is no leader, it waits up to 2 seconds and tries the list once more. A
+  change answered `503` otherwise, or sent and not answered, is the answer: it may have been made, read before
+  sending it again. Update the
+  client with the controllers: a client of the previous version follows no redirect, and gets an error from a
+  controller that does not lead.
+- A controller of the previous version that does not lead still answers `503`, without `Retry-After`: the new client
+  passes it over for a read, but a change answered so is the answer (it cannot be told from a change whose outcome is
+  unknown). So while controllers of both versions run, a controller of the previous version first in the client's
+  list stops every change: update the controllers first, or put the leader first in the list.
+- With several controllers, the network API listener must stay on each controller's peer address at port 8443 (or
+  every address, the default): the others send the client there. `torngatd run` warns at start otherwise.
+- An SSH tunnel to a controller's loopback listener works to the controller that leads only; `torngat` run on
+  another controller follows the redirect to the leader's port 8443 if that machine reaches it.
 
 ## Restore on any machine, in place, and with several controllers
 

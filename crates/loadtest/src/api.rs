@@ -168,6 +168,14 @@ impl Api {
         }
         if status.is_success() {
             Ok(bytes.to_vec())
+        } else if status == http::StatusCode::TEMPORARY_REDIRECT {
+            // Not followed: the timings are of the controller given.
+            Err(ApiError(
+                status.as_u16(),
+                "this controller does not lead: give the leader's API (`torngat member list` \
+                 shows it)"
+                    .into(),
+            ))
         } else {
             Err(ApiError(
                 status.as_u16(),

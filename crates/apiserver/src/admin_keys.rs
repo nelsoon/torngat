@@ -15,7 +15,8 @@
 //! many requests carry it, costs the store at most one read per [`CACHE_MAX_AGE`]); a key in it is
 //! confirmed by a linearizable read, so a key removed is refused from the commit of its removal.
 //! A key added is taken at once on the controller that wrote it ([`KeyCache::forget`]), within
-//! [`CACHE_MAX_AGE`] on the others.
+//! [`CACHE_MAX_AGE`] on the others. A controller that does not lead checks a key against its own
+//! copy ([`held_here`]), only to send the administrator to the leader or answer its version.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,6 +25,7 @@ use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
 use axum::{Extension, Json};
 use serde::{Deserialize, Serialize};
+use tokio::time::Instant;
 use torngat_api::Name;
 use torngat_api::admin::{AdminKeyEntry, AdminKeyList, RemoveAdminKey};
 use torngat_pki::admin::AdminFingerprint;
@@ -202,16 +204,24 @@ pub const CACHE_MAX_AGE: Duration = Duration::from_secs(1);
 
 /// The administrator keys as last read, kept for at most [`CACHE_MAX_AGE`] and read again by one
 /// caller at a time ([`torngat_store::Cached`]: while the store does not answer, callers share
-/// the failing read). Only a refusal is answered from it.
+/// the failing read). Only a refusal is answered from it. Beside it, this replica's own copy as
+/// last read ([`KeyCache::held_here`]), with the same rule.
 #[derive(Debug, Clone)]
-pub struct KeyCache(Arc<Cached<Option<AdminKeys>>>);
+pub struct KeyCache {
+    current: Arc<Cached<Option<AdminKeys>>>,
+    /// This replica's copy as last read, and when that read began; one read at a time.
+    local: Arc<tokio::sync::Mutex<Option<LocalCopy>>>,
+}
+
+/// When a read of this replica's copy began, and the keys it held (`None`: none yet).
+type LocalCopy = (Instant, Option<AdminKeys>);
 
 impl KeyCache {
     pub fn new() -> Result<Self, KeyError> {
-        Ok(Self(Arc::new(Cached::with_max_age(
-            admin_keys_key()?,
-            CACHE_MAX_AGE,
-        ))))
+        Ok(Self {
+            current: Arc::new(Cached::with_max_age(admin_keys_key()?, CACHE_MAX_AGE)),
+            local: Arc::default(),
+        })
     }
 
     /// Whether `fingerprint` is one of the keys: `false` from the list read at most
@@ -222,7 +232,10 @@ impl KeyCache {
         store: &Store,
         fingerprint: &AdminFingerprint,
     ) -> Result<bool, ApiError> {
-        let cached = self.0.get(store, |v| v.and_then(AdminKeys::decode)).await?;
+        let cached = self
+            .current
+            .get(store, |v| v.and_then(AdminKeys::decode))
+            .await?;
         let Some(keys) = cached.as_ref() else {
             return Err(missing());
         };
@@ -232,11 +245,63 @@ impl KeyCache {
         Ok(read(store).await?.0.holds(fingerprint))
     }
 
+    /// Whether `fingerprint` is one of the keys as this replica has applied them, without asking
+    /// the leader (`Store::local_get`): for a controller that does not lead, and only to send the
+    /// administrator to the leader, answer that no leader is known, or answer its own version
+    /// ([`crate::auth::require_admin`]), never anything the keys guard. As [`KeyCache::holds`]
+    /// but from this copy: `false` from the copy read at most [`CACHE_MAX_AGE`] ago if the key is
+    /// not there (an unknown key, however many requests carry it, costs at most one blocking read
+    /// per [`CACHE_MAX_AGE`]), else from a read of the copy now. The copy may be behind: a key
+    /// removed lately may still pass here, and the leader then refuses it; a key added lately may
+    /// be refused here, `401`, until it is applied (and up to [`CACHE_MAX_AGE`] after). `503` with
+    /// `Retry-After` ([`ApiError::NotCaughtUp`]) when this replica holds no keys yet (it has not
+    /// applied them: nothing was done), `503` when it cannot read its copy, `500` when they cannot
+    /// be read as keys.
+    pub(crate) async fn held_here(
+        &self,
+        store: &Store,
+        fingerprint: &AdminFingerprint,
+    ) -> Result<bool, ApiError> {
+        let (keys, fresh) = {
+            let mut slot = self.local.lock().await;
+            match slot.as_ref() {
+                Some((at, keys)) if at.elapsed() < CACHE_MAX_AGE => (keys.clone(), false),
+                _ => {
+                    let at = Instant::now();
+                    let keys = local_keys(store).await?;
+                    *slot = Some((at, keys.clone()));
+                    (keys, true)
+                }
+            }
+        };
+        // A key in a copy read before this call is confirmed by a read now.
+        let keys = match keys {
+            Some(k) if k.holds(fingerprint) && !fresh => local_keys(store).await?,
+            k => k,
+        };
+        keys.map(|k| k.holds(fingerprint))
+            .ok_or(ApiError::NotCaughtUp)
+    }
+
     /// Drops the list kept, after a change of the keys committed here: a key added is taken by
     /// the next request.
     pub(crate) async fn forget(&self) {
-        self.0.forget().await;
+        self.current.forget().await;
     }
+}
+
+/// The keys as this replica has applied them (`Store::local_get`, a blocking point read of its
+/// database, made off the async threads): `None` when it holds none yet, `500` when they cannot be
+/// read as keys.
+async fn local_keys(store: &Store) -> Result<Option<AdminKeys>, ApiError> {
+    let key = admin_keys_key().map_err(|e| ApiError::Internal(e.to_string()))?;
+    let store = store.clone();
+    let read = tokio::task::spawn_blocking(move || store.local_get(&key))
+        .await
+        .map_err(|e| ApiError::Internal(format!("reading the administrator keys: {e}")))??;
+    read.into_stale_value()
+        .map(|v| AdminKeys::decode(&v.value).ok_or_else(missing))
+        .transpose()
 }
 
 fn list(keys: &AdminKeys) -> Json<AdminKeyList> {
@@ -549,5 +614,62 @@ mod tests {
             .shutdown()
             .await
             .unwrap_or_else(|e| unreachable!("{e}"));
+    }
+
+    /// This replica's copy, as the leader's cache: a key not in a copy read at most a second ago
+    /// is refused from it (no read), a key in it is confirmed by a read now (a removal applied
+    /// here is refused at once), and a copy that holds no keys yet is "not caught up" (`503`
+    /// with `Retry-After`, nothing done).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn this_copy_refuses_from_a_second_old_read_and_confirms_now() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let store = crate::testing::open_store(dir.path()).await;
+        let cache = KeyCache::new().unwrap_or_else(|e| unreachable!("{e}"));
+        let (a, b) = (key("a", 1), key("b", 2));
+        let write = |keys: Vec<AdminKey>| {
+            let store = store.clone();
+            async move {
+                let keys = AdminKeys::new(keys).unwrap_or_else(|e| unreachable!("{e}"));
+                crate::testing::write_keys(&store, &keys).await;
+            }
+        };
+        let held = |k: &AdminKey| {
+            let (cache, store, fp) = (cache.clone(), store.clone(), k.fingerprint);
+            async move {
+                cache
+                    .held_here(&store, &fp)
+                    .await
+                    .unwrap_or_else(|e| unreachable!("{e:?}"))
+            }
+        };
+        write(vec![a.clone()]).await;
+        let t0 = Instant::now();
+        assert!(!held(&b).await);
+        // Added since: still refused from the copy read less than a second ago.
+        write(vec![a.clone(), b.clone()]).await;
+        assert!(!held(&b).await);
+        // Removed since: the copy kept holds it, the read now does not.
+        write(vec![b.clone()]).await;
+        assert!(!held(&a).await);
+        assert!(t0.elapsed() < CACHE_MAX_AGE, "too slow to tell");
+        tokio::time::sleep(CACHE_MAX_AGE).await;
+        assert!(held(&b).await);
+        // A replica that holds no keys yet.
+        let empty = tempfile::tempdir().unwrap_or_else(|e| unreachable!("{e}"));
+        let bare = crate::testing::open_store(empty.path()).await;
+        bare.delete(
+            admin_keys_key().unwrap_or_else(|e| unreachable!("{e}")),
+            Precondition::None,
+        )
+        .await
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        let r = KeyCache::new()
+            .unwrap_or_else(|e| unreachable!("{e}"))
+            .held_here(&bare, &a.fingerprint)
+            .await;
+        assert!(matches!(r, Err(ApiError::NotCaughtUp)), "{r:?}");
+        for s in [store, bare] {
+            s.shutdown().await.unwrap_or_else(|e| unreachable!("{e}"));
+        }
     }
 }

@@ -89,6 +89,27 @@ fn api_tls_addr(flag: Option<SocketAddr>, control: SocketAddr) -> SocketAddr {
     flag.unwrap_or(SocketAddr::new(control.ip(), API_TLS_PORT))
 }
 
+/// What `run` logs when the API's network listener, at `api_tls`, is not where the other
+/// controllers send the administrator: the IP address of this controller's member record (its
+/// peer address, `peer`) at port 8443 ([`torngat_members::api_address`]). `None` when it listens
+/// there, on every address of that address's family, or on every IPv6 address (which takes IPv4
+/// too); and when this controller has no member record with an address (nobody sends anyone
+/// here).
+fn api_tls_warning(api_tls: SocketAddr, peer: Option<SocketAddr>) -> Option<String> {
+    let want = torngat_members::api_address(peer?, torngat_members::API_PORT);
+    let ip = api_tls.ip();
+    let covered = api_tls.port() == want.port()
+        && (ip == want.ip() || (ip.is_unspecified() && (ip.is_ipv6() || want.is_ipv4())));
+    (!covered).then(|| {
+        format!(
+            "the API's network listener (--api-tls {api_tls}) is not on {want}, where the other \
+             controllers send the administrator when this one leads: with several controllers, \
+             listen on this controller's peer address at port 8443 (--api-tls {want}), or \
+             requests sent on to it fail"
+        )
+    })
+}
+
 #[derive(Parser)]
 #[command(version = torngat_api::version::LONG, about)]
 struct Cli {
@@ -2109,6 +2130,18 @@ async fn start_services(
     let uploads = torngat_uploads::Uploads::new(uploads_dir);
     // Who leads, named from the member records this replica applied (the peer transport's).
     let roster = wired.roster.clone();
+    // The other controllers send the administrator to this one's record's address, port 8443.
+    let own = {
+        use torngat_peer::Roster as _;
+        roster.members().and_then(|ms| {
+            ms.iter()
+                .find(|r| r.id == m.id && !r.removed)
+                .map(|r| r.address)
+        })
+    };
+    if let Some(warning) = api_tls_warning(at.api_tls, own) {
+        tracing::warn!(api_tls = %at.api_tls, "{warning}");
+    }
     let leader = torngat_controller::leader::Leader::new(
         store.clone(),
         Arc::new(move |id| {
@@ -2986,6 +3019,39 @@ mod tests {
         for v in ["off", "OFF", "8443", ""] {
             assert!(api_listeners(&["--api-tls", v]).is_err(), "{v:?}");
         }
+    }
+
+    /// G1: `run` warns when the API's network listener does not take the address the other
+    /// controllers send the administrator to (this controller's peer address, port 8443); not
+    /// when it does, by that address or every address that includes it, nor without a record.
+    #[test]
+    fn a_network_api_listener_off_the_peer_address_is_warned_about() {
+        let addr = |s: &str| s.parse::<SocketAddr>().unwrap();
+        let peer = Some(addr("192.0.2.10:7444"));
+        for ok in ["192.0.2.10:8443", "0.0.0.0:8443", "[::]:8443"] {
+            assert_eq!(api_tls_warning(addr(ok), peer), None, "{ok}");
+        }
+        for bad in [
+            "192.0.2.11:8443",
+            "192.0.2.10:9443",
+            "0.0.0.0:9443",
+            "127.0.0.1:8443",
+            "[fd00::1]:8443",
+        ] {
+            let w = api_tls_warning(addr(bad), peer);
+            assert!(
+                w.as_deref()
+                    .is_some_and(|w| w.contains(bad) && w.contains("192.0.2.10:8443")),
+                "{bad}: {w:?}"
+            );
+        }
+        // An IPv6 peer address: 0.0.0.0 does not take it.
+        let v6 = Some(addr("[fd00::10]:7444"));
+        assert_eq!(api_tls_warning(addr("[fd00::10]:8443"), v6), None);
+        assert_eq!(api_tls_warning(addr("[::]:8443"), v6), None);
+        assert!(api_tls_warning(addr("0.0.0.0:8443"), v6).is_some());
+        // No record with an address: nobody is sent here.
+        assert_eq!(api_tls_warning(addr("127.0.0.1:9443"), None), None);
     }
 
     /// The loopback listener, which has no refusal limit, is refused on any other address (the

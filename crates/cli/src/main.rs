@@ -35,15 +35,21 @@ const PAGE_SIZE: u32 = 100;
     about = "Command-line client for the Torngat API"
 )]
 struct Cli {
-    /// API address: https://HOST:PORT. The default is the controller's loopback listener, on the
-    /// controller itself.
+    /// API address: https://HOST:PORT. Several, comma-separated or the option given again: the
+    /// API of each controller, tried in order while nothing was done at one: it cannot be reached,
+    /// or answers 503 with Retry-After (no leader now), 429 (this address held back) or 503 to a
+    /// read (a controller that does not lead sends the request to the one that leads). A 503 to a
+    /// change, or a change not answered, is the answer: it may have been made. The default is the
+    /// controller's loopback listener, on the controller itself (on a controller that does not
+    /// lead, the client follows it to the leader's port 8443).
     #[arg(
         long,
         global = true,
         env = "TORNGAT_API",
+        value_delimiter = ',',
         default_value = "https://127.0.0.1:8080"
     )]
-    api: String,
+    api: Vec<String>,
     /// The cluster CA certificate (PEM, that one alone) that the API is verified against, as
     /// api.torngat whatever its address. Default: ~/.config/torngat/ca.pem if it exists (`torngat
     /// trust` writes it), else the node's own copy, /var/lib/torngat/identity/ca.pem
@@ -105,9 +111,10 @@ enum Command {
     /// keys the cluster takes
     #[command(subcommand)]
     AdminKey(AdminKeyCmd),
-    /// Fetch the cluster CA certificate from the API at --api and keep it (in
-    /// ~/.config/torngat/ca.pem, or --out) only if its fingerprint is the one given: the `CA:`
-    /// line that `torngatd init` printed. Nothing else from that connection is used
+    /// Fetch the cluster CA certificate from the API at --api (the first address that presents
+    /// it) and keep it (in ~/.config/torngat/ca.pem, or --out) only if its fingerprint is the one
+    /// given: the `CA:` line that `torngatd init` printed. Nothing else from that connection is
+    /// used
     Trust {
         /// The CA certificate's fingerprint, `sha256:<64 hex>`
         #[arg(long)]
@@ -1377,11 +1384,16 @@ async fn replace_admin_key(
         let old_name = &k.name;
         c.request("DELETE", &remove_key_path(old_name.as_str(), &old), None)
             .await
-            .map_err(|e| {
-                format!(
+            .map_err(|e| match e.status {
+                // No answer, or the server could not tell: the removal may have been made.
+                0 | 500.. => format!(
+                    "the old key ({old_name}) may or may not have been removed ({e}): run this \
+                     again (it reads the key list and goes on from what it finds)"
+                ),
+                _ => format!(
                     "the old key ({old_name}) was not removed ({e}): both keys are kept; run this \
                      again"
-                )
+                ),
             })?;
         eprintln!("Removed the old key {old_name}.");
     }
@@ -1698,12 +1710,12 @@ fn admin_keys_rows(keys: &[AdminKeyEntry]) -> Vec<Vec<String>> {
         .collect()
 }
 
-/// `trust`: the CA certificate of the chain the API at `api` presents, written to `out` only if
-/// its SHA-256 is `fingerprint`. A file `out` that holds something else (another cluster's CA, or
-/// what cannot be read as one certificate) is replaced only with `force`; checked before the API
-/// is called, and again before the file is replaced.
+/// `trust`: the CA certificate of the chain the API at the first of `apis` that presents it
+/// presents, written to `out` only if its SHA-256 is `fingerprint`. A file `out` that holds
+/// something else (another cluster's CA, or what cannot be read as one certificate) is replaced
+/// only with `force`; checked before the API is called, and again before the file is replaced.
 async fn trust(
-    api: &str,
+    apis: &[String],
     fingerprint: &str,
     out: &std::path::Path,
     force: bool,
@@ -1739,7 +1751,18 @@ async fn trust(
         }
     };
     check()?;
-    let ca = http::fetch_ca(api, &want).await?;
+    let mut failed = Vec::new();
+    let mut found = None;
+    for api in apis {
+        match http::fetch_ca(api, &want).await {
+            Ok(ca) => {
+                found = Some(ca);
+                break;
+            }
+            Err(e) => failed.push(e),
+        }
+    }
+    let ca = found.ok_or_else(|| failed.join("; "))?;
     check()?;
     let pem = torngat_pki::cert_pem(&ca);
     let tmp = out.with_extension("pem.new");

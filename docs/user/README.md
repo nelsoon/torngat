@@ -16,9 +16,11 @@ caller is refused with `401 UNAUTHENTICATED`; an `Authorization` header is not r
 this from its key file ([connect](../admin/cli.md#connect)). `torngat version` shows which version the server runs.
 
 Any request can answer `503 UNAVAILABLE` when the platform cannot answer it in time, after up to 10 seconds: try
-again a little later. A create, change or delete answered `503` may still have been made: read the object first,
-then repeat only what is missing (a create repeated after it was made answers `409 ALREADY_EXISTS`; a change sent
-with the old `etag` is refused if the first one was made).
+again a little later. With a `Retry-After` header, nothing was done: try again after that many seconds. A create,
+change or delete answered `503` without it (or not answered at all) may still have been made: read the object first,
+then repeat only what is missing (a create repeated after it was made answers `409 ALREADY_EXISTS`, a delete `404
+NOT_FOUND`; a change sent with the old `etag` is refused if the first one was made). So a `409` or `404` right after
+you sent a create or delete again may mean that the first one was done.
 
 ## Instances
 

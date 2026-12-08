@@ -44,7 +44,9 @@ struct Cli {
 /// The API, verified against the cluster CA.
 #[derive(Args, Clone)]
 struct ApiArgs {
-    /// The API's address (`host:port`, its network listener).
+    /// The API's address (`host:port`, its network listener) of the controller that leads: a
+    /// redirect to the leader is not followed (it is an error), so that the timings are the
+    /// leader's own.
     #[arg(long)]
     api: String,
     /// The cluster CA certificate (`identity/ca.pem` of the controller).
@@ -139,7 +141,8 @@ struct RunArgs {
     /// The control endpoint (`host:port`).
     #[arg(long)]
     control: String,
-    /// The API, to check the sets against (without it, only the checks of each set alone).
+    /// The API of the controller that leads, to check the sets against (without it, only the
+    /// checks of each set alone); a redirect is not followed.
     #[arg(long, requires_all = ["ca_file", "key_file", "project"])]
     api: Option<String>,
     #[arg(long)]

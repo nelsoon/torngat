@@ -1,12 +1,25 @@
 //! A small HTTP/1.1 client for the API, over TLS only, verified against the cluster CA as
 //! `api.torngat` whatever the address, in which the client proves the administrator's key (its
 //! certificate in the handshake). The API has no plain HTTP, and takes no token.
+//!
+//! It takes the API addresses of several controllers and tries them in order: the next one only
+//! when nothing was done at one: nothing could be sent (no connection, no verified handshake, also
+//! at the leader it was sent to), or it answered `503` with `Retry-After` (no leader known, said
+//! before any handler) or `429` (its address held back, before any handler), or `503` to a `GET`
+//! or `HEAD` (a read changes nothing). Any other answer, a `503` to a write included (its outcome
+//! may be unknown), is the answer; so is a write sent whose answer is lost, with a note that it
+//! may have been made. After a round of every
+//! address in which nothing was done and one said `Retry-After`, it waits that long (at most
+//! [`MAX_RETRY_WAIT`]) and makes one more round. A controller that does not lead sends the
+//! administrator to the leader with a `307`: followed at most [`MAX_REDIRECTS`] times, only to
+//! `https://` and the same path and query, under the same checks as any address (the cluster CA,
+//! `api.torngat`, the same key proved again).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use http::header::{CONTENT_TYPE, HOST};
+use http::header::{CONTENT_TYPE, HOST, LOCATION, RETRY_AFTER};
 use http::{Method, Request, Uri};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Bytes;
@@ -18,7 +31,15 @@ use tokio::net::TcpStream;
 
 /// Largest response that is read.
 const MAX_BODY: usize = 64 << 20;
+/// Time for a request once it is sent, its answer included.
 const TIMEOUT: Duration = Duration::from_secs(60);
+/// Time to connect and verify the server, before anything is sent: past it, the next address.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Redirects followed for one request, at most: a leader is reached in one; more means that the
+/// controllers do not agree on one (an election).
+pub const MAX_REDIRECTS: usize = 3;
+/// The longest wait before the second round of the addresses, whatever `Retry-After` says.
+const MAX_RETRY_WAIT: Duration = Duration::from_secs(2);
 
 /// A failed call: the API's error, or a failure before there was an answer (`status` 0).
 #[derive(Debug)]
@@ -46,12 +67,77 @@ fn local(text: String) -> ApiError {
 
 #[derive(Debug)]
 pub struct Client {
-    host: String,
-    port: u16,
-    authority: String,
+    /// The API addresses given, tried in this order.
+    apis: Vec<Api>,
     /// TLS that trusts only the cluster CA and presents the administrator's key, and the CA's file.
     tls: Arc<rustls::ClientConfig>,
     ca_file: PathBuf,
+}
+
+/// Where an API is: its host and port, and both as the `Host` header writes them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Api {
+    host: String,
+    port: u16,
+    authority: String,
+}
+
+impl Api {
+    fn new(host: String, port: u16) -> Self {
+        let authority = if host.contains(':') {
+            format!("[{host}]:{port}")
+        } else {
+            format!("{host}:{port}")
+        };
+        Self {
+            host,
+            port,
+            authority,
+        }
+    }
+
+    fn parse(url: &str) -> Result<Self, String> {
+        let (host, port) = parse_api_url(url)?;
+        Ok(Self::new(host, port))
+    }
+
+    /// Where a `307` of the API sends a request for `path`: `https://` to a host and port, with
+    /// `path` again (its query included), nothing else. `None` for anything else, which is not
+    /// followed.
+    fn redirect(location: &str, path: &str) -> Option<Self> {
+        let uri: Uri = location.parse().ok()?;
+        let authority = uri.authority()?;
+        if uri.scheme_str() != Some("https")
+            || authority.as_str().contains('@')
+            || uri.path_and_query()?.as_str() != path
+        {
+            return None;
+        }
+        let host = uri.host()?.trim_start_matches('[').trim_end_matches(']');
+        Some(Self::new(host.to_string(), uri.port_u16().unwrap_or(443)))
+    }
+}
+
+/// How one try of a request ended, when it gave no answer to keep.
+enum Failed {
+    /// Nothing was done: nothing was sent (no connection, or no verified handshake), or the
+    /// caller's address is held back (`429`, answered before any handler).
+    NothingDone(ApiError),
+    /// `503` with `Retry-After`: no leader known (or a controller that has not caught up), said
+    /// before any handler, so nothing was done. Its wait, in seconds as the server said it.
+    NoLeader(ApiError, Duration),
+    /// The request was sent and refused, or its outcome is not known: never sent again, but a
+    /// read answered `503` to the next address.
+    Sent(ApiError),
+}
+
+/// An answer of the API.
+struct Answer {
+    status: u16,
+    location: Option<String>,
+    /// `Retry-After`, in seconds; a value that is not a number of seconds is taken as 1.
+    retry_after: Option<Duration>,
+    body: Bytes,
 }
 
 /// The host and port of an API URL: `https://` to any host.
@@ -195,43 +281,34 @@ pub fn tls_config(ca_file: &Path, key: Option<KeyFile>) -> Result<rustls::Client
 }
 
 impl Client {
-    /// For the API at `api`, verified against the CA in `ca_file`, as the administrator whose key
-    /// is in `key_file`.
-    pub fn new(api: &str, key_file: &Path, ca_file: &Path) -> Result<Self, String> {
-        Self::with_key(api, KeyFile::read(key_file)?, ca_file)
+    /// For the API at `apis` (tried in that order), verified against the CA in `ca_file`, as the
+    /// administrator whose key is in `key_file`.
+    pub fn new(apis: &[String], key_file: &Path, ca_file: &Path) -> Result<Self, String> {
+        Self::with_key(apis, KeyFile::read(key_file)?, ca_file)
     }
 
     /// [`Client::new`] with a key file already read.
-    pub fn with_key(api: &str, key: KeyFile, ca_file: &Path) -> Result<Self, String> {
-        let (host, port) = parse_api_url(api)?;
+    pub fn with_key(apis: &[String], key: KeyFile, ca_file: &Path) -> Result<Self, String> {
+        let apis = apis
+            .iter()
+            .map(|a| Api::parse(a))
+            .collect::<Result<Vec<_>, _>>()?;
+        if apis.is_empty() {
+            return Err("no API address: give one with --api or TORNGAT_API".into());
+        }
         let tls = Arc::new(tls_config(ca_file, Some(key))?);
-        let authority = if host.contains(':') {
-            format!("[{host}]:{port}")
-        } else {
-            format!("{host}:{port}")
-        };
         Ok(Self {
-            host,
-            port,
-            authority,
+            apis,
             tls,
             ca_file: ca_file.to_path_buf(),
         })
     }
 
-    /// Sends a request; the body of a 2xx answer, or the error.
+    /// Sends a request; the body of a 2xx answer, or the error. To each address in turn while
+    /// nothing was done at one, following its redirects to the leader; one more round, after
+    /// `Retry-After` (at most [`MAX_RETRY_WAIT`]), when nothing was done anywhere and a controller
+    /// said there was no leader (see the module's documentation).
     pub async fn request(
-        &self,
-        method: &str,
-        path: &str,
-        body: Option<Vec<u8>>,
-    ) -> Result<Vec<u8>, ApiError> {
-        tokio::time::timeout(TIMEOUT, self.send(method, path, body))
-            .await
-            .map_err(|_| local("the request timed out".into()))?
-    }
-
-    async fn send(
         &self,
         method: &str,
         path: &str,
@@ -239,57 +316,204 @@ impl Client {
     ) -> Result<Vec<u8>, ApiError> {
         let method = Method::from_bytes(method.to_ascii_uppercase().as_bytes())
             .map_err(|_| local(format!("not an HTTP method: {method}")))?;
+        let body = body.map(Bytes::from);
+        // A read changes nothing: any `503` of one is passed over.
+        let read = is_read(&method);
+        let mut failed = Vec::new();
+        for round in 0..2 {
+            failed.clear();
+            // The longest `Retry-After` heard in this round, and whether every failure was one
+            // where nothing was done: one more round only with both.
+            let mut wait: Option<Duration> = None;
+            let mut nothing_done = true;
+            for api in &self.apis {
+                match self.follow(api, &method, path, body.as_ref()).await {
+                    Ok(answer) => return Ok(answer),
+                    Err(Failed::NothingDone(e)) => failed.push(e),
+                    Err(Failed::NoLeader(e, after)) => {
+                        failed.push(e);
+                        wait = wait.max(Some(after));
+                    }
+                    Err(Failed::Sent(e)) if read && e.status == 503 => {
+                        failed.push(e);
+                        nothing_done = false;
+                    }
+                    Err(Failed::Sent(e)) => return Err(e),
+                }
+            }
+            match wait {
+                Some(w) if nothing_done && round == 0 => {
+                    tokio::time::sleep(w.min(MAX_RETRY_WAIT)).await;
+                }
+                _ => break,
+            }
+        }
+        // Each address's failure, with the last one's status.
+        let status = failed.last().map_or(0, |e| e.status);
+        let text = failed
+            .iter()
+            .map(|e| e.text.as_str())
+            .collect::<Vec<_>>()
+            .join("; ");
+        Err(ApiError { status, text })
+    }
+
+    /// The request to `api`, and its redirects to the leader.
+    async fn follow(
+        &self,
+        api: &Api,
+        method: &Method,
+        path: &str,
+        body: Option<&Bytes>,
+    ) -> Result<Vec<u8>, Failed> {
+        let mut at = api.clone();
+        for redirects in 0..=MAX_REDIRECTS {
+            let answer = match self.send(&at, method, path, body).await {
+                Ok(a) => a,
+                // Sent there by a controller: the leader. Nothing was sent to it: the next
+                // address may reach a leader (another one, after an election).
+                Err(Failed::NothingDone(e)) if redirects > 0 => {
+                    return Err(Failed::NothingDone(local(format!(
+                        "the controller that leads, at {} (where {} sent the request), cannot be \
+                         reached: {e}. This machine must reach the API (port 8443) of every \
+                         controller",
+                        at.authority, api.authority
+                    ))));
+                }
+                Err(e) => return Err(e),
+            };
+            if (200..300).contains(&answer.status) {
+                return Ok(answer.body.to_vec());
+            }
+            if answer.status != 307 {
+                let (status, text) = (answer.status, error_text(answer.status, &answer.body));
+                return Err(match (status, answer.retry_after) {
+                    (503, Some(after)) => Failed::NoLeader(ApiError { status, text }, after),
+                    (503, None) if !is_read(method) => Failed::Sent(ApiError {
+                        status,
+                        text: text + UNKNOWN_OUTCOME,
+                    }),
+                    // The refusal limit, before the key is looked at: nothing was done.
+                    (429, _) => Failed::NothingDone(ApiError { status, text }),
+                    _ => Failed::Sent(ApiError { status, text }),
+                });
+            }
+            at = answer
+                .location
+                .as_deref()
+                .and_then(|l| Api::redirect(l, path))
+                .ok_or_else(|| {
+                    Failed::Sent(local(format!(
+                        "{} sent the request elsewhere than to the same path at an https:// \
+                         address: not followed",
+                        at.authority
+                    )))
+                })?;
+        }
+        Err(Failed::Sent(local(format!(
+            "the cluster has no leader now: the request was sent on {MAX_REDIRECTS} times from \
+             {} without reaching it; try again",
+            api.authority
+        ))))
+    }
+
+    /// One try at `api`: connected and verified within [`CONNECT_TIMEOUT`], then answered within
+    /// [`TIMEOUT`].
+    async fn send(
+        &self,
+        api: &Api,
+        method: &Method,
+        path: &str,
+        body: Option<&Bytes>,
+    ) -> Result<Answer, Failed> {
+        let not_sent = |text: String| Failed::NothingDone(local(text));
+        // Sent, and no answer: a change may have been made.
+        let sent = |text: String| {
+            Failed::Sent(local(if is_read(method) {
+                text
+            } else {
+                text + UNKNOWN_OUTCOME
+            }))
+        };
         let mut req = Request::builder()
-            .method(method)
+            .method(method.clone())
             .uri(path)
-            .header(HOST, &self.authority);
+            .header(HOST, &api.authority);
         if body.is_some() {
             req = req.header(CONTENT_TYPE, "application/json");
         }
         let req = req
-            .body(Full::new(Bytes::from(body.unwrap_or_default())))
-            .map_err(|e| local(format!("bad request: {e}")))?;
+            .body(Full::new(body.cloned().unwrap_or_default()))
+            .map_err(|e| not_sent(format!("bad request: {e}")))?;
 
-        let tcp = dial(&self.host, self.port)
+        let connect = async {
+            let tcp = dial(&api.host, api.port)
+                .await
+                .map_err(|e| not_sent(format!("cannot connect to {}: {e}", api.authority)))?;
+            let name = ServerName::try_from(torngat_pki::API_NAME)
+                .map_err(|e| not_sent(format!("TLS: {e}")))?;
+            tokio_rustls::TlsConnector::from(self.tls.clone())
+                .connect(name, tcp)
+                .await
+                .map_err(|e| {
+                    not_sent(format!(
+                        "TLS with {} failed, verified as {} against the CA in {} (no request was \
+                         sent): {e}",
+                        api.authority,
+                        torngat_pki::API_NAME,
+                        self.ca_file.display()
+                    ))
+                })
+        };
+        let tls = tokio::time::timeout(CONNECT_TIMEOUT, connect)
             .await
-            .map_err(|e| local(format!("cannot connect to {}: {e}", self.authority)))?;
-        let name =
-            ServerName::try_from(torngat_pki::API_NAME).map_err(|e| local(format!("TLS: {e}")))?;
-        let tls = tokio_rustls::TlsConnector::from(self.tls.clone())
-            .connect(name, tcp)
-            .await
-            .map_err(|e| {
-                local(format!(
-                    "TLS with {} failed, verified as {} against the CA in {} (no request was sent): {e}",
-                    self.authority,
-                    torngat_pki::API_NAME,
-                    self.ca_file.display()
-                ))
-            })?;
+            .map_err(|_| not_sent(format!("cannot connect to {}: timed out", api.authority)))??;
         let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
             .await
-            .map_err(|e| local(format!("cannot talk to {}: {e}", self.authority)))?;
+            .map_err(|e| not_sent(format!("cannot talk to {}: {e}", api.authority)))?;
         tokio::spawn(conn);
-        let resp = sender
-            .send_request(req)
-            .await
-            .map_err(|e| local(format!("request failed: {e}")))?;
-        let status = resp.status();
-        let bytes = Limited::new(resp.into_body(), MAX_BODY)
-            .collect()
-            .await
-            .map_err(|e| local(format!("cannot read the answer: {e}")))?
-            .to_bytes();
-        if status.is_success() {
-            Ok(bytes.to_vec())
-        } else {
-            Err(ApiError {
-                status: status.as_u16(),
-                text: error_text(status.as_u16(), &bytes),
+        let exchange = async {
+            let resp = sender
+                .send_request(req)
+                .await
+                .map_err(|e| sent(format!("request failed: {e}")))?;
+            let status = resp.status().as_u16();
+            let location = resp
+                .headers()
+                .get(LOCATION)
+                .and_then(|l| l.to_str().ok())
+                .map(str::to_owned);
+            let retry_after = resp.headers().get(RETRY_AFTER).map(|v| {
+                let secs = v.to_str().ok().and_then(|v| v.trim().parse().ok());
+                Duration::from_secs(secs.unwrap_or(1))
+            });
+            let body = Limited::new(resp.into_body(), MAX_BODY)
+                .collect()
+                .await
+                .map_err(|e| sent(format!("cannot read the answer: {e}")))?
+                .to_bytes();
+            Ok(Answer {
+                status,
+                location,
+                retry_after,
+                body,
             })
-        }
+        };
+        tokio::time::timeout(TIMEOUT, exchange)
+            .await
+            .map_err(|_| sent("the request timed out".into()))?
     }
 }
+
+/// Whether `method` only reads: any `503` to it is passed over to the next address.
+fn is_read(method: &Method) -> bool {
+    *method == Method::GET || *method == Method::HEAD
+}
+
+/// Added to the error of a write answered `503` without `Retry-After`, or sent and not answered
+/// (it timed out, the connection failed, the answer could not be read): the server may have made
+/// the change.
+const UNKNOWN_OUTCOME: &str = " (the change may have been made: read before you send it again)";
 
 /// A TCP connection to `host:port` without Nagle's algorithm: a request's head and body, written
 /// one after the other, are not held back waiting for an acknowledgement. If the option cannot be
@@ -556,6 +780,33 @@ mod tests {
         assert!(e.contains("P-256"), "{e}");
         for e in [e, KeyFile::parse(swapped.as_bytes()).unwrap_err()] {
             assert!(!e.contains("PRIVATE") && !e.contains("MI"), "{e}");
+        }
+    }
+
+    /// A redirect is kept only to `https://` at a host and port, with the same path and query.
+    #[test]
+    fn a_redirect_is_kept_only_to_https_and_the_same_path() {
+        let path = "/v1/platform/nodes?page_size=2";
+        let at = |l: &str| Api::redirect(l, path).map(|a| a.authority);
+        assert_eq!(
+            at("https://192.0.2.7:8443/v1/platform/nodes?page_size=2"),
+            Some("192.0.2.7:8443".into())
+        );
+        assert_eq!(
+            at("https://[2001:db8::7]:8443/v1/platform/nodes?page_size=2"),
+            Some("[2001:db8::7]:8443".into())
+        );
+        for bad in [
+            "http://192.0.2.7:8443/v1/platform/nodes?page_size=2",
+            "https://192.0.2.7:8443/v1/platform/nodes",
+            "https://192.0.2.7:8443/v1/platform/nodes?page_size=3",
+            "https://192.0.2.7:8443/v1/platform/backup",
+            "https://u@192.0.2.7:8443/v1/platform/nodes?page_size=2",
+            "/v1/platform/nodes?page_size=2",
+            "ftp://192.0.2.7/v1/platform/nodes?page_size=2",
+            "",
+        ] {
+            assert_eq!(at(bad), None, "{bad}");
         }
     }
 
