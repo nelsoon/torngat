@@ -212,10 +212,12 @@ const BY_THE_NODE: &str = "closed by the node";
 pub const NO_LONGER_LEADS: &str = "this controller no longer leads: open the session again";
 
 /// Whether this controller still leads, for a session opened at `since`: its replica takes itself
-/// for the leader, and, a leader cut off, it has not gone unconfirmed past its grace
-/// ([`torngat_members::leader::Current::lost_since`]: what was recorded before the session opened,
-/// as just after this controller takes the lead back, waits for a confirmation since). From what
-/// the API already holds: no store read.
+/// for the leader (no longer: the session ends at the next check), and it has not lost the lead
+/// ([`torngat_members::leader::Current::lost_since`]). Until a confirmation started after the
+/// opening is recorded, no loss (one recorded before the opening or after it, a definite answer
+/// included) counts before the grace from the opening; once one is recorded, a loss counts at
+/// once. So a session ends at most the grace and one look after the later of its last
+/// confirmation and its opening. From what the API already holds: no store read.
 fn leads(st: &AppState, since: std::time::Instant) -> bool {
     st.leader.leading() == torngat_members::leader::Leading::Me && !st.current.lost_since(since)
 }

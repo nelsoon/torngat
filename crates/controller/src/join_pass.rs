@@ -284,6 +284,7 @@ mod tests {
     /// message and a TPM join's challenge.
     #[test]
     fn the_join_pass_bounds_are_pinned() {
+        assert_eq!(AFTER_THE_LEADER, Duration::from_secs(1));
         assert_eq!(
             PASS_BOUNDS,
             PassBounds {
