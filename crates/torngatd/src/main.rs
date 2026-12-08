@@ -626,27 +626,13 @@ pub(crate) const ADMIN_KEY_NAME: &str = "admin";
 
 /// `torngatd set-admin-key`: replaces the administrator keys of a stopped controller that is the
 /// only voter of its store by one key (a compare-and-swap on the value read, or on its absence: a
-/// store made before administrator keys has none), then deletes the admin token's digest such a
-/// store holds ([`torngat_apiserver::admin_keys::former_token_key`]: a binary made before
-/// administrator keys then refuses the store). Nothing else is written; no secret is made.
+/// store made before administrator keys has none), after deleting the admin token's digest such a
+/// store holds ([`replace_admin_keys`]: a binary made before administrator keys then refuses the
+/// store). Nothing else is written; no secret is made.
 async fn set_admin_key_cmd(data: PathBuf, fingerprint: &str, name: &str) -> Res<()> {
-    use torngat_apiserver::admin_keys::{admin_keys_key, former_token_key};
-    use torngat_store::Precondition;
     let keys = admin_keys_from(fingerprint, name)?;
     let (_running, store) = open_offline(&data).await?;
-    let written = async {
-        let key = admin_keys_key()?;
-        let precondition = match store.get(&key).await? {
-            Some(v) => Precondition::Revision(v.revision),
-            None => Precondition::Absent,
-        };
-        store.put(key, keys.encode()?, precondition).await?;
-        store
-            .delete(former_token_key()?, Precondition::None)
-            .await?;
-        Res::Ok(())
-    }
-    .await;
+    let written = replace_admin_keys(&store, &keys).await;
     let stopped = store.shutdown().await;
     match (written, stopped) {
         (Ok(()), stopped) => {
@@ -667,6 +653,29 @@ async fn set_admin_key_cmd(data: PathBuf, fingerprint: &str, name: &str) -> Res<
         )
         .into()),
     }
+}
+
+/// The writes of `set-admin-key` on `store`: first the admin token's digest of a version before
+/// administrator keys is deleted ([`torngat_apiserver::admin_keys::former_token_key`]), then the
+/// keys are replaced by `keys` (a compare-and-swap on the value read, or on its absence). In that
+/// order, a run cut between the two leaves no digest beside the new keys: a binary of that
+/// version refuses the store whatever the outcome (it fails closed), and a run again converges.
+async fn replace_admin_keys(
+    store: &torngat_store::Store,
+    keys: &torngat_apiserver::admin_keys::AdminKeys,
+) -> Res<()> {
+    use torngat_apiserver::admin_keys::{admin_keys_key, former_token_key};
+    use torngat_store::Precondition;
+    store
+        .delete(former_token_key()?, Precondition::None)
+        .await?;
+    let key = admin_keys_key()?;
+    let precondition = match store.get(&key).await? {
+        Some(v) => Precondition::Revision(v.revision),
+        None => Precondition::Absent,
+    };
+    store.put(key, keys.encode()?, precondition).await?;
+    Ok(())
 }
 
 /// Waits until `store`, the one voter of its cluster, leads.
@@ -3235,6 +3244,56 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert_eq!(e, "this node is not a controller");
+    }
+
+    /// `set-admin-key` deletes the admin token's digest before it writes the keys, so a run cut
+    /// between the two leaves no digest beside the new keys (a binary made before administrator
+    /// keys refuses that store); a store left as such a cut leaves it (no digest, the old keys)
+    /// is set by a run again.
+    #[tokio::test]
+    async fn set_admin_key_deletes_the_old_digest_first() {
+        use torngat_apiserver::admin_keys::{admin_keys_key, former_token_key};
+        use torngat_store::{Precondition, Prefix};
+        let data = tempfile::tempdir().unwrap();
+        controller_data(data.path(), &[1]).await;
+        let s = open_store(data.path(), Cluster::Existing, 1).await.unwrap();
+        let digest = format!(r#"{{"version":1,"sha256":"{}"}}"#, "ab".repeat(32)).into_bytes();
+        s.put(former_token_key().unwrap(), digest, Precondition::Absent)
+            .await
+            .unwrap();
+        let mut watch = s.watch(Prefix::new("platform", ["settings"]).unwrap());
+        replace_admin_keys(&s, &admin_keys_from(FP, "admin").unwrap())
+            .await
+            .unwrap();
+        let first = watch.next().await.unwrap();
+        let second = watch.next().await.unwrap();
+        assert_eq!(
+            (first.key, first.value.is_none()),
+            (former_token_key().unwrap(), true),
+            "the digest is deleted first"
+        );
+        assert_eq!(second.key, admin_keys_key().unwrap());
+        assert!(first.revision < second.revision);
+        // The state a cut after the delete leaves: no digest, the keys of before.
+        let before =
+            admin_keys_from(&format!("torngatk1-sha256:{}", "cd".repeat(32)), "old").unwrap();
+        s.put(
+            admin_keys_key().unwrap(),
+            before.encode().unwrap(),
+            Precondition::None,
+        )
+        .await
+        .unwrap();
+        s.shutdown().await.unwrap();
+        assert!(!holds_former_token(data.path()).await, "no digest left");
+        set_admin_key_cmd(data.path().into(), FP, "admin")
+            .await
+            .unwrap();
+        assert_eq!(
+            keys_of(data.path()).await,
+            Some(admin_keys_from(FP, "admin").unwrap())
+        );
+        assert!(!holds_former_token(data.path()).await);
     }
 
     /// `new-recovery-code` opens its store as `set-admin-key` does: refused on a store with two

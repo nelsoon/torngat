@@ -1280,7 +1280,9 @@ async fn admin_keys(c: &Client) -> Result<Vec<AdminKeyEntry>, http::ApiError> {
 const ADMIN_KEYS: &str = "/v1/platform/adminKeys";
 
 /// How long `admin-key replace` waits before it tries a refused new key again: the API refuses a
-/// key not in a list read at most a second ago.
+/// key not in a list read at most `torngat_apiserver::admin_keys::CACHE_MAX_AGE` (1 s) ago, so a
+/// controller other than the one that added the key may refuse it for that long. Keep it above
+/// that value.
 const NEW_KEY_WAIT: std::time::Duration = std::time::Duration::from_millis(1500);
 
 /// `DELETE` of the key `name`, only if it is the key `fingerprint`.
@@ -1699,6 +1701,8 @@ async fn trust(
     out: &std::path::Path,
     force: bool,
 ) -> Result<(), String> {
+    // Where the client looks first without --ca-file ([`ca_file`]).
+    let default_out = config_file("ca.pem").is_ok_and(|d| d == out);
     let want = fingerprint
         .strip_prefix("sha256:")
         .and_then(torngat_pki::unhex::<32>)
@@ -1738,10 +1742,17 @@ async fn trust(
         let _ = std::fs::remove_file(&tmp);
         format!("{}: {e}", out.display())
     })?;
-    println!(
-        "The cluster CA ({want}) is in {}: give it with --ca-file or TORNGAT_CA_FILE.",
-        out.display()
-    );
+    if default_out {
+        println!(
+            "The cluster CA ({want}) is in {}: the client uses it by default, no option needed.",
+            out.display()
+        );
+    } else {
+        println!(
+            "The cluster CA ({want}) is in {}: give it with --ca-file or TORNGAT_CA_FILE.",
+            out.display()
+        );
+    }
     Ok(())
 }
 

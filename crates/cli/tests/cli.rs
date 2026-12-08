@@ -391,9 +391,18 @@ async fn the_defaults_are_the_controllers_own_listener_and_ca() {
         "{}",
         o.stderr
     );
-    let own = e.dir.path().join("home/.config/torngat");
-    std::fs::create_dir_all(&own).unwrap();
-    std::fs::copy(e.dir.path().join(CA), own.join("ca.pem")).unwrap();
+    // `trust` writes it there and says that no option is needed.
+    let fp = std::fs::read_to_string(e.dir.path().join("ca-fingerprint")).unwrap();
+    let o = e
+        .exec_ca(&["trust", "--ca-fingerprint", &fp], "missing", &e.api, None)
+        .await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(
+        o.stdout.contains(".config/torngat/ca.pem") && o.stdout.contains("no option needed"),
+        "{}",
+        o.stdout
+    );
+    assert!(!o.stdout.contains("--ca-file"), "{}", o.stdout);
     let o = e.exec_ca(&["node", "list"], "key", &e.api, None).await;
     assert_eq!(o.code, 0, "{}", o.stderr);
     // The behaviour does not depend on the default file, which a controller has: the CA that
@@ -1466,6 +1475,12 @@ async fn a_ca_is_kept_only_under_its_fingerprint() {
         )
         .await;
     assert_eq!(o.code, 0, "{}", o.stderr);
+    // Elsewhere than the default file: the option to give it.
+    assert!(
+        o.stdout.contains("--ca-file or TORNGAT_CA_FILE"),
+        "{}",
+        o.stdout
+    );
     assert_eq!(
         torngat_pki::pem_certs(&std::fs::read(&out).unwrap()).unwrap(),
         std::slice::from_ref(&ca_der)
