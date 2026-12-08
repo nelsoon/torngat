@@ -443,7 +443,8 @@ join endpoint (`--join`) on its peer address at port 7444, or on every address (
 at start when it does not take it, and let every controller reach port 7444 of the others. A controller passes a
 connection on once: one that comes from another controller's address is answered where it arrives. Passed on, a
 connection lasts at most 3 minutes, 60 seconds without a byte, and 64 are passed at once on each controller; more are
-closed. When no controller leads, or the leader cannot be reached within 3 seconds, the controller asked answers
+closed. A caller that opens a connection and then sends nothing holds one of the 64 for up to 60 seconds: if joins
+through a controller fail while many connections are open to its port 7444, join at the leader. When no controller leads, or the leader cannot be reached within 3 seconds, the controller asked answers
 itself: `UNAVAILABLE`, "retry" (it names no controller to a node that has not joined yet); run `torngatd join` again
 a few seconds later. A controller of the version before passes nothing on: while two versions run, join at a
 controller of this version, or at the leader. A joined node is served once it reaches the leader's port 7443.
@@ -841,8 +842,10 @@ IPv6, each /64), refused or not (`too many renewal attempts from this address`):
 addresses do not hold a node back, but requests from the same address share its minute: nodes behind one NAT, or in
 one IPv6 /64, and anything else that sends from there. A stray or hostile sender on that address can hold back the
 renewal of a node there; renew from another address, or stop that sender. A renewal sent to a controller that does
-not lead is passed on to the leader, which counts it under that controller's address: renewals through one such
-controller share its minute, and anyone who reaches its port 7444 can hold them back. To renew many nodes at once,
+not lead is passed on to the leader, which counts it under that controller's address (for IPv6, its /64): renewals
+through one such controller share its minute, and anyone who reaches its port 7444 can hold them back. With IPv6,
+controllers in one /64 count as one address, together with every node and other sender in that /64: one attempt a
+minute for all of them. Give controllers and nodes separate /64s, or renew at the leader. To renew many nodes at once,
 name the leader (`torngat member list` shows it): `torngatd renew --controller <leader> --token-file <file>`. Every problem with the token or the node gets the same answer, `invalid renewal
 token`; the controller's log says which (`renewal token refused`). If the answer of a renewal that went through was
 lost, the token is used up all the same: make another. `torngatd renew` warns when the token file can be read by

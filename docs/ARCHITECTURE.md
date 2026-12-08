@@ -174,7 +174,9 @@ Improvement Proposals ([AIP](https://google.aip.dev)). Mutations that take time 
   controller from its own copy come later, group by group, from the same table. A console session
   is sent to the leader in the same way, before the upgrade; a session ends, with close code 1012,
   once its controller no longer leads (`AppState.leader` not `Me`, or `AppState.current` lost after
-  it held the lead; looked at every 500 ms; a close by the node after that is reported the same).
+  it held the lead, `Current::lost_since` the session's opening; looked at every 500 ms; a close by
+  the node after that is reported the same). The session's channels to the node are dropped
+  before the close frame, which is given 1 s.
 - Joins through any controller (`crates/controller/src/join_pass.rs`): the join endpoint of a
   controller that does not lead offers each accepted connection, before any TLS
   (`tls::incoming_diverted`, a `Divert`), to the pass, which looks at who leads (`Leader::leading`,
@@ -185,7 +187,9 @@ Improvement Proposals ([AIP](https://google.aip.dev)). Mutations that take time 
   module names neither). It serves the connection itself (as before: `UNAVAILABLE` off the leader)
   when it leads, knows no leader or no address for it, cannot connect within 3 s, or the connection
   comes from a current member's address (a connection is passed on once). Bounds: 64 passed at once
-  (more closed), 60 s idle, 180 s in all, 2 MiB toward the leader and 1 MiB back. The leader counts
+  (more closed), 60 s idle, 180 s in all, 2 MiB toward the leader and 1 MiB back, and 1 s once the
+  leader has closed its side. A connection passed on is logged at info, at debug when it sent the
+  leader nothing. The leader counts
   a renewal attempt under the passing controller's address. `torngatd run` warns when `--join` does
   not take the peer address at port 7444.
 - Settings that every join looks at are kept in the store and read through a cache of a bounded

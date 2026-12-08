@@ -203,13 +203,20 @@ impl Current {
         self.lead_of(&self.held())
     }
 
-    /// Whether this controller has lost the lead it held: [`Lead::Lost`] after a confirmation was
-    /// recorded, or a definite answer that it does not lead. One never confirmed (nothing records
-    /// its confirmations yet, as at its start or in tests) has not: whoever asks also looks at
-    /// [`Leader::leading`].
-    pub fn lost(&self) -> bool {
+    /// Whether this controller has lost the lead it held, for something that began at `since` (a
+    /// console session): [`Lead::Lost`] after a confirmation was recorded, or a definite answer
+    /// that it does not lead, and either a confirmation started at or after `since` was recorded,
+    /// or `since` is older than the grace. So what was recorded before `since` (a loss, or a
+    /// confirmation grown old, as just after this controller takes the lead back) is not taken
+    /// for a loss until a confirmation since then had the time to come: the lead is lost at most
+    /// the grace after the later of `since` and the last confirmation. One never confirmed
+    /// (nothing records its confirmations yet, as at its start or in tests) has not lost it:
+    /// whoever asks also looks at [`Leader::leading`].
+    pub fn lost_since(&self, since: Instant) -> bool {
         let held = self.held();
-        (held.at.is_some() || held.lost) && self.lead_of(&held) == Lead::Lost
+        (held.at.is_some() || held.lost)
+            && self.lead_of(&held) == Lead::Lost
+            && (held.at.is_some_and(|at| at >= since) || since.elapsed() >= self.0.grace)
     }
 
     /// Records the outcome of a confirmation started at `at`: what it was a moment before (the
@@ -343,36 +350,49 @@ mod tests {
             current.record(Instant::now(), &definite),
             (Lead::Serving, Lead::Lost)
         );
-        assert!(current.lost());
+        assert!(current.lost_since(Instant::now().checked_sub(Duration::from_secs(60)).unwrap()));
         store.shutdown().await.unwrap();
     }
 
     /// Lost only after the lead was held: never confirmed is not lost (nothing records yet);
-    /// confirmed, then unconfirmed past the grace, or told definitely, is.
+    /// confirmed, then unconfirmed past the grace, or told definitely, is. What was recorded before
+    /// `since` counts only once a confirmation since then is recorded, or past the grace.
     #[tokio::test]
     async fn only_a_lead_once_held_is_lost() {
         let dir = tempfile::tempdir().unwrap();
         let store = single(dir.path()).await;
-        let current = Current::with_bounds(
-            store.clone(),
-            Duration::from_millis(100),
-            Duration::from_millis(300),
-        );
+        let grace = Duration::from_millis(300);
+        let current = Current::with_bounds(store.clone(), Duration::from_millis(100), grace);
+        let long_ago = Instant::now().checked_sub(Duration::from_secs(60)).unwrap();
         assert_eq!(current.lead(), Lead::Lost);
-        assert!(!current.lost(), "never confirmed");
+        assert!(!current.lost_since(long_ago), "never confirmed");
         current.record(Instant::now(), &Ok(()));
-        assert!(!current.lost());
+        assert!(!current.lost_since(long_ago));
         tokio::time::sleep(Duration::from_millis(150)).await;
         assert_eq!(current.lead(), Lead::Waiting);
-        assert!(!current.lost(), "within the grace");
+        assert!(!current.lost_since(long_ago), "within the grace");
         tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(current.lost(), "past the grace");
+        assert!(current.lost_since(long_ago), "past the grace");
+        // Grown old before `since`: not lost until the grace from `since`, or a later loss.
+        let since = Instant::now();
+        assert!(!current.lost_since(since), "grown old before since");
+        current.record(Instant::now(), &Ok(()));
+        assert!(!current.lost_since(since), "confirmed since");
+        tokio::time::sleep(grace + Duration::from_millis(50)).await;
+        assert!(
+            current.lost_since(since),
+            "confirmed since, then past the grace"
+        );
         let told = Current::new(store.clone());
         told.record(
             Instant::now(),
             &Err(Unconfirmed::NotLeader { leader: Some(2) }),
         );
-        assert!(told.lost(), "a definite answer");
+        assert!(told.lost_since(long_ago), "a definite answer");
+        assert!(
+            !told.lost_since(Instant::now()),
+            "a definite answer recorded before since"
+        );
         store.shutdown().await.unwrap();
     }
 

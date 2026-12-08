@@ -63,6 +63,10 @@ pub const PASS_BOUNDS: PassBounds = PassBounds {
     down: 1 << 20,
 };
 
+/// How long a connection passed on stays once the leader has closed its side, for the caller to
+/// close its own: what the caller sends meanwhile still goes to the leader.
+pub const AFTER_THE_LEADER: Duration = Duration::from_secs(1);
+
 /// Whether an IP address is a current member's peer address.
 pub type Members = Arc<dyn Fn(IpAddr) -> bool + Send + Sync>;
 
@@ -190,16 +194,23 @@ impl Divert for JoinPass {
             let (end, sent, got) = copy(tcp, up, pass.bounds).await;
             drop(permit);
             let leader = node.as_ref().map(torngat_api::Name::as_str);
-            tracing::info!(%peer, ?leader, %to, seconds = started.elapsed().as_secs(),
-                to_leader = sent, back = got, end = end.as_str(),
-                "join connection passed on to the leader");
+            let seconds = started.elapsed().as_secs();
+            // A connection that sent the leader nothing (a probe, a scan) is not worth an info line.
+            if sent == 0 {
+                tracing::debug!(%peer, ?leader, %to, seconds, to_leader = sent, back = got,
+                    end = end.as_str(), "join connection passed on to the leader");
+            } else {
+                tracing::info!(%peer, ?leader, %to, seconds, to_leader = sent, back = got,
+                    end = end.as_str(), "join connection passed on to the leader");
+            }
             None
         }))
     }
 }
 
-/// Copies `client` to `leader` and back until both have closed their side, or a bound is
-/// reached; why it ended, and the bytes copied each way.
+/// Copies `client` to `leader` and back until both have closed their side, the leader has closed
+/// its side and the client sent nothing for [`AFTER_THE_LEADER`], or a bound is reached; why it
+/// ended, and the bytes copied each way.
 async fn copy(mut client: TcpStream, mut leader: TcpStream, bounds: PassBounds) -> (End, u64, u64) {
     let (mut cr, mut cw) = client.split();
     let (mut lr, mut lw) = leader.split();
@@ -209,8 +220,14 @@ async fn copy(mut client: TcpStream, mut leader: TcpStream, bounds: PassBounds) 
     let deadline = Instant::now() + bounds.total;
     let copied = tokio::time::timeout_at(deadline, async {
         while !(client_done && leader_done) {
-            // Idle: no byte either way, a write that does not go included.
-            let step = tokio::time::timeout(bounds.idle, async {
+            // Idle: no byte either way, a write that does not go included. Once the leader has
+            // closed, only the client's last bytes and its close are waited for.
+            let wait = if leader_done {
+                AFTER_THE_LEADER.min(bounds.idle)
+            } else {
+                bounds.idle
+            };
+            let step = tokio::time::timeout(wait, async {
                 tokio::select! {
                     r = cr.read(&mut up), if !client_done => match r {
                         Ok(0) => {
@@ -244,6 +261,7 @@ async fn copy(mut client: TcpStream, mut leader: TcpStream, bounds: PassBounds) 
             })
             .await;
             match step {
+                Err(_) if leader_done => return End::Closed,
                 Err(_) => return End::Idle,
                 Ok(Err(_)) => return End::Failed,
                 Ok(Ok(Some(end))) => return end,
@@ -315,16 +333,48 @@ mod tests {
         }
     }
 
+    async fn pair() -> (TcpStream, TcpStream) {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a = TcpStream::connect(l.local_addr().unwrap()).await.unwrap();
+        let (b, _) = l.accept().await.unwrap();
+        (a, b)
+    }
+
+    /// Once the leader has closed its side, a caller that sends nothing more holds no slot: the
+    /// copy ends within [`AFTER_THE_LEADER`], not at the idle bound.
+    #[tokio::test]
+    async fn a_copy_ends_soon_after_the_leader_closed() {
+        let bounds = PassBounds {
+            idle: Duration::from_secs(30),
+            total: Duration::from_secs(60),
+            ..PASS_BOUNDS
+        };
+        let (mut client, client_end) = pair().await;
+        let (leader_end, mut leader) = pair().await;
+        let pass = tokio::spawn(copy(client_end, leader_end, bounds));
+        client.write_all(b"hello").await.unwrap();
+        let mut b = [0u8; 5];
+        leader.read_exact(&mut b).await.unwrap();
+        leader.write_all(b"back").await.unwrap();
+        leader.shutdown().await.unwrap();
+        let mut got = Vec::new();
+        client.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, b"back", "what the leader sent, then its close");
+        // The caller stays silent, its side open.
+        let started = Instant::now();
+        let ended = tokio::time::timeout(Duration::from_secs(5), pass)
+            .await
+            .expect("the pass holds its slot after the leader closed")
+            .unwrap();
+        assert_eq!(ended, (End::Closed, 5, 4));
+        assert!(started.elapsed() < AFTER_THE_LEADER + Duration::from_millis(500));
+        drop(client);
+    }
+
     /// Bytes go both ways and the pass ends once both sides have closed; a side past its byte
     /// bound, or idle past its bound, ends it.
     #[tokio::test]
     async fn a_copy_ends_at_the_close_or_at_a_bound() {
-        async fn pair() -> (TcpStream, TcpStream) {
-            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let a = TcpStream::connect(l.local_addr().unwrap()).await.unwrap();
-            let (b, _) = l.accept().await.unwrap();
-            (a, b)
-        }
         let bounds = PassBounds {
             max: 1,
             connect: Duration::from_secs(1),

@@ -186,9 +186,12 @@ async fn a_join_through_a_follower() {
     j.shutdown().await;
 }
 
-/// Case 4: a join committed whose answer was lost, then a leader change: joining again through a
-/// controller that does not lead resumes at the new leader, which gives a certificate for the
-/// enrolled key without the token; the identity is the one written once.
+/// Case 4, as the node sees a lost answer: a join through a follower completes (its answer is
+/// then taken as lost: the test does not cut it), the lead moves, and `torngatd join` run again
+/// resumes (`resume`), through the former leader, now a follower, at the new leader, which gives
+/// a certificate for the enrolled key without the token; the identity is the one written once,
+/// and the spent token, not resumed, enrolls nothing. The answer itself is not dropped on the
+/// wire here.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_join_whose_answer_was_lost_resumes_at_the_new_leader() {
     let j = Joins::form().await;

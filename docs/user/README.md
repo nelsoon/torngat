@@ -114,10 +114,10 @@ A session already open runs on until it closes, even if the key it was opened wi
   Press Enter to get a new prompt.
 - A session closes after 30 minutes without a message from the client (pings count), when the client cannot keep
   up with the output, when the guest does not take typed input for 5 seconds, or when the instance stops. The close
-  frame says why.
+  frame says why. Messages are at most 4 KiB; input is limited to 16 KiB/s: a long paste goes slowly.
 - A session also closes, with code 1012 and "open the session again", when the service that holds it moves
   elsewhere in the platform. Open it again: the request may be redirected (above), and for a few seconds just after
-  it may answer `503`: try again. What the guest wrote in between is in the console output. Messages are at most 4 KiB; input is limited to 16 KiB/s: a long paste goes slowly.
+  it may answer `503`: try again. What the guest wrote in between is in the console output.
 - `409 ABORTED`: another session types, or 8 sessions are open. `400 FAILED_PRECONDITION`: the instance is not on a
   node yet, or has no interactive console.
 - Instances started before this version have no interactive console until they are stopped and started again

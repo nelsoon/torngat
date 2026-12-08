@@ -191,7 +191,8 @@ pub async fn console_session(
         .max_frame_size(MAX_MESSAGE)
         .on_upgrade(move |socket| async move {
             let started = tokio::time::Instant::now();
-            let (end, typed, shown) = relay(socket, session, q.mode, || leads(&st)).await;
+            let since = started.into_std();
+            let (end, typed, shown) = relay(socket, session, q.mode, || leads(&st, since)).await;
             // What was typed is never logged: only how much.
             tracing::info!(
                 instance = %what, mode = ?q.mode, seconds = started.elapsed().as_secs(),
@@ -210,12 +211,18 @@ const BY_THE_NODE: &str = "closed by the node";
 /// restart).
 pub const NO_LONGER_LEADS: &str = "this controller no longer leads: open the session again";
 
-/// Whether this controller still leads: its replica takes itself for the leader, and, a leader
-/// cut off, it has not gone unconfirmed past its grace
-/// ([`torngat_members::leader::Current::lost`]). From what the API already holds: no store read.
-fn leads(st: &AppState) -> bool {
-    st.leader.leading() == torngat_members::leader::Leading::Me && !st.current.lost()
+/// Whether this controller still leads, for a session opened at `since`: its replica takes itself
+/// for the leader, and, a leader cut off, it has not gone unconfirmed past its grace
+/// ([`torngat_members::leader::Current::lost_since`]: what was recorded before the session opened,
+/// as just after this controller takes the lead back, waits for a confirmation since). From what
+/// the API already holds: no store read.
+fn leads(st: &AppState, since: std::time::Instant) -> bool {
+    st.leader.leading() == torngat_members::leader::Leading::Me && !st.current.lost_since(since)
 }
+
+/// How long the close frame may take to go: a client that does not read does not hold the
+/// session's end.
+const CLOSE_WITHIN: Duration = Duration::from_secs(1);
 
 /// Input allowed per second.
 struct Budget {
@@ -245,8 +252,8 @@ impl Budget {
 }
 
 /// Passes messages each way on its own until either end closes, the client is idle or `leads`
-/// says no more (looked at every [`LEADS_EVERY`]), then closes the socket with why and drops the
-/// session (the node's side closes); returns why and the bytes typed and shown. A session that
+/// says no more (looked at every [`LEADS_EVERY`]), then drops the session (the node's side
+/// closes) and closes the socket with why, within [`CLOSE_WITHIN`]; returns why and the bytes typed and shown. A session that
 /// ends because this controller no longer leads, or whose node closed it once it no longer leads
 /// (the node ends its sessions with its controller session, as at a leader change), is closed
 /// with code 1012 and [`NO_LONGER_LEADS`]: the client opens it again, at the new leader.
@@ -311,11 +318,12 @@ async fn relay(
         NO_LONGER_LEADS => (end, close_code::RESTART),
         _ => (end, close_code::NORMAL),
     };
-    let _ = sink
-        .send(Message::Close(Some(CloseFrame {
-            code,
-            reason: end.into(),
-        })))
-        .await;
+    // The node's side is released first, whatever the client does with the close.
+    drop((input, output));
+    let close = Message::Close(Some(CloseFrame {
+        code,
+        reason: end.into(),
+    }));
+    let _ = tokio::time::timeout(CLOSE_WITHIN, sink.send(close)).await;
     (end, typed, shown)
 }

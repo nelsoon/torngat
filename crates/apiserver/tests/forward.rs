@@ -1004,3 +1004,40 @@ async fn a_console_just_after_a_leader_change_is_a_503_until_the_node_is_served(
     assert_eq!(nodes[&next].opened(), 1);
     three.shutdown().await;
 }
+
+/// PR 8b fix round: a session opened just as this controller takes the lead back is not closed
+/// at once for what its confirmations said before (a loss, or one grown old): it stays open until
+/// a confirmation since it opened is recorded, and ends once its confirmations stop for the grace.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_console_opened_as_the_lead_comes_back_is_not_closed_at_once() {
+    let grace = Duration::from_secs(2);
+    let (three, _nodes) = Three::with_consoles((Duration::from_millis(300), grace)).await;
+    let leader = three.leader_id().await;
+    let current = three.current(leader).clone();
+    // What it recorded while it did not lead: a confirmation grown old, then a definite "not the
+    // leader". Its replica leads now; no confirmation has run since.
+    let old = std::time::Instant::now() - 3 * grace;
+    current.record(old, &Ok(()));
+    current.record(
+        std::time::Instant::now(),
+        &Err(torngat_store::Unconfirmed::NotLeader { leader: None }),
+    );
+    let mut ws = three.session(three.api(leader), CONSOLE).await.unwrap();
+    assert!(
+        stays_open(&mut ws, grace / 2).await,
+        "closed for a loss recorded before it opened"
+    );
+    // Confirmed since it opened, then no more: it ends within the grace and one look.
+    current.record(std::time::Instant::now(), &Ok(()));
+    let confirmed = Instant::now();
+    let close = close_of(&mut ws, 3 * grace).await;
+    assert_eq!(u16::from(close.code), 1012);
+    let bound = grace + torngat_apiserver::LEADS_EVERY + Duration::from_millis(500);
+    assert!(confirmed.elapsed() < bound, "{:?}", confirmed.elapsed());
+    assert!(
+        confirmed.elapsed() >= grace - Duration::from_millis(100),
+        "{:?}",
+        confirmed.elapsed()
+    );
+    three.shutdown().await;
+}
