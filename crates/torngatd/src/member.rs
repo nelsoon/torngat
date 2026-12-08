@@ -2196,7 +2196,8 @@ pub(crate) mod tests {
     /// The wipe that follows a leave (a controller's at its next start as a plain node, a
     /// standby's at once) removes the store, the member certificates and the keys, never the list
     /// of controllers nor the fence: the plain node it becomes dials its list (a former first
-    /// controller has no other address), and keeps refusing comparisons below its fence.
+    /// controller has no other address), and keeps the store history and revision it last acted
+    /// on.
     #[test]
     fn the_wipe_of_a_leave_keeps_the_list_of_controllers_and_the_fence() {
         let data = tempfile::tempdir().unwrap();
