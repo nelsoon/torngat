@@ -191,8 +191,7 @@ pub async fn console_session(
         .max_frame_size(MAX_MESSAGE)
         .on_upgrade(move |socket| async move {
             let started = tokio::time::Instant::now();
-            let leads = no_longer_leads(st, LEADS_EVERY);
-            let (end, typed, shown) = relay(socket, session, q.mode, leads).await;
+            let (end, typed, shown) = relay(socket, session, q.mode, || leads(&st)).await;
             // What was typed is never logged: only how much.
             tracing::info!(
                 instance = %what, mode = ?q.mode, seconds = started.elapsed().as_secs(),
@@ -204,23 +203,18 @@ pub async fn console_session(
 /// How often a session looks whether its controller still leads.
 pub const LEADS_EVERY: Duration = Duration::from_millis(500);
 
+/// Why a session ends when the node closed its side.
+const BY_THE_NODE: &str = "closed by the node";
+
 /// Why a session ends when its controller no longer leads, sent with close code 1012 (service
 /// restart).
 pub const NO_LONGER_LEADS: &str = "this controller no longer leads: open the session again";
 
-/// Returns once this controller no longer leads, looked at `every`: another member or nobody is
-/// the leader as its replica sees it, or, a leader cut off, it has gone unconfirmed past its
-/// grace ([`torngat_members::leader::Current::lost`]). From what the API already holds: no store
-/// read.
-async fn no_longer_leads(st: AppState, every: Duration) {
-    use torngat_members::leader::Leading;
-    let mut tick = tokio::time::interval(every);
-    loop {
-        tick.tick().await;
-        if st.leader.leading() != Leading::Me || st.current.lost() {
-            return;
-        }
-    }
+/// Whether this controller still leads: its replica takes itself for the leader, and, a leader
+/// cut off, it has not gone unconfirmed past its grace
+/// ([`torngat_members::leader::Current::lost`]). From what the API already holds: no store read.
+fn leads(st: &AppState) -> bool {
+    st.leader.leading() == torngat_members::leader::Leading::Me && !st.current.lost()
 }
 
 /// Input allowed per second.
@@ -251,14 +245,16 @@ impl Budget {
 }
 
 /// Passes messages each way on its own until either end closes, the client is idle or `leads`
-/// returns (this controller no longer leads), then closes the socket with why (code 1012 for the
-/// last, so that the client opens the session again, at the new leader) and drops the session
-/// (the node's side closes); returns why and the bytes typed and shown.
+/// says no more (looked at every [`LEADS_EVERY`]), then closes the socket with why and drops the
+/// session (the node's side closes); returns why and the bytes typed and shown. A session that
+/// ends because this controller no longer leads, or whose node closed it once it no longer leads
+/// (the node ends its sessions with its controller session, as at a leader change), is closed
+/// with code 1012 and [`NO_LONGER_LEADS`]: the client opens it again, at the new leader.
 async fn relay(
     socket: WebSocket,
     session: Session,
     mode: Mode,
-    leads: impl Future<Output = ()>,
+    leads: impl Fn() -> bool,
 ) -> (&'static str, usize, usize) {
     let (mut sink, mut stream) = socket.split();
     let Session { input, mut output } = session;
@@ -283,7 +279,7 @@ async fn relay(
             budget.take(data.len()).await;
             typed += data.len();
             if input.send(data).await.is_err() {
-                return "closed by the node";
+                return BY_THE_NODE;
             }
         }
     };
@@ -294,12 +290,26 @@ async fn relay(
                 return "closed by the client";
             }
         }
-        "closed by the node"
+        BY_THE_NODE
+    };
+    let lost = async {
+        let mut tick = tokio::time::interval(LEADS_EVERY);
+        loop {
+            tick.tick().await;
+            if !leads() {
+                return NO_LONGER_LEADS;
+            }
+        }
     };
     let end = tokio::select! {
         e = from_client => e,
         e = to_client => e,
-        () = leads => NO_LONGER_LEADS,
+        e = lost => e,
+    };
+    let end = if end == BY_THE_NODE && !leads() {
+        NO_LONGER_LEADS
+    } else {
+        end
     };
     let code = if end == NO_LONGER_LEADS {
         close_code::RESTART
