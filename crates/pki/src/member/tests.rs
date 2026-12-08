@@ -949,6 +949,8 @@ fn the_workspace_s_other_verifiers_refuse_member_certificates_for_other_names() 
 /// server is accepted by its chain alone (or a name pattern) without anyone noticing.
 #[test]
 fn no_verifier_accepts_a_server_by_its_chain_alone() {
+    // The exemption is per file, not per verifier: a new verifier written in one of these files
+    // passes this test unseen, so a change that adds one there needs the same review.
     const REVIEWED: &[&str] = &[
         // The join's CA discovery: WebPKI with `controller.torngat`, once the pinned CA is found.
         "crates/agent/src/join.rs",

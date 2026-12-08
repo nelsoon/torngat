@@ -59,10 +59,11 @@ administrator any more: the key is made and kept on the administrator's own mach
   `~/.config/torngat/admin.pem`) takes its place. On a controller there is no default credential any more. A request
   with `Authorization: Bearer` is refused like a request without a key; the header is not read.
 - `torngatd new-admin-token` is gone: `torngatd set-admin-key` takes its place ([below](#set-the-administrators-key-on-the-node)).
-- `torngatd restore` keeps the backup's keys in place, unless `--admin-key` is given; on an empty directory,
-  `--admin-key` is required and replaces them ([Restore](backup.md#restore)).
-- `admin-token` and `admin-token.new` files are no longer read, written or deleted (`member reset` no longer deletes
-  them): delete them by hand.
+- `torngatd restore` takes `--admin-key` every time, on an empty directory and in place: the restored cluster takes
+  that key alone, never the backup's keys ([Restore](backup.md#restore)).
+- `admin-token` and `admin-token.new` files are no longer read or written; `torngatd member reset` still deletes them.
+- `torngatd set-admin-key` and `torngatd restore` delete the admin token's digest from the store: a `torngatd` of an
+  earlier version then refuses to start on that store, instead of taking the old token again.
 - **After this update an existing controller does not start**: `torngatd run` stops, saying that its store holds no
   administrator keys. On a controller that is the only voter, stop `torngatd`, run `torngatd set-admin-key` with your
   new key's fingerprint, and start it. A backup made before this update restores only with `--admin-key`.

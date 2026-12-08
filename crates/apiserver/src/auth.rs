@@ -1,6 +1,6 @@
 //! Authentication of the administrator, until IAM: the key the client proved in the TLS handshake
-//! ([`ClientKey`]) must be one of the administrator keys the store keeps ([`crate::admin_keys`]),
-//! read at each request.
+//! ([`ClientKey`]) must be one of the administrator keys the store keeps ([`crate::admin_keys`]):
+//! refused from a list at most a second old, taken only after a read of the store.
 //!
 //! Every request is authenticated before routing. On a listener that limits refusals (the network
 //! one: [`crate::Listener::Network`]), a caller whose address had [`MAX_REFUSALS`] requests refused
@@ -18,7 +18,7 @@ use axum::middleware::Next;
 use axum::response::Response;
 use torngat_pki::admin::AdminFingerprint;
 
-use crate::{ApiError, AppState, admin_keys};
+use crate::{ApiError, AppState};
 
 /// Refused requests a source may have in one [`REFUSAL_WINDOW`]; past it, it gets `429`.
 pub const MAX_REFUSALS: u32 = 10;
@@ -219,10 +219,12 @@ pub async fn require_admin(
     let presented = req.extensions().get::<ClientKey>().and_then(|k| k.0);
     let ok = match presented {
         None => false,
-        // Read now, from the store, at each request: a key removed is refused from the commit of
-        // its removal. A key that cannot be checked now (the store does not answer) keeps its
-        // place in the caller's count, as a refusal does: a store outage gives no free tries.
-        Some(fp) => admin_keys::read(&state.store).await?.0.holds(&fp),
+        // A key not in the list read at most a second ago is refused from it; one in it is
+        // confirmed by a read of the store now, so a key removed is refused from the commit of
+        // its removal ([`crate::admin_keys::KeyCache`]). A key that cannot be checked now (the store
+        // does not answer) keeps its place in the caller's count, as a refusal does: a store
+        // outage gives no free tries.
+        Some(fp) => state.admin_keys.holds(&state.store, &fp).await?,
     };
     if !ok {
         // The reservation is kept: it counts the refusal.

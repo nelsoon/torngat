@@ -88,6 +88,13 @@ impl<T> Cached<T> {
         }
     }
 
+    /// Drops the value kept: the next call reads again. For a writer of the key, after its write
+    /// committed: a read in progress ends first (its value, which may be older than the write, is
+    /// dropped too).
+    pub async fn forget(&self) {
+        self.slot.lock().await.value = None;
+    }
+
     /// The value as of a linearizable read begun less than the maximum age ago, decoded by
     /// `decode` (`None`: no value under the key). An error when that read fails, or when the read
     /// that ended while this call waited failed (see the module's documentation).

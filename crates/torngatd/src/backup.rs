@@ -15,7 +15,7 @@ use torngat_store::{Key, Precondition, Store};
 use zeroize::Zeroizing;
 
 use crate::node_key::KeyConfig;
-use torngat_apiserver::admin_keys::{AdminKeys, admin_keys_key};
+use torngat_apiserver::admin_keys::{AdminKeys, admin_keys_key, former_token_key};
 
 use crate::{
     Cluster, NodeConfig, Res, Role, SET_UP_AGAIN, StoredSettings, check_stored_settings, data_root,
@@ -199,9 +199,16 @@ fn decode(plain: &[u8]) -> Res<Contents> {
 
 /// Whether a key of the backup is written to the restored store: not the restored node's identity
 /// (`me`: [`fill`] writes it), not a join token (one used after the backup must not work again),
-/// and not the backup's history identifier (the restored store starts a new history).
+/// not the backup's history identifier (the restored store starts a new history), not its
+/// administrator keys (the restore writes the key given: no key removed since the backup comes
+/// back) and not the admin token's digest of a version before them (without it, such a version
+/// refuses the restored store).
 fn restored(key: &Key, me: &Key) -> Result<bool, torngat_store::KeyError> {
-    Ok(key != me && !key.has_prefix(&keys::join_tokens()?) && *key != keys::sync_history()?)
+    Ok(key != me
+        && !key.has_prefix(&keys::join_tokens()?)
+        && *key != keys::sync_history()?
+        && *key != admin_keys_key()?
+        && *key != former_token_key()?)
 }
 
 /// A backup's value of `key` as the restored store gets it: a node identity without its renewal
@@ -453,38 +460,14 @@ pub async fn restore(data: PathBuf, file: PathBuf, tpm_device: String, asked: As
 }
 
 /// What a restore is asked for besides its files: `--peer-address`, `--keep-standby`, `--name`,
-/// `--admin-key`.
+/// `--admin-key` (required: the administrator keys of the restored store are that one key, never
+/// the backup's).
 pub type Asked = (
     Option<std::net::SocketAddr>,
     std::collections::BTreeSet<Name>,
     Option<String>,
-    Option<AdminKeys>,
+    AdminKeys,
 );
-
-/// The administrator keys a restore leaves in the store: those given (`--admin-key`), which
-/// replace the backup's (`Some`), or the backup's own (`None`), only in place and only if the
-/// backup holds keys this version reads. Checked before anything is written.
-fn admin_keys_restored(
-    given: Option<AdminKeys>,
-    in_place: bool,
-    backup: Option<&[u8]>,
-) -> Res<Option<AdminKeys>> {
-    match given {
-        Some(k) => Ok(Some(k)),
-        None if !in_place => Err(
-            "on an empty state directory, give the administrator's key: \
-             --admin-key <fingerprint> (torngat admin-key new, on your own machine); it replaces \
-             the backup's keys"
-                .into(),
-        ),
-        None if backup.and_then(AdminKeys::decode).is_none() => Err(
-            "the backup holds no administrator keys this version reads (it was made before them): \
-             give --admin-key <fingerprint> (torngat admin-key new, on your own machine)"
-                .into(),
-        ),
-        None => Ok(None),
-    }
-}
 
 /// [`restore`], with the operator's answers (the recovery code, then the confirmation) from
 /// `answer`.
@@ -513,11 +496,6 @@ async fn restore_with(
             level: find(torngat_members::level::key()?).map(Vec::as_slice),
         },
         "the backup",
-    )?;
-    let admin_keys = admin_keys_restored(
-        admin_keys,
-        node.is_some(),
-        find(admin_keys_key()?).map(Vec::as_slice),
     )?;
     let ca = Ca::from_pem(&b.ca_pem, &b.ca_key)?;
     let platform_key = PlatformKey::decode(&b.platform_key)?;
@@ -667,12 +645,10 @@ async fn restore_with(
             checked,
         )
         .await?;
-        // The administrator key given replaces the backup's keys.
-        if let Some(keys) = &admin_keys {
-            store
-                .put(admin_keys_key()?, keys.encode()?, Precondition::None)
-                .await?;
-        }
+        // The administrator key given: the backup's keys are not restored.
+        store
+            .put(admin_keys_key()?, admin_keys.encode()?, Precondition::None)
+            .await?;
         Res::Ok(filled)
     }
     .await;
@@ -726,15 +702,12 @@ async fn restore_with(
     }
     println!(
         "Restored controller {name}, member {id} of the store. Administrator keys: {}.",
-        admin_keys.as_ref().map_or_else(
-            || "the backup's".to_owned(),
-            |k| k
-                .keys()
-                .iter()
-                .map(|k| format!("{} ({})", k.fingerprint, k.name))
-                .collect::<Vec<_>>()
-                .join(", ")
-        )
+        admin_keys
+            .keys()
+            .iter()
+            .map(|k| format!("{} ({})", k.fingerprint, k.name))
+            .collect::<Vec<_>>()
+            .join(", ")
     );
     if let Some(dir) = set_aside {
         println!(
@@ -1075,7 +1048,8 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
 
-    /// A restore leaves out the backup's history identifier.
+    /// A restore leaves out the backup's history identifier, its administrator keys and the admin
+    /// token's digest of a version before them.
     #[test]
     fn a_restore_leaves_out_the_old_history() {
         let me = keys::node_identity(&Name::new("c1").unwrap()).unwrap();
@@ -1089,19 +1063,26 @@ mod tests {
             (keys::image_settings().unwrap(), true),
             (keys::boot_policy().unwrap(), true),
             (keys::boot_record(&n1).unwrap(), true),
+            // The restore writes the key given instead: no key removed since the backup comes
+            // back, and a binary made before administrator keys refuses the restored store.
+            (admin_keys_key().unwrap(), false),
+            (former_token_key().unwrap(), false),
         ] {
             assert_eq!(restored(&key, &me).unwrap(), kept, "{}", key.as_str());
         }
-        // The TPM vendor roots are restored with the store, and so are the administrator keys
-        // (which the restore then replaces with the key given, if one is).
+        // The TPM vendor roots are restored with the store.
         for key in [
-            admin_keys_key().unwrap(),
             torngat_controller::tpm_roots::key().unwrap(),
             // The cluster level is the backup's own: the restore keeps it.
             torngat_members::level::key().unwrap(),
         ] {
             assert!(restored(&key, &me).unwrap(), "{}", key.as_str());
         }
+    }
+
+    /// The administrator key the tests restore with.
+    fn test_keys() -> AdminKeys {
+        crate::admin_keys_from(&format!("torngatk1-sha256:{}", "ab".repeat(32)), "admin").unwrap()
     }
 
     /// Known answers: only ever added to. A change here is a change of an at-rest format. The
@@ -1332,16 +1313,6 @@ mod tests {
     /// code and "yes": `restore`'s own path, from the file on. Into `data`, which must stay as
     /// it was (absent) when the restore is refused.
     async fn restore_contents(plain: &[u8], data: &Path) -> Res<()> {
-        restore_contents_with(plain, data, Some(test_keys())).await
-    }
-
-    /// The administrator key the tests restore with.
-    fn test_keys() -> AdminKeys {
-        crate::admin_keys_from(&format!("torngatk1-sha256:{}", "ab".repeat(32)), "admin").unwrap()
-    }
-
-    /// [`restore_contents`] with `--admin-key` as `keys`.
-    async fn restore_contents_with(plain: &[u8], data: &Path, keys: Option<AdminKeys>) -> Res<()> {
         let dir = tempfile::tempdir().unwrap();
         let platform_key = PlatformKey::generate().unwrap();
         let code = RecoveryCode::generate().unwrap();
@@ -1357,7 +1328,7 @@ mod tests {
             data.to_path_buf(),
             file,
             "none".into(),
-            (None, Default::default(), None, keys),
+            (None, Default::default(), None, test_keys()),
             move || answers.pop().ok_or_else(|| "no more answers".into()),
         )
         .await;
@@ -1485,15 +1456,14 @@ mod tests {
     }
 
     /// Case 11 of PR A: a backup made before administrator keys (the admin token's digest in its
-    /// store, no keys) is refused without `--admin-key`, and so is any restore on an empty state
-    /// directory, before anything is written; with the key given, that check passes (this backup
-    /// is then refused later, for its CA, still before anything is written). In place, a backup's
-    /// own keys are kept without the flag.
+    /// store, no keys) passes the checks of a restore with the key given (it is then refused, for
+    /// its CA, before anything is written: its contents here are not a cluster's). That digest and
+    /// the backup's keys are never written to the restored store ([`restored`]).
     #[tokio::test]
-    async fn an_older_backup_needs_a_key() {
+    async fn an_older_backup_is_taken_with_the_key_given() {
         use torngat_members::level::{Stored, encode as level};
         let own = torngat_controller::level::own().unwrap();
-        let mut b = Contents {
+        let b = Contents {
             version: CONTENTS_VERSION,
             create_time: OffsetDateTime::UNIX_EPOCH,
             name: Name::new("c1").unwrap(),
@@ -1502,7 +1472,7 @@ mod tests {
             platform_key: Zeroizing::new("platform".into()),
             store: vec![
                 (
-                    Key::new("platform", ["settings", "admintoken"]).unwrap(),
+                    former_token_key().unwrap(),
                     format!(r#"{{"version":1,"sha256":"{}"}}"#, "ab".repeat(32)).into_bytes(),
                 ),
                 (
@@ -1522,40 +1492,15 @@ mod tests {
         };
         let data = tempfile::tempdir().unwrap();
         let target = data.path().join("restored");
-        let e = restore_contents_with(&encode(&b).unwrap(), &target, None)
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(e.contains("--admin-key"), "{e}");
         let e = restore_contents(&encode(&b).unwrap(), &target)
             .await
             .unwrap_err()
             .to_string();
-        assert!(!e.contains("--admin-key"), "{e}");
-        // With keys of its own, a restore on an empty directory still needs the key.
-        b.store
-            .push((admin_keys_key().unwrap(), test_keys().encode().unwrap()));
-        let e = restore_contents_with(&encode(&b).unwrap(), &target, None)
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(
-            e.contains("on an empty state directory") && e.contains("--admin-key"),
-            "{e}"
-        );
-        // The rule itself, in place too.
-        let theirs = test_keys().encode().unwrap();
-        assert!(admin_keys_restored(None, true, None).is_err());
-        assert!(admin_keys_restored(None, true, Some(b"{}")).is_err());
-        assert!(matches!(
-            admin_keys_restored(None, true, Some(&theirs)),
-            Ok(None)
-        ));
-        assert_eq!(
-            admin_keys_restored(Some(test_keys()), false, None).unwrap(),
-            Some(test_keys())
-        );
-        assert!(admin_keys_restored(None, false, Some(&theirs)).is_err());
+        assert!(!e.contains("admin"), "{e}");
+        let me = keys::node_identity(&Name::new("c1").unwrap()).unwrap();
+        for (k, _) in &b.store[..1] {
+            assert!(!restored(k, &me).unwrap(), "{}", k.as_str());
+        }
     }
 
     fn name(s: &str) -> Name {

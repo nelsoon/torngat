@@ -1743,7 +1743,7 @@ async fn leadership_is_handed_to_the_voter_named() {
 
 /// A cached value is read once and served until its maximum age, then read again (a change is
 /// seen then, a missing key too); concurrent callers share one read; a read that fails is an
-/// error and keeps nothing, and the next call reads again.
+/// error and keeps nothing, and the next call reads again; a value forgotten is read again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cached_value_is_read_again_after_its_age_and_never_kept_on_failure() {
     use std::sync::Arc;
@@ -1786,6 +1786,16 @@ async fn a_cached_value_is_read_again_after_its_age_and_never_kept_on_failure() 
         Some(b"two".to_vec())
     );
     assert_eq!(reads() - before, 2);
+    // A writer forgets the value once its write committed: read again within the age.
+    s.put(key("setting"), b"three".to_vec(), Precondition::None)
+        .await
+        .unwrap();
+    cached.forget().await;
+    assert_eq!(
+        *cached.get(&s, decode).await.unwrap(),
+        Some(b"three".to_vec())
+    );
+    assert_eq!(reads() - before, 3);
     s.delete(key("setting"), Precondition::None).await.unwrap();
     tokio::time::sleep(age).await;
     assert_eq!(*cached.get(&s, decode).await.unwrap(), None);

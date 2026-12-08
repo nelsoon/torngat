@@ -12,24 +12,28 @@ use crate::{API_NAME, Ca, ServerRole};
 const TLS13: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
 const TLS12: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS12];
 
-/// The API's server configuration as `torngatd` builds it: the API certificate, [`AdminVerifier`].
-fn server(
-    ca: &Ca,
-    versions: &[&'static rustls::SupportedProtocolVersion],
-) -> Arc<rustls::ServerConfig> {
+/// The API's server configuration as the controller builds it ([`api_server_config`]), with an API
+/// certificate of `ca`. It takes TLS 1.2 and 1.3: each test's client picks the version.
+fn server(ca: &Ca) -> Arc<rustls::ServerConfig> {
     let issued = ca.issue_server(ServerRole::Api).unwrap();
     let chain = CertificateDer::pem_slice_iter(issued.chain_pem.as_bytes())
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
     let key = PrivateKeyDer::from_pem_slice(issued.key_pem.unwrap().as_bytes()).unwrap();
-    Arc::new(
-        rustls::ServerConfig::builder_with_provider(crate::tls::provider())
-            .with_protocol_versions(versions)
-            .unwrap()
-            .with_client_cert_verifier(AdminVerifier::new())
-            .with_single_cert(chain, key)
-            .unwrap(),
-    )
+    let certified = CertifiedKey::from_der(chain, key, &crate::tls::provider()).unwrap();
+    Arc::new(api_server_config(Arc::new(rustls::sign::SingleCertAndKey::from(certified))).unwrap())
+}
+
+/// The production configuration takes no early data (a replayable request), speaks HTTP/1.1 and
+/// asks for a client certificate without requiring one: the handshakes of the tests below are made
+/// with it.
+#[test]
+fn the_api_server_config_takes_no_early_data() {
+    let s = server(&Ca::generate().unwrap());
+    assert_eq!(s.max_early_data_size, 0);
+    assert_eq!(s.alpn_protocols, vec![b"http/1.1".to_vec()]);
+    let v = AdminVerifier::new();
+    assert!(v.offer_client_auth() && !v.client_auth_mandatory());
 }
 
 /// Presents `cert` and signs with `key`, whatever they are.
@@ -127,7 +131,7 @@ fn the_handshake_takes_a_proved_key_of_no_known_issuer() {
     let (cert, key) = parts(&file);
     assert_eq!(AdminFingerprint::of_cert(&cert).unwrap(), fp);
     for versions in [TLS13, TLS12] {
-        let s = server(&ca, versions);
+        let s = server(&ca);
         let got = handshake(
             &client(&ca, versions, Some((vec![cert.clone()], signing_key(&key)))),
             &s,
@@ -181,7 +185,7 @@ fn a_copied_certificate_proves_nothing() {
         .sign(b"another handshake")
         .unwrap();
     for versions in [TLS13, TLS12] {
-        let s = server(&ca, versions);
+        let s = server(&ca);
         let keys: [Arc<dyn SigningKey>; 3] = [
             signing_key(&other_key),
             Arc::new(Garbage(Vec::new())),
@@ -204,7 +208,7 @@ fn a_client_without_a_certificate_completes_the_handshake_with_none() {
     let ca = Ca::generate().unwrap();
     for versions in [TLS13, TLS12] {
         assert_eq!(
-            handshake(&client(&ca, versions, None), &server(&ca, versions)).unwrap(),
+            handshake(&client(&ca, versions, None), &server(&ca)).unwrap(),
             None
         );
     }
@@ -223,7 +227,7 @@ fn only_a_single_p256_certificate_passes_the_handshake() {
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
     let node_key = signing_key(node.key_pem.as_ref().unwrap());
-    let s = server(&ca, TLS13);
+    let s = server(&ca);
     // The node's certificate alone: passes.
     let one = vec![node_chain[0].clone()];
     assert_eq!(

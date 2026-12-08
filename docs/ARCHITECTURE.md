@@ -129,13 +129,19 @@ Improvement Proposals ([AIP](https://google.aip.dev)). Mutations that take time 
   1 to 4 named fingerprints (SHA-256 of the public key) at `platform/settings/adminkeys`
   (versioned, `crates/apiserver/src/admin_keys.rs`, carried by backups), written by `torngatd
   init --admin-key`, `restore --admin-key`, `set-admin-key` (offline, only voter) and the
-  `/v1/platform/adminKeys` routes (compare-and-swap; never fewer than one). Both API listeners ask
-  for a client certificate without requiring one (`torngat_pki::admin::AdminVerifier`: one
-  certificate, a P-256 key, its possession proved by the handshake; no issuer, name or date is
-  checked). `serve_tls` puts the fingerprint of the connection's certificate on each request
-  (`ClientKey`), and `require_admin` compares it with a linearizable read of the stored keys at
-  every request, uncached: a removed key is refused from its next request. `Authorization` is
-  not read. A store without readable keys is refused by `torngatd run`.
+  `/v1/platform/adminKeys` routes (compare-and-swap; never fewer than one, never the caller's own
+  key; a removal can name the fingerprint it expects). `set-admin-key` and `restore` delete the
+  admin token's digest (`platform/settings/admintoken`), so a binary made before keys refuses the
+  store; `restore` never takes the backup's keys. Both API listeners use
+  `torngat_pki::admin::api_server_config` (HTTP/1.1, no early data) and ask for a client
+  certificate without requiring one (`AdminVerifier`: one certificate, a P-256 key, its possession
+  proved by the handshake; no issuer, name or date is checked). `serve_tls` puts the fingerprint
+  of the connection's certificate on each request (`ClientKey`), and `require_admin` refuses a key
+  not in a list read at most 1 s ago (`admin_keys::KeyCache`, a coalesced `Cached`: a flood of
+  unknown keys costs one read per second) and confirms a listed key with a linearizable read: a
+  removed key is refused from its next request; an added one is taken at once on the controller
+  that wrote it, within 1 s elsewhere. `Authorization` is not read. A store without readable keys
+  is refused by `torngatd run`.
 - Settings that every join looks at are kept in the store and read through a cache of a bounded
   age (`torngat_store::Cached`, 5 s): the TPM vendor roots (`platform/settings/tpmroots`, checked
   by TPM joins), a versioned value carried by backups; a value that cannot be read refuses the
@@ -236,8 +242,8 @@ of the model from day one.
   key (at `--peer-address` if given, also as the node's `spec.peer_address`, else at the address
   its node had). It runs on an empty state directory or in place on a stopped node of the backup's
   cluster (same CA; not a file key where TPMs are required), which keeps its name, key and
-  volumes (the backup's administrator keys too, unless `--admin-key` replaces them; on an empty
-  directory `--admin-key` is required); the node's old `store/` and `member/` move to
+  volumes (`--admin-key` is required either way: the restored store holds that key alone, never
+  the backup's keys); the node's old `store/` and `member/` move to
   `replaced/<old cluster uid>-<UTC time>/` (`-2`, `-3`, ... within the same second) with its old member section (`section.json`,
   versioned, `crates/torngatd/src/replaced.rs`), never deleted but by `torngatd member reset
   --replaced`; once confirmed, and before that move, it names the other controllers the old store
@@ -248,7 +254,7 @@ of the model from day one.
   leader's reconciler makes a kept one a member again under a new id with the grant's checks; it
   joins once it cleared its old copy (`torngatd member reset`, which on a node whose role is the
   controller's asks a typed confirmation, writes the role `agent` with the controller address it
-  has or is given with `--controller`, and removes the keys). A member's address can be corrected while its record is
+  has or is given with `--controller`, and removes the keys and admin token files). A member's address can be corrected while its record is
   `adding`; a correction that reaches the record too late refuses, and undoes, the whole update. An administrator makes
   a node a non-voting member with the role `standby-controller` (`PATCH
   /v1/platform/nodes/{node}`, `crates/apiserver/src/members.rs`): the API makes its record (`adding`,

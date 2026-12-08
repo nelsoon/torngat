@@ -103,7 +103,8 @@ async fn a_caller_without_a_certificate_is_refused() {
 }
 
 /// Only a key the store holds is the administrator: a proved key of no stored fingerprint is
-/// refused, and a key added later is taken at its next request, with nothing cached (edge 3).
+/// refused, and a key added later is taken at its next request: the controller that wrote it does
+/// not wait for its list of refused keys to age (edge 3).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn only_a_stored_key_is_the_administrator() {
     let e = env().await;
@@ -258,6 +259,7 @@ async fn the_key_list_keeps_one_to_four_keys() {
         let (s, v) = call(&e.app, "DELETE", &format!("{KEYS}/{name}"), None, true).await;
         assert_eq!(s, StatusCode::OK, "{v}");
     }
+    // The last key is the caller's own: refused, as any removal of its own key is.
     let (s, v) = call(&e.app, "DELETE", &format!("{KEYS}/test"), None, true).await;
     assert_eq!(
         (s, v["error"]["status"].as_str()),
@@ -268,9 +270,147 @@ async fn the_key_list_keeps_one_to_four_keys() {
     e.store.shutdown().await.unwrap();
 }
 
+/// A request never removes the key it was made with, whatever the other keys: after any removal
+/// the caller's key remains. Another key removes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_caller_cannot_remove_its_own_key() {
+    let e = env().await;
+    let (s, v) = call(
+        &e.app,
+        "POST",
+        KEYS,
+        Some(json!({"name": "k1", "fingerprint": fp(1)})),
+        true,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, v) = call(&e.app, "DELETE", &format!("{KEYS}/test"), None, true).await;
+    assert_eq!(
+        (s, v["error"]["status"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("FAILED_PRECONDITION")),
+        "{v}"
+    );
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("the key this request was made with"),
+        "{v}"
+    );
+    assert_eq!(key_names(&e.app).await, ["test", "k1"], "nothing removed");
+    let (s, v) = call_as(
+        &e.app,
+        "DELETE",
+        &format!("{KEYS}/test"),
+        None,
+        other_key_of(1),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, v) = call_as(&e.app, "GET", KEYS, None, other_key_of(1)).await;
+    assert_eq!(
+        (s, v["keys"][0]["name"].as_str()),
+        (StatusCode::OK, Some("k1"))
+    );
+    e.store.shutdown().await.unwrap();
+}
+
+/// With `?fingerprint=`, a removal by name takes only the key of that fingerprint: a key put under
+/// the same name since it was read stays (`409`); a malformed fingerprint is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_by_name_can_name_the_key_it_removes() {
+    let e = env().await;
+    let (s, v) = call(
+        &e.app,
+        "POST",
+        KEYS,
+        Some(json!({"name": "k1", "fingerprint": fp(1)})),
+        true,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    for (q, want, status) in [
+        (fp(2), StatusCode::CONFLICT, "ABORTED"),
+        (
+            "sha256:00".to_owned(),
+            StatusCode::BAD_REQUEST,
+            "INVALID_ARGUMENT",
+        ),
+    ] {
+        let uri = format!("{KEYS}/k1?fingerprint={q}");
+        let (s, v) = call(&e.app, "DELETE", &uri, None, true).await;
+        assert_eq!(
+            (s, v["error"]["status"].as_str()),
+            (want, Some(status)),
+            "{v}"
+        );
+    }
+    assert_eq!(key_names(&e.app).await, ["test", "k1"], "nothing removed");
+    let uri = format!("{KEYS}/k1?fingerprint={}", fp(1));
+    let (s, v) = call(&e.app, "DELETE", &uri, None, true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(key_names(&e.app).await, ["test"]);
+    e.store.shutdown().await.unwrap();
+}
+
+/// A flood of requests with a key the store does not hold costs the store at most one read per
+/// second (the list they are refused from is at most a second old), and none of them is let in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unknown_keys_cost_at_most_one_store_read_a_second() {
+    let e = env().await;
+    let (s, _) = call_as(&e.app, "GET", BASE, None, other_key()).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let reads = || e.store.op_counts().0;
+    let (before, started) = (reads(), std::time::Instant::now());
+    for _ in 0..10 {
+        let calls: Vec<_> = (0..50)
+            .map(|_| {
+                let app = e.app.clone();
+                tokio::spawn(async move { call_as(&app, "GET", BASE, None, other_key()).await })
+            })
+            .collect();
+        for c in calls {
+            let (s, v) = c.await.unwrap();
+            assert_eq!(s, StatusCode::UNAUTHORIZED, "{v}");
+        }
+    }
+    let (made, took) = (reads() - before, started.elapsed());
+    assert!(
+        made <= took.as_secs() + 1,
+        "{made} reads of the store in {took:?} for 500 refusals"
+    );
+    e.store.shutdown().await.unwrap();
+}
+
+/// A key removed is refused at its next request, even when the change did not go through this
+/// server (another controller, `set-admin-key`): a known key is always confirmed by a read of the
+/// store, whatever list is kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removed_key_is_refused_at_once() {
+    let e = env().await;
+    let (s, v) = call(
+        &e.app,
+        "POST",
+        KEYS,
+        Some(json!({"name": "k1", "fingerprint": fp(1)})),
+        true,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, v) = call_as(&e.app, "GET", BASE, None, other_key_of(1)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    // Written straight to the store: this server's list still holds k1.
+    testing::write_admin_key(&e.store).await;
+    let (s, v) = call_as(&e.app, "GET", BASE, None, other_key_of(1)).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "{v}");
+    let (s, v) = call(&e.app, "GET", BASE, None, true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    e.store.shutdown().await.unwrap();
+}
+
 /// Two changes of the key list made at once do not both win: each is a compare-and-swap on the
-/// list it read, so of two removals that would together leave no key, one is refused or aborted,
-/// and a key is always left (edge 8).
+/// list it read, so of two removals that would together leave no key (each caller removes the
+/// other's key), one is refused or aborted, and a key is always left (edge 8).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_changes_of_the_keys_do_not_both_win() {
     let e = env().await;
@@ -286,8 +426,8 @@ async fn two_changes_of_the_keys_do_not_both_win() {
         assert_eq!(s, StatusCode::OK, "{v}");
         let (test, k1) = (format!("{KEYS}/test"), format!("{KEYS}/k1"));
         let (a, b) = tokio::join!(
-            call(&e.app, "DELETE", &test, None, true),
-            call_as(&e.app, "DELETE", &k1, None, other_key_of(1)),
+            call(&e.app, "DELETE", &k1, None, true),
+            call_as(&e.app, "DELETE", &test, None, other_key_of(1)),
         );
         let won = [&a, &b]
             .iter()
@@ -316,7 +456,7 @@ async fn two_changes_of_the_keys_do_not_both_win() {
         if left == 2 {
             let (s, v) = call(&e.app, "DELETE", &format!("{KEYS}/k1"), None, true).await;
             assert_eq!(s, StatusCode::OK, "{v}");
-        } else if a.0 == StatusCode::OK {
+        } else if b.0 == StatusCode::OK {
             // `test` was removed: put it back with k1's key, then remove k1.
             let (s, v) = call_as(
                 &e.app,

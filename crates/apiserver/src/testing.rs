@@ -107,23 +107,24 @@ pub fn client_config(ca_der: &[u8], key: Option<&str>) -> Arc<rustls::ClientConf
     Arc::new(c)
 }
 
-/// The API's server TLS as `torngatd` sets it up: `chain_pem` and `key_pem` (the API's
-/// certificate) and the administrator's client verifier.
+/// The API's server TLS as the controller sets it up ([`torngat_pki::admin::api_server_config`]),
+/// presenting `chain_pem` and `key_pem` (the API's certificate).
 pub fn server_config(chain_pem: &str, key_pem: &str) -> Arc<rustls::ServerConfig> {
     use rustls::pki_types::pem::PemObject;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-    Arc::new(
-        rustls::ServerConfig::builder_with_provider(torngat_pki::tls::provider())
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_client_cert_verifier(torngat_pki::admin::AdminVerifier::new())
-            .with_single_cert(
-                CertificateDer::pem_slice_iter(chain_pem.as_bytes())
-                    .collect::<Result<_, _>>()
-                    .unwrap(),
-                PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).unwrap(),
-            )
+    let certified = rustls::sign::CertifiedKey::from_der(
+        CertificateDer::pem_slice_iter(chain_pem.as_bytes())
+            .collect::<Result<_, _>>()
             .unwrap(),
+        PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).unwrap(),
+        &torngat_pki::tls::provider(),
+    )
+    .unwrap();
+    Arc::new(
+        torngat_pki::admin::api_server_config(Arc::new(rustls::sign::SingleCertAndKey::from(
+            certified,
+        )))
+        .unwrap(),
     )
 }
 
@@ -132,6 +133,7 @@ pub fn server_config(chain_pem: &str, key_pem: &str) -> Arc<rustls::ServerConfig
 pub fn state(store: &Store, dir: &Path) -> AppState {
     AppState {
         store: store.clone(),
+        admin_keys: crate::admin_keys::KeyCache::new().unwrap(),
         ca_hash: torngat_pki::CaHash([7; 32]),
         backup: Backup::new(|| async { Ok(None) }),
         uploads: Some(torngat_uploads::Uploads::new(dir.join("uploads"))),
@@ -141,4 +143,20 @@ pub fn state(store: &Store, dir: &Path) -> AppState {
         ),
         controller_node: None,
     }
+}
+
+/// [`crate::serve_tls`] of `app`: [`crate::router`] with a layer of the test's around it (one that
+/// makes chosen requests fail, for example), each request still carrying the key its connection's
+/// client proved.
+pub async fn serve_tls_app<S>(
+    incoming: S,
+    app: axum::Router,
+    listener: crate::Listener,
+) -> Result<(), crate::ServeError>
+where
+    S: futures_util::Stream<
+            Item = std::io::Result<tokio_rustls::server::TlsStream<tokio::net::TcpStream>>,
+        >,
+{
+    crate::serve_app(incoming, app, listener).await
 }

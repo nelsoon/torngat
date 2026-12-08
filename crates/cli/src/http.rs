@@ -92,21 +92,10 @@ fn read_error(ca_file: &Path, e: &std::io::Error) -> String {
 }
 
 /// The administrator's key file: exactly one certificate and one private key (PEM), as `torngat
-/// admin-key new` writes it. Read into memory that is erased when dropped, and the key too, unless
-/// it was handed to TLS; an error never shows the file's content.
-pub struct KeyFile {
-    cert: CertificateDer<'static>,
-    key: Option<PrivateKeyDer<'static>>,
-}
-
-impl Drop for KeyFile {
-    fn drop(&mut self) {
-        use zeroize::Zeroize;
-        if let Some(k) = &mut self.key {
-            k.zeroize();
-        }
-    }
-}
+/// admin-key new` writes it, the key a P-256 one and the certificate's. The file is read into
+/// memory that is erased when dropped; the key is handed to the crypto provider at once (it keeps
+/// it until dropped); an error never shows the file's content.
+pub struct KeyFile(Arc<rustls::sign::CertifiedKey>);
 
 impl std::fmt::Debug for KeyFile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -133,16 +122,27 @@ impl KeyFile {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| bad.to_string())?;
         let [cert] = <[CertificateDer<'static>; 1]>::try_from(certs).map_err(|_| bad)?;
+        // The certificate's key: P-256, or refused.
+        torngat_pki::admin::AdminFingerprint::of_cert(&cert)
+            .map_err(|e| format!("the key file's certificate: {e}"))?;
         let key = PrivateKeyDer::from_pem_slice(text).map_err(|_| bad.to_string())?;
-        Ok(Self {
-            cert,
-            key: Some(key),
-        })
+        let key = torngat_pki::tls::provider()
+            .key_provider
+            .load_private_key(key)
+            .map_err(|_| "the key file's private key cannot be read: not a P-256 key")?;
+        let certified = rustls::sign::CertifiedKey::new(vec![cert], key);
+        // An unknown answer (a key whose public half cannot be told) is a refusal too.
+        certified.keys_match().map_err(|_| {
+            "the key file's private key is not the key of its certificate: make the file again \
+             with `torngat admin-key new`"
+        })?;
+        Ok(Self(Arc::new(certified)))
     }
 
     /// The fingerprint of its key, as the cluster keeps it.
     pub fn fingerprint(&self) -> Result<torngat_pki::admin::AdminFingerprint, String> {
-        torngat_pki::admin::AdminFingerprint::of_cert(&self.cert)
+        let cert = self.0.end_entity_cert().map_err(|e| e.to_string())?;
+        torngat_pki::admin::AdminFingerprint::of_cert(cert)
             .map_err(|e| format!("the key file's certificate: {e}"))
     }
 }
@@ -152,10 +152,7 @@ impl KeyFile {
 /// the file would be trusted unchecked) and takes only a server certificate for the API's name
 /// ([`torngat_pki::API_NAME`]) with server authentication: never a node's or the controller's.
 /// With `key`, it presents the administrator's certificate and proves its key.
-pub fn tls_config(
-    ca_file: &Path,
-    mut key: Option<KeyFile>,
-) -> Result<rustls::ClientConfig, String> {
+pub fn tls_config(ca_file: &Path, key: Option<KeyFile>) -> Result<rustls::ClientConfig, String> {
     let pem = std::fs::read(ca_file).map_err(|e| read_error(ca_file, &e))?;
     let bad = || {
         format!(
@@ -177,13 +174,10 @@ pub fn tls_config(
         .with_safe_default_protocol_versions()
         .map_err(|e| format!("TLS: {e}"))?
         .with_root_certificates(roots);
-    let mut config = match key
-        .as_mut()
-        .and_then(|k| Some((k.cert.clone(), k.key.take()?)))
-    {
-        Some((cert, k)) => builder
-            .with_client_auth_cert(vec![cert], k)
-            .map_err(|e| format!("the key file: {e}"))?,
+    let mut config = match key {
+        Some(k) => {
+            builder.with_client_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(k.0)))
+        }
         None => builder.with_no_client_auth(),
     };
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
@@ -523,6 +517,30 @@ mod tests {
             "not pem".into(),
         ] {
             let e = KeyFile::parse(bad.as_bytes()).unwrap_err();
+            assert!(!e.contains("PRIVATE") && !e.contains("MI"), "{e}");
+        }
+    }
+
+    /// The key must be the certificate's, and a P-256 one: another key file's key beside this
+    /// certificate, or a P-384 key and certificate, are refused with what is wrong, never the
+    /// file's content.
+    #[test]
+    fn a_key_file_holds_the_p256_key_of_its_certificate() {
+        let (file, _) = torngat_pki::admin::new_admin_key("admin").unwrap();
+        let (other, _) = torngat_pki::admin::new_admin_key("other").unwrap();
+        let at = |f: &str| f.find("-----BEGIN PRIVATE KEY").unwrap();
+        let swapped = format!("{}{}", &file[..at(&file)], &other[at(&other)..]);
+        let e = KeyFile::parse(swapped.as_bytes()).unwrap_err();
+        assert!(e.contains("not the key of its certificate"), "{e}");
+        let p384 = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+        let cert = rcgen::CertificateParams::new(Vec::<String>::new())
+            .unwrap()
+            .self_signed(&p384)
+            .unwrap();
+        let wrong = format!("{}{}", cert.pem(), p384.serialize_pem());
+        let e = KeyFile::parse(wrong.as_bytes()).unwrap_err();
+        assert!(e.contains("P-256"), "{e}");
+        for e in [e, KeyFile::parse(swapped.as_bytes()).unwrap_err()] {
             assert!(!e.contains("PRIVATE") && !e.contains("MI"), "{e}");
         }
     }

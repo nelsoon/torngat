@@ -183,11 +183,11 @@ pub const API_HANDSHAKES: Handshakes = Handshakes {
     timeout: Duration::from_secs(10),
 };
 
-/// The API's TLS connections on `listener` (HTTP/1.1), presenting `cert`: a client certificate is
-/// asked for and not required, and one given is checked by
-/// [`torngat_pki::admin::AdminVerifier`] (the client proves its key; no issuer is trusted: the API
-/// checks the key against the administrator keys at each request). The same TLS settings as the
-/// controller's other endpoints otherwise, and [`API_HANDSHAKES`] for this
+/// The API's TLS connections on `listener` ([`torngat_pki::admin::api_server_config`]: HTTP/1.1,
+/// no early data), presenting `cert`: a client certificate is asked for and not required, and one
+/// given is checked by [`torngat_pki::admin::AdminVerifier`] (the client proves its key; no issuer
+/// is trusted: the API checks the key against the administrator keys at each request). The same
+/// TLS settings as the controller's other endpoints otherwise, and [`API_HANDSHAKES`] for this
 /// listener alone, so that a flood of handshakes on one of the API's listeners (the network one)
 /// cannot hold back the other (the loopback one).
 pub fn api_incoming(
@@ -197,11 +197,7 @@ pub fn api_incoming(
     impl tokio_stream::Stream<Item = Result<TlsStream<TcpStream>, std::io::Error>> + Send + 'static,
     TlsError,
 > {
-    let mut config = rustls::ServerConfig::builder_with_provider(provider())
-        .with_safe_default_protocol_versions()?
-        .with_client_cert_verifier(torngat_pki::admin::AdminVerifier::new())
-        .with_cert_resolver(cert);
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let config = torngat_pki::admin::api_server_config(cert)?;
     Ok(incoming(listener, config, API_HANDSHAKES))
 }
 

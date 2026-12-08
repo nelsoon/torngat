@@ -227,11 +227,12 @@ enum Cmd {
         /// controller that made the backup). In place, the node keeps its own.
         #[arg(long)]
         name: Option<String>,
-        /// The administrator's key fingerprint (`torngatk1-sha256:<64 hex>`): it replaces the
-        /// backup's keys, kept as `admin`. Required on an empty state directory and for a backup
-        /// made before administrator keys; in place, without it, the backup's keys are kept.
+        /// The administrator's key fingerprint (`torngatk1-sha256:<64 hex>`), required for
+        /// every restore, on an empty state directory and in place: it is the restored cluster's
+        /// one administrator key, kept as `admin`; the backup's keys are not restored (a key
+        /// removed since the backup does not come back).
         #[arg(long)]
-        admin_key: Option<String>,
+        admin_key: String,
     },
     /// This node's membership of the store (a standby controller).
     Member {
@@ -625,18 +626,24 @@ pub(crate) const ADMIN_KEY_NAME: &str = "admin";
 
 /// `torngatd set-admin-key`: replaces the administrator keys of a stopped controller that is the
 /// only voter of its store by one key (a compare-and-swap on the value read, or on its absence: a
-/// store made before administrator keys has none). Nothing is written but the store's value; no
-/// secret is made.
+/// store made before administrator keys has none), then deletes the admin token's digest such a
+/// store holds ([`torngat_apiserver::admin_keys::former_token_key`]: a binary made before
+/// administrator keys then refuses the store). Nothing else is written; no secret is made.
 async fn set_admin_key_cmd(data: PathBuf, fingerprint: &str, name: &str) -> Res<()> {
+    use torngat_apiserver::admin_keys::{admin_keys_key, former_token_key};
+    use torngat_store::Precondition;
     let keys = admin_keys_from(fingerprint, name)?;
     let (_running, store) = open_offline(&data).await?;
     let written = async {
-        let key = torngat_apiserver::admin_keys::admin_keys_key()?;
+        let key = admin_keys_key()?;
         let precondition = match store.get(&key).await? {
-            Some(v) => torngat_store::Precondition::Revision(v.revision),
-            None => torngat_store::Precondition::Absent,
+            Some(v) => Precondition::Revision(v.revision),
+            None => Precondition::Absent,
         };
         store.put(key, keys.encode()?, precondition).await?;
+        store
+            .delete(former_token_key()?, Precondition::None)
+            .await?;
         Res::Ok(())
     }
     .await;
@@ -2128,6 +2135,7 @@ async fn start_services(
         controller_node: Some(cfg.name.clone()),
         uploads: Some(uploads),
         store: store.clone(),
+        admin_keys: torngat_apiserver::admin_keys::KeyCache::new()?,
         ca_hash: ca.hash(),
         backup: torngat_apiserver::Backup::new(move || {
             let backups = backups.clone();
@@ -2450,9 +2458,7 @@ async fn main_async() -> Res<()> {
                 .iter()
                 .map(|n| node_name(n))
                 .collect::<Res<_>>()?;
-            let admin_keys = admin_key
-                .map(|k| admin_keys_from(&k, ADMIN_KEY_NAME))
-                .transpose()?;
+            let admin_keys = admin_keys_from(&admin_key, ADMIN_KEY_NAME)?;
             backup::restore(
                 data,
                 backup,
@@ -3127,14 +3133,34 @@ mod tests {
         v.and_then(|v| torngat_apiserver::admin_keys::AdminKeys::decode(&v.value))
     }
 
+    /// Whether `data`'s store holds the admin token's digest of a version before administrator
+    /// keys, read with the store opened and stopped.
+    async fn holds_former_token(data: &Path) -> bool {
+        let s = open_store(data, Cluster::Existing, 1).await.unwrap();
+        let key = torngat_apiserver::admin_keys::former_token_key().unwrap();
+        let v = s.get(&key).await.unwrap();
+        s.shutdown().await.unwrap();
+        v.is_some()
+    }
+
     /// `set-admin-key` replaces the keys by one, on a store that holds keys or none (one made
-    /// before them), and refuses, writing nothing: a malformed fingerprint or name, a store with
-    /// more than one voter or whose one voter is another member (an offline write there is not
-    /// the cluster's), and a node that is not a controller.
+    /// before them, with the admin token's digest, which it deletes: a binary made before
+    /// administrator keys then refuses the store), and refuses, writing nothing: a malformed
+    /// fingerprint or name, a store with more than one voter or whose one voter is another member
+    /// (an offline write there is not the cluster's), and a node that is not a controller.
     #[tokio::test]
     async fn set_admin_key_replaces_the_keys_only_on_the_only_voter() {
         let data = tempfile::tempdir().unwrap();
         controller_data(data.path(), &[1]).await;
+        let s = open_store(data.path(), Cluster::Existing, 1).await.unwrap();
+        s.put(
+            torngat_apiserver::admin_keys::former_token_key().unwrap(),
+            format!(r#"{{"version":1,"sha256":"{}"}}"#, "ab".repeat(32)).into_bytes(),
+            torngat_store::Precondition::Absent,
+        )
+        .await
+        .unwrap();
+        s.shutdown().await.unwrap();
         for (fp, name) in [(&FP[1..], "admin"), (FP, "Admin"), ("", "admin")] {
             assert!(
                 set_admin_key_cmd(data.path().into(), fp, name)
@@ -3143,6 +3169,7 @@ mod tests {
             );
         }
         assert_eq!(keys_of(data.path()).await, None, "nothing written");
+        assert!(holds_former_token(data.path()).await, "nothing deleted");
         set_admin_key_cmd(data.path().into(), FP, "admin")
             .await
             .unwrap();
@@ -3150,6 +3177,7 @@ mod tests {
             keys_of(data.path()).await,
             Some(admin_keys_from(FP, "admin").unwrap())
         );
+        assert!(!holds_former_token(data.path()).await, "the digest is gone");
         // Again, over a list of two: the whole list is replaced.
         let two = admin_keys_from(FP, "admin")
             .unwrap()
@@ -3278,7 +3306,7 @@ mod tests {
         let s = open_store(data.path(), Cluster::Existing, 1).await.unwrap();
         // As a store made before PR A holds it: the token's digest, the roots, the level.
         s.put(
-            torngat_store::Key::new("platform", ["settings", "admintoken"]).unwrap(),
+            torngat_apiserver::admin_keys::former_token_key().unwrap(),
             format!(r#"{{"version":1,"sha256":"{}"}}"#, "ab".repeat(32)).into_bytes(),
             Precondition::Absent,
         )

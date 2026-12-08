@@ -118,6 +118,7 @@ async fn env() -> Env {
     torngat_apiserver::testing::write_admin_key(&store).await;
     let api = torngat_apiserver::router(AppState {
         store: store.clone(),
+        admin_keys: torngat_apiserver::admin_keys::KeyCache::new().unwrap(),
         ca_hash: pki.ca.hash(),
         backup: torngat_apiserver::Backup::new(|| async { Ok(None) }),
         uploads: None,

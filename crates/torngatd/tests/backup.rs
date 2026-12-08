@@ -11,28 +11,32 @@ use std::time::{Duration, Instant};
 
 mod common;
 
-/// The administrator key of the clusters these tests make: `init`, and `restore` on an empty
-/// directory, take its fingerprint ([`torngatd`] adds it).
+/// The administrator key of the clusters these tests make: `init` and `restore` take its
+/// fingerprint ([`torngatd`] adds it).
 static KEY: LazyLock<(String, String)> = LazyLock::new(common::admin_key);
 
 fn json(v: impl serde::Serialize) -> serde_json::Value {
     serde_json::to_value(v).unwrap()
 }
 
-/// The real program, `args` on `data`; `init`, and `restore` on an empty directory, with
-/// `--admin-key` of [`KEY`] unless the arguments give one.
+/// The real program, `args` on `data`; `init` and `restore` with `--admin-key` of [`KEY`] unless
+/// the arguments give one.
 fn torngatd(args: &[&str], data: &Path, input: &str) -> Output {
-    let needs_key = (args.first() == Some(&"init")
-        || (args.first() == Some(&"restore") && !data.join("node.json").exists()))
-        && !args.contains(&"--admin-key");
+    let needs_key =
+        matches!(args.first(), Some(&"init" | &"restore")) && !args.contains(&"--admin-key");
+    let key = needs_key.then_some(["--admin-key", KEY.1.as_str()]);
+    let args: Vec<&str> = args
+        .iter()
+        .copied()
+        .chain(key.into_iter().flatten())
+        .collect();
+    torngatd_as_given(&args, data, input)
+}
+
+/// The real program, `args` on `data`, as they are.
+fn torngatd_as_given(args: &[&str], data: &Path, input: &str) -> Output {
     let mut c = Command::new(env!("CARGO_BIN_EXE_torngatd"))
         .args(args)
-        .args(
-            needs_key
-                .then_some(["--admin-key", KEY.1.as_str()])
-                .into_iter()
-                .flatten(),
-        )
         .arg("--data")
         .arg(data)
         .stdin(Stdio::piped())
@@ -788,13 +792,14 @@ fn set_aside(data: &Path) -> Vec<String> {
 }
 
 /// A restore in place on the cluster's own stopped controller (a single node whose store is lost
-/// or wrong): it keeps its node key, its identity and, without `--admin-key`, the backup's
-/// administrator keys (the same key still opens the API), sets its copy of the store aside (`replaced/<old
-/// cluster uid>-<time>/`, with `store/` and `section.json`) and never deletes it, makes the node a
-/// new member, and it starts and serves its own agent. A second restore makes a second copy;
+/// or wrong): refused without `--admin-key`, before anything is written; with it, it keeps its
+/// node key and its identity, takes the key given as its one administrator key (a second key the
+/// backup holds does not come back), sets its copy of the store aside (`replaced/<old cluster
+/// uid>-<time>/`, with `store/` and `section.json`) and never deletes it, makes the node a new
+/// member, and it starts and serves its own agent. A second restore makes a second copy;
 /// `member reset --replaced` deletes them, after its confirmation.
 #[test]
-fn a_restore_in_place_keeps_the_node_its_key_and_the_backup_s_admin_keys() {
+fn a_restore_in_place_keeps_the_node_and_its_key_and_takes_the_key_given() {
     let dir = tempfile::tempdir().unwrap();
     let a = dir.path().join("a");
     let init = [
@@ -810,6 +815,13 @@ fn a_restore_in_place_keeps_the_node_its_key_and_the_backup_s_admin_keys() {
     let first = code(&ok(torngatd(&init, &a, "")));
     let r = run(&a);
     r.wait_node();
+    // A second key, in the backup.
+    let (spare_key, spare_fp) = common::admin_key();
+    r.post(
+        "/v1/platform/adminKeys",
+        &format!(r#"{{"name":"spare","fingerprint":"{spare_fp}"}}"#),
+    );
+    assert_eq!(r.send(Some(&spare_key), "GET", TOKENS, "").0, 200);
     let file = dir.path().join("backup");
     std::fs::write(&file, r.backup()).unwrap();
     drop(r);
@@ -824,6 +836,13 @@ fn a_restore_in_place_keeps_the_node_its_key_and_the_backup_s_admin_keys() {
         "none",
         "--allow-unsealed-root",
     ];
+    // Every restore takes the key: in place too, refused before anything is written.
+    let before = tree(&a);
+    refused(
+        torngatd_as_given(&args, &a, &format!("{first}\nyes\n")),
+        "--admin-key",
+    );
+    assert!(tree(&a) == before, "nothing written");
     refused(
         torngatd(&args, &a, &format!("{first}\nno\n")),
         "not restored",
@@ -862,9 +881,11 @@ fn a_restore_in_place_keeps_the_node_its_key_and_the_backup_s_admin_keys() {
         (&cfg["role"], &cfg["controller"], &cfg["member"]["id"]),
         (&json("controller"), &serde_json::Value::Null, &json(2))
     );
-    // The backup's key opens the API (`run` waits for a call made with it).
+    // The key given opens the API (`run` waits for a call made with it); the backup's other
+    // key is refused.
     let r = run(&a);
     r.wait_node();
+    assert_eq!(r.send(Some(&spare_key), "GET", TOKENS, "").0, 401);
     let member = r.member();
     assert_eq!(
         (&member["id"], &member["state"]),

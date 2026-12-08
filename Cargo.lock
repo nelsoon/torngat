@@ -3416,6 +3416,7 @@ dependencies = [
 name = "torngat-cli"
 version = "2026.1.0"
 dependencies = [
+ "axum",
  "clap",
  "http",
  "http-body-util",

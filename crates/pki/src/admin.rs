@@ -106,6 +106,22 @@ pub fn new_admin_key(label: &str) -> Result<(Zeroizing<String>, AdminFingerprint
     Ok((text, fingerprint))
 }
 
+/// The API's TLS server configuration, as the controller serves it (and the tests, from the same
+/// function): `cert` presented, HTTP/1.1, a client certificate asked for and not required, one
+/// given checked by [`AdminVerifier`], the protocol versions rustls deems safe and no early data
+/// (TLS 1.3 0-RTT data can be replayed: a request is only taken once the handshake is done).
+pub fn api_server_config(
+    cert: Arc<dyn rustls::server::ResolvesServerCert>,
+) -> Result<rustls::ServerConfig, rustls::Error> {
+    let mut config = rustls::ServerConfig::builder_with_provider(crate::tls::provider())
+        .with_safe_default_protocol_versions()?
+        .with_client_cert_verifier(AdminVerifier::new())
+        .with_cert_resolver(cert);
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    config.max_early_data_size = 0;
+    Ok(config)
+}
+
 /// The API listeners' client verifier: a client certificate is asked for, not required; one that
 /// is given must be alone (no chain) and hold a P-256 key, and the client must prove that key in
 /// the handshake, which rustls checks with [`crate::tls::provider`]'s algorithms. Nothing else is

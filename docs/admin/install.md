@@ -111,7 +111,8 @@ If another program holds port 8443 (or 8080) on the controller, `torngatd` does 
 
 The API answers anyone who reaches the port, then refuses every request that does not come with an administrator's
 key ([Administrator keys](cli.md#administrator-keys)): the client proves the key in the TLS handshake, with a
-certificate, and each request is checked against the keys the cluster keeps at that moment. On each listener on its own, it
+certificate, and each request is checked against the keys the cluster keeps (a key just added is taken within a
+second; a removed key is refused at once). On each listener on its own, it
 bounds what those callers can hold: at most 256 TLS handshakes in progress (10 seconds each) and 1024 open
 connections, a request's headers 64 KiB at most, sent within 10 seconds (an idle connection is closed after 10
 seconds). A flood on the network listener does not use up the loopback listener's share.

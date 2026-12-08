@@ -13,6 +13,7 @@ use std::net::Ipv4Addr;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde_json::{Value, json};
+use torngat_api::admin::{AdminKeyEntry, AdminKeyList};
 use torngat_api::compute::{BootDisk, DiskRef, ImageRef, InstanceSpec, PowerState};
 use torngat_api::image::{Checksum, ImageSource, ImageSpec};
 use torngat_api::network::{
@@ -44,15 +45,10 @@ struct Cli {
     )]
     api: String,
     /// The cluster CA certificate (PEM, that one alone) that the API is verified against, as
-    /// api.torngat whatever its address. The default is this machine's, on a node of the cluster;
-    /// elsewhere, copy it from the controller and check its fingerprint.
-    #[arg(
-        long,
-        global = true,
-        env = "TORNGAT_CA_FILE",
-        default_value = http::DEFAULT_CA_FILE
-    )]
-    ca_file: PathBuf,
+    /// api.torngat whatever its address. Default: ~/.config/torngat/ca.pem if it exists (`torngat
+    /// trust` writes it), else the node's own copy, /var/lib/torngat/identity/ca.pem
+    #[arg(long, global = true, env = "TORNGAT_CA_FILE")]
+    ca_file: Option<PathBuf>,
     /// The administrator's key file (certificate and private key, PEM), made with `torngat
     /// admin-key new`: the client proves this key to the API. Default:
     /// ~/.config/torngat/admin.pem
@@ -119,6 +115,10 @@ enum Command {
         /// Where to write it (default ~/.config/torngat/ca.pem)
         #[arg(long)]
         out: Option<PathBuf>,
+        /// Replace a file that holds another CA certificate (refused otherwise: a cluster made
+        /// again has another CA)
+        #[arg(long)]
+        force: bool,
     },
     /// The version of this client and of the server
     Version,
@@ -156,10 +156,15 @@ enum AdminKeyCmd {
         /// `torngatk1-sha256:<64 hex>`, as `torngat admin-key new` printed it
         fingerprint: String,
     },
-    /// Remove a key: refused for the last one
+    /// Remove a key: refused for the last one and for the key of --key-file (remove it with
+    /// another key)
     Remove {
         #[arg(value_parser = parse_name)]
         name: Name,
+        /// Remove it only if it is this key (`torngatk1-sha256:<64 hex>`): another key put under
+        /// that name meanwhile stays
+        #[arg(long)]
+        fingerprint: Option<String>,
     },
     /// Replace the key of --key-file by the key of --new-key-file: adds the new key, makes one
     /// call with it, then removes the old one. Stops before the removal if the call fails. Run it
@@ -1174,7 +1179,7 @@ async fn level(c: &Client, cmd: &LevelCmd) -> Result<(), String> {
 async fn version(cli: &Cli) {
     use torngat_api::version::{NAME, VERSION, VersionInfo};
     let server = async {
-        let c = Client::new(&cli.api, &key_file(cli)?, &cli.ca_file)?;
+        let c = Client::new(&cli.api, &key_file(cli)?, &ca_file(cli))?;
         let body = c.request("GET", "/v1/version", None).await?;
         serde_json::from_slice::<VersionInfo>(&body).map_err(|e| e.to_string())
     }
@@ -1203,6 +1208,16 @@ fn config_file(file: &str) -> Result<PathBuf, String> {
         .filter(|h| !h.is_empty())
         .ok_or("HOME is not set: give the file's path")?;
     Ok(PathBuf::from(home).join(".config/torngat").join(file))
+}
+
+/// --ca-file, or its default: `~/.config/torngat/ca.pem` if it exists, else the node's copy.
+fn ca_file(cli: &Cli) -> PathBuf {
+    cli.ca_file.clone().unwrap_or_else(|| {
+        config_file("ca.pem")
+            .ok()
+            .filter(|p| p.exists())
+            .unwrap_or_else(|| PathBuf::from(http::DEFAULT_CA_FILE))
+    })
 }
 
 /// --key-file, or its default.
@@ -1251,27 +1266,32 @@ fn new_admin_key(cli: &Cli, label: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The keys the cluster holds, as the API lists them: (name, fingerprint).
-async fn admin_keys(c: &Client) -> Result<Vec<(String, String)>, String> {
-    let v = parse(&c.request("GET", ADMIN_KEYS, None).await?)?;
-    Ok(v["keys"]
-        .as_array()
-        .ok_or("the answer holds no key list")?
-        .iter()
-        .map(|k| {
-            (
-                k["name"].as_str().unwrap_or_default().to_owned(),
-                k["fingerprint"].as_str().unwrap_or_default().to_owned(),
-            )
+/// The keys the cluster holds, as the API lists them.
+async fn admin_keys(c: &Client) -> Result<Vec<AdminKeyEntry>, http::ApiError> {
+    let body = c.request("GET", ADMIN_KEYS, None).await?;
+    serde_json::from_slice::<AdminKeyList>(&body)
+        .map(|l| l.keys)
+        .map_err(|e| http::ApiError {
+            status: 0,
+            text: format!("the answer is not a key list: {e}"),
         })
-        .collect())
 }
 
 const ADMIN_KEYS: &str = "/v1/platform/adminKeys";
 
+/// How long `admin-key replace` waits before it tries a refused new key again: the API refuses a
+/// key not in a list read at most a second ago.
+const NEW_KEY_WAIT: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// `DELETE` of the key `name`, only if it is the key `fingerprint`.
+fn remove_key_path(name: &str, fingerprint: &str) -> String {
+    format!("{ADMIN_KEYS}/{name}?fingerprint={fingerprint}")
+}
+
 /// `admin-key replace`: each step reads the list again, so that a run cut part-way (or a change
 /// of leader) is finished by running it again; the old key is removed only once the new one has
-/// made a call. The cluster never holds no key: the API refuses to remove the last one.
+/// made a call, and only if it is still that key. The cluster never holds no key: the API refuses
+/// to remove the last one, and the key a request is made with.
 async fn replace_admin_key(
     cli: &Cli,
     new_key_file: &std::path::Path,
@@ -1285,34 +1305,68 @@ async fn replace_admin_key(
     if old == new {
         return Err("the new key file holds the same key as --key-file".into());
     }
-    // 1. Added, with the old key, unless an earlier run did it.
-    let c = Client::with_key(&cli.api, old_key, &cli.ca_file)?;
-    match admin_keys(&c).await {
-        Ok(keys) if keys.iter().any(|(_, f)| *f == new) => {}
-        Ok(_) => {
-            let body = json!({"name": name, "fingerprint": new});
-            c.request("POST", ADMIN_KEYS, Some(body.to_string().into_bytes()))
-                .await
-                .map_err(|e| format!("the new key was not added: {e}"))?;
-            eprintln!("Added the new key as {name}.");
+    let ca_file = ca_file(cli);
+    // 1. Added, with the old key, unless an earlier run did it. Known afterwards: whether the
+    // new key is listed, and under which name (`None`: the old key is refused, not known).
+    let c = Client::with_key(&cli.api, old_key, &ca_file)?;
+    let listed_as = match admin_keys(&c).await {
+        Ok(keys) => {
+            match keys.into_iter().find(|k| k.fingerprint == new) {
+                Some(k) => Some(k.name),
+                None => {
+                    let body = AdminKeyEntry {
+                        name: name.clone(),
+                        fingerprint: new.clone(),
+                    };
+                    let body = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
+                    c.request("POST", ADMIN_KEYS, Some(body))
+                    .await
+                    .map_err(|e| {
+                        format!("the new key was not added ({e}): nothing changed, the old key is kept")
+                    })?;
+                    eprintln!("Added the new key as {name}.");
+                    Some(name.clone())
+                }
+            }
         }
         // The old key no longer opens the API: an earlier run may have gone past step 3.
-        Err(e) if e.contains("UNAUTHENTICATED") => {
+        Err(e) if e.status == 401 => {
             eprintln!("The old key is refused: going on with the new one.");
+            None
         }
-        Err(e) => return Err(e),
-    }
-    // 2. One call with the new key: the new file works.
-    let c = Client::with_key(&cli.api, new_key, &cli.ca_file)?;
-    let keys = admin_keys(&c).await.map_err(|e| {
-        format!(
-            "the call with the new key failed ({e}): the old key is kept, and the new one stays \
-             added if it was; run this again, or remove it (torngat admin-key remove {name})"
-        )
+        Err(e) => {
+            return Err(format!(
+                "the key list could not be read with the old key ({e}): nothing changed"
+            ));
+        }
+    };
+    // 2. One call with the new key: the new file works. A controller other than the one that
+    // added it may refuse it for up to a second (its list of refused keys is that old at most):
+    // once refused, it is tried once more.
+    let c = Client::with_key(&cli.api, new_key, &ca_file)?;
+    let keys = match admin_keys(&c).await {
+        Err(e) if e.status == 401 => {
+            tokio::time::sleep(NEW_KEY_WAIT).await;
+            admin_keys(&c).await
+        }
+        r => r,
+    };
+    let keys = keys.map_err(|e| match &listed_as {
+        Some(n) => format!(
+            "the call with the new key failed ({e}): the old key is kept, and the new one is \
+             listed as {n}; run this again, or remove the new one (torngat admin-key remove {n} \
+             --fingerprint {new})"
+        ),
+        None => format!(
+            "the call with the new key failed ({e}), and the old key is refused: neither key opens \
+             the API from here (check --api and --ca-file; if both were removed, use another \
+             administrator key)"
+        ),
     })?;
-    // 3. The old key removed, with the new one, if it is still there.
-    if let Some((old_name, _)) = keys.iter().find(|(_, f)| *f == old) {
-        c.request("DELETE", &format!("{ADMIN_KEYS}/{old_name}"), None)
+    // 3. The old key removed, with the new one, if it is still there under that fingerprint.
+    if let Some(k) = keys.iter().find(|k| k.fingerprint == old) {
+        let old_name = &k.name;
+        c.request("DELETE", &remove_key_path(old_name.as_str(), &old), None)
             .await
             .map_err(|e| {
                 format!(
@@ -1347,13 +1401,14 @@ async fn run(cli: &Cli) -> Result<(), String> {
         Command::Trust {
             ca_fingerprint,
             out,
+            force,
         } => {
             let out = out.clone().map_or_else(|| config_file("ca.pem"), Ok)?;
-            return trust(&cli.api, ca_fingerprint, &out).await;
+            return trust(&cli.api, ca_fingerprint, &out, *force).await;
         }
         _ => {}
     }
-    let client = Client::new(&cli.api, &key_file(cli)?, &cli.ca_file)?;
+    let client = Client::new(&cli.api, &key_file(cli)?, &ca_file(cli))?;
     let c = &client;
     let project = cli.project.as_deref();
     match &cli.command {
@@ -1510,29 +1565,34 @@ async fn run(cli: &Cli) -> Result<(), String> {
             }
         }
         Command::AdminKey(AdminKeyCmd::List) => {
-            let v = parse(&c.request("GET", ADMIN_KEYS, None).await?)?;
+            let keys = admin_keys(c).await?;
             if cli.output == Some(Format::Json) {
-                print_json(&v);
+                print_json(&json!(AdminKeyList { keys }));
             } else {
-                let rows = admin_keys_rows(&v);
+                let rows = admin_keys_rows(&keys);
                 print(&output::table(&["NAME", "FINGERPRINT"], &rows));
             }
             Ok(())
         }
         Command::AdminKey(AdminKeyCmd::Add { name, fingerprint }) => {
             let fingerprint = torngat_pki::admin::AdminFingerprint::parse(fingerprint)?;
-            let body = json!({"name": name, "fingerprint": fingerprint.to_string()});
-            answer(
-                &c.request("POST", ADMIN_KEYS, Some(body.to_string().into_bytes()))
-                    .await?,
-            );
+            let body = AdminKeyEntry {
+                name: name.clone(),
+                fingerprint: fingerprint.to_string(),
+            };
+            let body = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
+            answer(&c.request("POST", ADMIN_KEYS, Some(body)).await?);
             Ok(())
         }
-        Command::AdminKey(AdminKeyCmd::Remove { name }) => {
-            answer(
-                &c.request("DELETE", &format!("{ADMIN_KEYS}/{name}"), None)
-                    .await?,
-            );
+        Command::AdminKey(AdminKeyCmd::Remove { name, fingerprint }) => {
+            let path = match fingerprint {
+                Some(f) => remove_key_path(
+                    name.as_str(),
+                    &torngat_pki::admin::AdminFingerprint::parse(f)?.to_string(),
+                ),
+                None => format!("{ADMIN_KEYS}/{name}"),
+            };
+            answer(&c.request("DELETE", &path, None).await?);
             Ok(())
         }
         Command::Version
@@ -1618,24 +1678,27 @@ async fn renewal_token(
 }
 
 /// The rows of `admin-key list`.
-fn admin_keys_rows(v: &Value) -> Vec<Vec<String>> {
-    v["keys"]
-        .as_array()
-        .map(|keys| {
-            keys.iter()
-                .map(|k| {
-                    ["name", "fingerprint"]
-                        .map(|f| output::sanitize(k[f].as_str().unwrap_or_default().as_bytes()))
-                        .to_vec()
-                })
-                .collect()
+fn admin_keys_rows(keys: &[AdminKeyEntry]) -> Vec<Vec<String>> {
+    keys.iter()
+        .map(|k| {
+            vec![
+                k.name.to_string(),
+                output::sanitize(k.fingerprint.as_bytes()),
+            ]
         })
-        .unwrap_or_default()
+        .collect()
 }
 
 /// `trust`: the CA certificate of the chain the API at `api` presents, written to `out` only if
-/// its SHA-256 is `fingerprint`.
-async fn trust(api: &str, fingerprint: &str, out: &std::path::Path) -> Result<(), String> {
+/// its SHA-256 is `fingerprint`. A file `out` that holds something else (another cluster's CA, or
+/// what cannot be read as one certificate) is replaced only with `force`; checked before the API
+/// is called, and again before the file is replaced.
+async fn trust(
+    api: &str,
+    fingerprint: &str,
+    out: &std::path::Path,
+    force: bool,
+) -> Result<(), String> {
     let want = fingerprint
         .strip_prefix("sha256:")
         .and_then(torngat_pki::unhex::<32>)
@@ -1643,7 +1706,30 @@ async fn trust(api: &str, fingerprint: &str, out: &std::path::Path) -> Result<()
         .ok_or(
             "--ca-fingerprint: expected sha256:<64 lowercase hex>, the CA line of torngatd init",
         )?;
+    let check = || -> Result<(), String> {
+        let Ok(held) = std::fs::read(out) else {
+            return Ok(());
+        };
+        let certs = torngat_pki::pem_certs(&held).unwrap_or_default();
+        match certs.as_slice() {
+            [one] if want.matches(one) => Ok(()),
+            _ if force => Ok(()),
+            [one] => Err(format!(
+                "{} holds another CA certificate ({}): give --force to replace it (a cluster \
+                 made again has another CA), or --out for another file",
+                out.display(),
+                torngat_pki::CaHash::of(one)
+            )),
+            _ => Err(format!(
+                "{} exists and is not one CA certificate: give --force to replace it, or --out \
+                 for another file",
+                out.display()
+            )),
+        }
+    };
+    check()?;
     let ca = http::fetch_ca(api, &want).await?;
+    check()?;
     let pem = torngat_pki::cert_pem(&ca);
     let tmp = out.with_extension("pem.new");
     let _ = std::fs::remove_file(&tmp);

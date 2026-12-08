@@ -192,21 +192,30 @@ async fn a_removed_key_is_refused_on_its_open_connection() {
     .await;
     c.write_all(&keep()).await.unwrap();
     assert_eq!(read_answer(&mut c).await, "HTTP/1.1 401 Unauthorized");
+    // A key written by another than this server is taken once the list of refused keys has aged.
+    tokio::time::sleep(torngat_apiserver::admin_keys::CACHE_MAX_AGE).await;
     assert_eq!(s.send(other(), GET).await.unwrap(), "HTTP/1.1 200 OK");
     s.store.shutdown().await.unwrap();
 }
 
 /// A resumed session is the key of the handshake that made it, checked at each request as any
-/// other: once that key is removed, a connection that resumes its session is refused. rustls has
-/// no renegotiation, so a client cannot change its certificate on a connection (edge 12).
+/// other: while that key is stored, a connection that resumes its session is let in; once it is
+/// removed, one is refused. rustls has no renegotiation, so a client cannot change its
+/// certificate on a connection (edge 12).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_resumed_session_is_checked_as_its_first_key() {
     let s = server(Listener::Loopback).await;
     let config = testing::client_config(s.ca.cert_der(), admin());
-    let mut c = s.connect_with(config.clone()).await;
-    c.write_all(GET).await.unwrap();
-    assert_eq!(status_line(&mut c).await.unwrap(), "HTTP/1.1 200 OK");
-    drop(c);
+    for kind in [rustls::HandshakeKind::Full, rustls::HandshakeKind::Resumed] {
+        let mut c = s.connect_with(config.clone()).await;
+        assert_eq!(c.get_ref().1.handshake_kind(), Some(kind));
+        c.write_all(GET).await.unwrap();
+        assert_eq!(
+            status_line(&mut c).await.unwrap(),
+            "HTTP/1.1 200 OK",
+            "{kind:?}"
+        );
+    }
     testing::write_keys(
         &s.store,
         &AdminKeys::one(torngat_api::Name::new("other").unwrap(), OTHER.1),

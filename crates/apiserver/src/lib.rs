@@ -75,6 +75,8 @@ pub const HEAD_TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Clone, Debug)]
 pub struct AppState {
     pub store: Store,
+    /// The administrator keys as last read, shared by every request ([`admin_keys::KeyCache`]).
+    pub admin_keys: admin_keys::KeyCache,
     /// Pin of the cluster CA, embedded in the join tokens this server hands out.
     pub ca_hash: torngat_pki::CaHash,
     pub backup: Backup,
@@ -321,8 +323,20 @@ pub async fn serve_tls<S>(
 where
     S: Stream<Item = std::io::Result<tokio_rustls::server::TlsStream<TcpStream>>>,
 {
+    serve_app(incoming, router(state), listener).await
+}
+
+/// [`serve_tls`] of `app`: [`router`], or (tests) a layer around it.
+pub(crate) async fn serve_app<S>(
+    incoming: S,
+    app: Router,
+    listener: Listener,
+) -> Result<(), ServeError>
+where
+    S: Stream<Item = std::io::Result<tokio_rustls::server::TlsStream<TcpStream>>>,
+{
     let limit = (listener == Listener::Network).then(auth::RefusalLimit::default);
-    let conns = Connections::new(router(state), MAX_CONNECTIONS, limit);
+    let conns = Connections::new(app, MAX_CONNECTIONS, limit);
     let mut incoming = std::pin::pin!(incoming);
     while let Some(conn) = incoming.next().await {
         let Ok(tls) = conn else { continue };
