@@ -238,6 +238,9 @@ booted. It then restarts `torngatd` to run the controller's services, and the le
 - A voter whose removal cannot be made yet (the other voters have no majority that answers) stays `removing` with
   no time limit and is removed once they do. A node told of a later membership of its cluster while it runs as a
   controller now ends the one it holds, as other nodes do.
+- Known gap: a controller member removed while its `torngatd` is stopped never finishes its leave once that is
+  started again. Stop it and run `torngatd member reset` on that node (see
+  [Troubleshooting](troubleshooting.md)). A later version closes this (#241).
 
 - The node must hold its key in its TPM, and the cluster's boot setting must name certificates in its `boot` and `db`
   lists. Otherwise `torngat node set-roles` refuses the role and says why.
