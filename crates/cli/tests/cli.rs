@@ -2434,3 +2434,64 @@ async fn pasted_key_text_is_never_printed() {
     }
     e.store.shutdown().await.unwrap();
 }
+
+/// PR 8b, case 25: `torngat instance console`, given only a controller that does not lead, follows
+/// the `307` to the leader and prints the console output the leader reads from the node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_cli_reads_console_output_through_a_follower() {
+    use torngat_apiserver::{ConsoleError, Consoles};
+    let dir = tempfile::TempDir::new().unwrap();
+    // Each controller says who read the output; only the leader is asked.
+    let consoles = |id: u64| {
+        Consoles::new(
+            move |_, _, _| async move { Ok(format!("console of vm-1, read by m{id}").into_bytes()) },
+            |_, _, _| async { Err(ConsoleError::Unreachable) },
+        )
+    };
+    let bounds = (
+        std::time::Duration::from_secs(3),
+        std::time::Duration::from_secs(10),
+    );
+    let three = testing::Three::form_with(dir.path(), Listener::Network, consoles, bounds).await;
+    let ca = dir.path().join(CA);
+    std::fs::write(&ca, three.ca.cert_pem()).unwrap();
+    write_private(&dir.path().join("key"), testing::admin_key().0.as_bytes());
+    let leader = three.leader_id().await;
+    let follower = three.others(leader)[0];
+    let vm = json!({
+        "metadata": {"name": "vm-1",
+            "scope": {"kind": "project", "org": "acme", "project": "web"},
+            "uid": "01938f6e-0000-7000-8000-000000000001", "generation": 1},
+        "spec": {"vcpus": 1, "memory_mib": 64},
+        "status": {"node": "n1", "phase": "running"},
+    });
+    three
+        .store(leader)
+        .put(
+            Key::new(
+                "compute",
+                ["orgs", "acme", "projects", "web", "instances", "vm-1"],
+            )
+            .unwrap(),
+            serde_json::to_vec(&vm).unwrap(),
+            Precondition::Absent,
+        )
+        .await
+        .unwrap();
+    let api = format!("https://{}", three.api(follower));
+    let o = exec_in(
+        dir.path(),
+        &["--project", "acme/web", "instance", "console", "vm-1"],
+        "key",
+        &api,
+        Some(&ca),
+    )
+    .await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(
+        o.stdout.contains(&format!("console of vm-1, read by m{leader}")),
+        "{}",
+        o.stdout
+    );
+    three.shutdown().await;
+}
