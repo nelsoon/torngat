@@ -1417,3 +1417,29 @@ async fn a_reset_in_its_own_cluster_waits_for_a_renewal() {
     );
     r.stop().await;
 }
+/// A reset given a controller address (`--controller`) removes the node's list of controllers, as
+/// `set-controller` does: the node dials that address, not a list of the cluster it leaves. Without
+/// one, the list is kept (a former voter keeps its list) and so is the fence either way.
+#[test]
+fn a_reset_with_a_controller_address_forgets_the_list() {
+    let list = torngat_agent::controllers::LIST_FILE;
+    let fence = torngat_agent::controllers::FENCE_FILE;
+    for (had, given) in [
+        (None, Some("192.0.2.7:7443")),
+        (Some("192.0.2.1:7443"), None),
+    ] {
+        let cfg = NodeConfig {
+            controller: had.map(Into::into),
+            ..node(Some(section(4, MemberKind::Controller)), Role::Controller)
+        };
+        let data = tempfile::tempdir().unwrap();
+        let d = data.path();
+        standby_state(d, &cfg);
+        std::fs::write(d.join(list), b"{}").unwrap();
+        std::fs::write(d.join(fence), b"{}").unwrap();
+        let r = reset(d, given, || Ok(zeroize::Zeroizing::new("yes\n".to_owned()))).unwrap();
+        assert_eq!(!d.join(list).exists(), given.is_some(), "{given:?}");
+        assert_eq!(r.wiped.contains(&d.join(list)), given.is_some());
+        assert!(d.join(fence).exists());
+    }
+}

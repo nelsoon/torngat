@@ -1774,6 +1774,7 @@ mod tests {
             cert_path: None,
             reconnect: torngat_agent::backoff::Policy::AGENT,
             member: None,
+            follow: None,
         };
         let issuer = Issuer::Controller(Box::new(agent), d.to_path_buf(), 2);
         let s2 = Name::new("s2").unwrap();

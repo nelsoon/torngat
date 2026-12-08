@@ -124,6 +124,8 @@ async fn env() -> Env {
         uploads: None,
         consoles: consoles(links),
         controller_node: None,
+        leader: torngat_controller::leader::Leader::unnamed(store.clone()),
+        current: torngat_controller::leader::Current::new(store.clone()),
     });
     Env {
         api,
@@ -191,6 +193,7 @@ fn unenrolled_cfg(e: &Env, cert_pem: Vec<u8>, key_pem: Vec<u8>) -> AgentConfig {
         cert_path: None,
         reconnect: torngat_agent::backoff::Policy::AGENT,
         member: None,
+        follow: None,
     }
 }
 

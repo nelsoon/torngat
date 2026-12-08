@@ -40,7 +40,17 @@ Improvement Proposals ([AIP](https://google.aip.dev)). Mutations that take time 
 
 - Desired state and durable status go through Raft (3 or 5 voters; 1 on a single node). Liveness
   and metrics are soft state kept in memory.
-- Agents connect out to the controller and keep one connection. They connect again after a random
+- Agents connect out to the controller that leads and keep one connection (with HTTP/2 keepalive:
+  a ping every 5 s, 5 s for its answer). Each keeps the list of controllers the leader sends it
+  (`Sync` kind `CONTROLLERS`, `<data>/controllers.json`) and tries in a round: its own endpoint on a
+  controller, the controller of its last comparison, its list from a place taken from its name, its
+  `node.json` address. A controller that does not lead refuses every control call before its
+  handler (`crates/controller/src/leader.rs`, the interceptor of `serve`) with `UNAVAILABLE` and the
+  leader's node and endpoint in metadata; the agent dials that hint next and never keeps it
+  (`crates/agent/src/controllers.rs`). Calls made once (member certificates, the controller keys,
+  the host target) go through the same rounds (`to_leader`). The agent keeps a fence on disk (the
+  store history and the highest revision it acted on) and refuses a comparison of that history
+  below it. Only a whole round without a session waits. They connect again after a random
   wait under a cap that starts at 1 s and doubles to 20 s, reset only by a session whose stream reached
   its first comparison and lasted 2 minutes (a wait ends early when a usable renewed certificate appears in
   the node's certificate file), and their periodic calls start at a random point of their period
@@ -319,9 +329,8 @@ of the model from day one.
   The leader's reconciler (`membership::promotion`) then makes it a voter, one voter per change, once its node
   passes the add's checks and the level gate, reports that it runs the services, is caught up and heard from
   within 5 s, and every voter has its record's `ready` write (or, 10 s after it, a majority of them); the record
-  becomes `voter` once the committed membership has it. Agents and the API still use the first controller's
-  address until PR 7 and PR 8: if leadership moves to another voter, nodes are not served until the first
-  controller leads again. Any number of voters is allowed; the quorum is a majority (two voters tolerate no
+  becomes `voter` once the committed membership has it. Agents follow the leader; the API still answers only
+  on the controller that leads until PR 8. Any number of voters is allowed; the quorum is a majority (two voters tolerate no
   loss, three or four tolerate one). A node whose role is the controller's acts only on the instructions that
   end its membership (a leave of its own, a join for a later id of its cluster, never on the first
   controller): it writes the role of an agent first, and its store and keys are wiped at its next

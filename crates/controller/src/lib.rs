@@ -20,6 +20,7 @@ mod images;
 mod interfaces;
 pub mod join;
 pub mod keys;
+pub mod leader;
 pub mod level;
 pub mod links;
 pub mod member_certs;
@@ -94,12 +95,16 @@ pub struct Controller {
     cluster: Option<torngat_store::ClusterUid>,
     /// Nonces sent for boot proofs ([`boot::prove_boot`]), each used once and briefly.
     boot_nonces: Arc<torngat_attest::boot::Nonces>,
+    /// Who leads the store's group, as this replica sees it ([`leader::Leader`]).
+    pub leader: leader::Leader,
+    /// Whether this controller is current as the leader ([`leader::Current`]): recorded by its
+    /// node index's confirmations.
+    pub current: leader::Current,
 }
 
 impl Controller {
     pub fn new(store: Store, platform_key: Arc<PlatformKey>) -> Self {
         Self {
-            store,
             live: Liveness::default(),
             links: links::Links::default(),
             platform_key,
@@ -107,7 +112,16 @@ impl Controller {
             ca: None,
             cluster: None,
             boot_nonces: Arc::default(),
+            leader: leader::Leader::unnamed(store.clone()),
+            current: leader::Current::new(store.clone()),
+            store,
         }
+    }
+
+    /// Names the leader with `leader` (its node and addresses, from the member records).
+    pub fn with_leader(mut self, leader: leader::Leader) -> Self {
+        self.leader = leader;
+        self
     }
 
     /// Tells nodes of their membership of the store's Raft group, in the cluster `uid`.
@@ -352,8 +366,9 @@ impl Stop {
 }
 
 /// Serves the control protocol on a bound listener, with mandatory client certificates signed
-/// by `tls.client_ca_pem`, until `stop` ([`Stop`]). Callers must also be enrolled (see
-/// [`identity::authenticate`]).
+/// by `tls.client_ca_pem`, until `stop` ([`Stop`]). Every call is refused first unless this
+/// replica takes itself for the leader ([`leader::refuse_unless_leading`]); callers must also be
+/// enrolled (see [`identity::authenticate`]).
 pub async fn serve(
     ctl: Controller,
     listener: tokio::net::TcpListener,
@@ -362,13 +377,16 @@ pub async fn serve(
 ) -> Result<(), ServeError> {
     let config = tls::server_config(tls.cert, Some(&tls.client_ca_pem))?;
     let incoming = tls::incoming(listener, config, CONTROL_HANDSHAKES);
+    let leader = ctl.leader.clone();
+    let service = torngat_proto::v1::control_server::ControlServer::new(ControlService::new(ctl))
+        .max_decoding_message_size(sync_service::MAX_UP_MESSAGE);
     let server = tonic::transport::Server::builder()
         // Per connection; a node has one sync stream at a time.
         .max_concurrent_streams(32)
-        .add_service(
-            torngat_proto::v1::control_server::ControlServer::new(ControlService::new(ctl))
-                .max_decoding_message_size(sync_service::MAX_UP_MESSAGE),
-        )
+        .add_service(tonic::service::interceptor::InterceptedService::new(
+            service,
+            move |req: tonic::Request<()>| leader::refuse_unless_leading(&leader).map(|()| req),
+        ))
         .serve_with_incoming_shutdown(incoming, stop.clone().requested());
     stop.bound(server).await
 }

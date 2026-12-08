@@ -49,6 +49,9 @@ pub struct Lists {
     /// JSON of `torngat_api::node::MemberInstruction`; `None`: nothing to do about the node's
     /// membership of the store (the node keeps what it has).
     pub member: Option<Vec<u8>>,
+    /// JSON of `torngat_api::node::ControllerList`; `None`: none sent (a controller of an earlier
+    /// release, or one that cannot tell): the node keeps the list it has.
+    pub controllers: Option<Vec<u8>>,
 }
 
 /// What a heartbeat carries about the stream.
@@ -74,6 +77,11 @@ impl Synced {
     /// The state machine, for tests and the load tool.
     pub fn state(&self) -> &SyncState {
         &self.state
+    }
+
+    /// Sets the fence the node kept on disk ([`SyncState::set_fence`]).
+    pub fn set_fence(&mut self, fence: Option<crate::controllers::Fence>) {
+        self.state.set_fence(fence);
     }
 
     /// A new stream: its inventory pages, the first with what the node says of itself, the last
@@ -160,6 +168,7 @@ impl Synced {
                 Kind::ImageSettings => settings = Some(json),
                 Kind::Networks => lists.networks = Some(json),
                 Kind::Member => lists.member = Some(json),
+                Kind::Controllers => lists.controllers = Some(json),
                 Kind::Unspecified => {}
             }
         }

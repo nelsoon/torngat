@@ -109,6 +109,7 @@ async fn tpm_join_and_mtls_with_the_tpm_key() {
             cert_path: None,
             reconnect: torngat_agent::backoff::Policy::AGENT,
             member: None,
+            follow: None,
         },
         FakeRuntime::default(),
         torngat_agent::storage::NoDriver,
@@ -295,6 +296,7 @@ async fn boot_proof_at_join_and_on_request() {
             cert_path: None,
             reconnect: torngat_agent::backoff::Policy::AGENT,
             member: None,
+            follow: None,
         },
         FakeRuntime::default(),
         torngat_agent::storage::NoDriver,
@@ -398,6 +400,7 @@ async fn a_controller_member_proves_its_boot_and_takes_the_keys() {
         cert_path: None,
         reconnect: torngat_agent::backoff::Policy::AGENT,
         member: None,
+        follow: None,
     };
     tokio::spawn(torngat_agent::run(
         cfg.clone(),

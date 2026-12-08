@@ -335,6 +335,7 @@ pub async fn node_cfg(e: &Env, name: &str, phase: &str) -> torngat_agent::AgentC
         cert_path: None,
         reconnect: torngat_agent::backoff::Policy::AGENT,
         member: None,
+        follow: None,
     }
 }
 
@@ -365,6 +366,7 @@ pub async fn node_cfg_valid(
         cert_path: None,
         reconnect: torngat_agent::backoff::Policy::AGENT,
         member: None,
+        follow: None,
     }
 }
 

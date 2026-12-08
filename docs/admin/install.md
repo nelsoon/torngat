@@ -52,7 +52,7 @@
 
 | Port | Where | Use |
 |---|---|---|
-| 7443/tcp | controller | control connections from nodes (mutual TLS) |
+| 7443/tcp | controller | control connections from nodes (mutual TLS): every node must reach it on every controller |
 | 7444/tcp | controller | joining |
 | 8080/tcp | controller, loopback only | API, with TLS, for the controller itself ([below](#the-api)) |
 | 8443/tcp | controller | API, with TLS, for other machines ([below](#the-api)) |

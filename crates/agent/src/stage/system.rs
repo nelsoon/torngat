@@ -566,15 +566,18 @@ fn fresh_read(node: &Path) -> Result<File, DiskError> {
     Ok(dev)
 }
 
-/// The controller as the node's own identity reaches it. Each answer is asked over a new
-/// connection: the one at the end of a long write may be gone.
+/// The controller that leads, as the node's own identity reaches it ([`crate::to_leader`]). Each
+/// answer is asked over a new connection: the one at the end of a long write may be gone.
 #[derive(Debug)]
 pub struct ControllerTargets(pub AgentConfig);
 
 impl TargetSource for ControllerTargets {
     async fn fetch(&mut self) -> Result<Target, TargetError> {
-        let mut client = crate::connect(&self.0).await.map_err(target_error)?;
-        crate::host::target(&mut client).await.map_err(target_error)
+        crate::to_leader(&self.0, |mut client| async move {
+            crate::host::target(&mut client).await
+        })
+        .await
+        .map_err(target_error)
     }
 }
 

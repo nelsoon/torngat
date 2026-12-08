@@ -185,6 +185,10 @@ On a standby controller itself, with `torngatd` stopped, `torngatd member reset`
 (`--controller <host:port>` on the first controller), and `--replaced` deletes the copies a restore in place set
 aside (see [Clear a standby's copy](nodes.md#clear-a-standbys-copy)).
 
+On any node, with `torngatd` stopped, `torngatd set-controller <host>:7443` makes that controller the address the node
+dials and forgets its list of controllers: for a node that can reach no controller of its list any more (see
+[More controllers](nodes.md#more-controllers)).
+
 ## Boot proof
 
 ```sh

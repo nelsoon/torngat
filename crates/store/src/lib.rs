@@ -460,7 +460,14 @@ impl Store {
     /// (a partitioned leader keeps believing it until it hears otherwise). For a cheap check
     /// between [`Store::confirm_leader`] calls.
     pub fn believes_leader(&self) -> bool {
-        self.raft.metrics().borrow_watched().current_leader == Some(self.id)
+        self.known_leader() == Some(self.id)
+    }
+
+    /// The leader this replica knows now, from its Raft metrics, without asking anyone (itself
+    /// included): for routing only, never proof that it still leads (see
+    /// [`Store::believes_leader`]).
+    pub fn known_leader(&self) -> Option<NodeId> {
+        self.raft.metrics().borrow_watched().current_leader
     }
 
     /// This replica's last log index, last applied index and last snapshot's index (0 for
@@ -741,14 +748,15 @@ impl Store {
     }
 
     /// Waits until this replica has applied what `linearizer` requires, or `deadline`.
+    /// Its answer: the read index, every entry up to which this replica has now applied.
     async fn await_ready(
         &self,
         linearizer: Linearizer<TypeConfig>,
         deadline: tokio::time::Instant,
-    ) -> Result<(), StoreError> {
+    ) -> Result<u64, StoreError> {
         let wait = deadline.saturating_duration_since(tokio::time::Instant::now());
         match linearizer.try_await_ready(&self.raft, Some(wait)).await {
-            Ok(Ok(_)) => Ok(()),
+            Ok(Ok(state)) => Ok(state.read_log_id().index()),
             Ok(Err(_)) => Err(StoreError::Unavailable),
             Err(_) if self.stopping.load(Ordering::SeqCst) => Err(StoreError::Closed),
             Err(fatal) => Err(StoreError::Raft(fatal.to_string())),
@@ -776,7 +784,7 @@ impl Store {
         }
         let deadline = tokio::time::Instant::now() + self.read_timeout;
         let linearizer = self.leader_linearizer(deadline).await?;
-        self.await_ready(linearizer, deadline).await
+        self.await_ready(linearizer, deadline).await.map(drop)
     }
 
     /// [`Store::confirm_leader`] with a bound on each of its two steps, telling a definite answer
@@ -787,6 +795,19 @@ impl Store {
         quorum: Duration,
         apply: Duration,
     ) -> Result<(), Unconfirmed> {
+        self.confirm_leader_index_within(quorum, apply)
+            .await
+            .map(drop)
+    }
+
+    /// [`Store::confirm_leader_within`], answering the read index of the confirmation: this
+    /// replica has applied every entry up to it, and a watch subscribed before holds every change
+    /// up to it once drained.
+    pub async fn confirm_leader_index_within(
+        &self,
+        quorum: Duration,
+        apply: Duration,
+    ) -> Result<u64, Unconfirmed> {
         let unconfirmed = |e: StoreError, late: Unconfirmed| match e {
             StoreError::NotLeader { leader } => Unconfirmed::NotLeader { leader },
             StoreError::Unavailable => late,

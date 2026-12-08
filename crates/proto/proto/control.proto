@@ -8,6 +8,10 @@ package torngat.control.v1;
 
 import "storage.proto";
 
+// A controller that does not lead (as its Raft state shows: no quorum round) refuses every call
+// before anything else is read, with UNAVAILABLE and the response metadata `torngat-not-leader: 1`,
+// plus `torngat-leader: <node>` and `torngat-leader-address: <ip:port>` (its control endpoint) when
+// it knows them. A controller of an earlier release answers UNAVAILABLE without them.
 service Control {
   // Report (or refresh) this node's inventory. Idempotent.
   rpc Register(RegisterRequest) returns (RegisterResponse);
@@ -156,6 +160,9 @@ enum Kind {
   // One object per node, id "": what the node is told of its membership of the store's Raft group
   // (a node that is or was a non-voting member), JSON of torngat_api::node::MemberInstruction.
   MEMBER = 8;
+  // One object per node, id "", the same for every node: the controllers a node may dial, JSON of
+  // torngat_api::node::ControllerList. Operator information: never on a tenant route.
+  CONTROLLERS = 9;
 }
 
 // Node to controller, at the start of a stream only: the inventory, in pages.

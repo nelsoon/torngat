@@ -21,7 +21,7 @@ use torngat_keys::PlatformKey;
 use torngat_pki::Ca;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::{AgentConfig, AgentError, connect};
+use crate::{AgentConfig, AgentError, to_leader};
 
 /// Where the first controller keeps the CA (`ca.pem`, `ca.key`), under the state directory.
 pub const PKI_DIR: &str = "pki";
@@ -83,14 +83,15 @@ pub enum KeysError {
 /// unless this node's member record is a controller's that may take them now (each refusal says
 /// why).
 pub async fn fetch(cfg: &AgentConfig) -> Result<Secrets, FetchError> {
-    let answer = connect(cfg)
-        .await?
-        .get_controller_secrets(torngat_proto::v1::ControllerSecretsRequest {
-            api_version: torngat_proto::API_VERSION.into(),
-        })
-        .await
-        .map_err(AgentError::from)?
-        .into_inner();
+    let answer = to_leader(cfg, |mut client| async move {
+        Ok(client
+            .get_controller_secrets(torngat_proto::v1::ControllerSecretsRequest {
+                api_version: torngat_proto::API_VERSION.into(),
+            })
+            .await?
+            .into_inner())
+    })
+    .await?;
     Ok(Secrets::take(answer)?)
 }
 

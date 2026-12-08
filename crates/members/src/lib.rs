@@ -45,6 +45,7 @@
 #![forbid(unsafe_code)]
 
 pub mod admit;
+pub mod leader;
 pub mod level;
 
 use std::collections::BTreeSet;
@@ -63,6 +64,25 @@ pub const VERSION: u32 = 1;
 /// makes the restored controller a member under a new id: which controller is the first one is
 /// stored ([`first_key`]), never taken from this number.
 pub const FIRST_ID: NodeId = 1;
+
+/// The port of a controller's control endpoint, which nodes dial (owner's decision 3 a: every
+/// controller listens there, at the IP address of its member record's peer address).
+pub const CONTROL_PORT: u16 = torngat_api::node::ControllerList::CONTROL_PORT;
+
+/// The port of a controller's API on the network, at the same IP address (decision 3 a).
+pub const API_PORT: u16 = 8443;
+
+/// The control endpoint of the controller whose peer listener is `peer`: the same IP address at
+/// `port` ([`CONTROL_PORT`] outside tests).
+pub fn control_address(peer: SocketAddr, port: u16) -> SocketAddr {
+    SocketAddr::new(peer.ip(), port)
+}
+
+/// The API of the controller whose peer listener is `peer`: the same IP address at `port`
+/// ([`API_PORT`] outside tests).
+pub fn api_address(peer: SocketAddr, port: u16) -> SocketAddr {
+    SocketAddr::new(peer.ip(), port)
+}
 
 /// Attempts of a write that other writers keep from happening (compare-and-swap conflicts).
 const ATTEMPTS: usize = 16;
