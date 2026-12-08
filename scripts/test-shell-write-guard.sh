@@ -148,6 +148,17 @@ for g in "rebase origin/main" "reset --soft HEAD~1" "merge origin/main" "switch 
   run allow senior "git -C $W $g"
 done
 run refuse - "git -C $W checkout -- .claude/settings.json"
+# Files git writes itself (--output, archive -o, format-patch -o) are targets like any other.
+for who in - implementer senior; do
+  run refuse $who "git diff --output=.claude/hooks/x"
+  run refuse $who "git -C $W diff --output CLAUDE.md"
+  run refuse $who "git log -p --output=$R/.github/x"
+  run refuse $who "git archive -o .github/a.tar HEAD"
+  run refuse $who "git format-patch -o .claude HEAD~1"
+  run allow $who "git diff --output=/tmp/d.txt"
+  run allow $who "git format-patch -o /tmp/p HEAD~1"
+  run allow $who "git archive -o dist/a.tar HEAD"
+done
 run refuse - "git -C .claude/worktrees/h1 restore CLAUDE.md"
 run refuse senior "git -C $W restore scripts/test-integrity.sh"
 # Outside the repository: not harness paths, whatever their name.
@@ -225,6 +236,13 @@ for who in - implementer senior; do
   run refuse $who "gh api repos/o/r/pulls/12/merge -f merge_method=squash"
   run refuse $who "gh api graphql -f query='mutation { mergePullRequest(input: {pullRequestId: \"x\"}) { clientMutationId } }'"
   run refuse $who "gh api graphql -f query='mutation { enablePullRequestAutoMerge(input: {pullRequestId: \"x\"}) { clientMutationId } }'"
+  run refuse $who "gh -R o/r pr merge 5"
+  run refuse $who "gh --repo o/r pr merge 5"
+  run refuse $who "gh --repo=o/r pr merge 5"
+  run refuse $who "gh pr merge 5 -R o/r --squash"
+  run refuse $who "gh -R o/r pr edit 5 --add-label risk-high-approved"
+  run refuse $who "gh --hostname h -R o/r issue edit 5 --add-label tests-change-approved"
+  run allow $who "gh -R o/r pr view 5"
   run allow $who "gh api repos/o/r/pulls/12/merge"
   run allow $who "gh pr view 12 --json mergeable,mergeStateStatus"
   for l in risk-high-approved tests-change-approved; do
@@ -258,6 +276,20 @@ run allow - "git commit -m '$(rep 'a long line of the message -> .github/x | ; >
 run allow - "gh pr create --title x --body \"\$(cat <<'EOF'"$'\n'"$(rep $'> [!CAUTION]\n> | a | b | .github/x;\n' 250)EOF"$'\n'")\""
 run refuse - "git commit -m '$(rep 'a long line of the message ' 400)'"
 run allow - "echo $(rep '$(' 20)x$(rep ')' 20)"
+# Expanded variables are bounded: a doubling chain must not run the hook past its timeout.
+run refuse - "S=/tmp/a; $(rep 'S=$S/$S; ' 26)echo > /home/x"
+run refuse scout "S=/tmp/a; $(rep 'S=$S/$S; ' 26)echo > /tmp/x"
+run refuse - "$(rep 'A=1; ' 201)true"
+run allow - "$(rep 'A=1; ' 150)true"
+run allow - "S=$(rep a 4000); echo x > /tmp/\$S"
+run refuse - "S=$(rep a 4000); echo x > /tmp/\$S\$S"
+run refuse - "echo x > /tmp/$(rep '$a' 2100)"
+# The hook's own deadline (the test may only lower it): past it, the line is refused.
+json=$(jq -n '{tool_name:"Bash",cwd:"/r/repo",tool_input:{command:"echo hi"}}')
+rc=0; err=$(SWG_TEST_DEADLINE=0 "$hook" <<<"$json" 2>&1 >/dev/null) || rc=$?
+[[ $rc == 2 && $err == *"took over 0 s"* ]] || { echo "FAIL  deadline 0: exit $rc ($err)" >&2; fails=$((fails + 1)); }
+rc=0; SWG_TEST_DEADLINE=9 "$hook" <<<"$json" >/dev/null 2>&1 || rc=$?
+[[ $rc == 0 ]] || { echo "FAIL  SWG_TEST_DEADLINE=9 changed the result: exit $rc" >&2; fails=$((fails + 1)); }
 # A refusal message must not trip on an unset value (an exit 1 would let the call through).
 run refuse scout "git -c"
 run refuse scout "git -c alias.x"
@@ -427,7 +459,8 @@ for a in scout reviewer security-reviewer runner; do
   run refuse "$a" "git archive --output x.tar HEAD"
   run allow "$a" "S=$SP/l; git archive 4727418 -o \$S/src.tar"
   run allow "$a" "git archive --output=$SP/src.tar HEAD"
-  run refuse "$a" "git diff --output=$SP/d.txt"
+  run allow "$a" "git diff --output=$SP/d.txt" # like git diff > $SP/d.txt
+  run refuse "$a" "git diff --output=d.txt"
   run allow "$a" "for h in 51 55; do rsync -a ./ debian@10.0.2.\$h:lab/tree/; done"
   run allow "$a" "gh release verify-asset v1 x.tar"
   run allow "$a" "cd $SP/c && git init -q . && git add -A && git -c user.name=a -c user.email=a@b commit -qm i"
@@ -438,6 +471,33 @@ for a in scout reviewer security-reviewer runner; do
   run refuse "$a" "cd $SP/c && GIT_DIR=$R/.git git reset --hard"
   run refuse "$a" "cd $SP/d && patch -d $R -p1 < x.patch"
   run refuse "$a" "patch -p1 < $SP/x.patch"
+  # ...but not for what reaches beyond the copy.
+  run refuse "$a" "git -C /tmp/r push origin x"
+  run refuse "$a" "cd /tmp/r && git push"
+  run refuse "$a" "git -C /tmp/r remote add x $R"
+  run allow "$a" "git -C /tmp/r remote -v"
+  run refuse "$a" "git -C /tmp/r config core.hooksPath x"
+  run allow "$a" "git -C /tmp/r config --get user.name"
+  run refuse "$a" "git -C /tmp/r -c core.pager=x log"
+  run refuse "$a" "git -C /tmp/r -c user.signingkey=x -c gpg.program=x commit -S -m x"
+  run allow "$a" "git -c user.name=a log"
+  run refuse "$a" "git -C /tmp/r worktree add $R/.claude/y"
+  run refuse "$a" "git -C /tmp/r worktree remove /tmp/r2"
+  run allow "$a" "git -C /tmp/r worktree list"
+  run refuse "$a" "git -C /tmp/r diff --output=$R/.claude/hooks/x"
+  run refuse "$a" "git -C /tmp/r diff --output $R/x"
+  run refuse "$a" "git -C /tmp/r format-patch -o $R/p HEAD~1"
+  run allow "$a" "git -C /tmp/r diff --output=d.txt"
+  run allow "$a" "git -C /tmp/r format-patch -o /tmp/p HEAD~1"
+  # TMPDIR set on the line: $(mktemp) is no longer taken as under /tmp.
+  run refuse "$a" "export TMPDIR=$R; S=\$(mktemp -d); echo x > \$S/f"
+  run refuse "$a" "TMPDIR=/home/u; D=\$(mktemp -d) && echo x > \$D/f"
+  # A variable that starts a path component may hold ../.
+  CWD=/tmp
+  run refuse "$a" "for i in ../home/x; do echo hi > /tmp/d/\$i; done"
+  run refuse "$a" "echo hi > d/\$i"
+  run allow "$a" "echo hi > d/run\$i.log"
+  CWD=$R
   run allow "$a" "gh attestation verify --help"
   run allow "$a" "gh version"
   run allow "$a" "gh --version"

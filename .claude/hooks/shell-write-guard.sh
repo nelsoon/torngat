@@ -8,25 +8,28 @@
 #    worktree's root, judged like the repository's; the worktree root itself is not a harness
 #    path). Forms: a redirection (`>`, `>>`, `>|`, `&>`, `>&`), `tee`, `sed -i`, `perl -i`, `cp`,
 #    `mv`, `install`, `ln`, `rsync`, `scp` (not to host:path), `rm`, `rmdir`, `touch`,
-#    `truncate`, `dd of=`, `chmod`, `chown`, and `git checkout|restore|rm|mv|apply|…` naming such a path after the
+#    `truncate`, `dd of=`, `chmod`, `chown`, a file git writes (`--output`, `archive -o`,
+#    `format-patch -o`), and `git checkout|restore|rm|mv|apply|…` naming such a path after the
 #    subcommand. A relative path is resolved from the call's cwd, or from the last `cd` on the line
 #    (only from it), and `git -C`.
 #    Also refused for everyone: adding the labels `risk-high-approved` or `tests-change-approved`
 #    by a form seen on the line (`gh pr|issue edit --add-label`, `gh pr|issue create --label`,
 #    `gh api` with those names and a method other than GET or DELETE), and a merge (`gh pr merge`, and
-#    `gh api` writing `pulls/<n>/merge` or calling mergePullRequest): only the owner merges.
+#    `gh api` writing `pulls/<n>/merge` or calling mergePullRequest): only the owner merges. gh's
+#    `-R`/`--repo`/`--hostname` before the subcommand are read past.
 # 2. The agents that change no files (scout, reviewer, security-reviewer, runner): a redirection or
 #    a file-changing command whose target is not under /tmp (or /dev/null, /dev/stdout,
 #    /dev/stderr) is refused; so are git commands outside a read-only list (`git branch|tag` only
 #    list, `git config` only reads, `git fetch` without a local refspec or `--upload-pack`,
-#    `git -c` other than color.* and core.quotepath), `cargo fmt` without --check,
+#    `git -c` other than color.*, core.quotepath, user.name, user.email), `cargo fmt` without --check,
 #    `cargo add|update|fix`, `patch`, and gh commands other than `pr view|diff|list|checks`,
 #    `issue view|list`, `run view|list`, `repo view`, `attestation verify`,
 #    `release verify|verify-asset`, `version` and `api` with GET; `git archive` writes only to
 #    stdout or under /tmp. In a repository under /tmp (git -C or the cwd; no --git-dir, --work-tree,
-#    GIT_DIR or GIT_WORK_TREE on the line) git and patch are free. A target may hold
-#    `$(mktemp …)` (taken as under /tmp) or a variable in its file name only, after a known
-#    directory under /tmp.
+#    GIT_DIR or GIT_WORK_TREE on the line) git and patch are free, but for push, remote and
+#    config other than reads, worktree other than list, and files written outside /tmp. A
+#    target may hold `$(mktemp …)` (taken as under /tmp unless the line sets TMPDIR) or a
+#    variable in its file name only, after literal text and a known directory under /tmp.
 #    The agent is identified by `agent_type` in the hook input, which Claude Code sets for a tool
 #    call made inside a subagent; without it the call is treated as the main session (rule 1).
 #
@@ -35,9 +38,9 @@
 # text and not looked into. `$HOME`, `$CLAUDE_PROJECT_DIR` and variables given a value earlier on
 # the line (`S=/tmp/x; … > $S/log`) are expanded; another variable leaves the path unknown (judged
 # by its words for the harness rule; not under /tmp for rule 2). Refused: exit 2, reason on
-# stderr. A command over 10 KB or with more than 500 commands is refused (the check stays far
-# from the hook's timeout, which would let the call through); any exit but 0 or 2 (a bug) is a
-# refusal.
+# stderr. A command over 10 KB, with more than 500 commands or 200 assignments, or with a word
+# over 4 KB once expanded is refused, and so is a check that takes over 5 s (the hook's timeout,
+# 10 s, would let the call through); any exit but 0 or 2 (a bug) is a refusal.
 # Not covered: code the line runs but does not show: inline code (`bash -c '…'`, `python -c`,
 # `eval`, `flock -c`, `find -exec`, `xargs sh -c`), scripts and programs (build scripts, tests,
 # `bash x.sh`), interpreters fed by a pipe or heredoc, `$(…)` and backtick contents, paths built
@@ -52,7 +55,10 @@ refuse() {
   exit 2
 }
 trap 'rc=$?; if ((rc != 0 && rc != 2)); then echo "shell-write-guard: refused the command: the hook failed (exit $rc)" >&2; exit 2; fi' EXIT
-MAX_BYTES=10240 MAX_CMDS=500
+MAX_BYTES=10240 MAX_CMDS=500 MAX_WORD=4096 MAX_ASSIGNS=200 DEADLINE=5
+# The test may only lower the deadline (0-4 s), never raise it.
+[[ ${SWG_TEST_DEADLINE:-} =~ ^[0-4]$ ]] && DEADLINE=$SWG_TEST_DEADLINE
+SECONDS=0
 
 in=$(cat) || refuse "the hook input: it could not be read"
 [ -n "$in" ] || refuse "the hook input: it is empty"
@@ -95,8 +101,13 @@ expand() { # $1 with ~, $HOME, $CLAUDE_PROJECT_DIR and the line's own assignment
       CLAUDE_PROJECT_DIR) out+=$root ;;
       *) if [[ -v VARS[$name] ]]; then out+=${VARS[$name]}; else out+="\$$name"; fi ;;
     esac
+    ((${#out} <= MAX_WORD)) || refuse "the command: a word over $MAX_WORD bytes once its variables are expanded."
+    in_time
   done
   EXP=$out$w
+}
+in_time() { # the hook's own deadline, well under its timeout (a timeout lets the call through)
+  ((SECONDS < DEADLINE)) || refuse "the command: the check took over $DEADLINE s. Split it."
 }
 known() { [[ $1 != *[\$\`]* ]]; }
 abspath() { # path $1 (expanded, known) seen from directory $2, lexically normalised, in ABS
@@ -141,12 +152,13 @@ target() { # a path ($1) the line writes to, by $2
   ((ro)) || return 0
   case $1 in /dev/null | /dev/stdout | /dev/stderr | /dev/fd/[0-9]*) return 0 ;; esac
   expand "$1"
-  # A variable only in the file name, after a known directory under /tmp (`$S/out$i.txt`,
-  # `out$i.txt` in a /tmp cwd), is taken as staying there; a word that starts with one is not.
+  # A variable only in the file name, after literal text and a known directory under /tmp
+  # (`$S/out$i.txt`, `out$i.txt` in a /tmp cwd), is taken as staying there; one that starts the
+  # word or a path component (`/tmp/d/$i`, which may be `../home/x`) is not.
   x=${EXP%%[\$\`]*}
   if known "$EXP"; then
     under_tmp "$EXP" && return 0
-  elif [[ -n $x && $x != *..* && ${EXP#"$x"} != */* ]]; then
+  elif [[ -n $x && $x != */ && $x != *..* && ${EXP#"$x"} != */* ]]; then # literal text before it
     if [[ $x == */* ]]; then under_tmp "${x%/*}/" && return 0; else under_tmp ./ && return 0; fi
   fi
   refuse "$2 onto '$1': $RO_WHY (only paths under /tmp, and /dev/null, may be written)."
@@ -198,6 +210,7 @@ flush() {
   if ((${#seg[@]})); then
     CMDS=$((CMDS + 1))
     ((CMDS <= MAX_CMDS)) || refuse "the command: more than $MAX_CMDS commands on one line. Split it."
+    in_time
     judge "${seg[@]}"
   fi
   seg=()
@@ -340,8 +353,11 @@ judge() {
     x=${a[k]}
     if [[ $x =~ ^([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]]; then
       c=${BASH_REMATCH[1]} t=${BASH_REMATCH[2]} # the tests below run their own matches
-      if [[ $t =~ ^\$\(mktemp(\ -[dqtu]+)*(\ [A-Za-z0-9._-]+)?\)$ ]]; then
-        EXP=/tmp/mktemp.X # mktemp's own directory: $TMPDIR or /tmp (taken to be under /tmp)
+      ASSIGNS=$((ASSIGNS + 1))
+      ((ASSIGNS <= MAX_ASSIGNS)) || refuse "the command: more than $MAX_ASSIGNS assignments on one line. Split it."
+      if [[ ! -v VARS[TMPDIR] && $t =~ ^\$\(mktemp(\ -[dqtu]+)*(\ [A-Za-z0-9._-]+)?\)$ ]]; then
+        # mktemp's own directory: $TMPDIR or /tmp, taken to be under /tmp unless the line sets TMPDIR
+        EXP=/tmp/mktemp.X
       else
         expand "$t"
       fi
@@ -470,7 +486,7 @@ git_cmd() {
         if known "$EXP" && [[ -n $gb || $EXP == /* ]]; then abspath "$EXP" "$gb"; gb=$ABS; else gb=; fi ;;
       -c)
         j=$((j + 1))
-        [[ ${rest[j]:-} =~ ^(color\.|core\.quotepath=) ]] || cfg="git -c ${rest[j]:-}: $RO_WHY (a config value can run a command)." ;;
+        [[ ${rest[j]:-} =~ ^(color\.|core\.quotepath=|user\.(name|email)=) ]] || cfg="git -c ${rest[j]:-}: $RO_WHY (a config value can run a command)." ;;
       --config-env | --config-env=* | --exec-path=*) cfg="git $x: $RO_WHY (it can run a command)." ;;
       --git-dir | --work-tree) away=1; j=$((j + 1)) ;;
       --git-dir=* | --work-tree=*) away=1 ;;
@@ -481,9 +497,8 @@ git_cmd() {
   done
   ((si >= 0)) && sw=("${rest[@]:si+1}")
   for x in "${sw[@]}"; do [[ $x == -?* ]] || sops+=("$x"); done
-  # A repository under /tmp (a copy made to try things in); gb is absolute or empty.
-  ((ro && !away)) && [[ -n $gb ]] && under_tmp "$gb" && return 0
-  ((ro)) && [[ -n $cfg ]] && refuse "$cfg"
+  local base=$gb # git runs in the directory of -C: its relative paths start there
+  git_outputs
   if ((!ro)); then
     case $sub in
       checkout | restore | rm | mv | apply | clean | reset | switch | stash | am | cherry-pick | merge | rebase | revert | pull)
@@ -492,6 +507,12 @@ git_cmd() {
         done ;;
     esac
     return 0
+  fi
+  [[ -n $cfg ]] && refuse "$cfg"
+  # A repository under /tmp (a copy made to try things in; an unknown gb fails under_tmp): free,
+  # but for what reaches beyond it (push, remote, config, worktree).
+  if ((!away)) && under_tmp "$gb"; then
+    case $sub in push | remote | config | worktree) ;; *) return 0 ;; esac
   fi
   case $sub in
     '' | status | diff | log | show | blame | annotate | grep | ls-files | ls-tree | ls-remote | cat-file | \
@@ -514,13 +535,18 @@ git_cmd() {
       done ;;
     *) refuse "git $sub: $RO_WHY." ;;
   esac
+  return 0
+}
+git_outputs() { # options with which git writes a file: judged as targets, for every session
+  local j x
   for ((j = 0; j < ${#sw[@]}; j++)); do
     x=${sw[j]}
     case $sub:$x in
-      archive:-o | archive:--output) target "${sw[j + 1]:-}" "git archive $x" ;;
-      archive:-o?*) target "${x#-o}" "git archive -o" ;;
-      archive:--output=*) target "${x#*=}" "git archive --output" ;;
-      *:--output | *:--output=* | grep:-O* | grep:--open-files-in-pager*) refuse "git $sub $x: $RO_WHY." ;;
+      archive:-o | format-patch:-o | *:--output | format-patch:--output-directory)
+        j=$((j + 1)); target "${sw[j]:-}" "git $sub $x" ;;
+      archive:-o?* | format-patch:-o?*) target "${x#-o}" "git $sub -o" ;;
+      *:--output=* | format-patch:--output-directory=*) target "${x#*=}" "git $sub ${x%%=*}" ;;
+      grep:-O* | grep:--open-files-in-pager*) ((ro)) && refuse "git $sub $x: $RO_WHY (it runs a command)." ;;
     esac
   done
   return 0
@@ -554,7 +580,16 @@ git_config_read() { # git config: only the forms that read
   [[ ${sops[0]:-} == get || ${sops[0]:-} == list ]] || refuse "git config: $RO_WHY (only the forms that read)."
 }
 gh_cmd() {
-  local j x m= f=0 sub="${ops[0]:-} ${ops[1]:-}"
+  local j x m= f=0 sub
+  ops=() # the operands, without the value of a repository or host flag (gh -R o/r pr merge 5)
+  for ((j = 0; j < ${#rest[@]}; j++)); do
+    case ${rest[j]} in
+      -R | --repo | --hostname) j=$((j + 1)) ;;
+      -?*) ;;
+      *) ops+=("${rest[j]}") ;;
+    esac
+  done
+  sub="${ops[0]:-} ${ops[1]:-}"
   [[ $sub == "pr merge" ]] && refuse "gh pr merge: the owner merges."
   # The approval labels: only the owner adds them.
   for ((j = 0; j < ${#rest[@]}; j++)); do
@@ -599,7 +634,7 @@ gh_cmd() {
   return 0
 }
 
-base=$cwd CMDS=0
+base=$cwd CMDS=0 ASSIGNS=0
 S=$cmd N=${#S} I=0 HEREDOCS=()
 parse
 exit 0

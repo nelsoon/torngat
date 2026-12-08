@@ -82,8 +82,9 @@ findings as advisory and back them with deterministic checks.
     or of one of its worktrees (`.claude/`, `.github/` and `CLAUDE.md` at any depth,
     `docs/SECURITY-NOTES.md`, `scripts/test-*`) are refused: a redirection (`>`, `>>`, `>|`, `&>`, `>&`), `tee`,
     `sed -i`, `perl -i`, `cp`, `mv`, `install`, `ln`, `rsync`, `scp` (not to another machine),
-    `rm`, `rmdir`, `touch`, `truncate`, `dd of=`, `chmod`, `chown`, and `git checkout|restore|rm|mv|apply|…` naming
-    such a path after the subcommand, also after the wrappers `sudo`, `env`, `timeout`,
+    `rm`, `rmdir`, `touch`, `truncate`, `dd of=`, `chmod`, `chown`, a file git writes itself
+    (`--output`, `git archive -o`, `git format-patch -o`), and `git checkout|restore|rm|mv|apply|…`
+    naming such a path after the subcommand, also after the wrappers `sudo`, `env`, `timeout`,
     `stdbuf`, `setsid`, `flock`, `nice`, `nohup`, `xargs`, `command`, `exec`. A worktree under
     `.claude/worktrees/<name>/` is judged like the repository; its root is not a harness path
     (`rm -rf` of a worktree and `git -C <worktree> rebase|reset|stash|…` are allowed). Paths
@@ -93,22 +94,28 @@ findings as advisory and back them with deterministic checks.
     form seen on the line (`gh pr|issue edit --add-label`, `gh pr|issue create --label`,
     `gh api` writing with those names) is refused: only the owner adds them. A merge
     (`gh pr merge`, `gh api` writing `pulls/<n>/merge` or calling `mergePullRequest`) is
-    refused: only the owner merges.
+    refused: only the owner merges. gh's `-R`/`--repo`/`--hostname` before the subcommand are
+    read past (`gh -R o/r pr merge 5`).
   - The agents that change no file (`scout`, `reviewer`, `security-reviewer`, `runner`): a
     redirection or a file-changing command (the forms above, `find -delete`, `patch`) whose
     target is not under `/tmp` (or `/dev/null`, `/dev/stdout`, `/dev/stderr`) is refused (a
     `mkdir` too); so are git commands outside a read-only list (`git branch|tag` only list,
     `git worktree list`, `git stash list|show`, `git config` only reads, `git archive` to
     stdout or under `/tmp`, `git fetch` without a local refspec or `--upload-pack`, `git -c` other than
-    `color.*` and `core.quotepath`), `cargo fmt` without `--check`, `cargo add|update|fix`, and
-    every `gh` command but `pr view|diff|list|checks`, `issue view|list`, `run view|list`,
-    `repo view`, `attestation verify`, `release verify|verify-asset`, `version` and `api` with
-    GET. In a copy under `/tmp`
-    (the repository of `git -C` or of the cwd, with no `--git-dir`, `--work-tree`, `GIT_DIR`
-    or `GIT_WORK_TREE` on the line) git and `patch` are free. A target may hold a variable
-    given a literal value earlier on the line, `$(mktemp …)` (taken as under `/tmp`), or a
-    variable in its file name only, after a known directory under `/tmp`
-    (`$S/run$i.log`). Inline shell code
+    `color.*`, `core.quotepath`, `user.name` and `user.email`), `cargo fmt` without `--check`,
+    `cargo add|update|fix`, and every `gh` command but `pr view|diff|list|checks`,
+    `issue view|list`, `run view|list`, `repo view`, `attestation verify`,
+    `release verify|verify-asset`, `version` and `api` with GET. In a copy under `/tmp` (the
+    repository of `git -C` or of the cwd, with no `--git-dir`, `--work-tree`, `GIT_DIR` or
+    `GIT_WORK_TREE` on the line) git and `patch` are free, except what reaches beyond the
+    copy: `push`, `remote` and `config` other than reads, `worktree` other than `list`, `-c`
+    as above, and files git writes outside `/tmp`. To work on a copy, make it with
+    `cp -r <worktree> /tmp/…` or `git archive HEAD | tar -x -C /tmp/…`, not
+    `git worktree add` (that writes the project's `.git`). A target may hold a variable given a
+    literal value earlier on the line, `$(mktemp …)` (taken as under `/tmp`, unless the line
+    sets `TMPDIR`), or a variable in its file name only, after literal text and a known
+    directory under `/tmp` (`$S/run$i.log`; not `/tmp/d/$i`, which may be `../home/x`).
+    Inline shell code
     (`bash -c '…'`, `nohup bash -c '…'` wait loops) is allowed and not looked into. The hook
     knows the agent from `agent_type` in its input, which Claude Code sets for a tool call made
     inside a subagent; without it the call is the main session's.
@@ -127,12 +134,17 @@ findings as advisory and back them with deterministic checks.
     variables (judged by their words for the harness rule; not under `/tmp` for the read-only
     rule), globs and symlinks; `awk`, `tar`, `curl`, `sort -o`, `split` and other options that
     write a file; git aliases; `rm -r` or `git checkout -- .` of a parent directory; labels or
-    merges sent through a file (`gh api --input`). A guard that signals, not a wall: the
+    merges sent through a file or stdin (`gh api --input`, a here-string or heredoc fed to it)
+    or through a `gh alias`; a `TMPDIR` set outside the line (`$(mktemp)` is then taken as
+    under `/tmp` wherever it points); a variable after literal text in a file name may still
+    hold `/../` (`$S/run$i.log` with `i=/../../x`). A guard that signals, not a wall: the
     repository's rules (below) are the wall.
-  - Bounds: a command over 10 KB (bytes of the whole line, heredoc bodies included) or with
-    more than 500 commands is refused, so the check never reaches the hook's timeout (a
-    timeout lets the call through); longer text goes to a file with the Write tool. Any other
-    exit of the hook than 0 or 2 (a bug) is turned into a refusal.
+  - Bounds, so the check never reaches the hook's timeout (a timeout lets the call through): a
+    command over 10 KB (bytes of the whole line, heredoc bodies included), with more than 500
+    commands or more than 200 assignments, or with a word over 4 KB once its variables are
+    expanded (`S=$S/$S` doubling) is refused, and so is any line whose check takes over 5 s
+    (the hook's own deadline; its timeout is 10 s). Longer text goes to a file with the Write
+    tool. Any other exit of the hook than 0 or 2 (a bug) is turned into a refusal.
 - Hooks: `PostToolUse` → `cargo fmt`; `Stop` → `cargo clippy -D warnings`
   and `cargo test` on touched crates (agent can't finish while red).
 
@@ -204,7 +216,7 @@ findings as advisory and back them with deterministic checks.
 | Shell-write guard (a signal, not a wall): refuses the usual shell writes onto harness paths, adding an approval label and merging for everyone, and file writes outside `/tmp` and write-capable git or gh commands for the read-only agents; inline code is not looked into; known limits listed in section 3 | `.claude/hooks/shell-write-guard.sh`, tested by `scripts/test-shell-write-guard.sh` (local and CI) |
 | Test-weakening check (local and CI): fewer tests or asserts, new `#[ignore]` or `cfg_attr(…, ignore)` (on one line or several) outside `crates/agent/tests`, new `cfg(any())`, `cfg(not(all()))` or `cfg(false)`, deleted test files, changed or deleted known-answer vectors and fixtures (`fixtures/`, `testdata/`, `vectors*/` such as `vectors-add-only/`, `vectors.rs`, long hex strings; any modified, deleted, renamed or type-changed fixture file needs the label; a removed vector line added back elsewhere, re-indented or not, is a move), changed default simulation seeds. CI runs the base branch's copy of the script, so a PR cannot weaken the checker that checks it (a change to the script counts from the next PR on). Skipped only while `tests-change-approved` is on the PR and the owner added it last | `scripts/test-integrity.sh`, `.github/workflows/test-integrity.yml`, tested by `scripts/test-gate-workflows.sh` (local and CI) |
 | Risk gate: fails while no `risk:*` label is set (unless the owner approved), and while the change is High (label `risk:high`, or a diff that touches `crates/keys`, `crates/pki`, `crates/attest`, `crates/proto`, `api/`, `proto/`, `.github/`, `.claude/`, `CLAUDE.md` or `docs/SECURITY-NOTES.md`; renames count by both paths, names with non-ASCII bytes as they are) until `risk-high-approved` is on the PR and the owner added it last. Labels and label events are read live, so a re-run after a label change sees it | `.github/workflows/test-integrity.yml`, tested by `scripts/test-gate-workflows.sh` (local and CI) |
-| Approvals reset: a push to a PR removes `risk-high-approved` and `tests-change-approved` (the one job with a write permission, `pull-requests: write`; it runs no code from the PR; on a fork PR its token is read-only and the owner removes them by hand). It runs on the first attempt only, so a re-run keeps an approval given after the push. The gates run after it and count no approval when it failed or was cancelled | `.github/workflows/test-integrity.yml` (`approvals-reset`) |
+| Approvals reset: a push to a PR removes `risk-high-approved` and `tests-change-approved` (the one job with a write permission, `pull-requests: write`; it runs no code from the PR; on a fork PR its token is read-only and the owner removes them by hand). It runs on the first attempt only, so a re-run keeps an approval given after the push. The gates run after it and count no approval when it failed or was cancelled. Known limit: on a fork PR, where the reset fails, the stale label stays; a later run that is not a push (re-open, a label event) skips the reset, and the old approval counts again until the owner removes it | `.github/workflows/test-integrity.yml` (`approvals-reset`) |
 | AI risk review and security review (same-repo PRs), with `--permission-mode dontAsk` so `--allowedTools` is the limit; the risk job may add or remove only `risk:low`, `risk:medium` and `risk:high` (exact rules), never an approval label | `.github/workflows/claude-review.yml`, prompt in `.github/prompts/security-review.md` (adapted from anthropics/claude-code-security-review, MIT; read from the base branch) |
 | `@claude` for collaborators (read-only tools, and one `gh pr comment` for the number of the issue or PR it was called on), with `--permission-mode dontAsk` and the action's file edits, git add/commit/push/rm wrappers and commit tools disallowed | `.github/workflows/claude.yml` |
 | Weekly mutation testing (keys, pki, attest) | `.github/workflows/mutants.yml` |
