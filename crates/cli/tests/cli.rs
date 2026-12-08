@@ -30,6 +30,8 @@ struct Env {
     dir: tempfile::TempDir,
     /// The API's certificate chain and key (PEM), for another server of the same API.
     api_tls: (String, String),
+    /// The cluster CA, for other certificates of the same cluster.
+    ca: torngat_pki::Ca,
 }
 
 impl Env {
@@ -71,6 +73,7 @@ impl Env {
             store,
             dir,
             api_tls: (issued.chain_pem, key),
+            ca,
         }
     }
 
@@ -1531,5 +1534,348 @@ async fn a_ca_is_kept_only_under_its_fingerprint() {
             "the cluster's CA"
         );
     }
+    e.store.shutdown().await.unwrap();
+}
+
+/// Where a [`redirector`] sends a request, from its path and query: the `Location` it answers.
+type To = std::sync::Arc<dyn Fn(&str) -> String + Send + Sync>;
+
+/// A server of the API's certificate that answers every request `307` to `to` of its path and
+/// query, before reading its body, and counts the requests it got. Its URL.
+async fn redirector(
+    e: &Env,
+    to: To,
+    got: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) -> String {
+    let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
+        let to = to.clone();
+        let got = got.clone();
+        async move {
+            got.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let path = req.uri().path_and_query().map_or("/", |p| p.as_str());
+            (
+                axum::http::StatusCode::TEMPORARY_REDIRECT,
+                [(axum::http::header::LOCATION, to(path))],
+            )
+        }
+    });
+    serve_app(
+        app,
+        Listener::Loopback,
+        e.api_tls.0.as_bytes(),
+        e.api_tls.1.as_bytes(),
+    )
+    .await
+}
+
+/// A server, presenting `chain` for `key`, that counts the requests it gets and answers each one
+/// `200 {}`. Its URL.
+async fn counting(
+    chain: &[u8],
+    key: &[u8],
+    got: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) -> String {
+    let app = axum::Router::new().fallback(move || {
+        let got = got.clone();
+        async move {
+            got.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            axum::Json(json!({}))
+        }
+    });
+    serve_app(app, Listener::Loopback, chain, key).await
+}
+
+fn counter() -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+    std::sync::Arc::default()
+}
+
+fn count(c: &std::sync::atomic::AtomicUsize) -> usize {
+    c.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// An `https://` address where nothing listens.
+async fn nowhere() -> String {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    format!("https://{}", l.local_addr().unwrap())
+}
+
+/// The join tokens the store holds.
+async fn join_tokens(e: &Env) -> usize {
+    e.store
+        .list(
+            &torngat_store::Prefix::new("platform", ["jointokens"]).unwrap(),
+            None,
+            100,
+        )
+        .await
+        .unwrap()
+        .len()
+}
+
+/// Case 4: two controllers that each name the other as the leader (an election): the CLI stops
+/// after 3 redirects, 4 requests in all, and says the cluster has no leader.
+#[tokio::test(flavor = "multi_thread")]
+async fn redirects_are_bounded() {
+    let e = Env::new().await;
+    let other = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let (a_got, b_got) = (counter(), counter());
+    let to_b = other.clone();
+    let a = redirector(
+        &e,
+        std::sync::Arc::new(move |p| format!("{}{p}", to_b.lock().unwrap())),
+        a_got.clone(),
+    )
+    .await;
+    let to_a = a.clone();
+    let b = redirector(
+        &e,
+        std::sync::Arc::new(move |p| format!("{to_a}{p}")),
+        b_got.clone(),
+    )
+    .await;
+    *other.lock().unwrap() = b;
+    let o = e.exec(&["node", "list"], "key", &a).await;
+    assert_eq!(o.code, 1, "{}", o.stdout);
+    assert!(
+        o.stderr.contains("the cluster has no leader now"),
+        "{}",
+        o.stderr
+    );
+    assert_eq!(count(&a_got) + count(&b_got), 4);
+    e.store.shutdown().await.unwrap();
+}
+
+/// Case 5: a redirect is followed only to `https://`, the same path and query, and a server that
+/// the cluster CA verifies as `api.torngat`: to plain HTTP, another path, a user name, a server of
+/// another CA's API, or a node's certificate of this CA, it is not followed, or stops in TLS,
+/// and nothing is sent there. To the API, it is followed and the key is proved again there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_redirect_is_followed_only_to_the_api() {
+    use torngat_pki::{Ca, ServerRole};
+    let e = Env::new().await;
+    let other_ca = Ca::generate().unwrap();
+    let foreign = other_ca.issue_server(ServerRole::Api).unwrap();
+    let foreign_got = counter();
+    let foreign = counting(
+        foreign.chain_pem.as_bytes(),
+        foreign.key_pem.unwrap().as_bytes(),
+        foreign_got.clone(),
+    )
+    .await;
+    let plain_got = counter();
+    let plain = counting(
+        e.api_tls.0.as_bytes(),
+        e.api_tls.1.as_bytes(),
+        plain_got.clone(),
+    )
+    .await;
+    let plain_http = plain.replacen("https://", "http://", 1);
+    let plain_host = plain.trim_start_matches("https://").to_owned();
+    for (to, why) in [
+        (
+            std::sync::Arc::new(move |p: &str| format!("{plain_http}{p}")) as To,
+            "plain HTTP",
+        ),
+        (
+            std::sync::Arc::new({
+                let plain = plain.clone();
+                move |_: &str| format!("{plain}/v1/platform/backup")
+            }),
+            "another path",
+        ),
+        (
+            std::sync::Arc::new({
+                let plain = plain.clone();
+                move |p: &str| format!("{plain}{p}?x=1")
+            }),
+            "another query",
+        ),
+        (
+            std::sync::Arc::new(move |p: &str| format!("https://user@{plain_host}{p}")),
+            "a user name",
+        ),
+        (
+            std::sync::Arc::new(|p: &str| p.to_owned()),
+            "a relative address",
+        ),
+    ] {
+        let a = redirector(&e, to, counter()).await;
+        let o = e.exec(&["node", "list"], "key", &a).await;
+        assert_eq!(o.code, 1, "{why}: {}", o.stdout);
+        assert!(o.stderr.contains("not followed"), "{why}: {}", o.stderr);
+        assert_eq!(count(&plain_got), 0, "{why}: sent there");
+    }
+    // Another CA's API, or a node's certificate of this cluster's CA: the handshake fails there,
+    // nothing is sent.
+    let node =
+        e.ca.issue_node(&torngat_api::Name::new("n1").unwrap())
+            .unwrap();
+    let node_got = counter();
+    let node = counting(
+        node.chain_pem.as_bytes(),
+        node.key_pem.unwrap().as_bytes(),
+        node_got.clone(),
+    )
+    .await;
+    for target in [foreign, node] {
+        let a = redirector(
+            &e,
+            std::sync::Arc::new(move |p| format!("{target}{p}")),
+            counter(),
+        )
+        .await;
+        let o = e.exec(&["node", "list"], "key", &a).await;
+        assert_eq!(o.code, 1, "{}", o.stdout);
+        assert!(o.stderr.contains("no request was sent"), "{}", o.stderr);
+    }
+    assert_eq!(count(&foreign_got) + count(&node_got), 0);
+    // The cluster's API: followed, and the administrator's key is proved there again.
+    let api = e.api.clone();
+    let a = redirector(
+        &e,
+        std::sync::Arc::new(move |p| format!("{api}{p}")),
+        counter(),
+    )
+    .await;
+    let o = e.exec(&["node", "list"], "key", &a).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(o.stdout.contains("n1"), "{}", o.stdout);
+    let o = e.exec(&["node", "list"], "other-key", &a).await;
+    assert_eq!(o.code, 1);
+    assert!(o.stderr.contains("UNAUTHENTICATED"), "{}", o.stderr);
+    e.store.shutdown().await.unwrap();
+}
+
+/// Case 10: the leader a controller sends the request to cannot be reached from here: the error
+/// names its address and says that this machine must reach every controller's API.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreachable_leader_is_named() {
+    let e = Env::new().await;
+    let gone = nowhere().await;
+    let host = gone.trim_start_matches("https://").to_owned();
+    let to = gone.clone();
+    let a = redirector(
+        &e,
+        std::sync::Arc::new(move |p| format!("{to}{p}")),
+        counter(),
+    )
+    .await;
+    let o = e.exec(&["node", "list"], "key", &a).await;
+    assert_eq!(o.code, 1, "{}", o.stdout);
+    assert!(o.stderr.contains(&host), "{}", o.stderr);
+    assert!(
+        o.stderr.contains("port 8443) of every controller"),
+        "{}",
+        o.stderr
+    );
+    // Not tried again at the next address: every controller sends it to the same leader.
+    let api = e.api.clone();
+    let o = e
+        .exec(&["node", "list"], "key", &format!("{a},{api}"))
+        .await;
+    assert_eq!(o.code, 1, "{}", o.stdout);
+    assert!(o.stderr.contains(&host), "{}", o.stderr);
+    e.store.shutdown().await.unwrap();
+}
+
+/// Case 6, the CLI's side: with several addresses, it tries the next one when one cannot be
+/// reached or answers `503` (no leader), and stops at any other answer; when none answers, the
+/// error gives each address's failure. Given in the environment or with --api again.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_cli_moves_on_at_a_503_or_an_unreachable_address() {
+    let e = Env::new().await;
+    let gone = nowhere().await;
+    let busy = e
+        .api_failing(std::sync::Arc::new(|_, _, _| Some(503)))
+        .await;
+    let refusing = e
+        .api_failing(std::sync::Arc::new(|_, _, _| Some(401)))
+        .await;
+    let api = e.api.clone();
+    let o = e
+        .exec(&["node", "list"], "key", &format!("{gone},{busy},{api}"))
+        .await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(o.stdout.contains("n1"), "{}", o.stdout);
+    let o = e
+        .exec(
+            &["--api", &busy, "--api", &api, "node", "list"],
+            "key",
+            &gone,
+        )
+        .await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    // Any other answer is the answer.
+    let o = e
+        .exec(&["node", "list"], "key", &format!("{refusing},{api}"))
+        .await;
+    assert_eq!(o.code, 1);
+    assert!(o.stderr.contains("UNAUTHENTICATED"), "{}", o.stderr);
+    // None answers: each one's failure.
+    let o = e
+        .exec(&["node", "list"], "key", &format!("{gone},{busy}"))
+        .await;
+    assert_eq!(o.code, 1);
+    let gone_host = gone.trim_start_matches("https://");
+    assert!(o.stderr.contains(gone_host), "{}", o.stderr);
+    assert!(o.stderr.contains("UNAVAILABLE"), "{}", o.stderr);
+    e.store.shutdown().await.unwrap();
+}
+
+/// Case 14: a controller of the earlier version that does not lead answers `503`, as it did, and
+/// redirects nothing: the CLI passes it over to the next address.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_older_follower_is_passed_over() {
+    let e = Env::new().await;
+    let older = e
+        .api_failing(std::sync::Arc::new(|m, p, _| {
+            (m != "GET" || p != "/v1/version").then_some(503)
+        }))
+        .await;
+    let api = e.api.clone();
+    let o = e
+        .exec(&["node", "get", "n1"], "key", &format!("{older},{api}"))
+        .await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(o.json()["metadata"]["name"], "n1");
+    e.store.shutdown().await.unwrap();
+}
+
+/// Case 9, the CLI's side: a request with a body sent to a controller that does not lead is sent
+/// again, with its body, to the leader, and made there once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_body_is_sent_again_to_the_leader_only() {
+    let e = Env::new().await;
+    let api = e.api.clone();
+    let got = counter();
+    let a = redirector(
+        &e,
+        std::sync::Arc::new(move |p| format!("{api}{p}")),
+        got.clone(),
+    )
+    .await;
+    let body = e.dir.path().join("token.json");
+    std::fs::write(
+        &body,
+        json!({"ttl_seconds": 3600, "description": "rack 4"}).to_string(),
+    )
+    .unwrap();
+    let o = e
+        .exec(
+            &[
+                "api",
+                "POST",
+                "/v1/platform/joinTokens",
+                "--data",
+                body.to_str().unwrap(),
+            ],
+            "key",
+            &a,
+        )
+        .await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(o.json()["description"], "rack 4");
+    assert_eq!(count(&got), 1);
+    assert_eq!(join_tokens(&e).await, 1);
     e.store.shutdown().await.unwrap();
 }

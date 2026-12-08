@@ -13,7 +13,7 @@ publish = false
 test-util = ["torngat-store/test-util"]
 
 [dependencies]
-axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "ws"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "matched-path", "query", "tokio", "ws"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

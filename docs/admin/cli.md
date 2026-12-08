@@ -53,7 +53,14 @@ no option to skip the check.
 - `--api URL` (`TORNGAT_API`): `https://HOST:PORT`, default `https://127.0.0.1:8080` (the controller's loopback
   listener). Any address: the server must present the API's certificate from the cluster's CA (issued for the name
   `api.torngat`, whatever address you use); the certificate of a node or of the controller's other endpoints is
-  refused. `http://` is refused: the API has no plain HTTP.
+  refused. `http://` is refused: the API has no plain HTTP. With several controllers, give each one's address,
+  comma-separated or with `--api` again (`TORNGAT_API=https://10.0.0.1:8443,https://10.0.0.2:8443`): the client
+  tries them in order, and the next one when one cannot be reached (within 10 seconds) or answers `503` (no controller
+  leads at that moment). Any controller sends the request on to the one that leads; the client follows at most 3 such
+  redirects, only to `https://` addresses where the API's certificate checks as above, proves your key there again,
+  and sends the request there (its body too). Your machine must reach port 8443 of every controller: if the one that
+  leads cannot be reached, the error names its address. After 3 redirects the error says that the cluster has no
+  leader: try again a moment later. `torngat trust` uses the first address that presents the CA.
 - `--ca-file PATH` (`TORNGAT_CA_FILE`): the cluster's CA certificate. Default: `~/.config/torngat/ca.pem` if that
   file exists (`torngat trust` writes it there), else `/var/lib/torngat/identity/ca.pem` (on a node of the cluster,
   readable by root only). If it cannot be read, or the server cannot be verified against it,

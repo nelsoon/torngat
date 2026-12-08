@@ -152,6 +152,20 @@ Improvement Proposals ([AIP](https://google.aip.dev)). Mutations that take time 
   removed key is refused from its next request; an added one is taken at once on the controller
   that wrote it, within 1 s elsewhere. `Authorization` is not read. A store without readable keys
   is refused by `torngatd run`.
+- The API answers on every voting controller. Every route is registered with its group
+  (`crates/apiserver/src/routes.rs`: resource writes and reads, operations, console, upload, nodes
+  and members, security settings and tokens, backup, version), and the group says where it is
+  served. In this version every route but `GET /v1/version` is served by the leader. On a
+  controller that does not lead, `require_admin` checks the caller's key against its own copy of
+  the keys (`admin_keys::held_here`, `Store::local_get`), refuses any other caller `401`, then
+  answers the administrator `307` to the same path and query at the leader's API (the IP address
+  of its member record at port 8443, `torngat_members::leader::Leader`), before the request's body
+  is read, or `503` with `Retry-After: 1` when it knows no leader. The client proves its key to
+  the leader again; no controller acts or writes for another. The CLI takes several API
+  addresses, tries the next one when one cannot be reached or answers `503`, and follows at most
+  3 redirects, each to `https://`, the same path and query, and a server verified as
+  `api.torngat` by the cluster CA. Reads served by a controller from its own copy come later,
+  group by group, from the same table.
 - Settings that every join looks at are kept in the store and read through a cache of a bounded
   age (`torngat_store::Cached`, 5 s): the TPM vendor roots (`platform/settings/tpmroots`, checked
   by TPM joins), a versioned value carried by backups; a value that cannot be read refuses the
@@ -329,8 +343,8 @@ of the model from day one.
   The leader's reconciler (`membership::promotion`) then makes it a voter, one voter per change, once its node
   passes the add's checks and the level gate, reports that it runs the services, is caught up and heard from
   within 5 s, and every voter has its record's `ready` write (or, 10 s after it, a majority of them); the record
-  becomes `voter` once the committed membership has it. Agents follow the leader; the API still answers only
-  on the controller that leads until PR 8. Any number of voters is allowed; the quorum is a majority (two voters tolerate no
+  becomes `voter` once the committed membership has it. Agents follow the leader; the API answers on every
+  voter and sends the administrator to the leader (above); joins are taken by the leader only until PR 8b. Any number of voters is allowed; the quorum is a majority (two voters tolerate no
   loss, three or four tolerate one). A node whose role is the controller's acts only on the instructions that
   end its membership (a leave of its own, a join for a later id of its cluster, never on the first
   controller): it writes the role of an agent first, and its store and keys are wiped at its next

@@ -425,8 +425,11 @@ The `controller` address of a node's `node.json` may be a DNS name (`ctl.example
 its list, and a name you point at the controllers that remain, or at a restored one, keeps reaching the cluster
 whatever happens to their addresses.
 
-In this version the API, joins and consoles still work only on the controller that leads: on another controller the API
-answers `503`. Point the command-line client at the controller that leads.
+The API answers on every controller. One that does not lead checks your key, then sends the client to the controller
+that leads, which does the work (the client follows, see [the command-line client](cli.md#connect)). Give the client
+the address of every controller, and let the machine you administer from reach port 8443 of each. During an
+election no controller leads for a moment: the API answers `503`, and the client tries its next address. In this
+version joins (port 7444) still work only on the controller that leads: join a node at that one.
 
 If a node can reach no controller of its list any more (after a [restore](backup.md#restore) on a machine with another
 address, and no DNS name in its `node.json` that points at it), give it the new address. On the node, as root, with

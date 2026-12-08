@@ -7,6 +7,8 @@
 //! Security rules enforced here (see docs/SECURITY-NOTES.md):
 //! - every request is authenticated before routing: the key its connection's client proved in the
 //!   TLS handshake must be one of the administrator keys the store keeps ([`admin_keys`]);
+//! - every route has a group, which says where it is served ([`routes`]): on a controller that
+//!   does not lead, the administrator is sent to the leader (`307`) before the body is read;
 //! - server-set fields in request bodies are ignored;
 //! - all user input is validated at this boundary (names in paths, specs, labels, sizes).
 //!
@@ -33,6 +35,7 @@ mod join_tokens;
 mod members;
 mod networks;
 mod renewal_tokens;
+pub mod routes;
 mod settings;
 mod storage;
 #[cfg(feature = "test-util")]
@@ -47,7 +50,6 @@ use std::time::Duration;
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
 use axum::middleware;
-use axum::routing::get;
 use futures_util::{Stream, StreamExt};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -88,7 +90,7 @@ pub struct AppState {
     /// `controller` role yet (#74): once they do, refuse removing a node that holds it instead.
     pub controller_node: Option<torngat_api::Name>,
     /// Who leads the store's group, as this replica sees it: where a request that needs the
-    /// leader is sent (not used by a route yet).
+    /// leader is sent ([`routes`]).
     pub leader: torngat_members::leader::Leader,
     /// Whether this controller is current as the leader (not used by a route yet).
     pub current: torngat_members::leader::Current,
@@ -98,190 +100,27 @@ async fn not_found() -> ApiError {
     ApiError::NotFound("resource".into())
 }
 
-/// Builds the HTTP router.
+/// Builds the HTTP router: every route of [`routes`], each request authenticated first and then
+/// served here or sent to the leader ([`auth::require_admin`]).
 pub fn router(state: AppState) -> Router {
-    use handlers::*;
-    Router::new()
-        .route(
-            "/v1/orgs/{org}/projects/{project}/instances",
-            get(list_instances).post(create_instance),
-        )
-        .route(
-            "/v1/orgs/{org}/projects/{project}/instances/{instance}",
-            get(get_instance)
-                .patch(update_instance)
-                .delete(delete_instance),
-        )
-        .route(
-            "/v1/orgs/{org}/projects/{project}/instances/{instance}/console",
-            get(console::console_session),
-        )
-        .route(
-            "/v1/orgs/{org}/projects/{project}/instances/{instance}/consoleOutput",
-            get(console::get_console_output),
-        )
-        .route("/v1/version", get(get_version))
-        .route("/v1/operations/{id}", get(get_operation))
-        .route("/v1/platform/nodes", get(list_nodes))
-        .route("/v1/platform/members", get(members::list))
-        // `{node}:renew`
-        .route(
-            "/v1/platform/members/{node}",
-            axum::routing::post(members::renew),
-        )
-        .route(
-            "/v1/platform/nodes/{node}",
-            get(get_node)
-                .patch(update_node)
-                .delete(delete_node)
-                // `{node}:renewalToken`
-                .post(renewal_tokens::post_node),
-        )
-        .route(
-            "/v1/platform/joinTokens",
-            get(join_tokens::list_join_tokens).post(join_tokens::create_join_token),
-        )
-        .route(
-            "/v1/platform/joinTokens/{id}",
-            get(join_tokens::get_join_token).delete(join_tokens::delete_join_token),
-        )
-        .route(
-            "/v1/platform/settings/tpm",
-            get(settings::get_tpm).put(settings::put_tpm),
-        )
-        .route(
-            "/v1/platform/settings/level",
-            get(settings::get_level).put(settings::put_level),
-        )
-        .route(
-            "/v1/platform/settings/boot",
-            get(settings::get_boot).put(settings::put_boot),
-        )
-        .route(
-            "/v1/platform/settings/images",
-            get(settings::get_images).put(settings::put_images),
-        )
-        .route("/v1/platform/backup", get(backup::get_backup))
-        .route(
-            "/v1/platform/adminKeys",
-            get(admin_keys::get_keys).post(admin_keys::add_key),
-        )
-        .route(
-            "/v1/platform/adminKeys/{name}",
-            axum::routing::delete(admin_keys::remove_key),
-        )
-        .route(
-            "/v1/platform/storagePools",
-            get(storage::list_pools).post(storage::create_pool),
-        )
-        .route(
-            "/v1/platform/storagePools/{pool}",
-            get(storage::get_pool)
-                .patch(storage::update_pool)
-                .delete(storage::delete_pool),
-        )
-        .route(
-            "/v1/platform/volumeTypes",
-            get(storage::list_types).post(storage::create_type),
-        )
-        .route(
-            "/v1/platform/volumeTypes/{type}",
-            get(storage::get_type)
-                .patch(storage::update_type)
-                .delete(storage::delete_type),
-        )
-        .route(
-            "/v1/orgs/{org}/projects/{project}/volumes",
-            get(storage::list_volumes).post(storage::create_volume),
-        )
-        .route(
-            "/v1/orgs/{org}/projects/{project}/volumes/{volume}",
-            get(storage::get_volume)
-                .patch(storage::update_volume)
-                .delete(storage::delete_volume),
-        )
-        .route(
-            "/v1/platform/images",
-            get(images::list_platform_images).post(images::create_platform_image),
-        )
-        .route(
-            "/v1/platform/images/{image}",
-            get(images::get_platform_image)
-                .patch(images::update_platform_image)
-                .delete(images::delete_platform_image),
-        )
-        .route(
-            "/v1/platform/images/{image}/upload/parts/{part}",
-            axum::routing::put(images::put_platform_part),
-        )
-        .route(
-            "/v1/platform/images/{image}/upload",
-            get(images::get_platform_upload),
-        )
-        .route(
-            "/v1/platform/images/{image}/upload:finish",
-            axum::routing::post(images::finish_platform_upload),
-        )
-        .route(
-            "/v1/orgs/{org}/projects/{project}/images/{image}/upload/parts/{part}",
-            axum::routing::put(images::put_part),
-        )
-        .route(
-            "/v1/orgs/{org}/projects/{project}/images/{image}/upload",
-            get(images::get_upload),
-        )
-        .route(
-            "/v1/orgs/{org}/projects/{project}/images/{image}/upload:finish",
-            axum::routing::post(images::finish_upload),
-        )
-        .route(
-            "/v1/orgs/{org}/projects/{project}/images",
-            get(images::list_images).post(images::create_image),
-        )
-        .route(
-            "/v1/orgs/{org}/projects/{project}/images/{image}",
-            get(images::get_image)
-                .patch(images::update_image)
-                .delete(images::delete_image),
-        )
-        .route(
-            "/v1/platform/hostNetworks",
-            get(networks::list_host_networks).post(networks::create_host_network),
-        )
-        .route(
-            "/v1/platform/hostNetworks/{network}",
-            get(networks::get_host_network)
-                .patch(networks::update_host_network)
-                .delete(networks::delete_host_network),
-        )
-        .route(
-            "/v1/platform/providerNetworks",
-            get(networks::list_provider_networks).post(networks::create_provider_network),
-        )
-        .route(
-            "/v1/platform/providerNetworks/{network}",
-            get(networks::get_provider_network)
-                .patch(networks::update_provider_network)
-                .delete(networks::delete_provider_network),
-        )
-        .route(
-            "/v1/orgs/{org}/projects/{project}/networks",
-            get(networks::list_networks).post(networks::create_network),
-        )
-        .route(
-            "/v1/orgs/{org}/projects/{project}/networks/{network}",
-            get(networks::get_network)
-                .patch(networks::update_network)
-                .delete(networks::delete_network),
-        )
+    let (routes, table) = routes::all();
+    let gate = Gate {
+        state: state.clone(),
+        table: Arc::new(table),
+    };
+    routes
         // Unknown paths go through authentication too, so they cannot be used to probe the API.
         .fallback(not_found)
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            auth::require_admin,
-        ))
+        .layer(middleware::from_fn_with_state(gate, auth::require_admin))
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .with_state(state)
+}
+
+/// What [`auth::require_admin`] needs: the state, and the routes' groups.
+#[derive(Clone, Debug)]
+pub struct Gate {
+    state: AppState,
+    table: Arc<routes::Table>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -482,6 +321,7 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for Counted<IO> {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    use axum::routing::get;
     use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 
     /// What the server answers on `c` until it closes it.

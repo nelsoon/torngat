@@ -916,9 +916,12 @@ impl Store {
     /// [`Store::get`] fails: authorizing Raft RPCs from peers, and the peer protocol number it
     /// takes from the stored cluster level, and the standby's start-up check of its own numbers
     /// against it (both through `torngat_peer::stored_level`: the level never lowers inside one
-    /// cluster, so a stale value maps to the same number or a lower one, never a higher one).
-    /// Never to answer the API, an agent, or anything that decides from the value as if it were
-    /// current: use [`Store::get`]. A test fails if it is called from any file not named in its
+    /// cluster, so a stale value maps to the same number or a lower one, never a higher one); and
+    /// the API's check of the administrator's key on a controller that does not lead, which then
+    /// only sends the administrator to the leader (who checks the key again, current) or answers
+    /// this server's version (`held_here` in `crates/apiserver/src/admin_keys.rs`). Never to
+    /// answer anything else of the API, an agent, or anything that decides from the value as if
+    /// it were current: use [`Store::get`]. A test fails if it is called from any file not named in its
     /// list; a change that adds a caller adds its file there by name.
     ///
     /// What it can return: the value after every entry this replica applied up to

@@ -614,17 +614,20 @@ fn files_using(ident: &str) -> Vec<String> {
 
 /// `local_get` is not linearizable: it may only serve the peer transport's authorization and the
 /// stored level (`torngat_peer::stored_level`), which is read for the peer protocol number and for
-/// the standby's start-up check of its own numbers against it. Scans the workspace's crates for
+/// the standby's start-up check of its own numbers against it, and the API's check of the
+/// administrator's key on a controller that does not lead, which only sends the administrator to
+/// the leader or answers its version (`admin_keys::held_here`). Scans the workspace's crates for
 /// any other file that uses the identifier (a call, a path, a method reference, a comment).
 #[test]
 fn local_get_is_called_only_where_allowed() {
-    // The definition, this test file (which tests it), and the peer transport's file that reads
-    // the stored level. A caller is added here by name in the change that adds it, and nothing
-    // else.
-    const ALLOWED: [&str; 3] = [
+    // The definition, this test file (which tests it), the peer transport's file that reads the
+    // stored level, and the API's administrator keys. A caller is added here by name in the
+    // change that adds it, and nothing else.
+    const ALLOWED: [&str; 4] = [
         "crates/store/src/lib.rs",
         "crates/store/tests/store.rs",
         "crates/peer/src/stored.rs",
+        "crates/apiserver/src/admin_keys.rs",
     ];
     let found = files_using("local_get");
     assert!(

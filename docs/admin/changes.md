@@ -35,7 +35,16 @@ node; without them no update can be made.
   then the nodes: a node of the previous version keeps dialing the one address of its `node.json`, and is served only
   while that controller leads.
 - New: `torngatd set-controller <host>:7443`, for a node that can reach no controller of its list.
-- The API, joins and consoles still work only on the controller that leads.
+- Joins still work only on the controller that leads.
+
+## The API on every controller
+
+- Every controller answers the API: one that does not lead checks your key and sends the client to the one that
+  leads (`307`). The machine you administer from must reach port 8443 of every controller.
+- `torngat --api` takes several addresses (comma-separated, or `--api` again; `TORNGAT_API` too) and tries the next
+  one when one cannot be reached or answers `503`. Update the client with the controllers: a client of the previous
+  version follows no redirect, and gets an error from a controller that does not lead.
+- A controller of the previous version that does not lead still answers `503`: the new client passes it over.
 
 ## Restore on any machine, in place, and with several controllers
 

@@ -55,7 +55,7 @@
 | 7443/tcp | controller | control connections from nodes (mutual TLS): every node must reach it on every controller |
 | 7444/tcp | controller | joining |
 | 8080/tcp | controller, loopback only | API, with TLS, for the controller itself ([below](#the-api)) |
-| 8443/tcp | controller | API, with TLS, for other machines ([below](#the-api)) |
+| 8443/tcp | controller | API, with TLS, for other machines ([below](#the-api)): the machine you administer from must reach it on every controller |
 | 22/tcp | every node | SSH |
 
 Put them on a management network.
@@ -70,6 +70,11 @@ On the controller, `torngatd` serves the API with TLS only, on two listeners. Th
   the machines you administer from only; the image itself filters no ports.
 - On the loopback interface, `127.0.0.1:8080`, for the controller itself and SSH tunnels to it. `torngat` on the
   controller uses it with no option. It takes a loopback address only (`--api`).
+
+With several controllers, each one answers the API. A controller that does not lead the store checks your key, then
+sends the client to the network address (port 8443) of the controller that leads, which checks it again and does the
+work. So the machine you administer from must reach port 8443 of every controller, not only of the one you give it.
+Give the client the address of every controller ([several addresses](cli.md#connect)).
 
 To move the network listener to one address, such as the controller's address on the management network, change the
 daemon's command line with a drop-in, on the controller:

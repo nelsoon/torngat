@@ -15,7 +15,8 @@
 //! many requests carry it, costs the store at most one read per [`CACHE_MAX_AGE`]); a key in it is
 //! confirmed by a linearizable read, so a key removed is refused from the commit of its removal.
 //! A key added is taken at once on the controller that wrote it ([`KeyCache::forget`]), within
-//! [`CACHE_MAX_AGE`] on the others.
+//! [`CACHE_MAX_AGE`] on the others. A controller that does not lead checks a key against its own
+//! copy ([`held_here`]), only to send the administrator to the leader or answer its version.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -236,6 +237,31 @@ impl KeyCache {
     /// the next request.
     pub(crate) async fn forget(&self) {
         self.0.forget().await;
+    }
+}
+
+/// Whether `fingerprint` is one of the keys as this replica has applied them, without asking the
+/// leader (`Store::local_get`): for a controller that does not lead, which serves an
+/// administrator only its own version or the leader's address ([`crate::routes`]), never anything
+/// the keys guard. Its copy may be behind: a key removed lately may still pass here, and the
+/// leader then refuses it; a key added lately may be refused here, `401`, until it is applied.
+/// `503` when this replica holds no keys yet (it has not applied them) or cannot read its copy,
+/// `500` when they cannot be read as keys.
+pub(crate) async fn held_here(
+    store: &Store,
+    fingerprint: &AdminFingerprint,
+) -> Result<bool, ApiError> {
+    let key = admin_keys_key().map_err(|e| ApiError::Internal(e.to_string()))?;
+    let store = store.clone();
+    // A blocking point read of the local database.
+    let read = tokio::task::spawn_blocking(move || store.local_get(&key))
+        .await
+        .map_err(|e| ApiError::Internal(format!("reading the administrator keys: {e}")))??;
+    match read.into_stale_value() {
+        None => Err(ApiError::Unavailable),
+        Some(v) => AdminKeys::decode(&v.value)
+            .map(|keys| keys.holds(fingerprint))
+            .ok_or_else(missing),
     }
 }
 

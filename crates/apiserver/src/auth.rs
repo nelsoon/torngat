@@ -2,23 +2,27 @@
 //! ([`ClientKey`]) must be one of the administrator keys the store keeps ([`crate::admin_keys`]):
 //! refused from a list at most a second old, taken only after a read of the store.
 //!
-//! Every request is authenticated before routing. On a listener that limits refusals (the network
+//! Every request is authenticated before routing; then it is served here or, on a controller that
+//! does not lead, the administrator is sent to the leader ([`require_admin`], [`crate::routes`]). On a listener that limits refusals (the network
 //! one: [`crate::Listener::Network`]), a caller whose address had [`MAX_REFUSALS`] requests refused
 //! within [`REFUSAL_WINDOW`] is answered `429` without its credentials being looked at, until the
 //! window has passed ([`RefusalLimit`]). The loopback listener ([`crate::Listener::Loopback`]) has
 //! no such limit: it is the operator's way in when their network address is held back.
 
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use axum::extract::{Request, State};
+use axum::extract::{MatchedPath, Request, State};
+use axum::http::{HeaderValue, StatusCode, Uri, header};
 use axum::middleware::Next;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
+use torngat_members::leader::Leading;
 use torngat_pki::admin::AdminFingerprint;
 
-use crate::{ApiError, AppState};
+use crate::routes::{self, Place};
+use crate::{ApiError, Gate};
 
 /// Refused requests a source may have in one [`REFUSAL_WINDOW`]; past it, it gets `429`.
 pub const MAX_REFUSALS: u32 = 10;
@@ -201,11 +205,24 @@ pub(crate) struct Limited {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClientKey(pub Option<AdminFingerprint>);
 
+/// Authenticates every request, then serves it here or sends it to the leader.
+///
+/// 1. On a listener that limits refusals, a place in the caller's count is taken first.
+/// 2. The caller's key must be one of the administrator keys: on the controller that leads, from
+///    [`crate::admin_keys::KeyCache`] (a key removed is refused from the commit of its removal);
+///    on any other, from this replica's own copy ([`crate::admin_keys::held_here`]), which can
+///    only let a caller learn where the leader is or this server's version. A caller refused here
+///    gets `401` and learns nothing more: no address, no controller named.
+/// 3. Where its route is served ([`routes::place`]): here, or for the administrator on a
+///    controller that does not lead, `307` to the same path and query on the leader's API, before
+///    the body is read (the client proves its key there again; nothing is done here, nothing is
+///    written for the leader), or `503` with `Retry-After` when no leader is known.
 pub async fn require_admin(
-    State(state): State<AppState>,
+    State(gate): State<Gate>,
     req: Request,
     next: Next,
 ) -> Result<Response, ApiError> {
+    let state = &gate.state;
     // Only on a listener that limits refusals; reserved before the caller's key is looked at.
     let limited = req.extensions().get::<Limited>();
     let reserved = limited
@@ -215,6 +232,7 @@ pub async fn require_admin(
                 .ok_or(ApiError::TooManyRefusals)
         })
         .transpose()?;
+    let leading = state.leader.leading();
     // No header is read: a bearer token is not a credential.
     let presented = req.extensions().get::<ClientKey>().and_then(|k| k.0);
     let ok = match presented {
@@ -224,7 +242,9 @@ pub async fn require_admin(
         // its removal ([`crate::admin_keys::KeyCache`]). A key that cannot be checked now (the store
         // does not answer) keeps its place in the caller's count, as a refusal does: a store
         // outage gives no free tries.
-        Some(fp) => state.admin_keys.holds(&state.store, &fp).await?,
+        Some(fp) if leading == Leading::Me => state.admin_keys.holds(&state.store, &fp).await?,
+        // Not the leader: this replica's copy, for a redirect or the version only.
+        Some(fp) => crate::admin_keys::held_here(&state.store, &fp).await?,
     };
     if !ok {
         // The reservation is kept: it counts the refusal.
@@ -233,7 +253,29 @@ pub async fn require_admin(
     if let (Some(l), Some(r)) = (limited, reserved) {
         l.limit.release(r);
     }
-    Ok(next.run(req).await)
+    let route = req
+        .extensions()
+        .get::<MatchedPath>()
+        .and_then(|p| gate.table.find(req.method(), p.as_str()));
+    match routes::place(route, &leading) {
+        Place::Here => Ok(next.run(req).await),
+        Place::Redirect(leader) => redirect(leader, req.uri()),
+        Place::NoLeader => Err(ApiError::NoLeader),
+    }
+}
+
+/// `307` to `uri`'s path and query on the API at `leader`: the method and body are sent again
+/// there, by the client. The body was not read here.
+fn redirect(leader: SocketAddr, uri: &Uri) -> Result<Response, ApiError> {
+    let path = uri.path_and_query().map_or("/", |p| p.as_str());
+    let location = HeaderValue::try_from(format!("https://{leader}{path}"))
+        .map_err(|e| ApiError::Internal(format!("redirect: {e}")))?;
+    tracing::debug!(%leader, "the administrator sent to the leader's API");
+    Ok((
+        StatusCode::TEMPORARY_REDIRECT,
+        [(header::LOCATION, location)],
+    )
+        .into_response())
 }
 
 #[cfg(test)]
