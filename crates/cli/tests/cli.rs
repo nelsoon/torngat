@@ -2489,7 +2489,8 @@ async fn the_cli_reads_console_output_through_a_follower() {
     .await;
     assert_eq!(o.code, 0, "{}", o.stderr);
     assert!(
-        o.stdout.contains(&format!("console of vm-1, read by m{leader}")),
+        o.stdout
+            .contains(&format!("console of vm-1, read by m{leader}")),
         "{}",
         o.stdout
     );

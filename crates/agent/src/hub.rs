@@ -200,7 +200,7 @@ impl Hub {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -316,7 +316,11 @@ mod tests {
                 .expect("the guest is held back")
                 .unwrap();
             let got = tokio::time::timeout(wait, fast.output.recv()).await;
-            assert_eq!(&got.unwrap().unwrap()[..], b"x", "the session that keeps up");
+            assert_eq!(
+                &got.unwrap().unwrap()[..],
+                b"x",
+                "the session that keeps up"
+            );
         }
         assert!(
             matches!(

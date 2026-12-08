@@ -646,7 +646,11 @@ async fn a_join_cut_by_a_leader_change_spends_nothing() {
         .await
         .unwrap_err();
     assert_eq!(err.code(), tonic::Code::Unavailable, "{err:?}");
-    assert_eq!(j.token_revision(&text).await, revision, "the token untouched");
+    assert_eq!(
+        j.token_revision(&text).await,
+        revision,
+        "the token untouched"
+    );
     assert_eq!(j.identity_revision("n1").await, None, "nothing enrolled");
     drop(client);
     // The next try, through the controller that led, now a follower.
