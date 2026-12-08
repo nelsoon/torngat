@@ -1568,6 +1568,36 @@ async fn a_deletion_waits_for_a_running_format() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_detach_waits_for_a_running_format() {
+    let e = env(Vec::new(), false).await;
+    let root = tempfile::TempDir::new().unwrap();
+    let (crypt, _, _, agent) = agent_with_a_volume(&e, root.path()).await;
+    let hold = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    crypt.state().hold_formats = Some(hold.clone());
+    instance(&e, "i1", "n1", &["v1"]).await;
+    until("format started", || async { crypt.state().formats == 1 }).await;
+    // Left running by a dropped pass; the agent that starts again finds the volume no longer used.
+    let _agent = agent.stop().await.restart();
+    e.store
+        .delete(
+            keys::instance(&scope(), &n("i1")).unwrap(),
+            Precondition::None,
+        )
+        .await
+        .unwrap();
+    until("detach waits", || async {
+        message(&e, "v1").await.contains("format of the volume")
+    })
+    .await;
+    hold.add_permits(1);
+    until("detached", || async {
+        !message(&e, "v1").await.contains("format of the volume")
+    })
+    .await;
+    e.store.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_volume_with_its_record_and_without_its_key_is_left_alone() {
     let e = env(Vec::new(), false).await;
     let root = tempfile::TempDir::new().unwrap();

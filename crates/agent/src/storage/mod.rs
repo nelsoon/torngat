@@ -653,11 +653,7 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
         kind: StorageDriver,
         report: &mut VolumeReport,
     ) -> Result<(), String> {
-        // A format left running by a pass that was dropped ends first: its device is not taken
-        // away from under it.
-        if Formats::process().running(v.metadata.uid) {
-            return Err("waits for the format of the volume to end".into());
-        }
+        no_format_running(v.metadata.uid)?;
         let (pool, uid) = (Some(pool.clone()), v.metadata.uid.to_string());
         self.drivers
             .get(kind)
@@ -719,6 +715,7 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
 
         let Some(open) = use_ else {
             // Its mapping was closed before.
+            no_format_running(uid)?;
             self.drivers
                 .get(kind)
                 .detach_volume(drv::DetachVolumeRequest {
@@ -898,6 +895,15 @@ impl<D: Drivers, C: Crypt> Storage<D, C> {
             }
         }
     }
+}
+
+/// A format left running by a pass that was dropped ends before its device is detached: it is not
+/// taken away from under it.
+fn no_format_running(uid: Uuid) -> Result<(), String> {
+    if Formats::process().running(uid) {
+        return Err("waits for the format of the volume to end".into());
+    }
+    Ok(())
 }
 
 const DAY: i64 = 86_400;
