@@ -84,9 +84,23 @@ pub fn for_controller(required: bool, tcti: &str) -> Res<KeyConfig> {
     })
 }
 
-/// Loads the key in `ident`, or creates and saves it first; says whether it already existed.
-/// Saving before joining lets a join whose answer was lost simply be re-run with the same key.
-pub fn create_or_resume(ident: &Path, cfg: &KeyConfig) -> Res<(NodeKey, bool)> {
+/// When [`create_or_resume`] saves a new TPM key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveTpmKey {
+    /// At once: `init` and `restore`, which enroll the key themselves.
+    Now,
+    /// By the join, once the controller has accepted to begin it and before it enrolls the key
+    /// ([`torngat_agent::tpm::TpmKey::with_unsaved_blob`]): a join refused for the root disk's
+    /// state, or stopped before, leaves no key on a disk that is not sealed.
+    AtJoin,
+}
+
+/// Loads the key in `ident`, or creates it; says whether it already existed. A new file key is
+/// saved at once, a new TPM key as `save` says. A key saved before the join enrolls it lets a join
+/// whose answer was lost simply be re-run with the same key.
+pub fn create_or_resume(ident: &Path, cfg: &KeyConfig, save: SaveTpmKey) -> Res<(NodeKey, bool)> {
+    #[cfg(not(feature = "tpm"))]
+    let _ = save;
     match cfg {
         KeyConfig::File => {
             let path = ident.join("node.key");
@@ -127,7 +141,13 @@ pub fn create_or_resume(ident: &Path, cfg: &KeyConfig) -> Res<(NodeKey, bool)> {
                 Err(e) => return Err(format!("{}: {e}", path.display()).into()),
             }
             let (k, blob) = TpmKey::create(tcti)?;
-            replace_private(&path, &blob)?;
+            let k = match save {
+                SaveTpmKey::Now => {
+                    replace_private(&path, &blob)?;
+                    k
+                }
+                SaveTpmKey::AtJoin => k.with_unsaved_blob(path, blob),
+            };
             Ok((NodeKey::Tpm(k.with_ak_file(ak)), false))
         }
         #[cfg(not(feature = "tpm"))]

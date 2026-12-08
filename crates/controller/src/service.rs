@@ -713,6 +713,7 @@ impl Control for ControlService {
             size_bytes: r.size_bytes,
             deleted: r.deleted,
             formatted: r.formatted,
+            format_started: r.format_started,
             open: r.open,
             filled: r.filled,
             message: message(r.message)?,

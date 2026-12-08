@@ -13,6 +13,10 @@ ExecStart=/usr/bin/torngatd run
 Restart=on-failure
 RestartSec=2s
 TimeoutStopSec=120s
+# A stop signals the daemon only: it lets a running volume format end (a cut one leaves a header
+# that is neither blank nor usable) and then ends; what it ran and is still running then gets
+# SIGKILL. The daemon's stop sequence ends within TimeoutStopSec.
+KillMode=mixed
 # Instances run in units of their own (torngat-vm-<uid>.service): stopping or restarting the daemon
 # (an update, a crash) does not touch them.
 # It holds keys.

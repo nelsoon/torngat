@@ -61,6 +61,9 @@ to the owner. The work itself goes to a subagent on a lower model, defined in `.
   cause is not known yet. Also when an `implementer` result failed review once: the redo goes
   to `senior`, not back to the same model. A PR rated High risk gets a second security review
   by `senior`.
+- Risky changes get a spec from `architect` before any code, and review rounds follow fixed
+  rules (who runs when, the stop rule, the limit of two fix rounds without the owner): see
+  `docs/adlc-harness.md` section 6.
 - The orchestrator does a task itself only when it judges it must: security-critical design, a
   task a lower model got wrong, or one so small that a brief costs more than the work. It says
   so when it does. On a session below fable, security-sensitive design goes to `architect`
@@ -92,8 +95,10 @@ without the owner's explicit approval in the PR.
   version. Known-answer test vectors are only ever added, never edited or deleted: an old
   backup must still decrypt or be refused explicitly.
 - **Never:** delete a volume because it is unknown (only when told to); remove a tombstone;
-  make a key again for a formatted volume or a destroyed uid; format a device whose first
-  16 MiB are not zero.
+  make a key again for a formatted volume or a destroyed uid; format a device other than one
+  whose first 16 MiB are zero, or one whose record says this node began formatting it and whose
+  `formatted` the controller does not have (and then only if it does not open with its key, its
+  header has no key slot and its first 16 MiB have a cut format's shape).
 - **Trust boundaries:** agent-reported data is untrusted and passes `validate()`; every control
   RPC goes through `identity::authenticate` (`Heartbeat` makes the same checks against the node
   index, see docs/SECURITY-NOTES.md); the API strips server-set metadata and runs every

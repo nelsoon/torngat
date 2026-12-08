@@ -39,7 +39,7 @@ jobs:
       # cargo-nextest runs the test programs in parallel. It goes to ~/.cargo/bin, which the cache above
       # does not hold, so it is not part of the cache key. The action is pinned to a commit; the tool
       # version is fixed and the action checks the download against the checksum in its own manifest.
-      - uses: taiki-e/install-action@893d6ee8d714b6c7dfe2bcd94e5759e9a7958a7e # v2.90.10
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
           tool: nextest@0.9.152
           fallback: none
