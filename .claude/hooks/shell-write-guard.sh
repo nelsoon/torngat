@@ -1,49 +1,55 @@
 #!/usr/bin/env bash
 # PreToolUse (Bash): a signal, not a wall, against file writes made through the shell.
 #
-# 1. Every session: the usual forms of writing onto a harness path are refused. Harness paths are
-#    `.claude/`, `.github/` and `CLAUDE.md` at any depth, `docs/SECURITY-NOTES.md` and
-#    `scripts/test-*` of this
-#    repository ($CLAUDE_PROJECT_DIR) or of one of its worktrees (`.claude/worktrees/<name>/` is a
-#    worktree's root, judged like the repository's; the worktree root itself is not a harness
-#    path). Forms: a redirection (`>`, `>>`, `>|`, `&>`, `>&`), `tee`, `sed -i`, `perl -i`, `cp`,
-#    `mv`, `install`, `ln`, `rsync`, `scp` (not to host:path), `rm`, `rmdir`, `touch`,
-#    `truncate`, `dd of=`, `chmod`, `chown`, a file git writes (`--output`, `archive -o`,
-#    `format-patch -o`, `checkout-index --prefix=`), a git work tree on or holding harness paths
-#    (`--work-tree`, `GIT_WORK_TREE`: the root, a worktree's root, `scripts`, `docs`, above), and `git checkout|restore|rm|mv|apply|…` naming such a path after the
-#    subcommand. A relative path is resolved from the call's cwd, or from the last `cd` on the line
-#    (only from it), and `git -C`.
+# 1. Every session: the usual forms of writing onto a harness path are refused. Harness paths
+#    are `.claude/`, `.github/` and `CLAUDE.md` at any depth, `docs/SECURITY-NOTES.md` and
+#    `scripts/test-*` of this repository ($CLAUDE_PROJECT_DIR) or of one of its worktrees
+#    (`.claude/worktrees/<name>/` is a worktree's root, judged like the repository's; the
+#    worktree root itself is not a harness path). Forms: a redirection (`>`, `>>`, `>|`, `&>`,
+#    `>&`), `tee`, `sed -i`, `perl -i`, `cp`, `mv`, `install`, `ln`, `rsync`, `scp` (not to
+#    host:path), `rm`, `rmdir`, `touch`, `truncate`, `dd of=`, `chmod`, `chown`, a file git
+#    writes (`--output`, `archive -o`, `format-patch -o`), and
+#    `git checkout|restore|rm|mv|apply|…` naming such a path after the subcommand. A directory
+#    git writes into (a work tree: `--work-tree`, `GIT_WORK_TREE`; `checkout-index --prefix`)
+#    must not be a harness path or hold one (the root, a worktree's root, `scripts`, `docs`,
+#    above the root), and must resolve unless it starts with a literal directory under /tmp;
+#    `core.worktree` is refused. A relative path is resolved from the call's cwd, or from the
+#    last `cd` on the line (only from it), and `git -C`.
 #    Also refused for everyone: adding the labels `risk-high-approved` or `tests-change-approved`
-#    in any case, by a form seen on the line (`gh pr|issue edit --add-label`, `gh pr|issue create --label`,
-#    `gh api` with those names and a method other than GET or DELETE), and a merge (`gh pr merge`, and
-#    `gh api` writing `pulls/<n>/merge` or calling mergePullRequest): only the owner merges. gh's
-#    `-R`/`--repo`/`--hostname` before the subcommand are read past.
-# 2. The agents that change no files (scout, reviewer, security-reviewer, runner): a redirection or
-#    a file-changing command whose target is not under /tmp (or /dev/null, /dev/stdout,
-#    /dev/stderr) is refused; so are git commands outside a read-only list (`git branch|tag` only
-#    list, `git config` only reads, `git fetch` without a local refspec or `--upload-pack`,
-#    `git -c` other than color.*, core.quotepath, user.name, user.email), `cargo fmt` without --check,
-#    `cargo add|update|fix`, `patch`, and gh commands other than `pr view|diff|list|checks`,
-#    `issue view|list`, `run view|list`, `repo view`, `attestation verify`,
-#    `release verify|verify-asset`, `version` and `api` with GET; `git archive` writes only to
-#    stdout or under /tmp. In a repository under /tmp (git -C or the cwd; no --git-dir, --work-tree,
-#    GIT_DIR or GIT_WORK_TREE on the line) git and patch are free, but for push, remote and
-#    config other than reads, worktree other than list, and files written outside /tmp. A
-#    target may hold `$(mktemp …)` (taken as under /tmp unless the line sets TMPDIR) or a
-#    variable in its file name only, after literal text and a known directory under /tmp.
-#    The agent is identified by `agent_type` in the hook input, which Claude Code sets for a tool
-#    call made inside a subagent; without it the call is treated as the main session (rule 1).
+#    in any case, by a form seen on the line (`gh pr|issue edit --add-label`,
+#    `gh pr|issue create --label|-l|-lX|-l=X`, `gh api` with those names and a method other than
+#    GET or DELETE), a label value with an expansion the hook cannot read, and a merge
+#    (`gh pr merge`, `gh api` writing `pulls/<n>/merge` or calling mergePullRequest): only the
+#    owner merges. gh's `-R`/`--repo`/`--hostname` before the subcommand are read past.
+# 2. The agents that change no files (scout, reviewer, security-reviewer, runner): a redirection
+#    or a file-changing command whose target is not under /tmp (or /dev/null, /dev/stdout,
+#    /dev/stderr) is refused; so are git commands outside a read-only list (`git branch|tag`
+#    only list, `git config` only reads, `git fetch` without a local refspec or
+#    `--upload-pack`, `git -c` other than color.*, core.quotepath, user.name, user.email),
+#    `cargo fmt` without --check, `cargo add|update|fix`, `patch`, and gh commands other than
+#    `pr view|diff|list|checks`, `issue view|list`, `run view|list`, `repo view`,
+#    `attestation verify`, `release verify|verify-asset`, `version` and `api` with GET;
+#    `git archive` writes only to stdout or under /tmp. In a repository under /tmp (git -C or
+#    the cwd; no --git-dir, --work-tree, GIT_DIR or GIT_WORK_TREE on the line) git and patch
+#    are free, but for push, remote and config other than reads, worktree other than list, and
+#    the files the listed git options write outside /tmp. A target may hold `$(mktemp …)`
+#    (taken as under /tmp unless the line sets TMPDIR) or a variable in its file name only,
+#    after literal text and a known directory under /tmp.
+#    The agent is identified by `agent_type` in the hook input, which Claude Code sets for a
+#    tool call made inside a subagent; without it the call is treated as the main session.
 #
 # How: the line is split into simple commands, with quotes, backslashes, comments and heredocs
-# (their bodies are skipped) read as the shell does; `$(…)`, backticks and `<(…)` are kept as
-# text and not looked into. `$HOME`, `$CLAUDE_PROJECT_DIR` and variables given a value earlier on
-# the line (`S=/tmp/x; … > $S/log`) are expanded; another variable leaves the path unknown (judged
-# by its words for the harness rule; not under /tmp for rule 2). Refused: exit 2, reason on
-# stderr. A command over 10 KB, with more than 500 commands or 200 assignments, or with a word
-# over 4 KB once expanded is refused; the check refuses at 5 s, and runs in a child under
-# `timeout` that is stopped at 7 s (killed at 8 s), the line then refused: the hook ends within
-# about 8 s on any path (its 10 s timeout would let the call through). Any exit but 0 or 2 (a
-# bug, no `timeout`) is a refusal.
+# (their bodies are skipped) read as the shell does; `$(…)`, `<(…)`, `>(…)`, `${…}` and
+# backticks are kept as text and not looked into, but their extent is read as bash reads it
+# (quotes, nested regions, comments, heredocs); one that does not close is refused. `$HOME`,
+# `$CLAUDE_PROJECT_DIR` and variables given a value earlier on the line (`S=/tmp/x; … > $S/log`)
+# are expanded; another variable leaves the path unknown (judged by its words for the harness
+# rule; not under /tmp for rule 2). Refused: exit 2, reason on stderr. A command over 10 KB,
+# with more than 500 commands or 200 assignments, or with a word over 4 KB once expanded is
+# refused; the check refuses at 5 s, and runs in a child under `timeout` that is stopped at 7 s
+# (killed at 8 s), the line then refused. Before it, at most 1 MB of input is read (more is
+# refused): the hook ends within about 8 s plus that read (its 10 s timeout would let the call
+# through). Any exit but 0 or 2 (a bug, no `timeout`) is a refusal.
 # Not covered: code the line runs but does not show: inline code (`bash -c '…'`, `python -c`,
 # `eval`, `flock -c`, `find -exec`, `xargs sh -c`), scripts and programs (build scripts, tests,
 # `bash x.sh`), interpreters fed by a pipe or heredoc, `$(…)` and backtick contents, paths built
@@ -67,7 +73,9 @@ MAX_BYTES=10240 MAX_CMDS=500 MAX_WORD=4096 MAX_ASSIGNS=200 DEADLINE=5 LIMIT=7
 # LIMIT + 1 s (8 s), under its 10 s timeout, which would let the call through. `timeout`
 # signals its whole process group, so the child's own children (jq) end too.
 if [[ -z ${SWG_INNER:-} ]]; then
-  in=$(cat) || refuse "the hook input: it could not be read"
+  # At most 1 MB of input is read before the limit starts (the command itself is at most 10 KB).
+  in=$(head -c 1048577) || refuse "the hook input: it could not be read"
+  ((${#in} <= 1048576)) || refuse "the hook input: over 1 MB."
   rc=0
   SWG_INNER=1 timeout -k 1 "$LIMIT" bash "${BASH_SOURCE[0]}" <<<"$in" || rc=$?
   case $rc in
@@ -238,10 +246,10 @@ flush() {
   seg=()
 }
 sq() { # '…'
-  local r=${S:I+1}
-  local p=${r%%\'*}
-  cur+=$p
-  I=$((I + ${#p} + 2))
+  local s=$((I + 1))
+  I=$s; find_char "'"
+  cur+=${S:s:I-s}
+  I=$((I + 1))
 }
 dq() { # "…"
   local ch nx
@@ -262,13 +270,29 @@ dq() { # "…"
   done
 }
 dollar() { # $(…) and $((…)) as text, $'…', ${…}, or a plain $
-  local r p
+  local s
   case ${S:I+1:1} in
-    '(') I=$((I + 1)); raw_paren; cur+=\$$RAW ;;
-    \') r=${S:I+2}; p=${r%%\'*}; cur+=$p; I=$((I + ${#p} + 3)) ;;
-    '{') r=${S:I}; p=${r%%\}*}; cur+=$p\}; I=$((I + ${#p} + 1)) ;;
+    '(' | '{')
+      I=$((I + 1)); scan_code
+      ((OPEN)) && refuse "the command: a \$( or \${ that does not close, as this hook reads it. Split the line."
+      cur+=\$$RAW ;;
+    \') I=$((I + 2)) s=$I; ansi; cur+=${S:s:I-s-1} ;;
     *) cur+=\$; I=$((I + 1)) ;;
   esac
+}
+ansi() { # in $'…', after the opening quote: past the closing one (a backslash escapes it)
+  local w
+  while ((I < N)); do
+    w=${S:I:256}; w=${w%%[\'\\]*}; I=$((I + ${#w}))
+    case ${S:I:1} in \\) I=$((I + 2)) ;; \') I=$((I + 1)); return ;; esac
+  done
+}
+find_char() { # from I, to the next character $1 (or the end of the line)
+  local w v
+  while ((I < N)); do
+    w=${S:I:256}; v=${w%%"$1"*}; I=$((I + ${#v}))
+    ((${#v} < ${#w})) && return
+  done
 }
 arith() { # at "((" starting a word: an arithmetic command, skipped whole; not one ("((a; b))" is
   # read by bash as two subshells) when its text holds a command separator or never closes. After
@@ -276,31 +300,80 @@ arith() { # at "((" starting a word: an arithmetic command, skipped whole; not o
   # such text is then read as plain commands, the careful reading).
   local s=$I
   [[ -z $cur && ${S:I+1:1} == '(' ]] && ((I >= NO_ARITH)) || return 1
-  raw_paren
+  scan_code
   ((OPEN == 0)) && [[ $RAW != *[\;\|\&]* ]] && return 0
   NO_ARITH=$I I=$s
   return 1
 }
-raw_paren() { # at a "(": the text up to its matching ")", quotes skipped, in RAW; OPEN: the
-  # parentheses still open at its end (0: it closed)
-  local d=0 ch s=$I r p
-  while ((I < N)); do
-    ch=${S:I:1}
+scan_code() { # at the "(" of $(…), <(…), >(…), ((…)), or the "{" of ${…}: past its end, read as
+  # bash reads it: '…', "…" (with nested $(…), ${…}, backticks), backslashes, $'…', backticks,
+  # comments, heredocs (their bodies skipped), nested regions. RAW: its text; OPEN: the regions and
+  # quotes still open at the end of the line (0: it closed). Each character is read once.
+  local st s=$I ch top w hd=() h d q l
+  [[ ${S:I:1} == '{' ]] && st=b || st=p # p: code in (…), b: ${…}, d: "…"
+  I=$((I + 1))
+  while ((I < N)) && [[ -n $st ]]; do
+    top=${st: -1} ch=${S:I:1}
+    if [[ $top == d ]]; then
+      case $ch in
+        \\) I=$((I + 2)) ;;
+        \") st=${st%?} I=$((I + 1)) ;;
+        \$) case ${S:I+1:1} in '(') st+=p I=$((I + 2)) ;; '{') st+=b I=$((I + 2)) ;; *) I=$((I + 1)) ;; esac ;;
+        \`) I=$((I + 1)); find_char '`'; I=$((I + 1)) ;;
+        *) w=${S:I:256}; w=${w%%[\"\\\$\`]*}; I=$((I + ${#w})) ;;
+      esac
+      continue
+    fi
     case $ch in
-      '(') d=$((d + 1)); I=$((I + 1)) ;;
-      ')') d=$((d - 1)); I=$((I + 1)); ((d)) || break ;;
-      \') r=${S:I+1}; p=${r%%\'*}; I=$((I + ${#p} + 2)) ;;
       \\) I=$((I + 2)) ;;
-      *) I=$((I + 1)) ;;
+      \') I=$((I + 1)); find_char "'"; I=$((I + 1)) ;;
+      \") st+=d I=$((I + 1)) ;;
+      \`) I=$((I + 1)); find_char '`'; I=$((I + 1)) ;;
+      \$)
+        case ${S:I+1:1} in
+          '(') st+=p I=$((I + 2)) ;;
+          '{') st+=b I=$((I + 2)) ;;
+          \') I=$((I + 2)); ansi ;;
+          *) I=$((I + 1)) ;;
+        esac ;;
+      '(') [[ $top == p ]] && st+=p; I=$((I + 1)) ;;
+      ')') [[ $top == p ]] && st=${st%?}; I=$((I + 1)) ;;
+      '}') [[ $top == b ]] && st=${st%?}; I=$((I + 1)) ;;
+      '#') # a comment, in code, where a word starts
+        if [[ $top == p && $' \t\n;|&()' == *"${S:I-1:1}"* ]]; then find_char $'\n'; else I=$((I + 1)); fi ;;
+      '<') # a heredoc in code: its delimiter now, its body after the next newline
+        if [[ $top == p && ${S:I+1:1} == '<' && ${S:I+2:1} != '<' ]]; then
+          I=$((I + 2)) d= q=
+          [[ ${S:I:1} == - ]] && q=1 I=$((I + 1))
+          while [[ ${S:I:1} == [' '$'\t'] ]]; do I=$((I + 1)); done
+          while ((I < N)) && [[ ${S:I:1} != [' '$'\t'$'\n'\;\|\&\<\>\(\)] ]]; do
+            [[ ${S:I:1} == [\'\"\\] ]] || d+=${S:I:1}
+            I=$((I + 1))
+          done
+          hd+=("$q:$d")
+        else
+          I=$((I + 1))
+        fi ;;
+      $'\n')
+        I=$((I + 1))
+        for h in "${hd[@]}"; do
+          while ((I < N)); do
+            l=$I; find_char $'\n'; w=${S:l:I-l}; I=$((I + 1))
+            [[ -n ${h%%:*} ]] && while [[ $w == $'\t'* ]]; do w=${w#$'\t'}; done
+            [[ $w == "${h#*:}" ]] && break
+          done
+        done
+        hd=() ;;
+      *) w=${S:I:256}; w=${w%%[\"\'\\\$\`\(\)\}#\<$'\n']*}; I=$((I + (${#w} ? ${#w} : 1))) ;;
     esac
   done
-  RAW=${S:s:I-s} OPEN=$d
+  RAW=${S:s:I-s} OPEN=${#st}
 }
 raw_tick() { # `…` as text
-  local r=${S:I+1}
-  local p=${r%%\`*}
-  cur+="\`$p\`"
-  I=$((I + ${#p} + 2))
+  local s=$((I + 1))
+  I=$s; find_char '`'
+  cur+="\`${S:s:I-s}\`"
+  I=$((I + 1))
 }
 redir() { # at > or <
   local op=$1 nx
@@ -314,7 +387,7 @@ redir() { # at > or <
       '&')
         I=$((I + 1))
         if [[ ${S:I} =~ $DUP_RE ]]; then I=$((I + ${#BASH_REMATCH[1]})); return; fi ;;
-      '(') raw_paren; return ;;
+      '(') proc_sub; return ;;
     esac
     seg+=("$R_OUT")
   else
@@ -325,10 +398,15 @@ redir() { # at > or <
         return ;;
       '>') I=$((I + 1)); seg+=("$R_OUT"); return ;;
       '&') I=$((I + 1)); [[ ${S:I} =~ ^([0-9]+|-) ]] && I=$((I + ${#BASH_REMATCH[1]})); return ;;
-      '(') raw_paren; return ;;
+      '(') proc_sub; return ;;
     esac
     seg+=("$R_IN")
   fi
+}
+proc_sub() { # at the "(" of <(…) or >(…): skipped as text (its code is not looked into)
+  scan_code
+  ((OPEN)) && refuse "the command: a <( or >( that does not close, as this hook reads it. Split the line."
+  return 0
 }
 heredoc() { # after <<: [-], then the delimiter; the body is skipped at the next newline
   local strip= d= ch
@@ -512,6 +590,9 @@ git_cmd() {
         if known "$EXP" && [[ -n $gb || $EXP == /* ]]; then abspath "$EXP" "$gb"; gb=$ABS; else gb=; fi ;;
       -c)
         j=$((j + 1))
+        x=${rest[j]:-}
+        [[ ${x,,} == core.worktree=* ]] &&
+          refuse "git -c core.worktree: a work tree this hook does not judge. Use git -C <dir>."
         [[ ${rest[j]:-} =~ ^(color\.|core\.quotepath=|user\.(name|email)=) ]] || cfg="git -c ${rest[j]:-}: $RO_WHY (a config value can run a command)." ;;
       --config-env | --config-env=* | --exec-path=*) cfg="git $x: $RO_WHY (it can run a command)." ;;
       --git-dir) away=1; j=$((j + 1)) ;;
@@ -526,7 +607,12 @@ git_cmd() {
   ((si >= 0)) && sw=("${rest[@]:si+1}")
   for x in "${sw[@]}"; do [[ $x == -?* ]] || sops+=("$x"); done
   local base=$gb # git runs in the directory of -C: its relative paths start there
-  for x in "${wt[@]}"; do away=1; work_tree "$x"; done
+  for x in "${wt[@]}"; do away=1; holds_harness "$x" "git with the work tree"; done
+  if [[ $sub == config ]]; then # setting core.worktree (a read, with no value after it, is fine)
+    for ((j = 0; j + 1 < ${#sops[@]}; j++)); do
+      [[ ${sops[j],,} == core.worktree ]] && refuse "git config core.worktree: a work tree this hook does not judge. Use git -C <dir>."
+    done
+  fi
   git_outputs
   if ((!ro)); then
     case $sub in
@@ -566,14 +652,19 @@ git_cmd() {
   esac
   return 0
 }
-work_tree() { # a work tree ($1) given to git, for every session: not a harness path, nor a
-  # directory that holds them (the root of the repository or of a worktree, `scripts`, `docs`,
-  # or above the root), from which git could overwrite them
-  # (`--work-tree=$CLAUDE_PROJECT_DIR/.claude checkout -f HEAD -- .`)
-  local rel
-  harness_path "$1" "$base" && refuse "git with the work tree '$1', a harness path: these files change through the owner's review."
+holds_harness() { # a directory ($1) git writes into ($2: how), for every session: not a harness
+  # path, nor a directory that holds them (the root of the repository or of a worktree,
+  # `scripts`, `docs`, or above the root), from which git could overwrite them
+  # (`--work-tree=$CLAUDE_PROJECT_DIR/.claude checkout -f HEAD -- .`); one the hook cannot
+  # resolve (`$PWD`, `$(pwd)`) only with a literal start under /tmp
+  local rel x
+  harness_path "$1" "$base" && refuse "$2 '$1', a harness path: these files change through the owner's review."
   expand "$1"
-  known "$EXP" && [[ -n $base || $EXP == /* ]] || return 0
+  if ! known "$EXP" || [[ -z $base && $EXP != /* ]]; then
+    x=${EXP%%[\$\`]*}
+    [[ $x == /tmp/?*/* ]] && abspath "$x" / && [[ $ABS == /tmp/?* ]] && return 0
+    refuse "$2 '$1', which this hook cannot resolve: write the directory out (under /tmp, or not holding harness files)."
+  fi
   abspath "$EXP" "$base"
   case $ABS/ in
     "$root"/*) rel=${ABS#"$root"} rel=${rel#/} ;;
@@ -581,7 +672,7 @@ work_tree() { # a work tree ($1) given to git, for every session: not a harness 
   esac
   [[ $rel =~ ^\.claude/worktrees/[^/]+(/(.*))?$ ]] && rel=${BASH_REMATCH[2]}
   [[ $rel =~ ^(|scripts|docs)$ ]] &&
-    refuse "git with the work tree '$1', which holds harness files: these change through the owner's review."
+    refuse "$2 '$1', which holds harness files: these change through the owner's review."
   return 0
 }
 git_outputs() { # options with which git writes a file: judged as targets, for every session
@@ -592,7 +683,10 @@ git_outputs() { # options with which git writes a file: judged as targets, for e
       archive:-o | format-patch:-o | *:--output | format-patch:--output-directory)
         j=$((j + 1)); target "${sw[j]:-}" "git $sub $x" ;;
       archive:-o?* | format-patch:-o?*) target "${x#-o}" "git $sub -o" ;;
-      *:--output=* | format-patch:--output-directory=* | checkout-index:--prefix=*) target "${x#*=}" "git $sub ${x%%=*}" ;;
+      checkout-index:--prefix) # files land at <prefix><path>: the prefix is a directory git writes into
+        j=$((j + 1)); holds_harness "${sw[j]:-}" "git checkout-index --prefix"; target "${sw[j]:-}" "git checkout-index --prefix" ;;
+      checkout-index:--prefix=*) holds_harness "${x#*=}" "git checkout-index --prefix"; target "${x#*=}" "git checkout-index --prefix" ;;
+      *:--output=* | format-patch:--output-directory=*) target "${x#*=}" "git $sub ${x%%=*}" ;;
       grep:-O* | grep:--open-files-in-pager*) ((ro)) && refuse "git $sub $x: $RO_WHY (it runs a command)." ;;
     esac
   done
@@ -646,8 +740,11 @@ gh_cmd() {
         x=${rest[j + 1]:-} ;;
       "pr edit:--add-label="* | "issue edit:--add-label="* | "pr create:--label="* | "issue create:--label="*)
         x=${x#*=} ;;
+      "pr create:-l"?* | "issue create:-l"?*) x=${x#-l} x=${x#=} ;; # -lX, -l=X
       *) continue ;;
     esac
+    [[ $x == *[\$\`]* ]] &&
+      refuse "a label this hook cannot read ('$x'): it could be an approval label, which only the owner adds. Write the label out."
     [[ ,${x,,}, =~ ,[[:space:]]*($APPROVALS)[[:space:]]*, ]] && refuse "adding the label '${BASH_REMATCH[1]}': only the owner adds it."
   done
   for ((j = 0; j < ${#rest[@]}; j++)); do
@@ -666,6 +763,8 @@ gh_cmd() {
     # Removing an approval (DELETE) is allowed: it only takes an approval away.
     [[ $m != DELETE && " ${rest[*],,} " =~ $APPROVALS ]] &&
       refuse "gh api writing the label '${BASH_REMATCH[0]}': only the owner adds it."
+    [[ $m != DELETE && " ${rest[*]} " == *labels* && " ${rest[*]} " == *[\$\`]* ]] &&
+      refuse "gh api writing labels with a value this hook cannot read: it could be an approval label, which only the owner adds."
     [[ " ${rest[*]} " =~ [[:space:]/]pulls/[^/[:space:]]+/merge[[:space:]/?]|mergePullRequest|enablePullRequestAutoMerge ]] &&
       refuse "a merge through gh api: the owner merges."
   fi

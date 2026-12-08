@@ -171,6 +171,32 @@ for who in - implementer senior; do
   run refuse $who "git -C $R/.claude --work-tree=hooks --git-dir=/tmp/gr/.git checkout -f HEAD -- ."
   run allow $who "git --git-dir=/tmp/gr/.git --work-tree=/tmp/gr2 checkout -f HEAD -- ."
   run allow $who "git --git-dir=/tmp/gr/.git --work-tree=$R/crates/keys status"
+  # A work tree the hook cannot resolve: only with a literal start under /tmp.
+  run refuse $who "git --work-tree=\$PWD checkout -f"
+  run refuse $who "GIT_WORK_TREE=\$PWD git checkout -f"
+  run refuse $who "git --work-tree=\$(pwd) checkout -f"
+  run refuse $who "git --work-tree=\`pwd\` checkout -f"
+  run refuse $who "git --work-tree=\$PWD/. checkout -f"
+  run refuse $who "git --work-tree=/tmp/\$X checkout -f"
+  run allow $who "git --git-dir=/tmp/gr/.git --work-tree=/tmp/gr/\$X checkout -f"
+  run allow $who "T=/tmp/gr2; git --git-dir=/tmp/gr/.git --work-tree=\$T checkout -f"
+  # core.worktree is a work tree too.
+  run refuse $who "git -c core.worktree=$R checkout -f"
+  run refuse $who "git -c core.workTree=/tmp/x status"
+  run refuse $who "git config core.worktree $R"
+  run refuse $who "git config set core.worktree $R"
+  run refuse $who "git config --local core.WorkTree $R"
+  run allow $who "git config --get core.worktree"
+  # checkout-index writes <prefix><path>: the prefix is judged like a work tree.
+  run refuse $who "git checkout-index -a --prefix .claude/"
+  run refuse $who "git checkout-index -a --prefix=$R/"
+  run refuse $who "git checkout-index -a --prefix=\$P/"
+  run refuse $who "git checkout-index -a --prefix=./"
+  run refuse $who "git checkout-index -a --prefix=$R/scripts/"
+  run refuse $who "git checkout-index -a --prefix=docs/"
+  run refuse $who "git checkout-index -a --prefix $W/"
+  run allow $who "git checkout-index -a --prefix=dist/"
+  run allow $who "git checkout-index -a --prefix /tmp/co/"
   run refuse $who "git checkout-index -a --prefix=.claude/"
   run refuse $who "git checkout-index -a -f --prefix=$W/.github/"
   run allow $who "git checkout-index -a --prefix=/tmp/x/"
@@ -283,6 +309,19 @@ for who in - implementer senior; do
   run refuse $who "gh issue edit 1 --add-label 'risk:high, Tests-Change-Approved'"
   run refuse $who "gh api -X POST repos/o/r/issues/1/labels -f labels[]=Risk-High-Approved"
   run allow $who "gh api -X DELETE repos/o/r/issues/1/labels/Risk-High-Approved"
+  run refuse $who "gh pr create -lTests-Change-Approved"
+  run refuse $who "gh issue create -l=risk-high-approved"
+  run refuse $who "gh pr create --title x -lrisk:low,risk-high-approved"
+  # A label value the hook cannot read could be an approval label.
+  run refuse $who "gh pr edit 1 --add-label \$L"
+  run refuse $who "gh pr edit 1 --add-label \"\$(echo risk-high-approved)\""
+  run refuse $who "gh pr edit 1 --add-label risk-high-appro\$X"
+  run refuse $who "gh pr create -l \`echo x\`"
+  run refuse $who "gh issue create --label=\"\$L\""
+  run refuse $who "gh api -X POST repos/o/r/issues/1/labels -f labels[]=\$L"
+  run allow $who "gh pr edit 1 --remove-label \$L"
+  run allow $who "gh pr create -lrisk:low --title x"
+  run allow $who "gh api -X DELETE repos/o/r/issues/1/labels/\$L"
   run allow $who "gh pr edit 1 --add-label risk:high"
   run allow $who "gh pr edit 1 --add-label risk:low --remove-label risk:high"
   run allow $who "gh pr edit 1 --add-label risk-high-approved-later"
@@ -295,9 +334,33 @@ run refuse - "$(rep 'true;' 600)echo x > .github/a"
 run refuse - "$(rep 'true;' 600)echo x"
 run allow - "$(rep 'true;' 400)echo x"
 run allow - "git commit -m '$(rep 'a long line of the message -> .github/x | ; > CLAUDE.md ' 140)'"
-run allow - "gh pr create --title x --body \"\$(cat <<'EOF'"$'\n'"$(rep $'> [!CAUTION]\n> | a | b | .github/x;\n' 250)EOF"$'\n'")\""
+# (The delimiter on a line of its own: $(rep …) drops the body's last newline.)
+run allow - "gh pr create --title x --body \"\$(cat <<'EOF'"$'\n'"$(rep $'> [!CAUTION]\n> | a | b | .github/x;\n' 250)"$'\n'"EOF"$'\n'")\""
+# A heredoc inside \$(…) is read as one: quotes and parentheses in its body do not count.
+run allow - "git commit -m \"\$(cat <<'EOF'"$'\n'"don't (keep) \"it\" > CLAUDE.md"$'\n'"EOF"$'\n'")\" && echo ok"
+run refuse - "git commit -m \"\$(cat <<'EOF'"$'\n'"don't (keep)"$'\n'"EOF"$'\n'")\" && echo x > CLAUDE.md"
+run refuse scout "echo \"\$(cat <<-E"$'\n\t'"it's"$'\n\t'"E"$'\n'")\" > notes.md"
 run refuse - "git commit -m '$(rep 'a long line of the message ' 400)'"
 run allow - "echo $(rep '$(' 20)x$(rep ')' 20)"
+# Quotes, comments and nested regions inside $(…), <(…), >(…) and ${…} are read as bash reads
+# them, so the region ends where bash ends it and the commands after it are judged.
+for who in - scout implementer; do
+  run refuse $who "echo \$(echo \"(\") ; echo x > .claude/foo ; echo \")\""
+  run refuse $who "echo \$(echo \"'\") ; echo x > .claude/foo ; echo \"'\""
+  run refuse $who "echo \"\$(echo \"(\")\" ; echo x > .claude/foo ; echo \")\""
+  run refuse $who "echo \${x:-\"}\"} ; echo x > .claude/foo ; echo \"}\""
+  run refuse $who "cat <(echo \")\") ; echo x > .claude/foo ; echo \"(\""
+  run refuse $who "echo \$(echo \$'it\\'s (') ; echo x > .claude/foo ; echo ')'"
+  run refuse $who "echo \$( # a ( in a comment"$'\n'") ; echo x > .claude/foo"
+  run refuse $who "echo \$(echo \`echo )\`) ; echo x > .claude/foo"
+  run refuse $who "echo \$(echo \"\$(echo \")\")\") ; echo x > .claude/foo"
+done
+run allow - "echo \$(echo \"(\") \${x:-\"}\"} \$(( (1+2) * 3 )) \$(echo \$#)"
+run allow scout "diff <(sort \"a b\") <(echo ')') > /tmp/d"
+# A region that does not close, as the hook reads it: refused (bash would refuse it too).
+run refuse - "echo \$(echo x"
+run refuse - "echo \${x"
+run refuse scout "cat <(echo \"x)"
 # Expanded variables are bounded: a doubling chain must not run the hook past its timeout.
 run refuse - "S=/tmp/a; $(rep 'S=$S/$S; ' 26)echo > /home/x"
 run refuse scout "S=/tmp/a; $(rep 'S=$S/$S; ' 26)echo > /tmp/x"
@@ -326,6 +389,11 @@ ms=$((($(date +%s%N) - st) / 1000000))
   { echo "FAIL  limit 1 s with a stalled check: exit $rc after $ms ms ($err)" >&2; fails=$((fails + 1)); }
 rc=0; SWG_TEST_LIMIT=60 "$hook" <<<"$json" >/dev/null 2>&1 || rc=$?
 [[ $rc == 0 ]] || { echo "FAIL  SWG_TEST_LIMIT=60 changed the result: exit $rc" >&2; fails=$((fails + 1)); }
+# The input read before the limit starts is bounded: over 1 MB is refused.
+rc=0
+err=$(python3 -c 'import json; print(json.dumps({"tool_name": "Bash", "cwd": "/r/repo",
+  "tool_input": {"command": "echo hi"}, "pad": "x" * 1100000}))' | "$hook" 2>&1 >/dev/null) || rc=$?
+[[ $rc == 2 && $err == *"over 1 MB"* ]] || { echo "FAIL  1.1 MB of input: exit $rc ($err)" >&2; fails=$((fails + 1)); }
 # The hook's own deadline (the test may only lower it): past it, the line is refused.
 json=$(jq -n '{tool_name:"Bash",cwd:"/r/repo",tool_input:{command:"echo hi"}}')
 rc=0; err=$(SWG_TEST_DEADLINE=0 "$hook" <<<"$json" 2>&1 >/dev/null) || rc=$?

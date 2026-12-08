@@ -73,30 +73,37 @@ findings as advisory and back them with deterministic checks.
   ways of writing files through the shell, with three rules.
   - How it reads a line: it splits the line into simple commands, reading quotes,
     backslashes, comments and heredocs (their bodies are skipped, so a commit message or PR
-    body is text) as the shell does. `$(…)`, backticks and `<(…)` are kept as text and not
-    looked into. Paths are made absolute from the call's cwd, or from the last `cd` on the
-    line (only from it), and `git -C`, and compared with the repository root
-    (`$CLAUDE_PROJECT_DIR`). `$HOME`, `$CLAUDE_PROJECT_DIR` and variables given a literal value
-    earlier on the line (`S=/tmp/x; … > $S/log`) are expanded.
+    body is text) as the shell does. `$(…)`, `<(…)`, `>(…)`, `${…}` and backticks are kept as
+    text and not looked into, but their extent is read as bash reads it (quotes, `$'…'`,
+    nested regions, comments and heredocs inside them), so the commands after them are judged;
+    a `$(`, `${`, `<(` or `>(` that does not close is refused (bash refuses it too). Paths are
+    made absolute from the call's cwd, or from the last `cd` on the line (only from it), and
+    `git -C`, and compared with the repository root (`$CLAUDE_PROJECT_DIR`). `$HOME`,
+    `$CLAUDE_PROJECT_DIR` and variables given a literal value earlier on the line
+    (`S=/tmp/x; … > $S/log`) are expanded.
   - Everyone, harness paths: the usual forms of writing onto a harness path of the repository
     or of one of its worktrees (`.claude/`, `.github/` and `CLAUDE.md` at any depth,
-    `docs/SECURITY-NOTES.md`, `scripts/test-*`) are refused: a redirection (`>`, `>>`, `>|`, `&>`, `>&`), `tee`,
-    `sed -i`, `perl -i`, `cp`, `mv`, `install`, `ln`, `rsync`, `scp` (not to another machine),
-    `rm`, `rmdir`, `touch`, `truncate`, `dd of=`, `chmod`, `chown`, a file git writes itself
-    (`--output`, `git archive -o`, `git format-patch -o`, `git checkout-index --prefix=`), a git
-    work tree (`--work-tree`, `GIT_WORK_TREE` on the line) that is a harness path or holds one
-    (the root of the repository or of a worktree, `scripts`, `docs`, or above the root), and
+    `docs/SECURITY-NOTES.md`, `scripts/test-*`) are refused: a redirection (`>`, `>>`, `>|`,
+    `&>`, `>&`), `tee`, `sed -i`, `perl -i`, `cp`, `mv`, `install`, `ln`, `rsync`, `scp` (not to
+    another machine), `rm`, `rmdir`, `touch`, `truncate`, `dd of=`, `chmod`, `chown`, a file git
+    writes itself (`--output`, `git archive -o`, `git format-patch -o`), and
     `git checkout|restore|rm|mv|apply|…` naming such a path after the subcommand, also after the
-    wrappers `sudo`, `env`, `timeout`,
-    `stdbuf`, `setsid`, `flock`, `nice`, `nohup`, `xargs`, `command`, `exec`. A worktree under
-    `.claude/worktrees/<name>/` is judged like the repository; its root is not a harness path
-    (`rm -rf` of a worktree and `git -C <worktree> rebase|reset|stash|…` are allowed). Paths
-    outside the repository, such as `~/.claude/`, are not harness paths. The Edit and Write
-    tools ask about the same paths (`permissions.ask` in `.claude/settings.json`).
+    wrappers `sudo`, `env`, `timeout`, `stdbuf`, `setsid`, `flock`, `nice`, `nohup`, `xargs`,
+    `command`, `exec`. A directory git writes into, a work tree (`--work-tree`, `GIT_WORK_TREE`
+    on the line) or a `git checkout-index --prefix` (either form), is refused when it is a
+    harness path or holds one (the root of the repository or of a worktree, `scripts`, `docs`,
+    or above the root), and when the hook cannot resolve it (`$PWD`, `$(pwd)`) unless it starts
+    with a literal directory under `/tmp`; `core.worktree` (in `git -c` or set by `git config`)
+    is refused. A worktree under `.claude/worktrees/<name>/` is judged like the repository; its
+    root is not a harness path (`rm -rf` of a worktree and
+    `git -C <worktree> rebase|reset|stash|…` are allowed). Paths outside the repository, such
+    as `~/.claude/`, are not harness paths. The Edit and Write tools ask about the same paths
+    (`permissions.ask` in `.claude/settings.json`).
   - Everyone, approvals and merges: adding `risk-high-approved` or `tests-change-approved` by a
-    form seen on the line (`gh pr|issue edit --add-label`, `gh pr|issue create --label`,
-    `gh api` writing with those names, in any case: GitHub label names ignore case) is refused:
-    only the owner adds them. A merge
+    form seen on the line (`gh pr|issue edit --add-label`, `gh pr|issue create --label`, `-l`,
+    `-lX`, `-l=X`, `gh api` writing with those names), in any case (GitHub label names ignore
+    case), is refused: only the owner adds them. So is a label value the hook cannot read (`$L`,
+    `$(…)`, a backtick, `risk-high-appro$X`), and a `gh api` label write holding one. A merge
     (`gh pr merge`, `gh api` writing `pulls/<n>/merge` or calling `mergePullRequest`) is
     refused: only the owner merges. gh's `-R`/`--repo`/`--hostname` before the subcommand are
     read past (`gh -R o/r pr merge 5`).
@@ -147,17 +154,22 @@ findings as advisory and back them with deterministic checks.
     hold `/../` (`$S/run$i.log` with `i=/../../x`); from a copy under `/tmp`, git commands that
     write elsewhere by their operands (`git bundle create <path>`, `git clone . <path>`,
     `git init <path>`) for the read-only agents; a work tree set outside the line
-    (`GIT_WORK_TREE` in the environment). A guard that signals, not a wall: the repository's
-    rules (below) are the wall.
+    (`GIT_WORK_TREE` in the environment, `core.worktree` already in a config file); a work tree
+    or prefix that starts with a literal directory under `/tmp` and goes on with a variable that
+    may hold `/../` (`/tmp/a/$X`); a `case … in x)` inside `$(…)`, whose `)` the hook takes as
+    the end of the region (the rest is then judged as commands: more refusals, not fewer). A
+    guard that signals, not a wall: the repository's rules (below) are the wall.
   - Bounds: a command over 10 KB (bytes of the whole line, heredoc bodies included), with more
     than 500 commands or more than 200 assignments, or with a word over 4 KB once its variables
     are expanded (`S=$S/$S` doubling) is refused. Each part of the line is scanned once (an
     unbalanced `((` is not scanned again). The check refuses the line itself when it has run
     5 s, and it runs in a child under `timeout`: at 7 s the child is stopped (killed 1 s later
-    if it does not end) and the line is refused. So the hook ends within about 8 s on any path,
-    under its 10 s timeout (a timeout lets the call through). Longer text goes to a file with
-    the Write tool. Any other exit of the check than 0 or 2 (a bug, or no `timeout` on the
-    machine) is turned into a refusal.
+    if it does not end) and the line is refused. Before that, the hook reads its input, at most
+    1 MB (more is refused); Claude Code writes it at once, and that read is the one step outside
+    the limit. So the hook ends within about 8 s plus that read, under its 10 s timeout (a
+    timeout lets the call through). Longer text goes to a file with the Write tool. Any other
+    exit of the check than 0 or 2 (a bug, or no `timeout` on the machine) is turned into a
+    refusal.
 - Hooks: `PostToolUse` → `cargo fmt`; `Stop` → `cargo clippy -D warnings`
   and `cargo test` on touched crates (agent can't finish while red).
 
