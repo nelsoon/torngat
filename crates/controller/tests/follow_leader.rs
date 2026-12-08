@@ -1258,3 +1258,162 @@ async fn a_served_node_follows_the_new_leader_at_once() {
         "the old leader is not dialed again"
     );
 }
+
+/// The API of member `id`, on plain HTTP whose every request is the administrator's (as
+/// `serve_tls` marks a connection whose client proved a stored key), its consoles reached through
+/// its controller's links, whether it leads as its controller sees it.
+async fn api_of(three: &Three, id: NodeId) -> SocketAddr {
+    use torngat_apiserver::{ConsoleError, ConsoleSession, Consoles};
+    let m = three.member(id);
+    let links = m.ctl.links.clone();
+    let open_links = links.clone();
+    let error = |e: torngat_controller::links::LinkError| ConsoleError::Failed(e.to_string());
+    let consoles = Consoles::new(
+        move |node, uid, bytes| {
+            let links = links.clone();
+            async move { links.console_output(&node, uid, bytes).await.map_err(error) }
+        },
+        move |node, uid, write| {
+            let links = open_links.clone();
+            async move {
+                let s = links.open_console(&node, uid, write).await.map_err(|e| {
+                    match e {
+                        // Not connected to this controller (yet).
+                        torngat_controller::links::LinkError::NotConnected => {
+                            ConsoleError::Unreachable
+                        }
+                        e => error(e),
+                    }
+                })?;
+                Ok(ConsoleSession {
+                    input: s.input,
+                    output: s.output,
+                })
+            }
+        },
+    );
+    let state = torngat_apiserver::AppState {
+        store: m.store.clone(),
+        admin_keys: torngat_apiserver::admin_keys::KeyCache::new().unwrap(),
+        ca_hash: three.ca.hash(),
+        backup: torngat_apiserver::Backup::new(|| async { Ok(None) }),
+        uploads: None,
+        consoles,
+        controller_node: None,
+        leader: Leader::new(m.store.clone(), records()).with_ports(three.port, 8443),
+        current: m.ctl.current.clone(),
+    };
+    let app = torngat_apiserver::router(state)
+        .layer(axum::Extension(torngat_apiserver::testing::admin()));
+    let l = tokio::net::TcpListener::bind(SocketAddr::new(ip(id), 0))
+        .await
+        .unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(axum::serve(l, app).into_future());
+    addr
+}
+
+type Ws =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// A console session on `vm-1` at the API `api`, or the HTTP status that refused it.
+async fn console_at(api: SocketAddr) -> Result<Ws, u16> {
+    use tokio_tungstenite::tungstenite;
+    let url = format!("ws://{api}/v1/orgs/acme/projects/web/instances/vm-1/console");
+    match tokio_tungstenite::connect_async(url).await {
+        Ok((ws, _)) => Ok(ws),
+        Err(tungstenite::Error::Http(r)) => Err(r.status().as_u16()),
+        Err(e) => panic!("{e}"),
+    }
+}
+
+/// Reads `ws` until what came holds `want`; the close frame instead, if one comes first.
+async fn read_until(
+    ws: &mut Ws,
+    want: &str,
+) -> Option<tokio_tungstenite::tungstenite::protocol::CloseFrame> {
+    use futures::StreamExt;
+    use tokio_tungstenite::tungstenite::Message;
+    let mut got = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !String::from_utf8_lossy(&got).contains(want) {
+        match tokio::time::timeout_at(deadline, ws.next()).await {
+            Err(_) => panic!("no {want:?} in {:?}", String::from_utf8_lossy(&got)),
+            Ok(Some(Ok(Message::Close(f)))) => return f,
+            Ok(Some(Ok(m))) => got.extend_from_slice(&m.into_data()),
+            Ok(other) => panic!("{other:?}"),
+        }
+    }
+    None
+}
+
+/// PR 8b, case 21 with a real agent: a console session opened at the leader that serves the node
+/// ends, with close code 1012, once that controller no longer leads; once the node is served by
+/// the new leader, a session opens there and shows the guest's output again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_console_ends_with_its_leader() {
+    let three = Three::form().await;
+    three
+        .write(
+            &torngat_apiserver::admin_keys::admin_keys_key().unwrap(),
+            torngat_apiserver::admin_keys::AdminKeys::one(
+                n("test"),
+                torngat_apiserver::testing::admin_key().1,
+            )
+            .encode()
+            .unwrap(),
+        )
+        .await;
+    let mut apis = BTreeMap::new();
+    for id in 1..=3 {
+        apis.insert(id, api_of(&three, id).await);
+    }
+    let dir = TempDir::new().unwrap();
+    let cfg = three.node("n1", 1, dir.path()).await;
+    let runtime = FakeRuntime::default();
+    let _a = agent(cfg, &runtime);
+    let uid = three.instance("vm-1", "n1").await;
+    let old = three
+        .served_by_leader("n1", &[], Duration::from_secs(20))
+        .await;
+    until("vm-1 running", Duration::from_secs(20), || {
+        running(&runtime, uid)
+    })
+    .await;
+    let mut ws = console_at(apis[&old]).await.unwrap();
+    assert_eq!(read_until(&mut ws, "console of").await, None);
+    let new = (1..=3).find(|id| *id != old).unwrap();
+    hand_to(&three, new).await;
+    let moved = Instant::now();
+    let close = read_until(&mut ws, "never written")
+        .await
+        .expect("the session ends");
+    assert!(
+        moved.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        moved.elapsed()
+    );
+    assert_eq!(u16::from(close.code), 1012);
+    assert_eq!(close.reason.as_str(), torngat_apiserver::NO_LONGER_LEADS);
+    // Opened again at the new leader, once it serves the node (a 503 until then).
+    three
+        .served_by_leader("n1", &[old], Duration::from_secs(30))
+        .await;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut ws = loop {
+        match console_at(apis[&new]).await {
+            Ok(ws) => break ws,
+            Err(503) if Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(s) => panic!("{s}"),
+        }
+    };
+    use futures::SinkExt;
+    ws.send(tokio_tungstenite::tungstenite::Message::binary(
+        b"again\r".to_vec(),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(read_until(&mut ws, "again").await, None);
+}

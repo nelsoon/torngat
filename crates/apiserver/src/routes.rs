@@ -562,6 +562,7 @@ mod tests {
                 node: None,
                 control: None,
                 api,
+                join: None,
             })
         };
         for leading in [Leading::Me, Leading::Nobody, other(None), other(Some(api))] {

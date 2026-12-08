@@ -434,8 +434,20 @@ controller that is being made a voter (`learner` in `torngat member list`) answe
 lead. A controller that has just joined and not yet caught up with the administrator keys answers `503` with
 `Retry-After`, to any client that presents a certificate; the client tries its next address. During
 an election no controller leads for a moment: the API answers `503` with `Retry-After`, and the client tries its
-next address, then the list once more. An SSH tunnel to a controller's loopback listener works on the leader only. In this
-version joins (port 7444) still work only on the controller that leads: join a node at that one.
+next address, then the list once more. An SSH tunnel to a controller's loopback listener works on the leader only.
+
+Joins work at any controller too. One that does not lead passes the join's connection on, whole and unread, to the
+controller that leads, at its peer address, port 7444: the joining node checks the leader's certificate against the
+token's CA pin, as always, and the token travels inside TLS from the node to the leader. So keep each controller's
+join endpoint (`--join`) on its peer address at port 7444, or on every address (the default): `torngatd run` warns
+at start when it does not take it, and let every controller reach port 7444 of the others. A controller passes a
+connection on once: one that comes from another controller's address is answered where it arrives. Passed on, a
+connection lasts at most 3 minutes, 60 seconds without a byte, and 64 are passed at once on each controller; more are
+closed. A caller that opens a connection and then sends nothing holds one of the 64 for up to 60 seconds: if joins
+through a controller fail while many connections are open to its port 7444, join at the leader. When no controller leads, or the leader cannot be reached within 3 seconds, the controller asked answers
+itself: `UNAVAILABLE`, "retry" (it names no controller to a node that has not joined yet); run `torngatd join` again
+a few seconds later. A controller of the version before passes nothing on: while two versions run, join at a
+controller of this version, or at the leader. A joined node is served once it reaches the leader's port 7443.
 
 If a node can reach no controller of its list any more (after a [restore](backup.md#restore) on a machine with another
 address, and no DNS name in its `node.json` that points at it), give it the new address. On the node, as root, with
@@ -819,7 +831,8 @@ key it already has:
    ```
 
    It reaches the controller host of `node.json` on the join port (`--join-port`, default 7444), which needs no
-   client certificate. It checks the answer as the agent does (its key, its name, the cluster's CA, valid now, later
+   client certificate; `--controller HOST` asks another controller instead (any controller passes the renewal on to
+   the one that leads; see below for why you may name the leader). It checks the answer as the agent does (its key, its name, the cluster's CA, valid now, later
    than the one it has) and writes `identity/node.pem`. A running `torngatd` uses it from its next connection on,
    within seconds ([connection to the controller](#connection-to-the-controller)): no restart. If `torngatd` is not running, start it.
 3. Delete the token file: the token is used up.
@@ -828,7 +841,12 @@ A refused attempt does not use the token up, but the controller takes one attemp
 IPv6, each /64), refused or not (`too many renewal attempts from this address`): wait a minute. Attempts from other
 addresses do not hold a node back, but requests from the same address share its minute: nodes behind one NAT, or in
 one IPv6 /64, and anything else that sends from there. A stray or hostile sender on that address can hold back the
-renewal of a node there; renew from another address, or stop that sender. Every problem with the token or the node gets the same answer, `invalid renewal
+renewal of a node there; renew from another address, or stop that sender. A renewal sent to a controller that does
+not lead is passed on to the leader, which counts it under that controller's address (for IPv6, its /64): renewals
+through one such controller share its minute, and anyone who reaches its port 7444 can hold them back. With IPv6,
+controllers in one /64 count as one address, together with every node and other sender in that /64: one attempt a
+minute for all of them. Give controllers and nodes separate /64s, or renew at the leader. To renew many nodes at once,
+name the leader (`torngat member list` shows it): `torngatd renew --controller <leader> --token-file <file>`. Every problem with the token or the node gets the same answer, `invalid renewal
 token`; the controller's log says which (`renewal token refused`). If the answer of a renewal that went through was
 lost, the token is used up all the same: make another. `torngatd renew` warns when the token file can be read by
 others than root.
@@ -845,8 +863,5 @@ expired. The API refuses to make a renewal token for it, and `torngatd renew` re
 ## Not there yet
 
 - Removing a lost node: one whose pools, volumes and instances cannot be emptied.
-- Joins and consoles through any controller: the API answers on every controller and sends the client to the one
-  that leads ([More controllers](#more-controllers)), but joins (port 7444) work only on the controller that leads,
-  and a console through another controller is not yet tested to end with its leader.
 - Reads answered by a controller from its own copy: every request but the version is served by the controller
   that leads.

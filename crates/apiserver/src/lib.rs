@@ -60,7 +60,9 @@ use tower::ServiceExt;
 
 pub use auth::ClientKey;
 pub use backup::Backup;
-pub use console::{ConsoleError, Consoles, Session as ConsoleSession};
+pub use console::{
+    ConsoleError, Consoles, LEADS_EVERY, NO_LONGER_LEADS, Session as ConsoleSession,
+};
 pub use error::ApiError;
 
 /// Largest accepted request body.

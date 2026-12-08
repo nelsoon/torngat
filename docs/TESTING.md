@@ -23,6 +23,16 @@ request timeouts, snapshot size, wait and rate, connection caps) are shortened i
 reach them, each passing case kept well apart from its bound for loaded runners; the defaults are
 pinned by `the_bounds_are_pinned`.
 
+The joins through any controller (`crates/controller/tests/join_pass.rs`, and the TPM cases in
+`join_tpm.rs`) run three voters of one store on the in-process Raft network, each with a real join
+endpoint and a controller certificate of its own on `127.0.0.11` to `127.0.0.13` at one port
+(`crates/controller/tests/common/joins.rs`, included by both with `#[path]`); a joining node
+connects from `127.0.0.1`, which is no member's address, and a test that must come from a member's
+address binds its client to one. `join_pass.rs` installs one log subscriber for its whole program,
+to check what is logged during a join. The console sessions through a follower are in
+`crates/apiserver/tests/forward.rs` (fake nodes, `testing::Three::form_with`) and, with a real agent,
+`crates/controller/tests/follow_leader.rs`.
+
 The membership reconciler's tests (`crates/controller/tests/membership.rs`) run the same way, with
 the stores wired as `torngatd` wires them (`torngat_peer::Wired`: the transport's dialer as the Raft
 network, the store's own member records as the member list): one store and one listener per member,

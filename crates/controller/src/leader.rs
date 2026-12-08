@@ -59,6 +59,7 @@ mod tests {
             node: Some(torngat_api::Name::new("ctl-3").unwrap()),
             control: Some("192.0.2.3:7443".parse().unwrap()),
             api: Some("192.0.2.3:8443".parse().unwrap()),
+            join: Some("192.0.2.3:7444".parse().unwrap()),
         });
         let s = not_leader(&known);
         assert_eq!(s.code(), tonic::Code::Unavailable);
@@ -70,6 +71,7 @@ mod tests {
             node: None,
             control: None,
             api: None,
+            join: None,
         });
         for s in [not_leader(&unnamed), not_leader(&Leading::Nobody)] {
             assert_eq!(get(&s, NOT_LEADER).as_deref(), Some("1"));

@@ -83,6 +83,7 @@ async fn stopped_endpoints_refuse_new_connections_at_once() {
         torngat_controller::JoinService::new(e.store.clone(), e.ca.clone()).unwrap(),
         jl,
         e.cert.clone(),
+        None,
         stop,
     ));
     // A node's sync stream, which stays open through the grace.

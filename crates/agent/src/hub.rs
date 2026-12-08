@@ -200,7 +200,7 @@ impl Hub {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -290,6 +290,45 @@ mod tests {
             let mut a = hubs.attach(Uuid::now_v7(), false, connect).await.unwrap();
             assert_eq!(&a.output.recv().await.unwrap()[..], b"login: ");
         }
+    }
+
+    /// A session that does not read falls behind: the guest is never held back (all it writes is
+    /// read), and the session sees its end at its next read (the agent's loop over the output then
+    /// closes it), while a session that keeps up goes on.
+    #[tokio::test]
+    async fn a_session_that_falls_behind_is_closed() {
+        let hubs = Hubs::default();
+        let uid = Uuid::now_v7();
+        let (ours, mut guest) = tokio::io::duplex(CHUNK);
+        let mut io = Some(Box::new(ours) as Box<dyn ConsoleIo>);
+        let mut slow = hubs
+            .attach(uid, false, || std::future::ready(Ok(io.take().unwrap())))
+            .await
+            .unwrap();
+        let refuse = || std::future::ready(Err(AttachError::Failed(String::new())));
+        let mut fast = hubs.attach(uid, false, refuse).await.unwrap();
+        // Many more pieces than a session may be behind: each one read by the session that keeps
+        // up before the guest writes the next, so that each is a piece of its own.
+        for _ in 0..4 * BEHIND {
+            let wait = std::time::Duration::from_secs(5);
+            tokio::time::timeout(wait, guest.write_all(b"x"))
+                .await
+                .expect("the guest is held back")
+                .unwrap();
+            let got = tokio::time::timeout(wait, fast.output.recv()).await;
+            assert_eq!(
+                &got.unwrap().unwrap()[..],
+                b"x",
+                "the session that keeps up"
+            );
+        }
+        assert!(
+            matches!(
+                slow.output.recv().await,
+                Err(broadcast::error::RecvError::Lagged(_))
+            ),
+            "the slow session is not told it fell behind"
+        );
     }
 
     #[tokio::test]

@@ -224,6 +224,7 @@ pub struct Three {
     pub ca: torngat_pki::Ca,
     pub port: u16,
     stores: BTreeMap<torngat_store::NodeId, Store>,
+    currents: BTreeMap<torngat_store::NodeId, torngat_members::leader::Current>,
 }
 
 impl std::fmt::Debug for Three {
@@ -237,9 +238,32 @@ impl std::fmt::Debug for Three {
 #[allow(clippy::panic)]
 impl Three {
     /// The cluster, each controller's API on `listener`, the administrator's key written and
-    /// applied by every member.
+    /// applied by every member; consoles that cannot be reached, and whether each controller is
+    /// current as the leader never recorded (nothing confirms it).
     pub async fn form(base: &Path, listener: crate::Listener) -> Self {
-        use torngat_members::leader::Leader;
+        let unreachable = |_| {
+            Consoles::new(
+                |_, _, _| async { Err(ConsoleError::Unreachable) },
+                |_, _, _| async { Err(ConsoleError::Unreachable) },
+            )
+        };
+        let bounds = (
+            torngat_members::leader::CONFIRMED_FOR,
+            torngat_members::leader::CONFIRM_GRACE,
+        );
+        Self::form_with(base, listener, unreachable, bounds).await
+    }
+
+    /// [`Three::form`], member `id` reaching consoles through `consoles(id)`, and whether it is
+    /// current as the leader kept with the bounds `(confirmed_for, grace)` ([`Three::current`]:
+    /// the test records the confirmations).
+    pub async fn form_with(
+        base: &Path,
+        listener: crate::Listener,
+        consoles: impl Fn(torngat_store::NodeId) -> Consoles,
+        (confirmed_for, grace): (Duration, Duration),
+    ) -> Self {
+        use torngat_members::leader::{Current, Leader};
         let net = TestNet::default();
         let ca = torngat_pki::Ca::generate().unwrap();
         let api = ca.issue_server(torngat_pki::ServerRole::Api).unwrap();
@@ -266,9 +290,13 @@ impl Three {
             .initialize((1..=3).map(|id| (id, Node::default())).collect())
             .await
             .unwrap();
+        let mut currents = BTreeMap::new();
         for ((id, store), front) in stores.iter().zip(fronts.into_values()) {
             let mut state = state(store, &base.join(format!("m{id}")));
             state.leader = Leader::new(store.clone(), records.clone()).with_ports(7443, port);
+            state.consoles = consoles(*id);
+            state.current = Current::with_bounds(store.clone(), confirmed_for, grace);
+            currents.insert(*id, state.current.clone());
             let acceptor = tokio_rustls::TlsAcceptor::from(config.clone());
             let incoming = futures_util::stream::unfold((front, acceptor), |(l, a)| async move {
                 let (tcp, _) = l.accept().await.ok()?;
@@ -282,6 +310,7 @@ impl Three {
             ca,
             port,
             stores,
+            currents,
         };
         // At the leader, again while leadership moves.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
@@ -327,6 +356,12 @@ impl Three {
 
     pub fn store(&self, id: torngat_store::NodeId) -> &Store {
         &self.stores[&id]
+    }
+
+    /// Whether member `id` is current as the leader, as its API sees it: what the node index
+    /// records in `torngatd run`, the test here.
+    pub fn current(&self, id: torngat_store::NodeId) -> &torngat_members::leader::Current {
+        &self.currents[&id]
     }
 
     /// The API of member `id`.

@@ -191,7 +191,8 @@ pub async fn console_session(
         .max_frame_size(MAX_MESSAGE)
         .on_upgrade(move |socket| async move {
             let started = tokio::time::Instant::now();
-            let (end, typed, shown) = relay(socket, session, q.mode).await;
+            let since = started.into_std();
+            let (end, typed, shown) = relay(socket, session, q.mode, || leads(&st, since)).await;
             // What was typed is never logged: only how much.
             tracing::info!(
                 instance = %what, mode = ?q.mode, seconds = started.elapsed().as_secs(),
@@ -199,6 +200,31 @@ pub async fn console_session(
             );
         }))
 }
+
+/// How often a session looks whether its controller still leads.
+pub const LEADS_EVERY: Duration = Duration::from_millis(500);
+
+/// Why a session ends when the node closed its side.
+const BY_THE_NODE: &str = "closed by the node";
+
+/// Why a session ends when its controller no longer leads, sent with close code 1012 (service
+/// restart).
+pub const NO_LONGER_LEADS: &str = "this controller no longer leads: open the session again";
+
+/// Whether this controller still leads, for a session opened at `since`: its replica takes itself
+/// for the leader (no longer: the session ends at the next check), and it has not lost the lead
+/// ([`torngat_members::leader::Current::lost_since`]). Until a confirmation started after the
+/// opening is recorded, no loss (one recorded before the opening or after it, a definite answer
+/// included) counts before the grace from the opening; once one is recorded, a loss counts at
+/// once. So a session ends at most the grace and one look after the later of its last
+/// confirmation and its opening. From what the API already holds: no store read.
+fn leads(st: &AppState, since: std::time::Instant) -> bool {
+    st.leader.leading() == torngat_members::leader::Leading::Me && !st.current.lost_since(since)
+}
+
+/// How long the close frame may take to go: a client that does not read does not hold the
+/// session's end.
+const CLOSE_WITHIN: Duration = Duration::from_secs(1);
 
 /// Input allowed per second.
 struct Budget {
@@ -227,9 +253,18 @@ impl Budget {
     }
 }
 
-/// Passes messages each way on its own until either end closes or the client is idle, then
-/// closes the socket with why; returns why and the bytes typed and shown.
-async fn relay(socket: WebSocket, session: Session, mode: Mode) -> (&'static str, usize, usize) {
+/// Passes messages each way on its own until either end closes, the client is idle or `leads`
+/// says no more (looked at every [`LEADS_EVERY`]), then drops the session (the node's side
+/// closes) and closes the socket with why, within [`CLOSE_WITHIN`]; returns why and the bytes typed and shown. A session that
+/// ends because this controller no longer leads, or whose node closed it once it no longer leads
+/// (the node ends its sessions with its controller session, as at a leader change), is closed
+/// with code 1012 and [`NO_LONGER_LEADS`]: the client opens it again, at the new leader.
+async fn relay(
+    socket: WebSocket,
+    session: Session,
+    mode: Mode,
+    leads: impl Fn() -> bool,
+) -> (&'static str, usize, usize) {
     let (mut sink, mut stream) = socket.split();
     let Session { input, mut output } = session;
     let (mut typed, mut shown) = (0, 0);
@@ -253,7 +288,7 @@ async fn relay(socket: WebSocket, session: Session, mode: Mode) -> (&'static str
             budget.take(data.len()).await;
             typed += data.len();
             if input.send(data).await.is_err() {
-                return "closed by the node";
+                return BY_THE_NODE;
             }
         }
     };
@@ -264,17 +299,33 @@ async fn relay(socket: WebSocket, session: Session, mode: Mode) -> (&'static str
                 return "closed by the client";
             }
         }
-        "closed by the node"
+        BY_THE_NODE
+    };
+    let lost = async {
+        let mut tick = tokio::time::interval(LEADS_EVERY);
+        loop {
+            tick.tick().await;
+            if !leads() {
+                return NO_LONGER_LEADS;
+            }
+        }
     };
     let end = tokio::select! {
         e = from_client => e,
         e = to_client => e,
+        e = lost => e,
     };
-    let _ = sink
-        .send(Message::Close(Some(CloseFrame {
-            code: close_code::NORMAL,
-            reason: end.into(),
-        })))
-        .await;
+    let (end, code) = match end {
+        BY_THE_NODE if !leads() => (NO_LONGER_LEADS, close_code::RESTART),
+        NO_LONGER_LEADS => (end, close_code::RESTART),
+        _ => (end, close_code::NORMAL),
+    };
+    // The node's side is released first, whatever the client does with the close.
+    drop((input, output));
+    let close = Message::Close(Some(CloseFrame {
+        code,
+        reason: end.into(),
+    }));
+    let _ = tokio::time::timeout(CLOSE_WITHIN, sink.send(close)).await;
     (end, typed, shown)
 }

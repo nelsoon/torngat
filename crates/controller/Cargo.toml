@@ -49,6 +49,7 @@ axum = { version = "0.8", default-features = false }
 http-body-util = "0.1"
 hyper-util = { version = "0.1", features = ["tokio"] }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tower = { version = "0.5", features = ["util"] }
 tonic = { version = "0.14", default-features = false, features = ["transport", "tls-aws-lc", "channel"] }
 pem = "4"

@@ -115,6 +115,7 @@ async fn env_full(
         JoinService::new(store.clone(), ca.clone()).unwrap(),
         jl,
         tls.cert,
+        None,
         torngat_controller::Stop::never(),
     ));
     if passes {

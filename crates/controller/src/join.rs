@@ -650,15 +650,20 @@ impl Join for JoinService {
 }
 
 /// Serves enrollment on `listener` with server-only TLS, presenting the controller's certificate,
-/// until `stop` ([`crate::Stop`]).
+/// until `stop` ([`crate::Stop`]). With `pass`, a connection is first offered to it, before any
+/// TLS: while this controller does not lead, it is passed on to the leader's join endpoint
+/// ([`crate::join_pass`]). Without, every connection is served here, as by a controller of the
+/// version before (off the leader, a call is answered `UNAVAILABLE`).
 pub async fn serve_join(
     svc: JoinService,
     listener: tokio::net::TcpListener,
     cert: Arc<crate::tls::CertSlot>,
+    pass: Option<crate::join_pass::JoinPass>,
     stop: crate::Stop,
 ) -> Result<(), crate::ServeError> {
     let config = crate::tls::server_config(cert, None)?;
-    let incoming = crate::tls::incoming(listener, config, JOIN_HANDSHAKES);
+    let divert = pass.map(|p| Arc::new(p) as Arc<dyn crate::tls::Divert>);
+    let incoming = crate::tls::incoming_diverted(listener, config, JOIN_HANDSHAKES, divert);
     // Unauthenticated endpoint: bound the work any caller can create.
     let server = tonic::transport::Server::builder()
         .timeout(std::time::Duration::from_secs(30))
