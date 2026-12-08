@@ -1,18 +1,19 @@
 //! A small client of the real API: HTTP/1.1 over TLS, the server verified as `api.torngat`
-//! against the cluster CA, the admin token read from its file and sent as a header marked
-//! sensitive (never printed). Connections are kept open and reused.
+//! against the cluster CA, the client authenticated with the administrator's key file
+//! (`torngat admin-key new`; never printed). Connections are kept open and reused.
 
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use http::header::{AUTHORIZATION, CONTENT_TYPE, HOST};
-use http::{HeaderValue, Method, Request};
+use http::header::{CONTENT_TYPE, HOST};
+use http::{Method, Request};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use hyper::client::conn::http1::SendRequest;
 use hyper_util::rt::TokioIo;
-use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use serde::Deserialize;
 use uuid::Uuid;
 
@@ -26,13 +27,12 @@ const RMW_TRIES: u32 = 4;
 #[derive(Clone)]
 pub struct Api {
     addr: String,
-    auth: HeaderValue,
     tls: tokio_rustls::TlsConnector,
     idle: Arc<Mutex<Vec<SendRequest<Full<Bytes>>>>>,
     stats: Arc<Stats>,
 }
 
-/// Its address only: never the token.
+/// Its address only: never the key.
 impl std::fmt::Debug for Api {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Api")
@@ -58,11 +58,12 @@ fn local(e: impl std::fmt::Display) -> ApiError {
 }
 
 impl Api {
-    /// The API at `addr` (`host:port`), trusting only the CA certificate in `ca_file`.
+    /// The API at `addr` (`host:port`), trusting only the CA certificate in `ca_file`, as the
+    /// administrator whose key file (certificate, then key, PEM) is `key_file`.
     pub fn new(
         addr: &str,
         ca_file: &Path,
-        token_file: &Path,
+        key_file: &Path,
         stats: Arc<Stats>,
     ) -> Result<Self, String> {
         let read = |p: &Path| std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()));
@@ -74,20 +75,24 @@ impl Api {
                 .add(CertificateDer::from(c))
                 .map_err(|e| format!("{}: {e}", ca_file.display()))?;
         }
+        let file = zeroize::Zeroizing::new(read(key_file)?);
+        let bad = || {
+            format!(
+                "{}: expected a certificate and a key (PEM)",
+                key_file.display()
+            )
+        };
+        let cert = CertificateDer::from_pem_slice(&file).map_err(|_| bad())?;
+        let key = PrivateKeyDer::from_pem_slice(&file).map_err(|_| bad())?;
         let mut config = rustls::ClientConfig::builder_with_provider(torngat_pki::tls::provider())
             .with_safe_default_protocol_versions()
             .map_err(|e| e.to_string())?
             .with_root_certificates(roots)
-            .with_no_client_auth();
+            .with_client_auth_cert(vec![cert], key)
+            .map_err(|e| format!("{}: {e}", key_file.display()))?;
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
-        let token = zeroize::Zeroizing::new(read(token_file)?);
-        let token = std::str::from_utf8(&token).map_err(|_| "the token file is not text")?;
-        let mut auth = HeaderValue::from_str(&format!("Bearer {}", token.trim()))
-            .map_err(|_| "the token file holds characters a token cannot have")?;
-        auth.set_sensitive(true);
         Ok(Self {
             addr: addr.to_owned(),
-            auth,
             tls: tokio_rustls::TlsConnector::from(Arc::new(config)),
             idle: Arc::default(),
             stats,
@@ -135,8 +140,7 @@ impl Api {
         let mut req = Request::builder()
             .method(method)
             .uri(path)
-            .header(HOST, "api.torngat")
-            .header(AUTHORIZATION, self.auth.clone());
+            .header(HOST, "api.torngat");
         if body.is_some() {
             req = req.header(CONTENT_TYPE, "application/json");
         }

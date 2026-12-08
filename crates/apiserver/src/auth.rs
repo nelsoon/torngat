@@ -1,4 +1,6 @@
-//! Bootstrap authentication: a single admin bearer token (M0 only; replaced by OIDC and IAM).
+//! Authentication of the administrator, until IAM: the key the client proved in the TLS handshake
+//! ([`ClientKey`]) must be one of the administrator keys the store keeps ([`crate::admin_keys`]),
+//! read at each request.
 //!
 //! Every request is authenticated before routing. On a listener that limits refusals (the network
 //! one: [`crate::Listener::Network`]), a caller whose address had [`MAX_REFUSALS`] requests refused
@@ -12,15 +14,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use axum::extract::{Request, State};
-use axum::http::header::AUTHORIZATION;
 use axum::middleware::Next;
 use axum::response::Response;
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use subtle::ConstantTimeEq;
-use torngat_store::{Cached, Key, KeyError, Store};
+use torngat_pki::admin::AdminFingerprint;
 
-use crate::{ApiError, AppState};
+use crate::{ApiError, AppState, admin_keys};
 
 /// Refused requests a source may have in one [`REFUSAL_WINDOW`]; past it, it gets `429`.
 pub const MAX_REFUSALS: u32 = 10;
@@ -195,125 +193,20 @@ pub(crate) struct Limited {
     pub source: Source,
 }
 
-/// Minimum length of the bootstrap token, to rule out guessable values.
-pub const MIN_TOKEN_LEN: usize = 32;
-
-/// Where the cluster keeps the admin token's digest: `platform/settings/admintoken`. Written by
-/// `torngatd init`, carried by backups; the token itself is only in the file `init` wrote.
-pub fn admin_token_key() -> Result<Key, KeyError> {
-    Key::new("platform", ["settings", "admintoken"])
-}
-
-/// The format version of the stored digest.
-const DIGEST_VERSION: u32 = 1;
-
-/// The stored form of the admin token's digest: `{"version":1,"sha256":"<64 lowercase hex>"}`.
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct StoredDigest {
-    version: u32,
-    sha256: String,
-}
-
-/// The SHA-256 of the admin token. Never shown, and compared only in constant time
-/// ([`TokenDigest::matches`]): no `PartialEq`.
-#[derive(Clone)]
-pub struct TokenDigest([u8; 32]);
-
-impl std::fmt::Debug for TokenDigest {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("TokenDigest(<redacted>)")
-    }
-}
-
-impl TokenDigest {
-    /// `token`'s digest; refused for a token shorter than [`MIN_TOKEN_LEN`].
-    pub fn of(token: &str) -> Result<Self, String> {
-        if token.len() < MIN_TOKEN_LEN {
-            return Err(format!(
-                "admin token must be at least {MIN_TOKEN_LEN} characters"
-            ));
-        }
-        Ok(Self(Sha256::digest(token.as_bytes()).into()))
-    }
-
-    /// Its stored form.
-    pub fn encode(&self) -> Result<Vec<u8>, serde_json::Error> {
-        let sha256 = self.0.iter().map(|b| format!("{b:02x}")).collect();
-        serde_json::to_vec(&StoredDigest {
-            version: DIGEST_VERSION,
-            sha256,
-        })
-    }
-
-    /// A stored digest of format 1; `None` for any other version or shape.
-    pub fn decode(value: &[u8]) -> Option<Self> {
-        let v: StoredDigest = serde_json::from_slice(value).ok()?;
-        let hex = v.sha256.as_bytes();
-        if v.version != DIGEST_VERSION
-            || hex.len() != 64
-            || !hex
-                .iter()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
-        {
-            return None;
-        }
-        let mut d = [0; 32];
-        for (i, pair) in hex.chunks(2).enumerate() {
-            let pair = std::str::from_utf8(pair).ok()?;
-            d[i] = u8::from_str_radix(pair, 16).ok()?;
-        }
-        Some(Self(d))
-    }
-
-    /// Constant-time check. Comparing digests also hides the token length.
-    fn matches(&self, presented: &str) -> bool {
-        let d: [u8; 32] = Sha256::digest(presented.as_bytes()).into();
-        bool::from(self.0.ct_eq(&d))
-    }
-}
-
-/// The expected token: the digest the store keeps ([`admin_token_key`]), read linearizably and
-/// served from memory for at most [`torngat_store::cached::MAX_AGE`] (so a request does not ask
-/// the leader each time); a request is refused when it cannot be read.
-#[derive(Clone)]
-pub struct AdminToken(Arc<Cached<Option<TokenDigest>>>);
-
-impl std::fmt::Debug for AdminToken {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("AdminToken(<redacted>)")
-    }
-}
-
-impl AdminToken {
-    /// The token whose digest the store keeps.
-    pub fn stored() -> Result<Self, KeyError> {
-        Ok(Self(Arc::new(Cached::new(admin_token_key()?))))
-    }
-
-    /// Whether `presented` is the token. An error when the digest cannot be read now (the store
-    /// does not answer: `503`), or is missing or unreadable (`500`): never a match, and counted
-    /// against the caller's address as a refusal is.
-    async fn matches(&self, store: &Store, presented: &str) -> Result<bool, ApiError> {
-        let digest = self
-            .0
-            .get(store, |v| v.and_then(TokenDigest::decode))
-            .await?;
-        match digest.as_ref() {
-            Some(d) => Ok(d.matches(presented)),
-            None => Err(ApiError::Internal(
-                "the admin token's digest is missing from the store, or unreadable".into(),
-            )),
-        }
-    }
-}
+/// The key a connection's client proved in its TLS handshake, as its fingerprint: `None` when it
+/// presented no certificate. [`crate::serve_tls`] puts it on every request of the connection, from
+/// the handshake that made the session; nothing else does. A server that mounts [`crate::router`]
+/// itself must set it from a handshake that checked the client's proof of the key
+/// ([`torngat_pki::admin::AdminVerifier`]), or not at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClientKey(pub Option<AdminFingerprint>);
 
 pub async fn require_admin(
     State(state): State<AppState>,
     req: Request,
     next: Next,
 ) -> Result<Response, ApiError> {
-    // Only on a listener that limits refusals; reserved before the token is looked at.
+    // Only on a listener that limits refusals; reserved before the caller's key is looked at.
     let limited = req.extensions().get::<Limited>();
     let reserved = limited
         .map(|l| {
@@ -322,18 +215,14 @@ pub async fn require_admin(
                 .ok_or(ApiError::TooManyRefusals)
         })
         .transpose()?;
-    let presented = req
-        .headers()
-        .get(AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split_once(' '))
-        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
-        .map(|(_, t)| t.trim());
+    // No header is read: a bearer token is not a credential.
+    let presented = req.extensions().get::<ClientKey>().and_then(|k| k.0);
     let ok = match presented {
         None => false,
-        // A token that cannot be checked now (the store does not answer) keeps its place in the
-        // caller's count, as a refusal does: a store outage gives no free tries.
-        Some(t) => state.token.matches(&state.store, t).await?,
+        // Read now, from the store, at each request: a key removed is refused from the commit of
+        // its removal. A key that cannot be checked now (the store does not answer) keeps its
+        // place in the caller's count, as a refusal does: a store outage gives no free tries.
+        Some(fp) => admin_keys::read(&state.store).await?.0.holds(&fp),
     };
     if !ok {
         // The reservation is kept: it counts the refusal.
@@ -348,59 +237,6 @@ pub async fn require_admin(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn token_rules() {
-        assert!(TokenDigest::of("short").is_err());
-        let t = TokenDigest::of(&"x".repeat(40)).unwrap_or_else(|e| unreachable!("{e}"));
-        assert!(t.matches(&"x".repeat(40)));
-        assert!(!t.matches(&"x".repeat(39)));
-        assert!(!format!("{t:?}").contains('x'));
-        let stored = AdminToken::stored().unwrap_or_else(|e| unreachable!("{e}"));
-        assert_eq!(format!("{stored:?}"), "AdminToken(<redacted>)");
-    }
-
-    /// Known answers: only ever added to. A change here is a change of an at-rest format.
-    #[test]
-    fn the_stored_digest_known_answer() {
-        let token = "0123456789abcdef0123456789abcdef";
-        let text = r#"{"version":1,"sha256":"3eb1bd439947eb762998e566ccc2e099c791118b2f40579cc4f7da2b5061b7f9"}"#;
-        let d = TokenDigest::of(token).unwrap_or_else(|e| unreachable!("{e}"));
-        assert_eq!(
-            String::from_utf8(d.encode().unwrap_or_default()).unwrap_or_default(),
-            text
-        );
-        let back = TokenDigest::decode(text.as_bytes());
-        assert!(back.is_some_and(|b| b.matches(token)));
-        assert_eq!(
-            admin_token_key()
-                .unwrap_or_else(|e| unreachable!("{e}"))
-                .as_str(),
-            "platform/settings/admintoken"
-        );
-    }
-
-    #[test]
-    fn other_versions_and_shapes_of_the_digest_are_refused() {
-        let hex = "ab".repeat(32);
-        for bad in [
-            format!(r#"{{"version":2,"sha256":"{hex}"}}"#),
-            format!(r#"{{"version":1,"sha256":"{}"}}"#, hex.to_uppercase()),
-            format!(r#"{{"version":1,"sha256":"{}"}}"#, &hex[..62]),
-            format!(r#"{{"version":1,"sha256":"{hex}ab"}}"#),
-            format!(r#"{{"version":1,"sha256":"{}zz"}}"#, &hex[..62]),
-            format!(r#"{{"version":1,"sha256":"{hex}","more":1}}"#),
-            format!(r#"{{"sha256":"{hex}"}}"#),
-            "{}".into(),
-            hex.clone(),
-        ] {
-            assert!(TokenDigest::decode(bad.as_bytes()).is_none(), "{bad}");
-        }
-        assert!(
-            TokenDigest::decode(format!(r#"{{"version":1,"sha256":"{hex}"}}"#).as_bytes())
-                .is_some()
-        );
-    }
 
     fn ip(s: &str) -> Source {
         Source::of(s.parse().unwrap_or_else(|_| unreachable!()))

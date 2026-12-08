@@ -15,11 +15,6 @@
 //! agent, which dials the controller address `node.json` has (a former voter's) or the one given
 //! with `--controller` (required on a node that has none: the first controller).
 //!
-//! On every node, whatever its role, it removes the admin token files if there are any
-//! (`admin-token`, `admin-token.new`: on a plain node they would be a live credential of the
-//! cluster if it still uses that token), and their presence alone is something to reset: a reset
-//! of a controller cut after it wrote the role of an agent leaves none behind once run again.
-//!
 //! Refused while `torngatd` runs on the state directory ([`crate::hold_state`]) or a store holds
 //! the store directory open (`torngat_store::lock`), and when there is nothing to reset.
 //!
@@ -37,7 +32,7 @@ use std::path::{Path, PathBuf};
 use torngat_api::node::MemberKind;
 use zeroize::Zeroizing;
 
-use crate::{ADMIN_TOKEN, ADMIN_TOKEN_NEXT, Res, Role, member};
+use crate::{Res, Role, member};
 
 /// What a reset removed.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -103,11 +98,10 @@ pub(crate) fn reset(
             }
         },
     };
-    let tokens = [ADMIN_TOKEN, ADMIN_TOKEN_NEXT].map(|f| data.join(f));
-    if cfg.member.is_none() && dials.is_none() && !dirs.iter().chain(&tokens).any(|p| p.exists()) {
+    if cfg.member.is_none() && dials.is_none() && !dirs.iter().any(|p| p.exists()) {
         return Err(
             "nothing to reset: node.json has no member section, and there is no store \
-             directory, member directory or admin token file"
+             directory or member directory"
                 .into(),
         );
     }
@@ -122,8 +116,8 @@ pub(crate) fn reset(
         };
         eprint!(
             "This node is a controller: {what}. The reset deletes here its copy of the store, its \
-             member certificates, the cluster CA's key, the platform key and the admin token \
-             files, and makes it a plain node that dials {dials}. If this controller still is \
+             member certificates, the cluster CA's key and the platform key, and makes it a plain \
+             node that dials {dials}. If this controller still is \
              one of its cluster's, the cluster loses it, and if it is the cluster's only one, \
              the cluster is gone. Type yes: "
         );
@@ -145,14 +139,7 @@ pub(crate) fn reset(
         ..cfg.clone()
     };
     member::write_section(data, &marked, None)?;
-    let mut wiped = member::wipe(data)?;
-    // Whatever the role: a reset cut before this point leaves an agent's role in `node.json`, and
-    // its rerun must still remove them.
-    for p in tokens {
-        if crate::remove_if_any(&p)? {
-            wiped.extend([p]);
-        }
-    }
+    let wiped = member::wipe(data)?;
     std::fs::File::open(data)?.sync_all()?;
     Ok(Reset {
         section,

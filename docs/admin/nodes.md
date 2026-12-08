@@ -1,11 +1,8 @@
 # Nodes and join tokens
 
-`torngatd init` makes the first node, the controller, and writes on it, in `/var/lib/torngat`:
-
-- `admin-token`: full access to the API. The cluster keeps what checks it, so editing this file changes nothing; to
-  replace the token, also when this file is lost, stop `torngatd` and run `torngatd new-admin-token`
-  ([New admin token](changes.md#new-admin-token));
-- `join-token`: for one node, for 24 hours.
+`torngatd init` makes the first node, the controller, and writes on it, in `/var/lib/torngat`, `join-token`: for one
+node, for 24 hours. It writes no credential of the administrator: the cluster keeps only the fingerprint of the key
+given with `--admin-key` ([Administrator keys](cli.md#administrator-keys)).
 
 `torngatd init` gives this first node the roles `controller` and `compute`, so that a single machine runs
 instances at once. `--roles controller` (or any comma-separated list of the [roles below](#roles)) chooses
@@ -52,16 +49,15 @@ On a node with its key in the TPM, `torngatd` runs with a child, `torngatd tpm-h
 TPM and signs with the key, so the programs `torngatd` runs (lvm, cryptsetup, systemctl) cannot reach it. If it
 stops, it is started again at the next connection.
 
-Make a token, here on the controller ([the API](install.md#the-api); from elsewhere, use your CA file and the
-controller's address and port 8443). `TOKEN` is the content of `/var/lib/torngat/admin-token`; with `node`, only a
-node of that name can use the token:
+Make a token from your own machine ([the API](install.md#the-api)), with your administrator's key file and your copy
+of the CA ([Connect](cli.md#connect)); with `node`, only a node of that name can use the token:
 
 ```sh
-curl -sS --config <(printf 'header = "Authorization: Bearer %s"\n' "$TOKEN") \
-  --cacert /var/lib/torngat/identity/ca.pem --resolve api.torngat:8080:127.0.0.1 \
+curl -sS --cert ~/.config/torngat/admin.pem \
+  --cacert ~/.config/torngat/ca.pem --resolve api.torngat:8443:<controller address> \
   -H 'Content-Type: application/json' \
   --data '{"node": "n2", "ttl_seconds": 3600, "ek_sha256": "<pin>"}' \
-  https://api.torngat:8080/v1/platform/joinTokens
+  https://api.torngat:8443/v1/platform/joinTokens
 ```
 
 The answer's `token` is what the node needs: write it to a file only root can read, and delete it after joining.
@@ -326,9 +322,7 @@ systemctl start torngatd
 ```
 
 It prints what it removed (`/var/lib/torngat/store`, `/var/lib/torngat/member`, and the membership). Nothing else is
-touched: the node's identity and key, its instances, volumes and pools stay as they are. On any node, it also deletes
-the admin token files if there are any (`admin-token`, `admin-token.new`): on a node that is not the controller they
-would be a live credential of the cluster. It is refused while `torngatd` runs, and when there is nothing to clear.
+touched: the node's identity and key, its instances, volumes and pools stay as they are. It is refused while `torngatd` runs, and when there is nothing to clear.
 Nothing can run it from another machine.
 
 On a controller of a cluster that a restore replaced (a former voter, or the old first controller), it shows the
@@ -466,9 +460,10 @@ What happens then, by itself, once the node is connected:
 
 A node made a controller holds the cluster's CA key and platform key as files readable by root only.
 
-`torngatd new-admin-token` and `torngatd new-recovery-code` work only on a controller that is the only voter of its
-store: with two or more voters there is no way to replace the admin token or the recovery code short of a
-[restore](backup.md#restore).
+`torngatd set-admin-key` and `torngatd new-recovery-code` work only on a controller that is the only voter of its
+store: with two or more voters there is no way to set the administrator's key on the node or to replace the recovery
+code short of a [restore](backup.md#restore). Administrator keys are added and removed through the API on any cluster
+([Administrator keys](cli.md#administrator-keys)).
 
 The keys are given once per membership. A node asks at most once a minute, and after a refusal it waits a minute,
 then longer, before it asks again. `torngat member list` says, under the table, what each controller member waits

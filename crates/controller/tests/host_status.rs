@@ -57,10 +57,7 @@ async fn api_node(e: &Env, node: &str) -> Value {
     let app = torngat_apiserver::router(torngat_apiserver::testing::state(&e.store, dir.path()));
     let req = Request::builder()
         .uri(format!("/v1/platform/nodes/{node}"))
-        .header(
-            "authorization",
-            format!("Bearer {}", torngat_apiserver::testing::TOKEN),
-        )
+        .extension(torngat_apiserver::testing::admin())
         .body(Body::empty())
         .unwrap();
     let resp = app.oneshot(req).await.unwrap();

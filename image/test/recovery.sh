@@ -125,8 +125,7 @@ split -b 64M -d -a 4 "$work/guest.qcow2" "$work/part."
 rm "$work/guest.qcow2"
 for p in "$work"/part.*; do
   n=$((10#${p##*.} + 1))
-  c=$(curl -s -m 600 -X PUT -o /dev/null -w '%{http_code}' \
-    --config <(printf 'header = "Authorization: Bearer %s"\n' "$token") "${api_tls[@]}" \
+  c=$(curl -s -m 600 -X PUT -o /dev/null -w '%{http_code}' "${api_tls[@]}" \
     --data-binary "@$p" "$api_url$project/images/guest/upload/parts/$n") || c="curl: $?"
   [ "$c" = 200 ] || fail "part $n: $c"
   rm "$p"

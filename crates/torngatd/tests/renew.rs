@@ -63,18 +63,23 @@ fn run(data: &Path, ports: &[&str]) -> Running {
 struct Api {
     addr: String,
     ca_pem: Vec<u8>,
-    token: String,
+    /// The administrator's key file.
+    key: String,
 }
 
 impl Api {
     fn send(&self, method: &str, path: &str, body: &str) -> (u16, serde_json::Value) {
         let request = format!(
-            "{method} {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\nAuthorization: Bearer {}\r\n\
+            "{method} {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\
              Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-            self.token,
             body.len()
         );
-        let b = common::exchange(&self.addr, &self.ca_pem, request.as_bytes());
+        let b = common::exchange(
+            &self.addr,
+            &self.ca_pem,
+            Some(&self.key),
+            request.as_bytes(),
+        );
         let head = b.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
         let text = std::str::from_utf8(&b[..head]).unwrap();
         let v = serde_json::from_slice(&b[head + 4..]).unwrap_or(serde_json::Value::Null);
@@ -117,8 +122,11 @@ fn an_expired_node_comes_back_with_torngatd_renew() {
     let b = dir.path().join("b");
     let (api, control, join) = (free(), free(), free());
     let unsealed = "--allow-unsealed-root";
+    let (key, fp) = common::admin_key();
     ok(torngatd(&[
         "init",
+        "--admin-key",
+        &fp,
         "--data",
         a.to_str().unwrap(),
         "--name",
@@ -147,7 +155,7 @@ fn an_expired_node_comes_back_with_torngatd_renew() {
     let api = Api {
         addr: api,
         ca_pem: std::fs::read(a.join("identity/ca.pem")).unwrap(),
-        token: std::fs::read_to_string(a.join("admin-token")).unwrap(),
+        key,
     };
     let end = Instant::now() + Duration::from_secs(30);
     while TcpStream::connect(&api.addr).is_err() {

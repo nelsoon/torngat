@@ -53,14 +53,11 @@ struct Cli {
         default_value = http::DEFAULT_CA_FILE
     )]
     ca_file: PathBuf,
-    /// File holding the admin token.
-    #[arg(
-        long,
-        global = true,
-        env = "TORNGAT_TOKEN_FILE",
-        default_value = "/var/lib/torngat/admin-token"
-    )]
-    token_file: PathBuf,
+    /// The administrator's key file (certificate and private key, PEM), made with `torngat
+    /// admin-key new`: the client proves this key to the API. Default:
+    /// ~/.config/torngat/admin.pem
+    #[arg(long, global = true, env = "TORNGAT_KEY_FILE")]
+    key_file: Option<PathBuf>,
     /// Project for volumes, instances, images and networks of a project, as ORG/PROJECT.
     #[arg(long, global = true, env = "TORNGAT_PROJECT")]
     project: Option<String>,
@@ -108,6 +105,21 @@ enum Command {
     /// accepted
     #[command(subcommand)]
     Boot(BootCmd),
+    /// The administrator's keys: make one on this machine, list, add, remove or replace the
+    /// keys the cluster takes
+    #[command(subcommand)]
+    AdminKey(AdminKeyCmd),
+    /// Fetch the cluster CA certificate from the API at --api and keep it (in
+    /// ~/.config/torngat/ca.pem, or --out) only if its fingerprint is the one given: the `CA:`
+    /// line that `torngatd init` printed. Nothing else from that connection is used
+    Trust {
+        /// The CA certificate's fingerprint, `sha256:<64 hex>`
+        #[arg(long)]
+        ca_fingerprint: String,
+        /// Where to write it (default ~/.config/torngat/ca.pem)
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
     /// The version of this client and of the server
     Version,
     /// A raw API call: prints the answer
@@ -119,6 +131,46 @@ enum Command {
         /// File with the JSON body, or - for standard input
         #[arg(long)]
         data: Option<String>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum AdminKeyCmd {
+    /// Make a new administrator key (ECDSA P-256) and a self-signed certificate for it on this
+    /// machine, in a new file only you can read (--key-file, default ~/.config/torngat/admin.pem),
+    /// and print its fingerprint, for `torngatd init --admin-key` or `torngat admin-key add`.
+    /// Nothing is sent anywhere
+    New {
+        /// A label written in the certificate, for you
+        #[arg(long, default_value = "torngat administrator")]
+        label: String,
+    },
+    /// Print the fingerprint of the key in --key-file
+    Fingerprint,
+    /// List the keys the cluster takes as the administrator's
+    List,
+    /// Add a key the cluster takes as the administrator's (at most 4)
+    Add {
+        #[arg(value_parser = parse_name)]
+        name: Name,
+        /// `torngatk1-sha256:<64 hex>`, as `torngat admin-key new` printed it
+        fingerprint: String,
+    },
+    /// Remove a key: refused for the last one
+    Remove {
+        #[arg(value_parser = parse_name)]
+        name: Name,
+    },
+    /// Replace the key of --key-file by the key of --new-key-file: adds the new key, makes one
+    /// call with it, then removes the old one. Stops before the removal if the call fails. Run it
+    /// again after a cut: it goes on from what the cluster holds
+    Replace {
+        /// The new key's file (`torngat admin-key new --key-file <file>`)
+        #[arg(long)]
+        new_key_file: PathBuf,
+        /// The new key's name in the cluster
+        #[arg(long, value_parser = parse_name)]
+        name: Name,
     },
 }
 
@@ -1122,7 +1174,7 @@ async fn level(c: &Client, cmd: &LevelCmd) -> Result<(), String> {
 async fn version(cli: &Cli) {
     use torngat_api::version::{NAME, VERSION, VersionInfo};
     let server = async {
-        let c = Client::new(&cli.api, &cli.token_file, &cli.ca_file)?;
+        let c = Client::new(&cli.api, &key_file(cli)?, &cli.ca_file)?;
         let body = c.request("GET", "/v1/version", None).await?;
         serde_json::from_slice::<VersionInfo>(&body).map_err(|e| e.to_string())
     }
@@ -1145,13 +1197,163 @@ async fn version(cli: &Cli) {
     print(&output::table(&["", "VERSION", "NAME"], &rows));
 }
 
-async fn run(cli: &Cli) -> Result<(), String> {
-    if matches!(cli.command, Command::Version) {
-        // Works without a token or a reachable server: the client's version is always known.
-        version(cli).await;
-        return Ok(());
+/// `~/.config/torngat/<file>`, the default place of the administrator's key and CA files.
+fn config_file(file: &str) -> Result<PathBuf, String> {
+    let home = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .ok_or("HOME is not set: give the file's path")?;
+    Ok(PathBuf::from(home).join(".config/torngat").join(file))
+}
+
+/// --key-file, or its default.
+fn key_file(cli: &Cli) -> Result<PathBuf, String> {
+    cli.key_file
+        .clone()
+        .map_or_else(|| config_file("admin.pem"), Ok)
+}
+
+/// Writes `data` to the new file `path` (refused if it exists), only its owner may read it, its
+/// directory made first (0700) if missing.
+fn write_new_private(path: &std::path::Path, data: &[u8]) -> Result<(), String> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let fail = |e: std::io::Error| format!("{}: {e}", path.display());
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .map_err(|e| format!("{}: {e}", dir.display()))?;
     }
-    let client = Client::new(&cli.api, &cli.token_file, &cli.ca_file)?;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(fail)?;
+    f.write_all(data).and_then(|()| f.sync_all()).map_err(|e| {
+        let _ = std::fs::remove_file(path);
+        fail(e)
+    })
+}
+
+/// `admin-key new`: the key never leaves this machine; only its fingerprint is printed.
+fn new_admin_key(cli: &Cli, label: &str) -> Result<(), String> {
+    let path = key_file(cli)?;
+    let (file, fp) = torngat_pki::admin::new_admin_key(label).map_err(|e| e.to_string())?;
+    write_new_private(&path, file.as_bytes())?;
+    println!("{fp}");
+    eprintln!(
+        "Administrator key written to {} (only you can read it; keep a copy safe). Its \
+         fingerprint above is what the cluster keeps: torngatd init --admin-key <it>, or torngat \
+         admin-key add <name> <it>.",
+        path.display()
+    );
+    Ok(())
+}
+
+/// The keys the cluster holds, as the API lists them: (name, fingerprint).
+async fn admin_keys(c: &Client) -> Result<Vec<(String, String)>, String> {
+    let v = parse(&c.request("GET", ADMIN_KEYS, None).await?)?;
+    Ok(v["keys"]
+        .as_array()
+        .ok_or("the answer holds no key list")?
+        .iter()
+        .map(|k| {
+            (
+                k["name"].as_str().unwrap_or_default().to_owned(),
+                k["fingerprint"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect())
+}
+
+const ADMIN_KEYS: &str = "/v1/platform/adminKeys";
+
+/// `admin-key replace`: each step reads the list again, so that a run cut part-way (or a change
+/// of leader) is finished by running it again; the old key is removed only once the new one has
+/// made a call. The cluster never holds no key: the API refuses to remove the last one.
+async fn replace_admin_key(
+    cli: &Cli,
+    new_key_file: &std::path::Path,
+    name: &Name,
+) -> Result<(), String> {
+    use http::KeyFile;
+    let old_key = KeyFile::read(&key_file(cli)?)?;
+    let new_key = KeyFile::read(new_key_file)?;
+    let old = old_key.fingerprint()?.to_string();
+    let new = new_key.fingerprint()?.to_string();
+    if old == new {
+        return Err("the new key file holds the same key as --key-file".into());
+    }
+    // 1. Added, with the old key, unless an earlier run did it.
+    let c = Client::with_key(&cli.api, old_key, &cli.ca_file)?;
+    match admin_keys(&c).await {
+        Ok(keys) if keys.iter().any(|(_, f)| *f == new) => {}
+        Ok(_) => {
+            let body = json!({"name": name, "fingerprint": new});
+            c.request("POST", ADMIN_KEYS, Some(body.to_string().into_bytes()))
+                .await
+                .map_err(|e| format!("the new key was not added: {e}"))?;
+            eprintln!("Added the new key as {name}.");
+        }
+        // The old key no longer opens the API: an earlier run may have gone past step 3.
+        Err(e) if e.contains("UNAUTHENTICATED") => {
+            eprintln!("The old key is refused: going on with the new one.");
+        }
+        Err(e) => return Err(e),
+    }
+    // 2. One call with the new key: the new file works.
+    let c = Client::with_key(&cli.api, new_key, &cli.ca_file)?;
+    let keys = admin_keys(&c).await.map_err(|e| {
+        format!(
+            "the call with the new key failed ({e}): the old key is kept, and the new one stays \
+             added if it was; run this again, or remove it (torngat admin-key remove {name})"
+        )
+    })?;
+    // 3. The old key removed, with the new one, if it is still there.
+    if let Some((old_name, _)) = keys.iter().find(|(_, f)| *f == old) {
+        c.request("DELETE", &format!("{ADMIN_KEYS}/{old_name}"), None)
+            .await
+            .map_err(|e| {
+                format!(
+                    "the old key ({old_name}) was not removed ({e}): both keys are kept; run this \
+                     again"
+                )
+            })?;
+        eprintln!("Removed the old key {old_name}.");
+    }
+    println!(
+        "The cluster now takes the key in {} ({new}); the old one is refused.",
+        new_key_file.display()
+    );
+    Ok(())
+}
+
+async fn run(cli: &Cli) -> Result<(), String> {
+    match &cli.command {
+        // Works without a key or a reachable server: the client's version is always known.
+        Command::Version => {
+            version(cli).await;
+            return Ok(());
+        }
+        Command::AdminKey(AdminKeyCmd::New { label }) => return new_admin_key(cli, label),
+        Command::AdminKey(AdminKeyCmd::Fingerprint) => {
+            println!("{}", http::KeyFile::read(&key_file(cli)?)?.fingerprint()?);
+            return Ok(());
+        }
+        Command::AdminKey(AdminKeyCmd::Replace { new_key_file, name }) => {
+            return replace_admin_key(cli, new_key_file, name).await;
+        }
+        Command::Trust {
+            ca_fingerprint,
+            out,
+        } => {
+            let out = out.clone().map_or_else(|| config_file("ca.pem"), Ok)?;
+            return trust(&cli.api, ca_fingerprint, &out).await;
+        }
+        _ => {}
+    }
+    let client = Client::new(&cli.api, &key_file(cli)?, &cli.ca_file)?;
     let c = &client;
     let project = cli.project.as_deref();
     match &cli.command {
@@ -1307,7 +1509,37 @@ async fn run(cli: &Cli) -> Result<(), String> {
                 NetworkCmd::Create(a) => create(c, k, cli, &a.name, a.body(*kind)?).await,
             }
         }
-        Command::Version => Ok(()),
+        Command::AdminKey(AdminKeyCmd::List) => {
+            let v = parse(&c.request("GET", ADMIN_KEYS, None).await?)?;
+            if cli.output == Some(Format::Json) {
+                print_json(&v);
+            } else {
+                let rows = admin_keys_rows(&v);
+                print(&output::table(&["NAME", "FINGERPRINT"], &rows));
+            }
+            Ok(())
+        }
+        Command::AdminKey(AdminKeyCmd::Add { name, fingerprint }) => {
+            let fingerprint = torngat_pki::admin::AdminFingerprint::parse(fingerprint)?;
+            let body = json!({"name": name, "fingerprint": fingerprint.to_string()});
+            answer(
+                &c.request("POST", ADMIN_KEYS, Some(body.to_string().into_bytes()))
+                    .await?,
+            );
+            Ok(())
+        }
+        Command::AdminKey(AdminKeyCmd::Remove { name }) => {
+            answer(
+                &c.request("DELETE", &format!("{ADMIN_KEYS}/{name}"), None)
+                    .await?,
+            );
+            Ok(())
+        }
+        Command::Version
+        | Command::Trust { .. }
+        | Command::AdminKey(
+            AdminKeyCmd::New { .. } | AdminKeyCmd::Fingerprint | AdminKeyCmd::Replace { .. },
+        ) => Ok(()),
         Command::Api { method, path, data } => {
             if !path.starts_with('/') {
                 return Err("the path must start with /".into());
@@ -1382,6 +1614,48 @@ async fn renewal_token(
         out.display()
     );
     println!("Copy it to {name} for root only, then run there: torngatd renew --token-file <file>");
+    Ok(())
+}
+
+/// The rows of `admin-key list`.
+fn admin_keys_rows(v: &Value) -> Vec<Vec<String>> {
+    v["keys"]
+        .as_array()
+        .map(|keys| {
+            keys.iter()
+                .map(|k| {
+                    ["name", "fingerprint"]
+                        .map(|f| output::sanitize(k[f].as_str().unwrap_or_default().as_bytes()))
+                        .to_vec()
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `trust`: the CA certificate of the chain the API at `api` presents, written to `out` only if
+/// its SHA-256 is `fingerprint`.
+async fn trust(api: &str, fingerprint: &str, out: &std::path::Path) -> Result<(), String> {
+    let want = fingerprint
+        .strip_prefix("sha256:")
+        .and_then(torngat_pki::unhex::<32>)
+        .map(torngat_pki::CaHash)
+        .ok_or(
+            "--ca-fingerprint: expected sha256:<64 lowercase hex>, the CA line of torngatd init",
+        )?;
+    let ca = http::fetch_ca(api, &want).await?;
+    let pem = torngat_pki::cert_pem(&ca);
+    let tmp = out.with_extension("pem.new");
+    let _ = std::fs::remove_file(&tmp);
+    write_new_private(&tmp, pem.as_bytes())?;
+    std::fs::rename(&tmp, out).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("{}: {e}", out.display())
+    })?;
+    println!(
+        "The cluster CA ({want}) is in {}: give it with --ca-file or TORNGAT_CA_FILE.",
+        out.display()
+    );
     Ok(())
 }
 

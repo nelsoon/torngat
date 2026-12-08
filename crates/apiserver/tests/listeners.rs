@@ -1,34 +1,43 @@
-//! The API's listeners: TLS only ([`serve_tls`]), on the network with a limit on refused requests
-//! and on loopback without one, and the limits on what a caller that is not authenticated can make
-//! the server hold.
+//! The API's listeners: TLS only ([`serve_tls`]), the administrator known by the key its client
+//! certificate proves, on the network with a limit on refused requests and on loopback without
+//! one, and the limits on what a caller that is not authenticated can make the server hold.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
+use rustls::pki_types::ServerName;
 use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use torngat_apiserver::admin_keys::{AdminKey, AdminKeys};
 use torngat_apiserver::auth::MAX_REFUSALS;
 use torngat_apiserver::{HEAD_TIMEOUT, Listener, MAX_HEAD, serve_tls, testing};
+use torngat_pki::admin::AdminFingerprint;
 use torngat_pki::{Ca, ServerRole};
 
-const TOKEN: &str = testing::TOKEN;
+/// The key file of the administrator the test store holds.
+fn admin() -> Option<&'static str> {
+    Some(&testing::admin_key().0)
+}
+
+/// A key file of a key the store does not hold, its client certificate self-signed.
+static OTHER: LazyLock<(String, AdminFingerprint)> = LazyLock::new(|| {
+    let (file, fp) = torngat_pki::admin::new_admin_key("other").unwrap();
+    (file.to_string(), fp)
+});
+
+fn other() -> Option<&'static str> {
+    Some(&OTHER.0)
+}
 
 struct Server {
     addr: SocketAddr,
     ca: Ca,
     store: torngat_store::Store,
     _dir: tempfile::TempDir,
-}
-
-fn certs(pem: &[u8]) -> Vec<CertificateDer<'static>> {
-    CertificateDer::pem_slice_iter(pem)
-        .collect::<Result<_, _>>()
-        .unwrap()
 }
 
 /// The API's `listener` over TLS with the API's certificate from a new cluster CA. Handshakes are
@@ -39,16 +48,8 @@ async fn server(listener: Listener) -> Server {
     let state = testing::state(&store, dir.path());
     let ca = Ca::generate().unwrap();
     let api = ca.issue_server(ServerRole::Api).unwrap();
-    let config = rustls::ServerConfig::builder_with_provider(torngat_pki::tls::provider())
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(
-            certs(api.chain_pem.as_bytes()),
-            PrivateKeyDer::from_pem_slice(api.key_pem.unwrap().as_bytes()).unwrap(),
-        )
-        .unwrap();
-    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let config = testing::server_config(&api.chain_pem, &api.key_pem.unwrap());
+    let acceptor = tokio_rustls::TlsAcceptor::from(config);
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
     let incoming = futures_util::stream::unfold((l, acceptor), |(l, a)| async move {
@@ -66,28 +67,29 @@ async fn server(listener: Listener) -> Server {
 }
 
 impl Server {
-    /// A TLS connection that verifies the server as the CLI does.
-    async fn connect(&self) -> tokio_rustls::client::TlsStream<TcpStream> {
-        let mut roots = rustls::RootCertStore::empty();
-        roots
-            .add(CertificateDer::from(self.ca.cert_der().to_vec()))
-            .unwrap();
-        let config = rustls::ClientConfig::builder_with_provider(torngat_pki::tls::provider())
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+    /// A TLS connection that verifies the server as the CLI does, made with the key file `key`
+    /// (none: no client certificate).
+    async fn connect(&self, key: Option<&str>) -> tokio_rustls::client::TlsStream<TcpStream> {
+        self.connect_with(testing::client_config(self.ca.cert_der(), key))
+            .await
+    }
+
+    /// [`Server::connect`] with the client configuration `config` (and its session cache).
+    async fn connect_with(
+        &self,
+        config: Arc<rustls::ClientConfig>,
+    ) -> tokio_rustls::client::TlsStream<TcpStream> {
         let tcp = TcpStream::connect(self.addr).await.unwrap();
-        tokio_rustls::TlsConnector::from(Arc::new(config))
+        tokio_rustls::TlsConnector::from(config)
             .connect(ServerName::try_from(torngat_pki::API_NAME).unwrap(), tcp)
             .await
             .unwrap()
     }
 
-    /// Sends `head` (and nothing after it) on a new connection; the answer's status line, or
-    /// `None` if the server closed the connection without one.
-    async fn send(&self, head: &[u8]) -> Option<String> {
-        let mut c = self.connect().await;
+    /// Sends `head` (and nothing after it) on a new connection made with `key`; the answer's
+    /// status line, or `None` if the server closed the connection without one.
+    async fn send(&self, key: Option<&str>, head: &[u8]) -> Option<String> {
+        let mut c = self.connect(key).await;
         c.write_all(head).await.unwrap();
         status_line(&mut c).await
     }
@@ -114,19 +116,113 @@ async fn status_line(c: &mut (impl AsyncReadExt + Unpin)) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn get(token: &str) -> Vec<u8> {
-    format!(
-        "GET /v1/platform/nodes HTTP/1.1\r\nHost: api\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
-    )
-    .into_bytes()
-}
+const GET: &[u8] = b"GET /v1/platform/nodes HTTP/1.1\r\nHost: api\r\nConnection: close\r\n\r\n";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_api_is_served_over_tls_and_authenticates_every_request() {
     let s = server(Listener::Network).await;
-    assert_eq!(s.send(&get(TOKEN)).await.unwrap(), "HTTP/1.1 200 OK");
-    let no_token = b"GET /v1/platform/nodes HTTP/1.1\r\nHost: api\r\nConnection: close\r\n\r\n";
-    assert_eq!(s.send(no_token).await.unwrap(), "HTTP/1.1 401 Unauthorized");
+    assert_eq!(s.send(admin(), GET).await.unwrap(), "HTTP/1.1 200 OK");
+    assert_eq!(
+        s.send(None, GET).await.unwrap(),
+        "HTTP/1.1 401 Unauthorized"
+    );
+    s.store.shutdown().await.unwrap();
+}
+
+/// Any certificate whose key the store does not hold passes the handshake and is refused at every
+/// request: one self-signed by someone else, and a node's certificate of the cluster CA (its leaf
+/// alone: the verifier takes no chain) (edge 3).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_a_stored_key_is_the_administrator_over_tls() {
+    let s = server(Listener::Loopback).await;
+    let node =
+        s.ca.issue_node(&torngat_api::Name::new("n1").unwrap())
+            .unwrap();
+    let node_file = torngat_pki::cert_pem(&node.cert_der) + &node.key_pem.unwrap();
+    for key in [other(), Some(node_file.as_str())] {
+        assert_eq!(s.send(key, GET).await.unwrap(), "HTTP/1.1 401 Unauthorized");
+    }
+    assert_eq!(s.send(admin(), GET).await.unwrap(), "HTTP/1.1 200 OK");
+    s.store.shutdown().await.unwrap();
+}
+
+/// The same key in a new certificate (other names, other dates, even ones not reached yet) is the
+/// same administrator: the fingerprint is of the public key (edge 5).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_renewed_certificate_of_the_same_key_is_accepted() {
+    let s = server(Listener::Network).await;
+    let file = &testing::admin_key().0;
+    let key_pem = &file[file.find("-----BEGIN PRIVATE KEY-----").unwrap()..];
+    let k = rcgen::KeyPair::from_pem(key_pem).unwrap();
+    let mut p = rcgen::CertificateParams::new(vec!["other.example".into()]).unwrap();
+    p.not_before = rcgen::date_time_ymd(2030, 1, 1);
+    p.not_after = rcgen::date_time_ymd(2031, 1, 1);
+    let renewed = p.self_signed(&k).unwrap();
+    assert_ne!(
+        renewed.der().as_ref(),
+        rustls::pki_types::CertificateDer::from_pem_slice(file.as_bytes())
+            .unwrap()
+            .as_ref()
+    );
+    let renewed_file = format!("{}{key_pem}", renewed.pem());
+    assert_eq!(
+        s.send(Some(&renewed_file), GET).await.unwrap(),
+        "HTTP/1.1 200 OK"
+    );
+    s.store.shutdown().await.unwrap();
+}
+
+/// A key removed while its connection is open: its next request on that connection is refused,
+/// nothing of the handshake or of an earlier request kept (edge 6).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removed_key_is_refused_on_its_open_connection() {
+    let s = server(Listener::Loopback).await;
+    let mut c = s.connect(admin()).await;
+    c.write_all(&keep()).await.unwrap();
+    assert_eq!(read_answer(&mut c).await, "HTTP/1.1 200 OK");
+    let name = |n: &str| torngat_api::Name::new(n).unwrap();
+    testing::write_keys(
+        &s.store,
+        &AdminKeys::new(vec![AdminKey {
+            name: name("other"),
+            fingerprint: OTHER.1,
+        }])
+        .unwrap(),
+    )
+    .await;
+    c.write_all(&keep()).await.unwrap();
+    assert_eq!(read_answer(&mut c).await, "HTTP/1.1 401 Unauthorized");
+    assert_eq!(s.send(other(), GET).await.unwrap(), "HTTP/1.1 200 OK");
+    s.store.shutdown().await.unwrap();
+}
+
+/// A resumed session is the key of the handshake that made it, checked at each request as any
+/// other: once that key is removed, a connection that resumes its session is refused. rustls has
+/// no renegotiation, so a client cannot change its certificate on a connection (edge 12).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resumed_session_is_checked_as_its_first_key() {
+    let s = server(Listener::Loopback).await;
+    let config = testing::client_config(s.ca.cert_der(), admin());
+    let mut c = s.connect_with(config.clone()).await;
+    c.write_all(GET).await.unwrap();
+    assert_eq!(status_line(&mut c).await.unwrap(), "HTTP/1.1 200 OK");
+    drop(c);
+    testing::write_keys(
+        &s.store,
+        &AdminKeys::one(torngat_api::Name::new("other").unwrap(), OTHER.1),
+    )
+    .await;
+    let mut c = s.connect_with(config).await;
+    assert_eq!(
+        c.get_ref().1.handshake_kind(),
+        Some(rustls::HandshakeKind::Resumed),
+        "the session resumed"
+    );
+    c.write_all(GET).await.unwrap();
+    assert_eq!(
+        status_line(&mut c).await.unwrap(),
+        "HTTP/1.1 401 Unauthorized"
+    );
     s.store.shutdown().await.unwrap();
 }
 
@@ -134,46 +230,41 @@ async fn the_api_is_served_over_tls_and_authenticates_every_request() {
 async fn refused_requests_are_limited_per_address() {
     let s = server(Listener::Network).await;
     for i in 0..MAX_REFUSALS {
-        let bad = format!("wrong-token-{i}-wrong-token-wrong-token");
+        // Without a certificate, and with a key not stored.
+        let key = if i % 2 == 0 { None } else { other() };
         assert_eq!(
-            s.send(&get(&bad)).await.unwrap(),
+            s.send(key, GET).await.unwrap(),
             "HTTP/1.1 401 Unauthorized",
             "refusal {i}"
         );
     }
-    // From now on the address is not looked at further, the right token included.
-    assert_eq!(
-        s.send(&get("wrong-token-again-wrong-token-wrong"))
-            .await
-            .unwrap(),
-        "HTTP/1.1 429 Too Many Requests"
-    );
-    assert_eq!(
-        s.send(&get(TOKEN)).await.unwrap(),
-        "HTTP/1.1 429 Too Many Requests"
-    );
+    // From now on the address is not looked at further, the administrator's key included.
+    for key in [None, other(), admin()] {
+        assert_eq!(
+            s.send(key, GET).await.unwrap(),
+            "HTTP/1.1 429 Too Many Requests"
+        );
+    }
     s.store.shutdown().await.unwrap();
 }
 
-/// While the store cannot answer, a token cannot be checked (`503`), and such a request still
+/// While the store cannot answer, a key cannot be checked (`503`), and such a request still
 /// counts against its address as a refusal: an outage gives no free tries, and past the limit the
 /// address gets `429` without the store being asked.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn unchecked_tokens_count_against_the_address_while_the_store_cannot_answer() {
+async fn unchecked_keys_count_against_the_address_while_the_store_cannot_answer() {
     let s = server(Listener::Network).await;
     s.store.shutdown().await.unwrap();
     for i in 0..MAX_REFUSALS {
-        let bad = format!("wrong-token-{i}-wrong-token-wrong-token");
+        let key = if i % 2 == 0 { other() } else { admin() };
         assert_eq!(
-            s.send(&get(&bad)).await.unwrap(),
+            s.send(key, GET).await.unwrap(),
             "HTTP/1.1 503 Service Unavailable",
             "request {i}"
         );
     }
     assert_eq!(
-        s.send(&get("wrong-token-again-wrong-token-wrong"))
-            .await
-            .unwrap(),
+        s.send(admin(), GET).await.unwrap(),
         "HTTP/1.1 429 Too Many Requests"
     );
 }
@@ -184,21 +275,20 @@ async fn unchecked_tokens_count_against_the_address_while_the_store_cannot_answe
 async fn the_loopback_listener_has_no_refusal_limit() {
     let s = server(Listener::Loopback).await;
     for i in 0..=2 * MAX_REFUSALS {
-        let bad = format!("wrong-token-{i}-wrong-token-wrong-token");
+        let key = if i % 2 == 0 { None } else { other() };
         assert_eq!(
-            s.send(&get(&bad)).await.unwrap(),
+            s.send(key, GET).await.unwrap(),
             "HTTP/1.1 401 Unauthorized",
             "refusal {i}"
         );
     }
-    assert_eq!(s.send(&get(TOKEN)).await.unwrap(), "HTTP/1.1 200 OK");
+    assert_eq!(s.send(admin(), GET).await.unwrap(), "HTTP/1.1 200 OK");
     s.store.shutdown().await.unwrap();
 }
 
 /// A request that keeps its connection (no `Connection: close`).
-fn keep(token: &str) -> Vec<u8> {
-    format!("GET /v1/platform/nodes HTTP/1.1\r\nHost: api\r\nAuthorization: Bearer {token}\r\n\r\n")
-        .into_bytes()
+fn keep() -> Vec<u8> {
+    b"GET /v1/platform/nodes HTTP/1.1\r\nHost: api\r\n\r\n".to_vec()
 }
 
 /// Reads one whole answer (head and its `Content-Length` body) on `c`; its status line.
@@ -246,13 +336,11 @@ async fn refused_connections_end(
     mut c: impl AsyncReadExt + AsyncWriteExt + Unpin,
     mut ok: impl AsyncReadExt + AsyncWriteExt + Unpin,
 ) {
-    c.write_all(&keep("wrong-token-wrong-token-wrong-token-x"))
-        .await
-        .unwrap();
+    c.write_all(&keep()).await.unwrap();
     assert_eq!(read_answer(&mut c).await, "HTTP/1.1 401 Unauthorized");
     assert!(ended(&mut c).await, "the refused connection stays open");
     for _ in 0..2 {
-        ok.write_all(&keep(TOKEN)).await.unwrap();
+        ok.write_all(&keep()).await.unwrap();
         assert_eq!(read_answer(&mut ok).await, "HTTP/1.1 200 OK");
     }
 }
@@ -261,20 +349,19 @@ async fn refused_connections_end(
 async fn a_refused_request_ends_its_connection() {
     // On the network, with its refusal limit.
     let s = server(Listener::Network).await;
-    refused_connections_end(s.connect().await, s.connect().await).await;
+    refused_connections_end(s.connect(other()).await, s.connect(admin()).await).await;
     // Past the limit (429) too.
-    for i in 0..MAX_REFUSALS {
-        s.send(&get(&format!("wrong-token-{i}-wrong-token-wrong-token")))
-            .await;
+    for _ in 0..MAX_REFUSALS {
+        s.send(None, GET).await;
     }
-    let mut c = s.connect().await;
-    c.write_all(&keep(TOKEN)).await.unwrap();
+    let mut c = s.connect(admin()).await;
+    c.write_all(&keep()).await.unwrap();
     assert_eq!(read_answer(&mut c).await, "HTTP/1.1 429 Too Many Requests");
     assert!(ended(&mut c).await);
     s.store.shutdown().await.unwrap();
     // On loopback, without one.
     let s = server(Listener::Loopback).await;
-    refused_connections_end(s.connect().await, s.connect().await).await;
+    refused_connections_end(s.connect(None).await, s.connect(admin()).await).await;
     s.store.shutdown().await.unwrap();
 }
 
@@ -284,7 +371,10 @@ async fn the_body_of_a_request_is_not_read_before_it_is_authenticated() {
     // Announces 1 GiB and sends none of it: answered at once.
     let head = b"PUT /v1/platform/images/i/upload/parts/1 HTTP/1.1\r\nHost: api\r\nContent-Length: 1073741824\r\n\r\n";
     let t = Instant::now();
-    assert_eq!(s.send(head).await.unwrap(), "HTTP/1.1 401 Unauthorized");
+    assert_eq!(
+        s.send(None, head).await.unwrap(),
+        "HTTP/1.1 401 Unauthorized"
+    );
     assert!(t.elapsed() < Duration::from_secs(2));
     s.store.shutdown().await.unwrap();
 }
@@ -297,15 +387,18 @@ async fn a_request_head_is_bounded_in_size() {
         "a".repeat(MAX_HEAD)
     );
     assert_eq!(
-        s.send(big.as_bytes()).await.unwrap(),
+        s.send(admin(), big.as_bytes()).await.unwrap(),
         "HTTP/1.1 431 Request Header Fields Too Large"
     );
     // Within the bound, the same request goes through.
     let fits = format!(
-        "GET /v1/platform/nodes HTTP/1.1\r\nHost: api\r\nAuthorization: Bearer {TOKEN}\r\nX-Pad: {}\r\nConnection: close\r\n\r\n",
+        "GET /v1/platform/nodes HTTP/1.1\r\nHost: api\r\nX-Pad: {}\r\nConnection: close\r\n\r\n",
         "a".repeat(MAX_HEAD / 2)
     );
-    assert_eq!(s.send(fits.as_bytes()).await.unwrap(), "HTTP/1.1 200 OK");
+    assert_eq!(
+        s.send(admin(), fits.as_bytes()).await.unwrap(),
+        "HTTP/1.1 200 OK"
+    );
     s.store.shutdown().await.unwrap();
 }
 
@@ -314,9 +407,9 @@ async fn a_silent_or_slow_client_is_closed_after_the_head_timeout() {
     let s = server(Listener::Network).await;
     let t = Instant::now();
     // Silent after the handshake.
-    let mut silent = s.connect().await;
+    let mut silent = s.connect(None).await;
     // A head that never ends.
-    let mut slow = s.connect().await;
+    let mut slow = s.connect(None).await;
     slow.write_all(b"GET /v1/platform/nodes HTTP/1.1\r\nHost: api\r\n")
         .await
         .unwrap();

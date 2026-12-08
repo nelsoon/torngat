@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use tonic::Code;
 use tonic::transport::Channel;
 use torngat_api::node::Node;
-use torngat_apiserver::testing::{TOKEN, state};
+use torngat_apiserver::testing::{admin, state};
 use torngat_proto::API_VERSION;
 use torngat_proto::v1::control_client::ControlClient;
 use torngat_proto::v1::{HostTargetRequest, RegisterRequest};
@@ -28,7 +28,7 @@ async fn call(
     let mut b = Request::builder()
         .method(method)
         .uri(uri)
-        .header("authorization", format!("Bearer {TOKEN}"));
+        .extension(admin());
     let req = match body {
         Some(v) => {
             b = b.header("content-type", "application/json");

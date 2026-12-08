@@ -275,12 +275,13 @@ The image boots with the platform installed but idle. On the first node:
 ```sh
 torngat-enroll-secure-boot    # see above; then reboot
 torngat-seal-root             # shows the recovery key
-torngatd init --name n1       # creates the cluster; node key in the TPM
+torngatd init --name n1 --admin-key torngatk1-sha256:...   # creates the cluster; node key in the TPM
 systemctl start torngatd
 ```
 
 On the others, the same two, then `torngatd join --name <name> --controller <host> --token-file <file>` then
-`systemctl start torngatd`. A joined node has no role: give it `compute` with `torngat node set-roles <name> compute`
+`systemctl start torngatd`. The fingerprint given to `--admin-key` is that of a key made on your own machine with
+`torngat admin-key new` ([install](../docs/admin/install.md)). A joined node has no role: give it `compute` with `torngat node set-roles <name> compute`
 to run instances. From then on `torngatd.service` starts at every boot.
 
 ## Update the platform

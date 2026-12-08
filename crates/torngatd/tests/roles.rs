@@ -9,18 +9,14 @@ use std::time::{Duration, Instant};
 
 mod common;
 
+/// The administrator key of these tests' clusters.
+static KEY: std::sync::LazyLock<(String, String)> = std::sync::LazyLock::new(common::admin_key);
+
 /// `torngatd init` on `data` with `extra` arguments: its output.
 fn init(data: &Path, extra: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_torngatd"))
-        .args([
-            "init",
-            "--name",
-            "n1",
-            "--tpm",
-            "optional",
-            "--tpm-device",
-            "none",
-        ])
+        .args(["init", "--admin-key", &KEY.1])
+        .args(["--name", "n1", "--tpm", "optional", "--tpm-device", "none"])
         .arg("--allow-unsealed-root")
         .args(extra)
         .arg("--data")
@@ -33,7 +29,6 @@ struct Running {
     child: Child,
     api: String,
     ca_pem: Vec<u8>,
-    token: String,
 }
 
 impl Drop for Running {
@@ -64,7 +59,6 @@ fn run(data: &Path) -> Running {
         child,
         api,
         ca_pem: std::fs::read(data.join("identity/ca.pem")).unwrap(),
-        token: std::fs::read_to_string(data.join("admin-token")).unwrap(),
     };
     let end = Instant::now() + Duration::from_secs(30);
     while TcpStream::connect(&r.api).is_err() {
@@ -79,12 +73,9 @@ impl Running {
     fn node(&self) -> serde_json::Value {
         let end = Instant::now() + Duration::from_secs(30);
         loop {
-            let request = format!(
-                "GET /v1/platform/nodes/n1 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\
-                 Authorization: Bearer {}\r\n\r\n",
-                self.token
-            );
-            let b = common::exchange(&self.api, &self.ca_pem, request.as_bytes());
+            let request =
+                "GET /v1/platform/nodes/n1 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+            let b = common::exchange(&self.api, &self.ca_pem, Some(&KEY.0), request.as_bytes());
             let head = b.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
             if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&b[head + 4..])
                 && v["status"]["phase"] == "active"

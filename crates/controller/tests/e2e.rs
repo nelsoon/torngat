@@ -12,7 +12,8 @@ use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair}
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use torngat_agent::{AgentConfig, FakeRuntime, Runtime};
-use torngat_apiserver::{AdminToken, AppState};
+use torngat_apiserver::AppState;
+use torngat_apiserver::testing::admin;
 use torngat_controller::{Controller, TlsConfig};
 use torngat_proto::v1::InstanceReport;
 use torngat_proto::v1::control_client::ControlClient;
@@ -20,7 +21,6 @@ use torngat_store::testnet::TestNet;
 use torngat_store::{Node, Store, default_config};
 use tower::ServiceExt;
 
-const TOKEN: &str = "e2e-token-0123456789-0123456789-abcdef";
 const BASE: &str = "/v1/orgs/acme/projects/web/instances";
 
 /// The cluster CA (as `init` creates it) plus a raw issuer for hand-made test certificates.
@@ -115,10 +115,9 @@ async fn env() -> Env {
     ));
     let links = ctl.links.clone();
     tokio::spawn(ctl.run_scheduler(Duration::from_millis(100)));
-    torngat_apiserver::testing::write_token(&store, TOKEN).await;
+    torngat_apiserver::testing::write_admin_key(&store).await;
     let api = torngat_apiserver::router(AppState {
         store: store.clone(),
-        token: AdminToken::stored().unwrap(),
         ca_hash: pki.ca.hash(),
         backup: torngat_apiserver::Backup::new(|| async { Ok(None) }),
         uploads: None,
@@ -224,7 +223,7 @@ async fn call(
     let mut b = Request::builder()
         .method(method)
         .uri(uri)
-        .header("authorization", format!("Bearer {TOKEN}"));
+        .extension(admin());
     let req = match body {
         Some(v) => {
             b = b.header("content-type", "application/json");
@@ -242,7 +241,7 @@ async fn call(
 async fn get_raw(api: &axum::Router, uri: &str) -> (StatusCode, Vec<u8>) {
     let req = Request::builder()
         .uri(uri)
-        .header("authorization", format!("Bearer {TOKEN}"))
+        .extension(admin())
         .body(Body::empty())
         .unwrap();
     let r = api.clone().oneshot(req).await.unwrap();
@@ -754,15 +753,10 @@ async fn an_instance_deleted_before_its_node_got_it_is_never_started() {
 type Ws =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
-/// Opens a console session on `url`, with the admin token if `auth`.
-async fn console(url: &str, auth: bool) -> Result<Ws, StatusCode> {
-    use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest};
-    let mut req = url.into_client_request().unwrap();
-    if auth {
-        req.headers_mut()
-            .insert("authorization", format!("Bearer {TOKEN}").parse().unwrap());
-    }
-    match tokio_tungstenite::connect_async(req).await {
+/// Opens a console session on `url`.
+async fn console(url: &str) -> Result<Ws, StatusCode> {
+    use tokio_tungstenite::tungstenite;
+    match tokio_tungstenite::connect_async(url).await {
         Ok((ws, _)) => Ok(ws),
         Err(tungstenite::Error::Http(r)) => Err(StatusCode::from_u16(r.status().as_u16()).unwrap()),
         Err(e) => panic!("{e}"),
@@ -808,30 +802,39 @@ async fn console_sessions_through_agent() {
         v["status"]["phase"] == "running"
     })
     .await;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(axum::serve(listener, e.api.clone()).into_future());
+    // Plain HTTP: one listener whose every request is the administrator's (as `serve_tls` marks
+    // a connection whose client proved a stored key), one whose requests carry no key.
+    let serve = async |api: axum::Router| {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(axum::serve(listener, api).into_future());
+        addr
+    };
+    let addr = serve(e.api.clone().layer(axum::Extension(admin()))).await;
+    let anonymous = serve(e.api.clone()).await;
     let url = format!("ws://{addr}{BASE}/vm-1/console");
     let watch = format!("{url}?mode=watch");
 
     assert_eq!(
-        console(&url, false).await.err(),
+        console(&format!("ws://{anonymous}{BASE}/vm-1/console"))
+            .await
+            .err(),
         Some(StatusCode::UNAUTHORIZED)
     );
     assert_eq!(
-        console(&format!("ws://{addr}{BASE}/nope/console"), true)
+        console(&format!("ws://{addr}{BASE}/nope/console"))
             .await
             .err(),
         Some(StatusCode::NOT_FOUND)
     );
     // The guest's output comes, what is typed goes to it.
-    let mut a = console(&url, true).await.unwrap();
+    let mut a = console(&url).await.unwrap();
     read_until(&mut a, "console of").await;
     a.send(Message::binary(b"hello\r".to_vec())).await.unwrap();
     read_until(&mut a, "hello").await;
     // One session types at a time; others may watch, and see what it types.
-    assert_eq!(console(&url, true).await.err(), Some(StatusCode::CONFLICT));
-    let mut w = console(&watch, true).await.unwrap();
+    assert_eq!(console(&url).await.err(), Some(StatusCode::CONFLICT));
+    let mut w = console(&watch).await.unwrap();
     // What a watcher sends is not typed.
     w.send(Message::binary(b"ignored".to_vec())).await.unwrap();
     a.send(Message::binary(b"again".to_vec())).await.unwrap();
@@ -842,7 +845,7 @@ async fn console_sessions_through_agent() {
     drop(a);
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut b = loop {
-        match console(&url, true).await {
+        match console(&url).await {
             Ok(b) => break b,
             Err(StatusCode::CONFLICT) if Instant::now() < deadline => {
                 tokio::time::sleep(Duration::from_millis(100)).await;

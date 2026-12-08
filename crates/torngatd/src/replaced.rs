@@ -9,7 +9,7 @@
 //!
 //! Nothing deletes them but `torngatd member reset --replaced`, after its confirmation: a restore
 //! never does, and a second restore makes a second directory. They hold an old store (wrapped
-//! keys, an old admin token's digest), so `member reset` lists the ones it finds.
+//! keys, old administrator keys), so `member reset` lists the ones it finds.
 //!
 //! A restore in place that was cut part-way is run again, and sets aside what it finds then, so a
 //! reader of these copies must take them as they come: a copy split across two directories (a cut

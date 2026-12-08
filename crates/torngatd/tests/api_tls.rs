@@ -12,6 +12,9 @@ use std::time::{Duration, Instant};
 
 mod common;
 
+/// The administrator key of these tests' clusters.
+static KEY: std::sync::LazyLock<(String, String)> = std::sync::LazyLock::new(common::admin_key);
+
 fn free() -> String {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     l.local_addr().unwrap().to_string()
@@ -37,17 +40,12 @@ fn run(data: &Path, api: &str, api_tls: &str) -> Child {
         .unwrap()
 }
 
-/// The status line of a request over TLS to `addr` that carries no token, verifying the server as
-/// the CLI does (`api.torngat`, the cluster CA from `ca_pem`).
-fn status_over_tls(addr: &str, ca_pem: &[u8]) -> String {
-    status_with_header(addr, ca_pem, "")
-}
-
-/// [`status_over_tls`] with `header` (one header line, CRLF included) in the request.
-fn status_with_header(addr: &str, ca_pem: &[u8], header: &str) -> String {
-    let request =
-        format!("GET /v1/version HTTP/1.1\r\nHost: api\r\n{header}Connection: close\r\n\r\n");
-    let got = common::exchange(addr, ca_pem, request.as_bytes());
+/// The status line of a request over TLS to `addr`, verifying the server as the CLI does
+/// (`api.torngat`, the cluster CA from `ca_pem`), made with the key file `key` (none: no client
+/// certificate).
+fn status_over_tls(addr: &str, ca_pem: &[u8], key: Option<&str>) -> String {
+    let request = "GET /v1/version HTTP/1.1\r\nHost: api\r\nConnection: close\r\n\r\n";
+    let got = common::exchange(addr, ca_pem, key, request.as_bytes());
     String::from_utf8_lossy(&got)
         .lines()
         .next()
@@ -61,6 +59,8 @@ fn init(dir: &Path) -> std::path::PathBuf {
     let init = Command::new(env!("CARGO_BIN_EXE_torngatd"))
         .args([
             "init",
+            "--admin-key",
+            &KEY.1,
             "--name",
             "n1",
             "--tpm",
@@ -78,6 +78,114 @@ fn init(dir: &Path) -> std::path::PathBuf {
         String::from_utf8_lossy(&init.stderr)
     );
     a
+}
+
+/// `init` takes the administrator's key as a fingerprint: without one, or with one that is not a
+/// fingerprint (the key file itself included), it is refused and makes nothing; with one, it
+/// writes no secret for the administrator (no token file), prints the key and the CA's
+/// fingerprint with the `torngat trust` line, and that key is the administrator's (edge 1).
+#[test]
+fn init_takes_a_key_fingerprint_and_writes_no_secret() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a");
+    let base = [
+        "init",
+        "--name",
+        "n1",
+        "--tpm",
+        "optional",
+        "--tpm-device",
+        "none",
+        "--allow-unsealed-root",
+    ];
+    let init = |extra: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_torngatd"))
+            .args(base)
+            .args(extra)
+            .arg("--data")
+            .arg(&a)
+            .output()
+            .unwrap()
+    };
+    let upper = KEY.1.to_uppercase();
+    for extra in [
+        &[][..],
+        &["--admin-key", ""],
+        &["--admin-key", &KEY.1[1..]],
+        &["--admin-key", &KEY.1["torngatk1-".len()..]],
+        &["--admin-key", &upper],
+        &["--admin-key", &KEY.0],
+    ] {
+        let o = init(extra);
+        assert!(!o.status.success(), "{extra:?}");
+        let said = String::from_utf8_lossy(&o.stderr);
+        assert!(
+            said.contains("--admin-key") || said.contains("not a key fingerprint"),
+            "{extra:?}: {said}"
+        );
+        assert!(
+            !said.contains("PRIVATE"),
+            "the key file is never echoed: {said}"
+        );
+        assert!(!a.exists(), "{extra:?}: nothing made");
+    }
+    let o = init(&["--admin-key", &KEY.1]);
+    let said = String::from_utf8_lossy(&o.stdout);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(
+        said.contains(&format!("Admin key:   {} (admin)", KEY.1)),
+        "{said}"
+    );
+    let ca = std::fs::read(a.join("pki/ca.pem")).unwrap();
+    let ca_der = torngat_pki::pem_certs(&ca).unwrap().remove(0);
+    let ca_line = said
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("CA:"))
+        .unwrap()
+        .trim()
+        .to_owned();
+    assert_eq!(
+        ca_line,
+        torngat_pki::CaHash::of(&ca_der).to_string(),
+        "{said}"
+    );
+    assert!(
+        said.contains(&format!("--ca-fingerprint {ca_line}")),
+        "{said}"
+    );
+    for gone in ["admin-token", "admin-token.new"] {
+        assert!(!a.join(gone).exists(), "{gone}");
+    }
+    // The key's file is nowhere in the state directory.
+    let key_pem = &KEY.0[KEY.0.find("-----BEGIN PRIVATE KEY-----").unwrap()..];
+    let mut todo = vec![a.clone()];
+    while let Some(d) = todo.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                todo.push(p);
+            } else {
+                let b = std::fs::read(&p).unwrap();
+                assert!(
+                    !b.windows(key_pem.len()).any(|w| w == key_pem.as_bytes()),
+                    "{}",
+                    p.display()
+                );
+            }
+        }
+    }
+    let (api, api_tls) = (free(), free());
+    let _d = Running(run(&a, &api, &api_tls));
+    wait_up(&[&api]);
+    let node_ca = std::fs::read(a.join("identity/ca.pem")).unwrap();
+    let end = Instant::now() + Duration::from_secs(30);
+    while status_over_tls(&api, &node_ca, Some(&KEY.0)) != "HTTP/1.1 200 OK" {
+        assert!(
+            Instant::now() < end,
+            "the key given to init never opened the API"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 /// Waits for the listeners at `addrs` to accept connections.
@@ -107,11 +215,31 @@ fn a_controller_without_an_api_certificate_gets_one_and_serves_it() {
     let r = Running(run(&a, &api, &api_tls));
     let ca = std::fs::read(pki.join("ca.pem")).unwrap();
     wait_up(&[&api, &api_tls]);
-    assert_eq!(status_over_tls(&api_tls, &ca), "HTTP/1.1 401 Unauthorized");
+    assert_eq!(
+        status_over_tls(&api_tls, &ca, None),
+        "HTTP/1.1 401 Unauthorized"
+    );
+    // The key given to `init` is the administrator's, on both listeners; another is not.
+    assert_eq!(
+        status_over_tls(&api_tls, &ca, Some(&KEY.0)),
+        "HTTP/1.1 200 OK"
+    );
+    let (other, _) = common::admin_key();
+    assert_eq!(
+        status_over_tls(&api_tls, &ca, Some(&other)),
+        "HTTP/1.1 401 Unauthorized"
+    );
     // The loopback listener is TLS too, with the same certificate, verified as the CLI does on
     // the controller by default: against the node's own copy of the CA.
     let node_ca = std::fs::read(a.join("identity/ca.pem")).unwrap();
-    assert_eq!(status_over_tls(&api, &node_ca), "HTTP/1.1 401 Unauthorized");
+    assert_eq!(
+        status_over_tls(&api, &node_ca, None),
+        "HTTP/1.1 401 Unauthorized"
+    );
+    assert_eq!(
+        status_over_tls(&api, &node_ca, Some(&KEY.0)),
+        "HTTP/1.1 200 OK"
+    );
     let mut plain = TcpStream::connect(&api).unwrap();
     plain
         .write_all(b"GET /v1/version HTTP/1.1\r\nHost: api\r\nConnection: close\r\n\r\n")
@@ -159,15 +287,17 @@ fn the_listeners_are_wired_the_right_way_round() {
     let _r = Running(run(&a, &api, &api_tls));
     wait_up(&[&api, &api_tls]);
     let ca = std::fs::read(a.join("pki/ca.pem")).unwrap();
-    let bad = "Authorization: Bearer wrong\r\n";
+    // A key the cluster does not keep.
+    let (bad, _) = common::admin_key();
+    let bad = Some(bad.as_str());
     let tries = 15;
-    // More than the limit's 10: every one is refused for its token, none for its number.
+    // More than the limit's 10: every one is refused for its key, none for its number.
     for i in 0..tries {
-        let status = status_with_header(&api, &ca, bad);
+        let status = status_over_tls(&api, &ca, bad);
         assert_eq!(status, "HTTP/1.1 401 Unauthorized", "loopback, request {i}");
     }
     let statuses: Vec<String> = (0..tries)
-        .map(|_| status_with_header(&api_tls, &ca, bad))
+        .map(|_| status_over_tls(&api_tls, &ca, bad))
         .collect();
     assert_eq!(statuses[0], "HTTP/1.1 401 Unauthorized", "{statuses:?}");
     let first = statuses

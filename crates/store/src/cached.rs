@@ -1,5 +1,5 @@
-//! A value of the store kept for a bounded time: a setting that every request looks at (the
-//! admin token's digest, the TPM vendor roots) is read linearizably once and then served from
+//! A value of the store kept for a bounded time: a setting that every request looks at (the TPM
+//! vendor roots) is read linearizably once and then served from
 //! memory for at most [`MAX_AGE`], instead of asking the leader at each request.
 //!
 //! What a reader gets is the value as of a linearizable read that began at most [`MAX_AGE`]

@@ -1,17 +1,18 @@
 //! A small HTTP/1.1 client for the API, over TLS only, verified against the cluster CA as
-//! `api.torngat` whatever the address: the token is never sent over anything else. The API has no
-//! plain HTTP.
+//! `api.torngat` whatever the address, in which the client proves the administrator's key (its
+//! certificate in the handshake). The API has no plain HTTP, and takes no token.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use http::header::{AUTHORIZATION, CONTENT_TYPE, HOST};
-use http::{HeaderValue, Method, Request, Uri};
+use http::header::{CONTENT_TYPE, HOST};
+use http::{Method, Request, Uri};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Bytes;
 use hyper_util::rt::TokioIo;
-use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use serde_json::Value;
 use tokio::net::TcpStream;
 
@@ -48,8 +49,7 @@ pub struct Client {
     host: String,
     port: u16,
     authority: String,
-    auth: HeaderValue,
-    /// TLS that trusts only the cluster CA, and the file it is from.
+    /// TLS that trusts only the cluster CA and presents the administrator's key, and the CA's file.
     tls: Arc<rustls::ClientConfig>,
     ca_file: PathBuf,
 }
@@ -73,18 +73,6 @@ pub fn parse_api_url(url: &str) -> Result<(String, u16), String> {
     Ok((bare.to_string(), uri.port_u16().unwrap_or(443)))
 }
 
-/// Trims a token read from a file and checks that it can be a header value.
-pub fn parse_token(text: &str) -> Result<HeaderValue, String> {
-    let token = text.trim();
-    if token.is_empty() {
-        return Err("the token file is empty".into());
-    }
-    let mut v = HeaderValue::from_str(&format!("Bearer {token}"))
-        .map_err(|_| "the token file holds characters that a token cannot have".to_string())?;
-    v.set_sensitive(true);
-    Ok(v)
-}
-
 /// Where the node keeps its copy of the cluster CA: the default of `--ca-file`.
 pub const DEFAULT_CA_FILE: &str = "/var/lib/torngat/identity/ca.pem";
 
@@ -103,11 +91,71 @@ fn read_error(ca_file: &Path, e: &std::io::Error) -> String {
     )
 }
 
+/// The administrator's key file: exactly one certificate and one private key (PEM), as `torngat
+/// admin-key new` writes it. Read into memory that is erased when dropped, and the key too, unless
+/// it was handed to TLS; an error never shows the file's content.
+pub struct KeyFile {
+    cert: CertificateDer<'static>,
+    key: Option<PrivateKeyDer<'static>>,
+}
+
+impl Drop for KeyFile {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        if let Some(k) = &mut self.key {
+            k.zeroize();
+        }
+    }
+}
+
+impl std::fmt::Debug for KeyFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("KeyFile(<redacted>)")
+    }
+}
+
+impl KeyFile {
+    pub fn read(path: &Path) -> Result<Self, String> {
+        let text = zeroize::Zeroizing::new(std::fs::read(path).map_err(|e| {
+            format!(
+                "cannot read the key file {}: {e} (make one with `torngat admin-key new`; give it \
+                 with --key-file or TORNGAT_KEY_FILE)",
+                path.display()
+            )
+        })?);
+        Self::parse(&text).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    fn parse(text: &[u8]) -> Result<Self, String> {
+        let bad = "expected one certificate and one private key (PEM), as `torngat admin-key new` \
+                   writes them";
+        let certs = CertificateDer::pem_slice_iter(text)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| bad.to_string())?;
+        let [cert] = <[CertificateDer<'static>; 1]>::try_from(certs).map_err(|_| bad)?;
+        let key = PrivateKeyDer::from_pem_slice(text).map_err(|_| bad.to_string())?;
+        Ok(Self {
+            cert,
+            key: Some(key),
+        })
+    }
+
+    /// The fingerprint of its key, as the cluster keeps it.
+    pub fn fingerprint(&self) -> Result<torngat_pki::admin::AdminFingerprint, String> {
+        torngat_pki::admin::AdminFingerprint::of_cert(&self.cert)
+            .map_err(|e| format!("the key file's certificate: {e}"))
+    }
+}
+
 /// TLS that trusts only the CA certificate in `ca_file` (exactly one PEM certificate, nothing
 /// else in it: the operator checks the fingerprint of one certificate, so a second one added to
 /// the file would be trusted unchecked) and takes only a server certificate for the API's name
 /// ([`torngat_pki::API_NAME`]) with server authentication: never a node's or the controller's.
-pub fn tls_config(ca_file: &Path) -> Result<rustls::ClientConfig, String> {
+/// With `key`, it presents the administrator's certificate and proves its key.
+pub fn tls_config(
+    ca_file: &Path,
+    mut key: Option<KeyFile>,
+) -> Result<rustls::ClientConfig, String> {
     let pem = std::fs::read(ca_file).map_err(|e| read_error(ca_file, &e))?;
     let bad = || {
         format!(
@@ -125,27 +173,34 @@ pub fn tls_config(ca_file: &Path) -> Result<rustls::ClientConfig, String> {
     })?;
     let mut roots = rustls::RootCertStore::empty();
     roots.add(CertificateDer::from(ca)).map_err(|_| bad())?;
-    let mut config = rustls::ClientConfig::builder_with_provider(torngat_pki::tls::provider())
+    let builder = rustls::ClientConfig::builder_with_provider(torngat_pki::tls::provider())
         .with_safe_default_protocol_versions()
         .map_err(|e| format!("TLS: {e}"))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+        .with_root_certificates(roots);
+    let mut config = match key
+        .as_mut()
+        .and_then(|k| Some((k.cert.clone(), k.key.take()?)))
+    {
+        Some((cert, k)) => builder
+            .with_client_auth_cert(vec![cert], k)
+            .map_err(|e| format!("the key file: {e}"))?,
+        None => builder.with_no_client_auth(),
+    };
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(config)
 }
 
 impl Client {
-    /// For the API at `api`, verified against the CA in `ca_file`.
-    pub fn new(api: &str, token_file: &Path, ca_file: &Path) -> Result<Self, String> {
+    /// For the API at `api`, verified against the CA in `ca_file`, as the administrator whose key
+    /// is in `key_file`.
+    pub fn new(api: &str, key_file: &Path, ca_file: &Path) -> Result<Self, String> {
+        Self::with_key(api, KeyFile::read(key_file)?, ca_file)
+    }
+
+    /// [`Client::new`] with a key file already read.
+    pub fn with_key(api: &str, key: KeyFile, ca_file: &Path) -> Result<Self, String> {
         let (host, port) = parse_api_url(api)?;
-        // Before the token is read: no token without a way to send it safely.
-        let tls = Arc::new(tls_config(ca_file)?);
-        let text = std::fs::read_to_string(token_file).map_err(|e| {
-            format!(
-                "cannot read the token file {}: {e} (it is readable by root only by default)",
-                token_file.display()
-            )
-        })?;
+        let tls = Arc::new(tls_config(ca_file, Some(key))?);
         let authority = if host.contains(':') {
             format!("[{host}]:{port}")
         } else {
@@ -155,7 +210,6 @@ impl Client {
             host,
             port,
             authority,
-            auth: parse_token(&text)?,
             tls,
             ca_file: ca_file.to_path_buf(),
         })
@@ -184,8 +238,7 @@ impl Client {
         let mut req = Request::builder()
             .method(method)
             .uri(path)
-            .header(HOST, &self.authority)
-            .header(AUTHORIZATION, self.auth.clone());
+            .header(HOST, &self.authority);
         if body.is_some() {
             req = req.header(CONTENT_TYPE, "application/json");
         }
@@ -203,7 +256,7 @@ impl Client {
             .await
             .map_err(|e| {
                 local(format!(
-                    "TLS with {} failed, verified as {} against the CA in {} (the token was not sent): {e}",
+                    "TLS with {} failed, verified as {} against the CA in {} (no request was sent): {e}",
                     self.authority,
                     torngat_pki::API_NAME,
                     self.ca_file.display()
@@ -241,6 +294,96 @@ async fn dial(host: &str, port: u16) -> std::io::Result<TcpStream> {
     let tcp = TcpStream::connect((host, port)).await?;
     let _ = tcp.set_nodelay(true);
     Ok(tcp)
+}
+
+/// Takes the certificates a server presents and accepts none: the handshake stops there, so that
+/// nothing is sent to, or taken from, a server that is not verified yet.
+#[derive(Debug)]
+struct Presented {
+    chain: std::sync::Mutex<Vec<CertificateDer<'static>>>,
+    algorithms: rustls::crypto::WebPkiSupportedAlgorithms,
+}
+
+impl rustls::client::danger::ServerCertVerifier for Presented {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        _: &ServerName<'_>,
+        _: &[u8],
+        _: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        let mut chain = self
+            .chain
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        chain.push(end_entity.clone().into_owned());
+        chain.extend(intermediates.iter().map(|c| c.clone().into_owned()));
+        Err(rustls::Error::General("certificates taken".into()))
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _: &[u8],
+        _: &CertificateDer<'_>,
+        _: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Err(rustls::Error::General("not verified".into()))
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _: &[u8],
+        _: &CertificateDer<'_>,
+        _: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Err(rustls::Error::General("not verified".into()))
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.algorithms.supported_schemes()
+    }
+}
+
+/// The CA certificate (DER) of the API at `api`: the certificate whose SHA-256 is `want` among
+/// those the server presents in its handshake, which is stopped once they are read. Nothing else
+/// from that connection is used, and nothing is sent on it.
+pub async fn fetch_ca(api: &str, want: &torngat_pki::CaHash) -> Result<Vec<u8>, String> {
+    let (host, port) = parse_api_url(api)?;
+    let provider = torngat_pki::tls::provider();
+    let presented = Arc::new(Presented {
+        chain: std::sync::Mutex::default(),
+        algorithms: provider.signature_verification_algorithms,
+    });
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("TLS: {e}"))?
+        .dangerous()
+        .with_custom_certificate_verifier(presented.clone())
+        .with_no_client_auth();
+    let tcp = dial(&host, port)
+        .await
+        .map_err(|e| format!("cannot connect to {api}: {e}"))?;
+    let name = ServerName::try_from(torngat_pki::API_NAME).map_err(|e| format!("TLS: {e}"))?;
+    let connect = tokio_rustls::TlsConnector::from(Arc::new(config)).connect(name, tcp);
+    // Always refused by `Presented`.
+    let _ = tokio::time::timeout(TIMEOUT, connect).await;
+    let chain = std::mem::take(
+        &mut *presented
+            .chain
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
+    chain
+        .into_iter()
+        .find(|c| want.matches(c))
+        .map(|c| c.to_vec())
+        .ok_or_else(|| {
+            format!(
+                "{api} presented no certificate whose fingerprint is {want}: nothing was written \
+                 (check the address, and the CA line that torngatd init printed)"
+            )
+        })
 }
 
 /// `<status>: <message>` from an API error body, or from the HTTP status if there is none.
@@ -307,7 +450,7 @@ mod tests {
         if std::fs::read(&f).is_ok() {
             return;
         }
-        let e = tls_config(&f).unwrap_err();
+        let e = tls_config(&f, None).unwrap_err();
         assert!(e.contains("ca.pem") && e.contains("TORNGAT_CA_FILE"), "{e}");
     }
 
@@ -362,13 +505,26 @@ mod tests {
         }
     }
 
+    /// A key file holds one certificate and one key, and neither its content nor the key shows in
+    /// an error or in `Debug`.
     #[test]
-    fn tokens_are_trimmed_and_hidden() {
-        let v = parse_token("  abc123\n").unwrap();
-        assert_eq!(v.as_bytes(), b"Bearer abc123");
-        assert!(v.is_sensitive());
-        assert!(parse_token("\n").is_err());
-        assert!(parse_token("a\nb").is_err());
+    fn a_key_file_is_one_certificate_and_one_key() {
+        let (file, fp) = torngat_pki::admin::new_admin_key("admin").unwrap();
+        let k = KeyFile::parse(file.as_bytes()).unwrap();
+        assert_eq!(k.fingerprint().unwrap(), fp);
+        assert_eq!(format!("{k:?}"), "KeyFile(<redacted>)");
+        let key_only = &file[file.find("-----BEGIN PRIVATE KEY").unwrap()..];
+        let cert_only = &file[..file.find("-----BEGIN PRIVATE KEY").unwrap()];
+        for bad in [
+            key_only.to_owned(),
+            cert_only.to_owned(),
+            format!("{cert_only}{}", file.as_str()),
+            String::new(),
+            "not pem".into(),
+        ] {
+            let e = KeyFile::parse(bad.as_bytes()).unwrap_err();
+            assert!(!e.contains("PRIVATE") && !e.contains("MI"), "{e}");
+        }
     }
 
     #[test]

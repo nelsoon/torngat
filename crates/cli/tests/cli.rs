@@ -9,7 +9,6 @@ use serde_json::{Value, json};
 use torngat_apiserver::{Listener, testing};
 use torngat_store::{Key, Precondition};
 
-const TOKEN: &str = testing::TOKEN;
 /// The file, in the test's directory, of the CA that [`Env`]'s API is verified against.
 const CA: &str = "cluster-ca.pem";
 
@@ -39,6 +38,8 @@ impl Env {
         let store = testing::open_store(dir.path()).await;
         let ca = torngat_pki::Ca::generate().unwrap();
         std::fs::write(dir.path().join(CA), ca.cert_pem()).unwrap();
+        // As `torngatd init` prints it, for `torngat trust`.
+        std::fs::write(dir.path().join("ca-fingerprint"), ca.hash().to_string()).unwrap();
         let issued = ca.issue_server(torngat_pki::ServerRole::Api).unwrap();
         let key = issued.key_pem.clone().unwrap();
         let api = serve_api(
@@ -48,7 +49,10 @@ impl Env {
             key.as_bytes(),
         )
         .await;
-        std::fs::write(dir.path().join("token"), format!("{TOKEN}\n")).unwrap();
+        // The administrator's key file, and one of a key the cluster does not hold.
+        write_private(&dir.path().join("key"), testing::admin_key().0.as_bytes());
+        let (other, _) = torngat_pki::admin::new_admin_key("other").unwrap();
+        write_private(&dir.path().join("other-key"), other.as_bytes());
         // As the controller does.
         let node = json!({"metadata": {"name": "n1", "scope": {"kind": "platform"}},
             "spec": {"roles": ["compute"]}, "status": {}});
@@ -64,21 +68,21 @@ impl Env {
     }
 
     async fn run(&self, args: &[&str]) -> Out {
-        self.exec(args, "token", &self.api).await
+        self.exec(args, "key", &self.api).await
     }
 
     /// Runs the binary, set up through the environment, with the CA of [`Env`]'s API.
-    async fn exec(&self, args: &[&str], token_file: &str, api: &str) -> Out {
-        self.exec_ca(args, token_file, api, Some(&self.dir.path().join(CA)))
+    async fn exec(&self, args: &[&str], key_file: &str, api: &str) -> Out {
+        self.exec_ca(args, key_file, api, Some(&self.dir.path().join(CA)))
             .await
     }
 
     /// [`Env::exec`] with the CA file `ca` in the environment, or none (the default).
-    async fn exec_ca(&self, args: &[&str], token_file: &str, api: &str, ca: Option<&Path>) -> Out {
+    async fn exec_ca(&self, args: &[&str], key_file: &str, api: &str, ca: Option<&Path>) -> Out {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_torngat"));
         cmd.args(args)
             .env("TORNGAT_API", api)
-            .env("TORNGAT_TOKEN_FILE", self.dir.path().join(token_file))
+            .env("TORNGAT_KEY_FILE", self.dir.path().join(key_file))
             .env_remove("TORNGAT_PROJECT");
         match ca {
             Some(ca) => cmd.env("TORNGAT_CA_FILE", ca),
@@ -338,9 +342,8 @@ async fn cli_against_the_api() {
     let o = e.ok(&["api", "GET", "/v1/platform/nodes"]).await;
     assert_eq!(o.json()["items"][0]["metadata"]["name"], "n1");
 
-    // A wrong token, a missing project, a refused API address.
-    std::fs::write(e.dir.path().join("bad"), "wrong\n").unwrap();
-    let o = e.exec(&["node", "list"], "bad", &e.api).await;
+    // A key the cluster does not hold, a missing project, a refused API address.
+    let o = e.exec(&["node", "list"], "other-key", &e.api).await;
     assert_eq!(o.code, 1);
     assert!(o.stderr.contains("UNAUTHENTICATED"), "{}", o.stderr);
     let o = e.run(&["volume", "list"]).await;
@@ -351,7 +354,7 @@ async fn cli_against_the_api() {
         e.api.replace("https://", "http://"),
         "http://10.1.2.3:8080".into(),
     ] {
-        let o = e.exec(&["node", "list"], "token", &api).await;
+        let o = e.exec(&["node", "list"], "key", &api).await;
         assert_eq!(o.code, 1, "{api}");
         assert!(o.stderr.contains("https://"), "{api}: {}", o.stderr);
     }
@@ -371,12 +374,12 @@ async fn the_defaults_are_the_controllers_own_listener_and_ca() {
     }
     // The behaviour does not depend on the default file, which a controller has: the CA that
     // TORNGAT_CA_FILE names is the one used, and --ca-file beats it. Both are absent files here,
-    // so each error names the one that was used (that the token is not sent when the CA cannot
-    // be used is asserted by `over_tls_the_server_is_verified_against_the_cluster_ca`).
+    // so each error names the one that was used (that no request is sent when the CA cannot be
+    // used is asserted by `over_tls_the_server_is_verified_against_the_cluster_ca`).
     let from_env = e.dir.path().join("from-env.pem");
     let from_flag = e.dir.path().join("from-flag.pem");
     let o = e
-        .exec_ca(&["node", "list"], "token", &e.api, Some(&from_env))
+        .exec_ca(&["node", "list"], "key", &e.api, Some(&from_env))
         .await;
     assert_eq!(o.code, 1);
     assert!(o.stderr.contains("from-env.pem"), "{}", o.stderr);
@@ -384,7 +387,7 @@ async fn the_defaults_are_the_controllers_own_listener_and_ca() {
     let o = e
         .exec_ca(
             &["--ca-file", flag, "node", "list"],
-            "token",
+            "key",
             &e.api,
             Some(&from_env),
         )
@@ -415,10 +418,11 @@ async fn version_of_client_and_server() {
     let o = e.ok(&["--version"]).await;
     assert_eq!(o.stdout.trim(), format!("torngat {LONG}"));
 
-    // With a wrong or a missing token: the client's version, and no failure.
+    // With a key the cluster does not hold, a key file that is not one, or none: the client's
+    // version, and no failure.
     std::fs::write(e.dir.path().join("bad"), "wrong\n").unwrap();
-    for token in ["bad", "missing"] {
-        let o = e.exec(&["-o", "json", "version"], token, &e.api).await;
+    for key in ["other-key", "bad", "missing"] {
+        let o = e.exec(&["-o", "json", "version"], key, &e.api).await;
         assert_eq!(o.code, 0, "{}", o.stderr);
         assert_eq!(o.json(), json!({"client": expect, "server": null}));
         assert!(o.stderr.contains("not known"), "{}", o.stderr);
@@ -436,9 +440,8 @@ async fn the_level_is_shown_and_held_through_the_api() {
     assert_eq!(o.json(), json!({"level": "2026.1", "hold": true}));
     let o = e.ok(&["level", "unhold"]).await;
     assert_eq!(o.json(), json!({"level": "2026.1", "hold": false}));
-    // A wrong token is refused.
-    std::fs::write(e.dir.path().join("bad"), "wrong\n").unwrap();
-    let o = e.exec(&["level", "show"], "bad", &e.api).await;
+    // A key the cluster does not hold is refused.
+    let o = e.exec(&["level", "show"], "other-key", &e.api).await;
     assert_ne!(o.code, 0);
     e.store.shutdown().await.unwrap();
 }
@@ -769,7 +772,7 @@ impl Env {
     async fn list_over_tls(&self, api: &str, ca: &str) -> Out {
         let ca = self.dir.path().join(ca);
         let ca = ca.to_str().unwrap();
-        self.exec_ca(&["--ca-file", ca, "node", "list"], "token", api, None)
+        self.exec_ca(&["--ca-file", ca, "node", "list"], "key", api, None)
             .await
     }
 }
@@ -795,13 +798,13 @@ async fn over_tls_the_server_is_verified_against_the_cluster_ca() {
     assert!(o.stdout.contains("n1"), "{}", o.stdout);
     let ca_pem = e.dir.path().join("ca.pem");
     let o = e
-        .exec_ca(&["node", "list"], "token", &api, Some(&ca_pem))
+        .exec_ca(&["node", "list"], "key", &api, Some(&ca_pem))
         .await;
     assert_eq!(o.code, 0, "{}", o.stderr);
 
     // No CA file given: this machine's (`/var/lib/torngat/identity/ca.pem`), absent here or
     // another cluster's, so refused before anything is sent, never plain HTTP instead.
-    let o = e.exec_ca(&["node", "list"], "token", &api, None).await;
+    let o = e.exec_ca(&["node", "list"], "key", &api, None).await;
     assert_eq!(o.code, 1);
     assert!(
         o.stderr.contains("/var/lib/torngat/identity/ca.pem"),
@@ -822,7 +825,7 @@ async fn over_tls_the_server_is_verified_against_the_cluster_ca() {
     std::fs::write(e.dir.path().join("other.pem"), other.cert_pem()).unwrap();
     let o = e.list_over_tls(&api, "other.pem").await;
     assert_eq!(o.code, 1);
-    assert!(o.stderr.contains("the token was not sent"), "{}", o.stderr);
+    assert!(o.stderr.contains("no request was sent"), "{}", o.stderr);
 
     // The cluster's other certificates are not the API's: a node's (client authentication only,
     // `<node>.node.torngat`) and the controller's (`controller.torngat`).
@@ -835,14 +838,14 @@ async fn over_tls_the_server_is_verified_against_the_cluster_ca() {
     for url in [node, controller] {
         let o = e.list_over_tls(&url, "ca.pem").await;
         assert_eq!(o.code, 1, "{url}");
-        assert!(o.stderr.contains("the token was not sent"), "{}", o.stderr);
+        assert!(o.stderr.contains("no request was sent"), "{}", o.stderr);
     }
     e.store.shutdown().await.unwrap();
 }
 
 /// The CA file holds exactly one certificate: the operator checks the fingerprint of one, so a
 /// second root added to the file (before or after it) would be trusted unchecked. Refused before
-/// anything is sent, the token included.
+/// anything is sent.
 /// The CLI and the API's listener (the controller's TLS) settle on the hybrid key exchange
 /// X25519 + ML-KEM-768 (`torngat_pki::tls`), on every connection of a command.
 #[tokio::test(flavor = "multi_thread")]
@@ -965,10 +968,10 @@ async fn over_tls_a_certificate_without_server_authentication_is_refused() {
     e.store.shutdown().await.unwrap();
 }
 
-/// An https:// URL to a server that does not speak TLS: refused, and the token never crosses
-/// the connection.
+/// An https:// URL to a server that does not speak TLS: refused, and no request crosses the
+/// connection.
 #[tokio::test(flavor = "multi_thread")]
-async fn over_tls_the_token_is_never_sent_without_a_verified_handshake() {
+async fn over_tls_no_request_is_sent_without_a_verified_handshake() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let e = Env::new().await;
     let ca = torngat_pki::Ca::generate().unwrap();
@@ -992,12 +995,13 @@ async fn over_tls_the_token_is_never_sent_without_a_verified_handshake() {
     });
     let o = e.list_over_tls(&api, "ca.pem").await;
     assert_eq!(o.code, 1);
-    assert!(o.stderr.contains("the token was not sent"), "{}", o.stderr);
+    assert!(o.stderr.contains("no request was sent"), "{}", o.stderr);
     let got = got.await.unwrap();
     assert!(!got.is_empty(), "the client spoke TLS");
+    let path = b"/v1/platform/nodes";
     assert!(
-        !got.windows(TOKEN.len()).any(|w| w == TOKEN.as_bytes()),
-        "the token crossed the connection"
+        !got.windows(path.len()).any(|w| w == path),
+        "the request crossed the connection"
     );
     e.store.shutdown().await.unwrap();
 }
@@ -1093,5 +1097,193 @@ async fn boot_signers_are_added_and_removed() {
     assert_eq!(o.code, 0, "{}", o.stderr);
     assert_eq!(o.json()["required"], json!(true));
     assert!(!o.stderr.contains("note:"), "{}", o.stderr);
+    e.store.shutdown().await.unwrap();
+}
+
+/// Writes `bytes` to a new private file (0600), as `torngat admin-key new` does.
+fn write_private(path: &Path, bytes: &[u8]) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, bytes).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+/// The names and fingerprints of the keys the cluster holds, read with the key file "key".
+async fn keys_held(e: &Env, key: &str) -> Vec<(String, String)> {
+    let o = e
+        .exec(&["-o", "json", "admin-key", "list"], key, &e.api)
+        .await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    o.json()["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|k| {
+            (
+                k["name"].as_str().unwrap().to_owned(),
+                k["fingerprint"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+/// `admin-key new` writes a new private file and prints the fingerprint alone; never over a file
+/// already there. `fingerprint` reads it back; `add`, `list` and `remove` change and show what
+/// the cluster holds, the last key never removed.
+#[tokio::test(flavor = "multi_thread")]
+async fn admin_keys_are_made_here_and_managed_through_the_api() {
+    use std::os::unix::fs::PermissionsExt;
+    let e = Env::new().await;
+    let o = e.exec(&["admin-key", "new"], "new-key", &e.api).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let fp = o.stdout.trim().to_owned();
+    assert!(
+        fp.starts_with("torngatk1-sha256:") && fp.len() == 81,
+        "{fp}"
+    );
+    let file = e.dir.path().join("new-key");
+    assert_eq!(
+        std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(!o.stdout.contains("PRIVATE") && !o.stderr.contains("PRIVATE"));
+    let o = e.exec(&["admin-key", "new"], "new-key", &e.api).await;
+    assert_ne!(o.code, 0, "an existing file is never overwritten");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+    let o = e
+        .exec(&["admin-key", "fingerprint"], "new-key", &e.api)
+        .await;
+    assert_eq!(o.stdout.trim(), fp, "{}", o.stderr);
+
+    // Not the cluster's yet.
+    let o = e.exec(&["node", "list"], "new-key", &e.api).await;
+    assert!(o.stderr.contains("UNAUTHENTICATED"), "{}", o.stderr);
+    e.ok(&["admin-key", "add", "laptop", &fp]).await;
+    let o = e.exec(&["node", "list"], "new-key", &e.api).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let o = e.ok(&["admin-key", "list"]).await;
+    assert!(
+        o.stdout.contains("laptop") && o.stdout.contains(&fp),
+        "{}",
+        o.stdout
+    );
+    e.ok(&["admin-key", "remove", "test"]).await;
+    let o = e
+        .exec(&["admin-key", "remove", "laptop"], "new-key", &e.api)
+        .await;
+    assert!(o.stderr.contains("FAILED_PRECONDITION"), "{}", o.stderr);
+    assert_eq!(keys_held(&e, "new-key").await, [("laptop".into(), fp)]);
+    e.store.shutdown().await.unwrap();
+}
+
+/// `admin-key replace` cut at any step and run again goes on from what the cluster holds, and
+/// never leaves it without a key: cut after the new key was added, and cut after the old one was
+/// removed (the old key then refused) (edge 9). A new key file that holds the old key is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cut_replacement_never_leaves_no_key() {
+    let e = Env::new().await;
+    let make = async |file: &str| {
+        let o = e.exec(&["admin-key", "new"], file, &e.api).await;
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        o.stdout.trim().to_owned()
+    };
+    let old = testing::admin_key().1.to_string();
+    let replace = async |old_file: &str, new_file: &str| {
+        let new = e.dir.path().join(new_file);
+        e.exec(
+            &[
+                "admin-key",
+                "replace",
+                "--new-key-file",
+                new.to_str().unwrap(),
+                "--name",
+                "next",
+            ],
+            old_file,
+            &e.api,
+        )
+        .await
+    };
+    let o = replace("key", "key").await;
+    assert!(o.stderr.contains("same key"), "{}", o.stderr);
+
+    // Cut after step 1: the new key added, the old one still there.
+    let a = make("a").await;
+    e.ok(&["admin-key", "add", "next", &a]).await;
+    let o = replace("key", "a").await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(!o.stderr.contains("Added"), "{}", o.stderr);
+    assert_eq!(keys_held(&e, "a").await, [("next".into(), a.clone())]);
+
+    // Cut after step 3: the old key (a) already removed. Run again: the old key is refused, the
+    // new one works, and nothing is left to remove.
+    let b = make("b").await;
+    let o = e.exec(&["admin-key", "add", "b", &b], "a", &e.api).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let o = e.exec(&["admin-key", "remove", "next"], "b", &e.api).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let o = replace("a", "b").await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(o.stderr.contains("old key is refused"), "{}", o.stderr);
+    assert_eq!(keys_held(&e, "b").await, [("b".into(), b.clone())]);
+
+    // A whole run: added, called, the old one removed.
+    let c = make("c").await;
+    let o = replace("b", "c").await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(keys_held(&e, "c").await, [("next".into(), c)]);
+    assert_ne!(old, b);
+    e.store.shutdown().await.unwrap();
+}
+
+/// `trust` keeps a certificate of the API's chain only when its fingerprint is the one given: for
+/// another fingerprint, or a malformed one, nothing is written; for the CA's (as `torngatd init`
+/// prints it), the CA, which then verifies the API (edge 13).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ca_is_kept_only_under_its_fingerprint() {
+    let e = Env::new().await;
+    let ca_pem = std::fs::read(e.dir.path().join(CA)).unwrap();
+    let ca_der = torngat_pki::pem_certs(&ca_pem).unwrap().remove(0);
+    let ca = std::fs::read_to_string(e.dir.path().join("ca-fingerprint")).unwrap();
+    let out = e.dir.path().join("trusted.pem");
+    let out_s = out.to_str().unwrap();
+    let other = torngat_pki::CaHash([7; 32]).to_string();
+    for (fp, why) in [
+        (
+            other.as_str(),
+            "presented no certificate whose fingerprint is",
+        ),
+        ("sha256:00", "--ca-fingerprint"),
+        ("torngatk1-sha256:00", "--ca-fingerprint"),
+    ] {
+        let o = e
+            .exec_ca(
+                &["trust", "--ca-fingerprint", fp, "--out", out_s],
+                "missing",
+                &e.api,
+                None,
+            )
+            .await;
+        assert_ne!(o.code, 0, "{fp}");
+        assert!(o.stderr.contains(why), "{fp}: {}", o.stderr);
+        assert!(!out.exists(), "{fp}: nothing written");
+    }
+    let o = e
+        .exec_ca(
+            &["trust", "--ca-fingerprint", &ca, "--out", out_s],
+            "missing",
+            &e.api,
+            None,
+        )
+        .await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(
+        torngat_pki::pem_certs(&std::fs::read(&out).unwrap()).unwrap(),
+        [ca_der]
+    );
+    let o = e
+        .exec_ca(&["node", "list"], "key", &e.api, Some(&out))
+        .await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
     e.store.shutdown().await.unwrap();
 }

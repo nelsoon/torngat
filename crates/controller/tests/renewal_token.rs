@@ -70,10 +70,7 @@ async fn api_token(e: &Env, node: &str, body: Value) -> (StatusCode, Value) {
     let req = Request::builder()
         .method("POST")
         .uri(format!("/v1/platform/nodes/{node}:renewalToken"))
-        .header(
-            "authorization",
-            format!("Bearer {}", torngat_apiserver::testing::TOKEN),
-        )
+        .extension(torngat_apiserver::testing::admin())
         .header("content-type", "application/json")
         .body(Body::from(body.to_string()))
         .unwrap();

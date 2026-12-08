@@ -20,7 +20,7 @@
 #   NODE_NAME  the node's name in the cluster (required)
 #   CLI        the client command that reaches the cluster's API (default: torngat); give it what
 #              it needs with the environment it reads (TORNGAT_API, TORNGAT_CA_FILE,
-#              TORNGAT_TOKEN_FILE: docs/admin/cli.md). It must be allowed to set a node's target.
+#              TORNGAT_KEY_FILE: docs/admin/cli.md). It must be allowed to set a node's target.
 #   VERSIONS   "R V W": the versions, three, each newer than the one before (default
 #              "2026.1.0 2026.1.1 2026.1.2"). The machine starts on R, booted from slot A.
 #   BUNDLES    a directory with one subdirectory per version, named by it (BUNDLES/V/...): the files

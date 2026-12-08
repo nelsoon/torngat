@@ -10,11 +10,11 @@ use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use torngat_apiserver::{router, testing};
+use torngat_apiserver::{ClientKey, router, testing};
+use torngat_pki::admin::AdminFingerprint;
 use torngat_store::Store;
 use tower::ServiceExt;
 
-const TOKEN: &str = testing::TOKEN;
 const BASE: &str = "/v1/orgs/acme/projects/web/instances";
 
 struct Env {
@@ -41,10 +41,23 @@ async fn call(
     body: Option<Value>,
     auth: bool,
 ) -> (StatusCode, Value) {
-    let mut b = Request::builder().method(method).uri(uri);
-    if auth {
-        b = b.header("authorization", format!("Bearer {TOKEN}"));
-    }
+    let key = if auth {
+        testing::admin()
+    } else {
+        ClientKey(None)
+    };
+    call_as(app, method, uri, body, key).await
+}
+
+/// [`call`] as the client of a connection that proved `key` (`ClientKey(None)`: no certificate).
+async fn call_as(
+    app: &Router,
+    method: &str,
+    uri: &str,
+    body: Option<Value>,
+    key: ClientKey,
+) -> (StatusCode, Value) {
+    let b = Request::builder().method(method).uri(uri).extension(key);
     let req = match body {
         Some(v) => b
             .header("content-type", "application/json")
@@ -68,26 +81,262 @@ fn spec() -> Value {
     json!({"vcpus": 2, "memory_mib": 2048})
 }
 
+/// A key the store does not hold.
+fn other_key() -> ClientKey {
+    ClientKey(Some(AdminFingerprint([7; 32])))
+}
+
+/// A caller without a certificate is refused: no key, no administrator (edge 4).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn requires_authentication() {
+async fn a_caller_without_a_certificate_is_refused() {
     let e = env().await;
     let (s, v) = call(&e.app, "GET", BASE, None, false).await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
     assert_eq!(v["error"]["status"], "UNAUTHENTICATED");
-    // Wrong token.
-    let req = Request::builder()
-        .uri(BASE)
-        .header(
-            "authorization",
-            "Bearer wrong-token-wrong-token-wrong-token",
-        )
-        .body(Body::empty())
-        .unwrap();
+    // A request with no `ClientKey` at all (not served by `serve_tls`) is refused the same way.
+    let req = Request::builder().uri(BASE).body(Body::empty()).unwrap();
     assert_eq!(
         e.app.clone().oneshot(req).await.unwrap().status(),
         StatusCode::UNAUTHORIZED
     );
     e.store.shutdown().await.unwrap();
+}
+
+/// Only a key the store holds is the administrator: a proved key of no stored fingerprint is
+/// refused, and a key added later is taken at its next request, with nothing cached (edge 3).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_a_stored_key_is_the_administrator() {
+    let e = env().await;
+    let (s, v) = call_as(&e.app, "GET", BASE, None, other_key()).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "{v}");
+    assert_eq!(v["error"]["status"], "UNAUTHENTICATED");
+    let (s, v) = call(&e.app, "GET", BASE, None, true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, v) = call(
+        &e.app,
+        "POST",
+        KEYS,
+        Some(json!({"name": "second", "fingerprint": format!("torngatk1-sha256:{}", "07".repeat(32))})),
+        true,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, v) = call_as(&e.app, "GET", BASE, None, other_key()).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    e.store.shutdown().await.unwrap();
+}
+
+/// A bearer token is no credential any more: refused without a key, and ignored beside one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bearer_token_is_no_longer_a_credential() {
+    let e = env().await;
+    for (key, want) in [
+        (ClientKey(None), StatusCode::UNAUTHORIZED),
+        (other_key(), StatusCode::UNAUTHORIZED),
+        (testing::admin(), StatusCode::OK),
+    ] {
+        let req = Request::builder()
+            .uri(BASE)
+            .header(
+                "authorization",
+                "Bearer wrong-token-wrong-token-wrong-token",
+            )
+            .extension(key)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(e.app.clone().oneshot(req).await.unwrap().status(), want);
+    }
+    e.store.shutdown().await.unwrap();
+}
+
+const KEYS: &str = "/v1/platform/adminKeys";
+
+/// `torngatk1-sha256:` and 32 bytes of `b`, in hex.
+fn fp(b: u8) -> String {
+    format!("torngatk1-sha256:{}", format!("{b:02x}").repeat(32))
+}
+
+/// The names of the stored keys, as the API lists them.
+async fn key_names(app: &Router) -> Vec<String> {
+    let (s, v) = call(app, "GET", KEYS, None, true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    v["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|k| k["name"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// The key list keeps one to four keys through the API: a fifth is refused, the last cannot be
+/// removed, a name or a key already there is refused, an unknown name is not found, and a
+/// malformed fingerprint is refused; each refusal leaves the list as it was (edge 7). Only the
+/// administrator reads or changes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_key_list_keeps_one_to_four_keys() {
+    let e = env().await;
+    for method in ["GET", "POST"] {
+        let (s, _) = call(
+            &e.app,
+            method,
+            KEYS,
+            Some(json!({"name": "x", "fingerprint": fp(1)})),
+            false,
+        )
+        .await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED, "{method}");
+    }
+    let (s, _) = call(&e.app, "DELETE", &format!("{KEYS}/test"), None, false).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let (s, v) = call(&e.app, "GET", KEYS, None, true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        v,
+        json!({"keys": [{"name": "test", "fingerprint": testing::admin_key().1.to_string()}]})
+    );
+    let add = async |name: &str, f: String| {
+        call(
+            &e.app,
+            "POST",
+            KEYS,
+            Some(json!({"name": name, "fingerprint": f})),
+            true,
+        )
+        .await
+    };
+    for (i, name) in ["k1", "k2", "k3"].into_iter().enumerate() {
+        let (s, v) = add(name, fp(i as u8 + 1)).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+    }
+    let four = key_names(&e.app).await;
+    assert_eq!(four, ["test", "k1", "k2", "k3"]);
+    let refusals = [
+        (
+            add("k4", fp(9)).await,
+            StatusCode::BAD_REQUEST,
+            "FAILED_PRECONDITION",
+        ),
+        (
+            add("k1", fp(9)).await,
+            StatusCode::CONFLICT,
+            "ALREADY_EXISTS",
+        ),
+        (
+            add("k9", fp(1)).await,
+            StatusCode::CONFLICT,
+            "ALREADY_EXISTS",
+        ),
+        (
+            add("k9", "sha256:00".into()).await,
+            StatusCode::BAD_REQUEST,
+            "INVALID_ARGUMENT",
+        ),
+        (
+            add("Not A Name", fp(9)).await,
+            StatusCode::BAD_REQUEST,
+            "INVALID_ARGUMENT",
+        ),
+        (
+            call(&e.app, "DELETE", &format!("{KEYS}/nope"), None, true).await,
+            StatusCode::NOT_FOUND,
+            "NOT_FOUND",
+        ),
+    ];
+    for ((s, v), want, status) in refusals {
+        assert_eq!(
+            (s, v["error"]["status"].as_str()),
+            (want, Some(status)),
+            "{v}"
+        );
+    }
+    assert_eq!(
+        key_names(&e.app).await,
+        four,
+        "the refusals changed nothing"
+    );
+    for name in ["k1", "k2", "k3"] {
+        let (s, v) = call(&e.app, "DELETE", &format!("{KEYS}/{name}"), None, true).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+    }
+    let (s, v) = call(&e.app, "DELETE", &format!("{KEYS}/test"), None, true).await;
+    assert_eq!(
+        (s, v["error"]["status"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("FAILED_PRECONDITION")),
+        "{v}"
+    );
+    assert_eq!(key_names(&e.app).await, ["test"], "never below one key");
+    e.store.shutdown().await.unwrap();
+}
+
+/// Two changes of the key list made at once do not both win: each is a compare-and-swap on the
+/// list it read, so of two removals that would together leave no key, one is refused or aborted,
+/// and a key is always left (edge 8).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_changes_of_the_keys_do_not_both_win() {
+    let e = env().await;
+    for _ in 0..20 {
+        let (s, v) = call(
+            &e.app,
+            "POST",
+            KEYS,
+            Some(json!({"name": "k1", "fingerprint": fp(1)})),
+            true,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let (test, k1) = (format!("{KEYS}/test"), format!("{KEYS}/k1"));
+        let (a, b) = tokio::join!(
+            call(&e.app, "DELETE", &test, None, true),
+            call_as(&e.app, "DELETE", &k1, None, other_key_of(1)),
+        );
+        let won = [&a, &b]
+            .iter()
+            .filter(|(s, _)| *s == StatusCode::OK)
+            .count();
+        assert_eq!(won, 1, "one of the two wins: {a:?} {b:?}");
+        for (s, v) in [&a, &b] {
+            assert!(
+                *s == StatusCode::OK
+                    || matches!(
+                        v["error"]["status"].as_str(),
+                        Some("ABORTED" | "FAILED_PRECONDITION" | "UNAUTHENTICATED")
+                    ),
+                "{s} {v}"
+            );
+        }
+        let (s, v) = call_as(&e.app, "GET", KEYS, None, other_key_of(1)).await;
+        let left = if s == StatusCode::OK {
+            v
+        } else {
+            call(&e.app, "GET", KEYS, None, true).await.1
+        };
+        let left = left["keys"].as_array().unwrap().len();
+        assert_eq!(left, 2 - won, "one key at least: {a:?} {b:?}");
+        // Back to `test` alone, for the next round.
+        if left == 2 {
+            let (s, v) = call(&e.app, "DELETE", &format!("{KEYS}/k1"), None, true).await;
+            assert_eq!(s, StatusCode::OK, "{v}");
+        } else if a.0 == StatusCode::OK {
+            // `test` was removed: put it back with k1's key, then remove k1.
+            let (s, v) = call_as(
+                &e.app,
+                "POST",
+                KEYS,
+                Some(json!({"name": "test", "fingerprint": testing::admin_key().1.to_string()})),
+                other_key_of(1),
+            )
+            .await;
+            assert_eq!(s, StatusCode::OK, "{v}");
+            let (s, v) = call(&e.app, "DELETE", &format!("{KEYS}/k1"), None, true).await;
+            assert_eq!(s, StatusCode::OK, "{v}");
+        }
+    }
+    e.store.shutdown().await.unwrap();
+}
+
+/// The proved key whose fingerprint is [`fp`]`(b)`.
+fn other_key_of(b: u8) -> ClientKey {
+    ClientKey(Some(AdminFingerprint([b; 32])))
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -582,21 +831,12 @@ async fn list_paginates_and_isolates_projects() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn unknown_paths_need_auth_and_bearer_is_case_insensitive() {
+async fn unknown_paths_need_auth() {
     let e = env().await;
     let (s, _) = call(&e.app, "GET", "/v1/nope", None, false).await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
     let (s, _) = call(&e.app, "GET", "/v1/nope", None, true).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
-    let req = Request::builder()
-        .uri(BASE)
-        .header("authorization", format!("bearer {TOKEN}"))
-        .body(Body::empty())
-        .unwrap();
-    assert_eq!(
-        e.app.clone().oneshot(req).await.unwrap().status(),
-        StatusCode::OK
-    );
     e.store.shutdown().await.unwrap();
 }
 
@@ -942,7 +1182,7 @@ async fn only_an_admin_sets_roles_and_unknown_roles_are_refused() {
     let (_, cur) = call(&e.app, "GET", uri, None, true).await;
     let body = |roles: Value| json!({"etag": cur["metadata"]["etag"], "spec": {"roles": roles}});
 
-    // Not without the admin token.
+    // Not without the administrator's key.
     let (s, _) = call(&e.app, "PATCH", uri, Some(body(json!([]))), false).await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
     // An unknown role name is refused, and the node is as it was.
@@ -1063,7 +1303,7 @@ async fn only_an_admin_sets_the_target_host_version() {
     let body = |spec: Value| json!({"etag": cur["metadata"]["etag"], "spec": spec});
     let ok = json!({"roles": ["compute"], "host_version": "2026.2.0"});
 
-    // Not without the admin token.
+    // Not without the administrator's key.
     let (s, _) = call(&e.app, "PATCH", uri, Some(body(ok.clone())), false).await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
     // Bad syntax is refused, and the node is as it was.
@@ -1810,7 +2050,7 @@ async fn put_bytes(app: &Router, uri: &str, data: Vec<u8>) -> (StatusCode, Value
     let req = Request::builder()
         .method("PUT")
         .uri(uri)
-        .header("authorization", format!("Bearer {TOKEN}"))
+        .extension(testing::admin())
         .header("content-type", "application/octet-stream")
         .body(Body::from(data))
         .unwrap();
@@ -2276,7 +2516,7 @@ async fn renewal_tokens_are_made_for_enrolled_nodes_only_and_shown_once() {
     let req = Request::builder()
         .method("POST")
         .uri(T)
-        .header("authorization", format!("Bearer {TOKEN}"))
+        .extension(testing::admin())
         .header("content-type", "application/json")
         .body(Body::from("{}"))
         .unwrap();
@@ -3190,8 +3430,8 @@ async fn a_member_s_address_is_corrected_only_while_adding() {
     e.store.shutdown().await.unwrap();
 }
 
-/// The member list is the administrator's only: without the token, with another token, or with a
-/// bearer value of another kind (a join token's form), it is refused and shows nothing. For the
+/// The member list is the administrator's only: without a certificate, or with a key the store does
+/// not keep, it is refused and shows nothing. For the
 /// administrator: each record that is not removed, with its place in Raft as this controller (the
 /// leader) sees it; a member not in Raft yet has no lag; a removed record is not listed; a record
 /// that cannot be read is named.
@@ -3226,13 +3466,10 @@ async fn the_member_list_is_for_administrators_and_shows_raft_as_the_leader_sees
     let (s, v) = call(&e.app, "GET", MEMBERS, None, false).await;
     assert_eq!(s, StatusCode::UNAUTHORIZED, "{v}");
     assert!(v.get("members").is_none(), "{v}");
-    for bearer in [
-        "Bearer wrong-token-wrong-token-wrong-token",
-        "Bearer torngat1.abcdefgh.0123456789abcdef0123456789abcdef",
-    ] {
+    for key in [ClientKey(None), other_key()] {
         let req = Request::builder()
             .uri(MEMBERS)
-            .header("authorization", bearer)
+            .extension(key)
             .body(Body::empty())
             .unwrap();
         let resp = e.app.clone().oneshot(req).await.unwrap();

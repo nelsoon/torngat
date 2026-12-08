@@ -1,7 +1,7 @@
 # Back up and restore the cluster
 
 A backup has the cluster's CA, its platform key and its store: nodes, projects, instances, volumes, wrapped volume keys.
-It does **not** have the data on volumes, nor the admin token.
+It does **not** have the data on volumes, nor any administrator's key: only their fingerprints, which are not secrets.
 
 ## Recovery code
 
@@ -22,16 +22,18 @@ the old code back.
 
 ## Back up
 
-On the controller, as root, while it runs. Use `umask 077`. Copy the file elsewhere, every day and after important changes:
+From your own machine, with your administrator's key file and your copy of the CA ([Connect](cli.md#connect)), while
+the controller runs. Use `umask 077`. Keep the file away from the cluster; make one every day and after important
+changes:
 
 ```sh
-curl -fsS --config <(printf 'header = "Authorization: Bearer %s"\n' "$(cat /var/lib/torngat/admin-token)") \
-  --cacert /var/lib/torngat/identity/ca.pem --resolve api.torngat:8080:127.0.0.1 \
-  -o torngat-backup https://api.torngat:8080/v1/platform/backup
+curl -fsS --cert ~/.config/torngat/admin.pem \
+  --cacert ~/.config/torngat/ca.pem --resolve api.torngat:8443:<controller address> \
+  -o torngat-backup https://api.torngat:8443/v1/platform/backup
 ```
 
 The API is served with TLS only, for the name `api.torngat`: `--resolve` sends that name to the controller's
-loopback listener, and `--cacert` checks it against the cluster's CA.
+address, `--cacert` checks it against the cluster's CA, and `--cert` proves your key.
 
 A backup opens only whole and unchanged. Test restoring from time to time, on a machine with no network.
 
@@ -47,9 +49,13 @@ A backup opens only whole and unchanged. Test restoring from time to time, on a 
 3. Check the backup's date and cluster when asked, then go on:
 
    ```sh
-   torngatd restore --backup torngat-backup
+   torngatd restore --backup torngat-backup --admin-key torngatk1-sha256:...
    systemctl start torngatd
    ```
+
+   On a new machine `--admin-key` is required: it replaces the backup's administrator keys by this one (named
+   `admin`). In place, without it, the backup's keys are kept. A backup made before the administrator's key existed
+   holds none: `--admin-key` is required there too. Without it the restore is refused before anything is written.
 
 4. Make the other nodes reach it: each node dials the one controller address of its `/var/lib/torngat/node.json`
    (`controller`). Give the restored machine that address, or point the name the nodes were joined with at it;
@@ -65,9 +71,7 @@ A restore in place checks everything it reads on the node before it asks you to 
 moved or written, when the node's cluster CA (`identity/ca.pem`) is not the backup's (a node of another cluster), when
 the node's key is in a file while the backup's cluster requires TPMs, when the node holds a cluster CA (`pki/`) or a
 platform key (`keys/platform.key`) that is not the backup's, when its node certificate (`identity/node.pem`) is missing
-or cannot be read, when the admin token file of a controller cannot be read or holds no token, when the
-`admin-token` of a node that is not a controller is not a regular file (a directory or a link: it is replaced, so
-remove it first), and while a new admin token is half made (`admin-token.new`: run `torngatd new-admin-token` again first).
+or cannot be read.
 Once you have typed `yes`, it names the other controllers that the node's copy of the store holds (`The old store names
 other controllers: ...`): each still holds the old cluster's keys, and a restore does not reach it. Stop each for good,
 or clear it with `torngatd member reset` before it starts again (on the old first controller, add `--controller
@@ -89,11 +93,9 @@ finishes. The node's copy of the old store is in the first of those directories;
 want the old store again. A copy may then be split across two directories (`store/` in one, `member/` in the other),
 or have no `section.json`.
 
-On a new machine the controller gets a new identity and a new admin token. In place it keeps its identity. On a node
-whose role is the controller's (the old first controller, or a voter), it also keeps its admin token (`admin-token`)
-if it has one: that token then opens the restored cluster's API, and the backup's no longer does. On any other node,
-and on a controller without one, it makes a new admin token, replacing an `admin-token` file found there (a copy of
-another node's token is never taken). In place on a node whose key the backup does not know (it joined after the
+On a new machine the controller gets a new identity, and the administrator's key given with `--admin-key` is the only
+one the restored cluster takes. In place it keeps its identity, and the cluster takes the backup's keys, or the one
+given with `--admin-key` instead. An `admin-token` file left by an earlier version is neither read nor removed. In place on a node whose key the backup does not know (it joined after the
 backup), restore says that the node cannot prove its boot (it has no attestation key on record) until it joins again
 with its TPM. Either way the controller gets new certificates for its endpoints and its API (the backup holds the
 cluster's CA, not those keys). Clients keep the same CA file. Other nodes connect again by themselves, because the

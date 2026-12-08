@@ -76,9 +76,9 @@ async fn env_full(
     torngat_controller::sync_history::ensure_history(&store)
         .await
         .unwrap();
-    // As `torngatd init` writes them: the admin token's digest (for the API's tests), and the TPM
+    // As `torngatd init` writes them: the administrator key (for the API's tests), and the TPM
     // vendor roots.
-    torngat_apiserver::testing::write_token(&store, torngat_apiserver::testing::TOKEN).await;
+    torngat_apiserver::testing::write_admin_key(&store).await;
     torngat_controller::tpm_roots::write(&store, &tpm_anchors)
         .await
         .unwrap();
