@@ -1228,15 +1228,30 @@ fn with_port(addr: &str, port: u16) -> Res<String> {
 }
 
 /// The address this node's agent is configured with: the controller address its `node.json`
-/// names (an agent node, and a voter that was one), else, on the first controller, its own
-/// ([`own_endpoint`]). Tried after its own endpoint and its list ([`torngat_agent::controllers`]),
-/// unless the list has it.
-fn controller_url(cfg: &NodeConfig, control: SocketAddr) -> Res<String> {
+/// names (an agent node, and a voter that was one), else, on a controller, its own
+/// ([`own_endpoint`]), else, on a plain node without one (a former first controller that left),
+/// the first other controller of its list in `data` ([`listed_controller`]). Tried after its own
+/// endpoint and its list ([`torngat_agent::controllers`]), unless the list has it.
+fn controller_url(cfg: &NodeConfig, data: &Path, control: SocketAddr) -> Res<String> {
     Ok(match (&cfg.role, &cfg.controller) {
         (_, Some(c)) => format!("https://{c}"),
         (Role::Controller, None) => format!("https://{}", own_endpoint(control)),
-        (Role::Agent, None) => return Err("node.json: missing controller address".into()),
+        (Role::Agent, None) => format!("https://{}", listed_controller(cfg, data)?),
     })
+}
+
+/// The first controller of the list kept in `data` other than this node: where a plain node whose
+/// `node.json` names no controller address goes (a controller leaves only with one,
+/// [`member::act_as_controller`]). An error when the list names none.
+fn listed_controller(cfg: &NodeConfig, data: &Path) -> Res<SocketAddr> {
+    torngat_agent::controllers::read_list_but(data, false, Some(cfg.name.as_str()))
+        .first()
+        .copied()
+        .ok_or_else(|| {
+            "node.json: missing controller address, and no list of controllers names another \
+             controller (`torngatd set-controller <host>:7443`)"
+                .into()
+        })
 }
 
 /// The control endpoint where this node's own controller listens, as its agent dials it:
@@ -1291,8 +1306,11 @@ async fn host_update(cmd: HostUpdateCmd) -> Res<()> {
     match cmd {
         HostUpdateCmd::Stage { dir, data, control } => {
             let cfg = node_config(&data)?;
-            let agent_cfg =
-                agent_config(&data.join("identity"), &cfg, controller_url(&cfg, control)?)?;
+            let agent_cfg = agent_config(
+                &data.join("identity"),
+                &cfg,
+                controller_url(&cfg, &data, control)?,
+            )?;
             let files = stage::bundle::load(&dir)?;
             let node = cfg.name.to_string();
             let params = Params::new(&node, time::OffsetDateTime::now_utc());
@@ -1392,8 +1410,8 @@ async fn renew(
                     .into(),
             );
         }
-        (Role::Agent, Some(c)) => c,
-        (Role::Agent, None) => return Err("node.json: missing controller address".into()),
+        (Role::Agent, Some(c)) => c.clone(),
+        (Role::Agent, None) => listed_controller(&cfg, &data)?.to_string(),
     };
     let text = zeroize::Zeroizing::new(
         std::fs::read_to_string(&token_file)
@@ -1411,7 +1429,7 @@ async fn renew(
         )
         .into());
     }
-    let join_addr = renew_address(flag.as_deref(), controller, join_port)?;
+    let join_addr = renew_address(flag.as_deref(), &controller, join_port)?;
     let ident = data.join("identity");
     let agent_cfg = agent_config(&ident, &cfg, format!("https://{controller}"))?;
     let renewed = torngat_agent::join::renew_with_token(&join_addr, &agent_cfg, &token)
@@ -1539,7 +1557,7 @@ async fn run(
 
     let runtime = torngat_agent::qemu::QemuRuntime::new(Default::default());
     tokio::spawn(torngat_agent::qemu::trim_console_logs());
-    let mut agent_cfg = agent_config(&ident, &cfg, controller_url(&cfg, control)?)?;
+    let mut agent_cfg = agent_config(&ident, &cfg, controller_url(&cfg, &data, control)?)?;
     if cfg.role == Role::Controller
         && let Some(f) = agent_cfg.follow.as_mut()
     {
@@ -1771,14 +1789,7 @@ async fn run_controller(
     // A task of its own: on a stop signal it is not dropped (which would kill its tools), the
     // process ends around it (`exit_now`).
     let mut agent_task = tokio::spawn(agent(agent_cfg.clone(), runtime, driver));
-    // The first controller's id as its store records it, once a start read it: a join never ends
-    // that controller's membership ([`member::act_as_controller`]).
-    let first = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let mut leave = tokio::spawn(member::follow_as_controller(
-        data.clone(),
-        instructions,
-        first.clone(),
-    ));
+    let mut leave = tokio::spawn(member::follow_as_controller(data.clone(), instructions));
     let (opened, issuer, peer_cert, peer_until) = match open_member(&data, &cfg, &agent_cfg).await {
         Ok(o) => o,
         Err(e) => {
@@ -1814,7 +1825,7 @@ async fn run_controller(
     };
     let (stop, services) = loop {
         let started = tokio::select! {
-            r = start_services(&data, &cfg, &agent_cfg, at, &opened, &first) => r,
+            r = start_services(&data, &cfg, &agent_cfg, at, &opened) => r,
             s = ending.any() => break (s, None),
         };
         let e = match started {
@@ -1961,22 +1972,14 @@ async fn read_now(
 }
 
 /// Whether the cluster says that member `id`'s membership is over ([`membership_at_start`]),
-/// from the member records read on this replica behind the leader's read index; the first
-/// controller's id they record is kept in `first`.
-async fn own_membership(
-    wired: &torngat_peer::Wired,
-    id: torngat_store::NodeId,
-    first: &std::sync::atomic::AtomicU64,
-) -> Res<()> {
+/// from the member records read on this replica behind the leader's read index.
+async fn own_membership(wired: &torngat_peer::Wired, id: torngat_store::NodeId) -> Res<()> {
     let read = match linearized(wired).await {
         Ok(r) => Ok(torngat_members::Members::from_rows(
             r.read_prefixes(&[torngat_members::raft_prefix()?])?.0,
         )),
         Err(e) => Err(e),
     };
-    if let Ok(Ok(Some(f))) = read.as_ref().map(torngat_members::Members::first) {
-        first.store(f, std::sync::atomic::Ordering::SeqCst);
-    }
     membership_at_start(read, id)
 }
 
@@ -2006,11 +2009,12 @@ fn membership_at_start(
 }
 
 /// Whether `members` say that member `id`'s membership is over: `Some` when its record is
-/// `removed` (a removed record never comes back), or when it has none while they record a first
-/// controller that is another member; `None` when its record is current, or when it has none in a
-/// store that records no first controller or `id` as the first (a store made before the records
-/// were kept has none for its first controller). An error, why it cannot be told, when its record
-/// or the first controller's id cannot be read.
+/// `removed` (a removed record never comes back), or when it has none in a store that keeps
+/// records (it has the id counter: every member made since has its record, written before the
+/// counter passed its id, and no record is ever deleted); `None` when its record is current, or
+/// when it has none in a store made before the records were kept (no counter: its first
+/// controller has no record there). The first controller's id decides nothing. An error, why it
+/// cannot be told, when its record or the counter cannot be read.
 fn membership_ended(
     members: &torngat_members::Members,
     id: torngat_store::NodeId,
@@ -2020,15 +2024,16 @@ fn membership_ended(
         return Err("this controller's member record cannot be read");
     }
     let own = members.records().find(|(i, _)| *i == id).map(|(_, r)| r);
-    // A record removed decides alone, whatever the first controller's id.
+    // A record removed decides alone, whatever the counter.
     if own.is_some_and(|r| r.state == MemberState::Removed) {
         return Ok(Some("its member record is removed"));
     }
-    let first = members
-        .first()
-        .map_err(|_| "the first controller's id cannot be read")?;
-    Ok((own.is_none() && first.is_some_and(|f| f != id))
-        .then_some("the store has no member record of it"))
+    let keeps_records = match members.counter() {
+        Ok(_) => true,
+        Err(torngat_members::MemberError::NoCounter) => false,
+        Err(_) => return Err("the member id counter cannot be read"),
+    };
+    Ok((own.is_none() && keeps_records).then_some("the store has no member record of it"))
 }
 
 /// Waits (at most 30 s) until `store` knows a leader, itself or another voter. (`leading`, for the
@@ -2129,7 +2134,6 @@ async fn start_services(
     agent_cfg: &torngat_agent::AgentConfig,
     at: Addresses,
     o: &Opened,
-    first: &std::sync::atomic::AtomicU64,
 ) -> Res<Services> {
     let Opened { ca, m, uid, wired } = o;
     let pki = data.join("pki");
@@ -2141,7 +2145,7 @@ async fn start_services(
         );
     }
     leader_known(&store).await.map_err(not_yet)?;
-    own_membership(wired, m.id, first).await?;
+    own_membership(wired, m.id).await?;
     // The administrator keys, the TPM vendor roots and the cluster level are read from the store
     // from here on: on this replica, behind the leader's read index (this controller may not lead).
     stored_settings(|k| {
@@ -3254,9 +3258,12 @@ mod tests {
     /// The address a node's own agent is configured with (tried after its own endpoint and its
     /// list of controllers): the `controller` address of its `node.json` whatever its role (a
     /// voter that was a plain node keeps it); without one, a controller's own endpoint (loopback
-    /// when it listens on all).
+    /// when it listens on all), and a plain node's (a former first controller that left) the
+    /// first other controller of its list; refused without either.
     #[test]
     fn a_nodes_agent_dials_its_controller_address_then_its_own() {
+        let data = tempfile::tempdir().unwrap();
+        let d = data.path();
         let cfg = |role, controller: Option<&str>| NodeConfig {
             role,
             name: Name::new("n1").unwrap(),
@@ -3269,19 +3276,57 @@ mod tests {
         let one: SocketAddr = "192.0.2.9:7443".parse().unwrap();
         for role in [Role::Agent, Role::Controller] {
             assert_eq!(
-                controller_url(&cfg(role, Some("192.0.2.1:7443")), all).unwrap(),
+                controller_url(&cfg(role, Some("192.0.2.1:7443")), d, all).unwrap(),
                 "https://192.0.2.1:7443"
             );
         }
         assert_eq!(
-            controller_url(&cfg(Role::Controller, None), all).unwrap(),
+            controller_url(&cfg(Role::Controller, None), d, all).unwrap(),
             "https://127.0.0.1:7443"
         );
         assert_eq!(
-            controller_url(&cfg(Role::Controller, None), one).unwrap(),
+            controller_url(&cfg(Role::Controller, None), d, one).unwrap(),
             "https://192.0.2.9:7443"
         );
-        assert!(controller_url(&cfg(Role::Agent, None), all).is_err());
+        assert!(controller_url(&cfg(Role::Agent, None), d, all).is_err());
+        // A list that names this node only: still refused. One that names another: that one.
+        let entry = |node: &str, id, ip: [u8; 4]| torngat_api::node::ListedController {
+            node: Name::new(node).unwrap(),
+            id,
+            kind: torngat_api::node::ListedKind::Controller,
+            address: SocketAddr::from((ip, 7443)),
+        };
+        let list = |entries| {
+            serde_json::to_vec(&torngat_api::node::ControllerList {
+                version: torngat_api::node::ControllerList::VERSION,
+                controllers: entries,
+            })
+            .unwrap()
+        };
+        torngat_agent::controllers::write_list(d, &list(vec![entry("n1", 1, [192, 0, 2, 9])]))
+            .unwrap();
+        assert!(controller_url(&cfg(Role::Agent, None), d, all).is_err());
+        torngat_agent::controllers::write_list(
+            d,
+            &list(vec![
+                entry("n1", 1, [192, 0, 2, 9]),
+                entry("n2", 2, [192, 0, 2, 10]),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(
+            controller_url(&cfg(Role::Agent, None), d, all).unwrap(),
+            "https://192.0.2.10:7443"
+        );
+        // The address of `node.json` first, a controller's own endpoint, as before.
+        assert_eq!(
+            controller_url(&cfg(Role::Agent, Some("192.0.2.1:7443")), d, all).unwrap(),
+            "https://192.0.2.1:7443"
+        );
+        assert_eq!(
+            controller_url(&cfg(Role::Controller, None), d, one).unwrap(),
+            "https://192.0.2.9:7443"
+        );
     }
 
     /// `set-controller` rewrites the controller address of `node.json` (and nothing else of it),
@@ -4045,7 +4090,7 @@ mod tests {
             join: unused,
         };
         let attempt = || async {
-            match start_services(d, &cfg, &agent_cfg, at, &opened, &Default::default()).await {
+            match start_services(d, &cfg, &agent_cfg, at, &opened).await {
                 // Started without a leader: neither a retry nor a failure.
                 Ok(_) => (None, "started".to_string()),
                 Err(e) => (Some(after_start(&*e)), e.to_string()),
@@ -4061,11 +4106,12 @@ mod tests {
         assert_eq!(after, Some(AfterStart::Fatal), "{e}");
     }
 
-    /// Member 2's records: its own record in `own` (`Err`: one that cannot be read), and the
-    /// first controller's id in `first` (`Err`: a value that cannot be read).
+    /// Member 2's records: its own record in `own` (`Err`: one that cannot be read), and the id
+    /// counter in `counter` (`Err`: a value that cannot be read; `None`: a store made before the
+    /// records were kept).
     fn member_rows(
         own: Option<Result<torngat_api::node::MemberState, ()>>,
-        first: Option<Result<u64, ()>>,
+        counter: Option<Result<u64, ()>>,
     ) -> torngat_members::Members {
         use torngat_api::node::MemberKind;
         let row = |key: torngat_store::Key, value: Vec<u8>| {
@@ -4087,14 +4133,14 @@ mod tests {
             };
             row(torngat_members::record_key(2).unwrap(), value)
         });
-        let first = first.map(|f| {
-            let value = match f {
-                Ok(id) => torngat_members::encode_first(id).unwrap(),
+        let counter = counter.map(|n| {
+            let value = match n {
+                Ok(n) => torngat_members::encode_next_id(n).unwrap(),
                 Err(()) => b"not an id".to_vec(),
             };
-            row(torngat_members::first_key().unwrap(), value)
+            row(torngat_members::next_id_key().unwrap(), value)
         });
-        torngat_members::Members::from_rows(own.into_iter().chain(first))
+        torngat_members::Members::from_rows(own.into_iter().chain(counter))
     }
 
     /// What a start makes of `read` for member 2: `None` when the services start.
@@ -4105,30 +4151,44 @@ mod tests {
     }
 
     /// The member records end a controller's run only on definitive evidence: its record is
-    /// `removed`, or it has none while another member is the first controller. Its record current,
-    /// or none in a store that records no first controller or this one as the first (a store made
-    /// before the records were kept has no record of its first controller): the services start.
-    /// Its record, or the first controller's id, that cannot be read: tried again, never started
-    /// on (fail closed).
+    /// `removed`, or it has none in a store that keeps records (it has the id counter). Its record
+    /// current, or none in a store made before the records were kept (no counter: its first
+    /// controller has no record there): the services start. Its record, or the counter, that
+    /// cannot be read: tried again, never started on (fail closed). The first controller's id is
+    /// not read: this controller being the one the store records as its first changes nothing.
     #[test]
     fn a_controller_s_membership_ends_only_as_its_records_say() {
         use torngat_api::node::MemberState::*;
-        let rows = |own, first| Ok(member_rows(own, first));
+        let rows = |own, counter| Ok(member_rows(own, counter));
         for state in [Adding, Learner, Ready, Voter, Removing] {
-            assert_eq!(at_start(rows(Some(Ok(state)), Some(Ok(1)))), None);
+            assert_eq!(at_start(rows(Some(Ok(state)), Some(Ok(3)))), None);
         }
         for ended in [
-            rows(Some(Ok(Removed)), Some(Ok(1))),
+            rows(Some(Ok(Removed)), Some(Ok(3))),
             rows(Some(Ok(Removed)), None),
             rows(Some(Ok(Removed)), Some(Err(()))),
-            rows(None, Some(Ok(1))),
+            rows(None, Some(Ok(3))),
         ] {
             assert_eq!(at_start(ended), Some(AfterStart::Ended));
         }
         assert_eq!(at_start(rows(None, None)), None);
-        assert_eq!(at_start(rows(None, Some(Ok(2)))), None);
+        // No record of its own in a store that keeps records, though the store names it the first
+        // controller: ended (the first controller's id decides nothing).
+        let row = |key, value| (key, torngat_store::Versioned { revision: 3, value });
+        let named = torngat_members::Members::from_rows([
+            row(
+                torngat_members::next_id_key().unwrap(),
+                torngat_members::encode_next_id(3).unwrap(),
+            ),
+            row(
+                torngat_members::first_key().unwrap(),
+                torngat_members::encode_first(2).unwrap(),
+            ),
+        ]);
+        assert_eq!(named.first().unwrap(), Some(2));
+        assert_eq!(at_start(Ok(named)), Some(AfterStart::Ended));
         for unclear in [
-            rows(Some(Err(())), Some(Ok(1))),
+            rows(Some(Err(())), Some(Ok(3))),
             rows(None, Some(Err(()))),
             rows(Some(Ok(Voter)), Some(Err(()))),
         ] {
@@ -4178,7 +4238,7 @@ mod tests {
             at_start(refused(Refusal::NotMember)),
             Some(AfterStart::Retry)
         );
-        let current = member_rows(Some(Ok(torngat_api::node::MemberState::Voter)), Some(Ok(1)));
+        let current = member_rows(Some(Ok(torngat_api::node::MemberState::Voter)), Some(Ok(3)));
         assert_eq!(at_start(Ok(current)), None);
     }
 

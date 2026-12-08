@@ -5,9 +5,9 @@
 //! record `removing`. The role `controller` ([`Role::Controller`]) makes a controller member the
 //! same way, or, given to a standby that is a `learner` or `ready` in place of its role, turns its
 //! record into a controller's (same Raft id, state `learner`: a controller is `ready` only once it
-//! holds the keys); taken away, its record is marked `removing`, from a voter too, unless that
-//! voter is the cluster's first controller, the store records none, it is the last voter, or the
-//! voters that would remain could not form their majority with those in reach
+//! holds the keys); taken away, its record is marked `removing`, from a voter too (the cluster's
+//! first controller included), unless it is the last voter, or the voters that would remain could
+//! not form their majority with those in reach
 //! ([`torngat_members::voter_removal`], which the reconciler checks again before it changes the
 //! voters). Nothing here changes Raft's own membership: the reconciler does, later, and only it
 //! moves a record on from there.
@@ -265,7 +265,7 @@ pub(crate) async fn check_roles(st: &AppState, old: &Node, new: &NodeSpec) -> Re
         && r.kind == MemberKind::Controller
         && r.state == MemberState::Voter
     {
-        removable_voter(st, &members, node, id)?;
+        removable_voter(st, node, id)?;
     }
     // A peer address given for a member is a correction of its record: only while it may take
     // one (`adding`, or once on a controller voter that has none), and not in the update that
@@ -328,15 +328,9 @@ pub(crate) async fn check_roles(st: &AppState, old: &Node, new: &NodeSpec) -> Re
 
 /// Whether voter `id` of `node` may be taken out of the voters now
 /// ([`torngat_members::voter_removal`]), as this controller sees Raft (it must lead: only the
-/// leader knows who is in reach, and only it can write the record). The first controller's refusal
-/// says it is not possible in this version.
-fn removable_voter(
-    st: &AppState,
-    members: &Members,
-    node: &Name,
-    id: torngat_store::NodeId,
-) -> Result<(), ApiError> {
-    use torngat_members::VoterRemoval;
+/// leader knows who is in reach, and only it can write the record). The first controller is
+/// judged as any voter.
+fn removable_voter(st: &AppState, node: &Name, id: torngat_store::NodeId) -> Result<(), ApiError> {
     let me = st.store.id();
     let group = st.store.group();
     if group.leader != Some(me) {
@@ -345,7 +339,6 @@ fn removable_voter(
         }
         .into());
     }
-    let first = members.first().ok().flatten();
     let in_reach = |v| {
         v == me
             || group
@@ -353,16 +346,11 @@ fn removable_voter(
                 .get(&v)
                 .is_some_and(|(_, c)| c.is_some_and(|c| c <= torngat_members::CONTACT))
     };
-    torngat_members::voter_removal(&group.voters, in_reach, id, first).map_err(|e| match e {
-        VoterRemoval::First(_) => ApiError::FailedPrecondition(format!(
-            "node {node} is member {id} of the store, the cluster's first controller: taking the \
-             role controller away from it is not possible in this version (every node dials it \
-             until nodes follow the leader)"
-        )),
-        e => ApiError::FailedPrecondition(format!(
+    torngat_members::voter_removal(&group.voters, in_reach, id).map_err(|e| {
+        ApiError::FailedPrecondition(format!(
             "node {node} is member {id} of the store, a voter: the role controller is not taken \
              away now: {e}"
-        )),
+        ))
     })
 }
 
@@ -530,8 +518,8 @@ pub(crate) async fn follow_roles(
             }
             // A controller whose node no longer holds the role `controller` (taken away, or
             // `standby-controller` given in its place by updates that crossed): ended as a standby
-            // is; a voter too (the update's check allowed it), never the first controller, nor
-            // while the store records none: such a record stays as it is.
+            // is; a voter too (the update's check allowed it; the reconciler checks the removal of
+            // a voter again before it changes the voters).
             (w, Some((id, _, r)))
                 if w != Some(MemberKind::Controller)
                     && r.kind == MemberKind::Controller
@@ -541,9 +529,7 @@ pub(crate) async fn follow_roles(
                             | MemberState::Learner
                             | MemberState::Ready
                             | MemberState::Voter
-                    )
-                    && (r.state != MemberState::Voter
-                        || members.first().ok().flatten().is_some_and(|f| f != id)) =>
+                    ) =>
             {
                 use MemberState::*;
                 match torngat_members::set_state_of(

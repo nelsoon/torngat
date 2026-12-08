@@ -3104,9 +3104,9 @@ async fn boot_lists(store: &Store, names: usize) {
 /// boot and db lists name certificates; each refusal leaves the node and the records as they were.
 /// A standby given `controller` in place of its role keeps its record and id, made a controller's
 /// (`learner`), only once it is a learner or ready. Taken away from a controller that never voted:
-/// `removing`; from the first controller (a voter): refused, not possible in this version (another
-/// voter: `the_controller_role_taken_from_a_voter_marks_it_removing_under_its_checks`). Both roles
-/// at once: refused.
+/// `removing`; from the first controller while it is the store's only voter: refused, as for any
+/// last voter (another voter: `the_controller_role_taken_from_a_voter_marks_it_removing_under_its_checks`).
+/// Both roles at once: refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_controller_role_makes_a_controller_record_under_its_checks() {
     use torngat_api::node::{MemberKind, MemberState};
@@ -3232,7 +3232,8 @@ async fn the_controller_role_makes_a_controller_record_under_its_checks() {
     assert_eq!(v["error"]["status"], "FAILED_PRECONDITION", "{v}");
     assert_eq!(record_of(&e.store, "s1").await, Some((sid, made.clone())));
 
-    // The first member, a voter holding the role: taking it away is refused, nothing changes.
+    // The first member, the store's only voter, holding the role: taking it away is refused (the
+    // last voter, as any), nothing changes.
     member_candidate(&e.store, "c0", "tpm", "active", Some("10.0.0.10")).await;
     let (s, v) = set_spec(&e, "c0", json!({"roles": ["controller", "compute"]})).await;
     assert_eq!(s, StatusCode::OK, "{v}");
@@ -3240,7 +3241,7 @@ async fn the_controller_role_makes_a_controller_record_under_its_checks() {
     refused(
         set_spec(&e, "c0", json!({"roles": ["compute"]})).await,
         "FAILED_PRECONDITION",
-        "not possible in this version",
+        "the last voter is never removed",
     );
     let (_, v) = call(&e.app, "GET", "/v1/platform/nodes/c0", None, true).await;
     assert_eq!(v["spec"]["roles"], json!(["controller", "compute"]), "{v}");
@@ -3258,34 +3259,42 @@ async fn the_controller_role_makes_a_controller_record_under_its_checks() {
     e.store.shutdown().await.unwrap();
 }
 
-/// The role `controller` taken away from a voter that is not the first controller: its record is
-/// marked `removing` (the reconciler then takes it out of the voters). Refused, nothing changed,
-/// while the store does not record its first controller (fail closed) or records one that cannot
-/// be read.
+/// The role `controller` taken away from a voter: its record is marked `removing` (the reconciler
+/// then takes it out of the voters), whatever the store records as its first controller: nothing,
+/// a value that cannot be read, or that voter itself.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_controller_role_taken_from_a_voter_marks_it_removing_under_its_checks() {
     use torngat_api::node::MemberState;
     let e = env().await;
     first_member(&e.store).await;
-    member_candidate(&e.store, "t1", "tpm", "active", Some("10.0.0.6")).await;
     boot_lists(&e.store, 1).await;
-    let (s, v) = set_spec(&e, "t1", json!({"roles": ["compute", "controller"]})).await;
-    assert_eq!(s, StatusCode::OK, "{v}");
-    let (id, _) = record_of(&e.store, "t1").await.unwrap();
-    torngat_members::set_state(
-        &e.store,
-        id,
-        &[MemberState::Adding],
-        MemberState::Voter,
-        time::OffsetDateTime::now_utc(),
-    )
-    .await
-    .unwrap();
-    let voter = record_of(&e.store, "t1").await.unwrap();
-    // The first controller's id not recorded, then not readable: refused, nothing changed.
+    // Three voters' records (Raft's voters stay member 1 alone: the rule counts Raft's).
+    let mut ids = Vec::new();
+    for (n, ip) in [("t1", "10.0.0.6"), ("t2", "10.0.0.7"), ("t3", "10.0.0.8")] {
+        member_candidate(&e.store, n, "tpm", "active", Some(ip)).await;
+        let (s, v) = set_spec(&e, n, json!({"roles": ["compute", "controller"]})).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let (id, _) = record_of(&e.store, n).await.unwrap();
+        torngat_members::set_state(
+            &e.store,
+            id,
+            &[MemberState::Adding],
+            MemberState::Voter,
+            time::OffsetDateTime::now_utc(),
+        )
+        .await
+        .unwrap();
+        ids.push(id);
+    }
+    // The first controller's id not recorded, not readable, then naming the voter removed: the
+    // record is marked removing each time.
     let first = torngat_members::first_key().unwrap();
-    let kept = e.store.get(&first).await.unwrap().unwrap();
-    for value in [None, Some(b"{".to_vec())] {
+    let names_t3 = torngat_members::encode_first(ids[2]).unwrap();
+    for (n, value) in [
+        ("t1", None),
+        ("t2", Some(b"{".to_vec())),
+        ("t3", Some(names_t3)),
+    ] {
         match value {
             None => e
                 .store
@@ -3300,25 +3309,14 @@ async fn the_controller_role_taken_from_a_voter_marks_it_removing_under_its_chec
                 .map(|_| ())
                 .unwrap(),
         }
-        refused(
-            set_spec(&e, "t1", json!({"roles": ["compute"]})).await,
-            "FAILED_PRECONDITION",
-            "does not record its first controller",
+        let (s, v) = set_spec(&e, n, json!({"roles": ["compute"]})).await;
+        assert_eq!(s, StatusCode::OK, "{n}: {v}");
+        assert_eq!(
+            record_of(&e.store, n).await.unwrap().1.state,
+            MemberState::Removing,
+            "{n}"
         );
-        assert_eq!(record_of(&e.store, "t1").await, Some(voter.clone()));
-        let (_, v) = call(&e.app, "GET", "/v1/platform/nodes/t1", None, true).await;
-        assert_eq!(v["spec"]["roles"], json!(["controller", "compute"]), "{v}");
     }
-    e.store
-        .put(first, kept.value, torngat_store::Precondition::None)
-        .await
-        .unwrap();
-    let (s, v) = set_spec(&e, "t1", json!({"roles": ["compute"]})).await;
-    assert_eq!(s, StatusCode::OK, "{v}");
-    assert_eq!(
-        record_of(&e.store, "t1").await.unwrap().1.state,
-        MemberState::Removing
-    );
     e.store.shutdown().await.unwrap();
 }
 

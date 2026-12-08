@@ -337,11 +337,11 @@ pub fn promotion(
 /// The removal of a voter to plan from `members` and `raft`, read on the leader `leader`, if any:
 /// each controller record `removing` that is a voter of the committed membership is judged in id
 /// order, while no change is in progress, and the first that may be taken out
-/// ([`torngat_members::voter_removal`]: never the first controller, nor while the store does not
-/// record one, nor the last voter, nor when the voters that remain could not form their majority
-/// with those in reach) gives the step ([`Step::Demote`]; [`Step::HandOver`] first when it is the
-/// leader itself: [`hand_over_to`]). Why each is not taken out only when none may be. Nothing while
-/// a record cannot be read.
+/// ([`torngat_members::voter_removal`]: any voter, the first controller included, but never the
+/// last voter, nor when the voters that remain could not form their majority with those in reach)
+/// gives the step ([`Step::Demote`]; [`Step::HandOver`] first when it is the leader itself:
+/// [`hand_over_to`]). Why each is not taken out only when none may be. Nothing while a record
+/// cannot be read.
 pub fn demotion(
     members: &Members,
     raft: &RaftView,
@@ -350,7 +350,6 @@ pub fn demotion(
     if !raft.settled || members.unreadable().next().is_some() {
         return None;
     }
-    let first = members.first().ok().flatten();
     let reach = |v: NodeId| v == leader || raft.heard(v);
     let mut refused = Vec::new();
     for (id, r) in members.records() {
@@ -360,7 +359,7 @@ pub fn demotion(
         {
             continue;
         }
-        if let Err(why) = torngat_members::voter_removal(&raft.voters, reach, id, first) {
+        if let Err(why) = torngat_members::voter_removal(&raft.voters, reach, id) {
             refused.push((id, why));
             continue;
         }
@@ -369,26 +368,22 @@ pub fn demotion(
         }
         // With no voter to hand leadership to (not expected: the rule needs other voters heard
         // from), the next voter being removed may still go.
-        if let Some(to) = hand_over_to(raft, id, first) {
+        if let Some(to) = hand_over_to(raft, id) {
             return Some(Ok(Step::HandOver(to)));
         }
     }
     (!refused.is_empty()).then_some(Err(refused))
 }
 
-/// Who the leader `leader`, being removed, hands leadership to: a voter that can lead at once, in
-/// reach ([`RaftView::in_reach`]: caught up, and heard from); the first controller when it is, else
-/// the voter of the lowest id that is. When none is caught up, one heard from, in the same order.
-fn hand_over_to(raft: &RaftView, leader: NodeId, first: Option<NodeId>) -> Option<NodeId> {
-    let order = first
-        .filter(|f| raft.voters.contains(f))
-        .into_iter()
-        .chain(raft.voters.iter().copied())
-        .filter(|v| *v != leader);
-    order
+/// Who the leader `leader`, being removed, hands leadership to: the voter of the lowest id that can
+/// lead at once, in reach ([`RaftView::in_reach`]: caught up, and heard from). When none is caught
+/// up, the voter of the lowest id heard from. The first controller counts as any other voter.
+fn hand_over_to(raft: &RaftView, leader: NodeId) -> Option<NodeId> {
+    let mut others = raft.voters.iter().copied().filter(|v| *v != leader);
+    others
         .clone()
         .find(|v| raft.in_reach(*v))
-        .or_else(|| order.clone().find(|v| raft.heard(*v)))
+        .or_else(|| others.find(|v| raft.heard(*v)))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -543,7 +538,8 @@ async fn addable(store: &Store, id: NodeId) -> Result<bool, ReconcileError> {
 }
 
 /// Whether `members` lack a readable first controller's id: no voter is added then
-/// ([`promotion`]), as no voter is removed ([`torngat_members::voter_removal`]).
+/// ([`promotion`]). Such a store was written before the id was kept (or the value is damaged);
+/// this version does not grow it. Nothing else here decides from the id.
 fn no_first_recorded(members: &Members) -> bool {
     !matches!(members.first(), Ok(Some(_)))
 }

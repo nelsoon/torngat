@@ -915,7 +915,7 @@ pub(crate) enum Outcome {
 /// its membership count ([`act_as_controller`]).
 pub(crate) async fn act(ctx: &Ctx, json: &[u8]) -> Res<Outcome> {
     if ctx.cfg.role == Role::Controller {
-        return act_as_controller(&ctx.data, &instruction(ctx, json)?, None);
+        return act_as_controller(&ctx.data, &instruction(ctx, json)?);
     }
     let i = instruction(ctx, json)?;
     let held = ctx.cfg.member.as_ref();
@@ -990,7 +990,7 @@ pub(crate) async fn act(ctx: &Ctx, json: &[u8]) -> Res<Outcome> {
 /// agent's, its section is that membership's, a controller's, and it holds the keys a leader needs
 /// ([`torngat_agent::controller_keys::held`]: both files there, the CA certificate beside them its
 /// own CA's, the platform key readable). Whether it wrote it. Its `controller` address stays: its
-/// agent still dials the first controller.
+/// agent tries it after its own endpoint and its list.
 fn switch(data: &Path, id: NodeId, cluster: &str) -> Res<bool> {
     let _held = SECTION
         .lock()
@@ -1022,21 +1022,15 @@ fn switch(data: &Path, id: NodeId, cluster: &str) -> Res<bool> {
 
 /// On a node whose role is the controller's, the instructions that count are those that end its
 /// membership, in its own cluster: a leave of its own id, which the controller sends only once
-/// every record of the node is removed (a voter removed: the API refuses that for the stored first
-/// controller), and a join for a later id (ids only grow in a cluster: the one held is over, as
-/// for a member that does not vote, [`act`]). Its `node.json` is written back from disk with the
-/// role of an agent and no section, before anything is wiped (at the next start, as a plain node:
-/// [`wipe`]). Anything else changes nothing. Neither ever ends the first controller's membership:
-/// one whose section holds [`torngat_members::FIRST_ID`], or the id `first` that its store records
-/// as the first controller, stays and logs it. While `first` is not known (`None`: its services
-/// have not read it yet, or the store records none), such a leave or join is refused with an
-/// error, and tried again by [`follow_as_controller`] (fail closed: it could be the first
-/// controller).
-pub(crate) fn act_as_controller(
-    data: &Path,
-    i: &MemberInstruction,
-    first: Option<NodeId>,
-) -> Res<Outcome> {
+/// every record of the node is removed, and a join for a later id (ids only grow in a cluster: the
+/// one held is over, as for a member that does not vote, [`act`]). The cluster's first controller
+/// is no exception. Its `node.json` is written back from disk with the role of an agent and no
+/// section, before anything is wiped (at the next start, as a plain node: [`wipe`]). Only when the
+/// list of controllers it keeps names another controller ([`somewhere_to_go`]): as a plain node it
+/// dials its list (and, without a `controller` address, nothing else). Without one such a leave or
+/// join is refused with an error, and tried again by [`follow_as_controller`] (the list comes in
+/// the same stream as the instruction). Anything else changes nothing.
+pub(crate) fn act_as_controller(data: &Path, i: &MemberInstruction) -> Res<Outcome> {
     let _held = SECTION
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1051,20 +1045,10 @@ pub(crate) fn act_as_controller(
     if cfg.role != Role::Controller || !ended {
         return Ok(Outcome::Stay);
     }
-    if held.id == torngat_members::FIRST_ID || first == Some(held.id) {
-        tracing::error!(
-            member = held.id,
-            told = i.id,
-            action = ?i.action,
-            "told its membership of its cluster ended while this node is the first controller: \
-             not taken (its membership is kept)"
-        );
-        return Ok(Outcome::Stay);
-    }
-    if first.is_none() {
+    if !somewhere_to_go(data, &cfg) {
         return Err(format!(
-            "told its membership of its cluster ended ({:?} of member {}) while the first \
-             controller is not known yet: tried again once this controller has read it",
+            "told its membership of its cluster ended ({:?} of member {}) while its list of \
+             controllers names no other controller: tried again once it does",
             i.action, i.id
         )
         .into());
@@ -1079,14 +1063,19 @@ pub(crate) fn act_as_controller(
     Ok(Outcome::Ended)
 }
 
+/// Whether the list of controllers kept in `data` ([`torngat_agent::controllers::read_list_but`],
+/// checked again as when it was taken) names a controller other than this node (`cfg.name`):
+/// somewhere for it to go as a plain node.
+fn somewhere_to_go(data: &Path, cfg: &NodeConfig) -> bool {
+    !torngat_agent::controllers::read_list_but(data, false, Some(cfg.name.as_str())).is_empty()
+}
+
 /// What the controller tells a node whose role is the controller's, acted on as it changes
-/// ([`act_as_controller`], with the first controller's id its store records once read: `first`, 0
-/// until then): ends once its membership ended (its `node.json` written back as an agent's), with
-/// why `torngatd` restarts. A failure is logged and tried again.
+/// ([`act_as_controller`]): ends once its membership ended (its `node.json` written back as an
+/// agent's), with why `torngatd` restarts. A failure is logged and tried again.
 pub(crate) async fn follow_as_controller(
     data: PathBuf,
     mut told: tokio::sync::watch::Receiver<Option<Vec<u8>>>,
-    first: Arc<std::sync::atomic::AtomicU64>,
 ) -> Res<&'static str> {
     loop {
         if told.changed().await.is_err() {
@@ -1100,8 +1089,7 @@ pub(crate) async fn follow_as_controller(
             .map_err(Into::into)
             .and_then(|i| {
                 i.validate()?;
-                let first = first.load(std::sync::atomic::Ordering::SeqCst);
-                act_as_controller(&data, &i, (first != 0).then_some(first))
+                act_as_controller(&data, &i)
             });
         match acted {
             Ok(Outcome::Ended) => {
@@ -1299,6 +1287,26 @@ mod tests {
             member,
             cleared_member: None,
         }
+    }
+
+    /// Keeps in `data` a list of controllers of these nodes (node, id, last byte of 192.0.2.x), as
+    /// the agent keeps one it took from the leader.
+    fn list(data: &Path, entries: &[(&str, u64, u8)]) {
+        let controllers = entries
+            .iter()
+            .map(|(node, id, k)| torngat_api::node::ListedController {
+                node: Name::new(*node).unwrap(),
+                id: *id,
+                kind: torngat_api::node::ListedKind::Controller,
+                address: SocketAddr::from(([192, 0, 2, *k], 7443)),
+            })
+            .collect();
+        let json = serde_json::to_vec(&torngat_api::node::ControllerList {
+            version: torngat_api::node::ControllerList::VERSION,
+            controllers,
+        })
+        .unwrap();
+        torngat_agent::controllers::write_list(data, &json).unwrap();
     }
 
     /// A context for `node.json` as it is in `data` now, whose peer certificates come from `ca`
@@ -2012,9 +2020,10 @@ mod tests {
     }
 
     /// A node whose role is the controller's (a voter) leaves only on a leave of its own
-    /// membership in its own cluster: `node.json` is written with the role of an agent and no
-    /// section, and nothing is wiped yet (the store is open until `torngatd` restarts as a plain
-    /// node). Before that, `wipe` refuses to remove a controller's store and keys.
+    /// membership in its own cluster, and only once its list names another controller:
+    /// `node.json` is written with the role of an agent and no section, and nothing is wiped yet
+    /// (the store is open until `torngatd` restarts as a plain node). Before that, `wipe` refuses
+    /// to remove a controller's store and keys.
     #[tokio::test]
     async fn a_voter_leaves_only_its_own_membership_and_writes_its_role_away_first() {
         let data = tempfile::tempdir().unwrap();
@@ -2042,7 +2051,7 @@ mod tests {
         };
         for other in [join, leave_of(3, 1), leave_of(2, 2)] {
             assert_eq!(
-                act_as_controller(d, &other, None).unwrap(),
+                act_as_controller(d, &other).unwrap(),
                 Outcome::Stay,
                 "{other:?}"
             );
@@ -2051,14 +2060,15 @@ mod tests {
                 serde_json::to_vec_pretty(&cfg).unwrap()
             );
         }
-        // The first controller not known yet: refused, to be tried again, nothing written.
-        assert!(act_as_controller(d, &leave_of(2, 1), None).is_err());
+        // No list naming another controller yet: refused, to be tried again, nothing written.
+        assert!(act_as_controller(d, &leave_of(2, 1)).is_err());
         assert_eq!(
             std::fs::read(d.join("node.json")).unwrap(),
             serde_json::to_vec_pretty(&cfg).unwrap()
         );
+        list(d, &[("ctl", 1, 1)]);
         assert_eq!(
-            act_as_controller(d, &leave_of(2, 1), Some(1)).unwrap(),
+            act_as_controller(d, &leave_of(2, 1)).unwrap(),
             Outcome::Ended
         );
         let left = crate::node_config(d).unwrap();
@@ -2077,8 +2087,8 @@ mod tests {
     /// A node whose role is the controller's, told of a later membership of its own cluster (a
     /// join for a higher id: the one it holds is over), writes its role and section away first and
     /// restarts, as it does on a leave; an earlier membership, or one of another cluster, changes
-    /// nothing. Only once the first controller is known to be another member: through `act`
-    /// (what `member::run` calls, which does not know it) it is refused, nothing written.
+    /// nothing. Only once its list names another controller: before, through `act` (what
+    /// `member::run` calls) as through [`act_as_controller`], it is refused, nothing written.
     #[tokio::test]
     async fn a_voter_told_of_a_later_membership_of_its_cluster_writes_its_role_away() {
         let data = tempfile::tempdir().unwrap();
@@ -2099,7 +2109,7 @@ mod tests {
             instruction(9, 2, MemberAction::Join),
         ] {
             assert_eq!(
-                act_as_controller(d, &other, None).unwrap(),
+                act_as_controller(d, &other).unwrap(),
                 Outcome::Stay,
                 "{other:?}"
             );
@@ -2114,8 +2124,9 @@ mod tests {
             std::fs::read(d.join("node.json")).unwrap(),
             serde_json::to_vec_pretty(&cfg).unwrap()
         );
+        list(d, &[("ctl", 1, 1)]);
         assert_eq!(
-            act_as_controller(d, &instruction(9, 1, MemberAction::Join), Some(1)).unwrap(),
+            act_as_controller(d, &instruction(9, 1, MemberAction::Join)).unwrap(),
             Outcome::Ended
         );
         let left = crate::node_config(d).unwrap();
@@ -2125,96 +2136,66 @@ mod tests {
         }
     }
 
-    /// The first controller never ends its membership on a leave of its own id either (it is the
-    /// one every node dials; the API refuses its removal): the node whose section holds member 1,
-    /// or the id its store records as the first controller, keeps its role, section and keys.
-    /// While that id is not known, a leave of another id than 1 is refused with an error, to be
-    /// tried again; known to be another member's, it ends the membership as for any voter.
+    /// Spec case 23, the node's side: a controller, the cluster's first one (member 1) as any
+    /// other, ends its membership on a leave of its own id or a join for a later id only when the
+    /// list of controllers it keeps names another controller, somewhere to go as a plain node.
+    /// Without a list, with one that cannot be used, or with one that names only this node: the
+    /// instruction is refused with an error (tried again), `node.json` and the keys as they were.
+    /// Then it ends: the role of an agent, no section; its `node.json` has no `controller` address
+    /// (as the first controller's never has), and its agent dials the other controller of its
+    /// list.
     #[tokio::test]
-    async fn a_leave_never_ends_the_first_controller() {
-        let data = tempfile::tempdir().unwrap();
-        let d = data.path();
-        let ca = Ca::generate().unwrap();
-        let first = node(
-            Some(MemberConfig::controller(torngat_members::FIRST_ID, uid(1))),
-            Role::Controller,
-        );
-        write_section(d, &first, first.member.clone()).unwrap();
-        hold_keys(d, &ca);
-        let leave = instruction(torngat_members::FIRST_ID, 1, MemberAction::Leave);
-        let before = std::fs::read(d.join("node.json")).unwrap();
-        for known in [None, Some(torngat_members::FIRST_ID)] {
-            assert_eq!(
-                act_as_controller(d, &leave, known).unwrap(),
-                Outcome::Stay,
-                "{known:?}"
-            );
-            assert_eq!(std::fs::read(d.join("node.json")).unwrap(), before);
-        }
-        let json = serde_json::to_vec(&leave).unwrap();
-        assert_eq!(
-            act(&ctx(d, &Arc::new(ca)), &json).await.unwrap(),
-            Outcome::Stay
-        );
-        assert_eq!(std::fs::read(d.join("node.json")).unwrap(), before);
-        for kept in ["pki/ca.key", "keys/platform.key"] {
-            assert!(d.join(kept).exists(), "{kept}");
-        }
-        // A restored first controller: another id, the one the store records as the first.
-        let restored = node(Some(MemberConfig::controller(5, uid(1))), Role::Controller);
-        write_section(d, &restored, restored.member.clone()).unwrap();
-        let before = std::fs::read(d.join("node.json")).unwrap();
-        let leave = instruction(5, 1, MemberAction::Leave);
-        assert_eq!(
-            act_as_controller(d, &leave, Some(5)).unwrap(),
-            Outcome::Stay
-        );
-        assert_eq!(std::fs::read(d.join("node.json")).unwrap(), before);
-        // Not known yet: refused, to be tried again, nothing written.
-        let e = act_as_controller(d, &leave, None).unwrap_err().to_string();
-        assert!(e.contains("first controller is not known yet"), "{e}");
-        assert_eq!(std::fs::read(d.join("node.json")).unwrap(), before);
-        // Another member is the first: its membership ends.
-        assert_eq!(
-            act_as_controller(d, &leave, Some(1)).unwrap(),
-            Outcome::Ended
-        );
-    }
-
-    /// The first controller never ends its membership on a join for a later id (it is the one
-    /// every node dials, and `wipe` would take its store and keys at the next start): a node whose
-    /// section holds the first member's id, or the id the store records as its first controller,
-    /// stays, its `node.json` unchanged, and logs it. Another voter told the same ends.
-    #[tokio::test]
-    async fn a_later_join_never_ends_the_first_controller() {
-        let data = tempfile::tempdir().unwrap();
-        let d = data.path();
+    async fn a_controller_leaves_only_with_somewhere_to_go() {
         let ca = Arc::new(Ca::generate().unwrap());
-        let first = node(
-            Some(MemberConfig::controller(torngat_members::FIRST_ID, uid(1))),
-            Role::Controller,
-        );
-        write_section(d, &first, first.member.clone()).unwrap();
-        let later = serde_json::to_vec(&instruction(7, 1, MemberAction::Join)).unwrap();
-        let before = std::fs::read(d.join("node.json")).unwrap();
-        assert_eq!(act(&ctx(d, &ca), &later).await.unwrap(), Outcome::Stay);
-        assert_eq!(std::fs::read(d.join("node.json")).unwrap(), before);
-        // A restored first controller: another id, the one the store records as the first.
-        let restored = node(Some(MemberConfig::controller(5, uid(1))), Role::Controller);
-        write_section(d, &restored, restored.member.clone()).unwrap();
-        let before = std::fs::read(d.join("node.json")).unwrap();
-        let join = instruction(7, 1, MemberAction::Join);
-        assert_eq!(act_as_controller(d, &join, Some(5)).unwrap(), Outcome::Stay);
-        assert_eq!(std::fs::read(d.join("node.json")).unwrap(), before);
-        // The first controller not known yet (its services not started, or the store records
-        // none): refused, to be tried again, nothing written.
-        let e = act_as_controller(d, &join, None).unwrap_err().to_string();
-        assert!(e.contains("first controller is not known yet"), "{e}");
-        assert_eq!(std::fs::read(d.join("node.json")).unwrap(), before);
-        // Not the first controller: its membership ends.
-        assert_eq!(
-            act_as_controller(d, &join, Some(1)).unwrap(),
-            Outcome::Ended
-        );
+        let first = NodeConfig {
+            controller: None,
+            ..node(
+                Some(MemberConfig::controller(torngat_members::FIRST_ID, uid(1))),
+                Role::Controller,
+            )
+        };
+        for told in [
+            instruction(torngat_members::FIRST_ID, 1, MemberAction::Leave),
+            instruction(7, 1, MemberAction::Join),
+        ] {
+            let data = tempfile::tempdir().unwrap();
+            let d = data.path();
+            write_section(d, &first, first.member.clone()).unwrap();
+            hold_keys(d, &ca);
+            let before = std::fs::read(d.join("node.json")).unwrap();
+            let refused = |why: &str| {
+                let e = act_as_controller(d, &told).unwrap_err().to_string();
+                assert!(e.contains("names no other controller"), "{why}: {e}");
+                assert_eq!(std::fs::read(d.join("node.json")).unwrap(), before, "{why}");
+                for kept in ["pki/ca.key", "keys/platform.key"] {
+                    assert!(d.join(kept).exists(), "{why}: {kept}");
+                }
+            };
+            refused("no list");
+            std::fs::write(d.join(torngat_agent::controllers::LIST_FILE), b"{").unwrap();
+            refused("a list that cannot be used");
+            list(d, &[("s2", 1, 9)]);
+            refused("a list of this node only");
+            // Through `act` (what `member::run` calls) alike.
+            let json = serde_json::to_vec(&told).unwrap();
+            assert!(act(&ctx(d, &ca), &json).await.is_err(), "{told:?}");
+            assert_eq!(std::fs::read(d.join("node.json")).unwrap(), before);
+
+            list(d, &[("s2", 1, 9), ("c3", 3, 10)]);
+            assert_eq!(
+                act_as_controller(d, &told).unwrap(),
+                Outcome::Ended,
+                "{told:?}"
+            );
+            let left = crate::node_config(d).unwrap();
+            assert_eq!(
+                (left.role, left.member.as_ref(), left.controller.as_deref()),
+                (Role::Agent, None, None)
+            );
+            assert_eq!(
+                crate::controller_url(&left, d, SocketAddr::from(([0, 0, 0, 0], 7443))).unwrap(),
+                "https://192.0.2.10:7443"
+            );
+        }
     }
 }
