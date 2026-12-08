@@ -6,6 +6,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod common;
+#[path = "common/joins.rs"]
+mod joins;
 
 use common::{env, n};
 use torngat_agent::inventory::DiskProtection;
@@ -543,4 +545,115 @@ async fn a_controller_member_proves_its_boot_and_takes_the_keys() {
     torngat_agent::inventory::set_controller_keys(None);
     learner.shutdown().await.unwrap();
     e.store.shutdown().await.unwrap();
+}
+
+/// Three controllers (`joins.rs`) whose store trusts this software TPM's vendor CA.
+async fn three() -> joins::Joins {
+    joins::Joins::form_with(joins::Options {
+        anchors: anchors(),
+        ..joins::Options::default()
+    })
+    .await
+}
+
+/// Case 2 of PR 8b: a TPM join at a controller that does not lead: both calls go down the one
+/// connection passed on to the leader, which holds the challenge between them; the node is
+/// enrolled once, and the controller it reached asked its store nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tpm_join_through_a_follower() {
+    let _one = TPM.lock().await;
+    let Ok(tcti) = std::env::var("TORNGAT_TEST_TCTI") else {
+        eprintln!("TORNGAT_TEST_TCTI not set: skipping TPM test");
+        return;
+    };
+    let (key, _blob) = TpmKey::create(&tcti).unwrap();
+    let key = NodeKey::Tpm(key);
+    let j = three().await;
+    let leader = j.leader_id().await;
+    let follower = j.others(leader)[0];
+    let text = j.token(None).await;
+    let before = j.store(follower).op_counts();
+    let creds = join(&j.addr(follower), &text, &n("n1"), &key, false)
+        .await
+        .unwrap();
+    assert!(creds.cert_chain_pem.contains("BEGIN CERTIFICATE"));
+    assert!(j.identity_revision("n1").await.is_some(), "enrolled");
+    assert_eq!(j.token_revision(&text).await, None, "spent");
+    assert_eq!(j.store(follower).op_counts(), before);
+    j.shutdown().await;
+}
+
+/// Case 3 of PR 8b: leadership moves between the two calls of a TPM join made through a
+/// follower: the second reaches the controller that holds the challenge, which no longer leads,
+/// and is refused `UNAVAILABLE` before the token is touched (the same revision) and with no
+/// identity written; the same token then works, through any controller.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_join_cut_by_a_leader_change_spends_nothing() {
+    use torngat_proto::v1::{RootDisk, TpmJoinAnswer, TpmJoinRequest};
+    let _one = TPM.lock().await;
+    let Ok(tcti) = std::env::var("TORNGAT_TEST_TCTI") else {
+        eprintln!("TORNGAT_TEST_TCTI not set: skipping TPM test");
+        return;
+    };
+    let (tpm_key, _blob) = TpmKey::create(&tcti).unwrap();
+    let j = three().await;
+    let old = j.leader_id().await;
+    let [follower, next] = j.others(old)[..] else {
+        panic!()
+    };
+    let text = j.token(None).await;
+    let revision = j.token_revision(&text).await;
+    let (token, _) = torngat_pki::JoinToken::parse(&text).unwrap();
+    let mut client = common::join_client(
+        &j.addr(follower),
+        j.ca.cert_pem().as_bytes(),
+        std::net::Ipv4Addr::LOCALHOST,
+    )
+    .await;
+    let att = tpm_key.attest().unwrap();
+    let challenge = client
+        .begin_tpm_join(TpmJoinRequest {
+            api_version: torngat_proto::API_VERSION.into(),
+            token_id: token.id().into(),
+            token_secret: token.secret().to_vec(),
+            node_name: "n1".into(),
+            csr_der: tpm_key.csr().unwrap(),
+            ek_cert_der: att.ek_cert.clone(),
+            ak_public: att.ak_public.clone(),
+            node_key_public: tpm_key.public_marshalled().unwrap(),
+            root_disk: RootDisk::NoMarker as i32,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let ans = att
+        .answer(
+            &challenge.id_object,
+            &challenge.encrypted_secret,
+            &challenge.nonce,
+        )
+        .unwrap();
+    drop(att);
+    j.hand(old, next).await;
+    let err = client
+        .finish_tpm_join(TpmJoinAnswer {
+            challenge_id: challenge.challenge_id,
+            activated_secret: ans.activated_secret,
+            certify_attest: ans.certify_attest,
+            certify_signature: ans.certify_signature,
+            boot: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::Unavailable, "{err:?}");
+    assert_eq!(j.token_revision(&text).await, revision, "the token untouched");
+    assert_eq!(j.identity_revision("n1").await, None, "nothing enrolled");
+    drop(client);
+    // The next try, through the controller that led, now a follower.
+    let key = NodeKey::Tpm(tpm_key);
+    join(&j.addr(old), &text, &n("n1"), &key, false)
+        .await
+        .unwrap();
+    assert!(j.identity_revision("n1").await.is_some());
+    j.shutdown().await;
 }
