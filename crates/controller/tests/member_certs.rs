@@ -372,10 +372,7 @@ async fn a_returning_standby_gets_a_new_peer_certificate() {
     let req = axum::http::Request::builder()
         .method("POST")
         .uri("/v1/platform/nodes/n2:renewalToken")
-        .header(
-            "authorization",
-            format!("Bearer {}", torngat_apiserver::testing::TOKEN),
-        )
+        .extension(torngat_apiserver::testing::admin())
         .header("content-type", "application/json")
         .body(axum::body::Body::from("{}"))
         .unwrap();

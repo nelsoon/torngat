@@ -1,29 +1,53 @@
-//! What the tests of the real program share: the API, which is served over TLS only.
+//! What the tests of the real program share: the administrator's key, and the API, which is served
+//! over TLS only.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::sync::Arc;
 
+use rustls::pki_types::pem::PemObject;
+
+/// A new administrator key, as `torngat admin-key new` makes it: its key file (certificate and
+/// key, PEM) and its fingerprint, for `torngatd init --admin-key`.
+pub fn admin_key() -> (String, String) {
+    let (file, fp) = torngat_pki::admin::new_admin_key("test").unwrap();
+    (file.to_string(), fp.to_string())
+}
+
 /// Sends `request` (a whole HTTP/1.1 request, `Connection: close`) to the API at `addr` over TLS,
 /// verifying the server as the CLI does: as `api.torngat`, against the one CA certificate in
-/// `ca_pem`. The answer, read until the server closes the connection.
-pub fn exchange(addr: &str, ca_pem: &[u8], request: &[u8]) -> Vec<u8> {
+/// `ca_pem`; as the administrator whose key file is `key`, if given. The answer, read until the
+/// server closes the connection.
+pub fn exchange(addr: &str, ca_pem: &[u8], key: Option<&str>, request: &[u8]) -> Vec<u8> {
     let tcp = TcpStream::connect(addr).unwrap_or_else(|e| panic!("{addr}: {e}"));
-    over(tcp, ca_pem, request).unwrap_or_else(|e| panic!("{addr}: {e}"))
+    over(tcp, ca_pem, key, request).unwrap_or_else(|e| panic!("{addr}: {e}"))
 }
 
 /// [`exchange`] on a connection already made: an error instead of a panic when the connection or
 /// the TLS handshake fails (a server that is not ours, or not up yet).
-pub fn over(tcp: TcpStream, ca_pem: &[u8], request: &[u8]) -> std::io::Result<Vec<u8>> {
+pub fn over(
+    tcp: TcpStream,
+    ca_pem: &[u8],
+    key: Option<&str>,
+    request: &[u8],
+) -> std::io::Result<Vec<u8>> {
     let mut roots = rustls::RootCertStore::empty();
     for der in torngat_pki::pem_certs(ca_pem).unwrap() {
         roots.add(der.into()).unwrap();
     }
-    let config = rustls::ClientConfig::builder_with_provider(torngat_pki::tls::provider())
+    let builder = rustls::ClientConfig::builder_with_provider(torngat_pki::tls::provider())
         .with_safe_default_protocol_versions()
         .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+        .with_root_certificates(roots);
+    let config = match key {
+        Some(file) => builder
+            .with_client_auth_cert(
+                vec![rustls::pki_types::CertificateDer::from_pem_slice(file.as_bytes()).unwrap()],
+                rustls::pki_types::PrivateKeyDer::from_pem_slice(file.as_bytes()).unwrap(),
+            )
+            .unwrap(),
+        None => builder.with_no_client_auth(),
+    };
     let name = torngat_pki::API_NAME.try_into().unwrap();
     let conn = rustls::ClientConnection::new(Arc::new(config), name).unwrap();
     let addr = tcp.peer_addr()?;

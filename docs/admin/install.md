@@ -21,14 +21,25 @@
    torngat-seal-root
    ```
 
-7. Set the node up. On the first one:
+7. On your own machine, not on the node, make the administrator's key with the [command-line client](cli.md), and
+   keep the file safe: whoever has it administers the cluster.
 
    ```sh
-   torngatd init --name n1 --peer-address <its address>
+   torngat admin-key new
+   ```
+
+   It writes the key to `~/.config/torngat/admin.pem` (mode 0600) and prints its fingerprint,
+   `torngatk1-sha256:...`. Only the fingerprint goes to the node; it is not a secret.
+
+   Set the node up. On the first one:
+
+   ```sh
+   torngatd init --name n1 --peer-address <its address> --admin-key torngatk1-sha256:...
    systemctl start torngatd
    ```
 
-   Store the recovery code that it shows: it opens [backups](backup.md). `--peer-address` is where other controllers
+   Store the recovery code that it shows: it opens [backups](backup.md). Keep the `CA: sha256:...` line it prints:
+   clients check the cluster against it (`torngat trust`, see [Connect](cli.md#connect)). `--peer-address` is where other controllers
    will reach this one. It can be left out and set once later, before adding standby controllers (see
    [Nodes](nodes.md)). The `Boot proof:` line says whether nodes must prove what they booted when they join, and which
    Secure Boot certificates of this machine's boot it accepts (see [Boot proof](nodes.md#boot-proof)).
@@ -92,26 +103,30 @@ On a controller set up with a version before the API had TLS, the first start of
 - opens port 8443 on the network, as above;
 - serves the loopback port 8080 with TLS instead of plain HTTP. Scripts that called `http://127.0.0.1:8080` must
   change to HTTPS, trusting `/var/lib/torngat/identity/ca.pem`, as in [backup](backup.md#back-up). A script still using `http://` to
-  port 8080 sends its token unencrypted to that port (on the controller itself only) before the request fails: change it
+  port 8080 sends its request unencrypted to that port (on the controller itself only) before the request fails: change it
   to `https://` before the upgrade.
 
 If another program holds port 8443 (or 8080) on the controller, `torngatd` does not start, and the log says
 `API on <address>: Address already in use`: free the port, or move the listener with `--api-tls` as above.
 
-The API answers anyone who reaches the port, then refuses whoever has no valid token. On each listener on its own, it
+The API answers anyone who reaches the port, then refuses every request that does not come with an administrator's
+key ([Administrator keys](cli.md#administrator-keys)): the client proves the key in the TLS handshake, with a
+certificate, and each request is checked against the keys the cluster keeps (a key just added is taken within a
+second; a removed key is refused at once). On each listener on its own, it
 bounds what those callers can hold: at most 256 TLS handshakes in progress (10 seconds each) and 1024 open
 connections, a request's headers 64 KiB at most, sent within 10 seconds (an idle connection is closed after 10
 seconds). A flood on the network listener does not use up the loopback listener's share.
 
-On the network listener, after 10 refused requests (no token or a wrong one) within a minute from one address (an
+On the network listener, after 10 refused requests (no client certificate, or one whose key the cluster does not
+keep) within a minute from one address (an
 IPv6 address counts with its whole /64), that address gets `429 RESOURCE_EXHAUSTED` ("too many failed
-authentications from this address") until the minute has passed, even with the right token. Other machines behind
+authentications from this address") until the minute has passed, even with the administrator's key. Other machines behind
 the same NAT or in the same /64 share that count, so a stray or hostile one there can keep you out of the network
-listener a minute at a time. While the cluster's store cannot answer (the API answers `503`), requests whose token
+listener a minute at a time. While the cluster's store cannot answer (the API answers `503`), requests whose key
 cannot be checked count too, yours included; the count clears a minute after its first request, and the loopback
 listener on the controller is not limited. The way in is then the controller itself: the loopback listener (`torngat` on the
 controller, or an SSH tunnel to `127.0.0.1:8080`) has no such limit. Only programs on the controller and SSH users
-who can open a tunnel to it reach that listener, and they still need the token.
+who can open a tunnel to it reach that listener, and they still need an administrator's key.
 
 There is no limit per source on connections or on pending handshakes. One address can keep the network listener full
 (256 pending handshakes, renewed every 10 seconds as they time out, or 1024 open silent connections) and so keep every

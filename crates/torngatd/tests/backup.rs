@@ -6,15 +6,35 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 mod common;
+
+/// The administrator key of the clusters these tests make: `init` and `restore` take its
+/// fingerprint ([`torngatd`] adds it).
+static KEY: LazyLock<(String, String)> = LazyLock::new(common::admin_key);
 
 fn json(v: impl serde::Serialize) -> serde_json::Value {
     serde_json::to_value(v).unwrap()
 }
 
+/// The real program, `args` on `data`; `init` and `restore` with `--admin-key` of [`KEY`] unless
+/// the arguments give one.
 fn torngatd(args: &[&str], data: &Path, input: &str) -> Output {
+    let needs_key =
+        matches!(args.first(), Some(&"init" | &"restore")) && !args.contains(&"--admin-key");
+    let key = needs_key.then_some(["--admin-key", KEY.1.as_str()]);
+    let args: Vec<&str> = args
+        .iter()
+        .copied()
+        .chain(key.into_iter().flatten())
+        .collect();
+    torngatd_as_given(&args, data, input)
+}
+
+/// The real program, `args` on `data`, as they are.
+fn torngatd_as_given(args: &[&str], data: &Path, input: &str) -> Output {
     let mut c = Command::new(env!("CARGO_BIN_EXE_torngatd"))
         .args(args)
         .arg("--data")
@@ -55,7 +75,8 @@ struct Running {
     control: String,
     join: String,
     ca_pem: Vec<u8>,
-    token: String,
+    /// The administrator's key file it calls the API with.
+    key: String,
 }
 
 impl Drop for Running {
@@ -65,15 +86,19 @@ impl Drop for Running {
     }
 }
 
-/// The controller on `data`, once its API answered an authenticated request.
+/// The controller on `data`, once its API answered a request made with [`KEY`].
 fn run(data: &Path) -> Running {
+    run_as(data, &KEY.0)
+}
+
+/// [`run`], once its API answered a request made with the key file `key`.
+fn run_as(data: &Path, key: &str) -> Running {
     let free = || {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         l.local_addr().unwrap().to_string()
     };
     let ca_pem = std::fs::read(data.join("identity/ca.pem")).unwrap();
-    let token = std::fs::read_to_string(data.join("admin-token")).unwrap();
-    // Up = `GET /v1/version` answered 200 with our token, over TLS verified against our CA: not
+    // Up = `GET /v1/version` answered 200 with our key, over TLS verified against our CA: not
     // a server of a parallel test that took our port (its handshake fails). The daemon serves
     // HTTP only once all four of its listeners are bound, and a port it cannot bind ends it: a
     // port found free can be taken by a parallel test before the daemon binds it, and the
@@ -105,7 +130,7 @@ fn run(data: &Path) -> Running {
             control,
             join,
             ca_pem: ca_pem.clone(),
-            token: token.clone(),
+            key: key.to_owned(),
         };
         let status = loop {
             if let Some(status) = r.child.try_wait().unwrap() {
@@ -137,36 +162,33 @@ fn run(data: &Path) -> Running {
 }
 
 impl Running {
-    /// Whether `GET /v1/version` with our token is answered 200 by a server our CA vouches for.
+    /// Whether `GET /v1/version` with our key is answered 200 by a server our CA vouches for.
     fn version_ok(&self) -> bool {
         let Ok(tcp) = TcpStream::connect(&self.api) else {
             return false;
         };
         // A server that accepts and never answers (not ours) holds no attempt for long.
         let _ = tcp.set_read_timeout(Some(Duration::from_secs(1)));
-        let request = format!(
-            "GET /v1/version HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\
-             Authorization: Bearer {}\r\n\r\n",
-            self.token
-        );
-        common::over(tcp, &self.ca_pem, request.as_bytes())
+        let request = "GET /v1/version HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+        common::over(tcp, &self.ca_pem, Some(&self.key), request.as_bytes())
             .is_ok_and(|b| b.starts_with(b"HTTP/1.1 200 "))
     }
 
-    fn send(&self, token: &str, method: &str, path: &str, body: &str) -> (u16, Vec<u8>) {
+    /// A request made with the key file `key` (none: no client certificate).
+    fn send(&self, key: Option<&str>, method: &str, path: &str, body: &str) -> (u16, Vec<u8>) {
         let request = format!(
-            "{method} {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\nAuthorization: Bearer {token}\r\n\
+            "{method} {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\
              Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         );
-        let b = common::exchange(&self.api, &self.ca_pem, request.as_bytes());
+        let b = common::exchange(&self.api, &self.ca_pem, key, request.as_bytes());
         let head = b.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
         let text = std::str::from_utf8(&b[..head]).unwrap();
         (text[9..12].parse().unwrap(), b[head + 4..].to_vec())
     }
 
     fn get(&self, path: &str) -> String {
-        let (status, b) = self.send(&self.token, "GET", path, "");
+        let (status, b) = self.send(Some(&self.key), "GET", path, "");
         assert_eq!(status, 200, "{path}");
         String::from_utf8(b).unwrap()
     }
@@ -185,12 +207,12 @@ impl Running {
     }
 
     fn post(&self, path: &str, body: &str) {
-        let (status, b) = self.send(&self.token, "POST", path, body);
+        let (status, b) = self.send(Some(&self.key), "POST", path, body);
         assert_eq!(status, 200, "{path} {}", String::from_utf8_lossy(&b));
     }
 
     fn backup(&self) -> Vec<u8> {
-        let (status, b) = self.send(&self.token, "GET", "/v1/platform/backup", "");
+        let (status, b) = self.send(Some(&self.key), "GET", "/v1/platform/backup", "");
         assert_eq!(status, 200);
         b
     }
@@ -248,7 +270,7 @@ fn backup_and_restore() {
     );
     let volumes = r.get(VOLUMES);
     let backup = r.backup();
-    assert_eq!(r.send("wrong", "GET", "/v1/platform/backup", "").0, 401);
+    assert_eq!(r.send(None, "GET", "/v1/platform/backup", "").0, 401);
     let file = dir.path().join("backup");
     std::fs::write(&file, &backup).unwrap();
     // None of it can be read.
@@ -261,10 +283,11 @@ fn backup_and_restore() {
         torngatd(&["new-recovery-code"], &a, ""),
         "torngatd is running on this state directory (stop it first)",
     );
-    let old_token = r.token.clone();
     drop(r);
 
-    // The restored machine has another address than the backup's member 1 (which has none).
+    // The restored machine has another address than the backup's member 1 (which has none), and
+    // the administrator another key: it replaces the backup's.
+    let (new_key, new_fp) = common::admin_key();
     let args = [
         "restore",
         "--backup",
@@ -274,6 +297,8 @@ fn backup_and_restore() {
         "--allow-unsealed-root",
         "--peer-address",
         "192.0.2.20",
+        "--admin-key",
+        &new_fp,
     ];
     let b = dir.path().join("b");
     let mut mistyped = first.clone().into_bytes();
@@ -326,7 +351,7 @@ fn backup_and_restore() {
     );
     let same = |f: &str| std::fs::read(a.join(f)).unwrap() == std::fs::read(b.join(f)).unwrap();
     assert!(same("pki/ca.pem") && same("pki/ca.key"));
-    assert!(!same("identity/node.key") && !same("admin-token"));
+    assert!(!same("identity/node.key"));
     // The API's key is not in the backup: the restored controller has a new one, and a
     // certificate for it from the same CA.
     assert!(!same("pki/api.key") && !same("pki/api.pem"));
@@ -336,7 +361,7 @@ fn backup_and_restore() {
     let api_der = torngat_pki::pem_certs(&api).unwrap().remove(0);
     assert!(torngat_pki::issued_by(&api_der, &ca_der));
 
-    let r = run(&b);
+    let r = run_as(&b, &new_key);
     // Not just the record from the backup: the node connected with its new identity.
     let end = Instant::now() + Duration::from_secs(30);
     while r.registered() == registered {
@@ -369,8 +394,9 @@ fn backup_and_restore() {
     assert_ne!(restored["since"], member["since"], "{restored}");
     assert_eq!(strip(&r.get(VOLUMES)), strip(&volumes));
     assert!(!r.get(TOKENS).contains("created by init"));
-    assert_eq!(r.send(&old_token, "GET", TOKENS, "").0, 401);
-    assert_eq!(r.send("wrong", "GET", TOKENS, "").0, 401);
+    // The backup's key is replaced: refused, as a caller without a key is.
+    assert_eq!(r.send(Some(&KEY.0), "GET", TOKENS, "").0, 401);
+    assert_eq!(r.send(None, "GET", TOKENS, "").0, 401);
     // Backups of the restored cluster open with the same code.
     let again = dir.path().join("again");
     std::fs::write(&again, r.backup()).unwrap();
@@ -396,7 +422,7 @@ fn backup_and_restore() {
 
     // A new code opens later backups only.
     let second = code(&ok(torngatd(&["new-recovery-code"], &b, "")));
-    let r = run(&b);
+    let r = run_as(&b, &new_key);
     std::fs::write(&again, r.backup()).unwrap();
     drop(r);
     let d = dir.path().join("d");
@@ -437,7 +463,7 @@ fn a_restore_at_another_address_sets_the_node_s_own_peer_address() {
             edit(&mut spec);
             let body = serde_json::json!({"etag": n["metadata"]["etag"], "spec": spec});
             answer = r.send(
-                &r.token,
+                Some(&r.key),
                 "PATCH",
                 "/v1/platform/nodes/n1",
                 &body.to_string(),
@@ -766,13 +792,14 @@ fn set_aside(data: &Path) -> Vec<String> {
 }
 
 /// A restore in place on the cluster's own stopped controller (a single node whose store is lost
-/// or wrong): it keeps its node key, its identity and its admin token file (the token still opens
-/// the API: its digest replaces the backup's), sets its copy of the store aside (`replaced/<old
-/// cluster uid>-<time>/`, with `store/` and `section.json`) and never deletes it, makes the node a
-/// new member, and it starts and serves its own agent. A second restore makes a second copy;
+/// or wrong): refused without `--admin-key`, before anything is written; with it, it keeps its
+/// node key and its identity, takes the key given as its one administrator key (a second key the
+/// backup holds does not come back), sets its copy of the store aside (`replaced/<old cluster
+/// uid>-<time>/`, with `store/` and `section.json`) and never deletes it, makes the node a new
+/// member, and it starts and serves its own agent. A second restore makes a second copy;
 /// `member reset --replaced` deletes them, after its confirmation.
 #[test]
-fn a_restore_in_place_keeps_the_node_its_key_and_its_admin_token() {
+fn a_restore_in_place_keeps_the_node_and_its_key_and_takes_the_key_given() {
     let dir = tempfile::tempdir().unwrap();
     let a = dir.path().join("a");
     let init = [
@@ -788,16 +815,19 @@ fn a_restore_in_place_keeps_the_node_its_key_and_its_admin_token() {
     let first = code(&ok(torngatd(&init, &a, "")));
     let r = run(&a);
     r.wait_node();
+    // A second key, in the backup.
+    let (spare_key, spare_fp) = common::admin_key();
+    r.post(
+        "/v1/platform/adminKeys",
+        &format!(r#"{{"name":"spare","fingerprint":"{spare_fp}"}}"#),
+    );
+    assert_eq!(r.send(Some(&spare_key), "GET", TOKENS, "").0, 200);
     let file = dir.path().join("backup");
     std::fs::write(&file, r.backup()).unwrap();
     drop(r);
     let old_uid = std::fs::read_to_string(a.join("store/cluster")).unwrap();
     let kept = |f: &str| std::fs::read(a.join(f)).unwrap();
-    let (key, cert, token) = (
-        kept("identity/node.key"),
-        kept("identity/node.pem"),
-        kept("admin-token"),
-    );
+    let (key, cert) = (kept("identity/node.key"), kept("identity/node.pem"));
     let args = [
         "restore",
         "--backup",
@@ -806,6 +836,13 @@ fn a_restore_in_place_keeps_the_node_its_key_and_its_admin_token() {
         "none",
         "--allow-unsealed-root",
     ];
+    // Every restore takes the key: in place too, refused before anything is written.
+    let before = tree(&a);
+    refused(
+        torngatd_as_given(&args, &a, &format!("{first}\nyes\n")),
+        "--admin-key",
+    );
+    assert!(tree(&a) == before, "nothing written");
     refused(
         torngatd(&args, &a, &format!("{first}\nno\n")),
         "not restored",
@@ -835,26 +872,20 @@ fn a_restore_in_place_keeps_the_node_its_key_and_its_admin_token() {
         "a new cluster uid"
     );
     assert_eq!(
-        (
-            kept("identity/node.key"),
-            kept("identity/node.pem"),
-            kept("admin-token")
-        ),
-        (key, cert, token.clone()),
-        "the node's key, certificate and admin token kept"
+        (kept("identity/node.key"), kept("identity/node.pem")),
+        (key, cert),
+        "the node's key and certificate kept"
     );
     let cfg = node_json(&a);
     assert_eq!(
         (&cfg["role"], &cfg["controller"], &cfg["member"]["id"]),
         (&json("controller"), &serde_json::Value::Null, &json(2))
     );
+    // The key given opens the API (`run` waits for a call made with it); the backup's other
+    // key is refused.
     let r = run(&a);
-    assert_eq!(
-        r.token.as_bytes(),
-        &token[..],
-        "the old token opens the API"
-    );
     r.wait_node();
+    assert_eq!(r.send(Some(&spare_key), "GET", TOKENS, "").0, 401);
     let member = r.member();
     assert_eq!(
         (&member["id"], &member["state"]),
@@ -962,8 +993,8 @@ fn a_restore_in_place_on_a_joined_node_makes_it_the_controller() {
 }
 
 /// `member reset` on the first controller: refused without `--controller` and without the
-/// confirmation; with both it writes the role of an agent with that address, removes the store,
-/// the keys and the admin token, and the node starts as a plain node (the real program).
+/// confirmation; with both it writes the role of an agent with that address, removes the store
+/// and the keys, and the node starts as a plain node (the real program).
 #[test]
 fn a_reset_makes_the_first_controller_a_plain_node() {
     let dir = tempfile::tempdir().unwrap();
@@ -1008,7 +1039,7 @@ fn a_reset_makes_the_first_controller_a_plain_node() {
             &serde_json::Value::Null
         )
     );
-    for gone in ["store", "pki", "keys/platform.key", "admin-token"] {
+    for gone in ["store", "pki", "keys/platform.key"] {
         assert!(!a.join(gone).exists(), "{gone}");
     }
     assert!(a.join("identity/node.key").exists());
@@ -1096,10 +1127,7 @@ fn controller_with_backup(dir: &Path, file: &str) -> String {
 
 /// Every check of a restore in place is made before anything is moved or written: a CA in `pki/`
 /// that is not the backup's, a platform key that is not the backup's, no node certificate or one
-/// that cannot be read, an admin token file (on a node whose role is the controller's) that cannot
-/// be read or is not a token (on a node whose role is not the controller's, one that is not a
-/// regular file), a half-made admin token, and a key in a file while the backup's cluster requires
-/// TPMs: each refused, the node's files (its store, member directory and
+/// that cannot be read, and a key in a file while the backup's cluster requires TPMs: each refused, the node's files (its store, member directory and
 /// `node.json` included) byte for byte as they were, and nothing set aside. Answered `no` at the
 /// prompt, the same, and its old store (which names another controller) is not read: nothing
 /// said of it. With every file back, the restore is taken, and once confirmed it names that
@@ -1134,20 +1162,9 @@ fn a_restore_in_place_refused_leaves_the_node_as_it_was() {
         from_other("pki/ca.key")(a);
     };
     let other_platform = from_other("keys/platform.key");
-    let token =
-        |text: &'static str| move |a: &Path| write_private(&a.join("admin-token"), text.as_bytes());
-    let half_made = |a: &Path| write_private(&a.join("admin-token.new"), &[b'x'; 40]);
     // The backup, the files the change touches (put back after), the change, the refusal.
     type Case<'a> = (&'a str, &'a [&'a str], &'a dyn Fn(&Path), &'a str);
-    // A node whose role is not the controller's, with an admin token file that is not a file.
-    let as_agent = |a: &Path| {
-        let mut cfg = node_json(a);
-        cfg["role"] = json("agent");
-        write_private(&a.join("node.json"), &serde_json::to_vec(&cfg).unwrap());
-        std::fs::remove_file(a.join("admin-token")).unwrap();
-        std::fs::create_dir(a.join("admin-token")).unwrap();
-    };
-    let cases: [Case; 9] = [
+    let cases: [Case; 5] = [
         (
             "backup",
             &["pki/ca.pem", "pki/ca.key"],
@@ -1171,33 +1188,6 @@ fn a_restore_in_place_refused_leaves_the_node_as_it_was() {
             &["identity/node.pem"],
             &|a| write_private(&a.join("identity/node.pem"), b"not a certificate"),
             "identity/node.pem: ",
-        ),
-        (
-            "backup",
-            &["admin-token"],
-            &|a| {
-                std::fs::remove_file(a.join("admin-token")).unwrap();
-                std::fs::create_dir(a.join("admin-token")).unwrap();
-            },
-            "admin-token: Is a directory",
-        ),
-        (
-            "backup",
-            &["admin-token"],
-            &token("short"),
-            "admin-token: admin token must be at least",
-        ),
-        (
-            "backup",
-            &["node.json", "admin-token"],
-            &as_agent,
-            "admin-token: not a regular file, so it cannot be replaced",
-        ),
-        (
-            "backup",
-            &["admin-token.new"],
-            &half_made,
-            "admin-token.new exists",
         ),
         (
             "tpm-backup",
@@ -1291,7 +1281,7 @@ fn a_restore_in_place_refused_leaves_the_node_as_it_was() {
 /// set aside (its store and `section.json` moved, `node.json` as it was), after the restored
 /// store was filled and before `node.json` was written, or between the CA's two files (only
 /// `pki/ca.pem` there). The rerun finishes: `node.json` the
-/// controller's, the node the restored store's voter with its admin token kept; the copies already
+/// controller's, the node the restored store's voter with the backup's administrator key; the copies already
 /// set aside stay, and the rerun sets aside what it finds as another one.
 #[test]
 fn a_restore_in_place_cut_part_way_converges_when_run_again() {
@@ -1310,7 +1300,6 @@ fn a_restore_in_place_cut_part_way_converges_when_run_again() {
             .unwrap();
         assert!(copied.success());
     }
-    let token = std::fs::read(a.join("admin-token")).unwrap();
     let converged = |d: &Path, copies: usize| {
         let cfg = node_json(d);
         assert_eq!(
@@ -1318,8 +1307,8 @@ fn a_restore_in_place_cut_part_way_converges_when_run_again() {
             (&json("controller"), &serde_json::Value::Null, &json(2))
         );
         assert_eq!(set_aside(d).len(), copies, "{:?}", set_aside(d));
+        // The backup's key opens the API (`run` waits for a call made with it).
         let r = run(d);
-        assert!(r.token.as_bytes() == &token[..], "the admin token kept");
         r.wait_node();
         let member = r.member();
         assert_eq!(
@@ -1376,10 +1365,9 @@ fn a_restore_in_place_cut_part_way_converges_when_run_again() {
 /// A restore on an empty directory refuses `--name` of another node the backup holds, before
 /// anything is written, and takes the backup's controller's own name. A restore in place on a
 /// plain node (here one that joined after the backup, whose key the backup does not know: restore
-/// says it cannot prove its boot) does not keep an admin token file found there: a stray copy of
-/// the old controller's token gets a new token in its place and does not open the restored API.
+/// says it cannot prove its boot) makes it the controller, the backup's administrator key in force.
 #[test]
-fn a_restore_takes_no_other_node_s_name_and_no_stray_admin_token() {
+fn a_restore_takes_no_other_node_s_name() {
     let dir = tempfile::tempdir().unwrap();
     let first = controller_with_backup(dir.path(), "before-join");
     let a = dir.path().join("a");
@@ -1418,8 +1406,6 @@ fn a_restore_takes_no_other_node_s_name_and_no_stray_admin_token() {
     let said = ok(torngatd_with(&named("n1"), &c, &format!("{first}\nyes\n")));
     assert!(said.contains("Restored controller n1"), "{said}");
 
-    let stray = std::fs::read_to_string(a.join("admin-token")).unwrap();
-    write_private(&b.join("admin-token"), stray.as_bytes());
     let o = torngatd_with(
         &restore_args(&dir.path().join("before-join")),
         &b,
@@ -1433,10 +1419,7 @@ fn a_restore_takes_no_other_node_s_name_and_no_stray_admin_token() {
             && said.contains("The old controllers must be off for good."),
         "{said}"
     );
-    let token = std::fs::read_to_string(b.join("admin-token")).unwrap();
-    assert!(token != stray, "a new token, the stray one not kept");
     let r = run(&b);
-    assert!(r.token == token, "the new token in use");
     r.wait_node();
-    assert_eq!(r.send(&stray, "GET", "/v1/platform/nodes", "").0, 401);
+    assert_eq!(r.send(None, "GET", "/v1/platform/nodes", "").0, 401);
 }

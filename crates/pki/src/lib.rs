@@ -24,6 +24,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod admin;
 pub mod ca;
 pub mod member;
 pub mod tls;
@@ -337,7 +338,12 @@ pub fn pem_certs(pem: &[u8]) -> Result<Vec<Vec<u8>>, PkiError> {
     Ok(blocks.into_iter().map(pem::Pem::into_contents).collect())
 }
 
-/// A fresh random secret: 32 bytes, lowercase hex (e.g. a bootstrap admin token).
+/// A certificate (DER) as PEM.
+pub fn cert_pem(der: &[u8]) -> String {
+    pem::encode(&pem::Pem::new("CERTIFICATE", der.to_vec()))
+}
+
+/// A fresh random secret: 32 bytes, lowercase hex.
 pub fn random_secret() -> Result<String, PkiError> {
     Ok(hex(&random::<32>()?))
 }

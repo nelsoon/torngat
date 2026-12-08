@@ -5,7 +5,8 @@
 //! idempotent creates (AIP-155), AIP-193 errors.
 //!
 //! Security rules enforced here (see docs/SECURITY-NOTES.md):
-//! - every request is authenticated before routing;
+//! - every request is authenticated before routing: the key its connection's client proved in the
+//!   TLS handshake must be one of the administrator keys the store keeps ([`admin_keys`]);
 //! - server-set fields in request bodies are ignored;
 //! - all user input is validated at this boundary (names in paths, specs, labels, sizes).
 //!
@@ -20,6 +21,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod admin_keys;
 pub mod auth;
 mod backup;
 mod console;
@@ -54,7 +56,7 @@ use tokio::sync::Semaphore;
 use torngat_store::Store;
 use tower::ServiceExt;
 
-pub use auth::AdminToken;
+pub use auth::ClientKey;
 pub use backup::Backup;
 pub use console::{ConsoleError, Consoles, Session as ConsoleSession};
 pub use error::ApiError;
@@ -73,7 +75,8 @@ pub const HEAD_TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Clone, Debug)]
 pub struct AppState {
     pub store: Store,
-    pub token: AdminToken,
+    /// The administrator keys as last read, shared by every request ([`admin_keys::KeyCache`]).
+    pub admin_keys: admin_keys::KeyCache,
     /// Pin of the cluster CA, embedded in the join tokens this server hands out.
     pub ca_hash: torngat_pki::CaHash,
     pub backup: Backup,
@@ -154,6 +157,14 @@ pub fn router(state: AppState) -> Router {
             get(settings::get_images).put(settings::put_images),
         )
         .route("/v1/platform/backup", get(backup::get_backup))
+        .route(
+            "/v1/platform/adminKeys",
+            get(admin_keys::get_keys).post(admin_keys::add_key),
+        )
+        .route(
+            "/v1/platform/adminKeys/{name}",
+            axum::routing::delete(admin_keys::remove_key),
+        )
         .route(
             "/v1/platform/storagePools",
             get(storage::list_pools).post(storage::create_pool),
@@ -298,7 +309,9 @@ impl Listener {
 /// Serves the API on TLS connections (handshake done, by the caller) until `incoming` ends: only
 /// TLS streams are taken, so there is no way to fall back to plain HTTP. On the [`Network`]
 /// listener refused requests are limited per address ([`auth::RefusalLimit`]); the [`Loopback`]
-/// one serves loopback callers only.
+/// one serves loopback callers only. Each request carries the key its connection's client proved
+/// in the handshake ([`ClientKey`]): the server's TLS must check that proof
+/// ([`torngat_pki::admin::AdminVerifier`]).
 ///
 /// [`Network`]: Listener::Network
 /// [`Loopback`]: Listener::Loopback
@@ -310,8 +323,20 @@ pub async fn serve_tls<S>(
 where
     S: Stream<Item = std::io::Result<tokio_rustls::server::TlsStream<TcpStream>>>,
 {
+    serve_app(incoming, router(state), listener).await
+}
+
+/// [`serve_tls`] of `app`: [`router`], or (tests) a layer around it.
+pub(crate) async fn serve_app<S>(
+    incoming: S,
+    app: Router,
+    listener: Listener,
+) -> Result<(), ServeError>
+where
+    S: Stream<Item = std::io::Result<tokio_rustls::server::TlsStream<TcpStream>>>,
+{
     let limit = (listener == Listener::Network).then(auth::RefusalLimit::default);
-    let conns = Connections::new(router(state), MAX_CONNECTIONS, limit);
+    let conns = Connections::new(app, MAX_CONNECTIONS, limit);
     let mut incoming = std::pin::pin!(incoming);
     while let Some(conn) = incoming.next().await {
         let Ok(tls) = conn else { continue };
@@ -322,9 +347,20 @@ where
             tracing::warn!(%peer, "API connection from outside on the loopback listener: closed");
             continue;
         }
-        conns.serve(tls, peer);
+        let key = client_key(tls.get_ref().1.peer_certificates());
+        conns.serve(tls, peer, key);
     }
     Err(ServeError::Stopped)
+}
+
+/// The key of the certificate a client presented (and proved: the server's verifier checked that),
+/// if any. One that is not an administrator key's kind is none (the verifier refuses such a one).
+fn client_key(chain: Option<&[tokio_rustls::rustls::pki_types::CertificateDer<'_>]>) -> ClientKey {
+    ClientKey(
+        chain
+            .and_then(|c| c.first())
+            .and_then(|c| torngat_pki::admin::AdminFingerprint::of_cert(c).ok()),
+    )
 }
 
 /// The connections of one listener, at most a number at once ([`MAX_CONNECTIONS`]), and its limit
@@ -345,8 +381,8 @@ impl Connections {
     }
 
     /// Serves HTTP/1.1 on `io` from `peer` in a task of its own, or closes it if too many are open.
-    /// With a limit, requests carry it and the peer's address for [`auth`].
-    fn serve<IO>(&self, io: IO, peer: SocketAddr)
+    /// Requests carry `key`, and with a limit, it and the peer's address, for [`auth`].
+    fn serve<IO>(&self, io: IO, peer: SocketAddr, key: ClientKey)
     where
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -363,6 +399,7 @@ impl Connections {
                 if let Some(l) = &limited {
                     req.extensions_mut().insert(l.clone());
                 }
+                req.extensions_mut().insert(key);
                 req
             },
         );
@@ -455,7 +492,11 @@ mod tests {
     /// A connection to `conns`, from the client's end.
     fn connect(conns: &Connections) -> DuplexStream {
         let (client, server) = tokio::io::duplex(4096);
-        conns.serve(server, SocketAddr::from(([192, 0, 2, 1], 1)));
+        conns.serve(
+            server,
+            SocketAddr::from(([192, 0, 2, 1], 1)),
+            ClientKey(None),
+        );
         client
     }
 

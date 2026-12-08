@@ -50,9 +50,9 @@ struct ApiArgs {
     /// The cluster CA certificate (`identity/ca.pem` of the controller).
     #[arg(long)]
     ca_file: PathBuf,
-    /// A file holding the admin token (never printed).
+    /// The administrator's key file (`torngat admin-key new`; never printed).
     #[arg(long)]
-    token_file: PathBuf,
+    key_file: PathBuf,
 }
 
 /// Which nodes: `<prefix>-<n>` for n in `from..from+count`.
@@ -140,12 +140,12 @@ struct RunArgs {
     #[arg(long)]
     control: String,
     /// The API, to check the sets against (without it, only the checks of each set alone).
-    #[arg(long, requires_all = ["ca_file", "token_file", "project"])]
+    #[arg(long, requires_all = ["ca_file", "key_file", "project"])]
     api: Option<String>,
     #[arg(long)]
     ca_file: Option<PathBuf>,
     #[arg(long)]
-    token_file: Option<PathBuf>,
+    key_file: Option<PathBuf>,
     /// `org/project` whose instances are checked.
     #[arg(long)]
     project: Option<String>,
@@ -267,7 +267,7 @@ where
 async fn provision(args: ApiArgs, nodes: Nodes, join: String, concurrency: usize) -> Res<()> {
     let stats = Arc::new(Stats::default());
     stats.rotate("provision");
-    let api = Api::new(&args.api, &args.ca_file, &args.token_file, stats.clone())?;
+    let api = Api::new(&args.api, &args.ca_file, &args.key_file, stats.clone())?;
     std::fs::create_dir_all(&nodes.dir)?;
     let dir = nodes.dir.clone();
     let todo: Vec<String> = nodes
@@ -353,7 +353,7 @@ fn not_after(pem: &[u8]) -> Option<time::OffsetDateTime> {
 async fn run(args: RunArgs) -> Res<()> {
     let stats = Arc::new(Stats::default());
     stats.rotate("start");
-    let api = match (&args.api, &args.ca_file, &args.token_file) {
+    let api = match (&args.api, &args.ca_file, &args.key_file) {
         (Some(a), Some(c), Some(t)) => Some(Api::new(a, c, t, stats.clone())?),
         _ => None,
     };
@@ -410,7 +410,7 @@ async fn run(args: RunArgs) -> Res<()> {
     }
     if api.is_none() {
         tracing::warn!(
-            "no --api, --ca-file and --token-file: the fake nodes have no role, nothing will be placed on them"
+            "no --api, --ca-file and --key-file: the fake nodes have no role, nothing will be placed on them"
         );
     }
     let n = fleet.len().max(1) as u32;
@@ -621,7 +621,7 @@ async fn api_op(
 ) -> Res<()> {
     let stats = Arc::new(Stats::default());
     stats.rotate("api");
-    let api = Api::new(&args.api, &args.ca_file, &args.token_file, stats.clone())?;
+    let api = Api::new(&args.api, &args.ca_file, &args.key_file, stats.clone())?;
     let base = project_path(&project);
     let started = Instant::now();
     match op {

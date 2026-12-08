@@ -14,18 +14,30 @@ install -m 0755 target/release/torngat /usr/local/bin/torngat
 
 ## Connect
 
-The API is served with TLS only ([the API](install.md#the-api)). On the controller itself, as root, the client works
-with no option: it talks to the loopback listener (`https://127.0.0.1:8080`) and checks it against the controller's
-own copy of the cluster's CA (`/var/lib/torngat/identity/ca.pem`). From another machine, it uses the network listener,
-on port 8443 by default:
+The API is served with TLS only ([the API](install.md#the-api)). The client proves the administrator's key in the
+handshake, from its key file (`~/.config/torngat/admin.pem` by default, made by `torngat admin-key new`, see
+[Administrator keys](#administrator-keys)). No node holds that key: use the client on the machine that has the file.
+It uses the controller's network listener, on port 8443 by default:
 
 ```sh
-# Once: copy the cluster's CA certificate from the controller, and check it.
+# Once: take the cluster's CA certificate, checked against the CA: sha256:... line that torngatd init printed.
+torngat trust --api https://<controller>:8443 --ca-fingerprint sha256:...
+export TORNGAT_API=https://<controller>:8443
+torngat node list
+```
+
+`torngat trust` connects, takes from the certificates the server presents the one whose SHA-256 is the fingerprint
+given, writes it to `~/.config/torngat/ca.pem` (or `--out FILE`, mode 0600), and uses nothing else from that
+connection: it sends no request. If no certificate has that fingerprint, it writes nothing; check the address and the
+line you kept. If the file already holds another CA certificate (a cluster set up again has a new CA), or anything
+that is not one CA certificate, it is refused and the file is left as it is: check that the new fingerprint is the
+one you expect, then run it again with `--force`. Instead, you can copy the CA certificate from the controller and
+check it yourself:
+
+```sh
 scp root@<controller>:/var/lib/torngat/identity/ca.pem ~/.config/torngat/ca.pem
 openssl x509 -in ~/.config/torngat/ca.pem -outform DER | sha256sum
 # Compare: it must be the CA: sha256:... line that torngatd init printed. If it differs, stop.
-export TORNGAT_API=https://<controller>:8443 TORNGAT_CA_FILE=~/.config/torngat/ca.pem
-torngat node list
 ```
 
 An SSH tunnel to the controller's loopback listener (`ssh -N -L 8080:127.0.0.1:8080 root@<controller>`) works too,
@@ -42,14 +54,13 @@ no option to skip the check.
   listener). Any address: the server must present the API's certificate from the cluster's CA (issued for the name
   `api.torngat`, whatever address you use); the certificate of a node or of the controller's other endpoints is
   refused. `http://` is refused: the API has no plain HTTP.
-- `--ca-file PATH` (`TORNGAT_CA_FILE`): the cluster's CA certificate, default `/var/lib/torngat/identity/ca.pem` (on
-  a node of the cluster, readable by root only). If it cannot be read, or the server cannot be verified against it,
-  the client stops before it sends the token.
-- `--token-file PATH` (`TORNGAT_TOKEN_FILE`): default `/var/lib/torngat/admin-token`, which only root can read. Copy the
-  token to a file of your own (mode 0600) to run as another user or on another machine, with a copy of the CA
-  file. The token is never taken
-  on the command line, and never printed. To replace it, stop `torngatd` on the controller and run `torngatd
-  new-admin-token` ([New admin token](changes.md#new-admin-token)).
+- `--ca-file PATH` (`TORNGAT_CA_FILE`): the cluster's CA certificate. Default: `~/.config/torngat/ca.pem` if that
+  file exists (`torngat trust` writes it there), else `/var/lib/torngat/identity/ca.pem` (on a node of the cluster,
+  readable by root only). If it cannot be read, or the server cannot be verified against it,
+  the client stops before it sends any request.
+- `--key-file PATH` (`TORNGAT_KEY_FILE`): the administrator's key file (its certificate, then its key, PEM), default
+  `~/.config/torngat/admin.pem`. The key is never taken on the command line, never printed, and never sent: the
+  client proves it in the TLS handshake. See [Administrator keys](#administrator-keys).
 - `--project ORG/PROJECT` (`TORNGAT_PROJECT`): for volumes, instances, and the images and networks of a project.
 - `-o table|json`: lists are tables by default. `get` (also `show`) always prints JSON. With `-o json`, a list is a JSON array.
 
@@ -95,6 +106,42 @@ them in `status.host` (see [A node's host image and last update](changes.md#a-no
 renew` on that node, see [A node whose certificate has expired](nodes.md#a-node-whose-certificate-has-expired)). It
 writes the token to `--out`, a file it makes with mode 0600 (it refuses one that exists), and never prints it. It is
 refused for the controller's own node, whose certificate `torngatd run` renews when it starts.
+
+## Administrator keys
+
+The cluster takes as its administrator whoever proves one of the keys it keeps: 1 to 4 keys, each with a name. It
+keeps only their fingerprints (the SHA-256 of the public key, `torngatk1-sha256:...`), which are not secrets. Each key
+stays in its file, on the machine that made it.
+
+```sh
+torngat admin-key new [--label TEXT]      # a new key in --key-file (never over a file there); prints its fingerprint
+torngat admin-key fingerprint             # the fingerprint of the key in --key-file
+torngat admin-key list                    # the keys the cluster keeps
+torngat admin-key add NAME FINGERPRINT    # at most 4 keys
+torngat admin-key remove NAME [--fingerprint FINGERPRINT]   # never the key of --key-file
+torngat --key-file ~/.config/torngat/admin.pem admin-key replace \
+  --new-key-file ~/.config/torngat/laptop-2027.pem --name laptop-2027
+```
+
+- `new` makes an ECDSA P-256 key and a certificate for it signed by itself, in a new file only you can read. Nothing
+  is sent anywhere. Give its fingerprint to `torngatd init --admin-key`, or add it with another key.
+- A certificate made again for the same key (other dates, another label) is the same key. Any other certificate (one
+  of another key, a node's) is refused like none: `401 UNAUTHENTICATED`.
+- Each request is checked against the keys the cluster keeps: a removed key is refused from its next request, also on
+  a connection already open. A console session already open runs on until it closes. A key just added is taken at
+  once through the controller that added it, and within a second through the others.
+- `remove` never removes the key the call is made with (so never the last key either): remove it with another key.
+  With `--fingerprint`, the key is removed only if the key under that name is that one (`409 ABORTED` otherwise: it
+  was replaced meanwhile).
+- Two changes made at once: one is taken, the other is answered `409 ABORTED`; list the keys again and retry.
+- `replace` adds the new key with the old one (under `--name`, here `laptop-2027`), makes one call with the new one,
+  then removes the old one, only if the key under its name is still the old one. If the new key is refused, it tries
+  once more after a second. If a step fails, it stops with an error that says which keys are kept, and exits with 1.
+  If it is cut off (a lost connection, a power cut, a change of leader), run it again: it goes on from what the
+  cluster keeps, and never leaves it without a key.
+- A lost key while another is kept: add a new key with the other one, and remove the lost one. Every key lost: on a
+  controller that is the only voter, stop `torngatd` and set one ([Set the administrator's key on the
+  node](changes.md#set-the-administrators-key-on-the-node)); with several voters, only a [restore](backup.md#restore) with `--admin-key` brings one back.
 
 ## Cluster level
 
@@ -272,9 +319,11 @@ torngat version            # the client's, and the server's if it answers
 torngat -o json version    # {"client": {...}, "server": {...} or null}
 ```
 
-`torngat version` works without a token and when the server cannot be reached: it then prints the client's version
+`torngat version` works without a key file and when the server cannot be reached: it then prints the client's version
 only, with a note on standard error (and `"server": null` with `-o json`). The server's version comes from
-`GET /v1/version` (`{"version": "...", "name": "..."}`), which needs the admin token like every other route.
+`GET /v1/version` (`{"version": "...", "name": "..."}`), which needs an administrator's key like every other route: to
+see the server's version, `torngat version` needs a key file (`--key-file`, or the default one) that the cluster
+takes.
 See [Which version runs](changes.md#which-version-runs).
 
 ## Anything else

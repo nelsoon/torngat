@@ -26,6 +26,6 @@ Torngat is pre-alpha: do not run untrusted tenants or data you cannot lose on it
 7. An unexpected recovery key prompt may be an attack: find the cause before typing it.
 8. A stolen disk is protected. A whole stolen server is not: it boots by itself.
 9. Before a node leaves your hands, [erase its disk keys](changes.md#retire-a-node).
-10. The admin token can do everything. Never share or log it.
+10. The administrator's key can do everything. Make it on your own machine, never on a node; never share or log it.
 11. The cluster's recovery code is shown once by `torngatd init`. Without it and a [backup](backup.md), a lost controller loses
     every volume.

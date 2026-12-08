@@ -32,51 +32,68 @@ node; without them no update can be made.
   backup ends, and the restored node becomes the only voter under a new member number (no longer member 1). Every
   other node loses its role `controller`.
 - It also runs in place on a stopped node of the cluster (a controller, a standby or a plain node): the node keeps its
-  name, key, volumes and its admin token file; its old store is moved to `/var/lib/torngat/replaced/`. Refused when
-  the node's CA is not the backup's, when its key is in a file while the cluster requires TPMs, or, on a node that is
-  not a controller, when its `admin-token` is not a regular file. `--name` names the node on an empty directory. See [Restore](backup.md#restore).
+  name, key and volumes; its old store is moved to `/var/lib/torngat/replaced/`. Refused when
+  the node's CA is not the backup's, or when its key is in a file while the cluster requires TPMs. `--name` names the
+  node on an empty directory. See [Restore](backup.md#restore).
 - Backups now record their cluster's identity (backup format 2). Backups of the previous version still restore; the
   previous version refuses a backup made by this one.
 - Renewal tokens of nodes are not restored: a node whose certificate expired joins again.
 - `torngatd member reset` works on a former controller, after a typed `yes`: it makes it a plain node and deletes its
-  keys and admin token files (`--controller <host:port>` on the first controller). `--replaced` deletes the copies a
+  keys (`--controller <host:port>` on the first controller). `--replaced` deletes the copies a
   restore in place set aside. See [Clear a standby's copy](nodes.md#clear-a-standbys-copy).
 - The store records which member is the first controller, in place of taking member 1 for it. A cluster set up by the
   previous version has none until it is restored from a backup or set up again.
 - A node of the previous version that held member 1 (the old first controller, reset and following a restored
   cluster) refuses the controller's leave of that record and logs an error at each try, harmlessly: update it.
 
-## New admin token
+## The administrator's key replaces the admin token
 
-`torngatd new-admin-token` replaces the admin token, also when the file holding it was lost. It works only while
-the controller is the only voting controller of the cluster (standby controllers do not count). On the controller, as
-root, with `torngatd` stopped (instances keep running):
+The API no longer takes a bearer token. The administrator is whoever proves, with a TLS client certificate, a key whose
+fingerprint the cluster keeps ([Administrator keys](cli.md#administrator-keys)). No node holds a credential of the
+administrator any more: the key is made and kept on the administrator's own machine.
+
+- `torngatd init --admin-key <fingerprint>` is required: run `torngat admin-key new` on your own machine first. `init`
+  writes no `admin-token` file. It prints the CA's fingerprint, and the `torngat trust` command that takes the CA
+  certificate from the cluster against it ([Connect](cli.md#connect)).
+- The client's `--token-file` (`TORNGAT_TOKEN_FILE`) is gone: `--key-file` (`TORNGAT_KEY_FILE`, default
+  `~/.config/torngat/admin.pem`) takes its place. On a controller there is no default credential any more. A request
+  with `Authorization: Bearer` is refused like a request without a key; the header is not read.
+- `torngatd new-admin-token` is gone: `torngatd set-admin-key` takes its place ([below](#set-the-administrators-key-on-the-node)).
+- `torngatd restore` takes `--admin-key` every time, on an empty directory and in place: the restored cluster takes
+  that key alone, never the backup's keys ([Restore](backup.md#restore)).
+- `admin-token` and `admin-token.new` files are no longer read or written; `torngatd member reset` still deletes them.
+- `torngatd set-admin-key` deletes the admin token's digest from the store, and `torngatd restore` leaves it out of
+  the restored store: a `torngatd` of an earlier version then refuses to start on that store, instead of taking the
+  old token again.
+- **After this update an existing controller does not start**: `torngatd run` stops, saying that its store holds no
+  administrator keys. On a controller that is the only voter, stop `torngatd`, run `torngatd set-admin-key` with your
+  new key's fingerprint, and start it. A cluster with several voting controllers cannot be given a key this way
+  (`set-admin-key` refuses there): stop every controller for good, [restore](backup.md#restore) a backup with
+  `--admin-key` on one machine (in place or on a new one), then make the others standby controllers again; or set the
+  cluster up again. A backup made before this update restores with `--admin-key`, as every restore.
+
+## Set the administrator's key on the node
+
+`torngatd set-admin-key <fingerprint> [--name NAME]` replaces every key the cluster keeps by this one (named `admin`
+by default). It is the way back when every key is lost. It works only while the controller is the only voting
+controller of the cluster (standby controllers do not count). On the controller, as root, with `torngatd` stopped
+(instances keep running):
 
 ```sh
 systemctl stop torngatd
-torngatd new-admin-token
+torngatd set-admin-key torngatk1-sha256:...
 systemctl start torngatd
 ```
 
-It writes the new token to `/var/lib/torngat/admin-token` (mode 0600, readable by root only) and prints only that
-path; the old token is refused from then on. Copy the new one wherever you kept the old.
-
-- It refuses, and changes nothing, while `torngatd` runs, on a node that is not the controller, on a controller set
-  up by an earlier version, and when the cluster has more than one voting controller: replacing the token is not
-  possible on such a cluster yet.
-- It writes the new token to `admin-token.new` first, then makes the cluster take it, then renames the file to
-  `admin-token`. If it is cut off in between, the next run stops and says so: start `torngatd` and try the token in
-  `admin-token.new`; if it is taken, move `admin-token.new` to `admin-token`; if it is refused, remove
-  `admin-token.new` (and run `torngatd new-admin-token` again if `admin-token` is missing or you still want a new
-  token). It gives the same instruction when the cluster did not confirm the change, or when a step after
-  it failed.
+It refuses, and changes nothing, while `torngatd` runs, on a node that is not the controller, and when the cluster has
+more than one voting controller: a lost key on such a cluster means a [restore](backup.md#restore) with `--admin-key`.
+If the store does not confirm the change, it says so: run it again.
 
 ## The admin token and the TPM vendor roots are kept in the cluster
 
 The cluster keeps the TPM vendor roots (the CA certificates given to `torngatd init --tpm-ca`) and the admin token's
-digest (what checks the token, not the token) in its own state; backups carry them. The admin token works as before:
-`torngatd init` writes it to `/var/lib/torngat/admin-token`, and `torngatd restore` makes a new one there, after
-which the old token no longer works.
+digest (what checks the token, not the token) in its own state; backups carry them. (The admin token has since been
+replaced: see [The administrator's key replaces the admin token](#the-administrators-key-replaces-the-admin-token).)
 
 - **After this update an existing controller does not start**: `torngatd run` stops with a message saying that the
   controller was set up by an earlier version. Setting it up again (`torngatd init`) makes a **new cluster**, with a
@@ -85,9 +102,6 @@ which the old token no longer works.
   made again.
 - A backup made by an earlier version is not restored: `torngatd restore` refuses it, with the same explanation,
   before it writes anything. Make a new backup once the controller is set up again.
-- The admin token can no longer be changed by editing `/var/lib/torngat/admin-token` and restarting `torngatd`: what
-  counts is what the cluster keeps. To replace it (also when the file is lost), stop `torngatd` on the controller
-  and run `torngatd new-admin-token`: see [New admin token](#new-admin-token).
 - TPM makers' certificates can no longer be added after `torngatd init` (`/var/lib/torngat/pki/tpm-roots` is no longer
   written or read). For a TPM whose maker's certificate the cluster does not have, make its join token for that TPM
   (its pin from `torngatd tpm-pin`, as `ek_sha256`).
@@ -226,7 +240,7 @@ booted. It then restarts `torngatd` to run the controller's services, and the le
 - Two voters tolerate the loss of none: with two controllers, either one down stops every change. Three or four
   tolerate one. Add controllers one at a time; `torngat member list` says how many voters may be down, and warns
   while there are exactly two that losing one for good means a restore.
-- With more than one voter, `torngatd new-admin-token` and `torngatd new-recovery-code` are refused (they work on a
+- With more than one voter, `torngatd new-admin-token` (now `set-admin-key`) and `torngatd new-recovery-code` are refused (they work on a
   controller that is the only voter of its store). `new-recovery-code` was not refused before.
 - A controller's `torngatd` now keeps its node's agent running while the controller's services cannot start because
   no leading controller is known or answers, and tries them again every 30 seconds, instead of stopping. Its copy of

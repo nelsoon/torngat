@@ -124,11 +124,27 @@ Improvement Proposals ([AIP](https://google.aip.dev)). Mutations that take time 
   voters (`Store::change_voters_if`, from the membership read) and hand leadership to a named
   voter (`Store::transfer_leader`); the membership reconciler makes its voter changes with the
   same openraft call and precondition (below).
-- Settings that every request looks at are kept in the store and read through a cache of a
-  bounded age (`torngat_store::Cached`, 5 s): the admin token's digest
-  (`platform/settings/admintoken`, checked by the API; the token itself is only in the file
-  `torngatd init` wrote) and the TPM vendor roots (`platform/settings/tpmroots`, checked by TPM
-  joins). Both are versioned values, carried by backups; a value that cannot be read refuses the
+- The administrator is known by a key, not a secret on a node. `torngat admin-key new` makes an
+  ECDSA P-256 key and a self-signed certificate on the administrator's machine; the store keeps
+  1 to 4 named fingerprints (SHA-256 of the public key) at `platform/settings/adminkeys`
+  (versioned, `crates/apiserver/src/admin_keys.rs`, carried by backups), written by `torngatd
+  init --admin-key`, `restore --admin-key`, `set-admin-key` (offline, only voter) and the
+  `/v1/platform/adminKeys` routes (compare-and-swap; never fewer than one, never the caller's own
+  key; a removal can name the fingerprint it expects). `set-admin-key` and `restore` delete the
+  admin token's digest (`platform/settings/admintoken`), so a binary made before keys refuses the
+  store; `restore` never takes the backup's keys. Both API listeners use
+  `torngat_pki::admin::api_server_config` (HTTP/1.1, no early data) and ask for a client
+  certificate without requiring one (`AdminVerifier`: one certificate, a P-256 key, its possession
+  proved by the handshake; no issuer, name or date is checked). `serve_tls` puts the fingerprint
+  of the connection's certificate on each request (`ClientKey`), and `require_admin` refuses a key
+  not in a list read at most 1 s ago (`admin_keys::KeyCache`, a coalesced `Cached`: a flood of
+  unknown keys costs one read per second) and confirms a listed key with a linearizable read: a
+  removed key is refused from its next request; an added one is taken at once on the controller
+  that wrote it, within 1 s elsewhere. `Authorization` is not read. A store without readable keys
+  is refused by `torngatd run`.
+- Settings that every join looks at are kept in the store and read through a cache of a bounded
+  age (`torngat_store::Cached`, 5 s): the TPM vendor roots (`platform/settings/tpmroots`, checked
+  by TPM joins), a versioned value carried by backups; a value that cannot be read refuses the
   request.
 - The cluster level (`platform/settings/level`, `crates/members/src/level.rs`) is the release,
   `year.release`, that every member of the store's Raft group runs: a versioned value
@@ -225,8 +241,9 @@ of the model from day one.
   member under an id above every id of the backup: the only voter, the first controller, for its
   key (at `--peer-address` if given, also as the node's `spec.peer_address`, else at the address
   its node had). It runs on an empty state directory or in place on a stopped node of the backup's
-  cluster (same CA; not a file key where TPMs are required), which keeps its name, key, volumes
-  and admin token file; the node's old `store/` and `member/` move to
+  cluster (same CA; not a file key where TPMs are required), which keeps its name, key and
+  volumes (`--admin-key` is required either way: the restored store holds that key alone, never
+  the backup's keys); the node's old `store/` and `member/` move to
   `replaced/<old cluster uid>-<UTC time>/` (`-2`, `-3`, ... within the same second) with its old member section (`section.json`,
   versioned, `crates/torngatd/src/replaced.rs`), never deleted but by `torngatd member reset
   --replaced`; once confirmed, and before that move, it names the other controllers the old store

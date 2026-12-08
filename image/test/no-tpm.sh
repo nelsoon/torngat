@@ -40,15 +40,17 @@ expect_up "second boot, Secure Boot on"
 expect_enforced
 if guest torngat-seal-root >"$work/out" 2>&1; then fail "sealed without a TPM"; fi
 grep -q 'made without a TPM' "$work/out" || { cat "$work/out" >&2; fail "unexpected seal refusal"; }
-guest torngatd init --name n1 --tpm optional --allow-unsealed-root >"$work/out" 2>&1 || { tail -3 "$work/out" >&2; fail "init"; }
+fp=$(admin_key "$work/admin.pem") || fail "making the administrator's key"
+guest torngatd init --name n1 --tpm optional --allow-unsealed-root --admin-key "$fp" >"$work/out" 2>&1 || { tail -3 "$work/out" >&2; fail "init"; }
 guest systemctl start torngatd
-# The API is TLS only, checked as api.torngat against the cluster CA. The token stays in the guest and
-# only goes to openssl through a pipe.
+# The API is TLS only, checked as api.torngat against the cluster CA. The request is made from the
+# guest, with a copy of the test's administrator key (a test key, in a file only root reads).
+guest 'umask 077 && cat >/root/admin.pem' <"$work/admin.pem"
 ca_file=/var/lib/torngat/identity/ca.pem
 tls_opts="-servername api.torngat -verify_hostname api.torngat -verify_return_error -no-CApath -no-CAstore -CAfile $ca_file"
 nodes_over() { # HOST:PORT; prints the response to an authenticated GET
-  guest 'printf "GET /v1/platform/nodes HTTP/1.0\r\nHost: api.torngat\r\nAuthorization: Bearer %s\r\n\r\n" "$(cat /var/lib/torngat/admin-token)" |
-    openssl s_client -quiet -connect '"$1 $tls_opts"' 2>/dev/null'
+  guest 'printf "GET /v1/platform/nodes HTTP/1.0\r\nHost: api.torngat\r\n\r\n" |
+    openssl s_client -quiet -cert /root/admin.pem -key /root/admin.pem -connect '"$1 $tls_opts"' 2>/dev/null'
 }
 for _ in $(seq 30); do
   nodes_over 127.0.0.1:8080 >"$work/nodes" 2>/dev/null || true

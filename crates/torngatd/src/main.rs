@@ -1,7 +1,7 @@
 //! `torngatd`: the Torngat node daemon.
 //!
-//! - `init`: create a new cluster on this node (CA, controller, first node, admin token, first
-//!   join token).
+//! - `init`: create a new cluster on this node (CA, controller, first node, first join token),
+//!   with the administrator's key fingerprint.
 //! - `join`: enroll this node into an existing cluster with a join token.
 //! - `renew`: get a new certificate for this node with a renewal token (the way back for a node
 //!   whose certificate has expired).
@@ -11,7 +11,8 @@
 //! - `member reset`: clear this node's copy of the store (a standby controller), with the daemon
 //!   stopped.
 //! - `new-recovery-code`: make the code that opens later backups.
-//! - `new-admin-token`: replace the admin token (offline, on a controller that is the only voter).
+//! - `set-admin-key`: replace the administrator keys by one (offline, on a controller that is the
+//!   only voter).
 //! - `tpm-pin`: print this machine's TPM endorsement key pin, to pre-register it on a join token.
 //!
 //! State directory layout. The root is 0711 (others may traverse, not list: the unprivileged QEMU
@@ -23,8 +24,6 @@
 //! pki/                ca.pem, ca.key, controller.pem (chain), controller.key, api.pem (chain),
 //!                     api.key — controller only
 //! keys/               platform.key, which every volume depends on — controller only
-//! admin-token         bootstrap admin token for the API — only where `init` made the cluster
-//!                     (the store keeps its digest; the TPM vendor roots are in the store too)
 //! store/              replicated store, and its cluster uid (`cluster`) — members of the store only
 //! member/             peer.pem, a non-voting member's peer certificate — those members only
 //! instances/          workload runtime state
@@ -106,6 +105,13 @@ enum Cmd {
         /// Node name, unique in the cluster.
         #[arg(long)]
         name: String,
+        /// The fingerprint of the administrator's key (`torngatk1-sha256:<64 hex>`), which
+        /// `torngat admin-key new` made and printed on the administrator's own machine: the key
+        /// the API takes, kept as `admin`. No secret is made or written here.
+        // A value that starts with `-` (a key file pasted by mistake) is taken as the value, which
+        // the fingerprint check refuses without echoing it: clap would echo it whole.
+        #[arg(long, allow_hyphen_values = true)]
+        admin_key: String,
         /// Whether nodes must hold their key in an attested TPM.
         #[arg(long, value_enum, default_value_t = TpmRequirement::Required)]
         tpm: TpmRequirement,
@@ -182,11 +188,18 @@ enum Cmd {
         #[arg(long, default_value = "/var/lib/torngat")]
         data: PathBuf,
     },
-    /// Replace the admin token: a new one in `admin-token`, the old one refused from then on
-    /// (stop torngatd first; a controller that is the only voter of its store).
-    NewAdminToken {
+    /// Replace the administrator keys by this one, the others refused from then on (stop torngatd
+    /// first; a controller that is the only voter of its store): the way back after a lost key,
+    /// and the way to bring a cluster made before administrator keys across.
+    SetAdminKey {
         #[arg(long, default_value = "/var/lib/torngat")]
         data: PathBuf,
+        /// The key's fingerprint, `torngatk1-sha256:<64 hex>` (`torngat admin-key new`).
+        #[arg(allow_hyphen_values = true)]
+        fingerprint: String,
+        /// Its name in the cluster.
+        #[arg(long, default_value = "admin")]
+        name: String,
     },
     /// Set this machine up as the one controller of the cluster a backup was made of: on an empty
     /// state directory, or in place on a stopped node of that cluster (its name, key, volumes and
@@ -217,6 +230,12 @@ enum Cmd {
         /// controller that made the backup). In place, the node keeps its own.
         #[arg(long)]
         name: Option<String>,
+        /// The administrator's key fingerprint (`torngatk1-sha256:<64 hex>`), required for
+        /// every restore, on an empty state directory and in place: it is the restored cluster's
+        /// one administrator key, kept as `admin`; the backup's keys are not restored (a key
+        /// removed since the backup does not come back).
+        #[arg(long, allow_hyphen_values = true)]
+        admin_key: String,
     },
     /// This node's membership of the store (a standby controller).
     Member {
@@ -302,7 +321,7 @@ enum MemberCmd {
     /// Clear this node's copy of the store, with torngatd stopped (root only): removes the member
     /// section of node.json, the store and member directories, and the keys a controller holds;
     /// nothing else. On a controller (one of a cluster replaced by a restore) it asks for a
-    /// confirmation first, makes it a plain node and removes its admin token files too. After a
+    /// confirmation first and makes it a plain node. After a
     /// restore, run it on each controller and standby controller the restore names.
     Reset {
         #[arg(long, default_value = "/var/lib/torngat")]
@@ -449,7 +468,7 @@ fn node_name(raw: &str) -> Res<Name> {
 /// Holds `data`, the node's state directory, for as long as the file returned is open: an
 /// exclusive `flock` on the directory itself, which `run` holds while the daemon runs (released
 /// with the process) and `member reset` and the offline commands of a controller
-/// (`new-recovery-code`, `new-admin-token`, through [`open_offline`]) take before they read or
+/// (`new-recovery-code`, `set-admin-key`, through [`open_offline`]) take before they read or
 /// change anything. Refused while another process holds it.
 fn hold_state(data: &Path) -> Res<std::fs::File> {
     let dir = std::fs::File::open(data).map_err(|e| format!("{}: {e}", data.display()))?;
@@ -593,186 +612,73 @@ async fn open_store_unled(
     Ok(store)
 }
 
-/// `torngatd new-admin-token`: replaces the admin token of a stopped controller that is the only
-/// voter of its store. The order keeps a token file whose token the store does not check from
-/// going unnoticed:
-/// 1. the new token is written to [`ADMIN_TOKEN_NEXT`] (0600, a new file); a crash here leaves
-///    the old token in force and that file unused;
-/// 2. its digest replaces the stored one (compare-and-swap on the record read); a crash after it
-///    leaves the new token in force, in [`ADMIN_TOKEN_NEXT`] only;
-/// 3. that file is renamed over [`ADMIN_TOKEN`] (atomic), and the directory synced.
-///
-/// So the command refuses to start while [`ADMIN_TOKEN_NEXT`] exists, and says what to do: if the
-/// old token is refused once `torngatd` runs, the new file holds the token, to be moved into
-/// place; otherwise it is to be removed. A store write that failed without committing removes the
-/// file; one whose outcome is unknown keeps it and says so.
-async fn new_admin_token_cmd(data: PathBuf) -> Res<()> {
-    let next = data.join(ADMIN_TOKEN_NEXT);
-    let token = data.join(ADMIN_TOKEN);
+/// The administrator key that `init`, `restore` and `set-admin-key` keep: the fingerprint given
+/// (checked before anything is written), under `name`.
+pub(crate) fn admin_keys_from(
+    fingerprint: &str,
+    name: &str,
+) -> Res<torngat_apiserver::admin_keys::AdminKeys> {
+    let fp = torngat_pki::admin::AdminFingerprint::parse(fingerprint)
+        .map_err(|e| format!("the administrator key: {e}"))?;
+    let name = Name::new(name).map_err(|e| format!("invalid key name {name:?}: {e}"))?;
+    Ok(torngat_apiserver::admin_keys::AdminKeys::one(name, fp))
+}
+
+/// The name `init` and `restore` give the administrator key.
+pub(crate) const ADMIN_KEY_NAME: &str = "admin";
+
+/// `torngatd set-admin-key`: replaces the administrator keys of a stopped controller that is the
+/// only voter of its store by one key (a compare-and-swap on the value read, or on its absence: a
+/// store made before administrator keys has none), after deleting the admin token's digest such a
+/// store holds ([`replace_admin_keys`]: a binary made before administrator keys then refuses the
+/// store). Nothing else is written; no secret is made.
+async fn set_admin_key_cmd(data: PathBuf, fingerprint: &str, name: &str) -> Res<()> {
+    let keys = admin_keys_from(fingerprint, name)?;
     let (_running, store) = open_offline(&data).await?;
-    // Only now, the store's lock held: another run is not in progress.
-    if next.exists() {
-        let said = format!(
-            "{} is there: an earlier new-admin-token was interrupted, and that file may hold the \
-             token the store checks. {}",
-            next.display(),
-            which_token(&token, &next),
-        );
-        // The instruction first, whatever stopping the store does.
-        return Err(match store.shutdown().await {
-            Ok(()) => said,
-            Err(s) => format!("{said} (stopping the store failed too: {s})"),
-        }
-        .into());
-    }
-    let replaced = async {
-        let key = torngat_apiserver::auth::admin_token_key()?;
-        let current = store.get(&key).await?;
-        let Some(current) =
-            current.filter(|v| torngat_apiserver::auth::TokenDigest::decode(&v.value).is_some())
-        else {
-            return Err::<(), Box<dyn std::error::Error + Send + Sync>>(
-                format!(
-                    "this controller's store holds no admin token digest this version reads: it \
-                     was set up by an earlier version. {SET_UP_AGAIN}"
-                )
-                .into(),
-            );
-        };
-        // The new file, then its directory entry, before the store takes its digest: after a
-        // power loss the token in force is always in a file. Any failure until the store write:
-        // the file goes, the old token is unchanged.
-        let prepared = (|| -> Res<Vec<u8>> {
-            let digest = new_admin_token(&next)?;
-            std::fs::File::open(&data)
-                .and_then(|d| d.sync_all())
-                .map_err(|e| format!("{}: {e}", data.display()))?;
-            Ok(digest.encode()?)
-        })();
-        let value = prepared.map_err(|e| unchanged(&e, &token, &next))?;
-        let written = store
-            .put(
-                key,
-                value,
-                torngat_store::Precondition::Revision(current.revision),
-            )
-            .await;
-        if let Err(e) = written {
-            return Err(digest_not_written(digest_write(&e), &e, &token, &next).into());
-        }
-        // From here the new token is in force.
-        std::fs::rename(&next, &token).map_err(|e| {
-            format!(
-                "the new token is in force, and is only in {} ({e}). {}",
-                next.display(),
-                which_token(&token, &next)
-            )
-        })?;
-        std::fs::File::open(&data)
-            .and_then(|d| d.sync_all())
-            .map_err(|e| {
-                format!(
-                    "the new token is in force and is in {}, but its rename may not be durable \
-                     ({e}): after a power loss it may be in {} again. {}",
-                    token.display(),
-                    next.display(),
-                    which_token(&token, &next)
-                )
-            })?;
-        Ok(())
-    }
-    .await;
+    let written = replace_admin_keys(&store, &keys).await;
     let stopped = store.shutdown().await;
-    match (replaced, stopped) {
+    match (written, stopped) {
         (Ok(()), stopped) => {
             println!(
-                "New admin token: {} (the old one is refused from now on). Start torngatd again.",
-                token.display()
+                "The administrator key is now {fingerprint} ({name}); every other key is refused. \
+                 Start torngatd again."
             );
-            stopped.map_err(|e| {
-                format!("the token was replaced; stopping the store then failed: {e}").into()
-            })
+            stopped
+                .map_err(|e| format!("the key was set; stopping the store then failed: {e}").into())
         }
-        (Err(e), Ok(())) => Err(e),
-        (Err(e), Err(s)) => Err(format!("{e} (stopping the store failed too: {s})").into()),
+        // Not known whether the write was applied: running the command again settles it.
+        (Err(e), Ok(())) => {
+            Err(format!("the administrator key may not be set ({e}): run the command again").into())
+        }
+        (Err(e), Err(s)) => Err(format!(
+            "the administrator key may not be set ({e}): run the command again (stopping the \
+             store failed too: {s})"
+        )
+        .into()),
     }
 }
 
-/// What the operator does when it is not known whether the token in force is in `token` or in
-/// `next` (`new-admin-token` interrupted, or its store write not confirmed).
-fn which_token(token: &Path, next: &Path) -> String {
-    format!(
-        "Start torngatd and try the token in {}: if it is taken, move {} to {}; if it is \
-         refused, remove {} (and run torngatd new-admin-token again if {} is missing or you \
-         still want a new token).",
-        next.display(),
-        next.display(),
-        token.display(),
-        next.display(),
-        token.display(),
-    )
-}
-
-/// Removes `next` (a new token the store did not take) and says, after `why`, that the token in
-/// `token` is unchanged; and that `next` could not be removed, if so (a file never made is no
-/// failure).
-fn unchanged(why: &dyn std::fmt::Display, token: &Path, next: &Path) -> String {
-    let said = format!("{why}: the token in {} is unchanged", token.display());
-    match std::fs::remove_file(next) {
-        Ok(()) => said,
-        Err(r) if r.kind() == std::io::ErrorKind::NotFound => said,
-        Err(r) => format!(
-            "{said}; {} could not be removed ({r}): remove it",
-            next.display()
-        ),
-    }
-}
-
-/// What a store write of the new digest that failed with an error means for the token files.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DigestWrite {
-    /// Refused, nothing written (`ValueTooLarge` before it is proposed, `PreconditionFailed`
-    /// when the entry is applied): the old token stays in force.
-    Refused,
-    /// It may still be committed: either token may be in force.
-    Unknown,
-}
-
-/// Every error, named (no wildcard): a new one must be placed here.
-fn digest_write(e: &torngat_store::StoreError) -> DigestWrite {
-    use torngat_store::StoreError as E;
-    match e {
-        E::PreconditionFailed { .. } | E::ValueTooLarge => DigestWrite::Refused,
-        // `NotLeader` too: openraft can answer it for a proposal already in flight.
-        E::NotLeader { .. }
-        | E::Unavailable
-        | E::Closed
-        | E::Raft(_)
-        | E::Io(_)
-        | E::WatchLagged => DigestWrite::Unknown,
-    }
-}
-
-/// Acts on the files after a store write of the new digest failed with `e` (`what`, from
-/// [`digest_write`]), and says what happened: refused, `next` is removed (the old token in
-/// `token` is unchanged); unknown, `next` is kept, with what to do.
-fn digest_not_written(
-    what: DigestWrite,
-    e: &torngat_store::StoreError,
-    token: &Path,
-    next: &Path,
-) -> String {
-    match what {
-        DigestWrite::Refused => unchanged(
-            &format!("the store refused the new digest ({e})"),
-            token,
-            next,
-        ),
-        DigestWrite::Unknown => format!(
-            "the store did not confirm the new digest ({e}); it may still have been written. {}",
-            which_token(token, next)
-        ),
-    }
+/// The writes of `set-admin-key` on `store`: first the admin token's digest of a version before
+/// administrator keys is deleted ([`torngat_apiserver::admin_keys::former_token_key`]), then the
+/// keys are replaced by `keys` (a compare-and-swap on the value read, or on its absence). In that
+/// order, a run cut between the two leaves no digest beside the new keys: a binary of that
+/// version refuses the store whatever the outcome (it fails closed), and a run again converges.
+async fn replace_admin_keys(
+    store: &torngat_store::Store,
+    keys: &torngat_apiserver::admin_keys::AdminKeys,
+) -> Res<()> {
+    use torngat_apiserver::admin_keys::{admin_keys_key, former_token_key};
+    use torngat_store::Precondition;
+    store
+        .delete(former_token_key()?, Precondition::None)
+        .await?;
+    let key = admin_keys_key()?;
+    let precondition = match store.get(&key).await? {
+        Some(v) => Precondition::Revision(v.revision),
+        None => Precondition::Absent,
+    };
+    store.put(key, keys.encode()?, precondition).await?;
+    Ok(())
 }
 
 /// Waits until `store`, the one voter of its cluster, leads.
@@ -836,45 +742,21 @@ fn set_up_controller(
     Ok(identity)
 }
 
-/// Makes a new admin token in the new file `file` (0600; never over an existing one): its digest,
-/// for the store. `init` and `restore` (which replaces the backup's) write `admin-token`,
-/// `new-admin-token` a file beside it first ([`ADMIN_TOKEN_NEXT`]).
-fn new_admin_token(file: &Path) -> Res<torngat_apiserver::auth::TokenDigest> {
-    let admin = zeroize::Zeroizing::new(torngat_pki::random_secret()?);
-    let digest = torngat_apiserver::auth::TokenDigest::of(&admin)?;
-    write_private(file, admin.as_bytes())?;
-    Ok(digest)
-}
-
 /// The settings of a store as stored (`None`: not there), for [`check_stored_settings`].
 pub(crate) struct StoredSettings<'a> {
-    /// The admin token's digest.
-    pub digest: Option<&'a [u8]>,
     /// The TPM vendor roots.
     pub roots: Option<&'a [u8]>,
     /// The cluster level.
     pub level: Option<&'a [u8]>,
 }
 
-/// The admin token's file, where `init` writes it.
-const ADMIN_TOKEN: &str = "admin-token";
-
-/// Where `new-admin-token` writes the new token before the store takes its digest; renamed to
-/// [`ADMIN_TOKEN`] once it has.
-const ADMIN_TOKEN_NEXT: &str = "admin-token.new";
-
 /// Refuses a store (`what`: this controller's, or a backup's) without the settings that a
 /// controller set up by an earlier version does not have there, or with one in a form this
-/// version does not read: the admin token's digest, the TPM vendor roots and the cluster level.
-/// `init` writes all three, and a backup carries them (`restore` keeps the backup's level).
+/// version does not read: the TPM vendor roots and the cluster level. `init` writes both, and a
+/// backup carries them (`restore` keeps the backup's level). The administrator keys are checked
+/// apart ([`check_admin_keys`]): a store without them is brought across, not set up again.
 fn check_stored_settings(s: StoredSettings<'_>, what: &str) -> Res<()> {
     let missing = if s
-        .digest
-        .and_then(torngat_apiserver::auth::TokenDigest::decode)
-        .is_none()
-    {
-        "the admin token's digest"
-    } else if s
         .roots
         .is_none_or(|r| torngat_controller::tpm_roots::decode(r).is_err())
     {
@@ -898,6 +780,25 @@ fn check_stored_settings(s: StoredSettings<'_>, what: &str) -> Res<()> {
          version, which this one does not take. {SET_UP_AGAIN}"
     )
     .into())
+}
+
+/// Refuses this controller's store when it holds no administrator keys this version reads: one made
+/// before them (alpha: no migration), with the one way across that keeps the cluster.
+fn check_admin_keys(value: Option<&[u8]>) -> Res<()> {
+    if value
+        .and_then(torngat_apiserver::admin_keys::AdminKeys::decode)
+        .is_some()
+    {
+        return Ok(());
+    }
+    Err(
+        "this controller's store holds no administrator keys this version reads: it was made \
+         before administrator keys (the admin token is no longer taken). Make a key on your own \
+         machine (torngat admin-key new), then, with torngatd stopped, run torngatd set-admin-key \
+         <its fingerprint> on this controller if it is the only voter of its store; with several \
+         voters, restore a backup with --admin-key, or set the cluster up again."
+            .into(),
+    )
 }
 
 /// Refuses a stored `level` whose peer protocol number this member (peer numbers `own` and
@@ -943,7 +844,7 @@ fn check_root_sealed(allow_unsealed: bool) -> Res<DiskProtection> {
 
 async fn init(
     data: PathBuf,
-    name: String,
+    (name, admin_key): (String, String),
     (tpm, boot_proof): (TpmRequirement, boot::BootProof),
     tpm_device: String,
     tpm_ca: Vec<PathBuf>,
@@ -951,6 +852,7 @@ async fn init(
     peer_address: Option<SocketAddr>,
 ) -> Res<()> {
     let name = node_name(&name)?;
+    let admin_keys = admin_keys_from(&admin_key, ADMIN_KEY_NAME)?;
     fresh_controller(&data)?;
     let required = tpm == TpmRequirement::Required;
     let key_cfg = node_key::for_controller(required, &tpm_device)?;
@@ -974,7 +876,6 @@ async fn init(
     data_root(&data)?;
     let ca = Ca::generate()?;
     let my_identity = set_up_controller(&data, &ca, &name, &key_cfg)?;
-    let digest = new_admin_token(&data.join(ADMIN_TOKEN))?;
 
     let store = open_store(&data, Cluster::New, torngat_members::FIRST_ID).await?;
     let setup = async {
@@ -994,12 +895,12 @@ async fn init(
                 torngat_store::Precondition::Absent,
             )
             .await?;
-        // The admin token's digest (the token itself is only in the file written above) and the
-        // TPM vendor roots: cluster state, which backups carry.
+        // The administrator key's fingerprint (the key is only on the administrator's machine) and
+        // the TPM vendor roots: cluster state, which backups carry.
         store
             .put(
-                torngat_apiserver::auth::admin_token_key()?,
-                digest.encode()?,
+                torngat_apiserver::admin_keys::admin_keys_key()?,
+                admin_keys.encode()?,
                 torngat_store::Precondition::Absent,
             )
             .await?;
@@ -1099,10 +1000,7 @@ async fn init(
             "  No TPM vendor roots (--tpm-ca): joins need a token pinned to the TPM (ek_sha256, see `torngatd tpm-pin`)."
         );
     }
-    println!(
-        "  Admin token: {} (bootstrap only; keep it secret)",
-        data.join(ADMIN_TOKEN).display()
-    );
+    println!("  Admin key:   {admin_key} (admin)");
     println!(
         "  Join token:  {} (single use, expires in 24 h)",
         join_token.display()
@@ -1112,13 +1010,20 @@ async fn init(
          https://127.0.0.1:8080 on this machine (torngat's default)"
     );
     println!(
+        "On the administrator's machine, take the CA with: torngat trust --api \
+         https://<this host>:{API_TLS_PORT} --ca-fingerprint {}",
+        ca.hash()
+    );
+    println!(
         "Start this node with: torngatd run --data {}",
         data.display()
     );
     println!(
         "Add a node: copy the join token to it, then run\n  torngatd join --controller <this host> --token-file <file>"
     );
-    println!("More join tokens: POST /v1/platform/joinTokens on the API (admin token as Bearer).");
+    println!(
+        "More join tokens: torngat with the administrator's key (POST /v1/platform/joinTokens)."
+    );
     println!();
     backup::print_code(&code)?;
     Ok(())
@@ -1482,12 +1387,12 @@ where
     F: Fn(torngat_store::Key) -> Fut,
     Fut: std::future::Future<Output = Res<Option<torngat_store::Versioned>>>,
 {
-    let digest = read(torngat_apiserver::auth::admin_token_key()?).await?;
+    let keys = read(torngat_apiserver::admin_keys::admin_keys_key()?).await?;
+    check_admin_keys(keys.as_ref().map(|v| v.value.as_slice()))?;
     let roots = read(torngat_controller::tpm_roots::key()?).await?;
     let level = read(torngat_members::level::key()?).await?;
     check_stored_settings(
         StoredSettings {
-            digest: digest.as_ref().map(|v| v.value.as_slice()),
             roots: roots.as_ref().map(|v| v.value.as_slice()),
             level: level.as_ref().map(|v| v.value.as_slice()),
         },
@@ -2121,7 +2026,7 @@ async fn start_services(
     }
     leader_known(&store).await.map_err(not_yet)?;
     own_membership(wired, m.id, first).await?;
-    // The admin token's digest, the TPM vendor roots and the cluster level are read from the store
+    // The administrator keys, the TPM vendor roots and the cluster level are read from the store
     // from here on: on this replica, behind the leader's read index (this controller may not lead).
     stored_settings(|k| {
         let wired = wired.clone();
@@ -2210,7 +2115,6 @@ async fn start_services(
     let join_l = torngat_controller::tls::listen(at.join, torngat_controller::join::JOIN_BACKLOG)?;
     // What can still fail, before anything is spawned: a start that fails leaves nothing behind.
     let joins = torngat_controller::JoinService::new(store.clone(), ca.clone())?;
-    let token = torngat_apiserver::AdminToken::stored()?;
     let (stop_servers, stop) = torngat_controller::Stop::new();
     let controller = tokio::spawn(torngat_controller::serve(
         ctl.clone(),
@@ -2243,7 +2147,7 @@ async fn start_services(
         controller_node: Some(cfg.name.clone()),
         uploads: Some(uploads),
         store: store.clone(),
-        token,
+        admin_keys: torngat_apiserver::admin_keys::KeyCache::new()?,
         ca_hash: ca.hash(),
         backup: torngat_apiserver::Backup::new(move || {
             let backups = backups.clone();
@@ -2531,11 +2435,12 @@ async fn main_async() -> Res<()> {
             roles,
             peer_address,
             boot_proof,
+            admin_key,
         } => {
             check_root_sealed(allow_unsealed_root)?;
             init(
                 data,
-                name,
+                (name, admin_key),
                 (tpm, boot_proof),
                 tpm_device,
                 tpm_ca,
@@ -2545,7 +2450,11 @@ async fn main_async() -> Res<()> {
             .await
         }
         Cmd::NewRecoveryCode { data } => new_recovery_code(data).await,
-        Cmd::NewAdminToken { data } => new_admin_token_cmd(data).await,
+        Cmd::SetAdminKey {
+            data,
+            fingerprint,
+            name,
+        } => set_admin_key_cmd(data, &fingerprint, &name).await,
         Cmd::Restore {
             data,
             backup,
@@ -2554,13 +2463,21 @@ async fn main_async() -> Res<()> {
             peer_address,
             keep_standby,
             name,
+            admin_key,
         } => {
             check_root_sealed(allow_unsealed_root)?;
             let keep = keep_standby
                 .iter()
                 .map(|n| node_name(n))
                 .collect::<Res<_>>()?;
-            backup::restore(data, backup, tpm_device, peer_address, keep, name).await
+            let admin_keys = admin_keys_from(&admin_key, ADMIN_KEY_NAME)?;
+            backup::restore(
+                data,
+                backup,
+                tpm_device,
+                (peer_address, keep, name, admin_keys),
+            )
+            .await
         }
         Cmd::HostImage { cmd } => host_update(cmd).await,
         Cmd::Member {
@@ -3213,44 +3130,142 @@ mod tests {
         assert!(agent < to_node && to_node < to_controller);
     }
 
-    /// `new-admin-token` refuses, writing no token file: a store without an admin token digest
-    /// (set up by an earlier version), a store with more than one voter or whose one voter is
-    /// another member (an offline write there is not the cluster's), and a node that is not a
-    /// controller.
+    /// A key file given where a fingerprint goes (a mistake) is refused without being echoed:
+    /// clap takes it as the value, and the fingerprint check names no part of it. For `init`,
+    /// `restore` and `set-admin-key`.
+    #[test]
+    fn a_key_given_as_a_fingerprint_is_never_echoed() {
+        use clap::Parser;
+        let (file, _) = torngat_pki::admin::new_admin_key("t").unwrap();
+        for text in [file.as_str(), "-----BEGIN PRIVATE KEY-----"] {
+            for argv in [
+                vec!["torngatd", "init", "--name", "n1", "--admin-key", text],
+                vec!["torngatd", "restore", "--backup", "b", "--admin-key", text],
+                vec!["torngatd", "set-admin-key", text],
+            ] {
+                let said = match Cli::try_parse_from(&argv) {
+                    Err(e) => e.to_string(),
+                    Ok(cli) => match cli.cmd {
+                        Cmd::Init { admin_key, .. } | Cmd::Restore { admin_key, .. } => {
+                            admin_keys_from(&admin_key, ADMIN_KEY_NAME)
+                                .unwrap_err()
+                                .to_string()
+                        }
+                        Cmd::SetAdminKey { fingerprint, .. } => {
+                            admin_keys_from(&fingerprint, ADMIN_KEY_NAME)
+                                .unwrap_err()
+                                .to_string()
+                        }
+                        _ => unreachable!(),
+                    },
+                };
+                assert!(
+                    !said.contains("PRIVATE") && !said.contains("BEGIN"),
+                    "{:?}: {said}",
+                    argv[1]
+                );
+            }
+        }
+    }
+
+    /// A fingerprint for the tests.
+    const FP: &str =
+        "torngatk1-sha256:abababababababababababababababababababababababababababababababab";
+
+    /// The administrator keys `data`'s store holds, read with the store opened and stopped.
+    async fn keys_of(data: &Path) -> Option<torngat_apiserver::admin_keys::AdminKeys> {
+        let s = open_store(data, Cluster::Existing, 1).await.unwrap();
+        let v = s
+            .get(&torngat_apiserver::admin_keys::admin_keys_key().unwrap())
+            .await
+            .unwrap();
+        s.shutdown().await.unwrap();
+        v.and_then(|v| torngat_apiserver::admin_keys::AdminKeys::decode(&v.value))
+    }
+
+    /// Whether `data`'s store holds the admin token's digest of a version before administrator
+    /// keys, read with the store opened and stopped.
+    async fn holds_former_token(data: &Path) -> bool {
+        let s = open_store(data, Cluster::Existing, 1).await.unwrap();
+        let key = torngat_apiserver::admin_keys::former_token_key().unwrap();
+        let v = s.get(&key).await.unwrap();
+        s.shutdown().await.unwrap();
+        v.is_some()
+    }
+
+    /// `set-admin-key` replaces the keys by one, on a store that holds keys or none (one made
+    /// before them, with the admin token's digest, which it deletes: a binary made before
+    /// administrator keys then refuses the store), and refuses, writing nothing: a malformed
+    /// fingerprint or name, a store with more than one voter or whose one voter is another member
+    /// (an offline write there is not the cluster's), and a node that is not a controller.
     #[tokio::test]
-    async fn a_new_admin_token_is_refused_without_a_digest_alone_or_on_a_plain_node() {
-        let files = |d: &Path| {
-            (
-                d.join(ADMIN_TOKEN).exists(),
-                d.join(ADMIN_TOKEN_NEXT).exists(),
-            )
-        };
+    async fn set_admin_key_replaces_the_keys_only_on_the_only_voter() {
         let data = tempfile::tempdir().unwrap();
         controller_data(data.path(), &[1]).await;
-        let e = new_admin_token_cmd(data.path().into())
+        let s = open_store(data.path(), Cluster::Existing, 1).await.unwrap();
+        s.put(
+            torngat_apiserver::admin_keys::former_token_key().unwrap(),
+            format!(r#"{{"version":1,"sha256":"{}"}}"#, "ab".repeat(32)).into_bytes(),
+            torngat_store::Precondition::Absent,
+        )
+        .await
+        .unwrap();
+        s.shutdown().await.unwrap();
+        for (fp, name) in [(&FP[1..], "admin"), (FP, "Admin"), ("", "admin")] {
+            assert!(
+                set_admin_key_cmd(data.path().into(), fp, name)
+                    .await
+                    .is_err()
+            );
+        }
+        assert_eq!(keys_of(data.path()).await, None, "nothing written");
+        assert!(holds_former_token(data.path()).await, "nothing deleted");
+        set_admin_key_cmd(data.path().into(), FP, "admin")
             .await
-            .unwrap_err()
-            .to_string();
-        assert!(
-            e.starts_with("this controller's store holds no admin token digest")
-                && e.contains("makes a new cluster"),
-            "{e}"
+            .unwrap();
+        assert_eq!(
+            keys_of(data.path()).await,
+            Some(admin_keys_from(FP, "admin").unwrap())
         );
-        assert_eq!(files(data.path()), (false, false));
+        assert!(!holds_former_token(data.path()).await, "the digest is gone");
+        // Again, over a list of two: the whole list is replaced.
+        let two = admin_keys_from(FP, "admin")
+            .unwrap()
+            .with(torngat_apiserver::admin_keys::AdminKey {
+                name: Name::new("spare").unwrap(),
+                fingerprint: torngat_pki::admin::AdminFingerprint([1; 32]),
+            })
+            .unwrap();
+        let s = open_store(data.path(), Cluster::Existing, 1).await.unwrap();
+        s.put(
+            torngat_apiserver::admin_keys::admin_keys_key().unwrap(),
+            two.encode().unwrap(),
+            torngat_store::Precondition::None,
+        )
+        .await
+        .unwrap();
+        s.shutdown().await.unwrap();
+        let other = format!("torngatk1-sha256:{}", "cd".repeat(32));
+        set_admin_key_cmd(data.path().into(), &other, "new")
+            .await
+            .unwrap();
+        assert_eq!(
+            keys_of(data.path()).await,
+            Some(admin_keys_from(&other, "new").unwrap())
+        );
 
         let data = tempfile::tempdir().unwrap();
         controller_data(data.path(), &[1, 2]).await;
-        let e = new_admin_token_cmd(data.path().into())
+        let e = set_admin_key_cmd(data.path().into(), FP, "admin")
             .await
             .unwrap_err()
             .to_string();
         assert!(e.starts_with("the store has 2 voters"), "{e}");
-        assert_eq!(files(data.path()), (false, false));
 
         // Member 1 opens a store whose one voter is member 2.
         let data = tempfile::tempdir().unwrap();
         controller_data_as(data.path(), 2, &[2]).await;
-        let e = new_admin_token_cmd(data.path().into())
+        let e = set_admin_key_cmd(data.path().into(), FP, "admin")
             .await
             .unwrap_err()
             .to_string();
@@ -3258,7 +3273,6 @@ mod tests {
             e.starts_with("this controller is not a voter of its store"),
             "{e}"
         );
-        assert_eq!(files(data.path()), (false, false));
 
         let data = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -3266,15 +3280,64 @@ mod tests {
             br#"{"role":"agent","name":"n2","controller":"192.0.2.1:7443"}"#,
         )
         .unwrap();
-        let e = new_admin_token_cmd(data.path().into())
+        let e = set_admin_key_cmd(data.path().into(), FP, "admin")
             .await
             .unwrap_err()
             .to_string();
         assert_eq!(e, "this node is not a controller");
-        assert_eq!(files(data.path()), (false, false));
     }
 
-    /// `new-recovery-code` opens its store as `new-admin-token` does: refused on a store with two
+    /// `set-admin-key` deletes the admin token's digest before it writes the keys, so a run cut
+    /// between the two leaves no digest beside the new keys (a binary made before administrator
+    /// keys refuses that store); a store left as such a cut leaves it (no digest, the old keys)
+    /// is set by a run again.
+    #[tokio::test]
+    async fn set_admin_key_deletes_the_old_digest_first() {
+        use torngat_apiserver::admin_keys::{admin_keys_key, former_token_key};
+        use torngat_store::{Precondition, Prefix};
+        let data = tempfile::tempdir().unwrap();
+        controller_data(data.path(), &[1]).await;
+        let s = open_store(data.path(), Cluster::Existing, 1).await.unwrap();
+        let digest = format!(r#"{{"version":1,"sha256":"{}"}}"#, "ab".repeat(32)).into_bytes();
+        s.put(former_token_key().unwrap(), digest, Precondition::Absent)
+            .await
+            .unwrap();
+        let mut watch = s.watch(Prefix::new("platform", ["settings"]).unwrap());
+        replace_admin_keys(&s, &admin_keys_from(FP, "admin").unwrap())
+            .await
+            .unwrap();
+        let first = watch.next().await.unwrap();
+        let second = watch.next().await.unwrap();
+        assert_eq!(
+            (first.key, first.value.is_none()),
+            (former_token_key().unwrap(), true),
+            "the digest is deleted first"
+        );
+        assert_eq!(second.key, admin_keys_key().unwrap());
+        assert!(first.revision < second.revision);
+        // The state a cut after the delete leaves: no digest, the keys of before.
+        let before =
+            admin_keys_from(&format!("torngatk1-sha256:{}", "cd".repeat(32)), "old").unwrap();
+        s.put(
+            admin_keys_key().unwrap(),
+            before.encode().unwrap(),
+            Precondition::None,
+        )
+        .await
+        .unwrap();
+        s.shutdown().await.unwrap();
+        assert!(!holds_former_token(data.path()).await, "no digest left");
+        set_admin_key_cmd(data.path().into(), FP, "admin")
+            .await
+            .unwrap();
+        assert_eq!(
+            keys_of(data.path()).await,
+            Some(admin_keys_from(FP, "admin").unwrap())
+        );
+        assert!(!holds_former_token(data.path()).await);
+    }
+
+    /// `new-recovery-code` opens its store as `set-admin-key` does: refused on a store with two
     /// voters, and on one whose one voter is another member, with no backup code made.
     #[tokio::test]
     async fn a_new_recovery_code_is_refused_unless_this_controller_is_the_only_voter() {
@@ -3297,66 +3360,6 @@ mod tests {
         );
     }
 
-    /// Every store error is placed: refused, nothing written (the new token's file is
-    /// removed, the old token is unchanged), or of unknown outcome (the file is kept, with what to
-    /// do); `NotLeader` is unknown (openraft can answer it for a proposal in flight).
-    #[test]
-    fn a_failed_digest_write_keeps_or_removes_the_new_file_by_its_outcome() {
-        use torngat_store::StoreError as E;
-        for e in [E::PreconditionFailed { current: Some(3) }, E::ValueTooLarge] {
-            assert_eq!(digest_write(&e), DigestWrite::Refused, "{e}");
-        }
-        for e in [
-            E::NotLeader { leader: None },
-            E::Unavailable,
-            E::Closed,
-            E::Raft("stopped".into()),
-            E::Io(std::io::Error::other("disk")),
-            E::WatchLagged,
-        ] {
-            assert_eq!(digest_write(&e), DigestWrite::Unknown, "{e}");
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let (token, next) = (
-            dir.path().join(ADMIN_TOKEN),
-            dir.path().join(ADMIN_TOKEN_NEXT),
-        );
-        std::fs::write(&token, "old").unwrap();
-        std::fs::write(&next, "new").unwrap();
-        let e = E::Unavailable;
-        let said = digest_not_written(DigestWrite::Unknown, &e, &token, &next);
-        assert!(
-            said.contains("may still have been written")
-                && said.contains(&which_token(&token, &next)),
-            "{said}"
-        );
-        assert!(next.exists(), "kept");
-        // The instruction also covers a lost token file.
-        assert!(which_token(&token, &next).contains("is missing"));
-        assert!(which_token(&token, &next).starts_with("Start torngatd and try the token in"));
-        let e = E::PreconditionFailed { current: Some(3) };
-        let said = digest_not_written(DigestWrite::Refused, &e, &token, &next);
-        assert!(
-            said.contains("is unchanged") && !said.contains("could not"),
-            "{said}"
-        );
-        assert!(!next.exists(), "removed");
-        assert_eq!(std::fs::read_to_string(&token).unwrap(), "old");
-        // Gone already (never made): nothing more to say.
-        let said = digest_not_written(DigestWrite::Refused, &e, &token, &next);
-        assert!(
-            said.contains("is unchanged") && !said.contains("could not"),
-            "{said}"
-        );
-        // Its removal fails (a directory there): both said.
-        std::fs::create_dir(&next).unwrap();
-        let said = digest_not_written(DigestWrite::Refused, &e, &token, &next);
-        assert!(
-            said.contains("is unchanged") && said.contains("could not be removed"),
-            "{said}"
-        );
-    }
-
     /// `new-recovery-code` takes the state directory as `run` and `member reset` do: refused,
     /// before it reads or writes anything, while another process (a running daemon) holds it.
     #[tokio::test]
@@ -3372,13 +3375,13 @@ mod tests {
         drop(running);
     }
 
-    /// `new-admin-token` too, through the same [`open_offline`]: nothing read or written while
+    /// `set-admin-key` too, through the same [`open_offline`]: nothing read or written while
     /// the state directory is held.
     #[tokio::test]
-    async fn a_new_admin_token_is_refused_while_the_state_directory_is_held() {
+    async fn set_admin_key_is_refused_while_the_state_directory_is_held() {
         let data = tempfile::tempdir().unwrap();
         let running = hold_state(data.path()).unwrap();
-        let e = new_admin_token_cmd(data.path().to_path_buf())
+        let e = set_admin_key_cmd(data.path().to_path_buf(), FP, "admin")
             .await
             .unwrap_err()
             .to_string();
@@ -3392,15 +3395,69 @@ mod tests {
         stored_settings(|k| async move { Ok(s.get(&k).await?) }).await
     }
 
-    /// `run` refuses a store set up before the admin token's digest, the TPM vendor roots and the
-    /// cluster level were
-    /// kept there (alpha: no migration), and one that holds them in a form this version does not
-    /// read, with what to do; it takes a store that holds all three as `init` writes them.
+    /// Case 11 of PR A: `run` refuses a store without administrator keys it reads (one made before
+    /// them holds only the admin token's digest, which is no longer read), with the message that
+    /// names `set-admin-key`; once it has run, the store is taken.
+    #[tokio::test]
+    async fn a_store_without_administrator_keys_is_refused() {
+        use torngat_store::Precondition;
+        let data = tempfile::tempdir().unwrap();
+        controller_data(data.path(), &[1]).await;
+        let s = open_store(data.path(), Cluster::Existing, 1).await.unwrap();
+        // As a store made before PR A holds it: the token's digest, the roots, the level.
+        s.put(
+            torngat_apiserver::admin_keys::former_token_key().unwrap(),
+            format!(r#"{{"version":1,"sha256":"{}"}}"#, "ab".repeat(32)).into_bytes(),
+            Precondition::Absent,
+        )
+        .await
+        .unwrap();
+        torngat_controller::tpm_roots::write(&s, &[]).await.unwrap();
+        let own = torngat_controller::level::own().unwrap();
+        torngat_members::level::write_first(&s, own).await.unwrap();
+        for bad in [None, Some(b"{}".to_vec())] {
+            if let Some(v) = bad {
+                s.put(
+                    torngat_apiserver::admin_keys::admin_keys_key().unwrap(),
+                    v,
+                    Precondition::None,
+                )
+                .await
+                .unwrap();
+            }
+            let e = settings_of(&s).await.unwrap_err().to_string();
+            assert!(
+                e.starts_with("this controller's store holds no administrator keys")
+                    && e.contains("torngatd set-admin-key")
+                    && e.contains("torngat admin-key new"),
+                "{e}"
+            );
+        }
+        s.shutdown().await.unwrap();
+        set_admin_key_cmd(data.path().into(), FP, "admin")
+            .await
+            .unwrap();
+        let s = open_store(data.path(), Cluster::Existing, 1).await.unwrap();
+        settings_of(&s).await.unwrap();
+        s.shutdown().await.unwrap();
+    }
+
+    /// `run` refuses a store set up before the TPM vendor roots and the cluster level were kept
+    /// there (alpha: no migration), and one that holds them in a form this version does not read,
+    /// with what to do; it takes a store that holds them as `init` writes them. (The
+    /// administrator keys: `a_store_without_administrator_keys_is_refused`.)
     #[tokio::test]
     async fn a_store_without_the_stored_settings_is_refused() {
         use torngat_store::Precondition;
         let data = tempfile::tempdir().unwrap();
         let s = open_store(data.path(), Cluster::New, 1).await.unwrap();
+        s.put(
+            torngat_apiserver::admin_keys::admin_keys_key().unwrap(),
+            admin_keys_from(FP, "admin").unwrap().encode().unwrap(),
+            Precondition::None,
+        )
+        .await
+        .unwrap();
         let refusal = |e: Box<dyn std::error::Error + Send + Sync>, what: &str| {
             let e = e.to_string();
             assert!(
@@ -3410,22 +3467,6 @@ mod tests {
                 "{e}"
             );
         };
-        refusal(
-            settings_of(&s).await.unwrap_err(),
-            "the admin token's digest",
-        );
-        let digest_key = torngat_apiserver::auth::admin_token_key().unwrap();
-        s.put(digest_key.clone(), b"{}".to_vec(), Precondition::None)
-            .await
-            .unwrap();
-        refusal(
-            settings_of(&s).await.unwrap_err(),
-            "the admin token's digest",
-        );
-        let digest = torngat_apiserver::auth::TokenDigest::of(&"t".repeat(40)).unwrap();
-        s.put(digest_key, digest.encode().unwrap(), Precondition::None)
-            .await
-            .unwrap();
         refusal(settings_of(&s).await.unwrap_err(), "the TPM vendor roots");
         torngat_controller::tpm_roots::write(&s, &[]).await.unwrap();
         refusal(settings_of(&s).await.unwrap_err(), "the cluster level");
@@ -3472,17 +3513,12 @@ mod tests {
     #[test]
     fn a_level_above_this_release_is_refused() {
         use torngat_members::level::{Level, Stored, encode};
-        let digest = torngat_apiserver::auth::TokenDigest::of(&"t".repeat(40))
-            .unwrap()
-            .encode()
-            .unwrap();
         let roots = torngat_controller::tpm_roots::encode(&[]).unwrap();
         let own = torngat_controller::level::own().unwrap();
         let check = |level: Level| {
             let level = encode(&Stored { level, hold: false }).unwrap();
             check_stored_settings(
                 StoredSettings {
-                    digest: Some(&digest),
                     roots: Some(&roots),
                     level: Some(&level),
                 },

@@ -69,19 +69,20 @@ checked by `scripts/test-release-workflow.sh`.
 `crates/loadtest` (`torngat-loadtest`, test tooling: in no image and no release) plays many nodes
 against a real `torngatd` controller, over the real control protocol and mTLS, and checks what
 they are sent. Build it with `cargo build --release -p torngat-loadtest`; it needs only the
-controller's addresses, its CA certificate (`identity/ca.pem`) and a copy of its admin token
-(`admin-token`, read from the file, never printed). The controller must allow file keys
+controller's addresses, its CA certificate (`identity/ca.pem`) and an administrator's key file
+(`torngat admin-key new`, its fingerprint given to `init --admin-key` or added with `torngat
+admin-key add`; read from the file, never printed). The controller must allow file keys
 (`torngatd init --tpm optional`). Run it on machines other than the controller's, and raise the
 open-file limit (`ulimit -n 65536`) on both sides: each fake node holds one connection.
 
-1. `torngat-loadtest provision --api HOST:8443 --ca-file ca.pem --token-file admin-token
+1. `torngat-loadtest provision --api HOST:8443 --ca-file ca.pem --key-file admin.pem
    --join HOST:7444 --prefix ld --count 2500 --dir nodes` joins the nodes `ld-00000` to
    `ld-02499` for real: a join token for each through the API, a new P-256 file key, the join
    protocol (16 at once, the join endpoint's limit). Keys and certificates stay in `nodes/`
    (0600); nodes already there are skipped, so it can be run again.
 2. `torngat-loadtest run --prefix ld --count 2500 --dir nodes --control HOST:7443 --api HOST:8443
-   --ca-file ca.pem --token-file admin-token --project load/p1 --out run.jsonl
-   --phase-file phase` plays them (`--api`, `--ca-file` and `--token-file` also give each node the role
+   --ca-file ca.pem --key-file admin.pem --project load/p1 --out run.jsonl
+   --phase-file phase` plays them (`--api`, `--ca-file` and `--key-file` also give each node the role
    `compute` through the API once it registers; without them the nodes have no role, a warning says so,
    and nothing is placed on them), as `torngat_agent::session` does: connect (TLS sessions resumed
    across reconnects), `Register` with an inventory of `--memory-mib` (640 GiB by default: ten
@@ -90,7 +91,7 @@ open-file limit (`ulimit -n 65536`) on both sides: each fake node holds one conn
    across its sessions as the agent keeps it) and the `Requests` stream, `ReportInstance` once per instance, generation and
    session, and the agent's backoff between sessions (200 ms doubling to 10 s, no jitter, reset
    after a session of 30 s). Nodes start evenly over `--ramp-secs`.
-3. `torngat-loadtest api --api HOST:8443 --ca-file ca.pem --token-file admin-token --project
+3. `torngat-loadtest api --api HOST:8443 --ca-file ca.pem --key-file admin.pem --project
    load/p1 create --prefix i- --count 25000` creates instances (64 GiB, one vCPU) through the
    API, 32 at once; `api ... touch --count 1000` gives 1,000 of them a new generation (vCPUs 1 and
    2 in turn).

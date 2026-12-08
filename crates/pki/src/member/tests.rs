@@ -949,9 +949,17 @@ fn the_workspace_s_other_verifiers_refuse_member_certificates_for_other_names() 
 /// server is accepted by its chain alone (or a name pattern) without anyone noticing.
 #[test]
 fn no_verifier_accepts_a_server_by_its_chain_alone() {
+    // The exemption is per file, not per verifier: a new verifier written in one of these files
+    // passes this test unseen, so a change that adds one there needs the same review.
     const REVIEWED: &[&str] = &[
         // The join's CA discovery: WebPKI with `controller.torngat`, once the pinned CA is found.
         "crates/agent/src/join.rs",
+        // `torngat trust`: a server verifier that refuses every server; it only keeps the chain
+        // presented, of which one certificate is written if its SHA-256 is the one given.
+        "crates/cli/src/http.rs",
+        // The administrator's client verifier on the API: no issuer by design; it checks the
+        // handshake's proof of the key, and every request compares the key with the stored ones.
+        "crates/pki/src/admin.rs",
         // The peer dialer and listener: WebPKI, then the exact peer profile and the recorded key.
         "crates/pki/src/member.rs",
     ];

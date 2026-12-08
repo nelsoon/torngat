@@ -16,8 +16,9 @@
 //! with `--controller` (required on a node that has none: the first controller).
 //!
 //! On every node, whatever its role, it removes the admin token files if there are any
-//! (`admin-token`, `admin-token.new`: on a plain node they would be a live credential of the
-//! cluster if it still uses that token), and their presence alone is something to reset: a reset
+//! (`admin-token`, `admin-token.new`, written by a version before administrator keys: on a plain
+//! node they would be a live credential of a cluster that still uses that token), and their
+//! presence alone is something to reset: a reset
 //! of a controller cut after it wrote the role of an agent leaves none behind once run again.
 //!
 //! Refused while `torngatd` runs on the state directory ([`crate::hold_state`]) or a store holds
@@ -37,7 +38,13 @@ use std::path::{Path, PathBuf};
 use torngat_api::node::MemberKind;
 use zeroize::Zeroizing;
 
-use crate::{ADMIN_TOKEN, ADMIN_TOKEN_NEXT, Res, Role, member};
+use crate::{Res, Role, member};
+
+/// The admin token's file, where `init` wrote it before administrator keys.
+const ADMIN_TOKEN: &str = "admin-token";
+
+/// Where `new-admin-token` wrote a new token before administrator keys.
+const ADMIN_TOKEN_NEXT: &str = "admin-token.new";
 
 /// What a reset removed.
 #[derive(Debug, Default, PartialEq, Eq)]

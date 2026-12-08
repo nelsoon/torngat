@@ -148,7 +148,7 @@ head -c 3000000 /dev/urandom >"$work/up.raw"
 sum=$(sha256sum "$work/up.raw" | cut -d' ' -f1)
 image "$project" up "" "{\"sha256\": \"$sum\"}"
 upload() { # PART FILE
-  curl -s -m 60 -X PUT -o /dev/null -w '%{http_code}' --config <(printf 'header = "Authorization: Bearer %s"\n' "$token") \
+  curl -s -m 60 -X PUT -o /dev/null -w '%{http_code}' \
     "${api_tls[@]}" --data-binary "@$2" "$api_url$project/up/upload/parts/$1"
 }
 head -c 2000000 "$work/up.raw" >"$work/p1"

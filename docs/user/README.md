@@ -1,7 +1,7 @@
 # User guide
 
-Pre-alpha: there is an API and a [command-line client](../admin/cli.md), no web interface yet, and a single administrator
-token. Instances can be given networks: private networks (with NAT) and provider networks, which nodes connect.
+Pre-alpha: there is an API and a [command-line client](../admin/cli.md), no web interface yet, and no user accounts
+yet: every request is made with a key the platform lets in. Instances can be given networks: private networks (with NAT) and provider networks, which nodes connect.
 
 The API is at the address your administrator gives you (port 8443 by default), over HTTPS only, with a certificate from the cluster's own
 certificate authority: get its CA certificate (`ca.pem`) from them, check its fingerprint with them, and never skip
@@ -9,9 +9,11 @@ the check. The server must present a certificate for `api.torngat` issued by tha
 issue that name. With curl: `--cacert ca.pem --connect-to api.torngat:443:<address>:<port>
 https://api.torngat/...` (the certificate is issued for the name `api.torngat`, whatever the address).
 
-Every request needs the header `Authorization: Bearer <token>`. Keep the token off the command line, for
-example with curl's `--config`. The command-line client reads the token from a file and sends it only over a
-verified connection ([connect](../admin/cli.md#connect)). `torngat version` shows which version the server runs.
+Every request must come on a connection whose client proved a key the platform lets in: the client presents the
+key's certificate in the TLS handshake, from a file that holds the certificate and the private key (with curl,
+`--cert key.pem`; ask your administrator how your key is let in). The private key itself is never sent. Any other
+caller is refused with `401 UNAUTHENTICATED`; an `Authorization` header is not read. The command-line client does
+this from its key file ([connect](../admin/cli.md#connect)). `torngat version` shows which version the server runs.
 
 Any request can answer `503 UNAVAILABLE` when the platform cannot answer it in time, after up to 10 seconds: try
 again a little later. A create, change or delete answered `503` may still have been made: read the object first,
@@ -69,7 +71,7 @@ To stop it, read its `metadata.etag`, then send a `PATCH`:
 ### Console output
 
 ```
-curl -H "Authorization: Bearer $TOKEN" \
+curl --cert key.pem --cacert ca.pem \
   "$API/v1/orgs/acme/projects/web/instances/vm-1/consoleOutput?bytes=65536" | cat -v
 ```
 
@@ -85,13 +87,12 @@ curl -H "Authorization: Bearer $TOKEN" \
 ### Console sessions
 
 A WebSocket on `.../instances/{name}/console` is the instance's serial console, as a terminal: what you send is
-typed on it, what comes back is what the guest writes (binary messages, the guest's bytes as they are). For
-example, with [websocat](https://github.com/vi/websocat) in a raw terminal:
+typed on it, what comes back is what the guest writes (binary messages, the guest's bytes as they are). The
+WebSocket client must do what curl does above: connect with `wss://` (TLS) to the API's address, present the
+certificate and key of `key.pem`, accept only a server certificate for `api.torngat` issued by the CA in `ca.pem`,
+and send binary messages. Run it in a raw terminal (`stty raw -echo` before, `stty sane` after).
 
-```
-stty raw -echo; websocat -b -H "Authorization: Bearer $TOKEN" \
-  "ws://$HOST/v1/orgs/acme/projects/web/instances/vm-1/console"; stty sane
-```
+A session already open runs on until it closes, even if the key it was opened with is removed meanwhile.
 
 - It is a real terminal: text programs (`vim`, `htop`), text installers, GRUB's menu and the firmware's setup
   screen work. A serial line does not carry the window size: after resizing, run `resize` or

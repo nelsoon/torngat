@@ -27,8 +27,8 @@
 #
 # The writes are POST /v1/platform/joinTokens with a unique description: a small durable record
 # without side effects. The response holds the token secret; only the id field is read from it, and
-# nothing of it is printed or stored. The admin token is read from the guest into a shell variable
-# and handed to curl through a pipe, never a file or the command line.
+# nothing of it is printed or stored. The administrator's key is made on this machine (admin_key,
+# console.sh), in the work directory; the guest gets its fingerprint only.
 #
 # Exit status: 0 = all cycles passed; 1 = a failure (lost acked write, corruption, node or unit
 # unhealthy, boot failure); the WORKDIR is kept for inspection.
@@ -60,7 +60,7 @@ ssh_opts=(-i "$SSH_KEY" -p "$ssh_port" -o BatchMode=yes -o ConnectTimeout=3
   -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR)
 guest() { ssh "${ssh_opts[@]}" root@127.0.0.1 "$@"; }
 
-boot_pid= fwd_pid= ok=0 token= booted= # booted: a VM was started (its console log exists)
+boot_pid= fwd_pid= ok=0 booted= # booted: a VM was started (its console log exists)
 writer_pids=()
 now() { date +%s.%N; }
 elapsed() { awk -v a="$1" -v b="$(now)" 'BEGIN { printf "%.1f", b - a }'; }
@@ -126,33 +126,28 @@ boot_vm() {
   fail "no SSH within 120 s of boot"
 }
 
-# curl against the API through the forward. The bearer header goes through a process substitution
-# (a pipe), so the token is neither on a command line nor in a file. The API is TLS only: curl
-# checks it as api.torngat (which --resolve sends to the forward) against the cluster's CA.
+# curl against the API through the forward, with the administrator's key. The API is TLS only:
+# curl checks it as api.torngat (which --resolve sends to the forward) against the cluster's CA.
 api() { # METHOD PATH [JSON]; prints the body, then the status code on its own line
   local m=$1 p=$2
   shift 2
-  curl -s -m 10 -X "$m" -w '\n%{http_code}' --config <(printf 'header = "Authorization: Bearer %s"\n' "$token") \
+  curl -s -m 10 -X "$m" -w '\n%{http_code}' --cert "$work/admin.pem" \
     --cacert "$work/ca.pem" --resolve "api.torngat:$api_port:127.0.0.1" \
     ${1:+-H 'Content-Type: application/json' --data "$1"} "https://api.torngat:$api_port$p"
 }
 
-# (Re)opens the API forward and reads the admin token and the CA; waits until the API answers.
+# (Re)opens the API forward and reads the CA; waits until the API answers.
 connect_api() {
   [ -n "$fwd_pid" ] && { kill "$fwd_pid" 2>/dev/null; wait "$fwd_pid" 2>/dev/null; } || true
   ssh "${ssh_opts[@]}" -N -L "127.0.0.1:$api_port:127.0.0.1:8080" -o ExitOnForwardFailure=yes root@127.0.0.1 2>>"$work/forward.log" &
   fwd_pid=$!
   local t0 out
   t0=$(now)
-  token=
   for _ in $(seq 120); do
     kill -0 "$fwd_pid" 2>/dev/null || fail "the SSH forward to the API exited (is 127.0.0.1:$api_port free? see $work/forward.log)"
-    [ -n "$token" ] || token=$(guest cat /var/lib/torngat/admin-token 2>/dev/null) || token=
     [ -s "$work/ca.pem" ] || guest cat /var/lib/torngat/identity/ca.pem >"$work/ca.pem" 2>/dev/null || rm -f "$work/ca.pem"
-    if [ -n "$token" ]; then
-      out=$(api GET /v1/platform/nodes 2>/dev/null) || out=
-      [ "${out##*$'\n'}" = 200 ] && { t_api=$(elapsed "$t0"); return 0; }
-    fi
+    out=$(api GET /v1/platform/nodes 2>/dev/null) || out=
+    [ "${out##*$'\n'}" = 200 ] && { t_api=$(elapsed "$t0"); return 0; }
     sleep 1
   done
   guest journalctl -u torngatd --no-pager -n 20 >&2 || true
@@ -259,7 +254,8 @@ check_guest() {
 t_ssh=0 t_api=0
 echo "== first boot"
 boot_vm ""
-guest torngatd init --allow-unsealed-root --name n1 >"$work/init.log" 2>&1 || { tail -n 10 "$work/init.log" >&2; fail "torngatd init failed"; }
+fp=$(admin_key "$work/admin.pem") || fail "making the administrator's key"
+guest torngatd init --allow-unsealed-root --name n1 --admin-key "$fp" >"$work/init.log" 2>&1 || { tail -n 10 "$work/init.log" >&2; fail "torngatd init failed"; }
 guest systemctl start torngatd || fail "starting torngatd failed"
 connect_api
 wait_node_active

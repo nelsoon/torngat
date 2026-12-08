@@ -1,5 +1,5 @@
-//! A value of the store kept for a bounded time: a setting that every request looks at (the
-//! admin token's digest, the TPM vendor roots) is read linearizably once and then served from
+//! A value of the store kept for a bounded time: a setting that every request looks at (the TPM
+//! vendor roots) is read linearizably once and then served from
 //! memory for at most [`MAX_AGE`], instead of asking the leader at each request.
 //!
 //! What a reader gets is the value as of a linearizable read that began at most [`MAX_AGE`]
@@ -86,6 +86,13 @@ impl<T> Cached<T> {
                 failed: None,
             }),
         }
+    }
+
+    /// Drops the value kept: the next call reads again. For a writer of the key, after its write
+    /// committed: a read in progress ends first (its value, which may be older than the write, is
+    /// dropped too).
+    pub async fn forget(&self) {
+        self.slot.lock().await.value = None;
     }
 
     /// The value as of a linearizable read begun less than the maximum age ago, decoded by

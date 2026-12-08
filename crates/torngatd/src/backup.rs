@@ -15,10 +15,12 @@ use torngat_store::{Key, Precondition, Store};
 use zeroize::Zeroizing;
 
 use crate::node_key::KeyConfig;
+use torngat_apiserver::admin_keys::{AdminKeys, admin_keys_key, former_token_key};
+
 use crate::{
-    ADMIN_TOKEN, ADMIN_TOKEN_NEXT, Cluster, NodeConfig, Res, Role, SET_UP_AGAIN, StoredSettings,
-    check_stored_settings, data_root, fresh_controller, new_admin_token, node_key, open_store,
-    platform_key_path, private_dir, read_line, set_up_controller, write_private,
+    Cluster, NodeConfig, Res, Role, SET_UP_AGAIN, StoredSettings, check_stored_settings, data_root,
+    fresh_controller, node_key, open_store, platform_key_path, private_dir, read_line,
+    set_up_controller, write_private,
 };
 
 /// The version of a backup's contents (inside the sealed envelope, whose own format is
@@ -197,9 +199,16 @@ fn decode(plain: &[u8]) -> Res<Contents> {
 
 /// Whether a key of the backup is written to the restored store: not the restored node's identity
 /// (`me`: [`fill`] writes it), not a join token (one used after the backup must not work again),
-/// and not the backup's history identifier (the restored store starts a new history).
+/// not the backup's history identifier (the restored store starts a new history), not its
+/// administrator keys (the restore writes the key given: no key removed since the backup comes
+/// back) and not the admin token's digest of a version before them (without it, such a version
+/// refuses the restored store).
 fn restored(key: &Key, me: &Key) -> Result<bool, torngat_store::KeyError> {
-    Ok(key != me && !key.has_prefix(&keys::join_tokens()?) && *key != keys::sync_history()?)
+    Ok(key != me
+        && !key.has_prefix(&keys::join_tokens()?)
+        && *key != keys::sync_history()?
+        && *key != admin_keys_key()?
+        && *key != former_token_key()?)
 }
 
 /// A backup's value of `key` as the restored store gets it: a node identity without its renewal
@@ -233,8 +242,8 @@ fn identity_of(key: &Key, value: &[u8]) -> Res<NodeIdentity> {
 /// an empty directory (`None`; refused over what an interrupted setup left); one is a restore in
 /// place on that stopped node of the cluster, which keeps its name, key, node certificate, volumes
 /// and pools and becomes the controller: its `node.json`, and the state directory held (as `run`
-/// holds it) until the restore ends. Refused while `torngatd` runs there, while a store holds its
-/// store directory open, and while a new admin token is half made.
+/// holds it) until the restore ends. Refused while `torngatd` runs there, and while a store holds
+/// its store directory open.
 fn in_place_node(data: &Path) -> Res<Option<(Box<NodeConfig>, std::fs::File)>> {
     if !data.join("node.json").exists() {
         fresh_controller(data)?;
@@ -249,14 +258,6 @@ fn in_place_node(data: &Path) -> Res<Option<(Box<NodeConfig>, std::fs::File)>> {
                 format!("{e}: is torngatd running? Stop it before `torngatd restore`")
             })?,
         );
-    }
-    if data.join(ADMIN_TOKEN_NEXT).exists() {
-        return Err(format!(
-            "{} exists: a new admin token was being made (`torngatd new-admin-token`); move it \
-             over {ADMIN_TOKEN} if the store took it, else remove it, then restore",
-            data.join(ADMIN_TOKEN_NEXT).display()
-        )
-        .into());
     }
     Ok(Some((Box::new(cfg), held)))
 }
@@ -308,9 +309,6 @@ struct InPlace {
     _held: std::fs::File,
     /// Its identity, from its node certificate ([`identity_in_place`]).
     identity: NodeIdentity,
-    /// The digest of the admin token file kept: on a node whose role is the controller's that has
-    /// one. `None`: a new token is made.
-    token: Option<torngat_apiserver::auth::TokenDigest>,
 }
 
 /// The checks of a restore in place on the node `cfg`, against the backup's CA, platform key and
@@ -318,9 +316,7 @@ struct InPlace {
 /// refusal leaves the node as it was: the node's CA file must be the backup's (the node is of that
 /// cluster); its key must not be in a file when the backup requires TPMs (in place the key is
 /// kept, never made again); a CA (`pki/`) or a platform key already on the node must be the
-/// backup's (never replaced); its node certificate must be there; and its admin token file, if any,
-/// must be readable and a token on a node whose role is the controller's, a regular file on another
-/// ([`replaceable_token`]).
+/// backup's (never replaced); and its node certificate must be there.
 fn check_in_place(
     data: &Path,
     (cfg, _held): (Box<NodeConfig>, std::fs::File),
@@ -361,37 +357,11 @@ fn check_in_place(
         return Err(format!("{} is not the backup's platform key", path.display()).into());
     }
     let identity = identity_in_place(data, &cfg)?;
-    let token = match cfg.role {
-        Role::Controller => admin_token_kept(data)?,
-        Role::Agent => {
-            replaceable_token(data)?;
-            None
-        }
-    };
     Ok(InPlace {
         cfg,
         _held,
         identity,
-        token,
     })
-}
-
-/// On a node whose role is not the controller's, the admin token file is not kept: it is removed
-/// and made again after the prompt, once files were moved. Refused before, unless there is none or
-/// it is a regular file (a directory, a link or another kind of file could not be replaced then).
-/// (`admin-token.new` is refused whatever it is: [`in_place_node`].)
-fn replaceable_token(data: &Path) -> Res<()> {
-    let file = data.join(ADMIN_TOKEN);
-    match std::fs::symlink_metadata(&file) {
-        Ok(m) if !m.is_file() => Err(format!(
-            "{}: not a regular file, so it cannot be replaced: remove it, then restore",
-            file.display()
-        )
-        .into()),
-        Ok(_) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(format!("{}: {e}", file.display()).into()),
-    }
 }
 
 /// The identity of the node restored in place: its node certificate as it is (`identity/node.pem`,
@@ -483,49 +453,20 @@ fn keys_in_place(data: &Path, ca: &Ca, platform_key: &PlatformKey) -> Res<()> {
     Ok(())
 }
 
-/// The digest of the admin token file of a node whose role is the controller's, kept by a restore
-/// in place (`None`: no file, a new token is made). A file that cannot be read or is not a token
-/// refuses the restore; the error never shows its content.
-fn admin_token_kept(data: &Path) -> Res<Option<torngat_apiserver::auth::TokenDigest>> {
-    let file = data.join(ADMIN_TOKEN);
-    match std::fs::read_to_string(&file) {
-        Ok(text) => {
-            let text = Zeroizing::new(text);
-            Ok(Some(
-                torngat_apiserver::auth::TokenDigest::of(text.trim())
-                    .map_err(|e| format!("{}: {e}", file.display()))?,
-            ))
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!("{}: {e}", file.display()).into()),
-    }
-}
-
 /// Sets this machine up as the controller of the cluster a backup was made of: on an empty
 /// directory, or in place on a stopped node of that cluster.
-pub async fn restore(
-    data: PathBuf,
-    file: PathBuf,
-    tpm_device: String,
-    peer_address: Option<std::net::SocketAddr>,
-    keep: std::collections::BTreeSet<Name>,
-    name: Option<String>,
-) -> Res<()> {
-    restore_with(
-        data,
-        file,
-        tpm_device,
-        (peer_address, keep, name),
-        read_line,
-    )
-    .await
+pub async fn restore(data: PathBuf, file: PathBuf, tpm_device: String, asked: Asked) -> Res<()> {
+    restore_with(data, file, tpm_device, asked, read_line).await
 }
 
-/// What a restore is asked for besides its files: `--peer-address`, `--keep-standby`, `--name`.
-type Asked = (
+/// What a restore is asked for besides its files: `--peer-address`, `--keep-standby`, `--name`,
+/// `--admin-key` (required: the administrator keys of the restored store are that one key, never
+/// the backup's).
+pub type Asked = (
     Option<std::net::SocketAddr>,
     std::collections::BTreeSet<Name>,
     Option<String>,
+    AdminKeys,
 );
 
 /// [`restore`], with the operator's answers (the recovery code, then the confirmation) from
@@ -534,7 +475,7 @@ async fn restore_with(
     data: PathBuf,
     file: PathBuf,
     tpm_device: String,
-    (peer_address, keep, name): Asked,
+    (peer_address, keep, name, admin_keys): Asked,
     mut answer: impl FnMut() -> Res<Zeroizing<String>>,
 ) -> Res<()> {
     let node = in_place_node(&data)?;
@@ -551,7 +492,6 @@ async fn restore_with(
     // level is kept as it is (written below with the rest of its store).
     check_stored_settings(
         StoredSettings {
-            digest: find(torngat_apiserver::auth::admin_token_key()?).map(Vec::as_slice),
             roots: find(torngat_controller::tpm_roots::key()?).map(Vec::as_slice),
             level: find(torngat_members::level::key()?).map(Vec::as_slice),
         },
@@ -677,31 +617,18 @@ async fn restore_with(
     }
 
     data_root(&data)?;
-    let (identity, digest, set_aside) = match &mut in_place {
+    let (identity, set_aside) = match &mut in_place {
         Some(p) => {
             let set_aside = crate::replaced::set_aside(&data, &p.cfg, OffsetDateTime::now_utc())?;
             keys_in_place(&data, &ca, &platform_key)?;
-            let digest = match p.token.take() {
-                Some(d) => d,
-                None => {
-                    // Not kept on a node whose role is not the controller's: a file there is not
-                    // this cluster's token to keep (a stray copy), and is replaced.
-                    let file = data.join(ADMIN_TOKEN);
-                    crate::remove_if_any(&file)?;
-                    new_admin_token(&file)?
-                }
-            };
-            (p.identity.clone(), digest, set_aside)
+            (p.identity.clone(), set_aside)
         }
         None => {
             private_dir(&data.join("keys"))?;
             let path = platform_key_path(&data);
             platform_key.save(&path)?;
             PlatformKey::sync(&path)?;
-            let identity = set_up_controller(&data, &ca, &name, &key_cfg)?;
-            // A new admin token, as `init` makes one: the backup's digest is replaced, so the old
-            // token (on the old controller's disk) no longer opens the API.
-            (identity, new_admin_token(&data.join(ADMIN_TOKEN))?, None)
+            (set_up_controller(&data, &ca, &name, &key_cfg)?, None)
         }
     };
 
@@ -718,13 +645,9 @@ async fn restore_with(
             checked,
         )
         .await?;
-        // The admin token's digest replaces the backup's.
+        // The administrator key given: the backup's keys are not restored.
         store
-            .put(
-                torngat_apiserver::auth::admin_token_key()?,
-                digest.encode()?,
-                Precondition::None,
-            )
+            .put(admin_keys_key()?, admin_keys.encode()?, Precondition::None)
             .await?;
         Res::Ok(filled)
     }
@@ -778,8 +701,13 @@ async fn restore_with(
         }
     }
     println!(
-        "Restored controller {name}, member {id} of the store. Admin token: {}",
-        data.join(ADMIN_TOKEN).display()
+        "Restored controller {name}, member {id} of the store. Administrator keys: {}.",
+        admin_keys
+            .keys()
+            .iter()
+            .map(|k| format!("{} ({})", k.fingerprint, k.name))
+            .collect::<Vec<_>>()
+            .join(", ")
     );
     if let Some(dir) = set_aside {
         println!(
@@ -1120,7 +1048,8 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
 
-    /// A restore leaves out the backup's history identifier.
+    /// A restore leaves out the backup's history identifier, its administrator keys and the admin
+    /// token's digest of a version before them.
     #[test]
     fn a_restore_leaves_out_the_old_history() {
         let me = keys::node_identity(&Name::new("c1").unwrap()).unwrap();
@@ -1134,19 +1063,26 @@ mod tests {
             (keys::image_settings().unwrap(), true),
             (keys::boot_policy().unwrap(), true),
             (keys::boot_record(&n1).unwrap(), true),
+            // The restore writes the key given instead: no key removed since the backup comes
+            // back, and a binary made before administrator keys refuses the restored store.
+            (admin_keys_key().unwrap(), false),
+            (former_token_key().unwrap(), false),
         ] {
             assert_eq!(restored(&key, &me).unwrap(), kept, "{}", key.as_str());
         }
-        // The TPM vendor roots are restored with the store, and so is the admin token's digest
-        // (which the restore then replaces with a new token's, or a kept token file's).
+        // The TPM vendor roots are restored with the store.
         for key in [
-            torngat_apiserver::auth::admin_token_key().unwrap(),
             torngat_controller::tpm_roots::key().unwrap(),
             // The cluster level is the backup's own: the restore keeps it.
             torngat_members::level::key().unwrap(),
         ] {
             assert!(restored(&key, &me).unwrap(), "{}", key.as_str());
         }
+    }
+
+    /// The administrator key the tests restore with.
+    fn test_keys() -> AdminKeys {
+        crate::admin_keys_from(&format!("torngatk1-sha256:{}", "ab".repeat(32)), "admin").unwrap()
     }
 
     /// Known answers: only ever added to. A change here is a change of an at-rest format. The
@@ -1392,7 +1328,7 @@ mod tests {
             data.to_path_buf(),
             file,
             "none".into(),
-            (None, Default::default(), None),
+            (None, Default::default(), None, test_keys()),
             move || answers.pop().ok_or_else(|| "no more answers".into()),
         )
         .await;
@@ -1405,7 +1341,6 @@ mod tests {
     #[tokio::test]
     async fn a_backup_of_a_later_level_is_refused_by_restore_before_anything_is_written() {
         use torngat_members::level::{Level, Stored, encode as level};
-        let digest = torngat_apiserver::auth::TokenDigest::of(&"t".repeat(40)).unwrap();
         let above = Level::new(9999, 999).unwrap();
         let b = Contents {
             version: CONTENTS_WITHOUT_UID,
@@ -1415,10 +1350,7 @@ mod tests {
             ca_key: Zeroizing::new("key".into()),
             platform_key: Zeroizing::new("platform".into()),
             store: vec![
-                (
-                    torngat_apiserver::auth::admin_token_key().unwrap(),
-                    digest.encode().unwrap(),
-                ),
+                (admin_keys_key().unwrap(), test_keys().encode().unwrap()),
                 (
                     torngat_controller::tpm_roots::key().unwrap(),
                     torngat_controller::tpm_roots::encode(&[]).unwrap(),
@@ -1448,7 +1380,7 @@ mod tests {
     }
 
     /// A backup of the previous version (no version in its contents, its TPM vendor roots as a
-    /// field of their own, no admin token digest or roots in its store) is refused by `restore`
+    /// field of their own, no roots in its store) is refused by `restore`
     /// for its version, with what it costs to go on, before anything is written. One of version
     /// 1 without them in its store (not one this version makes) is refused for what it lacks.
     #[tokio::test]
@@ -1486,7 +1418,7 @@ mod tests {
                 && e.contains("stay on the earlier version"),
             "{e}"
         );
-        // Version 1, its store without the settings, then with the digest only.
+        // Version 1, its store without the settings, then with the roots only.
         let mut b = Contents {
             version: CONTENTS_WITHOUT_UID,
             create_time: OffsetDateTime::UNIX_EPOCH,
@@ -1502,21 +1434,8 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(
-            e.starts_with("the backup does not hold the admin token's digest")
+            e.starts_with("the backup does not hold the TPM vendor roots")
                 && e.contains("makes a new cluster"),
-            "{e}"
-        );
-        let digest = torngat_apiserver::auth::TokenDigest::of(&"t".repeat(40)).unwrap();
-        b.store.extend([(
-            torngat_apiserver::auth::admin_token_key().unwrap(),
-            digest.encode().unwrap(),
-        )]);
-        let e = restore_contents(&encode(&b).unwrap(), &target)
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(
-            e.starts_with("the backup does not hold the TPM vendor roots"),
             "{e}"
         );
         b.store.extend([(
@@ -1534,6 +1453,54 @@ mod tests {
         // A backup of this version has no field for the roots: they are in its store.
         let text = String::from_utf8_lossy(&encode(&b).unwrap()).into_owned();
         assert!(!text.contains("tpm_roots"));
+    }
+
+    /// Case 11 of PR A: a backup made before administrator keys (the admin token's digest in its
+    /// store, no keys) passes the checks of a restore with the key given (it is then refused, for
+    /// its CA, before anything is written: its contents here are not a cluster's). That digest and
+    /// the backup's keys are never written to the restored store ([`restored`]).
+    #[tokio::test]
+    async fn an_older_backup_is_taken_with_the_key_given() {
+        use torngat_members::level::{Stored, encode as level};
+        let own = torngat_controller::level::own().unwrap();
+        let b = Contents {
+            version: CONTENTS_VERSION,
+            create_time: OffsetDateTime::UNIX_EPOCH,
+            name: Name::new("c1").unwrap(),
+            ca_pem: "ca".into(),
+            ca_key: Zeroizing::new("key".into()),
+            platform_key: Zeroizing::new("platform".into()),
+            store: vec![
+                (
+                    former_token_key().unwrap(),
+                    format!(r#"{{"version":1,"sha256":"{}"}}"#, "ab".repeat(32)).into_bytes(),
+                ),
+                (
+                    torngat_controller::tpm_roots::key().unwrap(),
+                    torngat_controller::tpm_roots::encode(&[]).unwrap(),
+                ),
+                (
+                    torngat_members::level::key().unwrap(),
+                    level(&Stored {
+                        level: own,
+                        hold: false,
+                    })
+                    .unwrap(),
+                ),
+            ],
+            cluster_uid: Some("11".repeat(16)),
+        };
+        let data = tempfile::tempdir().unwrap();
+        let target = data.path().join("restored");
+        let e = restore_contents(&encode(&b).unwrap(), &target)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(!e.contains("admin"), "{e}");
+        let me = keys::node_identity(&Name::new("c1").unwrap()).unwrap();
+        for (k, _) in &b.store[..1] {
+            assert!(!restored(k, &me).unwrap(), "{}", k.as_str());
+        }
     }
 
     fn name(s: &str) -> Name {
