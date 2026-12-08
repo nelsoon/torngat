@@ -306,15 +306,10 @@ async fn relay(
         e = to_client => e,
         e = lost => e,
     };
-    let end = if end == BY_THE_NODE && !leads() {
-        NO_LONGER_LEADS
-    } else {
-        end
-    };
-    let code = if end == NO_LONGER_LEADS {
-        close_code::RESTART
-    } else {
-        close_code::NORMAL
+    let (end, code) = match end {
+        BY_THE_NODE if !leads() => (NO_LONGER_LEADS, close_code::RESTART),
+        NO_LONGER_LEADS => (end, close_code::RESTART),
+        _ => (end, close_code::NORMAL),
     };
     let _ = sink
         .send(Message::Close(Some(CloseFrame {
