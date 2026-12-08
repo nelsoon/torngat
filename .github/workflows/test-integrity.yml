@@ -15,8 +15,10 @@ jobs:
     # A push to the PR makes the owner's approvals stale: they covered another diff. This is the one
     # job with a write permission, pull-requests: write, the narrowest that removes a label from a
     # pull request. It checks out nothing and runs no code from the PR. On a fork PR the token is
-    # read-only and this job fails; the labels then stay and the owner removes them by hand.
-    if: github.event.action == 'synchronize'
+    # read-only and this job fails; the labels then stay and the owner removes them by hand. Only on
+    # the first attempt: a re-run must not remove an approval the owner gave after the push. The
+    # gates count approvals only when this job succeeded or was skipped.
+    if: github.event.action == 'synchronize' && github.run_attempt == 1
     runs-on: ubuntu-latest
     permissions:
       pull-requests: write
@@ -56,9 +58,14 @@ jobs:
           OWNER: ${{ github.repository_owner }}
           PR: ${{ github.event.pull_request.number }}
           REPO: ${{ github.repository }}
+          RESET: ${{ needs.approvals-reset.result }}
         run: |
           set -euo pipefail
-          approved() { # label $1 is on the PR and the owner added it last
+          approved() { # label $1 is on the PR and the owner added it last, and no reset failed
+            case $RESET in success | skipped) ;; *)
+              echo "approvals-reset ended '$RESET': approval labels do not count in this run." >&2
+              return 1 ;;
+            esac
             gh api "repos/$REPO/issues/$PR/labels" --jq '.[].name' | grep -Fxq -- "$1" || return 1
             by=$(gh api --paginate "repos/$REPO/issues/$PR/events?per_page=100" \
               --jq ".[] | select(.event == \"labeled\" and .label.name == \"$1\") | .actor.login" | tail -n 1)
@@ -100,9 +107,14 @@ jobs:
           OWNER: ${{ github.repository_owner }}
           PR: ${{ github.event.pull_request.number }}
           REPO: ${{ github.repository }}
+          RESET: ${{ needs.approvals-reset.result }}
         run: |
           set -euo pipefail
-          approved() { # label $1 is on the PR and the owner added it last
+          approved() { # label $1 is on the PR and the owner added it last, and no reset failed
+            case $RESET in success | skipped) ;; *)
+              echo "approvals-reset ended '$RESET': approval labels do not count in this run." >&2
+              return 1 ;;
+            esac
             gh api "repos/$REPO/issues/$PR/labels" --jq '.[].name' | grep -Fxq -- "$1" || return 1
             by=$(gh api --paginate "repos/$REPO/issues/$PR/events?per_page=100" \
               --jq ".[] | select(.event == \"labeled\" and .label.name == \"$1\") | .actor.login" | tail -n 1)

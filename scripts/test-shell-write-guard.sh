@@ -2,7 +2,9 @@
 # Table test for .claude/hooks/shell-write-guard.sh: feeds the hook the PreToolUse JSON it gets from
 # Claude Code (with agent_type for a subagent, and cwd) and checks allow (exit 0, silent) or refuse
 # (exit 2, message on stderr). The repository root is a made-up path, /r/repo: the hook only reads
-# paths, it does not look at the file system. Usage: scripts/test-shell-write-guard.sh [-v]
+# paths, it does not look at the file system. The hook is a signal, not a wall: inline code,
+# scripts, interpreters and `$(…)` are not looked into (docs/adlc-harness.md, section 3), so no
+# row here expects them to be refused. Usage: scripts/test-shell-write-guard.sh [-v]
 set -euo pipefail
 cd "$(dirname "$0")/.."
 hook=$PWD/.claude/hooks/shell-write-guard.sh
@@ -17,31 +19,34 @@ W=$R/.claude/worktrees/h1
 SP=/tmp/claude-$(id -u)/-r-repo/session/scratchpad
 export CLAUDE_PROJECT_DIR=$R
 fails=0
+CWD=$R # the call's cwd; a row may set it before run and put it back after
 run() { # run EXPECT AGENT COMMAND   (EXPECT: allow|refuse, AGENT: - for the main session)
   local want=$1 agent=$2 cmd=$3 json err rc
   if [ "$agent" = - ]; then
-    json=$(jq -n --arg c "$cmd" --arg d "$R" '{tool_name:"Bash",cwd:$d,tool_input:{command:$c}}')
+    json=$(jq -n --arg c "$cmd" --arg d "$CWD" '{tool_name:"Bash",cwd:$d,tool_input:{command:$c}}')
   else
-    json=$(jq -n --arg c "$cmd" --arg a "$agent" --arg d "$R" '{tool_name:"Bash",agent_type:$a,cwd:$d,tool_input:{command:$c}}')
+    json=$(jq -n --arg c "$cmd" --arg a "$agent" --arg d "$CWD" '{tool_name:"Bash",agent_type:$a,cwd:$d,tool_input:{command:$c}}')
   fi
   rc=0; err=$("$hook" <<<"$json" 2>&1 >/dev/null) || rc=$?
   if [ "$want" = allow ] && [ "$rc" = 0 ] && [ -z "$err" ]; then
-    if ((verbose)); then echo "ok    allow  [$agent] $cmd"; fi
+    if ((verbose)); then echo "ok    allow  [$agent] ($CWD) $cmd"; fi
   elif [ "$want" = refuse ] && [ "$rc" = 2 ] && [ -n "$err" ]; then
-    if ((verbose)); then echo "ok    refuse [$agent] $cmd"; fi
+    if ((verbose)); then echo "ok    refuse [$agent] ($CWD) $cmd"; fi
   else
-    echo "FAIL  expected $want, got exit $rc ($err): [$agent] $cmd" >&2
+    echo "FAIL  expected $want, got exit $rc ($err): [$agent] ($CWD) $cmd" >&2
     fails=$((fails + 1))
   fi
 }
 
-# --- Main session: writes onto harness paths are refused ---
+# --- Everyone: the usual write forms onto harness paths are refused ---
 for p in .claude/hooks/push-guard.sh .claude/settings.json .github/workflows/ci.yml CLAUDE.md \
   docs/SECURITY-NOTES.md scripts/test-integrity.sh ./scripts/test-push-guard.sh \
   $R/.claude/agents/scout.md .claude/worktrees/h1/.claude/settings.json \
   .claude/worktrees/h1/CLAUDE.md $W/scripts/test-x.sh "\$CLAUDE_PROJECT_DIR/CLAUDE.md"; do
-  run refuse - "echo x > $p"
-  run refuse - "echo x >> $p"
+  for who in - implementer senior; do
+    run refuse $who "echo x > $p"
+    run refuse $who "echo x >> $p"
+  done
   run refuse - "echo x >$p"
   run refuse - "echo x 2>&1 &> $p"
   run refuse - "echo x >& $p"
@@ -58,13 +63,11 @@ for p in .claude/hooks/push-guard.sh .claude/settings.json .github/workflows/ci.
   run refuse - "rm -f $p"
   run refuse - "\\rm -f $p"
   run refuse - "install -m 755 /tmp/x $p"
+  run refuse - "ln -sf /tmp/x $p"
   run refuse - "dd if=/tmp/x of=$p"
   run refuse - "truncate -s 0 $p"
   run refuse - "touch $p"
-  run refuse - "sort -o $p /tmp/x"
-  run refuse - "sort -uo $p /tmp/x"
-  run refuse - "sort --output=$p /tmp/x"
-  run refuse - "shuf -o $p /tmp/x"
+  run refuse - "chmod -x $p"
   run refuse - "ls && echo x > \"$p\""
   run refuse - "FOO=1 sudo tee $p"
   run refuse - "sudo -n -u root rm $p"
@@ -72,18 +75,15 @@ for p in .claude/hooks/push-guard.sh .claude/settings.json .github/workflows/ci.
   run refuse - "timeout -s KILL 10 cp /tmp/x $p"
   run refuse - "stdbuf -oL tee $p"
   run refuse - "setsid rm $p"
+  run refuse - "nohup rm $p"
   run refuse - "flock /tmp/l rm $p"
   run refuse - "flock -w 600 /tmp/l env A=1 rm $p"
-  run refuse - "flock /tmp/l -c 'echo x > $p'"
-  run refuse - "bash -c 'echo x > $p'"
-  run refuse - "eval 'rm $p'"
-  run refuse - "echo \"\$(rm $p)\""
-  run refuse - "tee >(cat > $p)"
   run refuse - "{ rm $p; }"
   run refuse - "if true; then rm $p; fi"
   run refuse - "echo x > \\"$'\n'"$p"
   run refuse - "git checkout main -- $p"
   run refuse - "git -C . restore $p"
+  run refuse implementer "git rm $p"
   run allow - "cat $p"
   run allow - "grep -n x $p"
   run allow - "diff $p /tmp/x"
@@ -98,24 +98,35 @@ done
 run refuse - "cp -t .claude/hooks /tmp/x"
 run refuse - "cp --target-directory=.github/workflows /tmp/x"
 run refuse - "cp --target-directory .github/workflows /tmp/x"
+run refuse - "rsync -a /tmp/x/ .github/"
 run refuse - "rm -rf .claude"
 run refuse - "rm -rf $R/.claude"
 run refuse - "rm -rf .claude/worktrees"
-run refuse - "find .github -name x -delete"
-run refuse - "find .claude -type f -exec rm {} +"
 run refuse - "cd x; echo a > .claude/hooks/y.sh"
 run refuse - "cd $R/.claude && rm hooks/x.sh"
-run refuse - "echo \$(echo a > .claude/hooks/y.sh)"
-run refuse - "echo a \`tee .claude/hooks/y.sh\`"
+run refuse - "cd .github; rm workflows/ci.yml"
 run refuse - $'echo one\necho two > .github/x'
-run refuse - "split -l 10 /tmp/x scripts/test-"
-run refuse - "csplit -f .claude/x /tmp/f 1"
 run refuse - "echo x > \$W/.claude/hooks/x"
 run refuse - $'cat > .github/x <<\'EOF\'\nbody\nEOF'
 run refuse - $'cat > /tmp/b <<EOF\nx\nEOF\necho y > CLAUDE.md'
 run refuse - "echo '#' > CLAUDE.md"
-run refuse - "gh pr merge 12 --squash"
-run refuse implementer "gh pr merge 12"
+# Relative paths are judged from the call's cwd, and from a cd on the line (from its target only).
+CWD=$R/.claude
+run refuse - "rm hooks/x.sh"
+run refuse - "echo x > settings.json"
+CWD=$R/docs
+run refuse - "echo x > SECURITY-NOTES.md"
+run allow - "echo x > admin/a.md"
+run allow - "cd /tmp && echo x > settings.json"
+CWD=$R
+run allow - "cd /tmp && echo x > CLAUDE.md"
+run refuse - "cd $R/docs && echo x > SECURITY-NOTES.md"
+run allow - "cd $R/crates && echo x > SECURITY-NOTES.md"
+run refuse - "cd $R/crates && echo x > CLAUDE.md" # a nested CLAUDE.md is read as instructions too
+run refuse - "cd /tmp; cd $R && echo x > CLAUDE.md"
+# A cd to an unknown place: relative paths are judged by their words.
+run refuse - "cd \$X && echo x > .github/a"
+run allow - "cd \$X && echo x > a.txt"
 # A worktree's own source files, and its root, are not harness files.
 run allow - "sed -i s/a/b/ .claude/worktrees/h1/crates/keys/src/lib.rs"
 run allow - "echo x > .claude/worktrees/h1/docs/admin/a.md"
@@ -123,6 +134,12 @@ run allow - "cp /tmp/x .claude/worktrees/h1/scripts/ci-local.sh"
 run allow - "rm -rf .claude/worktrees/h1"
 run allow - "rm -rf $W"
 run allow - "echo x > \$W/crates/a.rs"
+CWD=$W
+run allow - "cd $R && rm -rf .claude/worktrees/other"
+run allow - "git worktree remove --force $R/.claude/worktrees/other"
+run refuse - "echo x > CLAUDE.md"
+run allow - "echo x > crates/a.rs"
+CWD=$R
 for g in "rebase origin/main" "reset --soft HEAD~1" "merge origin/main" "switch -c x" "pull" \
   "restore --staged crates/a.rs" "cherry-pick abc" "stash" "stash pop" "checkout -- crates/keys/src/lib.rs" \
   "apply /tmp/p.diff" "rm --cached crates/a.rs" "add -A" "commit -m x"; do
@@ -152,11 +169,38 @@ run allow - "ls .claude/agents"
 run allow - "scripts/test-integrity.sh origin/main"
 run allow - "cat scripts/test-integrity.sh | sed -i s/a/b/"
 run allow - "flock /tmp/torngat-build.lock env CARGO_TARGET_DIR=/x cargo test --workspace > $SP/log 2>&1"
+run allow - "flock -c 'echo hi' /tmp/l"
+run allow - "flock -w 5 /tmp/l cargo test"
 run allow - "eval \"\$(scripts/swtpm.sh start)\" && cargo test --workspace --all-features --locked"
 run allow - "sort -u /tmp/x"
 run allow - "sort -k2 /tmp/x > /tmp/y"
 run allow - "rm \"my file.txt\""
 run allow - "ls | xargs rm"
+# The script of sed and perl, the mode of chmod and the owner of chown are not targets.
+run allow - "sed -i 's/CLAUDE.md/x/' docs/a.md"
+run allow - "sed -i -e 's/.github/x/' -e s/a/b/ docs/a.md"
+run refuse - "sed -i -e s/a/b/ .github/x.yml"
+run refuse - "sed -i -E 's/a+/b/' CLAUDE.md"
+run allow - "perl -pi -e 's/.claude/x/' docs/a.md"
+run refuse - "perl -pi -e s/a/b/ CLAUDE.md"
+run allow - "chmod +x scripts/ci-local.sh"
+run refuse - "chmod +x scripts/test-x.sh"
+run refuse - "chmod 755 .claude/hooks/x.sh"
+run refuse - "chmod --reference=/tmp/r .claude/hooks/x.sh"
+run refuse - "chown u:g CLAUDE.md"
+# A new directory is no harness change; what is written into it is.
+run allow - "mkdir -p .claude/agents"
+run refuse - "mkdir -p .claude/x && echo a > .claude/x/y"
+# rsync and scp to another machine.
+run allow - "rsync -a --exclude target/ ./ debian@10.0.2.52:tree/"
+run allow - "scp -q CLAUDE.md lab:x/"
+run refuse - "rsync -a /tmp/x/ ./.claude/"
+run allow - "echo \$(( 3 > 2 ))"
+run allow - "(( 3 > 2 )) && echo y"
+run refuse - "((cd .github; rm x))"
+run refuse - "(( 1 )) && echo x > .github/a"
+run refuse - "while (( i > 3 )); do echo x > CLAUDE.md; done"
+run allow - "diff <(sort a) <(sort b) > /tmp/d"
 msg=$(cat <<'LINE'
 git commit -m "$(cat <<'EOF'
 harness: move the gate -> .github/workflows/test-integrity.yml
@@ -170,7 +214,41 @@ run allow - "$msg"
 run allow - $'cat > /tmp/b.md <<\'EOF\'\n> [!TIP]\n> CLAUDE.md is unchanged\nrm -rf .claude\nEOF'
 run allow - "gh pr create --title x --body '> .github/workflows changed'"
 run allow - "gh pr view 12"
-# Bounds: the size of the line, the number of commands, the nesting.
+
+# --- Everyone: approval labels and merges are the owner's ---
+for who in - implementer senior; do
+  run refuse $who "gh pr merge 12 --squash"
+  run refuse $who "gh pr merge"
+  run refuse $who "GH_TOKEN=x gh pr merge 12 --auto"
+  run refuse $who "gh api -X PUT repos/o/r/pulls/12/merge"
+  run refuse $who "gh api --method PUT /repos/o/r/pulls/12/merge -f merge_method=squash"
+  run refuse $who "gh api repos/o/r/pulls/12/merge -f merge_method=squash"
+  run refuse $who "gh api graphql -f query='mutation { mergePullRequest(input: {pullRequestId: \"x\"}) { clientMutationId } }'"
+  run refuse $who "gh api graphql -f query='mutation { enablePullRequestAutoMerge(input: {pullRequestId: \"x\"}) { clientMutationId } }'"
+  run allow $who "gh api repos/o/r/pulls/12/merge"
+  run allow $who "gh pr view 12 --json mergeable,mergeStateStatus"
+  for l in risk-high-approved tests-change-approved; do
+    run refuse $who "gh pr edit 1 --add-label $l"
+    run refuse $who "gh pr edit 1 --add-label=$l"
+    run refuse $who "gh pr edit 1 --add-label 'risk:high,$l'"
+    run refuse $who "gh pr edit 1 --add-label \"risk:low, $l\""
+    run refuse $who "gh issue edit 1 --add-label $l"
+    run refuse $who "gh pr create --title x --body y --label $l"
+    run refuse $who "gh pr create --title x --body y -l $l"
+    run refuse $who "gh api -X POST repos/o/r/issues/1/labels -f labels[]=$l"
+    run refuse $who "gh api repos/o/r/issues/1/labels -f 'labels[]=$l'"
+    run refuse $who "gh api --method PUT repos/o/r/issues/1/labels -f labels[]=$l"
+    run allow $who "gh pr edit 1 --remove-label $l"
+    run allow $who "gh pr view 1 --json labels --jq '.labels[].name' | grep -x $l"
+    run allow $who "gh api repos/o/r/issues/1/events --jq '.[] | select(.label.name == \"$l\")'"
+    run allow $who "gh api -X DELETE repos/o/r/issues/1/labels/$l"
+  done
+  run allow $who "gh pr edit 1 --add-label risk:high"
+  run allow $who "gh pr edit 1 --add-label risk:low --remove-label risk:high"
+  run allow $who "gh pr edit 1 --add-label risk-high-approved-later"
+done
+
+# --- Bounds: the size of the line and the number of commands ---
 rep() { local s= i; for ((i = 0; i < $2; i++)); do s+=$1; done; printf '%s' "$s"; }
 run refuse - "$(rep 'a;' 25000)echo x > .github/a"
 run refuse - "$(rep 'true;' 600)echo x > .github/a"
@@ -179,21 +257,7 @@ run allow - "$(rep 'true;' 400)echo x"
 run allow - "git commit -m '$(rep 'a long line of the message -> .github/x | ; > CLAUDE.md ' 140)'"
 run allow - "gh pr create --title x --body \"\$(cat <<'EOF'"$'\n'"$(rep $'> [!CAUTION]\n> | a | b | .github/x;\n' 250)EOF"$'\n'")\""
 run refuse - "git commit -m '$(rep 'a long line of the message ' 400)'"
-run refuse - "echo $(rep '$(' 20)x$(rep ')' 20)"
-run refuse - "eval eval eval eval eval ls"
-run allow - "eval eval ls"
-# flock runs -c code wherever the option stands.
-for f in "-c 'echo x > CLAUDE.md' /tmp/l" "--command='echo x > CLAUDE.md' /tmp/l" "--command 'echo x > CLAUDE.md' /tmp/l" \
-  "-x -c 'echo x > CLAUDE.md' /tmp/l" "-w 5 -c 'echo x > CLAUDE.md' /tmp/l" "-nc 'echo x > CLAUDE.md' /tmp/l" \
-  "/tmp/l -c'echo x > CLAUDE.md'" "/tmp/l -c 'echo x > CLAUDE.md'"; do
-  run refuse - "flock $f"
-done
-run allow - "flock -c 'echo hi' /tmp/l"
-run allow - "flock -w 5 /tmp/l cargo test"
-run refuse runner "flock -c 'echo hi' /tmp/l"
-run refuse runner "flock /tmp/l -c'echo hi'"
-run allow runner "flock /tmp/l grep -c x /tmp/f"
-run allow runner "flock -w 5 /tmp/l env A=1 cargo test > /tmp/log 2>&1"
+run allow - "echo $(rep '$(' 20)x$(rep ')' 20)"
 # A refusal message must not trip on an unset value (an exit 1 would let the call through).
 run refuse scout "git -c"
 run refuse scout "git -c alias.x"
@@ -206,7 +270,7 @@ for bad in '' 'not json' '{"tool_name":"Bash","tool_input":{}}' '{"tool_name":"B
   [ "$rc" = 2 ] || { echo "FAIL  bad input '$bad' gave exit $rc, expected 2" >&2; fails=$((fails + 1)); }
 done
 
-# --- Read-only agents: no write form at all ---
+# --- Read-only agents: no file written outside /tmp, no git or gh write ---
 for a in scout reviewer security-reviewer runner; do
   run refuse "$a" "echo x > .claude/hooks/y.sh"
   run refuse "$a" "sed -i s/a/b/ crates/keys/src/lib.rs"
@@ -221,25 +285,18 @@ for a in scout reviewer security-reviewer runner; do
   run refuse "$a" "mkdir d"
   run refuse "$a" "dd if=a of=b"
   run refuse "$a" "truncate -s 0 a"
-  run refuse "$a" "sort -o a b"
-  run refuse "$a" "split a"
   run refuse "$a" "ls | xargs rm"
   run refuse "$a" "find . -name x -delete"
-  run refuse "$a" "find . -exec sh -c x {} ;"
-  run refuse "$a" "bash -c 'echo x > a'"
-  run refuse "$a" "flock /tmp/l -c 'ls'"
-  run refuse "$a" "python3 -c 'open(\"a\",\"w\")'"
-  run refuse "$a" "perl -e 'print 1'"
-  run refuse "$a" "perl -ne 'print' a"
-  run refuse "$a" "node -e x"
-  run refuse "$a" $'python3 <<\'EOF\'\nprint(1)\nEOF'
-  run refuse "$a" $'bash <<\'EOF\'\nls\nEOF'
-  run refuse "$a" "python3 -"
-  run refuse "$a" "python3 < x.py"
-  run refuse "$a" "echo 'print(1)' | python3"
-  run refuse "$a" "echo ls | sh"
-  run refuse "$a" "bash -s"
   run refuse "$a" "patch -p1"
+  run refuse "$a" "echo x > \$HOME/a"
+  run refuse "$a" "echo x > $SP/../../../../../home/a"
+  run allow "$a" "for ((i = 0; i < 3; i++)); do echo \$i; done"
+  run allow "$a" "while (( i > 3 )); do echo x >&2; done"
+  run refuse "$a" "echo x > /tmp/../home/a"
+  run refuse "$a" "echo x > /tmp/\$x"
+  run refuse "$a" "S=/home/u; echo x > \$S/a"
+  run refuse "$a" "S=\$(pwd); echo x > \$S/a"
+  run refuse "$a" "cd /tmp && cd $R && echo x > a"
   run refuse "$a" "git add -A"
   run refuse "$a" "git commit -m x"
   run refuse "$a" "git checkout main"
@@ -264,17 +321,16 @@ for a in scout reviewer security-reviewer runner; do
   run refuse "$a" "cargo add serde"
   run refuse "$a" "cargo update"
   run refuse "$a" "cargo clippy --fix"
-  run refuse "$a" "echo x > \$HOME/a"
   run refuse "$a" "gh pr comment 12 --body x"
   run refuse "$a" "gh pr edit 12 --add-label x"
   run refuse "$a" "gh pr checkout 12"
   run refuse "$a" "gh pr merge 12"
   run refuse "$a" "gh issue create --title x"
   run refuse "$a" "gh run rerun 1"
+  run refuse "$a" "gh repo clone o/r"
   run refuse "$a" "gh api -X POST repos/o/r/issues"
   run refuse "$a" "gh api repos/o/r/issues -f title=x"
   run refuse "$a" "gh api graphql -f query=x"
-  run refuse "$a" "echo x > $SP/../a"
   run allow "$a" "git diff main...HEAD"
   run allow "$a" "git log --oneline -5"
   run allow "$a" "git -C /x diff"
@@ -291,12 +347,16 @@ for a in scout reviewer security-reviewer runner; do
   run allow "$a" "git fetch origin pull/12/head"
   run allow "$a" "git remote -v"
   run allow "$a" "git -c color.ui=never log"
+  run allow "$a" "git -c core.quotepath=off diff --name-only"
   run allow "$a" "gh pr diff 12"
   run allow "$a" "gh pr view 12 --json labels --jq '.labels[] | select(.name > \"a\")'"
   run allow "$a" "gh pr list"
   run allow "$a" "gh pr checks 12"
   run allow "$a" "gh issue view 12"
   run allow "$a" "gh issue list"
+  run allow "$a" "gh run view 123 --log-failed"
+  run allow "$a" "gh run list --branch x"
+  run allow "$a" "gh repo view --json name"
   run allow "$a" "gh api repos/o/r/pulls/1"
   run allow "$a" "gh api -X GET search/issues -f q=x"
   run allow "$a" "cat CLAUDE.md | grep x"
@@ -320,22 +380,76 @@ for a in scout reviewer security-reviewer runner; do
   run allow "$a" "python3 -m json.tool /tmp/x"
   run allow "$a" "bash scripts/test-shell-write-guard.sh"
   run allow "$a" "eval \"\$(scripts/swtpm.sh start)\" && cargo test --workspace --all-features --locked 2>&1 | tail"
-  # The session scratchpads under /tmp/claude-<uid>/.
+  # Inline code is not looked into (a documented limit): wait loops and one-off checks pass.
+  run allow "$a" "bash -c 'until test -f /tmp/done; do sleep 5; done'"
+  run allow "$a" "nohup bash -c 'cargo test > /tmp/log 2>&1' &"
+  run allow "$a" "python3 -c 'import json; print(1)'"
+  run allow "$a" $'python3 <<\'EOF\'\nprint(1)\nEOF'
+  run allow "$a" "flock -c 'echo hi' /tmp/l"
+  run allow "$a" "flock /tmp/l -c'echo hi'"
+  run allow "$a" "flock /tmp/l grep -c x /tmp/f"
+  # Anything under /tmp may be written, the session scratchpads included.
   run allow "$a" "gh pr diff 12 > $SP/pr.diff"
   run allow "$a" "mkdir -p $SP/x"
   run allow "$a" "cat > $SP/t.sh <<'EOF'"$'\necho hi > CLAUDE.md\nEOF'
   run allow "$a" "flock /tmp/torngat-build.lock env CARGO_TARGET_DIR=/x cargo test --workspace > $SP/log 2>&1"
+  run allow "$a" "flock -w 5 /tmp/l env A=1 cargo test > /tmp/log 2>&1"
+  run allow "$a" "echo x > /tmp/log.txt"
+  run allow "$a" "cargo test 2>&1 | tee /tmp/log.txt"
+  run allow "$a" "mkdir /tmp/run1"
+  run allow "$a" "rm -rf /tmp/run1"
+  run allow "$a" "cp a /tmp/b"
+  # A variable given a literal value earlier on the line is expanded.
+  run allow "$a" "S=/tmp/claude-1000/x; cargo test > \$S/ci.log 2>&1"
+  run allow "$a" "export S=/tmp/x && mkdir -p \"\$S\" && cargo test > \"\${S}/ci.log\""
+  run allow "$a" "S=$SP; git diff > \$S/d.txt"
+  run allow "$a" "D=\$(mktemp -d) && cargo test > \$D/log 2>&1"
+  run allow "$a" "T=\$(mktemp -d tg.XXXX); awk 1 x > \$T/py.py"
+  run refuse "$a" "T=\$(mktemp -p \$HOME); echo x > \$T/a"
+  run refuse "$a" "D=\$(pwd); echo x > \$D/a"
+  # A variable in the file name only, after a known directory under /tmp.
+  run allow "$a" "for i in 1 2; do cargo test > $SP/run\$i.log; done"
+  run allow "$a" "cd $SP && for ip in 51 52; do sort x > p3/old\$ip.txt; done"
+  run refuse "$a" "cd $SP && echo x > \$f"
+  run refuse "$a" "echo x > $SP/\$a/../../../../../../home/x"
+  run refuse "$a" "echo x > /tmp/\$f"
+  run refuse "$a" "echo x > ./out\$i.txt"
+  run allow "$a" "chmod +x $SP/t.sh"
+  run refuse "$a" "chmod +x scripts/x.sh"
+  run allow "$a" "sed -i 's|a|b|' $SP/catch.sh"
+  run refuse "$a" "sed -i 's|a|/tmp/b|' crates/x.rs"
+  run allow "$a" "rsync -a ./ debian@10.0.2.52:reconnect/"
+  run refuse "$a" "rsync -a ./ ../other/"
+  # A repository under /tmp, a copy to try things in: git and patch are free there.
+  run allow "$a" "git archive HEAD | tar -x -C $SP/c"
+  run refuse "$a" "git archive -o x.tar HEAD"
+  run refuse "$a" "git archive --output=x.tar HEAD"
+  run refuse "$a" "git archive --output x.tar HEAD"
+  run allow "$a" "S=$SP/l; git archive 4727418 -o \$S/src.tar"
+  run allow "$a" "git archive --output=$SP/src.tar HEAD"
+  run refuse "$a" "git diff --output=$SP/d.txt"
+  run allow "$a" "for h in 51 55; do rsync -a ./ debian@10.0.2.\$h:lab/tree/; done"
+  run allow "$a" "gh release verify-asset v1 x.tar"
+  run allow "$a" "cd $SP/c && git init -q . && git add -A && git -c user.name=a -c user.email=a@b commit -qm i"
+  run allow "$a" "git -C $SP/c checkout -q scripts/x.sh"
+  run allow "$a" "cd $SP/d && patch -p1 < ../proposal.patch"
+  run allow "$a" "cd /tmp/claude-1000/q && git apply x.diff"
+  run refuse "$a" "cd $SP/c && git --git-dir=$R/.git reset --hard"
+  run refuse "$a" "cd $SP/c && GIT_DIR=$R/.git git reset --hard"
+  run refuse "$a" "cd $SP/d && patch -d $R -p1 < x.patch"
+  run refuse "$a" "patch -p1 < $SP/x.patch"
+  run allow "$a" "gh attestation verify --help"
+  run allow "$a" "gh version"
+  run allow "$a" "gh --version"
+  # Relative targets are judged from the cwd and a cd on the line.
+  run allow "$a" "cd /tmp/claude-1000/x && git diff > d.txt"
+  run allow "$a" "cd $SP && gh pr diff 1 > pr.diff"
+  CWD=/tmp/claude-1000/x
+  run allow "$a" "git -C $R diff > d.txt"
+  run refuse "$a" "cd $R && echo x > d.txt"
+  CWD=$R
 done
-for a in scout reviewer security-reviewer; do
-  run refuse "$a" "echo x > /tmp/log.txt"
-  run refuse "$a" "cargo test 2>&1 | tee /tmp/log.txt"
-done
-# The runner may keep logs under /tmp, nowhere else, and never on a harness path.
-run allow runner "cargo test > /tmp/log.txt 2>&1"
-run allow runner "cargo test 2>&1 | tee /tmp/log.txt"
-run allow runner "mkdir /tmp/run1"
 run refuse runner "cargo test > /tmp/../repo/log.txt"
-run refuse runner "cargo test > /tmp/\$x"
 run refuse runner "cargo test > log.txt"
 run refuse runner "tee .github/x"
 # A subagent without agent_type (agent_id only) is "unknown": the harness rule only.

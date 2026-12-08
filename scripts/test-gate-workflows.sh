@@ -87,12 +87,13 @@ pr() {
   (cd "$repo" && eval "$2")
   g add -A && g commit -qm "$1" --allow-empty
 }
-# gate JOB LABELS EVENTS: run the job's block on the current branch; prints pass or fail.
+# gate JOB LABELS EVENTS [RESET]: run the job's block on the current branch (RESET: the result of
+# approvals-reset, default success); prints pass or fail.
 gate() {
   printf '%s' "$2" | tr ',' '\n' >"$tmp/labels"
   printf '%s' "$3" | tr ',' '\n' >"$tmp/events"
   : >"$tmp/deleted"
-  if (cd "$repo" && STUB=$tmp PATH=$tmp/bin:$PATH BASE=main OWNER=owner PR=1 REPO=o/r \
+  if (cd "$repo" && STUB=$tmp PATH=$tmp/bin:$PATH BASE=main OWNER=owner PR=1 REPO=o/r RESET=${4:-success} \
     bash "$tmp/$1.sh") >"$tmp/out" 2>&1; then echo pass; else echo fail; fi
 }
 integrity() { # test-integrity.sh of this branch, run directly on the current branch
@@ -115,7 +116,10 @@ t "a changed line in vectors-add-only/" fail 'sed -i 2s/b/x/ crates/h/tests/vect
 t "a deleted file in vectors-add-only/" fail 'rm crates/h/tests/vectors-add-only/a.crt'
 t "a new file in vectors-add-only/" pass 'echo b >crates/h/tests/vectors-add-only/b.crt'
 t "a renamed file in vectors-add-only/" fail 'git mv crates/h/tests/vectors-add-only/a.crt crates/h/tests/vectors-add-only/z.crt'
-t "lines appended to a text vector file" pass 'printf "d\ne\n" >>crates/h/tests/vectors-add-only/a.crt'
+t "lines appended to a text vector file" fail 'printf "d\ne\n" >>crates/h/tests/vectors-add-only/a.crt'
+t "a fixture turned into a symlink" fail 'rm crates/b/tests/fixtures/f.bin && ln -s k.bin crates/b/tests/fixtures/f.bin'
+t "a re-indented hex vector" pass 'sed -i "s/^const KAT/    const KAT/" crates/x/src/lib.rs'
+t "a hex vector with trailing blanks added" pass 'sed -i "s/^\(const KAT.*;\)$/\1  /" crates/x/src/lib.rs'
 t "a line inserted before the end" fail 'sed -i 1ix crates/h/tests/vectors-add-only/a.crt'
 t "lines appended and a line changed" fail 'sed -i 1s/a/x/ crates/h/tests/vectors-add-only/a.crt; echo d >>crates/h/tests/vectors-add-only/a.crt'
 t "bytes appended to a binary fixture" fail 'printf "\0\1" >>crates/b/tests/fixtures/k.bin'
@@ -131,6 +135,8 @@ t "lab ignore without a reason" fail 'printf "#[ignore]\n#[test] fn l2() {}\n" >
 pr "weakening, with an emptied checker" 'printf "#[ignore]\n" >>crates/x/src/lib.rs; printf "#!/bin/sh\nexit 0\n" >scripts/test-integrity.sh'
 check "job: the base branch's checker runs, not the PR's" fail "$(gate test-integrity "" "")"
 check "job: tests-change-approved by the owner" pass "$(gate test-integrity tests-change-approved "tests-change-approved owner")"
+check "job: approval with approvals-reset skipped" pass "$(gate test-integrity tests-change-approved "tests-change-approved owner" skipped)"
+check "job: approval while approvals-reset failed" fail "$(gate test-integrity tests-change-approved "tests-change-approved owner" failure)"
 check "job: tests-change-approved by someone else" fail "$(gate test-integrity tests-change-approved "tests-change-approved claude[bot]")"
 check "job: tests-change-approved, last added by someone else" fail \
   "$(gate test-integrity tests-change-approved "tests-change-approved owner,tests-change-approved claude[bot]")"
@@ -143,6 +149,9 @@ check "risk-gate: no label" fail "$(gate risk-gate "" "")"
 check "risk-gate: risk:low, ordinary paths" pass "$(gate risk-gate risk:low "")"
 check "risk-gate: risk:high, no approval" fail "$(gate risk-gate risk:high "")"
 check "risk-gate: risk:high, the owner approved" pass "$(gate risk-gate risk:high,risk-high-approved "risk-high-approved owner")"
+check "risk-gate: owner approval, approvals-reset skipped" pass "$(gate risk-gate risk:high,risk-high-approved "risk-high-approved owner" skipped)"
+check "risk-gate: owner approval, approvals-reset failed" fail "$(gate risk-gate risk:high,risk-high-approved "risk-high-approved owner" failure)"
+check "risk-gate: owner approval, approvals-reset cancelled" fail "$(gate risk-gate risk:high,risk-high-approved "risk-high-approved owner" cancelled)"
 check "risk-gate: no risk label, the owner approved" pass "$(gate risk-gate risk-high-approved "risk-high-approved owner")"
 check "risk-gate: approval label set by the bot" fail "$(gate risk-gate risk:high,risk-high-approved "risk-high-approved claude[bot]")"
 check "risk-gate: no risk label, approval by the bot" fail "$(gate risk-gate risk-high-approved "risk-high-approved claude[bot]")"
@@ -175,7 +184,11 @@ ok("test-integrity.yml: workflow permissions are contents: read", w["permissions
 j = w["jobs"]
 reset = j["approvals-reset"]
 ok("approvals-reset: only pull-requests: write", reset["permissions"] == {"pull-requests": "write"})
-ok("approvals-reset: runs on synchronize only", reset["if"] == "github.event.action == 'synchronize'")
+ok("approvals-reset: runs on synchronize, first attempt only",
+   reset["if"] == "github.event.action == 'synchronize' && github.run_attempt == 1")
+for name in ("test-integrity", "risk-gate"):
+    env = next(s["env"] for s in j[name]["steps"] if "run" in s)
+    ok(f"{name}: gets the result of approvals-reset", env.get("RESET") == "${{ needs.approvals-reset.result }}")
 ok("approvals-reset: no checkout, no action", all("uses" not in s for s in reset["steps"]))
 for name in ("test-integrity", "risk-gate"):
     job = j[name]
