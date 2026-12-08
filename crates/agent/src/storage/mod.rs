@@ -6,8 +6,8 @@
 //!   (`format_started`, which the node reports for a blank one and reads back before it formats);
 //!   never over anything else. A volume with the record is opened first: only one that does not
 //!   open and whose header has no key slot ([`luks2`]: a format that was cut) is wiped and
-//!   formatted again. A format runs to its end, also when
-//!   its pass is dropped or the daemon stops ([`formats`]), and a deletion waits for it.
+//!   formatted again. A format runs to its end, also when its pass is dropped or the daemon stops
+//!   ([`formats`]), and a deletion or a detach waits for it.
 //! - Nothing writes to a volume (an instance's disk, a fill) before the controller has `formatted`:
 //!   one that may hold data is never formatted again.
 //! - Its decrypted mapping is open only while an instance on this node uses it. Keys are asked for
