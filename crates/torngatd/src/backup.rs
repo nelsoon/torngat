@@ -284,8 +284,10 @@ fn old_controllers(store: &Path, name: &Name) -> Res<Vec<String>> {
 /// What a restore in place tells of the old cluster's other controllers ([`old_controllers`]), if
 /// anything: never a reason to stop the restore.
 fn old_controllers_note(found: Res<Vec<String>>) -> Option<String> {
-    const RESET: &str = "stop it for good, or reset it (`torngatd member reset`) before it starts \
-                         again: a restore does not reach it, and it keeps the old cluster's keys";
+    const RESET: &str = "stop it for good, or reset it (`torngatd member reset`; on the old first \
+                         controller, with `--controller <host:port>`, the restored controller's \
+                         control endpoint) before it starts again: a restore does not reach it, and \
+                         it keeps the old cluster's keys";
     match found {
         Ok(found) if found.is_empty() => None,
         Ok(found) => Some(format!(
@@ -347,7 +349,7 @@ fn check_in_place(
     }
     let pki = data.join("pki");
     if (pki.join("ca.key").exists() || pki.join("ca.pem").exists())
-        && Ca::load(&pki)
+        && ca_held(&pki, ca)
             .map_err(|e| format!("{}: {e}", pki.display()))?
             .hash()
             != ca.hash()
@@ -432,14 +434,38 @@ fn record_of_key(
     .filter(|i| torngat_pki::digest_eq(&i.spki_sha256, &identity.spki_sha256)))
 }
 
+/// The CA that `pki` holds, where a restore in place cut between its two files may have left one
+/// only: a file missing is taken as the backup's `ca`, so that the one there is checked against it
+/// (a key that is not the certificate's is refused by [`Ca::from_pem`]).
+fn ca_held(pki: &Path, ca: &Ca) -> Res<Ca> {
+    let read = |f: &str, backup: &str| -> Res<zeroize::Zeroizing<String>> {
+        let path = pki.join(f);
+        Ok(zeroize::Zeroizing::new(if path.exists() {
+            std::fs::read_to_string(&path)?
+        } else {
+            backup.to_owned()
+        }))
+    };
+    let cert = read("ca.pem", ca.cert_pem())?;
+    let key = read("ca.key", &ca.key_pem())?;
+    Ok(Ca::from_pem(&cert, &key)?)
+}
+
 /// Writes the cluster CA and the platform key on the node restored in place where they are not,
 /// and its controller's and API's certificates anew (those there are replaced). A CA or a platform
-/// key already there is the backup's ([`check_in_place`]) and is never replaced.
+/// key already there is the backup's ([`check_in_place`]) and is never replaced. Each CA file
+/// missing (both, or the one a cut between them left out) is written whole and durably (a temp
+/// file, a rename, the directory synced), so a rerun finds either file whole or not at all.
 fn keys_in_place(data: &Path, ca: &Ca, platform_key: &PlatformKey) -> Res<()> {
     let pki = data.join("pki");
     private_dir(&pki)?;
-    if !pki.join("ca.key").exists() && !pki.join("ca.pem").exists() {
-        ca.save(&pki)?;
+    for (f, content) in [
+        ("ca.pem", ca.cert_pem().as_bytes()),
+        ("ca.key", ca.key_pem().as_bytes()),
+    ] {
+        if !pki.join(f).exists() {
+            crate::replace_private(&pki.join(f), content)?;
+        }
     }
     for role in [ServerRole::Controller, ServerRole::Api] {
         let (chain, key) = crate::certs::files(role);
@@ -600,11 +626,14 @@ async fn restore_with(
         Some(p) if p.cfg.role == Role::Controller || checked.holds_controller => {
             "This node is one of the old controllers: the others must be off for good. A \
              restore does not reach them: each keeps the old cluster's keys until it is reset \
-             (`torngatd member reset`)."
+             (`torngatd member reset`; on the old first controller, with `--controller \
+             <host:port>`, the restored controller's control endpoint)."
         }
         _ => {
             "The old controllers must be off for good. A restore does not reach them: each keeps \
-             the old cluster's keys until it is reset (`torngatd member reset`)."
+             the old cluster's keys until it is reset (`torngatd member reset`; on the old first \
+             controller, with `--controller <host:port>`, the restored controller's control \
+             endpoint)."
         }
     };
     let here = match &in_place {

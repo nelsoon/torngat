@@ -70,7 +70,9 @@ or cannot be read, when the admin token file of a controller cannot be read or h
 remove it first), and while a new admin token is half made (`admin-token.new`: run `torngatd new-admin-token` again first).
 Once you have typed `yes`, it names the other controllers that the node's copy of the store holds (`The old store names
 other controllers: ...`): each still holds the old cluster's keys, and a restore does not reach it. Stop each for good,
-or clear it with `torngatd member reset` before it starts again (see the old controllers below). If that copy cannot be
+or clear it with `torngatd member reset` before it starts again (on the old first controller, add `--controller
+<host>:7443`, the restored controller's control endpoint; see "Controllers of then" in the list of what a restore
+keeps, below). If that copy cannot be
 read, it says so and gives the same advice for every old controller; the restore goes on either way. It moves the
 node's copy of the store, if it has one, to `/var/lib/torngat/replaced/<old cluster uid>-<UTC time>/` (`-2`, `-3`, ... added when run again within the same second) with its old
 membership (`section.json`), and never deletes it: that copy holds the old cluster's keys, wrapped. Each restore in

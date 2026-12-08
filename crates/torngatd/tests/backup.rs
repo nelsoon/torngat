@@ -1045,8 +1045,9 @@ fn controller_with_backup(dir: &Path, file: &str) -> String {
 /// regular file), a half-made admin token, and a key in a file while the backup's cluster requires
 /// TPMs: each refused, the node's files (its store, member directory and
 /// `node.json` included) byte for byte as they were, and nothing set aside. Answered `no` at the
-/// prompt, the same. With every file back, the restore is taken, and its old store, which names no
-/// other controller, adds nothing to what it says.
+/// prompt, the same, and its old store (which names another controller) is not read: nothing
+/// said of it. With every file back, the restore is taken, and once confirmed it names that
+/// controller.
 #[test]
 fn a_restore_in_place_refused_leaves_the_node_as_it_was() {
     let dir = tempfile::tempdir().unwrap();
@@ -1178,15 +1179,36 @@ fn a_restore_in_place_refused_leaves_the_node_as_it_was() {
             }
         }
     }
-    let before = tree(&a);
-    refused(
-        torngatd_with(
-            &restore_args(&dir.path().join("backup")),
-            &a,
-            &format!("{first}\nno\n"),
-        ),
-        "not restored",
+    // Its store names another controller (a voter the backup does not know).
+    let other = torngat_members::Record {
+        node: torngat_api::Name::new("k7").unwrap(),
+        kind: torngat_api::node::MemberKind::Controller,
+        state: torngat_api::node::MemberState::Voter,
+        address: Some("192.0.2.7:7445".parse().unwrap()),
+        spki_sha256: "ab".repeat(32),
+        since: time::OffsetDateTime::UNIX_EPOCH,
+        keys_sent: Some(time::OffsetDateTime::UNIX_EPOCH),
+    };
+    in_store(
+        &a,
+        vec![(
+            torngat_members::record_key(7).unwrap(),
+            torngat_members::encode(&other).unwrap(),
+        )],
+        async |_| (),
     );
+    let before = tree(&a);
+    let o = torngatd_with(
+        &restore_args(&dir.path().join("backup")),
+        &a,
+        &format!("{first}\nno\n"),
+    );
+    let said = String::from_utf8(o.stderr).unwrap();
+    assert!(
+        !o.status.success() && said.contains("not restored"),
+        "{said}"
+    );
+    assert!(!said.contains("The old store"), "answered no: {said}");
     assert!(tree(&a) == before, "answered no: nothing moved or written");
     assert!(!a.join(REPLACED).exists(), "answered no: nothing set aside");
     let said = String::from_utf8(
@@ -1202,13 +1224,17 @@ fn a_restore_in_place_refused_leaves_the_node_as_it_was() {
         said.contains("This node is one of the old controllers: the others must be off"),
         "{said}"
     );
-    assert!(!said.contains("The old store"), "{said}");
+    assert!(
+        said.contains("The old store names other controllers: k7 (member 7)."),
+        "{said}"
+    );
     assert_eq!(node_json(&a)["member"]["id"], json(2), "{said}");
 }
 
 /// A restore in place cut part-way converges when it is run again: cut after the node's copy was
-/// set aside (its store and `section.json` moved, `node.json` as it was), or after the restored
-/// store was filled and before `node.json` was written. The rerun finishes: `node.json` the
+/// set aside (its store and `section.json` moved, `node.json` as it was), after the restored
+/// store was filled and before `node.json` was written, or between the CA's two files (only
+/// `pki/ca.pem` there). The rerun finishes: `node.json` the
 /// controller's, the node the restored store's voter with its admin token kept; the copies already
 /// set aside stay, and the rerun sets aside what it finds as another one.
 #[test]
@@ -1218,13 +1244,16 @@ fn a_restore_in_place_cut_part_way_converges_when_run_again() {
     let a = dir.path().join("a");
     let args = restore_args(&dir.path().join("backup"));
     let a2 = dir.path().join("a2");
-    let copied = Command::new("cp")
-        .arg("-a")
-        .arg(&a)
-        .arg(&a2)
-        .status()
-        .unwrap();
-    assert!(copied.success());
+    let a3 = dir.path().join("a3");
+    for copy in [&a2, &a3] {
+        let copied = Command::new("cp")
+            .arg("-a")
+            .arg(&a)
+            .arg(copy)
+            .status()
+            .unwrap();
+        assert!(copied.success());
+    }
     let token = std::fs::read(a.join("admin-token")).unwrap();
     let converged = |d: &Path, copies: usize| {
         let cfg = node_json(d);
@@ -1275,6 +1304,17 @@ fn a_restore_in_place_cut_part_way_converges_when_run_again() {
     write_private(&a2.join("node.json"), &json_before);
     ok(torngatd_with(&args, &a2, &format!("{first}\nyes\n")));
     converged(&a2, 2);
+
+    // Cut between the CA's two files: `pki/ca.pem` written (the backup's), `pki/ca.key` not. The
+    // rerun takes the half pair as the backup's and writes the other file.
+    let key = std::fs::read(a3.join("pki/ca.key")).unwrap();
+    std::fs::remove_file(a3.join("pki/ca.key")).unwrap();
+    ok(torngatd_with(&args, &a3, &format!("{first}\nyes\n")));
+    assert!(
+        std::fs::read(a3.join("pki/ca.key")).unwrap() == key,
+        "the backup's CA key"
+    );
+    converged(&a3, 1);
 }
 
 /// A restore on an empty directory refuses `--name` of another node the backup holds, before

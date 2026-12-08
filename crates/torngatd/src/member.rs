@@ -1026,11 +1026,12 @@ fn switch(data: &Path, id: NodeId, cluster: &str) -> Res<bool> {
 /// controller), and a join for a later id (ids only grow in a cluster: the one held is over, as
 /// for a member that does not vote, [`act`]). Its `node.json` is written back from disk with the
 /// role of an agent and no section, before anything is wiped (at the next start, as a plain node:
-/// [`wipe`]). Anything else changes nothing. A join never ends the first controller's membership:
+/// [`wipe`]). Anything else changes nothing. Neither ever ends the first controller's membership:
 /// one whose section holds [`torngat_members::FIRST_ID`], or the id `first` that its store records
 /// as the first controller, stays and logs it. While `first` is not known (`None`: its services
-/// have not read it yet, or the store records none), such a join is refused with an error, and
-/// tried again by [`follow_as_controller`] (fail closed: it could be the first controller).
+/// have not read it yet, or the store records none), such a leave or join is refused with an
+/// error, and tried again by [`follow_as_controller`] (fail closed: it could be the first
+/// controller).
 pub(crate) fn act_as_controller(
     data: &Path,
     i: &MemberInstruction,
@@ -1050,22 +1051,21 @@ pub(crate) fn act_as_controller(
     if cfg.role != Role::Controller || !ended {
         return Ok(Outcome::Stay);
     }
-    if i.action == MemberAction::Join
-        && (held.id == torngat_members::FIRST_ID || first == Some(held.id))
-    {
+    if held.id == torngat_members::FIRST_ID || first == Some(held.id) {
         tracing::error!(
             member = held.id,
             told = i.id,
-            "told of a later membership of its cluster while this node is the first controller: \
+            action = ?i.action,
+            "told its membership of its cluster ended while this node is the first controller: \
              not taken (its membership is kept)"
         );
         return Ok(Outcome::Stay);
     }
-    if i.action == MemberAction::Join && first.is_none() {
+    if first.is_none() {
         return Err(format!(
-            "told of a later membership of its cluster (member {}) while the first controller is \
-             not known yet: tried again once this controller has read it",
-            i.id
+            "told its membership of its cluster ended ({:?} of member {}) while the first \
+             controller is not known yet: tried again once this controller has read it",
+            i.action, i.id
         )
         .into());
     }
@@ -2050,8 +2050,14 @@ mod tests {
                 serde_json::to_vec_pretty(&cfg).unwrap()
             );
         }
+        // The first controller not known yet: refused, to be tried again, nothing written.
+        assert!(act_as_controller(d, &leave_of(2, 1), None).is_err());
         assert_eq!(
-            act_as_controller(d, &leave_of(2, 1), None).unwrap(),
+            std::fs::read(d.join("node.json")).unwrap(),
+            serde_json::to_vec_pretty(&cfg).unwrap()
+        );
+        assert_eq!(
+            act_as_controller(d, &leave_of(2, 1), Some(1)).unwrap(),
             Outcome::Ended
         );
         let left = crate::node_config(d).unwrap();
@@ -2116,6 +2122,62 @@ mod tests {
         for kept in ["pki/ca.key", "keys/platform.key", "store"] {
             assert!(d.join(kept).exists(), "{kept}");
         }
+    }
+
+    /// The first controller never ends its membership on a leave of its own id either (it is the
+    /// one every node dials; the API refuses its removal): the node whose section holds member 1,
+    /// or the id its store records as the first controller, keeps its role, section and keys.
+    /// While that id is not known, a leave of another id than 1 is refused with an error, to be
+    /// tried again; known to be another member's, it ends the membership as for any voter.
+    #[tokio::test]
+    async fn a_leave_never_ends_the_first_controller() {
+        let data = tempfile::tempdir().unwrap();
+        let d = data.path();
+        let ca = Ca::generate().unwrap();
+        let first = node(
+            Some(MemberConfig::controller(torngat_members::FIRST_ID, uid(1))),
+            Role::Controller,
+        );
+        write_section(d, &first, first.member.clone()).unwrap();
+        hold_keys(d, &ca);
+        let leave = instruction(torngat_members::FIRST_ID, 1, MemberAction::Leave);
+        let before = std::fs::read(d.join("node.json")).unwrap();
+        for known in [None, Some(torngat_members::FIRST_ID)] {
+            assert_eq!(
+                act_as_controller(d, &leave, known).unwrap(),
+                Outcome::Stay,
+                "{known:?}"
+            );
+            assert_eq!(std::fs::read(d.join("node.json")).unwrap(), before);
+        }
+        let json = serde_json::to_vec(&leave).unwrap();
+        assert_eq!(
+            act(&ctx(d, &Arc::new(ca)), &json).await.unwrap(),
+            Outcome::Stay
+        );
+        assert_eq!(std::fs::read(d.join("node.json")).unwrap(), before);
+        for kept in ["pki/ca.key", "keys/platform.key"] {
+            assert!(d.join(kept).exists(), "{kept}");
+        }
+        // A restored first controller: another id, the one the store records as the first.
+        let restored = node(Some(MemberConfig::controller(5, uid(1))), Role::Controller);
+        write_section(d, &restored, restored.member.clone()).unwrap();
+        let before = std::fs::read(d.join("node.json")).unwrap();
+        let leave = instruction(5, 1, MemberAction::Leave);
+        assert_eq!(
+            act_as_controller(d, &leave, Some(5)).unwrap(),
+            Outcome::Stay
+        );
+        assert_eq!(std::fs::read(d.join("node.json")).unwrap(), before);
+        // Not known yet: refused, to be tried again, nothing written.
+        let e = act_as_controller(d, &leave, None).unwrap_err().to_string();
+        assert!(e.contains("first controller is not known yet"), "{e}");
+        assert_eq!(std::fs::read(d.join("node.json")).unwrap(), before);
+        // Another member is the first: its membership ends.
+        assert_eq!(
+            act_as_controller(d, &leave, Some(1)).unwrap(),
+            Outcome::Ended
+        );
     }
 
     /// The first controller never ends its membership on a join for a later id (it is the one
