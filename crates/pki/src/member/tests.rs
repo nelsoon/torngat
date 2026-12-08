@@ -436,16 +436,20 @@ fn members_negotiate_the_hybrid_key_exchange() {
     assert_eq!(client.handshake_kind(), Some(HandshakeKind::Full));
 }
 
-/// Members take the hybrid key exchange only: a peer that offers only classical exchanges (rustls'
-/// ring backend, the previous release's) is refused in the handshake, in either direction, at
-/// once (no group in common: no HelloRetryRequest either).
+/// Members take the hybrid key exchange only: a peer that offers only classical exchanges (those of
+/// the previous release: [`provider`] without the hybrid) is refused in the handshake, in either
+/// direction, at once (no group in common: no HelloRetryRequest either).
 #[test]
 fn a_member_refuses_a_peer_without_the_hybrid() {
     let ca = Ca::generate().unwrap();
     let now = at(T);
     let (m1, m2) = (Member::new(&ca, "m1", now), Member::new(&ca, "m2", now));
     let (dialer, listener) = configs(&ca, &m2, &m1, &m1.node, &m1.spki(), now);
-    let classical = Arc::new(rustls::crypto::ring::default_provider());
+    let mut classical = (*provider()).clone();
+    classical
+        .kx_groups
+        .retain(|g| g.name() != rustls::NamedGroup::X25519MLKEM768);
+    let classical = Arc::new(classical);
     let no_group = |r| {
         matches!(
             r,

@@ -26,10 +26,8 @@ zeroize = "1.9"
 torngat-api = { path = "../../api" }
 
 [dev-dependencies]
-# TLS 1.2 too, to show that members refuse it; ring, the backend of the previous release, to show
-# that a peer of that release still connects (tests only: no TLS configuration of the workspace is
-# built with it, `tls::tests`).
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "ring", "std", "tls12"] }
+# TLS 1.2 too, to show that members refuse it.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 serde_json.workspace = true
 tempfile = "3.4"
 

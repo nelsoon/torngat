@@ -1,8 +1,8 @@
 //! The key exchange of the controller's endpoints and of their clients: two endpoints of this
 //! release settle on the hybrid X25519 + ML-KEM-768 (`torngat_pki::tls`), on the control endpoint
 //! (the agent's connector, with its node certificate) and on the join endpoint (the agent's CA
-//! discovery and its join channel); a peer of the previous release (rustls' ring backend, which
-//! offers the classical exchanges only) still connects on both sides, with X25519.
+//! discovery and its join channel); a peer of the previous release (which offered the classical
+//! exchanges only) still connects on both sides, with X25519.
 //!
 //! The servers are the controller's own TLS (`tls::server_config` behind `tls::incoming`), which
 //! the API's listeners share (`tls::api_incoming`; the CLI's side is in `crates/cli/tests`).
@@ -27,9 +27,13 @@ const LIMITS: Handshakes = Handshakes {
     timeout: Duration::from_secs(5),
 };
 
-/// The provider of the previous release: rustls' ring backend, classical exchanges only.
+/// The provider of the previous release: [`torngat_pki::tls::provider`] without the hybrid, so
+/// the classical exchanges its ring backend offered (X25519, P-256, P-384), in its order.
 fn previous_release() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    let mut p = (*torngat_pki::tls::provider()).clone();
+    p.kx_groups
+        .retain(|g| g.name() != NamedGroup::X25519MLKEM768);
+    Arc::new(p)
 }
 
 fn chain(issued: &Issued) -> Vec<CertificateDer<'static>> {
@@ -88,7 +92,8 @@ async fn endpoint(ca: &Ca, client_ca: bool) -> (String, mpsc::UnboundedReceiver<
     serve(controller_tls(ca, client_ca)).await
 }
 
-/// A controller endpoint of the previous release: as `tls::server_config` was, on ring.
+/// A controller endpoint of the previous release: as `tls::server_config` was, with its key
+/// exchanges.
 async fn previous_endpoint(
     ca: &Ca,
     client_ca: bool,
