@@ -55,6 +55,10 @@ enum Mode {
 struct Gate {
     mode: Arc<watch::Sender<Mode>>,
     to: Arc<watch::Sender<SocketAddr>>,
+    /// Bumped to close the connections it relays now, new ones still taken.
+    cuts: Arc<watch::Sender<u64>>,
+    /// Connections it was asked for (each a dial of a node), whatever its mode.
+    accepted: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Gate {
@@ -62,6 +66,8 @@ impl Gate {
         let gate = Self {
             mode: Arc::new(watch::channel(Mode::Open).0),
             to: Arc::new(watch::channel(to).0),
+            cuts: Arc::new(watch::channel(0).0),
+            accepted: Arc::default(),
         };
         let g = gate.clone();
         tokio::spawn(async move {
@@ -69,6 +75,7 @@ impl Gate {
                 let Ok((client, _)) = front.accept().await else {
                     return;
                 };
+                g.accepted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 if *g.mode.borrow() == Mode::Closed {
                     continue;
                 }
@@ -78,8 +85,8 @@ impl Gate {
                 };
                 let (cr, cw) = client.into_split();
                 let (sr, sw) = server.into_split();
-                tokio::spawn(pump(cr, sw, g.mode.subscribe()));
-                tokio::spawn(pump(sr, cw, g.mode.subscribe()));
+                tokio::spawn(pump(cr, sw, g.mode.subscribe(), g.cuts.subscribe()));
+                tokio::spawn(pump(sr, cw, g.mode.subscribe(), g.cuts.subscribe()));
             }
         });
         gate
@@ -87,6 +94,16 @@ impl Gate {
 
     fn set(&self, mode: Mode) {
         self.mode.send_replace(mode);
+    }
+
+    /// Closes the connections it relays now (a connection lost); new ones are taken.
+    fn cut(&self) {
+        self.cuts.send_modify(|n| *n += 1);
+    }
+
+    /// How many connections it was asked for.
+    fn accepted(&self) -> u64 {
+        self.accepted.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Relays to `to` from now on (connections already made stay where they are).
@@ -101,12 +118,14 @@ async fn pump(
     from: tokio::net::tcp::OwnedReadHalf,
     to: tokio::net::tcp::OwnedWriteHalf,
     mut mode: watch::Receiver<Mode>,
+    mut cut: watch::Receiver<u64>,
 ) {
     let mut buf = vec![0u8; 16 * 1024];
     loop {
         tokio::select! {
             r = from.readable() => if r.is_err() { return },
             _ = mode.wait_for(|m| *m == Mode::Closed) => return,
+            _ = cut.changed() => return,
         }
         let got = match from.try_read(&mut buf) {
             Ok(0) => return,
@@ -138,6 +157,8 @@ struct Member {
     store: Store,
     ctl: Controller,
     gate: Gate,
+    /// Its control service and scheduler.
+    tasks: Vec<tokio::task::JoinHandle<()>>,
     _dir: TempDir,
 }
 
@@ -233,7 +254,7 @@ impl Three {
             members: BTreeMap::new(),
         };
         for ((id, (store, dir)), front) in stores.into_iter().zip(fronts.into_values()) {
-            let (ctl, back) = three.serve(id, &store).await;
+            let (ctl, back, tasks) = three.serve(id, &store).await;
             let gate = Gate::start(front, back).await;
             three.members.insert(
                 id,
@@ -241,15 +262,25 @@ impl Three {
                     store,
                     ctl,
                     gate,
+                    tasks,
                     _dir: dir,
                 },
             );
         }
-        let leader = three.leader().await;
-        common::set_policy(&leader, false).await;
-        torngat_controller::sync_history::ensure_history(&leader)
-            .await
-            .unwrap();
+        // At the leader, again while leadership moves (a loaded machine may elect twice).
+        three
+            .write(
+                &torngat_controller::keys::tpm_policy().unwrap(),
+                serde_json::to_vec(&torngat_pki::TpmPolicy { required: false }).unwrap(),
+            )
+            .await;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while let Err(e) =
+            torngat_controller::sync_history::ensure_history(&three.leader().await).await
+        {
+            assert!(Instant::now() < deadline, "no history: {e}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
         for id in 1..=3 {
             three.write(&member_key(id), member_record(id)).await;
         }
@@ -257,20 +288,45 @@ impl Three {
     }
 
     /// A controller for `store`, served on `127.0.0.<id>:0`, and its endpoint.
-    async fn serve(&self, id: NodeId, store: &Store) -> (Controller, SocketAddr) {
+    async fn serve(
+        &self,
+        id: NodeId,
+        store: &Store,
+    ) -> (Controller, SocketAddr, Vec<tokio::task::JoinHandle<()>>) {
         let leader = Leader::new(store.clone(), records()).with_ports(self.port, 8443);
         let ctl = Controller::new(store.clone(), self.platform.clone()).with_leader(leader);
         let l = tokio::net::TcpListener::bind(SocketAddr::new(ip(id), 0))
             .await
             .unwrap();
         let back = l.local_addr().unwrap();
-        tokio::spawn(ctl.clone().run_scheduler(Duration::from_millis(100)));
+        let scheduler = tokio::spawn(ctl.clone().run_scheduler(Duration::from_millis(100)));
         let c = ctl.clone();
         let tls = self.tls.clone();
-        tokio::spawn(async move {
+        let serve = tokio::spawn(async move {
             let _ = torngat_controller::serve(c, l, tls, Stop::never()).await;
         });
-        (ctl, back)
+        (ctl, back, vec![scheduler, serve])
+    }
+
+    /// Stops every member's scheduler (its passes write, which a quiet cluster does not).
+    fn stop_schedulers(&self) {
+        for m in self.members.values() {
+            m.tasks[0].abort();
+        }
+    }
+
+    /// Restarts member `id`'s controller on the same store: its node index is built again, as of
+    /// now; its gate relays to the new one.
+    async fn restart(&mut self, id: NodeId) {
+        let store = self.member(id).store.clone();
+        let (ctl, back, tasks) = self.serve(id, &store).await;
+        let m = self.members.get_mut(&id).unwrap();
+        for t in m.tasks.drain(..) {
+            t.abort();
+        }
+        m.gate.retarget(back);
+        m.ctl = ctl;
+        m.tasks = tasks;
     }
 
     fn member(&self, id: NodeId) -> &Member {
@@ -859,7 +915,7 @@ async fn a_restored_controller_becomes_the_whole_list() {
         .await
         .unwrap();
     store.put(node_key, node, Precondition::None).await.unwrap();
-    let (ctl, back) = three.serve(1, &store).await;
+    let (ctl, back, _tasks) = three.serve(1, &store).await;
     let gate = &three.member(1).gate;
     gate.retarget(back);
     gate.set(Mode::Open);
@@ -1031,5 +1087,174 @@ async fn a_restarted_node_refuses_a_deposed_leader() {
         torngat_agent::controllers::read_fence(dir.path()),
         Some(fence),
         "the fence stays"
+    );
+}
+/// Hands leadership to member `to` and waits until it takes itself for the leader.
+async fn hand_to(three: &Three, to: NodeId) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !three.member(to).store.believes_leader() {
+        let _ = three
+            .leader()
+            .await
+            .transfer_leader(to, Duration::from_secs(10))
+            .await;
+        assert!(Instant::now() < deadline, "m{to} never leads");
+    }
+}
+
+/// A rolling restart in a quiet cluster (B1). A replica builds its node index when it first leads
+/// (the build reads linearizably) and keeps it after. The first leader serves a node; then come
+/// writes no index watches; a restarted controller leads, its index built after them, and serves
+/// the node, whose fence takes its comparison; then the first leader leads again, its index built
+/// before those writes, with no write since. Its comparisons are as of what it confirmed, not of
+/// its last watched write, so the node's fence takes them and the node is served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_controller_built_earlier_serves_a_node_after_one_built_later() {
+    let mut three = Three::form().await;
+    let dir = TempDir::new().unwrap();
+    let cfg = three.node("n1", 1, dir.path()).await;
+    let runtime = FakeRuntime::default();
+    let _a = agent(cfg, &runtime);
+    let earlier = three
+        .served_by_leader("n1", &[], Duration::from_secs(20))
+        .await;
+    until("the list kept", Duration::from_secs(10), || async {
+        kept_list(dir.path()).len() == 3
+    })
+    .await;
+    let later = (1..=3).find(|id| *id != earlier).unwrap();
+    let before = torngat_agent::controllers::read_fence(dir.path()).unwrap();
+    // Quiet: nothing written from here on but what the test writes.
+    three.stop_schedulers();
+    // Writes no index watches: they raise only the applied index.
+    for i in 0..30 {
+        let k = torngat_store::Key::new("platform", ["settings", &format!("quiet-{i}")]).unwrap();
+        three.write(&k, b"{}".to_vec()).await;
+    }
+    three.restart(later).await;
+    three.stop_schedulers();
+    hand_to(&three, later).await;
+    until(
+        "served by the restarted",
+        Duration::from_secs(30),
+        || async {
+            three.member(later).ctl.links.stream_of(&n("n1")).is_some()
+                && torngat_agent::controllers::read_fence(dir.path())
+                    .is_some_and(|f| f.revision >= before.revision + 30)
+        },
+    )
+    .await;
+    let fence = torngat_agent::controllers::read_fence(dir.path()).unwrap();
+    hand_to(&three, earlier).await;
+    until(
+        "served again by the one built earlier",
+        Duration::from_secs(30),
+        || async {
+            three
+                .member(earlier)
+                .ctl
+                .links
+                .stream_of(&n("n1"))
+                .is_some()
+                && torngat_agent::controllers::read_fence(dir.path())
+                    .is_some_and(|f| f.revision > fence.revision)
+        },
+    )
+    .await;
+}
+/// The stream id of `node` on member `id`, once it has been the same for 2 s.
+async fn settled_stream(three: &Three, id: NodeId, node: &str) -> u64 {
+    let mut stream = None;
+    let mut since = Instant::now();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let now = three.member(id).ctl.links.stream_of(&n(node));
+        if now != stream {
+            (stream, since) = (now, Instant::now());
+        }
+        if let Some(s) = stream
+            && since.elapsed() >= Duration::from_secs(2)
+        {
+            return s;
+        }
+        assert!(Instant::now() < deadline, "{node} never settled on m{id}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// B2: a controller reached through a hint that served a complete comparison is the node's last
+/// controller (in memory): after its connection is lost, the next round dials it first, not the
+/// follower the node is configured with, which comes first in its list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hinted_leader_that_served_is_dialed_first_after() {
+    let three = Three::form().await;
+    let dir = TempDir::new().unwrap();
+    let leader = three.leader_id_but(&[]).await;
+    let follower = (1..=3).find(|id| *id != leader).unwrap();
+    // A node whose list starts at the follower (the list is in id order).
+    let name = (0..)
+        .map(|k| format!("n{k}"))
+        .find(|s| torngat_agent::controllers::start_of(s, 3) == (follower - 1) as usize)
+        .unwrap();
+    let cfg = three.node(&name, follower, dir.path()).await;
+    let runtime = FakeRuntime::default();
+    let _a = agent(cfg, &runtime);
+    three
+        .served_by_leader(&name, &[], Duration::from_secs(20))
+        .await;
+    until("the list kept", Duration::from_secs(10), || async {
+        kept_list(dir.path()).len() == 3
+    })
+    .await;
+    let first = settled_stream(&three, leader, &name).await;
+    let dialed = three.member(follower).gate.accepted();
+    three.member(leader).gate.cut();
+    until(
+        "served again by the leader",
+        Duration::from_secs(30),
+        || async {
+            three
+                .member(leader)
+                .ctl
+                .links
+                .stream_of(&n(&name))
+                .is_some_and(|s| s != first)
+        },
+    )
+    .await;
+    assert_eq!(
+        three.member(follower).gate.accepted(),
+        dialed,
+        "the follower is not dialed: the last controller comes first"
+    );
+}
+
+/// D3: a served node whose leader moves follows the hint of its last refusal at once: the next
+/// round starts at the new leader, and the old one is not dialed again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_served_node_follows_the_new_leader_at_once() {
+    let three = Three::form().await;
+    let dir = TempDir::new().unwrap();
+    let cfg = three.node("n1", 1, dir.path()).await;
+    let runtime = FakeRuntime::default();
+    let _a = agent(cfg, &runtime);
+    let old = three
+        .served_by_leader("n1", &[], Duration::from_secs(20))
+        .await;
+    until("the list kept", Duration::from_secs(10), || async {
+        kept_list(dir.path()).len() == 3
+    })
+    .await;
+    settled_stream(&three, old, "n1").await;
+    let dialed = three.member(old).gate.accepted();
+    let new = (1..=3).find(|id| *id != old).unwrap();
+    hand_to(&three, new).await;
+    three
+        .served_by_leader("n1", &[old], Duration::from_secs(30))
+        .await;
+    assert_eq!(
+        three.member(old).gate.accepted(),
+        dialed,
+        "the old leader is not dialed again"
     );
 }

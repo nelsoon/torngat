@@ -1211,19 +1211,27 @@ fn own_endpoint(control: SocketAddr) -> String {
 /// address (after its own endpoint, on a controller) when it starts. For a node whose list names
 /// no controller it can reach any more (a cluster restored elsewhere). Offline: refused while
 /// `torngatd` runs on `data`. The fence is kept: a controller of another history is not below it.
+/// The list goes first: a run cut between the two leaves a node that dials its old address alone
+/// (as before any list), and the command can be run again; the other order could leave the new
+/// address behind a list of controllers it cannot reach.
 fn set_controller(data: &Path, controller: &str) -> Res<()> {
     let _running = hold_state(data)?;
     let address = reset::controller_address(controller)?;
     let mut cfg = node_config(data)?;
+    forget_controllers(data)?;
     cfg.controller = Some(address);
     replace_private(&data.join("node.json"), &serde_json::to_vec_pretty(&cfg)?)?;
-    let list = data.join(torngat_agent::controllers::LIST_FILE);
-    match std::fs::remove_file(&list) {
-        Ok(()) => std::fs::File::open(data)?.sync_all()?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("{}: {e}", list.display()).into()),
-    }
     Ok(())
+}
+
+/// Removes the node's list of controllers (`set-controller`, `member reset --controller`), the
+/// removal synced. Whether there was one.
+pub(crate) fn forget_controllers(data: &Path) -> Res<bool> {
+    let removed = remove_if_any(&data.join(torngat_agent::controllers::LIST_FILE))?;
+    if removed {
+        std::fs::File::open(data)?.sync_all()?;
+    }
+    Ok(removed)
 }
 
 /// `torngatd host-update`: root only, whatever the subcommand.
@@ -3042,9 +3050,10 @@ mod tests {
         assert!(platform_key_at_start(None, &path, false).is_err());
     }
 
-    /// Where a node's own agent dials the control endpoint: the `controller` address of its
-    /// `node.json` whatever its role (a voter that was a plain node keeps dialing the first
-    /// controller); without one, a controller's own endpoint (loopback when it listens on all).
+    /// The address a node's own agent is configured with (tried after its own endpoint and its
+    /// list of controllers): the `controller` address of its `node.json` whatever its role (a
+    /// voter that was a plain node keeps it); without one, a controller's own endpoint (loopback
+    /// when it listens on all).
     #[test]
     fn a_nodes_agent_dials_its_controller_address_then_its_own() {
         let cfg = |role, controller: Option<&str>| NodeConfig {

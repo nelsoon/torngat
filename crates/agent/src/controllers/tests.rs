@@ -236,6 +236,8 @@ fn a_hint_is_followed_once_and_never_kept() {
         "224.0.0.1:7443",
         "0.0.0.0:7443",
         "192.0.2.1:0",
+        "198.51.100.9:7444",
+        "198.51.100.9:443",
         "ctl.example:7443",
         "192.0.2.1",
     ] {
@@ -435,4 +437,84 @@ fn the_fence_file_known_answer() {
     assert_eq!(read_fence(dir.path()), Some(f));
     std::fs::write(dir.path().join(FENCE_FILE), b"{").unwrap();
     assert_eq!(read_fence(dir.path()), None);
+}
+/// A list that cannot be written (here: its directory is missing) is not taken, and is tried
+/// again with the next message: once it can be written, the same list is taken (round 2, item 10).
+#[test]
+fn a_list_that_cannot_be_kept_is_tried_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("later");
+    let f = follow(&missing);
+    let kept = crate::Kept::with_host_root(dir.path().join("host"));
+    let json = list_json(&["192.0.2.1:7443"]);
+    kept.take_list(&f, Some(&json));
+    assert!(kept.list().is_empty(), "not kept: not used");
+    std::fs::create_dir(&missing).unwrap();
+    kept.take_list(&f, Some(&json));
+    assert_eq!(kept.list(), vec![a("192.0.2.1:7443")]);
+    assert_eq!(std::fs::read(missing.join(LIST_FILE)).unwrap(), json);
+}
+
+/// On a controller, its own entry of the list is left out: its own endpoint stands for it, so a
+/// round does not dial it twice (round 2, item 11). A plain node keeps every entry.
+#[test]
+fn a_controller_leaves_its_own_entry_out_of_its_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let own = Follow {
+        node: "ctl-1".into(),
+        own: Some("127.0.0.1:7443".into()),
+        ..follow(dir.path())
+    };
+    let kept = crate::Kept::with_host_root(dir.path().join("host"));
+    let json = list_json(&["192.0.2.1:7443", "192.0.2.2:7443"]);
+    kept.take_list(&own, Some(&json));
+    assert_eq!(kept.list(), vec![a("192.0.2.2:7443")]);
+    assert_eq!(
+        read_list_but(dir.path(), false, own.but()),
+        vec![a("192.0.2.2:7443")]
+    );
+    // The file keeps the list as sent.
+    assert_eq!(std::fs::read(dir.path().join(LIST_FILE)).unwrap(), json);
+    assert_eq!(read_list(dir.path(), false).len(), 2);
+    assert_eq!(follow(dir.path()).but(), None);
+}
+
+/// The fence rises only with what the node acts on: a comparison's revision, and changes after
+/// it. A `Put` above the fence inside a comparison that never completes leaves it as it was
+/// (round 2, item 6).
+#[test]
+fn a_put_in_an_open_comparison_does_not_raise_the_fence() {
+    let mut s = SyncState::new();
+    let fence = Fence {
+        history: b"h1".to_vec(),
+        revision: 100,
+    };
+    s.set_fence(Some(fence.clone()));
+    s.begin_stream();
+    s.apply(down(1, start(b"h1"))).unwrap();
+    s.apply(down(
+        2,
+        Msg::Put(Put {
+            kind: Kind::Instance as i32,
+            id: "i1".into(),
+            revision: 1_000,
+            json: b"{}".to_vec(),
+        }),
+    ))
+    .unwrap();
+    assert_eq!(s.fence(), Some(&fence), "no Compared: unchanged");
+    // Another history's comparison that never completes leaves it too.
+    s.begin_stream();
+    s.apply(down(1, start(b"h2"))).unwrap();
+    s.apply(down(
+        2,
+        Msg::Put(Put {
+            kind: Kind::Instance as i32,
+            id: "i2".into(),
+            revision: 5,
+            json: b"{}".to_vec(),
+        }),
+    ))
+    .unwrap();
+    assert_eq!(s.fence(), Some(&fence));
 }

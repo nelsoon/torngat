@@ -189,7 +189,7 @@ impl ControlService {
         if let Some(uid) = ctl.cluster {
             index.tell_members(uid);
         }
-        index.list_controllers(ctl.leader.control_port());
+        index.follow_leader(ctl.leader.clone());
         Self {
             sync: crate::sync_service::SyncCtx::new(index.clone(), ctl.store.clone()),
             ctl,

@@ -416,13 +416,21 @@ The nodes follow the controller that leads the store. Each node keeps the list o
 controller that served it last, the others of its list, then the controller address of its `node.json`. A controller
 that does not lead refuses the node and names the one that leads, which the node tries next. Every node must therefore
 reach port 7443 of every controller. When leadership moves, the nodes go to the new leader within seconds; their
-instances keep running and are not started again. A controller that stops answering is left within 10 seconds.
+instances keep running and are not started again. A controller that stops answering (power lost, a network cut) is
+left within 10 seconds; being served by the next leader can take up to about 25 seconds in all, the time for the
+others to choose it and for the node to try the controllers of its list. On a controller, its own entry of the list is
+left out: it tries its own services first.
+
+The `controller` address of a node's `node.json` may be a DNS name (`ctl.example.org:7443`): the node tries it after
+its list, and a name you point at the controllers that remain, or at a restored one, keeps reaching the cluster
+whatever happens to their addresses.
 
 In this version the API, joins and consoles still work only on the controller that leads: on another controller the API
 answers `503`. Point the command-line client at the controller that leads.
 
 If a node can reach no controller of its list any more (after a [restore](backup.md#restore) on a machine with another
-address), give it the new address. On the node, as root, with `torngatd` stopped (instances keep running):
+address, and no DNS name in its `node.json` that points at it), give it the new address. On the node, as root, with
+`torngatd` stopped (instances keep running):
 
 ```sh
 systemctl stop torngatd
@@ -430,8 +438,9 @@ torngatd set-controller 10.0.0.9:7443
 systemctl start torngatd
 ```
 
-It writes that address in `/var/lib/torngat/node.json` and forgets the node's list; the node learns the list again from
-the controller that leads. A restore on the address of one of the old controllers needs none of this.
+It forgets the node's list, then writes that address in `/var/lib/torngat/node.json`; the node learns the list again
+from the controller that leads. A restore on the address of one of the old controllers needs none of this.
+`torngatd member reset --controller <host>:7443` forgets the list too.
 
 How many controllers to have: the store needs a majority of its voters to work. One voter needs itself; two voters
 need both, so two controllers tolerate the loss of none (one down stops every change); three need two, and so do

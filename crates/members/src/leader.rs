@@ -189,13 +189,15 @@ impl Current {
     }
 
     /// Records the outcome of a confirmation started at `at`: what it was a moment before (the
-    /// last confirmation grown old included) and what it is now.
+    /// last confirmation grown old included) and what it is now. A confirmation keeps the latest
+    /// start recorded: today one task records them, one after the other, but a second recorder (a
+    /// follower's state, 7d) could finish an older one later, which must not age the leader's.
     pub fn record(&self, at: Instant, outcome: &Result<(), Unconfirmed>) -> (Lead, Lead) {
         let mut held = self.held();
         let before = self.lead_of(&held);
         match outcome {
             Ok(()) => {
-                held.at = Some(at);
+                held.at = Some(held.at.map_or(at, |t| t.max(at)));
                 held.lost = false;
             }
             Err(e) if e.is_definite() => held.lost = true,
@@ -309,6 +311,25 @@ mod tests {
             current.record(Instant::now(), &definite),
             (Lead::Serving, Lead::Lost)
         );
+        store.shutdown().await.unwrap();
+    }
+
+    /// A confirmation recorded after a later one does not age it: the latest start is kept.
+    #[tokio::test]
+    async fn an_older_confirmation_recorded_late_does_not_age_a_newer_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = single(dir.path()).await;
+        let current = Current::with_bounds(
+            store.clone(),
+            std::time::Duration::from_secs(3),
+            std::time::Duration::from_secs(10),
+        );
+        let now = Instant::now();
+        let old = now.checked_sub(std::time::Duration::from_secs(5)).unwrap();
+        current.record(now, &Ok(()));
+        assert_eq!(current.lead(), Lead::Serving);
+        current.record(old, &Ok(()));
+        assert_eq!(current.lead(), Lead::Serving, "still the newer start");
         store.shutdown().await.unwrap();
     }
 }

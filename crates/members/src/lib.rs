@@ -67,7 +67,7 @@ pub const FIRST_ID: NodeId = 1;
 
 /// The port of a controller's control endpoint, which nodes dial (owner's decision 3 a: every
 /// controller listens there, at the IP address of its member record's peer address).
-pub const CONTROL_PORT: u16 = 7443;
+pub const CONTROL_PORT: u16 = torngat_api::node::ControllerList::CONTROL_PORT;
 
 /// The port of a controller's API on the network, at the same IP address (decision 3 a).
 pub const API_PORT: u16 = 8443;

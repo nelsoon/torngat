@@ -707,7 +707,7 @@ pub(crate) async fn run<S>(
                         }
                         None | Some(Ok(true)) => {}
                         Some(Ok(false)) => {
-                            stopped = Some(Some(lost()));
+                            stopped = Some(Some(cx.index.lost()));
                             break 'answer;
                         }
                         Some(Err(_)) => {
@@ -717,7 +717,7 @@ pub(crate) async fn run<S>(
                     }
                 }
                 _ => {
-                    stopped = Some(Some(lost()));
+                    stopped = Some(Some(cx.index.lost()));
                     break 'answer;
                 }
             }
@@ -742,11 +742,6 @@ pub(crate) async fn run<S>(
         Some(None) => end_now(&cx.index, &me, stream, &out).await,
         Some(Some(status)) => out.finish(status).await,
     }
-}
-
-/// How a stream ends when this controller no longer serves (unavailable, or not the leader).
-fn lost() -> Status {
-    Status::unavailable("sync is unavailable, retry")
 }
 
 /// The stream ended before its answer was sent.
@@ -778,7 +773,7 @@ async fn follow(
         match cx.index.view(me, cert) {
             // Not confirmed lately: nothing is sent until it is, or until it is lost.
             View::Wait => {}
-            View::Unavailable => return out.finish(lost()).await,
+            View::Unavailable => return out.finish(cx.index.lost()).await,
             View::Refused(e) => return out.finish(e).await,
             View::Ready(()) => loop {
                 match cx.index.take(me, stream) {
@@ -797,7 +792,7 @@ async fn follow(
         tokio::select! {
             () = notify.notified() => {}
             woken = wake.changed() => if !woken {
-                return out.finish(lost()).await;
+                return out.finish(cx.index.lost()).await;
             },
             _ = recheck.tick() => {
                 if let Err(e) = identity::check_enrolled(&cx.store, me, cert).await {

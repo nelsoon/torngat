@@ -466,6 +466,15 @@ impl World {
         }
     }
 
+    /// Everything up to `index` (a confirmation's read index) is in the index: what was written
+    /// up to there under a prefix it does not watch changes nothing it holds, so its comparisons
+    /// are as of `index` at least. Without it, a replica whose index was built earlier, with no
+    /// watched write since, compares below a revision another replica sent, and a node's fence
+    /// refuses it.
+    fn reached(&mut self, index: u64) {
+        self.top = self.top.max(index);
+    }
+
     /// Applies the change of `key` to `value` (`None`: deleted) at `revision`.
     fn apply(
         &mut self,
@@ -944,13 +953,12 @@ impl World {
             .map(|json| (instruction.0, json)))
     }
 
-    /// The controllers every node may dial (JSON of [`torngat_api::node::ControllerList`]) and its
-    /// revision: the records of kind controller in state `voter` or `removing` that have a peer
-    /// address, each at its control endpoint (the address's IP at `port`), in Raft id order. Its
-    /// revision is the highest of every controller record's, removed ones included: records are
-    /// never deleted and a record never leaves the kind controller, so it only rises. `Ok(None)`
-    /// when none can be listed; `Err` while some record does not decode (nodes keep their list).
-    pub(crate) fn controller_list(&self, port: u16) -> Result<Option<(u64, Vec<u8>)>, ()> {
+    /// The controllers every node may dial (JSON of [`torngat_api::node::ControllerList`]): the
+    /// records of kind controller in state `voter` or `removing` that have a peer address, each at
+    /// its control endpoint (the address's IP at `port`), in Raft id order. Its revision is its
+    /// own, kept by the sync side (moved when its content changes). `Ok(None)` when none can be
+    /// listed; `Err` while some record does not decode (nodes keep their list).
+    pub(crate) fn controller_list(&self, port: u16) -> Result<Option<Vec<u8>>, ()> {
         use torngat_api::node::{
             ControllerList, ListedController, ListedKind, MemberKind, MemberState as S,
         };
@@ -965,9 +973,6 @@ impl World {
             .filter(|m| m.record.kind == MemberKind::Controller)
             .collect();
         rows.sort_by_key(|m| m.id);
-        let Some(rev) = rows.iter().map(|m| m.rev).max() else {
-            return Ok(None);
-        };
         let controllers: Vec<ListedController> = rows
             .iter()
             .filter(|m| matches!(m.record.state, S::Voter | S::Removing))
@@ -987,7 +992,7 @@ impl World {
             version: ControllerList::VERSION,
             controllers,
         };
-        Ok(serde_json::to_vec(&list).ok().map(|json| (rev, json)))
+        Ok(serde_json::to_vec(&list).ok())
     }
 
     /// What `node` is wanted to hold now, as whole lists (the oracle's form).
@@ -1267,6 +1272,9 @@ struct Shared {
     started: Instant,
     /// How many times it was built.
     builds: std::sync::atomic::AtomicU64,
+    /// Who leads, as the control service refuses with it ([`NodeIndex::follow_leader`]): a
+    /// stream that ends because this replica no longer leads names the leader.
+    leader: std::sync::OnceLock<crate::leader::Leader>,
 }
 
 impl Shared {
@@ -1432,11 +1440,25 @@ impl NodeIndex {
         self.shared.wake_all();
     }
 
-    /// Sends every node the list of controllers ([`World::controller_list`]), their control
-    /// endpoints at `port`.
-    pub(crate) fn list_controllers(&self, port: u16) {
+    /// Nodes follow the leader: every node is sent the list of controllers
+    /// ([`World::controller_list`], their control endpoints at the port of `leader`), and a stream
+    /// that ends because this replica no longer leads ends as a call is refused then
+    /// ([`NodeIndex::lost`]).
+    pub(crate) fn follow_leader(&self, leader: crate::leader::Leader) {
+        let port = leader.control_port();
+        let _ = self.shared.leader.set(leader);
         self.shared.write().sync.controllers = Some(port);
         self.shared.wake_all();
+    }
+
+    /// How a stream ends when this controller no longer serves: `UNAVAILABLE`, "retry"; once
+    /// this replica does not take itself for the leader, the refusal of a controller that does
+    /// not lead ([`crate::leader::not_leader`]), which names the leader when known.
+    pub(crate) fn lost(&self) -> tonic::Status {
+        match self.shared.leader.get().map(crate::leader::Leader::leading) {
+            Some(l) if l != crate::leader::Leading::Me => crate::leader::not_leader(&l),
+            _ => tonic::Status::unavailable("sync is unavailable, retry"),
+        }
     }
 
     fn start_with(store: Store, current: Current, hooks: Hooks) -> Self {
@@ -1465,6 +1487,7 @@ impl NodeIndex {
             make_history: tokio::sync::Notify::new(),
             counters: sync::Counters::default(),
             started: Instant::now(),
+            leader: std::sync::OnceLock::new(),
         });
         let task = tokio::spawn(supervise(shared.clone(), sync_rx));
         let history = tokio::spawn(sync::make_history(shared.clone()));
@@ -1716,8 +1739,9 @@ fn drain(feed: &mut Feed, layout: &Layout, applied: u64, shared: &Shared) -> Nex
 }
 
 /// Confirms that this replica is the leader (a quorum acknowledges it) and that it has applied
-/// everything committed before: then what its watch has queued is all there is.
-async fn confirm(shared: &Shared) -> Result<(), Unconfirmed> {
+/// everything committed before: then what its watch has queued is all there is. Its answer: the
+/// read index of the confirmation ([`World::reached`]).
+async fn confirm(shared: &Shared) -> Result<u64, Unconfirmed> {
     if shared.hooks.not_leader() {
         return Err(Unconfirmed::NotLeader { leader: None });
     }
@@ -1726,7 +1750,10 @@ async fn confirm(shared: &Shared) -> Result<(), Unconfirmed> {
     }
     shared.hooks.slow().await;
     let t = &shared.timing;
-    shared.store.confirm_leader_within(t.quorum, t.apply).await
+    shared
+        .store
+        .confirm_leader_index_within(t.quorum, t.apply)
+        .await
 }
 
 /// Runs the task, and starts it again after it panicked (waiting [`RESTART_MIN`], doubling up to
@@ -1869,15 +1896,15 @@ async fn run(
                     }
                     let at = Instant::now();
                     let outcome = feed.during(confirm(&shared)).await;
-                    let ok = outcome.is_ok();
-                    tracing::debug!(took = ?at.elapsed(), ok, syncs = batch.len(), "leadership confirmed for syncs");
-                    shared.confirmed(at, outcome);
-                    if !ok {
-                        // Refused: their callers ask the store, or end.
-                        continue;
-                    }
+                    tracing::debug!(took = ?at.elapsed(), ok = outcome.is_ok(), syncs = batch.len(), "leadership confirmed for syncs");
+                    shared.confirmed(at, outcome.clone().map(drop));
+                    // Refused: their callers ask the store, or end.
+                    let Ok(index) = outcome else { continue };
                     match drain(&mut feed, &layout, applied, &shared) {
-                        Next::Go => batch.into_iter().for_each(|w| { let _ = w.send(()); }),
+                        Next::Go => {
+                            shared.write().world.reached(index);
+                            batch.into_iter().for_each(|w| { let _ = w.send(()); });
+                        }
                         next => { waiting.extend(batch); break next; }
                     }
                 }
@@ -1887,7 +1914,13 @@ async fn run(
                     // Measurements (`docs/TESTING.md`, load tool): the store's progress once a second.
                     tracing::debug!(took = ?at.elapsed(), ok = outcome.is_ok(), queued = feed.queue.len(),
                         store = ?shared.store.progress(), "leadership confirmed on tick");
-                    shared.confirmed(at, outcome);
+                    shared.confirmed(at, outcome.clone().map(drop));
+                    if let Ok(index) = outcome {
+                        match drain(&mut feed, &layout, applied, &shared) {
+                            Next::Go => shared.write().world.reached(index),
+                            next => break next,
+                        }
+                    }
                 }
                 e = feed.next(), if !shared.hooks.hold_pump() => match e {
                     Ok(e) => apply_event(e, &layout, applied, &shared),

@@ -455,7 +455,7 @@ where
     let list = cfg
         .follow
         .as_ref()
-        .map(|f| controllers::read_list(&f.dir, loopback))
+        .map(|f| controllers::read_list_but(&f.dir, loopback, f.but()))
         .unwrap_or_default();
     let mut round = round(cfg, None, &list);
     let mut last = None;
@@ -561,7 +561,7 @@ pub async fn run_with<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N:
     let mut waits = backoff::Backoff::new(cfg.reconnect);
     // What the node kept of its controllers in an earlier run.
     if let Some(f) = &cfg.follow {
-        kept.set_list(controllers::read_list(&f.dir, f.loopback));
+        kept.set_list(controllers::read_list_but(&f.dir, f.loopback, f.but()));
         kept.0
             .synced
             .lock()
@@ -569,6 +569,8 @@ pub async fn run_with<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N:
             .set_fence(controllers::read_fence(&f.dir));
     }
     let mut out_of_reach = controllers::OutOfReach::default();
+    // The leader that refused the last served session: dialed first in the next round, at once.
+    let mut moved: Option<std::net::SocketAddr> = None;
     // How long the last session lasted after its first comparison.
     let mut held = None;
     // When the controller last asked for a new comparison that was opened at once.
@@ -579,7 +581,9 @@ pub async fn run_with<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N:
     loop {
         // The controller asked for a new comparison: at once, at most once per
         // [`COMPARE_AGAIN_SPACING`]; otherwise after the usual wait.
-        let wait = if compare_again && quick.is_none_or(|t| t.elapsed() >= COMPARE_AGAIN_SPACING) {
+        let wait = if moved.is_some() {
+            Duration::ZERO
+        } else if compare_again && quick.is_none_or(|t| t.elapsed() >= COMPARE_AGAIN_SPACING) {
             quick = Some(std::time::Instant::now());
             Duration::ZERO
         } else {
@@ -606,9 +610,16 @@ pub async fn run_with<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N:
         // One round: each candidate in turn, at once, until a session reaches its comparison.
         let loopback = cfg.follow.as_ref().is_some_and(|f| f.loopback);
         let mut round = round(&cfg, kept.last().as_deref(), &kept.list());
+        if let Some(leader) = moved.take() {
+            round.follow(leader);
+        }
         let mut served = false;
-        // A leader a refusal named, and whether its address could not be reached.
-        let mut named: Option<(Option<torngat_api::Name>, std::net::SocketAddr, bool)> = None;
+        // A leader a refusal named, and why it gave no session when it was dialed after.
+        let mut named: Option<(
+            Option<torngat_api::Name>,
+            std::net::SocketAddr,
+            Option<String>,
+        )> = None;
         while let Some(addr) = round.next() {
             let ended = session(
                 &connector.at(&addr),
@@ -626,6 +637,7 @@ pub async fn run_with<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N:
                 served = true;
                 held = ended.first_set.map(|t| t.elapsed());
                 compare_again = ended.compare_again;
+                moved = ended.refused;
                 if let Err(e) = ended.result {
                     tracing::warn!(error = %e, controller = %addr, "controller session ended");
                 }
@@ -637,8 +649,15 @@ pub async fn run_with<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N:
             };
             if let Some(n) = named.as_mut()
                 && n.1.to_string() == addr
+                && refused.is_none()
             {
-                n.2 = refused.is_none();
+                n.2 = Some(match &ended.result {
+                    Err(AgentError::Transport(e)) => {
+                        format!("cannot be reached from this node ({e})")
+                    }
+                    Err(e) => format!("was reached, but gave this node no session ({e})"),
+                    Ok(()) => "was reached, but ended the session before its comparison".into(),
+                });
             }
             match refused {
                 Some(r) => {
@@ -647,7 +666,7 @@ pub async fn run_with<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N:
                     if let Some(a) = r.address
                         && round.follow(a)
                     {
-                        named = Some((r.leader, a, false));
+                        named = Some((r.leader, a, None));
                     }
                 }
                 None => {
@@ -661,12 +680,12 @@ pub async fn run_with<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N:
         if !served {
             held = None;
             compare_again = false;
-            if let Some((node, address, true)) = &named
+            if let Some((node, address, Some(why))) = &named
                 && out_of_reach.due(std::time::Instant::now())
             {
                 tracing::warn!(leader = ?node, %address,
-                    "the leader the other controllers name cannot be reached from this node: \
-                     it is not served until it can (its port 7443)");
+                    "the leader the other controllers name {why}: this node is not served until \
+                     it gets a session there (its port 7443)");
             }
         }
     }
@@ -870,7 +889,10 @@ pub fn replace_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<(
 /// Held by every [`replace_private`] and [`replace_certificate`] while it writes: two writers of
 /// one file in this process (on the controller's machine, the agent and the controller's renewer
 /// both write `node.pem`) would otherwise share its temp file, and one could rename the other's
-/// half-written file into place. Writes are rare and small.
+/// half-written file into place. Writes are small: certificates, keys and markers now and then,
+/// the list of controllers when it changes, the sync fence at most once a second; those of the
+/// session run through [`blocking`], so that a held lock or a slow disk does not hold the other
+/// tasks of the runtime's worker.
 static WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn writing() -> std::sync::MutexGuard<'static, ()> {
@@ -1204,29 +1226,31 @@ impl Kept {
     }
 
     /// Takes the list `json` the controller sent (once per list sent), if it passes its checks:
-    /// written to the node's data directory, then used. One that fails, or cannot be written, is
-    /// logged and changes nothing. `None` (none sent) keeps the list it has.
+    /// written to the node's data directory ([`blocking`]), then used. One that
+    /// fails its checks is logged once and changes nothing; one that cannot be written is logged
+    /// and tried again with the next message. `None` (none sent) keeps the list it has.
     fn take_list(&self, follow: &controllers::Follow, json: Option<&[u8]>) {
         let Some(json) = json else { return };
-        {
-            let mut followed = self.followed();
-            if followed.seen.as_deref() == Some(json) {
+        if self.followed().seen.as_deref() == Some(json) {
+            return;
+        }
+        let list = match controllers::take_list_but(json, follow.loopback, follow.but()) {
+            Ok(list) => list,
+            Err(e) => {
+                self.followed().seen = Some(json.to_vec());
+                tracing::error!(error = %e, "the list of controllers sent is not taken");
                 return;
             }
-            followed.seen = Some(json.to_vec());
-        }
-        let taken = controllers::take_list(json, follow.loopback).and_then(|list| {
-            controllers::write_list(&follow.dir, json)
-                .map(|()| list)
-                .map_err(|e| format!("cannot be kept: {e}"))
-        });
-        match taken {
-            Ok(list) => {
+        };
+        match blocking(|| controllers::write_list(&follow.dir, json)) {
+            Ok(()) => {
                 tracing::info!(controllers = ?list, "the list of controllers is taken");
-                self.set_list(list);
+                let mut followed = self.followed();
+                followed.seen = Some(json.to_vec());
+                followed.list = list;
             }
             Err(e) => {
-                tracing::error!(error = %e, "the list of controllers sent is not taken")
+                tracing::error!(error = %e, "the list of controllers sent cannot be kept: tried again")
             }
         }
     }
@@ -1249,7 +1273,7 @@ impl Kept {
         if !due {
             return;
         }
-        match controllers::write_fence(&follow.dir, fence) {
+        match blocking(|| controllers::write_fence(&follow.dir, fence)) {
             Ok(()) => self.followed().fence = Some((fence.clone(), std::time::Instant::now())),
             Err(e) => tracing::error!(error = %e, "the sync fence cannot be kept"),
         }
@@ -1398,6 +1422,9 @@ pub struct Ended {
     pub result: Result<(), AgentError>,
     /// The controller, or the node itself (a gap in the numbering), asked for a new comparison.
     pub compare_again: bool,
+    /// The leader a refusal of this controller named (it no longer leads): the session's end, or
+    /// its last heartbeat refused.
+    pub refused: Option<std::net::SocketAddr>,
 }
 
 /// Least time between two streams opened at once because the controller asked for a new
@@ -1416,6 +1443,10 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
 ) -> Ended {
     let mut first_set = None;
     let mut compare_again = false;
+    let loopback = cfg.follow.as_ref().is_some_and(|f| f.loopback);
+    // The leader the last refused heartbeat named.
+    let refused_beat: std::sync::Arc<std::sync::Mutex<Option<std::net::SocketAddr>>> =
+        Default::default();
     // What the node holds from the controller, kept across sessions.
     let mut synced = kept.0.synced.lock().await;
     let synced = &mut *synced;
@@ -1463,10 +1494,15 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
         // and digest as they are when it is sent.
         let beat = synced.heartbeats();
         let phase = backoff::phase(HEARTBEAT_EVERY, backoff::spread_seed());
+        let refused = refused_beat.clone();
         let _heartbeat = Aborting(tokio::spawn(async move {
             tokio::time::sleep(phase).await;
             loop {
                 if let Err(e) = hb.heartbeat(beat()).await {
+                    if let Some(a) = controllers::refusal(&e, loopback).and_then(|r| r.address) {
+                        *refused.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+                            Some(a);
+                    }
                     tracing::warn!(error = %e, "heartbeat failed");
                 }
                 tokio::time::sleep(HEARTBEAT_EVERY).await;
@@ -1631,10 +1667,20 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
     if let Some(f) = &cfg.follow {
         kept.keep_fence(f, synced.state().fence(), true);
     }
+    let refused = match &result {
+        Err(AgentError::Rpc(s)) => controllers::refusal(s, loopback).and_then(|r| r.address),
+        _ => None,
+    }
+    .or_else(|| {
+        *refused_beat
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    });
     Ended {
         first_set,
         result,
         compare_again,
+        refused,
     }
 }
 

@@ -151,8 +151,15 @@ pub(crate) fn reset(
             .or(cfg.cleared_member.clone()),
         ..cfg.clone()
     };
+    // A controller address given: the node dials it, not a list of the cluster it leaves (as
+    // `set-controller`, the list first).
+    let list = data.join(torngat_agent::controllers::LIST_FILE);
+    let forgot = controller.is_some() && crate::forget_controllers(data)?;
     member::write_section(data, &marked, None)?;
     let mut wiped = member::wipe(data)?;
+    if forgot {
+        wiped.push(list);
+    }
     // Whatever the role: a reset cut before this point leaves an agent's role in `node.json`, and
     // its rerun must still remove them.
     for p in tokens {

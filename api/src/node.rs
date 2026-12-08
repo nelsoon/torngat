@@ -304,17 +304,26 @@ impl ControllerList {
     /// Most controllers listed.
     pub const MAX: usize = 16;
 
+    /// The port of every controller's control endpoint.
+    pub const CONTROL_PORT: u16 = 7443;
+
+    /// Whether `a` is an address a node may dial as a controller's control endpoint: one other
+    /// machines reach ([`peer_address`]) at [`ControllerList::CONTROL_PORT`]; with `loopback`
+    /// (tests that run every controller on one machine), also a loopback address at any port
+    /// but 0. For a list's entries and a refusal's hint alike.
+    pub fn endpoint(a: std::net::SocketAddr, loopback: bool) -> bool {
+        (peer_address(a) && a.port() == Self::CONTROL_PORT)
+            || (loopback && a.ip().is_loopback() && a.port() != 0)
+    }
+
     /// The control endpoints a node may dial, in the list's order: only from a list of this
     /// version, of 1 to [`ControllerList::MAX`] entries, ids not 0, nodes, ids and addresses each
-    /// listed once, every address one other machines reach ([`peer_address`]; loopback too when
-    /// `loopback`, for tests that run every controller on one machine), and at least one entry of a
-    /// kind this release knows. Any fault refuses the whole list.
+    /// listed once, every address a control endpoint ([`ControllerList::endpoint`]), and at least
+    /// one entry of a kind this release knows. Any fault refuses the whole list.
     pub fn addresses(&self, loopback: bool) -> Result<Vec<std::net::SocketAddr>, InventoryError> {
         let n = self.controllers.len();
         let distinct = |set: BTreeSet<String>| set.len() == n;
-        let reachable = |a: std::net::SocketAddr| {
-            peer_address(a) || (loopback && a.ip().is_loopback() && a.port() != 0)
-        };
+        let reachable = |a| Self::endpoint(a, loopback);
         let ok = self.version == Self::VERSION
             && (1..=Self::MAX).contains(&n)
             && self
@@ -2024,6 +2033,9 @@ mod tests {
             one(&|c| c.address = addr("224.0.0.1:7443").unwrap_or(c.address)),
             one(&|c| c.address = addr("192.0.2.1:0").unwrap_or(c.address)),
             one(&|c| c.address = addr("169.254.1.1:7443").unwrap_or(c.address)),
+            // Not the control port.
+            one(&|c| c.address = addr("192.0.2.1:7444").unwrap_or(c.address)),
+            one(&|c| c.address = addr("192.0.2.1:443").unwrap_or(c.address)),
             ControllerList {
                 controllers: vec![ListedController {
                     kind: ListedKind::Unknown,

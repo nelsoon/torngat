@@ -10,9 +10,13 @@
 //!   control endpoint while it runs the controller's services; the controller of its last complete
 //!   comparison; the rest of its list from a place taken from its name (so that nodes spread over
 //!   the controllers when every one is tried); the address of its `node.json` when the list lacks
-//!   it (it may be a DNS name). A controller that does not lead refuses with a hint
-//!   ([`refusal`]): the hinted address is dialed next, at once, and never kept (not in the list,
-//!   not as the last controller); a round follows at most as many hints as it had candidates.
+//!   it (it may be a DNS name). On a controller, its own entry of the list is left out: its own
+//!   endpoint stands for it. A controller that does not lead refuses with a hint ([`refusal`]):
+//!   the hinted address is dialed next, at once, and is never written anywhere (not to the list
+//!   file); a round follows at most as many hints as it had candidates. A hinted controller that
+//!   served a complete comparison becomes the last controller, in memory only, as any other
+//!   would. A session that was served and then refused with a hint (the leader moved) starts the
+//!   next round with the hint, at once.
 //! - **The fence** (`<data>/sync-fence.json`, [`Fence`]): the store history and the highest
 //!   revision the node acted on in it. A comparison of that history made at a lower revision (a
 //!   leader deposed but not yet told, which the node meets after a restart) is refused: the node
@@ -49,13 +53,37 @@ pub struct Follow {
 
 // ---------- the list ----------
 
+impl Follow {
+    /// The node whose entry its list leaves out: this node's on a controller, whose own endpoint
+    /// stands for it ([`Round::new`]).
+    pub fn but(&self) -> Option<&str> {
+        self.own.as_ref().map(|_| self.node.as_str())
+    }
+}
+
 /// The control endpoints of a list sent by the controller, if it passes its checks
 /// ([`torngat_api::node::ControllerList::addresses`]); why not, otherwise.
 pub fn take_list(json: &[u8], loopback: bool) -> Result<Vec<SocketAddr>, String> {
+    take_list_but(json, loopback, None)
+}
+
+/// [`take_list`], the entry of node `but` left out.
+pub fn take_list_but(
+    json: &[u8],
+    loopback: bool,
+    but: Option<&str>,
+) -> Result<Vec<SocketAddr>, String> {
     // The kind of a JSON error only, never its text (which can quote what was sent).
     let list: torngat_api::node::ControllerList = serde_json::from_slice(json)
         .map_err(|e| format!("not a controller list ({:?})", e.classify()))?;
-    list.addresses(loopback).map_err(|e| e.to_string())
+    list.addresses(loopback).map_err(|e| e.to_string())?;
+    Ok(list
+        .controllers
+        .iter()
+        .filter(|c| c.kind == torngat_api::node::ListedKind::Controller)
+        .filter(|c| Some(c.node.as_str()) != but)
+        .map(|c| c.address)
+        .collect())
 }
 
 /// The largest list file read: sixteen entries are well under a KiB each.
@@ -82,10 +110,15 @@ fn read_small(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
 /// The list kept in `dir`, checked again as when it was taken; empty when there is none, or when
 /// it cannot be read or fails its checks (logged: the node then dials as without a list).
 pub fn read_list(dir: &Path, loopback: bool) -> Vec<SocketAddr> {
+    read_list_but(dir, loopback, None)
+}
+
+/// [`read_list`], the entry of node `but` left out.
+pub fn read_list_but(dir: &Path, loopback: bool, but: Option<&str>) -> Vec<SocketAddr> {
     let path = dir.join(LIST_FILE);
     match read_small(&path) {
         Ok(None) => Vec::new(),
-        Ok(Some(json)) => take_list(&json, loopback).unwrap_or_else(|e| {
+        Ok(Some(json)) => take_list_but(&json, loopback, but).unwrap_or_else(|e| {
             tracing::warn!(path = %path.display(), error = %e,
                 "the list of controllers kept here cannot be used: ignored");
             Vec::new()
@@ -205,10 +238,7 @@ pub fn refusal(status: &tonic::Status, loopback: bool) -> Option<Refusal> {
     let text = |k: &str| md.get(k).and_then(|v| v.to_str().ok());
     let address = text(LEADER_ADDRESS)
         .and_then(|a| a.parse::<SocketAddr>().ok())
-        .filter(|a| {
-            torngat_api::node::peer_address(*a)
-                || (loopback && a.ip().is_loopback() && a.port() != 0)
-        });
+        .filter(|a| torngat_api::node::ControllerList::endpoint(*a, loopback));
     Some(Refusal {
         leader: text(LEADER).and_then(|n| torngat_api::Name::new(n).ok()),
         address,

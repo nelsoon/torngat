@@ -191,6 +191,9 @@ pub(crate) struct SyncSide {
     /// The port of every controller's control endpoint, for the list of controllers every node
     /// is sent ([`World::controller_list`]); `None`: no list is sent.
     pub(crate) controllers: Option<u16>,
+    /// The list as last computed, with its revision: its own, moved to the index's when its
+    /// content changes (as the networks').
+    controller_list: Option<(Bytes, u64)>,
     pub(crate) slots: HashMap<Name, Slot>,
     spacing: HashMap<Name, CompareSpacing>,
     next_stream: u64,
@@ -206,6 +209,7 @@ impl Default for SyncSide {
             networks: HashMap::new(),
             member: None,
             controllers: None,
+            controller_list: None,
             slots: HashMap::new(),
             spacing: HashMap::new(),
             next_stream: start.max(1),
@@ -414,10 +418,15 @@ impl State {
         // The controllers it may dial: the same for every node.
         if let Some(port) = self.sync.controllers {
             match self.world.controller_list(port) {
-                Ok(Some((rev, json))) => {
+                Ok(Some(json)) => {
+                    let (bytes, rev) = match self.sync.controller_list.take() {
+                        Some((old, rev)) if old[..] == json[..] => (old, rev),
+                        _ => (json.into(), top),
+                    };
+                    self.sync.controller_list = Some((bytes.clone(), rev));
                     wanted
                         .objects
-                        .insert((PKind::Controllers, String::new()), (rev, json.into()));
+                        .insert((PKind::Controllers, String::new()), (rev, bytes));
                 }
                 Ok(None) => {}
                 Err(()) => {
@@ -1025,6 +1034,8 @@ pub(super) async fn make_history(shared: Arc<Shared>) {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+
     use super::*;
 
     /// Stream numbers start at a random value in each controller process (each sync side), never
@@ -1034,5 +1045,53 @@ mod tests {
         let starts: BTreeSet<u64> = (0..8).map(|_| SyncSide::default().next_stream).collect();
         assert_eq!(starts.len(), 8, "{starts:?}");
         assert!(!starts.contains(&0));
+    }
+
+    /// The list of controllers carries its own revision (D2): the index's when its content
+    /// changes, whatever the records' revisions; kept while its content is the same.
+    #[test]
+    fn the_list_of_controllers_moves_its_revision_when_its_content_changes() {
+        use torngat_api::node::{MemberKind, MemberState};
+        let layout = super::super::Layout::new().unwrap();
+        let record = torngat_members::Record {
+            node: Name::new("ctl").unwrap(),
+            kind: MemberKind::Controller,
+            state: MemberState::Voter,
+            address: Some(std::net::SocketAddr::from(([192, 0, 2, 1], 7445))),
+            spki_sha256: "ab".repeat(32),
+            since: time::OffsetDateTime::UNIX_EPOCH,
+            keys_sent: None,
+        };
+        let rows = vec![(
+            torngat_members::record_key(1).unwrap(),
+            torngat_store::Versioned {
+                revision: 10,
+                value: torngat_members::encode(&record).unwrap(),
+            },
+        )];
+        let mut st = State {
+            status: Status::Ready,
+            world: World::build(&layout, rows, HashMap::new(), 100),
+            sync: SyncSide::default(),
+            announced: Lead::Serving,
+        };
+        let counters = Counters::default();
+        let node = Name::new("n1").unwrap();
+        let listed = |st: &mut State, port: u16, top: u64| {
+            st.sync.controllers = Some(port);
+            st.world.top = top;
+            let w = st.track(&node, &counters);
+            let (rev, json) = w.objects[&(PKind::Controllers, String::new())].clone();
+            (rev, String::from_utf8(json.to_vec()).unwrap())
+        };
+        let (rev, json) = listed(&mut st, 7443, 100);
+        assert_eq!(rev, 100, "the index's, not the record's (10)");
+        assert!(json.contains("192.0.2.1:7443"), "{json}");
+        // The same content later: the same revision.
+        assert_eq!(listed(&mut st, 7443, 150), (100, json.clone()));
+        // Other content at the same records: the index's revision then.
+        let (rev, other) = listed(&mut st, 7444, 200);
+        assert_eq!(rev, 200);
+        assert!(other.contains("192.0.2.1:7444"), "{other}");
     }
 }

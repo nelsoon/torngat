@@ -57,9 +57,12 @@ A backup opens only whole and unchanged. Test restoring from time to time, on a 
    (named `admin`). The backup's keys are not restored, so a key removed since the backup does not come back. Without
    it the restore is refused before anything is written.
 
-4. Make the other nodes reach it: each node dials the one controller address of its `/var/lib/torngat/node.json`
-   (`controller`). Give the restored machine that address, or point the name the nodes were joined with at it;
-   otherwise change `controller` on each node and restart its `torngatd`.
+4. Make the other nodes reach it: each node tries the controllers of its list (`/var/lib/torngat/controllers.json`),
+   then the controller address of its `/var/lib/torngat/node.json` (`controller`). Give the restored machine the
+   address of one of the old controllers, or point the name the nodes were joined with at it; otherwise, on each node,
+   stop `torngatd`, run `torngatd set-controller <host>:7443` with the restored controller's address, and start it
+   again ([More controllers](nodes.md#more-controllers)). A node that reaches the restored controller replaces its
+   list with it.
 5. Make a new backup.
 
 On an empty `/var/lib/torngat`, the restored node takes the name of the controller that made the backup, or the one
