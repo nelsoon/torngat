@@ -1,6 +1,57 @@
 //! Tables, and text that is safe to show on a terminal.
 
+use std::path::{Path, PathBuf};
+
 use serde_json::Value;
+
+/// A file as a message names it. One the user gave is named by the option it was given to, never
+/// by its path: what was given there could be key text pasted by mistake, which is never printed.
+/// A default one (under HOME, or the node's own copy) is named by its path.
+#[derive(Clone, Debug)]
+pub struct FileArg {
+    path: PathBuf,
+    /// The option, and its environment variable if any; `None` for a default.
+    given_to: Option<&'static str>,
+}
+
+impl FileArg {
+    /// A path the user gave to `option` (on the command line or in its environment variable).
+    pub fn given(path: PathBuf, option: &'static str) -> Self {
+        Self {
+            path,
+            given_to: Some(option),
+        }
+    }
+
+    /// A path the client chose: shown as it is.
+    pub fn default(path: PathBuf) -> Self {
+        Self {
+            path,
+            given_to: None,
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The same naming for another file beside it (a temporary copy).
+    pub fn with_path(&self, path: PathBuf) -> Self {
+        Self {
+            path,
+            given_to: self.given_to,
+        }
+    }
+}
+
+impl std::fmt::Display for FileArg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.given_to {
+            Some(option) => write!(f, "the file given to {option}"),
+            None => write!(f, "{}", self.path.display()),
+        }
+    }
+}
 
 /// Text that is safe to show on a terminal: ASCII control characters become `^X` (`\n` and `\t`
 /// stay, `\r` is dropped), and other hidden characters (C1 controls, bidi overrides, zero-width,

@@ -79,8 +79,9 @@ pub enum NetworkError {
     Roles,
     #[error("a host network with the provider role needs a physnet, and only it")]
     Physnet,
-    #[error("{0} is not an IPv4 network in CIDR form, a.b.c.d/n with no host bits")]
-    Cidr(String),
+    /// What was given is not repeated: it could be key text pasted by mistake.
+    #[error("not an IPv4 network in CIDR form, a.b.c.d/n with no host bits")]
+    Cidr,
     #[error("a network has at most {MAX_PREFIX_ADDRESSES} addresses (/20) and at least 8 (/29)")]
     Size,
     #[error("{0} is in a reserved range (this host, loopback, link-local, multicast or reserved)")]
@@ -183,15 +184,14 @@ pub struct Cidr {
 
 impl Cidr {
     pub fn parse(s: &str) -> Result<Self, NetworkError> {
-        let bad = || NetworkError::Cidr(s.chars().take(64).collect());
-        let (a, p) = s.split_once('/').ok_or_else(bad)?;
-        let addr: Ipv4Addr = a.parse().map_err(|_| bad())?;
+        let (a, p) = s.split_once('/').ok_or(NetworkError::Cidr)?;
+        let addr: Ipv4Addr = a.parse().map_err(|_| NetworkError::Cidr)?;
         if p.is_empty() || p.len() > 2 || !p.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(bad());
+            return Err(NetworkError::Cidr);
         }
-        let prefix: u8 = p.parse().map_err(|_| bad())?;
+        let prefix: u8 = p.parse().map_err(|_| NetworkError::Cidr)?;
         if prefix > 32 || u32::from(addr) & !Self::mask(prefix) != 0 {
-            return Err(bad());
+            return Err(NetworkError::Cidr);
         }
         Ok(Self { addr, prefix })
     }

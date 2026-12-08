@@ -411,22 +411,23 @@ pub fn peer_address(a: std::net::SocketAddr) -> bool {
 }
 
 /// A member's peer address as an operator writes it: `ip:port`, or `ip` at [`PEER_PORT`]; one
-/// that passes [`peer_address`], or why not.
-pub fn parse_peer_address(s: &str) -> Result<std::net::SocketAddr, String> {
+/// that passes [`peer_address`], or why not. The reason does not repeat `s`: a command line shows
+/// it, and what was given there could be key text pasted by mistake.
+pub fn parse_peer_address(s: &str) -> Result<std::net::SocketAddr, &'static str> {
     let a = s
         .parse()
         .or_else(|_| {
             s.parse::<std::net::IpAddr>()
                 .map(|ip| std::net::SocketAddr::new(ip, PEER_PORT))
         })
-        .map_err(|_| format!("{s:?} is not an address (ip or ip:port)"))?;
+        .map_err(|_| "not an address (ip or ip:port)")?;
     if peer_address(a) {
         Ok(a)
     } else {
-        Err(format!(
-            "{s:?} is not an address other members can reach (not loopback, unspecified or \
-             multicast, port not 0)"
-        ))
+        Err(
+            "not an address other members can reach (not loopback, unspecified or multicast, \
+             port not 0)",
+        )
     }
 }
 
