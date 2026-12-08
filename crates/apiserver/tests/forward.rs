@@ -622,6 +622,31 @@ async fn no_answer_to_another_caller_names_a_controller() {
             }
         }
     }
+    // A console session (PR 8b, case 24): the WebSocket handshake itself, at the leader and at a
+    // controller that does not lead, is refused the same way, before any upgrade.
+    for id in three.ids() {
+        for key in [None, other()] {
+            let mut c = three.connect(three.api(id), key).await;
+            let head = format!(
+                "GET {} HTTP/1.1\r\nHost: api\r\nConnection: Upgrade, close\r\n\
+                 Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+                 Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+                "/v1/orgs/acme/projects/web/instances/vm-1/console?mode=watch"
+            );
+            c.write_all(head.as_bytes()).await.unwrap();
+            let a = read_answer(&mut c).await;
+            assert_eq!(a.status, 401, "m{id} upgrade: {}", a.text());
+            assert!(a.header("location").is_none(), "{}", a.text());
+            assert!(a.header("upgrade").is_none(), "{}", a.text());
+            for name in &names {
+                assert!(
+                    !a.text().contains(name.as_str()),
+                    "m{id} upgrade names {name}: {}",
+                    a.text()
+                );
+            }
+        }
+    }
     // The table is the router: each route there is served (the administrator, at the leader,
     // never gets "method not allowed" for one).
     let leader = three.api(three.leader_id().await);
@@ -643,5 +668,339 @@ async fn no_answer_to_another_caller_names_a_controller() {
             assert_eq!(a.status, 200);
         }
     }
+    three.shutdown().await;
+}
+/// What a node does with console sessions, for one controller: whether it is reachable, how many
+/// sessions were opened, and the node's ends of each (what the client typed; where the guest
+/// writes).
+#[derive(Default)]
+struct Node {
+    unreachable: std::sync::atomic::AtomicBool,
+    opened: std::sync::atomic::AtomicUsize,
+    ends: std::sync::Mutex<Vec<Ends>>,
+}
+
+/// The node's ends of a session: what the client typed, and where the guest writes.
+type Ends = (
+    tokio::sync::mpsc::Receiver<Vec<u8>>,
+    tokio::sync::mpsc::Sender<Vec<u8>>,
+);
+
+impl Node {
+    fn opened(&self) -> usize {
+        self.opened.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The node's ends of the last session opened.
+    fn last(&self) -> Ends {
+        self.ends.lock().unwrap().pop().unwrap()
+    }
+}
+
+type Nodes = std::collections::BTreeMap<torngat_store::NodeId, std::sync::Arc<Node>>;
+
+/// The consoles of member `id`: sessions opened on `nodes[id]`.
+fn consoles(nodes: &Nodes) -> impl Fn(torngat_store::NodeId) -> torngat_apiserver::Consoles {
+    use std::sync::atomic::Ordering;
+    use torngat_apiserver::{ConsoleError, ConsoleSession, Consoles};
+    let nodes = nodes.clone();
+    move |id| {
+        let node = nodes[&id].clone();
+        Consoles::new(
+            |_, _, _| async { Ok(b"console of vm-1".to_vec()) },
+            move |_, _, _| {
+                let node = node.clone();
+                async move {
+                    if node.unreachable.load(Ordering::SeqCst) {
+                        return Err(ConsoleError::Unreachable);
+                    }
+                    node.opened.fetch_add(1, Ordering::SeqCst);
+                    let (input, typed) = tokio::sync::mpsc::channel(16);
+                    let (guest, output) = tokio::sync::mpsc::channel(16);
+                    node.ends.lock().unwrap().push((typed, guest));
+                    Ok(ConsoleSession { input, output })
+                }
+            },
+        )
+    }
+}
+
+const CONSOLE: &str = "/v1/orgs/acme/projects/web/instances/vm-1/console";
+
+/// Bounds of `Current` under which nothing ends a session that the test does not end.
+const LONG: (Duration, Duration) = (Duration::from_secs(3), Duration::from_secs(10));
+
+impl Three {
+    /// The cluster, with a fake node per controller ([`consoles`]), and a `Current` with the
+    /// bounds `bounds` that the test records; instance `vm-1` placed on a node.
+    async fn with_consoles(bounds: (Duration, Duration)) -> (Self, Nodes) {
+        let nodes: Nodes = (1..=3).map(|id| (id, Default::default())).collect();
+        let dir = TempDir::new().unwrap();
+        let cluster =
+            testing::Three::form_with(dir.path(), Listener::Network, consoles(&nodes), bounds)
+                .await;
+        let three = Self { cluster, _dir: dir };
+        three.instance().await;
+        (three, nodes)
+    }
+
+    /// Instance `vm-1` of `acme/web`, running on node `n1`, written at the leader.
+    async fn instance(&self) {
+        let vm = json!({
+            "metadata": {"name": "vm-1",
+                "scope": {"kind": "project", "org": "acme", "project": "web"},
+                "uid": uuid::Uuid::now_v7(), "generation": 1},
+            "spec": {"vcpus": 1, "memory_mib": 64},
+            "status": {"node": "n1", "phase": "running"},
+        });
+        let key = torngat_store::Key::new(
+            "compute",
+            ["orgs", "acme", "projects", "web", "instances", "vm-1"],
+        )
+        .unwrap();
+        let revision = self
+            .leader()
+            .await
+            .put(
+                key,
+                serde_json::to_vec(&vm).unwrap(),
+                torngat_store::Precondition::None,
+            )
+            .await
+            .unwrap();
+        self.applied_everywhere(revision).await;
+    }
+
+    /// A console session asked of `to` as the administrator: the WebSocket, or the HTTP answer
+    /// that refused it.
+    async fn session(&self, to: SocketAddr, path: &str) -> Result<Ws, Refused> {
+        use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest};
+        let tls = self.connect(to, admin()).await;
+        let req = format!("wss://{}{path}", torngat_pki::API_NAME)
+            .into_client_request()
+            .unwrap();
+        match tokio_tungstenite::client_async(req, tls).await {
+            Ok((ws, _)) => Ok(ws),
+            Err(tungstenite::Error::Http(r)) => Err(Refused {
+                status: r.status().as_u16(),
+                location: r
+                    .headers()
+                    .get("location")
+                    .map(|v| v.to_str().unwrap().to_owned()),
+            }),
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    /// A session asked of `first` and followed as a client must (at most 3 redirects, each to
+    /// `https://` and the same path and query); the WebSocket, and where it was sent.
+    async fn follow_session(&self, first: SocketAddr, path: &str) -> (Ws, Vec<SocketAddr>) {
+        let mut at = first;
+        let mut hops = Vec::new();
+        for _ in 0..=3 {
+            match self.session(at, path).await {
+                Ok(ws) => return (ws, hops),
+                Err(Refused {
+                    status: 307,
+                    location: Some(loc),
+                }) => {
+                    let sent = Answer {
+                        status: 307,
+                        head: format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: {loc}"),
+                        body: Vec::new(),
+                    };
+                    at = location(&sent, path);
+                    hops.push(at);
+                }
+                Err(r) => panic!("{r:?}"),
+            }
+        }
+        panic!("redirected more than 3 times: {hops:?}");
+    }
+}
+
+type Ws = tokio_tungstenite::WebSocketStream<tokio_rustls::client::TlsStream<TcpStream>>;
+
+#[derive(Debug, PartialEq, Eq)]
+struct Refused {
+    status: u16,
+    location: Option<String>,
+}
+
+/// The close frame `ws` gets within `within`, other messages skipped.
+async fn close_of(
+    ws: &mut Ws,
+    within: Duration,
+) -> tokio_tungstenite::tungstenite::protocol::CloseFrame {
+    use futures_util::StreamExt;
+    use tokio_tungstenite::tungstenite::Message;
+    let deadline = Instant::now() + within;
+    loop {
+        match tokio::time::timeout_at(deadline, ws.next()).await {
+            Err(_) => panic!("no close within {within:?}"),
+            Ok(Some(Ok(Message::Close(Some(f))))) => return f,
+            Ok(Some(Ok(_))) => {}
+            Ok(other) => panic!("closed without a frame: {other:?}"),
+        }
+    }
+}
+
+/// Whether `ws` stays open, nothing closing it, for `d`.
+async fn stays_open(ws: &mut Ws, d: Duration) -> bool {
+    use futures_util::StreamExt;
+    use tokio_tungstenite::tungstenite::Message;
+    let deadline = Instant::now() + d;
+    loop {
+        match tokio::time::timeout_at(deadline, ws.next()).await {
+            Err(_) => return true,
+            Ok(Some(Ok(Message::Close(_))) | None | Some(Err(_))) => return false,
+            Ok(Some(Ok(_))) => {}
+        }
+    }
+}
+
+/// Waits until the session whose node's ends are `ends` is released on the node's side: what the
+/// client typed ends, and nothing reads what the guest writes.
+async fn released(ends: Ends) {
+    let (mut typed, guest) = ends;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while typed.recv().await.is_some() {}
+        guest.closed().await;
+    })
+    .await
+    .expect("the node's side of the session is still held");
+}
+
+/// PR 8b, case 20: a console session asked of a controller that does not lead is answered `307`
+/// to the same path and query at the leader, before any upgrade: that controller opens no session
+/// on a node and asks its store nothing; the same handshake at `Location` is upgraded (`101`), and
+/// the session works.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_console_at_a_follower_is_sent_to_the_leader_before_the_upgrade() {
+    use futures_util::SinkExt;
+    let (three, nodes) = Three::with_consoles(LONG).await;
+    let leader = three.leader_id().await;
+    let follower = three.others(leader)[0];
+    let path = format!("{CONSOLE}?mode=interactive");
+    let before = three.store(follower).op_counts();
+    let refused = three.session(three.api(follower), &path).await.unwrap_err();
+    assert_eq!(
+        refused,
+        Refused {
+            status: 307,
+            location: Some(format!("https://{}{path}", three.api(leader))),
+        }
+    );
+    assert_eq!(
+        nodes[&follower].opened(),
+        0,
+        "a session opened by the follower"
+    );
+    assert_eq!(three.store(follower).op_counts(), before);
+    let mut ws = three.session(three.api(leader), &path).await.unwrap();
+    assert_eq!(nodes[&leader].opened(), 1);
+    let (mut typed, _guest) = nodes[&leader].last();
+    ws.send(tokio_tungstenite::tungstenite::Message::binary(
+        b"hello".to_vec(),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(typed.recv().await.unwrap(), b"hello");
+    three.shutdown().await;
+}
+
+/// PR 8b, case 21: a session opened through a follower ends when its controller stops leading: a
+/// close frame with code 1012 and the reason, within 2 s of the change; the node's side is
+/// released; a new session, asked of any controller, opens at the new leader.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_console_through_a_follower_ends_with_its_leader() {
+    let (three, nodes) = Three::with_consoles(LONG).await;
+    let old = three.leader_id().await;
+    let follower = three.others(old)[0];
+    let (mut ws, hops) = three.follow_session(three.api(follower), CONSOLE).await;
+    assert_eq!(hops, [three.api(old)]);
+    let ends = nodes[&old].last();
+    assert!(
+        stays_open(&mut ws, Duration::from_secs(1)).await,
+        "while it leads"
+    );
+    let next = three.others(old)[1];
+    three
+        .store(old)
+        .transfer_leader(next, Duration::from_secs(10))
+        .await
+        .unwrap();
+    let moved = Instant::now();
+    let close = close_of(&mut ws, Duration::from_secs(5)).await;
+    assert!(
+        moved.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        moved.elapsed()
+    );
+    assert_eq!(u16::from(close.code), 1012);
+    assert_eq!(close.reason.as_str(), torngat_apiserver::NO_LONGER_LEADS);
+    released(ends).await;
+    // Again, through the controller that led: at the new one.
+    assert_eq!(three.leader_id().await, next);
+    let (_ws, hops) = three.follow_session(three.api(old), CONSOLE).await;
+    assert_eq!(hops, [three.api(next)]);
+    assert_eq!(nodes[&next].opened(), 1);
+    three.shutdown().await;
+}
+
+/// PR 8b, case 22: a session on a leader that is cut off ends within its grace: while its
+/// confirmations are recorded it stays open, longer than the grace; once they stop (cut off), it
+/// ends with code 1012 within the grace and one look.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_console_on_a_cut_off_leader_ends_within_its_grace() {
+    let grace = Duration::from_secs(1);
+    let (three, nodes) = Three::with_consoles((Duration::from_millis(300), grace)).await;
+    let leader = three.leader_id().await;
+    let current = three.current(leader).clone();
+    let confirming = tokio::spawn(async move {
+        loop {
+            current.record(std::time::Instant::now(), &Ok(()));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+    let mut ws = three.session(three.api(leader), CONSOLE).await.unwrap();
+    let ends = nodes[&leader].last();
+    assert!(stays_open(&mut ws, 2 * grace).await, "while confirmed");
+    // Cut off: no confirmation any more, and it starts no election.
+    confirming.abort();
+    three.store(leader).raft().runtime_config().elect(false);
+    three.net.isolate(leader);
+    let cut = Instant::now();
+    let close = close_of(&mut ws, Duration::from_secs(5)).await;
+    let bound = grace + torngat_apiserver::LEADS_EVERY + Duration::from_millis(500);
+    assert!(cut.elapsed() < bound, "{:?}", cut.elapsed());
+    assert_eq!(u16::from(close.code), 1012);
+    released(ends).await;
+    three.shutdown().await;
+}
+
+/// PR 8b, case 23: just after a leader change the node is not served by the new leader yet: a
+/// session asked there is `503`, nothing opened; once the node is served, it opens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_console_just_after_a_leader_change_is_a_503_until_the_node_is_served() {
+    use std::sync::atomic::Ordering;
+    let (three, nodes) = Three::with_consoles(LONG).await;
+    let old = three.leader_id().await;
+    let next = three.others(old)[0];
+    nodes[&next].unreachable.store(true, Ordering::SeqCst);
+    three
+        .store(old)
+        .transfer_leader(next, Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert_eq!(three.leader_id().await, next);
+    let refused = three.session(three.api(next), CONSOLE).await.unwrap_err();
+    assert_eq!(refused.status, 503, "{refused:?}");
+    assert_eq!(nodes[&next].opened(), 0);
+    // The node reaches the new leader.
+    nodes[&next].unreachable.store(false, Ordering::SeqCst);
+    let (_ws, hops) = three.follow_session(three.api(old), CONSOLE).await;
+    assert_eq!(hops, [three.api(next)]);
+    assert_eq!(nodes[&next].opened(), 1);
     three.shutdown().await;
 }
