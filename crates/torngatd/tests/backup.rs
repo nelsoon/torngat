@@ -1044,8 +1044,9 @@ fn controller_with_backup(dir: &Path, file: &str) -> String {
 /// be read or is not a token (on a node whose role is not the controller's, one that is not a
 /// regular file), a half-made admin token, and a key in a file while the backup's cluster requires
 /// TPMs: each refused, the node's files (its store, member directory and
-/// `node.json` included) byte for byte as they were, and nothing set aside. With every file back,
-/// the restore is taken.
+/// `node.json` included) byte for byte as they were, and nothing set aside. Answered `no` at the
+/// prompt, the same. With every file back, the restore is taken, and its old store, which names no
+/// other controller, adds nothing to what it says.
 #[test]
 fn a_restore_in_place_refused_leaves_the_node_as_it_was() {
     let dir = tempfile::tempdir().unwrap();
@@ -1177,6 +1178,17 @@ fn a_restore_in_place_refused_leaves_the_node_as_it_was() {
             }
         }
     }
+    let before = tree(&a);
+    refused(
+        torngatd_with(
+            &restore_args(&dir.path().join("backup")),
+            &a,
+            &format!("{first}\nno\n"),
+        ),
+        "not restored",
+    );
+    assert!(tree(&a) == before, "answered no: nothing moved or written");
+    assert!(!a.join(REPLACED).exists(), "answered no: nothing set aside");
     let said = String::from_utf8(
         torngatd_with(
             &restore_args(&dir.path().join("backup")),
@@ -1190,6 +1202,7 @@ fn a_restore_in_place_refused_leaves_the_node_as_it_was() {
         said.contains("This node is one of the old controllers: the others must be off"),
         "{said}"
     );
+    assert!(!said.contains("The old store"), "{said}");
     assert_eq!(node_json(&a)["member"]["id"], json(2), "{said}");
 }
 

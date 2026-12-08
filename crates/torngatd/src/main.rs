@@ -2833,6 +2833,85 @@ mod tests {
         std::fs::write(data.join("node.json"), serde_json::to_vec(&cfg).unwrap()).unwrap();
     }
 
+    /// The non-test code of a source file: what comes before its test module, if it has one.
+    fn code_of(text: &str) -> &str {
+        text.split("#[cfg(test)]\nmod tests").next().unwrap_or(text)
+    }
+
+    /// The text of the item of this file that starts at `start` (a top-level `fn`), up to the
+    /// next top-level item.
+    fn item<'a>(code: &'a str, start: &str) -> &'a str {
+        let from = code.find(start);
+        assert!(from.is_some(), "{start} not found");
+        let from = from.unwrap();
+        let rest = &code[from + start.len()..];
+        let end = [
+            "\nasync fn ",
+            "\nfn ",
+            "\npub(crate) fn ",
+            "\nstruct ",
+            "\nenum ",
+            "\nimpl ",
+        ]
+        .iter()
+        .filter_map(|n| rest.find(n))
+        .min()
+        .unwrap_or(rest.len());
+        &rest[..end]
+    }
+
+    /// The order a controller member goes through before it may vote: its role is written as the
+    /// controller's in `node.json` (`member::switch`,
+    /// `a_controller_member_switches_to_the_controllers_role_once_it_holds_the_keys`), then, at the
+    /// next start, `run` reads that role and only a node whose role is not the agent's runs
+    /// `run_controller`, whose `start_services` alone reports that the node runs the controller's
+    /// services (`status.runs_controller`), which the leader requires before it makes the member a
+    /// voter (`may_promote`, `a_ready_controller_is_made_a_voter_under_the_checks_and_can_lead`).
+    /// This pins the middle link: nothing else in this program sets that report.
+    #[test]
+    fn only_a_node_whose_role_is_the_controller_s_reports_that_it_runs_its_services() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut sets = Vec::new();
+        let mut dirs = vec![src.clone()];
+        while let Some(d) = dirs.pop() {
+            for e in std::fs::read_dir(&d).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    dirs.extend([p]);
+                } else if p.extension().is_some_and(|x| x == "rs") && !p.ends_with("tests.rs") {
+                    let text = std::fs::read_to_string(&p).unwrap();
+                    let n = code_of(&text).matches("set_runs_controller(").count();
+                    sets.extend(std::iter::repeat_n(p.clone(), n));
+                }
+            }
+        }
+        assert_eq!(sets, [src.join("main.rs")], "set only in main.rs, once");
+        let text = std::fs::read_to_string(src.join("main.rs")).unwrap();
+        let code = code_of(&text);
+        let start = item(code, "\nasync fn start_services(");
+        assert!(start.contains("set_runs_controller(true)"));
+        // `start_services` is called by `run_controller` alone.
+        let calls = code.matches("start_services(").count();
+        let defined = code.matches("fn start_services(").count();
+        let by_controller = item(code, "\nasync fn run_controller(")
+            .matches("start_services(")
+            .count();
+        assert_eq!((defined, calls - defined), (1, by_controller));
+        assert!(by_controller >= 1);
+        // `run_controller` is called by `run` alone, after a node whose role is the agent's has
+        // gone to `run_node`.
+        assert_eq!(
+            code.matches("run_controller(").count(),
+            2,
+            "its definition and one call"
+        );
+        let run = item(code, "\nasync fn run(");
+        let agent = run.find("if cfg.role == Role::Agent").unwrap();
+        let to_node = run.find("return run_node(").unwrap();
+        let to_controller = run.find("run_controller(").unwrap();
+        assert!(agent < to_node && to_node < to_controller);
+    }
+
     /// `new-admin-token` refuses, writing no token file: a store without an admin token digest
     /// (set up by an earlier version), a store with more than one voter or whose one voter is
     /// another member (an offline write there is not the cluster's), and a node that is not a

@@ -229,7 +229,9 @@ of the model from day one.
   and admin token file; the node's old `store/` and `member/` move to
   `replaced/<old cluster uid>-<UTC time>/` (`-2`, `-3`, ... within the same second) with its old member section (`section.json`,
   versioned, `crates/torngatd/src/replaced.rs`), never deleted but by `torngatd member reset
-  --replaced`. Backups record their cluster uid (contents version 2; version 1 still opens), and
+  --replaced`; once confirmed, and before that move, it names the other controllers the old store
+  holds (opened offline, `torngat_store::applied_rows`), which keep the old cluster's keys until
+  reset. Backups record their cluster uid (contents version 2; version 1 still opens), and
   nodes' renewal tokens are dropped at restore. It makes no standby member: the role stays only
   on the nodes the operator names (`--keep-standby`), every other node loses it, and the running
   leader's reconciler makes a kept one a member again under a new id with the grant's checks; it

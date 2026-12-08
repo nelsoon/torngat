@@ -261,6 +261,43 @@ fn in_place_node(data: &Path) -> Res<Option<(Box<NodeConfig>, std::fs::File)>> {
     Ok(Some((Box::new(cfg), held)))
 }
 
+/// The controllers other than node `name` that the stopped store in `store` names (its member
+/// records of kind controller that are not removed), as `node (member id)`: the old cluster's,
+/// which a restore does not reach. Read once the restore is confirmed ([`torngat_store::applied_rows`]
+/// opens the store). An error when the store cannot be read, or one of its records.
+fn old_controllers(store: &Path, name: &Name) -> Res<Vec<String>> {
+    use torngat_api::node::{MemberKind, MemberState};
+    let rows = torngat_store::applied_rows(store, &torngat_members::raft_prefix()?)?;
+    let members = torngat_members::Members::from_rows(rows);
+    if let Some(id) = members.unreadable().next() {
+        return Err(format!("member record {id} cannot be read").into());
+    }
+    Ok(members
+        .records()
+        .filter(|(_, r)| {
+            r.kind == MemberKind::Controller && r.state != MemberState::Removed && r.node != *name
+        })
+        .map(|(id, r)| format!("{} (member {id})", r.node))
+        .collect())
+}
+
+/// What a restore in place tells of the old cluster's other controllers ([`old_controllers`]), if
+/// anything: never a reason to stop the restore.
+fn old_controllers_note(found: Res<Vec<String>>) -> Option<String> {
+    const RESET: &str = "stop it for good, or reset it (`torngatd member reset`) before it starts \
+                         again: a restore does not reach it, and it keeps the old cluster's keys";
+    match found {
+        Ok(found) if found.is_empty() => None,
+        Ok(found) => Some(format!(
+            "The old store names other controllers: {}. On each, {RESET}.",
+            found.join(", ")
+        )),
+        Err(e) => Some(format!(
+            "The old store's controllers cannot be read ({e}). On each old controller, {RESET}."
+        )),
+    }
+}
+
 /// What the checks of a restore in place read on the node, before the prompt.
 struct InPlace {
     /// The node's `node.json`.
@@ -600,6 +637,14 @@ async fn restore_with(
     );
     if answer()?.trim() != "yes" {
         return Err("not restored".into());
+    }
+    // Only now: the old store is read by opening it, which may write its own files.
+    let old_store = crate::member::store_dir(&data);
+    if in_place.is_some()
+        && old_store.exists()
+        && let Some(note) = old_controllers_note(old_controllers(&old_store, &name))
+    {
+        eprintln!("{note}");
     }
 
     data_root(&data)?;
@@ -1188,6 +1233,115 @@ mod tests {
             "{e:?}"
         );
         store.shutdown().await.unwrap();
+    }
+
+    /// A stopped store in `dir` holding the member records `records` (written through Raft, as
+    /// member 1 alone), and `garbage` as the record of each id given: what a restore in place
+    /// finds on a node before it sets its store aside.
+    async fn old_store(
+        dir: &Path,
+        records: &[(
+            u64,
+            &str,
+            torngat_api::node::MemberKind,
+            torngat_api::node::MemberState,
+        )],
+        garbage: &[u64],
+    ) {
+        let s = Store::open(
+            dir,
+            1,
+            torngat_store::default_config(),
+            torngat_store::nonet::NoNetwork,
+        )
+        .await
+        .unwrap();
+        s.initialize([(1, torngat_store::Node::default())].into())
+            .await
+            .unwrap();
+        crate::leading(&s).await.unwrap();
+        for (id, node, kind, state) in records {
+            let r = torngat_members::Record {
+                node: Name::new(*node).unwrap(),
+                kind: *kind,
+                state: *state,
+                address: None,
+                spki_sha256: "ab".repeat(32),
+                since: OffsetDateTime::UNIX_EPOCH,
+                keys_sent: None,
+            };
+            let key = torngat_members::record_key(*id).unwrap();
+            let value = torngat_members::encode(&r).unwrap();
+            s.put(key, value, Precondition::Absent).await.unwrap();
+        }
+        for id in garbage {
+            let key = torngat_members::record_key(*id).unwrap();
+            s.put(key, b"not a record".to_vec(), Precondition::Absent)
+                .await
+                .unwrap();
+        }
+        s.shutdown().await.unwrap();
+    }
+
+    /// Once a restore in place is confirmed, it names the old cluster's other controllers that
+    /// the node's store holds (records of kind controller that are not removed, of other nodes),
+    /// to be stopped or reset; nothing when there is none. A store that cannot be read, or one of
+    /// whose records cannot, gives the general advice instead, never an error.
+    #[tokio::test]
+    async fn a_confirmed_restore_in_place_names_the_old_controllers_its_store_holds() {
+        use torngat_api::node::MemberKind::{Controller, NonVoting};
+        use torngat_api::node::MemberState::{Learner, Removed, Removing, Voter};
+        let me = Name::new("c1").unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let dir = data.path().join("named");
+        old_store(
+            &dir,
+            &[
+                (1, "c1", Controller, Voter),
+                (3, "c3", Controller, Voter),
+                (4, "c4", Controller, Removing),
+                (5, "c5", Controller, Removed),
+                (6, "s6", NonVoting, Learner),
+                (7, "c7", Controller, Learner),
+            ],
+            &[],
+        )
+        .await;
+        let found = old_controllers(&dir, &me).unwrap();
+        assert_eq!(found, ["c3 (member 3)", "c4 (member 4)", "c7 (member 7)"]);
+        let note = old_controllers_note(Ok(found)).unwrap();
+        assert!(
+            note.starts_with(
+                "The old store names other controllers: c3 (member 3), c4 (member 4), c7 (member 7)."
+            ) && note.contains("`torngatd member reset`")
+                && note.contains("keeps the old cluster's keys"),
+            "{note}"
+        );
+        // Only itself: nothing to say.
+        let alone = data.path().join("alone");
+        old_store(&alone, &[(1, "c1", Controller, Voter)], &[]).await;
+        assert_eq!(old_controllers(&alone, &me).unwrap(), Vec::<String>::new());
+        assert_eq!(old_controllers_note(old_controllers(&alone, &me)), None);
+        // Cannot be read: a record that does not decode, or no database at all.
+        let damaged = data.path().join("damaged");
+        old_store(&damaged, &[(3, "c3", Controller, Voter)], &[8]).await;
+        let empty = data.path().join("empty");
+        std::fs::create_dir(&empty).unwrap();
+        for store in [&damaged, &empty] {
+            let note = old_controllers_note(old_controllers(store, &me)).unwrap();
+            assert!(
+                note.starts_with("The old store's controllers cannot be read (")
+                    && note.contains("On each old controller, stop it for good")
+                    && note.contains("`torngatd member reset`"),
+                "{note}"
+            );
+        }
+        assert!(
+            old_controllers(&damaged, &me)
+                .unwrap_err()
+                .to_string()
+                .contains("member record 8 cannot be read")
+        );
     }
 
     /// Restores `plain` (a backup's contents) sealed for a new recovery code, answering the

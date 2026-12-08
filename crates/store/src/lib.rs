@@ -231,6 +231,21 @@ pub fn lock(dir: &Path) -> std::io::Result<DirLock> {
     Ok(DirLock { _held: held })
 }
 
+/// The rows under `prefix` as the state machine of the stopped store in `dir` applied them (not
+/// the entries of its log applied after), for an offline command to show, never to decide from.
+/// It opens the store's database, which may write its own files: only where nothing must be left
+/// as it was. `NotFound` when `dir` holds no database.
+pub fn applied_rows(dir: &Path, prefix: &Prefix) -> std::io::Result<Vec<(Key, Versioned)>> {
+    let sm = dir.join("sm");
+    if !sm.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("{}: no database", sm.display()),
+        ));
+    }
+    sm::StateMachine::open(sm)?.list(prefix, None, usize::MAX)
+}
+
 /// The store's Raft group as this replica sees it now, from its Raft metrics: for operators to
 /// read, never to decide from.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
