@@ -2,15 +2,106 @@
 
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
-use rustls::{ClientConnection, HandshakeKind, NamedGroup, ProtocolVersion, ServerConnection};
+use rustls::{
+    CipherSuite, ClientConnection, HandshakeKind, NamedGroup, ProtocolVersion, ServerConnection,
+};
 
 use super::*;
 use crate::{CONTROLLER_NAME, Ca};
 
-/// The provider of the previous release: rustls' ring backend as it was used, which offers the
-/// classical key exchanges only.
+/// The previous release ran on rustls' ring backend, which rustls 0.23.48 deprecates and the
+/// workspace no longer builds. What that backend offered and accepted is pinned here, as rustls
+/// 0.23.46's ring provider had it (`default_provider`, with `tls12`), for the tests below.
+///
+/// Provenance: compared line by line with rustls 0.23.46's `src/crypto/ring/mod.rs`
+/// (`ALL_KX_GROUPS`, `ALL_CIPHER_SUITES` with `tls12`, `SUPPORTED_SIG_ALGS`).
+///
+/// Its key exchanges, in its order: the classical ones only.
+const PREVIOUS_KX_GROUPS: &[NamedGroup] = &[
+    NamedGroup::X25519,
+    NamedGroup::secp256r1,
+    NamedGroup::secp384r1,
+];
+
+/// Its cipher suites, in its order.
+const PREVIOUS_CIPHER_SUITES: &[CipherSuite] = &[
+    CipherSuite::TLS13_AES_256_GCM_SHA384,
+    CipherSuite::TLS13_AES_128_GCM_SHA256,
+    CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
+    CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+    CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+    CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+    CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+    CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+    CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+];
+
+/// The signature algorithms it accepted (its `SUPPORTED_SIG_ALGS`), named by webpki's aws-lc-rs
+/// implementations, which carry the same algorithm identifiers as its ring ones.
+static PREVIOUS_SIGNATURE_ALGORITHMS: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorithms {
+    all: &[
+        alg::ECDSA_P256_SHA256,
+        alg::ECDSA_P256_SHA384,
+        alg::ECDSA_P384_SHA256,
+        alg::ECDSA_P384_SHA384,
+        alg::ED25519,
+        alg::RSA_PSS_2048_8192_SHA256_LEGACY_KEY,
+        alg::RSA_PSS_2048_8192_SHA384_LEGACY_KEY,
+        alg::RSA_PSS_2048_8192_SHA512_LEGACY_KEY,
+        alg::RSA_PKCS1_2048_8192_SHA256,
+        alg::RSA_PKCS1_2048_8192_SHA384,
+        alg::RSA_PKCS1_2048_8192_SHA512,
+        alg::RSA_PKCS1_2048_8192_SHA256_ABSENT_PARAMS,
+        alg::RSA_PKCS1_2048_8192_SHA384_ABSENT_PARAMS,
+        alg::RSA_PKCS1_2048_8192_SHA512_ABSENT_PARAMS,
+    ],
+    mapping: &[
+        (
+            SignatureScheme::ECDSA_NISTP384_SHA384,
+            &[alg::ECDSA_P384_SHA384, alg::ECDSA_P256_SHA384],
+        ),
+        (
+            SignatureScheme::ECDSA_NISTP256_SHA256,
+            &[alg::ECDSA_P256_SHA256, alg::ECDSA_P384_SHA256],
+        ),
+        (SignatureScheme::ED25519, &[alg::ED25519]),
+        (
+            SignatureScheme::RSA_PSS_SHA512,
+            &[alg::RSA_PSS_2048_8192_SHA512_LEGACY_KEY],
+        ),
+        (
+            SignatureScheme::RSA_PSS_SHA384,
+            &[alg::RSA_PSS_2048_8192_SHA384_LEGACY_KEY],
+        ),
+        (
+            SignatureScheme::RSA_PSS_SHA256,
+            &[alg::RSA_PSS_2048_8192_SHA256_LEGACY_KEY],
+        ),
+        (
+            SignatureScheme::RSA_PKCS1_SHA512,
+            &[alg::RSA_PKCS1_2048_8192_SHA512],
+        ),
+        (
+            SignatureScheme::RSA_PKCS1_SHA384,
+            &[alg::RSA_PKCS1_2048_8192_SHA384],
+        ),
+        (
+            SignatureScheme::RSA_PKCS1_SHA256,
+            &[alg::RSA_PKCS1_2048_8192_SHA256],
+        ),
+    ],
+};
+
+/// A peer of the previous release in what it offers only: [`provider`] with the classical key
+/// exchanges alone. Its cipher suites and signature algorithms are [`provider`]'s, which the tests
+/// below check against the pinned lists above. Its crypto (key exchanges, cipher suites, signature
+/// checks, random generator) is our aws-lc-rs, not ring's: the tests that use it show that the
+/// lists the previous release offered still meet ours, not interoperability with ring's own code.
 fn previous_release() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    let mut p = (*provider()).clone();
+    p.kx_groups
+        .retain(|g| PREVIOUS_KX_GROUPS.contains(&g.name()));
+    Arc::new(p)
 }
 
 fn names(groups: &[&'static dyn SupportedKxGroup]) -> Vec<NamedGroup> {
@@ -29,10 +120,8 @@ fn the_hybrid_exchange_comes_first_then_the_classical_ones_of_the_previous_relea
         ]
     );
     // The previous release offered exactly the classical ones, in the same order.
-    assert_eq!(
-        names(&previous_release().kx_groups),
-        names(&provider().kx_groups)[1..]
-    );
+    assert_eq!(names(&provider().kx_groups)[1..], *PREVIOUS_KX_GROUPS);
+    assert_eq!(names(&previous_release().kx_groups), PREVIOUS_KX_GROUPS);
 }
 
 /// The change of backend accepts no signature algorithm the previous release did not, and drops
@@ -40,7 +129,7 @@ fn the_hybrid_exchange_comes_first_then_the_classical_ones_of_the_previous_relea
 #[test]
 fn signatures_are_checked_as_in_the_previous_release() {
     let ours = provider().signature_verification_algorithms;
-    let before = previous_release().signature_verification_algorithms;
+    let before = PREVIOUS_SIGNATURE_ALGORITHMS;
     assert_eq!(ours.supported_schemes(), before.supported_schemes());
     let ids = |a: &WebPkiSupportedAlgorithms| {
         a.all
@@ -72,7 +161,7 @@ fn the_cipher_suites_are_those_of_the_previous_release() {
             .map(|s| s.suite())
             .collect::<Vec<_>>()
     };
-    assert_eq!(suites(&provider()), suites(&previous_release()));
+    assert_eq!(suites(&provider()), PREVIOUS_CIPHER_SUITES);
 }
 
 /// A server presenting the controller's certificate, built with `provider` and `versions`.
@@ -298,8 +387,8 @@ fn members_offer_the_hybrid_alone() {
 }
 
 /// Files that build a previous-release peer for the tests above, the members' and the
-/// controller's: rustls' ring backend, standing for the previous release, or a provider with fewer
-/// key exchanges. Nothing else may name a backend or set the key exchanges.
+/// controller's: a provider with fewer key exchanges. Nothing else may set the key exchanges, and
+/// none of them may name a backend.
 const PREVIOUS_RELEASE_TESTS: &[&str] = &[
     "crates/pki/src/tls/tests.rs",
     "crates/pki/src/member/tests.rs",
@@ -314,12 +403,10 @@ const PREVIOUS_RELEASE_TESTS: &[&str] = &[
 /// TLS) is not seen by it.
 #[test]
 fn every_tls_configuration_is_built_with_the_one_provider() {
-    // Split so that this file does not match itself.
-    let ring = ["crypto::", "ring"].concat();
     let marks = [
-        // A backend named.
+        // A backend named (split so that this file does not match itself).
         ["crypto::", "aws_lc_rs"].concat(),
-        ring.clone(),
+        ["crypto::", "ring"].concat(),
         // A backend's own provider, or one made field by field.
         ["default_", "provider("].concat(),
         ["CryptoProvider", " {"].concat(),
@@ -370,9 +457,8 @@ fn every_tls_configuration_is_built_with_the_one_provider() {
             }
             let previous = PREVIOUS_RELEASE_TESTS.contains(&rel.as_str());
             for (n, line) in text.lines().enumerate() {
-                // The previous release's provider, or fewer key exchanges, in its tests only.
-                let stand_in =
-                    previous && (line.contains(ring.as_str()) || line.contains("kx_groups"));
+                // Fewer key exchanges, for the previous release, in its tests only.
+                let stand_in = previous && line.contains("kx_groups");
                 let made = marks.iter().any(|m| line.contains(m.as_str())) && !stand_in;
                 // tonic turns on its own TLS for an `https` address.
                 let tonic_tls = (line.contains("Channel::") || line.contains("Endpoint::"))
@@ -392,23 +478,17 @@ fn every_tls_configuration_is_built_with_the_one_provider() {
 }
 
 /// No crate of the workspace turns on the ring backend of rustls or tonic's TLS other than
-/// through aws-lc-rs, except as a dev-dependency (the previous release, in tests).
+/// through aws-lc-rs, in any section (dev-dependencies too).
 fn manifest(rel: &str, text: &str, bad: &mut Vec<String>) {
-    let mut section = "";
     for (n, line) in text.lines().enumerate() {
         let t = line.trim();
-        if t.starts_with('[') {
-            section = t;
-            continue;
-        }
         let tls_crate = ["rustls", "tokio-rustls", "tonic"]
             .iter()
             .any(|c| t.starts_with(&format!("{c} =")) || t.starts_with(&format!("{c}.")));
         let ring = [["\"", "ring\""].concat(), ["\"tls-", "ring\""].concat()];
         let other_tls = ["\"tls-native-roots\"", "\"tls-webpki-roots\""];
-        let forbidden = (ring.iter().any(|r| t.contains(r.as_str()))
-            && section != "[dev-dependencies]")
-            || other_tls.iter().any(|r| t.contains(r));
+        let forbidden =
+            ring.iter().any(|r| t.contains(r.as_str())) || other_tls.iter().any(|r| t.contains(r));
         if tls_crate && forbidden {
             bad.push(format!("{rel}:{}: {t}", n + 1));
         }
