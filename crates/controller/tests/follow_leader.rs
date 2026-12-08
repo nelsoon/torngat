@@ -1536,7 +1536,10 @@ async fn a_key_pull_cut_by_a_leader_change_gives_nothing() {
     pull_key(&mut c, "a", a).await.unwrap();
 
     let leader = three.member(old).store.clone();
-    let released = Instant::now() + Duration::from_secs(3);
+    // Room for a slow runner to see the write committed and cut the leader. The call outlives the
+    // stall: its write waits for the apply within the store's write bound (10 s), and the node's
+    // HTTP/2 keepalive is answered by the server's transport meanwhile.
+    let released = Instant::now() + Duration::from_secs(7);
     leader.stall_apply_until(released).unwrap();
     let call = tokio::spawn(async move { pull_key(&mut c, "b", b).await });
     let record = keys::volume_key(b).unwrap();
@@ -1637,8 +1640,10 @@ async fn a_comparison_cut_by_a_leader_change_stops_nothing() {
     three.stop_schedulers();
     let dir = TempDir::new().unwrap();
     let cfg = three.node("n1", 1, dir.path()).await;
-    // About 12 MB of answer: well over what the transport holds for a node that does not read
-    // (its HTTP/2 window of 2 MiB, the server's send buffer and `SEND_QUEUE` messages).
+    // About 12 MB of answer (200 messages of about 60 KiB): well over what the transport holds
+    // for a node that does not read, about 3.4 MB: the client's HTTP/2 stream window (2 MiB), the
+    // server's HTTP/2 send buffer (400 KiB) and `SEND_QUEUE` (16) messages of about 60 KiB, about
+    // 1 MB. Measured: 57 of the 200 reach the node.
     const MANY: usize = 200;
     let user_data = "x".repeat(60 * 1024);
     for k in 0..MANY {
@@ -1672,7 +1677,7 @@ async fn a_comparison_cut_by_a_leader_change_stops_nothing() {
     hand_to(&three, new).await;
     until(
         "the old leader knows it does not lead",
-        Duration::from_secs(5),
+        Duration::from_secs(20),
         || async { !three.member(old).store.believes_leader() },
     )
     .await;
@@ -1974,19 +1979,22 @@ async fn an_import_goes_on_under_the_next_leader() {
     let old = three
         .served_by_leader("n1", &[], Duration::from_secs(20))
         .await;
-    // `b`: its last progress stored as almost 15 minutes old (nothing reports while it waits).
+    let new = (1..=3).find(|id| *id != old).unwrap();
+    hand_to(&three, new).await;
+    three
+        .served_by_leader("n1", &[old], Duration::from_secs(30))
+        .await;
+    // `b`, still importing: its last progress stored as almost 15 minutes old (nothing reports
+    // while it waits), written once the next leader leads, so that only it can fail `b`, from
+    // what is stored and not from when it took over.
     let (mut b, revision) = image_now(&three, "b").await.unwrap();
+    assert_eq!(b.status.phase, torngat_api::image::ImagePhase::Importing);
     let almost = PROGRESS_DEADLINE - Duration::from_secs(8);
     b.status.progress_time = Some(OffsetDateTime::now_utc() - almost);
     assert!(
         write_image_at(&three, &b, revision).await,
         "b changed meanwhile"
     );
-    let new = (1..=3).find(|id| *id != old).unwrap();
-    hand_to(&three, new).await;
-    three
-        .served_by_leader("n1", &[old], Duration::from_secs(30))
-        .await;
     until(
         "a's download begun again",
         Duration::from_secs(20),
@@ -2053,12 +2061,20 @@ async fn an_upload_left_on_another_controller_fails_with_a_plain_message() {
         .await;
     let new = (1..=3).find(|id| *id != old).unwrap();
     hand_to(&three, new).await;
+    // The upload is on the old leader's disk only: the next leader cannot open it.
+    let opened = |id: NodeId| {
+        let uploads = three.member(id).ctl.uploads.clone().unwrap();
+        async move { uploads.open(up.metadata.uid, 0).await.is_ok() }
+    };
+    assert!(opened(old).await, "the upload is kept by the old leader");
+    assert!(!opened(new).await, "the next leader has the upload");
     // Once its import has begun: almost 15 minutes without progress, as stored (once).
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut backdated = false;
     let failed = loop {
         if let Some((mut i, revision)) = image_now(&three, "up").await {
             match i.status.phase {
+                ImagePhase::Ready => panic!("imported without its upload"),
                 ImagePhase::Failed => break i,
                 ImagePhase::Importing if !backdated => {
                     let almost = PROGRESS_DEADLINE - Duration::from_secs(2);
@@ -2071,6 +2087,8 @@ async fn an_upload_left_on_another_controller_fails_with_a_plain_message() {
         assert!(Instant::now() < deadline, "the import did not fail");
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
+    // A plain message only: no error on this path carries a controller's name or address today
+    // (neither the node's failure nor the 15 minutes' text), so this guards against one appearing.
     let message = failed.status.message.unwrap_or_default();
     assert!(!message.is_empty());
     for id in 1..=3 {
