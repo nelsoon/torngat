@@ -813,8 +813,8 @@ async fn on_node(st: &AppState, n: &Name) -> Result<Vec<&'static str>, ApiError>
             Some("a member record of the store (take its standby-controller role away)")
         }
         Some(torngat_api::node::MemberKind::Controller) => Some(
-            "a member record of the store (take its controller role away; the first controller \
-             is not removed)",
+            "a member record of the store (take its controller role away; the store's last \
+             voter is not removed)",
         ),
         None => None,
     };

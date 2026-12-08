@@ -538,8 +538,9 @@ async fn addable(store: &Store, id: NodeId) -> Result<bool, ReconcileError> {
 }
 
 /// Whether `members` lack a readable first controller's id: no voter is added then
-/// ([`promotion`]). Such a store was written before the id was kept (or the value is damaged);
-/// this version does not grow it. Nothing else here decides from the id.
+/// ([`promotion`]). Kept as a caution for a store written before PR 6b kept the id (or a damaged
+/// value); its first reason, that a removal failed closed without the id, is gone since PR 7b
+/// (nothing else here reads it). The owner may remove it later.
 fn no_first_recorded(members: &Members) -> bool {
     !matches!(members.first(), Ok(Some(_)))
 }

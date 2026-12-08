@@ -535,6 +535,15 @@ removed, such a node is served by no controller: its instances keep running, but
 updated (or given another address with [`torngatd set-controller`](#more-controllers)). `torngat node list` shows each
 node's release (`AGENT VERSION`).
 
+**Update every controller before you remove the first one.** A leading controller of the version before refuses the
+removal, and a first controller of the version before, once removed, refuses to leave: it logs an error at each try
+and keeps its copy of the store and the keys until it is updated, or cleared with `torngatd member reset --controller
+<host>:7443`.
+
+**Keep a controller that stays in the client's addresses.** If the addresses you give `torngat` (`--api`,
+`TORNGAT_API`) name only the controller you remove, the client reaches no controller once it is gone: add the address
+of another controller first (see [the command-line client](cli.md#connect)).
+
 Taking the role `controller` away from a controller member that never voted ends its membership as for a standby: it
 is taken out of the store's group, its membership becomes `removed`, and the node deletes its copy of the store, its
 member certificates and the two keys, then restarts `torngatd` as a plain node.
@@ -569,7 +578,7 @@ A node that held the keys keeps them on its disk until it hears that its members
 once it was copied. A controller removed while it was down, whose node is then deleted, never hears it: it keeps the
 cluster's CA key and platform key. On such a node, stop `torngatd` and run `torngatd member reset`: it shows what it
 clears and asks you to type `yes`; the node keeps its list of controllers, so `--controller` is not
-needed, but on a node whose `node.json` has no controller address, such as the first controller (see
+needed, but it is needed on a node whose `node.json` has no controller address, such as the first controller (see
 [Clear a standby's copy](#clear-a-standbys-copy)). Or wipe the node. Changing the
 keys themselves is not possible in this version.
 

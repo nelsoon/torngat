@@ -2192,4 +2192,34 @@ pub(crate) mod tests {
             );
         }
     }
+
+    /// The wipe that follows a leave (a controller's at its next start as a plain node, a
+    /// standby's at once) removes the store, the member certificates and the keys, never the list
+    /// of controllers nor the fence: the plain node it becomes dials its list (a former first
+    /// controller has no other address), and keeps refusing comparisons below its fence.
+    #[test]
+    fn the_wipe_of_a_leave_keeps_the_list_of_controllers_and_the_fence() {
+        let data = tempfile::tempdir().unwrap();
+        let d = data.path();
+        let ca = Ca::generate().unwrap();
+        member(d, 2, false);
+        hold_keys(d, &ca);
+        list(d, &[("c1", 1, 1), ("c3", 3, 3)]);
+        let fence = torngat_agent::controllers::Fence::after(None, b"history", 42);
+        torngat_agent::controllers::write_fence(d, &fence).unwrap();
+        let kept = [
+            torngat_agent::controllers::LIST_FILE,
+            torngat_agent::controllers::FENCE_FILE,
+        ]
+        .map(|f| (f, std::fs::read(d.join(f)).unwrap()));
+        write_section(d, &crate::node_config(d).unwrap(), None).unwrap();
+        let removed = wipe(d).unwrap();
+        for gone in ["pki/ca.key", "keys/platform.key", "store", "member"] {
+            assert!(!d.join(gone).exists(), "{gone}");
+        }
+        for (f, bytes) in kept {
+            assert_eq!(std::fs::read(d.join(f)).unwrap(), bytes, "{f}");
+            assert!(!removed.contains(&d.join(f)), "{f}");
+        }
+    }
 }

@@ -91,9 +91,14 @@ node; without them no update can be made.
   [Nodes follow the controller that leads](#nodes-follow-the-controller-that-leads) dials only the address of its
   `node.json`, and is served by no controller once that one is removed.
 - **Update every controller before you remove the first one**: a leading controller of the previous version refuses
-  the removal, and a first controller of the previous version, once removed, refuses to leave (it logs an error at
+  the removal; the first controller, removed while it leads, may hand leadership to a voter of the previous version,
+  which then refuses to take it out until that voter is updated; and a first controller of the previous version,
+  once removed, refuses to leave (it logs an error at
   each try and keeps its copy and the keys until it is updated, or cleared with `torngatd member reset --controller
   <host>:7443`).
+- A controller member removed while its `torngatd` was stopped now finishes its leave once it is started again, as
+  any controller: once its list of controllers names another one (#241, the known gap of
+  [More controllers](#more-controllers-they-learn-take-the-keys-and-vote)).
 - The error `the store does not record its first controller` on a removal is gone; a store that does not record it
   (set up by a much earlier version) still makes no new voter.
 
