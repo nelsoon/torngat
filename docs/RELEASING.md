@@ -287,5 +287,7 @@ The owner sets these once, in the repository's settings; the workflow relies on 
   a pull request (0 approvals), and requires the checks `risk-gate`, `test-integrity`, `check` and
   CodeQL; `deny` is not yet a required check. "Require review from Code Owners" is **not** set
   (`.github/CODEOWNERS` names the owner for the workflow, `scripts/` and `image/release/`, but
-  does not make the review a condition of a merge). See
+  does not make the review a condition of a merge). Intended, not set yet (pending): a repository
+  rule that runs the required checks from `main`'s copy of their workflow, so a pull request
+  cannot change the gate that checks it. See
   [What the settings enforce today](adlc-harness.md#what-the-settings-enforce-today).

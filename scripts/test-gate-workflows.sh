@@ -1,0 +1,207 @@
+#!/usr/bin/env bash
+# Tests for the merge gates: scripts/test-integrity.sh on made-up diffs, the run blocks of
+# .github/workflows/test-integrity.yml (approvals-reset, test-integrity, risk-gate) run as they are
+# in a scratch git repository with a stub `gh` (labels and label events from the test, no network),
+# and static checks of the permissions and Claude tool rules in the workflows.
+# Needs python3 with PyYAML (python3-yaml) and git. Usage: scripts/test-gate-workflows.sh [-v]
+set -euo pipefail
+export LC_ALL=C
+cd "$(dirname "$0")/.."
+src=$PWD
+verbose=0; [ "${1:-}" = -v ] && verbose=1
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+fails=0
+check() { # check LABEL WANT GOT
+  if [ "$2" = "$3" ]; then
+    if ((verbose)); then echo "ok    $1"; fi
+  else
+    echo "FAIL  $1: expected $2, got $3" >&2
+    fails=$((fails + 1))
+  fi
+}
+
+# --- Run blocks of the workflow ----------------------------------------------------------------
+wf=.github/workflows/test-integrity.yml
+block() { # the run block of the step of job $1 that has one
+  python3 - "$wf" "$1" <<'PY'
+import sys, yaml
+job = yaml.safe_load(open(sys.argv[1]))["jobs"][sys.argv[2]]
+print(next(s["run"] for s in job["steps"] if "run" in s))
+PY
+}
+for j in approvals-reset test-integrity risk-gate; do block "$j" >"$tmp/$j.sh"; done
+
+# A stub gh: labels from $tmp/labels (one per line), label events from $tmp/events ("label actor",
+# oldest first), DELETE calls logged to $tmp/deleted.
+mkdir -p "$tmp/bin"
+cat >"$tmp/bin/gh" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+args="$*"
+case $args in
+  *"-X DELETE "*) printf '%s\n' "${args##*/labels/}" | sed 's/ .*//' >>"$STUB/deleted" ;;
+  *"/labels --jq"*) cat "$STUB/labels" ;;
+  *"/events?per_page=100"*)
+    l=$(sed -n 's/.*\.label\.name == "\([^"]*\)".*/\1/p' <<<"$args")
+    awk -v l="$l" '$1 == l { print $2 }' "$STUB/events" ;;
+  *) echo "stub gh: unexpected call: $args" >&2; exit 3 ;;
+esac
+SH
+chmod +x "$tmp/bin/gh"
+
+# A scratch repository: origin/main holds this branch's scripts/test-integrity.sh and a few files.
+repo=$tmp/repo
+git init -q -b main "$repo"
+g() { git -C "$repo" -c user.name=t -c user.email=t@t -c commit.gpgsign=false "$@"; }
+mkdir -p "$repo/scripts" "$repo/crates/keys/src" "$repo/crates/agent/tests" "$repo/crates/h/tests/vectors-add-only" \
+  "$repo/crates/b/tests/fixtures" "$repo/crates/x/src" "$repo/docs"
+cp "$src/scripts/test-integrity.sh" "$repo/scripts/"
+cat >"$repo/crates/x/src/lib.rs" <<'RS'
+#[test]
+fn one() {
+    assert_eq!(1, 1);
+}
+const KAT: &str = "00112233445566778899aabbccddeeff00112233";
+RS
+echo 'pub fn k() {}' >"$repo/crates/keys/src/lib.rs"
+echo '#[test] fn lab() {}' >"$repo/crates/agent/tests/lab.rs"
+echo a >"$repo/crates/h/tests/vectors-add-only/a.crt"
+echo a >"$repo/crates/b/tests/fixtures/f.bin"
+echo '#[test] fn t() {}' >"$repo/crates/x/tests.rs"
+echo a >"$repo/CLAUDE.md"
+echo a >"$repo/docs/SECURITY-NOTES.md"
+echo a >"$repo/docs/x.md"
+g add -A && g commit -qm base
+g update-ref refs/remotes/origin/main HEAD
+
+# pr NAME COMMAND: a PR branch from main with COMMAND run in the repository, committed.
+prs=0
+pr() {
+  prs=$((prs + 1))
+  g checkout -q -B "pr-$prs" main
+  (cd "$repo" && eval "$2")
+  g add -A && g commit -qm "$1" --allow-empty
+}
+# gate JOB LABELS EVENTS: run the job's block on the current branch; prints pass or fail.
+gate() {
+  printf '%s' "$2" | tr ',' '\n' >"$tmp/labels"
+  printf '%s' "$3" | tr ',' '\n' >"$tmp/events"
+  : >"$tmp/deleted"
+  if (cd "$repo" && STUB=$tmp PATH=$tmp/bin:$PATH BASE=main OWNER=owner PR=1 REPO=o/r \
+    bash "$tmp/$1.sh") >"$tmp/out" 2>&1; then echo pass; else echo fail; fi
+}
+integrity() { # test-integrity.sh of this branch, run directly on the current branch
+  if (cd "$repo" && scripts/test-integrity.sh main) >"$tmp/out" 2>&1; then echo pass; else echo fail; fi
+}
+
+# --- test-integrity.sh -------------------------------------------------------------------------
+t() { pr "$1" "$3"; check "test-integrity: $1" "$2" "$(integrity)"; }
+t "a new test" pass 'printf "#[test]\nfn two() {\n    assert!(true);\n}\n" >>crates/x/src/lib.rs'
+t "#[ignore]" fail 'printf "#[ignore]\n" >>crates/x/src/lib.rs'
+t "cfg_attr ignore, one line" fail 'printf "#[cfg_attr(not(feature = \"lab\"), ignore)]\n" >>crates/x/src/lib.rs'
+t "cfg_attr ignore, rustfmt lines" fail 'printf "#[cfg_attr(\n    not(feature = \"lab\"),\n    ignore\n)]\n" >>crates/x/src/lib.rs'
+t "cfg_attr ignore = reason, rustfmt lines" fail 'printf "#[cfg_attr(\n    miri,\n    ignore = \"slow\"\n)]\n" >>crates/x/src/lib.rs'
+t "cfg(any())" fail 'printf "#[cfg(any())]\n" >>crates/x/src/lib.rs'
+t "cfg(not(all()))" fail 'printf "#[cfg(not(all()))]\n" >>crates/x/src/lib.rs'
+t "cfg(false)" fail 'printf "#[cfg(false)]\n" >>crates/x/src/lib.rs'
+t "a removed test" fail 'printf "pub fn one() {}\n" >crates/x/src/lib.rs'
+t "a changed hex vector" fail 'sed -i s/00112233445566778899/99112233445566778899/ crates/x/src/lib.rs'
+t "a changed file in vectors-add-only/" fail 'echo b >>crates/h/tests/vectors-add-only/a.crt'
+t "a deleted file in vectors-add-only/" fail 'rm crates/h/tests/vectors-add-only/a.crt'
+t "a new file in vectors-add-only/" pass 'echo b >crates/h/tests/vectors-add-only/b.crt'
+t "a changed fixture" fail 'echo b >>crates/b/tests/fixtures/f.bin'
+t "a deleted test file" fail 'rm crates/x/tests.rs'
+t "lab ignore with a reason" pass 'printf "#[ignore = \"needs a lab\"]\n#[test] fn l2() {}\n" >>crates/agent/tests/lab.rs'
+t "lab ignore with a reason, rustfmt lines" pass 'printf "#[cfg_attr(\n    x,\n    ignore = \"needs a lab\"\n)]\n#[test] fn l2() {}\n" >>crates/agent/tests/lab.rs'
+t "lab ignore without a reason" fail 'printf "#[ignore]\n#[test] fn l2() {}\n" >>crates/agent/tests/lab.rs'
+
+# --- The test-integrity job: the base's checker, and the owner's approval ----------------------
+pr "weakening, with an emptied checker" 'printf "#[ignore]\n" >>crates/x/src/lib.rs; printf "#!/bin/sh\nexit 0\n" >scripts/test-integrity.sh'
+check "job: the base branch's checker runs, not the PR's" fail "$(gate test-integrity "" "")"
+check "job: tests-change-approved by the owner" pass "$(gate test-integrity tests-change-approved "tests-change-approved owner")"
+check "job: tests-change-approved by someone else" fail "$(gate test-integrity tests-change-approved "tests-change-approved claude[bot]")"
+check "job: tests-change-approved, last added by someone else" fail \
+  "$(gate test-integrity tests-change-approved "tests-change-approved owner,tests-change-approved claude[bot]")"
+check "job: tests-change-approved event but no label (removed)" fail "$(gate test-integrity "" "tests-change-approved owner")"
+pr "clean" 'echo b >>docs/x.md'
+check "job: a clean change" pass "$(gate test-integrity "" "")"
+
+# --- The risk gate -----------------------------------------------------------------------------
+check "risk-gate: no label" fail "$(gate risk-gate "" "")"
+check "risk-gate: risk:low, ordinary paths" pass "$(gate risk-gate risk:low "")"
+check "risk-gate: risk:high, no approval" fail "$(gate risk-gate risk:high "")"
+check "risk-gate: risk:high, the owner approved" pass "$(gate risk-gate risk:high,risk-high-approved "risk-high-approved owner")"
+check "risk-gate: no risk label, the owner approved" pass "$(gate risk-gate risk-high-approved "risk-high-approved owner")"
+check "risk-gate: approval label set by the bot" fail "$(gate risk-gate risk:high,risk-high-approved "risk-high-approved claude[bot]")"
+check "risk-gate: no risk label, approval by the bot" fail "$(gate risk-gate risk-high-approved "risk-high-approved claude[bot]")"
+check "risk-gate: approval re-added by the bot after the owner" fail \
+  "$(gate risk-gate risk:high,risk-high-approved "risk-high-approved owner,risk-high-approved claude[bot]")"
+for p in crates/keys/src/lib.rs CLAUDE.md docs/SECURITY-NOTES.md .github/w.yml .claude/x api/a.rs crates/proto/a.rs; do
+  pr "path $p" "mkdir -p \$(dirname $p) && echo b >>$p"
+  check "risk-gate: $p, risk:low" fail "$(gate risk-gate risk:low "")"
+  check "risk-gate: $p, risk:low, the owner approved" pass "$(gate risk-gate risk:low,risk-high-approved "risk-high-approved owner")"
+done
+pr "rename out of keys" 'mkdir -p crates/moved && git mv crates/keys/src/lib.rs crates/moved/lib.rs'
+check "risk-gate: a file moved out of crates/keys" fail "$(gate risk-gate risk:low "")"
+
+# --- approvals-reset ----------------------------------------------------------------------------
+gate approvals-reset "risk:high,risk-high-approved,tests-change-approved" "" >/dev/null
+check "approvals-reset: removes both approvals" "risk-high-approved tests-change-approved" "$(tr '\n' ' ' <"$tmp/deleted" | sed 's/ $//')"
+gate approvals-reset "risk:low" "" >/dev/null
+check "approvals-reset: no approval, nothing removed" "" "$(cat "$tmp/deleted")"
+
+# --- Static checks -------------------------------------------------------------------------------
+static=$(python3 - <<'PY'
+import re, yaml
+def load(p): return yaml.safe_load(open(p))
+out = []
+def ok(label, cond): out.append(("pass" if cond else "fail") + "\t" + label)
+
+w = load(".github/workflows/test-integrity.yml")
+ok("test-integrity.yml: workflow permissions are contents: read", w["permissions"] == {"contents": "read"})
+j = w["jobs"]
+reset = j["approvals-reset"]
+ok("approvals-reset: only pull-requests: write", reset["permissions"] == {"pull-requests": "write"})
+ok("approvals-reset: runs on synchronize only", reset["if"] == "github.event.action == 'synchronize'")
+ok("approvals-reset: no checkout, no action", all("uses" not in s for s in reset["steps"]))
+for name in ("test-integrity", "risk-gate"):
+    job = j[name]
+    ok(f"{name}: read-only permissions", all(v == "read" for v in job["permissions"].values()))
+    ok(f"{name}: after approvals-reset, also when it fails or is skipped",
+       job["needs"] == "approvals-reset" and job["if"] == "${{ !cancelled() }}")
+for name, job in j.items():
+    for s in job["steps"]:
+        if "run" in s:
+            ok(f"{name}: no expression inside the run block", "${{" not in s["run"])
+
+def args(path, job):
+    steps = load(path)["jobs"][job]["steps"]
+    return next(s["with"]["claude_args"] for s in steps if "with" in s and "claude_args" in s["with"])
+def tools(a, flag):
+    m = re.search(flag + r' "([^"]*)"', a)
+    return re.findall(r'(?:\([^)]*\)|[^,(])+', m.group(1)) if m else []
+
+risk = args(".github/workflows/claude-review.yml", "risk-review")
+ok("risk-review: --permission-mode dontAsk", "--permission-mode dontAsk" in risk)
+labels = [t for t in tools(risk, "--allowedTools") if "-label" in t]
+ok("risk-review: label rules are exact risk:low|medium|high adds and removes",
+   len(labels) == 6 and all(re.fullmatch(r'Bash\(gh pr edit \$\{\{ github\.event\.pull_request\.number \}\} --(add|remove)-label risk:(low|medium|high)\)', t) for t in labels))
+ok("risk-review: no prefix rule on gh pr edit", not any(t.startswith("Bash(gh pr edit") and t.endswith(":*)") for t in tools(risk, "--allowedTools")))
+ok("security-review: --permission-mode dontAsk", "--permission-mode dontAsk" in args(".github/workflows/claude-review.yml", "security-review"))
+c = args(".github/workflows/claude.yml", "claude")
+ok("claude.yml: --permission-mode dontAsk", "--permission-mode dontAsk" in c)
+deny = set(tools(c, "--disallowedTools"))
+ok("claude.yml: no file edits, no git add/commit/push/rm, no commit tools",
+   {"Edit", "Write", "MultiEdit", "NotebookEdit", "Bash(git add:*)", "Bash(git commit:*)", "Bash(git push:*)",
+    "Bash(git rm:*)", "mcp__github_file_ops__commit_files", "mcp__github_file_ops__delete_files"} <= deny)
+print("\n".join(out))
+PY
+)
+while IFS=$'\t' read -r got label; do check "$label" pass "$got"; done <<<"$static"
+
+if ((fails)); then
+  echo "$fails gate-workflow test(s) failed" >&2
+  exit 1
+fi
+echo "ok    gate-workflows"

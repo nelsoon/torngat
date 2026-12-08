@@ -13,6 +13,7 @@ fi
 scripts/test-push-guard.sh | grep -v '^ok'
 scripts/test-simplify-gate.sh | grep -v '^ok'
 scripts/test-shell-write-guard.sh | grep -v "^ok"
+scripts/test-gate-workflows.sh | grep -v "^ok"
 scripts/test-image-keys.sh | grep -v '^ok'
 scripts/test-release-name.sh | grep -v '^ok'
 scripts/test-boot-check.sh | grep -v "^ok"

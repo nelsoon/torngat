@@ -4,10 +4,44 @@ on:
     types: [opened, synchronize, reopened, labeled, unlabeled]
 permissions:
   contents: read
+# The approval labels (risk-high-approved, tests-change-approved) count only while they are on the
+# PR and only if the repository owner made the latest `labeled` event for them (issue events API).
+# Labels and events are read live, so re-running a job after a label change sees the change.
+# The run blocks take every value from env (no expression inside the script): they are run as they
+# are by scripts/test-gate-workflows.sh. The intended repository rule runs these required checks
+# from main's copy of this file (docs/adlc-harness.md, "What the settings enforce today").
 jobs:
-  test-integrity:
-    if: ${{ !contains(github.event.pull_request.labels.*.name, 'tests-change-approved') }}
+  approvals-reset:
+    # A push to the PR makes the owner's approvals stale: they covered another diff. This is the one
+    # job with a write permission, pull-requests: write, the narrowest that removes a label from a
+    # pull request. It checks out nothing and runs no code from the PR. On a fork PR the token is
+    # read-only and this job fails; the labels then stay and the owner removes them by hand.
+    if: github.event.action == 'synchronize'
     runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          labels=$(gh api "repos/$REPO/issues/$PR/labels" --jq '.[].name')
+          for l in risk-high-approved tests-change-approved; do
+            if grep -Fxq -- "$l" <<<"$labels"; then
+              gh api -X DELETE "repos/$REPO/issues/$PR/labels/$l" --silent
+              echo "removed $l: new commits need a new approval"
+            fi
+          done
+  test-integrity:
+    needs: approvals-reset
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -18,7 +52,24 @@ jobs:
       # the base has no copy yet, the PR's own runs.
       - env:
           BASE: ${{ github.base_ref }}
+          GH_TOKEN: ${{ github.token }}
+          OWNER: ${{ github.repository_owner }}
+          PR: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
         run: |
+          set -euo pipefail
+          approved() { # label $1 is on the PR and the owner added it last
+            gh api "repos/$REPO/issues/$PR/labels" --jq '.[].name' | grep -Fxq -- "$1" || return 1
+            by=$(gh api --paginate "repos/$REPO/issues/$PR/events?per_page=100" \
+              --jq ".[] | select(.event == \"labeled\" and .label.name == \"$1\") | .actor.login" | tail -n 1)
+            [ "$by" = "$OWNER" ] && return 0
+            echo "$1 was last added by '$by', not by the owner: it does not count." >&2
+            return 1
+          }
+          if approved tests-change-approved; then
+            echo "test-integrity: skipped, the owner approved the test change (tests-change-approved)"
+            exit 0
+          fi
           if git cat-file -e "origin/$BASE:scripts/test-integrity.sh" 2>/dev/null; then
             git show "origin/$BASE:scripts/test-integrity.sh" > scripts/.test-integrity-base.sh
             chmod +x scripts/.test-integrity-base.sh
@@ -27,11 +78,17 @@ jobs:
             scripts/test-integrity.sh "origin/$BASE"
           fi
   risk-gate:
-    # Fails while no risk:* label is set, and while the change counts as High until the owner adds
-    # risk-high-approved. High is the label risk:high or a fixed path rule on the diff: the paths
-    # of keys, PKI, attestation, the API and protocol contracts, and the harness. The label is set
-    # by the claude-review job; the owner may set it by hand.
+    # Fails while no risk:* label is set (unless the owner approved), and while the change counts as
+    # High until the owner adds risk-high-approved. High is the label risk:high or a fixed path rule
+    # on the diff: keys, PKI, attestation, the API and protocol contracts, the harness, CLAUDE.md and
+    # docs/SECURITY-NOTES.md. The risk:* label is set by the claude-review job or by the owner.
+    needs: approvals-reset
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -39,26 +96,38 @@ jobs:
           persist-credentials: false
       - env:
           BASE: ${{ github.base_ref }}
-          LABELS_JSON: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+          GH_TOKEN: ${{ github.token }}
+          OWNER: ${{ github.repository_owner }}
+          PR: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          labels=$(jq -r '.[]' <<<"$LABELS_JSON")
-          has() { grep -Fxq -- "$1" <<<"$labels"; }
-          if ! grep -Eq '^risk:(low|medium|high)$' <<<"$labels"; then
+          approved() { # label $1 is on the PR and the owner added it last
+            gh api "repos/$REPO/issues/$PR/labels" --jq '.[].name' | grep -Fxq -- "$1" || return 1
+            by=$(gh api --paginate "repos/$REPO/issues/$PR/events?per_page=100" \
+              --jq ".[] | select(.event == \"labeled\" and .label.name == \"$1\") | .actor.login" | tail -n 1)
+            [ "$by" = "$OWNER" ] && return 0
+            echo "$1 was last added by '$by', not by the owner: it does not count." >&2
+            return 1
+          }
+          labels=$(gh api "repos/$REPO/issues/$PR/labels" --jq '.[].name')
+          ok=0
+          if approved risk-high-approved; then ok=1; fi
+          if ! grep -Eq '^risk:(low|medium|high)$' <<<"$labels" && (( !ok )); then
             echo "No risk:low, risk:medium or risk:high label is set. The risk review sets it; the owner can set it by hand." >&2
             exit 1
           fi
           base=$(git merge-base "origin/$BASE" HEAD)
-          paths=$(git diff --name-only "$base" HEAD |
-            grep -E '^(crates/(keys|pki|attest|proto)/|api/|proto/|\.github/|\.claude/)' || true)
+          paths=$(git diff --no-renames --name-only "$base" HEAD |
+            grep -E '^(crates/(keys|pki|attest|proto)/|api/|proto/|\.github/|\.claude/|CLAUDE\.md$|docs/SECURITY-NOTES\.md$)' || true)
           high=0
-          if has risk:high; then high=1; fi
+          if grep -Fxq risk:high <<<"$labels"; then high=1; fi
           if [ -n "$paths" ]; then
             high=1
             echo "The diff touches paths that always count as High risk:" >&2
             sed 's/^/  /' <<<"$paths" >&2
           fi
-          if (( high )) && ! has risk-high-approved; then
+          if (( high && !ok )); then
             echo "High risk: the owner must review and add the risk-high-approved label." >&2
             exit 1
           fi
