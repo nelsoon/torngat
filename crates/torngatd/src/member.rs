@@ -1026,11 +1026,11 @@ fn switch(data: &Path, id: NodeId, cluster: &str) -> Res<bool> {
 /// one held is over, as for a member that does not vote, [`act`]). The cluster's first controller
 /// is no exception. Its `node.json` is written back from disk with the role of an agent and no
 /// section, before anything is wiped (at the next start, as a plain node: [`wipe`]). Only when the
-/// list of controllers it keeps names another controller ([`crate::listed_controller`], what its
-/// agent then takes as its address when `node.json` has none): as a plain node it
-/// dials its list (and, without a `controller` address, nothing else). Without one such a leave or
-/// join is refused with an error, and tried again by [`follow_as_controller`] (the list comes in
-/// the same stream as the instruction). Anything else changes nothing.
+/// list of controllers it keeps names another controller ([`crate::listed_controller`], the
+/// address its agent then takes when `node.json` has none): as a plain node it dials its list, and
+/// nothing else without a `controller` address. Without one such a leave or join is refused with an
+/// error, and tried again by [`follow_as_controller`] (the list comes in the same stream as the
+/// instruction). Anything else changes nothing.
 pub(crate) fn act_as_controller(data: &Path, i: &MemberInstruction) -> Res<Outcome> {
     let _held = SECTION
         .lock()

@@ -3105,8 +3105,9 @@ async fn boot_lists(store: &Store, names: usize) {
 /// A standby given `controller` in place of its role keeps its record and id, made a controller's
 /// (`learner`), only once it is a learner or ready. Taken away from a controller that never voted:
 /// `removing`; from the first controller while it is the store's only voter: refused, as for any
-/// last voter (another voter: `the_controller_role_taken_from_a_voter_marks_it_removing_under_its_checks`).
-/// Both roles at once: refused.
+/// last voter (another voter:
+/// `the_controller_role_taken_from_a_voter_marks_it_removing_under_its_checks`). Both roles at
+/// once: refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_controller_role_makes_a_controller_record_under_its_checks() {
     use torngat_api::node::{MemberKind, MemberState};
