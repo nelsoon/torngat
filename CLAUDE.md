@@ -61,6 +61,9 @@ to the owner. The work itself goes to a subagent on a lower model, defined in `.
   cause is not known yet. Also when an `implementer` result failed review once: the redo goes
   to `senior`, not back to the same model. A PR rated High risk gets a second security review
   by `senior`.
+- Risky changes get a spec from `architect` before any code, and review rounds follow fixed
+  rules (who runs when, the stop rule, the limit of two fix rounds without the owner): see
+  `docs/adlc-harness.md` section 6.
 - The orchestrator does a task itself only when it judges it must: security-critical design, a
   task a lower model got wrong, or one so small that a brief costs more than the work. It says
   so when it does. On a session below fable, security-sensitive design goes to `architect`
