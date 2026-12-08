@@ -3290,35 +3290,14 @@ mod tests {
         );
         assert!(controller_url(&cfg(Role::Agent, None), d, all).is_err());
         // A list that names this node only: still refused. One that names another: that one.
-        let entry = |node: &str, id, ip: [u8; 4]| torngat_api::node::ListedController {
-            node: Name::new(node).unwrap(),
-            id,
-            kind: torngat_api::node::ListedKind::Controller,
-            address: SocketAddr::from((ip, 7443)),
-        };
-        let list = |entries| {
-            serde_json::to_vec(&torngat_api::node::ControllerList {
-                version: torngat_api::node::ControllerList::VERSION,
-                controllers: entries,
-            })
-            .unwrap()
-        };
-        torngat_agent::controllers::write_list(d, &list(vec![entry("n1", 1, [192, 0, 2, 9])]))
-            .unwrap();
+        crate::member::tests::list(d, &[("n1", 1, 9)]);
         assert!(controller_url(&cfg(Role::Agent, None), d, all).is_err());
-        torngat_agent::controllers::write_list(
-            d,
-            &list(vec![
-                entry("n1", 1, [192, 0, 2, 9]),
-                entry("n2", 2, [192, 0, 2, 10]),
-            ]),
-        )
-        .unwrap();
+        crate::member::tests::list(d, &[("n1", 1, 9), ("n2", 2, 10)]);
         assert_eq!(
             controller_url(&cfg(Role::Agent, None), d, all).unwrap(),
             "https://192.0.2.10:7443"
         );
-        // The address of `node.json` first, a controller's own endpoint, as before.
+        // With that list kept: the address of `node.json` first, and a controller's own endpoint.
         assert_eq!(
             controller_url(&cfg(Role::Agent, Some("192.0.2.1:7443")), d, all).unwrap(),
             "https://192.0.2.1:7443"

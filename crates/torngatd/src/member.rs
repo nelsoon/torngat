@@ -1026,7 +1026,8 @@ fn switch(data: &Path, id: NodeId, cluster: &str) -> Res<bool> {
 /// one held is over, as for a member that does not vote, [`act`]). The cluster's first controller
 /// is no exception. Its `node.json` is written back from disk with the role of an agent and no
 /// section, before anything is wiped (at the next start, as a plain node: [`wipe`]). Only when the
-/// list of controllers it keeps names another controller ([`somewhere_to_go`]): as a plain node it
+/// list of controllers it keeps names another controller ([`crate::listed_controller`], what its
+/// agent then takes as its address when `node.json` has none): as a plain node it
 /// dials its list (and, without a `controller` address, nothing else). Without one such a leave or
 /// join is refused with an error, and tried again by [`follow_as_controller`] (the list comes in
 /// the same stream as the instruction). Anything else changes nothing.
@@ -1045,7 +1046,7 @@ pub(crate) fn act_as_controller(data: &Path, i: &MemberInstruction) -> Res<Outco
     if cfg.role != Role::Controller || !ended {
         return Ok(Outcome::Stay);
     }
-    if !somewhere_to_go(data, &cfg) {
+    if crate::listed_controller(&cfg, data).is_err() {
         return Err(format!(
             "told its membership of its cluster ended ({:?} of member {}) while its list of \
              controllers names no other controller: tried again once it does",
@@ -1061,13 +1062,6 @@ pub(crate) fn act_as_controller(data: &Path, i: &MemberInstruction) -> Res<Outco
         "this controller's membership of the store ended: restarting as a plain node"
     );
     Ok(Outcome::Ended)
-}
-
-/// Whether the list of controllers kept in `data` ([`torngat_agent::controllers::read_list_but`],
-/// checked again as when it was taken) names a controller other than this node (`cfg.name`):
-/// somewhere for it to go as a plain node.
-fn somewhere_to_go(data: &Path, cfg: &NodeConfig) -> bool {
-    !torngat_agent::controllers::read_list_but(data, false, Some(cfg.name.as_str())).is_empty()
 }
 
 /// What the controller tells a node whose role is the controller's, acted on as it changes
@@ -1165,7 +1159,7 @@ pub(crate) async fn join(ctx: &Ctx, i: &MemberInstruction) -> Res<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use super::*;
 
@@ -1291,7 +1285,7 @@ mod tests {
 
     /// Keeps in `data` a list of controllers of these nodes (node, id, last byte of 192.0.2.x), as
     /// the agent keeps one it took from the leader.
-    fn list(data: &Path, entries: &[(&str, u64, u8)]) {
+    pub(crate) fn list(data: &Path, entries: &[(&str, u64, u8)]) {
         let controllers = entries
             .iter()
             .map(|(node, id, k)| torngat_api::node::ListedController {
