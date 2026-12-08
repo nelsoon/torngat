@@ -525,26 +525,46 @@ keeps its membership and its number, once it is a `learner` or `ready`; its memb
 `learner`, and it then gets the keys as above. A controller does not become a standby again: take the role away, then
 give `standby-controller` (a new membership, a new number).
 
+### Removing a controller
+
+Any controller can be removed, the first one (where you ran `torngatd init`) included.
+
+**Update every node first.** A node of the version before the one where nodes follow the controller that leads keeps
+dialing the one controller address of its `node.json`, usually the first controller's. Once that controller is
+removed, such a node is served by no controller: its instances keep running, but nothing reaches it until it is
+updated (or given another address with [`torngatd set-controller`](#more-controllers)). `torngat node list` shows each
+node's release (`AGENT VERSION`).
+
+**Update every controller before you remove the first one.** A leading controller of the version before refuses the
+removal, and a first controller of the version before, once removed, refuses to leave: it logs an error at each try
+and keeps its copy of the store and the keys until it is updated, or cleared with `torngatd member reset --controller
+<host>:7443`.
+
+**Keep a controller that stays in the client's addresses.** If the addresses you give `torngat` (`--api`,
+`TORNGAT_API`) name only the controller you remove, the client reaches no controller once it is gone: add the address
+of another controller first (see [the command-line client](cli.md#connect)).
+
 Taking the role `controller` away from a controller member that never voted ends its membership as for a standby: it
 is taken out of the store's group, its membership becomes `removed`, and the node deletes its copy of the store, its
 member certificates and the two keys, then restarts `torngatd` as a plain node.
 
 Taking the role away from a controller that votes (`voter`) ends its membership the same way, in more steps: if it
-leads the store, it first hands leadership to a voter that is caught up and answers (the first controller when it
-is); it then stops voting, is taken
+leads the store, it first hands leadership to the voter of the lowest number that is caught up and answers;
+it then stops voting, is taken
 out of the store's group, and its membership becomes `removed`; the node then writes its role back to a plain
-node's in `/var/lib/torngat/node.json` and restarts `torngatd`, which deletes its copy and the keys. It works while
+node's in `/var/lib/torngat/node.json` and restarts `torngatd`, which deletes its copy and the keys. It does so only
+once its list of controllers names another controller: as a plain node it goes to the controllers of that list. The
+first controller has no controller address in its `node.json`; once a plain node, it uses the first other controller
+of its list for that address. If a controller crashes, or leadership moves, at any of these steps, the controller
+that leads next goes on from where the store says it is. It works while
 that controller is down, as long as the other voters can work without it. The command is refused, and nothing
 changes, when:
 
-- the node is the first controller (the one where you ran `torngatd init`, or the one a restore made): not possible
-  in this version, as every node reaches the cluster through it;
 - it is the store's last voter;
 - the other voters would not have a majority that answers now (for example, of three voters, one is already down:
   bring it back first);
 - no controller leads the store at that moment (`503` with `Retry-After`: try again; a controller that does not lead
-  sends the command on to the one that leads);
-- the store does not say which controller is the first (it always does in a cluster set up by this version).
+  sends the command on to the one that leads).
 
 If a voter's membership is `removing` and stays so (`torngat member list` shows it as `removing` with `RAFT`
 `voter`), the leading controller's log says why (`a voter being removed is not taken out of the voters now`). There
@@ -558,7 +578,8 @@ A node that held the keys keeps them on its disk until it hears that its members
 once it was copied. A controller removed while it was down, whose node is then deleted, never hears it: it keeps the
 cluster's CA key and platform key. On such a node, stop `torngatd` and run `torngatd member reset`: it shows what it
 clears and asks you to type `yes`; the node keeps its list of controllers, so `--controller` is not
-needed (see [Clear a standby's copy](#clear-a-standbys-copy)). Or wipe the node. Changing the
+needed, but it is needed on a node whose `node.json` has no controller address, such as the first controller (see
+[Clear a standby's copy](#clear-a-standbys-copy)). Or wipe the node. Changing the
 keys themselves is not possible in this version.
 
 A controller checks that its membership is current each time it starts its services. One that is already running
@@ -567,8 +588,8 @@ when it is removed keeps serving until it is told to leave or restarts.
 `torngat member renew` is refused for a controller. Inside a running cluster, take the role away instead of
 clearing the node by hand. `torngatd member reset` (run on the node, with `torngatd` stopped) clears a controller
 member as it clears a standby, and also deletes the two keys it was given; it is the way to clear such a node after a
-[restore](backup.md#restore) of its cluster, which no longer reaches it (the restored cluster is a new one). It is
-refused on the first controller.
+[restore](backup.md#restore) of its cluster, which no longer reaches it (the restored cluster is a new one). On a
+node whose `node.json` has no controller address (the first controller), give `--controller <host>:7443`.
 
 After a restore of the cluster, every controller member's membership has ended and its role `controller` was taken
 away: clear each such node with `torngatd member reset`, then give it the role again if it should be a controller.

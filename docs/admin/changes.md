@@ -77,6 +77,34 @@ node; without them no update can be made.
   What the guest wrote meanwhile is in the console output. A WebSocket client must follow the `307` itself: see
   [the user guide](../user/README.md).
 
+## Any controller can be removed
+
+- The first controller (where you ran `torngatd init`, or the one a restore made) is no longer special: taking the
+  role `controller` away from it is accepted under the same rules as for any voter (not the last voter, and the
+  others must keep a majority that answers). See [Removing a controller](nodes.md#removing-a-controller).
+- A controller being removed while it leads hands leadership to the voter of the lowest number that is caught up and
+  answers (before: to the first controller when it could).
+- A controller leaves (writes the role of a plain node and deletes its copy and keys) only once its list of
+  controllers names another one. A plain node whose `node.json` has no controller address (the first controller,
+  after it left) goes to the first other controller of its list.
+- **Update every node before you remove a controller**, the first one above all: a node of a version before
+  [Nodes follow the controller that leads](#nodes-follow-the-controller-that-leads) dials only the address of its
+  `node.json`, and is served by no controller once that one is removed.
+- **Update every controller before you remove the first one**: a leading controller of the previous version refuses
+  the removal; the first controller, removed while it leads, may hand leadership to a voter of the previous version,
+  which then refuses to take it out until that voter is updated; and a first controller of the previous version,
+  once removed, refuses to leave (it logs an error at
+  each try and keeps its copy and the keys until it is updated, or cleared with `torngatd member reset --controller
+  <host>:7443`).
+- A controller member removed while its `torngatd` was stopped now finishes its leave once it is started again, as
+  any controller: once its list of controllers names another one (#241, the known gap of
+  [More controllers](#more-controllers-they-learn-take-the-keys-and-vote)).
+- The error `the store does not record its first controller` on a removal is gone, and so is the wait of a ready
+  controller to be made a voter in such a store.
+- **Not supported**: a store set up by a version from before member records (it has no member id counter). A
+  controller of such a store does not start its services: it logs `the member id counter is missing or cannot be
+  read` and tries again. Nothing converts such a store.
+
 ## Restore on any machine, in place, and with several controllers
 
 - `torngatd restore` takes a backup of a cluster with several controllers, voting or not: every membership of the

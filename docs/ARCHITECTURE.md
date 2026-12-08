@@ -285,7 +285,8 @@ of the model from day one.
   writers. `torngatd init` records its node as member 1, a controller voter, at the peer address
   given with `--peer-address` (without one, no other member can be added until it is set, once,
   through the API), and records it as the first controller (`platform/raft/first`, versioned: the
-  first controller is read there, never inferred from id 1). `torngatd restore`
+  first controller is read there, never inferred from id 1; since nodes follow the leader nothing
+  decides from it). `torngatd restore`
   (`crates/torngatd/src/backup.rs`) keeps the backup's records, ends every current one, of any node
   and any kind, voters included (`removed`, or left `removing`), and makes the restored node a new
   member under an id above every id of the backup: the only voter, the first controller, for its
@@ -314,7 +315,7 @@ of the model from day one.
   (or turns a standby's record, `learner` or `ready`, into one under the same id), under a controller's checks: its
   key held in its TPM, the boot setting's `boot` and `db` lists set (`torngat_members::admit`); taking it away
   from a controller marks its record `removing`, from a voter too under the removal of a voter's checks
-  (below), and from the first controller is refused in this version. Node
+  (below), the first controller's as any. Node
   status shows the record (`status.member`). On the leader, the membership
   reconciler (`crates/controller/src/membership.rs`) moves Raft's membership after the records, one
   step per member per pass, each step starting from what the store and Raft say (a record moves by
@@ -372,14 +373,16 @@ of the model from day one.
   becomes `voter` once the committed membership has it. Agents follow the leader; the API answers on every
   voter and sends the administrator to the leader (above); joins are passed on to the leader (below). Any number of voters is allowed; the quorum is a majority (two voters tolerate no
   loss, three or four tolerate one). A node whose role is the controller's acts only on the instructions that
-  end its membership (a leave of its own, a join for a later id of its cluster, never on the first
-  controller): it writes the role of an agent first, and its store and keys are wiped at its next
-  start as a plain node.
+  end its membership (a leave of its own, a join for a later id of its cluster, the first controller as
+  any), and only once its list of controllers names another controller: it writes the role of an agent
+  first, and its store and keys are wiped at its next start as a plain node, whose agent dials its list
+  (a `node.json` without a `controller` address takes the list's first other controller as its
+  address).
 - Removal of a voter: one rule (`torngat_members::voter_removal`), checked by the API when the role is taken
-  away (on the leader) and again by the reconciler (`membership::demotion`) at each pass: never the first
-  controller, nor while the store does not record one (fail closed), nor the last voter, nor when the voters that
-  would remain do not have a majority heard from within 5 s. The leader being removed hands leadership over first
-  (to a voter in reach and caught up, the first controller when it is, bounded by 10 s); of several voters
+  away (on the leader) and again by the reconciler (`membership::demotion`) at each pass: any voter, the
+  first controller included, but never the last voter, nor when the voters that would remain do not have a
+  majority heard from within 5 s. The leader being removed hands leadership over first (to the voter of the
+  lowest id in reach and caught up, bounded by 10 s); of several voters
   `removing`, the first in id order that passes is taken out; one refused stays `removing` with no time limit; then the voter is taken out of the voters, kept a
   learner, in one entry; then it is removed as any learner and its record marked `removed`; its node then gets the
   leave of its membership. Each step starts from what the store and Raft say, so a crash between two is resumed

@@ -304,8 +304,7 @@ pub fn plan(
 /// [`READY_WAIT`] has passed since it, by the record's own time); `may_promote` says whether its
 /// node may vote now (the node's checks, its report that it runs the controller's services, the
 /// level gate). One voter at a time: the next is planned only from the membership this one made.
-/// Nothing while a record cannot be read, nor while the store does not record the first
-/// controller's id (a store written before it was: fail closed, [`no_first_recorded`]).
+/// Nothing while a record cannot be read.
 pub fn promotion(
     members: &Members,
     raft: &RaftView,
@@ -313,7 +312,7 @@ pub fn promotion(
     now: OffsetDateTime,
     may_promote: impl Fn(NodeId, &Record) -> bool,
 ) -> Option<Step> {
-    if !raft.settled || members.unreadable().next().is_some() || no_first_recorded(members) {
+    if !raft.settled || members.unreadable().next().is_some() {
         return None;
     }
     members
@@ -337,11 +336,11 @@ pub fn promotion(
 /// The removal of a voter to plan from `members` and `raft`, read on the leader `leader`, if any:
 /// each controller record `removing` that is a voter of the committed membership is judged in id
 /// order, while no change is in progress, and the first that may be taken out
-/// ([`torngat_members::voter_removal`]: never the first controller, nor while the store does not
-/// record one, nor the last voter, nor when the voters that remain could not form their majority
-/// with those in reach) gives the step ([`Step::Demote`]; [`Step::HandOver`] first when it is the
-/// leader itself: [`hand_over_to`]). Why each is not taken out only when none may be. Nothing while
-/// a record cannot be read.
+/// ([`torngat_members::voter_removal`]: any voter, the first controller included, but never the
+/// last voter, nor when the voters that remain could not form their majority with those in reach)
+/// gives the step ([`Step::Demote`]; [`Step::HandOver`] first when it is the leader itself:
+/// [`hand_over_to`]). Why each is not taken out only when none may be. Nothing while a record
+/// cannot be read.
 pub fn demotion(
     members: &Members,
     raft: &RaftView,
@@ -350,7 +349,6 @@ pub fn demotion(
     if !raft.settled || members.unreadable().next().is_some() {
         return None;
     }
-    let first = members.first().ok().flatten();
     let reach = |v: NodeId| v == leader || raft.heard(v);
     let mut refused = Vec::new();
     for (id, r) in members.records() {
@@ -360,7 +358,7 @@ pub fn demotion(
         {
             continue;
         }
-        if let Err(why) = torngat_members::voter_removal(&raft.voters, reach, id, first) {
+        if let Err(why) = torngat_members::voter_removal(&raft.voters, reach, id) {
             refused.push((id, why));
             continue;
         }
@@ -369,26 +367,22 @@ pub fn demotion(
         }
         // With no voter to hand leadership to (not expected: the rule needs other voters heard
         // from), the next voter being removed may still go.
-        if let Some(to) = hand_over_to(raft, id, first) {
+        if let Some(to) = hand_over_to(raft, id) {
             return Some(Ok(Step::HandOver(to)));
         }
     }
     (!refused.is_empty()).then_some(Err(refused))
 }
 
-/// Who the leader `leader`, being removed, hands leadership to: a voter that can lead at once, in
-/// reach ([`RaftView::in_reach`]: caught up, and heard from); the first controller when it is, else
-/// the voter of the lowest id that is. When none is caught up, one heard from, in the same order.
-fn hand_over_to(raft: &RaftView, leader: NodeId, first: Option<NodeId>) -> Option<NodeId> {
-    let order = first
-        .filter(|f| raft.voters.contains(f))
-        .into_iter()
-        .chain(raft.voters.iter().copied())
-        .filter(|v| *v != leader);
-    order
+/// Who the leader `leader`, being removed, hands leadership to: the voter of the lowest id that can
+/// lead at once, in reach ([`RaftView::in_reach`]: caught up, and heard from). When none is caught
+/// up, the voter of the lowest id heard from. The first controller counts as any other voter.
+fn hand_over_to(raft: &RaftView, leader: NodeId) -> Option<NodeId> {
+    let mut others = raft.voters.iter().copied().filter(|v| *v != leader);
+    others
         .clone()
         .find(|v| raft.in_reach(*v))
-        .or_else(|| order.clone().find(|v| raft.heard(*v)))
+        .or_else(|| others.find(|v| raft.heard(*v)))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -542,33 +536,6 @@ async fn addable(store: &Store, id: NodeId) -> Result<bool, ReconcileError> {
     Ok(wanted && may_join(store, &r).await?.is_ok())
 }
 
-/// Whether `members` lack a readable first controller's id: no voter is added then
-/// ([`promotion`]), as no voter is removed ([`torngat_members::voter_removal`]).
-fn no_first_recorded(members: &Members) -> bool {
-    !matches!(members.first(), Ok(Some(_)))
-}
-
-/// Whether the last pass logged that a `ready` controller is not made a voter for want of the
-/// first controller's id, so that it is logged once, and again only after it was recorded.
-static NO_FIRST_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Logs once that no `ready` controller of `members` is made a voter while the store does not
-/// record the first controller's id; forgets it once a pass finds the id, or no such controller.
-fn log_no_first(members: &Members) {
-    let waits = no_first_recorded(members)
-        && members
-            .records()
-            .any(|(_, r)| r.kind == MemberKind::Controller && r.state == MemberState::Ready);
-    if waits && !NO_FIRST_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-        tracing::warn!(
-            "a ready controller is not made a voter: the store does not record the first \
-             controller's id (a store written before it was)"
-        );
-    } else if !waits {
-        NO_FIRST_LOGGED.store(false, std::sync::atomic::Ordering::Relaxed);
-    }
-}
-
 /// The removals of voters refused at the last pass (none of them could be made), so that each is
 /// logged once, and again only after it changed.
 static REFUSED_REMOVAL: std::sync::Mutex<Vec<(NodeId, torngat_members::VoterRemoval)>> =
@@ -696,7 +663,6 @@ pub async fn reconcile_once(
         _ => Vec::new(),
     };
     log_refused_removal(refused);
-    log_no_first(&members);
     if !steps.iter().any(|s| s.changes_raft())
         && let Some(p) = promotion(&members, &raft, store.id(), now, |id, _| {
             promotable.contains(&id)

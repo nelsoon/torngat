@@ -1443,3 +1443,96 @@ fn a_reset_with_a_controller_address_forgets_the_list() {
         assert!(d.join(fence).exists());
     }
 }
+
+// ---------- a controller member removed while its daemon was stopped (#241) ----------
+
+/// #241: a controller member removed while its daemon was stopped (spec 240, section 4, step 1),
+/// its `node.json` giving it the controller's role, is started again as `run_controller` starts
+/// it (the follower of its membership beside its store, and the start of its services,
+/// `open_member` and `start_services`), then told to leave, as the controller tells a node whose
+/// records are all removed. Its services do not start (its record is removed), so it never reads
+/// anything of the store; it holds the list of controllers its agent took while it was a
+/// controller (the other controller, `c1`). It ends its membership (`node.json` written back with
+/// an agent's role and no section), whatever its services' start made of the cluster. (Before PR
+/// 7b the leave waited for the first controller's id, which only a start of its services read:
+/// it never ended.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_controller_member_removed_while_stopped_leaves_once_started_again() {
+    let mut r = Renewal::new().await;
+    let s = r.leader.store().clone();
+    // A controller member: the standby made one (its record), its replica following.
+    torngat_members::make_controller(&s, r.first, OffsetDateTime::now_utc())
+        .await
+        .unwrap();
+    let last = put(&s, "made-a-controller").await;
+    follows(&s, r.first, last).await;
+    // Its daemon stops; meanwhile it is removed.
+    r.node.take().unwrap().stop().await;
+    torngat_members::set_state_of(
+        &s,
+        r.first,
+        MemberKind::Controller,
+        &[MemberState::Learner, MemberState::Ready],
+        MemberState::Removing,
+        OffsetDateTime::now_utc(),
+    )
+    .await
+    .unwrap();
+    record_state(&s, r.first, MemberState::Removed).await;
+    // Its disk as a controller member's whose role is the controller's: the section of a
+    // controller with data, the cluster CA, and the list its agent kept (the other controller).
+    let d = r.data.path();
+    let mut cfg = crate::node_config(d).unwrap();
+    let mut section = cfg.member.clone().unwrap();
+    assert_eq!(section.id, r.first);
+    section.kind = MemberKind::Controller;
+    section.bootstrap = None;
+    cfg.role = Role::Controller;
+    member::write_section(d, &cfg, Some(section)).unwrap();
+    crate::private_dir(&d.join("pki")).unwrap();
+    r.ca.save(&d.join("pki")).unwrap();
+    crate::member::tests::list(d, &[("c1", torngat_members::FIRST_ID, 1)]);
+    let cfg = crate::node_config(d).unwrap();
+    let agent_cfg = torngat_agent::AgentConfig {
+        controller_url: "https://127.0.0.1:1".into(),
+        controller_name: torngat_pki::CONTROLLER_NAME.into(),
+        ca_pem: r.ca.cert_pem().as_bytes().to_vec(),
+        cert_pem: Vec::new(),
+        key: r.key.clone(),
+        cert_path: None,
+        reconnect: torngat_agent::backoff::Policy::AGENT,
+        member: None,
+        follow: None,
+    };
+    // Started again, as `run_controller` starts.
+    let (tell, instructions) = tokio::sync::watch::channel(None::<Vec<u8>>);
+    let leave = tokio::spawn(member::follow_as_controller(d.to_path_buf(), instructions));
+    let (opened, ..) = crate::open_member(d, &cfg, &agent_cfg).await.unwrap();
+    let unused = SocketAddr::from(([127, 0, 0, 1], 0));
+    let at = crate::Addresses {
+        api: unused,
+        api_tls: unused,
+        control: unused,
+        join: unused,
+    };
+    let started = crate::start_services(d, &cfg, &agent_cfg, at, &opened).await;
+    let after = match &started {
+        Ok(_) => panic!("the services of a removed member started"),
+        Err(e) => (crate::after_start(&**e), e.to_string()),
+    };
+    assert_ne!(after.0, crate::AfterStart::Fatal, "{}", after.1);
+    // Told to leave: every record of its node is removed.
+    let i = told(&s, &name("s2"), r.cluster).await.unwrap();
+    let parsed: MemberInstruction = serde_json::from_slice(&i).unwrap();
+    assert_eq!((parsed.action, parsed.id), (MemberAction::Leave, r.first));
+    tell.send_replace(Some(i));
+    let ended = tokio::time::timeout(Duration::from_secs(10), leave).await;
+    let cfg = crate::node_config(d).unwrap();
+    assert!(
+        matches!(ended, Ok(Ok(Ok(_)))),
+        "its membership did not end: {ended:?}"
+    );
+    assert_eq!((cfg.role, cfg.member), (Role::Agent, None));
+    opened.wired.store.shutdown().await.unwrap();
+    r.leader.stop().await;
+}

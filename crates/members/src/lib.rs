@@ -10,8 +10,9 @@
 //!   it is in that state, and, for a controller that does not vote yet, when the keys a leader
 //!   needs were given to it ([`mark_keys_sent`]: once per record).
 //! - `platform/raft/first`: the Raft id of the cluster's first controller ([`first_key`]): the one
-//!   `torngatd init` made, or the one a restore made. Every node dials that controller until nodes
-//!   follow the leader, so it is not removed; nothing else decides from it.
+//!   `torngatd init` made, or the one a restore made. Kept and written as before; since nodes
+//!   follow the leader, nothing decides from it (a store that does not record it, written before
+//!   it was, is not supported).
 //!
 //! The rules every write here keeps, with single-key compare-and-swap writes only (the store has
 //! no transaction):
@@ -105,20 +106,6 @@ pub const CONTACT: std::time::Duration = std::time::Duration::from_secs(5);
 /// Why a voter is not taken out of the voters now ([`voter_removal`]).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum VoterRemoval {
-    /// The store records no first controller, or one that cannot be read: nothing tells which
-    /// voter every node dials, so none is removed (fail closed).
-    #[error(
-        "the store does not record its first controller (or it cannot be read): no voter is \
-         removed"
-    )]
-    NoFirst,
-    /// The cluster's first controller ([`first_key`]): every node dials it until nodes follow
-    /// the leader.
-    #[error(
-        "member {0} is the cluster's first controller, which every node dials until nodes follow \
-         the leader: it is not removed in this version"
-    )]
-    First(NodeId),
     /// The only voter: a store without a voter has no leader.
     #[error("member {0} is the store's only voter: the last voter is never removed")]
     Last(NodeId),
@@ -130,20 +117,15 @@ pub enum VoterRemoval {
     NoMajority { remaining: usize, reachable: usize },
 }
 
-/// Whether voter `id` may be taken out of `voters` now: refused when `first` (the stored first
-/// controller's id) is unknown or is `id`, when no voter would remain, and when the voters that
-/// would remain and are in reach (`in_reach`, the leader's view) are not a majority of them. A
-/// voter that does not answer is removed when the others can.
+/// Whether voter `id` may be taken out of `voters` now: refused when no voter would remain, and
+/// when the voters that would remain and are in reach (`in_reach`, the leader's view) are not a
+/// majority of them. Any voter, the cluster's first controller included (nodes follow the
+/// leader). A voter that does not answer is removed when the others can.
 pub fn voter_removal(
     voters: &BTreeSet<NodeId>,
     in_reach: impl Fn(NodeId) -> bool,
     id: NodeId,
-    first: Option<NodeId>,
 ) -> Result<(), VoterRemoval> {
-    let first = first.ok_or(VoterRemoval::NoFirst)?;
-    if first == id {
-        return Err(VoterRemoval::First(id));
-    }
     let remaining: Vec<NodeId> = voters.iter().copied().filter(|v| *v != id).collect();
     if remaining.is_empty() {
         return Err(VoterRemoval::Last(id));
