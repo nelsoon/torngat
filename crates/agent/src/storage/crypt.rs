@@ -12,6 +12,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use torngat_api::storage::LUKS_HEADER_BYTES;
 use uuid::Uuid;
 
+use super::luks2::{self, Slots};
+
 /// Names of the decrypted mappings: `torngat-vol-<uid>`. The udev rule
 /// `59-torngat-volumes.rules` keeps them from being probed: their content is the tenant's.
 pub const MAPPING_PREFIX: &str = "torngat-vol-";
@@ -41,8 +43,16 @@ pub enum Header {
     Other,
 }
 
-pub trait Crypt: Send + Sync + 'static {
+/// Cloned into the task that formats a volume, which a dropped caller does not cancel.
+pub trait Crypt: Clone + Send + Sync + 'static {
+    /// Reads the device; [`Header::Luks`] comes from `cryptsetup isLuks`, which may rewrite a
+    /// damaged header from its other copy: only for a device that is not being formatted again.
     fn header(&self, dev: &Path) -> impl Future<Output = Result<Header, String>> + Send;
+    /// What the header area of the device holds, read without writing ([`luks2::slots`]).
+    fn key_slots(&self, dev: &Path) -> impl Future<Output = Result<Slots, String>> + Send;
+    /// Writes zeros over the first [`LUKS_HEADER_BYTES`] of a device that nothing holds open: what
+    /// a format that was cut left there.
+    fn wipe(&self, dev: &Path) -> impl Future<Output = Result<(), String>> + Send;
     /// Formats a blank device. The caller checked that it is blank.
     fn format(&self, dev: &Path, key: &[u8]) -> impl Future<Output = Result<(), String>> + Send;
     fn open(
@@ -98,6 +108,52 @@ async fn blank(dev: &Path) -> Result<bool, String> {
         left -= n as u64;
     }
     Ok(true)
+}
+
+/// The arguments of the node's `luksFormat`, `offset` the data offset in 512-byte sectors. No
+/// `--luks2-metadata-size`: cryptsetup's default (16 KiB) puts the two headers where [`luks2`] looks
+/// for what a cut format leaves (`format_keeps_the_header_layout_the_reader_expects`).
+fn format_args(offset: &str) -> [&str; 20] {
+    // The key is 32 random bytes: no slow key derivation is needed.
+    [
+        "luksFormat",
+        "--batch-mode",
+        "--type",
+        "luks2",
+        "--cipher",
+        "aes-xts-plain64",
+        "--key-size",
+        "512",
+        "--hash",
+        "sha256",
+        "--pbkdf",
+        "pbkdf2",
+        "--pbkdf-force-iterations",
+        "1000",
+        "--sector-size",
+        "512",
+        "--offset",
+        offset,
+        "--key-file",
+        "-",
+    ]
+}
+
+/// [`luks2::slots`] of the header area of `dev`, off the runtime's workers (it reads 16 MiB).
+async fn slots(dev: &Path) -> Result<Slots, String> {
+    let head = head(dev).await?;
+    tokio::task::spawn_blocking(move || luks2::slots(&head))
+        .await
+        .map_err(|e| format!("{}: reading the header: {e}", dev.display()))
+}
+
+/// The first [`LUKS_HEADER_BYTES`] of `dev`, read only.
+async fn head(dev: &Path) -> Result<Vec<u8>, String> {
+    let err = |e: std::io::Error| format!("{}: {e}", dev.display());
+    let mut f = tokio::fs::File::open(dev).await.map_err(err)?;
+    let mut buf = vec![0u8; LUKS_HEADER_BYTES as usize];
+    f.read_exact(&mut buf).await.map_err(err)?;
+    Ok(buf)
 }
 
 /// Runs cryptsetup with `key` (if any) on its standard input.
@@ -156,33 +212,30 @@ impl Crypt for Cryptsetup {
         Ok(if luks { Header::Luks } else { Header::Other })
     }
 
+    async fn key_slots(&self, dev: &Path) -> Result<Slots, String> {
+        block_device(dev).await?;
+        slots(dev).await
+    }
+
+    async fn wipe(&self, dev: &Path) -> Result<(), String> {
+        block_device(dev).await?;
+        let err = |e: std::io::Error| format!("{}: {e}", dev.display());
+        // Exclusive: refused while something holds the device, such as its decrypted mapping.
+        let mut f = tokio::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(rustix::fs::OFlags::EXCL.bits() as i32)
+            .open(dev)
+            .await
+            .map_err(err)?;
+        super::driver::write_zeros(&mut f, 0, LUKS_HEADER_BYTES)
+            .await
+            .map_err(err)
+    }
+
     async fn format(&self, dev: &Path, key: &[u8]) -> Result<(), String> {
         block_device(dev).await?;
         let offset = (LUKS_HEADER_BYTES / 512).to_string();
-        // The key is 32 random bytes: no slow key derivation is needed.
-        let args = [
-            "luksFormat",
-            "--batch-mode",
-            "--type",
-            "luks2",
-            "--cipher",
-            "aes-xts-plain64",
-            "--key-size",
-            "512",
-            "--hash",
-            "sha256",
-            "--pbkdf",
-            "pbkdf2",
-            "--pbkdf-force-iterations",
-            "1000",
-            "--sector-size",
-            "512",
-            "--offset",
-            &offset,
-            "--key-file",
-            "-",
-        ];
-        let mut a: Vec<&std::ffi::OsStr> = args.iter().map(|s| os(s)).collect();
+        let mut a: Vec<&std::ffi::OsStr> = format_args(&offset).iter().map(|s| os(s)).collect();
         a.push(dev.as_os_str());
         cryptsetup(&a, Some(key)).await
     }
@@ -254,6 +307,14 @@ pub struct FakeState {
     pub open: BTreeMap<String, PathBuf>,
     /// Calls that fail.
     pub fail: bool,
+    /// Opens that fail.
+    pub fail_open: bool,
+    /// Formats started, devices wiped, and opens tried.
+    pub formats: usize,
+    pub wipes: usize,
+    pub opens: usize,
+    /// While set, a format waits for a permit before it ends.
+    pub hold_formats: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 impl FakeCrypt {
@@ -289,9 +350,43 @@ impl Crypt for FakeCrypt {
         })
     }
 
+    /// A device the fake formatted has a key slot; any other is read.
+    async fn key_slots(&self, dev: &Path) -> Result<Slots, String> {
+        self.check()?;
+        if self.state().formatted.contains_key(dev) {
+            return Ok(Slots::KeySlot);
+        }
+        slots(dev).await
+    }
+
+    async fn wipe(&self, dev: &Path) -> Result<(), String> {
+        self.check()?;
+        let err = |e: std::io::Error| format!("{}: {e}", dev.display());
+        let mut f = tokio::fs::OpenOptions::new()
+            .write(true)
+            .open(dev)
+            .await
+            .map_err(err)?;
+        super::driver::write_zeros(&mut f, 0, LUKS_HEADER_BYTES)
+            .await
+            .map_err(err)?;
+        let mut s = self.state();
+        s.formatted.remove(dev);
+        s.wipes += 1;
+        Ok(())
+    }
+
     async fn format(&self, dev: &Path, key: &[u8]) -> Result<(), String> {
         self.check()?;
         file_len(dev).await?;
+        let hold = {
+            let mut s = self.state();
+            s.formats += 1;
+            s.hold_formats.clone()
+        };
+        if let Some(hold) = hold {
+            hold.acquire().await.map_err(|e| e.to_string())?.forget();
+        }
         self.state().formatted.insert(dev.to_owned(), key.to_vec());
         Ok(())
     }
@@ -299,6 +394,10 @@ impl Crypt for FakeCrypt {
     async fn open(&self, dev: &Path, name: &str, key: &[u8]) -> Result<(), String> {
         self.check()?;
         let mut s = self.state();
+        s.opens += 1;
+        if s.fail_open {
+            return Err("simulated failure".into());
+        }
         if s.formatted.get(dev).map(Vec::as_slice) != Some(key) {
             return Err("no key slot matches".into());
         }
@@ -337,5 +436,36 @@ impl Crypt for FakeCrypt {
             out.insert(name, len.saturating_sub(LUKS_HEADER_BYTES));
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    /// The reader's idea of what a cut format leaves ([`luks2::LAYOUT`]) holds only for the
+    /// layout the node's format makes.
+    #[test]
+    fn format_keeps_the_header_layout_the_reader_expects() {
+        let offset = (LUKS_HEADER_BYTES / 512).to_string();
+        let a = format_args(&offset);
+        // Nothing that moves the headers, the key slot area or the data.
+        for o in [
+            "--luks2-metadata-size",
+            "--luks2-keyslots-size",
+            "--header",
+            "--align-payload",
+        ] {
+            assert!(!a.contains(&o), "{o}");
+        }
+        // The data starts at 16 MiB (in 512-byte sectors): the area the reader reads.
+        let at = a.iter().position(|&x| x == "--offset").unwrap();
+        assert_eq!(a[at + 1], "32768");
+        assert_eq!(LUKS_HEADER_BYTES, 16 << 20);
+        // Two headers of cryptsetup's default metadata size (16 KiB), one after the other.
+        assert_eq!(luks2::LAYOUT[0].0, 0..0x4000);
+        assert_eq!(luks2::LAYOUT[1].0, 0x4000..0x8000);
     }
 }
