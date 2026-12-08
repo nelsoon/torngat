@@ -40,15 +40,20 @@ jobs:
                versions are in the diff.
             3. Build the risk block exactly as CLAUDE.md specifies. Replace any existing block at
                the top of the body (everything before the first line that is exactly `---`),
-               keep the rest of the body unchanged, and write it with `gh pr edit --body-file`.
+               keep the rest of the body unchanged. Write the new body to
+               `${{ runner.temp }}/risk-body.md` and apply it with exactly
+               `gh pr edit ${{ github.event.pull_request.number }} --body-file ${{ runner.temp }}/risk-body.md`.
                If the author's block disagrees with yours, never lower it: show both.
-            4. Set exactly one label: risk:low, risk:medium or risk:high (remove the others).
+            4. Set exactly one label: risk:low, risk:medium or risk:high. First
+               `gh pr edit ${{ github.event.pull_request.number }} --add-label risk:<level>`, then
+               `gh pr edit ${{ github.event.pull_request.number }} --remove-label risk:<other>,risk:<other>`.
+               Never pass other flags to `gh pr edit`.
             5. If an invariant from CLAUDE.md or SECURITY-NOTES.md looks broken, or a test looks
                weakened, post one short PR comment listing file:line and why. Otherwise no comment.
           claude_args: >-
             --setting-sources user
             --max-turns 25
-            --allowedTools "Read,Grep,Glob,Write,Bash(git diff:*),Bash(git log:*),Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr edit:*),Bash(gh pr comment:*)"
+            --allowedTools "Read,Grep,Glob,Write(/${{ runner.temp }}/risk-body.md),Bash(git diff:*),Bash(git log:*),Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr edit ${{ github.event.pull_request.number }} --body-file ${{ runner.temp }}/risk-body.md),Bash(gh pr edit ${{ github.event.pull_request.number }} --add-label:*),Bash(gh pr edit ${{ github.event.pull_request.number }} --remove-label:*),Bash(gh pr comment ${{ github.event.pull_request.number }} --body:*)"
   security-review:
     # Prompt adapted from anthropics/claude-code-security-review (MIT); runs on the subscription
     # token via claude-code-action. The prompt is read from the base branch so a PR cannot weaken

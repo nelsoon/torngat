@@ -264,8 +264,12 @@ The owner sets these once, in the repository's settings; the workflow relies on 
   ([Make the release keys](#make-the-release-keys), step 5). No repository or organization secret
   of the same name.
 - A tag ruleset on `refs/tags/v*`: only the owner may create them; no update, no deletion, no
-  bypass.
-- Actions → General: "Require actions to be pinned to a full-length commit SHA"; workflow token
+  bypass. **Not set yet** (the owner's setting, pending): until it is, the checks in the release
+  workflow (`preflight`, the environment's approval) are what stand between a pushed tag and a
+  release.
+- Actions → General: "Require actions to be pinned to a full-length commit SHA" (**not yet
+  required by the setting**; the repository's workflows are pinned, and
+  `scripts/test-release-workflow.sh` checks the release workflow); workflow token
   read-only by default. If the allowed actions are limited, `actions/attest` must be allowed (one
   of GitHub's own). Build attestations need no other setting in a public repository.
 - Before the first release, OIDC trust: `id-token: write` lets any step of the `publish` job
@@ -279,5 +283,9 @@ The owner sets these once, in the repository's settings; the workflow relies on 
   from this repository's `main` branch without checking the workflow. Also check that the app installed for
   it can do no more on the repository than those reviews need.
 - Releases: immutable releases on.
-- The ruleset on `main`: "Require review from Code Owners" (`.github/CODEOWNERS` covers the
-  workflow, `scripts/` and `image/release/`).
+- The ruleset on `main`: today it blocks deletion and force pushes, requires signed commits and
+  a pull request (0 approvals), and requires the checks `risk-gate`, `test-integrity`, `check` and
+  CodeQL; `deny` is not yet a required check. "Require review from Code Owners" is **not** set
+  (`.github/CODEOWNERS` names the owner for the workflow, `scripts/` and `image/release/`, but
+  does not make the review a condition of a merge). See
+  [What the settings enforce today](adlc-harness.md#what-the-settings-enforce-today).

@@ -13,12 +13,53 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - run: scripts/test-integrity.sh "origin/${{ github.base_ref }}"
+      # The checker is the base branch's copy, so a PR cannot weaken the script that checks it.
+      # It sits in scripts/ because the script finds the repository from its own location. While
+      # the base has no copy yet, the PR's own runs.
+      - env:
+          BASE: ${{ github.base_ref }}
+        run: |
+          if git cat-file -e "origin/$BASE:scripts/test-integrity.sh" 2>/dev/null; then
+            git show "origin/$BASE:scripts/test-integrity.sh" > scripts/.test-integrity-base.sh
+            chmod +x scripts/.test-integrity-base.sh
+            scripts/.test-integrity-base.sh "origin/$BASE"
+          else
+            scripts/test-integrity.sh "origin/$BASE"
+          fi
   risk-gate:
-    # Fails while the PR is labelled risk:high, until the owner adds risk-high-approved.
+    # Fails while no risk:* label is set, and while the change counts as High until the owner adds
+    # risk-high-approved. High is the label risk:high or a fixed path rule on the diff: the paths
+    # of keys, PKI, attestation, the API and protocol contracts, and the harness. The label is set
+    # by the claude-review job; the owner may set it by hand.
     runs-on: ubuntu-latest
     steps:
-      - if: ${{ contains(github.event.pull_request.labels.*.name, 'risk:high') && !contains(github.event.pull_request.labels.*.name, 'risk-high-approved') }}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - env:
+          BASE: ${{ github.base_ref }}
+          LABELS_JSON: ${{ toJSON(github.event.pull_request.labels.*.name) }}
         run: |
-          echo "risk:high — the owner must review and add the risk-high-approved label." >&2
-          exit 1
+          set -euo pipefail
+          labels=$(jq -r '.[]' <<<"$LABELS_JSON")
+          has() { grep -Fxq -- "$1" <<<"$labels"; }
+          if ! grep -Eq '^risk:(low|medium|high)$' <<<"$labels"; then
+            echo "No risk:low, risk:medium or risk:high label is set. The risk review sets it; the owner can set it by hand." >&2
+            exit 1
+          fi
+          base=$(git merge-base "origin/$BASE" HEAD)
+          paths=$(git diff --name-only "$base" HEAD |
+            grep -E '^(crates/(keys|pki|attest|proto)/|api/|proto/|\.github/|\.claude/)' || true)
+          high=0
+          if has risk:high; then high=1; fi
+          if [ -n "$paths" ]; then
+            high=1
+            echo "The diff touches paths that always count as High risk:" >&2
+            sed 's/^/  /' <<<"$paths" >&2
+          fi
+          if (( high )) && ! has risk-high-approved; then
+            echo "High risk: the owner must review and add the risk-high-approved label." >&2
+            exit 1
+          fi
+          echo "risk-gate: ok"

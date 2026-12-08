@@ -45,6 +45,7 @@ jobs:
           fallback: none
       - run: scripts/test-push-guard.sh
       - run: scripts/test-simplify-gate.sh
+      - run: scripts/test-shell-write-guard.sh
       - run: scripts/test-image-keys.sh
       - run: scripts/test-release-name.sh
       - run: scripts/test-boot-check.sh
