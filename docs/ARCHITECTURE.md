@@ -70,7 +70,10 @@ Improvement Proposals ([AIP](https://google.aip.dev)). Mutations that take time 
   each time: `Kept::must_restart`) and `torngatd` starts it again in the same process; no instance
   is stopped for it. While its kept roles lack `compute` (or its roles file cannot be used:
   `roles::OnDisk::Unusable`) and only instances keep the guest paths, the agent starts none
-  (`Kept::holds_starts`, `reconcile`'s `held`); a node with no roles file is not held.
+  (`Kept::holds_starts`, `reconcile`'s `held`); a node with no roles file is not held. Roles that
+  cannot be written only hold starts and never decide the guest paths. Before the agent ends to drop
+  them, the DHCP leases and the metadata table are emptied (`Network::clear`); if that fails, the
+  restart waits for a later pass.
 - `torngatd run` stops (SIGINT or SIGTERM) in this order: the API listeners, then the control and
   join endpoints (`Stop`: listening sockets closed at once, calls in progress given `STOP_GRACE`),
   then the store, within `STOP_LIMIT` or until a second signal; then it exits without dropping
@@ -576,7 +579,8 @@ One executable, two programs:
   key is in its TPM. The boot proof is still asked of the node through the agent during the
   call, but the agent never sees the keys.
 - A node learns its roles from the controller. The paths that run guests start only on a node
-  with the compute role.
+  with the compute role, or while instances of its own remain (see the node's
+  roles under Components).
 - The commands that open the store offline (set-up, restore, recovery) run in two halves of one
   command: the half that opens the controller's directory runs as the controller user.
 - Last in step 1: the gate of issue 240. A role is given back to a node only once the node has
