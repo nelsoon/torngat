@@ -429,19 +429,32 @@ pub(crate) async fn give(
 /// the services start and after they stop too.
 #[derive(Debug, Clone, Default)]
 pub struct Desk {
-    ctl: Arc<RwLock<Option<Controller>>>,
+    /// The controller it answers with, and the number of its opening (each [`Desk::open`] a new
+    /// one).
+    ctl: Arc<RwLock<(u64, Option<Controller>)>>,
     attempts: Arc<RenewalLimit<NodeId>>,
 }
 
 /// A [`Desk`] answering with a controller, until this is dropped: held with the services that
-/// controller's are, so that a controller whose services stopped is never reached.
+/// controller's are, so that a controller whose services stopped is never reached. Dropped after
+/// a newer opening, it leaves that one open.
 #[derive(Debug)]
 #[must_use = "the desk closes when this is dropped"]
-pub struct DeskOpen(Desk);
+pub struct DeskOpen {
+    desk: Desk,
+    opening: u64,
+}
 
 impl Drop for DeskOpen {
     fn drop(&mut self) {
-        self.0.set(None);
+        let mut ctl = self
+            .desk
+            .ctl
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        if ctl.0 == self.opening {
+            ctl.1 = None;
+        }
     }
 }
 
@@ -449,12 +462,13 @@ impl Desk {
     /// Answers with `ctl` (its services run: its node index and the nodes' `Requests` streams),
     /// until the returned value is dropped.
     pub fn open(&self, ctl: Controller) -> DeskOpen {
-        self.set(Some(ctl));
-        DeskOpen(self.clone())
-    }
-
-    fn set(&self, ctl: Option<Controller>) {
-        *self.ctl.write().unwrap_or_else(PoisonError::into_inner) = ctl;
+        let mut held = self.ctl.write().unwrap_or_else(PoisonError::into_inner);
+        let opening = held.0.wrapping_add(1);
+        *held = (opening, Some(ctl));
+        DeskOpen {
+            desk: self.clone(),
+            opening,
+        }
     }
 
     /// What the peer listener calls: [`give`] with the open controller; refused (`UNAVAILABLE`,
@@ -468,6 +482,7 @@ impl Desk {
                     .ctl
                     .read()
                     .unwrap_or_else(PoisonError::into_inner)
+                    .1
                     .clone();
                 let Some(ctl) = ctl else {
                     return Err(Status::unavailable(
@@ -930,6 +945,24 @@ mod tests {
         check_given(&f, give(me()).await.unwrap());
         drop(open);
         closed(give(me()).await);
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+    }
+
+    /// An opening dropped after a newer one leaves the newer one open; the newer one, dropped,
+    /// closes the desk.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_older_opening_dropped_leaves_the_newer_one_open() {
+        let f = fixture().await;
+        let asked = serve_well(&f);
+        let desk = Desk::default();
+        let give = desk.giver();
+        let older = desk.open(f.ctl.clone());
+        let newer = desk.open(f.ctl.clone());
+        drop(older);
+        check_given(&f, give(me()).await.unwrap());
+        drop(newer);
+        let s = give(me()).await.expect_err("closed");
+        assert_eq!(s.code(), tonic::Code::Unavailable, "{s:?}");
         assert_eq!(asked.load(Ordering::SeqCst), 1);
     }
 

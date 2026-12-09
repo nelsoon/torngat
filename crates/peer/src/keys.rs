@@ -3,8 +3,8 @@
 //! so that nothing between the member and the leader (the node's agent, its control connection)
 //! takes part in it or sees them.
 //!
-//! - The listener takes the call only from a member whose record is a controller's, in this
-//!   replica's membership, that the gate admitted: a valid peer certificate for the key pinned for
+//! - The listener takes the call only from a member whose record is a controller's and that is a
+//!   learner (never a voter) in this replica's membership, that the gate admitted: a valid peer certificate for the key pinned for
 //!   it, a record that is not removed. A listener given no [`Giver`] (a member that does not hold
 //!   the keys) refuses it as an unknown call, as a member of an earlier release does.
 //! - The [`Giver`] (given by `torngatd` on a controller that holds them) decides, with the

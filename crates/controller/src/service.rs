@@ -1386,6 +1386,35 @@ mod tests {
         assert_eq!(f.last.lock().unwrap().len(), 2);
     }
 
+    /// `src` before its first inline test module (`#[cfg(test)]` on a `mod` with its body, not a `mod x;`); an item of its
+    /// own under `#[cfg(test)]` (a constant, a function) is kept, read like the rest.
+    fn before_test_module(src: &str) -> &str {
+        const MARK: &str = "#[cfg(test)]";
+        let mut from = 0;
+        while let Some(i) = src[from..].find(MARK) {
+            let at = from + i;
+            let item = src[at + MARK.len()..].trim_start();
+            let line = item.lines().next().unwrap_or_default().trim_end();
+            if line.split_whitespace().any(|w| w == "mod") && !line.ends_with(';') {
+                return &src[..at];
+            }
+            from = at + MARK.len();
+        }
+        src
+    }
+
+    /// The scan's cut: a test module ends the code, a single item under `#[cfg(test)]` does not.
+    #[test]
+    fn only_a_test_module_ends_the_scanned_code() {
+        let src = "fn a() {}\n#[cfg(test)]\nconst Q: u8 = 1;\nfn b() { x.key_pem(); }\n\
+                   #[cfg(test)]\nmod tests;\nfn c() {}\n#[cfg(test)]\npub(crate) mod tests {\n}\n";
+        let code = before_test_module(src);
+        assert!(code.contains("fn b() { x.key_pem(); }"));
+        assert!(code.contains("fn c() {}"));
+        assert!(!code.contains("pub(crate) mod tests"));
+        assert_eq!(before_test_module("fn a() {}\n"), "fn a() {}\n");
+    }
+
     /// `src` without its comments (`//` to the end of the line, `/* */`), string and character
     /// literals kept as they are: what the compiler reads.
     fn without_comments(src: &str) -> String {
@@ -1629,8 +1658,7 @@ mod tests {
                     }
                     scanned += 1;
                     let src = without_comments(&std::fs::read_to_string(&p).unwrap());
-                    // The code before its tests.
-                    let code = src.find("#[cfg(test)]").map_or(src.as_str(), |t| &src[..t]);
+                    let code = before_test_module(&src);
                     let reads = code.matches(".key_pem()").count();
                     let encodes = code.matches("platform_key.encode()").count();
                     if (reads, encodes) != (0, 0) {
