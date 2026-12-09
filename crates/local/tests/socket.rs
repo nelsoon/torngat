@@ -479,7 +479,9 @@ async fn the_ca_is_pinned_at_the_first_hello() -> Res {
     fake.set(Some(membership(2, CA_B, false)));
     assert!(matches!(c.hello("r").await, Err(ClientError::CaChanged)));
     assert_eq!(c.pinned_ca(), Some(&cert(CA_A)));
-    // The same certificates laid out otherwise are the same CA.
+    // The same certificates laid out otherwise are the same CA (on a new connection, with the
+    // same pin: a client that saw another CA is not used again).
+    let mut c = Client::connect(&r.path, Some(cert(CA_A))).await?;
     fake.set(Some(membership(
         2,
         &format!("\n{}", CA_A.replace('\n', "\r\n")),
@@ -648,8 +650,10 @@ async fn a_refusal_keeps_no_control_character() -> Res {
     *fake
         .report_refusal
         .lock()
-        .unwrap_or_else(|e| e.into_inner()) =
-        Some(Refusal::new(Code::Failed, "a\u{1b}[31mb\nc\rd\u{7}e\tf"));
+        .unwrap_or_else(|e| e.into_inner()) = Some(Refusal::new(
+        Code::Failed,
+        "a\u{1b}[31mb\nc\rd\u{7}e\tf\u{202e}g\u{2066}h\u{200b}i\u{200f}j\u{feff}k\u{ad}l\u{e0041}m",
+    ));
     let r = start(fake.clone(), None)?;
     let mut c = Client::connect(&r.path, None).await?;
     c.hello("r").await?;
@@ -659,6 +663,19 @@ async fn a_refusal_keeps_no_control_character() -> Res {
     };
     assert!(!r.detail.chars().any(char::is_control), "{:?}", r.detail);
     assert!(!e.to_string().chars().any(char::is_control));
+    // Nor a format character (bidi controls, zero-width marks, tags).
+    for f in [
+        '\u{202e}',
+        '\u{2066}',
+        '\u{200b}',
+        '\u{200f}',
+        '\u{feff}',
+        '\u{ad}',
+        '\u{e0041}',
+    ] {
+        assert!(!r.detail.contains(f), "{:?}", r.detail);
+    }
+    assert!(r.detail.contains('m'));
     Ok(())
 }
 
@@ -741,5 +758,40 @@ async fn the_server_stops_when_told() -> Res {
     let _ = tx.send(());
     tokio::time::timeout(Duration::from_secs(10), served).await???;
     assert!(c.hello("r").await.is_err());
+    Ok(())
+}
+
+// A call dropped before its answer (an outer timeout, a `select!` on stop) leaves the client out
+// of step: the next call never reads that late answer.
+#[tokio::test(start_paused = true)]
+async fn a_cancelled_call_closes_the_client() -> Res {
+    let fake = Fake::with(None);
+    let r = start(fake.clone(), None)?;
+    let mut c = Client::connect(&r.path, None).await?;
+    c.hello("r").await?;
+    *fake.slow.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), c.node_csr())
+            .await
+            .is_err()
+    );
+    *fake.slow.lock().unwrap_or_else(|e| e.into_inner()) = false;
+    let e = c.report(Report::default()).await.err().ok_or("answered")?;
+    assert!(matches!(e, ClientError::Closed), "{e}");
+    Ok(())
+}
+
+// After the agent named another CA, the client is not used again.
+#[tokio::test]
+async fn a_changed_ca_closes_the_client() -> Res {
+    let fake = Fake::with(Some(membership(2, CA_A, false)));
+    let r = start(fake.clone(), None)?;
+    let mut c = Client::connect(&r.path, None).await?;
+    c.hello("r").await?;
+    fake.set(Some(membership(2, CA_B, false)));
+    assert!(matches!(c.hello("r").await, Err(ClientError::CaChanged)));
+    fake.set(Some(membership(2, CA_A, false)));
+    let e = c.hello("r").await.err().ok_or("answered")?;
+    assert!(matches!(e, ClientError::Closed), "{e}");
     Ok(())
 }
