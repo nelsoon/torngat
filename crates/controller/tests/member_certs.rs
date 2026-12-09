@@ -827,3 +827,40 @@ async fn a_peer_certificate_is_renewed_for_the_pinned_key_only() {
     assert_eq!(s.code(), tonic::Code::PermissionDenied, "{s}");
     e.store.shutdown().await.unwrap();
 }
+/// #144 S1-3: the renewal on the peer connection needs, as the control connection's
+/// `identity::authenticate` did, a node still enrolled and not decommissioned: its member record
+/// and pin alone do not renew it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_certificate_is_not_renewed_for_a_node_decommissioned_or_not_enrolled() {
+    use torngat_controller::member_certs::{issue, renew_peer};
+    let e = env(Vec::new(), false).await;
+    first(&e).await;
+    let now = OffsetDateTime::now_utc();
+    let mut ids = Vec::new();
+    for name in ["n1", "n2"] {
+        let cfg = node_cfg(&e, name, "active").await;
+        let cert = leaf(&cfg);
+        let id = member(&e, name, torngat_pki::spki_sha256(&cert).unwrap()).await;
+        let k = member_key();
+        issue(&e.store, &e.ca, &n(name), &cert, &k.csr, &[], now)
+            .await
+            .unwrap();
+        renew_peer(&e.store, &e.ca, id, &k.csr, now).await.unwrap();
+        ids.extend([(id, k)]);
+    }
+    common::set_phase(&e, "n1", "decommissioned").await;
+    e.store
+        .delete(
+            torngat_controller::keys::node_identity(&n("n2")).unwrap(),
+            torngat_store::Precondition::None,
+        )
+        .await
+        .unwrap();
+    for (id, k) in &ids {
+        let s = renew_peer(&e.store, &e.ca, *id, &k.csr, now)
+            .await
+            .unwrap_err();
+        assert_eq!(s.code(), tonic::Code::PermissionDenied, "{s}");
+        assert_eq!(pinned(&e, *id).await, Some(k.hash.clone()), "the pin stays");
+    }
+}

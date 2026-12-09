@@ -3034,6 +3034,24 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
 
+    /// #144 S1-3: `init` writes the first member's record, then its pin, and `node.json` only once
+    /// its setup ended: an `init` cut between the two (or anywhere before `node.json`) leaves a
+    /// store, its member key and no `node.json`, which a new `init`, or a `restore` on that
+    /// directory, refuses until it is removed. A store with a record and no pin is never run.
+    #[test]
+    fn an_init_cut_short_before_its_pin_is_refused() {
+        let data = tempfile::tempdir().unwrap();
+        let d = data.path();
+        for dir in ["pki", "store", "identity", "keys"] {
+            std::fs::create_dir(d.join(dir)).unwrap();
+        }
+        member_key::MemberKey::load_or_make(d).unwrap();
+        let e = fresh_controller(d).unwrap_err().to_string();
+        assert!(e.contains("holds a partial setup"), "{e}");
+        std::fs::remove_dir(d.join("store")).unwrap();
+        assert!(fresh_controller(d).is_err(), "any of what the setup made");
+    }
+
     /// The TPM tests below share one software TPM, which serves one client at a time and has few
     /// object slots. This holds them one at a time within `cargo test`; under nextest, where each
     /// test is a process of its own, the `swtpm` group of `.config/nextest.toml` does, by name.

@@ -2281,3 +2281,49 @@ fn a_node_is_told_of_its_membership_from_its_records() {
     let w = World::build(&layout, rows, HashMap::new(), 0);
     assert_eq!(told(&w, "s2"), Err(()));
 }
+
+/// #144 S1-3: a joining member is told its leader by the key pinned for it, never by the leader
+/// record's key; while the leader has no pin, the member is told nothing (it could not verify the
+/// leader), and once the pin is written it is told to join.
+#[test]
+fn a_join_names_its_leader_by_its_pinned_key() {
+    use torngat_api::node::{MemberAction, MemberInstruction, MemberKind, MemberState};
+    use torngat_members::Record;
+    let layout = Layout::new().unwrap();
+    let uid = torngat_store::ClusterUid::from_bytes([7; 16]);
+    let record = |node: &str, kind, state, k: u8| Record {
+        node: n(node),
+        kind,
+        state,
+        address: Some(std::net::SocketAddr::from(([192, 0, 2, k], 7445))),
+        spki_sha256: format!("{k:02x}").repeat(32),
+        since: time::OffsetDateTime::UNIX_EPOCH,
+        keys_sent: None,
+    };
+    let ctl = record("ctl", MemberKind::Controller, MemberState::Voter, 1);
+    let standby = record("s2", MemberKind::NonVoting, MemberState::Adding, 2);
+    let versioned = |revision, value| Versioned { revision, value };
+    let mut rows = vec![
+        (
+            torngat_members::record_key(1).unwrap(),
+            versioned(10, torngat_members::encode(&ctl).unwrap()),
+        ),
+        (
+            torngat_members::record_key(2).unwrap(),
+            versioned(20, torngat_members::encode(&standby).unwrap()),
+        ),
+    ];
+    let unpinned = World::build(&layout, rows.clone(), HashMap::new(), 0);
+    assert_eq!(unpinned.member_of(&n("s2"), 1, uid), Ok(None));
+    let pin = "e1".repeat(32);
+    rows.push((
+        torngat_members::pin_key(1).unwrap(),
+        versioned(30, torngat_members::peerkeys::encode_pin(&pin).unwrap()),
+    ));
+    let pinned = World::build(&layout, rows, HashMap::new(), 0);
+    let (rev, json) = pinned.member_of(&n("s2"), 1, uid).unwrap().unwrap();
+    let i: MemberInstruction = serde_json::from_slice(&json).unwrap();
+    i.validate().unwrap();
+    assert_eq!((rev, i.action), (30, MemberAction::Join));
+    assert_eq!(i.leader.unwrap().spki_sha256, pin);
+}
