@@ -368,13 +368,13 @@ struct Other {
 #[derive(Debug)]
 enum Probed {
     /// A sign of life there, and which (owner's decisions, 2026-12-08): a TCP connection
-    /// accepted, then anything but a certificate that is not a peer certificate of the cluster
-    /// CA: a handshake with one (the recorded member and key, or another), one that fails on time
-    /// only, a close, silence until the timeout, a TLS alert or failure before the certificate.
-    /// Refuses the recovery.
+    /// accepted, then anything but a certificate the cluster CA did not sign: a handshake with a
+    /// peer certificate of the cluster CA (the recorded member and key, or another), one that
+    /// fails on time only, another certificate the cluster CA signed, a close, silence until the
+    /// timeout, a TLS alert or failure before the certificate. Refuses the recovery.
     Answered(String),
     /// No sign of life, and why: refused, no connection within the timeout, an unreachable host or
-    /// network, or a certificate that is not a peer certificate of the cluster CA.
+    /// network, or a certificate the cluster CA did not sign.
     Silent(String),
     /// Not dialed: its record has no peer address. The recovery goes on (owner's decision).
     Skipped(String),
@@ -510,8 +510,8 @@ enum Redial {
 
 /// One dial of [`probe`], from `source` if given. Only a refused connection, a connection not
 /// made within 3 s, an unreachable host or network (from any address), and a server certificate
-/// that is not a peer certificate of the cluster CA are no answer; anything else from a connection
-/// that was accepted is one (owner's decisions, 2026-12-08: any sign of life refuses).
+/// the cluster CA did not sign are no answer; anything else from a connection that was accepted is
+/// one (owner's decisions, 2026-12-08: any sign of life refuses).
 async fn dial(
     address: SocketAddr,
     source: Option<IpAddr>,
@@ -561,7 +561,10 @@ async fn dial(
     };
     Ok(match (seen, failed) {
         (Some(ProbeSeen::Stranger), Some(e)) => Probed::Silent(format!(
-            "{address}: a certificate that is not a peer certificate of this cluster ({e})"
+            "{address}: a certificate this cluster's CA did not sign ({e})"
+        )),
+        (Some(ProbeSeen::Cluster), _) => Probed::Answered(format!(
+            "{address}: showed a certificate of this cluster that is not a peer certificate"
         )),
         (Some(ProbeSeen::Member { recorded: true, .. }), None) => Probed::Answered(format!(
             "{address}: answered as recorded (its peer certificate and key)"

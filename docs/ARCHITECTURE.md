@@ -101,7 +101,7 @@ Improvement Proposals ([AIP](https://google.aip.dev)). Mutations that take time 
   other voter at its recorded peer address with this controller's peer certificate
   (`torngat_pki::member::peer_probe_config`: any sign of life once a connection is accepted
   refuses the recovery, no override; only a refused, timed-out or unreachable connection, or a
-  certificate that is not a peer certificate of the cluster CA, is no answer; a fault of this
+  certificate the cluster CA did not sign, is no answer; a fault of this
   node's own refuses too; a voter without an address is not probed), and asks for the first 8 hex
   digits of the cluster uid. It probes again, then forces the copy with the vote and last entry
   it showed, forces it again (which must write nothing), records phase `forced` in `recover.json`
@@ -111,15 +111,21 @@ Improvement Proposals ([AIP](https://google.aip.dev)). Mutations that take time 
   and this one kept, the id counter 1000 past every id it knows, the roles `controller` and
   `standby-controller` taken from every other node but the standbys kept, join tokens deleted and
   renewal tokens dropped, the administrator key given (alone), a new history. It stops the copy,
-  makes `replaced/<uid>-<time>/` with `section.json`, records phase `swap`, moves the original
-  `store/` and `member/` there untouched, renames the copy `store/` and removes `recover.json`. A
-  run that finds a copy and no state file throws the copy away and starts again; one that finds
-  phase `forced` throws the copy and the state away and stops; one that finds `swap` finishes it;
+  records the name of `replaced/<uid>-<time>/` in phase `forced`, makes that directory with
+  `section.json`, records phase `swap`, moves the original `store/` and `member/` there untouched,
+  renames the copy `store/` and removes `recover.json`. A run that finds a copy and no state file
+  throws the copy away and starts again; one that finds phase `forced` throws away the copy, the
+  directory it names (while it holds only its `section.json`) and the state, and stops; one that
+  finds `swap` finishes it;
   `run`, the offline commands, `member reset` and a restore in place refuse while `recover.json`
   exists. `--show` reads a copy and prints the vote, last entry and voters. A kept standby is made
-  a member again by the reconciler and rejoins by itself (same uid). Old voters are told nothing
-  yet (the meeting rule is a later change): the recovered controller's peer transport refuses them
-  (their records are removed), while their own copies still hold it as a voter.
+  a member again by the reconciler and rejoins by itself (same uid). The recovery tells old voters
+  nothing itself (the meeting rule is a later change): one started without a reset may be told to
+  leave by the recovered controller through its agent, whenever its own side has no leader (its
+  records are removed), and is then wiped; two started together may instead form a cluster of
+  their own; after a recovery made by mistake behind a split, a healthy majority can lose voters
+  this way. The recovered controller's peer transport refuses them, while their own copies still
+  hold it as a voter. Until then the operator resets old voters by hand.
 - Controllers use the same resource API as external clients, never the store directly.
 - Each agent holds one `Sync` stream (`control.proto`) of what is wanted on its node, object by
   object, each kind on its own (instances, pools, volumes, volume types, images, the image

@@ -212,12 +212,21 @@ fn a_cut_before_the_swap_removes_the_directory_recorded_for_the_original() {
         write_state(d, state).unwrap();
         dir
     };
-    // Recorded, made or not yet made.
-    for make in [true, false] {
+    // Recorded: not made yet, made empty or with a partial `section.json` (a cut inside
+    // `replaced::prepare_named`, which writes it in place), or made whole.
+    for section in [
+        None,
+        Some(None),
+        Some(Some(&b"{\"vers"[..])),
+        Some(Some(b"{}")),
+    ] {
         let dir = made(&state(Some(&aside)));
         let d = dir.path();
-        if make {
-            write(&d.join("replaced").join(&aside).join("section.json"), b"{}");
+        let to = d.join("replaced").join(&aside);
+        match section {
+            None => {}
+            Some(None) => std::fs::create_dir(&to).unwrap(),
+            Some(Some(bytes)) => write(&to.join("section.json"), bytes),
         }
         abandon(d, "failed".into());
         assert_eq!(std::fs::read_dir(d.join("replaced")).unwrap().count(), 0);

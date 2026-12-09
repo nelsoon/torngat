@@ -1082,8 +1082,10 @@ fn a_resumed_session_keeps_its_first_certificate_past_its_expiry() {
 
 /// The recovery's probe ([`peer_probe_config`]) completes a handshake with any member of the
 /// cluster CA whose key the server proves, and says whether it is the member and key recorded. A
-/// peer certificate of the cluster CA that fails on time only (expired) fails the handshake and is
-/// seen as such; one of another CA fails it and is seen as a stranger.
+/// peer certificate of the cluster CA that fails on time only (expired, not valid yet) fails the
+/// handshake and is seen as such; any other certificate the cluster CA signed (another profile)
+/// fails it and is seen as the cluster's (owner's decision, 2026-12-08); one of another CA, expired
+/// or not, fails it and is seen as a stranger.
 #[test]
 fn a_probe_sees_any_member_of_its_cluster_and_no_other() {
     let now = OffsetDateTime::now_utc();
@@ -1148,6 +1150,51 @@ fn a_probe_sees_any_member_of_its_cluster_and_no_other() {
         probe(&old_stranger, &other, &m1.spki()),
         (false, Some(ProbeSeen::Stranger)),
         "another CA's expired certificate"
+    );
+
+    // Any chain and key as the server.
+    use ExtendedKeyUsagePurpose::ServerAuth;
+    let served = |chain: Vec<CertificateDer<'static>>, key: &KeyPair| {
+        let (c, seen) =
+            peer_probe_config(ca.cert_der(), m2.cert(&ca), &m1.node, &m1.spki()).unwrap();
+        let ok = handshake(
+            &Arc::new(c),
+            &any_server(chain, key, now),
+            "m1.peer.torngat",
+        )
+        .is_ok();
+        let seen = seen.lock().unwrap().clone();
+        (ok, seen)
+    };
+    let cluster = (false, Some(ProbeSeen::Cluster));
+    let node = ca
+        .sign_node_csr(&node_csr(&m1.key).unwrap(), &m1.node)
+        .unwrap();
+    assert_eq!(served(chain(&ca, &node), &m1.key), cluster, "node");
+    for role in [MemberServer::Controller, MemberServer::Api] {
+        let own = node_key().unwrap();
+        let issued = ca
+            .sign_member_csr(role, &m1.node, &node_csr(&own).unwrap(), now)
+            .unwrap();
+        assert_eq!(served(chain(&ca, &issued), &own), cluster, "{role:?}");
+    }
+    let shared = ca.issue_controller().unwrap();
+    let k = KeyPair::from_pem(shared.key_pem.as_deref().unwrap()).unwrap();
+    assert_eq!(served(chain(&ca, &shared), &k), cluster, "shared");
+    let (server_only, k) = misissued(&ca, &["m1.peer.torngat"], &[ServerAuth], now);
+    assert_eq!(
+        served(chain(&ca, &server_only), &k),
+        cluster,
+        "the peer name, server authentication only"
+    );
+    // Another CA's (with the same subject as every cluster CA's): a stranger, whatever profile.
+    let foreign = other
+        .sign_node_csr(&node_csr(&m1.key).unwrap(), &m1.node)
+        .unwrap();
+    assert_eq!(
+        served(chain(&other, &foreign), &m1.key),
+        (false, Some(ProbeSeen::Stranger)),
+        "another CA's node certificate"
     );
 }
 

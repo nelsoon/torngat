@@ -554,6 +554,30 @@ fn alert_at(address: SocketAddr) -> Serving {
     Serving(rt)
 }
 
+/// Serves the cluster's shared controller certificate (of `ca`, not a peer certificate) at
+/// `address`, TLS 1.3, until the result is dropped.
+fn controller_cert_at(ca: &torngat_pki::Ca, address: SocketAddr) -> Serving {
+    let issued = ca.issue_controller().unwrap();
+    let key = rcgen::KeyPair::from_pem(issued.key_pem.as_deref().unwrap()).unwrap();
+    let key = rustls::pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into());
+    let chain = vec![issued.cert_der.into(), ca.cert_der().to_vec().into()];
+    let config = rustls::ServerConfig::builder_with_provider(torngat_pki::tls::provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(chain, key)
+        .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let listener = rt.block_on(tokio::net::TcpListener::bind(address)).unwrap();
+    rt.spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let _ = acceptor.accept(tcp).await;
+        }
+    });
+    Serving(rt)
+}
+
 /// Rows 1 and 15 of the spec: two of three voters lost for good. The recovery keeps the cluster
 /// uid and the member id, sets the original aside byte for byte, ends the other memberships (the
 /// kept standby's too: it joins again under a new id), raises the counter past every id by 1000,
@@ -851,9 +875,10 @@ fn a_recovery_is_refused_when_another_voter_answers() {
 
 /// Any sign of life refuses the recovery (owner's decision, 2026-12-08, #234), also: a server that
 /// accepts the connection then stays silent until the timeout, one that answers a TLS alert
-/// before its certificate, and one whose peer certificate of the cluster CA fails on time only
-/// (not valid yet: this node's clock is behind; expired is the same check, see the probe's test
-/// in `torngat-pki`).
+/// before its certificate, one whose peer certificate of the cluster CA fails on time only (not
+/// valid yet: this node's clock is behind; expired is the same check, see the probe's test in
+/// `torngat-pki`), and one that shows another certificate of the cluster CA (owner's decision,
+/// 2026-12-08: another profile).
 #[test]
 fn any_sign_of_life_refuses_the_recovery() {
     let lost = Lost::new();
@@ -884,6 +909,13 @@ fn any_sign_of_life_refuses_the_recovery() {
     let early = answer_as(&Peer::issued_at(&ca, "k2", ahead).at(lost.k2.address));
     refused("k2 (member 2) answers", "fails on time only");
     drop(early);
+
+    let controller = controller_cert_at(&ca, lost.k3.address);
+    refused(
+        "k3 (member 3) answers",
+        "a certificate of this cluster that is not a peer certificate",
+    );
+    drop(controller);
 }
 
 /// This controller dials from its own recorded peer address; one it cannot bind is dialed from

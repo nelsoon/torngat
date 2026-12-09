@@ -226,19 +226,22 @@ one answers:
 
 - it completes a TLS handshake with a certificate of the cluster (its own, or another controller's: the message says
   which),
-- it shows a certificate of the cluster that has expired or is not valid yet (or this node's clock is wrong),
+- it shows a certificate of the cluster that has expired or is not valid yet (or this node's clock is wrong), or any
+  other certificate the cluster issued,
 - it accepts the connection and closes it, or says nothing until the probe gives up, as a controller does to a caller
   it does not take or when it is stuck, or
 - it starts TLS and stops before it shows a certificate.
 
-Any sign of life from a voter's address stops the recovery: only a refused connection, no connection, or a certificate
-that is not one of the cluster count as no answer.
+Any sign of life from a voter's address stops the recovery: only a refused connection, no connection, an unreachable
+host or network, or a certificate the cluster did not issue count as no answer. A firewall that drops the probe from
+this controller's peer address gives no connection, which is no answer: the probe does not try again from another
+address then. Make sure no firewall between the controllers drops port 7445 before you trust a `no answer`.
 
 Stop that controller first, or, if a majority of the voters is up, start `torngatd` on this controller instead. It is
 also refused when this node cannot make the probe itself (no certificate to dial with, its peer address cannot be
 used): fix that and run it again. A voter that gives no answer is tried a second time. Then it shows what the copy
 holds, what each other voter did (`no answer`, with the reason: refused, timed out, unreachable, or a certificate
-that is not one of the cluster; or `not probed`, for a voter without a recorded peer address), and what is lost. No answer proves nothing:
+the cluster did not issue; or `not probed`, for a voter without a recorded peer address), and what is lost. No answer proves nothing:
 a controller cut off from this machine may still run. Check from a machine that reaches them before you go on.
 
 To go on, type the first 8 digits of the cluster uid it shows. Anything else stops it with nothing changed. Right
@@ -284,9 +287,12 @@ Standby controllers need nothing: the cluster is the same, so a kept standby, on
 controller, drops its copy and joins again under a new member number by itself (`torngat member list` shows it); one
 not kept is told to leave, and drops its copy at its next start.
 
-Until a later version, a former controller that starts without that reset is not told that it left: the recovered
-controller refuses it, and it keeps trying to reach the others. Two of them started together would form a cluster of
-their own with the same keys.
+Until a later version, a former controller that starts without that reset is not reliably stopped. If its own side
+has no leader and its node reaches the recovered controller, it is told to leave and is wiped at its next start; the
+recovered controller refuses it as a controller. Two of them started together may instead form a cluster of their
+own with the same keys. If the recovery was a mistake (the other voters were up behind a network split), the voters
+of that healthy majority can be told to leave and wiped this way whenever their side has no leader. Reset every
+former controller by hand before you start it.
 
 ### Grow back
 
