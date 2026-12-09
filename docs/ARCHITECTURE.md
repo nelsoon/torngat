@@ -505,8 +505,8 @@ One executable, two programs:
   with the compute role.
 - The commands that open the store offline (set-up, restore, recovery) run in two halves of one
   command: the half that opens the controller's directory runs as the controller user.
-- The node's own work needed by the pull request that removes a node from the cluster comes
-  last in step 1.
+- Last in step 1: the node's part of forgetting a controller that can no longer be reached
+  (`torngat member forget`, issue 240).
 
 Limit of the member key: the peer key leaves the TPM and becomes a file. Anyone who reads the
 controller's directory gets it. At the first issuance the leader cannot tell the controller
