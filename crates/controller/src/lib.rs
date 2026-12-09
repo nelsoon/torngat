@@ -391,3 +391,98 @@ pub async fn serve(
         .serve_with_incoming_shutdown(incoming, stop.clone().requested());
     stop.bound(server).await
 }
+
+/// The control service of a controller that has no store (one that stood down after its store's
+/// recovery was refused, #234): every call refused as a controller that does not lead does, naming
+/// `leader` ([`leader::not_leader`]), before its body is read. Nodes dial that leader next.
+#[derive(Clone)]
+struct Pointing(Arc<leader::Known>);
+
+impl tonic::server::NamedService for Pointing {
+    const NAME: &'static str = torngat_proto::v1::control_server::SERVICE_NAME;
+}
+
+impl tower::Service<tonic::codegen::http::Request<tonic::body::Body>> for Pointing {
+    type Response = tonic::codegen::http::Response<tonic::body::Body>;
+    type Error = std::convert::Infallible;
+    type Future = std::future::Ready<Result<Self::Response, Self::Error>>;
+
+    fn poll_ready(
+        &mut self,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, _: tonic::codegen::http::Request<tonic::body::Body>) -> Self::Future {
+        let leading = leader::Leading::Other((*self.0).clone());
+        std::future::ready(Ok(leader::not_leader(&leading).into_http()))
+    }
+}
+
+/// Serves the control endpoint of a controller with no store on `listener` until `stop`: TLS as
+/// [`serve`] (the controller's certificate, client certificates of the cluster CA), and every call
+/// refused with a hint to `leader` ([`Pointing`]).
+pub async fn serve_pointing(
+    leader: leader::Known,
+    listener: tokio::net::TcpListener,
+    tls: TlsConfig,
+    stop: Stop,
+) -> Result<(), ServeError> {
+    let config = tls::server_config(tls.cert, Some(&tls.client_ca_pem))?;
+    let incoming = tls::incoming(listener, config, CONTROL_HANDSHAKES);
+    let server = tonic::transport::Server::builder()
+        .max_concurrent_streams(32)
+        .add_service(Pointing(Arc::new(leader)))
+        .serve_with_incoming_shutdown(incoming, stop.clone().requested());
+    stop.bound(server).await
+}
+
+#[cfg(test)]
+mod pointing_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+    use torngat_proto::leader::{LEADER, LEADER_ADDRESS, NOT_LEADER};
+
+    /// The control service of a controller with no store (one that stood down after its store's
+    /// recovery was refused, #234) refuses every call, whatever its path and before its body is
+    /// read, as a controller that does not lead, naming the leader it was given and its control
+    /// endpoint.
+    #[tokio::test]
+    async fn a_controller_with_no_store_refuses_every_call_naming_the_leader() {
+        use tower::Service as _;
+        let mut p = Pointing(Arc::new(leader::Known {
+            id: 2,
+            node: Some(torngat_api::Name::new("c2").unwrap()),
+            control: Some("192.0.2.2:7443".parse().unwrap()),
+            api: None,
+            join: None,
+        }));
+        for path in [
+            "/torngat.control.v1.Control/Sync",
+            "/torngat.control.v1.Control/GetVolumeKey",
+            "/torngat.control.v1.Control/Anything",
+        ] {
+            let req = tonic::codegen::http::Request::builder()
+                .uri(path)
+                .body(tonic::body::Body::empty())
+                .unwrap();
+            let resp = p.call(req).await.unwrap();
+            let s = tonic::Status::from_header_map(resp.headers()).unwrap();
+            assert_eq!(s.code(), tonic::Code::Unavailable, "{path}");
+            let get = |k: &str| {
+                resp.headers()
+                    .get(k)
+                    .map(|v| v.to_str().unwrap().to_owned())
+            };
+            assert_eq!(get(NOT_LEADER).as_deref(), Some("1"), "{path}");
+            assert_eq!(get(LEADER).as_deref(), Some("c2"), "{path}");
+            assert_eq!(
+                get(LEADER_ADDRESS).as_deref(),
+                Some("192.0.2.2:7443"),
+                "{path}"
+            );
+        }
+    }
+}

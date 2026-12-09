@@ -226,6 +226,7 @@ fn every_path_of_both_services_is_a_call_and_no_other_is() {
         ),
         ("/torngat.peer.v1.Snapshot/InstallSnapshot", Call::Snapshot),
         ("/torngat.peer.v1.Cluster/ReadIndex", Call::ReadIndex),
+        ("/torngat.peer.v1.Cluster/Recovered", Call::Recovered),
     ] {
         assert_eq!(Call::from_path(path), Some(call));
     }
@@ -244,7 +245,7 @@ fn every_path_of_both_services_is_a_call_and_no_other_is() {
         .lines()
         .filter(|l| l.trim_start().starts_with("rpc "))
         .count();
-    assert_eq!(rpcs, 6);
+    assert_eq!(rpcs, 7);
 }
 
 /// The refusals' status codes: a caller can tell who it is not from what it may not do.

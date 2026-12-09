@@ -83,7 +83,9 @@ pub(crate) fn reset(
     mut answer: impl FnMut() -> Res<Zeroizing<String>>,
 ) -> Res<Reset> {
     let _running = crate::hold_state(data)?;
-    crate::recover::refuse_if_cut(data)?;
+    // A controller that stood down after its store's recovery was refused (`recover.json` phase
+    // `void`) is reset as any controller; any other recovery state refuses.
+    let void = crate::recover::void_or_refuse(data)?;
     let cfg = crate::node_config(data)?;
     let store = member::store_dir(data);
     let _store = torngat_store::lock(&store)
@@ -99,17 +101,21 @@ pub(crate) fn reset(
         }
         (Role::Agent, None) => None,
         (Role::Controller, Some(c)) => Some(controller_address(c)?),
-        (Role::Controller, None) => match &cfg.controller {
-            Some(c) => Some(c.clone()),
-            None => {
-                return Err(
+        (Role::Controller, None) => {
+            match (&cfg.controller, void.as_ref().and_then(|v| v.control)) {
+                (Some(c), _) => Some(c.clone()),
+                // One that stood down: the leader that refused its recovery.
+                (None, Some(c)) => Some(c.to_string()),
+                (None, None) => {
+                    return Err(
                     "this node is a controller with no controller address to dial once it is a \
                      plain node (the cluster's first controller): give the control endpoint of \
                      the controller it is to follow with --controller <host:port>"
                         .into(),
                 );
+                }
             }
-        },
+        }
     };
     let tokens = [ADMIN_TOKEN, ADMIN_TOKEN_NEXT].map(|f| data.join(f));
     if cfg.member.is_none() && dials.is_none() && !dirs.iter().chain(&tokens).any(|p| p.exists()) {
@@ -167,6 +173,9 @@ pub(crate) fn reset(
         if crate::remove_if_any(&p)? {
             wiped.extend([p]);
         }
+    }
+    if void.is_some() {
+        crate::recover::remove_void(data)?;
     }
     std::fs::File::open(data)?.sync_all()?;
     Ok(Reset {

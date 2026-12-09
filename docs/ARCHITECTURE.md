@@ -119,13 +119,25 @@ Improvement Proposals ([AIP](https://google.aip.dev)). Mutations that take time 
   finds `swap` finishes it;
   `run`, the offline commands, `member reset` and a restore in place refuse while `recover.json`
   exists. `--show` reads a copy and prints the vote, last entry and voters. A kept standby is made
-  a member again by the reconciler and rejoins by itself (same uid). The recovery tells old voters
-  nothing itself (the meeting rule is a later change): one started without a reset may be told to
-  leave by the recovered controller through its agent, whenever its own side has no leader (its
-  records are removed), and is then wiped; two started together may instead form a cluster of
-  their own; after a recovery made by mistake behind a split, a healthy majority can lose voters
-  this way. The recovered controller's peer transport refuses them, while their own copies still
-  hold it as a voter. Until then the operator resets old voters by hand.
+  a member again by the reconciler and rejoins by itself (same uid). A restore drops the recovery
+  record.
+- The meeting rule (`crates/torngatd/src/meeting.rs`, #234) settles the recovered controller and
+  the old voters. The recovered controller, while it leads its store and its recovery record is
+  `active`, calls each old voter still `waiting` at its recorded peer address (`Recovered`, peer
+  protocol 1: generation, forced position, the recovery's age by its clock), every 10 s, every
+  60 s after 10 min; the first round is awaited (at most 10 s) before its services start. An old
+  voter answers from its own replica alone: `follows` (a working leader), `wait` (no working
+  leader for less than 60 s), `left` (no working leader for 60 s, or a leader that has led for
+  less than the age plus 60 s: it writes itself away as a plain node first, through the same
+  path as a leave), `refused` (a leader that has led for longer). One `refused` makes the record
+  `void`, naming that leader: every controller of the recovered store writes `recover.json`
+  phase `void` and its run ends; at each start a void controller runs its agent and a control
+  endpoint that sends every call to that leader, no store and no API, until `torngatd member
+  reset`. The leave guard (`Guard`, in every controller and standby) holds an instruction that
+  ends this node's membership (a leave, a join of a later id) until the node's own replica
+  confirms it (its record `removing` or `removed` at its last read behind the leader, every 10 s,
+  or out of a committed membership) or has had
+  no working leader for 60 s (counted from the process start while no replica runs).
 - Controllers use the same resource API as external clients, never the store directly.
 - Each agent holds one `Sync` stream (`control.proto`) of what is wanted on its node, object by
   object, each kind on its own (instances, pools, volumes, volume types, images, the image
@@ -434,7 +446,8 @@ of the model from day one.
   `crates/proto`): Raft travels in three services, each with its own bound on a message's size
   (`Replication`: appends; `Snapshot`: snapshots in chunks, with their length and SHA-256;
   `Election`: votes, pre-votes, leader hand-over), and the `Cluster` service gives a read index
-  to a member that is not the leader. Each message has an envelope (peer protocol number, cluster
+  to a member that is not the leader and takes `Recovered`, the meeting rule's call (below), from a
+  recorded controller voter. Each message has an envelope (peer protocol number, cluster
   uid, sender and receiver Raft ids); bodies are openraft's types in MessagePack. A member
   supports its own protocol number and the previous one, answers in the request's, and sends in
   the cluster's active number, which follows the cluster level (below). Before TLS the listener takes only

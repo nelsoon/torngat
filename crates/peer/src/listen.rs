@@ -105,13 +105,23 @@ pub fn server_config(
 }
 
 /// A member's peer listener.
-#[derive(Debug)]
 pub struct PeerListener {
     authority: Arc<Authority>,
     ca_der: Vec<u8>,
     cert: Arc<PeerCert>,
     limits: Limits,
     stats: Arc<Stats>,
+    meeting: Option<crate::recovered::Meeting>,
+}
+
+impl std::fmt::Debug for PeerListener {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PeerListener")
+            .field("authority", &self.authority)
+            .field("limits", &self.limits)
+            .field("meeting", &self.meeting.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl PeerListener {
@@ -122,7 +132,15 @@ impl PeerListener {
             cert,
             limits: Limits::DEFAULT,
             stats: Arc::default(),
+            meeting: None,
         }
+    }
+
+    /// Answers the meeting rule's call with `meeting` (a controller's listener); without it the
+    /// call is refused as unknown.
+    pub fn with_meeting(mut self, meeting: crate::recovered::Meeting) -> Self {
+        self.meeting = Some(meeting);
+        self
     }
 
     pub fn with_limits(mut self, limits: Limits) -> Self {
@@ -160,6 +178,7 @@ impl PeerListener {
         let cluster = ClusterServer::new(ClusterService::new(
             self.authority.clone(),
             self.stats.clone(),
+            self.meeting,
         ))
         .max_decoding_message_size(MAX_CLUSTER_MESSAGE_BYTES)
         .max_encoding_message_size(MAX_REPLY_BYTES);

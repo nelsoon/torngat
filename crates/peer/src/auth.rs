@@ -10,7 +10,8 @@
 //! 5. that member is in this replica's Raft membership with the role the call needs: a vote, a
 //!    pre-vote, an append, a snapshot or a leader hand-over from a voter whose record says
 //!    controller (a standby is a learner by design: it never votes nor leads, even if Raft's
-//!    voters list it); a read index from any member (voter or learner). A replica that knows no
+//!    voters list it), and the meeting rule's `Recovered` from such a voter too; a read index
+//!    from any member (voter or learner). A replica that knows no
 //!    voter yet (a learner before its first data) takes an append or a snapshot only from the
 //!    leader its promotion named ([`Bootstrap`]: its id and recorded key);
 //! 6. that member has fewer than [`crate::Limits::in_flight_per_member`] calls in progress here,
@@ -139,6 +140,8 @@ pub enum Call {
     TransferLeader,
     Snapshot,
     ReadIndex,
+    /// The meeting rule's call ([`crate::recovered`]).
+    Recovered,
 }
 
 impl Call {
@@ -151,6 +154,7 @@ impl Call {
             "/torngat.peer.v1.Election/TransferLeader" => Self::TransferLeader,
             "/torngat.peer.v1.Snapshot/InstallSnapshot" => Self::Snapshot,
             "/torngat.peer.v1.Cluster/ReadIndex" => Self::ReadIndex,
+            "/torngat.peer.v1.Cluster/Recovered" => Self::Recovered,
             _ => return None,
         })
     }
@@ -236,9 +240,12 @@ pub(crate) fn may_call(
             return Err(Refusal::NotInMembership);
         }
         match call {
-            Call::Vote | Call::PreVote | Call::Append | Call::Snapshot | Call::TransferLeader => {
-                standing.voter && member.kind == Kind::Controller
-            }
+            Call::Vote
+            | Call::PreVote
+            | Call::Append
+            | Call::Snapshot
+            | Call::TransferLeader
+            | Call::Recovered => standing.voter && member.kind == Kind::Controller,
             Call::ReadIndex => true,
         }
     };

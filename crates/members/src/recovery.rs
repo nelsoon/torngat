@@ -57,6 +57,18 @@ pub enum OldVoterState {
 pub enum RecoveryState {
     /// The recovered controller goes on alone.
     Active,
+    /// An old voter whose leader led since before the recovery refused it
+    /// ([`Recovery::refused_by`]): the recovered controller and every controller of its store
+    /// stand down for good (the meeting rule, 10c).
+    Void,
+}
+
+/// The old voter that refused a recovery: the leader of the old membership.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RefusedBy {
+    pub id: NodeId,
+    pub node: Name,
 }
 
 /// One old voter: a voter of the memberships the recovery replaced, other than the recovered
@@ -88,6 +100,8 @@ pub struct Recovery {
     pub vote_before: StoredVote,
     pub old_voters: Vec<OldVoter>,
     pub state: RecoveryState,
+    /// Who refused it: set exactly when the state is [`RecoveryState::Void`].
+    pub refused_by: Option<RefusedBy>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -130,11 +144,21 @@ struct RecoveryValue {
     vote_before: VoteValue,
     old_voters: Vec<OldVoterValue>,
     state: RecoveryState,
+    /// Added with the state `void` (10c), in version 1: absent from an active record, which is
+    /// byte for byte what 10b wrote. A 10b binary refuses a void record as a format error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refused_by: Option<RefusedBy>,
+}
+
+/// Whether the record's state and its refusal agree: void exactly when refused.
+fn consistent(state: RecoveryState, refused_by: Option<&RefusedBy>) -> bool {
+    (state == RecoveryState::Void) == refused_by.is_some()
 }
 
 /// The stored form of `r`.
 pub fn encode_recovery(r: &Recovery) -> Result<Vec<u8>, crate::FormatError> {
     if r.generation == 0
+        || !consistent(r.state, r.refused_by.as_ref())
         || r.old_voters
             .iter()
             .any(|v| !crate::sha256_hex(&v.spki_sha256))
@@ -170,6 +194,7 @@ pub fn encode_recovery(r: &Recovery) -> Result<Vec<u8>, crate::FormatError> {
             })
             .collect(),
         state: r.state,
+        refused_by: r.refused_by.clone(),
     })
     .map_err(|_| crate::FormatError)
 }
@@ -179,6 +204,7 @@ pub fn decode_recovery(value: &[u8]) -> Result<Recovery, crate::FormatError> {
     let v: RecoveryValue = serde_json::from_slice(value).map_err(|_| crate::FormatError)?;
     if v.version != RECOVERY_VERSION
         || v.generation == 0
+        || !consistent(v.state, v.refused_by.as_ref())
         || v.old_voters
             .iter()
             .any(|o| !crate::sha256_hex(&o.spki_sha256))
@@ -211,6 +237,7 @@ pub fn decode_recovery(value: &[u8]) -> Result<Recovery, crate::FormatError> {
             })
             .collect(),
         state: v.state,
+        refused_by: v.refused_by,
     })
 }
 
@@ -230,6 +257,42 @@ pub async fn write_recovery(store: &Store, mut r: Recovery) -> Result<Recovery, 
     let value = encode_recovery(&r).map_err(format_error(key.as_str()))?;
     store.put(key, value, precondition).await?;
     Ok(r)
+}
+
+/// The recovery record, if the store holds one, and its revision. One that does not decode is an
+/// error.
+pub async fn read_recovery(store: &Store) -> Result<Option<(Recovery, u64)>, MemberError> {
+    let key = recovery_key()?;
+    match store.get(&key).await? {
+        None => Ok(None),
+        Some(v) => Ok(Some((
+            decode_recovery(&v.value).map_err(format_error(key.as_str()))?,
+            v.revision,
+        ))),
+    }
+}
+
+/// Changes the recovery record of `generation` with `change`, which says whether it changed it,
+/// by compare-and-swap on what was read; nothing is written when it did not, or when the store
+/// holds no record or one of another generation (a later recovery). The record as it is now
+/// (`None` without one).
+pub async fn update_recovery(
+    store: &Store,
+    generation: u64,
+    change: impl FnOnce(&mut Recovery) -> bool,
+) -> Result<Option<Recovery>, MemberError> {
+    let Some((mut r, revision)) = read_recovery(store).await? else {
+        return Ok(None);
+    };
+    if r.generation != generation || !change(&mut r) {
+        return Ok(Some(r));
+    }
+    let key = recovery_key()?;
+    let value = encode_recovery(&r).map_err(format_error(key.as_str()))?;
+    store
+        .put(key, value, Precondition::Revision(revision))
+        .await?;
+    Ok(Some(r))
 }
 
 /// The recovered controller of [`Members::recoverable`]: its record's node.

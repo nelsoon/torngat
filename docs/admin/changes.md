@@ -112,8 +112,16 @@ node; without them no update can be made.
   voter, ends the other memberships, takes the controller roles away from other nodes, drops join and renewal tokens
   and keeps only the administrator key given. It refuses while another voter answers. `--show` prints what the copy
   holds and changes nothing. See [A cluster that lost most of its controllers](backup.md#a-cluster-that-lost-most-of-its-controllers).
-- **Known gap**: the other controllers are not told about the recovery yet. Keep each off, and run
-  `torngatd member reset` on it before it starts again; never start two of them together.
+- The recovered controller calls the other controllers until each stands down: one whose own copy has no working
+  leader, or a leader newer than the recovery, leaves and is wiped at its next start; one whose leader has led since
+  before the recovery refuses it, and the recovered controller then stands down for good (`recover.json` phase `void`:
+  it serves no store and no API, its control endpoint sends nodes to that leader; `torngatd member reset` clears it).
+  See [The other controllers](backup.md#the-other-controllers).
+- A controller or standby leaves on an instruction only when its own copy of the store confirms that its membership
+  ended, or after a minute without a working leader (log: `not acted on, tried again`).
+- Peer protocol: a new call, `Recovered`. A controller of the previous version refuses it as unknown: it is not
+  told, so upgrade every controller before you recover one.
+- A restore no longer carries a recovery record of the backup's cluster.
 - While a recovery is cut short (`/var/lib/torngat/recover.json`), `torngatd run`, `member reset`, `set-admin-key`,
   `new-recovery-code` and a restore in place refuse: run `torngatd recover-store` again.
 

@@ -1680,6 +1680,7 @@ mod recovery_tests {
                 },
             ],
             state: RecoveryState::Active,
+            refused_by: None,
         }
     }
 
@@ -1720,6 +1721,94 @@ mod recovery_tests {
             },
         )]);
         assert_eq!(m.records().count() + m.unreadable().count(), 0);
+    }
+
+    /// Known answer of a void recovery record (10c, same version 1): the old leader that refused
+    /// it is named; a void record without it, or an active one with it, is refused. Only ever
+    /// added to.
+    #[test]
+    fn the_void_recovery_record_known_answer() {
+        let text = format!(
+            r#"{{"version":1,"generation":1,"time":"2027-01-01T00:00:00Z","id":1,"forced":{{"term":7,"leader":1,"index":42}},"vote_before":{{"term":6,"node":2,"committed":true}},"old_voters":[{{"id":2,"node":"c2","address":"10.0.0.2:7445","spki_sha256":"{}","state":"waiting"}},{{"id":3,"node":"c3","spki_sha256":"{}","state":"left"}}],"state":"void","refused_by":{{"id":2,"node":"c2"}}}}"#,
+            "ab".repeat(32),
+            "cd".repeat(32)
+        );
+        let void = Recovery {
+            state: RecoveryState::Void,
+            refused_by: Some(RefusedBy {
+                id: 2,
+                node: name("c2"),
+            }),
+            ..sample()
+        };
+        assert_eq!(
+            String::from_utf8(encode_recovery(&void).unwrap()).unwrap(),
+            text
+        );
+        assert_eq!(decode_recovery(text.as_bytes()).unwrap(), void);
+        for bad in [
+            text.replace(r#""state":"void""#, r#""state":"active""#),
+            text.replace(r#","refused_by":{"id":2,"node":"c2"}"#, ""),
+            text.replace(r#""node":"c2"}}"#, r#""node":"c2","x":1}}"#),
+        ] {
+            assert!(decode_recovery(bad.as_bytes()).is_err(), "{bad}");
+        }
+        for wrong in [
+            Recovery {
+                refused_by: None,
+                ..void.clone()
+            },
+            Recovery {
+                state: RecoveryState::Active,
+                ..void.clone()
+            },
+        ] {
+            assert!(encode_recovery(&wrong).is_err());
+        }
+    }
+
+    /// The record is changed only for its own generation, by compare-and-swap, and only when the
+    /// change says it changed it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_recovery_record_is_changed_only_for_its_generation() {
+        let dir = TempDir::new().unwrap();
+        let s = one(dir.path()).await;
+        assert_eq!(update_recovery(&s, 1, |_| true).await.unwrap(), None);
+        write_recovery(&s, sample()).await.unwrap();
+        let rev = |s: &Store| {
+            let s = s.clone();
+            async move {
+                s.get(&recovery_key().unwrap())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .revision
+            }
+        };
+        let before = rev(&s).await;
+        let other = update_recovery(&s, 2, |r| {
+            r.old_voters[0].state = OldVoterState::Left;
+            true
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(other, sample(), "another generation: unchanged");
+        assert_eq!(
+            update_recovery(&s, 1, |_| false).await.unwrap(),
+            Some(sample())
+        );
+        assert_eq!(rev(&s).await, before, "nothing written");
+        let left = update_recovery(&s, 1, |r| {
+            r.old_voters[0].state = OldVoterState::Left;
+            true
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(left.old_voters[0].state, OldVoterState::Left);
+        assert_eq!(read_recovery(&s).await.unwrap().unwrap().0, left);
+        s.shutdown().await.unwrap();
     }
 
     /// The recovery record's generation is 1, then one more for each recovery; a stored record

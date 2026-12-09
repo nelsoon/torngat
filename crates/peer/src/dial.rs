@@ -196,6 +196,21 @@ impl Dialer {
         Ok(channel)
     }
 
+    /// A new connection to `member` as the caller names it, not as this replica's records hold
+    /// it (the meeting rule's call to an old voter, whose record is removed here:
+    /// [`crate::recovered::tell`]), verified for its name and recorded key, from this member's own
+    /// recorded address. Not kept: one per call.
+    pub(crate) fn channel_to(&self, member: &Member) -> Result<Channel, CallError> {
+        let source = self
+            .roster
+            .members()
+            .ok_or(CallError::Unavailable)?
+            .by_id(self.own)
+            .filter(|m| !m.removed)
+            .map(|m| m.address.ip());
+        self.connect(member, source)
+    }
+
     /// Logs at error, once a minute per cause and member, a failure Raft sees only as
     /// "unreachable" but that no retry repairs: a snapshot over the bound, this member refused
     /// as removed, or a protocol number the other member does not support.

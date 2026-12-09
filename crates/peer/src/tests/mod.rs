@@ -6,6 +6,7 @@
 
 mod append;
 mod cluster;
+mod recovered;
 mod roles;
 mod sockets;
 mod stored;
@@ -203,6 +204,8 @@ pub(crate) struct Cluster {
     pub config: openraft::Config,
     pub nodes: BTreeMap<NodeId, Running>,
     listeners: BTreeMap<NodeId, tokio::net::TcpListener>,
+    /// The meeting rule's answer of the listeners started from now on (none: they refuse it).
+    pub meeting: Option<crate::recovered::Meeting>,
 }
 
 impl Cluster {
@@ -218,6 +221,7 @@ impl Cluster {
             config: torngat_store::default_config(),
             nodes: BTreeMap::new(),
             listeners: BTreeMap::new(),
+            meeting: None,
         }
     }
 
@@ -299,8 +303,12 @@ impl Cluster {
         if let Some(b) = bootstrap {
             authority = authority.with_bootstrap(b);
         }
-        let listener = PeerListener::new(Arc::new(authority), self.ca.cert_der(), listener_cert)
-            .with_limits(self.limits);
+        let mut listener =
+            PeerListener::new(Arc::new(authority), self.ca.cert_der(), listener_cert)
+                .with_limits(self.limits);
+        if let Some(m) = self.meeting.clone() {
+            listener = listener.with_meeting(m);
+        }
         let stats = listener.stats();
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let tcp = self.listeners.remove(&id).unwrap();

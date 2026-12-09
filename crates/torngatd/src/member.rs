@@ -476,6 +476,9 @@ pub(crate) struct Ctx {
     /// controller certificate, the keys a leader needs: [`crate::promotion`]); `None`: it does not
     /// (tests that play the controller themselves).
     pub promotion: Option<Box<torngat_agent::AgentConfig>>,
+    /// The leave guard of this member ([`crate::meeting::Guard`]): its replica set while its
+    /// standby runs.
+    pub guard: crate::meeting::Guard,
     /// Tests only: instructions name loopback addresses, which [`MemberInstruction::validate`]
     /// refuses; they are checked with a reachable address in their place.
     #[cfg(test)]
@@ -488,6 +491,7 @@ impl Ctx {
         data: &Path,
         cfg: &NodeConfig,
         agent: &torngat_agent::AgentConfig,
+        guard: crate::meeting::Guard,
     ) -> Res<Self> {
         let ca = chain_der(std::str::from_utf8(&agent.ca_pem)?)?;
         let ca_der = ca
@@ -507,6 +511,7 @@ impl Ctx {
             failed_starts: Arc::default(),
             ignored_addresses: std::sync::Mutex::default(),
             ignored_joins: std::sync::Mutex::default(),
+            guard,
             #[cfg(test)]
             on_loopback: false,
         })
@@ -745,7 +750,10 @@ pub(crate) async fn run(
             && tokio::time::Instant::now() >= start_at
         {
             match Standby::start(&ctx, m).await {
-                Ok(s) => standby = Some(s),
+                Ok(s) => {
+                    ctx.guard.follow(s.wired.clone());
+                    standby = Some(s);
+                }
                 Err(e) => {
                     ctx.failed_starts
                         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -821,7 +829,7 @@ pub(crate) async fn run(
             }
             Err(e) => {
                 tracing::error!(error = %e, "cannot act on this node's membership: tried again");
-                act_at = Some(tokio::time::Instant::now() + RETRY);
+                act_at = Some(tokio::time::Instant::now() + ctx.guard.retry_after(&*e, RETRY));
             }
         }
     }
@@ -915,7 +923,7 @@ pub(crate) enum Outcome {
 /// its membership count ([`act_as_controller`]).
 pub(crate) async fn act(ctx: &Ctx, json: &[u8]) -> Res<Outcome> {
     if ctx.cfg.role == Role::Controller {
-        return act_as_controller(&ctx.data, &instruction(ctx, json)?);
+        return act_as_controller(&ctx.data, &instruction(ctx, json)?, &ctx.guard);
     }
     let i = instruction(ctx, json)?;
     let held = ctx.cfg.member.as_ref();
@@ -958,7 +966,7 @@ pub(crate) async fn act(ctx: &Ctx, json: &[u8]) -> Res<Outcome> {
         // controller's, not taken.
         (MemberAction::Join, Some(id)) if i.id < id => Ok(Outcome::Stay),
         // A later membership of this cluster: the one held is over.
-        (MemberAction::Join, Some(_)) => end(ctx),
+        (MemberAction::Join, Some(id)) => end(ctx, id),
         // The membership whose copy was cleared here (`torngatd member reset`), still current in
         // its cluster: joining it again under that id, with no log, is not taken.
         (MemberAction::Join, None)
@@ -980,7 +988,7 @@ pub(crate) async fn act(ctx: &Ctx, json: &[u8]) -> Res<Outcome> {
             join(ctx, &i).await?;
             Ok(Outcome::Joined)
         }
-        (MemberAction::Leave, Some(id)) if id == i.id && same_cluster => end(ctx),
+        (MemberAction::Leave, Some(id)) if id == i.id && same_cluster => end(ctx, id),
         (MemberAction::Leave, _) => Ok(Outcome::Stay),
     }
 }
@@ -1030,8 +1038,14 @@ fn switch(data: &Path, id: NodeId, cluster: &str) -> Res<bool> {
 /// address its agent then takes when `node.json` has none): as a plain node it dials its list, and
 /// nothing else without a `controller` address. Without one such a leave or join is refused with an
 /// error, and tried again by [`follow_as_controller`] (the list comes in the same stream as the
-/// instruction). Anything else changes nothing.
-pub(crate) fn act_as_controller(data: &Path, i: &MemberInstruction) -> Res<Outcome> {
+/// instruction). It is also refused, and tried again, while the leave guard does not allow it
+/// (`guard`, [`crate::meeting::Guard::allows`]: its own replica does not confirm it and has had a
+/// working leader within the last minute). Anything else changes nothing.
+pub(crate) fn act_as_controller(
+    data: &Path,
+    i: &MemberInstruction,
+    guard: &crate::meeting::Guard,
+) -> Res<Outcome> {
     let _held = SECTION
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1046,35 +1060,70 @@ pub(crate) fn act_as_controller(data: &Path, i: &MemberInstruction) -> Res<Outco
     if cfg.role != Role::Controller || !ended {
         return Ok(Outcome::Stay);
     }
-    if crate::listed_controller(&cfg, data).is_err() {
+    guard.allows(held.id, true)?;
+    let why = format!("{:?} of member {}", i.action, i.id);
+    end_as_controller(data, &mut cfg, &why)?;
+    Ok(Outcome::Ended)
+}
+
+/// Ends this controller's membership on disk, as a leave does ([`act_as_controller`], under the
+/// section's lock): `node.json` written back with the role of an agent and no section, only when
+/// its list of controllers names another one. For the meeting rule's `left`
+/// ([`crate::meeting::OldVoter`]), which the guard does not hold back.
+pub(crate) fn leave_as_controller(data: &Path) -> Res<()> {
+    let _held = SECTION
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut cfg = crate::node_config(data)?;
+    if cfg.role != Role::Controller || cfg.member.is_none() {
+        return Err("this node is not a controller member".into());
+    }
+    end_as_controller(data, &mut cfg, "told by a controller recovered alone")
+}
+
+/// `cfg` (a controller's, read under the section's lock) written back as a plain node's, if its
+/// list names another controller; `why` says what ended it.
+fn end_as_controller(data: &Path, cfg: &mut NodeConfig, why: &str) -> Res<()> {
+    if crate::listed_controller(cfg, data).is_err() {
         return Err(format!(
-            "told its membership of its cluster ended ({:?} of member {}) while its list of \
-             controllers names no other controller: tried again once it does",
-            i.action, i.id
+            "told its membership of its cluster ended ({why}) while its list of controllers \
+             names no other controller: tried again once it does"
         )
         .into());
     }
     cfg.role = Role::Agent;
     cfg.member = None;
-    crate::replace_private(&data.join("node.json"), &serde_json::to_vec_pretty(&cfg)?)?;
+    crate::replace_private(&data.join("node.json"), &serde_json::to_vec_pretty(&*cfg)?)?;
     tracing::warn!(
-        member = i.id,
+        why,
         "this controller's membership of the store ended: restarting as a plain node"
     );
-    Ok(Outcome::Ended)
+    Ok(())
 }
 
 /// What the controller tells a node whose role is the controller's, acted on as it changes
-/// ([`act_as_controller`]): ends once its membership ended (its `node.json` written back as an
-/// agent's), with why `torngatd` restarts. A failure is logged and tried again.
+/// ([`act_as_controller`], under `guard`): ends once its membership ended (its `node.json` written
+/// back as an agent's), with why `torngatd` restarts; also once `left` is set (it answered `left`
+/// to a controller recovered alone, its `node.json` written so already). A failure is logged and
+/// tried again.
 pub(crate) async fn follow_as_controller(
     data: PathBuf,
     mut told: tokio::sync::watch::Receiver<Option<Vec<u8>>>,
+    guard: crate::meeting::Guard,
+    mut left: tokio::sync::watch::Receiver<bool>,
 ) -> Res<&'static str> {
     loop {
-        if told.changed().await.is_err() {
-            // The agent is gone: the daemon ends with it.
-            std::future::pending::<()>().await;
+        tokio::select! {
+            r = told.changed() => if r.is_err() {
+                // The agent is gone: the daemon ends with it.
+                std::future::pending::<()>().await;
+            },
+            ok = async { left.wait_for(|l| *l).await.is_ok() } => if ok {
+                return Ok("this controller's membership of the store ended: a controller \
+                           recovered alone replaced it");
+            } else {
+                std::future::pending::<()>().await;
+            },
         }
         let Some(json) = told.borrow_and_update().clone() else {
             continue;
@@ -1083,7 +1132,7 @@ pub(crate) async fn follow_as_controller(
             .map_err(Into::into)
             .and_then(|i| {
                 i.validate()?;
-                act_as_controller(&data, &i)
+                act_as_controller(&data, &i, &guard)
             });
         match acted {
             Ok(Outcome::Ended) => {
@@ -1092,7 +1141,7 @@ pub(crate) async fn follow_as_controller(
             Ok(_) => {}
             Err(e) => {
                 tracing::error!(error = %e, "cannot act on this node's membership: tried again");
-                tokio::time::sleep(RETRY).await;
+                tokio::time::sleep(guard.retry_after(&*e, RETRY)).await;
                 told.mark_changed();
             }
         }
@@ -1119,9 +1168,11 @@ fn instruction(ctx: &Ctx, json: &[u8]) -> Res<MemberInstruction> {
     Ok(i)
 }
 
-/// Ends this node's membership on disk: its section is written away (the store and member
-/// certificates are wiped once the standby stopped: [`leave`]).
-fn end(ctx: &Ctx) -> Res<Outcome> {
+/// Ends member `id`'s membership on disk, if the leave guard allows it
+/// ([`crate::meeting::Guard::allows`]; else an error, tried again): its section is written away
+/// (the store and member certificates are wiped once the standby stopped: [`leave`]).
+fn end(ctx: &Ctx, id: NodeId) -> Res<Outcome> {
+    ctx.guard.allows(id, false)?;
     write_section(&ctx.data, &ctx.cfg, None)?;
     Ok(Outcome::Ended)
 }
@@ -1320,6 +1371,7 @@ pub(crate) mod tests {
             ignored_addresses: std::sync::Mutex::default(),
             ignored_joins: std::sync::Mutex::default(),
             promotion: None,
+            guard: crate::meeting::Guard::open(),
             on_loopback: false,
         }
     }
@@ -2045,7 +2097,7 @@ pub(crate) mod tests {
         };
         for other in [join, leave_of(3, 1), leave_of(2, 2)] {
             assert_eq!(
-                act_as_controller(d, &other).unwrap(),
+                act_as_controller(d, &other, &crate::meeting::Guard::open()).unwrap(),
                 Outcome::Stay,
                 "{other:?}"
             );
@@ -2055,14 +2107,14 @@ pub(crate) mod tests {
             );
         }
         // No list naming another controller yet: refused, to be tried again, nothing written.
-        assert!(act_as_controller(d, &leave_of(2, 1)).is_err());
+        assert!(act_as_controller(d, &leave_of(2, 1), &crate::meeting::Guard::open()).is_err());
         assert_eq!(
             std::fs::read(d.join("node.json")).unwrap(),
             serde_json::to_vec_pretty(&cfg).unwrap()
         );
         list(d, &[("ctl", 1, 1)]);
         assert_eq!(
-            act_as_controller(d, &leave_of(2, 1)).unwrap(),
+            act_as_controller(d, &leave_of(2, 1), &crate::meeting::Guard::open()).unwrap(),
             Outcome::Ended
         );
         let left = crate::node_config(d).unwrap();
@@ -2103,7 +2155,7 @@ pub(crate) mod tests {
             instruction(9, 2, MemberAction::Join),
         ] {
             assert_eq!(
-                act_as_controller(d, &other).unwrap(),
+                act_as_controller(d, &other, &crate::meeting::Guard::open()).unwrap(),
                 Outcome::Stay,
                 "{other:?}"
             );
@@ -2120,7 +2172,12 @@ pub(crate) mod tests {
         );
         list(d, &[("ctl", 1, 1)]);
         assert_eq!(
-            act_as_controller(d, &instruction(9, 1, MemberAction::Join)).unwrap(),
+            act_as_controller(
+                d,
+                &instruction(9, 1, MemberAction::Join),
+                &crate::meeting::Guard::open()
+            )
+            .unwrap(),
             Outcome::Ended
         );
         let left = crate::node_config(d).unwrap();
@@ -2158,7 +2215,9 @@ pub(crate) mod tests {
             hold_keys(d, &ca);
             let before = std::fs::read(d.join("node.json")).unwrap();
             let refused = |why: &str| {
-                let e = act_as_controller(d, &told).unwrap_err().to_string();
+                let e = act_as_controller(d, &told, &crate::meeting::Guard::open())
+                    .unwrap_err()
+                    .to_string();
                 assert!(e.contains("names no other controller"), "{why}: {e}");
                 assert_eq!(std::fs::read(d.join("node.json")).unwrap(), before, "{why}");
                 for kept in ["pki/ca.key", "keys/platform.key"] {
@@ -2177,7 +2236,7 @@ pub(crate) mod tests {
 
             list(d, &[("s2", 1, 9), ("c3", 3, 10)]);
             assert_eq!(
-                act_as_controller(d, &told).unwrap(),
+                act_as_controller(d, &told, &crate::meeting::Guard::open()).unwrap(),
                 Outcome::Ended,
                 "{told:?}"
             );
