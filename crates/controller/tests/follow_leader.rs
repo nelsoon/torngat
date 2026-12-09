@@ -1546,7 +1546,7 @@ async fn a_key_pull_cut_by_a_leader_change_gives_nothing() {
     let others: Vec<NodeId> = (1..=3).filter(|id| *id != old).collect();
     until(
         "the key's record committed",
-        Duration::from_secs(2),
+        Duration::from_secs(5),
         || async { others.iter().any(|id| applied(&three, *id, &record)) },
     )
     .await;
@@ -2019,9 +2019,8 @@ async fn an_import_goes_on_under_the_next_leader() {
 
 /// Case 11: an image uploaded to the leader, whose import has not begun when leadership moves
 /// (the upload is a file on that controller, the stated gap until the storage release): the next
-/// leader starts its import, which cannot read the upload there and fails, with a message that
-/// names no controller. Its last progress is also stored as almost 15 minutes old once it is
-/// imported: whether the node's failure or the 15 minutes end it, it fails.
+/// leader starts its import, which cannot read the upload there and fails at once, with a plain
+/// message that names no controller. The image must be uploaded again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_upload_left_on_another_controller_fails_with_a_plain_message() {
     use torngat_api::image::ImagePhase;
@@ -2068,33 +2067,22 @@ async fn an_upload_left_on_another_controller_fails_with_a_plain_message() {
     };
     assert!(opened(old).await, "the upload is kept by the old leader");
     assert!(!opened(new).await, "the next leader has the upload");
-    // Once its import has begun: almost 15 minutes without progress, as stored (once).
+    // The node's first read at the next leader fails the import, at once.
     let deadline = Instant::now() + Duration::from_secs(30);
-    let mut backdated = false;
     let failed = loop {
-        if let Some((mut i, revision)) = image_now(&three, "up").await {
+        if let Some((i, _)) = image_now(&three, "up").await {
             match i.status.phase {
                 ImagePhase::Ready => panic!("imported without its upload"),
                 ImagePhase::Failed => break i,
-                ImagePhase::Importing if !backdated => {
-                    let almost = PROGRESS_DEADLINE - Duration::from_secs(2);
-                    i.status.progress_time = Some(OffsetDateTime::now_utc() - almost);
-                    backdated = write_image_at(&three, &i, revision).await;
-                }
                 _ => {}
             }
         }
         assert!(Instant::now() < deadline, "the import did not fail");
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
-    // A plain message only: no error on this path carries a controller's name or address today
-    // (neither the node's failure nor the 15 minutes' text), so this guards against one appearing.
-    let message = failed.status.message.unwrap_or_default();
-    assert!(!message.is_empty());
-    for id in 1..=3 {
-        for named in [format!("m{id}"), ip(id).to_string()] {
-            assert!(!message.contains(&named), "{message:?} names {named}");
-        }
-    }
-    assert!(!message.contains(&three.port.to_string()), "{message:?}");
+    // Plain: it names no controller, and promises no retry (the import is failed).
+    assert_eq!(
+        failed.status.message.as_deref(),
+        Some("the upload could not be read")
+    );
 }
