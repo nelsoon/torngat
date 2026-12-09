@@ -9,8 +9,9 @@ repository.workspace = true
 publish = false
 
 [dependencies]
-pem = "4"
+base64 = "0.23"
 serde.workspace = true
+rustix = { version = "1.1", features = ["fs", "process"] }
 serde_json.workspace = true
 thiserror.workspace = true
 tokio = { version = "1.35", features = ["io-util", "macros", "net", "rt", "sync", "time"] }

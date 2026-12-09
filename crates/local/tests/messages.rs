@@ -19,6 +19,10 @@ fn chain() -> Chain {
     Chain::try_from(CERT.to_owned()).unwrap_or_else(|e| unreachable!("{e}"))
 }
 
+fn cert() -> Certificate {
+    Certificate::try_from(CERT.to_owned()).unwrap_or_else(|e| unreachable!("{e}"))
+}
+
 fn csr() -> Csr {
     Csr::try_from(CSR.to_owned()).unwrap_or_else(|e| unreachable!("{e}"))
 }
@@ -102,7 +106,7 @@ fn answer_known_answers() -> Res {
     answer(
         Answer::Hello(Some(Membership {
             node: Name::new("n1")?,
-            ca: chain(),
+            ca: cert(),
             member: None,
             services: false,
             end: true,
@@ -113,7 +117,7 @@ fn answer_known_answers() -> Res {
     answer(
         Answer::Hello(Some(Membership {
             node: Name::new("n2")?,
-            ca: chain(),
+            ca: cert(),
             member: Some(Member {
                 id: 4,
                 cluster: UID.into(),
@@ -137,7 +141,7 @@ fn answer_known_answers() -> Res {
     answer(
         Answer::Hello(Some(Membership {
             node: Name::new("n1")?,
-            ca: chain(),
+            ca: cert(),
             member: Some(Member {
                 id: 1,
                 cluster: UID.into(),
@@ -265,7 +269,8 @@ fn chains_compare_by_their_certificates() -> Res {
 fn unknown_fields_and_kinds_are_refused() {
     assert!(Request::decode(b'H', br#"{"protocol":1,"release":"r","x":1}"#).is_err());
     assert!(Request::decode(b'N', br#"{"x":1}"#).is_err());
-    assert!(Request::decode(b'R', br#"{"cleared":true}"#).is_err());
+    // A name no version will use as a field.
+    assert!(Request::decode(b'R', br#"{"x":true}"#).is_err());
     assert!(Answer::decode(b'r', br#"{"x":1}"#).is_err());
     assert!(matches!(
         Request::decode(b'S', b"{}"),
@@ -380,4 +385,93 @@ fn a_decoding_error_does_not_quote_what_was_sent() {
         assert!(!e.is_empty(), "{b}");
         assert!(!e.contains("SECRET"), "{e}");
     }
+}
+
+// Strict PEM: only BEGIN, base64 lines and END, with only white space between blocks.
+#[test]
+fn pem_is_read_strictly() {
+    let cases = [
+        // Text between blocks.
+        format!("{CERT}junk\n{CERT}"),
+        // Header lines inside a block.
+        "-----BEGIN CERTIFICATE-----\nProc-Type: 4,ENCRYPTED\n\nAQID\n-----END CERTIFICATE-----\n"
+            .to_owned(),
+        // Trailing text that ends in five dashes.
+        format!("{CERT}junk-----"),
+        // A blank line inside a block.
+        "-----BEGIN CERTIFICATE-----\nAQ\n\nID\n-----END CERTIFICATE-----\n".to_owned(),
+        // A character outside base64.
+        "-----BEGIN CERTIFICATE-----\nAQ*D\n-----END CERTIFICATE-----\n".to_owned(),
+        // An END of another tag.
+        "-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE REQUEST-----\n".to_owned(),
+        // Text on the BEGIN line.
+        "-----BEGIN CERTIFICATE----- x\nAQID\n-----END CERTIFICATE-----\n".to_owned(),
+        // Base64 that does not decode.
+        "-----BEGIN CERTIFICATE-----\nAQI\n-----END CERTIFICATE-----\n".to_owned(),
+    ];
+    for c in &cases {
+        assert!(Chain::try_from(c.clone()).is_err(), "{c:?}");
+    }
+    assert!(Csr::try_from(format!("{CSR}junk-----")).is_err());
+}
+
+/// Everything an error shows: its text and Debug form, and its sources'.
+fn shown(e: &dyn std::error::Error) -> String {
+    let mut seen = format!("{e} {e:?} ");
+    let mut at = e.source();
+    while let Some(s) = at {
+        seen += &format!("{s} {s:?} ");
+        at = s.source();
+    }
+    seen
+}
+
+// A decoding error quotes nothing sent, in its text, its Debug form or its source, for requests
+// and answers.
+#[test]
+fn a_decoding_error_quotes_nothing_anywhere() {
+    for (k, b) in [
+        (b'P', r#"{"id":"SECRET-KEY-BYTES","csr":"x"}"#),
+        (b'H', r#"{"protocol":1,"release":"r","SECRET-KEY-BYTES":1}"#),
+        (b'R', r#"{"services":"SECRET-KEY-BYTES"}"#),
+        (b'H', r#"SECRET-KEY-BYTES"#),
+    ] {
+        let e = Request::decode(k, b.as_bytes()).err().map(|e| shown(&e));
+        let e = e.unwrap_or_default();
+        assert!(!e.is_empty(), "{b}");
+        assert!(!e.contains("SECRET"), "{e}");
+    }
+    for (k, b) in [
+        (b'p', r#"{"chain":7,"SECRET-KEY-BYTES":1}"#),
+        (b'h', r#"{"node":"SECRET-KEY-BYTES"}"#),
+        (b'E', r#"{"code":"SECRET-KEY-BYTES","detail":""}"#),
+    ] {
+        let e = Answer::decode(k, b.as_bytes()).err().map(|e| shown(&e));
+        let e = e.unwrap_or_default();
+        assert!(!e.is_empty(), "{b}");
+        assert!(!e.contains("SECRET"), "{e}");
+    }
+}
+
+// Version 1: a refusal for good, distinct from `failed` and `unavailable`.
+#[test]
+fn the_denied_refusal_known_answer() -> Res {
+    answer(
+        Answer::Refused(Refusal::new(Code::Denied, "why")),
+        b'E',
+        r#"{"code":"denied","detail":"why"}"#,
+    )?;
+    assert!(!Refusal::new(Code::Denied, "").closes());
+    Ok(())
+}
+
+// The CA of a hello is one certificate: a chain there is refused.
+#[test]
+fn the_ca_is_one_certificate() {
+    let two = serde_json::to_string(&format!("{CERT}{CERT}")).unwrap_or_default();
+    let b = format!(r#"{{"node":"n1","ca":{two},"services":false,"end":false}}"#);
+    assert!(Answer::decode(b'h', b.as_bytes()).is_err());
+    assert!(Certificate::try_from(format!("{CERT}{CERT}")).is_err());
+    assert!(Certificate::try_from(CSR.to_owned()).is_err());
+    assert!(Csr::try_from(CSR.to_owned()).is_ok_and(|c| c.der() == vec![4, 5, 6]));
 }

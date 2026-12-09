@@ -39,92 +39,147 @@ pub const MAX_CHAIN: usize = 8;
 pub enum MessageError {
     #[error("unknown frame kind {0:#04x}")]
     Kind(u8),
-    /// Only the class of the error and where it is: serde's text can quote the input.
-    #[error("malformed body ({:?} error at line {}, column {})", .0.classify(), .0.line(), .0.column())]
-    Body(#[from] serde_json::Error),
+    /// Only the class of the error and where it is, and no source: serde's own error can quote
+    /// the input, in its text and in its `Debug` form.
+    #[error("malformed body ({class:?} error at line {line}, column {column})")]
+    Body {
+        class: serde_json::error::Category,
+        line: usize,
+        column: usize,
+    },
     #[error("{0}")]
     Invalid(&'static str),
 }
 
-/// A certificate request, PEM: exactly one `CERTIFICATE REQUEST` block and nothing else.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
-pub struct Csr(String);
+impl From<serde_json::Error> for MessageError {
+    fn from(e: serde_json::Error) -> Self {
+        Self::Body {
+            class: e.classify(),
+            line: e.line(),
+            column: e.column(),
+        }
+    }
+}
 
-/// A certificate chain, PEM: one to [`MAX_CHAIN`] `CERTIFICATE` blocks and nothing else.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
-pub struct Chain(String);
-
-/// The blocks of `s` if it is PEM blocks of `tag` only, from one to `most`, with only white space
-/// around and between them. Anything else (a key, text outside a block, a block cut short) is
-/// refused.
-fn blocks_of(s: &str, tag: &str, most: usize) -> Result<Vec<pem::Pem>, MessageError> {
+/// The blocks of `s` (DER), read strictly: from one to `most` blocks of `tag`, each its
+/// `-----BEGIN <tag>-----` line, one or more lines of base64 only, its `-----END <tag>-----`
+/// line; only white space around and between blocks. Anything else is refused: another tag (a
+/// key), headers, text outside a block, a blank line inside one, a block cut short.
+fn blocks_of(s: &str, tag: &str, most: usize) -> Result<Vec<Vec<u8>>, MessageError> {
+    use base64::Engine as _;
     const BAD: MessageError = MessageError::Invalid("not PEM of the expected kind");
-    let t = s.trim();
-    if !t.starts_with("-----BEGIN ") || !t.ends_with("-----") {
+    let begin = format!("-----BEGIN {tag}-----");
+    let end = format!("-----END {tag}-----");
+    let base64_line = |l: &str| {
+        !l.is_empty()
+            && l.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b))
+    };
+    let mut blocks = Vec::new();
+    let mut inside: Option<String> = None;
+    for line in s.trim().lines() {
+        match &mut inside {
+            None if line.trim().is_empty() => {}
+            None if line == begin => inside = Some(String::new()),
+            Some(b64) if line == end && !b64.is_empty() => {
+                let der = base64::engine::general_purpose::STANDARD
+                    .decode(b64.as_bytes())
+                    .map_err(|_| BAD)?;
+                blocks.push(der);
+                inside = None;
+            }
+            Some(b64) if base64_line(line) => b64.push_str(line),
+            _ => return Err(BAD),
+        }
+    }
+    if inside.is_some() || blocks.is_empty() || blocks.len() > most {
         return Err(BAD);
     }
-    let blocks = pem::parse_many(t).map_err(|_| BAD)?;
-    let ok = !blocks.is_empty()
-        && blocks.len() <= most
-        && t.matches("-----BEGIN ").count() == blocks.len()
-        && t.matches("-----END ").count() == blocks.len()
-        && blocks
-            .iter()
-            .all(|b| b.tag() == tag && !b.contents().is_empty());
-    if ok { Ok(blocks) } else { Err(BAD) }
+    Ok(blocks)
 }
 
-impl TryFrom<String> for Csr {
-    type Error = MessageError;
-    fn try_from(s: String) -> Result<Self, MessageError> {
-        blocks_of(&s, "CERTIFICATE REQUEST", 1)?;
-        Ok(Self(s))
-    }
+/// A string-backed PEM type: checked by [`blocks_of`] whenever it is made or read.
+macro_rules! pem_type {
+    ($(#[$doc:meta])* $name:ident, $tag:literal, $most:expr) => {
+        $(#[$doc])*
+        #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(try_from = "String", into = "String")]
+        pub struct $name(String);
+
+        impl TryFrom<String> for $name {
+            type Error = MessageError;
+            fn try_from(s: String) -> Result<Self, MessageError> {
+                blocks_of(&s, $tag, $most)?;
+                Ok(Self(s))
+            }
+        }
+
+        impl From<$name> for String {
+            fn from(c: $name) -> String {
+                c.0
+            }
+        }
+
+        impl $name {
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+
+            /// Its blocks (DER), in order.
+            fn blocks(&self) -> Vec<Vec<u8>> {
+                // Checked when made.
+                blocks_of(&self.0, $tag, $most).unwrap_or_default()
+            }
+        }
+    };
 }
 
-impl From<Csr> for String {
-    fn from(c: Csr) -> String {
-        c.0
-    }
-}
-
-impl Csr {
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl TryFrom<String> for Chain {
-    type Error = MessageError;
-    fn try_from(s: String) -> Result<Self, MessageError> {
-        blocks_of(&s, "CERTIFICATE", MAX_CHAIN)?;
-        Ok(Self(s))
-    }
-}
-
-impl From<Chain> for String {
-    fn from(c: Chain) -> String {
-        c.0
-    }
-}
+pem_type!(
+    /// A certificate request, PEM: exactly one `CERTIFICATE REQUEST` block and nothing else.
+    Csr,
+    "CERTIFICATE REQUEST",
+    1
+);
+pem_type!(
+    /// A certificate chain, PEM: one to [`MAX_CHAIN`] `CERTIFICATE` blocks and nothing else.
+    Chain,
+    "CERTIFICATE",
+    MAX_CHAIN
+);
+pem_type!(
+    /// One certificate, PEM: exactly one `CERTIFICATE` block and nothing else.
+    Certificate,
+    "CERTIFICATE",
+    1
+);
 
 impl Chain {
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-
     /// The certificates (DER), in order.
     pub fn der(&self) -> Vec<Vec<u8>> {
-        // Checked when made.
-        blocks_of(&self.0, "CERTIFICATE", MAX_CHAIN)
-            .map(|b| b.into_iter().map(pem::Pem::into_contents).collect())
-            .unwrap_or_default()
+        self.blocks()
     }
 
     /// The same certificates, however the PEM is laid out.
     pub fn same_as(&self, other: &Chain) -> bool {
+        self.der() == other.der()
+    }
+}
+
+impl Csr {
+    /// The request (DER).
+    pub fn der(&self) -> Vec<u8> {
+        self.blocks().concat()
+    }
+}
+
+impl Certificate {
+    /// The certificate (DER).
+    pub fn der(&self) -> Vec<u8> {
+        self.blocks().concat()
+    }
+
+    /// The same certificate, however the PEM is laid out.
+    pub fn same_as(&self, other: &Certificate) -> bool {
         self.der() == other.der()
     }
 }
@@ -145,9 +200,10 @@ pub struct Hello {
 pub struct Membership {
     /// The node's name.
     pub node: Name,
-    /// The cluster CA certificate the node holds. The program pins it at its first start for a
-    /// membership and refuses another one later ([`crate::client::Client`]).
-    pub ca: Chain,
+    /// The cluster CA certificate the node holds. The program pins it from an answer with a
+    /// member section whose membership has not ended, and refuses another one later
+    /// ([`crate::client::Client`]).
+    pub ca: Certificate,
     /// The node's member section; absent when it has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub member: Option<Member>,
@@ -194,8 +250,9 @@ pub struct NodeCertificate {
     pub chain: Chain,
 }
 
-/// `report`: the program's word on what it runs and holds. Every field is optional: a later
-/// version adds fields the same way.
+/// `report`: the program's word on what it runs and holds. Each report is the whole state, not a
+/// change: a field absent means not held or not running (no services, no peer protocol spoken,
+/// no controller key held), never "as before".
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Report {
@@ -258,6 +315,8 @@ pub enum Code {
     Unavailable,
     /// The agent tried and failed.
     Failed,
+    /// The leader or the agent refused it for good: do not ask again.
+    Denied,
 }
 
 /// A refusal: its code and a short text for the logs (no secret: none passes here).
@@ -348,7 +407,7 @@ impl Membership {
 }
 
 impl Report {
-    fn check(&self) -> Result<(), MessageError> {
+    fn check_controller_keys(&self) -> Result<(), MessageError> {
         match &self.controller_keys {
             Some(k) => k
                 .validate()
@@ -414,7 +473,7 @@ impl Request {
             kind::NODE_CERTIFICATE => Self::NodeCertificate(serde_json::from_slice(b)?),
             kind::REPORT => {
                 let r: Report = serde_json::from_slice(b)?;
-                r.check()?;
+                r.check_controller_keys()?;
                 Self::Report(r)
             }
             k => return Err(MessageError::Kind(k)),

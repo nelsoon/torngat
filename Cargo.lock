@@ -3542,7 +3542,8 @@ dependencies = [
 name = "torngat-local"
 version = "2026.1.0"
 dependencies = [
- "pem",
+ "base64 0.23.1",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
