@@ -200,13 +200,13 @@ manages no instance, and a console of an instance there fails (the node's log sa
 compute role`). When a node stops running the instance side (its last instance gone), it first empties the DHCP leases
 and the metadata table, so that no instance's data (user data included) stays there. If a table cannot be emptied,
 the log says `the instance network's tables cannot be emptied`: the node keeps the instance side, starts no instance,
-and tries again at each pass. `torngatd` also empties any table it finds each time it starts the agent without the
-instance side (once per start: a failure there is logged with the same message and not tried again). Until a write
-succeeds, or the node restarts (`/run` is emptied at boot), that table keeps the last instance's data, readable by
-root and the metadata service only. The bridge and the DHCP and metadata processes (`torngat-dhcp`, `torngat-meta`) keep
-running, serving nothing, until the node restarts. The rest of the node works whatever its roles: storage pools,
-volumes and their keys, image imports, its certificate, its connection to the controllers and, on a controller or
-standby, its copy of the store.
+and tries again at each pass. While the node runs without the instance side, `torngatd` also empties any table it
+finds, tried again every 10 seconds until it succeeds (the log says `the instance network's tables cannot be emptied:
+tried again`, then `the instance network's tables are emptied`). Until a write succeeds, or the node restarts (`/run`
+is emptied at boot), that table keeps the last instance's data, readable by root and the metadata service only. The
+bridge and the DHCP and metadata processes (`torngat-dhcp`, `torngat-meta`) keep running, serving nothing, until the
+node restarts. The rest of the node works whatever its roles: storage pools, volumes and their keys, image imports,
+its certificate, its connection to the controllers and, on a controller or standby, its copy of the store.
 
 - **A node that joins** keeps no roles yet, so it runs no instance side until it is told it has `compute`.
 - **When `compute` is given**, the node keeps its new roles, then its `torngatd` starts its agent again in the same
@@ -219,7 +219,9 @@ standby, its copy of the store.
   remain: kept until they are removed`. Meanwhile it **starts no instance**: not one placed on it since, not a stopped
   one you turn on again, not one whose process ended; each shows `failed` with the message `not started: this node's
   compute role is being removed`. Delete or move them; once the last one is gone the agent starts again without the
-  instance side. Give `compute` back instead, and the node starts them again.
+  instance side. Give `compute` back instead, and the node starts them again. An instance that is still assigned to
+  the node but never started there keeps that `failed` status once the node runs without the instance side: delete
+  it or move it.
 - **After a restart** the node decides again from the roles it keeps and the instances it has: a node with instances
   of its own starts them again when it keeps `compute`, or has no `roles.json` at all (one updated before its
   controllers: the "starts none" rule above does not apply to it). It does not when its kept roles lack `compute`

@@ -1321,7 +1321,8 @@ impl Kept {
         let instances = blocking(|| runtime.instances_kept());
         let mut kept = self.roles();
         let now = roles::guests(kept.on_disk.roles(), &instances);
-        if kept.guests.replace(now) != Some(now) {
+        let changed = kept.guests.replace(now) != Some(now);
+        if changed {
             match (now, &instances) {
                 (roles::Guests::Held(Some(n)), _) => tracing::warn!(
                     instances = n,
@@ -1333,7 +1334,8 @@ impl Kept {
             }
         }
         let restart = now.run() != runtime.guests();
-        if restart {
+        // Once per change: asked again at each pass while the restart waits (`left`).
+        if restart && changed {
             tracing::warn!(
                 guests = now.run(),
                 "whether the node runs its guest paths changed: the agent starts again \
@@ -1756,12 +1758,12 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                             // the session before the handlers below act on this message, and
                             // before the ready marker: the agent started again writes it.
                             kept.take_roles(f, lists.roles.as_deref());
-                            if kept.must_restart(runtime) {
-                                if left(network).await {
-                                    roles_changed = true;
-                                    return Ok(());
-                                }
-                                leaving = true;
+                            // `leaving` follows the latest decision: one that no longer drops
+                            // the guest paths (`compute` given back) releases its hold.
+                            leaving = kept.must_restart(runtime);
+                            if leaving && left(network).await {
+                                roles_changed = true;
+                                return Ok(());
                             }
                         }
                         if first {
@@ -1835,6 +1837,9 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                     // Its last instance gone (forgotten) on a node without `compute`: the agent
                     // starts again without its guest paths, after the network pass below.
                     restart = cfg.follow.is_some() && kept.must_restart(runtime);
+                    if !restart {
+                        leaving = false;
+                    }
                 }
                 // After the instances: their interfaces exist once they run. Before a restart
                 // too, so that what is left of the instances gone (their metadata, user data
