@@ -252,7 +252,6 @@ impl Watch {
     }
 }
 
-/// The member records among `rows` that decode, by id.
 /// The member records in `rows` (a read of the members' prefix, the pins included), each with
 /// `spki_sha256` the peer key pinned for that member (the key its peer listener presents, which
 /// the meeting rule dials it for and compares the old voters' answers with), never its node key;

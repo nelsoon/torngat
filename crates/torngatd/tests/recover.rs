@@ -600,6 +600,8 @@ fn a_recovery_keeps_the_uid_and_the_id_and_ends_the_others() {
     let d = &lost.data;
     let node_json = std::fs::read(d.join("node.json")).unwrap();
     let original = tree(&d.join("store"));
+    let member_dir = tree(&d.join("member"));
+    let member_key = std::fs::read(d.join("member/peer.key")).unwrap();
     // A copy a cut left behind, with no state file: removed and made again.
     std::fs::create_dir_all(d.join("store.new/junk")).unwrap();
 
@@ -638,6 +640,16 @@ fn a_recovery_keeps_the_uid_and_the_id_and_ends_the_others() {
     assert!(
         tree(&aside[0].join("store")) == original,
         "the original changed"
+    );
+    // The member key copied back, the same bytes (#144 S1-3), and the set-aside `member/` as it
+    // was: the key is now on disk twice.
+    assert_eq!(
+        std::fs::read(d.join("member/peer.key")).unwrap(),
+        member_key
+    );
+    assert!(
+        tree(&aside[0].join("member")) == member_dir,
+        "the set-aside member directory changed"
     );
     assert!(aside[0].join("section.json").is_file());
     // The original's history, read from a copy of it (opening a store writes its files).
@@ -1346,7 +1358,8 @@ fn an_interrupted_recovery_is_finished_or_started_again() {
     let (ok, out) = said(&lost.recover(&Lost::without(), &lost.confirm()));
     assert!(ok && out.contains("Recovered: controller n1"), "{out}");
 
-    // Cut inside the swap: the store moved aside, the copy not renamed yet.
+    // Cut inside the swap: the store and `member/` moved aside, the copy not renamed yet (the
+    // member key is copied back after the rename).
     let aside = std::fs::read_dir(d.join("replaced"))
         .unwrap()
         .next()
@@ -1355,20 +1368,45 @@ fn an_interrupted_recovery_is_finished_or_started_again() {
         .file_name()
         .into_string()
         .unwrap();
+    let kept = d.join("replaced").join(&aside).join("member");
+    let set_aside = tree(&kept);
+    let member_key = std::fs::read(kept.join("peer.key")).unwrap();
     let recovered = tree(&d.join("store"));
+    let swap_state = format!(
+        r#"{{"phase":"swap","version":1,"cluster":"{}","id":1,"forced":{{"term":9,"leader":1,"index":99}},"aside":"{aside}"}}"#,
+        lost.uid
+    );
     std::fs::rename(d.join("store"), d.join("store.new")).unwrap();
-    std::fs::write(
-        d.join("recover.json"),
-        format!(
-            r#"{{"phase":"swap","version":1,"cluster":"{}","id":1,"forced":{{"term":9,"leader":1,"index":99}},"aside":"{aside}"}}"#,
-            lost.uid
-        ),
-    )
-    .unwrap();
+    std::fs::remove_dir_all(d.join("member")).unwrap();
+    std::fs::write(d.join("recover.json"), &swap_state).unwrap();
     let (ok, out) = said(&lost.recover(&Lost::without(), ""));
     assert!(ok && out.contains("cut short was finished"), "{out}");
     assert!(tree(&d.join("store")) == recovered);
     assert!(!d.join("store.new").exists() && !d.join("recover.json").exists());
+    assert_eq!(
+        std::fs::read(d.join("member/peer.key")).unwrap(),
+        member_key
+    );
+    assert!(
+        tree(&kept) == set_aside,
+        "the set-aside member directory changed"
+    );
+
+    // Cut after the swap, before the member key was copied back: copied back by the run again.
+    std::fs::remove_dir_all(d.join("member")).unwrap();
+    std::fs::write(d.join("recover.json"), &swap_state).unwrap();
+    let (ok, out) = said(&lost.recover(&Lost::without(), ""));
+    assert!(ok && out.contains("cut short was finished"), "{out}");
+    assert!(tree(&d.join("store")) == recovered);
+    assert!(!d.join("recover.json").exists());
+    assert_eq!(
+        std::fs::read(d.join("member/peer.key")).unwrap(),
+        member_key
+    );
+    assert!(
+        tree(&kept) == set_aside,
+        "the set-aside member directory changed"
+    );
 }
 
 /// Row 14: while `recover.json` exists, in either phase, every command that opens or changes the

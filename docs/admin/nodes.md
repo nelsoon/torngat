@@ -253,8 +253,9 @@ torngat node set-roles n2 compute                                           # ta
 What happens then, by itself, within seconds once the node is connected:
 
 1. The controller tells the node that it is a member, with the controller's identity and peer address.
-2. The node gets a member certificate from the controller (valid 30 days, renewed after 20), makes an empty copy of
-   the store, and restarts `torngatd` once (its instances keep running: they are units of their own). From then on
+2. The node makes a key of its own for its membership (its member key, `/var/lib/torngat/member/peer.key`, which it
+   keeps), asks the controller for a member certificate for that key (the controller then accepts no other key for
+   this membership; valid 30 days, renewed after 20), makes an empty copy of the store, and restarts `torngatd` once (its instances keep running: they are units of their own). From then on
    it listens on its peer address.
 3. The controller adds it to the store's group as a member without a vote: the node receives a copy of the whole
    store, then every change. Its membership is `learner`, then `ready` once it has caught up.
@@ -263,7 +264,7 @@ The standby keeps its copy up to date and serves nothing else yet: the API and t
 
 Taking the role away removes it: the controller takes the member out of the store's group (also when the node is
 off or unreachable), its membership becomes `removed` and stays so, and the node, when it hears of it, stops its copy,
-deletes it and its member certificate, and restarts `torngatd` once, as a plain node. Its connections to the other members are
+deletes it, its member certificate and its member key, and restarts `torngatd` once, as a plain node. Its connections to the other members are
 refused from then on. Giving it the role again makes it a new member, with a new number.
 
 ### Network
@@ -315,8 +316,9 @@ standby's log says when it renews its certificate. Only the administrator can se
 ### When a member was away
 
 A standby that was off or cut off catches up by itself when it is back: the controller sends it what it missed, or a
-whole new copy. Its member certificate is renewed from the controller when it is due; one that expired while the
-standby was away (30 days) is not used: the standby asks the controller for a new one when it starts. That needs its
+whole new copy. Its member certificate is renewed when it is due, by the controller that leads, over the standby's
+connection to it; one that expired while the standby was away (30 days) is not used: the standby asks the controller
+for a new one when it starts, for the same member key (the controller refuses any other). That needs its
 node certificate: if that expired too (a year), give the node a new one first with a renewal token
 (see [A node whose certificate has expired](#a-node-whose-certificate-has-expired)). If its role was taken away
 meanwhile, it is told to leave when it reconnects, and does. A standby drops its copy only when its own cluster tells it
@@ -362,8 +364,8 @@ instead.
 
 `torngatd member reset` is for a copy that belongs to another cluster (after a restore) or to a cluster that is gone.
 Inside a running cluster, use [`torngat member renew`](#give-a-standby-a-fresh-copy) instead. Run as root on the
-standby with `torngatd` stopped, it deletes the node's copy of the store and its member certificate, and the node's
-membership in `/var/lib/torngat/node.json`:
+standby with `torngatd` stopped, it deletes the node's copy of the store, its member certificate and member key, and the
+node's membership in `/var/lib/torngat/node.json`:
 
 ```sh
 systemctl stop torngatd
@@ -371,7 +373,8 @@ torngatd member reset
 systemctl start torngatd
 ```
 
-It prints what it removed (`/var/lib/torngat/store`, `/var/lib/torngat/member`, and the membership). Nothing else is
+It prints what it removed (`/var/lib/torngat/store`, `/var/lib/torngat/member` with the member key, and the
+membership). Nothing else is
 touched: the node's identity and key, its instances, volumes and pools stay as they are. On any node, it also deletes
 the admin token files that an earlier version wrote, if there are any (`admin-token`, `admin-token.new`): on a node
 that is not the controller they would be a live credential of a cluster that still takes that token. It is refused
@@ -391,6 +394,8 @@ torngatd member reset --controller 192.0.2.10:7443
 
 Copies of an old store that a [restore in place](backup.md#restore) set aside in `/var/lib/torngat/replaced/` are
 left as they are and listed. `torngatd member reset --replaced` deletes them, after you type `yes`, and nothing else.
+After a `torngatd recover-store`, the controller's member key is in two places until then: in `member/` and in the
+directory set aside under `replaced/`; that copy is as secret as the first.
 
 After the start, the node runs as a plain node, and joins the cluster that makes it a member under a new number (after
 a restore: the restored cluster). It keeps a note of the membership it cleared: if that membership is still current in
@@ -603,7 +608,8 @@ Taking the role away from a controller that votes (`voter`) ends its membership 
 leads the store, it first hands leadership to the voter of the lowest number that is caught up and answers;
 it then stops voting, is taken
 out of the store's group, and its membership becomes `removed`; the node then writes its role back to a plain
-node's in `/var/lib/torngat/node.json` and restarts `torngatd`, which deletes its copy and the keys. It does so only
+node's in `/var/lib/torngat/node.json` and restarts `torngatd`, which deletes its copy and the keys. It keeps its
+member key until the node joins again, which uses that key again, or `torngatd member reset` deletes it. It does so only
 once its list of controllers names another controller: as a plain node it goes to the controllers of that list. The
 first controller has no controller address in its `node.json`; once a plain node, it uses the first other controller
 of its list for that address. If a controller crashes, or leadership moves, at any of these steps, the controller
