@@ -52,6 +52,9 @@ pub struct Lists {
     /// JSON of `torngat_api::node::ControllerList`; `None`: none sent (a controller of an earlier
     /// release, or one that cannot tell): the node keeps the list it has.
     pub controllers: Option<Vec<u8>>,
+    /// JSON of `torngat_api::node::NodeRoles`; `None`: none sent (a controller of an earlier
+    /// release, or one that cannot tell): the node keeps the roles it has ([`crate::roles`]).
+    pub roles: Option<Vec<u8>>,
 }
 
 /// What a heartbeat carries about the stream.
@@ -169,6 +172,7 @@ impl Synced {
                 Kind::Networks => lists.networks = Some(json),
                 Kind::Member => lists.member = Some(json),
                 Kind::Controllers => lists.controllers = Some(json),
+                Kind::Roles => lists.roles = Some(json),
                 Kind::Unspecified => {}
             }
         }
@@ -255,6 +259,27 @@ mod tests {
         s.apply(down(2, Msg::Compared(Compared { revision: 5 })))
             .unwrap();
         assert_eq!(s.lists().unwrap().instances.len(), 1, "still held");
+    }
+
+    /// Roles sent in a comparison that never completes (the stream cut before its `Compared`)
+    /// reach nothing: the node's roles change only from a complete comparison and the changes
+    /// after it (spec 144 step 1, R4).
+    #[test]
+    fn roles_of_a_comparison_cut_short_reach_nothing() {
+        let roles = br#"{"version":1,"roles":["compute"]}"#;
+        let mut s = Synced::new();
+        start(&mut s);
+        s.apply(down(2, put(Kind::Roles, "", 5, roles))).unwrap();
+        assert_eq!(s.lists(), None, "before Compared");
+        // The stream ends; the next one compares and is cut short too.
+        start(&mut s);
+        assert_eq!(s.lists(), None);
+        s.apply(down(2, put(Kind::Roles, "", 6, roles))).unwrap();
+        assert_eq!(s.lists(), None);
+        // Only a complete comparison hands them over.
+        s.apply(down(3, Msg::Compared(Compared { revision: 6 })))
+            .unwrap();
+        assert_eq!(s.lists().unwrap().roles, Some(roles.to_vec()));
     }
 
     /// Replaces `a_removed_object_leaves_the_lists_and_is_reported_once_done`: the object still

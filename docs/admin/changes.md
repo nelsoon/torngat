@@ -26,6 +26,21 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## A node runs instances only with compute (breaking)
+
+- The controller now tells each node its roles, and the node keeps them (`/var/lib/torngat/roles.json`). It runs
+  virtual machines, their network and their consoles only when it has `compute`; storage, imports and the rest
+  work whatever its roles. See [What a node runs from its roles](nodes.md#what-a-node-runs-from-its-roles).
+- **Update the controllers first, then the nodes.** An updated node keeps no roles yet, so it starts without the
+  instance side; an updated controller tells it its roles within seconds, and a node with `compute` then starts its
+  agent again with it (in the same process, its instances untouched). Under a controller of the previous version an
+  updated node is told nothing: its running instances keep running, but it does not start, stop or report any, and
+  their consoles fail, until its controller is updated.
+- A node of the previous version under an updated controller works as before.
+- Taking `compute` away never stops an instance: one still on the node runs on, unmanaged, until `compute` comes
+  back.
+- Going back to the previous version: nothing to undo (`roles.json` is ignored by it).
+
 ## Nodes follow the controller that leads
 
 - Each node keeps a list of the controllers (`/var/lib/torngat/controllers.json`) and goes to the one that leads the

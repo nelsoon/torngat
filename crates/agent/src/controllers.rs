@@ -86,11 +86,12 @@ pub fn take_list_but(
         .collect())
 }
 
-/// The largest list file read: sixteen entries are well under a KiB each.
+/// The largest list file read: sixteen entries are well under a KiB each. Also the bound of the
+/// fence and of the roles' file ([`crate::roles`]).
 const MAX_FILE: u64 = 64 * 1024;
 
 /// Reads `path` if it is a file of at most [`MAX_FILE`] bytes; `None` when there is none.
-fn read_small(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+pub(crate) fn read_small(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
     use std::io::Read;
     let f = match std::fs::File::open(path) {
         Ok(f) => f,
@@ -101,7 +102,7 @@ fn read_small(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
     f.take(MAX_FILE + 1).read_to_end(&mut data)?;
     if data.len() as u64 > MAX_FILE {
         return Err(std::io::Error::other(
-            "larger than a list or a fence can be",
+            "larger than a list, a fence or roles can be",
         ));
     }
     Ok(Some(data))

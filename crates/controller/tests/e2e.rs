@@ -548,7 +548,10 @@ async fn operations_complete_without_a_node_or_after_delete() {
 }
 
 /// An agent for `cfg` on `runtime`, with no storage.
-fn agent(cfg: AgentConfig, runtime: &FakeRuntime) -> tokio::task::JoinHandle<()> {
+fn agent(
+    cfg: AgentConfig,
+    runtime: &FakeRuntime,
+) -> tokio::task::JoinHandle<torngat_agent::Stopped> {
     tokio::spawn(torngat_agent::run(
         cfg,
         runtime.clone(),
