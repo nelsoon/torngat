@@ -12,6 +12,7 @@ pub mod cached;
 pub mod cluster;
 pub mod key;
 pub mod nonet;
+pub mod recover;
 pub mod sm;
 pub mod snapshot;
 #[cfg(feature = "test-util")]
@@ -36,6 +37,10 @@ use tokio::sync::{broadcast, oneshot};
 pub use cached::Cached;
 pub use cluster::ClusterUid;
 pub use key::{Key, KeyError, Prefix};
+pub use recover::{
+    Forced, HeldMembership, LogPosition, OfflineError, StoredVote, Summary, force_single_voter,
+    summary,
+};
 pub use sm::Event;
 pub use types::{
     Command, MAX_VALUE_LEN, Node, NodeId, Precondition, Raft, Response, TypeConfig, Versioned,

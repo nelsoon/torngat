@@ -57,6 +57,9 @@ struct Inner {
     nodes: BTreeMap<NodeId, Raft>,
     /// Directed links that drop every message.
     cut: BTreeSet<(NodeId, NodeId)>,
+    /// Directed links to cut once the next append that carries entries is answered on them
+    /// ([`TestNet::cut_after_next_append`]).
+    cut_after_append: BTreeSet<(NodeId, NodeId)>,
     faults: Option<Faults>,
     /// Nodes removed from the cluster: every message from or to one is refused, as the peer
     /// service refuses a member whose record says `removed`. Never undone (ids are not reused).
@@ -116,8 +119,27 @@ impl TestNet {
         }
     }
 
+    /// Cuts the one direction from `from` to `to`: what `from` sends to `to`, its requests and its
+    /// answers to `to`'s requests alike, is dropped; the other direction keeps working (so `to`'s
+    /// requests reach `from` and are handled there, unanswered). Adds to existing cuts; see
+    /// [`Self::heal`].
+    pub fn cut(&self, from: NodeId, to: NodeId) {
+        self.lock().cut.insert((from, to));
+    }
+
+    /// Cuts the direction from `from` to `to` (as [`Self::cut`]) as soon as `to` has answered
+    /// the next append from `from` that carries entries: `to` holds those entries and `from`
+    /// learns it, and nothing `from` sends afterwards reaches `to`, the commit of those entries
+    /// included. (`from` sends its appends to `to` one at a time, so the next one leaves after
+    /// the cut.)
+    pub fn cut_after_next_append(&self, from: NodeId, to: NodeId) {
+        self.lock().cut_after_append.insert((from, to));
+    }
+
     pub fn heal(&self) {
-        self.lock().cut.clear();
+        let mut g = self.lock();
+        g.cut.clear();
+        g.cut_after_append.clear();
     }
 
     /// Marks `node` as removed from the cluster, for good: from now on every message it sends,
@@ -291,9 +313,16 @@ impl RaftNetworkV2<TypeConfig> for Conn {
         rpc: AppendEntriesRequest<TypeConfig>,
         _o: RPCOption,
     ) -> Result<AppendResult<TypeConfig>, RpcError> {
+        let carries = !rpc.entries.is_empty();
         let raft = self.net.request(self.from, self.to).await?;
         let res = raft.append_entries(rpc).await.map_err(unreachable)?;
         self.net.respond(self.from, self.to).await?;
+        if carries {
+            let mut g = self.net.lock();
+            if g.cut_after_append.remove(&(self.from, self.to)) {
+                g.cut.insert((self.from, self.to));
+            }
+        }
         Ok(res)
     }
 
