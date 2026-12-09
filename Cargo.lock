@@ -3539,6 +3539,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "torngat-local"
+version = "2026.1.0"
+dependencies = [
+ "pem",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "torngat-api",
+ "tracing",
+]
+
+[[package]]
 name = "torngat-members"
 version = "2026.1.0"
 dependencies = [

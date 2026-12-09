@@ -566,6 +566,12 @@ One executable, two programs:
   controller's reports, the relays of the peer and controller certificate requests, and the
   node's certificate request and the certificate that answers it. It carries no key and no
   signature request.
+- Built, not yet used: `crates/local` holds the socket's protocol, version 1, with its known
+  answers, the agent's server and the program's client. Frames have one byte of kind, four of
+  length and a JSON body of at most 64 KiB. The user is checked from the kernel's credentials of
+  each connection. The relays take PEM certificates and certificate requests only, so a key is
+  refused when it is read. The program pins the CA certificate from its first `hello`. The
+  socket is wired in with the controller program's split.
 - The controller program does not trust the agent. It pins the cluster CA certificate at its
   first start and refuses an answer that names another cluster. It ends its own membership
   only on the evidence of its store.
