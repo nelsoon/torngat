@@ -215,7 +215,7 @@ fn restored(key: &Key, me: &Key) -> Result<bool, torngat_store::KeyError> {
 /// token (one spent after the backup must not work again, as join tokens are left out), anything
 /// else as it is. A node identity that does not decode is refused ([`check`] refuses it before
 /// anything is written); one without a token is kept byte for byte.
-fn restored_value(key: &Key, value: Vec<u8>) -> Res<Vec<u8>> {
+pub(crate) fn restored_value(key: &Key, value: Vec<u8>) -> Res<Vec<u8>> {
     if !key.has_prefix(&keys::node_identities()?) {
         return Ok(value);
     }
@@ -250,6 +250,7 @@ fn in_place_node(data: &Path) -> Res<Option<(Box<NodeConfig>, std::fs::File)>> {
         return Ok(None);
     }
     let held = crate::hold_state(data)?;
+    crate::recover::refuse_if_cut(data)?;
     let cfg = crate::node_config(data)?;
     let store = crate::member::store_dir(data);
     if store.exists() {
@@ -953,6 +954,28 @@ pub(crate) async fn fill(
         OffsetDateTime::now_utc(),
     )
     .await?;
+    let (roles_taken, controller_roles_taken) =
+        set_roles(store, name, keep, (holders, controllers), peer_address).await?;
+    Ok(Filled {
+        members,
+        roles_taken,
+        controller_roles_taken,
+    })
+}
+
+/// The roles of a store whose one controller is node `name` (a restore's, a recovery's): the
+/// role `standby-controller` taken away from every node of `holders` (those that hold it) not
+/// named in `keep`, the role `controller` from every node of `controllers` (those other than
+/// `name` that hold it), and `name`'s record made, or edited, to hold the role `controller` and
+/// not `standby-controller`, at `peer_address` if given (as its `spec.peer_address`). The nodes
+/// whose role `standby-controller` was taken away, then those whose role `controller` was.
+pub(crate) async fn set_roles(
+    store: &Store,
+    name: &Name,
+    keep: &std::collections::BTreeSet<Name>,
+    (holders, controllers): (Vec<Name>, Vec<Name>),
+    peer_address: Option<std::net::SocketAddr>,
+) -> Res<(Vec<Name>, Vec<Name>)> {
     let mut roles_taken = Vec::new();
     for node in holders.into_iter().filter(|n| !keep.contains(n)) {
         edit_spec(store, &node, |spec| {
@@ -985,26 +1008,34 @@ pub(crate) async fn fill(
         changed
     })
     .await?;
-    Ok(Filled {
-        members,
-        roles_taken,
-        controller_roles_taken,
-    })
+    Ok((roles_taken, controller_roles_taken))
 }
 
 /// The nodes of a backup's `rows` that hold `role`. A node record that does not decode refuses the
 /// restore: whether it holds the role cannot be told.
 pub(crate) fn role_holders(rows: &[(Key, Vec<u8>)], role: NodeRole) -> Res<Vec<Name>> {
+    role_holders_in(rows, role, ("the backup", "the restore"))
+}
+
+/// [`role_holders`] of the rows of `what.0` (a backup, a store), whose refusal names `what.1`
+/// (the command refused).
+pub(crate) fn role_holders_in(
+    rows: &[(Key, Vec<u8>)],
+    role: NodeRole,
+    what: (&str, &str),
+) -> Res<Vec<Name>> {
     let prefix = keys::nodes()?;
     let mut found = Vec::new();
     for (k, v) in rows.iter().filter(|(k, _)| k.has_prefix(&prefix)) {
         // The class of error only: serde's message can quote the value.
         let n: torngat_api::node::Node = serde_json::from_slice(v).map_err(|e| {
             format!(
-                "{}: a node record of the backup cannot be read ({:?}): the restore is refused, \
-                 as whether it holds a role cannot be told",
+                "{}: a node record of {} cannot be read ({:?}): {} is refused, as whether it \
+                 holds a role cannot be told",
                 k.as_str(),
-                e.classify()
+                what.0,
+                e.classify(),
+                what.1
             )
         })?;
         if n.spec.roles.contains(&role) {

@@ -1642,3 +1642,264 @@ mod level_tests {
         s.shutdown().await.unwrap();
     }
 }
+
+mod recovery_tests {
+    use super::*;
+    use crate::recovery::*;
+    use torngat_store::{LogPosition, StoredVote};
+
+    fn sample() -> Recovery {
+        Recovery {
+            generation: 1,
+            time: at(1_798_761_600),
+            id: 1,
+            forced: LogPosition {
+                term: 7,
+                leader: 1,
+                index: 42,
+            },
+            vote_before: StoredVote {
+                term: 6,
+                node: 2,
+                committed: true,
+            },
+            old_voters: vec![
+                OldVoter {
+                    id: 2,
+                    node: name("c2"),
+                    address: Some("10.0.0.2:7445".parse().unwrap()),
+                    spki_sha256: "ab".repeat(32),
+                    state: OldVoterState::Waiting,
+                },
+                OldVoter {
+                    id: 3,
+                    node: name("c3"),
+                    address: None,
+                    spki_sha256: "cd".repeat(32),
+                    state: OldVoterState::Left,
+                },
+            ],
+            state: RecoveryState::Active,
+        }
+    }
+
+    /// Known answer of the recovery record: only ever added to. A change here is a change of an
+    /// at-rest format. Another version, an unknown field or state, generation 0 and a key that is
+    /// not a SHA-256 in lowercase hex are refused.
+    #[test]
+    fn the_recovery_record_known_answer() {
+        let text = format!(
+            r#"{{"version":1,"generation":1,"time":"2027-01-01T00:00:00Z","id":1,"forced":{{"term":7,"leader":1,"index":42}},"vote_before":{{"term":6,"node":2,"committed":true}},"old_voters":[{{"id":2,"node":"c2","address":"10.0.0.2:7445","spki_sha256":"{}","state":"waiting"}},{{"id":3,"node":"c3","spki_sha256":"{}","state":"left"}}],"state":"active"}}"#,
+            "ab".repeat(32),
+            "cd".repeat(32)
+        );
+        assert_eq!(
+            String::from_utf8(encode_recovery(&sample()).unwrap()).unwrap(),
+            text
+        );
+        assert_eq!(decode_recovery(text.as_bytes()).unwrap(), sample());
+        for bad in [
+            text.replace(r#""version":1"#, r#""version":2"#),
+            text.replace(r#""state":"active"}"#, r#""state":"active","x":1}"#),
+            text.replace(r#""generation":1"#, r#""generation":0"#),
+            text.replace(&"ab".repeat(32), &"AB".repeat(32)),
+            text.replace(r#""state":"active""#, r#""state":"void""#),
+        ] {
+            assert!(decode_recovery(bad.as_bytes()).is_err(), "{bad}");
+        }
+        let mut zero = sample();
+        zero.generation = 0;
+        assert!(encode_recovery(&zero).is_err());
+        assert_eq!(recovery_key().unwrap().as_str(), "platform/raft/recovery");
+        // Not a member record: a view of the members leaves it out.
+        let m = Members::from_rows([(
+            recovery_key().unwrap(),
+            Versioned {
+                revision: 1,
+                value: text.into_bytes(),
+            },
+        )]);
+        assert_eq!(m.records().count() + m.unreadable().count(), 0);
+    }
+
+    /// The recovery record's generation is 1, then one more for each recovery; a stored record
+    /// that cannot be read is refused, with nothing written.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn each_recovery_record_is_one_generation_up() {
+        let dir = TempDir::new().unwrap();
+        let s = one(dir.path()).await;
+        let first = write_recovery(&s, sample()).await.unwrap();
+        assert_eq!(first.generation, 1);
+        let mut again = sample();
+        again.generation = 9;
+        let second = write_recovery(&s, again).await.unwrap();
+        assert_eq!(second.generation, 2);
+        let stored = s.get(&recovery_key().unwrap()).await.unwrap().unwrap();
+        assert_eq!(decode_recovery(&stored.value).unwrap(), second);
+
+        s.put(recovery_key().unwrap(), b"{}".to_vec(), Precondition::None)
+            .await
+            .unwrap();
+        let before = s.get(&recovery_key().unwrap()).await.unwrap().unwrap();
+        let r = write_recovery(&s, sample()).await;
+        assert!(matches!(r, Err(MemberError::Format { .. })), "{r:?}");
+        assert_eq!(
+            s.get(&recovery_key().unwrap()).await.unwrap().unwrap(),
+            before
+        );
+        s.shutdown().await.unwrap();
+    }
+
+    /// A recovery onto member 1: every other current record is ended, controllers (a voter, one
+    /// that never voted) and standbys (kept or not); one being removed and a removed one are left
+    /// as they are; member 1's own record is kept byte for byte; it is named the first
+    /// controller; the counter goes `ID_GAP` past the highest id, and the next member takes that
+    /// id.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_recovery_keeps_this_member_and_ends_the_others() {
+        let dir = TempDir::new().unwrap();
+        let s = one(dir.path()).await;
+        let controller = |node: &str| NewMember {
+            kind: MemberKind::Controller,
+            ..new(node)
+        };
+        let voter = create(&s, &controller("c2"), at(1)).await.unwrap();
+        set_state(&s, voter, &[MemberState::Adding], MemberState::Voter, at(1))
+            .await
+            .unwrap();
+        let learner = create(&s, &controller("c3"), at(1)).await.unwrap();
+        let kept = create(&s, &new("s4"), at(1)).await.unwrap();
+        let ended = create(&s, &new("s5"), at(1)).await.unwrap();
+        let leaving = create(&s, &controller("c6"), at(1)).await.unwrap();
+        set_state(
+            &s,
+            leaving,
+            &[MemberState::Adding],
+            MemberState::Removing,
+            at(1),
+        )
+        .await
+        .unwrap();
+        let gone = create(&s, &new("s7"), at(1)).await.unwrap();
+        for (from, to) in [
+            (MemberState::Adding, MemberState::Removing),
+            (MemberState::Removing, MemberState::Removed),
+        ] {
+            set_state(&s, gone, &[from], to, at(1)).await.unwrap();
+        }
+        let before = raft_values(&s).await;
+        let keep = BTreeSet::from([name("s4")]);
+
+        let r = recover(&s, FIRST_ID, &keep, at(10)).await.unwrap();
+        let after = raft_values(&s).await;
+        let m = read(&s).await.unwrap();
+        let state = |id| m.records().find(|(i, _)| *i == id).unwrap().1.state;
+        for id in [voter, learner, kept, ended] {
+            assert_eq!(state(id), MemberState::Removed, "member {id}");
+        }
+        for id in [FIRST_ID, leaving, gone] {
+            let k = record_key(id).unwrap();
+            assert_eq!(
+                after[k.as_str()],
+                before[k.as_str()],
+                "member {id} kept as it was"
+            );
+        }
+        assert_eq!(m.first().unwrap(), Some(FIRST_ID));
+        assert_eq!(r.next, gone + 1 + ID_GAP);
+        assert_eq!(m.counter().unwrap().0, r.next);
+        assert_eq!(
+            r.controllers,
+            vec![
+                RestoredController {
+                    node: name("c2"),
+                    old: voter
+                },
+                RestoredController {
+                    node: name("c3"),
+                    old: learner
+                }
+            ]
+        );
+        assert_eq!(
+            r.removing_controllers,
+            vec![RestoredController {
+                node: name("c6"),
+                old: leaving
+            }]
+        );
+        assert_eq!(
+            r.standbys,
+            vec![
+                RestoredStandby {
+                    node: name("s4"),
+                    old: kept,
+                    kept: true
+                },
+                RestoredStandby {
+                    node: name("s5"),
+                    old: ended,
+                    kept: false
+                }
+            ]
+        );
+        // No record more: the recovered controller keeps its own.
+        assert_eq!(after.len(), before.len());
+        assert_eq!(create(&s, &new("n8"), at(11)).await.unwrap(), r.next);
+        s.shutdown().await.unwrap();
+    }
+
+    /// What a recovery cannot take is refused before anything is written, on the rows and on the
+    /// store alike: a member that is not a controller voter, a standby to keep that is not one,
+    /// a record that cannot be read.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_recovery_refuses_members_it_cannot_take() {
+        let dir = TempDir::new().unwrap();
+        let s = one(dir.path()).await;
+        let standby = create(&s, &new("s2"), at(1)).await.unwrap();
+        let controller = NewMember {
+            kind: MemberKind::Controller,
+            ..new("c3")
+        };
+        let controller = create(&s, &controller, at(1)).await.unwrap();
+        let cases: Vec<(NodeId, BTreeSet<Name>, &str)> = vec![
+            (standby, BTreeSet::new(), "a standby"),
+            (controller, BTreeSet::new(), "a controller that never voted"),
+            (99, BTreeSet::new(), "a member without a record"),
+            (
+                FIRST_ID,
+                BTreeSet::from([name("c3")]),
+                "a controller to keep",
+            ),
+            (FIRST_ID, BTreeSet::from([name("c1")]), "itself to keep"),
+            (
+                FIRST_ID,
+                BTreeSet::from([name("x9")]),
+                "a node not a member",
+            ),
+        ];
+        let check = async |s: &Store, id, keep: &BTreeSet<Name>, why: &str| {
+            let before = raft_values(s).await;
+            let rows = s.read_prefixes(&[raft_prefix().unwrap()]).await.unwrap().0;
+            let checked = Members::from_rows(rows).recoverable(id, keep);
+            assert!(checked.is_err(), "{why}: {checked:?}");
+            let r = recover(s, id, keep, at(9)).await;
+            assert!(r.is_err(), "{why}: {r:?}");
+            assert_eq!(raft_values(s).await, before, "{why}: nothing written");
+        };
+        for (id, keep, why) in &cases {
+            check(&s, *id, keep, why).await;
+        }
+        s.put(record_key(7).unwrap(), b"{}".to_vec(), Precondition::Absent)
+            .await
+            .unwrap();
+        check(
+            &s,
+            FIRST_ID,
+            &BTreeSet::new(),
+            "a record that cannot be read",
+        )
+        .await;
+        s.shutdown().await.unwrap();
+    }
+}

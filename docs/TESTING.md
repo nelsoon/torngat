@@ -255,7 +255,10 @@ A seed where no voter's copy can be forced fails. At the end the run prints how 
 a copy whose log held entries past its applied one, and how many held a membership among them.
 
 The forced copy's cases, one per edge case of the recovery's design, are in
-`crates/store/tests/recover.rs`.
+`crates/store/tests/recover.rs`. The command's (`torngatd recover-store`) are in
+`crates/torngatd/tests/recover.rs`, on the real program: a three-voter store made by `init` and
+grown in the test process with two stores then thrown away, the probe answered by a TLS listener
+holding a lost voter's certificate; its state file and swap are in `crates/torngatd/src/recover/tests.rs`.
 
 Every write is classified as acknowledged, definitely failed (precondition failed, or refused by
 a non-leader before anything was appended) or unknown (timeout, the store's `Unavailable`, Raft

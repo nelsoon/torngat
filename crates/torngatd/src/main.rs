@@ -49,6 +49,7 @@ mod certs;
 mod member;
 mod node_key;
 mod promotion;
+mod recover;
 mod replaced;
 mod reset;
 use node_key::{DEFAULT_TCTI, KeyConfig, TpmMode};
@@ -293,6 +294,31 @@ enum Cmd {
         /// removed since the backup does not come back).
         #[arg(long, allow_hyphen_values = true)]
         admin_key: String,
+    },
+    /// Disaster recovery only: make this stopped controller the only voter of its store when its
+    /// cluster lost its majority for good (the other controllers off and never coming back), on
+    /// a copy of its store, the original set aside untouched. Same cluster uid and member id;
+    /// writes the other controllers made that this copy lacks are lost. Refused if any other
+    /// voter answers. Asks for the first 8 digits of the cluster uid.
+    RecoverStore {
+        #[arg(long, default_value = "/var/lib/torngat")]
+        data: PathBuf,
+        /// The node of a voter to go on without: each other voter, once (refused otherwise; the
+        /// refusal lists them).
+        #[arg(long, value_name = "NODE", required_unless_present = "show")]
+        without: Vec<String>,
+        /// A standby controller to keep as a member (repeatable): its node keeps the role and
+        /// joins again under a new id. The others lose the role `standby-controller`.
+        #[arg(long = "keep-standby", value_name = "NODE")]
+        keep_standby: Vec<String>,
+        /// The administrator's key fingerprint (`torngatk1-sha256:<64 hex>`): the recovered
+        /// cluster's one administrator key, kept as `admin`; the stored keys are not kept.
+        #[arg(long, allow_hyphen_values = true, required_unless_present = "show")]
+        admin_key: Option<String>,
+        /// Show what this controller's store holds (its vote, last entry and voters), read from
+        /// a copy, and change nothing: to choose which surviving controller to recover.
+        #[arg(long, conflicts_with_all = ["without", "keep_standby", "admin_key"])]
+        show: bool,
     },
     /// This node's membership of the store (a standby controller).
     Member {
@@ -1100,6 +1126,7 @@ fn read_line() -> Res<zeroize::Zeroizing<String>> {
 /// several voters would not be the cluster's).
 async fn open_offline(data: &Path) -> Res<(std::fs::File, torngat_store::Store)> {
     let running = hold_state(data)?;
+    recover::refuse_if_cut(data)?;
     let cfg: NodeConfig = serde_json::from_slice(&std::fs::read(data.join("node.json"))?)?;
     if cfg.role != Role::Controller {
         return Err("this node is not a controller".into());
@@ -1541,6 +1568,7 @@ async fn run(
     // First of all, the state directory, held until the process ends: `member reset` refuses
     // while it is, and a second daemon on the same directory does not start.
     let _running = hold_state(&data)?;
+    recover::refuse_if_cut(&data)?;
     // Then: a marker of an earlier run of the daemon in this boot says nothing about this one,
     // and the store, the keys and the listeners below can take a while. The agent clears it again
     // when it starts.
@@ -2654,6 +2682,27 @@ async fn main_async() -> Res<()> {
             )
             .await
         }
+        Cmd::RecoverStore {
+            data,
+            without,
+            keep_standby,
+            admin_key,
+            show,
+        } => {
+            let asked = match (show, admin_key) {
+                (true, _) => None,
+                (false, None) => return Err("--admin-key is required".into()),
+                (false, Some(key)) => {
+                    let names = |v: &[String]| v.iter().map(|n| node_name(n)).collect::<Res<_>>();
+                    Some(recover::Asked {
+                        admin_keys: admin_keys_from(&key, ADMIN_KEY_NAME)?,
+                        without: names(&without)?,
+                        keep: names(&keep_standby)?,
+                    })
+                }
+            };
+            recover::recover_store(data, asked).await
+        }
         Cmd::HostImage { cmd } => host_update(cmd).await,
         Cmd::Member {
             cmd:
@@ -3493,7 +3542,7 @@ mod tests {
 
     /// A key file given where a fingerprint goes (a mistake) is refused without being echoed:
     /// clap takes it as the value, and the fingerprint check names no part of it. For `init`,
-    /// `restore` and `set-admin-key`.
+    /// `restore`, `set-admin-key` and `recover-store`.
     #[test]
     fn a_key_given_as_a_fingerprint_is_never_echoed() {
         use clap::Parser;
@@ -3503,6 +3552,14 @@ mod tests {
                 vec!["torngatd", "init", "--name", "n1", "--admin-key", text],
                 vec!["torngatd", "restore", "--backup", "b", "--admin-key", text],
                 vec!["torngatd", "set-admin-key", text],
+                vec![
+                    "torngatd",
+                    "recover-store",
+                    "--without",
+                    "k2",
+                    "--admin-key",
+                    text,
+                ],
             ] {
                 let said = match Cli::try_parse_from(&argv) {
                     Err(e) => e.to_string(),
@@ -3512,11 +3569,13 @@ mod tests {
                                 .unwrap_err()
                                 .to_string()
                         }
-                        Cmd::SetAdminKey { fingerprint, .. } => {
-                            admin_keys_from(&fingerprint, ADMIN_KEY_NAME)
-                                .unwrap_err()
-                                .to_string()
-                        }
+                        Cmd::SetAdminKey { fingerprint, .. }
+                        | Cmd::RecoverStore {
+                            admin_key: Some(fingerprint),
+                            ..
+                        } => admin_keys_from(&fingerprint, ADMIN_KEY_NAME)
+                            .unwrap_err()
+                            .to_string(),
                         _ => unreachable!(),
                     },
                 };

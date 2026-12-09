@@ -85,13 +85,36 @@ Improvement Proposals ([AIP](https://google.aip.dev)). Mutations that take time 
   standby's start-up check of its own numbers) may be behind by any amount; only the callers the
   design allows use it, and a test pins them by file.
 - A stopped store can be read and forced offline, with no Raft core (`crates/store/src/recover.rs`),
-  for the recovery of a controller whose cluster lost its majority (#234; the command that uses
-  them comes in a later change): `summary` shows its vote, its log's last, purged and committed
-  entries, its applied entry and every membership it holds; `force_single_voter` writes a vote of
-  the stored term + 1 for this node, then one membership entry after the log's last whose only
-  voter is this node, so that the store, started alone, leads at once and commits its whole log
-  after its applied entry. Opening a store's database rewrites the database's own files, so the
-  recovery runs both on a copy of the store, never on the original.
+  for the recovery of a controller whose cluster lost its majority (#234): `summary` shows its
+  vote, its log's last, purged and committed entries, its applied entry and every membership it
+  holds; `force_single_voter` writes a vote of the stored term + 1 for this node, then one
+  membership entry after the log's last whose only voter is this node, so that the store, started
+  alone, leads at once and commits its whole log after its applied entry. Opening a store's
+  database rewrites the database's own files, so the recovery runs both on a copy of the store,
+  never on the original.
+- `torngatd recover-store` (`crates/torngatd/src/recover.rs`, disaster recovery only) makes a
+  stopped controller the only voter of its store, the cluster uid and its Raft id kept. It copies
+  `store/` to `store.new/` holding the original's locks (files and directories synced), starts the
+  copy once with no network and stops it (Raft repairs at a start), reads its summary and applied
+  rows, checks (a controller voter in every membership the copy holds, both keys of the cluster,
+  `--without` naming every other voter's node, `--keep-standby` naming standbys), probes every
+  other voter at its recorded peer address with this controller's peer certificate (a TLS
+  handshake in which it proves its recorded key refuses the recovery; no override), and asks for
+  the first 8 hex digits of the cluster uid. It then forces the copy with the vote and last entry
+  it showed, forces it again (which must write nothing), records phase `forced` in `recover.json`
+  (versioned, no secret), starts the copy alone with no network and writes through Raft: the
+  recovery record (`platform/raft/recovery`, versioned, `torngat_members::recovery`), every other
+  membership ended and this one kept, the id counter 1000 past every id it knows, the roles
+  `controller` and `standby-controller` taken from every other node but the standbys kept, join
+  tokens deleted and renewal tokens dropped, the administrator key given (alone), a new history.
+  It stops the copy, makes `replaced/<uid>-<time>/` with `section.json`, records phase `swap`,
+  moves the original `store/` and `member/` there untouched, renames the copy `store/` and removes
+  `recover.json`. A run that finds phase `forced` (or a copy and no state file) throws the copy
+  away and starts again; one that finds `swap` finishes it; `run`, the offline commands, `member
+  reset` and a restore in place refuse while `recover.json` exists. `--show` reads a copy and
+  prints the vote, last entry and voters. Old voters are told nothing yet (the meeting rule is a
+  later change): the recovered controller's peer transport refuses them (their records are
+  removed), while their own copies still hold it as a voter.
 - Controllers use the same resource API as external clients, never the store directly.
 - Each agent holds one `Sync` stream (`control.proto`) of what is wanted on its node, object by
   object, each kind on its own (instances, pools, volumes, volume types, images, the image

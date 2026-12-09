@@ -83,6 +83,7 @@ pub(crate) fn reset(
     mut answer: impl FnMut() -> Res<Zeroizing<String>>,
 ) -> Res<Reset> {
     let _running = crate::hold_state(data)?;
+    crate::recover::refuse_if_cut(data)?;
     let cfg = crate::node_config(data)?;
     let store = member::store_dir(data);
     let _store = torngat_store::lock(&store)
@@ -184,6 +185,7 @@ pub(crate) fn reset_replaced(
     mut answer: impl FnMut() -> Res<Zeroizing<String>>,
 ) -> Res<Vec<PathBuf>> {
     let _running = crate::hold_state(data)?;
+    crate::recover::refuse_if_cut(data)?;
     let found = crate::replaced::list(data)?;
     if found.is_empty() {
         return Err(format!(

@@ -1,4 +1,5 @@
-//! Copies of a node's membership set aside by a restore in place: `replaced/<cluster uid>-<UTC
+//! Copies of a node's membership set aside by a restore in place, and the store a recovery
+//! (`torngatd recover-store`) replaced: `replaced/<cluster uid>-<UTC
 //! time>/` in the state directory (0700), holding `store/` and `member/` as they were, and
 //! `section.json`, the member section and the mark of a cleared membership that `node.json` held
 //! ([`Section`]). A store without a cluster uid file is set aside as `unknown-<UTC time>`. A
@@ -84,6 +85,20 @@ pub(crate) fn set_aside(
             store.join(torngat_store::cluster::FILE).display()
         )
     })?;
+    let to = prepare(data, cfg, uid, now)?;
+    move_in(data, &to)?;
+    Ok(Some(to))
+}
+
+/// The first half of [`set_aside`]: a new directory for a copy of the store of cluster `uid`
+/// ([`name`] at `now`, with a suffix when taken) holding `section.json` of `cfg`, durably; nothing
+/// moved yet. The directory made.
+pub(crate) fn prepare(
+    data: &Path,
+    cfg: &NodeConfig,
+    uid: Option<torngat_store::ClusterUid>,
+    now: OffsetDateTime,
+) -> Res<PathBuf> {
     let root = data.join(DIR);
     crate::private_dir(&root)?;
     let to = made_dir(&root, &name(uid, now)?)?;
@@ -97,14 +112,26 @@ pub(crate) fn set_aside(
         &to.join(SECTION_FILE),
         &serde_json::to_vec_pretty(&section)?,
     )?;
-    for d in present {
+    sync(data, &to)?;
+    Ok(to)
+}
+
+/// The second half of [`set_aside`]: moves `store/` and `member/` of `data`, those still there,
+/// into `to` (made by [`prepare`]), and syncs. Run again after a cut, it moves what is left.
+pub(crate) fn move_in(data: &Path, to: &Path) -> Res<()> {
+    for d in member::member_dirs(data).iter().filter(|d| d.exists()) {
         let name = d.file_name().ok_or("a member directory without a name")?;
         std::fs::rename(d, to.join(name)).map_err(|e| format!("{}: {e}", d.display()))?;
     }
-    for d in [&to, &root, &data.to_path_buf()] {
+    sync(data, to)
+}
+
+/// Syncs `to`, the directory of the copies and `data`.
+fn sync(data: &Path, to: &Path) -> Res<()> {
+    for d in [to, &data.join(DIR), data] {
         std::fs::File::open(d)?.sync_all()?;
     }
-    Ok(Some(to))
+    Ok(())
 }
 
 /// How many copies of one name [`set_aside`] makes in one second, at most.

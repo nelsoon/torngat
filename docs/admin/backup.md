@@ -177,3 +177,108 @@ The cluster is then as it was at the backup:
   Then give it the role `controller` again if it should be a controller of the restored cluster: it becomes a new
   member and takes the restored cluster's keys once, as the first time.
 - A backup made by an earlier version is refused before anything is written.
+
+## A cluster that lost most of its controllers
+
+The controllers' store needs a majority of its voters (see [More controllers](nodes.md#more-controllers)). When most
+of them are lost for good (disks gone, machines destroyed) and one voter remains, that controller cannot start its
+services: nothing can be changed in the cluster. Two ways out:
+
+- [Restore](#restore) a backup: the cluster as it was at the backup, a new cluster.
+- `torngatd recover-store` on the remaining controller: the same cluster (same uid, same CA, same keys) with what that
+  controller's copy of the store holds, which is often newer than the last backup. It is for disaster recovery only.
+
+Do not use `recover-store` when the other controllers are only down for a while, or cut off by the network: bring them
+back instead, and the cluster goes on by itself. A recovery next to a controller that still runs with a majority makes
+two clusters with the same keys.
+
+### Before you start
+
+1. Make sure that every other controller is off, and stays off. Each one still holds the cluster's CA key and platform
+   key, and its copy of the store, where it is still a voter. Until a later version, nothing tells it about the
+   recovery: **never start two of them together** after a recovery, they could form a majority of their own.
+2. On the remaining controller, stop `torngatd` (`systemctl stop torngatd`).
+3. Look at what its copy holds, which changes nothing:
+
+   ```sh
+   torngatd recover-store --show
+   ```
+
+   It prints the copy's vote, its last log entry (`term-leader-index`) and the voters of each membership it holds. If
+   more than one controller remains, run it on each and recover the one with the highest last entry: what the others
+   hold beyond it is lost.
+
+### Recover
+
+```sh
+torngatd recover-store --without k2 --without k3 --admin-key torngatk1-sha256:... [--keep-standby s4]
+```
+
+- `--without` names every other voter's node, once each: the command refuses any other list, and prints the one it
+  expects.
+- `--admin-key` is required: the recovered cluster's one administrator key (named `admin`), as for a restore. The
+  store's other keys are dropped.
+- `--keep-standby <node>` keeps a standby controller (once per standby); every other standby loses its role.
+
+Before it asks anything, it checks the store (a copy of it: the store itself is never changed) and the node, and tries
+to reach each other voter at its peer address (port 7445). If one answers, the recovery is refused, with no way to
+override it: stop that controller first, or, if a majority of the voters is up, start `torngatd` on this controller
+instead. Then it shows what the copy holds, what each other voter did (`no answer`, with the reason, or `not probed`,
+for a voter without a recorded peer address), and what is lost. No answer proves nothing: a controller cut off from
+this machine may still run. Check from a machine that reaches them before you go on.
+
+To go on, type the first 8 digits of the cluster uid it shows. Anything else stops it with nothing changed.
+
+It then makes this controller the only voter of its store, and:
+
+- ends every other membership (`removed`) and keeps this controller's own (same member number, same key, same peer
+  address); new members get numbers from 1000 above every number it knows;
+- takes the role `controller` and `standby-controller` away from every other node, except the standbys kept;
+- drops every join token and every node's renewal token (a node whose certificate has expired joins again);
+- keeps only the administrator key given;
+- starts a new history: each node compares its state again at its next connection.
+
+It sets the store as it was aside, untouched, in `/var/lib/torngat/replaced/<cluster uid>-<UTC time>/` (deleted only
+by `torngatd member reset --replaced`), and prints what it did. Then:
+
+```sh
+systemctl start torngatd
+```
+
+and make a backup at once ([Back up](#back-up)).
+
+### What is lost
+
+Every change the other controllers accepted that this controller's copy does not hold: instances, volumes, networks
+and deletes made since, nodes removed, roles changed. Instances made since are stopped and removed by their node when
+it connects, as after a restore; their disks are never deleted. Volumes made since are unknown, and their keys are
+gone.
+
+### The other controllers
+
+Keep each one off. Before one starts again, on that node: stop `torngatd` and run `torngatd member reset` (type `yes`
+when asked; on the controller you ran `torngatd init` on, add `--controller <host>:7443` with the recovered
+controller's control endpoint). It deletes its copy of the store and the keys it holds, and makes it a plain node.
+Then give it the role `controller` again if it should be one: it becomes a new member and takes the keys again, as
+the first time.
+
+Standby controllers need nothing: the cluster is the same, so a kept standby, once it reaches the recovered
+controller, drops its copy and joins again under a new member number by itself (`torngat member list` shows it); one
+not kept is told to leave, and drops its copy at its next start.
+
+Until a later version, a former controller that starts without that reset is not told that it left: the recovered
+controller refuses it, and it keeps trying to reach the others. Two of them started together would form a cluster of
+their own with the same keys.
+
+### Grow back
+
+Give the role `controller` to other nodes, one at a time ([More controllers](nodes.md#more-controllers)): with three
+voters, the cluster tolerates the loss of one again.
+
+### A recovery cut short
+
+If `recover-store` stops part-way (a crash, a power cut, an error after you typed the confirmation), `torngatd` does
+not start on that node, nor do the commands that change the store: they name `/var/lib/torngat/recover.json`. Run
+`torngatd recover-store` again with the same arguments: if it was cut before it swapped the stores, it throws its copy
+away and starts again from the store, untouched, and asks again; if it was cut during the swap, it finishes it without
+asking anything. Do not remove `recover.json` or `store.new` by hand.
