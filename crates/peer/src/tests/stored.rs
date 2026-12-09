@@ -70,12 +70,13 @@ async fn solo_store(net: &TestNet, dir: &TempDir, first: &Cred) -> Store {
     torngat_members::init_first(&s, new(first, MemberKind::Controller, 1), at(0))
         .await
         .unwrap();
+    torngat_members::pin(&s, 1, &first.spki()).await.unwrap();
     s
 }
 
 /// The gate with the stored roster: the first member (a controller voter) may make every call; a
-/// node without a record, with a record left out (no address, unreadable) or with another key is
-/// refused; a member in its records is taken only once in Raft's membership, a non-voting one
+/// node without a record, with a record left out (no address, unreadable) or whose pinned key is
+/// another is refused; a member in its records is taken only once in Raft's membership, a non-voting one
 /// for a read index alone, a member being removed still, and a removed one never again. A record
 /// changed in the store changes what the gate decides once it is applied.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -120,7 +121,11 @@ async fn the_gate_takes_its_members_from_the_stored_records() {
         .await
         .unwrap();
     assert_eq!(id2, 2);
-    shows(&roster, "member 2", |m| m.by_id(2).is_some()).await;
+    torngat_members::pin(&store, id2, &n2.spki()).await.unwrap();
+    shows(&roster, "member 2", |m| {
+        m.by_id(2).is_some_and(|m| m.spki_sha256 == n2.spki())
+    })
+    .await;
     assert_eq!(
         roster.members().unwrap().by_id(2).unwrap().kind,
         Kind::Standby
@@ -175,13 +180,15 @@ async fn the_gate_takes_its_members_from_the_stored_records() {
         Err(Refusal::Removed)
     );
 
-    // A record for another key than the certificate's.
-    let mut other = new(&n3, MemberKind::NonVoting, 3);
-    other.spki_sha256 = n4.spki();
-    let id3 = torngat_members::create(&store, &other, at(4))
+    // Another key pinned than the certificate's.
+    let id3 = torngat_members::create(&store, &new(&n3, MemberKind::NonVoting, 3), at(4))
         .await
         .unwrap();
-    shows(&roster, "member 3", |m| m.by_id(id3).is_some()).await;
+    torngat_members::pin(&store, id3, &n4.spki()).await.unwrap();
+    shows(&roster, "member 3", |m| {
+        m.by_id(id3).is_some_and(|m| m.spki_sha256 == n4.spki())
+    })
+    .await;
     assert_eq!(
         gate.admit(Some(&certs(&c, &n3)), Call::ReadIndex),
         Err(Refusal::KeyChanged)
@@ -305,6 +312,7 @@ async fn a_replica_sees_a_change_only_once_it_applied_it() {
     let id = torngat_members::create(&leader, &new(&n2, MemberKind::NonVoting, 2), at(1))
         .await
         .unwrap();
+    torngat_members::pin(&leader, id, &n2.spki()).await.unwrap();
     let rosters: Vec<_> = stores
         .iter()
         .map(|s| StoredRoster::start(s.clone()))
@@ -422,6 +430,7 @@ async fn a_miss_reads_the_records_again_once() {
     let id2 = torngat_members::create(&store, &new(&n2, MemberKind::NonVoting, 2), at(1))
         .await
         .unwrap();
+    torngat_members::pin(&store, id2, &n2.spki()).await.unwrap();
     store
         .raft()
         .add_learner(id2, Node::default(), false)
@@ -865,6 +874,9 @@ async fn a_wired_member_sends_in_its_lowest_number_from_its_first_request() {
             .unwrap(),
         2
     );
+    torngat_members::pin(&store, 2, &c.creds[&2].spki())
+        .await
+        .unwrap();
     store
         .raft()
         .add_learner(2, Node::default(), false)
@@ -905,4 +917,89 @@ async fn a_wired_member_sends_in_its_lowest_number_from_its_first_request() {
     );
     wired.store.shutdown().await.unwrap();
     c.stop_all().await;
+}
+
+/// #144 S1-3, N1: a member whose record has no pinned peer key is refused as one with another key,
+/// whatever certificate it presents (its record's own key included); once its key is pinned, the
+/// gate takes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_certificate_without_a_pin_is_refused() {
+    let c = Cluster::new();
+    let now = OffsetDateTime::now_utc();
+    let (c1, n2) = (Cred::new(&c.ca, "c1", now), Cred::new(&c.ca, "n2", now));
+    let net = TestNet::default();
+    let dir = TempDir::new().unwrap();
+    let store = solo_store(&net, &dir, &c1).await;
+    let roster = StoredRoster::start(store.clone());
+    let gate = Authority::new(store.clone(), c.uid, roster.clone()).with_clock(c.skew.clock());
+    let id = torngat_members::create(&store, &new(&n2, MemberKind::NonVoting, 2), at(1))
+        .await
+        .unwrap();
+    store
+        .raft()
+        .add_learner(id, Node::default(), false)
+        .await
+        .unwrap();
+    shows(&roster, "member 2", |m| m.by_id(id).is_some()).await;
+    assert_eq!(roster.members().unwrap().by_id(id).unwrap().spki_sha256, "");
+    assert_eq!(
+        gate.admit(Some(&certs(&c, &n2)), Call::ReadIndex),
+        Err(Refusal::KeyChanged)
+    );
+    torngat_members::pin(&store, id, &n2.spki()).await.unwrap();
+    shows(&roster, "member 2 pinned", |m| {
+        m.by_id(id).is_some_and(|m| m.spki_sha256 == n2.spki())
+    })
+    .await;
+    assert_eq!(
+        gate.admit(Some(&certs(&c, &n2)), Call::ReadIndex)
+            .unwrap()
+            .id,
+        id
+    );
+    store.shutdown().await.unwrap();
+}
+
+/// #144 S1-3, N2: the gate takes a member only with a peer certificate for its pinned key, never
+/// for the key its record names (its node key): a peer certificate of the CA for the node key is
+/// refused, the one for the member key taken. The dialer's record of the member carries the pin.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_peer_gate_refuses_the_node_key() {
+    let c = Cluster::new();
+    let now = OffsetDateTime::now_utc();
+    let c1 = Cred::new(&c.ca, "c1", now);
+    // `n2`'s node key (its record's) and its member key, both with a peer certificate of the CA.
+    let (node_key, member_key) = (Cred::new(&c.ca, "n2", now), Cred::new(&c.ca, "n2", now));
+    let net = TestNet::default();
+    let dir = TempDir::new().unwrap();
+    let store = solo_store(&net, &dir, &c1).await;
+    let roster = StoredRoster::start(store.clone());
+    let gate = Authority::new(store.clone(), c.uid, roster.clone()).with_clock(c.skew.clock());
+    let id = torngat_members::create(&store, &new(&node_key, MemberKind::NonVoting, 2), at(1))
+        .await
+        .unwrap();
+    torngat_members::pin(&store, id, &member_key.spki())
+        .await
+        .unwrap();
+    store
+        .raft()
+        .add_learner(id, Node::default(), false)
+        .await
+        .unwrap();
+    shows(&roster, "member 2 pinned", |m| {
+        m.by_id(id)
+            .is_some_and(|m| m.spki_sha256 == member_key.spki())
+    })
+    .await;
+    assert_eq!(
+        gate.admit(Some(&certs(&c, &node_key)), Call::ReadIndex),
+        Err(Refusal::KeyChanged)
+    );
+    assert_eq!(
+        gate.admit(Some(&certs(&c, &member_key)), Call::ReadIndex)
+            .unwrap()
+            .id,
+        id
+    );
+    store.shutdown().await.unwrap();
 }

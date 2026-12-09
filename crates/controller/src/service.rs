@@ -155,14 +155,20 @@ impl Report {
     }
 }
 
-/// At most one certificate request per node per [`RENEWAL_INTERVAL`], refused or not: a refused
-/// one costs the node its minute too.
-#[derive(Debug, Default)]
-pub(crate) struct RenewalLimit(Mutex<HashMap<Name, Instant>>);
+/// At most one certificate request per node (or member) per [`RENEWAL_INTERVAL`], refused or not:
+/// a refused one costs the node its minute too.
+#[derive(Debug)]
+pub(crate) struct RenewalLimit<K = Name>(Mutex<HashMap<K, Instant>>);
 
-impl RenewalLimit {
+impl<K> Default for RenewalLimit<K> {
+    fn default() -> Self {
+        Self(Mutex::new(HashMap::new()))
+    }
+}
+
+impl<K: std::hash::Hash + Eq + Clone> RenewalLimit<K> {
     /// Takes `node`'s attempt at `now`, unless it had one less than [`RENEWAL_INTERVAL`] before.
-    pub(crate) fn allow(&self, node: &Name, now: Instant) -> bool {
+    pub(crate) fn allow(&self, node: &K, now: Instant) -> bool {
         let mut last = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         last.retain(|_, t| now.saturating_duration_since(*t) < RENEWAL_INTERVAL);
         if last.contains_key(node) {
@@ -174,7 +180,7 @@ impl RenewalLimit {
 
     /// Gives back `node`'s attempt taken at `at`: a call that had no answer to give (the store
     /// did not answer), so that the node can ask again without waiting its minute.
-    pub(crate) fn give_back(&self, node: &Name, at: Instant) {
+    pub(crate) fn give_back(&self, node: &K, at: Instant) {
         let mut last = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if last.get(node) == Some(&at) {
             last.remove(node);
@@ -980,7 +986,8 @@ impl Control for ControlService {
         req: Request<MemberCertificatesRequest>,
     ) -> Result<Response<MemberCertificates>, Status> {
         let me = identity::authenticate(&self.ctl.store, &req).await?;
-        // The key is the one this connection authenticated with, never one from the request.
+        // The node key this connection authenticated with, which the member record names; the
+        // peer certificate is for the key of the request's peer CSR, pinned for the member.
         let der = client_cert(&req)?;
         let r = req.into_inner();
         check_version(&r.api_version)?;
@@ -1000,9 +1007,16 @@ impl Control for ControlService {
             ));
         }
         let now = OffsetDateTime::now_utc();
-        let issued =
-            crate::member_certs::issue(&self.ctl.store, ca, &me, &der, &r.controller_csr_der, now)
-                .await;
+        let issued = crate::member_certs::issue(
+            &self.ctl.store,
+            ca,
+            &me,
+            &der,
+            &r.peer_csr_der,
+            &r.controller_csr_der,
+            now,
+        )
+        .await;
         if let Err(e) = &issued {
             // No answer from the store is neither a certificate nor a refusal.
             if e.code() == tonic::Code::Unavailable {

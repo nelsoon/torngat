@@ -2,12 +2,18 @@
 //! store's cluster uid, its peer certificate, its peer listener, and what it does with what the
 //! controller tells it (`torngat_api::node::MemberInstruction`, in its `Sync` stream).
 //!
+//! - Every member's peer certificate is for its own member key (`member/peer.key`,
+//!   [`crate::member_key`]), never the node key; the leader pins that key for the member's Raft id
+//!   at the first issuance (#144, S1-3).
 //! - The controller `init` makes is member 1, the one `restore` makes a member under a new id; its
-//!   section is written with its store. It signs its own peer certificate with the cluster CA it
-//!   holds.
+//!   section is written with its store, its member key's pin with its record. It signs its own peer
+//!   certificate with the cluster CA it holds.
 //! - A node told to join as a non-voting member (or as a controller that does not vote yet, which
-//!   takes part in Raft as a learner exactly as a standby does) gets its peer certificate from the controller
-//!   (`IssueMemberCertificates`), makes an empty store directory with the cluster uid, and writes
+//!   takes part in Raft as a learner exactly as a standby does) gets its first peer certificate
+//!   from the controller (`IssueMemberCertificates`, with a CSR of its member key, through its
+//!   control connection) and renews it on its peer connection to the leader
+//!   (`Cluster.RenewPeer`), or through the control connection again once it expired; it makes an
+//!   empty store directory with the cluster uid, and writes
 //!   its section last (with the leader to take its first data from), then `torngatd` restarts
 //!   (instances run in units of their own and are not touched). From then on `run` opens its store
 //!   on the peer transport and its listener. The leader named is taken once: the section's
@@ -15,8 +21,9 @@
 //!   none and whose store knows no voter (it lost its store) does not start Raft: it is renewed
 //!   (`torngat member renew`) and joins again under a new Raft id.
 //! - A node told that its membership is removed writes its section away first, then wipes its
-//!   store and its member certificates, and restarts as a plain node. A store directory left
-//!   without a section (a crash in between) is wiped when `run` starts.
+//!   store, its member certificates and its member key, and restarts as a plain node. A store
+//!   directory left without a section (a crash in between, or a join cut short) is wiped when
+//!   `run` starts, the member key kept ([`wipe`]).
 //!
 //! A store whose cluster uid is not the section's never starts Raft.
 
@@ -33,20 +40,23 @@ use torngat_api::node::{MemberAction, MemberInstruction, MemberKind, MemberLeade
 use torngat_pki::{Ca, PeerCert};
 use torngat_store::{ClusterUid, NodeId};
 
+use crate::member_key::MemberKey;
 use crate::{NodeConfig, Res, Role};
 
 /// The format version of `node.json`'s member section.
 pub(crate) const VERSION: u32 = 1;
 
 /// Where a non-voting member keeps its peer certificate (chain, PEM): its member certificates,
-/// wiped with its store. The key is the node's own.
-const MEMBER_DIR: &str = "member";
+/// wiped with its store; and its member key ([`crate::member_key`]), which stays.
+pub(crate) const MEMBER_DIR: &str = "member";
 const PEER_FILE: &str = "peer.pem";
 
 /// A peer certificate is renewed once this share of its life has passed (as node certificates).
 const RENEW_AT: f64 = 2.0 / 3.0;
 /// The wait before a failed renewal or a failed request is tried again.
 const RETRY: Duration = Duration::from_secs(60);
+/// The longest a renewal on the peer connection waits for the leader's answer.
+const RENEW_WAIT: Duration = Duration::from_secs(10);
 
 /// `node.json`'s member section: this node's membership of the store's Raft group.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -198,11 +208,6 @@ pub(crate) fn check_cluster(data: &Path, m: &MemberConfig) -> Res<ClusterUid> {
     }
 }
 
-/// The node key as a peer key (it signs in the TPM for a TPM key).
-fn peer_key(key: &torngat_agent::NodeKey) -> Res<Arc<dyn rustls::sign::SigningKey>> {
-    Ok(key.tls_key(&torngat_pki::tls::provider())?)
-}
-
 /// A chain in PEM as rustls takes it.
 fn chain_der(pem: &str) -> Res<Vec<CertificateDer<'static>>> {
     Ok(torngat_pki::pem_certs(pem.as_bytes())?
@@ -226,39 +231,60 @@ pub(crate) enum Issuer {
 }
 
 impl Issuer {
-    /// A new peer certificate chain for `key`.
-    async fn issue(&self, key: &torngat_agent::NodeKey) -> Res<Vec<CertificateDer<'static>>> {
+    /// A new peer certificate chain for `key` (this member's own): signed here with the CA, or
+    /// asked of the controller on the node's control connection (`IssueMemberCertificates`, with a
+    /// CSR of `key`): the first one of a membership, and one asked again once the one held
+    /// expired. The controller's is kept only once it is a peer certificate for `key`.
+    async fn issue(&self, key: &MemberKey) -> Res<Vec<CertificateDer<'static>>> {
         match self {
             Issuer::Ca(ca, name) => {
-                let issued = ca.sign_peer(name, &key.spki()?, OffsetDateTime::now_utc())?;
+                let issued = ca.sign_peer(name, key.spki(), OffsetDateTime::now_utc())?;
                 chain_der(&issued.chain_pem)
             }
             Issuer::Controller(cfg, data, id) => {
-                let (pem, got) = torngat_agent::member_certificates(cfg).await?;
+                let (pem, got) = torngat_agent::member_certificates(cfg, key.csr()?).await?;
                 if got != *id {
                     return Err(format!(
                         "the controller issued member certificates for member {got}, not {id}"
                     )
                     .into());
                 }
-                let chain = chain_der(&pem)?;
-                let dir = data.join(MEMBER_DIR);
-                crate::private_dir(&dir)?;
-                crate::replace_private(&dir.join(PEER_FILE), pem.as_bytes())?;
-                Ok(chain)
+                keep(data, key, &pem)
             }
         }
     }
 
-    /// The certificate kept on disk, if this issuer keeps one and it is valid now.
-    fn kept(&self) -> Option<Vec<CertificateDer<'static>>> {
+    /// A renewal of the certificate held (valid until `until`) for `key`: signed here with the CA;
+    /// asked of the leader on this member's peer connection (`wired`, `Cluster.RenewPeer`) while
+    /// the one held is valid; through the control connection ([`Issuer::issue`]) once it expired.
+    async fn renew(
+        &self,
+        key: &MemberKey,
+        wired: Option<&torngat_peer::Wired>,
+        until: OffsetDateTime,
+    ) -> Res<Vec<CertificateDer<'static>>> {
+        match (self, wired) {
+            (Issuer::Controller(_, data, _), Some(w)) if OffsetDateTime::now_utc() < until => {
+                let pem =
+                    torngat_peer::renew::renew(&w.dialer, &w.store, key.csr()?, RENEW_WAIT).await?;
+                keep(data, key, &pem)
+            }
+            _ => self.issue(key).await,
+        }
+    }
+
+    /// The certificate kept on disk, if this issuer keeps one, it is a peer certificate for `key`
+    /// and it is valid now.
+    fn kept(&self, key: &MemberKey) -> Option<Vec<CertificateDer<'static>>> {
         let Issuer::Controller(_, data, _) = self else {
             return None;
         };
         let pem = std::fs::read_to_string(data.join(MEMBER_DIR).join(PEER_FILE)).ok()?;
         let chain = chain_der(&pem).ok()?;
         let leaf = chain.first()?;
-        torngat_pki::member::peer_name(leaf).ok()?;
+        if !peer_cert_for(leaf, key).ok()? {
+            return None;
+        }
         torngat_pki::Validity::of(leaf)
             .ok()?
             .contains(OffsetDateTime::now_utc())
@@ -266,26 +292,55 @@ impl Issuer {
     }
 }
 
+/// Whether `leaf` is a peer certificate (`Err` if not) for `key` (`false` for another key).
+fn peer_cert_for(leaf: &[u8], key: &MemberKey) -> Res<bool> {
+    torngat_pki::member::peer_name(leaf)?;
+    Ok(torngat_pki::digest_eq(
+        &torngat_pki::spki_sha256(leaf)?,
+        &key.spki_sha256(),
+    ))
+}
+
+/// `pem`, a peer certificate chain the controller issued, kept in `data`'s member directory once
+/// its leaf is a peer certificate for `key`.
+fn keep(data: &Path, key: &MemberKey, pem: &str) -> Res<Vec<CertificateDer<'static>>> {
+    let chain = chain_der(pem)?;
+    let leaf = chain.first().ok_or("an empty peer certificate chain")?;
+    if !peer_cert_for(leaf, key)? {
+        return Err(
+            "the controller issued a peer certificate for another key than this member's own"
+                .into(),
+        );
+    }
+    let dir = data.join(MEMBER_DIR);
+    crate::private_dir(&dir)?;
+    crate::replace_private(&dir.join(PEER_FILE), pem.as_bytes())?;
+    Ok(chain)
+}
+
 /// This member's peer certificate for `key`: the one kept if it is valid, else a new one; and when
 /// it expires.
 pub(crate) async fn peer_cert(
     issuer: &Issuer,
-    key: &torngat_agent::NodeKey,
+    key: &MemberKey,
 ) -> Res<(Arc<PeerCert>, OffsetDateTime)> {
-    let chain = match issuer.kept() {
+    let chain = match issuer.kept(key) {
         Some(c) => c,
         None => issuer.issue(key).await?,
     };
     let until = not_after(&chain)?;
-    Ok((Arc::new(PeerCert::new(chain, peer_key(key)?)?), until))
+    Ok((Arc::new(PeerCert::new(chain, key.tls_key()?)?), until))
 }
 
-/// Renews `cert` (expiring at `until`) once two thirds of its life have passed, for ever.
+/// Renews `cert` (expiring at `until`) once two thirds of its life have passed, for ever: on the
+/// peer connection of `wired` while it is valid (a member that does not hold the CA), else as
+/// [`Issuer::renew`] says.
 pub(crate) async fn renew(
     issuer: Issuer,
-    key: torngat_agent::NodeKey,
+    key: MemberKey,
     cert: Arc<PeerCert>,
     mut until: OffsetDateTime,
+    wired: Option<Arc<torngat_peer::Wired>>,
 ) {
     loop {
         let life = torngat_pki::member::MEMBER_LIFETIME;
@@ -293,7 +348,7 @@ pub(crate) async fn renew(
         let wait = (due - OffsetDateTime::now_utc()).max(time::Duration::ZERO);
         tokio::time::sleep(wait.try_into().unwrap_or(RETRY)).await;
         let renewed = async {
-            let chain = issuer.issue(&key).await?;
+            let chain = issuer.renew(&key, wired.as_deref(), until).await?;
             let next = not_after(&chain)?;
             cert.replace(chain)?;
             Res::Ok(next)
@@ -456,12 +511,12 @@ fn promote(data: &Path, id: NodeId) -> Res<bool> {
     Ok(changed == Some(true))
 }
 
-/// What a node acts on its membership with: its state directory, `node.json` as `run` read it,
-/// its key, the cluster CA's certificate, and where member `id`'s peer certificates come from.
+/// What a node acts on its membership with: its state directory (where its member key is,
+/// [`crate::member_key`]), `node.json` as `run` read it, the cluster CA's certificate, and where
+/// member `id`'s peer certificates come from.
 pub(crate) struct Ctx {
     pub data: PathBuf,
     pub cfg: NodeConfig,
-    pub key: torngat_agent::NodeKey,
     pub ca_der: Vec<u8>,
     pub issuer: Box<dyn Fn(NodeId) -> Issuer + Send + Sync>,
     /// How many times its standby could not start (each is logged, then tried again).
@@ -502,7 +557,6 @@ impl Ctx {
         Ok(Self {
             data: data.to_path_buf(),
             cfg: cfg.clone(),
-            key: agent.key.clone(),
             ca_der,
             promotion: Some(Box::new(agent.clone())),
             issuer: Box::new(move |id| {
@@ -584,7 +638,8 @@ impl Standby {
             .address
             .ok_or("node.json: a member section without a peer address")?;
         let issuer = (ctx.issuer)(m.id);
-        let (cert, until) = peer_cert(&issuer, &ctx.key).await?;
+        let key = MemberKey::load_or_make(data)?;
+        let (cert, until) = peer_cert(&issuer, &key).await?;
         let wired = Arc::new(
             torngat_peer::Wired::open(
                 &store_dir(data),
@@ -653,7 +708,7 @@ impl Standby {
                 }
             });
         }
-        tokio::spawn(renew(issuer, ctx.key.clone(), cert, until));
+        tokio::spawn(renew(issuer, key, cert, until, Some(wired.clone())));
         let (stop, stopped) = tokio::sync::watch::channel(false);
         let w = wired.clone();
         let listener = tokio::spawn(listen(
@@ -835,11 +890,12 @@ pub(crate) async fn run(
     }
 }
 
-/// After its section was written away: stops `standby`, if it runs, then removes the store and
-/// the member certificates.
+/// After its section was written away: stops `standby`, if it runs, then removes the store, the
+/// member certificates and the member key (its id is removed for good: no later request asks for
+/// it, [`wipe_all`]).
 pub(crate) async fn leave(standby: Option<Standby>, data: &Path) -> Res<()> {
     leave_running(standby).await?;
-    wipe(data).map(drop)
+    wipe_all(data).map(drop)
 }
 
 /// Stops `standby`, if it runs.
@@ -856,13 +912,24 @@ pub(crate) fn member_dirs(data: &Path) -> [PathBuf; 2] {
 }
 
 /// Removes this node's store and member certificates (its membership is gone, or was never
-/// complete), and the keys a leader needs if it was given them as a controller member. Its section
-/// must be gone from `node.json` first, and its store stopped. Refused on a node whose `node.json`
-/// on disk gives it the controller's role (the first controller, a voter, a controller member
-/// that runs the controller's services): its store and keys are the cluster's, and it leaves by
-/// writing its role away first (a voter's leave, [`act_as_controller`]; the reset of a former
-/// controller, [`crate::reset`]). The directories and files it removed.
+/// complete), and the keys a leader needs if it was given them as a controller member; its member
+/// key stays ([`crate::member_key`]: a join cut short, before or after `run` starts again, asks
+/// again with the key the leader may have pinned for its id). Its section must be gone from `node.json` first, and its store stopped. Refused on a
+/// node whose `node.json` on disk gives it the controller's role (the first controller, a voter, a
+/// controller member that runs the controller's services): its store and keys are the cluster's,
+/// and it leaves by writing its role away first (a voter's leave, [`act_as_controller`]; the reset
+/// of a former controller, [`crate::reset`]). The directories and files it removed.
 pub(crate) fn wipe(data: &Path) -> Res<Vec<PathBuf>> {
+    wipe_keeping(data, true)
+}
+
+/// [`wipe`], the member key too: a standby told to leave ([`leave`]), and `torngatd member reset`,
+/// clear everything of the membership.
+pub(crate) fn wipe_all(data: &Path) -> Res<Vec<PathBuf>> {
+    wipe_keeping(data, false)
+}
+
+fn wipe_keeping(data: &Path, keep_key: bool) -> Res<Vec<PathBuf>> {
     if role_on_disk(data)? == Some(Role::Controller) {
         return Err(
             "node.json gives this node the controller's role: its store and keys are not \
@@ -875,7 +942,29 @@ pub(crate) fn wipe(data: &Path) -> Res<Vec<PathBuf>> {
     for p in &removed {
         tracing::warn!(path = %p.display(), "removed (no longer a member)");
     }
-    for dir in member_dirs(data) {
+    let kept = crate::member_key::path(data);
+    let member = data.join(MEMBER_DIR);
+    if keep_key && kept.exists() {
+        // Everything of the member directory but the key.
+        for entry in std::fs::read_dir(&member).map_err(|e| format!("{}: {e}", member.display()))? {
+            let p = entry?.path();
+            if p == kept {
+                continue;
+            }
+            let gone = if p.is_dir() {
+                std::fs::remove_dir_all(&p)
+            } else {
+                std::fs::remove_file(&p)
+            };
+            gone.map_err(|e| format!("{}: {e}", p.display()))?;
+            tracing::warn!(path = %p.display(), "removed (no longer a member)");
+            removed.extend([p]);
+        }
+    }
+    for dir in member_dirs(data)
+        .into_iter()
+        .filter(|d| !(keep_key && *d == member && kept.exists()))
+    {
         match std::fs::remove_dir_all(&dir) {
             Ok(()) => {
                 tracing::warn!(dir = %dir.display(), "removed (no longer a member)");
@@ -1186,9 +1275,12 @@ fn end(ctx: &Ctx, id: NodeId) -> Res<Outcome> {
 pub(crate) async fn join(ctx: &Ctx, i: &MemberInstruction) -> Res<()> {
     let data = &ctx.data;
     let uid = parse_uid(&i.cluster_uid).ok_or("an instruction without a cluster uid")?;
-    // Whatever an earlier membership left.
+    // Whatever an earlier membership left (its member key stays).
     wipe(data)?;
-    (ctx.issuer)(i.id).issue(&ctx.key).await?;
+    // Made and written durably before its CSR leaves the node: a join cut short after the leader
+    // pinned it asks again with the same key.
+    let key = MemberKey::load_or_make(data)?;
+    (ctx.issuer)(i.id).issue(&key).await?;
     let dir = store_dir(data);
     crate::private_dir(&dir)?;
     uid.create(&dir)
@@ -1358,16 +1450,14 @@ pub(crate) mod tests {
     }
 
     /// A context for `node.json` as it is in `data` now, whose peer certificates come from `ca`
-    /// (in place of the controller), for a new file key.
+    /// (in place of the controller).
     fn ctx(data: &Path, ca: &Arc<Ca>) -> Ctx {
         let cfg = crate::node_config(data).unwrap();
-        let key = torngat_pki::ca::node_key().unwrap();
         let ca2 = ca.clone();
         let name = cfg.name.clone();
         Ctx {
             data: data.to_path_buf(),
             cfg,
-            key: torngat_agent::NodeKey::File(key.serialize_pem().into_bytes()),
             ca_der: ca.cert_der().to_vec(),
             issuer: Box::new(move |_| Issuer::Ca(ca2.clone(), name.clone())),
             failed_starts: Arc::default(),
@@ -1813,21 +1903,23 @@ pub(crate) mod tests {
     }
 
     /// A standby back after its peer certificate expired does not present it: the one kept on
-    /// disk is used only while it is valid, otherwise a new one is asked of the controller (here
-    /// unreachable: the start fails and is tried again, as `run` does).
+    /// disk is used only while it is valid and for its member key (not one for the node key, #144
+    /// S1-3), otherwise a new one is asked of the controller (here unreachable: the start fails and
+    /// is tried again, as `run` does).
     #[tokio::test]
     async fn an_expired_peer_certificate_is_not_kept() {
         let data = tempfile::tempdir().unwrap();
         let d = data.path();
         let ca = Ca::generate().unwrap();
-        let key = torngat_pki::ca::node_key().unwrap();
-        let key = torngat_agent::NodeKey::File(key.serialize_pem().into_bytes());
+        let node_key = torngat_pki::ca::node_key().unwrap();
+        let node_key = torngat_agent::NodeKey::File(node_key.serialize_pem().into_bytes());
+        let key = MemberKey::load_or_make(d).unwrap();
         let agent = torngat_agent::AgentConfig {
             controller_url: "https://127.0.0.1:1".into(),
             controller_name: torngat_pki::CONTROLLER_NAME.into(),
             ca_pem: ca.cert_pem().as_bytes().to_vec(),
             cert_pem: Vec::new(),
-            key: key.clone(),
+            key: node_key.clone(),
             cert_path: None,
             reconnect: torngat_agent::backoff::Policy::AGENT,
             member: None,
@@ -1835,8 +1927,8 @@ pub(crate) mod tests {
         };
         let issuer = Issuer::Controller(Box::new(agent), d.to_path_buf(), 2);
         let s2 = Name::new("s2").unwrap();
-        let kept = |at: OffsetDateTime| {
-            let issued = ca.sign_peer(&s2, &key.spki().unwrap(), at).unwrap();
+        let kept_for = |spki: &[u8], at: OffsetDateTime| {
+            let issued = ca.sign_peer(&s2, spki, at).unwrap();
             crate::private_dir(&d.join(MEMBER_DIR)).unwrap();
             crate::replace_private(
                 &d.join(MEMBER_DIR).join(PEER_FILE),
@@ -1844,16 +1936,51 @@ pub(crate) mod tests {
             )
             .unwrap();
         };
+        let kept = |at| kept_for(key.spki(), at);
         let now = OffsetDateTime::now_utc();
         kept(now);
         let (_, until) = peer_cert(&issuer, &key).await.unwrap();
         assert!(until > now, "a valid one is kept");
         kept(now - time::Duration::days(31));
-        assert!(issuer.kept().is_none());
+        assert!(issuer.kept(&key).is_none());
         assert!(
             peer_cert(&issuer, &key).await.is_err(),
             "an expired one is not used: a new one is asked for"
         );
+        kept_for(&node_key.spki().unwrap(), now);
+        assert!(issuer.kept(&key).is_none(), "one for the node key is not");
+    }
+
+    /// #144 S1-3, J2: a join cut short after its CSR left (the leader may have pinned its key)
+    /// asks again with the same member key: the wipe of a store left without a section at the next
+    /// start, and the wipe at the start of the next join, keep it. A standby's leave removes it, and
+    /// so does `member reset` ([`wipe_all`]).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_first_certificate_cut_short_is_asked_again_for_the_same_key() {
+        let data = tempfile::tempdir().unwrap();
+        let d = data.path();
+        let ca = Arc::new(Ca::generate().unwrap());
+        plain(d);
+        // What the cut join left: its member key, made before its request, and a store directory
+        // without a section, wiped at the next start.
+        let first = MemberKey::load_or_make(d).unwrap().spki_sha256();
+        crate::private_dir(&store_dir(d)).unwrap();
+        wipe(d).unwrap();
+        assert!(!store_dir(d).exists());
+        let c = ctx(d, &ca);
+        assert_eq!(
+            act(&c, &told(5, MemberAction::Join)).await.unwrap(),
+            Outcome::Joined
+        );
+        assert_eq!(MemberKey::load(d).unwrap().spki_sha256(), first);
+        // Its membership ends: the key goes with it.
+        write_section(d, &crate::node_config(d).unwrap(), None).unwrap();
+        leave(None, d).await.unwrap();
+        assert!(!d.join(MEMBER_DIR).exists());
+        // `member reset` removes it too.
+        MemberKey::load_or_make(d).unwrap();
+        wipe_all(d).unwrap();
+        assert!(!crate::member_key::path(d).exists());
     }
 
     /// The bootstrap leader is removed from the section once, and only from the membership it

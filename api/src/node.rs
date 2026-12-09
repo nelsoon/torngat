@@ -212,7 +212,7 @@ pub enum MemberAction {
 }
 
 /// A member as another member first knows it: its Raft id, its node, its peer listener and the
-/// SHA-256 of its recorded key.
+/// SHA-256 of the peer key pinned for it (the key its peer certificate is for).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MemberLeader {

@@ -23,8 +23,12 @@
 //! once wait for the one in progress, and no read starts while another runs. The source filter
 //! before TLS never waits: it starts a refresh in the background ([`Roster::refresh_soon`]).
 //!
-//! What a record becomes: its id, node, key and kind (`controller`, or `non_voting` as a
-//! [`Kind::Standby`]); `removed` for a [`MemberState::Removed`] record. A record without an
+//! What a record becomes: its id, node, the key pinned for it (`platform/raft/peerkeys/<id>`,
+//! [`torngat_members::peerkeys`]: the member's own peer key, never the node key its record names)
+//! and kind (`controller`, or `non_voting` as a [`Kind::Standby`]); `removed` for a
+//! [`MemberState::Removed`] record. A record without a pin, or whose pin cannot be read, is kept
+//! with no key ([`Member::spki_sha256`] empty), which no certificate's key matches: its member is
+//! refused every call as one that presents another key, never as a removed one. A record without an
 //! address (the first member made without one) and a record this version cannot read are left
 //! out: their member is refused everything, as one that has no record, until it has one that can
 //! be used. Left out, an unreadable record cannot make a removed member pass for a current one: the
@@ -264,7 +268,8 @@ impl StoredRoster {
     /// Keeps this roster (made before its store: the store's Raft network needs it) by a task on
     /// the current runtime from `store`'s records. Until then it answers `None`.
     pub fn follow(self: &Arc<Self>, store: Store) {
-        let watch = torngat_members::records_prefix().map(|p| store.watch(p));
+        // The records and the pins: both are under the members' prefix.
+        let watch = torngat_members::raft_prefix().map(|p| store.watch(p));
         if let Ok(watch) = watch {
             let read = Self::local_read(store.clone());
             let _ = self.read.set(read.clone());
@@ -292,12 +297,13 @@ impl StoredRoster {
         })
     }
 
-    /// The read of `store`'s records as this replica applied them.
+    /// The read of `store`'s records and pins as this replica applied them.
     pub(crate) fn local_read(store: Store) -> Read {
         Arc::new(move || {
-            let prefix = torngat_members::records_prefix().map_err(|e| e.to_string())?;
+            let records = torngat_members::records_prefix().map_err(|e| e.to_string())?;
+            let pins = torngat_members::pins_prefix().map_err(|e| e.to_string())?;
             store
-                .local_view(&[prefix])
+                .local_view(&[records, pins])
                 .map(|v| {
                     let index = v.applied_index();
                     (v.into_stale_rows(), index)
@@ -464,7 +470,7 @@ fn members(rows: torngat_store::Rows) -> Vec<Member> {
                 id,
                 node: r.node.clone(),
                 address: r.address?,
-                spki_sha256: r.spki_sha256.clone(),
+                spki_sha256: found.pin(id).unwrap_or_default().to_owned(),
                 kind: match r.kind {
                     MemberKind::Controller => Kind::Controller,
                     MemberKind::NonVoting => Kind::Standby,

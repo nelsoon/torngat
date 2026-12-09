@@ -646,6 +646,9 @@ async fn restore_with(
     };
 
     let id = checked.restorable.id;
+    // Its own peer key (a new one in place: the old member directory was set aside), written
+    // durably before it is pinned.
+    let member_key = crate::member_key::MemberKey::load_or_make(&data)?;
     let store = open_store(&data, Cluster::New, id).await?;
     let filled = async {
         let filled = fill(
@@ -653,7 +656,7 @@ async fn restore_with(
             b.store,
             &name,
             &identity,
-            peer_address,
+            (peer_address, &member_key.spki_sha256()),
             &keep,
             checked,
         )
@@ -920,7 +923,8 @@ pub(crate) struct Filled {
 /// identity; this node's identity the backup's record if it is for the same key (the attestation
 /// keys it names kept, its `not_after` that of `identity`, the certificate the node holds), else
 /// `identity`; every membership of the backup ended and this node a new
-/// member, a voter, at `peer_address` if given (also as its node's `spec.peer_address`); the role
+/// member, a voter, at `peer_address` if given (also as its node's `spec.peer_address`), its member
+/// key's SHA-256 `peer_key` pinned with its record (#144, S1-3); the role
 /// `standby-controller` kept only on the nodes named in `keep`, taken away from every other node
 /// of `checked.holders` (those that hold it in the backup, [`check`]), whatever its records; the
 /// role `controller` taken away from every node of `checked.controllers` (those other than
@@ -932,7 +936,7 @@ pub(crate) async fn fill(
     rows: Vec<(Key, Vec<u8>)>,
     name: &Name,
     identity: &NodeIdentity,
-    peer_address: Option<std::net::SocketAddr>,
+    (peer_address, peer_key): (Option<std::net::SocketAddr>, &str),
     keep: &std::collections::BTreeSet<Name>,
     Checked {
         holders,
@@ -956,11 +960,12 @@ pub(crate) async fn fill(
     // A new history: nodes take this store's revisions, which are lower than theirs.
     torngat_controller::sync_history::replace_history(store).await?;
     torngat_controller::identity::enroll(store, name, kept.as_ref().unwrap_or(identity)).await?;
-    // Its membership of the store: a new member, for that key.
+    // Its membership of the store: a new member, for that key, its member key pinned.
     let members = torngat_members::restore(
         store,
         name,
         &identity.spki_sha256,
+        peer_key,
         peer_address,
         keep,
         OffsetDateTime::now_utc(),
@@ -1712,9 +1717,17 @@ mod tests {
             ak_sha256: None,
             renewal_token: None,
         };
-        let filled = fill(&store, rows, &name("c1"), &identity, None, &keep, checked)
-            .await
-            .unwrap();
+        let filled = fill(
+            &store,
+            rows,
+            &name("c1"),
+            &identity,
+            (None, &"9a".repeat(32)),
+            &keep,
+            checked,
+        )
+        .await
+        .unwrap();
         assert_eq!(filled.roles_taken, vec![name("c1"), name("n6")]);
         for (n, holds) in [("c1", false), ("n6", false), ("s2", true)] {
             let v = store
@@ -1782,9 +1795,17 @@ mod tests {
             spki_sha256: "cd".repeat(32),
             ..ident(false)
         };
-        fill(&store, rows, &name("c1"), &mine, None, &keep, checked)
-            .await
-            .unwrap();
+        fill(
+            &store,
+            rows,
+            &name("c1"),
+            &mine,
+            (None, &"9a".repeat(32)),
+            &keep,
+            checked,
+        )
+        .await
+        .unwrap();
         let got = async |n: &str| store.get(&key(n)).await.unwrap().unwrap().value;
         assert_eq!(got("n7").await, without, "kept byte for byte");
         let n6: torngat_pki::NodeIdentity = serde_json::from_slice(&got("n6").await).unwrap();
@@ -1843,9 +1864,17 @@ mod tests {
                 spki_sha256: spki.repeat(32),
                 ..held.clone()
             };
-            fill(&store, rows, &name("c1"), &mine, None, &keep, checked)
-                .await
-                .unwrap();
+            fill(
+                &store,
+                rows,
+                &name("c1"),
+                &mine,
+                (None, &"9a".repeat(32)),
+                &keep,
+                checked,
+            )
+            .await
+            .unwrap();
             let got: torngat_pki::NodeIdentity =
                 serde_json::from_slice(&store.get(&key).await.unwrap().unwrap().value).unwrap();
             assert_eq!(got, want, "{spki}");
