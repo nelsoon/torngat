@@ -2496,6 +2496,14 @@ mod tests {
         assert!(!kept.must_restart(&runtime));
         assert!(kept.holds_starts(), "unwritten `compute` releases nothing");
 
+        // `compute` that cannot be written, on a node that keeps no roles: it starts nothing
+        // more (no guest paths, no restart) and holds nothing either.
+        let kept = Kept::default();
+        kept.load_roles(none.path());
+        kept.take_roles(&unwritable, Some(COMPUTE));
+        assert!(!kept.must_restart(&None::<FakeRuntime>));
+        assert!(!kept.holds_starts());
+
         // Written once the disk takes it: no longer kept aside.
         let kept = Kept::default();
         kept.load_roles(none.path());
