@@ -400,11 +400,15 @@ member the first time it gives it a certificate and never gives a certificate fo
   it, to ask again with it.
 - The member key is a file, not a key in the TPM: whoever can read the node's `/var/lib/torngat/member/` as root
   can use it until its certificate expires. Keep that directory as safe as the node's other key files.
-- Update every controller and standby controller together: a member of the previous version cannot get a
-  certificate from a controller of this version (it sends no key of its own), and a member of this version cannot
-  renew with a controller of the previous version. The members of a store made by the previous version have no
-  recorded key and cannot connect to each other on this version: set the cluster up again, or restore a backup
-  on a controller of this version (the restored controller's key is recorded; standbys join again).
+- Before you update, make a backup ([Back up](backup.md#back-up)): once updated, a controller of a store made by
+  the previous version cannot run, so it cannot make one any more. Setting the cluster up again without a backup
+  loses its store.
+- Then install every controller and standby controller again from this version, restore the backup on one
+  controller ([Restore](backup.md#restore): the restored controller's key is recorded), and run
+  `torngatd member reset` on each old standby controller before you give it the role again. A member of the
+  previous version cannot get a certificate from a controller of this version (it sends no key of its own), a
+  member of this version cannot renew with a controller of the previous version, and the members of a store made
+  by the previous version have no recorded key and cannot connect to each other on this version.
 - `torngatd recover-store` refuses a store whose voters have no recorded member key (one of the previous version).
 
 ## Connections resist later decryption by a quantum computer
