@@ -127,10 +127,13 @@ Improvement Proposals ([AIP](https://google.aip.dev)). Mutations that take time 
   recorded peer address, all together (`Recovered`, peer protocol 1: generation, forced position,
   the recovery's age by its wall clock but never less than its own run time), every 10 s, every
   60 s after 10 min; another leader of its lineage hands leadership back to it while it is a voter
-  in reach. Only on the recovered controller still alone in its replica is the first round awaited
-  (at most 10 s) before its services start. An old voter answers from its own replica alone:
+  in reach not being removed. Only on a controller that is the only voter of its replica as loaded
+  from disk (Raft's membership, waited for after the store opens: the recovered controller until
+  its cluster grows) is the first round awaited (at most 10 s) before its services start. An old voter answers from its own replica alone:
   `follows` (a working leader, with that leader's record as its own records hold it; the caller
-  calls a leader that is not an old voter of the record too, in the same round), `wait` (no
+  calls a leader that is not an old voter of the record too, in the same round, checked against its
+  own records, at each distinct place given, at most 3; and an old voter with no recorded address
+  where another places it), `wait` (no
   working leader for less than 60 s), `left` (no working leader for 60 s, or a leader that has led
   for less than the age plus 60 s: it writes itself away as a plain node first, through the same
   path as a leave), `refused` (a leader that has led for longer). One `refused` makes the record

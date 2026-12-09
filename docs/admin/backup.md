@@ -282,14 +282,17 @@ gone.
 The recovered controller calls each of them at its peer address, every 10 seconds (every minute after 10 minutes),
 for as long as one has not answered that it left. If you have given the role `controller` to other nodes since and
 leadership moved to one of them, it is handed back to the recovered controller for these calls whenever that one is
-up and caught up. A former controller that starts again is called within that time and stands down by itself:
+up and caught up. Once the recovered controller is being removed, or is no longer a controller, nobody calls the former
+controllers any more (the leader logs `nobody calls them any more` every minute): reset each one that comes back by
+hand (below). A former controller that starts again is called within that time and stands down by itself:
 
 - if its own copy has no working leader, or a leader that began to lead after the recovery, it leaves: it writes itself
   away as a plain node and deletes its copy of the store and the keys it holds at its next start. One that has had no
   working leader for less than a minute (an election) is asked again;
 - if it follows a working leader, it keeps going: the answer of that leader decides. The recovered controller calls
   that leader too, also one it does not know (made a controller on that side after the split), where the former
-  controller's records place it;
+  controller's records place it (never a controller of its own cluster, and a former one only under the name and key
+  it holds for it);
 - if its leader has led since before the recovery, it refuses. The cluster that never lost its majority wins: see
   [A recovery refused](#a-recovery-refused).
 
@@ -310,8 +313,8 @@ A former controller whose list of controllers names no other controller does not
 and is asked again): reset it by hand. A former controller the recovered controller cannot reach (another network, a
 firewall on its peer port) is not told: two of them started together there form a cluster of their own with the same
 keys until they are reset. If the other side removed the recovered controller while they were apart, it refuses
-its calls: the recovered controller logs `an old voter's listener closed the connection before TLS` every minute and
-does not stand down. Decide which side to keep and reset the controllers of the other by hand. A former controller of
+its calls: the recovered controller logs `the connection to an old voter closed before TLS` every minute and
+does not stand down (once, it can also be a former controller that was stopping). Decide which side to keep and reset the controllers of the other by hand. A former controller of
 an earlier version does not know the call (logged every minute): upgrade it, or reset it by hand. A restore does not
 carry a recovery over: the restored cluster never calls the former controllers.
 

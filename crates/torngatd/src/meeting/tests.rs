@@ -29,8 +29,8 @@ fn follows(id: NodeId) -> Answer {
     Answer::Follows(Some(Followed { id, at: None }))
 }
 
-fn none() -> BTreeMap<NodeId, Recorded> {
-    BTreeMap::new()
+fn none() -> Vec<(NodeId, Recorded, Answer)> {
+    Vec::new()
 }
 
 /// The old voter's answer (spec §6.2 c), row by row: a follower of a working leader follows; a
@@ -260,12 +260,11 @@ impl Member {
         }
     }
 
-    /// Starts its store and its listener (taking first data from `bootstrap` while it knows no
-    /// voter), its guard following its replica, as `run_controller` does.
-    async fn start(&mut self, ca: &Arc<Ca>, uid: ClusterUid, bootstrap: Option<&MemberLeader>) {
+    /// Opens its store on the peer transport, as `run_controller` does (no listener).
+    async fn open(&self, ca: &Arc<Ca>, uid: ClusterUid) -> Arc<Wired> {
         let issuer = Issuer::Ca(ca.clone(), self.node.clone());
         let (cert, _) = member::peer_cert(&issuer, &self.key).await.unwrap();
-        let wired = Arc::new(
+        Arc::new(
             Wired::open(
                 &member::store_dir(self.data.path()),
                 self.id,
@@ -276,7 +275,13 @@ impl Member {
             )
             .await
             .unwrap(),
-        );
+        )
+    }
+
+    /// Starts its store and its listener (taking first data from `bootstrap` while it knows no
+    /// voter), its guard following its replica, as `run_controller` does.
+    async fn start(&mut self, ca: &Arc<Ca>, uid: ClusterUid, bootstrap: Option<&MemberLeader>) {
+        let wired = self.open(ca, uid).await;
         let guard = Guard::new(Instant::now(), Q);
         let watch = guard.follow(wired.clone());
         let (left_tx, left) = tokio::sync::watch::channel(false);
@@ -545,10 +550,16 @@ impl Three {
                     self.m[id as usize - 1].start(&ca, uid, Some(&boot)).await;
                     started = true;
                 }
-                let added = s.raft().add_learner(id, Node::default(), true).await;
+                let added = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    s.raft().add_learner(id, Node::default(), true),
+                )
+                .await;
                 let mut voters = s.membership().voters;
                 voters.insert(id);
-                if added.is_ok() && s.change_voters_if(voters, s.membership().id).await.is_ok() {
+                if matches!(added, Ok(Ok(_)))
+                    && s.change_voters_if(voters, s.membership().id).await.is_ok()
+                {
                     break;
                 }
             }
@@ -1358,4 +1369,276 @@ async fn out_of_the_membership_is_a_voter_for_a_controller_and_a_learner_for_a_s
 #[test]
 fn the_default_timings_keep_their_constraints() {
     assert!(Timing::DEFAULT.holds());
+}
+// ---------- 10c round 2 ----------
+
+/// Code review B1 (10c round 2): the forced controller started again. Raft's metrics hold no
+/// membership until its replica has started, so whether it is the only voter is decided from the
+/// membership its replica loaded: its first round is waited for before anything is served. Its
+/// old voter takes connections and never answers, so the first round lasts a call; `lineage` runs
+/// as soon as the store has opened, several times over (not a timing that happens to work).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forced_controller_started_again_holds_back_its_start_for_its_first_round() {
+    let ca = Arc::new(Ca::generate().unwrap());
+    let uid = ClusterUid::from_bytes([7; 16]);
+    let mut m = Member::new(&ca, uid, 1).await;
+    m.start(&ca, uid, None).await;
+    let s = m.store().clone();
+    s.initialize(BTreeMap::from([(1, Node::default())]))
+        .await
+        .unwrap();
+    leader_of(&[&s], None).await;
+    let silent = tokio::net::TcpListener::bind(SocketAddr::new(ip(30), 0))
+        .await
+        .unwrap();
+    let mut r = sample();
+    r.old_voters.truncate(1);
+    r.old_voters[0].address = Some(silent.local_addr().unwrap());
+    r.time = OffsetDateTime::now_utc();
+    torngat_members::recovery::write_recovery(&s, r)
+        .await
+        .unwrap();
+    m.stop().await;
+    let timing = Timing {
+        call: Duration::from_secs(3),
+        first_round: Duration::from_secs(20),
+        ..Q
+    };
+    for _ in 0..5 {
+        let wired = m.open(&ca, uid).await;
+        let (first, mut first_done) = tokio::sync::oneshot::channel();
+        let run = tokio::spawn(lineage(
+            wired.clone(),
+            m.data.path().to_path_buf(),
+            m.section(),
+            timing,
+            first,
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), &mut first_done)
+                .await
+                .is_err(),
+            "the start was not held back for the first round"
+        );
+        tokio::time::timeout(timing.first_round, first_done)
+            .await
+            .expect("held back past the first round")
+            .unwrap();
+        run.abort();
+        let _ = run.await;
+        wired.store.shutdown().await.unwrap();
+    }
+}
+
+fn place(id: NodeId, k: u8, key: &str) -> Recorded {
+    Recorded {
+        node: name(&format!("c{id}")),
+        address: SocketAddr::from(([198, 51, 100, k], 7445)),
+        spki_sha256: key.repeat(32),
+    }
+}
+
+fn follows_at(id: NodeId, at: &Recorded) -> Answer {
+    Answer::Follows(Some(Followed {
+        id,
+        at: Some(at.clone()),
+    }))
+}
+
+fn held(id: NodeId, state: MemberState, key: &str) -> torngat_members::Record {
+    torngat_members::Record {
+        node: name(&format!("c{id}")),
+        kind: MemberKind::Controller,
+        state,
+        address: None,
+        spki_sha256: key.repeat(32),
+        since: OffsetDateTime::UNIX_EPOCH,
+        keys_sent: None,
+    }
+}
+
+fn places(
+    r: &Recovery,
+    answers: &[(NodeId, Answer)],
+    own: &BTreeMap<NodeId, Record>,
+) -> Vec<(NodeId, Recorded)> {
+    beyond(r, answers, own, &mut Noted::default(), Q.slow_round)
+}
+
+/// Security review N1 (10c round 2): one old voter cannot hide the leader another places. The
+/// first answer places `c4` somewhere hostile (another address and key), the second at the true
+/// leader: both are called, and the true leader's refusal makes the record void at its address.
+/// A member is called at no more than [`PLACES_MAX`] places, each once.
+#[test]
+fn one_old_voter_cannot_hide_the_leader_another_places() {
+    let r = sample();
+    let (hostile, truth) = (place(4, 66, "ee"), place(4, 4, "cd"));
+    let answers = [(2, follows_at(4, &hostile)), (3, follows_at(4, &truth))];
+    assert_eq!(
+        places(&r, &answers, &BTreeMap::new()),
+        vec![(4, hostile.clone()), (4, truth.clone())]
+    );
+    let mut void = r.clone();
+    assert!(settle(
+        &mut void,
+        &answers,
+        &[(4, truth.clone(), Answer::Refused)]
+    ));
+    assert_eq!(void.state, RecoveryState::Void);
+    assert_eq!(
+        void.refused_by,
+        Some(RefusedBy {
+            id: 4,
+            node: name("c4"),
+            address: Some(truth.address),
+        })
+    );
+    // The same place once, and no more than the cap per member.
+    let many: Vec<_> = (0..10u8)
+        .flat_map(|k| [2, 3].map(|by| (by, follows_at(4, &place(4, k, "cd")))))
+        .collect();
+    let called = places(&r, &many, &BTreeMap::new());
+    assert_eq!(called.len(), PLACES_MAX);
+    assert_eq!(
+        called,
+        (0..PLACES_MAX as u8)
+            .map(|k| (4, place(4, k, "cd")))
+            .collect::<Vec<_>>()
+    );
+}
+
+/// Security review N3 (10c round 2): a leader is checked against this controller's own records. A
+/// member it holds and has not removed (one of its own cluster: a voter, one being removed) is not
+/// called; a member it holds as removed is called only at a place with the name and key it holds;
+/// a member it does not hold is called where the voter places it. Never the forced controller, nor
+/// an old voter already called at its recorded address.
+#[test]
+fn a_followed_leader_is_checked_against_the_controller_s_own_records() {
+    let r = sample();
+    let own = BTreeMap::from([
+        (4, held(4, MemberState::Voter, "cd")),
+        (5, held(5, MemberState::Removed, "cd")),
+        (6, held(6, MemberState::Removing, "cd")),
+    ]);
+    let answers = [
+        (2, follows_at(4, &place(4, 4, "cd"))),
+        (2, follows_at(5, &place(5, 5, "ee"))),
+        (3, follows_at(5, &place(5, 5, "cd"))),
+        (3, follows_at(6, &place(6, 6, "cd"))),
+        (3, follows_at(7, &place(7, 7, "ee"))),
+        (3, follows_at(1, &place(1, 1, "cd"))),
+        (3, follows_at(2, &place(2, 2, "ab"))),
+    ];
+    assert_eq!(
+        places(&r, &answers, &own),
+        vec![(5, place(5, 5, "cd")), (7, place(7, 7, "ee"))]
+    );
+    // Another name for a removed member is not taken either.
+    let renamed = Recorded {
+        node: name("c9"),
+        ..place(5, 5, "cd")
+    };
+    assert!(places(&r, &[(2, follows_at(5, &renamed))], &own).is_empty());
+}
+
+/// Code review N3 (10c round 2): an old voter of the record with no recorded address that another
+/// old voter follows is called where that voter places it, only under the name and key of the
+/// record; its answer counts as an old voter's (`left` marks it; `refused` voids, naming it at
+/// that place).
+#[test]
+fn an_old_voter_without_an_address_is_called_where_another_places_it() {
+    let mut r = sample();
+    r.old_voters[1].address = None;
+    let at = place(3, 3, "ab");
+    let answers = [(2, follows_at(3, &at))];
+    assert_eq!(
+        places(&r, &answers, &BTreeMap::new()),
+        vec![(3, at.clone())]
+    );
+    assert!(
+        places(
+            &r,
+            &[(2, follows_at(3, &place(3, 3, "ee")))],
+            &BTreeMap::new()
+        )
+        .is_empty()
+    );
+    let mut left = r.clone();
+    assert!(settle(
+        &mut left,
+        &answers,
+        &[(3, at.clone(), Answer::Left)]
+    ));
+    assert_eq!(left.old_voters[1].state, OldVoterState::Left);
+    assert_eq!(left.state, RecoveryState::Active);
+    let mut void = r.clone();
+    assert!(settle(
+        &mut void,
+        &answers,
+        &[(3, at.clone(), Answer::Refused)]
+    ));
+    assert_eq!(
+        void.refused_by.map(|b| (b.id, b.address)),
+        Some((3, Some(at.address)))
+    );
+    // One that left is not called again.
+    let mut gone = r;
+    gone.old_voters[1].state = OldVoterState::Left;
+    assert!(places(&gone, &answers, &BTreeMap::new()).is_empty());
+}
+
+/// Code review N2 (10c round 2): the recovered controller's record is `removing` (the reconciler
+/// takes it out): the lineage's leader does not hand leadership back to it, which would only make
+/// the reconciler move it away again. Nobody calls the old voters then (said in the docs).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_hand_back_to_a_recovered_controller_being_removed() {
+    let mut t = Three::form().await;
+    t.m[2].stop().await;
+    t.m[1].stop().await;
+    t.recover_c1().await;
+    t.join(4, &[1]).await;
+    t.hand(&[1, 4], 4).await;
+    let removing = torngat_members::Record {
+        state: MemberState::Removing,
+        ..t.m[0].record()
+    };
+    let s = t.m[3].store().clone();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while s
+        .put(
+            torngat_members::record_key(1).unwrap(),
+            torngat_members::encode(&removing).unwrap(),
+            Precondition::None,
+        )
+        .await
+        .is_err()
+    {
+        assert!(Instant::now() < deadline, "c1's record not written");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let last = put(&[&s], "removing-c1").await;
+    applied(t.m[0].store(), last).await;
+    let section = t.m[3].section();
+    let mut noted = Noted::default();
+    for _ in 0..5 {
+        let r = round(t.m[3].wired(), &section, Q, Duration::ZERO, &mut noted)
+            .await
+            .unwrap();
+        assert_eq!(r, Round::On);
+        tokio::time::sleep(Q.round).await;
+    }
+    assert_eq!(leader_of(&t.stores(&[1, 4]), None).await, 4);
+    t.stop().await;
+}
+
+/// Security review N2 (10c round 2): the failures noted for the logs stay bounded whatever ids the
+/// old voters name; one just noted is still not logged again within the period.
+#[tokio::test]
+async fn the_failures_noted_stay_bounded() {
+    let mut n = Noted::default();
+    for id in 0..10_000 {
+        assert!(n.due(id, "unplaced", Q.slow_round));
+    }
+    assert!(n.len() <= NOTED_MAX, "{}", n.len());
+    assert!(!n.due(9_999, "unplaced", Q.slow_round));
 }
