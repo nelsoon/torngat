@@ -84,6 +84,14 @@ Improvement Proposals ([AIP](https://google.aip.dev)). Mutations that take time 
   (its member list), the second for the stored level, which gives the peer protocol number and the
   standby's start-up check of its own numbers) may be behind by any amount; only the callers the
   design allows use it, and a test pins them by file.
+- A stopped store can be read and forced offline, with no Raft core (`crates/store/src/recover.rs`),
+  for the recovery of a controller whose cluster lost its majority (#234; the command that uses
+  them comes in a later change): `summary` shows its vote, its log's last, purged and committed
+  entries, its applied entry and every membership it holds; `force_single_voter` writes a vote of
+  the stored term + 1 for this node, then one membership entry after the log's last whose only
+  voter is this node, so that the store, started alone, leads at once and commits its whole log
+  after its applied entry. Opening a store's database rewrites the database's own files, so the
+  recovery runs both on a copy of the store, never on the original.
 - Controllers use the same resource API as external clients, never the store directly.
 - Each agent holds one `Sync` stream (`control.proto`) of what is wanted on its node, object by
   object, each kind on its own (instances, pools, volumes, volume types, images, the image
