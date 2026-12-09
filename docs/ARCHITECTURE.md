@@ -479,17 +479,20 @@ One executable, two programs:
 
 | Program | Command | Runs as | Holds |
 |---|---|---|---|
-| Agent | `torngatd run` | root, with a bounded set of capabilities, confined by an access policy | the node's identity, the connection to the leader, host status and update, storage, instances |
+| Agent | `torngatd run` | root. The goal, once the post-lab parts land: a bounded set of capabilities and an access policy | the node's identity, the connection to the leader, host status and update, storage, instances |
 | Controller | `torngatd controller` | the user `torngat-controller`, no capability | the store, the cluster CA key, the platform key, the member key, the API and the services |
 
 - The controller program has its own user and its own state directory,
-  `/var/lib/torngat-controller`, mode 0700, made by systemd for that user. The agent never
-  creates, fills or wipes it. The controller wipes its data only on its own evidence that its
-  membership ended.
+  `/var/lib/torngat-controller`, mode 0700, made by systemd for that user. The running
+  agent never creates, fills or wipes it. The node half of set-up and restore makes the empty
+  directory once, before any controller unit has run, and never opens it again. The controller
+  wipes its data only on its own evidence that its membership ended, or when an operator runs
+  `member reset`.
 - The agent serves a local socket, `/run/torngat/agent.sock`, for the group of the controller
   user. The kernel tells the agent who connected. The protocol is versioned; the controller
   program asks, the agent answers. It carries the membership the node was given, the
-  controller's reports, and two relays of certificate requests. It carries no key and no
+  controller's reports, the relays of the peer and controller certificate requests, and the
+  node's certificate request and the certificate that answers it. It carries no key and no
   signature request.
 - The controller program does not trust the agent. It pins the cluster CA certificate at its
   first start and refuses an answer that names another cluster. It ends its own membership
@@ -499,30 +502,38 @@ One executable, two programs:
   the first issuance, and serves later requests for that member only for the pinned key.
   Renewals go over the member's own peer connection, not through the agent.
 - The cluster keys (CA key and platform key) reach a new controller over its own peer
-  connection to the leader, with the same conditions as today (boot proof, attested node).
-  They no longer pass through the agent.
+  connection to the leader, with the conditions of today, two of them
+  reworded: the caller is a current controller member presenting its pinned key, and its node's
+  key is in its TPM. The boot proof is still asked of the node through the agent during the
+  call, but the agent never sees the keys.
 - A node learns its roles from the controller. The paths that run guests start only on a node
   with the compute role.
 - The commands that open the store offline (set-up, restore, recovery) run in two halves of one
   command: the half that opens the controller's directory runs as the controller user.
-- Last in step 1: the node's part of forgetting a controller that can no longer be reached
-  (`torngat member forget`, issue 240).
+- Last in step 1: the gate of issue 240. A role is given back to a node only once the node has
+  finished removing it, including the states where the node is removed and still clearing its
+  data. `torngat member forget` is part of it.
 
 Limit of the member key: the peer key leaves the TPM and becomes a file. Anyone who reads the
 controller's directory gets it. At the first issuance the leader cannot tell the controller
 program from the agent, so an agent compromised before its node becomes a member can put its
-own key in place. After the pin it cannot. Binding the keys to the controller program through
-the TPM is a later issue.
+own key in place. After the pin it cannot. Before the pin, that agent is then sent the store
+and, for a controller, the cluster keys. After a certificate expires (30 days), the controller
+program asks through the agent again, for the pinned key only. There is no revocation yet.
+Binding the keys to the controller program through the TPM is issue 223.
 
 ### The later steps
 
 - **Step 2:** the controller program is split into a replication core and a serving side.
 - **Step 3:** storage moves out of the agent. The agent then no longer needs `CAP_SYS_ADMIN`
-  for it.
+  for storage. Network namespaces keep the need until step 4.
 - **Step 4:** compute and network move out of the agent. The agent then no longer asks PID 1
   to run programs for it, and can stop being root.
 
 ### The requirement and the threats
+
+The rows closed by the capability bound, Yama, lockdown or the access policy apply only once
+the parts after the first lab run (below) land.
 
 The requirement: no other process on the node, the root agent included, can read the
 controller's data or memory.
@@ -555,11 +566,11 @@ What step 1 does not guarantee:
 7. **Availability.** The agent can stop, starve or cut off the controller program. The
    requirement is about reading.
 8. **What the controller program gives away itself:** backups through the API, its service
-   endpoints, its logs.
+   endpoints, its logs, and copies of keys in memory that are not zeroed.
 
 The agent keeps `CAP_SYS_ADMIN` in step 1 because it drives LVM, LUKS, ZFS and network
 namespaces. With it a unit's read-only views can be undone. The access policy is what holds
-it. Step 3 takes the capability out of the agent.
+it. Step 3 removes the need for storage. Network namespaces keep it until step 4.
 
 ### What comes after the first lab run
 
