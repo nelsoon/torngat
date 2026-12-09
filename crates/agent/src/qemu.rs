@@ -193,11 +193,7 @@ pub fn console_log(uid: Uuid) -> String {
 pub(crate) fn forget_state(root: &Path, keep: &BTreeSet<Uuid>) -> Vec<Uuid> {
     let mut gone = Vec::new();
     for e in std::fs::read_dir(root).into_iter().flatten().flatten() {
-        let name = e.file_name();
-        let Some(uid) = name
-            .to_str()
-            .and_then(|n| Uuid::parse_str(n).ok().filter(|u| u.to_string() == n))
-        else {
+        let Some(uid) = named_uid(&e.file_name()) else {
             continue;
         };
         if keep.contains(&uid) {
@@ -215,6 +211,38 @@ pub(crate) fn forget_state(root: &Path, keep: &BTreeSet<Uuid>) -> Vec<Uuid> {
         }
     }
     gone
+}
+
+/// The instance an entry under a state root is named after: its uid, in its exact (lowercase) form.
+fn named_uid(name: &std::ffi::OsStr) -> Option<Uuid> {
+    name.to_str()
+        .and_then(|n| Uuid::parse_str(n).ok().filter(|u| u.to_string() == n))
+}
+
+/// How many instances have state under `root`: directories (or links) named after a uid, as
+/// [`forget_state`] removes them. No `root` is none.
+pub(crate) fn count_state(root: &Path) -> std::io::Result<usize> {
+    let entries = match std::fs::read_dir(root) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        r => r?,
+    };
+    let mut n = 0;
+    for e in entries {
+        let e = e?;
+        let t = e.file_type()?;
+        if named_uid(&e.file_name()).is_some() && (t.is_dir() || t.is_symlink()) {
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
+/// How many instances the node keeps state of (their UEFI variables and console log, made at
+/// their first start and removed only once they are no longer here: [`Runtime::forget`]), running
+/// or not: what is left of its instances after it restarts. Read without a runtime, to choose the
+/// node's guest paths ([`crate::roles::guests`]).
+pub fn instances_kept() -> std::io::Result<usize> {
+    count_state(Path::new(PRIVATE_STATE_ROOT))
 }
 
 /// Keeps the instances' console logs small, forever.
@@ -1183,6 +1211,10 @@ impl Runtime for QemuRuntime {
         Some(RuntimeKind::Qemu)
     }
 
+    fn instances_kept(&self) -> std::io::Result<usize> {
+        instances_kept()
+    }
+
     async fn console(
         &self,
         uid: Uuid,
@@ -1495,6 +1527,30 @@ mod tests {
             assert!(root.join(n).exists(), "{n}");
         }
         assert!(forget_state(&dir.path().join("none"), &BTreeSet::new()).is_empty());
+    }
+
+    /// The instances a node keeps state of are counted as `forget_state` removes them: entries
+    /// named after a uid, directories or links; nothing else. None at all is none; a root that
+    /// cannot be read is an error, not none.
+    #[test]
+    fn the_instances_kept_are_those_with_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("vm");
+        assert_eq!(count_state(&root).unwrap(), 0);
+        std::fs::create_dir(&root).unwrap();
+        let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
+        std::fs::create_dir(root.join(a.to_string())).unwrap();
+        std::os::unix::fs::symlink(dir.path(), root.join(b.to_string())).unwrap();
+        std::fs::create_dir(root.join("other")).unwrap();
+        std::fs::create_dir(root.join(Uuid::now_v7().to_string().to_uppercase())).unwrap();
+        std::fs::write(root.join(Uuid::now_v7().to_string()), "file").unwrap();
+        assert_eq!(count_state(&root).unwrap(), 2);
+        forget_state(&root, &BTreeSet::from([a]));
+        assert_eq!(count_state(&root).unwrap(), 1);
+        forget_state(&root, &BTreeSet::new());
+        assert_eq!(count_state(&root).unwrap(), 0);
+        std::fs::write(dir.path().join("plain"), "").unwrap();
+        assert!(count_state(&dir.path().join("plain")).is_err());
     }
     use std::collections::BTreeSet;
     use torngat_api::compute::{InstanceSpec, PowerState};

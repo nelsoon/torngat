@@ -29,16 +29,17 @@ node; without them no update can be made.
 ## A node runs instances only with compute (breaking)
 
 - The controller now tells each node its roles, and the node keeps them (`/var/lib/torngat/roles.json`). It runs
-  virtual machines, their network and their consoles only when it has `compute`; storage, imports and the rest
-  work whatever its roles. See [What a node runs from its roles](nodes.md#what-a-node-runs-from-its-roles).
-- **Update the controllers first, then the nodes.** An updated node keeps no roles yet, so it starts without the
-  instance side; an updated controller tells it its roles within seconds, and a node with `compute` then starts its
-  agent again with it (in the same process, its instances untouched). Under a controller of the previous version an
-  updated node is told nothing: its running instances keep running, but it does not start, stop or report any, and
-  their consoles fail, until its controller is updated.
+  virtual machines, their network and their consoles only when it has `compute`, or while it still has instances of
+  its own; storage, imports and the rest work whatever its roles. See [What a node runs from its
+  roles](nodes.md#what-a-node-runs-from-its-roles).
+- **Update the controllers first, then the nodes.** An updated node keeps no roles yet: with instances of its own it
+  keeps running and managing them, without any it starts without the instance side. An updated controller tells it
+  its roles within seconds, and a node with `compute` then starts its agent again with it (in the same process, its
+  instances untouched). Under a controller of the previous version an updated node is told nothing (its log says
+  `this controller sends no roles: update the controllers`): it manages the instances it has, also after a restart,
+  but takes no new ones once its last instance is gone, until its controller is updated.
 - A node of the previous version under an updated controller works as before.
-- Taking `compute` away never stops an instance: one still on the node runs on, unmanaged, until `compute` comes
-  back.
+- Taking `compute` away never stops an instance: the node keeps the instance side until its last instance is gone.
 - Going back to the previous version: nothing to undo (`roles.json` is ignored by it).
 
 ## Nodes follow the controller that leads

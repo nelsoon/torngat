@@ -263,7 +263,7 @@ mod tests {
 
     /// Roles sent in a comparison that never completes (the stream cut before its `Compared`)
     /// reach nothing: the node's roles change only from a complete comparison and the changes
-    /// after it (spec 144 step 1, R4).
+    /// after it.
     #[test]
     fn roles_of_a_comparison_cut_short_reach_nothing() {
         let roles = br#"{"version":1,"roles":["compute"]}"#;

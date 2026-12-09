@@ -191,24 +191,30 @@ instances again after the command.
 
 The controller tells each node its roles, and the node keeps them in `/var/lib/torngat/roles.json` (readable by root
 only). It runs the instance side of the node, the virtual machines, their network (the bridge, DHCP, the metadata
-service) and their consoles, only when the roles it keeps hold `compute`. Without `compute` none of it is started,
-and a console of an instance there fails (the node's log says `this node does not have the compute role`). The rest
-of the node works whatever its roles: storage pools, volumes and their keys, image imports, its certificate, its
-connection to the controllers and, on a controller or standby, its copy of the store.
+service) and their consoles, when the roles it keeps hold `compute`, or while it still has instances of its own (an
+instance is the node's from its first start until it is deleted or moved away and its state on the node,
+`/var/lib/private/torngat-vm/<uid>`, is removed; a stopped instance is still the node's). **No instance is ever left
+without the instance side.** A node with neither runs none of it, and a console of an instance there fails (the
+node's log says `this node does not have the compute role`). The rest of the node works whatever its roles: storage
+pools, volumes and their keys, image imports, its certificate, its connection to the controllers and, on a controller
+or standby, its copy of the store.
 
 - **A node that joins** keeps no roles yet, so it runs no instance side until it is told it has `compute`.
-- **When `compute` is given or taken away**, the node keeps its new roles, then its `torngatd` starts its agent again
-  in the same process (the log says `the node's roles change whether it runs guests: the agent starts again with
-  them`, then `the agent starts again with the node's new roles`). It takes a few seconds; on a controller the
-  controller's own services keep running. A change of the other roles is kept and starts nothing again.
-- **Instances are never stopped for this.** If `compute` goes while instances still run on the node (the refusal
-  above makes this rare: a scheduler pass that raced it), they keep running in their own units, but the node no longer
-  starts, stops or reports them and their consoles are refused. Give `compute` back to manage them again, or stop them
-  on the node (`systemctl stop torngat-vm-<uid>`).
-- **The first controller** has no roles kept when it first starts: its agent starts without the instance side, is
-  told its roles by its own controller within seconds, and starts again with them.
-- A node whose controllers are of an earlier version is told no roles and keeps the ones it has: update the
-  controllers before the nodes ([changes](changes.md#a-node-runs-instances-only-with-compute-breaking)).
+- **When `compute` is given**, the node keeps its new roles, then its `torngatd` starts its agent again in the same
+  process (the log says `whether the node runs its guest paths changed: the agent starts again`). It takes a few
+  seconds; on a controller the controller's own services keep running. A change of the other roles is kept and starts
+  nothing again.
+- **When `compute` is taken away**, nothing stops. The refusal above makes this rare (a scheduler pass that raced it,
+  or a change made in the store itself), but if instances remain on the node it keeps the instance side and goes on
+  starting, stopping and reporting them, and its log says `compute removed but N instances remain: kept until they are
+  removed`. Delete or move them; once the last one is gone the agent starts again without the instance side. Until
+  then the node also starts an instance newly placed on it.
+- **After a restart** the node decides again from the roles it keeps and the instances it has: a node with instances
+  of its own starts them again, also when it keeps no roles (one updated before its controllers).
+- **The first controller** keeps the roles chosen at `torngatd init` from the start.
+- A node whose controllers are of an earlier version is told no roles and keeps the ones it has; with none kept its
+  log says `this controller sends no roles: update the controllers`. Update the controllers before the nodes
+  ([changes](changes.md#a-node-runs-instances-only-with-compute-breaking)).
 
 ## Standby controllers
 
