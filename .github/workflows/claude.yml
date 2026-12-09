@@ -28,6 +28,17 @@ jobs:
       - uses: anthropics/claude-code-action@8691f69327002595490e21392d8cf8d0308763df # v1
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          # The comment command is limited to this issue or PR number and to --body; a prefix rule
+          # cannot forbid further flags after that (the token and the job's permissions limit the rest).
+          # --permission-mode dontAsk refuses every call outside --allowedTools (the action would
+          # otherwise start Claude in auto mode, or acceptEdits, at this SHA). The action adds its
+          # own tools in this mode: the disallowed list takes back the file edits and its git
+          # add/commit/push/rm wrappers (it denies a wrapper when its git command is denied) and
+          # the commit tools used with commit signing. Check on one real run after merge that
+          # @claude still answers and can neither edit nor commit.
           claude_args: >-
             --max-turns 30
-            --allowedTools "Read,Grep,Glob,Bash(git diff:*),Bash(git log:*),Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh issue view:*),Bash(gh pr comment:*)"
+            --permission-mode dontAsk
+            --disallowedTools "Edit,Write,MultiEdit,NotebookEdit,Bash(git add:*),Bash(git commit:*),Bash(git push:*),Bash(git rm:*),mcp__github_file_ops__commit_files,mcp__github_file_ops__delete_files"
+            --append-system-prompt "Run each gh command on its own, never joined to another command with && ; | & or a newline, and give a comment text as one quoted --body argument."
+            --allowedTools "Read,Grep,Glob,Bash(git diff:*),Bash(git log:*),Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh issue view:*),Bash(gh pr comment ${{ github.event.issue.number || github.event.pull_request.number }} --body:*)"

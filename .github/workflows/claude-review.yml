@@ -3,7 +3,10 @@
 # pull_request_target is never used (PR content can attempt prompt injection).
 # Advisory: findings are comments; the merge gate is risk-gate in test-integrity.yml.
 # The jobs do not load the project's .claude/settings.json (--setting-sources user): its "ask"
-# rules (gh pr edit) are refusals when nobody can answer, and --allowedTools is the limit here.
+# rules (gh pr edit) are refusals when nobody can answer. --permission-mode dontAsk makes
+# --allowedTools the limit: the action would otherwise start Claude in auto mode (at the pinned
+# SHA), where a safety review, not a rule, decides a call outside the list. To be checked on one
+# real run after merge.
 # claude-code-action puts the base branch's .claude/ and CLAUDE.md in the working tree, so the
 # prompts read the PR's diff from the commits, not from the working tree.
 name: claude-review
@@ -40,15 +43,28 @@ jobs:
                versions are in the diff.
             3. Build the risk block exactly as CLAUDE.md specifies. Replace any existing block at
                the top of the body (everything before the first line that is exactly `---`),
-               keep the rest of the body unchanged, and write it with `gh pr edit --body-file`.
+               keep the rest of the body unchanged. Write the new body to
+               `${{ runner.temp }}/risk-body.md` and apply it with exactly
+               `gh pr edit ${{ github.event.pull_request.number }} --body-file ${{ runner.temp }}/risk-body.md`.
                If the author's block disagrees with yours, never lower it: show both.
-            4. Set exactly one label: risk:low, risk:medium or risk:high (remove the others).
+            4. Set exactly one label: risk:low, risk:medium or risk:high. First
+               `gh pr edit ${{ github.event.pull_request.number }} --add-label risk:<level>`, then for
+               each of the two other levels on its own
+               `gh pr edit ${{ github.event.pull_request.number }} --remove-label risk:<other>`.
+               These are the only label commands allowed: no other label, no other flag.
+            Run each `gh` command on its own: no `&&`, `;`, `|`, `&` or newline joining it to another
+            command, and a comment text goes in one quoted `--body` argument.
             5. If an invariant from CLAUDE.md or SECURITY-NOTES.md looks broken, or a test looks
                weakened, post one short PR comment listing file:line and why. Otherwise no comment.
+          # --permission-mode dontAsk: a call outside --allowedTools is refused. Without it the
+          # action (at this SHA) starts Claude in auto mode, where a safety review may allow such a
+          # call. The label rules are exact: only the three risk:* labels, never an approval label.
+          # Check on one real run after merge that the body and the label are still written.
           claude_args: >-
             --setting-sources user
             --max-turns 25
-            --allowedTools "Read,Grep,Glob,Write,Bash(git diff:*),Bash(git log:*),Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr edit:*),Bash(gh pr comment:*)"
+            --permission-mode dontAsk
+            --allowedTools "Read,Grep,Glob,Edit(/${{ runner.temp }}/risk-body.md),Bash(git diff:*),Bash(git log:*),Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr edit ${{ github.event.pull_request.number }} --body-file ${{ runner.temp }}/risk-body.md),Bash(gh pr edit ${{ github.event.pull_request.number }} --add-label risk:low),Bash(gh pr edit ${{ github.event.pull_request.number }} --add-label risk:medium),Bash(gh pr edit ${{ github.event.pull_request.number }} --add-label risk:high),Bash(gh pr edit ${{ github.event.pull_request.number }} --remove-label risk:low),Bash(gh pr edit ${{ github.event.pull_request.number }} --remove-label risk:medium),Bash(gh pr edit ${{ github.event.pull_request.number }} --remove-label risk:high),Bash(gh pr comment ${{ github.event.pull_request.number }} --body:*)"
   security-review:
     # Prompt adapted from anthropics/claude-code-security-review (MIT); runs on the subscription
     # token via claude-code-action. The prompt is read from the base branch so a PR cannot weaken
@@ -78,4 +94,5 @@ jobs:
           claude_args: >-
             --setting-sources user
             --max-turns 40
+            --permission-mode dontAsk
             --allowedTools "Read,Grep,Glob,Task,Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr comment:*),mcp__github_inline_comment__create_inline_comment"
