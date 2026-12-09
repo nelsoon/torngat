@@ -38,6 +38,8 @@ node; without them no update can be made.
   instances untouched). Under a controller of the previous version an updated node is told nothing (its log says
   `this controller sends no roles: update the controllers`): it manages the instances it has, also after a restart,
   but takes no new ones once its last instance is gone, until its controller is updated.
+- This holds for the controllers' own nodes too: an updated controller with `compute` and no instance, while a
+  controller of the previous version still leads, runs no instance side until an updated controller leads.
 - A node of the previous version under an updated controller works as before.
 - Taking `compute` away never stops an instance: the node keeps the instance side until its last instance is gone,
   and meanwhile starts none.

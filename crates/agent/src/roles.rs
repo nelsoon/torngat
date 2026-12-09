@@ -34,9 +34,8 @@ pub fn take(json: &[u8]) -> Result<NodeRoles, String> {
     Ok(roles)
 }
 
-/// The roles kept in `dir`, checked again as when they were taken; `None` when there are none,
-/// or when they cannot be read or fail their checks (logged: the agent then runs as without
-/// roles).
+/// The usable roles kept in `dir` ([`load`]); `None` when there is no file or one that cannot be
+/// used (logged). Gives no `compute` for either; the agent tells them apart by [`load`].
 pub fn read(dir: &Path) -> Option<NodeRoles> {
     match load(dir) {
         OnDisk::Roles(r) => Some(r),

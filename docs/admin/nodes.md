@@ -196,8 +196,10 @@ instance is the node's from its first start until it is no longer assigned to it
 node, `/var/lib/private/torngat-vm/<uid>`, is removed; a stopped instance still assigned is still the node's). If the
 node cannot read that state, it counts as having instances and keeps the instance side; with roles that lack
 `compute` it then starts none, as below. **No instance is ever left without the instance side.** A node with neither
-runs none of it, and a console of an instance there fails (the node's log says `this node does not have the compute
-role`). The rest of the node works whatever its roles: storage pools, volumes and their keys, image imports, its
+manages no instance, and a console of an instance there fails (the node's log says `this node does not have the
+compute role`). A node that ran the instance side and stopped it (its last instance gone) first empties the DHCP
+leases and the metadata table (no instance's data stays there), but leaves the bridge and the DHCP and metadata
+processes (`torngat-dhcp`, `torngat-meta`) running, serving nothing, until the node restarts. The rest of the node works whatever its roles: storage pools, volumes and their keys, image imports, its
 certificate, its connection to the controllers and, on a controller or standby, its copy of the store.
 
 - **A node that joins** keeps no roles yet, so it runs no instance side until it is told it has `compute`.
