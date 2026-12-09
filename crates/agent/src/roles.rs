@@ -7,15 +7,16 @@
 //!   (`<data>/roles.json`, 0600, a temporary file, a rename, the directory synced:
 //!   [`crate::replace_private`]). A controller that sends none (an earlier release, or one that
 //!   cannot read the node's record) changes nothing.
-//! - **What the agent runs from them** ([`compute`]): its guest paths (the QEMU runtime, the
-//!   instance network, the console) only with `compute`, read from the file when the agent starts.
-//!   No file, or one that cannot be read or fails its checks, is no `compute`: a node has no
-//!   guest path until it is told it has one. The rest of the agent (storage, imports, its
-//!   identity, its connection and its membership) runs whatever the roles.
-//! - **A change** of what the agent runs ends the agent once the new roles are kept
-//!   ([`crate::Stopped::Roles`]); the daemon starts it again, which reads the file again. Losing
-//!   `compute` stops no instance: the agent that starts again without its guest paths has no
-//!   runtime, so it neither stops nor reports one; the instances run on in their own units.
+//! - **What the agent runs from them** ([`guests`]): its guest paths (the QEMU runtime, the
+//!   instance network, the console) when the kept roles hold `compute`, or while the node still
+//!   has instances of its own (their state on the node: [`crate::Runtime::instances_kept`]), so
+//!   that no instance is ever left without them: losing `compute` drops them only once the last
+//!   instance is gone. No roles file, or one that cannot be read or fails its checks, is no
+//!   `compute`: a node with no instance has no guest path until it is told it has one. The rest
+//!   of the agent (storage, imports, its identity, its connection and its membership) runs
+//!   whatever the roles.
+//! - **A change** of whether it runs them (new roles kept, or its last instance gone) ends the
+//!   agent ([`crate::Stopped::Roles`]); the daemon starts it again, which decides again.
 
 use std::path::Path;
 
@@ -60,9 +61,41 @@ pub fn write(dir: &Path, roles: &NodeRoles) -> std::io::Result<()> {
     crate::replace_private(&dir.join(ROLES_FILE), &json)
 }
 
-/// The agent runs its guest paths: the roles kept in `dir` hold `compute`.
+/// The roles kept in `dir` hold `compute`.
 pub fn compute(dir: &Path) -> bool {
     read(dir).is_some_and(|r| r.compute())
+}
+
+/// Why the node runs its guest paths, or that it does not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Guests {
+    /// Its kept roles hold `compute`.
+    Compute,
+    /// They do not, but it still has instances of its own: so many, or `None` when it cannot
+    /// tell (it then keeps its guest paths).
+    Held(Option<usize>),
+    /// Neither.
+    Off,
+}
+
+impl Guests {
+    /// It runs its guest paths.
+    pub fn run(self) -> bool {
+        self != Self::Off
+    }
+}
+
+/// Whether the node runs its guest paths, by its kept `roles` and the `instances` it keeps state
+/// of: with `compute`, or while it still has an instance (or cannot tell whether it has one).
+pub fn guests(roles: Option<&NodeRoles>, instances: &std::io::Result<usize>) -> Guests {
+    if roles.is_some_and(NodeRoles::compute) {
+        return Guests::Compute;
+    }
+    match instances {
+        Ok(0) => Guests::Off,
+        Ok(n) => Guests::Held(Some(*n)),
+        Err(_) => Guests::Held(None),
+    }
 }
 
 #[cfg(test)]
@@ -106,8 +139,26 @@ mod tests {
         assert!(!compute(dir.path()));
     }
 
+    /// No guest path without `compute` and without an instance; with either, the guest paths.
+    /// Not knowing whether it has an instance keeps them.
+    #[test]
+    fn the_guest_paths_run_with_compute_or_while_an_instance_remains() {
+        let compute = NodeRoles::new([Role::Compute].into());
+        let storage = NodeRoles::new([Role::Storage].into());
+        let unknown = || Err(std::io::Error::other("cannot read"));
+        assert_eq!(guests(Some(&compute), &Ok(0)), Guests::Compute);
+        assert_eq!(guests(Some(&compute), &unknown()), Guests::Compute);
+        for roles in [None, Some(&storage)] {
+            assert_eq!(guests(roles, &Ok(0)), Guests::Off);
+            assert!(!guests(roles, &Ok(0)).run());
+            assert_eq!(guests(roles, &Ok(2)), Guests::Held(Some(2)));
+            assert_eq!(guests(roles, &unknown()), Guests::Held(None));
+            assert!(guests(roles, &Ok(1)).run() && guests(roles, &unknown()).run());
+        }
+    }
+
     /// No file, a file that is not roles, one of another version, or one too large: no roles, so
-    /// no guest path (spec 144 step 1, Q5 a: none kept means no guest paths).
+    /// no `compute` (none kept means none).
     #[test]
     fn without_usable_roles_kept_the_agent_has_no_guest_path() {
         let dir = tempfile::tempdir().unwrap();

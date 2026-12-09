@@ -62,10 +62,13 @@ Improvement Proposals ([AIP](https://google.aip.dev)). Mutations that take time 
   `World::roles_of`), takes them only from a complete comparison and keeps them whole
   (`<data>/roles.json`, `crates/agent/src/roles.rs`). Its guest paths (the QEMU runtime, the
   instance network with its DHCP and metadata, the console) are constructed only when the roles
-  kept hold `compute` (`guest_paths` in `crates/torngatd/src/main.rs`); without them the agent
-  runs on a runtime of `None`, which starts, stops and reports nothing. A change of whether the
-  node has `compute` ends the agent once kept (`Stopped::Roles`) and `torngatd` starts it again in
-  the same process; instances run on in their own units either way (spec 144 step 1, S1-2).
+  kept hold `compute` or while the node still has instances of its own (their state on disk,
+  `qemu::instances_kept`; `roles::guests`), so no instance is left without them (`by_roles` and
+  `guest_paths` in `crates/torngatd/src/main.rs`); without them the agent runs on a runtime of
+  `None`, which starts, stops and reports nothing. A change of whether the node runs them (new
+  roles kept, or its last instance gone) ends the agent (`Stopped::Roles`, decided from that state
+  each time: `Kept::must_restart`) and `torngatd` starts it again in the same process; no instance
+  is stopped for it.
 - `torngatd run` stops (SIGINT or SIGTERM) in this order: the API listeners, then the control and
   join endpoints (`Stop`: listening sockets closed at once, calls in progress given `STOP_GRACE`),
   then the store, within `STOP_LIMIT` or until a second signal; then it exits without dropping

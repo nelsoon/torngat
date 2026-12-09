@@ -29,9 +29,15 @@ pub trait Runtime: Send + Sync + 'static {
     /// Which hypervisor this runtime uses (reported to the controller).
     fn kind(&self) -> Option<RuntimeKind>;
     /// It runs guests: the agent reconciles instances with it and runs the instance network. Only
-    /// the runtime of a node without `compute` (`None`, below) says no.
+    /// the runtime of a node that does not run its guest paths (`None`, below) says no.
     fn guests(&self) -> bool {
         true
+    }
+    /// How many instances it keeps state of on this node (started once and not forgotten since
+    /// ([`Self::forget`]), running or not): what is still there after the node restarts. An
+    /// error when it cannot tell.
+    fn instances_kept(&self) -> std::io::Result<usize> {
+        Ok(0)
     }
     /// Starts the instance with `disks` (its volumes, in order) if it is not running. Idempotent.
     fn start(
@@ -101,6 +107,14 @@ impl FakeRuntime {
             .contains(&uid)
     }
 
+    /// What a restart of the node does: no instance runs any more; the state of each stays.
+    pub fn node_restarted(&self) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+
     /// The disks a running instance started with.
     pub fn disks(&self, uid: Uuid) -> Option<Vec<Disk>> {
         self.0
@@ -114,6 +128,10 @@ impl FakeRuntime {
 impl Runtime for FakeRuntime {
     fn kind(&self) -> Option<RuntimeKind> {
         None
+    }
+
+    fn instances_kept(&self) -> std::io::Result<usize> {
+        Ok(self.1.lock().unwrap_or_else(PoisonError::into_inner).len())
     }
 
     async fn start(&self, inst: &Instance, disks: &[Disk]) -> Result<(), String> {
@@ -238,10 +256,10 @@ impl Runtime for FakeRuntime {
 /// Why a node without the `compute` role does nothing with guests.
 pub const NO_COMPUTE: &str = "this node does not have the compute role";
 
-/// The runtime of a node by its roles ([`crate::roles`]): `None` on a node without `compute`, which
-/// constructs none. It runs nothing, lists nothing, stops nothing and refuses every console; the
-/// agent does not reconcile instances with it ([`Runtime::guests`]), so instances that run on the
-/// node from before keep running in their own units, unreported.
+/// The runtime of a node by its roles ([`crate::roles`]): `None` on a node that constructs no guest
+/// path (no `compute` and no instance of its own). It runs nothing, lists nothing, stops nothing,
+/// keeps no instance and refuses every console; the agent does not reconcile instances with it
+/// ([`Runtime::guests`]).
 impl<R: Runtime> Runtime for Option<R> {
     fn kind(&self) -> Option<RuntimeKind> {
         self.as_ref().and_then(R::kind)
@@ -249,6 +267,10 @@ impl<R: Runtime> Runtime for Option<R> {
 
     fn guests(&self) -> bool {
         self.as_ref().is_some_and(R::guests)
+    }
+
+    fn instances_kept(&self) -> std::io::Result<usize> {
+        self.as_ref().map_or(Ok(0), R::instances_kept)
     }
 
     async fn start(&self, inst: &Instance, disks: &[Disk]) -> Result<(), String> {
