@@ -231,3 +231,43 @@ async fn every_answer_crosses_the_wire() {
         c.stop_all().await;
     }
 }
+
+/// 10c round 3: a leader's record in a `follows` reply is taken only whole and valid. A node name
+/// with a control character (or anything a name does not allow) never reaches a log line or a
+/// dial: the record is left out, the leader's id kept.
+#[test]
+fn a_leader_s_record_that_does_not_parse_is_left_out() {
+    let good = torngat_proto::peer::v1::RecoveredReply {
+        answer: torngat_proto::peer::v1::recovered_reply::Answer::Follows as i32,
+        leader_id: 4,
+        leader_node: "c4".into(),
+        leader_address: "192.0.2.4:7445".into(),
+        leader_spki_sha256: "ab".repeat(32),
+        ..Default::default()
+    };
+    let Some(Answer::Follows(Some(f))) = crate::recovered::from_wire(&good) else {
+        panic!("a valid record");
+    };
+    assert_eq!(
+        (f.id, f.at.map(|a| a.node.to_string())),
+        (4, Some("c4".into()))
+    );
+    let bad = |change: fn(&mut torngat_proto::peer::v1::RecoveredReply)| {
+        let mut r = good.clone();
+        change(&mut r);
+        crate::recovered::from_wire(&r)
+    };
+    for change in [
+        (|r| r.leader_node = "c4\nforged log line".into())
+            as fn(&mut torngat_proto::peer::v1::RecoveredReply),
+        |r| r.leader_node = "c4\u{1b}[31m".into(),
+        |r| r.leader_node = "c4\r".into(),
+        |r| r.leader_node = "C4".into(),
+        |r| r.leader_node = String::new(),
+        |r| r.leader_address = "c4:7445".into(),
+        |r| r.leader_spki_sha256 = "AB".repeat(32),
+        |r| r.leader_spki_sha256 = "ab".repeat(31),
+    ] {
+        assert_eq!(bad(change), Some(follows(4)));
+    }
+}

@@ -190,9 +190,10 @@ services: nothing can be changed in the cluster. Two ways out:
 
 Do not use `recover-store` when the other controllers are only down for a while, or cut off by the network: bring them
 back instead, and the cluster goes on by itself. A recovery next to controllers that still run with a majority is
-undone only when the recovered controller reaches them and their leader has led since before the recovery (see
-[The other controllers](#the-other-controllers)): the recovered controller then stands down, and what was written to
-it in between is lost. If their leader changed after the recovery, they leave instead, and what they hold is lost.
+undone only when the recovered controller reaches them and their leader has led since more than a minute before the
+recovery (see [The other controllers](#the-other-controllers)): the recovered controller then stands down, and what
+was written to it in between is lost. If their leader changed after the recovery, they leave instead, and what they
+hold is lost.
 
 ### Before you start
 
@@ -280,21 +281,24 @@ gone.
 ### The other controllers
 
 The recovered controller calls each of them at its peer address, every 10 seconds (every minute after 10 minutes),
-for as long as one has not answered that it left. If you have given the role `controller` to other nodes since and
-leadership moved to one of them, it is handed back to the recovered controller for these calls whenever that one is
-up and caught up. Once the recovered controller is being removed, or is no longer a controller, nobody calls the former
-controllers any more (the leader logs `nobody calls them any more` every minute): reset each one that comes back by
-hand (below). A former controller that starts again is called within that time and stands down by itself:
+for as long as one has not answered that it left: a former controller lost for good is called every minute for
+ever, and holds the leadership on the recovered controller, until a way to forget it comes (#240, `forget`). If you
+have given the role `controller` to other nodes since and leadership moved to one of them, it is handed back to the
+recovered controller for these calls whenever that one is up and caught up. Once the recovered controller is being
+removed, or is no longer a controller, nobody calls the former controllers any more (the leader logs `nobody calls
+them any more` every minute): reset each one that comes back by hand (below). A former controller that starts again
+is called within that time and stands down by itself:
 
-- if its own copy has no working leader, or a leader that began to lead after the recovery, it leaves: it writes itself
-  away as a plain node and deletes its copy of the store and the keys it holds at its next start. One that has had no
+- if its own copy has no working leader, or it leads and began to lead less than a minute before the recovery or
+  after it, it leaves: it writes itself away as a plain node and deletes its copy of the store and the keys it holds
+  at its next start. One that has had no
   working leader for less than a minute (an election) is asked again;
 - if it follows a working leader, it keeps going: the answer of that leader decides. The recovered controller calls
   that leader too, also one it does not know (made a controller on that side after the split), where the former
   controller's records place it (never a controller of its own cluster, and a former one only under the name and key
   it holds for it);
-- if its leader has led since before the recovery, it refuses. The cluster that never lost its majority wins: see
-  [A recovery refused](#a-recovery-refused).
+- if it leads, and has led since more than a minute before the recovery, it refuses. The cluster that never lost its
+  majority wins: see [A recovery refused](#a-recovery-refused).
 
 A former controller also leaves only when its own copy confirms that its membership ended, or after a minute without a
 working leader: an instruction to leave that only another controller gives is not acted on before.

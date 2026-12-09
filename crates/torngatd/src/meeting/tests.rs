@@ -1094,6 +1094,8 @@ async fn a_leader_the_copy_does_not_hold_is_called_and_its_refusal_counts() {
 async fn an_old_side_that_removed_the_recovered_controller_does_not_stop_it() {
     let mut t = Three::form().await;
     t.m[0].stop().await;
+    // A write committed first: a new leader changes no membership before its own first entry is.
+    put(&t.stores(&[2, 3]), "elected").await;
     let l = leader_of(&t.stores(&[2, 3]), None).await;
     let s = t.m[l as usize - 1].store().clone();
     s.change_voters_if([2, 3].into(), s.membership().id)
@@ -1641,4 +1643,33 @@ async fn the_failures_noted_stay_bounded() {
     }
     assert!(n.len() <= NOTED_MAX, "{}", n.len());
     assert!(!n.due(9_999, "unplaced", Q.slow_round));
+}
+
+/// 10c round 3: a controller whose replica has no membership yet (not yet added) is not the only
+/// voter, and is told so as soon as Raft's core answers: its start waits for no bound.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_controller_with_no_membership_is_not_held_back() {
+    let ca = Arc::new(Ca::generate().unwrap());
+    let uid = ClusterUid::from_bytes([7; 16]);
+    let m = Member::new(&ca, uid, 1).await;
+    let wired = m.open(&ca, uid).await;
+    let (first, first_done) = tokio::sync::oneshot::channel();
+    let run = tokio::spawn(lineage(
+        wired.clone(),
+        m.data.path().to_path_buf(),
+        m.section(),
+        Timing {
+            first_round: Duration::from_secs(20),
+            ..Q
+        },
+        first,
+    ));
+    tokio::time::timeout(Duration::from_secs(1), first_done)
+        .await
+        .expect("held back")
+        .unwrap();
+    assert!(!only_voter(&wired.store, 1).await);
+    run.abort();
+    let _ = run.await;
+    wired.store.shutdown().await.unwrap();
 }

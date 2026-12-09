@@ -81,7 +81,9 @@ impl Timing {
     /// - `sample` is at most a third of `no_leader`: a working leader is confirmed several times
     ///   within the margin, and a held leave is tried again at that pace;
     /// - `call` is below `round` and below `first_round`: one round's calls end before the next
-    ///   round starts, and an answer can arrive within the first round;
+    ///   round starts, and an answer can arrive within the first round. A round can make two
+    ///   stages of calls (the old voters, then the leaders they place: up to about 16 s), and the
+    ///   services wait at most `first_round` for the first;
     /// - `round` is at most `slow_round`, and `slow_round` at most `no_leader`: an old voter that
     ///   comes back is called within a minute.
     pub(crate) const DEFAULT: Timing = Timing {
@@ -906,30 +908,30 @@ pub(crate) async fn round(
     }
 }
 
-/// Whether `id` is the only voter of `store`'s membership as its replica loaded it from disk.
-/// Raft's metrics hold no membership until the replica has started (just after its store opened):
-/// waited for, up to `bound`; a replica that still has none (a controller not yet added) is not
-/// the only voter.
-pub(crate) async fn only_voter(store: &torngat_store::Store, id: NodeId, bound: Duration) -> bool {
-    let voters = |m: &openraft::RaftMetrics<torngat_store::types::TypeConfig>| {
-        m.membership_config
-            .membership()
-            .voter_ids()
-            .collect::<Vec<_>>()
-    };
+/// Whether `id` is the only voter of `store`'s membership as its replica loaded it from disk: read
+/// from the state of Raft's core (asked once it runs), not from its metrics, which show no
+/// membership until the core first reports (as [`torngat_peer::wired::knows_voters`] reads it). A
+/// replica with no membership (a controller not yet added), or whose core has stopped, is not.
+pub(crate) async fn only_voter(store: &torngat_store::Store, id: NodeId) -> bool {
     store
         .raft()
-        .wait(Some(bound))
-        .metrics(|m| !voters(m).is_empty(), "a membership loaded")
+        .with_raft_state(move |st| {
+            st.membership_state
+                .effective()
+                .membership()
+                .voter_ids()
+                .eq([id])
+        })
         .await
-        .is_ok_and(|m| voters(&m) == [id])
+        .unwrap_or(false)
 }
 
 /// [`round`] on controller `m` for the whole run, every [`Timing::round`] (every
 /// [`Timing::slow_round`] after [`Timing::slow_after`]). `first` is told once the first round is
 /// done on the only voter of its replica as loaded from disk ([`only_voter`]: the forced controller
-/// until its recovered cluster grows; its first round waits for its leadership), at once on any
-/// other controller (no start is held back by it). Ends, with why, once the recovery record is
+/// until its recovered cluster grows; its first round waits for its leadership), on any other
+/// controller (one with no membership yet included) as soon as Raft's core answers what it
+/// loaded. Ends, with why, once the recovery record is
 /// void: `recover.json` phase `void` written first (the run then ends, and `torngatd run` starts
 /// only the controller that stood down), `first` dropped untold. A failed round is logged and
 /// tried again.
@@ -943,7 +945,7 @@ pub(crate) async fn lineage(
     let start = Instant::now();
     let mut noted = Noted::default();
     let mut first = Some(first);
-    if !only_voter(&wired.store, m.id, timing.first_round).await
+    if !only_voter(&wired.store, m.id).await
         && let Some(f) = first.take()
     {
         let _ = f.send(());

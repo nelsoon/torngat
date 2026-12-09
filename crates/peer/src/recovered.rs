@@ -112,7 +112,7 @@ pub(crate) fn to_wire(a: Answer, own: NodeId) -> RecoveredReply {
 
 /// The answer a reply carries; `None` for an answer this release does not know. A leader's
 /// record that does not parse whole (a name, an address, 64 lowercase hex digits) is left out.
-fn from_wire(r: &RecoveredReply) -> Option<Answer> {
+pub(crate) fn from_wire(r: &RecoveredReply) -> Option<Answer> {
     Some(match Wire::try_from(r.answer).ok()? {
         Wire::Follows => Answer::Follows((r.leader_id != 0).then(|| Followed {
             id: r.leader_id,
