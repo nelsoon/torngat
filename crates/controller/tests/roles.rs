@@ -579,6 +579,83 @@ async fn compute_given_back_starts_what_was_held() {
     e.store.shutdown().await.unwrap();
 }
 
+/// A datapath that keeps the names of the instances of its last pass.
+#[derive(Clone, Default)]
+struct Recording(std::sync::Arc<std::sync::Mutex<Option<Vec<String>>>>);
+
+impl Recording {
+    fn last(&self) -> Option<Vec<String>> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+impl torngat_agent::net::Network for Recording {
+    async fn apply(
+        &mut self,
+        instances: &[torngat_api::compute::Instance],
+        _: &torngat_api::network::NodeNetworks,
+        _: &torngat_agent::metadata::Guests,
+    ) {
+        *self.0.lock().unwrap() = Some(
+            instances
+                .iter()
+                .map(|i| i.metadata.name.to_string())
+                .collect(),
+        );
+    }
+}
+
+/// The last instance gone on a node whose `compute` is being removed: its datapath gets a pass
+/// without it (its metadata, user data included, leaves the table) before the agent starts again
+/// without its guest paths.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_last_instance_gone_leaves_the_datapath_before_the_restart() {
+    let e = env(Vec::new(), false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let api = torngat_apiserver::router(state(&e.store, dir.path()));
+    let cfg = keeping(&joined(&e, "n2").await, "n2", data.path());
+    let first = start(&cfg, None::<FakeRuntime>);
+    e.wait_active("n2").await;
+    let (s, v) = set_roles(&api, "n2", json!(["compute"])).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(ends(first).await, Stopped::Roles);
+    let runtime = FakeRuntime::default();
+    let datapath = Recording::default();
+    let second = tokio::spawn(torngat_agent::run_with(
+        cfg.clone(),
+        Some(runtime.clone()),
+        torngat_agent::storage::NoDriver,
+        torngat_agent::storage::FakeCrypt::default(),
+        torngat_agent::import::QemuImg::default(),
+        datapath.clone(),
+        None,
+    ));
+    create_instance(&api, "vm-1").await;
+    in_phase(&api, "vm-1", "running").await;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while datapath.last() != Some(vec!["vm-1".to_owned()]) {
+        assert!(Instant::now() < deadline, "{:?}", datapath.last());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let mut node = stored(&e, "n2").await;
+    node.spec.roles.clear();
+    e.store
+        .put(
+            torngat_controller::keys::node(&n("n2")).unwrap(),
+            serde_json::to_vec(&node).unwrap(),
+            torngat_store::Precondition::None,
+        )
+        .await
+        .unwrap();
+    keeps(data.path(), &told(&[])).await;
+    let (s, v) = call(&api, "DELETE", &format!("{BASE}/vm-1"), None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(ends(second).await, Stopped::Roles);
+    assert_eq!(datapath.last(), Some(vec![]), "vm-1 left in the datapath");
+    e.store.shutdown().await.unwrap();
+}
+
 /// Whether `torngatd` starts the agent with its guest paths: the roles kept in `dir`, and the
 /// instances `runtime` keeps state of.
 fn guests(dir: &std::path::Path, runtime: &FakeRuntime) -> bool {
