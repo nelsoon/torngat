@@ -83,7 +83,8 @@ pub struct Recovery {
     pub id: NodeId,
     /// The forced membership entry.
     pub forced: LogPosition,
-    /// The vote its copy held before it was forced.
+    /// The vote its copy held before it was forced: after the copy's one start with no network,
+    /// which may have changed it (Raft repairs at a start), so not always the original's.
     pub vote_before: StoredVote,
     pub old_voters: Vec<OldVoter>,
     pub state: RecoveryState,

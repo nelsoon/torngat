@@ -98,23 +98,27 @@ Improvement Proposals ([AIP](https://google.aip.dev)). Mutations that take time 
   copy once with no network and stops it (Raft repairs at a start), reads its summary and applied
   rows, checks (a controller voter in every membership the copy holds, both keys of the cluster,
   `--without` naming every other voter's node, `--keep-standby` naming standbys), probes every
-  other voter at its recorded peer address with this controller's peer certificate (a TLS
-  handshake in which it proves its recorded key refuses the recovery; no override), and asks for
-  the first 8 hex digits of the cluster uid. It then forces the copy with the vote and last entry
+  other voter at its recorded peer address with this controller's peer certificate
+  (`torngat_pki::member::peer_probe_config`: a handshake with any peer certificate of the cluster
+  CA, or a connection closed before TLS, refuses the recovery; no override; a fault of this
+  node's own refuses too; a voter without an address is not probed), and asks for the first 8 hex
+  digits of the cluster uid. It probes again, then forces the copy with the vote and last entry
   it showed, forces it again (which must write nothing), records phase `forced` in `recover.json`
   (versioned, no secret), starts the copy alone with no network and writes through Raft: the
-  recovery record (`platform/raft/recovery`, versioned, `torngat_members::recovery`), every other
-  membership ended and this one kept, the id counter 1000 past every id it knows, the roles
-  `controller` and `standby-controller` taken from every other node but the standbys kept, join
-  tokens deleted and renewal tokens dropped, the administrator key given (alone), a new history.
-  It stops the copy, makes `replaced/<uid>-<time>/` with `section.json`, records phase `swap`,
-  moves the original `store/` and `member/` there untouched, renames the copy `store/` and removes
-  `recover.json`. A run that finds phase `forced` (or a copy and no state file) throws the copy
-  away and starts again; one that finds `swap` finishes it; `run`, the offline commands, `member
-  reset` and a restore in place refuse while `recover.json` exists. `--show` reads a copy and
-  prints the vote, last entry and voters. Old voters are told nothing yet (the meeting rule is a
-  later change): the recovered controller's peer transport refuses them (their records are
-  removed), while their own copies still hold it as a voter.
+  recovery record (`platform/raft/recovery`, versioned, `torngat_members::recovery`); the keys,
+  settings and node records checked again on the whole applied log; every other membership ended
+  and this one kept, the id counter 1000 past every id it knows, the roles `controller` and
+  `standby-controller` taken from every other node but the standbys kept, join tokens deleted and
+  renewal tokens dropped, the administrator key given (alone), a new history. It stops the copy,
+  makes `replaced/<uid>-<time>/` with `section.json`, records phase `swap`, moves the original
+  `store/` and `member/` there untouched, renames the copy `store/` and removes `recover.json`. A
+  run that finds a copy and no state file throws the copy away and starts again; one that finds
+  phase `forced` throws the copy and the state away and stops; one that finds `swap` finishes it;
+  `run`, the offline commands, `member reset` and a restore in place refuse while `recover.json`
+  exists. `--show` reads a copy and prints the vote, last entry and voters. A kept standby is made
+  a member again by the reconciler and rejoins by itself (same uid). Old voters are told nothing
+  yet (the meeting rule is a later change): the recovered controller's peer transport refuses them
+  (their records are removed), while their own copies still hold it as a voter.
 - Controllers use the same resource API as external clients, never the store directly.
 - Each agent holds one `Sync` stream (`control.proto`) of what is wanted on its node, object by
   object, each kind on its own (instances, pools, volumes, volume types, images, the image

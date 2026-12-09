@@ -961,6 +961,10 @@ fn no_verifier_accepts_a_server_by_its_chain_alone() {
         // handshake's proof of the key, and every request compares the key with the stored ones.
         "crates/pki/src/admin.rs",
         // The peer dialer and listener: WebPKI, then the exact peer profile and the recorded key.
+        // The recovery's probe (`peer_probe_config`): WebPKI for the name the server's own peer
+        // certificate names, then the peer profile; it reports whether that is the recorded
+        // member and key, and authenticates no member
+        // (`a_probe_sees_any_member_of_its_cluster_and_no_other`).
         "crates/pki/src/member.rs",
     ];
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -1074,4 +1078,41 @@ fn a_resumed_session_keeps_its_first_certificate_past_its_expiry() {
         refused(handshake(&fresh, &s, "m1.peer.torngat")),
         (Side::Client, "expired")
     );
+}
+
+/// The recovery's probe ([`peer_probe_config`]) completes a handshake with any member of the
+/// cluster CA whose key the server proves, and says whether it is the member and key recorded; a
+/// server of another CA fails it.
+#[test]
+fn a_probe_sees_any_member_of_its_cluster_and_no_other() {
+    let ca = Ca::generate().unwrap();
+    let now = OffsetDateTime::now_utc();
+    let (m1, m2, m3) = (
+        Member::new(&ca, "m1", now),
+        Member::new(&ca, "m2", now),
+        Member::new(&ca, "m3", now),
+    );
+    let probe = |server: &Member, server_ca: &Ca, spki: &str| {
+        let (c, seen) = peer_probe_config(ca.cert_der(), m2.cert(&ca), &m1.node, spki).unwrap();
+        let s = peer_server_config(server_ca.cert_der(), server.cert(server_ca)).unwrap();
+        let ok = handshake(&Arc::new(c), &Arc::new(s), "m1.peer.torngat").is_ok();
+        let seen = seen.lock().unwrap().clone();
+        (ok, seen)
+    };
+    let seen = |m: &Member, recorded| {
+        Some(ProbeSeen {
+            node: m.node.clone(),
+            recorded,
+        })
+    };
+    assert_eq!(probe(&m1, &ca, &m1.spki()), (true, seen(&m1, true)));
+    assert_eq!(probe(&m3, &ca, &m1.spki()), (true, seen(&m3, false)));
+    assert_eq!(
+        probe(&m1, &ca, &m3.spki()),
+        (true, seen(&m1, false)),
+        "another key"
+    );
+    let other = Ca::generate().unwrap();
+    let stranger = Member::new(&other, "m1", now);
+    assert!(!probe(&stranger, &other, &m1.spki()).0, "another CA");
 }

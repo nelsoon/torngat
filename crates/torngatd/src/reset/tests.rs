@@ -1536,3 +1536,63 @@ async fn a_controller_member_removed_while_stopped_leaves_once_started_again() {
     opened.wired.store.shutdown().await.unwrap();
     r.leader.stop().await;
 }
+// ---------- after a recovery: the standbys of a recovered controller (#234) ----------
+
+/// What `torngatd recover-store` writes of the members and roles, on the leader of `r` (the only
+/// voter): every other membership ended ([`torngat_members::recovery::recover`]) and the role
+/// `standby-controller` taken from the nodes not in `keep` (`backup::set_roles`).
+async fn recovered(r: &Renewal, keep: &BTreeSet<Name>) {
+    let s = r.leader.store();
+    torngat_members::recovery::recover(s, 1, keep, OffsetDateTime::now_utc())
+        .await
+        .unwrap();
+    crate::backup::set_roles(s, &name("c1"), keep, (vec![name("s2")], vec![]), None)
+        .await
+        .unwrap();
+}
+
+/// Waits (up to 30 s) until the node's `node.json` names member `want` (`None`: no membership).
+async fn member_of(data: &Path, want: Option<NodeId>) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while crate::node_config(data).unwrap().member.map(|m| m.id) != want {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the node is not member {want:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// After a recovery that keeps the standby `s2` (`--keep-standby s2`): its membership is ended, the
+/// reconciler makes it a new one (its node holds the role), and the node, told of that later
+/// membership of its own cluster (the cluster uid is kept), wipes its copy, joins under the new
+/// id and follows, with no `torngatd member reset` (owner's decision, 2026-12-08).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn after_a_recovery_a_kept_standby_rejoins_by_itself() {
+    let r = Renewal::new().await;
+    recovered(&r, &BTreeSet::from([name("s2")])).await;
+    let s = r.leader.store();
+    record_state(s, r.first, MemberState::Removed).await;
+    let new = renewed(s, "s2", r.first).await;
+    assert!(new > 1000, "an id past the recovery's gap: {new}");
+    follows(s, new, r.last).await;
+    member_of(r.data.path(), Some(new)).await;
+    let after = put(s, "after").await;
+    follows(s, new, after).await;
+    assert_eq!(current_ids(s, "s2").await, vec![new], "one current record");
+    r.stop().await;
+}
+
+/// After a recovery that does not keep the standby `s2`: its membership is ended and its role
+/// taken; the node, told to leave, ends its membership, and no new one is made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn after_a_recovery_a_standby_not_kept_is_told_to_leave() {
+    let r = Renewal::new().await;
+    recovered(&r, &BTreeSet::new()).await;
+    let s = r.leader.store();
+    record_state(s, r.first, MemberState::Removed).await;
+    member_of(r.data.path(), None).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(current_ids(s, "s2").await.is_empty(), "no new member");
+    r.stop().await;
+}

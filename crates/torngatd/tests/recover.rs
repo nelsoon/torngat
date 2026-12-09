@@ -1,5 +1,5 @@
 //! `torngatd recover-store`: a controller that goes on alone after its cluster lost its majority,
-//! with the real program (#234).
+//! with the real program (#234). Each test is named after its row of the spec's edge cases.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -16,12 +16,16 @@ use tempfile::TempDir;
 use torngat_api::Name;
 use torngat_api::node::{MemberKind, MemberState};
 use torngat_members::Record;
+use torngat_store::testnet::TestNet;
 use torngat_store::{Key, NodeId, Precondition, Store};
 
 mod common;
 
 /// The administrator key of the clusters these tests make.
 static KEY: LazyLock<(String, String)> = LazyLock::new(common::admin_key);
+
+/// The prompt's last words, after which the command reads the confirmation.
+const ASKED: &str = "type the first 8 digits of the cluster uid shown above: ";
 
 fn name(n: &str) -> Name {
     Name::new(n).unwrap()
@@ -62,16 +66,17 @@ fn free() -> SocketAddr {
         .unwrap()
 }
 
-/// Every file under `dir` with its bytes, by path relative to `dir`.
-fn tree(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
-    fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
+/// Every file (its bytes) and directory (`None`) under `dir`, by path relative to `dir`.
+fn tree(dir: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+    fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, Option<Vec<u8>>>) {
         for e in std::fs::read_dir(dir).unwrap() {
             let p = e.unwrap().path();
+            let rel = p.strip_prefix(root).unwrap().to_path_buf();
             if p.is_dir() {
+                out.insert(rel, None);
                 walk(root, &p, out);
             } else {
-                let rel = p.strip_prefix(root).unwrap().to_path_buf();
-                out.insert(rel, std::fs::read(&p).unwrap());
+                out.insert(rel, Some(std::fs::read(&p).unwrap()));
             }
         }
     }
@@ -93,10 +98,12 @@ fn copy_tree(from: &Path, to: &Path) {
     }
 }
 
-/// A member's peer key (PKCS#8) and certificate from the cluster CA.
+/// A member's peer key (PKCS#8) and certificate from a CA, and its peer address.
+#[derive(Clone)]
 struct Peer {
     key: Vec<u8>,
     cert: Vec<u8>,
+    ca_der: Vec<u8>,
     spki: String,
     address: SocketAddr,
 }
@@ -115,31 +122,93 @@ impl Peer {
             key: key.serialize_der(),
             spki: torngat_pki::spki_sha256(&issued.cert_der).unwrap(),
             cert: issued.cert_der,
+            ca_der: ca.cert_der().to_vec(),
             address: free(),
         }
     }
+
+    /// The same key and certificate at `address`.
+    fn at(&self, address: SocketAddr) -> Self {
+        Self {
+            address,
+            ..self.clone()
+        }
+    }
+
+    fn peer_cert(&self) -> Arc<torngat_pki::PeerCert> {
+        let key = torngat_pki::tls::provider()
+            .key_provider
+            .load_private_key(rustls::pki_types::PrivateKeyDer::Pkcs8(
+                self.key.clone().into(),
+            ))
+            .unwrap();
+        let chain = vec![self.cert.clone().into(), self.ca_der.clone().into()];
+        Arc::new(torngat_pki::PeerCert::new(chain, key).unwrap())
+    }
+}
+
+fn node_key(n: &str) -> Key {
+    Key::new("platform", ["nodes", n]).unwrap()
+}
+
+/// A node record with `roles`, as the controller stores it.
+fn node_row(n: &str, roles: &[&str]) -> (Key, Vec<u8>) {
+    let v = serde_json::json!({
+        "metadata": {"name": n, "scope": {"kind": "platform"}},
+        "spec": {"roles": roles},
+        "status": {"phase": "active"},
+    });
+    (node_key(n), serde_json::to_vec(&v).unwrap())
+}
+
+/// A member record, encoded.
+fn record_row(
+    id: NodeId,
+    node: &str,
+    kind: MemberKind,
+    state: MemberState,
+    address: SocketAddr,
+    spki: &str,
+) -> (Key, Vec<u8>) {
+    let r = Record {
+        node: name(node),
+        kind,
+        state,
+        address: Some(address),
+        spki_sha256: spki.to_owned(),
+        since: time::OffsetDateTime::UNIX_EPOCH,
+        keys_sent: Some(time::OffsetDateTime::UNIX_EPOCH),
+    };
+    (
+        torngat_members::record_key(id).unwrap(),
+        torngat_members::encode(&r).unwrap(),
+    )
 }
 
 /// A controller `n1` (member 1) of a cluster of three voters whose two others, `k2` and `k3`
 /// (members 2 and 3, each with a peer address and a key of its own), are lost: made by `init`,
-/// then grown in this process with two stores that are thrown away. The store also holds a
-/// standby `s4` (member 4), a node `n8` holding the role `controller` with no membership, a join
-/// token and a renewal token on `k2`'s identity. Every store stopped.
+/// then grown in this process with two stores in directories of their own. The store also holds a
+/// standby `s4` (member 4), a standby record `s5` (member 5) whose node no longer holds the role,
+/// a node `n8` holding the role `controller` with no membership, a join token and a renewal token
+/// on `k2`'s identity. Every store stopped.
 struct Lost {
     _dir: TempDir,
     data: PathBuf,
     uid: String,
     k2: Peer,
     k3: Peer,
+    /// The stores of `k2` and `k3`.
+    others: [TempDir; 2],
 }
 
 impl Lost {
     fn new() -> Self {
-        Self::with(async |_| ())
+        Self::with(async |_, _| ())
     }
 
-    /// [`Lost::new`], then `more` on the three voters (member 1 first) while they run.
-    fn with(more: impl AsyncFnOnce(&[Store])) -> Self {
+    /// [`Lost::new`], then `more` on the three voters (member 1 first) and their network while
+    /// they run.
+    fn with(more: impl AsyncFnOnce(&[Store], &TestNet)) -> Self {
         let dir = TempDir::new().unwrap();
         let data = dir.path().join("n1");
         let n1 = free();
@@ -160,15 +229,15 @@ impl Lost {
         let ca = torngat_pki::Ca::load(&data.join("pki")).unwrap();
         let (k2, k3) = (Peer::new(&ca, "k2"), Peer::new(&ca, "k3"));
         let rows = rows(&k2, &k3);
+        let others = [TempDir::new().unwrap(), TempDir::new().unwrap()];
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
-            let net = torngat_store::testnet::TestNet::default();
-            let lost = [TempDir::new().unwrap(), TempDir::new().unwrap()];
+            let net = TestNet::default();
             let mut stores = Vec::new();
             for (id, d) in [
                 (1, data.join("store")),
-                (2, lost[0].path().into()),
-                (3, lost[1].path().into()),
+                (2, others[0].path().into()),
+                (3, others[1].path().into()),
             ] {
                 let s = Store::open(&d, id, torngat_store::default_config(), net.factory(id))
                     .await
@@ -201,7 +270,7 @@ impl Lost {
             r.address = Some(n1);
             let r = torngat_members::encode(&r).unwrap();
             s.put(own, r, Precondition::None).await.unwrap();
-            more(&stores).await;
+            more(&stores, &net).await;
             for s in &stores {
                 s.shutdown().await.unwrap();
             }
@@ -215,14 +284,48 @@ impl Lost {
             uid,
             k2,
             k3,
+            others,
         }
     }
 
     /// `recover-store` on `n1` with `args` (`--admin-key` added), and `input`.
     fn recover(&self, args: &[&str], input: &str) -> Output {
+        torngatd(&self.args(args), &self.data, input)
+    }
+
+    fn args<'a>(&'a self, args: &[&'a str]) -> Vec<&'a str> {
         let mut all = vec!["recover-store", "--admin-key", &KEY.1];
         all.extend(args);
-        torngatd(&all, &self.data, input)
+        all
+    }
+
+    /// [`Lost::recover`] that waits for the prompt, runs `meanwhile`, then types the confirmation.
+    fn recover_after(&self, args: &[&str], meanwhile: impl FnOnce()) -> Output {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_torngatd"))
+            .args(self.args(args))
+            .arg("--data")
+            .arg(&self.data)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stderr = c.stderr.take().unwrap();
+        let mut seen = Vec::new();
+        while !String::from_utf8_lossy(&seen).contains(ASKED) {
+            let mut b = [0u8; 256];
+            let n = stderr.read(&mut b).unwrap();
+            assert!(n > 0, "{}", String::from_utf8_lossy(&seen));
+            seen.extend_from_slice(&b[..n]);
+        }
+        meanwhile();
+        let mut stdin = c.stdin.take().unwrap();
+        stdin.write_all(self.confirm().as_bytes()).unwrap();
+        drop(stdin);
+        stderr.read_to_end(&mut seen).unwrap();
+        let mut o = c.wait_with_output().unwrap();
+        o.stderr = seen;
+        o
     }
 
     /// The typed confirmation: the first 8 digits of the cluster uid.
@@ -257,31 +360,66 @@ impl Lost {
             out
         })
     }
-}
 
-fn node_key(n: &str) -> Key {
-    Key::new("platform", ["nodes", n]).unwrap()
+    /// The roles of each node of `nodes`, as `n1`'s store holds them.
+    fn roles(&self, nodes: &[&str]) -> Vec<serde_json::Value> {
+        self.read(async |s| {
+            let mut roles = Vec::new();
+            for n in nodes {
+                let v = s.get(&node_key(n)).await.unwrap().unwrap().value;
+                let v: serde_json::Value = serde_json::from_slice(&v).unwrap();
+                roles.push(v["spec"]["roles"].clone());
+            }
+            roles
+        })
+    }
+
+    /// The real peer listener of `k2` (`torngat_peer::Wired` on its own store, which holds
+    /// `n1`'s record and address), serving at its address until the result is dropped.
+    fn serve_k2(&self) -> Serving {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let dir = self.others[0].path();
+        let uid = torngat_store::cluster::ClusterUid::read(&self.data.join("store"))
+            .unwrap()
+            .unwrap();
+        if torngat_store::cluster::ClusterUid::read(dir)
+            .unwrap()
+            .is_none()
+        {
+            uid.create(dir).unwrap();
+        }
+        let k2 = self.k2.clone();
+        rt.block_on(async {
+            let wired = torngat_peer::Wired::open(
+                dir,
+                2,
+                uid,
+                &k2.ca_der,
+                k2.peer_cert(),
+                torngat_store::default_config(),
+            )
+            .await
+            .unwrap();
+            let tcp = tokio::net::TcpListener::bind(k2.address).await.unwrap();
+            let listener = wired.listener(None);
+            tokio::spawn(async move {
+                let _ = listener.serve(tcp, std::future::pending()).await;
+            });
+            // Its roster reads the records at its start.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            tokio::spawn(async move {
+                let _wired = wired;
+                std::future::pending::<()>().await;
+            });
+        });
+        Serving(rt)
+    }
 }
 
 /// The rows the lost cluster holds besides what `init` made.
 fn rows(k2: &Peer, k3: &Peer) -> Vec<(Key, Vec<u8>)> {
-    let record = |node: &str, kind, state, address, spki: &str| Record {
-        node: name(node),
-        kind,
-        state,
-        address: Some(address),
-        spki_sha256: spki.to_owned(),
-        since: time::OffsetDateTime::UNIX_EPOCH,
-        keys_sent: Some(time::OffsetDateTime::UNIX_EPOCH),
-    };
-    let node = |n: &str, roles: &[&str]| {
-        let v = serde_json::json!({
-            "metadata": {"name": n, "scope": {"kind": "platform"}},
-            "spec": {"roles": roles},
-            "status": {"phase": "active"},
-        });
-        (node_key(n), serde_json::to_vec(&v).unwrap())
-    };
+    use MemberKind::{Controller, NonVoting};
+    use MemberState::{Learner, Voter};
     let identity = torngat_pki::NodeIdentity {
         spki_sha256: k2.spki.clone(),
         key_storage: torngat_pki::KeyStorage::File,
@@ -295,46 +433,22 @@ fn rows(k2: &Peer, k3: &Peer) -> Vec<(Key, Vec<u8>)> {
         }),
         ak_sha256: None,
     };
-    let enc = |r: Record| torngat_members::encode(&r).unwrap();
+    let s4: SocketAddr = "192.0.2.4:7445".parse().unwrap();
+    let s5: SocketAddr = "192.0.2.5:7445".parse().unwrap();
     vec![
-        (
-            torngat_members::record_key(2).unwrap(),
-            enc(record(
-                "k2",
-                MemberKind::Controller,
-                MemberState::Voter,
-                k2.address,
-                &k2.spki,
-            )),
-        ),
-        (
-            torngat_members::record_key(3).unwrap(),
-            enc(record(
-                "k3",
-                MemberKind::Controller,
-                MemberState::Voter,
-                k3.address,
-                &k3.spki,
-            )),
-        ),
-        (
-            torngat_members::record_key(4).unwrap(),
-            enc(record(
-                "s4",
-                MemberKind::NonVoting,
-                MemberState::Learner,
-                "192.0.2.4:7445".parse().unwrap(),
-                &"ab".repeat(32),
-            )),
-        ),
+        record_row(2, "k2", Controller, Voter, k2.address, &k2.spki),
+        record_row(3, "k3", Controller, Voter, k3.address, &k3.spki),
+        record_row(4, "s4", NonVoting, Learner, s4, &"ab".repeat(32)),
+        record_row(5, "s5", NonVoting, Learner, s5, &"ef".repeat(32)),
         (
             torngat_members::next_id_key().unwrap(),
-            torngat_members::encode_next_id(5).unwrap(),
+            torngat_members::encode_next_id(6).unwrap(),
         ),
-        node("k2", &["controller"]),
-        node("k3", &["controller"]),
-        node("s4", &["standby-controller", "compute"]),
-        node("n8", &["controller", "compute"]),
+        node_row("k2", &["controller"]),
+        node_row("k3", &["controller"]),
+        node_row("s4", &["standby-controller", "compute"]),
+        node_row("s5", &["compute"]),
+        node_row("n8", &["controller", "compute"]),
         (
             Key::new("platform", ["jointokens", "t1"]).unwrap(),
             b"{}".to_vec(),
@@ -346,24 +460,18 @@ fn rows(k2: &Peer, k3: &Peer) -> Vec<(Key, Vec<u8>)> {
     ]
 }
 
-/// Serves `peer`'s peer certificate (as a member's listener does) at its address, completing TLS
-/// handshakes with members of the cluster CA `ca_der`, until the result is dropped.
-struct Answering(#[allow(dead_code)] tokio::runtime::Runtime);
+/// A runtime serving something until it is dropped.
+struct Serving(#[allow(dead_code)] tokio::runtime::Runtime);
 
-fn answer_as(peer: &Peer, ca_der: Vec<u8>) -> Answering {
+/// Serves `peer`'s peer certificate at its address as a member's listener does (TLS 1.3, its
+/// CA's clients), completing each handshake, until the result is dropped.
+fn answer_as(peer: &Peer) -> Serving {
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let key = torngat_pki::tls::provider()
-        .key_provider
-        .load_private_key(rustls::pki_types::PrivateKeyDer::Pkcs8(
-            peer.key.clone().into(),
-        ))
-        .unwrap();
-    let chain = vec![peer.cert.clone().into(), ca_der.clone().into()];
-    let cert = Arc::new(torngat_pki::PeerCert::new(chain, key).unwrap());
-    let config = torngat_pki::member::peer_server_config(&ca_der, cert).unwrap();
+    let config = torngat_pki::member::peer_server_config(&peer.ca_der, peer.peer_cert()).unwrap();
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
-    let address = peer.address;
-    let listener = rt.block_on(tokio::net::TcpListener::bind(address)).unwrap();
+    let listener = rt
+        .block_on(tokio::net::TcpListener::bind(peer.address))
+        .unwrap();
     rt.spawn(async move {
         loop {
             let Ok((tcp, _)) = listener.accept().await else {
@@ -379,17 +487,29 @@ fn answer_as(peer: &Peer, ca_der: Vec<u8>) -> Answering {
             });
         }
     });
-    Answering(rt)
+    Serving(rt)
 }
 
-/// Row 1 and row 15 of the spec: two of three voters lost for good. The recovery keeps the cluster
+/// Accepts each TCP connection at `address` and closes it at once, before any TLS byte.
+fn close_at(address: SocketAddr) -> Serving {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let listener = rt.block_on(tokio::net::TcpListener::bind(address)).unwrap();
+    rt.spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            drop(tcp);
+        }
+    });
+    Serving(rt)
+}
+
+/// Rows 1 and 15 of the spec: two of three voters lost for good. The recovery keeps the cluster
 /// uid and the member id, sets the original aside byte for byte, ends the other memberships (the
-/// kept standby too: it joins again under a new id), raises the counter past every id by 1000,
+/// kept standby's too: it joins again under a new id), raises the counter past every id by 1000,
 /// takes the roles away, drops the tokens, keeps one administrator key, starts a new history and
 /// writes the recovery record; its output holds no key or digest. The controller then runs and
-/// serves its API alone, and a second recovery has nothing to recover.
+/// serves its API alone.
 #[test]
-fn a_controller_goes_on_alone_after_two_of_three_are_lost() {
+fn a_recovery_keeps_the_uid_and_the_id_and_ends_the_others() {
     let lost = Lost::new();
     let d = &lost.data;
     let node_json = std::fs::read(d.join("node.json")).unwrap();
@@ -404,7 +524,7 @@ fn a_controller_goes_on_alone_after_two_of_three_are_lost() {
     assert!(ok, "{out}");
     assert!(out.contains("k2 (member 2): no answer"), "{out}");
     assert!(out.contains("Recovered: controller n1 (member 1)"), "{out}");
-    assert!(out.contains("Ids of new members start at 1005"), "{out}");
+    assert!(out.contains("Ids of new members start at 1006"), "{out}");
     for secret in [&lost.k2.spki, &lost.k3.spki, &"cd".repeat(32)] {
         assert!(
             !out.contains(secret.as_str()),
@@ -416,7 +536,7 @@ fn a_controller_goes_on_alone_after_two_of_three_are_lost() {
     // Same node, same uid; the original set aside whole; nothing left of the recovery.
     assert_eq!(std::fs::read(d.join("node.json")).unwrap(), node_json);
     assert_eq!(
-        std::fs::read(d.join("store/cluster")).unwrap(),
+        Some(std::fs::read(d.join("store/cluster")).unwrap()),
         original[Path::new("cluster")]
     );
     let aside: Vec<_> = std::fs::read_dir(d.join("replaced"))
@@ -448,25 +568,18 @@ fn a_controller_goes_on_alone_after_two_of_three_are_lost() {
     assert!(!d.join("store.new").exists() && !d.join("recover.json").exists());
 
     use torngat_members::recovery::{OldVoterState, RecoveryState, decode_recovery, recovery_key};
-    let (records, first, next, recovery, roles, token, identity, keys, new_history, voters) = lost
-        .read(async |s| {
+    let (records, first, next, recovery, token, identity, keys, new_history, voters) =
+        lost.read(async |s| {
             let m = torngat_members::read(s).await.unwrap();
             let records: Vec<(NodeId, MemberState)> =
                 m.records().map(|(id, r)| (id, r.state)).collect();
             let get = async |k: Key| s.get(&k).await.unwrap().map(|v| v.value);
-            let mut roles = Vec::new();
-            for n in ["n1", "k2", "k3", "s4", "n8"] {
-                let v: serde_json::Value =
-                    serde_json::from_slice(&get(node_key(n)).await.unwrap()).unwrap();
-                roles.push(v["spec"]["roles"].clone());
-            }
             let voters = s.membership().voters;
             (
                 records,
                 m.first().unwrap(),
                 m.counter().unwrap().0,
                 decode_recovery(&get(recovery_key().unwrap()).await.unwrap()).unwrap(),
-                roles,
                 get(Key::new("platform", ["jointokens", "t1"]).unwrap()).await,
                 get(Key::new("platform", ["nodeidentities", "k2"]).unwrap()).await,
                 get(torngat_apiserver::admin_keys::admin_keys_key().unwrap()).await,
@@ -480,54 +593,59 @@ fn a_controller_goes_on_alone_after_two_of_three_are_lost() {
             (1, MemberState::Voter),
             (2, MemberState::Removed),
             (3, MemberState::Removed),
-            (4, MemberState::Removed)
+            (4, MemberState::Removed),
+            (5, MemberState::Removed),
         ]
     );
     assert_eq!(voters, [1].into());
-    assert_eq!((first, next), (Some(1), 1005));
+    assert_eq!((first, next), (Some(1), 1006));
     assert_eq!(
         (recovery.generation, recovery.id, recovery.state),
         (1, 1, RecoveryState::Active)
     );
     assert_eq!(recovery.forced.leader, 1);
-    assert_eq!(
-        recovery
-            .old_voters
-            .iter()
-            .map(|v| (
+    let old: Vec<_> = recovery
+        .old_voters
+        .iter()
+        .map(|v| {
+            (
                 v.id,
-                v.node.as_str(),
+                v.node.to_string(),
                 v.address,
-                v.spki_sha256.as_str(),
-                v.state
-            ))
-            .collect::<Vec<_>>(),
+                v.spki_sha256.clone(),
+                v.state,
+            )
+        })
+        .collect();
+    assert_eq!(
+        old,
         vec![
             (
                 2,
-                "k2",
+                "k2".into(),
                 Some(lost.k2.address),
-                lost.k2.spki.as_str(),
+                lost.k2.spki.clone(),
                 OldVoterState::Waiting
             ),
             (
                 3,
-                "k3",
+                "k3".into(),
                 Some(lost.k3.address),
-                lost.k3.spki.as_str(),
+                lost.k3.spki.clone(),
                 OldVoterState::Waiting
             ),
         ]
     );
-    let json = |v: serde_json::Value| v;
+    let roles = lost.roles(&["n1", "k2", "k3", "s4", "s5", "n8"]);
     assert_eq!(
         roles,
         vec![
-            json(serde_json::json!(["controller", "compute"])),
-            json(serde_json::json!([])),
-            json(serde_json::json!([])),
-            json(serde_json::json!(["standby-controller", "compute"])),
-            json(serde_json::json!(["compute"])),
+            serde_json::json!(["controller", "compute"]),
+            serde_json::json!([]),
+            serde_json::json!([]),
+            serde_json::json!(["standby-controller", "compute"]),
+            serde_json::json!(["compute"]),
+            serde_json::json!(["compute"]),
         ]
     );
     assert_eq!(token, None, "join tokens dropped");
@@ -550,93 +668,194 @@ fn a_controller_goes_on_alone_after_two_of_three_are_lost() {
     let running = Running::start(d);
     let (status, body) = running.get("/v1/platform/members");
     assert_eq!(status, 200, "{body}");
-    drop(running);
-
-    // A second run: one voter, nothing to recover; nothing changed.
-    let before = tree(d);
-    let o = lost.recover(&Lost::without(), &lost.confirm());
-    let (ok, out) = said(&o);
-    assert!(!ok && out.contains("nothing to recover"), "{out}");
-    assert!(tree(d) == before, "a refusal changed the node");
 }
 
-/// Row 12: another voter answers the probe (a TLS handshake in which it proves the key its record
-/// names): refused, every file of the node as it was.
+/// Row 16: run again after a recovery, the store has one voter: nothing to recover, nothing
+/// changed.
+#[test]
+fn a_second_recovery_has_nothing_to_recover() {
+    let lost = Lost::new();
+    let (ok, out) = said(&lost.recover(&Lost::without(), &lost.confirm()));
+    assert!(ok, "{out}");
+    let before = tree(&lost.data);
+    let (ok, out) = said(&lost.recover(&Lost::without(), &lost.confirm()));
+    assert!(!ok && out.contains("nothing to recover"), "{out}");
+    assert!(tree(&lost.data) == before, "a refusal changed the node");
+}
+
+/// The roles and members are taken from what the store holds once its whole log is applied, not
+/// from what it had applied when the command read it: entries `n1` appended while cut off from the
+/// others (never committed, so not applied before the recovery) give a node `n9` the role
+/// `controller` and make its member record (`adding`). After the recovery, both are gone.
+#[test]
+fn what_the_unapplied_tail_holds_is_recovered_too() {
+    let lost = Lost::with(async |stores, net| {
+        net.isolate(1);
+        let s = &stores[0];
+        let n9 = record_row(
+            6,
+            "n9",
+            MemberKind::Controller,
+            MemberState::Adding,
+            "192.0.2.9:7445".parse().unwrap(),
+            &"9a".repeat(32),
+        );
+        let counter = (
+            torngat_members::next_id_key().unwrap(),
+            torngat_members::encode_next_id(7).unwrap(),
+        );
+        for (k, v) in [node_row("n9", &["controller", "compute"]), n9, counter] {
+            // Appended to n1's log; no majority commits it.
+            let _ =
+                tokio::time::timeout(Duration::from_millis(300), s.put(k, v, Precondition::None))
+                    .await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    });
+    let (ok, show) = said(&torngatd(&["recover-store", "--show"], &lost.data, ""));
+    assert!(ok && !show.contains("; 0 entries after"), "{show}");
+    let (ok, out) = said(&lost.recover(&Lost::without(), &lost.confirm()));
+    assert!(ok, "{out}");
+    assert!(out.contains("n9"), "the role taken is named: {out}");
+    assert_eq!(
+        lost.roles(&["n9", "n8"]),
+        vec![
+            serde_json::json!(["compute"]),
+            serde_json::json!(["compute"])
+        ]
+    );
+    let records = lost.read(async |s| {
+        let m = torngat_members::read(s).await.unwrap();
+        (
+            m.records().map(|(id, r)| (id, r.state)).collect::<Vec<_>>(),
+            m.counter().unwrap().0,
+        )
+    });
+    assert_eq!(
+        records.0.last(),
+        Some(&(6, MemberState::Removed)),
+        "{records:?}"
+    );
+    assert_eq!(records.1, 1007);
+}
+
+/// Row 12: another voter answers the probe: refused, every file of the node as it was. An answer
+/// is, at the recorded peer address of a voter (owner's decision, 2026-12-08): the real peer
+/// listener of that voter (its own store, which admits `n1`); a peer certificate of the cluster
+/// that is not the recorded one (k2's at k3's address); a TCP connection accepted then closed
+/// before any TLS byte. A certificate of another CA is no answer. A voter that comes back while
+/// the prompt waits is found by the probe made again before the force.
 #[test]
 fn a_recovery_is_refused_when_another_voter_answers() {
     let lost = Lost::new();
-    let ca = torngat_pki::Ca::load(&lost.data.join("pki")).unwrap();
-    let answering = answer_as(&lost.k2, ca.cert_der().to_vec());
     let before = tree(&lost.data);
-    let o = lost.recover(&Lost::without(), &lost.confirm());
-    let (ok, out) = said(&o);
-    assert!(
-        !ok && out.contains("other voters answer: k2 (member 2)"),
-        "{out}"
-    );
-    assert!(!out.contains("k3 (member 3)"), "{out}");
-    assert!(tree(&lost.data) == before, "a refusal changed the node");
-    drop(answering);
-    // The same key at k3's address is not k3: no answer from it.
-    let k3_as_k2 = Peer {
-        address: lost.k3.address,
-        key: lost.k2.key.clone(),
-        cert: lost.k2.cert.clone(),
-        spki: lost.k2.spki.clone(),
+    let refused = |o: Output, who: &str, why: &str| {
+        let (ok, out) = said(&o);
+        assert!(!ok && out.contains("refused: other voters answer"), "{out}");
+        assert!(
+            out.contains(who) && out.contains(why),
+            "{who}, {why}: {out}"
+        );
+        assert!(tree(&lost.data) == before, "a refusal changed the node");
     };
-    let _impostor = answer_as(&k3_as_k2, ca.cert_der().to_vec());
-    let o = lost.recover(&Lost::without(), "no\n");
-    let (ok, out) = said(&o);
+
+    let k2 = lost.serve_k2();
+    refused(
+        lost.recover(&Lost::without(), &lost.confirm()),
+        "k2 (member 2) answers",
+        "answered as recorded",
+    );
+    drop(k2);
+
+    let impostor = answer_as(&lost.k2.at(lost.k3.address));
+    refused(
+        lost.recover(&Lost::without(), &lost.confirm()),
+        "k3 (member 3) answers",
+        "not the one recorded (node k2",
+    );
+    drop(impostor);
+
+    let closing = close_at(lost.k2.address);
+    refused(
+        lost.recover(&Lost::without(), &lost.confirm()),
+        "k2 (member 2) answers",
+        "closed it before any TLS byte",
+    );
+    drop(closing);
+
+    let other_ca = torngat_pki::Ca::generate().unwrap();
+    let _stranger = answer_as(&Peer::new(&other_ca, "k3").at(lost.k3.address));
+    let (ok, out) = said(&lost.recover(&Lost::without(), "no\n"));
     assert!(
         !ok && out.contains("k3 (member 3): no answer") && out.contains("not recovered"),
         "{out}"
     );
     assert!(tree(&lost.data) == before, "a refusal changed the node");
+
+    let mut back = None;
+    let o = lost.recover_after(&Lost::without(), || back = Some(answer_as(&lost.k2)));
+    refused(o, "k2 (member 2) answers", "answered as recorded");
+}
+
+/// A voter whose record has no peer address is not probed, and the recovery goes on (owner's
+/// decision, 2026-12-08); the prompt says so.
+#[test]
+fn a_voter_without_an_address_is_not_probed() {
+    let lost = Lost::with(async |stores, _| {
+        let s = &stores[0];
+        let k = torngat_members::record_key(3).unwrap();
+        let mut r = torngat_members::decode(&s.get(&k).await.unwrap().unwrap().value).unwrap();
+        r.address = None;
+        let r = torngat_members::encode(&r).unwrap();
+        s.put(k, r, Precondition::None).await.unwrap();
+    });
+    let (ok, out) = said(&lost.recover(&Lost::without(), "no\n"));
+    assert!(
+        !ok && out.contains("k3 (member 3): not probed: its record has no peer address"),
+        "{out}"
+    );
+    assert!(out.contains("not recovered"), "{out}");
+    let (ok, out) = said(&lost.recover(&Lost::without(), &lost.confirm()));
+    assert!(ok, "{out}");
+}
+/// `args` on `d` with `input` is refused, saying `why`, and leaves every file and directory of `d`
+/// as it was.
+fn refused_on(d: &Path, args: &[&str], input: &str, why: &str) {
+    let before = tree(d);
+    let (ok, out) = said(&torngatd(args, d, input));
+    assert!(!ok && out.contains(why), "{args:?}: {out}");
+    assert!(tree(d) == before, "{args:?}: a refusal changed the node");
 }
 
 /// Rows 13 and 17: each other refusal leaves every file of the node as it was: other voters not
-/// named exactly, a wrong confirmation, no or a bad administrator key, a standby to keep that is
-/// a controller, the state directory held by a running torngatd, a node that is not a controller,
-/// a controller that is the only voter, and one that is not a voter in every membership it holds
-/// (the refusal names the way out: a backup).
+/// named exactly, a wrong confirmation, no or a bad administrator key, a standby to keep that is a
+/// controller or whose node no longer holds the role, the state directory held by a running
+/// torngatd, a store of another cluster uid than `node.json`'s, a cluster CA in `pki/` that is not
+/// the node's own, a platform key that is not the stored one, stored settings this release does
+/// not read, a voter without a member record, a node that is not a controller, a controller that
+/// is the only voter, and one that is not a voter in every membership it holds (the refusal names
+/// the way out: a backup).
 #[test]
 fn a_recovery_refused_leaves_the_node_as_it_was() {
     let lost = Lost::new();
     let d = &lost.data;
-    let before = tree(d);
-    let refused = |args: &[&str], input: &str, why: &str| {
-        let o = torngatd(args, d, input);
-        let (ok, out) = said(&o);
-        assert!(!ok && out.contains(why), "{args:?}: {out}");
-        assert!(tree(d) == before, "{args:?}: a refusal changed the node");
-    };
+    let refused = |args: &[&str], input: &str, why: &str| refused_on(d, args, input, why);
     let fp = KEY.1.as_str();
     let rs = "recover-store";
+    let both = [rs, "--admin-key", fp, "--without", "k2", "--without", "k3"];
+    let with = |more: &[&'static str]| -> Vec<&str> {
+        let mut v = both.to_vec();
+        v.extend(more);
+        v
+    };
+    let confirm = lost.confirm();
     refused(
         &[rs, "--admin-key", fp, "--without", "k2"],
-        &lost.confirm(),
+        &confirm,
         "--without k2 --without k3",
     );
-    refused(
-        &[
-            rs,
-            "--admin-key",
-            fp,
-            "--without",
-            "k2",
-            "--without",
-            "k3",
-            "--without",
-            "n8",
-        ],
-        &lost.confirm(),
-        "--without must name",
-    );
-    refused(
-        &[rs, "--admin-key", fp, "--without", "k2", "--without", "k3"],
-        "12345678\n",
-        "not recovered",
-    );
+    refused(&with(&["--without", "n8"]), &confirm, "--without must name");
+    refused(&both, "12345678\n", "not recovered");
     refused(
         &[rs, "--without", "k2", "--without", "k3"],
         "",
@@ -654,29 +873,114 @@ fn a_recovery_refused_leaves_the_node_as_it_was() {
         "administrator key",
     );
     refused(
-        &[
-            rs,
-            "--admin-key",
-            fp,
-            "--without",
-            "k2",
-            "--without",
-            "k3",
-            "--keep-standby",
-            "k2",
-        ],
-        &lost.confirm(),
+        &with(&["--keep-standby", "k2"]),
+        &confirm,
         "not a standby controller",
+    );
+    refused(
+        &with(&["--keep-standby", "s5"]),
+        &confirm,
+        "does not hold the role standby-controller",
     );
     {
         let held = std::fs::File::open(d).unwrap();
         held.try_lock().unwrap();
-        refused(
-            &[rs, "--admin-key", fp, "--without", "k2", "--without", "k3"],
-            &lost.confirm(),
-            "torngatd is running",
-        );
+        refused(&both, &confirm, "torngatd is running");
     }
+
+    // Files of the node changed, each refused, then put back.
+    let swapped = |path: &str, change: &dyn Fn(&Path), why: &str| {
+        let p = d.join(path);
+        let saved = TempDir::new().unwrap();
+        let kept = saved.path().join("kept");
+        if p.is_dir() {
+            copy_tree(&p, &kept);
+        } else {
+            std::fs::copy(&p, &kept).unwrap();
+        }
+        change(&p);
+        refused(&both, &confirm, why);
+        if p.is_dir() {
+            std::fs::remove_dir_all(&p).unwrap();
+            copy_tree(&kept, &p);
+        } else {
+            std::fs::copy(&kept, &p).unwrap();
+        }
+    };
+    swapped(
+        "store/cluster",
+        &|p| {
+            std::fs::remove_file(p).unwrap();
+            torngat_store::cluster::ClusterUid::from_bytes([9; 16])
+                .create(p.parent().unwrap())
+                .unwrap();
+        },
+        "the store is of cluster",
+    );
+    swapped(
+        "pki",
+        &|p| {
+            std::fs::remove_dir_all(p).unwrap();
+            std::fs::create_dir(p).unwrap();
+            torngat_pki::Ca::generate().unwrap().save(p).unwrap();
+        },
+        "is not the one of its own identity",
+    );
+    swapped(
+        "keys/platform.key",
+        &|p| {
+            std::fs::remove_file(p).unwrap();
+            torngat_keys::PlatformKey::generate()
+                .unwrap()
+                .save(p)
+                .unwrap();
+        },
+        "is not the platform key the store records",
+    );
+    assert!(
+        said(&lost.recover(&Lost::without(), "no\n"))
+            .1
+            .contains("not recovered"),
+        "the node put back"
+    );
+
+    // What the store holds.
+    let unread = Lost::with(async |stores, _| {
+        let k = torngat_controller::tpm_roots::key().unwrap();
+        stores[0]
+            .put(k, b"not roots".to_vec(), Precondition::None)
+            .await
+            .unwrap();
+    });
+    refused_on(
+        &unread.data,
+        &unread.args(&Lost::without()),
+        &unread.confirm(),
+        "this controller's store does not hold",
+    );
+    let unrecorded = Lost::with(async |stores, _| {
+        let k = torngat_members::record_key(3).unwrap();
+        stores[0].delete(k, Precondition::None).await.unwrap();
+    });
+    refused_on(
+        &unrecorded.data,
+        &unrecorded.args(&Lost::without()),
+        &unrecorded.confirm(),
+        "voter 3 has no member record",
+    );
+    // Not a voter in every membership: member 1 was taken out of the voters by the others.
+    let out_of = Lost::with(async |stores, _| {
+        let s = &stores[0];
+        s.change_voters_if([2, 3].into(), s.membership().id)
+            .await
+            .unwrap();
+    });
+    let o = out_of.recover(&Lost::without(), &out_of.confirm());
+    let (ok, out) = said(&o);
+    assert!(
+        !ok && out.contains("not a voter in every membership") && out.contains("torngatd restore"),
+        "{out}"
+    );
 
     // A plain node.
     let plain = TempDir::new().unwrap();
@@ -685,13 +989,12 @@ fn a_recovery_refused_leaves_the_node_as_it_was() {
         r#"{"role":"agent","name":"p1","controller":"192.0.2.1:7443"}"#,
     )
     .unwrap();
-    let o = torngatd(
-        &[rs, "--admin-key", fp, "--without", "k2"],
+    refused_on(
         plain.path(),
+        &[rs, "--admin-key", fp, "--without", "k2"],
         "",
+        "not a controller",
     );
-    let (ok, out) = said(&o);
-    assert!(!ok && out.contains("not a controller"), "{out}");
 
     // The only voter.
     let alone = TempDir::new().unwrap();
@@ -708,42 +1011,23 @@ fn a_recovery_refused_leaves_the_node_as_it_was() {
         fp,
     ];
     assert!(torngatd(&init, alone.path(), "").status.success());
-    let before_alone = tree(alone.path());
-    let o = torngatd(
-        &[rs, "--admin-key", fp, "--without", "k2"],
+    refused_on(
         alone.path(),
+        &[rs, "--admin-key", fp, "--without", "k2"],
         "",
+        "nothing to recover",
     );
-    let (ok, out) = said(&o);
-    assert!(!ok && out.contains("nothing to recover"), "{out}");
-    assert!(tree(alone.path()) == before_alone);
-
-    // Not a voter in every membership: member 1 was taken out of the voters by the others.
-    let out_of = Lost::with(async |stores| {
-        let s = &stores[0];
-        s.change_voters_if([2, 3].into(), s.membership().id)
-            .await
-            .unwrap();
-    });
-    let before = tree(&out_of.data);
-    let o = out_of.recover(&Lost::without(), &out_of.confirm());
-    let (ok, out) = said(&o);
-    assert!(
-        !ok && out.contains("not a voter in every membership") && out.contains("torngatd restore"),
-        "{out}"
-    );
-    assert!(tree(&out_of.data) == before);
 }
 
-/// Row 14: a recovery cut short. Cut inside its swap (the original set aside, the copy not yet
-/// renamed): `run`, the offline commands and `member reset` refuse and name the command, which
-/// finishes the swap. Cut after the forced write (phase `forced`): the copy is thrown away and
-/// the recovery made again from the original, which was never touched.
+/// Row 14: a recovery cut short. Cut before its swap (phase `forced`, with a copy that may have
+/// been started): a run removes the copy and `recover.json` and stops (owner's decision,
+/// 2026-12-08); run again, it recovers from the original, never touched. Cut inside its swap (the
+/// original set aside, the copy not yet renamed): a run finishes the swap without asking anything.
 #[test]
 fn an_interrupted_recovery_is_finished_or_started_again() {
-    // Phase `forced`, with a copy that may have been started: thrown away, made again.
     let lost = Lost::new();
     let d = &lost.data;
+    let before = tree(d);
     std::fs::create_dir_all(d.join("store.new/log")).unwrap();
     std::fs::write(
         d.join("recover.json"),
@@ -753,22 +1037,14 @@ fn an_interrupted_recovery_is_finished_or_started_again() {
         ),
     )
     .unwrap();
-    for args in [
-        vec!["run"],
-        vec!["new-recovery-code"],
-        vec!["member", "reset"],
-    ] {
-        let o = torngatd(&args, d, "");
-        let (ok, out) = said(&o);
-        assert!(
-            !ok && out.contains("torngatd recover-store` again"),
-            "{args:?}: {out}"
-        );
-    }
-    let o = lost.recover(&Lost::without(), &lost.confirm());
-    let (ok, out) = said(&o);
-    assert!(ok && out.contains("its copy was thrown away"), "{out}");
-    assert!(out.contains("Recovered: controller n1"), "{out}");
+    let (ok, out) = said(&lost.recover(&Lost::without(), &lost.confirm()));
+    assert!(
+        !ok && out.contains("its copy and recover.json were removed"),
+        "{out}"
+    );
+    assert!(tree(d) == before, "the node as it was before the recovery");
+    let (ok, out) = said(&lost.recover(&Lost::without(), &lost.confirm()));
+    assert!(ok && out.contains("Recovered: controller n1"), "{out}");
 
     // Cut inside the swap: the store moved aside, the copy not renamed yet.
     let aside = std::fs::read_dir(d.join("replaced"))
@@ -789,15 +1065,40 @@ fn an_interrupted_recovery_is_finished_or_started_again() {
         ),
     )
     .unwrap();
-    let o = torngatd(&["run"], d, "");
-    let (ok, out) = said(&o);
-    assert!(!ok && out.contains("recover.json"), "{out}");
-    // Finished without asking anything.
-    let o = lost.recover(&Lost::without(), "");
-    let (ok, out) = said(&o);
+    let (ok, out) = said(&lost.recover(&Lost::without(), ""));
     assert!(ok && out.contains("cut short was finished"), "{out}");
     assert!(tree(&d.join("store")) == recovered);
     assert!(!d.join("store.new").exists() && !d.join("recover.json").exists());
+}
+
+/// Row 14: while `recover.json` exists, in either phase, every command that opens or changes the
+/// store refuses and names `torngatd recover-store`: `run`, `new-recovery-code`, `set-admin-key`,
+/// `member reset` and `member reset --replaced`, a restore in place.
+#[test]
+fn run_refuses_an_interrupted_recovery() {
+    let lost = Lost::new();
+    let d = &lost.data;
+    for phase in [r#""phase":"forced""#, r#""phase":"swap","aside":"x""#] {
+        std::fs::write(
+            d.join("recover.json"),
+            format!(
+                r#"{{{phase},"version":1,"cluster":"{}","id":1,"forced":{{"term":9,"leader":1,"index":99}}}}"#,
+                lost.uid
+            ),
+        )
+        .unwrap();
+        let fp = KEY.1.as_str();
+        for args in [
+            vec!["run"],
+            vec!["new-recovery-code"],
+            vec!["set-admin-key", fp],
+            vec!["member", "reset"],
+            vec!["member", "reset", "--replaced"],
+            vec!["restore", "--backup", "/nonexistent", "--admin-key", fp],
+        ] {
+            refused_on(d, &args, "yes\n", "torngatd recover-store` again");
+        }
+    }
 }
 
 /// Row 35: `--show` prints the store's vote, last entry and voters, read from a copy, and changes
@@ -824,7 +1125,6 @@ fn show_prints_and_changes_nothing() {
     );
     assert!(!o.status.success());
 }
-
 /// A recovered controller running: its API answers with the administrator key given.
 struct Running {
     child: std::process::Child,

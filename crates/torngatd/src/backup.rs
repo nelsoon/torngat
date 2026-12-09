@@ -216,10 +216,16 @@ fn restored(key: &Key, me: &Key) -> Result<bool, torngat_store::KeyError> {
 /// else as it is. A node identity that does not decode is refused ([`check`] refuses it before
 /// anything is written); one without a token is kept byte for byte.
 pub(crate) fn restored_value(key: &Key, value: Vec<u8>) -> Res<Vec<u8>> {
+    without_renewal_token(key, value, ("the backup", "the restore"))
+}
+
+/// `value` at `key` without its renewal token, if it is a node identity that has one; an identity
+/// of `what.0` that cannot be read refuses `what.1` (the class of error only, never the value).
+pub(crate) fn without_renewal_token(key: &Key, value: Vec<u8>, what: (&str, &str)) -> Res<Vec<u8>> {
     if !key.has_prefix(&keys::node_identities()?) {
         return Ok(value);
     }
-    let mut ident = identity_of(key, &value)?;
+    let mut ident = identity_of(key, &value, what)?;
     if ident.renewal_token.take().is_none() {
         return Ok(value);
     }
@@ -227,12 +233,14 @@ pub(crate) fn restored_value(key: &Key, value: Vec<u8>) -> Res<Vec<u8>> {
 }
 
 /// A node identity of the backup (`value`, at `key`): the class of error only, never the value.
-fn identity_of(key: &Key, value: &[u8]) -> Res<NodeIdentity> {
+fn identity_of(key: &Key, value: &[u8], what: (&str, &str)) -> Res<NodeIdentity> {
     serde_json::from_slice(value).map_err(|e| {
         format!(
-            "{}: a node identity of the backup cannot be read ({:?}): the restore is refused",
+            "{}: a node identity of {} cannot be read ({:?}): {} is refused",
             key.as_str(),
-            e.classify()
+            what.0,
+            e.classify(),
+            what.1
         )
         .into()
     })
@@ -399,7 +407,7 @@ fn record_of_key(
 ) -> Res<Option<NodeIdentity>> {
     let me = keys::node_identity(name)?;
     Ok(match rows.iter().find(|(k, _)| *k == me) {
-        Some((k, v)) => Some(identity_of(k, v)?),
+        Some((k, v)) => Some(identity_of(k, v, ("the backup", "the restore"))?),
         None => None,
     }
     .filter(|i| torngat_pki::digest_eq(&i.spki_sha256, &identity.spki_sha256)))
@@ -866,7 +874,7 @@ pub(crate) fn check(
     members.keepable(keep, name)?;
     let identities = keys::node_identities()?;
     for (k, v) in rows.iter().filter(|(k, _)| k.has_prefix(&identities)) {
-        identity_of(k, v)?;
+        identity_of(k, v, ("the backup", "the restore"))?;
     }
     let holders = role_holders(rows, NodeRole::StandbyController)?;
     let (here, controllers): (Vec<Name>, _) = role_holders(rows, NodeRole::Controller)?

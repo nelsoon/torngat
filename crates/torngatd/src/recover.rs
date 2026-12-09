@@ -8,28 +8,30 @@
 //!    files and directories synced. A leftover copy is removed first.
 //! 2. The copy is started once with no network and stopped, so that Raft repairs what it repairs
 //!    at a start; then its summary and its applied rows are read.
-//! 3. Checks, the probe of the other voters (any answer refuses), the prompt, the typed
-//!    confirmation (the first 8 hex digits of the cluster uid). A refusal changes nothing on the
-//!    node but the copy, which is removed.
+//! 3. Checks, the probe of the other voters (any answer, or a fault of this node's, refuses), the
+//!    prompt, the typed confirmation (the first 8 hex digits of the cluster uid), the probe again.
+//!    A refusal changes nothing on the node but the copy, which is removed.
 //! 4. The copy is forced ([`torngat_store::force_single_voter`], with the vote and the last entry
 //!    of the summary shown), forced again with the same arguments, which must write nothing, and
 //!    only then is phase `forced` recorded in `recover.json`.
 //! 5. The copy is started alone with no network, leads, and is fixed up through Raft: the recovery
-//!    record first, the members, the roles, the tokens, the administrator key, a new history last.
-//!    It is stopped and synced.
+//!    record first (once it is written, the whole log is applied: the keys and the roles are
+//!    checked again), the members, the roles, the tokens, the administrator key, a new history
+//!    last. It is stopped and synced.
 //! 6. A directory is made for the original under `replaced/` and phase `swap` is recorded; the
 //!    original `store/` and `member/` are moved there untouched, the copy is renamed `store/`, and
 //!    `recover.json` is removed.
 //!
 //! A forced copy either becomes the store (phase `swap`, which only finishing completes) or is
-//! destroyed (phase `forced`, or no state file: a run that finds it removes the copy and starts
-//! again with a new copy and a new prompt). The set-aside original is never forced. `torngatd run`
+//! destroyed: a run that finds phase `forced` removes the copy and the state file and stops (the
+//! operator runs it again); one that finds a copy and no state file removes it and starts again. The set-aside original is never forced. `torngatd run`
 //! and the commands that change the store refuse while `recover.json` exists ([`refuse_if_cut`]).
 
 use std::collections::BTreeSet;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -210,8 +212,13 @@ fn copy_store(data: &Path) -> Res<PathBuf> {
     remove_copy(data)?;
     let held = torngat_store::lock(&store)
         .map_err(|e| format!("{e}: is torngatd running? Stop it first"))?;
-    copy_tree(&store, &copy)
-        .map_err(|e| format!("copying {} to {}: {e}", store.display(), copy.display()))?;
+    if let Err(e) = copy_tree(&store, &copy) {
+        let e = format!("copying {} to {}: {e}", store.display(), copy.display());
+        return Err(match remove_copy(data) {
+            Ok(_) => e.into(),
+            Err(r) => format!("{e} (removing the partial copy then failed too: {r})").into(),
+        });
+    }
     drop(held);
     fsync(data)?;
     Ok(copy)
@@ -301,11 +308,20 @@ async fn read_copy(copy: &Path, id: NodeId) -> Res<Held> {
 }
 
 impl Held {
-    fn value(&self, key: &Key) -> Option<&[u8]> {
+    fn value(&self, key: &Key) -> Option<Vec<u8>> {
         self.rows
             .iter()
             .find(|(k, _)| k == key)
-            .map(|(_, v)| v.as_slice())
+            .map(|(_, v)| v.clone())
+    }
+
+    /// What [`check_keys`] reads, as the copy applied it.
+    fn stored(&self) -> Res<Stored> {
+        Ok(Stored {
+            roots: self.value(&torngat_controller::tpm_roots::key()?),
+            level: self.value(&torngat_members::level::key()?),
+            platform_key: self.platform_key.clone(),
+        })
     }
 
     fn members(&self) -> Members {
@@ -339,14 +355,37 @@ struct Other {
 }
 
 /// What the probe found of one other voter.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 enum Probed {
-    /// A TLS handshake in which it proved its recorded key: it runs.
-    Answered,
-    /// No such handshake, and why.
+    /// Something of the cluster runs there, and why it counts (owner's decision, 2026-12-08): a
+    /// completed TLS handshake with a peer certificate of the cluster CA (the recorded member and
+    /// key, or another), or a TCP connection accepted then closed before any TLS byte (as a peer
+    /// listener refuses a source it does not admit, or sheds load). Refuses the recovery.
+    Answered(String),
+    /// No such answer, and why: refused, timed out, or a handshake that fails (another CA).
     Silent(String),
-    /// Not dialed, and why.
-    NotMade(String),
+    /// Not dialed: its record has no peer address. The recovery goes on (owner's decision).
+    Skipped(String),
+    /// A fault of this node's own (no certificate to dial with, a socket that cannot be made or
+    /// bound): it says nothing of the voter, so it refuses the recovery (owner's decision).
+    Fault(String),
+}
+
+impl Probed {
+    /// Whether the recovery is refused for it.
+    fn refuses(&self) -> bool {
+        matches!(self, Probed::Answered(_) | Probed::Fault(_))
+    }
+
+    /// As the prompt and the refusal show it.
+    fn shown(&self) -> String {
+        match self {
+            Probed::Answered(why) => format!("answers ({why})"),
+            Probed::Silent(why) => format!("no answer ({why})"),
+            Probed::Skipped(why) => format!("not probed: {why}"),
+            Probed::Fault(why) => format!("cannot be probed from this node: {why}"),
+        }
+    }
 }
 
 /// This controller's peer certificate for the probe, as `run` makes it (from the CA it holds, for
@@ -359,67 +398,204 @@ async fn probe_cert(data: &Path, cfg: &NodeConfig, ca: Ca) -> Res<(Arc<PeerCert>
     Ok((cert, ca_der))
 }
 
+/// The probe of every voter of `others`, each dialed again once when it gave no answer.
+async fn probe_all(
+    cert: &Res<(Arc<PeerCert>, Vec<u8>)>,
+    source: Option<IpAddr>,
+    others: &[Other],
+) -> Vec<Probed> {
+    let mut found = Vec::new();
+    for o in others {
+        let mut p = probe(cert, source, o).await;
+        if matches!(p, Probed::Silent(_)) {
+            p = probe(cert, source, o).await;
+        }
+        found.push(p);
+    }
+    found
+}
+
+/// Refuses when the probe of any voter of `others` refuses ([`Probed::refuses`]).
+fn refuse_probed(others: &[Other], probed: &[Probed]) -> Res<()> {
+    let refused: Vec<String> = others
+        .iter()
+        .zip(probed)
+        .filter(|(_, p)| p.refuses())
+        .map(|(o, p)| format!("{} (member {}) {}", o.node, o.id, p.shown()))
+        .collect();
+    if refused.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "refused: other voters answer, or cannot be probed: {}. If a majority of the voters is \
+         up, start torngatd on this controller instead; if not, stop the ones that answer first \
+         (a recovery next to a running voter would make two clusters), or fix what stops this \
+         node from probing",
+        refused.join("; ")
+    )
+    .into())
+}
+
 /// Dials `other` at its recorded peer address from `source` (this controller's own recorded
-/// address, which the other members' listeners admit), with this controller's peer certificate,
-/// and verifies it as the peer transport does: its peer certificate of the cluster CA, for its
-/// node name and the key its record names.
+/// address, which the other members' listeners admit; if it cannot be bound, dialed again from
+/// any address, and a fault whatever else that finds), with this controller's peer certificate.
 async fn probe(
     cert: &Res<(Arc<PeerCert>, Vec<u8>)>,
     source: Option<IpAddr>,
     other: &Other,
 ) -> Probed {
     let Some(address) = other.address else {
-        return Probed::NotMade("its record has no peer address".into());
+        return Probed::Skipped("its record has no peer address".into());
     };
     let (cert, ca_der) = match cert {
         Ok(c) => c,
-        Err(e) => return Probed::NotMade(format!("no peer certificate to dial with ({e})")),
+        Err(e) => return Probed::Fault(format!("no peer certificate to dial with ({e})")),
     };
-    let config = torngat_pki::member::peer_client_config(
+    let tls = torngat_pki::member::peer_probe_config(
         ca_der,
         cert.clone(),
         &other.node,
         &other.spki_sha256,
     );
-    let mut config = match config {
+    let (mut config, seen) = match tls {
         Ok(c) => c,
-        Err(e) => return Probed::NotMade(e.to_string()),
+        Err(e) => return Probed::Fault(format!("no TLS to dial with ({e})")),
     };
     config.alpn_protocols = vec![b"h2".to_vec()];
+    let config = Arc::new(config);
     let name =
         rustls::pki_types::ServerName::try_from(torngat_pki::member::peer_dns_name(&other.node));
     let Ok(name) = name else {
-        return Probed::NotMade("its node name is not a server name".into());
+        return Probed::Fault("its node name is not a server name".into());
     };
+    match dial(address, source, &config, &seen, name.clone()).await {
+        Ok(p) => p,
+        Err(Unbound(why)) => match dial(address, None, &config, &seen, name).await {
+            Ok(Probed::Answered(how)) => Probed::Answered(how),
+            Ok(p) => Probed::Fault(format!("{why}; dialed from any address: {}", p.shown())),
+            Err(Unbound(again)) => Probed::Fault(format!("{why}; {again}")),
+        },
+    }
+}
+
+/// A socket that cannot be made, or a source address that cannot be bound.
+struct Unbound(String);
+
+/// One dial of [`probe`], from `source` if given.
+async fn dial(
+    address: SocketAddr,
+    source: Option<IpAddr>,
+    config: &Arc<rustls::ClientConfig>,
+    seen: &torngat_pki::member::ProbeSeenCell,
+    name: rustls::pki_types::ServerName<'static>,
+) -> Result<Probed, Unbound> {
     let socket = if address.is_ipv4() {
         tokio::net::TcpSocket::new_v4()
     } else {
         tokio::net::TcpSocket::new_v6()
     };
-    let socket = match socket {
-        Ok(s) => s,
-        Err(e) => return Probed::NotMade(e.to_string()),
-    };
-    if let Some(ip) = source
-        && let Err(e) = socket.bind(SocketAddr::new(ip, 0))
-    {
-        return Probed::NotMade(format!(
-            "cannot dial from this controller's peer address {ip}: {e}"
-        ));
+    let socket = socket.map_err(|e| Unbound(format!("no socket ({e})")))?;
+    if let Some(ip) = source {
+        socket.bind(SocketAddr::new(ip, 0)).map_err(|e| {
+            Unbound(format!(
+                "cannot dial from this controller's peer address {ip} ({e})"
+            ))
+        })?;
     }
     let tcp = match tokio::time::timeout(PROBE_CONNECT, socket.connect(address)).await {
         Ok(Ok(t)) => t,
-        Ok(Err(e)) => return Probed::Silent(format!("{address}: {e}")),
-        Err(_) => return Probed::Silent(format!("{address}: no connection within 3 s")),
+        Ok(Err(e)) => return Ok(Probed::Silent(format!("{address}: {e}"))),
+        Err(_) => {
+            return Ok(Probed::Silent(format!(
+                "{address}: no connection within 3 s"
+            )));
+        }
     };
-    let tls = tokio_rustls::TlsConnector::from(Arc::new(config));
-    match tokio::time::timeout(PROBE_HANDSHAKE, tls.connect(name, tcp)).await {
-        Ok(Ok(_)) => Probed::Answered,
+    let read = Arc::new(AtomicU64::new(0));
+    let counted = Counted {
+        tcp,
+        read: read.clone(),
+    };
+    let tls = tokio_rustls::TlsConnector::from(config.clone());
+    let done = tokio::time::timeout(PROBE_HANDSHAKE, tls.connect(name, counted)).await;
+    let seen = seen
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    Ok(match done {
+        Ok(Ok(_)) => match seen {
+            Some(s) if s.recorded => Probed::Answered(format!(
+                "{address}: answered as recorded (its peer certificate and key)"
+            )),
+            Some(s) => Probed::Answered(format!(
+                "{address}: answered with a peer certificate of this cluster that is not the \
+                 one recorded (node {}, or another key)",
+                s.node
+            )),
+            None => Probed::Answered(format!("{address}: answered")),
+        },
+        Ok(Err(e)) if read.load(Ordering::Relaxed) == 0 && closed(&e) => Probed::Answered(format!(
+            "{address}: accepted the connection and closed it before any TLS byte, as a \
+                 peer listener refuses a source or sheds load"
+        )),
         Ok(Err(e)) => Probed::Silent(format!("{address}: no TLS handshake ({e})")),
         Err(_) => Probed::Silent(format!("{address}: no TLS handshake within 5 s")),
+    })
+}
+
+/// Whether `e` is the connection closed by the other side.
+fn closed(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, UnexpectedEof};
+    matches!(
+        e.kind(),
+        UnexpectedEof | ConnectionReset | ConnectionAborted | BrokenPipe
+    )
+}
+
+/// A TCP stream that counts the bytes it reads.
+struct Counted {
+    tcp: tokio::net::TcpStream,
+    read: Arc<AtomicU64>,
+}
+
+impl tokio::io::AsyncRead for Counted {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let r = std::pin::Pin::new(&mut this.tcp).poll_read(cx, buf);
+        let n = buf.filled().len().saturating_sub(before);
+        this.read.fetch_add(n as u64, Ordering::Relaxed);
+        r
     }
 }
 
+impl tokio::io::AsyncWrite for Counted {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.get_mut().tcp).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().tcp).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().tcp).poll_shutdown(cx)
+    }
+}
 /// A summary's Raft state, as the prompt and `--show` print it: log positions only.
 fn shown(s: &Summary) -> Vec<String> {
     let pos = |p: Option<LogPosition>| p.map_or_else(|| "none".to_owned(), |p| p.to_string());
@@ -534,9 +710,11 @@ async fn recover_with(
         Some(State::Forced { .. }) => {
             remove_copy(data)?;
             remove_state(data)?;
-            eprintln!(
-                "A recovery cut short before its swap was found: its copy was thrown away, and \
-                 this controller's store is as it was. The recovery starts again."
+            return Err(
+                "a recovery cut short before its swap was found: its copy and \
+                        recover.json were removed, and this controller's store is as it was. Run \
+                        `torngatd recover-store` again to recover"
+                    .into(),
             );
         }
         None => {}
@@ -648,29 +826,11 @@ async fn recover_copy(
         )
         .into());
     }
-    check_keys(data, &held)?;
-    let holders = crate::backup::role_holders_in(
-        &held.rows,
-        NodeRole::StandbyController,
-        ("this store", "the recovery"),
-    )?;
-    if let Some(n) = asked.keep.iter().find(|n| !holders.contains(n)) {
-        return Err(format!(
-            "node {n}, named to be kept, does not hold the role standby-controller: it would not \
-             be made a member again (give it the role after the recovery instead)"
-        )
-        .into());
-    }
-    let controllers: Vec<Name> = crate::backup::role_holders_in(
-        &held.rows,
-        NodeRole::Controller,
-        ("this store", "the recovery"),
-    )?
-    .into_iter()
-    .filter(|n| *n != me.node)
-    .collect();
+    // Early refusals, on what the copy applied: checked again once its tail is applied.
+    check_keys(data, &held.stored()?)?;
+    roles_to_take(&held.rows, &me.node, &asked.keep)?;
 
-    // The probe: any other voter that answers refuses the recovery.
+    // The probe: any other voter that answers, or a fault of this node's, refuses the recovery.
     let ca = Ca::load(&data.join("pki"))?;
     let cert = probe_cert(data, cfg, ca).await;
     let source = members
@@ -678,25 +838,8 @@ async fn recover_copy(
         .find(|(i, _)| *i == id)
         .and_then(|(_, r)| r.address)
         .map(|a| a.ip());
-    let mut probed = Vec::new();
-    for o in &others {
-        probed.push(probe(&cert, source, o).await);
-    }
-    let answering: Vec<String> = others
-        .iter()
-        .zip(&probed)
-        .filter(|(_, p)| **p == Probed::Answered)
-        .map(|(o, _)| format!("{} (member {})", o.node, o.id))
-        .collect();
-    if !answering.is_empty() {
-        return Err(format!(
-            "refused: other voters answer: {}. If a majority of the voters is up, start torngatd \
-             on this controller instead; if not, stop the ones that answer first. A recovery \
-             next to a running voter would make two clusters",
-            answering.join(", ")
-        )
-        .into());
-    }
+    let probed = probe_all(&cert, source, &others).await;
+    refuse_probed(&others, &probed)?;
 
     let uid = m.uid()?.to_string();
     let typed = uid.get(..8).ok_or("a cluster uid shorter than 8 digits")?;
@@ -709,6 +852,8 @@ async fn recover_copy(
             .into(),
         );
     }
+    // Again, right before the force: a voter may have come back while the prompt waited.
+    refuse_probed(&others, &probe_all(&cert, source, &others).await)?;
 
     // The forced write, then the same again, which must find it there and write nothing.
     let forced = torngat_store::force_single_voter(copy, id, last, vote).await?;
@@ -748,7 +893,7 @@ async fn recover_copy(
                 .collect(),
             state: RecoveryState::Active,
         };
-        fix_up(&store, &me.node, asked, recovery, (holders, controllers)).await
+        fix_up(&store, data, &me.node, asked, recovery).await
     }
     .await;
     let stopped = store.shutdown().await;
@@ -762,16 +907,20 @@ async fn recover_copy(
         .and_then(|n| n.to_str())
         .ok_or("a set-aside directory without a name")?
         .to_owned();
-    write_state(
-        data,
-        &State::Swap {
-            version: VERSION,
-            cluster: m.cluster.clone(),
-            id,
-            forced: forced.entry.into(),
-            aside: aside.clone(),
-        },
-    )?;
+    let swap = State::Swap {
+        version: VERSION,
+        cluster: m.cluster.clone(),
+        id,
+        forced: forced.entry.into(),
+        aside: aside.clone(),
+    };
+    if let Err(e) = write_state(data, &swap) {
+        // No `swap` recorded: the directory made for the original goes with the copy.
+        return Err(match std::fs::remove_dir_all(&to) {
+            Ok(()) => e,
+            Err(r) => format!("{e} (removing {} then failed too: {r})", to.display()).into(),
+        });
+    }
     Ok(Done {
         aside,
         forced: forced.entry,
@@ -782,14 +931,34 @@ async fn recover_copy(
     })
 }
 
+/// The values [`check_keys`] reads in the store, from the copy's applied rows or, once its tail is
+/// applied, through Raft.
+struct Stored {
+    roots: Option<Vec<u8>>,
+    level: Option<Vec<u8>>,
+    platform_key: Option<Vec<u8>>,
+}
+
+impl Stored {
+    async fn read(store: &Store) -> Res<Self> {
+        let get =
+            async |k: Key| -> Res<Option<Vec<u8>>> { Ok(store.get(&k).await?.map(|v| v.value)) };
+        Ok(Self {
+            roots: get(torngat_controller::tpm_roots::key()?).await?,
+            level: get(torngat_members::level::key()?).await?,
+            platform_key: get(keys::platform_key()?).await?,
+        })
+    }
+}
+
 /// The node holds both keys of this cluster: the CA key of `pki/` is the CA of its
 /// `identity/ca.pem`, and its platform key is the one the store records. Its stored settings are
 /// ones this release reads.
-fn check_keys(data: &Path, held: &Held) -> Res<()> {
+fn check_keys(data: &Path, stored: &Stored) -> Res<()> {
     crate::check_stored_settings(
         crate::StoredSettings {
-            roots: held.value(&torngat_controller::tpm_roots::key()?),
-            level: held.value(&torngat_members::level::key()?),
+            roots: stored.roots.as_deref(),
+            level: stored.level.as_deref(),
         },
         "this controller's store",
     )?;
@@ -807,7 +976,8 @@ fn check_keys(data: &Path, held: &Held) -> Res<()> {
     let key = torngat_keys::PlatformKey::load(&path)?
         .ok_or_else(|| format!("{}: no platform key on this controller", path.display()))?;
     let record: torngat_controller::volume_keys::PlatformKeyRecord = serde_json::from_slice(
-        held.platform_key
+        stored
+            .platform_key
             .as_deref()
             .ok_or("the store has no platform key record")?,
     )?;
@@ -821,15 +991,41 @@ fn check_keys(data: &Path, held: &Held) -> Res<()> {
     Ok(())
 }
 
+/// From the node records among `rows`: the holders of the role `standby-controller` and the nodes
+/// other than `me` that hold `controller`, whose roles the recovery takes (but for the standbys
+/// kept). Refused when a node record cannot be read, or a standby to keep does not hold the role.
+fn roles_to_take(
+    rows: &[(Key, Vec<u8>)],
+    me: &Name,
+    keep: &BTreeSet<Name>,
+) -> Res<(Vec<Name>, Vec<Name>)> {
+    let what = ("this store", "the recovery");
+    let holders = crate::backup::role_holders_in(rows, NodeRole::StandbyController, what)?;
+    if let Some(n) = keep.iter().find(|n| !holders.contains(n)) {
+        return Err(format!(
+            "node {n}, named to be kept, does not hold the role standby-controller: it would not \
+             be made a member again (give it the role after the recovery instead)"
+        )
+        .into());
+    }
+    let controllers = crate::backup::role_holders_in(rows, NodeRole::Controller, what)?
+        .into_iter()
+        .filter(|n| n != me)
+        .collect();
+    Ok((holders, controllers))
+}
+
 /// Step 5 of the module, on the forced store, which leads alone: each write a compare-and-swap,
 /// in this order: the recovery record, the members, the roles, the tokens, the administrator key,
-/// a new history. What [`torngat_members::recovery::recover`] made and the roles taken.
+/// a new history. Once the recovery record is written, the copy's whole log is applied: the keys
+/// and the roles are checked again on what it holds then. What
+/// [`torngat_members::recovery::recover`] made and the roles taken.
 async fn fix_up(
     store: &Store,
+    data: &Path,
     name: &Name,
     asked: &Asked,
     recovery: Recovery,
-    roles: (Vec<Name>, Vec<Name>),
 ) -> Res<(Recovered, Vec<Name>, Vec<Name>)> {
     let id = recovery.id;
     torngat_members::recovery::write_recovery(store, recovery).await?;
@@ -851,6 +1047,10 @@ async fn fix_up(
         )
         .into());
     }
+    check_keys(data, &Stored::read(store).await?)?;
+    let (nodes, _) = store.read_prefixes(&[keys::nodes()?]).await?;
+    let nodes: Vec<(Key, Vec<u8>)> = nodes.into_iter().map(|(k, v)| (k, v.value)).collect();
+    let roles = roles_to_take(&nodes, name, &asked.keep)?;
     let members =
         torngat_members::recovery::recover(store, id, &asked.keep, OffsetDateTime::now_utc())
             .await?;
@@ -862,7 +1062,11 @@ async fn fix_up(
     }
     let (identities, _) = store.read_prefixes(&[keys::node_identities()?]).await?;
     for (k, v) in identities {
-        let without = crate::backup::restored_value(&k, v.value.clone())?;
+        let without = crate::backup::without_renewal_token(
+            &k,
+            v.value.clone(),
+            ("this store", "the recovery"),
+        )?;
         if without != v.value {
             store
                 .put(k, without, Precondition::Revision(v.revision))
@@ -873,7 +1077,6 @@ async fn fix_up(
     torngat_controller::sync_history::replace_history(store).await?;
     Ok((members, roles_taken, controller_roles_taken))
 }
-
 /// Step 6 of the module, run again after a cut: the original `store/` and `member/` moved into
 /// `replaced/<aside>/` (those still there), the copy renamed `store/`, `recover.json` removed,
 /// each step synced. Where the original is.
@@ -927,12 +1130,7 @@ fn prompt(
     }
     eprintln!("It goes on without:");
     for (o, p) in others.iter().zip(probed) {
-        let found = match p {
-            Probed::Answered => "answers".to_owned(),
-            Probed::Silent(why) => format!("no answer ({why})"),
-            Probed::NotMade(why) => format!("not probed: {why}"),
-        };
-        eprintln!("  {} (member {}): {found}", o.node, o.id);
+        eprintln!("  {} (member {}): {}", o.node, o.id, p.shown());
     }
     if !asked.keep.is_empty() {
         let kept: Vec<&str> = asked.keep.iter().map(Name::as_str).collect();
