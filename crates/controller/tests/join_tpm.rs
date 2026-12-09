@@ -341,9 +341,11 @@ async fn boot_proof_at_join_and_on_request() {
 
 /// A controller member takes the keys end to end, with a real (software) TPM: a node joined with
 /// its TPM key and a boot proof, given the role `controller` (its record a controller's), is added
-/// to Raft as a learner by the reconciler and catches up; it asks for the keys over its own
-/// control connection; the leader proves its boot again over its `Requests` stream (a fresh quote
-/// of the TPM), checks it, marks the record and sends them; the node's side checks them against
+/// to Raft as a learner by the reconciler and catches up; its member asks for the keys as the
+/// leader's peer listener hears it (`Desk::giver`, for member 2 presenting its pinned member key:
+/// the transport itself is `crates/controller/tests/membership.rs`'s); the leader proves its node's
+/// boot again over its `Requests` stream (a fresh quote of the TPM), checks it, marks the record
+/// and sends them; the member's side checks them against
 /// its CA certificate and the store's platform key id, read on its own replica behind the leader's
 /// read index, writes them as the first controller keeps them, and reports their ids; the leader
 /// then makes the record `ready`. Nothing votes: Raft's voters stay member 1 alone.
@@ -431,6 +433,11 @@ async fn a_controller_member_proves_its_boot_and_takes_the_keys() {
     .await
     .unwrap();
     assert_eq!(id, 2);
+    // Its member key, pinned for it (as the first peer certificate pins it).
+    let member_key = "22".repeat(32);
+    torngat_members::pin(&e.store, 2, &member_key)
+        .await
+        .unwrap();
     // Its replica, on the store's network; the reconciler adds it as a learner, and it catches up.
     let learner_dir = tempfile::tempdir().unwrap();
     let learner = torngat_store::Store::open(
@@ -469,13 +476,32 @@ async fn a_controller_member_proves_its_boot_and_takes_the_keys() {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
 
-    // The node asks (its `Requests` stream open, as it is just after its registration); the leader
-    // proves its boot now.
+    // The member asks (its node's `Requests` stream open, as it is just after its registration);
+    // the leader proves the node's boot now. The node key alone (the key the node's agent holds)
+    // takes nothing.
     while e.links.stream_of(&n("c2")).is_none() {
         assert!(std::time::Instant::now() < deadline, "no Requests stream");
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
-    let secrets = torngat_agent::controller_keys::fetch(&cfg).await.unwrap();
+    // (A desk of its own for each attempt: one a minute per member.)
+    let desk = || {
+        let desk = torngat_controller::controller_keys::Desk::default();
+        desk.open(e.ctl.clone());
+        desk.giver()
+    };
+    let node_key = torngat_peer::auth::Caller {
+        id: 2,
+        spki_sha256: e.identity("c2").await.spki_sha256,
+    };
+    let refused = desk()(node_key).await.unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::PermissionDenied, "{refused:?}");
+    let answer = desk()(torngat_peer::auth::Caller {
+        id: 2,
+        spki_sha256: member_key,
+    })
+    .await
+    .unwrap();
+    let secrets = torngat_controller::key_files::Secrets::take(answer).unwrap();
     let r = torngat_members::read(&e.store).await.unwrap();
     let r = r.current(&n("c2")).unwrap().unwrap().2.clone();
     assert!(r.keys_sent.is_some(), "marked before the send");
@@ -508,13 +534,12 @@ async fn a_controller_member_proves_its_boot_and_takes_the_keys() {
     )
     .unwrap();
     let data = tempfile::tempdir().unwrap();
-    torngat_agent::controller_keys::prepare(data.path()).unwrap();
-    let ids =
-        torngat_agent::controller_keys::install(data.path(), &creds.ca_pem, &secrets, &rec.id)
-            .unwrap();
+    torngat_controller::key_files::prepare(data.path()).unwrap();
+    let ids = torngat_controller::key_files::install(data.path(), &creds.ca_pem, &secrets, &rec.id)
+        .unwrap();
     assert_eq!(ids, own);
     assert_eq!(
-        torngat_agent::controller_keys::held(data.path(), &creds.ca_pem).unwrap(),
+        torngat_controller::key_files::held(data.path(), &creds.ca_pem).unwrap(),
         Some(own.clone())
     );
     // Reported in its status (as the agent sends it), then ready; nothing votes.

@@ -411,6 +411,21 @@ member the first time it gives it a certificate and never gives a certificate fo
   by the previous version have no recorded key and cannot connect to each other on this version.
 - `torngatd recover-store` refuses a store whose voters have no recorded member key (one of the previous version).
 
+## The keys a leader needs travel on the members' connection (breaking)
+
+A node made a controller now receives the cluster CA's key and the platform key from the leading controller over
+the members' own connection (their peer addresses, port 7445), authenticated with its member key, and no longer over
+its node's connection to the controller. The conditions are the same as before (the node proves what it booted
+during the request, once per membership), and the membership's recorded member key must be the one the request is
+made with.
+
+- Port 7445 must be open between the new controller and the leading controller, as it already is for the copy of
+  the store.
+- Update every controller together: a controller of the previous version does not give the keys this way, and a node
+  of the previous version asks for them in a way this version no longer answers. A node waiting for the keys during
+  a mixed update asks again by itself once both run this version.
+- Messages a refused node may log are listed under [Controller members](troubleshooting.md#controller-members).
+
 ## Connections resist later decryption by a quantum computer
 
 Every TLS connection of the platform (nodes to the controller, joining, the API and the `torngat` CLI, image

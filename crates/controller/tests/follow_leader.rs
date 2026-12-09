@@ -643,12 +643,6 @@ async fn a_controller_that_does_not_lead_refuses_every_call_and_names_the_leader
             .await
             .unwrap_err(),
     );
-    check(
-        "GetControllerSecrets",
-        c.get_controller_secrets(v1::ControllerSecretsRequest::default())
-            .await
-            .unwrap_err(),
-    );
     // The leader takes the same caller.
     let mut l = connector
         .at(&three.front(leader).to_string())

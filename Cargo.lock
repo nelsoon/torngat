@@ -3325,7 +3325,6 @@ dependencies = [
  "torngat-attest",
  "torngat-boottrust",
  "torngat-hostupdate",
- "torngat-keys",
  "torngat-pki",
  "torngat-proto",
  "tower",

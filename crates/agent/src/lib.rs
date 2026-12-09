@@ -11,7 +11,6 @@
 
 pub mod backoff;
 pub mod console;
-pub mod controller_keys;
 pub mod controllers;
 pub mod dhcp;
 pub mod disks;

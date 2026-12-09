@@ -21,6 +21,8 @@
 //!   tells a voter of the membership it replaced that it was recovered; that voter decides.
 //! - [`renew`]: the renewal of a member's peer certificate by the leader, on the member's own
 //!   peer connection, for the key pinned for it (#144, S1-3).
+//! - [`keys`]: the keys a leader needs, given by the leader to a controller member that does not
+//!   vote yet, on that member's own peer connection, never through its node's agent (#144, S1-4).
 //!
 //! **Protocol numbers.** A member supports its own number and the previous one
 //! ([`Protocol`]): it accepts a request in either and answers in the request's number, and it
@@ -71,6 +73,7 @@ pub mod append;
 pub mod auth;
 mod conn;
 pub mod dial;
+pub mod keys;
 pub mod listen;
 pub mod members;
 pub mod network;

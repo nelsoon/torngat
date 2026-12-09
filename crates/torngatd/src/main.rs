@@ -1860,8 +1860,12 @@ async fn run_controller(
     // never drops out of Raft.
     let (stop_peer, peer_stopped) = tokio::sync::watch::channel(false);
     // It holds the CA: as the leader, it renews the other members' peer certificates on their
-    // peer connections, for their pinned keys.
+    // peer connections, for their pinned keys. And it holds the keys a leader needs: as the leader,
+    // once its services run (`desk`), it gives them to a controller member that does not vote yet,
+    // on that member's peer connection (#144, S1-4).
     let signer = torngat_controller::member_certs::renewal_signer(store.clone(), opened.ca.clone());
+    let desk = torngat_controller::controller_keys::Desk::default();
+    let giver = desk.giver();
     let peer = {
         let (w, own) = (opened.wired.clone(), opened.wired.clone());
         tokio::spawn(member::listen(
@@ -1869,6 +1873,7 @@ async fn run_controller(
                 w.listener(None)
                     .with_meeting(meeting.clone())
                     .with_renewal(signer.clone())
+                    .with_keys(giver.clone())
             },
             move || own.own().map(|m| m.address),
             peer_stopped,
@@ -1893,7 +1898,7 @@ async fn run_controller(
             break (s, None);
         }
         let started = tokio::select! {
-            r = start_services(&data, &cfg, &agent_cfg, at, &opened) => r,
+            r = start_services(&data, &cfg, &agent_cfg, at, &opened, &desk) => r,
             s = ending.any() => break (s, None),
         };
         let e = match started {
@@ -2330,6 +2335,7 @@ async fn start_services(
     agent_cfg: &torngat_agent::AgentConfig,
     at: Addresses,
     o: &Opened,
+    desk: &torngat_controller::controller_keys::Desk,
 ) -> Res<Services> {
     let Opened { ca, m, uid, wired } = o;
     let pki = data.join("pki");
@@ -2501,7 +2507,7 @@ async fn start_services(
     ));
     let links = ctl.links.clone();
     let ctl_current = ctl.current.clone();
-    let scheduler = tokio::spawn(ctl.run_scheduler(Duration::from_millis(500)));
+    let scheduler = tokio::spawn(ctl.clone().run_scheduler(Duration::from_millis(500)));
     let state = torngat_apiserver::AppState {
         consoles: consoles(links),
         controller_node: Some(cfg.name.clone()),
@@ -2532,6 +2538,9 @@ async fn start_services(
                 r.map_err(|e| format!("API on {api_tls}: {e}")),
         }
     });
+    // The keys a leader needs are given on the peer listener from now on, with this controller (its
+    // nodes' `Requests` streams, for the boot proof).
+    desk.open(ctl);
     // Its node's report says it runs the controller's services, from this process: what lets the
     // leader make it a voter (a node that does not run them never votes).
     torngat_agent::inventory::set_runs_controller(true);
@@ -4309,7 +4318,7 @@ mod tests {
             join: unused,
         };
         let attempt = || async {
-            match start_services(d, &cfg, &agent_cfg, at, &opened).await {
+            match start_services(d, &cfg, &agent_cfg, at, &opened, &Default::default()).await {
                 // Started without a leader: neither a retry nor a failure.
                 Ok(_) => (None, "started".to_string()),
                 Err(e) => (Some(after_start(&*e)), e.to_string()),

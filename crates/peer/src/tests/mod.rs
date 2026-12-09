@@ -6,6 +6,7 @@
 
 mod append;
 mod cluster;
+mod keys;
 mod recovered;
 mod renew;
 mod roles;
@@ -209,6 +210,9 @@ pub(crate) struct Cluster {
     pub meeting: Option<crate::recovered::Meeting>,
     /// The renewal signer of the listeners started from now on (none: they refuse the call).
     pub renewal: Option<crate::renew::Signer>,
+    /// The giver of the keys a leader needs of the listeners started from now on (none: they
+    /// refuse the call).
+    pub keys: Option<crate::keys::Giver>,
 }
 
 impl Cluster {
@@ -226,6 +230,7 @@ impl Cluster {
             listeners: BTreeMap::new(),
             meeting: None,
             renewal: None,
+            keys: None,
         }
     }
 
@@ -315,6 +320,9 @@ impl Cluster {
         }
         if let Some(r) = self.renewal.clone() {
             listener = listener.with_renewal(r);
+        }
+        if let Some(k) = self.keys.clone() {
+            listener = listener.with_keys(k);
         }
         let stats = listener.stats();
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();

@@ -104,24 +104,6 @@ pub mod v1 {
         }
     }
 
-    // The keys a leader needs: never shown, not even their length.
-    impl std::fmt::Debug for ControllerSecrets {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("ControllerSecrets(<redacted>)")
-        }
-    }
-
-    // Zeroed when dropped: the leader builds the message from them last, the node takes them
-    // out at once (`std::mem::take`), and what is left of either copy is erased here. (The
-    // transport's own buffers and TLS records are not: see docs/SECURITY-NOTES.md.)
-    impl Drop for ControllerSecrets {
-        fn drop(&mut self) {
-            use zeroize::Zeroize;
-            self.ca_key_pem.zeroize();
-            self.platform_key.zeroize();
-        }
-    }
-
     // A boot log is up to a megabyte: its length only.
     impl std::fmt::Debug for BootQuote {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -170,6 +152,24 @@ pub mod peer {
                     .field("data", &self.data.len())
                     .field("total_len", &self.total_len)
                     .finish()
+            }
+        }
+
+        // The keys a leader needs: never shown, not even their length.
+        impl std::fmt::Debug for ControllerKeysReply {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("ControllerKeysReply(<redacted>)")
+            }
+        }
+
+        // Zeroed when dropped: the leader builds the message from them last, the member takes
+        // them out at once (`std::mem::take`), and what is left of either copy is erased here.
+        // (The transport's own buffers and TLS records are not: see docs/SECURITY-NOTES.md.)
+        impl Drop for ControllerKeysReply {
+            fn drop(&mut self) {
+                use zeroize::Zeroize;
+                self.ca_key_pem.zeroize();
+                self.platform_key.zeroize();
             }
         }
     }

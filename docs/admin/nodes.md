@@ -494,8 +494,9 @@ What happens then, by itself, once the node is connected:
 1. The node becomes a member that does not vote, exactly as a standby controller does: it receives a copy of the
    store, then every change. Its membership is `adding`, then `learner`.
 2. The node asks the controller for a certificate for its own name, for a key it makes and keeps.
-3. Once it has caught up, the node asks for the keys. The controller first asks the node, again, to prove what it
-   booted (its TPM signs it), and checks the answer. If everything holds, the controller marks the membership and sends
+3. Once it has caught up, the node asks the leading controller for the keys, over the members' own connection (their
+   peer addresses, port 7445), with its member key: they never travel on the node's connection to the controller. The
+   controller first asks the node, again, to prove what it booted (its TPM signs it), and checks the answer. If everything holds, the controller marks the membership and sends
    the keys. The node checks them and writes them as the first controller keeps them (`/var/lib/torngat/pki/ca.key`,
    `/var/lib/torngat/keys/platform.key`, readable by root only). The node's log says `holds the cluster CA's key and the
    platform key`.

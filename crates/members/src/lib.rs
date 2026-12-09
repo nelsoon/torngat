@@ -210,7 +210,8 @@ pub struct Record {
     /// When it entered `state`.
     pub since: OffsetDateTime,
     /// When the cluster CA's key and the platform key were given to it (a controller member, by
-    /// `GetControllerSecrets`), written before they are sent: they are given once per record.
+    /// `Cluster.TakeControllerKeys` on its peer connection), written before they are sent: they are
+    /// given once per record.
     /// `None`: never.
     pub keys_sent: Option<OffsetDateTime>,
 }

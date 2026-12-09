@@ -113,6 +113,7 @@ pub struct PeerListener {
     stats: Arc<Stats>,
     meeting: Option<crate::recovered::Meeting>,
     renewal: Option<crate::renew::Signer>,
+    keys: Option<crate::keys::Giver>,
 }
 
 impl std::fmt::Debug for PeerListener {
@@ -122,6 +123,7 @@ impl std::fmt::Debug for PeerListener {
             .field("limits", &self.limits)
             .field("meeting", &self.meeting.is_some())
             .field("renewal", &self.renewal.is_some())
+            .field("keys", &self.keys.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -136,6 +138,7 @@ impl PeerListener {
             stats: Arc::default(),
             meeting: None,
             renewal: None,
+            keys: None,
         }
     }
 
@@ -150,6 +153,13 @@ impl PeerListener {
     /// cluster CA); without it the call is refused as unknown.
     pub fn with_renewal(mut self, signer: crate::renew::Signer) -> Self {
         self.renewal = Some(signer);
+        self
+    }
+
+    /// Answers a controller member's call for the keys a leader needs with `giver` (a controller
+    /// that holds them); without it the call is refused as unknown.
+    pub fn with_keys(mut self, giver: crate::keys::Giver) -> Self {
+        self.keys = Some(giver);
         self
     }
 
@@ -190,6 +200,7 @@ impl PeerListener {
             self.stats.clone(),
             self.meeting,
             self.renewal,
+            self.keys,
         ))
         .max_decoding_message_size(MAX_CLUSTER_MESSAGE_BYTES)
         .max_encoding_message_size(MAX_REPLY_BYTES);

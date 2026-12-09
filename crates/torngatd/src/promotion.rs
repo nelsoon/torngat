@@ -1,9 +1,11 @@
 //! This node as a controller member that does not vote yet (an administrator gave it the role
 //! `controller`; its record is a learner): once its copy of the store has data, its controller
 //! certificate (`<node>.controller.torngat`, for a key made here, `member/controller.key`, which
-//! never leaves the node), then the keys a leader needs, once (`GetControllerSecrets`, checked and
-//! written by `torngat_agent::controller_keys`), and their ids reported in its status, which the
-//! leader compares with its own before it marks the record `ready`.
+//! never leaves the node), then the keys a leader needs, once, asked on the member's own peer
+//! connection to the leader (`torngat_peer::keys::take`, authenticated with its member key: the
+//! node's agent is not on their path; #144, S1-4), checked and written by
+//! `torngat_controller::key_files`, and their ids reported in its status, which the leader compares
+//! with its own before it marks the record `ready`.
 //!
 //! An attempt that fails waits before the next: [`FIRST_WAIT`] (one minute), doubling up to
 //! [`LONGEST_WAIT`]. Each attempt the leader takes makes it prove this node's boot, and the
@@ -24,6 +26,9 @@ pub(crate) const FIRST_WAIT: Duration = Duration::from_secs(60);
 pub(crate) const LONGEST_WAIT: Duration = Duration::from_secs(16 * 60);
 /// Once it holds the keys and a certificate: how often the certificate is looked at for renewal.
 const LOOK_EVERY: Duration = Duration::from_secs(3600);
+/// How long the leader may take to answer for the keys: it proves this node's boot during the call
+/// (up to 10 s for the node's answer), with linearizable reads and a write around it.
+const TAKE_WAIT: Duration = Duration::from_secs(30);
 
 /// The controller certificate's key (PEM, 0600) and chain (PEM), in the member directory: wiped
 /// with the membership.
@@ -85,11 +90,10 @@ async fn attempt(
     wired: &torngat_peer::Wired,
     known: &mut Option<torngat_api::node::ControllerKeys>,
 ) -> Res<Step> {
-    use torngat_agent::controller_keys as keys;
+    use torngat_controller::key_files as keys;
     let ca_pem = std::str::from_utf8(&agent.ca_pem)?;
     if known.is_none() {
-        keys::recover(data)?;
-        *known = keys::held(data, ca_pem)?;
+        *known = held_at_start(data, ca_pem)?;
         torngat_agent::inventory::set_controller_keys(known.clone());
     }
     if !torngat_peer::knows_voters(&wired.store).await? {
@@ -99,7 +103,8 @@ async fn attempt(
     if known.is_none() {
         keys::prepare(data)?;
         let id = platform_key_id(wired).await?;
-        let secrets = keys::fetch(agent).await?;
+        let answer = torngat_peer::keys::take(&wired.dialer, &wired.store, TAKE_WAIT).await?;
+        let secrets = keys::Secrets::take(answer)?;
         let ids = keys::install(data, ca_pem, &secrets, &id)?;
         tracing::warn!(ca_sha256 = %ids.ca_sha256, platform_key_id = %ids.platform_key_id,
             "controller member: holds the cluster CA's key and the platform key");
@@ -107,6 +112,15 @@ async fn attempt(
         *known = Some(ids);
     }
     Ok(Step::Done)
+}
+
+/// The ids of the keys this node holds, as it reports them from a start: a write cut short brought
+/// to one of its ends first (none of the files, or all of them), then only what is in place. Keys
+/// given and never written (the leader marked the record, then the answer was lost or this process
+/// stopped before the write) are never reported: the record stays a `learner` (P1 of #144's step 1).
+fn held_at_start(data: &Path, ca_pem: &str) -> Res<Option<torngat_api::node::ControllerKeys>> {
+    torngat_controller::key_files::recover(data)?;
+    Ok(torngat_controller::key_files::held(data, ca_pem)?)
 }
 
 /// The id of the platform key as the store records it, read on this replica behind the leader's
@@ -231,6 +245,46 @@ mod tests {
     fn attempts_wait_at_least_a_minute() {
         assert!(FIRST_WAIT >= Duration::from_secs(60));
         assert!(LONGEST_WAIT >= FIRST_WAIT);
+    }
+
+    /// P1 (#144 step 1, S1-4): keys given and never written are never reported. Nothing written
+    /// (the answer lost, or this process stopped before the write), or a write cut before any file
+    /// was put in place (some temporary files, one of them short): nothing reported, and the
+    /// temporary files are gone. Written whole: their ids.
+    #[test]
+    fn keys_never_written_are_never_reported() {
+        use torngat_controller::key_files::{PKI_DIR, PLATFORM_KEY, prepare};
+        let data = tempfile::tempdir().unwrap();
+        let d = data.path();
+        let ca = torngat_pki::Ca::generate().unwrap();
+        let platform = torngat_keys::PlatformKey::generate().unwrap();
+        assert_eq!(held_at_start(d, ca.cert_pem()).unwrap(), None);
+        prepare(d).unwrap();
+        assert_eq!(held_at_start(d, ca.cert_pem()).unwrap(), None);
+        // Cut while the temporary files were written.
+        std::fs::write(d.join(PKI_DIR).join("ca.pem.new"), ca.cert_pem()).unwrap();
+        std::fs::write(d.join(PKI_DIR).join("ca.key.new"), &ca.key_pem()[..10]).unwrap();
+        assert_eq!(held_at_start(d, ca.cert_pem()).unwrap(), None);
+        for dir in [d.join(PKI_DIR), d.join("keys")] {
+            assert_eq!(
+                std::fs::read_dir(&dir).unwrap().count(),
+                0,
+                "{}",
+                dir.display()
+            );
+        }
+        // Every file in place: reported, with their ids.
+        crate::write_private(&d.join(PKI_DIR).join("ca.pem"), ca.cert_pem().as_bytes()).unwrap();
+        crate::write_private(&d.join(PKI_DIR).join("ca.key"), ca.key_pem().as_bytes()).unwrap();
+        crate::write_private(&d.join(PLATFORM_KEY), platform.encode().as_bytes()).unwrap();
+        let ids = held_at_start(d, ca.cert_pem()).unwrap().unwrap();
+        assert_eq!(
+            (ids.ca_sha256, ids.platform_key_id),
+            (
+                torngat_pki::hex_sha256(ca.cert_der()),
+                platform.id().to_owned()
+            )
+        );
     }
 
     /// The controller certificate's key is made once, 0600, and read back the same.

@@ -43,8 +43,6 @@ pub struct ControlService {
     renewals: Arc<RenewalLimit>,
     /// When each node last asked for its member certificates.
     member_certs: Arc<RenewalLimit>,
-    /// When each node last asked for the keys a leader needs (`GetControllerSecrets`).
-    key_pulls: Arc<RenewalLimit>,
     /// Why each node's host status was last not accepted, to warn once per cause.
     host_faults: Arc<HostFaults>,
     /// What reaches each node, from which its streams' sets are built.
@@ -201,7 +199,6 @@ impl ControlService {
             ctl,
             renewals: Arc::default(),
             member_certs: Arc::default(),
-            key_pulls: Arc::default(),
             host_faults: Arc::default(),
             index,
         }
@@ -1034,16 +1031,6 @@ impl Control for ControlService {
         }))
     }
 
-    async fn get_controller_secrets(
-        &self,
-        req: Request<ControllerSecretsRequest>,
-    ) -> Result<Response<ControllerSecrets>, Status> {
-        let me = identity::authenticate(&self.ctl.store, &req).await?;
-        check_version(&req.get_ref().api_version)?;
-        let given = crate::controller_keys::give(&self.ctl, &self.key_pulls, &me).await?;
-        Ok(Response::new(given))
-    }
-
     async fn get_volume_key(
         &self,
         req: Request<VolumeKeyRequest>,
@@ -1495,7 +1482,7 @@ mod tests {
             .skip(1)
             .map(|r| snake(r.split('(').next().unwrap_or_default().trim()))
             .collect();
-        assert_eq!(rpcs.len(), 16, "the Control service's RPCs: {rpcs:?}");
+        assert_eq!(rpcs.len(), 15, "the Control service's RPCs: {rpcs:?}");
 
         let src = without_comments(include_str!("service.rs"));
         let start = src
@@ -1593,6 +1580,50 @@ mod tests {
                 .find(step)
                 .unwrap_or_else(|| panic!("heartbeat_check lacks {step:?}"));
         }
+    }
+
+    /// The cluster keys reach a controller member on its own peer connection, never through the
+    /// agent (#144, S1-4; SECURITY-NOTES, **controller keys**): no message of the control
+    /// protocol has a field for them, no call of the `Control` service carries them, and in this
+    /// crate's code only `controller_keys::send` reads the CA's key or encodes the platform key.
+    /// A source check, on the code without its comments: a key reached another way (a renamed
+    /// method, a field named otherwise) would pass it.
+    #[test]
+    fn no_control_rpc_carries_the_cluster_keys() {
+        let proto = without_comments(include_str!("../../proto/proto/control.proto"));
+        for name in [
+            "ca_key",
+            "platform_key",
+            "ControllerSecrets",
+            "ControllerKeys",
+        ] {
+            assert!(!proto.contains(name), "control.proto names {name}");
+        }
+        let peer = without_comments(include_str!("../../proto/proto/peer.proto"));
+        assert!(peer.contains("rpc TakeControllerKeys(ControllerKeysRequest)"));
+        let mut dirs = vec![std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src"
+        ))];
+        let mut seen = 0;
+        while let Some(dir) = dirs.pop() {
+            for e in std::fs::read_dir(&dir).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    dirs.push(p);
+                    continue;
+                }
+                let src = without_comments(&std::fs::read_to_string(&p).unwrap());
+                // The code before its tests.
+                let code = src.find("#[cfg(test)]").map_or(src.as_str(), |t| &src[..t]);
+                let reads = code.matches(".key_pem()").count();
+                let encodes = code.matches("platform_key.encode()").count();
+                let want = usize::from(p.ends_with("src/controller_keys.rs"));
+                seen += want;
+                assert_eq!((reads, encodes), (want, want), "{}", p.display());
+            }
+        }
+        assert_eq!(seen, 1, "controller_keys.rs scanned");
     }
 
     /// An attempt given back is free again; only the attempt that was taken is given back.

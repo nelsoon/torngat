@@ -155,8 +155,9 @@ node's boot was not accepted. See [Boot proof](nodes.md#boot-proof).
 
 ## Controller members
 
-A node given the role `controller` (see [More controllers](nodes.md#more-controllers)) asks the controller for the
-two keys a leader needs. Each refusal is in the node's log (`controller member: the controller certificate or the
+A node given the role `controller` (see [More controllers](nodes.md#more-controllers)) asks the leading controller
+for the two keys a leader needs, over the members' own connection (their peer addresses, port 7445), not over the
+node's connection to the controller. Each refusal is in the node's log (`controller member: the controller certificate or the
 keys a leader needs are not held yet`, once for each new reason) and in the controller's log (`controller keys
 refused`, with the node and the reason). The node asks again by itself, a minute later at first, then less often.
 
@@ -164,7 +165,10 @@ refused`, with the node and the reason). The node asks again by itself, a minute
 |---|---|---|
 | "the keys were asked for less than a minute ago" | the node asked twice within a minute | nothing: it asks again later |
 | "this controller is not the confirmed leader now" | the controller is not leading the store at that moment, or lost the lead during the check | nothing: the node asks again; check `torngat member list` if it lasts |
-| "this node has no member record of the store" | the node has no membership (its role was taken away, or never given) | give it the role `controller` if it should be one |
+| "this member is not its node's current member record of the store" | the node's membership ended (its role was taken away, or taken away and given again: a newer membership exists) | nothing if the role was given again: the node takes the newer membership and asks again; otherwise give it the role `controller` if it should be one |
+| "the key this member called with is not the one pinned for its member record" | the member's connection was made with another key than the one the leading controller recorded for that membership | do not ignore it: someone else may be using the node's membership. Take the role `controller` away, investigate the node, then give the role again |
+| "this controller's services are not running: ask again" | the leading controller has just started, or cannot start its services yet | nothing: the node asks again |
+| "this member may not make this call", "unimplemented" (`unknown call`) | the node's membership is a standby controller's, or the controller it asked runs an older version that does not give the keys this way | replace a standby's role with `controller`; update every controller to the same version |
 | "this node's member record is a standby controller's" | the node holds `standby-controller`, not `controller` | replace its role with `controller` |
 | "this node's member record is adding" (or `ready`, `voter`, `removing`) | it is not a `learner` yet, holds the keys already, or is being removed | `adding`: wait until it is added (see "not caught up" below if it lasts); `ready`: nothing to do |
 | "this node is not caught up with the leader's log" | its copy of the store is behind | wait; if it lasts, check the network between the members' peer addresses (port 7445) |
