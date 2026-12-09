@@ -78,9 +78,11 @@ findings as advisory and back them with deterministic checks.
     (below) and the owner's review. The Edit and Write tools ask about the same harness paths
     (`permissions.ask` in `.claude/settings.json`): when the guard refuses a harmless line,
     write the file with those tools.
-  - How it reads a line: the command is cut into parts at `;`, `&`, `|`, `(`, `)`, backticks
-    and newlines, except inside `'…'` on one line (`awk '$3 > 1 || x'` is one part, its `>` is
-    text). A part's command is its first word, or, after `sudo`, `env`, `timeout`, `nice`,
+  - How it reads a line: heredoc bodies (from a `<<WORD`, `<<-WORD` or `<<'WORD'` line to the
+    `WORD` line) are blanked: they are text, so a script written to `/tmp` through
+    `cat > /tmp/x.sh <<'EOF'` is not judged. The command is cut into parts at `;`, `&`, `|`,
+    `(`, `)`, backticks and newlines, except inside `'…'` or `"…"` on one line, where those and
+    `>` are text (`awk '$3 > 1 || x'`, `grep "^>>"`, `ssh host "cmd > ~/lab/x"`). A part's command is its first word, or, after `sudo`, `env`, `timeout`, `nice`,
     `nohup`, `xargs`, `flock`, `stdbuf`, `setsid`, `command`, `exec`, `time`, assignments or
     `if`/`then`/`do`/…, the first command word it knows. Harness paths: `.claude` and `.github`
     as a path part and `CLAUDE.md` at any depth, `SECURITY-NOTES.md`, `scripts/test-*`. A
@@ -127,16 +129,18 @@ findings as advisory and back them with deterministic checks.
       `run view|list`, `repo view`, `attestation verify`, `release verify|verify-asset`,
       `version`, and `api` reading (no write method, no fields without `-X GET`); `cargo fmt`
       without `--check`; `cargo add|remove|update|fix|install|publish` and `--fix`.
-  - Known false refusals (use the Edit and Write tools, or a file): a heredoc or message body
-    whose line looks like a write onto a harness path (`> CLAUDE.md is unchanged` in a
-    `cat > /tmp/b.md <<EOF` body); `sed -i` or `perl -i` whose script names a harness path;
+  - Known false refusals (use the Edit and Write tools, or a file): a quoted text over several
+    lines whose line looks like a write onto a harness path or, for a read-only agent, outside
+    `/tmp` (`ssh host '…⏎… > ~/lab/x'`; a heredoc body is not affected); `sed -i` or `perl -i`
+    whose script names a harness path;
     `CLAUDE.md`, `SECURITY-NOTES.md` or `.claude` anywhere, also outside the repository; a git
     work tree outside `/tmp` (`--work-tree=<repo>/crates/x`); `checkout-index` to a prefix
     outside `/tmp`; read-only agents writing through a variable the line does not set to
     `/tmp`.
   - Not covered, besides the out-of-scope forms above: relative paths after a `cd` into a
     harness directory (`cd .claude && rm hooks/x`), or with the cwd there; a redirection hidden
-    by an odd quote earlier on the same line; other commands and options that write a file
+    by an odd quote earlier on the same line, or inside a heredoc body (`bash <<EOF` runs it);
+    only the first heredoc of a line is blanked, a later one on the same line is judged; other commands and options that write a file
     (`awk`, `tar`, `curl -o`, `sort -o`, `split`); `rm -r` or `git checkout -- .` of a parent
     directory; labels and merges sent through a file or stdin (`gh api --input`) or with the
     approval name built from parts; a work tree or `TMPDIR` set outside the line;

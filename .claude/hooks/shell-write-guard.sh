@@ -35,8 +35,8 @@
 # Harness paths: `.claude` and `.github` (as a path part) and `CLAUDE.md` at any depth,
 # `SECURITY-NOTES.md`, `scripts/test-*`. A worktree prefix `.claude/worktrees/<name>` is taken
 # as `.` first (a worktree is judged like the repository), and `~/.claude` is not a harness path.
-# Parts: the command is cut at `;`, `&`, `|`, `(`, `)`, backticks and newlines, except inside
-# '…' on one line. A part's command is its first word, or after `sudo`, `env`, `timeout`, `nice`,
+# Heredoc bodies are blanked (text, not commands). Parts: the command is cut at `;`, `&`, `|`, `(`,
+# `)`, backticks and newlines, except inside '…' or "…" on one line. A part's command is its first word, or after `sudo`, `env`, `timeout`, `nice`,
 # `nohup`, `xargs`, `flock`, `stdbuf`, … (or `if`, `do`, …) the first known command word.
 # Input over 1 MB or a command over 64 KB is refused (the checks then stay within a few seconds).
 # Refused: exit 2, the reason on stderr. Any other failure of the hook is a refusal too.
@@ -67,8 +67,19 @@ WHY="the $agent agent changes no files (only paths under /tmp may be written)"
 t=${cmd//$'\\\n'/} # line continuations joined
 for p in "~/.claude" "\$HOME/.claude" "\${HOME}/.claude" "$HOME/.claude"; do t=${t//"$p"/"~/.user-claude"}; done
 t=$(sed -E "s#\.claude/worktrees/[^/[:space:]'\"]+#.#g" <<<"$t")
-# q: t with the separators and `>` inside '…' on one line made spaces (`awk '$3 > 1 || x'`).
-q=$(awk -F"'" '{ for (i = 1; i <= NF; i++) { f = $i; if (i % 2 == 0) gsub(/[;&|()`>]/, " ", f); printf "%s%s", (i > 1 ? "'"'"'" : ""), f } print "" }' <<<"$t")
+# q: t with heredoc bodies blanked (from a `<<WORD` line to the WORD line), and the separators and
+# `>` inside '…' or "…" on one line made spaces (`awk '$3 > 1 || x'`, `grep "^>>"`, `ssh h "a > b"`).
+q=$(awk -v S="'" -v D='"' '
+  d != "" { x = $0; if (dash) sub(/^\t+/, "", x); if (x == d) d = ""; print ""; next }
+  { n = split($0, c, ""); in_q = ""
+    for (i = 1; i <= n; i++) { ch = c[i]
+      if (in_q == D && ch == "\\") { printf "%s", ch; ch = c[++i] } # \" and \| stay text
+      else if (in_q == "" && (ch == S || ch == D)) { in_q = ch; printf "%s", ch; continue } else if (ch == in_q) in_q = ""
+      if (in_q != "" && ch ~ /[;&|()`>]/) ch = " "
+      printf "%s", ch }
+    print ""
+    if (match($0, /(^|[^<])<<-?[ \t]*["\x27]?[A-Za-z0-9_]+/)) { m = substr($0, RSTART, RLENGTH)
+      dash = (m ~ /<<-/); sub(/^.*<<-?[ \t]*["\x27]?/, "", m); d = m } }' <<<"$t")
 HARNESS='(^|[^[:alnum:]_.-])\.(claude|github)($|[^[:alnum:]_.-])|CLAUDE\.md|SECURITY-NOTES\.md|scripts/test-'
 APPROVAL='(^|[^a-z0-9-]|-l=?)(risk-high-approved|tests-change-approved)($|[^a-z0-9-])'
 harness() { [[ $1 =~ $HARNESS ]]; }

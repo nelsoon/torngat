@@ -241,6 +241,32 @@ for who in $RO; do
   CWD=$R
 done
 
+# --- Text, not commands: heredoc bodies, and `>` or separators inside '…' or "…" on one line ------
+for who in - $RO; do
+  run allow $who "cat > /tmp/x.sh <<'EOF'"$'\necho hi > ~/lab/log\nrm -rf /root/x; cp a /etc/b\nEOF\nbash /tmp/x.sh'
+  run allow $who "cat > /tmp/x.sh <<-EOF"$'\n\techo hi > \$L/out\n\tEOF\necho ok'
+  run allow $who "cat > /tmp/p.sh <<\"E\""$'\necho x > CLAUDE.md\nE'
+  run allow $who "grep \"^>>\" /tmp/f"
+  run allow $who "grep -n \"a > b; c | d\" src/x.rs"
+  run allow $who "grep -n \"cp \\\\|install \\\\|rm \\\\>\" image/build.sh | head"
+  run allow $who "ssh tg-1 \"cargo test > ~/lab/x 2>&1\""
+  run allow $who "ssh tg-1 \"echo \\\"a\\\" > ~/lab/x\""
+  run allow $who "x=\$(cat <<< \"a b\"); echo ok"
+  # A write after the heredoc's end, or outside the quotes, is still judged.
+  run refuse $who "cat > /tmp/x.sh <<'EOF'"$'\necho hi\nEOF\necho x > .claude/f'
+  run refuse $who "cat > /tmp/x.sh <<-EOF"$'\n\techo hi\n\tEOF\nrm CLAUDE.md'
+  run refuse $who "cat <<EOF > .github/x"$'\nhi\nEOF'
+  run refuse $who "grep \"^>>\" f > .claude/x"
+  run refuse $who "ssh tg-1 \"cargo test\" > CLAUDE.md"
+  run refuse $who "echo \"a > b\" > .claude/x"
+  run refuse $who "ssh tg-1 \"a \\\"b\\\" > c\"; rm .github/x"
+done
+for who in $RO; do
+  run refuse $who "cat > /tmp/x.sh <<'EOF'"$'\necho hi\nEOF\necho y > notes.md'
+  run refuse $who "ssh tg-1 \"cargo test\" > ~/lab/x"
+  run refuse $who "grep \"^>>\" f > out.txt"
+done
+
 # --- R2, R3: the read-only agents run read-only git, gh and cargo --------------------------------
 for who in $RO; do
   for c in "git status" "git diff main...HEAD" "git log --oneline -5" "git show HEAD:CLAUDE.md" \
