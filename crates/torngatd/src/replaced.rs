@@ -153,15 +153,10 @@ fn fill(data: &Path, cfg: &NodeConfig, to: &Path) -> Res<()> {
 }
 
 /// The second half of [`set_aside`]: moves `store/` and `member/` of `data`, those still there,
-/// into `to` (made by [`prepare`]), and syncs. Run again after a cut, it moves what is left; one
-/// already in `to` (moved before the cut) is not moved again: what `data` holds of that name then
-/// is new (a recovery's member key copied back, #144 S1-3).
+/// into `to` (made by [`prepare`]), and syncs. Run again after a cut, it moves what is left.
 pub(crate) fn move_in(data: &Path, to: &Path) -> Res<()> {
     for d in member::member_dirs(data).iter().filter(|d| d.exists()) {
         let name = d.file_name().ok_or("a member directory without a name")?;
-        if to.join(name).exists() {
-            continue;
-        }
         std::fs::rename(d, to.join(name)).map_err(|e| format!("{}: {e}", d.display()))?;
     }
     sync(data, to)

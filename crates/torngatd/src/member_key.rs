@@ -11,9 +11,12 @@
 //!   written asks again with the same key (the leader may have pinned it already).
 //! - Kept across the wipes of a membership never completed (a store left without a section, the
 //!   start of a join): a join cut short asks again with it. A standby's leave and
-//!   `torngatd member reset` remove it (with the member directory); a former voter keeps it until
-//!   its node joins again or is reset. A key of an ended membership serves nothing: every reader
-//!   checks the record before the pin.
+//!   `torngatd member reset` remove it (with the member directory). A voter's leave keeps it (the
+//!   wipe at its next start keeps the member key), and so does a standby whose leave is cut
+//!   between the end of its membership and its wipe: a later join of that node uses the same key
+//!   again, and the leader pins it again for the new member id (a key of its own per id is for
+//!   S1-6). Meanwhile it serves nothing: every reader checks the record before the pin, and the
+//!   old id's record is removed.
 //! - Held in memory in a zeroize-on-drop buffer; its `Debug` shows nothing of it; it is never
 //!   logged, nor named in an error.
 

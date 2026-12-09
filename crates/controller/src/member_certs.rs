@@ -84,7 +84,8 @@ pub async fn issue(
     torngat_members::pin(store, id, &torngat_pki::hex_sha256(&peer_key))
         .await
         .map_err(member_err)?;
-    let peer = sign_peer(ca, node, &peer_key, now)?;
+    // `peer_key` refused any other key than P-256: `sign_peer` fails only on an internal error.
+    let peer = ca.sign_peer(node, &peer_key, now).map_err(internal)?;
     let controller = if controller_csr.is_empty() {
         None
     } else {
@@ -132,18 +133,31 @@ fn peer_key(peer_csr: &[u8]) -> Result<Vec<u8>, Status> {
     Ok(key)
 }
 
-fn sign_peer(
-    ca: &torngat_pki::Ca,
-    node: &Name,
-    key: &[u8],
-    now: OffsetDateTime,
-) -> Result<torngat_pki::Issued, Status> {
-    ca.sign_peer(node, key, now).map_err(|e| match e {
-        torngat_pki::PkiError::UnsupportedKey => {
-            Status::failed_precondition("a member's key must be a P-256 key")
-        }
-        e => internal(e),
-    })
+/// Whether `node` is still enrolled (its identity is there) and not decommissioned: what the
+/// control connection's `identity::authenticate` gave a renewal before it moved to the peer
+/// connection. `PERMISSION_DENIED` if not.
+async fn enrolled(store: &Store, node: &Name) -> Result<(), Status> {
+    let denied = || Status::permission_denied("the node of this member is not enrolled");
+    let identity = crate::keys::node_identity(node).map_err(|_| denied())?;
+    store
+        .get(&identity)
+        .await
+        .map_err(store_err)?
+        .ok_or_else(denied)?;
+    let key = crate::keys::node(node).map_err(|_| denied())?;
+    let record = store
+        .get(&key)
+        .await
+        .map_err(store_err)?
+        .ok_or_else(denied)?;
+    let record: torngat_api::node::Node =
+        serde_json::from_slice(&record.value).map_err(internal)?;
+    if record.status.phase == torngat_api::node::NodePhase::Decommissioned {
+        return Err(Status::permission_denied(
+            "the node of this member is decommissioned",
+        ));
+    }
+    Ok(())
 }
 
 /// The renewal of member `id`'s peer certificate on its peer connection (`Cluster.RenewPeer`,
@@ -151,7 +165,8 @@ fn sign_peer(
 /// new one for the key of `peer_csr` (its signature checked), which must be the key pinned for
 /// `id` (nothing is pinned here), under the name of `id`'s record, from `now` for
 /// `MEMBER_LIFETIME`; only as the confirmed leader. Refused (`PERMISSION_DENIED`) for a record that
-/// is removed or missing, a non-voting member being removed, no pin or another key.
+/// is removed or missing, a non-voting member being removed, a node no longer enrolled or
+/// decommissioned, no pin or another key.
 pub async fn renew_peer(
     store: &Store,
     ca: &torngat_pki::Ca,
@@ -168,6 +183,7 @@ pub async fn renew_peer(
         .filter(|r| r.is_current())
         .ok_or_else(|| Status::permission_denied("not a current member"))?;
     renews(record)?;
+    enrolled(store, &record.node).await?;
     let pinned = members
         .pin(id)
         .ok_or_else(|| Status::permission_denied("no peer key is pinned for this member"))?;
@@ -177,7 +193,7 @@ pub async fn renew_peer(
         ));
     }
     store.confirm_leader().await.map_err(store_err)?;
-    sign_peer(ca, &record.node, &key, now)
+    ca.sign_peer(&record.node, &key, now).map_err(internal)
 }
 
 /// The leader's side of `Cluster.RenewPeer` on a member that holds the cluster CA: [`renew_peer`]

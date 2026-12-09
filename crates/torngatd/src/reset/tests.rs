@@ -507,7 +507,8 @@ impl Leader {
     }
 
     /// Starts member `id`'s store from `dir` and its listener at `addr` (bound again while the one
-    /// it had stopped is releasing it).
+    /// it had stopped is releasing it), which renews its members' peer certificates with the CA as
+    /// `torngatd run`'s does on a voter.
     async fn start(
         id: NodeId,
         ca: &Arc<Ca>,
@@ -545,7 +546,13 @@ impl Leader {
                 Err(e) => panic!("{e}"),
             }
         };
-        let listener = wired.listener(None);
+        let listener =
+            wired
+                .listener(None)
+                .with_renewal(torngat_controller::member_certs::renewal_signer(
+                    wired.store.clone(),
+                    ca.clone(),
+                ));
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let serve = tokio::spawn(async move {
             let _ = listener
@@ -1637,4 +1644,102 @@ async fn after_a_recovery_a_standby_not_kept_is_told_to_leave() {
     }
     assert!(current_ids(s, "s2").await.is_empty(), "no new member");
     r.stop().await;
+}
+
+/// #144 S1-3: a member that does not hold the CA renews its peer certificate, while it is valid,
+/// with the leader on its peer connection (the listener and the signer `torngatd run` gives a
+/// voter that holds the CA): a certificate for its member key and its node, kept on disk. Once it
+/// expired it asks on its control connection (`IssueMemberCertificates`), not on the peer
+/// connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_renews_on_its_peer_connection_while_its_certificate_is_valid() {
+    let ca = Arc::new(Ca::generate().unwrap());
+    let cluster = uid(7);
+    let mut leader = Leader::open(&ca, cluster, address(ip(1)).await, &member_key()).await;
+    leader.init().await;
+    let standby_at = address(ip(2)).await;
+    let (key, spki) = member_key();
+    let id = standby_record(leader.store(), &spki, standby_at).await;
+    leader.reconcile();
+    let data = tempfile::tempdir().unwrap();
+    let d = data.path();
+    member::write_section(d, &node(None, Role::Agent), None).unwrap();
+    let standby = join_and_start(d, &ca, &key, &leader.join(id, cluster, standby_at)).await;
+    // The control connection: a listener that only counts the connections made to it.
+    let control = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let control_url = format!("https://{}", control.local_addr().unwrap());
+    let (called, mut calls) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((conn, _)) = control.accept().await {
+            let _ = called.send(());
+            drop(conn);
+        }
+    });
+    let node_key = torngat_pki::ca::node_key().unwrap();
+    let agent = torngat_agent::AgentConfig {
+        controller_url: control_url,
+        controller_name: torngat_pki::CONTROLLER_NAME.into(),
+        ca_pem: ca.cert_pem().as_bytes().to_vec(),
+        cert_pem: Vec::new(),
+        key: torngat_agent::NodeKey::File(node_key.serialize_pem().into_bytes()),
+        cert_path: None,
+        reconnect: torngat_agent::backoff::Policy::AGENT,
+        member: None,
+        follow: None,
+    };
+    let issuer = Issuer::Controller(Box::new(agent), d.to_path_buf(), id);
+    let now = OffsetDateTime::now_utc();
+    let valid = now + time::Duration::days(1);
+
+    // Its key pinned (the signer takes one request a minute, refused or not) and, joined, its
+    // store knowing its leader.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while torngat_members::read(leader.store())
+        .await
+        .unwrap()
+        .pin(id)
+        .is_none()
+    {
+        assert!(tokio::time::Instant::now() < deadline, "no pin");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let chain = loop {
+        match issuer.renew(&key, Some(&standby.wired), valid).await {
+            Ok(chain) => break chain,
+            Err(e) => {
+                assert!(tokio::time::Instant::now() < deadline, "{e}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    };
+    let leaf = chain.first().unwrap();
+    assert_eq!(torngat_pki::spki_der(leaf).unwrap(), key.spki());
+    assert_eq!(torngat_pki::member::peer_name(leaf).unwrap(), name("s2"));
+    assert!(torngat_pki::issued_by(leaf, ca.cert_der()));
+    let kept = std::fs::read(d.join(member::MEMBER_DIR).join("peer.pem")).unwrap();
+    let kept = torngat_pki::pem_certs(&kept).unwrap();
+    assert_eq!(
+        kept.first().map(Vec::as_slice),
+        Some(leaf.as_ref()),
+        "kept on disk"
+    );
+    assert!(
+        calls.try_recv().is_err(),
+        "nothing asked on the control connection"
+    );
+
+    // Expired: the control connection (unanswered here), not the peer connection.
+    let expired = now - time::Duration::seconds(1);
+    assert!(
+        issuer
+            .renew(&key, Some(&standby.wired), expired)
+            .await
+            .is_err()
+    );
+    assert!(
+        calls.recv().await.is_some(),
+        "asked on the control connection"
+    );
+    standby.stop().await.unwrap();
+    leader.stop().await;
 }
