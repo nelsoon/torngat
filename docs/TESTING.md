@@ -235,7 +235,7 @@ checks:
 Each seed also recovers from the loss of a majority (#234), once the clients and both nemeses are
 done and before the heal (the cuts still in place): every node is stopped; a voter of the latest
 membership is drawn (then the next ones in turn, until one is a voter in every membership its copy
-holds) and its directory copied; the copy is forced to be the only voter
+holds and that copy holds at least 2 voters in all) and its directory copied; the copy is forced to be the only voter
 (`torngat_store::force_single_voter`) and started alone with no network. It must lead at once, be
 the only voter of its committed membership and take a write, and once it applied its whole log:
 
@@ -246,8 +246,9 @@ the only voter of its committed membership and take a write, and once it applied
    its commit may be another leader's than the one the cluster committed at that index.
 9. No invented row: each row is an acknowledged write at its revision, or one of unknown outcome
    with its value, and none is above the survivor's last log index.
-10. The originals are untouched: every original directory is byte for byte what it was before the
-    copy, every node is started again from it, the run goes on, and 1 to 7 are checked at its end.
+10. The originals are untouched: the directory of every node that was started (and so stopped for
+    the recovery) is byte for byte what it was before the copy, every such node is started again
+    from it, the run goes on, and 1 to 7 are checked at its end.
     This one checks the harness (it copies before anything is written), not the store's code.
 
 A seed where no voter's copy can be forced fails. At the end the run prints how many seeds forced
