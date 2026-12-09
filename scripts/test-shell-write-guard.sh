@@ -249,17 +249,17 @@ for who in - $RO; do
   run allow $who "grep \"^>>\" /tmp/f"
   run allow $who "grep -n \"a > b; c | d\" src/x.rs"
   run allow $who "grep -n \"cp \\\\|install \\\\|rm \\\\>\" image/build.sh | head"
-  run allow $who "ssh tg-1 \"cargo test > ~/lab/x 2>&1\""
-  run allow $who "ssh tg-1 \"echo \\\"a\\\" > ~/lab/x\""
+  run allow $who "ssh host \"cargo test > ~/lab/x 2>&1\""
+  run allow $who "ssh host \"echo \\\"a\\\" > ~/lab/x\""
   run allow $who "x=\$(cat <<< \"a b\"); echo ok"
   # A write after the heredoc's end, or outside the quotes, is still judged.
   run refuse $who "cat > /tmp/x.sh <<'EOF'"$'\necho hi\nEOF\necho x > .claude/f'
   run refuse $who "cat > /tmp/x.sh <<-EOF"$'\n\techo hi\n\tEOF\nrm CLAUDE.md'
   run refuse $who "cat <<EOF > .github/x"$'\nhi\nEOF'
   run refuse $who "grep \"^>>\" f > .claude/x"
-  run refuse $who "ssh tg-1 \"cargo test\" > CLAUDE.md"
+  run refuse $who "ssh host \"cargo test\" > CLAUDE.md"
   run refuse $who "echo \"a > b\" > .claude/x"
-  run refuse $who "ssh tg-1 \"a \\\"b\\\" > c\"; rm .github/x"
+  run refuse $who "ssh host \"a \\\"b\\\" > c\"; rm .github/x"
   # A `<<` inside quotes or in a comment starts no heredoc (bash reads the next lines as commands).
   run refuse $who "echo \"x <<EOF\""$'\nrm .claude/x\nEOF'
   run refuse $who "echo 'x <<EOF'"$'\nrm .claude/x\nEOF'
@@ -269,7 +269,7 @@ for who in - $RO; do
 done
 for who in $RO; do
   run refuse $who "cat > /tmp/x.sh <<'EOF'"$'\necho hi\nEOF\necho y > notes.md'
-  run refuse $who "ssh tg-1 \"cargo test\" > ~/lab/x"
+  run refuse $who "ssh host \"cargo test\" > ~/lab/x"
   run refuse $who "grep \"^>>\" f > out.txt"
 done
 
