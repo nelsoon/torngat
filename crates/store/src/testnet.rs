@@ -116,6 +116,14 @@ impl TestNet {
         }
     }
 
+    /// Cuts the one direction from `from` to `to`: what `from` sends to `to`, its requests and its
+    /// answers to `to`'s requests alike, is dropped; the other direction keeps working (so `to`'s
+    /// requests reach `from` and are handled there, unanswered). Adds to existing cuts; see
+    /// [`Self::heal`].
+    pub fn cut(&self, from: NodeId, to: NodeId) {
+        self.lock().cut.insert((from, to));
+    }
+
     pub fn heal(&self) {
         self.lock().cut.clear();
     }

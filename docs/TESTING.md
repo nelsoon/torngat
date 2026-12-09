@@ -232,6 +232,25 @@ checks:
    membership never comes back; and a node removed by an acknowledged change serves nothing begun
    after its removal committed (no write, no read, no read index).
 
+Each seed also recovers from the loss of a majority (#234), once the clients and both nemeses are
+done and before the heal (the cuts still in place): every node is stopped; a voter of the latest
+membership is drawn (then the next ones in turn, until one is a voter in every membership its copy
+holds) and its directory copied; the copy is forced to be the only voter
+(`torngat_store::force_single_voter`) and started alone with no network. It must lead at once, be
+the only voter of its committed membership and take a write, and once it applied its whole log:
+
+8. Durability up to the survivor's applied index: for each key, the last write acknowledged at or
+   below it is there at its revision, or a later write explains the state. Not up to its last log
+   index: an entry past its applied one may be another leader's than the one the cluster
+   committed at that index.
+9. No invented row: each row is an acknowledged write at its revision, or one of unknown outcome
+   with its value, and none is above the survivor's last log index.
+10. The originals are untouched: every original directory is byte for byte what it was before the
+    copy, every node is started again from it, the run goes on, and 1 to 7 are checked at its end.
+
+The forced copy's cases, one per edge case of the recovery's design, are in
+`crates/store/tests/recover.rs`.
+
 Every write is classified as acknowledged, definitely failed (precondition failed, or refused by
 a non-leader before anything was appended) or unknown (timeout, the store's `Unavailable`, Raft
 error, shutdown); unknown writes may or may not have been applied and the checks allow for both.
@@ -246,7 +265,7 @@ entries per append) on top of the simulation's own timing. The seed variables ap
 ### Running
 
 ```sh
-cargo test -p torngat-store --test sim -- --nocapture   # seeds 0..8, both tests, about 13 s on 12 cores
+cargo test -p torngat-store --test sim -- --nocapture   # seeds 0..8, both tests, about 19 s on 20 cores
 TORNGAT_SIM_SEEDS=64 cargo test -p torngat-store --test sim -- --nocapture
 TORNGAT_SIM_SEED=17 cargo test -p torngat-store --test sim -- --nocapture
 TORNGAT_SIM_SEED=17 TORNGAT_SIM_DETERMINISM=1 cargo test -p torngat-store --test sim -- --nocapture
@@ -261,7 +280,8 @@ and local views by the role of the node (voter, learner, outside the membership)
 faults by kind and by the role of their target, watch resets (snapshot installs, lag or restarts), the last
 term (elections), the snapshot index per member, membership changes acknowledged, failed and
 unknown, the final voters and learners, the nodes outside the final membership and the messages
-the network refused because their sender or receiver was removed. A failure panics with
+the network refused because their sender or receiver was removed, and the recovery (the survivor,
+its applied and last log indexes, the rows its forced copy held). A failure panics with
 `sim seed N: invariant violated: ...`; rerun with `TORNGAT_SIM_SEED=N`, and add
 `TORNGAT_SIM_SCHEDULE=1` to print what both nemeses did (`N membership ...` lines are the
 membership nemesis, with each change's outcome and, when refused, why), before any check runs;
