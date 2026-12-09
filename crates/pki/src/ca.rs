@@ -203,6 +203,11 @@ fn write_private(path: &Path, data: &[u8]) -> Result<(), PkiError> {
 impl Ca {
     /// Creates a new CA with a fresh P-256 key.
     pub fn generate() -> Result<Self, PkiError> {
+        Self::generate_at(OffsetDateTime::now_utc())
+    }
+
+    /// [`Ca::generate`], valid from `now`: for tests of certificates older than a CA made now.
+    pub(crate) fn generate_at(now: OffsetDateTime) -> Result<Self, PkiError> {
         let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
         let mut p = CertificateParams::new(Vec::<String>::new())?;
         let mut dn = DistinguishedName::new();
@@ -215,7 +220,7 @@ impl Ca {
             excluded_subtrees: vec![],
         });
         p.serial_number = Some(serial()?);
-        validity(&mut p, now_for(CA_LIFETIME));
+        validity(&mut p, Validity::starting(now, CA_LIFETIME));
         let cert = p.self_signed(&key)?;
         let key_pem = key.serialize_pem();
         Ok(Self {

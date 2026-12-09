@@ -591,7 +591,7 @@ fn the_dialer_refuses_any_other_server_certificate() {
     // m1's peer certificate from another CA (another cluster), with the recorded key. Every
     // cluster's CA has the same subject, so its issuer names this cluster's CA: the signature
     // refuses it.
-    let other = Ca::generate().unwrap();
+    let other = Ca::generate_at(now - Duration::days(365)).unwrap();
     let foreign = other
         .sign_peer(&m1.node, &m1.key.subject_public_key_info(), now)
         .unwrap();
@@ -962,9 +962,9 @@ fn no_verifier_accepts_a_server_by_its_chain_alone() {
         "crates/pki/src/admin.rs",
         // The peer dialer and listener: WebPKI, then the exact peer profile and the recorded key.
         // The recovery's probe (`peer_probe_config`): WebPKI for the name the server's own peer
-        // certificate names, then the peer profile; it reports whether that is the recorded
-        // member and key, and authenticates no member
-        // (`a_probe_sees_any_member_of_its_cluster_and_no_other`).
+        // certificate names, then the peer profile; it reports what it saw and authenticates no
+        // member (`a_probe_sees_any_member_of_its_cluster_and_no_other`,
+        // `the_probe_s_tls_is_used_only_by_the_probe`).
         "crates/pki/src/member.rs",
     ];
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -1081,12 +1081,14 @@ fn a_resumed_session_keeps_its_first_certificate_past_its_expiry() {
 }
 
 /// The recovery's probe ([`peer_probe_config`]) completes a handshake with any member of the
-/// cluster CA whose key the server proves, and says whether it is the member and key recorded; a
-/// server of another CA fails it.
+/// cluster CA whose key the server proves, and says whether it is the member and key recorded. A
+/// peer certificate of the cluster CA that fails on time only (expired) fails the handshake and is
+/// seen as such; one of another CA fails it and is seen as a stranger.
 #[test]
 fn a_probe_sees_any_member_of_its_cluster_and_no_other() {
-    let ca = Ca::generate().unwrap();
     let now = OffsetDateTime::now_utc();
+    // A CA of a year ago, so that a certificate that expired is inside its validity.
+    let ca = Ca::generate_at(now - Duration::days(365)).unwrap();
     let (m1, m2, m3) = (
         Member::new(&ca, "m1", now),
         Member::new(&ca, "m2", now),
@@ -1099,20 +1101,100 @@ fn a_probe_sees_any_member_of_its_cluster_and_no_other() {
         let seen = seen.lock().unwrap().clone();
         (ok, seen)
     };
-    let seen = |m: &Member, recorded| {
-        Some(ProbeSeen {
+    let member = |m: &Member, recorded| {
+        Some(ProbeSeen::Member {
             node: m.node.clone(),
             recorded,
         })
     };
-    assert_eq!(probe(&m1, &ca, &m1.spki()), (true, seen(&m1, true)));
-    assert_eq!(probe(&m3, &ca, &m1.spki()), (true, seen(&m3, false)));
+    assert_eq!(probe(&m1, &ca, &m1.spki()), (true, member(&m1, true)));
+    assert_eq!(probe(&m3, &ca, &m1.spki()), (true, member(&m3, false)));
     assert_eq!(
         probe(&m1, &ca, &m3.spki()),
-        (true, seen(&m1, false)),
+        (true, member(&m1, false)),
         "another key"
+    );
+    let expired = Member::new(&ca, "m1", now - MEMBER_LIFETIME - Duration::days(2));
+    assert_eq!(
+        probe(&expired, &ca, &m1.spki()),
+        (
+            false,
+            Some(ProbeSeen::OutOfTime {
+                node: m1.node.clone()
+            })
+        ),
+        "expired"
+    );
+    let early = Member::new(&ca, "m1", now + Duration::days(2));
+    assert_eq!(
+        probe(&early, &ca, &m1.spki()),
+        (
+            false,
+            Some(ProbeSeen::OutOfTime {
+                node: m1.node.clone()
+            })
+        ),
+        "not valid yet: this node's clock is behind"
     );
     let other = Ca::generate().unwrap();
     let stranger = Member::new(&other, "m1", now);
-    assert!(!probe(&stranger, &other, &m1.spki()).0, "another CA");
+    assert_eq!(
+        probe(&stranger, &other, &m1.spki()),
+        (false, Some(ProbeSeen::Stranger)),
+        "another CA"
+    );
+    let old_stranger = Member::new(&other, "m1", now - MEMBER_LIFETIME - Duration::days(2));
+    assert_eq!(
+        probe(&old_stranger, &other, &m1.spki()),
+        (false, Some(ProbeSeen::Stranger)),
+        "another CA's expired certificate"
+    );
+}
+
+/// The probe's TLS, which authenticates no member, is used only by the recovery's probe:
+/// `peer_probe_config` and `ProbeSeen` appear only in this module, its tests and
+/// `crates/torngatd/src/recover.rs`.
+#[test]
+fn the_probe_s_tls_is_used_only_by_the_probe() {
+    const ALLOWED: &[&str] = &[
+        "crates/pki/src/member.rs",
+        "crates/pki/src/member/tests.rs",
+        "crates/torngatd/src/recover.rs",
+    ];
+    let marks = [
+        ["peer_probe", "_config"].concat(),
+        ["Probe", "Seen"].concat(),
+    ];
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut found = Vec::new();
+    let mut dirs = vec![root.join("crates"), root.join("api")];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                if path.file_name().is_some_and(|n| n != "target") {
+                    dirs.push(path);
+                }
+                continue;
+            }
+            if path.extension().is_none_or(|e| e != "rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            if marks.iter().any(|m| text.contains(m.as_str())) {
+                let rel = path.strip_prefix(&root).unwrap().to_string_lossy();
+                found.push(rel.into_owned());
+            }
+        }
+    }
+    found.sort();
+    let outside: Vec<_> = found
+        .iter()
+        .filter(|f| !ALLOWED.contains(&f.as_str()))
+        .collect();
+    assert!(outside.is_empty(), "the probe's TLS used in {outside:?}");
+    assert!(
+        found.iter().any(|f| f == "crates/torngatd/src/recover.rs"),
+        "the check sees the probe: {found:?}"
+    );
 }

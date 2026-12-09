@@ -8,9 +8,9 @@
 //!    files and directories synced. A leftover copy is removed first.
 //! 2. The copy is started once with no network and stopped, so that Raft repairs what it repairs
 //!    at a start; then its summary and its applied rows are read.
-//! 3. Checks, the probe of the other voters (any answer, or a fault of this node's, refuses), the
-//!    prompt, the typed confirmation (the first 8 hex digits of the cluster uid), the probe again.
-//!    A refusal changes nothing on the node but the copy, which is removed.
+//! 3. Checks, the probe of the other voters (any sign of life, or a fault of this node's,
+//!    refuses), the prompt, the typed confirmation (the first 8 hex digits of the cluster uid),
+//!    the probe again. A refusal changes nothing on the node but the copy, which is removed.
 //! 4. The copy is forced ([`torngat_store::force_single_voter`], with the vote and the last entry
 //!    of the summary shown), forced again with the same arguments, which must write nothing, and
 //!    only then is phase `forced` recorded in `recover.json`.
@@ -18,14 +18,16 @@
 //!    record first (once it is written, the whole log is applied: the keys and the roles are
 //!    checked again), the members, the roles, the tokens, the administrator key, a new history
 //!    last. It is stopped and synced.
-//! 6. A directory is made for the original under `replaced/` and phase `swap` is recorded; the
-//!    original `store/` and `member/` are moved there untouched, the copy is renamed `store/`, and
-//!    `recover.json` is removed.
+//! 6. A name for the original's directory under `replaced/` is recorded in phase `forced`, the
+//!    directory is made, and phase `swap` is recorded; the original `store/` and `member/` are
+//!    moved there untouched, the copy is renamed `store/`, and `recover.json` is removed.
 //!
 //! A forced copy either becomes the store (phase `swap`, which only finishing completes) or is
-//! destroyed: a run that finds phase `forced` removes the copy and the state file and stops (the
-//! operator runs it again); one that finds a copy and no state file removes it and starts again. The set-aside original is never forced. `torngatd run`
-//! and the commands that change the store refuse while `recover.json` exists ([`refuse_if_cut`]).
+//! destroyed: a run that finds phase `forced` removes the copy, the directory it names (with
+//! nothing moved in yet) and the state file, and stops (the operator runs it again); one that
+//! finds a copy and no state file removes it and starts again. The set-aside original is never
+//! forced. `torngatd run` and the commands that change the store refuse while `recover.json`
+//! exists ([`refuse_if_cut`]).
 
 use std::collections::BTreeSet;
 use std::net::{IpAddr, SocketAddr};
@@ -83,12 +85,16 @@ impl From<LogPosition> for Position {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "phase", rename_all = "snake_case", deny_unknown_fields)]
 enum State {
-    /// The copy is forced (and may have been started): it is thrown away by the next run.
+    /// The copy is forced (and may have been started): it is thrown away by the next run, with
+    /// `aside`, the directory of `replaced/` made for the original (holding its `section.json`
+    /// only), when there is one.
     Forced {
         version: u32,
         cluster: String,
         id: NodeId,
         forced: Position,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        aside: Option<String>,
     },
     /// The copy is fixed up and stopped; `aside` (a directory of `replaced/`) is made: the next
     /// run finishes the swap.
@@ -170,7 +176,11 @@ fn read_state(data: &Path, m: &member::MemberConfig) -> Res<Option<State>> {
         )
         .into());
     }
-    if let State::Swap { aside, .. } = &state
+    let aside = match &state {
+        State::Swap { aside, .. } => Some(aside),
+        State::Forced { aside, .. } => aside.as_ref(),
+    };
+    if let Some(aside) = aside
         && (aside.is_empty() || aside.contains('/') || aside.starts_with('.'))
     {
         return Err(format!("{}: not a directory name: {aside:?}", path.display()).into());
@@ -357,12 +367,14 @@ struct Other {
 /// What the probe found of one other voter.
 #[derive(Debug)]
 enum Probed {
-    /// Something of the cluster runs there, and why it counts (owner's decision, 2026-12-08): a
-    /// completed TLS handshake with a peer certificate of the cluster CA (the recorded member and
-    /// key, or another), or a TCP connection accepted then closed before any TLS byte (as a peer
-    /// listener refuses a source it does not admit, or sheds load). Refuses the recovery.
+    /// A sign of life there, and which (owner's decisions, 2026-12-08): a TCP connection
+    /// accepted, then anything but a certificate that is not a peer certificate of the cluster
+    /// CA: a handshake with one (the recorded member and key, or another), one that fails on time
+    /// only, a close, silence until the timeout, a TLS alert or failure before the certificate.
+    /// Refuses the recovery.
     Answered(String),
-    /// No such answer, and why: refused, timed out, or a handshake that fails (another CA).
+    /// No sign of life, and why: refused, no connection within the timeout, an unreachable host or
+    /// network, or a certificate that is not a peer certificate of the cluster CA.
     Silent(String),
     /// Not dialed: its record has no peer address. The recovery goes on (owner's decision).
     Skipped(String),
@@ -437,8 +449,10 @@ fn refuse_probed(others: &[Other], probed: &[Probed]) -> Res<()> {
 }
 
 /// Dials `other` at its recorded peer address from `source` (this controller's own recorded
-/// address, which the other members' listeners admit; if it cannot be bound, dialed again from
-/// any address, and a fault whatever else that finds), with this controller's peer certificate.
+/// address, which the other members' listeners admit), with this controller's peer certificate.
+/// A source that cannot be bound is dialed again from any address, and is a fault whatever else
+/// that finds; a connection from the source that fails otherwise than refused or timed out is
+/// dialed again from any address, which decides.
 async fn probe(
     cert: &Res<(Arc<PeerCert>, Vec<u8>)>,
     source: Option<IpAddr>,
@@ -468,43 +482,60 @@ async fn probe(
     let Ok(name) = name else {
         return Probed::Fault("its node name is not a server name".into());
     };
+    let again = || dial(address, None, &config, &seen, name.clone());
     match dial(address, source, &config, &seen, name.clone()).await {
         Ok(p) => p,
-        Err(Unbound(why)) => match dial(address, None, &config, &seen, name).await {
+        Err(Redial::Local(why)) => match again().await {
             Ok(Probed::Answered(how)) => Probed::Answered(how),
             Ok(p) => Probed::Fault(format!("{why}; dialed from any address: {}", p.shown())),
-            Err(Unbound(again)) => Probed::Fault(format!("{why}; {again}")),
+            Err(Redial::Local(e) | Redial::Connect(e)) => Probed::Fault(format!("{why}; {e}")),
+        },
+        Err(Redial::Connect(why)) => match again().await {
+            Ok(Probed::Fault(e)) => Probed::Fault(format!("{why}; dialed from any address: {e}")),
+            Ok(p) => p,
+            Err(Redial::Local(e) | Redial::Connect(e)) => {
+                Probed::Fault(format!("{why}; dialed from any address: {e}"))
+            }
         },
     }
 }
 
-/// A socket that cannot be made, or a source address that cannot be bound.
-struct Unbound(String);
+/// Why [`dial`] made no probe.
+enum Redial {
+    /// A socket that cannot be made, or a source address that cannot be bound.
+    Local(String),
+    /// A connection from the source address that failed otherwise than refused or timed out.
+    Connect(String),
+}
 
-/// One dial of [`probe`], from `source` if given.
+/// One dial of [`probe`], from `source` if given. Only a refused connection, a connection not
+/// made within 3 s, an unreachable host or network (from any address), and a server certificate
+/// that is not a peer certificate of the cluster CA are no answer; anything else from a connection
+/// that was accepted is one (owner's decisions, 2026-12-08: any sign of life refuses).
 async fn dial(
     address: SocketAddr,
     source: Option<IpAddr>,
     config: &Arc<rustls::ClientConfig>,
     seen: &torngat_pki::member::ProbeSeenCell,
     name: rustls::pki_types::ServerName<'static>,
-) -> Result<Probed, Unbound> {
+) -> Result<Probed, Redial> {
+    use torngat_pki::member::ProbeSeen;
     let socket = if address.is_ipv4() {
         tokio::net::TcpSocket::new_v4()
     } else {
         tokio::net::TcpSocket::new_v6()
     };
-    let socket = socket.map_err(|e| Unbound(format!("no socket ({e})")))?;
+    let socket = socket.map_err(|e| Redial::Local(format!("no socket ({e})")))?;
     if let Some(ip) = source {
         socket.bind(SocketAddr::new(ip, 0)).map_err(|e| {
-            Unbound(format!(
+            Redial::Local(format!(
                 "cannot dial from this controller's peer address {ip} ({e})"
             ))
         })?;
     }
     let tcp = match tokio::time::timeout(PROBE_CONNECT, socket.connect(address)).await {
         Ok(Ok(t)) => t,
-        Ok(Err(e)) => return Ok(Probed::Silent(format!("{address}: {e}"))),
+        Ok(Err(e)) => return connect_failed(address, &e, source.is_some()),
         Err(_) => {
             return Ok(Probed::Silent(format!(
                 "{address}: no connection within 3 s"
@@ -522,34 +553,55 @@ async fn dial(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .take();
-    Ok(match done {
-        Ok(Ok(_)) => match seen {
-            Some(s) if s.recorded => Probed::Answered(format!(
-                "{address}: answered as recorded (its peer certificate and key)"
-            )),
-            Some(s) => Probed::Answered(format!(
-                "{address}: answered with a peer certificate of this cluster that is not the \
-                 one recorded (node {}, or another key)",
-                s.node
-            )),
-            None => Probed::Answered(format!("{address}: answered")),
-        },
-        Ok(Err(e)) if read.load(Ordering::Relaxed) == 0 && closed(&e) => Probed::Answered(format!(
-            "{address}: accepted the connection and closed it before any TLS byte, as a \
-                 peer listener refuses a source or sheds load"
+    let read = read.load(Ordering::Relaxed);
+    let failed = match &done {
+        Ok(Ok(_)) => None,
+        Ok(Err(e)) => Some(e.to_string()),
+        Err(_) => Some("no TLS handshake within 5 s".to_owned()),
+    };
+    Ok(match (seen, failed) {
+        (Some(ProbeSeen::Stranger), Some(e)) => Probed::Silent(format!(
+            "{address}: a certificate that is not a peer certificate of this cluster ({e})"
         )),
-        Ok(Err(e)) => Probed::Silent(format!("{address}: no TLS handshake ({e})")),
-        Err(_) => Probed::Silent(format!("{address}: no TLS handshake within 5 s")),
+        (Some(ProbeSeen::Member { recorded: true, .. }), None) => Probed::Answered(format!(
+            "{address}: answered as recorded (its peer certificate and key)"
+        )),
+        (Some(ProbeSeen::Member { node, .. }), None) => Probed::Answered(format!(
+            "{address}: answered with a peer certificate of this cluster that is not the one \
+             recorded (node {node}, or another key)"
+        )),
+        (Some(ProbeSeen::Member { node, .. }), Some(e)) => Probed::Answered(format!(
+            "{address}: showed a peer certificate of this cluster (node {node}), then the \
+             handshake failed ({e})"
+        )),
+        (Some(ProbeSeen::OutOfTime { node }), _) => Probed::Answered(format!(
+            "{address}: showed a peer certificate of this cluster (node {node}) that fails on \
+             time only: expired, or this node's clock is wrong"
+        )),
+        (None, Some(e)) if read == 0 => Probed::Answered(format!(
+            "{address}: accepted the connection, then sent no TLS byte ({e}), as a peer listener \
+             that refuses a source, sheds load or hangs does"
+        )),
+        (None, Some(e)) => Probed::Answered(format!(
+            "{address}: answered TLS, then failed before its certificate ({e})"
+        )),
+        (_, None) => Probed::Answered(format!("{address}: answered")),
     })
 }
 
-/// Whether `e` is the connection closed by the other side.
-fn closed(e: &std::io::Error) -> bool {
-    use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, UnexpectedEof};
-    matches!(
-        e.kind(),
-        UnexpectedEof | ConnectionReset | ConnectionAborted | BrokenPipe
-    )
+/// A connection to `address` that failed with `e`, from the source address (`bound`) or from any
+/// address: refused is no answer, and so is an unreachable host or network from any address;
+/// anything else from the source address is dialed again from any address
+/// ([`Redial::Connect`]), and from any address is a fault, which refuses.
+fn connect_failed(address: SocketAddr, e: &std::io::Error, bound: bool) -> Result<Probed, Redial> {
+    use std::io::ErrorKind::{ConnectionRefused, HostUnreachable, NetworkUnreachable};
+    let why = format!("{address}: {e}");
+    match e.kind() {
+        ConnectionRefused => Ok(Probed::Silent(why)),
+        _ if bound => Err(Redial::Connect(why)),
+        HostUnreachable | NetworkUnreachable => Ok(Probed::Silent(why)),
+        _ => Ok(Probed::Fault(why)),
+    }
 }
 
 /// A TCP stream that counts the bytes it reads.
@@ -596,6 +648,7 @@ impl tokio::io::AsyncWrite for Counted {
         std::pin::Pin::new(&mut self.get_mut().tcp).poll_shutdown(cx)
     }
 }
+
 /// A summary's Raft state, as the prompt and `--show` print it: log positions only.
 fn shown(s: &Summary) -> Vec<String> {
     let pos = |p: Option<LogPosition>| p.map_or_else(|| "none".to_owned(), |p| p.to_string());
@@ -707,9 +760,8 @@ async fn recover_with(
             );
             return Ok(());
         }
-        Some(State::Forced { .. }) => {
-            remove_copy(data)?;
-            remove_state(data)?;
+        Some(State::Forced { aside, .. }) => {
+            remove_cut(data, aside.as_deref())?;
             return Err(
                 "a recovery cut short before its swap was found: its copy and \
                         recover.json were removed, and this controller's store is as it was. Run \
@@ -731,29 +783,69 @@ async fn recover_with(
     }
 }
 
-/// After a failure before the swap: the copy and `recover.json` are removed, so that the node is
-/// as it was. A `recover.json` that says `swap` (its write was done when the failure came) is
-/// left, for the next run to finish.
+/// After a failure before the swap: the copy, the directory recorded for the original and
+/// `recover.json` are removed, in that order, so that the node is as it was. A `recover.json` that
+/// says `swap` (its write was done when the failure came) is left, for the next run to finish.
 fn abandon(
     data: &Path,
     e: Box<dyn std::error::Error + Send + Sync>,
 ) -> Box<dyn std::error::Error + Send + Sync> {
-    let swapping = std::fs::read(data.join(STATE_FILE))
+    let state = std::fs::read(data.join(STATE_FILE))
         .ok()
-        .and_then(|raw| serde_json::from_slice::<State>(&raw).ok())
-        .is_some_and(|s| matches!(s, State::Swap { .. }));
-    if swapping {
-        return format!("{e} (the recovery is at its swap: run `torngatd recover-store` again)")
+        .and_then(|raw| serde_json::from_slice::<State>(&raw).ok());
+    let aside = match &state {
+        Some(State::Swap { .. }) => {
+            return format!(
+                "{e} (the recovery is at its swap: run `torngatd recover-store` again)"
+            )
             .into();
-    }
-    match remove_copy(data).and_then(|_| remove_state(data)) {
+        }
+        Some(State::Forced { aside, .. }) => aside.as_deref(),
+        None => None,
+    };
+    match remove_cut(data, aside) {
         Ok(()) => e,
         Err(r) => format!(
-            "{e} (removing the copy then failed too: {r}; run `torngatd recover-store` again, \
-             which removes it)"
+            "{e} (removing what it made then failed too: {r}; run `torngatd recover-store` \
+             again, which removes it)"
         )
         .into(),
     }
+}
+
+/// Removes what a recovery cut before its swap made: the copy, then `aside` (the directory
+/// recorded for the original, if any, with nothing moved in yet), then `recover.json`, last, so
+/// that a cut on the way leaves the record of what is left.
+fn remove_cut(data: &Path, aside: Option<&str>) -> Res<()> {
+    remove_copy(data)?;
+    if let Some(aside) = aside {
+        remove_unused_aside(data, aside)?;
+    }
+    remove_state(data)
+}
+
+/// Removes `replaced/<aside>` if it is there, when it holds nothing but its `section.json`;
+/// anything else in it is left, and refused.
+fn remove_unused_aside(data: &Path, aside: &str) -> Res<()> {
+    let root = data.join(replaced::DIR);
+    let to = root.join(aside);
+    let entries = match std::fs::read_dir(&to) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("{}: {e}", to.display()).into()),
+    };
+    for e in entries {
+        if e?.file_name() != replaced::SECTION_FILE {
+            return Err(format!(
+                "{}: holds more than its {}: left as it is",
+                to.display(),
+                replaced::SECTION_FILE
+            )
+            .into());
+        }
+    }
+    std::fs::remove_dir_all(&to).map_err(|e| format!("{}: {e}", to.display()))?;
+    Ok(fsync(&root)?)
 }
 
 /// What a recovery made, for its last words.
@@ -862,15 +954,14 @@ async fn recover_copy(
     {
         return Err("the copy was not forced as expected: it is thrown away".into());
     }
-    write_state(
-        data,
-        &State::Forced {
-            version: VERSION,
-            cluster: m.cluster.clone(),
-            id,
-            forced: forced.entry.into(),
-        },
-    )?;
+    let forced_state = |aside: Option<String>| State::Forced {
+        version: VERSION,
+        cluster: m.cluster.clone(),
+        id,
+        forced: forced.entry.into(),
+        aside,
+    };
+    write_state(data, &forced_state(None))?;
 
     let store = open_alone(copy, id).await?;
     let fixed = async {
@@ -901,26 +992,21 @@ async fn recover_copy(
     stopped?;
     sync_tree(copy)?;
 
-    let to = replaced::prepare(data, cfg, Some(m.uid()?), OffsetDateTime::now_utc())?;
-    let aside = to
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or("a set-aside directory without a name")?
-        .to_owned();
-    let swap = State::Swap {
-        version: VERSION,
-        cluster: m.cluster.clone(),
-        id,
-        forced: forced.entry.into(),
-        aside: aside.clone(),
-    };
-    if let Err(e) = write_state(data, &swap) {
-        // No `swap` recorded: the directory made for the original goes with the copy.
-        return Err(match std::fs::remove_dir_all(&to) {
-            Ok(()) => e,
-            Err(r) => format!("{e} (removing {} then failed too: {r})", to.display()).into(),
-        });
-    }
+    // The directory for the original is recorded before it is made, so that a failure or a cut
+    // from here to the swap's record removes it with the copy (`abandon`, the next run).
+    let aside = replaced::free_name(data, Some(m.uid()?), OffsetDateTime::now_utc())?;
+    write_state(data, &forced_state(Some(aside.clone())))?;
+    replaced::prepare_named(data, cfg, &aside)?;
+    write_state(
+        data,
+        &State::Swap {
+            version: VERSION,
+            cluster: m.cluster.clone(),
+            id,
+            forced: forced.entry.into(),
+            aside: aside.clone(),
+        },
+    )?;
     Ok(Done {
         aside,
         forced: forced.entry,
@@ -1077,6 +1163,7 @@ async fn fix_up(
     torngat_controller::sync_history::replace_history(store).await?;
     Ok((members, roles_taken, controller_roles_taken))
 }
+
 /// Step 6 of the module, run again after a cut: the original `store/` and `member/` moved into
 /// `replaced/<aside>/` (those still there), the copy renamed `store/`, `recover.json` removed,
 /// each step synced. Where the original is.

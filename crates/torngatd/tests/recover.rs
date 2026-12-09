@@ -110,13 +110,14 @@ struct Peer {
 
 impl Peer {
     fn new(ca: &torngat_pki::Ca, node: &str) -> Self {
+        Self::issued_at(ca, node, time::OffsetDateTime::now_utc())
+    }
+
+    /// [`Peer::new`] with a certificate issued at `now`.
+    fn issued_at(ca: &torngat_pki::Ca, node: &str, now: time::OffsetDateTime) -> Self {
         let key = torngat_pki::ca::node_key().unwrap();
         let issued = ca
-            .sign_peer(
-                &name(node),
-                &key.subject_public_key_info(),
-                time::OffsetDateTime::now_utc(),
-            )
+            .sign_peer(&name(node), &key.subject_public_key_info(), now)
             .unwrap();
         Self {
             key: key.serialize_der(),
@@ -195,6 +196,8 @@ struct Lost {
     _dir: TempDir,
     data: PathBuf,
     uid: String,
+    /// `n1`'s peer address, as recorded before `more` (of [`Lost::with`]).
+    n1: SocketAddr,
     k2: Peer,
     k3: Peer,
     /// The stores of `k2` and `k3`.
@@ -269,7 +272,15 @@ impl Lost {
                 torngat_members::decode(&s.get(&own).await.unwrap().unwrap().value).unwrap();
             r.address = Some(n1);
             let r = torngat_members::encode(&r).unwrap();
-            s.put(own, r, Precondition::None).await.unwrap();
+            let last = s.put(own, r, Precondition::None).await.unwrap();
+            // The others hold all that member 1 wrote so far (its address record too).
+            for s in &stores[1..] {
+                s.raft()
+                    .wait(Some(Duration::from_secs(30)))
+                    .applied_index_at_least(Some(last), "applied")
+                    .await
+                    .unwrap();
+            }
             more(&stores, &net).await;
             for s in &stores {
                 s.shutdown().await.unwrap();
@@ -282,6 +293,7 @@ impl Lost {
             _dir: dir,
             data,
             uid,
+            n1,
             k2,
             k3,
             others,
@@ -375,8 +387,10 @@ impl Lost {
     }
 
     /// The real peer listener of `k2` (`torngat_peer::Wired` on its own store, which holds
-    /// `n1`'s record and address), serving at its address until the result is dropped.
+    /// `n1`'s record and address), serving at its address once its roster admits `n1`'s address,
+    /// until the result is dropped.
     fn serve_k2(&self) -> Serving {
+        let n1 = self.n1;
         let rt = tokio::runtime::Runtime::new().unwrap();
         let dir = self.others[0].path();
         let uid = torngat_store::cluster::ClusterUid::read(&self.data.join("store"))
@@ -405,8 +419,14 @@ impl Lost {
             tokio::spawn(async move {
                 let _ = listener.serve(tcp, std::future::pending()).await;
             });
-            // Its roster reads the records at its start.
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            // Its roster reads the records at its start: until then it admits no one.
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !torngat_peer::Roster::members(&*wired.roster)
+                .is_some_and(|m| m.iter().any(|m| m.id == 1 && !m.removed && m.address == n1))
+            {
+                assert!(Instant::now() < deadline, "k2's roster never held n1");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
             tokio::spawn(async move {
                 let _wired = wired;
                 std::future::pending::<()>().await;
@@ -497,6 +517,38 @@ fn close_at(address: SocketAddr) -> Serving {
     rt.spawn(async move {
         while let Ok((tcp, _)) = listener.accept().await {
             drop(tcp);
+        }
+    });
+    Serving(rt)
+}
+
+/// Accepts each TCP connection at `address` and holds it open, sending nothing, until the result
+/// is dropped.
+fn silent_at(address: SocketAddr) -> Serving {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let listener = rt.block_on(tokio::net::TcpListener::bind(address)).unwrap();
+    rt.spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((tcp, _)) = listener.accept().await {
+            held.push(tcp);
+        }
+    });
+    Serving(rt)
+}
+
+/// Accepts each TCP connection at `address`, reads the client's first bytes, answers with a TLS
+/// alert (fatal, handshake failure) and closes it.
+fn alert_at(address: SocketAddr) -> Serving {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let listener = rt.block_on(tokio::net::TcpListener::bind(address)).unwrap();
+    rt.spawn(async move {
+        while let Ok((mut tcp, _)) = listener.accept().await {
+            let mut b = [0u8; 512];
+            let _ = tcp.read(&mut b).await;
+            let _ = tcp
+                .write_all(&[0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28])
+                .await;
         }
     });
     Serving(rt)
@@ -779,7 +831,7 @@ fn a_recovery_is_refused_when_another_voter_answers() {
     refused(
         lost.recover(&Lost::without(), &lost.confirm()),
         "k2 (member 2) answers",
-        "closed it before any TLS byte",
+        "then sent no TLS byte",
     );
     drop(closing);
 
@@ -795,6 +847,94 @@ fn a_recovery_is_refused_when_another_voter_answers() {
     let mut back = None;
     let o = lost.recover_after(&Lost::without(), || back = Some(answer_as(&lost.k2)));
     refused(o, "k2 (member 2) answers", "answered as recorded");
+}
+
+/// Any sign of life refuses the recovery (owner's decision, 2026-12-08, #234), also: a server that
+/// accepts the connection then stays silent until the timeout, one that answers a TLS alert
+/// before its certificate, and one whose peer certificate of the cluster CA fails on time only
+/// (not valid yet: this node's clock is behind; expired is the same check, see the probe's test
+/// in `torngat-pki`).
+#[test]
+fn any_sign_of_life_refuses_the_recovery() {
+    let lost = Lost::new();
+    let before = tree(&lost.data);
+    let refused = |who: &str, why: &str| {
+        let (ok, out) = said(&lost.recover(&Lost::without(), &lost.confirm()));
+        assert!(!ok && out.contains("refused: other voters answer"), "{out}");
+        assert!(
+            out.contains(who) && out.contains(why),
+            "{who}, {why}: {out}"
+        );
+        assert!(tree(&lost.data) == before, "a refusal changed the node");
+    };
+
+    let silent = silent_at(lost.k2.address);
+    refused("k2 (member 2) answers", "then sent no TLS byte");
+    drop(silent);
+
+    let alert = alert_at(lost.k3.address);
+    refused(
+        "k3 (member 3) answers",
+        "answered TLS, then failed before its certificate",
+    );
+    drop(alert);
+
+    let ca = torngat_pki::Ca::load(&lost.data.join("pki")).unwrap();
+    let ahead = time::OffsetDateTime::now_utc() + time::Duration::days(2);
+    let early = answer_as(&Peer::issued_at(&ca, "k2", ahead).at(lost.k2.address));
+    refused("k2 (member 2) answers", "fails on time only");
+    drop(early);
+}
+
+/// This controller dials from its own recorded peer address; one it cannot bind is dialed from
+/// any address, and an answer then refuses as any other. A fault of this node's own (that address
+/// not bound and no answer, a node key it cannot load) refuses the recovery too, and leaves the
+/// node as it was.
+#[test]
+fn a_source_not_bound_dials_from_any_address_and_a_local_fault_refuses() {
+    // An address of TEST-NET-1, on no interface of this host.
+    let lost = Lost::with(async |stores, _| {
+        let s = &stores[0];
+        let k = torngat_members::record_key(1).unwrap();
+        let mut r = torngat_members::decode(&s.get(&k).await.unwrap().unwrap().value).unwrap();
+        r.address = Some("192.0.2.1:7445".parse().unwrap());
+        let r = torngat_members::encode(&r).unwrap();
+        s.put(k, r, Precondition::None).await.unwrap();
+    });
+    let before = tree(&lost.data);
+    let refused = |why: &[&str]| {
+        let (ok, out) = said(&lost.recover(&Lost::without(), &lost.confirm()));
+        assert!(!ok && out.contains("refused: other voters answer"), "{out}");
+        for w in why {
+            assert!(out.contains(w), "{w}: {out}");
+        }
+        assert!(tree(&lost.data) == before, "a refusal changed the node");
+    };
+    let unbound = "cannot be probed from this node: cannot dial from this controller's peer \
+                   address 192.0.2.1";
+    refused(&[
+        &format!("k2 (member 2) {unbound}"),
+        &format!("k3 (member 3) {unbound}"),
+        "dialed from any address: no answer",
+    ]);
+    let k2 = answer_as(&lost.k2);
+    refused(&[
+        "k2 (member 2) answers",
+        "answered as recorded",
+        &format!("k3 (member 3) {unbound}"),
+    ]);
+    drop(k2);
+
+    let key = lost.data.join("identity/node.key");
+    let kept = std::fs::read(&key).unwrap();
+    std::fs::remove_file(&key).unwrap();
+    let (ok, out) = said(&lost.recover(&Lost::without(), &lost.confirm()));
+    assert!(
+        !ok && out.contains("k2 (member 2) cannot be probed from this node: no peer certificate"),
+        "{out}"
+    );
+    std::fs::write(&key, kept).unwrap();
+    assert!(tree(&lost.data) == before, "a refusal changed the node");
 }
 
 /// A voter whose record has no peer address is not probed, and the recovery goes on (owner's
@@ -818,6 +958,7 @@ fn a_voter_without_an_address_is_not_probed() {
     let (ok, out) = said(&lost.recover(&Lost::without(), &lost.confirm()));
     assert!(ok, "{out}");
 }
+
 /// `args` on `d` with `input` is refused, saying `why`, and leaves every file and directory of `d`
 /// as it was.
 fn refused_on(d: &Path, args: &[&str], input: &str, why: &str) {
@@ -1020,29 +1161,42 @@ fn a_recovery_refused_leaves_the_node_as_it_was() {
 }
 
 /// Row 14: a recovery cut short. Cut before its swap (phase `forced`, with a copy that may have
-/// been started): a run removes the copy and `recover.json` and stops (owner's decision,
-/// 2026-12-08); run again, it recovers from the original, never touched. Cut inside its swap (the
-/// original set aside, the copy not yet renamed): a run finishes the swap without asking anything.
+/// been started, and the directory for the original that may have been named and made): a run
+/// removes the copy, that directory and `recover.json` and stops (owner's decision, 2026-12-08);
+/// run again, it recovers from the original, never touched. Cut inside its swap (the original set
+/// aside, the copy not yet renamed): a run finishes the swap without asking anything.
 #[test]
 fn an_interrupted_recovery_is_finished_or_started_again() {
     let lost = Lost::new();
     let d = &lost.data;
+    std::fs::create_dir(d.join("replaced")).unwrap();
     let before = tree(d);
-    std::fs::create_dir_all(d.join("store.new/log")).unwrap();
-    std::fs::write(
-        d.join("recover.json"),
-        format!(
-            r#"{{"phase":"forced","version":1,"cluster":"{}","id":1,"forced":{{"term":9,"leader":1,"index":99}}}}"#,
-            lost.uid
-        ),
-    )
-    .unwrap();
-    let (ok, out) = said(&lost.recover(&Lost::without(), &lost.confirm()));
-    assert!(
-        !ok && out.contains("its copy and recover.json were removed"),
-        "{out}"
-    );
-    assert!(tree(d) == before, "the node as it was before the recovery");
+    let named = format!(r#","aside":"{}-20270101T000005Z""#, lost.uid);
+    for aside in ["", named.as_str()] {
+        std::fs::create_dir_all(d.join("store.new/log")).unwrap();
+        if !aside.is_empty() {
+            let to = d.join(format!("replaced/{}-20270101T000005Z", lost.uid));
+            std::fs::create_dir(&to).unwrap();
+            std::fs::write(to.join("section.json"), b"{}").unwrap();
+        }
+        std::fs::write(
+            d.join("recover.json"),
+            format!(
+                r#"{{"phase":"forced","version":1,"cluster":"{}","id":1,"forced":{{"term":9,"leader":1,"index":99}}{aside}}}"#,
+                lost.uid
+            ),
+        )
+        .unwrap();
+        let (ok, out) = said(&lost.recover(&Lost::without(), &lost.confirm()));
+        assert!(
+            !ok && out.contains("its copy and recover.json were removed"),
+            "{aside}: {out}"
+        );
+        assert!(
+            tree(d) == before,
+            "{aside}: the node as it was before the recovery"
+        );
+    }
     let (ok, out) = said(&lost.recover(&Lost::without(), &lost.confirm()));
     assert!(ok && out.contains("Recovered: controller n1"), "{out}");
 
@@ -1125,6 +1279,7 @@ fn show_prints_and_changes_nothing() {
     );
     assert!(!o.status.success());
 }
+
 /// A recovered controller running: its API answers with the administrator key given.
 struct Running {
     child: std::process::Child,

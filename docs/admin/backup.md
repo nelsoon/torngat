@@ -225,14 +225,20 @@ to reach each other voter at its peer address (port 7445). The recovery is refus
 one answers:
 
 - it completes a TLS handshake with a certificate of the cluster (its own, or another controller's: the message says
-  which), or
-- it accepts the connection and closes it at once, as a controller does to a caller it does not take.
+  which),
+- it shows a certificate of the cluster that has expired or is not valid yet (or this node's clock is wrong),
+- it accepts the connection and closes it, or says nothing until the probe gives up, as a controller does to a caller
+  it does not take or when it is stuck, or
+- it starts TLS and stops before it shows a certificate.
+
+Any sign of life from a voter's address stops the recovery: only a refused connection, no connection, or a certificate
+that is not one of the cluster count as no answer.
 
 Stop that controller first, or, if a majority of the voters is up, start `torngatd` on this controller instead. It is
 also refused when this node cannot make the probe itself (no certificate to dial with, its peer address cannot be
 used): fix that and run it again. A voter that gives no answer is tried a second time. Then it shows what the copy
-holds, what each other voter did (`no answer`, with the reason: refused, timed out, or a certificate of another
-cluster; or `not probed`, for a voter without a recorded peer address), and what is lost. No answer proves nothing:
+holds, what each other voter did (`no answer`, with the reason: refused, timed out, unreachable, or a certificate
+that is not one of the cluster; or `not probed`, for a voter without a recorded peer address), and what is lost. No answer proves nothing:
 a controller cut off from this machine may still run. Check from a machine that reaches them before you go on.
 
 To go on, type the first 8 digits of the cluster uid it shows. Anything else stops it with nothing changed. Right
@@ -292,6 +298,7 @@ voters, the cluster tolerates the loss of one again.
 If `recover-store` stops part-way (a crash, a power cut, an error after you typed the confirmation), `torngatd` does
 not start on that node, nor do the commands that change the store: they name `/var/lib/torngat/recover.json`. Run
 `torngatd recover-store` again with the same arguments. If it was cut before it swapped the stores, that run throws
-its copy away, removes `recover.json` and stops, the store as it was: run it once more to recover (it asks again). If
+its copy away (and the directory it may have made for the store under `replaced/`), removes `recover.json` and
+stops, the store as it was: run it once more to recover (it asks again). If
 it was cut during the swap, it finishes it without asking anything. Do not remove `recover.json` or `store.new` by hand (but see
 [Troubleshooting](troubleshooting.md) for a `recover.json` this release does not take).

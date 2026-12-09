@@ -99,8 +99,9 @@ Improvement Proposals ([AIP](https://google.aip.dev)). Mutations that take time 
   rows, checks (a controller voter in every membership the copy holds, both keys of the cluster,
   `--without` naming every other voter's node, `--keep-standby` naming standbys), probes every
   other voter at its recorded peer address with this controller's peer certificate
-  (`torngat_pki::member::peer_probe_config`: a handshake with any peer certificate of the cluster
-  CA, or a connection closed before TLS, refuses the recovery; no override; a fault of this
+  (`torngat_pki::member::peer_probe_config`: any sign of life once a connection is accepted
+  refuses the recovery, no override; only a refused, timed-out or unreachable connection, or a
+  certificate that is not a peer certificate of the cluster CA, is no answer; a fault of this
   node's own refuses too; a voter without an address is not probed), and asks for the first 8 hex
   digits of the cluster uid. It probes again, then forces the copy with the vote and last entry
   it showed, forces it again (which must write nothing), records phase `forced` in `recover.json`

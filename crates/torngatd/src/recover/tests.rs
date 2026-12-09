@@ -27,9 +27,22 @@ fn the_recovery_state_known_answers() {
                 cluster: UID.into(),
                 id: 1,
                 forced,
+                aside: None,
             },
             format!(
                 r#"{{"phase":"forced","version":1,"cluster":"{UID}","id":1,"forced":{{"term":7,"leader":1,"index":42}}}}"#
+            ),
+        ),
+        (
+            State::Forced {
+                version: 1,
+                cluster: UID.into(),
+                id: 1,
+                forced,
+                aside: Some(format!("{UID}-20270101T000005Z")),
+            },
+            format!(
+                r#"{{"phase":"forced","version":1,"cluster":"{UID}","id":1,"forced":{{"term":7,"leader":1,"index":42}},"aside":"{UID}-20270101T000005Z"}}"#
             ),
         ),
         (
@@ -53,8 +66,10 @@ fn the_recovery_state_known_answers() {
         assert_eq!(read_state(dir.path(), &m).unwrap().as_ref(), Some(state));
         assert!(refuse_if_cut(dir.path()).is_err());
     }
-    let swap = &cases[1].1;
+    let swap = &cases[2].1;
+    let forced_aside = &cases[1].1;
     for bad in [
+        forced_aside.replace(&format!(r#""{UID}-2027"#), r#""../x-2027"#),
         swap.replace(r#""version":1"#, r#""version":2"#),
         swap.replace(r#""id":1,"#, r#""id":1,"x":1,"#),
         swap.replace(r#""phase":"swap""#, r#""phase":"void""#),
@@ -168,4 +183,105 @@ fn a_swap_cut_at_any_step_is_finished() {
     let before = tree(d);
     assert!(finish_swap(d, aside).is_err());
     assert_eq!(tree(d), before);
+}
+/// A failure or a cut before the swap's record removes what the recovery made: the copy, the
+/// directory recorded for the original in phase `forced` (with nothing moved in yet) and
+/// `recover.json`, last. A recorded directory that holds more than its `section.json` is left,
+/// with `recover.json`, and refused. A `recover.json` at phase `swap` leaves everything.
+#[test]
+fn a_cut_before_the_swap_removes_the_directory_recorded_for_the_original() {
+    let aside = format!("{UID}-20270101T000005Z");
+    let forced = Position {
+        term: 7,
+        leader: 1,
+        index: 42,
+    };
+    let state = |aside: Option<&str>| State::Forced {
+        version: VERSION,
+        cluster: UID.into(),
+        id: 1,
+        forced,
+        aside: aside.map(str::to_owned),
+    };
+    let made = |state: &State| {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        write(&d.join("store/log/a"), b"original");
+        write(&d.join("store.new/log/a"), b"recovered");
+        std::fs::create_dir(d.join(replaced::DIR)).unwrap();
+        write_state(d, state).unwrap();
+        dir
+    };
+    // Recorded, made or not yet made.
+    for make in [true, false] {
+        let dir = made(&state(Some(&aside)));
+        let d = dir.path();
+        if make {
+            write(&d.join("replaced").join(&aside).join("section.json"), b"{}");
+        }
+        abandon(d, "failed".into());
+        assert_eq!(std::fs::read_dir(d.join("replaced")).unwrap().count(), 0);
+        assert!(!d.join("store.new").exists() && !d.join(STATE_FILE).exists());
+        assert_eq!(std::fs::read(d.join("store/log/a")).unwrap(), b"original");
+    }
+    // Not recorded (a cut before the name was): the copy and `recover.json` go.
+    let dir = made(&state(None));
+    let d = dir.path();
+    abandon(d, "failed".into());
+    assert!(!d.join("store.new").exists() && !d.join(STATE_FILE).exists());
+    // More than its section: left as it is, with `recover.json`.
+    let dir = made(&state(Some(&aside)));
+    let d = dir.path();
+    write(&d.join("replaced").join(&aside).join("section.json"), b"{}");
+    write(&d.join("replaced").join(&aside).join("store/log/a"), b"x");
+    let e = abandon(d, "failed".into()).to_string();
+    assert!(e.contains("left as it is"), "{e}");
+    assert!(d.join("replaced").join(&aside).join("store/log/a").exists());
+    assert!(d.join(STATE_FILE).exists());
+    // At phase `swap`: everything stays for the next run.
+    let swap = State::Swap {
+        version: VERSION,
+        cluster: UID.into(),
+        id: 1,
+        forced,
+        aside: aside.clone(),
+    };
+    let dir = made(&swap);
+    let d = dir.path();
+    write(&d.join("replaced").join(&aside).join("section.json"), b"{}");
+    let before = tree(d);
+    let e = abandon(d, "failed".into()).to_string();
+    assert!(e.contains("at its swap"), "{e}");
+    assert_eq!(tree(d), before);
+}
+
+/// A connection that fails: refused is no answer, from any address or not; from this controller's
+/// own address anything else is dialed again from any address; from any address an unreachable
+/// host or network is no answer and anything else a fault, which refuses.
+#[test]
+fn a_connect_failure_is_no_answer_only_when_refused_or_unreachable() {
+    use std::io::{Error, ErrorKind};
+    let at: SocketAddr = "192.0.2.7:7445".parse().unwrap();
+    let kind = |k: ErrorKind, bound: bool| match connect_failed(at, &Error::from(k), bound) {
+        Ok(Probed::Silent(_)) => "silent",
+        Ok(Probed::Fault(_)) => "fault",
+        Ok(_) => "other",
+        Err(Redial::Connect(_)) => "redial",
+        Err(Redial::Local(_)) => "local",
+    };
+    for (k, bound, want) in [
+        (ErrorKind::ConnectionRefused, true, "silent"),
+        (ErrorKind::ConnectionRefused, false, "silent"),
+        (ErrorKind::NetworkUnreachable, true, "redial"),
+        (ErrorKind::HostUnreachable, true, "redial"),
+        (ErrorKind::AddrNotAvailable, true, "redial"),
+        (ErrorKind::PermissionDenied, true, "redial"),
+        (ErrorKind::NetworkUnreachable, false, "silent"),
+        (ErrorKind::HostUnreachable, false, "silent"),
+        (ErrorKind::AddrNotAvailable, false, "fault"),
+        (ErrorKind::PermissionDenied, false, "fault"),
+        (ErrorKind::ConnectionReset, false, "fault"),
+    ] {
+        assert_eq!(kind(k, bound), want, "{k:?} bound {bound}");
+    }
 }

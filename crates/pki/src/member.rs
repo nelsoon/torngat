@@ -434,26 +434,28 @@ fn peer_client_config_at(
         .with_client_cert_resolver(cert))
 }
 
-/// What a probe's handshake ([`peer_probe_config`]) proved of the member that answered: a peer
-/// certificate of the cluster CA, valid now, for `node`, whose key it holds (its handshake
-/// signature was verified), and whether that is the member and key the record names.
+/// What a probe's handshake ([`peer_probe_config`]) saw of the server's certificate.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProbeSeen {
-    /// The node the server's peer certificate names.
-    pub node: Name,
-    /// The node is the member dialed and its key the one recorded for it.
-    pub recorded: bool,
+pub enum ProbeSeen {
+    /// A peer certificate of the cluster CA, valid now, for `node`; `recorded` when that node is
+    /// the member dialed and its key the one recorded for it. Its key is proven only if the
+    /// handshake completed (its signature verified).
+    Member { node: Name, recorded: bool },
+    /// A peer certificate of the cluster CA for `node` that fails on time only: expired, not valid
+    /// yet, or this node's clock is wrong (it chains at a time inside its validity).
+    OutOfTime { node: Name },
+    /// Not a peer certificate of the cluster CA: another CA, another profile, unreadable.
+    Stranger,
 }
 
-/// What [`peer_probe_config`]'s verifier saw, once the handshake completed.
+/// What [`peer_probe_config`]'s verifier saw of the server's certificate, if it got one.
 pub type ProbeSeenCell = Arc<std::sync::Mutex<Option<ProbeSeen>>>;
 
 /// TLS for probing the member `peer` (recorded key `peer_spki_sha256`) before a recovery of the
 /// store (`torngatd recover-store`): as [`peer_client_config`], except that a server holding any
-/// valid peer certificate of the cluster CA completes the handshake, its node and whether it is
-/// the recorded one written to the cell returned. Anything else (another CA, not a peer
-/// certificate, expired) is refused as by [`peer_client_config`]. Only for that probe: it does not
-/// authenticate the member it dials.
+/// valid peer certificate of the cluster CA completes the handshake, and that the verifier writes
+/// what it saw of the server's certificate ([`ProbeSeen`]) to the cell returned, also when it
+/// refuses it. Only for that probe: it authenticates no member.
 pub fn peer_probe_config(
     ca_der: &[u8],
     cert: Arc<PeerCert>,
@@ -479,16 +481,45 @@ pub fn peer_probe_config(
     Ok((config, seen))
 }
 
-/// The probe's check of a server: the chain to the cluster CA, the validity, server
-/// authentication and the name its own peer certificate names (rustls' WebPKI verifier), the peer
-/// profile; then it records which node and key that is. The handshake signature is checked as
-/// always, so a completed handshake proves the key.
+/// The probe's check of a server: the peer profile, then the chain to the cluster CA, the
+/// validity and server authentication for the name its own peer certificate names (rustls'
+/// WebPKI verifier); it records which node and key that is. A certificate refused for its time
+/// only is checked again at a time inside its validity, to tell it from another CA's. The
+/// handshake signature is checked as always, so a completed handshake proves the key.
 #[derive(Debug)]
 struct ProbeServerVerifier {
     inner: Arc<WebPkiServerVerifier>,
     node: Name,
     spki_sha256: String,
     seen: ProbeSeenCell,
+}
+
+impl ProbeServerVerifier {
+    fn saw(&self, seen: ProbeSeen) {
+        *self.seen.lock().unwrap_or_else(PoisonError::into_inner) = Some(seen);
+    }
+}
+
+/// Whether `e` refuses a certificate for its time only.
+fn out_of_time(e: &rustls::Error) -> bool {
+    matches!(
+        e,
+        rustls::Error::InvalidCertificate(
+            CertificateError::Expired
+                | CertificateError::ExpiredContext { .. }
+                | CertificateError::NotValidYet
+                | CertificateError::NotValidYetContext { .. }
+        )
+    )
+}
+
+/// A time one second after `cert_der`'s start of validity.
+fn inside_validity(cert_der: &[u8]) -> Option<UnixTime> {
+    let (_, cert) = x509_parser::parse_x509_certificate(cert_der).ok()?;
+    let start = u64::try_from(cert.validity().not_before.timestamp()).ok()?;
+    Some(UnixTime::since_unix_epoch(std::time::Duration::from_secs(
+        start.checked_add(1)?,
+    )))
 }
 
 impl ServerCertVerifier for ProbeServerVerifier {
@@ -500,16 +531,37 @@ impl ServerCertVerifier for ProbeServerVerifier {
         ocsp: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        let node = peer_profile(end_entity)?;
-        let name = ServerName::try_from(peer_dns_name(&node))
-            .map_err(|_| rustls::Error::from(CertificateError::NotValidForName))?;
-        let ok = self
+        let Ok(node) = peer_profile(end_entity) else {
+            self.saw(ProbeSeen::Stranger);
+            return Err(CertificateError::InvalidPurpose.into());
+        };
+        let Ok(name) = ServerName::try_from(peer_dns_name(&node)) else {
+            self.saw(ProbeSeen::Stranger);
+            return Err(CertificateError::NotValidForName.into());
+        };
+        let checked = self
             .inner
-            .verify_server_cert(end_entity, intermediates, &name, ocsp, now)?;
+            .verify_server_cert(end_entity, intermediates, &name, ocsp, now);
+        let ok = match checked {
+            Ok(ok) => ok,
+            Err(e) => {
+                let chains = out_of_time(&e)
+                    && inside_validity(end_entity).is_some_and(|then| {
+                        self.inner
+                            .verify_server_cert(end_entity, intermediates, &name, ocsp, then)
+                            .is_ok()
+                    });
+                self.saw(if chains {
+                    ProbeSeen::OutOfTime { node }
+                } else {
+                    ProbeSeen::Stranger
+                });
+                return Err(e);
+            }
+        };
         let spki = crate::spki_sha256(end_entity).map_err(|_| CertificateError::BadEncoding)?;
         let recorded = node == self.node && digest_eq(&spki, &self.spki_sha256);
-        *self.seen.lock().unwrap_or_else(PoisonError::into_inner) =
-            Some(ProbeSeen { node, recorded });
+        self.saw(ProbeSeen::Member { node, recorded });
         Ok(ok)
     }
 

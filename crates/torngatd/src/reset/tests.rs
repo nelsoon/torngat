@@ -1592,7 +1592,13 @@ async fn after_a_recovery_a_standby_not_kept_is_told_to_leave() {
     let s = r.leader.store();
     record_state(s, r.first, MemberState::Removed).await;
     member_of(r.data.path(), None).await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // A whole pass of the reconciler after the node left, retried while it fails beside the
+    // running loop's.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while let Err(e) = membership::reconcile_once(s, OffsetDateTime::now_utc()).await {
+        assert!(tokio::time::Instant::now() < deadline, "no whole pass: {e}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     assert!(current_ids(s, "s2").await.is_empty(), "no new member");
     r.stop().await;
 }
