@@ -2715,19 +2715,14 @@ async fn agent<D: torngat_agent::storage::Drivers + Clone>(
         cfg.follow.as_ref().map(|f| f.dir.as_path()),
         torngat_agent::qemu::instances_kept,
         torngat_agent::qemu::trim_console_logs,
+        || {
+            let tables = torngat_agent::net::Ovs::new(torngat_agent::net::System::default(), None);
+            until_emptied(tables, torngat_agent::STORAGE_RETRY)
+        },
         |guests| {
             let (runtime, network) = guest_paths(guests, &exe);
             let (cfg, drivers) = (cfg.clone(), drivers.clone());
             async move {
-                // Without its instance side, none of the tables an earlier run may have left
-                // (a crash before it emptied them) keeps an instance's data.
-                if !guests {
-                    use torngat_agent::net::{Network, Ovs, System};
-                    if let Err(e) = Ovs::new(System::default(), None).clear().await {
-                        tracing::error!(error = %e,
-                            "the instance network's tables cannot be emptied");
-                    }
-                }
                 torngat_agent::run_with(
                     cfg,
                     runtime,
@@ -2744,28 +2739,63 @@ async fn agent<D: torngat_agent::storage::Drivers + Clone>(
     .await;
 }
 
+/// Empties the instance network's tables (`tables`: [`torngat_agent::net::Network::clear`]),
+/// tried again every `pace` until it succeeds: an earlier run may have left an instance's data
+/// there (a crash before it emptied them). The first failure and the success after it are logged.
+async fn until_emptied<N: torngat_agent::net::Network>(mut tables: N, pace: Duration) {
+    let mut failed = false;
+    loop {
+        match tables.clear().await {
+            Ok(()) => {
+                if failed {
+                    tracing::info!("the instance network's tables are emptied");
+                }
+                return;
+            }
+            Err(e) => {
+                if !failed {
+                    tracing::error!(error = %e,
+                        "the instance network's tables cannot be emptied: tried again");
+                }
+                failed = true;
+            }
+        }
+        tokio::time::sleep(pace).await;
+    }
+}
+
 /// Runs the agent (`run`, told whether it runs the node's guest paths) until it must stop,
 /// starting it again each time whether it runs them changes. Decided before each start from the
 /// roles kept in `dir` and the instances the node keeps state of (`instances`):
-/// [`torngat_agent::roles::guests`]. `trim` (keeping the console logs small) runs only while the
-/// guest paths do.
-async fn by_roles<I, T, TF, F, RF>(dir: Option<&Path>, instances: I, trim: T, mut run: F)
-where
+/// [`torngat_agent::roles::guests`]. Beside the agent, until it stops: `trim` (keeping the console
+/// logs small) while the guest paths run, `empty` (the instance network's tables emptied:
+/// [`until_emptied`]) while they do not.
+async fn by_roles<I, T, TF, E, EF, F, RF>(
+    dir: Option<&Path>,
+    instances: I,
+    trim: T,
+    empty: E,
+    mut run: F,
+) where
     I: Fn() -> std::io::Result<usize>,
     T: Fn() -> TF,
     TF: std::future::Future<Output = ()> + Send + 'static,
+    E: Fn() -> EF,
+    EF: std::future::Future<Output = ()> + Send + 'static,
     F: FnMut(bool) -> RF,
     RF: std::future::Future<Output = torngat_agent::Stopped>,
 {
     loop {
         let roles = dir.and_then(torngat_agent::roles::read);
         let guests = torngat_agent::roles::guests(roles.as_ref(), &instances()).run();
-        let trim = guests.then(|| tokio::spawn(trim()));
+        let beside = if guests {
+            tokio::spawn(trim())
+        } else {
+            tokio::spawn(empty())
+        };
         let stopped = run(guests).await;
-        if let Some(t) = trim {
-            t.abort();
-            let _ = t.await;
-        }
+        beside.abort();
+        let _ = beside.await;
         match stopped {
             torngat_agent::Stopped::Roles => {
                 tracing::info!("the agent starts again: whether it runs its guest paths changed");
@@ -3323,8 +3353,9 @@ mod tests {
     /// the instances the node keeps state of, read again each time: a node rebooted with an
     /// instance and never told its roles runs them, and drops them once its last instance is gone;
     /// told `compute`, it runs them again, and keeps them while an instance remains after
-    /// `compute` is lost. The console logs are trimmed only while it runs them, the trimming
-    /// stopped when the agent ends; the loop returns when the agent cannot be set up.
+    /// `compute` is lost. The console logs are trimmed only while it runs them, and the instance
+    /// network's tables emptied only while it does not, each stopped when the agent ends; the loop
+    /// returns when the agent cannot be set up.
     #[tokio::test]
     async fn the_agent_starts_again_with_the_guest_paths_its_roles_and_instances_say() {
         use std::sync::Arc;
@@ -3340,6 +3371,8 @@ mod tests {
         let dir = data.path().to_path_buf();
         let instances = Arc::new(AtomicUsize::new(1));
         let trimming = Arc::new(AtomicUsize::new(0));
+        let emptying = Arc::new(AtomicUsize::new(0));
+        let empties = emptying.clone();
         let mut started = Vec::new();
         let roles = |r: &[torngat_api::node::Role]| {
             let r = torngat_api::node::NodeRoles::new(r.iter().copied().collect());
@@ -3358,22 +3391,33 @@ mod tests {
                     std::future::pending::<()>().await;
                 }
             },
+            move || {
+                let empties = empties.clone();
+                async move {
+                    empties.fetch_add(1, SeqCst);
+                    let _e = Trimming(empties);
+                    std::future::pending::<()>().await;
+                }
+            },
             |guests| {
                 started.push(guests);
                 let step = started.len();
                 let trimming = trimming.clone();
+                let emptying = emptying.clone();
                 let instances = instances.clone();
                 let roles = &roles;
                 async move {
-                    // The trimming runs with the guest paths, alone; not without them.
+                    // The trimming runs with the guest paths, alone; not without them. The
+                    // emptying the other way round.
                     let want = usize::from(guests);
                     for _ in 0..200 {
-                        if trimming.load(SeqCst) == want {
+                        if trimming.load(SeqCst) == want && emptying.load(SeqCst) == 1 - want {
                             break;
                         }
                         tokio::time::sleep(Duration::from_millis(5)).await;
                     }
                     assert_eq!(trimming.load(SeqCst), want, "start {step}");
+                    assert_eq!(emptying.load(SeqCst), 1 - want, "start {step}");
                     match step {
                         // Its last instance gone.
                         1 => instances.store(0, SeqCst),
@@ -3393,6 +3437,40 @@ mod tests {
         .await;
         assert_eq!(started, [true, false, true, true]);
         assert_eq!(trimming.load(SeqCst), 0, "trimming stopped with the agent");
+        assert_eq!(emptying.load(SeqCst), 0, "emptying stopped with the agent");
+    }
+
+    /// Tables that cannot be emptied as the agent starts without its guest paths are tried again
+    /// until they are; then no more.
+    #[tokio::test]
+    async fn the_tables_are_emptied_again_until_they_are() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        struct Failing(Arc<AtomicUsize>);
+        impl torngat_agent::net::Network for Failing {
+            async fn apply(
+                &mut self,
+                _: &[torngat_api::compute::Instance],
+                _: &torngat_api::network::NodeNetworks,
+                _: &torngat_agent::metadata::Guests,
+            ) {
+            }
+
+            async fn clear(&mut self) -> Result<(), String> {
+                match self.0.fetch_add(1, SeqCst) {
+                    0 | 1 => Err("read-only".into()),
+                    _ => Ok(()),
+                }
+            }
+        }
+        let tries = Arc::new(AtomicUsize::new(0));
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            until_emptied(Failing(tries.clone()), Duration::from_millis(10)),
+        )
+        .await
+        .expect("emptied in the end");
+        assert_eq!(tries.load(SeqCst), 3);
     }
 
     #[test]

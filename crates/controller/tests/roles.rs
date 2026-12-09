@@ -663,9 +663,23 @@ async fn tables_that_cannot_be_emptied_delay_the_restart() {
     assert_eq!(seen.clears, 2, "tried again until emptied, then no more");
 }
 
+/// A node whose tables cannot be emptied, given `compute` back before its restart, starts
+/// instances again: what held its starts while it was to drop its guest paths goes with that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn compute_given_back_while_the_tables_cannot_be_emptied_starts_instances() {
+    let datapath = last_instance_gone_then(Recording::failing(u32::MAX), true).await;
+    assert!(!datapath.0.lock().unwrap().cleared);
+}
+
 /// Runs the agent of a node with `compute` and an instance on `datapath`, then removes its
 /// `compute` and its instance, and waits for the agent to end for its roles.
 async fn last_instance_gone(datapath: Recording) -> Recording {
+    last_instance_gone_then(datapath, false).await
+}
+
+/// [`last_instance_gone`]; with `give_back`, once a first emptying of its tables failed, gives
+/// the node `compute` back instead and expects a new instance to run there, the agent going on.
+async fn last_instance_gone_then(datapath: Recording, give_back: bool) -> Recording {
     let e = env(Vec::new(), false).await;
     let dir = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
@@ -721,6 +735,16 @@ async fn last_instance_gone(datapath: Recording) -> Recording {
             !second.is_finished(),
             "the agent ended with its tables not emptied"
         );
+    }
+    if give_back {
+        let (s, v) = set_roles(&api, "n2", json!(["compute"])).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        create_instance(&api, "vm-2").await;
+        let vm = in_phase(&api, "vm-2", "running").await;
+        assert_eq!(vm["status"]["node"], "n2");
+        assert!(!second.is_finished(), "it kept its guest paths");
+        e.store.shutdown().await.unwrap();
+        return datapath;
     }
     assert_eq!(ends_within(second, limit).await, Stopped::Roles);
     e.store.shutdown().await.unwrap();
