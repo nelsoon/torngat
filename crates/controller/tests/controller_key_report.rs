@@ -1,6 +1,7 @@
 //! What a node reports of the keys it holds (`status.controller_keys`) is its word: only the step
 //! that makes a controller record `ready` reads it (`controller_keys::ready_once`), besides the
-//! decoding of the report (`service.rs`, `Report` and its `split`). A scan of the source for the
+//! decoding of the report (`service.rs`, `Report` and its `split`; `crates/local/src/message.rs`,
+//! which carries the controller program's report to its agent and checks its form). A scan of the source for the
 //! field's name, not a proof: code that reached the field another way (through `serde_json::Value`
 //! with a key built at run time, a macro, a renamed import) would pass it.
 
@@ -10,10 +11,14 @@ use std::path::{Path, PathBuf};
 
 /// The items (files under the workspace root, and the `fn` or `struct` that holds the name) where
 /// the report's field may be named.
-const ALLOWED: [(&str, &str); 3] = [
+const ALLOWED: [(&str, &str); 5] = [
     ("crates/controller/src/controller_keys.rs", "ready_once"),
     ("crates/controller/src/service.rs", "Report"),
     ("crates/controller/src/service.rs", "split"),
+    // The local protocol carries the report from the controller program to its node's agent and
+    // checks its form; it never decides from it.
+    ("crates/local/src/message.rs", "Report"),
+    ("crates/local/src/message.rs", "check_controller_keys"),
 ];
 
 /// The crates that write or show the report, not decide from it: the node's agent (it makes its

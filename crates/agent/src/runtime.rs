@@ -28,6 +28,17 @@ pub struct Disk {
 pub trait Runtime: Send + Sync + 'static {
     /// Which hypervisor this runtime uses (reported to the controller).
     fn kind(&self) -> Option<RuntimeKind>;
+    /// It runs guests: the agent reconciles instances with it and runs the instance network. Only
+    /// the runtime of a node that does not run its guest paths (`None`, below) says no.
+    fn guests(&self) -> bool {
+        true
+    }
+    /// How many instances it keeps state of on this node (started once and not forgotten since
+    /// ([`Self::forget`]), running or not): what is still there after the node restarts. An
+    /// error when it cannot tell.
+    fn instances_kept(&self) -> std::io::Result<usize> {
+        Ok(0)
+    }
     /// Starts the instance with `disks` (its volumes, in order) if it is not running. Idempotent.
     fn start(
         &self,
@@ -96,6 +107,14 @@ impl FakeRuntime {
             .contains(&uid)
     }
 
+    /// What a restart of the node does: no instance runs any more; the state of each stays.
+    pub fn node_restarted(&self) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+
     /// The disks a running instance started with.
     pub fn disks(&self, uid: Uuid) -> Option<Vec<Disk>> {
         self.0
@@ -109,6 +128,10 @@ impl FakeRuntime {
 impl Runtime for FakeRuntime {
     fn kind(&self) -> Option<RuntimeKind> {
         None
+    }
+
+    fn instances_kept(&self) -> std::io::Result<usize> {
+        Ok(self.1.lock().unwrap_or_else(PoisonError::into_inner).len())
     }
 
     async fn start(&self, inst: &Instance, disks: &[Disk]) -> Result<(), String> {
@@ -227,5 +250,82 @@ impl Runtime for FakeRuntime {
             .keys()
             .copied()
             .collect()
+    }
+}
+
+/// Why a node without the `compute` role does nothing with guests.
+pub const NO_COMPUTE: &str = "this node does not have the compute role";
+
+/// Why a node whose `compute` is being removed (its roles no longer hold it, instances remain)
+/// starts no instance.
+pub const COMPUTE_BEING_REMOVED: &str = "not started: this node's compute role is being removed";
+
+/// The runtime of a node by its roles ([`crate::roles`]): `None` on a node that constructs no guest
+/// path (no `compute` and no instance of its own). It runs nothing, lists nothing, stops nothing,
+/// keeps no instance and refuses every console; the agent does not reconcile instances with it
+/// ([`Runtime::guests`]).
+impl<R: Runtime> Runtime for Option<R> {
+    fn kind(&self) -> Option<RuntimeKind> {
+        self.as_ref().and_then(R::kind)
+    }
+
+    fn guests(&self) -> bool {
+        self.as_ref().is_some_and(R::guests)
+    }
+
+    fn instances_kept(&self) -> std::io::Result<usize> {
+        self.as_ref().map_or(Ok(0), R::instances_kept)
+    }
+
+    async fn start(&self, inst: &Instance, disks: &[Disk]) -> Result<(), String> {
+        match self {
+            Some(r) => r.start(inst, disks).await,
+            None => Err(NO_COMPUTE.into()),
+        }
+    }
+
+    async fn attach(&self, uid: Uuid, disks: &[Disk]) -> Result<(), String> {
+        match self {
+            Some(r) => r.attach(uid, disks).await,
+            None => Err(NO_COMPUTE.into()),
+        }
+    }
+
+    async fn stop(&self, uid: Uuid) -> Result<(), String> {
+        match self {
+            Some(r) => r.stop(uid).await,
+            None => Err(NO_COMPUTE.into()),
+        }
+    }
+
+    async fn running(&self) -> Vec<Uuid> {
+        match self {
+            Some(r) => r.running().await,
+            None => Vec::new(),
+        }
+    }
+
+    async fn forget(&self, keep: &std::collections::BTreeSet<Uuid>) {
+        if let Some(r) = self {
+            r.forget(keep).await;
+        }
+    }
+
+    fn unsettled(&self) -> bool {
+        self.as_ref().is_some_and(R::unsettled)
+    }
+
+    async fn console_output(&self, uid: Uuid, max: u64) -> Result<Vec<u8>, String> {
+        match self {
+            Some(r) => r.console_output(uid, max).await,
+            None => Err(NO_COMPUTE.into()),
+        }
+    }
+
+    async fn console(&self, uid: Uuid) -> Result<Box<dyn ConsoleIo>, AttachError> {
+        match self {
+            Some(r) => r.console(uid).await,
+            None => Err(AttachError::Failed(NO_COMPUTE.into())),
+        }
     }
 }

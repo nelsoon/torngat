@@ -99,6 +99,11 @@ fn roles_of(node: &serde_json::Value) -> Vec<String> {
     r
 }
 
+/// The roles the node keeps in `data` (`roles.json`).
+fn kept_roles(data: &Path) -> String {
+    std::fs::read_to_string(data.join("roles.json")).unwrap()
+}
+
 #[test]
 fn init_gives_the_first_node_its_roles() {
     let dir = tempfile::tempdir().unwrap();
@@ -107,12 +112,18 @@ fn init_gives_the_first_node_its_roles() {
     let a = dir.path().join("a");
     let o = init(&a, &[]);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    // Kept on the node too, as its agent keeps the roles it is told: it starts with them.
+    assert_eq!(
+        kept_roles(&a),
+        r#"{"version":1,"roles":["controller","compute"]}"#
+    );
     assert_eq!(roles_of(&run(&a).node()), ["compute", "controller"]);
 
     // As chosen.
     let b = dir.path().join("b");
     let o = init(&b, &["--roles", "controller"]);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(kept_roles(&b), r#"{"version":1,"roles":["controller"]}"#);
     assert_eq!(roles_of(&run(&b).node()), ["controller"]);
 
     // An unknown role is refused before anything is made.

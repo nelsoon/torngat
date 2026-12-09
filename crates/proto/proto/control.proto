@@ -155,6 +155,11 @@ enum Kind {
   // One object per node, id "", the same for every node: the controllers a node may dial, JSON of
   // torngat_api::node::ControllerList. Operator information: never on a tenant route.
   CONTROLLERS = 9;
+  // One object per node, id "": the roles of the node's record (set by an administrator, never
+  // from what a node reports), JSON of torngat_api::node::NodeRoles. The node keeps them on disk
+  // and runs its guest paths only with `compute`; it takes them only from a complete comparison
+  // and the changes after it. A node that does not declare the kind is sent none.
+  ROLES = 10;
 }
 
 // Node to controller, at the start of a stream only: the inventory, in pages.

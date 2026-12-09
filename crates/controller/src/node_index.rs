@@ -335,6 +335,14 @@ pub(crate) struct MemberRow {
     rev: u64,
 }
 
+/// A node record, as far as nodes need it.
+struct NodeRow {
+    name: Name,
+    uid: Uuid,
+    /// What its node is told of its roles ([`World::roles_of`]).
+    roles: BTreeSet<torngat_api::node::Role>,
+}
+
 /// Every object that reaches nodes, decoded once, and the node identities' key hashes.
 #[derive(Default)]
 pub(crate) struct World {
@@ -363,8 +371,8 @@ pub(crate) struct World {
     providers: Table<ProviderNetwork>,
     hosts: Table<HostNetwork>,
     hosts_on: Groups<Name>,
-    /// A node record's name and uid.
-    nodes: Table<(Name, Uuid)>,
+    /// The node records.
+    nodes: Table<NodeRow>,
     nodes_named: Groups<Name>,
     nodes_by_uid: Groups<Uuid>,
     /// An identity's recorded key hash.
@@ -633,7 +641,7 @@ impl World {
                             .collect();
                         for u in changed {
                             for k in self.nodes_by_uid.get(&u) {
-                                t.node(self.nodes.ok(k).map(|(name, _)| name));
+                                t.node(self.nodes.ok(k).map(|r| &r.name));
                             }
                         }
                     }
@@ -656,14 +664,19 @@ impl World {
                 );
             }
             Kind::Node => {
-                let row = value
-                    .map(|v| unit(decode::<Node>(v).map(|n| (n.metadata.name, n.metadata.uid))));
+                let row = value.map(|v| {
+                    unit(decode::<Node>(v).map(|n| NodeRow {
+                        name: n.metadata.name,
+                        uid: n.metadata.uid,
+                        roles: n.spec.roles,
+                    }))
+                });
                 let row = self.noted(key, revision, row);
-                let old = self.nodes.ok(key).map(|(_, uid)| *uid);
+                let old = self.nodes.ok(key).map(|r| r.uid);
                 // Removed, or another node under that name (every node has a uid of its own).
                 let gone = match (&row, old) {
                     (None, _) => true,
-                    (Some(Ok((_, new))), Some(old)) => *new != old,
+                    (Some(Ok(new)), Some(old)) => new.uid != old,
                     _ => false,
                 };
                 self.swap(
@@ -854,12 +867,12 @@ impl World {
         }
     }
 
-    fn link_node(&mut self, key: &Key, row: &Result<(Name, Uuid), ()>, add: bool, t: &mut Touched) {
+    fn link_node(&mut self, key: &Key, row: &Result<NodeRow, ()>, add: bool, t: &mut Touched) {
         match row {
-            Ok((name, uid)) => {
-                self.nodes_named.set(name.clone(), key, add);
-                self.nodes_by_uid.set(*uid, key, add);
-                t.node(Some(name));
+            Ok(r) => {
+                self.nodes_named.set(r.name.clone(), key, add);
+                self.nodes_by_uid.set(r.uid, key, add);
+                t.node(Some(&r.name));
             }
             Err(()) => t.all = true,
         }
@@ -1020,6 +1033,23 @@ impl World {
         Ok(serde_json::to_vec(&list).ok())
     }
 
+    /// What `node` is told of its roles (JSON of [`torngat_api::node::NodeRoles`]): those of its
+    /// record, read from the store alone. Its revision is its own, kept by the sync side (moved
+    /// when its content changes). `Ok(None)` without a record (nothing is sent: the node keeps
+    /// the roles it has); `Err` while its record does not decode (likewise).
+    pub(crate) fn roles_of(&self, node: &Name) -> Result<Option<Vec<u8>>, ()> {
+        let Ok(key) = keys::node(node) else {
+            return Ok(None);
+        };
+        match self.nodes.rows.get(&key) {
+            None => Ok(None),
+            Some(Err(())) => Err(()),
+            Some(Ok(r)) => {
+                Ok(serde_json::to_vec(&torngat_api::node::NodeRoles::new(r.roles.clone())).ok())
+            }
+        }
+    }
+
     /// What `node` is wanted to hold now, as whole lists (the oracle's form).
     #[cfg(test)]
     pub(crate) fn set_for(&self, node: &Name) -> NodeSet {
@@ -1140,7 +1170,7 @@ impl World {
             .nodes_named
             .get(node)
             .find_map(|k| self.nodes.ok(k))
-            .map(|(_, uid)| *uid);
+            .map(|r| r.uid);
         interfaces::node_networks(networks, provider_networks, host_networks, me).ok()
     }
 

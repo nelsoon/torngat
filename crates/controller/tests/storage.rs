@@ -1166,7 +1166,7 @@ struct Agent {
     cfg: torngat_agent::AgentConfig,
     root: std::path::PathBuf,
     crypt: torngat_agent::storage::FakeCrypt,
-    task: tokio::task::JoinHandle<()>,
+    task: tokio::task::JoinHandle<torngat_agent::Stopped>,
 }
 
 impl Agent {
@@ -1891,7 +1891,7 @@ async fn agent(
     root: &tempfile::TempDir,
     runtime: &torngat_agent::FakeRuntime,
     crypt: &torngat_agent::storage::FakeCrypt,
-) -> tokio::task::JoinHandle<()> {
+) -> tokio::task::JoinHandle<torngat_agent::Stopped> {
     use torngat_agent::storage::FileDriver;
     let dir = root.path().join("data");
     if !dir.exists() {
