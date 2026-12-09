@@ -195,8 +195,8 @@ pub enum OfflineError {
     /// The vote is below the log's last entry: no Raft replica writes that.
     #[error("the vote ({vote}) is below the log's last entry ({last})")]
     VoteBelowLog { vote: StoredVote, last: LogPosition },
-    /// The log and the state machine disagree in a way Raft would refuse to start with, or could
-    /// not repair; the reason names log positions only.
+    /// The log and the state machine disagree in a way Raft would refuse to start with or could
+    /// not repair, or that no replica writes; the reason names log positions only.
     #[error("the store's log and state machine disagree: {0}")]
     Inconsistent(String),
     #[error("storage: {0}")]
@@ -401,7 +401,8 @@ fn forced(at: LogPosition, node: Node) -> io::Result<(VoteOf<TypeConfig>, EntryO
 ///   directory without an initialized store;
 /// - [`OfflineError::Moved`] when its vote or its last entry is not what the caller read;
 /// - [`OfflineError::NotAVoter`] when `id` is not a voter in every membership the store holds;
-/// - every state openraft would refuse to start unforced, or could not repair:
+/// - every state openraft would refuse to start unforced or could not repair, and the states
+///   no replica writes:
 ///   [`OfflineError::LogBehindApplied`] when its state machine applied past its log (which
 ///   openraft repairs at a start), [`OfflineError::Inconsistent`] when its log and its state
 ///   machine disagree otherwise (see [`consistent`]);
@@ -503,9 +504,9 @@ async fn force(
 ///   kept as a guard);
 /// - an applied entry below the purged one (purged entries the state machine never applied);
 /// - an applied entry at an index past the last one: [`OfflineError::LogBehindApplied`] when it
-///   is above the last one (a hole openraft fills at a start by purging up to the applied entry),
-///   refused as inconsistent when it is below (a later leader's entries before it, which no purge
-///   removes);
+///   is above the last one (a hole openraft fills at a start by purging up to the applied entry);
+///   when it is below (a later leader's entries before it), refused as inconsistent because no
+///   replica writes this state (openraft does not strictly refuse it);
 /// - a log entry at the applied index that is not the applied entry (which covers an applied
 ///   entry above the last one at an index the log holds, refused by openraft), or, when the
 ///   purged entry is at or past the applied index, a purged entry other than the applied one.
@@ -538,7 +539,8 @@ fn consistent(
                 Err(OfflineError::LogBehindApplied { last, applied })
             } else {
                 no(format!(
-                    "the applied entry {applied} is past the last one {last}, of an earlier leader"
+                    "the applied entry {applied} is past the last one {last}, of an earlier \
+                     leader: no replica writes this state"
                 ))
             };
         }
@@ -769,7 +771,7 @@ mod tests {
                 at(5, 1, 9),
             ),
             (
-                "an applied entry past the last one, of an earlier leader",
+                "an applied entry past the last one, of an earlier leader: no replica writes this",
                 at(3, 2, 8),
                 vec![at(5, 2, 9)],
                 at(4, 1, 10),
