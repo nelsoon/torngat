@@ -540,7 +540,7 @@ impl<T> Job<T> {
         };
         let lost = |e: tonic::Status| {
             tracing::warn!(error = %e, "cannot read an upload from the controller");
-            "the upload could not be read: trying again".to_owned()
+            "the upload could not be read".to_owned()
         };
         let mut stream = self
             .client
