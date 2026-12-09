@@ -105,6 +105,16 @@ enum State {
         forced: Position,
         aside: String,
     },
+    /// The recovery was refused by the leader of the controllers it replaced (the meeting rule,
+    /// #234 10c): this controller stood down for good. `torngatd run` starts only its agent and a
+    /// control endpoint that sends nodes to `leader`; `torngatd member reset` ends it.
+    Void {
+        version: u32,
+        cluster: String,
+        id: NodeId,
+        forced: Position,
+        leader: crate::meeting::Pointed,
+    },
 }
 
 impl State {
@@ -117,6 +127,12 @@ impl State {
                 ..
             }
             | State::Swap {
+                version,
+                cluster,
+                id,
+                ..
+            }
+            | State::Void {
                 version,
                 cluster,
                 id,
@@ -179,6 +195,7 @@ fn read_state(data: &Path, m: &member::MemberConfig) -> Res<Option<State>> {
     let aside = match &state {
         State::Swap { aside, .. } => Some(aside),
         State::Forced { aside, .. } => aside.as_ref(),
+        State::Void { .. } => None,
     };
     if let Some(aside) = aside
         && (aside.is_empty() || aside.contains('/') || aside.starts_with('.'))
@@ -186,6 +203,79 @@ fn read_state(data: &Path, m: &member::MemberConfig) -> Res<Option<State>> {
         return Err(format!("{}: not a directory name: {aside:?}", path.display()).into());
     }
     Ok(Some(state))
+}
+
+/// Records that this controller, member `m`, stood down ([`State::Void`]): its store's recovery
+/// (`forced`) was refused by `leader`. Written whole and durably, before its run ends.
+pub(crate) fn write_void(
+    data: &Path,
+    m: &member::MemberConfig,
+    forced: LogPosition,
+    leader: &crate::meeting::Pointed,
+) -> Res<()> {
+    write_state(
+        data,
+        &State::Void {
+            version: VERSION,
+            cluster: m.cluster.clone(),
+            id: m.id,
+            forced: forced.into(),
+            leader: leader.clone(),
+        },
+    )
+}
+
+/// What `torngatd run` finds on `data`: no recovery state (`None`), or the leader a controller
+/// that stood down sends nodes to (phase `void`). Any other phase refuses, as [`refuse_if_cut`].
+/// A state of another membership than `cfg`'s is refused too; on a node that is no longer a
+/// controller member (it left since it stood down) a void state is removed: its membership ended.
+pub(crate) fn at_run(data: &Path, cfg: &NodeConfig) -> Res<Option<crate::meeting::Pointed>> {
+    let path = data.join(STATE_FILE);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let Some(m) = member::of(cfg)?.filter(|_| cfg.role == Role::Controller) else {
+        let raw = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        if matches!(
+            serde_json::from_slice::<State>(&raw),
+            Ok(State::Void { .. })
+        ) {
+            remove_state(data)?;
+            tracing::warn!(path = %path.display(),
+                "removed: this controller stood down after a refused recovery, and its membership \
+                 has ended since");
+            return Ok(None);
+        }
+        return refuse_if_cut(data).map(|()| None);
+    };
+    match read_state(data, m)? {
+        Some(State::Void { leader, .. }) => Ok(Some(leader)),
+        _ => refuse_if_cut(data).map(|()| None),
+    }
+}
+
+/// The leader a controller that stood down names (phase `void` of `recover.json`), for
+/// `torngatd member reset`, which may run on it (and removes the file once done); `None` without a
+/// recovery state. Any other phase refuses, as [`refuse_if_cut`].
+pub(crate) fn void_or_refuse(data: &Path) -> Res<Option<crate::meeting::Pointed>> {
+    let path = data.join(STATE_FILE);
+    let raw = match std::fs::read(&path) {
+        Ok(r) => r,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", path.display()).into()),
+    };
+    match serde_json::from_slice::<State>(&raw) {
+        Ok(State::Void {
+            version, leader, ..
+        }) if version == VERSION => Ok(Some(leader)),
+        _ => refuse_if_cut(data).map(|()| None),
+    }
+}
+
+/// Removes `recover.json` of a controller that stood down, once `torngatd member reset` has
+/// cleared it.
+pub(crate) fn remove_void(data: &Path) -> Res<()> {
+    remove_state(data)
 }
 
 /// Writes `state` as `recover.json`, whole and durably.
@@ -763,6 +853,16 @@ async fn recover_with(
             );
             return Ok(());
         }
+        Some(State::Void { leader, .. }) => {
+            return Err(format!(
+                "this controller stood down: its store's recovery was refused by {} (member {}), \
+                 the leader of the controllers it replaced, which led since before it. It is not \
+                 recovered again: reset it (`torngatd member reset`) and give it the role \
+                 again on that cluster",
+                leader.node, leader.id
+            )
+            .into());
+        }
         Some(State::Forced { aside, .. }) => {
             remove_cut(data, aside.as_deref())?;
             return Err(
@@ -797,6 +897,8 @@ fn abandon(
         .ok()
         .and_then(|raw| serde_json::from_slice::<State>(&raw).ok());
     let aside = match &state {
+        // Not written by a recovery: never removed here.
+        Some(State::Void { .. }) => return e,
         Some(State::Swap { .. }) => {
             return format!(
                 "{e} (the recovery is at its swap: run `torngatd recover-store` again)"
@@ -986,6 +1088,7 @@ async fn recover_copy(
                 })
                 .collect(),
             state: RecoveryState::Active,
+            refused_by: None,
         };
         fix_up(&store, data, &me.node, asked, recovery).await
     }
@@ -1117,7 +1220,24 @@ async fn fix_up(
     recovery: Recovery,
 ) -> Res<(Recovered, Vec<Name>, Vec<Name>)> {
     let id = recovery.id;
-    torngat_members::recovery::write_recovery(store, recovery).await?;
+    let written = torngat_members::recovery::write_recovery(store, recovery).await?;
+    // Once it is written the copy's whole log is applied: each old voter's address and key as its
+    // record holds them now (the tail may have changed them), which the meeting rule dials.
+    let now = torngat_members::read(store).await?;
+    torngat_members::recovery::update_recovery(store, written.generation, |r| {
+        let mut changed = false;
+        for v in &mut r.old_voters {
+            if let Some((_, rec)) = now.records().find(|(i, _)| *i == v.id)
+                && (rec.address != v.address || rec.spki_sha256 != v.spki_sha256)
+            {
+                v.address = rec.address;
+                v.spki_sha256.clone_from(&rec.spki_sha256);
+                changed = true;
+            }
+        }
+        changed
+    })
+    .await?;
     // Written through Raft: every entry before it, the forced one included, is committed.
     let (voters, nodes): (BTreeSet<NodeId>, BTreeSet<NodeId>) = store
         .raft()

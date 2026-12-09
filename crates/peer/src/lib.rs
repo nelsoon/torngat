@@ -17,6 +17,8 @@
 //!   needs; then the call's envelope names this cluster, that member and this replica, and an
 //!   append is checked entry by entry ([`append`]) before Raft sees it.
 //! - [`read::ReadIndexClient`]: one read on this replica behind a read index of the leader.
+//! - [`recovered`]: the meeting rule's call (#234), by which a controller forced to run alone
+//!   tells a voter of the membership it replaced that it was recovered; that voter decides.
 //!
 //! **Protocol numbers.** A member supports its own number and the previous one
 //! ([`Protocol`]): it accepts a request in either and answers in the request's number, and it
@@ -71,6 +73,7 @@ pub mod listen;
 pub mod members;
 pub mod network;
 pub mod read;
+pub mod recovered;
 mod service;
 pub mod stored;
 pub mod wire;

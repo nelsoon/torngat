@@ -83,7 +83,53 @@ message ReadIndexReply {
   bytes index = 3;
 }
 
+// A controller forced to run alone (`torngatd recover-store`) tells a voter of the membership its
+// recovery replaced that it was recovered (#234, the meeting rule). Only a voter of the receiver's
+// membership whose record is a controller's may make the call. Added after protocol 1's first
+// release, in the same number: a member that does not know it refuses it as an unknown call
+// (`UNIMPLEMENTED`), and is asked again.
+message RecoveredRequest {
+  Envelope envelope = 1;
+  // The recovery's generation (1, then one more for each recovery of the cluster).
+  uint64 generation = 2;
+  // The forced membership entry's log id: its term, its leader (the caller) and its index.
+  uint64 forced_term = 3;
+  uint64 forced_leader = 4;
+  uint64 forced_index = 5;
+  // Milliseconds since the recovery was made, on the caller's clock.
+  uint64 age_ms = 6;
+}
+
+message RecoveredReply {
+  Envelope envelope = 1;
+  // What the old voter is, and what it did.
+  enum Answer {
+    ANSWER_UNSPECIFIED = 0;
+    // It follows a working leader: nothing done (the caller asks that leader too).
+    FOLLOWS = 1;
+    // It leads, a quorum confirms it now, and it has led since before the recovery: nothing
+    // done; the caller stops for good.
+    REFUSED = 2;
+    // It ended its membership, written before this answer.
+    LEFT = 3;
+    // It has had no working leader for a short while (an election, a start): nothing done; ask
+    // again.
+    WAIT = 4;
+  }
+  Answer answer = 2;
+  // The leader it follows (FOLLOWS), or itself (REFUSED); 0 otherwise.
+  uint64 leader_id = 3;
+  // FOLLOWS only, as the old voter's own member records hold that leader (empty when they do
+  // not): its node name, its peer listener ("ip:port") and the SHA-256 (lowercase hex) of its
+  // recorded key. The caller calls a leader that is not an old voter of its recovery record
+  // there (#234, 10c round 1). Added fields: a reader that does not know them ignores them.
+  string leader_node = 4;
+  string leader_address = 5;
+  string leader_spki_sha256 = 6;
+}
+
 // What members ask of each other beside Raft.
 service Cluster {
   rpc ReadIndex(ReadIndexRequest) returns (ReadIndexReply);
+  rpc Recovered(RecoveredRequest) returns (RecoveredReply);
 }

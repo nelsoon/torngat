@@ -202,13 +202,17 @@ fn decode(plain: &[u8]) -> Res<Contents> {
 /// not the backup's history identifier (the restored store starts a new history), not its
 /// administrator keys (the restore writes the key given: no key removed since the backup comes
 /// back) and not the admin token's digest of a version before them (without it, such a version
-/// refuses the restored store).
+/// refuses the restored store), and not the recovery record (#234: it names the old voters of the
+/// backup's cluster).
 fn restored(key: &Key, me: &Key) -> Result<bool, torngat_store::KeyError> {
     Ok(key != me
         && !key.has_prefix(&keys::join_tokens()?)
         && *key != keys::sync_history()?
         && *key != admin_keys_key()?
-        && *key != former_token_key()?)
+        && *key != former_token_key()?
+        // A recovery of the backup's cluster (its old voters, its state) says nothing of the
+        // restored cluster, which has a new uid and a new member: never carried over (#234, 10c).
+        && *key != torngat_members::recovery::recovery_key()?)
 }
 
 /// A backup's value of `key` as the restored store gets it: a node identity without its renewal
@@ -1117,6 +1121,15 @@ mod tests {
         ] {
             assert!(restored(&key, &me).unwrap(), "{}", key.as_str());
         }
+    }
+
+    /// A restore leaves out the recovery record (#234, 10c): it names the old voters of the
+    /// backup's cluster, whom the restored cluster, with its new member, must never call.
+    #[test]
+    fn a_restore_drops_the_recovery_record() {
+        let me = keys::node_identity(&Name::new("c1").unwrap()).unwrap();
+        let key = torngat_members::recovery::recovery_key().unwrap();
+        assert!(!restored(&key, &me).unwrap());
     }
 
     /// The administrator key the tests restore with.

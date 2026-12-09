@@ -87,6 +87,50 @@ fn the_recovery_state_known_answers() {
     refuse_if_cut(dir.path()).unwrap();
 }
 
+/// Phase `void` (#234, 10c): a controller whose recovery the old leader refused. Its known answer
+/// (added, never edited), read back, refused by `refuse_if_cut` (so by the commands that open the
+/// store), and its leader given to `member reset`; anything else of its shape is refused.
+#[test]
+fn the_void_recovery_state_known_answer() {
+    let forced = Position {
+        term: 7,
+        leader: 1,
+        index: 42,
+    };
+    let leader = crate::meeting::Pointed {
+        id: 2,
+        node: torngat_api::Name::new("c2").unwrap(),
+        control: Some("192.0.2.2:7443".parse().unwrap()),
+    };
+    let state = State::Void {
+        version: 1,
+        cluster: UID.into(),
+        id: 1,
+        forced,
+        leader: leader.clone(),
+    };
+    let text = format!(
+        r#"{{"phase":"void","version":1,"cluster":"{UID}","id":1,"forced":{{"term":7,"leader":1,"index":42}},"leader":{{"id":2,"node":"c2","control":"192.0.2.2:7443"}}}}"#
+    );
+    assert_eq!(serde_json::to_string(&state).unwrap(), text);
+    let m = member_of(UID, 1);
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(STATE_FILE), &text).unwrap();
+    assert_eq!(read_state(dir.path(), &m).unwrap(), Some(state));
+    assert!(refuse_if_cut(dir.path()).is_err());
+    assert_eq!(void_or_refuse(dir.path()).unwrap(), Some(leader));
+    for bad in [
+        text.replace(r#""version":1"#, r#""version":2"#),
+        text.replace(r#""id":2,"#, r#""id":2,"x":1,"#),
+        text.replace(r#","leader":{"#, r#","aside":"x","leader":{"#),
+        text.replace(r#""id":1,"#, r#""id":2,"#),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(STATE_FILE), &bad).unwrap();
+        assert!(read_state(dir.path(), &m).is_err(), "{bad}");
+    }
+}
+
 /// Every file under `dir`, with its bytes, by path relative to `dir`.
 fn tree(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {

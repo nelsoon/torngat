@@ -811,6 +811,10 @@ fn ctx(data: &Path, ca: &Arc<Ca>, key: &torngat_agent::NodeKey) -> Ctx {
         ignored_addresses: std::sync::Mutex::default(),
         ignored_joins: std::sync::Mutex::default(),
         promotion: None,
+        guard: crate::meeting::Guard::new(
+            tokio::time::Instant::now(),
+            crate::meeting::Timing::QUICK,
+        ),
         on_loopback: true,
     }
 }
@@ -1506,8 +1510,19 @@ async fn a_controller_member_removed_while_stopped_leaves_once_started_again() {
     };
     // Started again, as `run_controller` starts.
     let (tell, instructions) = tokio::sync::watch::channel(None::<Vec<u8>>);
-    let leave = tokio::spawn(member::follow_as_controller(d.to_path_buf(), instructions));
+    let guard =
+        crate::meeting::Guard::new(tokio::time::Instant::now(), crate::meeting::Timing::QUICK);
+    let (_left, left) = tokio::sync::watch::channel(false);
+    let leave = tokio::spawn(member::follow_as_controller(
+        d.to_path_buf(),
+        instructions,
+        guard.clone(),
+        left,
+    ));
     let (opened, ..) = crate::open_member(d, &cfg, &agent_cfg).await.unwrap();
+    // Its replica's leaders watched for the leave guard, as `run_controller` does: the leader
+    // refuses it as removed, so it has no working leader and leaves once the guard's wait is over.
+    guard.follow(opened.wired.clone());
     let unused = SocketAddr::from(([127, 0, 0, 1], 0));
     let at = crate::Addresses {
         api: unused,

@@ -189,14 +189,17 @@ services: nothing can be changed in the cluster. Two ways out:
   controller's copy of the store holds, which is often newer than the last backup. It is for disaster recovery only.
 
 Do not use `recover-store` when the other controllers are only down for a while, or cut off by the network: bring them
-back instead, and the cluster goes on by itself. A recovery next to a controller that still runs with a majority makes
-two clusters with the same keys.
+back instead, and the cluster goes on by itself. A recovery next to controllers that still run with a majority is
+undone only when the recovered controller reaches them and their leader has led since more than a minute before the
+recovery (see [The other controllers](#the-other-controllers)): the recovered controller then stands down, and what
+was written to it in between is lost. If their leader changed after the recovery, they leave instead, and what they
+hold is lost.
 
 ### Before you start
 
-1. Make sure that every other controller is off, and stays off. Each one still holds the cluster's CA key and platform
-   key, and its copy of the store, where it is still a voter. Until a later version, nothing tells it about the
-   recovery: **never start two of them together** after a recovery, they could form a majority of their own.
+1. Make sure that every other controller is off. Each one still holds the cluster's CA key and platform key, and its
+   copy of the store, where it is still a voter, until it stands down after the recovery (see
+   [The other controllers](#the-other-controllers)).
 2. On the remaining controller, stop `torngatd` (`systemctl stop torngatd`).
 3. Look at what its copy holds, which changes nothing:
 
@@ -277,23 +280,57 @@ gone.
 
 ### The other controllers
 
-Keep each one off. Before one starts again, on that node: stop `torngatd` and run `torngatd member reset` (type `yes`
-when asked; on the controller you ran `torngatd init` on, add `--controller <host>:7443` with the recovered
+The recovered controller calls each of them at its peer address, every 10 seconds (every minute after 10 minutes),
+for as long as one has not answered that it left: a former controller lost for good is called every minute for
+ever, and holds the leadership on the recovered controller, until a way to forget it comes (#240, `forget`). If you
+have given the role `controller` to other nodes since and leadership moved to one of them, it is handed back to the
+recovered controller for these calls whenever that one is up and caught up. Once the recovered controller is being
+removed, or is no longer a controller, nobody calls the former controllers any more (the leader logs `nobody calls
+them any more` every minute): reset each one that comes back by hand (below). A former controller that starts again
+is called within that time and stands down by itself:
+
+- if its own copy has no working leader, or it leads and began to lead less than a minute before the recovery or
+  after it, it leaves: it writes itself away as a plain node and deletes its copy of the store and the keys it holds
+  at its next start. One that has had no
+  working leader for less than a minute (an election) is asked again;
+- if it follows a working leader, it keeps going: the answer of that leader decides. The recovered controller calls
+  that leader too, also one it does not know (made a controller on that side after the split), where the former
+  controller's records place it (never a controller of its own cluster, and a former one only under the name and key
+  it holds for it);
+- if it leads, and has led since more than a minute before the recovery, it refuses. The cluster that never lost its
+  majority wins: see [A recovery refused](#a-recovery-refused).
+
+A former controller also leaves only when its own copy confirms that its membership ended, or after a minute without a
+working leader: an instruction to leave that only another controller gives is not acted on before.
+
+You may still reset one by hand before it starts: on that node, stop `torngatd` and run `torngatd member reset` (type
+`yes` when asked; on the controller you ran `torngatd init` on, add `--controller <host>:7443` with the recovered
 controller's control endpoint). It deletes its copy of the store and the keys it holds, and makes it a plain node.
-Then give it the role `controller` again if it should be one: it becomes a new member and takes the keys again, as
-the first time.
+Either way, give it the role `controller` again if it should be one: it becomes a new member and takes the keys again,
+as the first time.
 
 Standby controllers need nothing: the cluster is the same, so a kept standby, once it reaches the recovered
 controller, drops its copy and joins again under a new member number by itself (`torngat member list` shows it); one
 not kept is told to leave, and drops its copy at its next start.
 
-Until a later version, a former controller that starts without that reset is not reliably stopped. If its own side
-has no leader and its node reaches the recovered controller, it is told to leave and is wiped at its next start; the
-recovered controller refuses it as a controller. Two of them started together may instead form a cluster of their
-own with the same keys. If the recovery was a mistake (the other voters were up behind a network split), the voters
-of that healthy majority can be told to leave and wiped this way whenever their side has no leader. A former
-controller that was being removed at the time of the recovery is told to leave only once the recovered controller
-has ended its removal, and none is told while its list of controllers names no other controller. Reset every former controller by hand before you start it.
+A former controller whose list of controllers names no other controller does not leave (it answers that it waits,
+and is asked again): reset it by hand. A former controller the recovered controller cannot reach (another network, a
+firewall on its peer port) is not told: two of them started together there form a cluster of their own with the same
+keys until they are reset. If the other side removed the recovered controller while they were apart, it refuses
+its calls: the recovered controller logs `the connection to an old voter closed before TLS` every minute and
+does not stand down (once, it can also be a former controller that was stopping). Decide which side to keep and reset the controllers of the other by hand. A former controller of
+an earlier version does not know the call (logged every minute): upgrade it, or reset it by hand. A restore does not
+carry a recovery over: the restored cluster never calls the former controllers.
+
+### A recovery refused
+
+When a former controller refuses, the recovered controller stands down for good: it logs `the recovery of this store
+was refused by the leader of the controllers it replaced`, writes `/var/lib/torngat/recover.json` (phase `void`),
+and, at each start, serves no store and no API: its control endpoint only sends nodes to that leader. Nothing it
+accepted since the recovery is kept. Nodes that joined the cluster only after the recovery are unknown to the
+cluster that refused it: join them to it again (a new join token). `torngatd recover-store` refuses on it. On that node, stop `torngatd`, run
+`torngatd member reset` (type `yes`; on the controller you ran `torngatd init` on, it dials the leader that refused
+unless you give `--controller`), then give it the role `controller` again on that cluster if it should be one.
 
 ### Grow back
 

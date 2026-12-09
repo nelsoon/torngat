@@ -20,7 +20,8 @@ use torngat_proto::peer::v1::election_server::Election;
 use torngat_proto::peer::v1::replication_server::Replication;
 use torngat_proto::peer::v1::snapshot_server::Snapshot;
 use torngat_proto::peer::v1::{
-    RaftReply, RaftRequest, ReadIndexReply, ReadIndexRequest, SnapshotChunk,
+    RaftReply, RaftRequest, ReadIndexReply, ReadIndexRequest, RecoveredReply, RecoveredRequest,
+    SnapshotChunk,
 };
 use torngat_store::{NodeId, Raft, StoreError, TypeConfig};
 
@@ -502,14 +503,20 @@ pub(crate) struct ClusterService {
     authority: Arc<Authority>,
     stats: Arc<Stats>,
     log: LogLimit,
+    meeting: Option<crate::recovered::Meeting>,
 }
 
 impl ClusterService {
-    pub(crate) fn new(authority: Arc<Authority>, stats: Arc<Stats>) -> Self {
+    pub(crate) fn new(
+        authority: Arc<Authority>,
+        stats: Arc<Stats>,
+        meeting: Option<crate::recovered::Meeting>,
+    ) -> Self {
         Self {
             authority,
             stats,
             log: LogLimit::default(),
+            meeting,
         }
     }
 }
@@ -527,9 +534,46 @@ impl Cluster for ClusterService {
         }
         r
     }
+
+    async fn recovered(
+        &self,
+        req: Request<RecoveredRequest>,
+    ) -> Result<Response<RecoveredReply>, Status> {
+        let member = caller(&req)?.id;
+        let r = self.answer_recovered(req).await;
+        if let Err(s) = &r {
+            refused(&self.log, &self.stats, member, s);
+        }
+        r
+    }
 }
 
 impl ClusterService {
+    /// The meeting rule's call, from a voter whose record is a controller's (the gate): its
+    /// envelope and its forced entry checked, then this member's answer ([`crate::recovered`]).
+    /// Without a [`crate::recovered::Meeting`] it is refused as unknown, as a member of an earlier
+    /// release refuses it.
+    async fn answer_recovered(
+        &self,
+        req: Request<RecoveredRequest>,
+    ) -> Result<Response<RecoveredReply>, Status> {
+        let caller = caller(&req)?;
+        let Some(meeting) = &self.meeting else {
+            return Err(Refusal::UnknownCall.status());
+        };
+        let msg = req.into_inner();
+        let protocol = self
+            .authority
+            .check_envelope(&caller, msg.envelope.as_ref())
+            .map_err(|r| r.status())?;
+        let told = crate::recovered::told(caller.id, &msg)?;
+        let answer = meeting(told).await;
+        Ok(Response::new(RecoveredReply {
+            envelope: Some(self.authority.answer(&caller, protocol)),
+            ..crate::recovered::to_wire(answer, self.authority.store().id())
+        }))
+    }
+
     /// A read index of this replica, which must lead: in the answer to this one request, never
     /// cached nor shared between requests.
     async fn answer_read_index(

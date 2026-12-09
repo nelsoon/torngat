@@ -46,6 +46,7 @@ use torngat_pki::{Ca, JoinToken, ServerRole, TpmPolicy};
 mod backup;
 mod boot;
 mod certs;
+mod meeting;
 mod member;
 mod node_key;
 mod promotion;
@@ -1568,7 +1569,9 @@ async fn run(
     // First of all, the state directory, held until the process ends: `member reset` refuses
     // while it is, and a second daemon on the same directory does not start.
     let _running = hold_state(&data)?;
-    recover::refuse_if_cut(&data)?;
+    // A recovery cut short refuses; a controller that stood down after its recovery was refused
+    // runs as one (`run_void`).
+    let void = recover::at_run(&data, &node_config(&data)?)?;
     // Then: a marker of an earlier run of the daemon in this boot says nothing about this one,
     // and the store, the keys and the listeners below can take a while. The agent clears it again
     // when it starts.
@@ -1594,6 +1597,9 @@ async fn run(
 
     if cfg.role == Role::Agent {
         return run_node(data, cfg, agent_cfg, runtime, driver).await;
+    }
+    if let Some(leader) = void {
+        return run_void(data, agent_cfg, runtime, driver, control, leader).await;
     }
     run_controller(
         data,
@@ -1761,6 +1767,7 @@ struct Ending<'a> {
     stops: &'a Stops,
     agent: &'a mut Task<()>,
     leave: &'a mut Task<Res<&'static str>>,
+    lineage: &'a mut Task<Res<&'static str>>,
     peer_renewer: &'a mut Task<()>,
     store: &'a torngat_store::Store,
 }
@@ -1775,6 +1782,9 @@ impl Ending<'_> {
                 Ok(())
             }
             r = &mut *self.leave => left(r),
+            // The recovery of its store was refused: `recover.json` phase `void` is written, and
+            // the next run starts only what a controller that stood down runs.
+            r = &mut *self.lineage => left(r),
             r = &mut *self.agent => Err(format!("agent stopped: {r:?}").into()),
             r = &mut *self.peer_renewer =>
                 Err(format!("peer certificate renewal stopped: {r:?}").into()),
@@ -1806,18 +1816,20 @@ async fn run_controller(
 ) -> Res<()> {
     // First: every stop signal from here on is counted.
     let stops = Stops::listen();
-    let (told, instructions) = tokio::sync::watch::channel(None::<Vec<u8>>);
-    agent_cfg.member = Some(Arc::new(move |json| {
-        told.send_if_modified(|v| {
-            let changed = *v != json;
-            *v = json;
-            changed
-        });
-    }));
+    let started = tokio::time::Instant::now();
+    let timing = meeting::Timing::DEFAULT;
+    let guard = meeting::Guard::new(started, timing);
+    let (left_tx, left_rx) = tokio::sync::watch::channel(false);
+    let instructions = member_instructions(&mut agent_cfg);
     // A task of its own: on a stop signal it is not dropped (which would kill its tools), the
     // process ends around it (`exit_now`).
     let mut agent_task = tokio::spawn(agent(agent_cfg.clone(), runtime, driver));
-    let mut leave = tokio::spawn(member::follow_as_controller(data.clone(), instructions));
+    let mut leave = tokio::spawn(member::follow_as_controller(
+        data.clone(),
+        instructions,
+        guard.clone(),
+        left_rx,
+    ));
     let (opened, issuer, peer_cert, peer_until) = match open_member(&data, &cfg, &agent_cfg).await {
         Ok(o) => o,
         Err(e) => {
@@ -1825,6 +1837,18 @@ async fn run_controller(
         }
     };
     let store = opened.wired.store.clone();
+    // The meeting rule (#234): its replica's leaders watched for the leave guard and for its
+    // answer to a controller recovered alone, and the recovery record followed.
+    let watch = guard.follow(opened.wired.clone());
+    let meeting = meeting::OldVoter::new(watch, data.clone(), timing, left_tx).meeting();
+    let (first_round, first_done) = tokio::sync::oneshot::channel();
+    let mut lineage = tokio::spawn(meeting::lineage(
+        opened.wired.clone(),
+        data.clone(),
+        opened.m.clone(),
+        timing,
+        first_round,
+    ));
     // Its peer listener as soon as its store is open, before anything waits for a leader (a voter
     // that waited before it listened could keep the others from electing one), and the renewal of
     // its peer certificate: both for the whole run, so that a voter whose services wait to start
@@ -1833,7 +1857,7 @@ async fn run_controller(
     let peer = {
         let (w, own) = (opened.wired.clone(), opened.wired.clone());
         tokio::spawn(member::listen(
-            move || w.listener(None),
+            move || w.listener(None).with_meeting(meeting.clone()),
             move || own.own().map(|m| m.address),
             peer_stopped,
         ))
@@ -1848,10 +1872,17 @@ async fn run_controller(
         stops: &stops,
         agent: &mut agent_task,
         leave: &mut leave,
+        lineage: &mut lineage,
         peer_renewer: &mut peer_renewer,
         store: &store,
     };
+    // A forced controller asks the controllers its recovery replaced once before it serves any
+    // node (bounded): one that must stand down does so before it serves.
+    let mut first = after_first_round(first_done, timing.first_round, ending.any()).await;
     let (stop, services) = loop {
+        if let Some(s) = first.take() {
+            break (s, None);
+        }
         let started = tokio::select! {
             r = start_services(&data, &cfg, &agent_cfg, at, &opened) => r,
             s = ending.any() => break (s, None),
@@ -1905,6 +1936,127 @@ async fn run_controller(
     let second = stops.reached(if stop.by_signal { 2 } else { 1 });
     let stopped = race_stop(stopping, second, STOP_LIMIT).await;
     exit_now(stop_result(stop.result, stopped))
+}
+
+/// Waits, before a controller's services start, for the meeting rule's first round (`first`, at
+/// most `bound`), or for the run's `ending`, which is taken first when both are there: `Some`
+/// when the run ends. A first round that ends untold (`first` dropped: the controller stood down,
+/// or its round failed for good) waits for the ending that follows, so the services never start
+/// after it.
+async fn after_first_round<S>(
+    first: tokio::sync::oneshot::Receiver<()>,
+    bound: Duration,
+    ending: impl std::future::Future<Output = S>,
+) -> Option<S> {
+    tokio::pin!(ending);
+    tokio::select! {
+        biased;
+        s = &mut ending => Some(s),
+        r = tokio::time::timeout(bound, first) => match r {
+            Ok(Err(_)) => Some(ending.await),
+            Ok(Ok(())) | Err(_) => None,
+        },
+    }
+}
+
+/// What the controller tells the node's agent of its membership (`agent_cfg.member`), kept from
+/// now on: the last instruction, changed only when another comes.
+fn member_instructions(
+    agent_cfg: &mut torngat_agent::AgentConfig,
+) -> tokio::sync::watch::Receiver<Option<Vec<u8>>> {
+    let (told, instructions) = tokio::sync::watch::channel(None::<Vec<u8>>);
+    agent_cfg.member = Some(Arc::new(move |json| {
+        told.send_if_modified(|v| {
+            let changed = *v != json;
+            *v = json;
+            changed
+        });
+    }));
+    instructions
+}
+
+/// `run` on a controller that stood down (`recover.json` phase `void`, #234 10c): its store's
+/// recovery was refused by `leader`, the leader of the controllers it replaced. It opens no store
+/// and starts no peer listener and no API: only its agent, what the controller tells it of its
+/// membership (a leave is taken once the leave guard allows it: with no replica, a minute after
+/// the start), and a control endpoint at `control` that refuses every call as a controller that
+/// does not lead, naming `leader`: nodes go back to the old side at their next round. Its store
+/// stays as it is until `torngatd member reset`. Ends as a controller's run does.
+async fn run_void(
+    data: PathBuf,
+    mut agent_cfg: torngat_agent::AgentConfig,
+    runtime: torngat_agent::qemu::QemuRuntime,
+    driver: torngat_agent::storage::Builtin,
+    control: SocketAddr,
+    leader: meeting::Pointed,
+) -> Res<()> {
+    let stops = Stops::listen();
+    let guard = meeting::Guard::new(tokio::time::Instant::now(), meeting::Timing::DEFAULT);
+    let (_never, left_rx) = tokio::sync::watch::channel(false);
+    let instructions = member_instructions(&mut agent_cfg);
+    let mut agent_task = tokio::spawn(agent(agent_cfg, runtime, driver));
+    let mut leave = tokio::spawn(member::follow_as_controller(
+        data.clone(),
+        instructions,
+        guard,
+        left_rx,
+    ));
+    tracing::error!(leader = leader.id, node = %leader.node, control = ?leader.control,
+        "this controller stood down: its store's recovery was refused by the leader of the \
+         controllers it replaced. It serves no store and no API, and sends nodes to that leader. \
+         Reset it (`torngatd member reset`) and give it the role again on that cluster");
+    let endpoint = async {
+        let pki = data.join("pki");
+        let ca = Ca::load(&pki)?;
+        let now = time::OffsetDateTime::now_utc();
+        let cert = certs::ServerCert::load_or_issue(&pki, ServerRole::Controller, &ca, now)?;
+        let tls = torngat_controller::TlsConfig {
+            cert: cert.slot()?,
+            client_ca_pem: ca.cert_pem().as_bytes().to_vec(),
+        };
+        let l = torngat_controller::tls::listen(control, torngat_controller::CONTROL_BACKLOG)?;
+        Res::Ok((l, tls))
+    };
+    let (listener, tls) = match endpoint.await {
+        Ok(e) => e,
+        Err(e) => {
+            exit_now(stop_after_open_failure(e, &stops, Formats::process(), STOP_LIMIT).await)
+        }
+    };
+    let known = torngat_controller::leader::Known {
+        id: leader.id,
+        node: Some(leader.node),
+        control: leader.control,
+        api: None,
+        join: None,
+    };
+    let (stop_server, stop) = torngat_controller::Stop::new();
+    let mut server = tokio::spawn(torngat_controller::serve_pointing(
+        known, listener, tls, stop,
+    ));
+    let result: Res<()> = tokio::select! {
+        () = stops.reached(1) => {
+            tracing::info!("shutting down");
+            Ok(())
+        }
+        r = &mut leave => left(r),
+        r = &mut agent_task => Err(format!("agent stopped: {r:?}").into()),
+        r = &mut server => Err(format!("control endpoint stopped: {r:?}").into()),
+    };
+    let stop = Stop::new(result, &stops);
+    let stopping = async {
+        let _ = stop_server.send(true);
+        if !server.is_finished() {
+            let _ = server.await;
+        }
+        Formats::process().stop().await;
+        Ok::<(), String>(())
+    };
+    let second = stops.reached(if stop.by_signal { 2 } else { 1 });
+    exit_now(stop_result(
+        stop.result,
+        race_stop(stopping, second, STOP_LIMIT).await,
+    ))
 }
 
 /// The stop of a controller's run whose store cannot be opened (`e`, why): the agent runs already,
@@ -2396,15 +2548,9 @@ async fn run_node(
         // What a membership that ended, or never completed, may have left.
         member::wipe(&data)?;
     }
-    let (told, instructions) = tokio::sync::watch::channel(None::<Vec<u8>>);
-    agent_cfg.member = Some(Arc::new(move |json| {
-        told.send_if_modified(|v| {
-            let changed = *v != json;
-            *v = json;
-            changed
-        });
-    }));
-    let ctx = member::Ctx::of_node(&data, &cfg, &agent_cfg)?;
+    let instructions = member_instructions(&mut agent_cfg);
+    let guard = meeting::Guard::new(tokio::time::Instant::now(), meeting::Timing::DEFAULT);
+    let ctx = member::Ctx::of_node(&data, &cfg, &agent_cfg, guard)?;
     tracing::info!(node = %cfg.name, ?member, "torngatd running (agent)");
     // A task of its own: on a stop signal it is not dropped (which would kill its tools), the
     // process ends around it (`exit_now`).
@@ -4382,10 +4528,12 @@ mod tests {
                     tokio::task::yield_now().await;
                 }
                 let (mut leave, mut peer_renewer) = (never_leaves(), pending());
+                let mut lineage = never_leaves();
                 let mut ending = Ending {
                     stops: &stops,
                     agent: &mut agent,
                     leave: &mut leave,
+                    lineage: &mut lineage,
                     peer_renewer: &mut peer_renewer,
                     store: &store,
                 };
@@ -4394,6 +4542,42 @@ mod tests {
             }
         }
         store.shutdown().await.unwrap();
+    }
+
+    /// Code review N2 (#234, 10c round 1): a first round that ends untold (the controller stood
+    /// down: `lineage` returned and dropped its sender) never lets the services start: the run's
+    /// ending is waited for; an ending already there is taken before a first round done; a first
+    /// round done, or one past its bound, starts the services.
+    #[tokio::test]
+    async fn the_services_never_start_after_a_controller_stood_down() {
+        let bound = Duration::from_secs(5);
+        let (first, done) = tokio::sync::oneshot::channel::<()>();
+        drop(first);
+        let ending = async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            "stood down"
+        };
+        assert_eq!(
+            after_first_round(done, bound, ending).await,
+            Some("stood down")
+        );
+
+        let (first, done) = tokio::sync::oneshot::channel::<()>();
+        first.send(()).unwrap();
+        assert_eq!(
+            after_first_round(done, bound, async { "ended" }).await,
+            Some("ended")
+        );
+
+        let (first, done) = tokio::sync::oneshot::channel::<()>();
+        first.send(()).unwrap();
+        let never = std::future::pending::<&str>();
+        assert_eq!(after_first_round(done, bound, never).await, None);
+
+        let (_first, done) = tokio::sync::oneshot::channel::<()>();
+        let never = std::future::pending::<&str>();
+        let short = Duration::from_millis(50);
+        assert_eq!(after_first_round(done, short, never).await, None);
     }
 
     #[test]

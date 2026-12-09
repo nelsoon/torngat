@@ -15,6 +15,8 @@ tpm = ["torngat-agent/tpm"]
 
 [dependencies]
 clap = { version = "4.5", features = ["derive"] }
+# Raft's metrics of the member's own replica (the meeting rule's leadership watch).
+openraft = { version = "=0.10.2", features = ["serde", "type-alias"] }
 rmp-serde = "1.3"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 serde.workspace = true

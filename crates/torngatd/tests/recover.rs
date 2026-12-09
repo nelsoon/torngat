@@ -815,6 +815,95 @@ fn what_the_unapplied_tail_holds_is_recovered_too() {
     assert_eq!(records.1, 1007);
 }
 
+/// The old voters the recovered controller calls (the meeting rule, #234 10c) are at the address
+/// and key their records hold once the whole log is applied: an entry `n1` appended while cut off
+/// (never committed, so not applied when the command read the copy) moves `k2` to another address
+/// with another key; the recovery record names k2 there, with that key.
+#[test]
+fn the_old_voters_are_recorded_as_the_applied_log_holds_them() {
+    let moved: SocketAddr = "127.0.0.1:1".parse().unwrap();
+    let key = "2b".repeat(32);
+    let (m, k) = (moved, key.clone());
+    let lost = Lost::with(async move |stores, net| {
+        net.isolate(1);
+        let row = record_row(2, "k2", MemberKind::Controller, MemberState::Voter, m, &k);
+        // Appended to n1's log; no majority commits it.
+        let _ = tokio::time::timeout(
+            Duration::from_millis(300),
+            stores[0].put(row.0, row.1, Precondition::None),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    });
+    let (ok, out) = said(&lost.recover(&Lost::without(), &lost.confirm()));
+    assert!(ok, "{out}");
+    let recovery = lost.read(async |s| {
+        let k = torngat_members::recovery::recovery_key().unwrap();
+        let v = s.get(&k).await.unwrap().unwrap().value;
+        torngat_members::recovery::decode_recovery(&v).unwrap()
+    });
+    let k2 = recovery.old_voters.iter().find(|v| v.id == 2).unwrap();
+    assert_eq!(
+        (k2.address, k2.spki_sha256.as_str()),
+        (Some(moved), key.as_str())
+    );
+    let k3 = recovery.old_voters.iter().find(|v| v.id == 3).unwrap();
+    assert_eq!(k3.address, Some(lost.k3.address));
+}
+
+/// Row 31, the real program: a controller that stood down (`recover.json` phase `void`, as the
+/// meeting rule writes it once its recovery was refused) runs, at each start, its control endpoint
+/// alone: the API never listens, its store is not opened (its lock is free while it runs), and it
+/// says why. `torngatd recover-store` refuses on it.
+#[test]
+fn a_void_controller_runs_no_store_and_no_api() {
+    let lost = Lost::new();
+    let (ok, out) = said(&lost.recover(&Lost::without(), &lost.confirm()));
+    assert!(ok, "{out}");
+    let d = &lost.data;
+    let cfg: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(d.join("node.json")).unwrap()).unwrap();
+    let (id, cluster) = (&cfg["member"]["id"], &cfg["member"]["cluster"]);
+    let void = serde_json::json!({
+        "phase": "void", "version": 1, "cluster": cluster, "id": id,
+        "forced": {"term": 1, "leader": id, "index": 1},
+        "leader": {"id": 2, "node": "k2", "control": "127.0.0.1:9"},
+    });
+    std::fs::write(d.join("recover.json"), void.to_string()).unwrap();
+
+    let addr = || free().to_string();
+    let (api, control, join, api_tls) = (addr(), addr(), addr(), addr());
+    let mut child = Command::new(env!("CARGO_BIN_EXE_torngatd"))
+        .args(["run", "--api", &api, "--control", &control, "--join", &join])
+        .args(["--api-tls", &api_tls])
+        .arg("--data")
+        .arg(d)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let end = Instant::now() + Duration::from_secs(30);
+    while TcpStream::connect(&control).is_err() {
+        assert!(child.try_wait().unwrap().is_none(), "torngatd run ended");
+        assert!(Instant::now() < end, "the control endpoint never listened");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(child.try_wait().unwrap().is_none(), "torngatd run ended");
+    for a in [&api, &api_tls, &join] {
+        assert!(TcpStream::connect(a).is_err(), "{a} listens");
+    }
+    let store = torngat_store::lock(&d.join("store"));
+    assert!(store.is_ok(), "the store is open: {:?}", store.err());
+    drop(store);
+    let _ = child.kill();
+    let mut log = String::new();
+    let _ = child.stderr.take().unwrap().read_to_string(&mut log);
+    let _ = child.wait();
+    assert!(log.contains("this controller stood down"), "{log}");
+    let (ok, out) = said(&lost.recover(&Lost::without(), &lost.confirm()));
+    assert!(!ok && out.contains("stood down"), "{out}");
+}
+
 /// Row 12: another voter answers the probe: refused, every file of the node as it was. An answer
 /// is, at the recorded peer address of a voter (owner's decision, 2026-12-08): the real peer
 /// listener of that voter (its own store, which admits `n1`); a peer certificate of the cluster
