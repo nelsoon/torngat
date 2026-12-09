@@ -591,7 +591,7 @@ fn the_dialer_refuses_any_other_server_certificate() {
     // m1's peer certificate from another CA (another cluster), with the recorded key. Every
     // cluster's CA has the same subject, so its issuer names this cluster's CA: the signature
     // refuses it.
-    let other = Ca::generate().unwrap();
+    let other = Ca::generate_at(now - Duration::days(365)).unwrap();
     let foreign = other
         .sign_peer(&m1.node, &m1.key.subject_public_key_info(), now)
         .unwrap();
@@ -961,6 +961,10 @@ fn no_verifier_accepts_a_server_by_its_chain_alone() {
         // handshake's proof of the key, and every request compares the key with the stored ones.
         "crates/pki/src/admin.rs",
         // The peer dialer and listener: WebPKI, then the exact peer profile and the recorded key.
+        // The recovery's probe (`peer_probe_config`): WebPKI for the name the server's own peer
+        // certificate names, then the peer profile; it reports what it saw and authenticates no
+        // member (`a_probe_sees_any_member_of_its_cluster_and_no_other`,
+        // `the_probe_s_tls_is_used_only_by_the_probe`).
         "crates/pki/src/member.rs",
     ];
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -1073,5 +1077,171 @@ fn a_resumed_session_keeps_its_first_certificate_past_its_expiry() {
     assert_eq!(
         refused(handshake(&fresh, &s, "m1.peer.torngat")),
         (Side::Client, "expired")
+    );
+}
+
+/// The recovery's probe ([`peer_probe_config`]) completes a handshake with any member of the
+/// cluster CA whose key the server proves, and says whether it is the member and key recorded. A
+/// peer certificate of the cluster CA that fails on time only (expired, not valid yet) fails the
+/// handshake and is seen as such; any other certificate the cluster CA signed (another profile)
+/// fails it and is seen as the cluster's (owner's decision, 2026-12-08); one of another CA, expired
+/// or not, fails it and is seen as a stranger.
+#[test]
+fn a_probe_sees_any_member_of_its_cluster_and_no_other() {
+    let now = OffsetDateTime::now_utc();
+    // A CA of a year ago, so that a certificate that expired is inside its validity.
+    let ca = Ca::generate_at(now - Duration::days(365)).unwrap();
+    let (m1, m2, m3) = (
+        Member::new(&ca, "m1", now),
+        Member::new(&ca, "m2", now),
+        Member::new(&ca, "m3", now),
+    );
+    let probe = |server: &Member, server_ca: &Ca, spki: &str| {
+        let (c, seen) = peer_probe_config(ca.cert_der(), m2.cert(&ca), &m1.node, spki).unwrap();
+        let s = peer_server_config(server_ca.cert_der(), server.cert(server_ca)).unwrap();
+        let ok = handshake(&Arc::new(c), &Arc::new(s), "m1.peer.torngat").is_ok();
+        let seen = seen.lock().unwrap().clone();
+        (ok, seen)
+    };
+    let member = |m: &Member, recorded| {
+        Some(ProbeSeen::Member {
+            node: m.node.clone(),
+            recorded,
+        })
+    };
+    assert_eq!(probe(&m1, &ca, &m1.spki()), (true, member(&m1, true)));
+    assert_eq!(probe(&m3, &ca, &m1.spki()), (true, member(&m3, false)));
+    assert_eq!(
+        probe(&m1, &ca, &m3.spki()),
+        (true, member(&m1, false)),
+        "another key"
+    );
+    let expired = Member::new(&ca, "m1", now - MEMBER_LIFETIME - Duration::days(2));
+    assert_eq!(
+        probe(&expired, &ca, &m1.spki()),
+        (
+            false,
+            Some(ProbeSeen::OutOfTime {
+                node: m1.node.clone()
+            })
+        ),
+        "expired"
+    );
+    let early = Member::new(&ca, "m1", now + Duration::days(2));
+    assert_eq!(
+        probe(&early, &ca, &m1.spki()),
+        (
+            false,
+            Some(ProbeSeen::OutOfTime {
+                node: m1.node.clone()
+            })
+        ),
+        "not valid yet: this node's clock is behind"
+    );
+    let other = Ca::generate().unwrap();
+    let stranger = Member::new(&other, "m1", now);
+    assert_eq!(
+        probe(&stranger, &other, &m1.spki()),
+        (false, Some(ProbeSeen::Stranger)),
+        "another CA"
+    );
+    let old_stranger = Member::new(&other, "m1", now - MEMBER_LIFETIME - Duration::days(2));
+    assert_eq!(
+        probe(&old_stranger, &other, &m1.spki()),
+        (false, Some(ProbeSeen::Stranger)),
+        "another CA's expired certificate"
+    );
+
+    // Any chain and key as the server.
+    use ExtendedKeyUsagePurpose::ServerAuth;
+    let served = |chain: Vec<CertificateDer<'static>>, key: &KeyPair| {
+        let (c, seen) =
+            peer_probe_config(ca.cert_der(), m2.cert(&ca), &m1.node, &m1.spki()).unwrap();
+        let ok = handshake(
+            &Arc::new(c),
+            &any_server(chain, key, now),
+            "m1.peer.torngat",
+        )
+        .is_ok();
+        let seen = seen.lock().unwrap().clone();
+        (ok, seen)
+    };
+    let cluster = (false, Some(ProbeSeen::Cluster));
+    let node = ca
+        .sign_node_csr(&node_csr(&m1.key).unwrap(), &m1.node)
+        .unwrap();
+    assert_eq!(served(chain(&ca, &node), &m1.key), cluster, "node");
+    for role in [MemberServer::Controller, MemberServer::Api] {
+        let own = node_key().unwrap();
+        let issued = ca
+            .sign_member_csr(role, &m1.node, &node_csr(&own).unwrap(), now)
+            .unwrap();
+        assert_eq!(served(chain(&ca, &issued), &own), cluster, "{role:?}");
+    }
+    let shared = ca.issue_controller().unwrap();
+    let k = KeyPair::from_pem(shared.key_pem.as_deref().unwrap()).unwrap();
+    assert_eq!(served(chain(&ca, &shared), &k), cluster, "shared");
+    let (server_only, k) = misissued(&ca, &["m1.peer.torngat"], &[ServerAuth], now);
+    assert_eq!(
+        served(chain(&ca, &server_only), &k),
+        cluster,
+        "the peer name, server authentication only"
+    );
+    // Another CA's (with the same subject as every cluster CA's): a stranger, whatever profile.
+    let foreign = other
+        .sign_node_csr(&node_csr(&m1.key).unwrap(), &m1.node)
+        .unwrap();
+    assert_eq!(
+        served(chain(&other, &foreign), &m1.key),
+        (false, Some(ProbeSeen::Stranger)),
+        "another CA's node certificate"
+    );
+}
+
+/// The probe's TLS, which authenticates no member, is used only by the recovery's probe:
+/// `peer_probe_config` and `ProbeSeen` appear only in this module, its tests and
+/// `crates/torngatd/src/recover.rs`.
+#[test]
+fn the_probe_s_tls_is_used_only_by_the_probe() {
+    const ALLOWED: &[&str] = &[
+        "crates/pki/src/member.rs",
+        "crates/pki/src/member/tests.rs",
+        "crates/torngatd/src/recover.rs",
+    ];
+    let marks = [
+        ["peer_probe", "_config"].concat(),
+        ["Probe", "Seen"].concat(),
+    ];
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut found = Vec::new();
+    let mut dirs = vec![root.join("crates"), root.join("api")];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                if path.file_name().is_some_and(|n| n != "target") {
+                    dirs.push(path);
+                }
+                continue;
+            }
+            if path.extension().is_none_or(|e| e != "rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            if marks.iter().any(|m| text.contains(m.as_str())) {
+                let rel = path.strip_prefix(&root).unwrap().to_string_lossy();
+                found.push(rel.into_owned());
+            }
+        }
+    }
+    found.sort();
+    let outside: Vec<_> = found
+        .iter()
+        .filter(|f| !ALLOWED.contains(&f.as_str()))
+        .collect();
+    assert!(outside.is_empty(), "the probe's TLS used in {outside:?}");
+    assert!(
+        found.iter().any(|f| f == "crates/torngatd/src/recover.rs"),
+        "the check sees the probe: {found:?}"
     );
 }

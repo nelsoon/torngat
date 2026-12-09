@@ -34,9 +34,11 @@ torngat-peer = { path = "../peer" }
 torngat-pki = { path = "../pki" }
 torngat-store = { path = "../store" }
 torngat-uploads = { path = "../uploads" }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
 zeroize = { version = "1.9", features = ["serde"] }
 
 [dev-dependencies]
+rcgen = "0.14"
 torngat-store = { path = "../store", features = ["test-util"] }
 # A software TPM keeps a killed helper's objects: `tests/tpm_helper.rs` flushes them.
 torngat-agent = { path = "../agent", features = ["tpm-test-util"] }

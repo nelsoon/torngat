@@ -105,6 +105,18 @@ node; without them no update can be made.
   controller of such a store does not start its services: it logs `the member id counter is missing or cannot be
   read` and tries again. Nothing converts such a store.
 
+## Recover a controller after the loss of most controllers
+
+- New: `torngatd recover-store`, on a stopped controller that remains when most voters of the store are lost for good.
+  It keeps the cluster (same uid, CA and keys) with what that controller's copy of the store holds, makes it the only
+  voter, ends the other memberships, takes the controller roles away from other nodes, drops join and renewal tokens
+  and keeps only the administrator key given. It refuses while another voter answers. `--show` prints what the copy
+  holds and changes nothing. See [A cluster that lost most of its controllers](backup.md#a-cluster-that-lost-most-of-its-controllers).
+- **Known gap**: the other controllers are not told about the recovery yet. Keep each off, and run
+  `torngatd member reset` on it before it starts again; never start two of them together.
+- While a recovery is cut short (`/var/lib/torngat/recover.json`), `torngatd run`, `member reset`, `set-admin-key`,
+  `new-recovery-code` and a restore in place refuse: run `torngatd recover-store` again.
+
 ## Restore on any machine, in place, and with several controllers
 
 - `torngatd restore` takes a backup of a cluster with several controllers, voting or not: every membership of the

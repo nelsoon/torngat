@@ -1,4 +1,5 @@
-//! Copies of a node's membership set aside by a restore in place: `replaced/<cluster uid>-<UTC
+//! Copies of a node's membership set aside by a restore in place, and the store a recovery
+//! (`torngatd recover-store`) replaced: `replaced/<cluster uid>-<UTC
 //! time>/` in the state directory (0700), holding `store/` and `member/` as they were, and
 //! `section.json`, the member section and the mark of a cleared membership that `node.json` held
 //! ([`Section`]). A store without a cluster uid file is set aside as `unknown-<UTC time>`. A
@@ -84,10 +85,61 @@ pub(crate) fn set_aside(
             store.join(torngat_store::cluster::FILE).display()
         )
     })?;
+    let to = prepare(data, cfg, uid, now)?;
+    move_in(data, &to)?;
+    Ok(Some(to))
+}
+
+/// The first half of [`set_aside`]: a new directory for a copy of the store of cluster `uid`
+/// ([`name`] at `now`, with a suffix when taken) holding `section.json` of `cfg`, durably; nothing
+/// moved yet. The directory made.
+pub(crate) fn prepare(
+    data: &Path,
+    cfg: &NodeConfig,
+    uid: Option<torngat_store::ClusterUid>,
+    now: OffsetDateTime,
+) -> Res<PathBuf> {
     let root = data.join(DIR);
     crate::private_dir(&root)?;
     let to = made_dir(&root, &name(uid, now)?)?;
-    crate::private_dir(&to)?;
+    fill(data, cfg, &to)?;
+    Ok(to)
+}
+
+/// The name [`prepare`] would give a directory now: [`name`] of `uid` at `now`, with the first
+/// suffix not taken. For a caller that records the name before the directory is made
+/// ([`prepare_named`]).
+pub(crate) fn free_name(
+    data: &Path,
+    uid: Option<torngat_store::ClusterUid>,
+    now: OffsetDateTime,
+) -> Res<String> {
+    let root = data.join(DIR);
+    let base = name(uid, now)?;
+    (1..=SAME_NAME)
+        .map(|n| suffixed(&base, n))
+        .find(|n| !root.join(n).exists())
+        .ok_or_else(|| {
+            format!(
+                "{}: {SAME_NAME} copies of that name are there already",
+                root.join(&base).display()
+            )
+            .into()
+        })
+}
+
+/// [`prepare`] under `name` (from [`free_name`]), which must not be there yet.
+pub(crate) fn prepare_named(data: &Path, cfg: &NodeConfig, name: &str) -> Res<()> {
+    let root = data.join(DIR);
+    crate::private_dir(&root)?;
+    let to = root.join(name);
+    std::fs::create_dir(&to).map_err(|e| format!("{}: {e}", to.display()))?;
+    fill(data, cfg, &to)
+}
+
+/// Writes `section.json` of `cfg` in `to`, a directory just made, and syncs.
+fn fill(data: &Path, cfg: &NodeConfig, to: &Path) -> Res<()> {
+    crate::private_dir(to)?;
     let section = Section {
         version: VERSION,
         member: cfg.member.clone(),
@@ -97,14 +149,25 @@ pub(crate) fn set_aside(
         &to.join(SECTION_FILE),
         &serde_json::to_vec_pretty(&section)?,
     )?;
-    for d in present {
+    sync(data, to)
+}
+
+/// The second half of [`set_aside`]: moves `store/` and `member/` of `data`, those still there,
+/// into `to` (made by [`prepare`]), and syncs. Run again after a cut, it moves what is left.
+pub(crate) fn move_in(data: &Path, to: &Path) -> Res<()> {
+    for d in member::member_dirs(data).iter().filter(|d| d.exists()) {
         let name = d.file_name().ok_or("a member directory without a name")?;
         std::fs::rename(d, to.join(name)).map_err(|e| format!("{}: {e}", d.display()))?;
     }
-    for d in [&to, &root, &data.to_path_buf()] {
+    sync(data, to)
+}
+
+/// Syncs `to`, the directory of the copies and `data`.
+fn sync(data: &Path, to: &Path) -> Res<()> {
+    for d in [to, &data.join(DIR), data] {
         std::fs::File::open(d)?.sync_all()?;
     }
-    Ok(Some(to))
+    Ok(())
 }
 
 /// How many copies of one name [`set_aside`] makes in one second, at most.
@@ -113,10 +176,7 @@ const SAME_NAME: u32 = 100;
 /// Makes the directory `base`, or `base-2`, `base-3`, ... the first that is not there, in `root`.
 fn made_dir(root: &Path, base: &str) -> Res<PathBuf> {
     for n in 1..=SAME_NAME {
-        let to = match n {
-            1 => root.join(base),
-            n => root.join(format!("{base}-{n}")),
-        };
+        let to = root.join(suffixed(base, n));
         match std::fs::create_dir(&to) {
             Ok(()) => return Ok(to),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -128,6 +188,14 @@ fn made_dir(root: &Path, base: &str) -> Res<PathBuf> {
         root.join(base).display()
     )
     .into())
+}
+
+/// `base`, or `base-n` from the second on.
+fn suffixed(base: &str, n: u32) -> String {
+    match n {
+        1 => base.to_owned(),
+        n => format!("{base}-{n}"),
+    }
 }
 
 /// The copies set aside in `data`, by name.

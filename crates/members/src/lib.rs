@@ -13,6 +13,9 @@
 //!   `torngatd init` made, or the one a restore made. Kept and written as before; since nodes
 //!   follow the leader, nothing decides from it (a store that does not record it, written before
 //!   it was, is not supported).
+//! - `platform/raft/recovery`: the record of the last recovery of a controller after its cluster
+//!   lost its majority ([`recovery::Recovery`], written by `torngatd recover-store`). Not a member
+//!   record: [`Members`] does not read it.
 //!
 //! The rules every write here keeps, with single-key compare-and-swap writes only (the store has
 //! no transaction):
@@ -41,13 +44,15 @@
 //! the store's Raft group is made of. The API makes a record when an administrator gives the role,
 //! and marks it [`MemberState::Removing`] when the role is taken away; Raft's own membership
 //! follows them later (the reconciler), and only the reconciler moves a record on from there
-//! (apart from `torngatd restore`, offline: [`restore`]).
+//! (apart from `torngatd restore` and `torngatd recover-store`, offline: [`restore`],
+//! [`recovery::recover`]).
 
 #![forbid(unsafe_code)]
 
 pub mod admit;
 pub mod leader;
 pub mod level;
+pub mod recovery;
 
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
@@ -381,6 +386,9 @@ pub enum MemberError {
     /// A backup whose members a restore cannot take.
     #[error("the backup's members cannot be restored by this version: {0}")]
     Restore(String),
+    /// A store whose members a recovery cannot take ([`recovery::recover`]).
+    #[error("the store's members cannot be recovered: {0}")]
+    Recover(String),
     /// The node has no record that is not removed.
     #[error("node {0} is not a member of the store")]
     NotMember(Name),
@@ -511,17 +519,7 @@ impl Members {
             };
         }
         let (next, _) = self.counter()?;
-        if let Some(id) = self.unreadable().next() {
-            return Err(format_error(record_key(id)?.as_str())(FormatError));
-        }
-        self.first()?;
-        // One record that is not removed per node, as every decision here assumes.
-        let mut nodes = std::collections::BTreeSet::new();
-        for (_, r) in self.records() {
-            if r.is_current() && !nodes.insert(&r.node) {
-                return Err(MemberError::Duplicate(r.node.clone()));
-            }
-        }
+        self.readable()?;
         // A new id, never one given before: past the counter, and past a record left at or above
         // it by a creator that stopped before raising it.
         let id = self.highest().map_or(next, |h| next.max(h + 1));
@@ -531,6 +529,22 @@ impl Members {
             address,
             has_members: true,
         })
+    }
+
+    /// Refused when a record or the first controller's id cannot be read, or a node has more
+    /// than one record that is not removed, as every decision here assumes one.
+    fn readable(&self) -> Result<(), MemberError> {
+        if let Some(id) = self.unreadable().next() {
+            return Err(format_error(record_key(id)?.as_str())(FormatError));
+        }
+        self.first()?;
+        let mut nodes = std::collections::BTreeSet::new();
+        for (_, r) in self.records() {
+            if r.is_current() && !nodes.insert(&r.node) {
+                return Err(MemberError::Duplicate(r.node.clone()));
+            }
+        }
+        Ok(())
     }
 
     /// Whether every node of `keep` is a standby of these members, other than `node` (the restored

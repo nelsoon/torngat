@@ -467,7 +467,8 @@ How many controllers to have: the store needs a majority of its voters to work. 
 need both, so two controllers tolerate the loss of none (one down stops every change); three need two, and so do
 four (each tolerates one down); five need three. Add controllers one at a time: each becomes a voter on its own.
 While there are exactly two voters, `torngat member list` warns that the store needs both: if one is lost for good,
-the cluster can only be rescued by a [restore](backup.md#restore). Give a third controller the role, or take one
+the cluster can only be rescued by a [restore](backup.md#restore) or a [recovery of the one
+left](backup.md#a-cluster-that-lost-most-of-its-controllers). Give a third controller the role, or take one
 away while both answer.
 
 Before you give the role, check that the node passes these checks; the command refuses it otherwise and says why:

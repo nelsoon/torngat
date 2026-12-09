@@ -434,6 +434,158 @@ fn peer_client_config_at(
         .with_client_cert_resolver(cert))
 }
 
+/// What a probe's handshake ([`peer_probe_config`]) saw of the server's certificate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProbeSeen {
+    /// A peer certificate of the cluster CA, valid now, for `node`; `recorded` when that node is
+    /// the member dialed and its key the one recorded for it. Its key is proven only if the
+    /// handshake completed (its signature verified).
+    Member { node: Name, recorded: bool },
+    /// A peer certificate of the cluster CA for `node` that fails on time only: expired, not valid
+    /// yet, or this node's clock is wrong.
+    OutOfTime { node: Name },
+    /// Another certificate the cluster CA signed, refused (another profile, a name or usage not
+    /// the peer profile's).
+    Cluster,
+    /// A certificate the cluster CA did not sign: another CA's, or not a certificate.
+    Stranger,
+}
+
+/// What [`peer_probe_config`]'s verifier saw of the server's certificate, if it got one.
+pub type ProbeSeenCell = Arc<std::sync::Mutex<Option<ProbeSeen>>>;
+
+/// TLS for probing the member `peer` (recorded key `peer_spki_sha256`) before a recovery of the
+/// store (`torngatd recover-store`): as [`peer_client_config`], except that a server holding any
+/// valid peer certificate of the cluster CA completes the handshake, and that the verifier writes
+/// what it saw of the server's certificate ([`ProbeSeen`]) to the cell returned, also when it
+/// refuses it (whether the cluster CA signed it, whatever its profile or time). Only for that
+/// probe: it authenticates no member.
+pub fn peer_probe_config(
+    ca_der: &[u8],
+    cert: Arc<PeerCert>,
+    peer: &Name,
+    peer_spki_sha256: &str,
+) -> Result<(rustls::ClientConfig, ProbeSeenCell), PkiError> {
+    let provider = member_provider();
+    let inner = WebPkiServerVerifier::builder_with_provider(roots(ca_der)?, provider.clone())
+        .build()
+        .map_err(|e| PkiError::Tls(rustls::Error::General(e.to_string())))?;
+    let seen = ProbeSeenCell::default();
+    let verifier = ProbeServerVerifier {
+        inner,
+        ca_der: ca_der.to_vec(),
+        node: peer.clone(),
+        spki_sha256: peer_spki_sha256.to_owned(),
+        seen: seen.clone(),
+    };
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(verifier))
+        .with_client_cert_resolver(cert);
+    Ok((config, seen))
+}
+
+/// The probe's check of a server: the peer profile, then the chain to the cluster CA, the
+/// validity and server authentication for the name its own peer certificate names (rustls'
+/// WebPKI verifier); it records which node and key that is. A certificate it refuses is recorded
+/// by whether the cluster CA signed it ([`crate::issued_by`], whatever its profile or time). The
+/// handshake signature is checked as always, so a completed handshake proves the key.
+#[derive(Debug)]
+struct ProbeServerVerifier {
+    inner: Arc<WebPkiServerVerifier>,
+    ca_der: Vec<u8>,
+    node: Name,
+    spki_sha256: String,
+    seen: ProbeSeenCell,
+}
+
+impl ProbeServerVerifier {
+    fn saw(&self, seen: ProbeSeen) {
+        *self.seen.lock().unwrap_or_else(PoisonError::into_inner) = Some(seen);
+    }
+
+    /// Records a refused certificate, `cluster` (what it is if the cluster CA signed it) or a
+    /// stranger, and returns `e`.
+    fn refused(&self, cert: &[u8], cluster: ProbeSeen, e: rustls::Error) -> rustls::Error {
+        self.saw(if crate::issued_by(cert, &self.ca_der) {
+            cluster
+        } else {
+            ProbeSeen::Stranger
+        });
+        e
+    }
+}
+
+/// Whether `e` refuses a certificate for its time only.
+fn out_of_time(e: &rustls::Error) -> bool {
+    matches!(
+        e,
+        rustls::Error::InvalidCertificate(
+            CertificateError::Expired
+                | CertificateError::ExpiredContext { .. }
+                | CertificateError::NotValidYet
+                | CertificateError::NotValidYetContext { .. }
+        )
+    )
+}
+
+impl ServerCertVerifier for ProbeServerVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        ocsp: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let Ok(node) = peer_profile(end_entity) else {
+            let e = CertificateError::InvalidPurpose.into();
+            return Err(self.refused(end_entity, ProbeSeen::Cluster, e));
+        };
+        let Ok(name) = ServerName::try_from(peer_dns_name(&node)) else {
+            let e = CertificateError::NotValidForName.into();
+            return Err(self.refused(end_entity, ProbeSeen::Cluster, e));
+        };
+        let checked = self
+            .inner
+            .verify_server_cert(end_entity, intermediates, &name, ocsp, now);
+        let ok = match checked {
+            Ok(ok) => ok,
+            Err(e) if out_of_time(&e) => {
+                return Err(self.refused(end_entity, ProbeSeen::OutOfTime { node }, e));
+            }
+            Err(e) => return Err(self.refused(end_entity, ProbeSeen::Cluster, e)),
+        };
+        let spki = crate::spki_sha256(end_entity).map_err(|_| CertificateError::BadEncoding)?;
+        let recorded = node == self.node && digest_eq(&spki, &self.spki_sha256);
+        self.saw(ProbeSeen::Member { node, recorded });
+        Ok(ok)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+}
+
 /// TLS for a member's peer listener, presenting `cert`, requiring a client peer certificate of the
 /// cluster CA `ca_der`. TLS 1.3 only, hybrid key exchange only.
 pub fn peer_server_config(
