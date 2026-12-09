@@ -7,6 +7,7 @@
 mod append;
 mod cluster;
 mod recovered;
+mod renew;
 mod roles;
 mod sockets;
 mod stored;
@@ -206,6 +207,8 @@ pub(crate) struct Cluster {
     listeners: BTreeMap<NodeId, tokio::net::TcpListener>,
     /// The meeting rule's answer of the listeners started from now on (none: they refuse it).
     pub meeting: Option<crate::recovered::Meeting>,
+    /// The renewal signer of the listeners started from now on (none: they refuse the call).
+    pub renewal: Option<crate::renew::Signer>,
 }
 
 impl Cluster {
@@ -222,6 +225,7 @@ impl Cluster {
             nodes: BTreeMap::new(),
             listeners: BTreeMap::new(),
             meeting: None,
+            renewal: None,
         }
     }
 
@@ -308,6 +312,9 @@ impl Cluster {
                 .with_limits(self.limits);
         if let Some(m) = self.meeting.clone() {
             listener = listener.with_meeting(m);
+        }
+        if let Some(r) = self.renewal.clone() {
+            listener = listener.with_renewal(r);
         }
         let stats = listener.stats();
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();

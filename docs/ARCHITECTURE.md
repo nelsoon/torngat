@@ -418,14 +418,19 @@ of the model from day one.
   peer address; or leave, once its records are all removed.
 - Members of the store's Raft group (controllers and standbys) get member certificates from the
   cluster CA, for 30 days each: a peer certificate `<node>.peer.torngat` (server and client
-  authentication, for the node's own key, held in its TPM), and `<node>.controller.torngat` and
+  authentication, for the member's own key, `member/peer.key`, a file key the controller side
+  makes: `crates/torngatd/src/member_key.rs`), and `<node>.controller.torngat` and
   `api.torngat` (server authentication only, keys of their own). Node certificates stay client
   authentication only. Members speak TLS 1.3 to each other; the dialer checks the exact peer name
-  and the key recorded for that node, the listener the peer profile (`crates/pki/src/member.rs`).
+  and the key pinned for that member, the listener the peer profile (`crates/pki/src/member.rs`).
   A node asks for them on its control connection (`IssueMemberCertificates`): only with a member
-  record that is not removed, for the key of the certificate it authenticated with, which must be
-  the record's; the peer certificate, and, asked for with a CSR by a controller member that learns (`learner` or
-  `ready`), its controller certificate.
+  record that is not removed, recorded for the key of the certificate it authenticated with; the
+  peer certificate for the key of its peer CSR, which the leader pins for the member id at the
+  first issuance (`platform/raft/peerkeys/<id>`, `crates/members/src/peerkeys.rs`) and requires
+  at every later one; and, asked for with a CSR by a controller member that learns (`learner` or
+  `ready`), its controller certificate. A member renews its peer certificate on its own peer
+  connection to the leader (`Cluster.RenewPeer`, `crates/peer/src/renew.rs`), for the pinned key
+  only; once it expired, through the control connection again.
 - The cluster CA's key (`pki/ca.key`) and the platform key (`keys/platform.key`) are on the first controller, and
   on each controller member once it took them (`crates/controller/src/controller_keys.rs`, `GetControllerSecrets`;
   the node's side in `crates/agent/src/controller_keys.rs` and `crates/torngatd/src/promotion.rs`): once per member
@@ -487,9 +492,10 @@ of the model from day one.
   it. In `torngatd` (`crates/torngatd/src/member.rs`, `torngat_peer::Wired`) a member opens its
   store with this transport as its Raft network and its own records as the dialer's and the
   listener's member list, and listens on its recorded peer address (the controller's once it has one). Its
-  peer certificate is its node key's: a controller (the first, or a voter) signs its own with the CA it holds, a
-  member that does not vote asks the controller (`IssueMemberCertificates`); both renew it after two thirds of its
-  life.
+  peer certificate is its member key's (`member/peer.key`, kept through a join cut short, removed by a leave and by `member reset`): a
+  controller (the first, or a voter) signs its own with the CA it holds, a member that does not vote asks the
+  controller for its first one (`IssueMemberCertificates`); both renew it after two thirds of its life, the one
+  that does not vote on its peer connection to the leader (`Cluster.RenewPeer`).
   `node.json` holds a member section (version, Raft id, cluster uid, kind, a non-voting member's
   address and, until its store knows a voter, the leader named in its instruction); `run` refuses a
   store whose cluster uid is not the section's, and a non-voting member whose store knows no voter
@@ -579,7 +585,9 @@ One executable, two programs:
 - The controller program makes its own member key, a file in its directory. Its peer
   certificate is issued for that key. The leader pins the key's hash for the member once, at
   the first issuance, and serves later requests for that member only for the pinned key.
-  Renewals go over the member's own peer connection, not through the agent.
+  Renewals go over the member's own peer connection, not through the agent. Done in S1-3 on
+  the single process: the key is `member/peer.key` in the node's state directory until S1-6
+  moves it.
 - The cluster keys (CA key and platform key) reach a new controller over its own peer
   connection to the leader, with the conditions of today, two of them
   reworded: the caller is a current controller member presenting its pinned key, and its node's

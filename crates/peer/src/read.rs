@@ -4,7 +4,7 @@
 //!
 //! The rules of `ReadIndex` for its crossing between members, enforced here: the index comes from
 //! the member this replica takes for the leader, which is a voter in this replica's committed
-//! membership, over a connection that verified its name and recorded key; the request and its
+//! membership, over a connection that verified its name and pinned key; the request and its
 //! answer are bound to this cluster's uid and to a nonce of this request alone; the index is used
 //! for one read and never leaves this module ([`torngat_store::Store::linearized`] takes it by
 //! value); this member sets the deadline of its wait.

@@ -59,10 +59,13 @@ service Control {
   rpc RenewCertificate(RenewCertificateRequest) returns (JoinResponse);
   // The member certificates of the caller, which must have a member record of the store's Raft
   // group that is not removed, recorded for the key it calls with: its peer certificate
-  // (`<node>.peer.torngat`), for the public key of the client certificate of this connection (no
-  // key is taken from the request), and, when it asks, its controller certificate; the name from
-  // the caller's identity, valid for 30 days from the controller's clock. Renewal is the same
-  // call. At most one a minute per node (RESOURCE_EXHAUSTED).
+  // (`<node>.peer.torngat`), for the key of its peer CSR (`peer_csr_der`, the member's own key,
+  // pinned for its Raft id at the first issuance; never the node key), and, when it asks, its
+  // controller certificate; the name from the caller's identity, valid for 30 days from the
+  // controller's clock. A member renews its peer certificate on its peer connection
+  // (`Cluster.RenewPeer`, peer.proto); this call serves its first one, and one asked again once
+  // the one it holds expired, for the pinned key only. At most one a minute per node
+  // (RESOURCE_EXHAUSTED).
   rpc IssueMemberCertificates(MemberCertificatesRequest) returns (MemberCertificates);
   // Added with controller members: the keys a leader needs (the cluster CA's key and the platform
   // key), for the caller, once, while its member record is a controller's that does not vote yet.
@@ -100,6 +103,12 @@ message MemberCertificatesRequest {
   // (PERMISSION_DENIED otherwise). Empty: not asked. A controller of an earlier release ignores it
   // and answers without the controller certificate.
   bytes controller_csr_der = 3;
+  // Added with the member key (#144, S1-3): a PKCS#10 CSR (DER) for the member's own peer key,
+  // signed by that key; only its public key is used. Required: a request without it is refused
+  // (INVALID_ARGUMENT). The leader pins that key for the member's Raft id at the first issuance
+  // and issues later peer certificates for that id only for it (PERMISSION_DENIED otherwise). A
+  // controller of an earlier release ignores it and answers for the node key.
+  bytes peer_csr_der = 4;
 }
 
 message MemberCertificates {

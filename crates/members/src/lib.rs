@@ -16,6 +16,8 @@
 //! - `platform/raft/recovery`: the record of the last recovery of a controller after its cluster
 //!   lost its majority ([`recovery::Recovery`], written by `torngatd recover-store`). Not a member
 //!   record: [`Members`] does not read it.
+//! - `platform/raft/peerkeys/<id>`: the peer key pinned for member `<id>` ([`peerkeys`]), written
+//!   once. [`Members`] reads it with the records ([`Members::pin`]).
 //!
 //! The rules every write here keeps, with single-key compare-and-swap writes only (the store has
 //! no transaction):
@@ -52,7 +54,10 @@
 pub mod admit;
 pub mod leader;
 pub mod level;
+pub mod peerkeys;
 pub mod recovery;
+
+pub use peerkeys::{pin, pin_key, pins_prefix};
 
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
@@ -173,8 +178,12 @@ pub fn raft_prefix() -> Result<Prefix, KeyError> {
 
 /// The Raft id in a record's key, if `key` is one.
 pub fn id_of(key: &Key) -> Option<NodeId> {
-    let rest = key.as_str().strip_prefix("platform/raft/members/")?;
-    // Decimal, as `record_key` writes it: no sign, no leading zero, no other text.
+    decimal_id(key.as_str().strip_prefix("platform/raft/members/")?)
+}
+
+/// A Raft id written in decimal, as `record_key` and `pin_key` write it: no sign, no leading zero,
+/// no other text.
+fn decimal_id(rest: &str) -> Option<NodeId> {
     if rest.is_empty() || (rest.len() > 1 && rest.starts_with('0')) {
         return None;
     }
@@ -194,7 +203,9 @@ pub struct Record {
     /// address): such a member takes no part in the peer transport until it has one.
     pub address: Option<SocketAddr>,
     /// SHA-256 (lowercase hex) of the public key recorded for the node when the record was made
-    /// (its identity's `spki_sha256`): a member certificate is only ever for that key.
+    /// (its identity's `spki_sha256`): the key of the node's identity, which the control
+    /// connection that asks for its member certificates must authenticate with. Not its peer key:
+    /// that one is pinned apart ([`peerkeys`], [`Members::pin`]).
     pub spki_sha256: String,
     /// When it entered `state`.
     pub since: OffsetDateTime,
@@ -398,6 +409,9 @@ pub enum MemberError {
     /// The keys were given to this record already ([`mark_keys_sent`]).
     #[error("the keys were given to member {0} already: they are given once per member record")]
     KeysSent(NodeId),
+    /// Another key is pinned for this member ([`peerkeys::pin`]).
+    #[error("member {0} has another peer key pinned: a certificate is only ever for that one")]
+    OtherKey(NodeId),
     #[error(transparent)]
     Key(#[from] KeyError),
     #[error(transparent)]
@@ -414,6 +428,8 @@ pub struct Members {
     /// The first controller's id and its revision (or why it does not decode); `None` if there is
     /// none.
     first: Option<Result<(NodeId, u64), FormatError>>,
+    /// Each pinned peer key ([`peerkeys`]) by id (or why it does not decode).
+    pins: std::collections::BTreeMap<NodeId, Result<String, FormatError>>,
 }
 
 impl Members {
@@ -431,6 +447,8 @@ impl Members {
                 m.first = Some(decode_first(&v.value).map(|n| (n, v.revision)));
             } else if let Some(id) = id_of(&k) {
                 m.records.push((id, v.revision, decode(&v.value)));
+            } else if let Some(id) = peerkeys::pin_id_of(&k) {
+                m.pins.insert(id, peerkeys::decode_pin(&v.value));
             }
         }
         m.records.sort_by_key(|(id, _, _)| *id);
@@ -442,6 +460,12 @@ impl Members {
         self.records
             .iter()
             .filter_map(|(id, _, r)| r.as_ref().ok().map(|r| (*id, r)))
+    }
+
+    /// The peer key pinned for member `id` (SHA-256, lowercase hex): `None` when none is pinned,
+    /// or the pin does not decode (no key is then taken for that member).
+    pub fn pin(&self, id: NodeId) -> Option<&str> {
+        self.pins.get(&id)?.as_deref().ok()
     }
 
     /// The revision of member `id`'s record (the log index of its last write), if it has one.
@@ -917,7 +941,9 @@ pub struct RestoredStandby {
 
 /// After `torngatd restore` has written a backup's keys into a new store: ends every membership of
 /// the backup and makes the restored controller, `node`, a new member, a voter, for the key the
-/// restore enrolled it with (`spki_sha256`), so that its member certificates are for that key.
+/// restore enrolled it with (`spki_sha256`), and pins `peer_key` (the SHA-256 of its member key)
+/// for its new id ([`peerkeys::pin`]), right after its record: its peer certificates are for that
+/// key. The backup's pins stay, as records of ids that are all ended.
 ///
 /// - A backup without a counter (made before member records existed) and without records: the
 ///   counter and member 1 are made as `init` makes them, at `address` if one is given.
@@ -946,6 +972,7 @@ pub async fn restore(
     store: &Store,
     node: &Name,
     spki_sha256: &str,
+    peer_key: &str,
     address: Option<SocketAddr>,
     keep: &BTreeSet<Name>,
     now: OffsetDateTime,
@@ -962,6 +989,7 @@ pub async fn restore(
             spki_sha256: spki_sha256.into(),
         };
         init_first(store, first, now).await?;
+        pin(store, FIRST_ID, peer_key).await?;
         return Ok(Restored {
             id: FIRST_ID,
             address,
@@ -1016,6 +1044,7 @@ pub async fn restore(
     let key = record_key(restorable.id)?;
     let value = encode(&record).map_err(format_error(key.as_str()))?;
     store.put(key, value, Precondition::Absent).await?;
+    pin(store, restorable.id, peer_key).await?;
     let (_, rev) = members.counter()?;
     let next = encode_next_id(restorable.id + 1).map_err(format_error("counter"))?;
     store

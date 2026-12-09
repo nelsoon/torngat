@@ -10,7 +10,7 @@
 //! - The caller ([`tell`]) dials a member it names itself (the recovery record's old voter, whose
 //!   record is removed in the caller's own store, so not through [`Dialer::channel`]; or the
 //!   leader an old voter follows, as that voter's records hold it), verified for its name and
-//!   recorded key as any other, from the caller's own recorded address.
+//!   pinned key as any other, from the caller's own recorded address.
 //! - The age is the caller's word, measured on its clock: no check here can make it true.
 
 use std::net::SocketAddr;
@@ -47,7 +47,7 @@ pub struct Recorded {
     pub node: Name,
     /// Its peer listener.
     pub address: SocketAddr,
-    /// SHA-256 (lowercase hex) of its recorded key.
+    /// SHA-256 (lowercase hex) of its pinned key.
     pub spki_sha256: String,
 }
 
@@ -167,7 +167,7 @@ pub enum Failure {
     /// The connection was closed before any TLS answer: the member's listener does not take this
     /// member's address (on its side this member is removed, or no member).
     ClosedBeforeTls,
-    /// TLS failed: not the member named, or not with its recorded key.
+    /// TLS failed: not the member named, or not with its pinned key.
     Tls,
     /// The member does not know the call (a member of an earlier release, or one with no store).
     Unknown,

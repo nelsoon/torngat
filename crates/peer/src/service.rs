@@ -21,7 +21,7 @@ use torngat_proto::peer::v1::replication_server::Replication;
 use torngat_proto::peer::v1::snapshot_server::Snapshot;
 use torngat_proto::peer::v1::{
     RaftReply, RaftRequest, ReadIndexReply, ReadIndexRequest, RecoveredReply, RecoveredRequest,
-    SnapshotChunk,
+    RenewPeerReply, RenewPeerRequest, SnapshotChunk,
 };
 use torngat_store::{NodeId, Raft, StoreError, TypeConfig};
 
@@ -504,6 +504,7 @@ pub(crate) struct ClusterService {
     stats: Arc<Stats>,
     log: LogLimit,
     meeting: Option<crate::recovered::Meeting>,
+    renewal: Option<crate::renew::Signer>,
 }
 
 impl ClusterService {
@@ -511,12 +512,14 @@ impl ClusterService {
         authority: Arc<Authority>,
         stats: Arc<Stats>,
         meeting: Option<crate::recovered::Meeting>,
+        renewal: Option<crate::renew::Signer>,
     ) -> Self {
         Self {
             authority,
             stats,
             log: LogLimit::default(),
             meeting,
+            renewal,
         }
     }
 }
@@ -541,6 +544,18 @@ impl Cluster for ClusterService {
     ) -> Result<Response<RecoveredReply>, Status> {
         let member = caller(&req)?.id;
         let r = self.answer_recovered(req).await;
+        if let Err(s) = &r {
+            refused(&self.log, &self.stats, member, s);
+        }
+        r
+    }
+
+    async fn renew_peer(
+        &self,
+        req: Request<RenewPeerRequest>,
+    ) -> Result<Response<RenewPeerReply>, Status> {
+        let member = caller(&req)?.id;
+        let r = self.answer_renew_peer(req).await;
         if let Err(s) = &r {
             refused(&self.log, &self.stats, member, s);
         }
@@ -571,6 +586,29 @@ impl ClusterService {
         Ok(Response::new(RecoveredReply {
             envelope: Some(self.authority.answer(&caller, protocol)),
             ..crate::recovered::to_wire(answer, self.authority.store().id())
+        }))
+    }
+
+    /// The renewal of the caller's peer certificate (any member the gate admitted): its envelope
+    /// checked, then the signer's answer ([`crate::renew`]). Without a [`crate::renew::Signer`]
+    /// it is refused as unknown, as a member of an earlier release refuses it.
+    async fn answer_renew_peer(
+        &self,
+        req: Request<RenewPeerRequest>,
+    ) -> Result<Response<RenewPeerReply>, Status> {
+        let caller = caller(&req)?;
+        let Some(signer) = &self.renewal else {
+            return Err(Refusal::UnknownCall.status());
+        };
+        let msg = req.into_inner();
+        let protocol = self
+            .authority
+            .check_envelope(&caller, msg.envelope.as_ref())
+            .map_err(|r| r.status())?;
+        let chain_pem = signer(caller.id, msg.csr_der).await?;
+        Ok(Response::new(RenewPeerReply {
+            envelope: Some(self.authority.answer(&caller, protocol)),
+            chain_pem,
         }))
     }
 

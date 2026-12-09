@@ -6,14 +6,17 @@
 //!    validity then and the peer profile; [`torngat_pki::member::peer_name`] again here);
 //! 2. it is valid now, on this replica's clock;
 //! 3. the member it names has a record here, which is not removed (a distinct refusal);
-//! 4. its key is the one recorded for that member (constant-time comparison of the hashes);
+//! 4. its key is the one pinned for that member (`platform/raft/peerkeys/<id>`, its own peer key,
+//!    never its node key; constant-time comparison of the hashes): a member without a pin is
+//!    refused as one that presents another key;
 //! 5. that member is in this replica's Raft membership with the role the call needs: a vote, a
 //!    pre-vote, an append, a snapshot or a leader hand-over from a voter whose record says
 //!    controller (a standby is a learner by design: it never votes nor leads, even if Raft's
 //!    voters list it), and the meeting rule's `Recovered` from such a voter too; a read index
-//!    from any member (voter or learner). A replica that knows no
+//!    and the renewal of a peer certificate (`RenewPeer`) from any member (voter or learner). A
+//!    replica that knows no
 //!    voter yet (a learner before its first data) takes an append or a snapshot only from the
-//!    leader its promotion named ([`Bootstrap`]: its id and recorded key);
+//!    leader its promotion named ([`Bootstrap`]: its id and pinned key);
 //! 6. that member has fewer than [`crate::Limits::in_flight_per_member`] calls in progress here,
 //!    and an append fewer than [`crate::Limits::appends_per_member`] appends;
 //! 7. a unary call's request arrives whole within [`crate::Limits::request_timeout`].
@@ -63,7 +66,7 @@ pub enum Refusal {
     NotMember,
     #[error("a removed member")]
     Removed,
-    #[error("the certificate's key is not the one recorded for this member")]
+    #[error("the certificate's key is not the one pinned for this member")]
     KeyChanged,
     #[error("not in this replica's membership")]
     NotInMembership,
@@ -142,6 +145,8 @@ pub enum Call {
     ReadIndex,
     /// The meeting rule's call ([`crate::recovered`]).
     Recovered,
+    /// The renewal of the caller's peer certificate ([`crate::renew`]).
+    RenewPeer,
 }
 
 impl Call {
@@ -155,6 +160,7 @@ impl Call {
             "/torngat.peer.v1.Snapshot/InstallSnapshot" => Self::Snapshot,
             "/torngat.peer.v1.Cluster/ReadIndex" => Self::ReadIndex,
             "/torngat.peer.v1.Cluster/Recovered" => Self::Recovered,
+            "/torngat.peer.v1.Cluster/RenewPeer" => Self::RenewPeer,
             _ => return None,
         })
     }
@@ -222,7 +228,7 @@ pub(crate) struct Standing {
 
 /// Whether `member` (its record found, not removed, its key checked) may make `call`, given its
 /// standing: check 5 of the module's documentation. `bootstrap` is the leader named by this
-/// replica's promotion while it knows no voter; it is recognized by its id and recorded key.
+/// replica's promotion while it knows no voter; it is recognized by its id and pinned key.
 pub(crate) fn may_call(
     member: &Member,
     standing: Standing,
@@ -246,7 +252,7 @@ pub(crate) fn may_call(
             | Call::Snapshot
             | Call::TransferLeader
             | Call::Recovered => standing.voter && member.kind == Kind::Controller,
-            Call::ReadIndex => true,
+            Call::ReadIndex | Call::RenewPeer => true,
         }
     };
     if allowed {

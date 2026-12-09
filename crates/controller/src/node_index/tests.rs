@@ -2120,11 +2120,12 @@ async fn a_node_is_wanted_only_what_is_its_own_kind_by_kind() {
 }
 /// What a node is told of its membership of the store's Raft group, from its records alone: a
 /// non-voting member `adding`, `learner` or `ready` joins, with its address and this controller
-/// (the leader) as its leader, at the larger of the two records' revisions; a member being removed
-/// is told nothing; a node whose records are all removed leaves, for its latest; a controller
-/// member that holds the keys (`ready`) is told to run the controller's services; a voter, a
-/// node without a record and a leader without an address get nothing; a record that does not
-/// decode, or two current records of one node, leave what the node is told unknown.
+/// (the leader) as its leader, named by the peer key pinned for it (#144 S1-3), at the largest of
+/// the two records' and the pin's revisions; a member being removed is told nothing; a node whose
+/// records are all removed leaves, for its latest; a controller member that holds the keys
+/// (`ready`) is told to run the controller's services; a voter, a node without a record, a leader
+/// without an address and a leader without a pin get nothing; a record that does not decode, or
+/// two current records of one node, leave what the node is told unknown.
 #[test]
 fn a_node_is_told_of_its_membership_from_its_records() {
     use torngat_api::node::{MemberAction, MemberInstruction, MemberKind, MemberState};
@@ -2150,10 +2151,31 @@ fn a_node_is_told_of_its_membership_from_its_records() {
         };
         (torngat_members::record_key(id).unwrap(), v)
     };
-    let world = |records: &[(u64, &Record)]| {
+    // The key pinned for member `id`: never its record's.
+    let pin = |id: u64| format!("{:02x}", id + 0x80).repeat(32);
+    let pin_row = |id: u64, revision: u64| {
+        let v = Versioned {
+            revision,
+            value: torngat_members::peerkeys::encode_pin(&pin(id)).unwrap(),
+        };
+        (torngat_members::pin_key(id).unwrap(), v)
+    };
+    let unpinned = |records: &[(u64, &Record)]| {
         let rows = records
             .iter()
             .map(|(id, r)| row(*id, torngat_members::encode(r).unwrap()))
+            .collect();
+        World::build(&layout, rows, HashMap::new(), 0)
+    };
+    let world = |records: &[(u64, &Record)]| {
+        let rows = records
+            .iter()
+            .flat_map(|(id, r)| {
+                [
+                    row(*id, torngat_members::encode(r).unwrap()),
+                    pin_row(*id, id * 10),
+                ]
+            })
             .collect();
         World::build(&layout, rows, HashMap::new(), 0)
     };
@@ -2179,7 +2201,8 @@ fn a_node_is_told_of_its_membership_from_its_records() {
         assert_eq!(i.address, at(2));
         let l = i.leader.unwrap();
         assert_eq!((l.id, l.node, l.address), (1, n("ctl"), at(1).unwrap()));
-        assert_eq!(l.spki_sha256, ctl.spki_sha256);
+        assert_eq!(l.spki_sha256, pin(1), "the key pinned for the leader");
+        assert_ne!(l.spki_sha256, ctl.spki_sha256, "not its node key");
         // The leader's record is newer: its revision.
         let w = world(&[(3, &ctl), (2, &s)]);
         assert_eq!(w.member_of(&n("s2"), 3, uid).unwrap().unwrap().0, 30);
@@ -2236,6 +2259,16 @@ fn a_node_is_told_of_its_membership_from_its_records() {
     let mut bare = ctl.clone();
     bare.address = None;
     assert_eq!(told(&world(&[(1, &bare), (2, &adding)]), "s2"), Ok(None));
+    // A leader without a pin: nothing (the member could not verify it).
+    assert_eq!(told(&unpinned(&[(1, &ctl), (2, &adding)]), "s2"), Ok(None));
+    // The leader's pin is newer than both records: its revision.
+    let rows = vec![
+        row(1, torngat_members::encode(&ctl).unwrap()),
+        row(2, torngat_members::encode(&adding).unwrap()),
+        pin_row(1, 70),
+    ];
+    let w = World::build(&layout, rows, HashMap::new(), 0);
+    assert_eq!(w.member_of(&n("s2"), 1, uid).unwrap().unwrap().0, 70);
     // Two current records of one node, or one that does not decode: unknown.
     assert_eq!(
         told(&world(&[(1, &ctl), (2, &adding), (3, &adding)]), "s2"),

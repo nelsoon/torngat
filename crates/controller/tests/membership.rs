@@ -230,6 +230,7 @@ impl Cluster {
         torngat_members::init_first(s, first, OffsetDateTime::now_utc())
             .await
             .unwrap();
+        torngat_members::pin(s, 1, &cred.spki).await.unwrap();
         r
     }
 
@@ -301,6 +302,7 @@ impl Cluster {
         };
         let made = torngat_members::create(leader, &new, now).await.unwrap();
         assert_eq!(made, id);
+        torngat_members::pin(leader, id, &cred.spki).await.unwrap();
     }
 
     /// What the standby's instruction names as its leader: member 1.
