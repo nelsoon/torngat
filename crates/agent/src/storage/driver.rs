@@ -133,7 +133,7 @@ pub enum AnyDriver {
 
 /// The drivers built in: LVM, and ZFS where its tools are (images are built with it by choice).
 /// With `fake`, every pool uses it instead (tests only).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Builtin {
     lvm: AnyDriver,
     zfs: AnyDriver,

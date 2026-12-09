@@ -509,7 +509,10 @@ fn member_record(id: NodeId) -> Vec<u8> {
     .unwrap()
 }
 
-fn agent(cfg: AgentConfig, runtime: &FakeRuntime) -> tokio::task::JoinHandle<()> {
+fn agent(
+    cfg: AgentConfig,
+    runtime: &FakeRuntime,
+) -> tokio::task::JoinHandle<torngat_agent::Stopped> {
     tokio::spawn(torngat_agent::run(
         cfg,
         runtime.clone(),
@@ -1808,7 +1811,7 @@ async fn storage_node<T: torngat_agent::import::ImageTool>(
     dir: &std::path::Path,
     root: &std::path::Path,
     tool: T,
-) -> tokio::task::JoinHandle<()> {
+) -> tokio::task::JoinHandle<torngat_agent::Stopped> {
     let cfg = three.node("n1", 1, dir).await;
     std::fs::create_dir(root.join("data")).unwrap();
     let a = tokio::spawn(torngat_agent::run_with(

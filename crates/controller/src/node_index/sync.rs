@@ -185,6 +185,8 @@ pub(crate) struct SyncSide {
     placed: HashMap<Name, BTreeMap<ObjectKey, Placed>>,
     /// Each node's networks object as last computed, with its revision.
     networks: HashMap<Name, (Bytes, u64)>,
+    /// Each node's roles object as last computed, with its revision (as the networks').
+    roles: HashMap<Name, (Bytes, u64)>,
     /// The cluster uid and this controller's Raft id, for what nodes are told of their membership
     /// of the store ([`World::member_of`]); `None`: nothing is (a controller started without them).
     pub(crate) member: Option<(torngat_store::ClusterUid, torngat_store::NodeId)>,
@@ -207,6 +209,7 @@ impl Default for SyncSide {
         Self {
             placed: HashMap::new(),
             networks: HashMap::new(),
+            roles: HashMap::new(),
             member: None,
             controllers: None,
             controller_list: None,
@@ -330,7 +333,7 @@ impl World {
             .rows
             .values()
             .filter_map(|r| r.as_ref().ok())
-            .map(|(n, _)| n.clone())
+            .map(|r| r.name.clone())
             .collect();
         names.extend(self.instances_on.0.keys().cloned());
         names.extend(self.pools_on.0.keys().cloned());
@@ -382,23 +385,26 @@ impl State {
         // The networks: their own revision, moved when their content changes.
         match self.world.networks_of(node) {
             Some(b) => {
-                let (bytes, rev) = self
-                    .sync
-                    .networks
-                    .entry(node.clone())
-                    .and_modify(|(old, rev)| {
-                        if **old != *b {
-                            *old = b.clone().into();
-                            *rev = top;
-                        }
-                    })
-                    .or_insert_with(|| (b.into(), top));
+                let object = own_revision(&mut self.sync.networks, node, b, top);
                 wanted
                     .objects
-                    .insert((PKind::Networks, String::new()), (*rev, bytes.clone()));
+                    .insert((PKind::Networks, String::new()), object);
             }
             None => {
                 wanted.unavailable.insert(PKind::Networks);
+            }
+        }
+        // Its roles: likewise. Without a record, none (the node keeps what it has).
+        match self.world.roles_of(node) {
+            Ok(Some(b)) => {
+                let object = own_revision(&mut self.sync.roles, node, b, top);
+                wanted.objects.insert((PKind::Roles, String::new()), object);
+            }
+            Ok(None) => {
+                self.sync.roles.remove(node);
+            }
+            Err(()) => {
+                wanted.unavailable.insert(PKind::Roles);
             }
         }
         // What it is told of its membership of the store: at its records' revisions.
@@ -502,6 +508,7 @@ impl State {
     pub(super) fn node_removed(&mut self, node: &Name) {
         self.sync.placed.remove(node);
         self.sync.networks.remove(node);
+        self.sync.roles.remove(node);
         self.sync.spacing.remove(node);
         if let Some(slot) = self.sync.slots.get_mut(node) {
             slot.ended(compare_again());
@@ -526,6 +533,26 @@ impl State {
             slot.ended(compare_again());
         }
     }
+}
+
+/// A single object of `node` whose revision is its own (`kept`, by node): kept while its content
+/// is `json`, moved to `top` when it changes.
+fn own_revision(
+    kept: &mut HashMap<Name, (Bytes, u64)>,
+    node: &Name,
+    json: Vec<u8>,
+    top: u64,
+) -> (u64, Bytes) {
+    let (bytes, rev) = kept
+        .entry(node.clone())
+        .and_modify(|(old, rev)| {
+            if **old != *json {
+                *old = json.clone().into();
+                *rev = top;
+            }
+        })
+        .or_insert_with(|| (json.into(), top));
+    (*rev, bytes.clone())
 }
 
 fn enqueue(node: &Name, slot: &mut Slot, change: Change, counters: &Counters) {
@@ -930,7 +957,13 @@ impl NodeIndex {
             .into_iter()
             .flatten()
             .filter(|(k, _)| {
-                ![PKind::Networks, PKind::Member, PKind::Controllers].contains(&k.0)
+                ![
+                    PKind::Networks,
+                    PKind::Member,
+                    PKind::Controllers,
+                    PKind::Roles,
+                ]
+                .contains(&k.0)
                     && !w.unavailable.contains(&k.0)
             })
             .map(|(k, p)| (k.clone(), p.row))
@@ -1093,5 +1126,61 @@ mod tests {
         let (rev, other) = listed(&mut st, 7444, 200);
         assert_eq!(rev, 200);
         assert!(other.contains("192.0.2.1:7444"), "{other}");
+    }
+
+    /// A node is told the roles of its record, read from the store alone, at a revision of their
+    /// own: the index's when they change, kept while a write of the record (its status) leaves
+    /// them as they are. Without a record nothing is sent; while the record does not decode the
+    /// kind cannot be read for that node (it keeps the roles it has).
+    #[test]
+    fn a_node_is_told_the_roles_of_its_record_at_a_revision_of_their_own() {
+        let layout = super::super::Layout::new().unwrap();
+        let node = Name::new("n1").unwrap();
+        let key = keys::node(&node).unwrap();
+        let record = |roles: &[&str], phase: &str| {
+            serde_json::to_vec(&serde_json::json!({
+                "metadata": {"name": "n1", "scope": torngat_api::Scope::Platform,
+                             "uid": Uuid::from_u128(1), "generation": 1},
+                "spec": {"roles": roles}, "status": {"phase": phase}}))
+            .unwrap()
+        };
+        let mut st = State {
+            status: Status::Ready,
+            world: World::build(&layout, Vec::new(), HashMap::new(), 5),
+            sync: SyncSide::default(),
+            announced: Lead::Serving,
+        };
+        let counters = Counters::default();
+        let told = |st: &mut State| {
+            let w = st.track(&node, &counters);
+            let roles = w
+                .objects
+                .get(&(PKind::Roles, String::new()))
+                .map(|(rev, json)| (*rev, String::from_utf8(json.to_vec()).unwrap()));
+            (roles, w.unavailable.contains(&PKind::Roles))
+        };
+        assert_eq!(told(&mut st), (None, false), "no record: nothing");
+        st.world
+            .apply(&layout, &key, Some(&record(&[], "provisioning")), 10);
+        assert_eq!(
+            told(&mut st),
+            (Some((10, r#"{"version":1,"roles":[]}"#.into())), false)
+        );
+        // Its status written again: the same roles, the same revision.
+        st.world
+            .apply(&layout, &key, Some(&record(&[], "active")), 20);
+        assert_eq!(told(&mut st).0.map(|r| r.0), Some(10));
+        st.world
+            .apply(&layout, &key, Some(&record(&["compute"], "active")), 30);
+        assert_eq!(
+            told(&mut st),
+            (
+                Some((30, r#"{"version":1,"roles":["compute"]}"#.into())),
+                false
+            )
+        );
+        // A record that does not decode: the kind cannot be read for it.
+        st.world.apply(&layout, &key, Some(b"not json"), 40);
+        assert_eq!(told(&mut st), (None, true));
     }
 }

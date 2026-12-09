@@ -28,6 +28,11 @@ pub struct Disk {
 pub trait Runtime: Send + Sync + 'static {
     /// Which hypervisor this runtime uses (reported to the controller).
     fn kind(&self) -> Option<RuntimeKind>;
+    /// It runs guests: the agent reconciles instances with it and runs the instance network. Only
+    /// the runtime of a node without `compute` (`None`, below) says no.
+    fn guests(&self) -> bool {
+        true
+    }
     /// Starts the instance with `disks` (its volumes, in order) if it is not running. Idempotent.
     fn start(
         &self,
@@ -227,5 +232,74 @@ impl Runtime for FakeRuntime {
             .keys()
             .copied()
             .collect()
+    }
+}
+
+/// Why a node without the `compute` role does nothing with guests.
+pub const NO_COMPUTE: &str = "this node does not have the compute role";
+
+/// The runtime of a node by its roles ([`crate::roles`]): `None` on a node without `compute`, which
+/// constructs none. It runs nothing, lists nothing, stops nothing and refuses every console; the
+/// agent does not reconcile instances with it ([`Runtime::guests`]), so instances that run on the
+/// node from before keep running in their own units, unreported.
+impl<R: Runtime> Runtime for Option<R> {
+    fn kind(&self) -> Option<RuntimeKind> {
+        self.as_ref().and_then(R::kind)
+    }
+
+    fn guests(&self) -> bool {
+        self.as_ref().is_some_and(R::guests)
+    }
+
+    async fn start(&self, inst: &Instance, disks: &[Disk]) -> Result<(), String> {
+        match self {
+            Some(r) => r.start(inst, disks).await,
+            None => Err(NO_COMPUTE.into()),
+        }
+    }
+
+    async fn attach(&self, uid: Uuid, disks: &[Disk]) -> Result<(), String> {
+        match self {
+            Some(r) => r.attach(uid, disks).await,
+            None => Err(NO_COMPUTE.into()),
+        }
+    }
+
+    async fn stop(&self, uid: Uuid) -> Result<(), String> {
+        match self {
+            Some(r) => r.stop(uid).await,
+            None => Err(NO_COMPUTE.into()),
+        }
+    }
+
+    async fn running(&self) -> Vec<Uuid> {
+        match self {
+            Some(r) => r.running().await,
+            None => Vec::new(),
+        }
+    }
+
+    async fn forget(&self, keep: &std::collections::BTreeSet<Uuid>) {
+        if let Some(r) = self {
+            r.forget(keep).await;
+        }
+    }
+
+    fn unsettled(&self) -> bool {
+        self.as_ref().is_some_and(R::unsettled)
+    }
+
+    async fn console_output(&self, uid: Uuid, max: u64) -> Result<Vec<u8>, String> {
+        match self {
+            Some(r) => r.console_output(uid, max).await,
+            None => Err(NO_COMPUTE.into()),
+        }
+    }
+
+    async fn console(&self, uid: Uuid) -> Result<Box<dyn ConsoleIo>, AttachError> {
+        match self {
+            Some(r) => r.console(uid).await,
+            None => Err(AttachError::Failed(NO_COMPUTE.into())),
+        }
     }
 }

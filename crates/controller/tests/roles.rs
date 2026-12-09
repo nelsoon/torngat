@@ -14,7 +14,7 @@ use common::{Env, env, n};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tonic::transport::Channel;
-use torngat_agent::{AgentConfig, FakeRuntime, NodeKey, Runtime};
+use torngat_agent::{AgentConfig, FakeRuntime, NodeKey, Runtime, Stopped};
 use torngat_api::node::{Node, Role};
 use torngat_apiserver::testing::{admin, state};
 use torngat_proto::API_VERSION;
@@ -50,6 +50,19 @@ async fn call(
 
 /// A node that really joined (token, CSR, certificate) and runs an agent on `runtime`.
 async fn join_and_run(e: &Env, name: &str, runtime: FakeRuntime) -> AgentConfig {
+    let cfg = joined(e, name).await;
+    tokio::spawn(torngat_agent::run(
+        cfg.clone(),
+        runtime,
+        torngat_agent::storage::NoDriver,
+        torngat_agent::storage::FakeCrypt::default(),
+    ));
+    e.wait_active(name).await;
+    cfg
+}
+
+/// The configuration of a node that really joined (token, CSR, certificate); no agent runs yet.
+async fn joined(e: &Env, name: &str) -> AgentConfig {
     let text = e.token(None, DAY, None).await;
     let key = torngat_pki::ca::node_key().unwrap().serialize_pem();
     let creds = torngat_agent::join::join(
@@ -62,7 +75,7 @@ async fn join_and_run(e: &Env, name: &str, runtime: FakeRuntime) -> AgentConfig 
     )
     .await
     .unwrap();
-    let cfg = AgentConfig {
+    AgentConfig {
         controller_url: format!("https://{}", e.control),
         controller_name: torngat_pki::CONTROLLER_NAME.into(),
         ca_pem: creds.ca_pem.into_bytes(),
@@ -72,15 +85,57 @@ async fn join_and_run(e: &Env, name: &str, runtime: FakeRuntime) -> AgentConfig 
         reconnect: torngat_agent::backoff::Policy::AGENT,
         member: None,
         follow: None,
-    };
+    }
+}
+
+/// `cfg` as `torngatd` runs its agent: it keeps its roles (and its list and fence) in `dir`.
+fn keeping(cfg: &AgentConfig, name: &str, dir: &std::path::Path) -> AgentConfig {
+    AgentConfig {
+        follow: Some(torngat_agent::controllers::Follow {
+            node: name.into(),
+            dir: dir.to_path_buf(),
+            own: None,
+            loopback: true,
+        }),
+        ..cfg.clone()
+    }
+}
+
+/// The agent of `cfg` on `runtime` (`None`: the node constructed no guest path, as `torngatd`
+/// does without `compute`).
+fn start<R: Runtime>(cfg: &AgentConfig, runtime: R) -> tokio::task::JoinHandle<Stopped> {
     tokio::spawn(torngat_agent::run(
         cfg.clone(),
         runtime,
         torngat_agent::storage::NoDriver,
         torngat_agent::storage::FakeCrypt::default(),
-    ));
-    e.wait_active(name).await;
-    cfg
+    ))
+}
+
+/// The roles the node keeps in `dir`, as written.
+fn kept_roles(dir: &std::path::Path) -> Option<String> {
+    std::fs::read_to_string(dir.join(torngat_agent::roles::ROLES_FILE)).ok()
+}
+
+/// Waits until the node keeps `want` in `dir`.
+async fn keeps(dir: &std::path::Path, want: &str) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while kept_roles(dir).as_deref() != Some(want) {
+        assert!(
+            Instant::now() < deadline,
+            "the node keeps {:?}, not {want}",
+            kept_roles(dir)
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Waits until the agent `h` ends, which it does only when it must start again.
+async fn ends(h: tokio::task::JoinHandle<Stopped>) -> Stopped {
+    tokio::time::timeout(Duration::from_secs(15), h)
+        .await
+        .expect("the agent ends within 15 s")
+        .unwrap()
 }
 
 async fn stored(e: &Env, node: &str) -> Node {
@@ -250,5 +305,164 @@ async fn register_cannot_set_a_boot_check() {
     let node = stored(&e, "n2").await;
     assert_eq!(node.status.agent_version.as_deref(), Some("9.9.9"));
     assert_eq!(node.status.boot, None);
+    e.store.shutdown().await.unwrap();
+}
+
+/// Roles of a node record, as the node is told them (`NodeRoles`, version 1).
+fn told(roles: &[&str]) -> String {
+    format!(r#"{{"version":1,"roles":{}}}"#, json!(roles))
+}
+
+/// Waits until `runtime` runs an instance.
+async fn runs_one(runtime: &FakeRuntime) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while runtime.running().await.is_empty() {
+        assert!(Instant::now() < deadline, "the instance was never started");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Spec 144 step 1, R2 (a new node) and R1 (roles kept on disk): a node that joined has no
+/// role, keeps that, and runs no guest path; once an administrator gives it `compute` it keeps
+/// the new roles and its agent ends, to start again with its guest paths, which `torngatd` reads
+/// from what it kept. Instances are then placed and started on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_node_runs_its_guest_paths_once_it_is_told_compute() {
+    let e = env(Vec::new(), false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let api = torngat_apiserver::router(state(&e.store, dir.path()));
+    let cfg = keeping(&joined(&e, "n2").await, "n2", data.path());
+    let first = start(&cfg, None::<FakeRuntime>);
+    e.wait_active("n2").await;
+    keeps(data.path(), &told(&[])).await;
+    assert!(!torngat_agent::roles::compute(data.path()));
+    several_passes().await;
+    assert!(!first.is_finished(), "nothing to start again for");
+
+    let (s, v) = set_roles(&api, "n2", json!(["compute"])).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(ends(first).await, Stopped::Roles);
+    assert_eq!(kept_roles(data.path()), Some(told(&["compute"])));
+    // What `torngatd` reads to start it again.
+    assert!(torngat_agent::roles::compute(data.path()));
+
+    let runtime = FakeRuntime::default();
+    let again = start(&cfg, Some(runtime.clone()));
+    create_instance(&api, "vm-1").await;
+    placed_on(&api, "vm-1", "n2").await;
+    runs_one(&runtime).await;
+    assert!(!again.is_finished(), "the same roles: it runs on");
+    e.store.shutdown().await.unwrap();
+}
+
+/// Spec 144 step 1, R3 (`compute` lost with an instance running) and H9 (the leader of the
+/// node's cluster sends roles without `compute`): written straight to the store, past the API's
+/// check, as a hostile leader could. The agent keeps the roles and ends, having stopped nothing.
+/// Started again without its guest paths, it starts, stops and reports nothing: the instance runs
+/// on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn roles_without_compute_stop_no_instance() {
+    let e = env(Vec::new(), false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let api = torngat_apiserver::router(state(&e.store, dir.path()));
+    let cfg = keeping(&joined(&e, "n2").await, "n2", data.path());
+    let first = start(&cfg, None::<FakeRuntime>);
+    e.wait_active("n2").await;
+    let (s, v) = set_roles(&api, "n2", json!(["compute"])).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(ends(first).await, Stopped::Roles);
+    let runtime = FakeRuntime::default();
+    let second = start(&cfg, Some(runtime.clone()));
+    create_instance(&api, "vm-1").await;
+    placed_on(&api, "vm-1", "n2").await;
+    runs_one(&runtime).await;
+
+    // `compute` taken away in the store itself, the instance still on the node.
+    let mut node = stored(&e, "n2").await;
+    node.spec.roles.clear();
+    e.store
+        .put(
+            torngat_controller::keys::node(&n("n2")).unwrap(),
+            serde_json::to_vec(&node).unwrap(),
+            torngat_store::Precondition::None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(ends(second).await, Stopped::Roles);
+    assert_eq!(kept_roles(data.path()), Some(told(&[])));
+    assert_eq!(runtime.running().await.len(), 1, "stopped by nothing");
+
+    // Started again without its guest paths: it compares, keeps the same roles, and touches no
+    // instance.
+    let (_, before) = call(&api, "GET", &format!("{BASE}/vm-1"), None).await;
+    let third = start(&cfg, None::<FakeRuntime>);
+    several_passes().await;
+    several_passes().await;
+    assert!(!third.is_finished(), "the same roles: it runs on");
+    assert_eq!(runtime.running().await.len(), 1, "still running");
+    assert_eq!(on_node(&api, "vm-1").await.as_deref(), Some("n2"));
+    let (_, after) = call(&api, "GET", &format!("{BASE}/vm-1"), None).await;
+    assert_eq!(after["status"], before["status"], "nothing reported");
+    e.store.shutdown().await.unwrap();
+}
+
+/// Whether a `Sync` stream opened with `pages` is sent roles in its comparison, and which.
+async fn roles_sent(
+    c: &mut ControlClient<Channel>,
+    pages: Vec<torngat_proto::v1::SyncUp>,
+) -> Result<Option<String>, tonic::Status> {
+    use torngat_proto::v1::{Kind, sync_down::Msg};
+    let mut down = c.sync(tokio_stream::iter(pages)).await?.into_inner();
+    let mut roles = None;
+    loop {
+        let d = tokio::time::timeout(Duration::from_secs(20), down.message())
+            .await
+            .expect("a comparison within 20 s")?
+            .expect("the stream ended before its comparison");
+        match d.msg {
+            Some(Msg::Put(p)) if p.kind == Kind::Roles as i32 => {
+                roles = Some(String::from_utf8(p.json).unwrap());
+            }
+            Some(Msg::Compared(_)) => return Ok(roles),
+            _ => {}
+        }
+    }
+}
+
+/// Spec 144 step 1, N3: a node of the earlier release does not declare the kind `ROLES` and is
+/// sent none (the rest of its stream as before); a node of this release is sent its record's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_without_the_kind_is_sent_no_roles() {
+    use torngat_proto::v1::Kind;
+    let e = env(Vec::new(), false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let api = torngat_apiserver::router(state(&e.store, dir.path()));
+    // No agent of its own: the test's streams would replace its stream, and it theirs.
+    let cfg = joined(&e, "n2").await;
+    let mut c = torngat_agent::connect(&cfg).await.unwrap();
+    register(&mut c, json!({"agent_version": "9.9.9"}))
+        .await
+        .unwrap();
+    let (s, v) = set_roles(&api, "n2", json!(["compute"])).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    for declares in [false, true] {
+        let mut pages = torngat_agent::Synced::new().open();
+        if !declares {
+            pages[0].kinds.retain(|k| *k != Kind::Roles as i32);
+        }
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let sent = loop {
+            match roles_sent(&mut c, pages.clone()).await {
+                Ok(r) => break r,
+                Err(s) if s.code() == tonic::Code::Unavailable && Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(s) => panic!("{s:?}"),
+            }
+        };
+        assert_eq!(sent, declares.then(|| told(&["compute"])));
+    }
     e.store.shutdown().await.unwrap();
 }

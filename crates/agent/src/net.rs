@@ -413,6 +413,16 @@ impl Network for Off {
     async fn apply(&mut self, _: &[Instance], _: &NodeNetworks, _: &Guests) {}
 }
 
+/// The datapath of a node by its roles ([`crate::roles`]): `None` on a node without `compute`,
+/// which constructs none and touches nothing.
+impl<N: Network> Network for Option<N> {
+    async fn apply(&mut self, instances: &[Instance], nets: &NodeNetworks, guests: &Guests) {
+        if let Some(n) = self {
+            n.apply(instances, nets, guests).await;
+        }
+    }
+}
+
 /// The Open vSwitch datapath.
 #[derive(Debug)]
 pub struct Ovs<H> {

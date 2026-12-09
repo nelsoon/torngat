@@ -154,14 +154,15 @@ A node does what its roles say; its roles are set by an administrator alone, nev
 
 | Role | Effect |
 |---|---|
-| `compute` | instances are placed on the node |
+| `compute` | instances are placed on the node, and only a node with it runs them: the virtual machines, their network and their consoles ([What a node runs from its roles](#what-a-node-runs-from-its-roles)) |
 | `standby-controller` | the node becomes a member of the controllers' store that never votes nor leads ([Standby controllers](#standby-controllers)) |
 | `controller` | on the first controller, set by `torngatd init`: it changes nothing there. On another node, the node becomes a controller: it receives a copy of the store and the keys a leader needs, then votes ([More controllers](#more-controllers)) |
 | `storage`, `gateway` | names with no effect today |
 
 **A node that joins has no role.** It shows in `torngat node list` once it has connected, and no instance is placed on it
 until you give it `compute`. A node without `compute` still receives image imports, and volumes and their keys on a
-storage pool that an administrator created on it:
+storage pool that an administrator created on it, but runs no instance ([What a node runs from its
+roles](#what-a-node-runs-from-its-roles)):
 
 ```sh
 torngat node set-roles n2 compute
@@ -185,6 +186,29 @@ removing the other roles are not refused. The scheduler reads the roles once per
 a pass is not bounded in time. So after you remove `compute`, the pass that was running can still place **any number**
 of instances (with their volumes) on the node; the check does not see them. Nothing is lost: look at the node's
 instances again after the command.
+
+### What a node runs from its roles
+
+The controller tells each node its roles, and the node keeps them in `/var/lib/torngat/roles.json` (readable by root
+only). It runs the instance side of the node, the virtual machines, their network (the bridge, DHCP, the metadata
+service) and their consoles, only when the roles it keeps hold `compute`. Without `compute` none of it is started,
+and a console of an instance there fails (the node's log says `this node does not have the compute role`). The rest
+of the node works whatever its roles: storage pools, volumes and their keys, image imports, its certificate, its
+connection to the controllers and, on a controller or standby, its copy of the store.
+
+- **A node that joins** keeps no roles yet, so it runs no instance side until it is told it has `compute`.
+- **When `compute` is given or taken away**, the node keeps its new roles, then its `torngatd` starts its agent again
+  in the same process (the log says `the node's roles change whether it runs guests: the agent starts again with
+  them`, then `the agent starts again with the node's new roles`). It takes a few seconds; on a controller the
+  controller's own services keep running. A change of the other roles is kept and starts nothing again.
+- **Instances are never stopped for this.** If `compute` goes while instances still run on the node (the refusal
+  above makes this rare: a scheduler pass that raced it), they keep running in their own units, but the node no longer
+  starts, stops or reports them and their consoles are refused. Give `compute` back to manage them again, or stop them
+  on the node (`systemctl stop torngat-vm-<uid>`).
+- **The first controller** has no roles kept when it first starts: its agent starts without the instance side, is
+  told its roles by its own controller within seconds, and starts again with them.
+- A node whose controllers are of an earlier version is told no roles and keeps the ones it has: update the
+  controllers before the nodes ([changes](changes.md#a-node-runs-instances-only-with-compute-breaking)).
 
 ## Standby controllers
 

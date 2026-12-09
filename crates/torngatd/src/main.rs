@@ -1586,8 +1586,6 @@ async fn run(
     data_root(&data)?;
     private_dir(&ident)?;
 
-    let runtime = torngat_agent::qemu::QemuRuntime::new(Default::default());
-    tokio::spawn(torngat_agent::qemu::trim_console_logs());
     let mut agent_cfg = agent_config(&ident, &cfg, controller_url(&cfg, &data, control)?)?;
     if cfg.role == Role::Controller
         && let Some(f) = agent_cfg.follow.as_mut()
@@ -1596,16 +1594,15 @@ async fn run(
     }
 
     if cfg.role == Role::Agent {
-        return run_node(data, cfg, agent_cfg, runtime, driver).await;
+        return run_node(data, cfg, agent_cfg, driver).await;
     }
     if let Some(leader) = void {
-        return run_void(data, agent_cfg, runtime, driver, control, leader).await;
+        return run_void(data, agent_cfg, driver, control, leader).await;
     }
     run_controller(
         data,
         cfg,
         agent_cfg,
-        runtime,
         driver,
         Addresses {
             api,
@@ -1810,7 +1807,6 @@ async fn run_controller(
     data: PathBuf,
     cfg: NodeConfig,
     mut agent_cfg: torngat_agent::AgentConfig,
-    runtime: torngat_agent::qemu::QemuRuntime,
     driver: torngat_agent::storage::Builtin,
     at: Addresses,
 ) -> Res<()> {
@@ -1823,7 +1819,7 @@ async fn run_controller(
     let instructions = member_instructions(&mut agent_cfg);
     // A task of its own: on a stop signal it is not dropped (which would kill its tools), the
     // process ends around it (`exit_now`).
-    let mut agent_task = tokio::spawn(agent(agent_cfg.clone(), runtime, driver));
+    let mut agent_task = tokio::spawn(agent(agent_cfg.clone(), driver));
     let mut leave = tokio::spawn(member::follow_as_controller(
         data.clone(),
         instructions,
@@ -1985,7 +1981,6 @@ fn member_instructions(
 async fn run_void(
     data: PathBuf,
     mut agent_cfg: torngat_agent::AgentConfig,
-    runtime: torngat_agent::qemu::QemuRuntime,
     driver: torngat_agent::storage::Builtin,
     control: SocketAddr,
     leader: meeting::Pointed,
@@ -1994,7 +1989,7 @@ async fn run_void(
     let guard = meeting::Guard::new(tokio::time::Instant::now(), meeting::Timing::DEFAULT);
     let (_never, left_rx) = tokio::sync::watch::channel(false);
     let instructions = member_instructions(&mut agent_cfg);
-    let mut agent_task = tokio::spawn(agent(agent_cfg, runtime, driver));
+    let mut agent_task = tokio::spawn(agent(agent_cfg, driver));
     let mut leave = tokio::spawn(member::follow_as_controller(
         data.clone(),
         instructions,
@@ -2540,7 +2535,6 @@ async fn run_node(
     data: PathBuf,
     cfg: NodeConfig,
     mut agent_cfg: torngat_agent::AgentConfig,
-    runtime: torngat_agent::qemu::QemuRuntime,
     driver: torngat_agent::storage::Builtin,
 ) -> Res<()> {
     let member = member::of(&cfg)?.map(|m| m.id);
@@ -2554,7 +2548,7 @@ async fn run_node(
     tracing::info!(node = %cfg.name, ?member, "torngatd running (agent)");
     // A task of its own: on a stop signal it is not dropped (which would kill its tools), the
     // process ends around it (`exit_now`).
-    let agent = tokio::spawn(agent(agent_cfg, runtime, driver));
+    let agent = tokio::spawn(agent(agent_cfg, driver));
     let (stop, stopped) = tokio::sync::watch::channel(false);
     let mut membership = tokio::spawn(member::run(ctx, instructions, stopped));
     let result: Res<()> = tokio::select! {
@@ -2683,24 +2677,62 @@ async fn stop_signal() {
     }
 }
 
-/// The agent, with the node's real datapath.
-async fn agent<R: torngat_agent::Runtime, D: torngat_agent::storage::Drivers>(
+/// The node's guest paths by its roles ([`torngat_agent::roles`]): the QEMU runtime and the
+/// instance network (Open vSwitch, its DHCP and metadata) with `compute`; none at all without it.
+type GuestPaths = (
+    Option<torngat_agent::qemu::QemuRuntime>,
+    Option<torngat_agent::net::Ovs<torngat_agent::net::System>>,
+);
+
+/// [`GuestPaths`] for a node that has `compute` or not; `exe` is run as the DHCP process.
+fn guest_paths(compute: bool, exe: &Path) -> GuestPaths {
+    if !compute {
+        return (None, None);
+    }
+    (
+        Some(torngat_agent::qemu::QemuRuntime::new(Default::default())),
+        Some(torngat_agent::net::Ovs::new(
+            torngat_agent::net::System::default(),
+            Some(exe.to_path_buf()),
+        )),
+    )
+}
+
+/// The agent, with the node's real datapath, and its guest paths by the roles kept on disk:
+/// started again, with the paths its roles now say, each time a change of its roles ends it
+/// (spec 144 step 1, Q5 a). The console logs are kept small only while it runs them.
+async fn agent<D: torngat_agent::storage::Drivers + Clone>(
     cfg: torngat_agent::AgentConfig,
-    runtime: R,
     drivers: D,
 ) {
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("/usr/bin/torngatd"));
-    let network = torngat_agent::net::Ovs::new(torngat_agent::net::System::default(), Some(exe));
-    torngat_agent::run_with(
-        cfg,
-        runtime,
-        drivers,
-        Cryptsetup,
-        torngat_agent::import::QemuImg::default(),
-        network,
-        Some(torngat_agent::ready::READY_FILE.into()),
-    )
-    .await;
+    loop {
+        let compute = cfg
+            .follow
+            .as_ref()
+            .is_some_and(|f| torngat_agent::roles::compute(&f.dir));
+        let (runtime, network) = guest_paths(compute, &exe);
+        let trim = compute.then(|| tokio::spawn(torngat_agent::qemu::trim_console_logs()));
+        let stopped = torngat_agent::run_with(
+            cfg.clone(),
+            runtime,
+            drivers.clone(),
+            Cryptsetup,
+            torngat_agent::import::QemuImg::default(),
+            network,
+            Some(torngat_agent::ready::READY_FILE.into()),
+        )
+        .await;
+        if let Some(t) = trim {
+            t.abort();
+        }
+        match stopped {
+            torngat_agent::Stopped::Roles => {
+                tracing::info!("the agent starts again with the node's new roles");
+            }
+            torngat_agent::Stopped::Setup => return,
+        }
+    }
 }
 
 fn main() -> std::process::ExitCode {
@@ -3229,6 +3261,22 @@ mod tests {
             .filter_map(|l| l.strip_prefix("KillMode="))
             .collect();
         assert_eq!(modes, ["mixed"]);
+    }
+
+    /// A node without `compute` (a controller without it included) constructs no guest path: no
+    /// QEMU runtime and no instance network (so no DHCP, metadata or console either); with it,
+    /// both (spec 144 step 1, K2). What the agent then does without them is tested with the agent
+    /// (`crates/controller/tests/roles.rs`).
+    #[test]
+    fn a_node_without_compute_constructs_no_guest_path() {
+        use torngat_agent::Runtime;
+        let exe = Path::new("/usr/bin/torngatd");
+        let (runtime, network) = guest_paths(false, exe);
+        assert!(runtime.is_none() && network.is_none());
+        assert!(!runtime.guests());
+        let (runtime, network) = guest_paths(true, exe);
+        assert!(runtime.is_some() && network.is_some());
+        assert!(runtime.guests());
     }
 
     #[test]
