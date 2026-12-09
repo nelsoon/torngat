@@ -467,6 +467,115 @@ of the model from day one.
 - Rolling upgrades in waves; workloads are live-migrated or restarted within tenant maintenance
   windows.
 
+## Binary split of the node daemon (plan, issue 144)
+
+**Status: a plan. Nothing in this section has shipped.** Today one root process, `torngatd`,
+is both the agent and, on a controller, the controller. The design that follows is built in
+the steps below, each in its own pull request. This section changes as the steps land.
+
+### The two programs of a member node (step 1)
+
+One executable, two programs:
+
+| Program | Command | Runs as | Holds |
+|---|---|---|---|
+| Agent | `torngatd run` | root, with a bounded set of capabilities, confined by an access policy | the node's identity, the connection to the leader, host status and update, storage, instances |
+| Controller | `torngatd controller` | the user `torngat-controller`, no capability | the store, the cluster CA key, the platform key, the member key, the API and the services |
+
+- The controller program has its own user and its own state directory,
+  `/var/lib/torngat-controller`, mode 0700, made by systemd for that user. The agent never
+  creates, fills or wipes it. The controller wipes its data only on its own evidence that its
+  membership ended.
+- The agent serves a local socket, `/run/torngat/agent.sock`, for the group of the controller
+  user. The kernel tells the agent who connected. The protocol is versioned; the controller
+  program asks, the agent answers. It carries the membership the node was given, the
+  controller's reports, and two relays of certificate requests. It carries no key and no
+  signature request.
+- The controller program does not trust the agent. It pins the cluster CA certificate at its
+  first start and refuses an answer that names another cluster. It ends its own membership
+  only on the evidence of its store.
+- The controller program makes its own member key, a file in its directory. Its peer
+  certificate is issued for that key. The leader pins the key's hash for the member once, at
+  the first issuance, and serves later requests for that member only for the pinned key.
+  Renewals go over the member's own peer connection, not through the agent.
+- The cluster keys (CA key and platform key) reach a new controller over its own peer
+  connection to the leader, with the same conditions as today (boot proof, attested node).
+  They no longer pass through the agent.
+- A node learns its roles from the controller. The paths that run guests start only on a node
+  with the compute role.
+- The commands that open the store offline (set-up, restore, recovery) run in two halves of one
+  command: the half that opens the controller's directory runs as the controller user.
+- The node's own work needed by the pull request that removes a node from the cluster comes
+  last in step 1.
+
+Limit of the member key: the peer key leaves the TPM and becomes a file. Anyone who reads the
+controller's directory gets it. At the first issuance the leader cannot tell the controller
+program from the agent, so an agent compromised before its node becomes a member can put its
+own key in place. After the pin it cannot. Binding the keys to the controller program through
+the TPM is a later issue.
+
+### The later steps
+
+- **Step 2:** the controller program is split into a replication core and a serving side.
+- **Step 3:** storage moves out of the agent. The agent then no longer needs `CAP_SYS_ADMIN`
+  for it.
+- **Step 4:** compute and network move out of the agent. The agent then no longer asks PID 1
+  to run programs for it, and can stop being root.
+
+### The requirement and the threats
+
+The requirement: no other process on the node, the root agent included, can read the
+controller's data or memory.
+
+| Path | After step 1 | Closed by |
+|---|---|---|
+| Read the controller's files | closed for the agent and the tools it starts | no `CAP_DAC_OVERRIDE`, no `CAP_DAC_READ_SEARCH`; a directory owned by another user at 0700; the access policy |
+| Read its memory (`ptrace`, `/proc/<pid>/mem`, core dumps) | closed for every process, a root login included | Yama `ptrace_scope=3` set in the initrd; the process is not dumpable; core dumps off |
+| Read kernel memory | closed, if the image still works with it | `lockdown=confidentiality`; a closed device list |
+| Change a root-owned file that privileged code trusts | closed for the agent while its profile holds | the access policy: path and mount rules |
+| Be handed the keys, or a signature in the controller's name | closed, except before the pin | the member key; the cluster keys on the peer connection |
+| Swap | closed | no swap; the boot check refuses a node with swap |
+| Read the root device | closed for the agent only if the generated device rules prove sound; otherwise open, and said so | the access policy, the device list |
+| Ask PID 1 to run a command as the controller user | **open until step 4** | the agent starts instances, DHCP, metadata and image imports as transient units it describes; whoever controls the agent can ask PID 1 to run any command as any user |
+
+What step 1 does not guarantee:
+
+1. **PID 1** and anything it is asked to run.
+2. **A kernel exploit**, from any process. Lockdown narrows the kernel's interfaces. It does not
+   fix kernel bugs.
+3. **A root login** (SSH, console). A root shell has every capability and no profile. It can
+   read the controller's files and ask PID 1. Only the memory and kernel paths are closed for
+   it.
+4. **The base image's other root services**, such as the journal, udev, SSH and the Open
+   vSwitch daemons, until each is inventoried and bounded. A test of the capability inventory
+   lists each exception.
+5. **Whoever holds the machine:** the firmware, a hypervisor under a virtual machine, a
+   cold-boot or bus attack on memory. The sealed root covers the disk at rest only.
+6. **A compromised agent before the pin**, as above.
+7. **Availability.** The agent can stop, starve or cut off the controller program. The
+   requirement is about reading.
+8. **What the controller program gives away itself:** backups through the API, its service
+   endpoints, its logs.
+
+The agent keeps `CAP_SYS_ADMIN` in step 1 because it drives LVM, LUKS, ZFS and network
+namespaces. With it a unit's read-only views can be undone. The access policy is what holds
+it. Step 3 takes the capability out of the agent.
+
+### What comes after the first lab run
+
+Two parts of step 1 wait for the first long lab run of the cluster release, because their only
+real test is an image booted on a machine:
+
+- **Capabilities and kernel locks:** the agent's capability bound, no new privileges, the device
+  list, Yama in the initrd, the sysctls, `lockdown=confidentiality`, and the inventory test of
+  root services.
+- **AppArmor:** profiles for the agent and what it starts, loaded from the read-only `/usr`
+  before any Torngat unit, tried in complain mode first, then enforced. The boot check refuses
+  a boot where the agent is not confined. SELinux can state the requirement for every
+  process, root logins included. It is a later option, not part of step 1.
+
+Until those land, the table above describes the goal, not the state of the image.
+
 ## Edge
 
 An edge site is a small region (one Raft voter or more) that keeps working while disconnected,
