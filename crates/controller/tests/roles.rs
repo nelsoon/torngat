@@ -132,9 +132,14 @@ async fn keeps(dir: &std::path::Path, want: &str) {
 
 /// Waits until the agent `h` ends, which it does only when it must start again.
 async fn ends(h: tokio::task::JoinHandle<Stopped>) -> Stopped {
-    tokio::time::timeout(Duration::from_secs(15), h)
+    ends_within(h, Duration::from_secs(15)).await
+}
+
+/// Waits until the agent `h` ends, for at most `limit`.
+async fn ends_within(h: tokio::task::JoinHandle<Stopped>, limit: Duration) -> Stopped {
+    tokio::time::timeout(limit, h)
         .await
-        .expect("the agent ends within 15 s")
+        .unwrap_or_else(|_| panic!("the agent ends within {limit:?}"))
         .unwrap()
 }
 
@@ -701,8 +706,11 @@ async fn last_instance_gone(datapath: Recording) -> Recording {
     keeps(data.path(), &told(&[])).await;
     let (s, v) = call(&api, "DELETE", &format!("{BASE}/vm-1"), None).await;
     assert_eq!(s, StatusCode::OK, "{v}");
+    let mut limit = Duration::from_secs(15);
     if datapath.0.lock().unwrap().fails > 0 {
-        // Its first emptying failed: the agent goes on (its next try is a retry interval away).
+        // Its first emptying failed: the agent goes on; its next try is a retry interval
+        // (`STORAGE_RETRY`) away, within a wider limit.
+        limit += torngat_agent::STORAGE_RETRY;
         let deadline = Instant::now() + Duration::from_secs(15);
         while datapath.0.lock().unwrap().clears == 0 {
             assert!(Instant::now() < deadline, "no emptying asked for");
@@ -714,7 +722,7 @@ async fn last_instance_gone(datapath: Recording) -> Recording {
             "the agent ended with its tables not emptied"
         );
     }
-    assert_eq!(ends(second).await, Stopped::Roles);
+    assert_eq!(ends_within(second, limit).await, Stopped::Roles);
     e.store.shutdown().await.unwrap();
     datapath
 }

@@ -290,6 +290,12 @@ fn group_id(name: &str) -> std::io::Result<u32> {
         .ok_or_else(|| std::io::Error::other(format!("no group {name}")))
 }
 
+/// The temporary file [`write_atomic`] writes `path` through, left behind by a crash before its
+/// rename.
+fn tmp_of(path: &std::path::Path) -> PathBuf {
+    path.with_extension("tmp")
+}
+
 /// Writes `bytes` to `path` atomically, in its own directory (one level, made with `dir_mode`),
 /// as a file with `file_mode`; both owned by root and group `gid` when given. The file is made
 /// private before anything is in it.
@@ -314,7 +320,7 @@ fn write_atomic(
     }
     // Whatever the agent's umask.
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(dir_mode))?;
-    let tmp = path.with_extension("tmp");
+    let tmp = tmp_of(path);
     let _ = std::fs::remove_file(&tmp);
     {
         let mut f = std::fs::OpenOptions::new()
@@ -1225,11 +1231,19 @@ impl<H: Host> Network for Ovs<H> {
 
     /// Writes empty leases and an empty table over those that exist, whatever this agent wrote
     /// (a datapath never set up in this run included: an earlier run may have left them). None
-    /// is made where there is none.
+    /// is made where there is none, and a temporary file left by a write cut short is removed.
     async fn clear(&mut self) -> Result<(), String> {
         // Written again in full at the next pass, if there is one.
         (self.leases, self.meta) = (None, None);
         let mut errors = Vec::new();
+        for path in [self.host.leases_path(), self.host.metadata_path()] {
+            match std::fs::remove_file(tmp_of(path)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    errors.push(format!("{}: {e}", tmp_of(path).display()));
+                }
+                _ => {}
+            }
+        }
         if self.host.leases_path().exists() {
             let empty = serde_json::to_vec(&Vec::<crate::dhcp::PortLease>::new())
                 .map_err(|e| e.to_string())?;
@@ -1407,8 +1421,9 @@ mod tests {
     }
 
     /// Emptying the tables, as the node stops running its instance side: those left by an earlier
-    /// run are emptied by a datapath never set up in this one; none is made where there is none;
-    /// a write that fails is an error, the table left as it was.
+    /// run are emptied by a datapath never set up in this one; none is made where there is none,
+    /// and the temporary file of a write cut short is removed; a write that fails is an error,
+    /// the table left as it was.
     #[tokio::test]
     async fn the_tables_are_emptied_whatever_was_set_up() {
         let dir = tempfile::tempdir().unwrap();
@@ -1417,10 +1432,13 @@ mod tests {
             metadata: dir.path().join("table.json"),
             fail,
         };
+        // A first write cut short leaves only its temporary file, user data in it.
+        std::fs::write(dir.path().join("table.tmp"), b"{\"10.0.0.2\":{}}").unwrap();
         let mut none = Ovs::new(files(false), None);
         none.clear().await.unwrap();
         assert!(!dir.path().join("leases.json").exists());
         assert!(!dir.path().join("table.json").exists());
+        assert!(!dir.path().join("table.tmp").exists(), "left data removed");
 
         let left = br#"{"10.0.0.2":{"user_data":"secret"}}"#;
         std::fs::write(dir.path().join("leases.json"), br#"[{"tag":1}]"#).unwrap();
