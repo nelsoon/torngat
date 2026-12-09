@@ -5,7 +5,9 @@
 //! learners included, behind the leader's read index; views of a replica's local state) while a
 //! nemesis partitions, isolates, crashes and restarts nodes, stalls a replica's disk and injects
 //! message loss and delay, and a membership nemesis adds learners, promotes, demotes, removes and
-//! replaces members and moves leadership; then it heals and checks the invariants listed on
+//! replaces members and moves leadership; then it stops every node, forces a copy of one voter
+//! to run alone as the recovery after the loss of a majority will ([`recover_one`], invariants on
+//! [`check_recovered`]), starts the originals again, heals and checks the invariants listed on
 //! [`check`] and [`check_membership`]. Upstream Raft is fuzzed elsewhere; this exercises our
 //! integration: preconditions, revisions, state machine, snapshots, watches, restarts, read
 //! indexes, the store's bounded waits, and membership changes as the controllers will make them.
@@ -30,16 +32,18 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use common::{current_leader, members, open_unregistered};
+use common::{copy_dir, current_leader, files, members, open_unregistered};
 use openraft::alias::LogIdOf;
 use openraft::async_runtime::WatchReceiver;
 use openraft::error::ClientWriteError;
 use openraft::{ChangeMembers, Config, SnapshotPolicy};
 use tempfile::TempDir;
 use tokio::task::JoinHandle;
+use torngat_store::nonet::NoNetwork;
 use torngat_store::testnet::{SplitMix64, TestNet};
 use torngat_store::{
     Key, Node, NodeId, Precondition, Prefix, Store, StoreError, TypeConfig, Versioned,
+    force_single_voter, summary,
 };
 
 /// Virtual time a client waits for a write or read before calling the outcome unknown.
@@ -1216,9 +1220,10 @@ async fn membership_step(
 
 // ---------------------------------------------------------------- run + report
 
-/// What a run leaves behind for the determinism measurement.
+/// What a run leaves behind for the determinism measurement and the recovery count.
 #[derive(Debug, Default, Clone)]
 struct Report {
+    recovered: Recovered,
     acked: usize,
     failed: usize,
     unknown: usize,
@@ -1291,6 +1296,10 @@ async fn run_seed(seed: u64, config: fn() -> Config) -> Report {
             eprintln!("sim seed {seed} schedule: {line}");
         }
     }
+
+    // The recovery after the loss of a majority, on a copy (invariants 8 to 10), from a draw made
+    // after every other so that the other schedules stay what they were for each seed.
+    let recovered = recover_one(&sim, seed, SplitMix64::new(master.next_u64())).await;
 
     // Heal everything. A final acknowledged write proves a leader commits in its own term, so
     // every replica can reach the same applied index.
@@ -1405,7 +1414,7 @@ async fn run_seed(seed: u64, config: fn() -> Config) -> Report {
          {views:?}, faults {faults:?}, watch streams/resets {resets}, last term {term}, snapshot \
          index per member {snapshots:?}, last revision {barrier_rev}; membership changes acked \
          {} failed {} unknown {}, final voters {:?} learners {:?}, outside {outside:?}, \
-         messages refused {refused}",
+         messages refused {refused}; recovery {recovered:?}",
         voters.len(),
         virtual_start.elapsed().as_secs_f64(),
         hist.reads.len(),
@@ -1416,6 +1425,7 @@ async fn run_seed(seed: u64, config: fn() -> Config) -> Report {
         fin.learners(),
     );
     Report {
+        recovered,
         acked,
         failed,
         unknown,
@@ -1428,6 +1438,232 @@ async fn run_seed(seed: u64, config: fn() -> Config) -> Report {
                 .map(|w| (&w.key, &w.value, w.outcome))
                 .collect::<Vec<_>>(),
         ),
+    }
+}
+
+// ---------------------------------------------------------------- recovery after quorum loss
+
+/// What the recovery scenario did, for the seed's summary line and the run's count.
+#[derive(Debug, Default, Clone, Copy)]
+#[expect(dead_code, reason = "read through Debug, in the seed's summary line")]
+struct Recovered {
+    survivor: NodeId,
+    /// Its applied index, its stored commit index and its last log index before it was forced,
+    /// and the rows it ended with.
+    applied: u64,
+    committed: u64,
+    last: u64,
+    rows: usize,
+    /// How many entries its log held past its applied one, and whether one was a membership.
+    tail: u64,
+    tail_membership: bool,
+}
+
+/// The recovery after the loss of a majority (#234, `torngat_store::force_single_voter`), once
+/// the clients and both nemeses are done and before the cluster heals (its cuts still in place):
+/// every node is stopped; a voter of the latest membership is drawn (then the next ones in turn,
+/// until one is a voter in every membership its copy holds) and its directory copied; the copy is
+/// forced and started alone, with no network. It must lead at once, the only voter of its
+/// committed membership, and take a write; its state, once it applied its whole log, is checked
+/// against the history ([`check_recovered`], invariants 8 and 9). Then every original directory
+/// must be byte for byte as it was before the copy (10: a check of this harness, which copies
+/// before anything writes, not of the store's code), and every node is started again from it:
+/// the run goes on as before and invariants 1 to 7 are checked on the originals at its end. A
+/// seed where no voter's copy can be forced fails.
+async fn recover_one(sim: &Sim, seed: u64, mut rng: SplitMix64) -> Recovered {
+    let voters = sim.voters_now();
+    let stopped = sim.started();
+    for id in &stopped {
+        let old = lock(&sim.nodes).insert(*id, None).flatten();
+        if let Some(s) = old {
+            sim.net.unregister(*id);
+            s.shutdown().await.unwrap();
+        }
+    }
+    let originals: BTreeMap<NodeId, _> = stopped
+        .iter()
+        .map(|id| (*id, files(sim.dirs[id].path())))
+        .collect();
+
+    let first = rng.below(voters.len() as u64) as usize;
+    let mut recovered = None;
+    for i in 0..voters.len() {
+        let id = voters[(first + i) % voters.len()];
+        let copy = TempDir::new().unwrap();
+        copy_dir(sim.dirs[&id].path(), copy.path());
+        let seen = summary(copy.path()).await.unwrap();
+        if !seen.votes_in_each(id) || seen.voters().len() < 2 {
+            continue;
+        }
+        let last = seen.last_log.unwrap();
+        let forced = force_single_voter(copy.path(), id, last, seen.vote.unwrap())
+            .await
+            .unwrap_or_else(|e| panic!("sim seed {seed}: forcing {id}: {e}"));
+        let s = Store::open(copy.path(), id, (sim.config)(), NoNetwork)
+            .await
+            .unwrap()
+            .with_timeouts(STORE_READ_TIMEOUT, STORE_WRITE_TIMEOUT);
+        let waited = s
+            .raft()
+            .wait(Some(CONVERGE_TIMEOUT))
+            .applied_index_at_least(Some(forced.entry.index + 1), "forced copy")
+            .await;
+        ensure!(
+            seed,
+            waited.is_ok() && s.known_leader() == Some(id),
+            "the forced copy of {id} does not lead alone: {waited:?}"
+        );
+        let committed = s
+            .raft()
+            .metrics()
+            .borrow_watched()
+            .committed_membership_config
+            .clone();
+        ensure!(
+            seed,
+            Members::of(committed.membership()) == Members::uniform(&[id]),
+            "the forced copy of {id} has the membership {:?}",
+            committed.membership()
+        );
+        let dump = s.local_dump().unwrap();
+        let applied = seen.applied.map_or(0, |a| a.index);
+        let committed = seen.committed.map_or(0, |c| c.index);
+        check_recovered(
+            seed,
+            &lock(&sim.hist),
+            id,
+            applied.max(committed),
+            last.index,
+            &dump,
+        );
+        let written = s
+            .put(key("recovered"), b"1".to_vec(), Precondition::None)
+            .await;
+        ensure!(
+            seed,
+            written.is_ok(),
+            "the forced copy of {id} took no write: {written:?}"
+        );
+        s.shutdown().await.unwrap();
+        recovered = Some(Recovered {
+            survivor: id,
+            applied,
+            committed,
+            last: last.index,
+            rows: dump.len(),
+            tail: seen.tail_len(),
+            tail_membership: seen.memberships.iter().any(|m| m.at > seen.applied),
+        });
+        break;
+    }
+
+    // 10. The originals: never written by any of it, and started again as they were.
+    for id in &stopped {
+        ensure!(
+            seed,
+            files(sim.dirs[id].path()) == originals[id],
+            "the recovery changed node {id}'s original directory"
+        );
+    }
+    for id in &stopped {
+        sim.start_node(*id).await;
+    }
+    recovered.unwrap_or_else(|| {
+        panic!(
+            "sim seed {seed}: no voter's copy could be forced (voters {voters:?}): none was a \
+             voter in every membership it held, beside another voter"
+        )
+    })
+}
+
+/// Verifies the state of a survivor's forced copy, once it applied its whole log (`durable` is
+/// the higher of its applied index and its stored commit index before it was forced, `last` its
+/// last log index then), panicking with the seed on the first violation:
+///
+/// 8. Durability up to `durable`: for each key, the last acknowledged write at or below it is
+///    there at its revision, or a later write explains the state (a row at a higher revision,
+///    checked by 9; or no row and a delete, acknowledged above it and at or below `last`, or of
+///    unknown outcome). Up to the stored commit too: the survivor's log matched the leader's up
+///    to it. Not up to its last log index: an entry of its log past its commit may be another
+///    leader's than the one the cluster committed at that index, so an acknowledged write there
+///    may be missing.
+/// 9. No row that was never written: each row is an acknowledged write at its revision, or one
+///    of unknown outcome with its value, and no row is above the survivor's last log index.
+fn check_recovered(
+    seed: u64,
+    hist: &History,
+    survivor: NodeId,
+    durable: u64,
+    last: u64,
+    dump: &Dump,
+) {
+    let state: BTreeMap<&str, (u64, &Vec<u8>)> = dump
+        .iter()
+        .filter_map(|(k, v)| {
+            let name = k.as_str().strip_prefix("sim/")?;
+            Some((name, (v.revision, &v.value)))
+        })
+        .collect();
+    let mut by_key: BTreeMap<&str, Vec<&Write>> = BTreeMap::new();
+    for w in &hist.writes {
+        by_key.entry(w.key.as_str()).or_default().push(w);
+    }
+
+    // 9. Written, and held by the survivor.
+    for (name, (rev, value)) in &state {
+        let written = by_key.get(name).is_some_and(|ws| {
+            ws.iter().any(|w| {
+                w.value.as_ref() == Some(*value)
+                    && match w.outcome {
+                        Outcome::Acked(r) => r == *rev,
+                        Outcome::Unknown => true,
+                        Outcome::Failed => false,
+                    }
+            })
+        });
+        ensure!(
+            seed,
+            written && *rev <= last,
+            "the forced copy of {survivor} holds {name} at {rev}, which no write explains \
+             (its last log index was {last})"
+        );
+    }
+
+    // 8. Durable up to the applied or committed index.
+    for (name, ws) in &by_key {
+        let Some((r, w)) = ws
+            .iter()
+            .filter_map(|w| match w.outcome {
+                Outcome::Acked(r) if r <= durable => Some((r, *w)),
+                _ => None,
+            })
+            .max_by_key(|(r, _)| *r)
+        else {
+            continue;
+        };
+        let deleted_after = || {
+            ws.iter().any(|d| {
+                d.value.is_none()
+                    && match d.outcome {
+                        Outcome::Acked(dr) => dr > r && dr <= last,
+                        Outcome::Unknown => true,
+                        Outcome::Failed => false,
+                    }
+            })
+        };
+        let explained = match (state.get(name), &w.value) {
+            (Some((fr, fv)), Some(v)) if *fr == r => *fv == v,
+            (Some((fr, _)), _) => *fr > r,
+            (None, None) => true,
+            (None, Some(_)) => deleted_after(),
+        };
+        ensure!(
+            seed,
+            explained,
+            "the forced copy of {survivor} lost {name}: it holds {:?}, the last write acknowledged \
+             at or below its applied or committed index {durable} is {w:?}",
+            state.get(name)
+        );
     }
 }
 
@@ -2072,14 +2308,16 @@ fn run_seeds(config: fn() -> Config) {
         .clamp(1, seeds.len().max(1));
     let next = AtomicUsize::new(0);
     let failed = Mutex::new(Vec::new());
+    let recovered = Mutex::new(Vec::new());
     std::thread::scope(|scope| {
         for _ in 0..threads {
             scope.spawn(|| {
                 while let Some(&seed) = seeds.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let t = Instant::now();
                     match catch_unwind(AssertUnwindSafe(|| run_in_runtime(seed, config))) {
-                        Ok(_) => {
-                            eprintln!("sim seed {seed}: ok in {:.1}s", t.elapsed().as_secs_f64())
+                        Ok(report) => {
+                            eprintln!("sim seed {seed}: ok in {:.1}s", t.elapsed().as_secs_f64());
+                            lock(&recovered).push((seed, report.recovered));
                         }
                         Err(p) => {
                             eprintln!("sim seed {seed}: FAILED: {}", panic_message(&*p));
@@ -2094,6 +2332,25 @@ fn run_seeds(config: fn() -> Config) {
         "sim: {} seeds on {threads} threads in {:.1}s",
         seeds.len(),
         started.elapsed().as_secs_f64()
+    );
+    let mut recovered = recovered
+        .into_inner()
+        .unwrap_or_else(PoisonError::into_inner);
+    recovered.sort_unstable_by_key(|(seed, _)| *seed);
+    let with = |f: fn(&Recovered) -> bool| {
+        recovered
+            .iter()
+            .filter(|(_, r)| f(r))
+            .map(|(seed, _)| *seed)
+            .collect::<Vec<_>>()
+    };
+    let (tail, membership) = (with(|r| r.tail > 0), with(|r| r.tail_membership));
+    eprintln!(
+        "sim: recovery forced on {} seeds, {} with a tail past the applied entry {tail:?}, {} \
+         with a membership in it {membership:?}",
+        recovered.len(),
+        tail.len(),
+        membership.len()
     );
     let mut failed = failed.into_inner().unwrap_or_else(PoisonError::into_inner);
     failed.sort_unstable();

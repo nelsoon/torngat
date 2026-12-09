@@ -1,8 +1,9 @@
 //! Nodes follow the leader (spec PR 7a, edge cases of 4.6): three controllers, voters of one
 //! store on the in-process Raft network, each serving the control protocol on its own loopback
 //! address at the same port, behind a gate the test opens, freezes (a controller that stops
-//! answering, its connections held) or closes (a controller that is gone). Real agents follow
-//! them. Waits are bounded and on conditions.
+//! answering, its connections held), makes deaf (what the node sends is held: a call in flight
+//! that never arrives) or closes (a controller that is gone). Real agents follow them. Waits are
+//! bounded and on conditions.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -46,8 +47,18 @@ enum Mode {
     /// Holds every connection and passes nothing: a controller that lost power, as its peers
     /// see it until TCP gives up.
     Frozen,
+    /// Holds what the node sends (a call in flight that never arrives) and passes what the
+    /// controller sends.
+    Deaf,
     /// Closes every connection and refuses new ones: a controller that is gone.
     Closed,
+}
+
+impl Mode {
+    /// Whether bytes going `up` (to the controller), or down, are held in this mode.
+    fn holds(self, up: bool) -> bool {
+        self == Mode::Frozen || (up && self == Mode::Deaf)
+    }
 }
 
 /// A TCP relay in front of a controller's control endpoint.
@@ -85,8 +96,8 @@ impl Gate {
                 };
                 let (cr, cw) = client.into_split();
                 let (sr, sw) = server.into_split();
-                tokio::spawn(pump(cr, sw, g.mode.subscribe(), g.cuts.subscribe()));
-                tokio::spawn(pump(sr, cw, g.mode.subscribe(), g.cuts.subscribe()));
+                tokio::spawn(pump(cr, sw, true, g.mode.subscribe(), g.cuts.subscribe()));
+                tokio::spawn(pump(sr, cw, false, g.mode.subscribe(), g.cuts.subscribe()));
             }
         });
         gate
@@ -112,11 +123,12 @@ impl Gate {
     }
 }
 
-/// Copies `from` to `to` while the gate is open; holds the bytes while it is frozen; drops both
-/// ends once it is closed.
+/// Copies `from` to `to` (`up`: to the controller) while the gate is open; holds the bytes while
+/// its mode holds them; drops both ends once it is closed.
 async fn pump(
     from: tokio::net::tcp::OwnedReadHalf,
     to: tokio::net::tcp::OwnedWriteHalf,
+    up: bool,
     mut mode: watch::Receiver<Mode>,
     mut cut: watch::Receiver<u64>,
 ) {
@@ -133,9 +145,9 @@ async fn pump(
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
             Err(_) => return,
         };
-        // Frozen: hold what came until the gate opens or closes.
-        match mode.wait_for(|m| *m != Mode::Frozen).await.map(|m| *m) {
-            Ok(Mode::Open) => {}
+        // Held: what came waits until the gate passes it or closes.
+        match mode.wait_for(|m| !m.holds(up)).await.map(|m| *m) {
+            Ok(Mode::Open | Mode::Deaf) => {}
             _ => return,
         }
         let mut sent = 0;
@@ -170,6 +182,8 @@ struct Three {
     platform: Arc<torngat_keys::PlatformKey>,
     port: u16,
     members: BTreeMap<NodeId, Member>,
+    /// Each controller's image uploads, under `m<id>`: its own disk.
+    uploads: TempDir,
 }
 
 /// Binds `127.0.0.1..3` at one port, free on all three.
@@ -252,6 +266,7 @@ impl Three {
             platform,
             port,
             members: BTreeMap::new(),
+            uploads: TempDir::new().unwrap(),
         };
         for ((id, (store, dir)), front) in stores.into_iter().zip(fronts.into_values()) {
             let (ctl, back, tasks) = three.serve(id, &store).await;
@@ -294,7 +309,10 @@ impl Three {
         store: &Store,
     ) -> (Controller, SocketAddr, Vec<tokio::task::JoinHandle<()>>) {
         let leader = Leader::new(store.clone(), records()).with_ports(self.port, 8443);
-        let ctl = Controller::new(store.clone(), self.platform.clone()).with_leader(leader);
+        let uploads = torngat_uploads::Uploads::new(self.uploads.path().join(format!("m{id}")));
+        let ctl = Controller::new(store.clone(), self.platform.clone())
+            .with_leader(leader)
+            .with_uploads(uploads);
         let l = tokio::net::TcpListener::bind(SocketAddr::new(ip(id), 0))
             .await
             .unwrap();
@@ -968,6 +986,16 @@ async fn listed(
     }
 }
 
+/// How long the refusal `s` of a stream asks to wait before the next (100 ms without a hint).
+fn retry_hint(s: &tonic::Status) -> Duration {
+    let ms = s
+        .metadata()
+        .get("torngat-retry-after-ms")
+        .and_then(|v| v.to_str().ok()?.parse().ok())
+        .unwrap_or(100);
+    Duration::from_millis(ms)
+}
+
 /// Case 15: a node of the earlier release does not declare the kind: it is sent no list, and the
 /// rest of its stream is as before. A node of this release is sent the list.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -995,12 +1023,7 @@ async fn a_node_without_the_kind_gets_no_list() {
                         .contains(&s.code())
                         && Instant::now() < deadline =>
                 {
-                    let ms = s
-                        .metadata()
-                        .get("torngat-retry-after-ms")
-                        .and_then(|v| v.to_str().ok()?.parse().ok())
-                        .unwrap_or(100);
-                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                    tokio::time::sleep(retry_hint(&s)).await;
                 }
                 Err(s) => panic!("{s:?}"),
             }
@@ -1416,4 +1439,650 @@ async fn a_console_ends_with_its_leader() {
     .await
     .unwrap();
     assert_eq!(read_until(&mut ws, "again").await, None);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Spec 4.6 cases 5, 9, 10, 11, 12 (#249): a call the leader check admits, at a controller that
+// stops leading before the call is done.
+
+/// A pool of `node` in the platform scope; its record as written.
+async fn pool_of(three: &Three, name: &str, node: &str) -> serde_json::Value {
+    let o = json!({
+        "metadata": {"name": name, "scope": torngat_api::Scope::Platform,
+                     "uid": Uuid::now_v7(), "generation": 1},
+        "spec": {"node": node, "driver": "lvm", "source": "data"},
+        "status": {},
+    });
+    three
+        .write(
+            &keys::storage_pool(&n(name)).unwrap(),
+            serde_json::to_vec(&o).unwrap(),
+        )
+        .await;
+    o
+}
+
+/// A volume of the project, placed in `pool` and in use by an instance: its node may have its key.
+async fn volume_in(three: &Three, name: &str, pool: &serde_json::Value) -> Uuid {
+    let uid = Uuid::now_v7();
+    let o = json!({
+        "metadata": {"name": name, "scope": scope(), "uid": uid, "generation": 1},
+        "spec": {"volume_type": "fast", "size_gib": 1},
+        "status": {"phase": "placed",
+                   "pool": {"name": pool["metadata"]["name"], "uid": pool["metadata"]["uid"]},
+                   "attached_to": Uuid::now_v7()},
+    });
+    three
+        .write(
+            &keys::volume(&scope(), &n(name)).unwrap(),
+            serde_json::to_vec(&o).unwrap(),
+        )
+        .await;
+    uid
+}
+
+type ControlClient = torngat_proto::v1::control_client::ControlClient<tonic::transport::Channel>;
+
+/// The key of volume `name` (`uid`), as `c` is answered.
+async fn pull_key(c: &mut ControlClient, name: &str, uid: Uuid) -> Result<Vec<u8>, tonic::Status> {
+    c.get_volume_key(torngat_proto::v1::VolumeKeyRequest {
+        org: "acme".into(),
+        project: "web".into(),
+        name: name.into(),
+        uid: uid.to_string(),
+    })
+    .await
+    .map(|r| r.into_inner().key)
+}
+
+/// Whether member `id` has applied a value at `key` (its own copy, not linearizable).
+fn applied(three: &Three, id: NodeId, key: &torngat_store::Key) -> bool {
+    three
+        .member(id)
+        .store
+        .local_dump()
+        .unwrap()
+        .iter()
+        .any(|(k, _)| k == key)
+}
+
+/// Case 12, key pull: a volume key asked of the leader, admitted by its leader check, whose
+/// leadership is lost after the call's reads and its write of the key's record (committed: the
+/// next leader has it) and before the key is given: the call gives nothing. Asked again of the
+/// next leader, the record made then gives the key.
+///
+/// The leader's state machine is held back (`Store::stall_apply_until`), so that the call waits in
+/// its write, committed by the others, while the leader is cut from them; it applies the write
+/// after, and only the confirmation of its leadership stands between that and the key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_key_pull_cut_by_a_leader_change_gives_nothing() {
+    let three = Three::form().await;
+    // Quiet: nothing written from here on but what the test writes.
+    three.stop_schedulers();
+    let dir = TempDir::new().unwrap();
+    let old = three.leader_id_but(&[]).await;
+    let cfg = three.node("n1", old, dir.path()).await;
+    let pool = pool_of(&three, "n1-data", "n1").await;
+    let a = volume_in(&three, "a", &pool).await;
+    let b = volume_in(&three, "b", &pool).await;
+    assert_eq!(three.leader_id_but(&[]).await, old, "the leader moved");
+    let connector = torngat_agent::Connector::new(&cfg).unwrap();
+    let mut c = connector
+        .at(&three.front(old).to_string())
+        .connect()
+        .await
+        .unwrap();
+    // The project's key is made with the first volume's: `b`'s call writes one record, its own.
+    pull_key(&mut c, "a", a).await.unwrap();
+
+    let leader = three.member(old).store.clone();
+    // Room for a slow runner to see the write committed and cut the leader. The call outlives the
+    // stall: its write waits for the apply within the store's write bound (10 s), and the node's
+    // HTTP/2 keepalive is answered by the server's transport meanwhile.
+    let released = Instant::now() + Duration::from_secs(7);
+    leader.stall_apply_until(released).unwrap();
+    let call = tokio::spawn(async move { pull_key(&mut c, "b", b).await });
+    let record = keys::volume_key(b).unwrap();
+    let others: Vec<NodeId> = (1..=3).filter(|id| *id != old).collect();
+    until(
+        "the key's record committed",
+        Duration::from_secs(5),
+        || async { others.iter().any(|id| applied(&three, *id, &record)) },
+    )
+    .await;
+    // Not applied on the leader yet: the call still waits in its write.
+    assert!(
+        !applied(&three, old, &record),
+        "applied on the leader before it was cut"
+    );
+    three.net.isolate(old);
+    assert!(
+        Instant::now() < released,
+        "the leader was cut after its stall: nothing was tested"
+    );
+    let got = tokio::time::timeout(Duration::from_secs(20), call)
+        .await
+        .expect("an answer within its bounds")
+        .unwrap();
+    // Not `expect_err`: a key is never printed, even a test's.
+    let Err(s) = got else {
+        panic!("a deposed leader gave a volume key");
+    };
+    assert_eq!(s.code(), tonic::Code::Unavailable, "{s:?}");
+    assert!(
+        applied(&three, old, &record),
+        "the write was applied: only the confirmation refused"
+    );
+
+    // Tried again, at the next leader: the record made then gives the key.
+    let next = three.leader_id_but(&[old]).await;
+    let mut c = connector
+        .at(&three.front(next).to_string())
+        .connect()
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let key = loop {
+        match pull_key(&mut c, "b", b).await {
+            Ok(k) => break k,
+            Err(s) if s.code() == tonic::Code::Unavailable && Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(s) => panic!("{s:?}"),
+        }
+    };
+    assert_eq!(key.len(), 32);
+}
+
+/// A `Sync` stream of `synced` at `c`, once it gives its first message (applied): the leader's
+/// index serves once built and confirmed, and says "retry" until then.
+async fn first_message(
+    c: &mut ControlClient,
+    synced: &mut torngat_agent::Synced,
+) -> tonic::Streaming<torngat_proto::v1::SyncDown> {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let opened = async {
+            let mut down = c
+                .sync(tokio_stream::iter(synced.open()))
+                .await?
+                .into_inner();
+            let first = down.message().await?;
+            Ok::<_, tonic::Status>((down, first))
+        };
+        match opened.await {
+            Ok((down, Some(first))) => {
+                synced.apply(first).unwrap();
+                return down;
+            }
+            Ok((_, None)) => panic!("a stream ended before its first message"),
+            Err(s)
+                if [tonic::Code::Unavailable, tonic::Code::ResourceExhausted]
+                    .contains(&s.code())
+                    && Instant::now() < deadline =>
+            {
+                tokio::time::sleep(retry_hint(&s)).await;
+            }
+            Err(s) => panic!("{s:?}"),
+        }
+    }
+}
+
+/// Case 5: the leader's answer to a comparison is cut by a leader change (here a node that reads
+/// slowly, so that most of the answer is still to be sent when leadership moves): the deposed
+/// leader sends nothing more of it, no `Compared`, and ends the stream as a controller that does
+/// not lead. The node's handlers get nothing from the part it took (its lists stay `None`); the
+/// next leader's comparison is complete.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_comparison_cut_by_a_leader_change_stops_nothing() {
+    use torngat_proto::v1::sync_down::Msg;
+    let three = Three::form().await;
+    three.stop_schedulers();
+    let dir = TempDir::new().unwrap();
+    let cfg = three.node("n1", 1, dir.path()).await;
+    // About 12 MB of answer (200 messages of about 60 KiB): well over what the transport holds
+    // for a node that does not read, about 3.4 MB: the client's HTTP/2 stream window (2 MiB), the
+    // server's HTTP/2 send buffer (400 KiB) and `SEND_QUEUE` (16) messages of about 60 KiB, about
+    // 1 MB. Measured: 57 of the 200 reach the node.
+    const MANY: usize = 200;
+    let user_data = "x".repeat(60 * 1024);
+    for k in 0..MANY {
+        let o = json!({
+            "metadata": {"name": format!("vm-{k}"), "scope": scope(), "uid": Uuid::now_v7(),
+                         "generation": 2},
+            "spec": {"vcpus": 1, "memory_mib": 64, "user_data": user_data},
+            "status": {"node": "n1", "phase": "scheduled"},
+        });
+        three
+            .write(
+                &keys::instance(&scope(), &n(&format!("vm-{k}"))).unwrap(),
+                serde_json::to_vec(&o).unwrap(),
+            )
+            .await;
+    }
+    let old = three.leader_id_but(&[]).await;
+    let connector = torngat_agent::Connector::new(&cfg).unwrap();
+    let mut c = connector
+        .at(&three.front(old).to_string())
+        .connect()
+        .await
+        .unwrap();
+    let mut synced = torngat_agent::Synced::new();
+    let mut down = first_message(&mut c, &mut synced).await;
+    // Mid-answer: one `Put` taken, then the node reads nothing while leadership moves.
+    let put = down.message().await.unwrap().unwrap();
+    assert!(matches!(put.msg, Some(Msg::Put(_))), "{put:?}");
+    synced.apply(put).unwrap();
+    let new = (1..=3).find(|id| *id != old).unwrap();
+    hand_to(&three, new).await;
+    until(
+        "the old leader knows it does not lead",
+        Duration::from_secs(20),
+        || async { !three.member(old).store.believes_leader() },
+    )
+    .await;
+    let mut taken = 1;
+    let end = loop {
+        match tokio::time::timeout(Duration::from_secs(20), down.message())
+            .await
+            .expect("the stream ends")
+        {
+            Ok(Some(m)) => {
+                assert!(
+                    !matches!(m.msg, Some(Msg::Compared(_))),
+                    "a deposed leader completed its comparison"
+                );
+                synced.apply(m).unwrap();
+                taken += 1;
+            }
+            Ok(None) => panic!("ended without a status"),
+            Err(s) => break s,
+        }
+    };
+    assert_eq!(end.code(), tonic::Code::Unavailable, "{end:?}");
+    assert_eq!(
+        end.metadata().get(NOT_LEADER).map(|v| v.to_str().unwrap()),
+        Some("1"),
+        "{end:?}"
+    );
+    assert!(taken < MANY, "{taken} of {MANY} sent: nothing was cut");
+    assert_eq!(synced.lists(), None, "the handlers get nothing from it");
+    // The next leader's comparison is complete.
+    let mut c = connector
+        .at(&three.front(new).to_string())
+        .connect()
+        .await
+        .unwrap();
+    let mut down = first_message(&mut c, &mut synced).await;
+    while !synced.due() {
+        let m = tokio::time::timeout(Duration::from_secs(20), down.message())
+            .await
+            .expect("a complete comparison")
+            .unwrap()
+            .expect("the stream ended before its comparison");
+        synced.apply(m).unwrap();
+    }
+    assert_eq!(synced.lists().unwrap().instances.len(), MANY);
+}
+
+/// The status of instance `name` as the leader has it now (`None` while it cannot tell).
+async fn status_of(three: &Three, name: &str) -> Option<serde_json::Value> {
+    let key = keys::instance(&scope(), &n(name)).unwrap();
+    let v = three.leader().await.get(&key).await.ok()??;
+    let o: serde_json::Value = serde_json::from_slice(&v.value).unwrap();
+    Some(o["status"].clone())
+}
+
+/// Case 9: a report in flight when leadership moves (here the node's report that it stopped an
+/// instance, held on its way to the leader, which is then deposed and gone) is lost; the node
+/// makes it again in its session with the next leader, which writes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_report_lost_in_a_leader_change_is_made_again() {
+    let three = Three::form().await;
+    let dir = TempDir::new().unwrap();
+    let cfg = three.node("n1", 1, dir.path()).await;
+    let runtime = FakeRuntime::default();
+    let _a = agent(cfg, &runtime);
+    let uid = three.instance("vm-1", "n1").await;
+    let old = three
+        .served_by_leader("n1", &[], Duration::from_secs(20))
+        .await;
+    until("vm-1 reported running", Duration::from_secs(20), || async {
+        status_of(&three, "vm-1")
+            .await
+            .is_some_and(|s| s["phase"] == "running" && s["observed_generation"] == 2)
+    })
+    .await;
+    until("the list kept", Duration::from_secs(10), || async {
+        kept_list(dir.path()).len() == 3
+    })
+    .await;
+    // From now on the leader hears nothing from the node, which still hears it.
+    three.member(old).gate.set(Mode::Deaf);
+    let stop = json!({
+        "metadata": {"name": "vm-1", "scope": scope(), "uid": uid, "generation": 3},
+        "spec": {"vcpus": 1, "memory_mib": 64, "power_state": "stopped"},
+        "status": {"node": "n1", "phase": "running", "observed_generation": 2},
+    });
+    three
+        .write(
+            &keys::instance(&scope(), &n("vm-1")).unwrap(),
+            serde_json::to_vec(&stop).unwrap(),
+        )
+        .await;
+    // The node acts on it, and its report goes out, held.
+    until(
+        "vm-1 stopped on the node",
+        Duration::from_secs(10),
+        || async { !running(&runtime, uid).await },
+    )
+    .await;
+    let new = (1..=3).find(|id| *id != old).unwrap();
+    hand_to(&three, new).await;
+    // The deposed leader is gone, with what it was never given.
+    three.member(old).gate.set(Mode::Closed);
+    assert_eq!(
+        status_of(&three, "vm-1").await.unwrap()["observed_generation"],
+        2,
+        "the report reached the old leader"
+    );
+    until(
+        "the report made again, to the next leader",
+        Duration::from_secs(30),
+        || async {
+            status_of(&three, "vm-1")
+                .await
+                .is_some_and(|s| s["phase"] == "stopped" && s["observed_generation"] == 3)
+        },
+    )
+    .await;
+    assert_eq!(runtime.starts(uid), 1);
+}
+
+const GIB: u64 = 1 << 30;
+
+/// Node `n1`'s agent, first dialing member 1, keeping its list in `dir`, with file storage under
+/// `root` and `tool` for its imports; once its pool `data` is ready, in the volume type `fast`.
+async fn storage_node<T: torngat_agent::import::ImageTool>(
+    three: &Three,
+    dir: &std::path::Path,
+    root: &std::path::Path,
+    tool: T,
+) -> tokio::task::JoinHandle<()> {
+    let cfg = three.node("n1", 1, dir).await;
+    std::fs::create_dir(root.join("data")).unwrap();
+    let a = tokio::spawn(torngat_agent::run_with(
+        cfg,
+        FakeRuntime::default(),
+        torngat_agent::storage::FileDriver::new(root, 8 * GIB, false),
+        torngat_agent::storage::FakeCrypt::default(),
+        tool,
+        torngat_agent::net::Off,
+        None,
+    ));
+    pool_of(three, "data", "n1").await;
+    until("the pool ready", Duration::from_secs(30), || async {
+        let key = keys::storage_pool(&n("data")).unwrap();
+        let Ok(Some(v)) = three.leader().await.get(&key).await else {
+            return false;
+        };
+        let p: torngat_api::storage::StoragePool = serde_json::from_slice(&v.value).unwrap();
+        p.status.ready
+    })
+    .await;
+    let t = json!({
+        "metadata": {"name": "fast", "scope": torngat_api::Scope::Platform,
+                     "uid": Uuid::now_v7(), "generation": 1},
+        "spec": {"pools": ["data"]},
+        "status": null,
+    });
+    three
+        .write(
+            &keys::volume_type(&n("fast")).unwrap(),
+            serde_json::to_vec(&t).unwrap(),
+        )
+        .await;
+    a
+}
+
+/// A platform image `name` of the file at `url` (`None`: uploaded), its checksum that of `disk`.
+fn image_of(name: &str, url: Option<&str>, disk: &[u8]) -> torngat_api::image::Image {
+    serde_json::from_value(json!({
+        "metadata": {"name": name, "scope": torngat_api::Scope::Platform,
+                     "uid": Uuid::now_v7(), "generation": 1},
+        "spec": {"source": {"url": url, "checksum": {"sha256": torngat_pki::hex_sha256(disk)}},
+                 "volume_type": "fast"},
+        "status": {},
+    }))
+    .unwrap()
+}
+
+fn image_key(name: &str) -> torngat_store::Key {
+    keys::image(&torngat_api::Scope::Platform, &n(name)).unwrap()
+}
+
+/// Image `name` as the leader has it now, and its revision (`None` while it cannot tell).
+async fn image_now(three: &Three, name: &str) -> Option<(torngat_api::image::Image, u64)> {
+    let v = three.leader().await.get(&image_key(name)).await.ok()??;
+    Some((serde_json::from_slice(&v.value).unwrap(), v.revision))
+}
+
+/// Writes `image` at the leader if its record is still at `revision`; whether it was.
+async fn write_image_at(three: &Three, image: &torngat_api::image::Image, revision: u64) -> bool {
+    let put = three
+        .leader()
+        .await
+        .put(
+            image_key(image.metadata.name.as_str()),
+            serde_json::to_vec(image).unwrap(),
+            Precondition::Revision(revision),
+        )
+        .await;
+    put.is_ok()
+}
+
+/// The fake image tool, whose downloads wait until they are let go; it counts them, by URL.
+#[derive(Clone, Default)]
+struct HeldDownloads {
+    fake: torngat_agent::import::FakeImageTool,
+    go: Arc<watch::Sender<bool>>,
+    started: Arc<std::sync::Mutex<BTreeMap<String, u32>>>,
+}
+
+impl HeldDownloads {
+    fn started(&self, url: &str) -> u32 {
+        self.started.lock().unwrap().get(url).copied().unwrap_or(0)
+    }
+}
+
+impl torngat_agent::import::ImageTool for HeldDownloads {
+    async fn length(
+        &self,
+        url: &str,
+        reach: torngat_agent::fetch::Reach,
+        max: u64,
+    ) -> Result<u64, String> {
+        self.fake.length(url, reach, max).await
+    }
+
+    async fn download(
+        &self,
+        url: &str,
+        reach: torngat_agent::fetch::Reach,
+        max: u64,
+        length: u64,
+        checksum: &torngat_api::image::Checksum,
+        out: &mut tokio::fs::File,
+    ) -> Result<(), String> {
+        *self.started.lock().unwrap().entry(url.into()).or_default() += 1;
+        let _ = self.go.subscribe().wait_for(|go| *go).await;
+        self.fake
+            .download(url, reach, max, length, checksum, out)
+            .await
+    }
+
+    async fn qcow2_size(&self, task: Uuid, src: &std::path::Path, len: u64) -> Result<u64, String> {
+        self.fake.qcow2_size(task, src, len).await
+    }
+
+    async fn convert(
+        &self,
+        task: Uuid,
+        src: &std::path::Path,
+        len: u64,
+        format: torngat_api::image::ImageFormat,
+        dst: &std::path::Path,
+    ) -> Result<(), String> {
+        self.fake.convert(task, src, len, format, dst).await
+    }
+
+    async fn stop(&self, task: Uuid) {
+        self.fake.stop(task).await;
+    }
+}
+
+/// How long an import may go without progress (the controller's `images::PROGRESS_DEADLINE`).
+const PROGRESS_DEADLINE: Duration = Duration::from_secs(15 * 60);
+
+/// What an import that did not move on for that long is told.
+const NO_PROGRESS: &str = "the import stopped: no progress for 15 minutes";
+
+/// Case 10: URL imports under way on a node when leadership moves. The node's steps start again
+/// in its session with the next leader, and `a` is imported there. The next leader counts the
+/// 15 minutes without progress from the progress time stored, not from when it took over: `b`,
+/// whose last progress is stored as almost 15 minutes old, fails within seconds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_import_goes_on_under_the_next_leader() {
+    let three = Three::form().await;
+    let (dir, root) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let tool = HeldDownloads::default();
+    let disk: Vec<u8> = (0..3u32 << 20).map(|i| (i % 251) as u8).collect();
+    let (url_a, url_b) = ("https://cloud.example/a.raw", "https://cloud.example/b.raw");
+    for url in [url_a, url_b] {
+        tool.fake
+            .files
+            .lock()
+            .unwrap()
+            .insert(url.into(), disk.clone());
+    }
+    let _a = storage_node(&three, dir.path(), root.path(), tool.clone()).await;
+    for (name, url) in [("a", url_a), ("b", url_b)] {
+        let i = image_of(name, Some(url), &disk);
+        three
+            .write(&image_key(name), serde_json::to_vec(&i).unwrap())
+            .await;
+    }
+    until("both downloads begun", Duration::from_secs(30), || async {
+        tool.started(url_a) == 1 && tool.started(url_b) == 1
+    })
+    .await;
+    let old = three
+        .served_by_leader("n1", &[], Duration::from_secs(20))
+        .await;
+    let new = (1..=3).find(|id| *id != old).unwrap();
+    hand_to(&three, new).await;
+    three
+        .served_by_leader("n1", &[old], Duration::from_secs(30))
+        .await;
+    // `b`, still importing: its last progress stored as almost 15 minutes old (nothing reports
+    // while it waits), written once the next leader leads, so that only it can fail `b`, from
+    // what is stored and not from when it took over.
+    let (mut b, revision) = image_now(&three, "b").await.unwrap();
+    assert_eq!(b.status.phase, torngat_api::image::ImagePhase::Importing);
+    let almost = PROGRESS_DEADLINE - Duration::from_secs(8);
+    b.status.progress_time = Some(OffsetDateTime::now_utc() - almost);
+    assert!(
+        write_image_at(&three, &b, revision).await,
+        "b changed meanwhile"
+    );
+    until(
+        "a's download begun again",
+        Duration::from_secs(20),
+        || async { tool.started(url_a) >= 2 },
+    )
+    .await;
+    until("b failed", Duration::from_secs(30), || async {
+        image_now(&three, "b").await.is_some_and(|(i, _)| {
+            i.status.phase == torngat_api::image::ImagePhase::Failed
+                && i.status.message.as_deref() == Some(NO_PROGRESS)
+        })
+    })
+    .await;
+    tool.go.send_replace(true);
+    until("a imported", Duration::from_secs(30), || async {
+        image_now(&three, "a")
+            .await
+            .is_some_and(|(i, _)| i.status.phase == torngat_api::image::ImagePhase::Ready)
+    })
+    .await;
+}
+
+/// Case 11: an image uploaded to the leader, whose import has not begun when leadership moves
+/// (the upload is a file on that controller, the stated gap until the storage release): the next
+/// leader starts its import, which cannot read the upload there and fails at once, with a plain
+/// message that names no controller. The image must be uploaded again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upload_left_on_another_controller_fails_with_a_plain_message() {
+    use torngat_api::image::ImagePhase;
+    let three = Three::form().await;
+    let (dir, root) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let _a = storage_node(
+        &three,
+        dir.path(),
+        root.path(),
+        torngat_agent::import::FakeImageTool::default(),
+    )
+    .await;
+    let old = three
+        .served_by_leader("n1", &[], Duration::from_secs(20))
+        .await;
+    // Its passes stopped: it does not begin the import before leadership moves.
+    three.member(old).tasks[0].abort();
+    let disk: Vec<u8> = (0..1u32 << 20).map(|i| (i % 251) as u8).collect();
+    let mut up = image_of("up", None, &disk);
+    three
+        .write(&image_key("up"), serde_json::to_vec(&up).unwrap())
+        .await;
+    // Received by the leader's API, kept on its disk.
+    let uploads = three.member(old).ctl.uploads.clone().unwrap();
+    uploads
+        .put_part(up.metadata.uid, 1, &disk[..])
+        .await
+        .unwrap();
+    let len = uploads
+        .finish(up.metadata.uid, &up.spec.source.checksum, GIB)
+        .await
+        .unwrap();
+    up.status.uploaded = true;
+    up.status.download_bytes = Some(len);
+    three
+        .write(&image_key("up"), serde_json::to_vec(&up).unwrap())
+        .await;
+    let new = (1..=3).find(|id| *id != old).unwrap();
+    hand_to(&three, new).await;
+    // The upload is on the old leader's disk only: the next leader cannot open it.
+    let opened = |id: NodeId| {
+        let uploads = three.member(id).ctl.uploads.clone().unwrap();
+        async move { uploads.open(up.metadata.uid, 0).await.is_ok() }
+    };
+    assert!(opened(old).await, "the upload is kept by the old leader");
+    assert!(!opened(new).await, "the next leader has the upload");
+    // The node's first read at the next leader fails the import, at once.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let failed = loop {
+        if let Some((i, _)) = image_now(&three, "up").await {
+            match i.status.phase {
+                ImagePhase::Ready => panic!("imported without its upload"),
+                ImagePhase::Failed => break i,
+                _ => {}
+            }
+        }
+        assert!(Instant::now() < deadline, "the import did not fail");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    // Plain: it names no controller, and promises no retry (the import is failed).
+    assert_eq!(
+        failed.status.message.as_deref(),
+        Some("the upload could not be read")
+    );
 }
