@@ -1,6 +1,10 @@
 //! The controller program's side. The agent is not trusted: every answer is checked when it is
-//! read ([`crate::message::Answer::decode`]), and the cluster CA certificate the first `hello`
-//! names is pinned and never replaced by a later answer.
+//! read ([`crate::message::Answer::decode`]), and the cluster CA certificate is pinned from the
+//! first answer with a current membership and never replaced by a later answer.
+//!
+//! A connection out of step is never used again: after any error but a refusal that keeps the
+//! connection open, every later call returns [`ClientError::Closed`], so that a late answer is
+//! never taken for the next request's. The program connects again.
 
 use std::path::Path;
 use std::time::Duration;
@@ -10,12 +14,14 @@ use tokio::time::timeout;
 
 use crate::frame::{FrameError, read_body, read_kind, write_frame};
 use crate::message::{
-    Answer, Chain, Code, ControllerCertificate, Csr, Hello, Membership, MessageError,
+    Answer, Certificate, Chain, Code, ControllerCertificate, Csr, Hello, Membership, MessageError,
     NodeCertificate, NodeCsr, Outcome, PeerCertificate, Refusal, Report, Request,
 };
 
 /// The time an answer has to come. The certificate relays wait for the leader.
 pub const ANSWER_WITHIN: Duration = Duration::from_secs(120);
+/// The time a request has to be written.
+pub const WRITE_WITHIN: Duration = Duration::from_secs(10);
 
 /// Why a request got no answer the program can use.
 #[derive(Debug, thiserror::Error)]
@@ -31,7 +37,8 @@ pub enum ClientError {
     Refused(Refusal),
     #[error("an answer of the wrong kind")]
     Unexpected,
-    #[error("the agent closed the connection")]
+    /// The connection is closed, by the agent or by this side after an error.
+    #[error("the connection to the agent is closed")]
     Closed,
     #[error("no answer in time")]
     Timeout,
@@ -45,28 +52,61 @@ pub enum ClientError {
 #[derive(Debug)]
 pub struct Client {
     stream: UnixStream,
-    ca: Option<Chain>,
+    ca: Option<Certificate>,
+    /// Out of step: never used again.
+    broken: bool,
+}
+
+/// The refusal's text without control characters: it reaches the program's logs.
+fn clean(mut r: Refusal) -> Refusal {
+    r.detail = r
+        .detail
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    r
 }
 
 impl Client {
     /// Connects to the socket at `path`. `ca` is the CA certificate the program pinned for its
     /// membership, if it did: no answer naming another is taken.
-    pub async fn connect(path: &Path, ca: Option<Chain>) -> Result<Self, ClientError> {
+    pub async fn connect(path: &Path, ca: Option<Certificate>) -> Result<Self, ClientError> {
         let stream = UnixStream::connect(path)
             .await
             .map_err(|e| ClientError::Frame(e.into()))?;
-        Ok(Self { stream, ca })
+        Ok(Self {
+            stream,
+            ca,
+            broken: false,
+        })
     }
 
-    /// The CA certificate pinned: the one given, or the first a `hello` named. The program keeps
-    /// it with its membership.
-    pub fn pinned_ca(&self) -> Option<&Chain> {
+    /// The CA certificate pinned: the one given, or the first a current membership named. The
+    /// program keeps it with its membership.
+    pub fn pinned_ca(&self) -> Option<&Certificate> {
         self.ca.as_ref()
     }
 
     async fn ask(&mut self, r: Request) -> Result<Answer, ClientError> {
+        if self.broken {
+            return Err(ClientError::Closed);
+        }
+        let answer = self.exchange(r).await;
+        // The agent closes the connection after a refusal that says so.
+        let in_step = match &answer {
+            Ok(_) => true,
+            Err(ClientError::Refused(r)) => !r.closes(),
+            Err(_) => false,
+        };
+        self.broken = !in_step;
+        answer
+    }
+
+    async fn exchange(&mut self, r: Request) -> Result<Answer, ClientError> {
         let (kind, body) = r.encode();
-        write_frame(&mut self.stream, kind, &body).await?;
+        timeout(WRITE_WITHIN, write_frame(&mut self.stream, kind, &body))
+            .await
+            .map_err(|_| ClientError::Timeout)??;
         let read = async {
             let kind = read_kind(&mut self.stream)
                 .await?
@@ -78,14 +118,17 @@ impl Client {
             .await
             .map_err(|_| ClientError::Timeout)??
         {
-            Answer::Refused(r) if r.code == Code::Protocol => Err(ClientError::Protocol(r.detail)),
-            Answer::Refused(r) => Err(ClientError::Refused(r)),
+            Answer::Refused(r) if r.code == Code::Protocol => {
+                Err(ClientError::Protocol(clean(r).detail))
+            }
+            Answer::Refused(r) => Err(ClientError::Refused(clean(r))),
             a => Ok(a),
         }
     }
 
-    /// `hello`: the node's membership now, or `None` if it has not joined. The first CA named is
-    /// pinned; another one later is refused.
+    /// `hello`: the node's membership now, or `None` if it has not joined. The CA of the first
+    /// answer with a member section whose membership has not ended is pinned; once one is
+    /// pinned, any answer naming another is refused.
     pub async fn hello(&mut self, release: &str) -> Result<Option<Membership>, ClientError> {
         self.hello_as(crate::PROTOCOL, release).await
     }
@@ -104,16 +147,23 @@ impl Client {
             }))
             .await?
         else {
-            return Err(ClientError::Unexpected);
+            return self.unexpected();
         };
         if let Some(m) = &m {
             match &self.ca {
                 Some(pinned) if !pinned.same_as(&m.ca) => return Err(ClientError::CaChanged),
                 Some(_) => {}
-                None => self.ca = Some(m.ca.clone()),
+                None if m.member.is_some() && !m.end => self.ca = Some(m.ca.clone()),
+                None => {}
             }
         }
         Ok(m)
+    }
+
+    /// An answer of the wrong kind: the connection is out of step.
+    fn unexpected<T>(&mut self) -> Result<T, ClientError> {
+        self.broken = true;
+        Err(ClientError::Unexpected)
     }
 
     /// `peer_certificate`: the chain the leader issued for member `id`'s request.
@@ -123,7 +173,7 @@ impl Client {
             .await?
         {
             Answer::PeerCertificate(i) => Ok(i.chain),
-            _ => Err(ClientError::Unexpected),
+            _ => self.unexpected(),
         }
     }
 
@@ -136,7 +186,7 @@ impl Client {
             .await?
         {
             Answer::ControllerCertificate(i) => Ok(i.chain),
-            _ => Err(ClientError::Unexpected),
+            _ => self.unexpected(),
         }
     }
 
@@ -144,7 +194,7 @@ impl Client {
     pub async fn node_csr(&mut self) -> Result<NodeCsr, ClientError> {
         match self.ask(Request::NodeCsr).await? {
             Answer::NodeCsr(n) => Ok(n),
-            _ => Err(ClientError::Unexpected),
+            _ => self.unexpected(),
         }
     }
 
@@ -155,15 +205,15 @@ impl Client {
             .await?
         {
             Answer::NodeCertificate(o) => Ok(o),
-            _ => Err(ClientError::Unexpected),
+            _ => self.unexpected(),
         }
     }
 
-    /// `report`: the program's word on what it runs and holds.
+    /// `report`: the program's whole state, as it sees it now.
     pub async fn report(&mut self, report: Report) -> Result<(), ClientError> {
         match self.ask(Request::Report(report)).await? {
             Answer::Report => Ok(()),
-            _ => Err(ClientError::Unexpected),
+            _ => self.unexpected(),
         }
     }
 }

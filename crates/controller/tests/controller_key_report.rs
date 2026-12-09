@@ -18,7 +18,7 @@ const ALLOWED: [(&str, &str); 5] = [
     // The local protocol carries the report from the controller program to its node's agent and
     // checks its form; it never decides from it.
     ("crates/local/src/message.rs", "Report"),
-    ("crates/local/src/message.rs", "check"),
+    ("crates/local/src/message.rs", "check_controller_keys"),
 ];
 
 /// The crates that write or show the report, not decide from it: the node's agent (it makes its

@@ -570,8 +570,9 @@ One executable, two programs:
   answers, the agent's server and the program's client. Frames have one byte of kind, four of
   length and a JSON body of at most 64 KiB. The user is checked from the kernel's credentials of
   each connection. The relays take PEM certificates and certificate requests only, so a key is
-  refused when it is read. The program pins the CA certificate from its first `hello`. The
-  socket is wired in with the controller program's split.
+  refused when it is read. The program pins the CA certificate from its first `hello` with a
+  current membership. Any change to a message raises the protocol version. The socket is wired
+  in with the controller program's split.
 - The controller program does not trust the agent. It pins the cluster CA certificate at its
   first start and refuses an answer that names another cluster. It ends its own membership
   only on the evidence of its store.

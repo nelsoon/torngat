@@ -13,10 +13,11 @@ use torngat_api::Name;
 use torngat_api::node::MemberKind;
 use torngat_local::client::{Client, ClientError};
 use torngat_local::message::{
-    Chain, Code, Csr, Member, Membership, NodeCsr, Outcome, Refusal, Report,
+    Certificate, Chain, Code, Csr, Member, Membership, NodeCsr, Outcome, Refusal, Report,
 };
 use torngat_local::server::{
-    Config, FRAME_WITHIN, HELLO_WITHIN, Handler, MAX_CONNECTIONS, PEER_CERTIFICATE_EVERY, Server,
+    Config, FRAME_WITHIN, HANDLER_WITHIN, HELLO_WITHIN, Handler, IDLE_WITHIN, MAX_CONNECTIONS,
+    PEER_CERTIFICATE_EVERY, Server,
 };
 
 type Res = Result<(), Box<dyn std::error::Error>>;
@@ -31,6 +32,18 @@ fn chain(s: &str) -> Chain {
     Chain::try_from(s.to_owned()).unwrap_or_else(|e| unreachable!("{e}"))
 }
 
+/// A temporary directory of the test's user alone (mode 0700, whatever the umask), as the
+/// socket's directory must be.
+fn private_tempdir() -> std::io::Result<tempfile::TempDir> {
+    let dir = tempfile::tempdir()?;
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+    Ok(dir)
+}
+
+fn cert(s: &str) -> Certificate {
+    Certificate::try_from(s.to_owned()).unwrap_or_else(|e| unreachable!("{e}"))
+}
+
 fn csr() -> Csr {
     Csr::try_from(CSR.to_owned()).unwrap_or_else(|e| unreachable!("{e}"))
 }
@@ -38,7 +51,7 @@ fn csr() -> Csr {
 fn membership(id: u64, ca: &str, end: bool) -> Membership {
     Membership {
         node: Name::new("n1").unwrap_or_else(|e| unreachable!("{e}")),
-        ca: chain(ca),
+        ca: cert(ca),
         member: Some(Member {
             id,
             cluster: UID.into(),
@@ -57,6 +70,12 @@ struct Fake {
     membership: Mutex<Option<Membership>>,
     calls: Mutex<Vec<String>>,
     reports: Mutex<Vec<Report>>,
+    /// Refuse reports with this, when set.
+    report_refusal: Mutex<Option<Refusal>>,
+    /// The node's chain `node_csr` answers, when set.
+    node_chain: Mutex<Option<Chain>>,
+    /// `node_csr` answers only after an hour.
+    slow: Mutex<bool>,
 }
 
 impl Fake {
@@ -100,10 +119,16 @@ impl Handler for Fake {
     }
     async fn node_csr(&self) -> Result<NodeCsr, Refusal> {
         self.called("node_csr".into());
-        Ok(NodeCsr {
-            csr: csr(),
-            chain: chain(LEAF),
-        })
+        if *self.slow.lock().unwrap_or_else(|e| e.into_inner()) {
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+        }
+        let chain = self
+            .node_chain
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .unwrap_or_else(|| chain(LEAF));
+        Ok(NodeCsr { csr: csr(), chain })
     }
     async fn node_certificate(&self, chain: Chain) -> Result<Outcome, Refusal> {
         self.called(format!("node_certificate {}", chain.der().len()));
@@ -111,6 +136,14 @@ impl Handler for Fake {
     }
     async fn report(&self, report: Report) -> Result<(), Refusal> {
         self.called("report".into());
+        if let Some(r) = self
+            .report_refusal
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            return Err(r);
+        }
         self.reports
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -129,7 +162,7 @@ struct Running {
 /// A socket in a fresh directory, for the test's own group, admitting `peer_uid` (the test's own
 /// user when `None`), served with `h`.
 fn start(h: Arc<Fake>, peer_uid: Option<u32>) -> Result<Running, Box<dyn std::error::Error>> {
-    let dir = tempfile::tempdir()?;
+    let dir = private_tempdir()?;
     let meta = std::fs::metadata(dir.path())?;
     let (uid, gid) = (meta.uid(), meta.gid());
     let path = dir.path().join("agent.sock");
@@ -138,7 +171,7 @@ fn start(h: Arc<Fake>, peer_uid: Option<u32>) -> Result<Running, Box<dyn std::er
         group: gid,
         peer_uid: peer_uid.unwrap_or(uid),
     })?;
-    tokio::spawn(server.serve(h));
+    tokio::spawn(server.serve(h, std::future::pending()));
     Ok(Running {
         _dir: dir,
         path,
@@ -181,7 +214,7 @@ async fn the_socket_is_mode_0660_of_the_group_given() -> Res {
 #[tokio::test]
 async fn a_connection_of_another_user_is_refused_by_its_credentials() -> Res {
     let fake = Fake::with(Some(membership(2, CA_A, false)));
-    let dir = tempfile::tempdir()?;
+    let dir = private_tempdir()?;
     let own = std::fs::metadata(dir.path())?.uid();
     let r = start(fake.clone(), Some(own.wrapping_add(1)))?;
     let mut c = Client::connect(&r.path, None).await?;
@@ -320,11 +353,24 @@ async fn at_most_a_few_connections_at_once() -> Res {
     }
     let mut extra = Client::connect(&r.path, None).await?;
     assert!(extra.hello("r").await.is_err());
-    // One closed, one more served.
+    // One closed, one more served once the agent has seen it close (tried until a deadline, not
+    // after a fixed wait).
     drop(held.pop());
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let mut again = Client::connect(&r.path, None).await?;
-    assert_eq!(again.hello("r").await?, None);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let mut again = Client::connect(&r.path, None).await?;
+        match again.hello("r").await {
+            Ok(m) => {
+                assert_eq!(m, None);
+                break;
+            }
+            Err(e) if tokio::time::Instant::now() < deadline => {
+                let _ = e;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(e) => return Err(format!("never served again: {e}").into()),
+        }
+    }
     Ok(())
 }
 
@@ -429,10 +475,10 @@ async fn the_ca_is_pinned_at_the_first_hello() -> Res {
     let r = start(fake.clone(), None)?;
     let mut c = Client::connect(&r.path, None).await?;
     c.hello("r").await?;
-    assert_eq!(c.pinned_ca(), Some(&chain(CA_A)));
+    assert_eq!(c.pinned_ca(), Some(&cert(CA_A)));
     fake.set(Some(membership(2, CA_B, false)));
     assert!(matches!(c.hello("r").await, Err(ClientError::CaChanged)));
-    assert_eq!(c.pinned_ca(), Some(&chain(CA_A)));
+    assert_eq!(c.pinned_ca(), Some(&cert(CA_A)));
     // The same certificates laid out otherwise are the same CA.
     fake.set(Some(membership(
         2,
@@ -441,16 +487,16 @@ async fn the_ca_is_pinned_at_the_first_hello() -> Res {
     )));
     assert!(c.hello("r").await?.is_some());
 
-    let mut c = Client::connect(&r.path, Some(chain(CA_B))).await?;
+    let mut c = Client::connect(&r.path, Some(cert(CA_B))).await?;
     fake.set(Some(membership(2, CA_A, false)));
     assert!(matches!(c.hello("r").await, Err(ClientError::CaChanged)));
-    assert_eq!(c.pinned_ca(), Some(&chain(CA_B)));
+    assert_eq!(c.pinned_ca(), Some(&cert(CA_B)));
     Ok(())
 }
 
 #[tokio::test]
 async fn a_stale_socket_is_replaced_and_anything_else_is_not() -> Res {
-    let dir = tempfile::tempdir()?;
+    let dir = private_tempdir()?;
     let meta = std::fs::metadata(dir.path())?;
     let cfg = |p: &Path| Config {
         path: p.to_owned(),
@@ -460,7 +506,7 @@ async fn a_stale_socket_is_replaced_and_anything_else_is_not() -> Res {
     let path = dir.path().join("agent.sock");
     drop(std::os::unix::net::UnixListener::bind(&path)?);
     let s = Server::bind(&cfg(&path))?;
-    tokio::spawn(s.serve(Fake::with(None)));
+    tokio::spawn(s.serve(Fake::with(None), std::future::pending()));
     let mut c = Client::connect(&path, None).await?;
     assert_eq!(c.hello("r").await?, None);
 
@@ -468,5 +514,232 @@ async fn a_stale_socket_is_replaced_and_anything_else_is_not() -> Res {
     std::fs::write(&file, b"kept")?;
     assert!(Server::bind(&cfg(&file)).is_err());
     assert_eq!(std::fs::read(&file)?, b"kept");
+    Ok(())
+}
+
+// The client never takes a late answer for the next request's: after a timeout (or any error but
+// a refusal that keeps the connection) it is closed for good.
+#[tokio::test(start_paused = true)]
+async fn a_late_answer_is_never_taken_for_the_next_one() -> Res {
+    use torngat_local::frame::{read_body, read_kind, write_frame};
+    let dir = private_tempdir()?;
+    let path = dir.path().join("agent.sock");
+    let listener = tokio::net::UnixListener::bind(&path)?;
+    tokio::spawn(async move {
+        let Ok((mut s, _)) = listener.accept().await else {
+            return;
+        };
+        // The hello, answered too late.
+        if read_kind(&mut s).await.is_err() || read_body(&mut s).await.is_err() {
+            return;
+        }
+        tokio::time::sleep(torngat_local::client::ANSWER_WITHIN + Duration::from_secs(10)).await;
+        let _ = write_frame(&mut s, b'h', b"null").await;
+        // Anything else: answered at once, as a report.
+        while let Ok(Some(_)) = read_kind(&mut s).await {
+            if read_body(&mut s).await.is_err() || write_frame(&mut s, b'r', b"{}").await.is_err() {
+                return;
+            }
+        }
+    });
+    let mut c = Client::connect(&path, None).await?;
+    let e = c.hello("r").await.err().ok_or("answered")?;
+    assert!(matches!(e, ClientError::Timeout), "{e}");
+    // The late answer is there by now.
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    let e = c.report(Report::default()).await.err().ok_or("answered")?;
+    assert!(matches!(e, ClientError::Closed), "{e}");
+    let e = c.node_csr().await.err().ok_or("answered")?;
+    assert!(matches!(e, ClientError::Closed), "{e}");
+    Ok(())
+}
+
+// The directory the socket is made in is the agent's alone: not a link, not writable by others.
+#[tokio::test]
+async fn the_socket_directory_must_be_the_agents_alone() -> Res {
+    let dir = private_tempdir()?;
+    let meta = std::fs::metadata(dir.path())?;
+    let cfg = |d: &Path| Config {
+        path: d.join("agent.sock"),
+        group: meta.gid(),
+        peer_uid: meta.uid(),
+    };
+    for mode in [0o777, 0o770, 0o757, 0o1777] {
+        let d = dir.path().join(format!("m{mode:o}"));
+        std::fs::create_dir(&d)?;
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(mode))?;
+        assert!(Server::bind(&cfg(&d)).is_err(), "{mode:o}");
+        assert!(!d.join("agent.sock").exists());
+    }
+    let good = dir.path().join("good");
+    std::fs::create_dir(&good)?;
+    std::fs::set_permissions(&good, std::fs::Permissions::from_mode(0o755))?;
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&good, &link)?;
+    assert!(Server::bind(&cfg(&link)).is_err());
+    assert!(!good.join("agent.sock").exists());
+    assert!(Server::bind(&cfg(&good)).is_ok());
+    Ok(())
+}
+
+// Root is never the admitted user.
+#[tokio::test]
+async fn root_is_never_the_admitted_user() -> Res {
+    let dir = private_tempdir()?;
+    let meta = std::fs::metadata(dir.path())?;
+    let path = dir.path().join("agent.sock");
+    let cfg = Config {
+        path: path.clone(),
+        group: meta.gid(),
+        peer_uid: 0,
+    };
+    assert!(Server::bind(&cfg).is_err());
+    assert!(!path.exists());
+    Ok(())
+}
+
+// A socket that someone still listens on is not replaced.
+#[tokio::test]
+async fn a_live_socket_is_not_replaced() -> Res {
+    let dir = private_tempdir()?;
+    let meta = std::fs::metadata(dir.path())?;
+    let path = dir.path().join("agent.sock");
+    let live = std::os::unix::net::UnixListener::bind(&path)?;
+    let cfg = Config {
+        path: path.clone(),
+        group: meta.gid(),
+        peer_uid: meta.uid(),
+    };
+    assert!(Server::bind(&cfg).is_err());
+    // The one listening still is.
+    let _c = std::os::unix::net::UnixStream::connect(&path)?;
+    assert!(live.accept().is_ok());
+    Ok(())
+}
+
+// The CA is pinned only from a present membership that has not ended; once pinned, any other CA
+// is refused, an unknown one in an answer that ends the membership included.
+#[tokio::test]
+async fn the_ca_is_pinned_only_from_a_current_membership() -> Res {
+    const CA_C: &str = "-----BEGIN CERTIFICATE-----\nCQoL\n-----END CERTIFICATE-----\n";
+    let fake = Fake::with(Some(membership(2, CA_B, true)));
+    let r = start(fake.clone(), None)?;
+    let mut c = Client::connect(&r.path, None).await?;
+    c.hello("r").await?;
+    assert!(c.pinned_ca().is_none());
+    let mut none = membership(2, CA_B, false);
+    none.member = None;
+    fake.set(Some(none));
+    c.hello("r").await?;
+    assert!(c.pinned_ca().is_none());
+    fake.set(Some(membership(2, CA_A, false)));
+    c.hello("r").await?;
+    assert!(c.pinned_ca().is_some_and(|p| p.same_as(&cert(CA_A))));
+    fake.set(Some(membership(2, CA_C, true)));
+    assert!(matches!(c.hello("r").await, Err(ClientError::CaChanged)));
+    assert!(c.pinned_ca().is_some_and(|p| p.same_as(&cert(CA_A))));
+    Ok(())
+}
+
+// A refusal's text reaches the program's logs: the client keeps no control character of it.
+#[tokio::test]
+async fn a_refusal_keeps_no_control_character() -> Res {
+    let fake = Fake::with(None);
+    *fake
+        .report_refusal
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) =
+        Some(Refusal::new(Code::Failed, "a\u{1b}[31mb\nc\rd\u{7}e\tf"));
+    let r = start(fake.clone(), None)?;
+    let mut c = Client::connect(&r.path, None).await?;
+    c.hello("r").await?;
+    let e = c.report(Report::default()).await.err().ok_or("answered")?;
+    let ClientError::Refused(r) = &e else {
+        return Err(format!("{e}").into());
+    };
+    assert!(!r.detail.chars().any(char::is_control), "{:?}", r.detail);
+    assert!(!e.to_string().chars().any(char::is_control));
+    Ok(())
+}
+
+// A connection that said hello and then sends nothing is closed after a while.
+#[tokio::test(start_paused = true)]
+async fn an_idle_connection_is_closed_after_a_while() -> Res {
+    let r = start(Fake::with(None), None)?;
+    let mut c = UnixStream::connect(&r.path).await?;
+    c.write_all(b"H\x00\x00\x00\x1c{\"protocol\":1,\"release\":\"r\"}")
+        .await?;
+    let t = tokio::time::Instant::now();
+    let got = tokio::time::timeout(Duration::from_secs(3600), rest(&mut c)).await?;
+    assert_eq!(got.first(), Some(&b'h'));
+    assert!(t.elapsed() >= IDLE_WITHIN);
+    Ok(())
+}
+
+// A peer that does not read its answers is closed once an answer cannot be written in time.
+#[tokio::test(start_paused = true)]
+async fn a_peer_that_does_not_read_is_closed() -> Res {
+    // About 52 KiB of answer: 8 certificates of 100 base64 lines.
+    let one = format!(
+        "-----BEGIN CERTIFICATE-----\n{}-----END CERTIFICATE-----\n",
+        format!("{}\n", "A".repeat(64)).repeat(100)
+    );
+    let fake = Fake::with(None);
+    *fake.node_chain.lock().unwrap_or_else(|e| e.into_inner()) = Some(chain(&one.repeat(8)));
+    let r = start(fake.clone(), None)?;
+    let mut s = UnixStream::connect(&r.path).await?;
+    s.write_all(b"H\x00\x00\x00\x1c{\"protocol\":1,\"release\":\"r\"}")
+        .await?;
+    const ASKED: usize = 64;
+    for _ in 0..ASKED {
+        s.write_all(b"N\x00\x00\x00\x02{}").await?;
+    }
+    // Nothing is read meanwhile: the agent's writes fill the socket's buffer and stop.
+    tokio::time::sleep(FRAME_WITHIN * 3).await;
+    let got = tokio::time::timeout(Duration::from_secs(3600), rest(&mut s)).await?;
+    assert!(got.len() < ASKED * 50 * 1024, "{} bytes", got.len());
+    let answered = fake.calls().iter().filter(|c| *c == "node_csr").count();
+    assert!(answered < ASKED, "{answered}");
+    Ok(())
+}
+
+// A handler that does not answer in time is refused for it, before the program's own timeout.
+#[tokio::test(start_paused = true)]
+async fn a_slow_handler_is_answered_unavailable() -> Res {
+    let fake = Fake::with(None);
+    *fake.slow.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    let r = start(fake.clone(), None)?;
+    let mut c = Client::connect(&r.path, None).await?;
+    c.hello("r").await?;
+    let t = tokio::time::Instant::now();
+    let e = c.node_csr().await.err().ok_or("answered")?;
+    assert!(refused(&e, Code::Unavailable), "{e}");
+    assert!(t.elapsed() >= HANDLER_WITHIN);
+    // The connection is still in step.
+    *fake.slow.lock().unwrap_or_else(|e| e.into_inner()) = false;
+    assert_eq!(c.node_csr().await?.chain, chain(LEAF));
+    Ok(())
+}
+
+// Told to stop, the server returns and closes every connection.
+#[tokio::test]
+async fn the_server_stops_when_told() -> Res {
+    let dir = private_tempdir()?;
+    let meta = std::fs::metadata(dir.path())?;
+    let path = dir.path().join("agent.sock");
+    let server = Server::bind(&Config {
+        path: path.clone(),
+        group: meta.gid(),
+        peer_uid: meta.uid(),
+    })?;
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let served = tokio::spawn(server.serve(Fake::with(None), async {
+        let _ = rx.await;
+    }));
+    let mut c = Client::connect(&path, None).await?;
+    assert_eq!(c.hello("r").await?, None);
+    let _ = tx.send(());
+    tokio::time::timeout(Duration::from_secs(10), served).await???;
+    assert!(c.hello("r").await.is_err());
     Ok(())
 }
