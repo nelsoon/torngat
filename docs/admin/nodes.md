@@ -194,11 +194,11 @@ only). It runs the instance side of the node, the virtual machines, their networ
 service) and their consoles, when the roles it keeps hold `compute`, or while it still has instances of its own (an
 instance is the node's from its first start until it is no longer assigned to it and stopped, and its state on the
 node, `/var/lib/private/torngat-vm/<uid>`, is removed; a stopped instance still assigned is still the node's). If the
-node cannot read that state, it counts as having instances and keeps the instance side. **No instance is ever left
-without the instance side.** A node with neither runs none of it, and a console of an instance there fails (the
-node's log says `this node does not have the compute role`). The rest of the node works whatever its roles: storage
-pools, volumes and their keys, image imports, its certificate, its connection to the controllers and, on a controller
-or standby, its copy of the store.
+node cannot read that state, it counts as having instances and keeps the instance side; with roles that lack
+`compute` it then starts none, as below. **No instance is ever left without the instance side.** A node with neither
+runs none of it, and a console of an instance there fails (the node's log says `this node does not have the compute
+role`). The rest of the node works whatever its roles: storage pools, volumes and their keys, image imports, its
+certificate, its connection to the controllers and, on a controller or standby, its copy of the store.
 
 - **A node that joins** keeps no roles yet, so it runs no instance side until it is told it has `compute`.
 - **When `compute` is given**, the node keeps its new roles, then its `torngatd` starts its agent again in the same
@@ -213,8 +213,11 @@ or standby, its copy of the store.
   compute role is being removed`. Delete or move them; once the last one is gone the agent starts again without the
   instance side. Give `compute` back instead, and the node starts them again.
 - **After a restart** the node decides again from the roles it keeps and the instances it has: a node with instances
-  of its own starts them again when it keeps `compute`, or keeps no roles at all (one updated before its
-  controllers); not when its kept roles lack `compute` (above).
+  of its own starts them again when it keeps `compute`, or has no `roles.json` at all (one updated before its
+  controllers: the "starts none" rule above does not apply to it). It does not when its kept roles lack `compute`
+  (above), or when `roles.json` exists but cannot be read or is damaged: then it keeps managing the instances that run
+  but starts none until a controller tells it its roles again, which replaces the file. Its log says `the node's roles
+  kept here cannot be used` (or `cannot be read`).
 - **The ready marker** (what confirms a new host version) is written at the agent's first complete comparison. An
   agent that starts again for its roles does so before writing it; one that starts again because its last instance
   is gone has written it already. Either way the agent started again writes it again at its own first comparison.

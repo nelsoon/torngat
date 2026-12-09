@@ -583,7 +583,7 @@ pub async fn run_with<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N:
             .lock()
             .await
             .set_fence(controllers::read_fence(&f.dir));
-        kept.roles().on_disk = roles::read(&f.dir);
+        kept.load_roles(&f.dir);
     }
     if !runtime.guests() {
         tracing::info!(
@@ -1194,7 +1194,7 @@ struct KeptRoles {
     /// The roles' JSON last looked at (taken or not), so that each one is looked at once.
     seen: Option<Vec<u8>>,
     /// The roles on disk, as read when the agent started or written since.
-    on_disk: Option<torngat_api::node::NodeRoles>,
+    on_disk: roles::OnDisk,
     /// Why the node runs its guest paths or not, as last found: each change is logged once.
     guests: Option<roles::Guests>,
     /// A controller that sends no roles was warned about.
@@ -1262,7 +1262,7 @@ impl Kept {
     fn take_roles(&self, follow: &controllers::Follow, json: Option<&[u8]>) {
         let mut kept = self.roles();
         let Some(json) = json else {
-            if kept.on_disk.is_none() && !kept.none_sent {
+            if kept.on_disk.roles().is_none() && !kept.none_sent {
                 kept.none_sent = true;
                 tracing::warn!(
                     "this controller sends no roles: update the controllers (the node keeps no \
@@ -1275,13 +1275,13 @@ impl Kept {
             return;
         }
         match roles::take(json) {
-            Ok(taken) if kept.on_disk.as_ref() != Some(&taken) => {
+            Ok(taken) if kept.on_disk.roles() != Some(&taken) => {
                 if let Err(e) = blocking(|| roles::write(&follow.dir, &taken)) {
                     tracing::error!(error = %e, "the node's roles sent cannot be kept: tried again");
                     return;
                 }
                 tracing::info!(roles = ?taken.roles, "the node's roles are kept");
-                kept.on_disk = Some(taken);
+                kept.on_disk = roles::OnDisk::Roles(taken);
             }
             Ok(_) => {}
             Err(e) => tracing::error!(error = %e, "the node's roles sent are not taken"),
@@ -1296,7 +1296,7 @@ impl Kept {
     fn must_restart<R: Runtime>(&self, runtime: &R) -> bool {
         let instances = blocking(|| runtime.instances_kept());
         let mut kept = self.roles();
-        let now = roles::guests(kept.on_disk.as_ref(), &instances);
+        let now = roles::guests(kept.on_disk.roles(), &instances);
         if kept.guests.replace(now) != Some(now) {
             match (now, &instances) {
                 (roles::Guests::Held(Some(n)), _) => tracing::warn!(
@@ -1319,13 +1319,20 @@ impl Kept {
         restart
     }
 
-    /// The node starts no instance: its guest paths run only because instances remain, after its
-    /// kept roles lost `compute` (it is being removed), as last found by [`Self::must_restart`].
-    /// A node that keeps no roles at all (never told them, under controllers that send none) is
-    /// not held: it starts its instances again after a restart.
+    /// Reads the roles kept in `dir`, as the agent starts.
+    fn load_roles(&self, dir: &std::path::Path) {
+        self.roles().on_disk = roles::load(dir);
+    }
+
+    /// The node starts no instance: its guest paths run only because instances remain (or it
+    /// cannot tell whether any does: `Held(None)`), and it keeps roles without `compute` (it is
+    /// being removed) or a roles file it cannot use, as last found by [`Self::must_restart`]. The
+    /// session calls that before its first reconcile, at its first complete comparison, so this
+    /// is never read before it. Only a node with no roles file at all (never told them, under
+    /// controllers that send none) is not held: it starts its instances again after a restart.
     fn holds_starts(&self) -> bool {
         let kept = self.roles();
-        kept.on_disk.is_some() && matches!(kept.guests, Some(roles::Guests::Held(_)))
+        kept.on_disk != roles::OnDisk::Absent && matches!(kept.guests, Some(roles::Guests::Held(_)))
     }
 
     fn followed(&self) -> std::sync::MutexGuard<'_, Followed> {
@@ -2280,7 +2287,7 @@ mod tests {
         assert!(!roles::compute(dir.path()));
         roles::write(dir.path(), &roles::take(COMPUTE).unwrap()).unwrap();
         let kept = Kept::default();
-        kept.roles().on_disk = roles::read(dir.path());
+        kept.load_roles(dir.path());
         kept.take_roles(&f, None);
         assert!(!kept.roles().none_sent, "it keeps roles: not warned");
         assert!(!kept.must_restart(&Some(FakeRuntime::default())));
@@ -2352,6 +2359,39 @@ mod tests {
         kept.take_roles(&f, Some(NONE));
         assert_eq!(kept.roles().seen.as_deref(), Some(NONE));
         assert_eq!(file(), before, "not written again");
+        // The same roles in another form are looked at, and not written again either.
+        let spaced = br#"{"version":1,"roles":[ ]}"#;
+        kept.take_roles(&f, Some(spaced));
+        assert_eq!(kept.roles().seen.as_deref(), Some(&spaced[..]));
+        assert_eq!(file(), before, "the same roles: not written again");
+    }
+
+    /// A roles file that exists but cannot be used (damaged, or failing its checks) holds the
+    /// node's starts: with an instance of its own it keeps its guest paths (no `compute` from such
+    /// a file) and starts none until a controller's roles replace the file. Only a node with no
+    /// file at all is never told.
+    #[tokio::test]
+    async fn a_roles_file_that_cannot_be_used_holds_the_starts() {
+        let runtime = Some(FakeRuntime::default());
+        started(runtime.as_ref().unwrap()).await;
+        for bad in [&b"{"[..], br#"{"version":2,"roles":["compute"]}"#] {
+            let dir = tempfile::tempdir().unwrap();
+            let f = follow(dir.path());
+            std::fs::write(dir.path().join(roles::ROLES_FILE), bad).unwrap();
+            // As `run_with` reads it at its start; then a controller that sends none.
+            let kept = Kept::default();
+            kept.load_roles(dir.path());
+            kept.take_roles(&f, None);
+            assert!(
+                !kept.must_restart(&runtime),
+                "an instance: guest paths kept"
+            );
+            assert!(kept.holds_starts(), "{}", String::from_utf8_lossy(bad));
+            // Rewritten by a controller's roles, it decides as they say.
+            kept.take_roles(&f, Some(COMPUTE));
+            assert!(!kept.must_restart(&runtime));
+            assert!(!kept.holds_starts());
+        }
     }
 
     /// A node that keeps no roles at all (never told them, under controllers that send none) and
