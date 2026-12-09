@@ -14,10 +14,10 @@
 #       a git `-o`/`--output`/`--output-directory` onto one.
 #   H4  A git work tree not under /tmp, or given by a variable: `--work-tree`, `GIT_WORK_TREE=`;
 #       `core.worktree` with a value (any case); `git checkout-index` without `--prefix=/tmp/…`.
-#   L1  gh with a label flag (`--add-label`, `--label`, `-l…`, `-dl`, an api `labels` path),
-#       unless it removes labels, and `risk-high-approved` or `tests-change-approved` (any case)
-#       on the line, or a label value with `$` or a backtick: only the owner adds the approval
-#       labels.
+#   L1  gh with a label flag (`--add-label`, `--label`, `-l…`, `-dl`) or the word `labels` (as in
+#       `gh api …/labels`), unless it removes labels, and `risk-high-approved` or
+#       `tests-change-approved` (any case) on the line, or a label value with `$` or a backtick:
+#       only the owner adds the approval labels.
 #   M1  `gh pr merge`; `gh api` writing to `pulls/<n>/merge` or calling mergePullRequest or
 #       enablePullRequestAutoMerge: only the owner merges.
 # The agents that change no files (scout, reviewer, security-reviewer, runner)
@@ -35,11 +35,13 @@
 # Harness paths: `.claude` and `.github` (as a path part) and `CLAUDE.md` at any depth,
 # `SECURITY-NOTES.md`, `scripts/test-*`. A worktree prefix `.claude/worktrees/<name>` is taken
 # as `.` first (a worktree is judged like the repository), and `~/.claude` is not a harness path.
-# Heredoc bodies are blanked (text, not commands). Parts: the command is cut at `;`, `&`, `|`, `(`,
-# `)`, backticks and newlines, except inside '…' or "…" on one line. A part's command is its first word, or after `sudo`, `env`, `timeout`, `nice`,
-# `nohup`, `xargs`, `flock`, `stdbuf`, … (or `if`, `do`, …) the first known command word.
+# Heredoc bodies are blanked (text, not commands). Parts: the command is cut at `;`, `&`, `|`,
+# `(`, `)`, backticks and newlines, except inside '…' or "…" on one line. A part's command is its
+# first word, or after `sudo`, `env`, `timeout`, `nice`, `nohup`, `xargs`, `flock`, `stdbuf`, …
+# (or `if`, `do`, …) the first known command word.
 # Input over 1 MB or a command over 64 KB is refused (the checks then stay within a few seconds).
-# Refused: exit 2, the reason on stderr. Any other failure of the hook is a refusal too.
+# Refused: exit 2, the reason on stderr. Any other failure of the hook is a refusal too, and so
+# is a missing jq, awk, sed, grep, tr or head.
 # Tested by scripts/test-shell-write-guard.sh.
 set -uo pipefail -f
 export LC_ALL=C
@@ -49,6 +51,9 @@ refuse() {
   exit 2
 }
 trap 'rc=$?; ((rc == 0 || rc == 2)) || { echo "shell-write-guard: refused the command: the hook failed (exit $rc)" >&2; exit 2; }' EXIT
+# The tools it runs: the programs on PATH (not exported functions of the same name), or a refusal.
+unset -f jq awk sed grep tr head
+for x in jq awk sed grep tr head; do type -P "$x" >/dev/null || refuse "the command: the hook needs $x, which is missing."; done
 
 in=$(head -c 1048577) || refuse "the hook input: it could not be read"
 ((${#in} <= 1048576)) || refuse "the hook input: over 1 MB. Write long text to a file with the Write tool."
@@ -66,20 +71,24 @@ WHY="the $agent agent changes no files (only paths under /tmp may be written)"
 # --- The text that is matched -------------------------------------------------------------------
 t=${cmd//$'\\\n'/} # line continuations joined
 for p in "~/.claude" "\$HOME/.claude" "\${HOME}/.claude" "$HOME/.claude"; do t=${t//"$p"/"~/.user-claude"}; done
-t=$(sed -E "s#\.claude/worktrees/[^/[:space:]'\"]+#.#g" <<<"$t")
+t=$(sed -E "s#\.claude/worktrees/[^/[:space:]'\"]+#.#g" <<<"$t") || refuse "the command: the hook's sed failed."
+no_match() { (($? == 1)) || refuse "the command: the hook's grep failed."; } # after grep: 1 is no match
 # q: t with heredoc bodies blanked (from a `<<WORD` line to the WORD line), and the separators and
 # `>` inside '…' or "…" on one line made spaces (`awk '$3 > 1 || x'`, `grep "^>>"`, `ssh h "a > b"`).
+# A heredoc starts at the first `<<` outside quotes and before a `#` comment.
 q=$(awk -v S="'" -v D='"' '
   d != "" { x = $0; if (dash) sub(/^\t+/, "", x); if (x == d) d = ""; print ""; next }
-  { n = split($0, c, ""); in_q = ""
+  { n = split($0, c, ""); in_q = ""; h = 0; cm = 0
     for (i = 1; i <= n; i++) { ch = c[i]
       if (in_q == D && ch == "\\") { printf "%s", ch; ch = c[++i] } # \" and \| stay text
       else if (in_q == "" && (ch == S || ch == D)) { in_q = ch; printf "%s", ch; continue } else if (ch == in_q) in_q = ""
+      else if (in_q == "" && ch == "#" && (i == 1 || c[i - 1] ~ /[ \t;&|(]/)) cm = 1
+      else if (in_q == "" && !cm && !h && ch == "<" && c[i + 1] == "<" && c[i - 1] != "<" && c[i + 2] != "<") h = i
       if (in_q != "" && ch ~ /[;&|()`>]/) ch = " "
       printf "%s", ch }
     print ""
-    if (match($0, /(^|[^<])<<-?[ \t]*["\x27]?[A-Za-z0-9_]+/)) { m = substr($0, RSTART, RLENGTH)
-      dash = (m ~ /<<-/); sub(/^.*<<-?[ \t]*["\x27]?/, "", m); d = m } }' <<<"$t")
+    if (h && match(substr($0, h), /^<<-?[ \t]*["\x27]?[A-Za-z0-9_]+/)) { m = substr($0, h, RLENGTH)
+      dash = (m ~ /^<<-/); sub(/^<<-?[ \t]*["\x27]?/, "", m); d = m } }' <<<"$t") || refuse "the command: the hook's awk failed."
 HARNESS='(^|[^[:alnum:]_.-])\.(claude|github)($|[^[:alnum:]_.-])|CLAUDE\.md|SECURITY-NOTES\.md|scripts/test-'
 APPROVAL='(^|[^a-z0-9-]|-l=?)(risk-high-approved|tests-change-approved)($|[^a-z0-9-])'
 harness() { [[ $1 =~ $HARNESS ]]; }
@@ -89,8 +98,12 @@ tl=${t,,} approval=0 label_var=0 gitdir=0
 [[ $tl =~ (label|labels|[[:space:]]-[a-z]*l)[^[:space:]]*[=[:space:]]*[^[:space:]]*[\$\`] ]] && label_var=1
 [[ $t =~ --git-dir|GIT_DIR= ]] && gitdir=1
 intmp=0 # the line works in /tmp: each `cd` goes to /tmp/…, or there is none and the cwd is there
-cds=$(grep -oE '(^|[^[:alnum:]_])cd[[:space:]]+[^[:space:];&|)]+' <<<"$t" | sed -E 's/.*cd[[:space:]]+//; s/["'\'']//g')
-if [[ -n $cds ]]; then ! grep -qvE '^/tmp(/[^$`]*)?$' <<<"$cds" && intmp=1; else [[ $cwd == /tmp || $cwd == /tmp/* ]] && intmp=1; fi
+cds=$(grep -oE '(^|[^[:alnum:]_])cd[[:space:]]+[^[:space:];&|)]+' <<<"$t" | sed -E 's/.*cd[[:space:]]+//; s/["'\'']//g') || no_match
+if [[ -n $cds ]]; then
+  grep -qvE '^/tmp(/[^$`]*)?$' <<<"$cds" || { no_match && intmp=1; }
+else
+  [[ $cwd == /tmp || $cwd == /tmp/* ]] && intmp=1
+fi
 declare -A TMPVAR=()
 in_tmp() { # a path a read-only agent may write
   local p=$1
@@ -119,20 +132,23 @@ target() { # x: a path the command $c writes
 
 # --- H1, R1: redirections ('…' on one line is text) ---------------------------------------------
 c="a redirection"
+found=$(grep -oE '(^|[^=>-])[0-9]*&?>>?[|&]?[[:space:]]*[^[:space:];|&<>()]*' <<<"$q") || no_match
 while read -r m; do
   x=${m##*[>|&]} x=${x#"${x%%[![:space:]]*}"}
   [[ -z $x || $x =~ ^([0-9]+|-)$ ]] || target # not a file descriptor (2>&1), nor (( 3 > 2 ))
-done < <(grep -oE '(^|[^=>-])[0-9]*&?>>?[|&]?[[:space:]]*[^[:space:];|&<>()]*' <<<"$q")
+done <<<"$found"
 
 # --- H4: a git work tree, anywhere on the line (also `export GIT_WORK_TREE=…`) -------------------
+found=$(grep -oiE "(--work-tree|git_work_tree)[=[:space:]]+[^[:space:];&|)]+" <<<"$t") || no_match
 while read -r v; do
   [[ -z $v ]] && continue
   v=${v#*[=[:space:]]} v=${v#"${v%%[![:space:]]*}"} v=${v//[\"\']/}
   [[ $v == /tmp/?* && $v != *[\$\`]* && $v != *..* ]] ||
     refuse "a git work tree outside /tmp or from a variable ('$v'). Use git -C <dir>, or a copy under /tmp."
-done < <(grep -oiE "(--work-tree|git_work_tree)[=[:space:]]+[^[:space:];&|)]+" <<<"$t")
+done <<<"$found"
 grep -qiE 'core\.worktree[=[:space:]]+[^[:space:];&|)]' <<<"$t" &&
   refuse "setting core.worktree: a work tree this hook does not judge. Use git -C <dir>."
+no_match
 
 git_part() { # w: the words after git
   local j sub= x lw=" ${part,,} " intmp=$intmp # intmp: git runs in a repository under /tmp
@@ -236,6 +252,7 @@ gh_part() { # w: the words after gh
 WRAPPERS=' sudo env command exec nohup nice time xargs setsid timeout stdbuf flock ! { if then else elif do while until '
 KNOWN=' git gh cargo cp install ln rsync scp sed perl dd find patch tee rm rmdir touch truncate chmod chown mv mkdir '
 k=${KNOWN# } k=${k% } KNOWN_RE="(^|[^[:alnum:]_.-])(${k// /|})([^[:alnum:]_.-]|$)" # only parts naming one are read
+found=$(tr ';&|()`' '\n\n\n\n\n\n' <<<"$q" | grep -E "$KNOWN_RE") || no_match
 while IFS= read -r part; do
   read -ra all <<<"$part"
   c= wrapped=0 xargs=0
@@ -280,5 +297,5 @@ while IFS= read -r part; do
         target
       done ;;
   esac
-done < <(tr ';&|()`' '\n\n\n\n\n\n' <<<"$q" | grep -E "$KNOWN_RE")
+done <<<"$found"
 exit 0

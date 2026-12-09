@@ -69,7 +69,7 @@ findings as advisory and back them with deterministic checks.
   - Main is protected by the repository's branch rules, which apply to administrators
     too; this hook does not replace them. Recommended: a repository ruleset that also
     blocks force-push and deletion of other branches and of tags.
-- `PreToolUse` hook on Bash (`shell-write-guard.sh`, about 250 lines): a short guard that is
+- `PreToolUse` hook on Bash (`shell-write-guard.sh`, 301 lines): a short guard that is
   easy to read, not a wall. It matches text; it does not parse the shell.
   - What it stops: plain mistakes and the plain forms of a few writes (below). What it does
     not stop: a determined agent. Variables, `eval`, `bash -c '…'`, `python -c`, scripts and
@@ -80,9 +80,11 @@ findings as advisory and back them with deterministic checks.
     write the file with those tools.
   - How it reads a line: heredoc bodies (from a `<<WORD`, `<<-WORD` or `<<'WORD'` line to the
     `WORD` line) are blanked: they are text, so a script written to `/tmp` through
-    `cat > /tmp/x.sh <<'EOF'` is not judged. The command is cut into parts at `;`, `&`, `|`,
-    `(`, `)`, backticks and newlines, except inside `'…'` or `"…"` on one line, where those and
-    `>` are text (`awk '$3 > 1 || x'`, `grep "^>>"`, `ssh host "cmd > ~/lab/x"`). A part's command is its first word, or, after `sudo`, `env`, `timeout`, `nice`,
+    `cat > /tmp/x.sh <<'EOF'` is not judged. Only a `<<` outside quotes and before a `#`
+    comment starts one, as in bash. The command is cut into parts at `;`, `&`, `|`, `(`, `)`,
+    backticks and newlines, except inside `'…'` or `"…"` on one line, where those and `>` are
+    text (`awk '$3 > 1 || x'`, `grep "^>>"`, `ssh host "cmd > ~/lab/x"`). A part's command is
+    its first word, or, after `sudo`, `env`, `timeout`, `nice`,
     `nohup`, `xargs`, `flock`, `stdbuf`, `setsid`, `command`, `exec`, `time`, assignments or
     `if`/`then`/`do`/…, the first command word it knows. Harness paths: `.claude` and `.github`
     as a path part and `CLAUDE.md` at any depth, `SECURITY-NOTES.md`, `scripts/test-*`. A
@@ -102,8 +104,8 @@ findings as advisory and back them with deterministic checks.
     - H4, everyone: a git work tree (`--work-tree`, `GIT_WORK_TREE=`) not under `/tmp` or
       given by a variable; `core.worktree` set in any way the line shows; `git checkout-index`
       without `--prefix=/tmp/…`.
-    - L1, everyone: gh adding a label (`--add-label`, `--label`, `-l`, `-lX`, `-l=X`, `-dl`, an
-      api `labels` write) with `risk-high-approved` or `tests-change-approved` on the line in
+    - L1, everyone: gh adding a label (`--add-label`, `--label`, `-l`, `-lX`, `-l=X`, `-dl`, or
+      the word `labels`, as in `gh api …/labels`) with `risk-high-approved` or `tests-change-approved` on the line in
       any case, or with a label value holding `$` or a backtick: only the owner adds them.
       Removing a label is allowed.
     - M1, everyone: `gh pr merge` (also after `-R o/r`), and `gh api` writing to
@@ -140,7 +142,11 @@ findings as advisory and back them with deterministic checks.
   - Not covered, besides the out-of-scope forms above: relative paths after a `cd` into a
     harness directory (`cd .claude && rm hooks/x`), or with the cwd there; a redirection hidden
     by an odd quote earlier on the same line, or inside a heredoc body (`bash <<EOF` runs it);
-    only the first heredoc of a line is blanked, a later one on the same line is judged; other commands and options that write a file
+    only the first heredoc of a line is blanked, a later one on the same line is judged; a `<<`
+    inside a quote opened on an earlier line starts a blank-out bash does not do; a `jq`, `awk`,
+    `sed`, `grep`, `tr` or `head` on `PATH` that is not the real tool but exits 0 or 1 (one that
+    is missing, or fails, is a refusal; an exported function of that name is ignored); other
+    commands and options that write a file
     (`awk`, `tar`, `curl -o`, `sort -o`, `split`); `rm -r` or `git checkout -- .` of a parent
     directory; labels and merges sent through a file or stdin (`gh api --input`) or with the
     approval name built from parts; a work tree or `TMPDIR` set outside the line;
@@ -151,7 +157,8 @@ findings as advisory and back them with deterministic checks.
     with the Write tool). The hook does a fixed number of linear text passes (`grep`, `awk`,
     `tr`) and one loop over the parts that name a command it knows, so it ends well inside its
     10 s timeout (a timeout lets the call through): the slowest 64 KB line measured
-    (15,000 `git` parts) takes about 3 s. Any exit other than 0 or 2 is turned into a refusal.
+    (15,000 `git` parts) takes about 3 s. Any exit other than 0 or 2 is turned into a refusal, and so is a missing
+    `jq`, `awk`, `sed`, `grep`, `tr` or `head`, or one of them failing.
   - Why a hook and not a smaller tool list: the four read-only agents need Bash (`git diff`,
     `gh`, and `cargo` for the runner), and a tool list cannot limit Bash to read-only
     commands. They have no Edit or Write tool. `implementer` and `senior` have no

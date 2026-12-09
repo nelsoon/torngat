@@ -260,6 +260,12 @@ for who in - $RO; do
   run refuse $who "ssh tg-1 \"cargo test\" > CLAUDE.md"
   run refuse $who "echo \"a > b\" > .claude/x"
   run refuse $who "ssh tg-1 \"a \\\"b\\\" > c\"; rm .github/x"
+  # A `<<` inside quotes or in a comment starts no heredoc (bash reads the next lines as commands).
+  run refuse $who "echo \"x <<EOF\""$'\nrm .claude/x\nEOF'
+  run refuse $who "echo 'x <<EOF'"$'\nrm .claude/x\nEOF'
+  run refuse $who "echo x # a <<EOF"$'\nrm .claude/x\nEOF'
+  run refuse $who "# a <<EOF"$'\nrm .claude/x\nEOF'
+  run allow $who "echo a#b <<EOF"$'\nrm .claude/x\nEOF' # `#` inside a word is no comment
 done
 for who in $RO; do
   run refuse $who "cat > /tmp/x.sh <<'EOF'"$'\necho hi\nEOF\necho y > notes.md'
@@ -321,6 +327,25 @@ for bad in '' 'not json' '{"tool_name":"Bash","tool_input":{}}' '{"tool_name":"B
   rc=0; "$hook" <<<"$bad" 2>/dev/null || rc=$?
   [[ $rc == 2 ]] || { echo "FAIL  input '$bad': exit $rc" >&2; fails=$((fails + 1)); }
 done
+# A missing or failing tool is a refusal, not an allow; an exported function does not stand in
+# for one.
+stub=$(mktemp -d)
+trap 'rm -rf "$stub"' EXIT
+printf '#!/bin/sh\nexit 2\n' >"$stub/grep"
+chmod +x "$stub/grep"
+in=$(jq -n '{tool_name:"Bash",cwd:"/r/repo",tool_input:{command:"echo x > .claude/a"}}')
+awk() { return 127; }
+export -f awk
+for how in function stub missing; do
+  rc=0
+  case $how in
+    function) "$hook" <<<"$in" 2>/dev/null || rc=$? ;;
+    stub) PATH=$stub:$PATH "$hook" <<<"$in" 2>/dev/null || rc=$? ;;
+    missing) env -i PATH="$stub" "$BASH" "$hook" <<<"$in" 2>/dev/null || rc=$? ;;
+  esac
+  [[ $rc == 2 ]] || { echo "FAIL  a tool shadowed ($how): exit $rc" >&2; fails=$((fails + 1)); }
+done
+unset -f awk
 # Over 1 MB of input, or a command over 64 KB, is refused; a long command under it is judged, and
 # quickly.
 rc=0; err=$(printf 'echo %065536d' 0 | jq -Rs '{tool_name:"Bash",cwd:"/r/repo",tool_input:{command:.}}' | "$hook" 2>&1 >/dev/null) || rc=$?
