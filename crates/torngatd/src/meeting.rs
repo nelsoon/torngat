@@ -119,7 +119,8 @@ pub(crate) struct Watch {
     working: Mutex<Option<Instant>>,
     /// The term this replica leads in, and since when it has led in it, without a break.
     led: Mutex<Option<(u64, Instant)>>,
-    /// The member records as the last confirmed read gave them.
+    /// The member records as the last confirmed read gave them, each with the key pinned for it
+    /// ([`records_of`]).
     records: Mutex<BTreeMap<NodeId, Record>>,
 }
 
@@ -198,7 +199,7 @@ impl Watch {
     async fn confirm(&self) -> Result<(), torngat_peer::read::ReadError> {
         let read = crate::linearized(&self.wired).await?;
         *self.working.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
-        let rows = torngat_members::records_prefix()
+        let rows = torngat_members::raft_prefix()
             .ok()
             .and_then(|p| read.read_prefixes(&[p]).ok());
         if let Some((rows, _)) = rows {
@@ -215,10 +216,10 @@ impl Watch {
         )
     }
 
-    /// Member `id` as the last confirmed read holds it, if its record has an address.
+    /// Member `id` as the last confirmed read holds it, if its record has an address and a pin.
     fn recorded(&self, id: NodeId) -> Option<Recorded> {
         let records = self.records.lock().unwrap_or_else(PoisonError::into_inner);
-        let r = records.get(&id)?;
+        let r = records.get(&id).filter(|r| !r.spki_sha256.is_empty())?;
         Some(Recorded {
             node: r.node.clone(),
             address: r.address?,
@@ -252,10 +253,24 @@ impl Watch {
 }
 
 /// The member records among `rows` that decode, by id.
+/// The member records in `rows` (a read of the members' prefix, the pins included), each with
+/// `spki_sha256` the peer key pinned for that member (the key its peer listener presents, which
+/// the meeting rule dials it for and compares the old voters' answers with), never its node key;
+/// empty when none is pinned, which no key matches.
 fn records_of(rows: torngat_store::Rows) -> BTreeMap<NodeId, Record> {
-    torngat_members::Members::from_rows(rows)
+    let members = torngat_members::Members::from_rows(rows);
+    members
         .records()
-        .map(|(id, r)| (id, r.clone()))
+        .map(|(id, r)| {
+            let spki_sha256 = members.pin(id).unwrap_or_default().to_owned();
+            (
+                id,
+                Record {
+                    spki_sha256,
+                    ..r.clone()
+                },
+            )
+        })
         .collect()
 }
 
@@ -701,7 +716,7 @@ fn note(
             "an old voter does not know the call (an earlier release, or it runs no store): \
              asked again; until it does, it is not told"),
         Failure::Tls => tracing::warn!(member, %node, error = %f,
-            "an old voter's listener is not that member, or not with its recorded key: asked \
+            "an old voter's listener is not that member, or not with its pinned key: asked \
              again"),
         _ => tracing::warn!(member, %node, error = %f,
             "an old voter refused this recovered controller's call: asked again"),

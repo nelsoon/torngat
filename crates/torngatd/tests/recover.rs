@@ -186,6 +186,14 @@ fn record_row(
     )
 }
 
+/// The row of the peer key pinned for member `id` (#144 S1-3).
+fn pin_row(id: u64, spki: &str) -> (Key, Vec<u8>) {
+    (
+        torngat_members::pin_key(id).unwrap(),
+        torngat_members::peerkeys::encode_pin(spki).unwrap(),
+    )
+}
+
 /// A controller `n1` (member 1) of a cluster of three voters whose two others, `k2` and `k3`
 /// (members 2 and 3, each with a peer address and a key of its own), are lost: made by `init`,
 /// then grown in this process with two stores in directories of their own. The store also holds a
@@ -458,6 +466,8 @@ fn rows(k2: &Peer, k3: &Peer) -> Vec<(Key, Vec<u8>)> {
     vec![
         record_row(2, "k2", Controller, Voter, k2.address, &k2.spki),
         record_row(3, "k3", Controller, Voter, k3.address, &k3.spki),
+        pin_row(2, &k2.spki),
+        pin_row(3, &k3.spki),
         record_row(4, "s4", NonVoting, Learner, s4, &"ab".repeat(32)),
         record_row(5, "s5", NonVoting, Learner, s5, &"ef".repeat(32)),
         (
@@ -827,12 +837,16 @@ fn the_old_voters_are_recorded_as_the_applied_log_holds_them() {
     let lost = Lost::with(async move |stores, net| {
         net.isolate(1);
         let row = record_row(2, "k2", MemberKind::Controller, MemberState::Voter, m, &k);
-        // Appended to n1's log; no majority commits it.
-        let _ = tokio::time::timeout(
-            Duration::from_millis(300),
-            stores[0].put(row.0, row.1, Precondition::None),
-        )
-        .await;
+        // Appended to n1's log; no majority commits it. The pin is written raw (the leader writes
+        // one once): what the recovery records of a voter's key is what the applied log pins.
+        let pin = pin_row(2, &k);
+        for (key, value) in [row, pin] {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(300),
+                stores[0].put(key, value, Precondition::None),
+            )
+            .await;
+        }
         tokio::time::sleep(Duration::from_millis(300)).await;
     });
     let (ok, out) = said(&lost.recover(&Lost::without(), &lost.confirm()));
@@ -1009,8 +1023,8 @@ fn any_sign_of_life_refuses_the_recovery() {
 
 /// This controller dials from its own recorded peer address; one it cannot bind is dialed from
 /// any address, and an answer then refuses as any other. A fault of this node's own (that address
-/// not bound and no answer, a node key it cannot load) refuses the recovery too, and leaves the
-/// node as it was.
+/// not bound and no answer, a member key it cannot load: the probe's peer key, #144 S1-3) refuses
+/// the recovery too, and leaves the node as it was.
 #[test]
 fn a_source_not_bound_dials_from_any_address_and_a_local_fault_refuses() {
     // An address of TEST-NET-1, on no interface of this host.
@@ -1046,7 +1060,7 @@ fn a_source_not_bound_dials_from_any_address_and_a_local_fault_refuses() {
     ]);
     drop(k2);
 
-    let key = lost.data.join("identity/node.key");
+    let key = lost.data.join("member/peer.key");
     let kept = std::fs::read(&key).unwrap();
     std::fs::remove_file(&key).unwrap();
     let (ok, out) = said(&lost.recover(&Lost::without(), &lost.confirm()));
@@ -1094,9 +1108,9 @@ fn refused_on(d: &Path, args: &[&str], input: &str, why: &str) {
 /// controller or whose node no longer holds the role, the state directory held by a running
 /// torngatd, a store of another cluster uid than `node.json`'s, a cluster CA in `pki/` that is not
 /// the node's own, a platform key that is not the stored one, stored settings this release does
-/// not read, a voter without a member record, a node that is not a controller, a controller that
-/// is the only voter, and one that is not a voter in every membership it holds (the refusal names
-/// the way out: a backup).
+/// not read, a voter without a member record or without a pinned peer key, a node that is not a
+/// controller, a controller that is the only voter, and one that is not a voter in every
+/// membership it holds (the refusal names the way out: a backup).
 #[test]
 fn a_recovery_refused_leaves_the_node_as_it_was() {
     let lost = Lost::new();
@@ -1229,6 +1243,17 @@ fn a_recovery_refused_leaves_the_node_as_it_was() {
         &unrecorded.args(&Lost::without()),
         &unrecorded.confirm(),
         "voter 3 has no member record",
+    );
+    // A voter with no peer key pinned (a store of an earlier release, #144 S1-3).
+    let unpinned = Lost::with(async |stores, _| {
+        let k = torngat_members::pin_key(3).unwrap();
+        stores[0].delete(k, Precondition::None).await.unwrap();
+    });
+    refused_on(
+        &unpinned.data,
+        &unpinned.args(&Lost::without()),
+        &unpinned.confirm(),
+        "voter 3 has no peer key pinned",
     );
     // Not a voter in every membership: member 1 was taken out of the voters by the others.
     let out_of = Lost::with(async |stores, _| {

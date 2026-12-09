@@ -137,7 +137,9 @@ async fn certificate(data: &Path, agent: &torngat_agent::AgentConfig) -> Res<()>
     crate::private_dir(&dir)?;
     let csr = csr(&key(&dir.join(CERT_KEY))?)?;
     let ours = torngat_pki::ca::csr_spki_sha256(&csr)?;
-    let answer = torngat_agent::member_certificates_with(agent, csr).await?;
+    // The call issues a peer certificate too, for the member key (the one pinned): not kept here.
+    let peer_csr = crate::member_key::MemberKey::load(data)?.csr()?;
+    let answer = torngat_agent::member_certificates_with(agent, peer_csr, csr).await?;
     if answer.controller_chain_pem.is_empty() {
         return Err("the controller gave no controller certificate (an earlier release)".into());
     }

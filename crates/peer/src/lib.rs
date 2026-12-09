@@ -13,12 +13,14 @@
 //! - [`auth::Authority`]: the authorization of every call on the listener, before its body is
 //!   read: the certificate presented (also on a resumed session, which keeps its first
 //!   certificate) is valid on this replica's clock, names a member that is not removed, carries
-//!   the key recorded for it and is in this replica's Raft membership with the role the call
+//!   the key pinned for it and is in this replica's Raft membership with the role the call
 //!   needs; then the call's envelope names this cluster, that member and this replica, and an
 //!   append is checked entry by entry ([`append`]) before Raft sees it.
 //! - [`read::ReadIndexClient`]: one read on this replica behind a read index of the leader.
 //! - [`recovered`]: the meeting rule's call (#234), by which a controller forced to run alone
 //!   tells a voter of the membership it replaced that it was recovered; that voter decides.
+//! - [`renew`]: the renewal of a member's peer certificate by the leader, on the member's own
+//!   peer connection, for the key pinned for it (#144, S1-3).
 //!
 //! **Protocol numbers.** A member supports its own number and the previous one
 //! ([`Protocol`]): it accepts a request in either and answers in the request's number, and it
@@ -74,6 +76,7 @@ pub mod members;
 pub mod network;
 pub mod read;
 pub mod recovered;
+pub mod renew;
 mod service;
 pub mod stored;
 pub mod wire;
