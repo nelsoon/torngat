@@ -477,12 +477,12 @@ and onboarded with TPM attestation.
 | R4 Storage | Storage release, before network: disk uses and storage profiles, image uploads kept on storage every controller can reach |
 | R4-v2 Storage | Second storage release: snapshots, clones as full copies, storage QoS, object storage, file storage, external storage, standby replica |
 | R5 Network | VPCs, security groups, NAT, floating IPs, IPv6, L4 load balancer, DNS, VPN; first web UI |
-| R6 Resilience | Ceph RBD, snapshots, live migration, HA, automatic balancing, maintenance mode (disk uses and profiles moved to R4 Storage) |
+| R6 Resilience | Ceph RBD, live migration, HA, automatic balancing, maintenance mode (disk uses and profiles moved to R4 Storage; snapshots in R4-v2 Storage) |
 | R7 Operate | Rolling upgrades, observability, local snapshots and backups, backup role with lockdown, site recovery, metering and billing interface, status page, platform restore |
 | R8 Compute | Guest install media and Windows guests, further guest and VM features (to be detailed; order among the releases may change) |
 | R9 Production 1.0 | Tenant backup policies, quotas, audit, hardening, recovery-key procedure, Windows guests supported, VM import |
 | Security | Upgrades worked on beside the feature releases: key rotation, kernel and firmware trust, boot partition hardening, version floor, real firmware checks, trust levels for third-party plug-ins |
-| After 1.0 | Light VMs, containers, functions, WASM, Kubernetes, L7 load balancer, object storage, power management, organization firewall policy, flow logs, private endpoints, edge, multi-region, managed databases, arm64 and riscv64 |
+| After 1.0 | Light VMs, containers, functions, WASM, Kubernetes, L7 load balancer, power management, organization firewall policy, flow logs, private endpoints, edge, multi-region, managed databases, arm64 and riscv64 (object storage in R4-v2 Storage) |
 
 M0, M1 and R1 are done. The sections above describe the target design; this table says when each
 part is delivered. The scope of each release is detailed in its tracking issue before work on it
