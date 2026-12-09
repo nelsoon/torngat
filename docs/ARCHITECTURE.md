@@ -68,8 +68,9 @@ Improvement Proposals ([AIP](https://google.aip.dev)). Mutations that take time 
   `None`, which starts, stops and reports nothing. A change of whether the node runs them (new
   roles kept, or its last instance gone) ends the agent (`Stopped::Roles`, decided from that state
   each time: `Kept::must_restart`) and `torngatd` starts it again in the same process; no instance
-  is stopped for it. While its kept roles lack `compute` and only instances keep the guest paths,
-  the agent starts none (`Kept::holds_starts`, `reconcile`'s `held`).
+  is stopped for it. While its kept roles lack `compute` (or its roles file cannot be used:
+  `roles::OnDisk::Unusable`) and only instances keep the guest paths, the agent starts none
+  (`Kept::holds_starts`, `reconcile`'s `held`); a node with no roles file is not held.
 - `torngatd run` stops (SIGINT or SIGTERM) in this order: the API listeners, then the control and
   join endpoints (`Stop`: listening sockets closed at once, calls in progress given `STOP_GRACE`),
   then the store, within `STOP_LIMIT` or until a second signal; then it exits without dropping

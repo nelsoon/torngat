@@ -38,19 +38,53 @@ pub fn take(json: &[u8]) -> Result<NodeRoles, String> {
 /// or when they cannot be read or fail their checks (logged: the agent then runs as without
 /// roles).
 pub fn read(dir: &Path) -> Option<NodeRoles> {
+    match load(dir) {
+        OnDisk::Roles(r) => Some(r),
+        OnDisk::Absent | OnDisk::Unusable => None,
+    }
+}
+
+impl OnDisk {
+    /// The roles kept, if usable.
+    pub fn roles(&self) -> Option<&NodeRoles> {
+        match self {
+            Self::Roles(r) => Some(r),
+            Self::Absent | Self::Unusable => None,
+        }
+    }
+}
+
+/// What the node keeps of its roles.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum OnDisk {
+    /// No file: the node was never told its roles.
+    #[default]
+    Absent,
+    /// The roles kept.
+    Roles(NodeRoles),
+    /// A file that cannot be read or fails its checks: no `compute`, and the node starts no
+    /// instance until a controller's roles replace it ([`crate::Kept`]).
+    Unusable,
+}
+
+/// The roles kept in `dir`, checked again as when they were taken (a file that cannot be used is
+/// logged).
+pub fn load(dir: &Path) -> OnDisk {
     let path = dir.join(ROLES_FILE);
     match crate::controllers::read_small(&path) {
-        Ok(None) => None,
-        Ok(Some(json)) => take(&json)
-            .inspect_err(|e| {
+        Ok(None) => OnDisk::Absent,
+        Ok(Some(json)) => match take(&json) {
+            Ok(r) => OnDisk::Roles(r),
+            Err(e) => {
                 tracing::error!(path = %path.display(), error = %e,
-                    "the node's roles kept here cannot be used: it runs as without roles");
-            })
-            .ok(),
+                    "the node's roles kept here cannot be used: it runs as without compute");
+                OnDisk::Unusable
+            }
+        },
         Err(e) => {
             tracing::error!(path = %path.display(), error = %e,
-                "the node's roles kept here cannot be read: it runs as without roles");
-            None
+                "the node's roles kept here cannot be read: it runs as without compute");
+            OnDisk::Unusable
         }
     }
 }

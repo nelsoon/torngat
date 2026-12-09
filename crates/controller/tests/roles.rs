@@ -533,6 +533,52 @@ async fn a_node_whose_compute_is_being_removed_starts_no_instance() {
     e.store.shutdown().await.unwrap();
 }
 
+/// `compute` given back to a node that held its starts: an instance it did not start (reported
+/// failed) is started and reported running, without the agent starting again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn compute_given_back_starts_what_was_held() {
+    let e = env(Vec::new(), false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let api = torngat_apiserver::router(state(&e.store, dir.path()));
+    let cfg = keeping(&joined(&e, "n2").await, "n2", data.path());
+    let first = start(&cfg, None::<FakeRuntime>);
+    e.wait_active("n2").await;
+    let (s, v) = set_roles(&api, "n2", json!(["compute"])).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(ends(first).await, Stopped::Roles);
+    let runtime = FakeRuntime::default();
+    let second = start(&cfg, Some(runtime.clone()));
+    for id in ["vm-1", "vm-2"] {
+        create_instance(&api, id).await;
+        in_phase(&api, id, "running").await;
+    }
+    power(&api, "vm-2", "stopped").await;
+    in_phase(&api, "vm-2", "stopped").await;
+    let mut node = stored(&e, "n2").await;
+    node.spec.roles.clear();
+    e.store
+        .put(
+            torngat_controller::keys::node(&n("n2")).unwrap(),
+            serde_json::to_vec(&node).unwrap(),
+            torngat_store::Precondition::None,
+        )
+        .await
+        .unwrap();
+    keeps(data.path(), &told(&[])).await;
+    power(&api, "vm-2", "running").await;
+    in_phase(&api, "vm-2", "failed").await;
+    assert_eq!(runtime.running().await.len(), 1);
+
+    let (s, v) = set_roles(&api, "n2", json!(["compute"])).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let vm = in_phase(&api, "vm-2", "running").await;
+    assert_eq!(vm["status"]["node"], "n2");
+    assert_eq!(runtime.running().await.len(), 2);
+    assert!(!second.is_finished(), "it ran its guest paths all along");
+    e.store.shutdown().await.unwrap();
+}
+
 /// Whether `torngatd` starts the agent with its guest paths: the roles kept in `dir`, and the
 /// instances `runtime` keeps state of.
 fn guests(dir: &std::path::Path, runtime: &FakeRuntime) -> bool {
