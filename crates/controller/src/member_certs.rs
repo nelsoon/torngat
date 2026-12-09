@@ -133,17 +133,26 @@ fn peer_key(peer_csr: &[u8]) -> Result<Vec<u8>, Status> {
     Ok(key)
 }
 
-/// Whether `node` is still enrolled (its identity is there) and not decommissioned: what the
-/// control connection's `identity::authenticate` gave a renewal before it moved to the peer
+/// Whether the node of `record` is still enrolled, with the key the record names (constant-time
+/// comparison of the hashes), and not decommissioned: what the control connection's
+/// `identity::authenticate` and its record check gave a renewal before it moved to the peer
 /// connection. `PERMISSION_DENIED` if not.
-async fn enrolled(store: &Store, node: &Name) -> Result<(), Status> {
+async fn enrolled(store: &Store, record: &Record) -> Result<(), Status> {
+    let node = &record.node;
     let denied = || Status::permission_denied("the node of this member is not enrolled");
     let identity = crate::keys::node_identity(node).map_err(|_| denied())?;
-    store
+    let identity = store
         .get(&identity)
         .await
         .map_err(store_err)?
         .ok_or_else(denied)?;
+    let identity: torngat_pki::NodeIdentity =
+        serde_json::from_slice(&identity.value).map_err(internal)?;
+    if !torngat_pki::digest_eq(&identity.spki_sha256, &record.spki_sha256) {
+        return Err(Status::permission_denied(
+            "the node of this member is enrolled with another key than its record's",
+        ));
+    }
     let key = crate::keys::node(node).map_err(|_| denied())?;
     let record = store
         .get(&key)
@@ -165,8 +174,8 @@ async fn enrolled(store: &Store, node: &Name) -> Result<(), Status> {
 /// new one for the key of `peer_csr` (its signature checked), which must be the key pinned for
 /// `id` (nothing is pinned here), under the name of `id`'s record, from `now` for
 /// `MEMBER_LIFETIME`; only as the confirmed leader. Refused (`PERMISSION_DENIED`) for a record that
-/// is removed or missing, a non-voting member being removed, a node no longer enrolled or
-/// decommissioned, no pin or another key.
+/// is removed or missing, a non-voting member being removed, a node no longer enrolled (or with
+/// another key than its record's) or decommissioned, no pin or another key.
 pub async fn renew_peer(
     store: &Store,
     ca: &torngat_pki::Ca,
@@ -183,7 +192,7 @@ pub async fn renew_peer(
         .filter(|r| r.is_current())
         .ok_or_else(|| Status::permission_denied("not a current member"))?;
     renews(record)?;
-    enrolled(store, &record.node).await?;
+    enrolled(store, record).await?;
     let pinned = members
         .pin(id)
         .ok_or_else(|| Status::permission_denied("no peer key is pinned for this member"))?;
