@@ -1,6 +1,8 @@
 //! Known answers of version 1 (only ever added, never edited), and the checks on what is read.
 
-use super::*;
+use torngat_api::Name;
+use torngat_api::node::{ControllerKeys, MemberKind, MemberLeader};
+use torngat_local::message::*;
 
 type Res = Result<(), Box<dyn std::error::Error>>;
 
@@ -14,11 +16,11 @@ const UID: &str = "0123456789abcdef0123456789abcdef";
 const SPKI: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
 
 fn chain() -> Chain {
-    Chain(CERT.into())
+    Chain::try_from(CERT.to_owned()).unwrap_or_else(|e| unreachable!("{e}"))
 }
 
 fn csr() -> Csr {
-    Csr(CSR.into())
+    Csr::try_from(CSR.to_owned()).unwrap_or_else(|e| unreachable!("{e}"))
 }
 
 /// `r` encodes to `kind` and exactly `json`, and decodes back from them.
@@ -42,7 +44,7 @@ async fn the_hello_frame_known_answer() -> Res {
     })
     .encode();
     let mut out = Vec::new();
-    crate::frame::write_frame(&mut out, k, &b).await?;
+    torngat_local::frame::write_frame(&mut out, k, &b).await?;
     assert_eq!(
         out,
         b"H\x00\x00\x00\x23{\"protocol\":1,\"release\":\"2026.1.0\"}"

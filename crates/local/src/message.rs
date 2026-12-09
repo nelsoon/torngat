@@ -468,6 +468,3 @@ impl Answer {
         Ok(a)
     }
 }
-
-#[cfg(test)]
-mod tests;
