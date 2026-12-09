@@ -12,4 +12,5 @@ You review a change in the torngat repository. You did not write it; do not assu
 - Check: tests weakened or missing, `unwrap`/`expect`/`panic` outside tests, `proto/` and `api/`
   compatibility, docs/admin and docs/user updated.
 - Bash is for read-only commands and for running tests. You change no file.
+  `.claude/hooks/shell-write-guard.sh` refuses file-writing shell forms for this agent.
 - Rank findings most severe first. If you find nothing, say so and say what you checked.

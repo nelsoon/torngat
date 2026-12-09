@@ -61,15 +61,112 @@ findings as advisory and back them with deterministic checks.
     outside the repository, `/tmp` and `$TMPDIR`; lines over 8 KB that mention git, push
     or gh; and what it cannot parse. The owner makes those pushes.
   - Checked only partly: a write redirection onto the harness files, and only on lines
-    the hook parses.
-  - Not covered (known limits): a write to a harness file on a line that mentions neither
-    git, push nor gh, for example a redirection after an allowed command, or an option
-    that writes a file hidden in another allowed command; a push whose words are built
+    the hook parses. Shell writes onto the harness are covered on every line by the
+    shell-write guard below.
+  - Not covered (known limits): a push whose words are built
     from variables or run through another program; other tools that push; code run by
     the allowed build and test commands (build scripts, tests). Hooks need `jq`.
   - Main is protected by the repository's branch rules, which apply to administrators
     too; this hook does not replace them. Recommended: a repository ruleset that also
     blocks force-push and deletion of other branches and of tags.
+- `PreToolUse` hook on Bash (`shell-write-guard.sh`, 301 lines): a short guard that is
+  easy to read, not a wall. It matches text; it does not parse the shell.
+  - What it stops: plain mistakes and the plain forms of a few writes (below). What it does
+    not stop: a determined agent. Variables, `eval`, `bash -c '…'`, `python -c`, scripts and
+    programs (build scripts, tests), code inside `$(…)` and backticks, quoting tricks, globs,
+    symlinks, git aliases and `gh alias` are out of scope. The wall is the repository's rules
+    (below) and the owner's review. The Edit and Write tools ask about the same harness paths
+    (`permissions.ask` in `.claude/settings.json`): when the guard refuses a harmless line,
+    write the file with those tools.
+  - How it reads a line: heredoc bodies (from a `<<WORD`, `<<-WORD` or `<<'WORD'` line to the
+    `WORD` line) are blanked: they are text, so a script written to `/tmp` through
+    `cat > /tmp/x.sh <<'EOF'` is not judged. Only a `<<` outside quotes and before a `#`
+    comment starts one, as in bash. The command is cut into parts at `;`, `&`, `|`, `(`, `)`,
+    backticks and newlines, except inside `'…'` or `"…"` on one line, where those and `>` are
+    text (`awk '$3 > 1 || x'`, `grep "^>>"`, `ssh host "cmd > ~/lab/x"`). A part's command is
+    its first word, or, after `sudo`, `env`, `timeout`, `nice`,
+    `nohup`, `xargs`, `flock`, `stdbuf`, `setsid`, `command`, `exec`, `time`, assignments or
+    `if`/`then`/`do`/…, the first command word it knows. Harness paths: `.claude` and `.github`
+    as a path part and `CLAUDE.md` at any depth, `SECURITY-NOTES.md`, `scripts/test-*`. A
+    worktree prefix `.claude/worktrees/<name>` counts as `.` (a worktree is judged like the
+    repository; removing a worktree is allowed), and `~/.claude` is not a harness path. The
+    agent comes from `agent_type` in the hook input (Claude Code sets it inside a subagent);
+    without it the call is the main session's.
+  - The rules (the letters are those of the hook's header and of
+    `scripts/test-shell-write-guard.sh`):
+    - H1, everyone: a redirection (`>`, `>>`, `>|`, `>&`, `&>`) onto a harness path.
+    - H2, everyone: `tee`, `rm`, `rmdir`, `touch`, `truncate`, `chmod`, `chown`, `mv`,
+      `sed -i`, `perl -i` with a harness path among their words; `cp`, `install`, `ln`, `rsync`,
+      `scp` onto one (the last word or `-t`); `dd of=` onto one. `mkdir` is not a write.
+    - H3, everyone: git `checkout`, `restore`, `rm`, `mv`, `apply`, `clean`, `reset`, `switch`,
+      `stash`, `am`, `cherry-pick`, `merge`, `rebase`, `revert`, `pull` with a harness path
+      among their words; git `-o`/`--output`/`--output-directory` onto one.
+    - H4, everyone: a git work tree (`--work-tree`, `GIT_WORK_TREE=`) not under `/tmp` or
+      given by a variable; `core.worktree` set in any way the line shows; `git checkout-index`
+      without `--prefix=/tmp/…`.
+    - L1, everyone: gh adding a label (`--add-label`, `--label`, `-l`, `-lX`, `-l=X`, `-dl`, or
+      the word `labels`, as in `gh api …/labels`) with `risk-high-approved` or `tests-change-approved` on the line in
+      any case, or with a label value holding `$` or a backtick: only the owner adds them.
+      Removing a label is allowed.
+    - M1, everyone: `gh pr merge` (also after `-R o/r`), and `gh api` writing to
+      `pulls/<n>/merge` or calling `mergePullRequest` or `enablePullRequestAutoMerge`: only the
+      owner merges.
+    - R1, the agents that change no file (`scout`, `reviewer`, `security-reviewer`, `runner`):
+      a redirection or the target of the commands of H2, `mkdir`, `git -o/--output` that is not
+      under `/tmp`. Under `/tmp` means a literal `/tmp/…` path, `/dev/null|stdout|stderr`,
+      `$V/…` where the line sets `V=/tmp/…` or `V=$(mktemp …)` (not with `TMPDIR` or
+      `mktemp -p` on the line), or a relative path when the line works in `/tmp` (the cwd, or
+      each `cd` on the line goes to `/tmp/…`). Never with `..` or a variable right after a `/`
+      (`/tmp/d/$i` may be `../home/x`; write `$S/log-$f.log`).
+    - R2, the same agents: `patch` and `find -delete` outside `/tmp`, `xargs <write command>`;
+      git outside a read-only list (`status`, `diff`, `log`, `show`, `grep` without `-O`,
+      `branch`/`tag` listing, `worktree list`, `stash list|show`, `config` reads, `remote` reads,
+      `fetch` without a local refspec or `--upload-pack`, `archive`, and the other read
+      commands); `git -c` other than `color.*`, `core.quotepath`, `user.name`, `user.email`. In
+      a copy under `/tmp` (the line works there, or `git -C /tmp/…`; no `--git-dir` or `GIT_DIR`)
+      git is free but for `push`, `remote` changes, `config` writes and `worktree` other than
+      `list`. Make such a copy with `cp -r <worktree> /tmp/…` or
+      `git archive HEAD | tar -x -C /tmp/…`, not `git worktree add`.
+    - R3, the same agents: gh other than `pr view|diff|list|checks`, `issue view|list`,
+      `run view|list`, `repo view`, `attestation verify`, `release verify|verify-asset`,
+      `version`, and `api` reading (no write method, no fields without `-X GET`); `cargo fmt`
+      without `--check`; `cargo add|remove|update|fix|install|publish` and `--fix`.
+  - Known false refusals (use the Edit and Write tools, or a file): a quoted text over several
+    lines whose line looks like a write onto a harness path or, for a read-only agent, outside
+    `/tmp` (`ssh host '…⏎… > ~/lab/x'`; a heredoc body is not affected); `sed -i` or `perl -i`
+    whose script names a harness path;
+    `CLAUDE.md`, `SECURITY-NOTES.md` or `.claude` anywhere, also outside the repository; a git
+    work tree outside `/tmp` (`--work-tree=<repo>/crates/x`); `checkout-index` to a prefix
+    outside `/tmp`; read-only agents writing through a variable the line does not set to
+    `/tmp`.
+  - Not covered, besides the out-of-scope forms above: relative paths after a `cd` into a
+    harness directory (`cd .claude && rm hooks/x`), or with the cwd there; a redirection hidden
+    by an odd quote earlier on the same line, or inside a heredoc body (`bash <<EOF` runs it);
+    only the first heredoc of a line is blanked, a later one on the same line is judged; a `<<`
+    inside a quote opened on an earlier line starts a blank-out bash does not do; a `jq`, `awk`,
+    `sed`, `grep`, `tr` or `head` on `PATH` that is not the real tool but exits 0 or 1 (one that
+    is missing, or fails, is a refusal; an exported function of that name is ignored); other
+    commands and options that write a file
+    (`awk`, `tar`, `curl -o`, `sort -o`, `split`); `rm -r` or `git checkout -- .` of a parent
+    directory; labels and merges sent through a file or stdin (`gh api --input`) or with the
+    approval name built from parts; a work tree or `TMPDIR` set outside the line;
+    `core.worktree` through `GIT_CONFIG_*`, `GIT_CONFIG_PARAMETERS` or `--config-env`; a
+    percent-encoded merge path in `gh api`; from a copy under `/tmp`, git commands that write
+    elsewhere by their operands (`git clone . <path>`, `git bundle create <path>`).
+  - Bounds: input over 1 MB, or a command over 64 KB, is refused (longer text goes to a file
+    with the Write tool). The hook does a fixed number of linear text passes (`grep`, `awk`,
+    `tr`) and one loop over the parts that name a command it knows, so it ends well inside its
+    10 s timeout (a timeout lets the call through): the slowest 64 KB line measured
+    (15,000 `git` parts) takes about 3 s. Any exit other than 0 or 2 is turned into a refusal, and so is a missing
+    `jq`, `awk`, `sed`, `grep`, `tr` or `head`, or one of them failing.
+  - Why a hook and not a smaller tool list: the four read-only agents need Bash (`git diff`,
+    `gh`, and `cargo` for the runner), and a tool list cannot limit Bash to read-only
+    commands. They have no Edit or Write tool. `implementer` and `senior` have no
+    `tools` list on purpose: a list is an allowlist, background subagents lose most built-in
+    tools anyway, and the hand-back tool is not documented as kept under a list, so a list
+    could break the report. Tightening them by a list is not safe today (open item; no
+    `disallowedTools` is set either). `architect` has Write by design and is not covered by
+    the read-only rules.
 - Hooks: `PostToolUse` → `cargo fmt`; `Stop` → `cargo clippy -D warnings`
   and `cargo test` on touched crates (agent can't finish while red).
 
@@ -79,7 +176,8 @@ findings as advisory and back them with deterministic checks.
    CodeQL or `semgrep` for Rust, `zizmor` for workflow files.
 3. **Risk review workflow** (claude-code-action): scores the diff with the
    5-factor rubric, writes/updates the risk block, applies `risk:low|medium|high`.
-   A required status check fails on `risk:high` until a CODEOWNER approves.
+   A required status check (`risk-gate`) fails on a High change until the owner adds
+   `risk-high-approved`.
 4. **Security review** (claude-code-security-review) on PRs touching
    `crates/**/keys*`, recovery, backup/restore, `api/`, `image/`. Advisory comments.
 5. `CODEOWNERS`: you own keys/crypto, `.github/`, `.claude/`, `CLAUDE.md`
@@ -137,10 +235,12 @@ findings as advisory and back them with deterministic checks.
 | Model routing: subagents with a fixed lower model (and `architect`, on the highest model, for design only, writing no code), and the hook that refuses one on the session's model | `.claude/agents/`, `.claude/hooks/agent-model.sh` |
 | Push guard (best effort; main's protection is the branch rules' job): refuses force, delete, tag and mirror pushes, pushes to main, master or a remote other than `origin`, git `--output` and expanded git arguments, risky `gh pr create` options, and what it cannot parse (`git push` and `gh pr create` run without a prompt); known limits listed in section 3 | `.claude/hooks/push-guard.sh`, tested by `scripts/test-push-guard.sh` (local and CI) |
 | Simplify gate: an `implementer` or `senior` report without a `Simplify:` section is sent back to the agent once (it checks that the section exists, not that the pass was done well; the orchestrator still reads it) | `.claude/hooks/simplify-gate.sh` (`SubagentStop`), tested by `scripts/test-simplify-gate.sh` (local and CI) |
-| Test-weakening check (local and CI) | `scripts/test-integrity.sh`, `.github/workflows/test-integrity.yml` |
-| Risk gate (`risk:high` needs `risk-high-approved`) | `.github/workflows/test-integrity.yml` |
-| AI risk review and security review (same-repo PRs) | `.github/workflows/claude-review.yml`, prompt in `.github/prompts/security-review.md` (adapted from anthropics/claude-code-security-review, MIT; read from the base branch) |
-| `@claude` for collaborators | `.github/workflows/claude.yml` |
+| Shell-write guard (a signal, not a wall): refuses the usual shell writes onto harness paths, adding an approval label and merging for everyone, and file writes outside `/tmp` and write-capable git or gh commands for the read-only agents; inline code is not looked into; known limits listed in section 3 | `.claude/hooks/shell-write-guard.sh`, tested by `scripts/test-shell-write-guard.sh` (local and CI) |
+| Test-weakening check (local and CI): fewer tests or asserts, new `#[ignore]` or `cfg_attr(…, ignore)` (on one line or several) outside `crates/agent/tests`, new `cfg(any())`, `cfg(not(all()))` or `cfg(false)`, deleted test files, changed or deleted known-answer vectors and fixtures (`fixtures/`, `testdata/`, `vectors*/` such as `vectors-add-only/`, `vectors.rs`, long hex strings; any modified, deleted, renamed or type-changed fixture file needs the label; a removed vector line added back elsewhere, re-indented or not, is a move), changed default simulation seeds. CI runs the base branch's copy of the script, so a PR cannot weaken the checker that checks it (a change to the script counts from the next PR on). Skipped only while `tests-change-approved` is on the PR and the owner added it last | `scripts/test-integrity.sh`, `.github/workflows/test-integrity.yml`, tested by `scripts/test-gate-workflows.sh` (local and CI) |
+| Risk gate: fails while no `risk:*` label is set (unless the owner approved), and while the change is High (label `risk:high`, or a diff that touches `crates/keys`, `crates/pki`, `crates/attest`, `crates/proto`, `api/`, `proto/`, `.github/`, `.claude/`, `CLAUDE.md` or `docs/SECURITY-NOTES.md`; renames count by both paths, names with non-ASCII bytes as they are) until `risk-high-approved` is on the PR and the owner added it last. Labels and label events are read live, so a re-run after a label change sees it | `.github/workflows/test-integrity.yml`, tested by `scripts/test-gate-workflows.sh` (local and CI) |
+| Approvals reset: a push to a PR removes `risk-high-approved` and `tests-change-approved` (the one job with a write permission, `pull-requests: write`; it runs no code from the PR; on a fork PR its token is read-only and the owner removes them by hand). It runs on the first attempt only, so a re-run keeps an approval given after the push. The gates run after it and count no approval when it failed or was cancelled. Known limit: on a fork PR, where the reset fails, the stale label stays; a later run that is not a push (re-open, a label event) skips the reset, and the old approval counts again until the owner removes it | `.github/workflows/test-integrity.yml` (`approvals-reset`) |
+| AI risk review and security review (same-repo PRs), with `--permission-mode dontAsk` so `--allowedTools` is the limit; the risk job may add or remove only `risk:low`, `risk:medium` and `risk:high` (exact rules), never an approval label | `.github/workflows/claude-review.yml`, prompt in `.github/prompts/security-review.md` (adapted from anthropics/claude-code-security-review, MIT; read from the base branch) |
+| `@claude` for collaborators (read-only tools, and one `gh pr comment` for the number of the issue or PR it was called on), with `--permission-mode dontAsk` and the action's file edits, git add/commit/push/rm wrappers and commit tools disallowed | `.github/workflows/claude.yml` |
 | Weekly mutation testing (keys, pki, attest) | `.github/workflows/mutants.yml` |
 | Release workflow (version tags; dry run on pull requests that change it, `image/` or `scripts/release/`): preflight checks, build, sign with the release keys after the owner's approval, draft release. No caches, every action pinned, the keys named only in the signing step of the `image` job, in the environment `release` (any code that runs in that job can reach them) | `.github/workflows/release.yml`, logic in `scripts/release/`, tested by `scripts/test-release-workflow.sh` (local and CI); how to cut a release and the `image` job's trust boundary: `docs/RELEASING.md` |
 | OpenSSF Scorecard analysis (weekly, on pushes to main and on branch-protection changes); the Binary-Artifacts alerts for the signed `.efi` files in `crates/hostupdate/tests/vectors-add-only/` and `crates/boottrust/tests/fixtures/` are annotated as test data (an explanation shown beside the result; it does not change the score) | `.github/workflows/scorecard.yml`, `scorecard.yml` |
@@ -172,9 +272,11 @@ mutation-testing and review workflows have no cache. `release.yml` never uses on
 2. Labels: `risk:low`, `risk:medium`, `risk:high`, `risk-high-approved`, `tests-change-approved`.
 3. Actions → General: "Require approval for all outside collaborators"; workflow token
    read-only by default.
-4. Ruleset on `main`: require PR, 1 approval, Code Owner review, dismiss stale approvals,
-   required checks `check`, `deny`, `test-integrity`, `risk-gate`; block force-push and deletion.
-   Keep `risk-review` / `security-review` advisory for two weeks before considering them required.
+4. Ruleset on `main` (the target; what is set today is in "What the settings enforce today"
+   below): require PR, 1 approval, Code Owner review, dismiss stale approvals, required checks
+   `check`, `deny`, `test-integrity`, `risk-gate`, run from `main`'s copy of their workflow;
+   block force-push and deletion. Keep
+   `risk-review` / `security-review` advisory for two weeks before considering them required.
 5. Fork PRs: no secrets reach them. After reading the diff, comment `@claude review` to get an AI
    review; the PR text can still try prompt injection, so treat its output as advisory.
 6. Releases ([GitHub settings for releases](RELEASING.md#github-settings-for-releases)):
@@ -183,6 +285,28 @@ mutation-testing and review workflows have no cache. `release.yml` never uses on
    ruleset on `refs/tags/v*` (owner only, no update or deletion); Actions → General "Require
    actions to be pinned to a full-length commit SHA"; immutable releases; "Require review from
    Code Owners" on `main` (item 4).
+
+### What the settings enforce today
+Settings of the repository itself, set by the owner; the files above are the other half.
+
+| Setting | Today |
+|---------|-------|
+| Ruleset on `main` | Enforced: no deletion, no non-fast-forward (force) push, required signatures, a pull request with 0 approvals, required checks `risk-gate`, `test-integrity`, `check` and CodeQL |
+| Strict status checks | Enforced (`strict_required_status_checks_policy`): the branch must be up to date with `main` before the merge, so the required checks ran on what is merged |
+| Review thread resolution | Enforced (`required_review_thread_resolution`): every review conversation is resolved before the merge |
+| Merge | Only the owner merges; no Claude session merges (`CLAUDE.md`; the shell-write guard refuses the merge forms it sees) |
+| Code Owner review | Not required: `.github/CODEOWNERS` names the owner for the sensitive paths, but nothing makes the review a condition of the merge |
+| `deny` as a required check | Not yet |
+| Actions pinned to a full commit SHA (the repository setting) | Not yet required by the setting; the workflows in the repository are pinned, and `scripts/test-release-workflow.sh` checks the release workflow |
+| Tag ruleset on `v*` | Not yet (pending); until then any tag could be pushed, and `preflight` in the release workflow is what checks a release tag |
+| Required checks run from `main`'s copy of their workflow | Intended, not set yet (pending, the owner's setting): a repository rule that runs the required checks (`test-integrity.yml`: `risk-gate`, `test-integrity`) from the workflow file on `main`, so a pull request cannot change the gate that checks it |
+| Release environment `release` | See [GitHub settings for releases](RELEASING.md#github-settings-for-releases) |
+
+Because a pull request needs no approval today, the merge conditions are the required checks
+and the owner's own care: `risk-gate` fails a High change until the owner's
+`risk-high-approved` is set. Until the rule above is set, a workflow file changed by the pull
+request is that pull request's own copy; a change to `.github/` counts as High, so it needs the
+owner's approval label.
 
 ### Not done yet
 - "Fails before the fix" for bug PRs: most tests are inline (`#[cfg(test)]` in `src/`), so the

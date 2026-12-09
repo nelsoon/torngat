@@ -1,4 +1,6 @@
-# Required review from the owner (enforced by the main ruleset: "Require review from Code Owners").
+# The owner for each path. Today the main ruleset does not make this review a condition of a
+# merge ("Require review from Code Owners" is not set); it names who must look, and the required
+# checks (risk-gate, test-integrity, check, CodeQL) are what the merge depends on. Target: set it.
 *                       @nelsoon
 # Harness and CI: these change how agents and checks behave.
 /CLAUDE.md              @nelsoon
