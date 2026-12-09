@@ -474,10 +474,10 @@ and onboarded with TPM attestation.
 | R1 Single node | M1 made releasable on one node: node certificate renewal, separate release signing keys, release process with build attestations, CLI image and network commands, extension trust (in-place image update moved to R2) |
 | R2 Cluster | Three controllers, API on the network, node roles, witness, cordon, lost-node removal, beginning of the binary split, TPM policy review |
 | R3 Tenancy | Organizations, folders and projects, users from an external OIDC provider, access control, organization policies, audit log, API description, Terraform |
-| R4 Storage | Storage release, before network: disk uses and storage profiles, image uploads kept on storage every controller can reach |
+| R4 Storage | Storage release, before network: disk uses and storage profiles, image uploads kept on storage every controller can reach, Ceph RBD run by the storage role (hyperconverged or dedicated nodes), encryption on every backend, live moves of volumes |
 | R4-v2 Storage | Second storage release: snapshots, clones as full copies, storage QoS, object storage, file storage, external storage, standby replica |
 | R5 Network | VPCs, security groups, NAT, floating IPs, IPv6, L4 load balancer, DNS, VPN; first web UI |
-| R6 Resilience | Ceph RBD, live migration, HA, automatic balancing, maintenance mode (disk uses and profiles moved to R4 Storage; snapshots in R4-v2 Storage) |
+| R6 Resilience | Live migration, HA, automatic balancing, maintenance mode (disk uses, profiles and Ceph RBD moved to R4 Storage; snapshots in R4-v2 Storage) |
 | R7 Operate | Rolling upgrades, observability, local snapshots and backups, backup role with lockdown, site recovery, metering and billing interface, status page, platform restore |
 | R8 Compute | Guest install media and Windows guests, further guest and VM features (to be detailed; order among the releases may change) |
 | R9 Production 1.0 | Tenant backup policies, quotas, audit, hardening, recovery-key procedure, Windows guests supported, VM import |
