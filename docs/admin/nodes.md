@@ -197,10 +197,15 @@ node, `/var/lib/private/torngat-vm/<uid>`, is removed; a stopped instance still 
 node cannot read that state, it counts as having instances and keeps the instance side; with roles that lack
 `compute` it then starts none, as below. **No instance is ever left without the instance side.** A node with neither
 manages no instance, and a console of an instance there fails (the node's log says `this node does not have the
-compute role`). A node that ran the instance side and stopped it (its last instance gone) first empties the DHCP
-leases and the metadata table (no instance's data stays there), but leaves the bridge and the DHCP and metadata
-processes (`torngat-dhcp`, `torngat-meta`) running, serving nothing, until the node restarts. The rest of the node works whatever its roles: storage pools, volumes and their keys, image imports, its
-certificate, its connection to the controllers and, on a controller or standby, its copy of the store.
+compute role`). When a node stops running the instance side (its last instance gone), it first empties the DHCP leases
+and the metadata table, so that no instance's data (user data included) stays there; `torngatd` empties any it finds
+again each time it starts the agent without the instance side. If a table cannot be emptied, the log says `the instance
+network's tables cannot be emptied`: the node keeps the instance side, starts no instance, and tries again at each
+pass; until it succeeds, that table keeps the last instance's data (readable by root and the metadata service only;
+`/run` is emptied at boot). The bridge and the DHCP and metadata processes (`torngat-dhcp`, `torngat-meta`) keep
+running, serving nothing, until the node restarts. The rest of the node works whatever its roles: storage pools,
+volumes and their keys, image imports, its certificate, its connection to the controllers and, on a controller or
+standby, its copy of the store.
 
 - **A node that joins** keeps no roles yet, so it runs no instance side until it is told it has `compute`.
 - **When `compute` is given**, the node keeps its new roles, then its `torngatd` starts its agent again in the same

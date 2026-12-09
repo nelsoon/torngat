@@ -579,13 +579,32 @@ async fn compute_given_back_starts_what_was_held() {
     e.store.shutdown().await.unwrap();
 }
 
-/// A datapath that keeps the names of the instances of its last pass.
+/// What [`Recording`] saw.
+#[derive(Default)]
+struct Seen {
+    /// The names of the instances of its last pass.
+    last: Option<Vec<String>>,
+    /// Its tables emptied since that pass.
+    cleared: bool,
+    /// Emptyings asked for.
+    clears: u32,
+    /// The first emptyings that fail.
+    fails: u32,
+}
+
+/// A datapath that keeps what it was asked to do.
 #[derive(Clone, Default)]
-struct Recording(std::sync::Arc<std::sync::Mutex<Option<Vec<String>>>>);
+struct Recording(std::sync::Arc<std::sync::Mutex<Seen>>);
 
 impl Recording {
+    fn failing(fails: u32) -> Self {
+        let r = Self::default();
+        r.0.lock().unwrap().fails = fails;
+        r
+    }
+
     fn last(&self) -> Option<Vec<String>> {
-        self.0.lock().unwrap().clone()
+        self.0.lock().unwrap().last.clone()
     }
 }
 
@@ -596,20 +615,52 @@ impl torngat_agent::net::Network for Recording {
         _: &torngat_api::network::NodeNetworks,
         _: &torngat_agent::metadata::Guests,
     ) {
-        *self.0.lock().unwrap() = Some(
+        let mut seen = self.0.lock().unwrap();
+        seen.last = Some(
             instances
                 .iter()
                 .map(|i| i.metadata.name.to_string())
                 .collect(),
         );
+        seen.cleared = false;
+    }
+
+    async fn clear(&mut self) -> Result<(), String> {
+        let mut seen = self.0.lock().unwrap();
+        seen.clears += 1;
+        if seen.clears <= seen.fails {
+            return Err("read-only".into());
+        }
+        seen.cleared = true;
+        Ok(())
     }
 }
 
 /// The last instance gone on a node whose `compute` is being removed: its datapath gets a pass
-/// without it (its metadata, user data included, leaves the table) before the agent starts again
-/// without its guest paths.
+/// without it (its metadata, user data included, leaves the table), then its tables are emptied,
+/// before the agent starts again without its guest paths.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_last_instance_gone_leaves_the_datapath_before_the_restart() {
+    let datapath = last_instance_gone(Recording::default()).await;
+    let seen = datapath.0.lock().unwrap();
+    assert_eq!(seen.last, Some(vec![]), "vm-1 left in the datapath");
+    assert!(seen.cleared, "its tables emptied after its last pass");
+    assert_eq!(seen.clears, 1);
+}
+
+/// Tables that cannot be emptied keep the agent with its guest paths: it tries again at its next
+/// pass, and starts again without them only once they are emptied.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tables_that_cannot_be_emptied_delay_the_restart() {
+    let datapath = last_instance_gone(Recording::failing(1)).await;
+    let seen = datapath.0.lock().unwrap();
+    assert!(seen.cleared, "the restart waits for its tables emptied");
+    assert_eq!(seen.clears, 2, "tried again until emptied, then no more");
+}
+
+/// Runs the agent of a node with `compute` and an instance on `datapath`, then removes its
+/// `compute` and its instance, and waits for the agent to end for its roles.
+async fn last_instance_gone(datapath: Recording) -> Recording {
     let e = env(Vec::new(), false).await;
     let dir = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
@@ -621,7 +672,6 @@ async fn the_last_instance_gone_leaves_the_datapath_before_the_restart() {
     assert_eq!(s, StatusCode::OK, "{v}");
     assert_eq!(ends(first).await, Stopped::Roles);
     let runtime = FakeRuntime::default();
-    let datapath = Recording::default();
     let second = tokio::spawn(torngat_agent::run_with(
         cfg.clone(),
         Some(runtime.clone()),
@@ -651,9 +701,22 @@ async fn the_last_instance_gone_leaves_the_datapath_before_the_restart() {
     keeps(data.path(), &told(&[])).await;
     let (s, v) = call(&api, "DELETE", &format!("{BASE}/vm-1"), None).await;
     assert_eq!(s, StatusCode::OK, "{v}");
+    if datapath.0.lock().unwrap().fails > 0 {
+        // Its first emptying failed: the agent goes on (its next try is a retry interval away).
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while datapath.0.lock().unwrap().clears == 0 {
+            assert!(Instant::now() < deadline, "no emptying asked for");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            !second.is_finished(),
+            "the agent ended with its tables not emptied"
+        );
+    }
     assert_eq!(ends(second).await, Stopped::Roles);
-    assert_eq!(datapath.last(), Some(vec![]), "vm-1 left in the datapath");
     e.store.shutdown().await.unwrap();
+    datapath
 }
 
 /// Whether `torngatd` starts the agent with its guest paths: the roles kept in `dir`, and the

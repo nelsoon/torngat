@@ -1205,20 +1205,19 @@ struct KeptRoles {
 }
 
 impl KeptRoles {
-    /// The roles the node decides by: those on disk, or those taken since that lack `compute` and
-    /// could not be written. A failed write only ever holds the node or drops its guest paths,
-    /// never makes it start more.
-    fn decides(&self) -> Option<&torngat_api::node::NodeRoles> {
-        match &self.unkept {
-            Some(r) if !r.compute() => Some(r),
-            _ => self.on_disk.roles(),
+    /// The node starts no instance ([`Kept::holds_starts`]), from why it runs its guest paths as
+    /// last found: only its instances keep them and it was told roles (kept on disk, a file there
+    /// it cannot use, or roles without `compute` it could not write); `compute` on disk keeps
+    /// them but it was told roles without it that it could not write. Roles that could not be
+    /// written never decide the guest paths: the agent started again would no longer have them,
+    /// and would be started again, and again.
+    fn holds(&self) -> bool {
+        let unkept_without = self.unkept.as_ref().is_some_and(|r| !r.compute());
+        match self.guests {
+            Some(roles::Guests::Held(_)) => self.on_disk != roles::OnDisk::Absent || unkept_without,
+            Some(roles::Guests::Compute) => unkept_without,
+            Some(roles::Guests::Off) | None => false,
         }
-    }
-
-    /// The node was told roles (kept on disk, or a file there it cannot use, or roles without
-    /// `compute` it could not write): it is not "never told".
-    fn told(&self) -> bool {
-        self.on_disk != roles::OnDisk::Absent || self.unkept.as_ref().is_some_and(|r| !r.compute())
     }
 }
 
@@ -1277,8 +1276,10 @@ impl Kept {
     /// Takes the roles `json` the controller sent after a complete comparison (each value sent
     /// looked at once), if they pass their checks: written to the node's data directory
     /// ([`blocking`]) when they differ from those kept there. Roles that fail their checks are
-    /// logged once and change nothing; roles that cannot be written are logged, change nothing,
-    /// and are tried again with the next message. `None` (none sent) keeps the roles it has; with
+    /// logged once and change nothing; roles that cannot be written are logged, tried again with
+    /// the next message, and meanwhile kept aside: without `compute` they hold the node's starts
+    /// ([`KeptRoles::holds`]), and they never decide its guest paths. `None` (none sent) keeps the
+    /// roles it has; with
     /// none kept either, the controller is of an earlier release (warned once).
     fn take_roles(&self, follow: &controllers::Follow, json: Option<&[u8]>) {
         let mut kept = self.roles();
@@ -1319,7 +1320,7 @@ impl Kept {
     fn must_restart<R: Runtime>(&self, runtime: &R) -> bool {
         let instances = blocking(|| runtime.instances_kept());
         let mut kept = self.roles();
-        let now = roles::guests(kept.decides(), &instances);
+        let now = roles::guests(kept.on_disk.roles(), &instances);
         if kept.guests.replace(now) != Some(now) {
             match (now, &instances) {
                 (roles::Guests::Held(Some(n)), _) => tracing::warn!(
@@ -1347,16 +1348,15 @@ impl Kept {
         self.roles().on_disk = roles::load(dir);
     }
 
-    /// The node starts no instance: its guest paths run only because instances remain (or it
-    /// cannot tell whether any does: `Held(None)`), and it keeps roles without `compute` (it is
-    /// being removed), a roles file it cannot use, or was told roles without `compute` it could
-    /// not write ([`KeptRoles::told`]), as last found by [`Self::must_restart`]. The
-    /// session calls that before its first reconcile, at its first complete comparison, so this
-    /// is never read before it. Only a node with no roles file at all (never told them, under
-    /// controllers that send none) is not held: it starts its instances again after a restart.
+    /// The node starts no instance ([`KeptRoles::holds`]): chiefly while its guest paths run only
+    /// because instances remain (or it cannot tell whether any does: `Held(None)`) and it keeps
+    /// roles without `compute` (it is being removed) or a roles file it cannot use, as last found
+    /// by [`Self::must_restart`]. The session calls that before its first reconcile, at its first
+    /// complete comparison, so this is never read before it. A node with no roles file at all
+    /// (never told them, under controllers that send none) is not held for its instances: it
+    /// starts them again after a restart.
     fn holds_starts(&self) -> bool {
-        let kept = self.roles();
-        kept.told() && matches!(kept.guests, Some(roles::Guests::Held(_)))
+        self.roles().holds()
     }
 
     fn followed(&self) -> std::sync::MutexGuard<'_, Followed> {
@@ -1704,6 +1704,9 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
         let mut networks: Option<torngat_api::network::NodeNetworks> = None;
         // Some instance waits for its disks or failed to start: tried again.
         let mut waiting = false;
+        // A restart for its roles waits for its datapath's tables to be emptied ([`left`]): the
+        // node starts nothing meanwhile.
+        let mut leaving = false;
         // What their guests get from the metadata service.
         let mut guests = metadata::Guests::default();
         let result = async {
@@ -1754,8 +1757,11 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                             // before the ready marker: the agent started again writes it.
                             kept.take_roles(f, lists.roles.as_deref());
                             if kept.must_restart(runtime) {
-                                roles_changed = true;
-                                return Ok(());
+                                if left(network).await {
+                                    roles_changed = true;
+                                    return Ok(());
+                                }
+                                leaving = true;
                             }
                         }
                         if first {
@@ -1824,7 +1830,7 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                 let mut restart = false;
                 if changed || waiting || disks_changed {
                     let disks = |i: &Instance| storage.disks(assigned.as_ref(), i);
-                    let held = kept.holds_starts();
+                    let held = leaving || kept.holds_starts();
                     waiting = reconcile(&mut client, runtime, &instances, disks, &mut reported, held).await?;
                     // Its last instance gone (forgotten) on a node without `compute`: the agent
                     // starts again without its guest paths, after the network pass below.
@@ -1838,8 +1844,12 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                     network.apply(&instances, n, &guests).await;
                 }
                 if restart {
-                    roles_changed = true;
-                    return Ok(());
+                    if left(network).await {
+                        roles_changed = true;
+                        return Ok(());
+                    }
+                    // Tried again at the next pass.
+                    (leaving, waiting) = (true, true);
                 }
                 // The next retry comes a full interval after this pass, however long it took.
                 retry.reset();
@@ -1865,6 +1875,22 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
         compare_again,
         refused,
         roles_changed,
+    }
+}
+
+/// Whether the session may end for a restart that changes the node's guest paths: the tables of
+/// its datapath are emptied first ([`net::Network::clear`]; nothing to empty when it gains them),
+/// so that no instance's data stays once it stops running them. A failure is logged and the
+/// restart waits for a later pass; the node starts nothing meanwhile.
+async fn left<N: net::Network>(network: &mut N) -> bool {
+    match network.clear().await {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::error!(error = %e,
+                "the instance network's tables cannot be emptied: the agent keeps its guest paths \
+                 and tries again");
+            false
+        }
     }
 }
 
@@ -2422,10 +2448,11 @@ mod tests {
         }
     }
 
-    /// Roles without `compute` that cannot be written (a full or read-only disk) still hold the
-    /// node's starts while instances remain, and drop its guest paths once none does: a failed
-    /// write never makes the node start more. Roles with `compute` that cannot be written change
-    /// nothing.
+    /// Roles without `compute` that cannot be written (a full or read-only disk) hold the node's
+    /// starts, and only that: its guest paths are decided by the roles on disk, so a node whose
+    /// unwritten roles are lost at each start does not start its agent again and again. Roles
+    /// with `compute` that cannot be written release no hold. Written later, they are no longer
+    /// kept aside.
     #[tokio::test]
     async fn roles_without_compute_that_cannot_be_kept_still_hold_the_starts() {
         let dir = tempfile::tempdir().unwrap();
@@ -2437,18 +2464,17 @@ mod tests {
         kept.load_roles(dir.path());
         kept.take_roles(&unwritable, Some(NONE));
         assert!(roles::compute(dir.path()), "not written");
-        assert!(
-            !kept.must_restart(&runtime),
-            "an instance: guest paths kept"
-        );
+        assert!(!kept.must_restart(&runtime), "guest paths kept");
         assert!(kept.holds_starts(), "told no `compute`: held");
+        // No instance left: still no restart (the agent started again would lose what it was
+        // told and start again, and again), and nothing starts.
         runtime.stop(inst.metadata.uid).await.unwrap();
         runtime.forget(&BTreeSet::new()).await;
-        assert!(
-            kept.must_restart(&runtime),
-            "none left: guest paths dropped"
-        );
-        // Never told, then told no `compute` that cannot be written: held as well.
+        assert!(!kept.must_restart(&runtime), "no restart loop");
+        assert!(kept.holds_starts());
+
+        // Never told, then told no `compute` that cannot be written: held while an instance
+        // remains.
         let none = tempfile::tempdir().unwrap();
         let runtime = Some(FakeRuntime::default());
         started(runtime.as_ref().unwrap()).await;
@@ -2457,11 +2483,31 @@ mod tests {
         kept.take_roles(&unwritable, Some(NONE));
         assert!(!kept.must_restart(&runtime));
         assert!(kept.holds_starts());
-        // `compute` that cannot be written starts nothing more.
+
+        // Held for `compute` being removed, then told `compute` that cannot be written: still
+        // held.
+        let without = tempfile::tempdir().unwrap();
+        roles::write(without.path(), &roles::take(NONE).unwrap()).unwrap();
+        let kept = Kept::default();
+        kept.load_roles(without.path());
+        assert!(!kept.must_restart(&runtime));
+        assert!(kept.holds_starts());
+        kept.take_roles(&unwritable, Some(COMPUTE));
+        assert!(!kept.must_restart(&runtime));
+        assert!(kept.holds_starts(), "unwritten `compute` releases nothing");
+
+        // Written once the disk takes it: no longer kept aside.
         let kept = Kept::default();
         kept.load_roles(none.path());
-        kept.take_roles(&unwritable, Some(COMPUTE));
-        assert!(!kept.must_restart(&None::<FakeRuntime>));
+        kept.take_roles(&unwritable, Some(NONE));
+        assert!(kept.roles().unkept.is_some());
+        std::fs::create_dir(dir.path().join("missing")).unwrap();
+        kept.take_roles(&unwritable, Some(NONE));
+        assert!(kept.roles().unkept.is_none(), "written: cleared");
+        assert_eq!(
+            roles::read(&dir.path().join("missing")),
+            roles::take(NONE).ok()
+        );
     }
 
     /// A node that keeps no roles at all (never told them, under controllers that send none) and

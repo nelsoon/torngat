@@ -2717,15 +2717,28 @@ async fn agent<D: torngat_agent::storage::Drivers + Clone>(
         torngat_agent::qemu::trim_console_logs,
         |guests| {
             let (runtime, network) = guest_paths(guests, &exe);
-            torngat_agent::run_with(
-                cfg.clone(),
-                runtime,
-                drivers.clone(),
-                Cryptsetup,
-                torngat_agent::import::QemuImg::default(),
-                network,
-                Some(torngat_agent::ready::READY_FILE.into()),
-            )
+            let (cfg, drivers) = (cfg.clone(), drivers.clone());
+            async move {
+                // Without its instance side, none of the tables an earlier run may have left
+                // (a crash before it emptied them) keeps an instance's data.
+                if !guests {
+                    use torngat_agent::net::{Network, Ovs, System};
+                    if let Err(e) = Ovs::new(System::default(), None).clear().await {
+                        tracing::error!(error = %e,
+                            "the instance network's tables cannot be emptied");
+                    }
+                }
+                torngat_agent::run_with(
+                    cfg,
+                    runtime,
+                    drivers,
+                    Cryptsetup,
+                    torngat_agent::import::QemuImg::default(),
+                    network,
+                    Some(torngat_agent::ready::READY_FILE.into()),
+                )
+                .await
+            }
         },
     )
     .await;
